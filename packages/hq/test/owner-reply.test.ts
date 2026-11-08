@@ -250,6 +250,8 @@ test('his message left from an errored turn does not make a later, unrelated tur
     await until(() => hq.mailbox.get('r-2')!.state === 'seen');
     host.event({ kind: 'text', text: 'קיבלתי מרותם, בודק לבד.', messageId: 'msg_r' });
     host.event({ kind: 'result', subtype: 'success', isError: false, text: 'קיבלתי מרותם, בודק לבד.' });
+    // The second result processed, not only a fixed 100ms: on a loaded CI runner it was handled after cleanup closed the DB (#529).
+    await until(() => (hq.store.db.prepare(`SELECT COUNT(*) n FROM events WHERE type = 'engine.result'`).get() as { n: number }).n >= 2, 3000, 'second turn over');
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(toOwner(env).length, 0, 'internal text of a turn rotem started is not a reply to him');
   } finally { await env.cleanup(); }

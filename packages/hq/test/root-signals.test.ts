@@ -19,13 +19,14 @@ const S = (hms: string) => Math.round(T(hms) / 1000);
 const MIN = 60_000;
 
 /** Collector output (the format CLUSTER_SCRIPT prints), built from the parts a case needs. */
-function out(o: { ts: number; api?: string; nodes?: { name: string; v: string; ip: string; ready?: string; req?: number; cpu?: number[]; bench?: number }[];
+function out(o: { ts: number; api?: string; nodes?: { name: string; v: string; ip: string; ready?: string; cp?: boolean; req?: number; cpu?: number[]; bench?: number }[];
   pods?: string[]; apiTotal?: number; pg?: Record<string, Record<string, string[]>> }): string {
   const s: string[] = [`@@ now\n${Math.round(o.ts / 1000)}`];
   if (o.api) s.push(`@@ version\n${JSON.stringify({ serverVersion: { major: '1', minor: o.api.split('.')[1], gitVersion: o.api } })}`);
   // A cluster always has a node; with none the round is unknown (kubectl didn't answer).
   const nodes = o.nodes?.length ? o.nodes : [{ name: 'vmi1000003', v: 'v1.34.3+k3s1', ip: '203.0.113.15' }];
-  s.push(`@@ nodes\n${nodes.map((n) => `${n.name}\t${n.v}\t${n.ip}${n.ready != null ? `\t${n.ready}` : ''}`).join('\n')}`);
+  s.push(`@@ nodes\n${nodes.map((n) => `${n.name}\t${n.v}\t${n.ip}${n.ready != null || n.cp != null ? `\t${n.ready ?? ''}` : ''}${n.cp != null
+    ? `\t${JSON.stringify({ 'kubernetes.io/hostname': n.name, ...(n.cp ? { 'node-role.kubernetes.io/control-plane': 'true', 'node-role.kubernetes.io/master': 'true' } : {}) })}` : ''}`).join('\n')}`);
   s.push(`@@ pods\n${(o.pods ?? []).join('\n')}`);
   if (o.apiTotal != null) s.push(`@@ apiserver\n${o.apiTotal}`);
   for (const n of o.nodes ?? []) s.push(`@@ node ${n.name}\nrequests ${n.req ?? ''}\n${n.cpu ? `cpu  ${n.cpu.join(' ')}\n` : ''}${n.bench != null ? `bench 1000.00 ${(1000 + n.bench).toFixed(2)}` : ''}`);
@@ -144,6 +145,72 @@ test('(1) a flood of under half the requests and no skew stays with רותם', a
     assert.equal(f.alone, false);
     void w; void to;
   } finally { await env.cleanup(); }
+});
+
+// tiki-bot-go, 07–09/11: srv1000002 is the master (control-plane, metrics-server, fleet-agent, lumo-bot-user-worker-controller).
+// It sends ~133 a minute normally (09/11) and burst to 1,144 (07/11 22:48, 33% of 3,487) and 597 (08/11 20:37, 17% of 3,595) with
+// the apiserver ok and every worker running. The workers sent ~133–170 a minute.
+const TIKI_WORKERS = ['vmi1000001', 'vmi1000002', 'vmi1000004', 'vmi1000005', 'vmi1000006', 'vmi1000007', 'vmi1000008', 'vmi1000009', 'vmi1000010'];
+function tikiRound(master: number, worker = 150, flooding: Record<string, number> = {}, apiPerMin = 3500): [Snapshot, Snapshot] {
+  const at = (m: number) => snap(out({ ts: T('20:30:00') + m * MIN, api: 'v1.33.6+k3s1', apiTotal: 1e8 + m * apiPerMin, nodes: [
+    { name: 'srv1000002', v: 'v1.33.6+k3s1', ip: '203.0.113.13', ready: 'True', cp: true, req: 1e6 + m * master },
+    ...TIKI_WORKERS.map((name, i) => ({ name, v: 'v1.33.6+k3s1', ip: `10.0.0.${i + 2}`, ready: 'True', cp: false, req: 1e6 + m * (flooding[name] ?? worker) }))] }));
+  return [at(0), at(5)];
+}
+const apiSource = (r: [Snapshot, Snapshot], h: History) => evaluate(r[0], r[1], h).findings.find((f) => f.signal === 'api-source');
+
+test('api-source: the master is measured against its own median; its bursts of 07/11 and 08/11 are not a flood', () => {
+  const none: History = { stats: () => ({ median: 0, n: 0 }), sum: () => 0 };
+  const usual: History = { stats: (k) => k === 'api:srv1000002' ? { median: 133, n: 864 } : { median: 0, n: 0 }, sum: () => 0 };
+  const r = tikiRound(1144);
+  assert.equal(r[1].nodes[0]!.controlPlane, true);
+  assert.equal(r[1].nodes[1]!.controlPlane, false);
+  for (const h of [none, usual]) {
+    assert.equal(apiSource(tikiRound(1144, 133), h), undefined, '07/11: 1,144 a minute, 33%');
+    assert.equal(apiSource(tikiRound(597, 170), h), undefined, '08/11: 597 a minute, 17%');
+  }
+  // Its rate is sampled each round (the baseline of the rounds to come); a worker's is not.
+  const keys = evaluate(r[0], r[1], none).samples.map((s) => s.key);
+  assert.ok(keys.includes('api:srv1000002'));
+  assert.ok(!keys.some((k) => k.startsWith('api:vmi')));
+  assert.equal(evaluate(r[0], r[1], none).samples.find((s) => s.key === 'api:srv1000002')!.value, 1144);
+});
+
+test('api-source: a master that jumps to API_CP_FACTOR × its own median floods; with no baseline yet, the fixed floor', () => {
+  const usual: History = { stats: (k) => k === 'api:srv1000002' ? { median: 133, n: 864 } : { median: 0, n: 0 }, sum: () => 0 };
+  const f = apiSource(tikiRound(3000, 150, {}, 5000), usual)!;
+  assert.ok(f);
+  assert.match(f.text, /1 נודים מציפים את ה-apiserver: 3000 בקשות לדקה, 60% מכל הבקשות/);
+  assert.match(f.text, /- srv1000002: 3000 לדקה, kubelet v1\.33\.6\+k3s1, control-plane: בדרך כלל 133 לדקה/);
+  assert.match(f.text, /נוד רגיל שולח 150 לדקה/, 'the usual node is a worker');
+  assert.equal(f.alone, true, 'over half the requests: the 50% rule holds for the master too');
+  // Its own median is what counts: 1,600 is a flood for a master that sends 133, not for one that sends 400.
+  assert.ok(apiSource(tikiRound(1600), usual));
+  assert.equal(apiSource(tikiRound(1600), { stats: () => ({ median: 400, n: 864 }), sum: () => 0 }), undefined);
+  // An hour of history is not a baseline yet: only the floor, API_CP_MIN_PER_MIN.
+  const thin: History = { stats: () => ({ median: 133, n: 5 }), sum: () => 0 };
+  assert.equal(apiSource(tikiRound(1400), thin), undefined);
+  assert.match(apiSource(tikiRound(1600), thin)!.text, /control-plane: עוד אין לו בסיס, הסף 1500 לדקה/);
+});
+
+test('api-source: a worker is measured against the other workers as before, and the master does not lift their median', () => {
+  const none: History = { stats: () => ({ median: 0, n: 0 }), sum: () => 0 };
+  const f = apiSource(tikiRound(1144, 140, { vmi1000008: 900 }), none)!;
+  assert.match(f.text, /1 נודים מציפים את ה-apiserver: 900 בקשות לדקה/);
+  assert.match(f.text, /- vmi1000008: 900 לדקה, kubelet v1\.33\.6\+k3s1$/m);
+  assert.doesNotMatch(f.text, /srv1000002/);
+  assert.equal(apiSource(tikiRound(133, 140, { vmi1000008: 400 }), none), undefined, 'under 3× the usual worker');
+});
+
+test('api-source: where every node is control-plane (lumo: three k3s servers that run the workloads), they are compared to each other', () => {
+  const none: History = { stats: () => ({ median: 0, n: 0 }), sum: () => 0 };
+  const at = (m: number) => snap(out({ ts: T('20:30:00') + m * MIN, api: 'v1.33.6+k3s1', apiTotal: 1e8 + m * 3000, nodes: [900, 150, 150].map((r, i) =>
+    ({ name: `vmi${i + 1}`, v: 'v1.33.6+k3s1', ip: `10.0.1.${i + 1}`, ready: 'True', cp: true, req: 1e6 + m * r })) }));
+  const r = evaluate(at(0), at(5), none);
+  const f = r.findings.find((x) => x.signal === 'api-source')!;
+  assert.match(f.text, /1 נודים מציפים את ה-apiserver: 900 בקשות לדקה, 30% מכל הבקשות \(3000 לדקה\)\. נוד רגיל שולח 150 לדקה/);
+  assert.match(f.text, /- vmi1: 900 לדקה, kubelet v1\.33\.6\+k3s1$/m);
+  assert.ok(!r.samples.some((s) => s.key.startsWith('api:')));
 });
 
 test('(1) the same loop with an http probe failing beside it reaches the owner at 10 minutes, once; what joins is one quiet line; recovery closes his item', async () => {
