@@ -30,12 +30,17 @@ Nice=5
 OOMScoreAdjust=500
 # Task 1547: Nice is per process, and hq and the shifts are in different cgroups, so between them the CPU goes by cgroup
 # weight (hq's CPUWeight), not by Nice. Memory: every shift in one slice with a ceiling (app-shifts.slice), and each shift
-# throttled past 4G. A working shift is 0.5GB at p99 (6 hours of samples on hq-host, 08/11); the one that reached 5.2GB ran
+# throttled past 8G. A working shift is 0.5GB at p99 (6 hours of samples on hq-host, 08/11); the one that reached 5.2GB ran
 # `go vet` and two Go test links unreserved, the build that froze hq at 07:12. Throttled, not killed: it slows itself down,
-# not the machine. A build under `company-run` runs in its own scope, outside the shift, with its lease's ceiling.
+# not the machine, and its stall is not the machine's (proc.ts machinePsi). A build under `company-run` runs in its own
+# scope, outside the shift, with its lease's ceiling.
+# Task 1605: 4G was under one Go build. On 08/11 three shifts sat at it (1573 and 1599 at 4.2GB, 1602 at 5.2GB): one
+# `compile` of bridge is 4.9GB alone, and at 4G it was throttled 33 minutes (raised by hand to 9G: under a minute), while
+# the claude in the same cgroup stopped answering the watchdog. 8G is 1.5× the 5.2GB peak, and the slice's 65% still holds
+# all the shifts together, so hq is safe whatever one of them does.
 # Applied by `daemon-reload` to the shifts already running too (MemoryHigh; Slice and Nice only to new ones).
 Slice=app-shifts.slice
-MemoryHigh=4G
+MemoryHigh=8G
 # mixed: SIGTERM to the host only (it closes claude's stdin gracefully), SIGKILL to the rest on timeout
 KillMode=mixed
 TimeoutStopSec=20

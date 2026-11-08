@@ -159,6 +159,16 @@ const p0NotStarted = (t: Pick<TaskRow, 'priority' | 'started_at' | 'worktree'>):
 /** A task's worktree is gone and its branch too (prepareWorktree). */
 class WorktreeGone extends Error { override name = 'WorktreeGone'; }
 
+/** Task 1605: a task stopped mid-way that has not started again this long after is told of (stoppedTasks). */
+export const STOPPED_NOTIFY_MS = 5 * 60_000;
+const STOPPED_META = (id: number) => `task_stopped.${id}`;
+/** Why a shift was stopped, in words for whoever is told (shifts' end reasons). */
+const STOP_WORDS: Record<string, string> = {
+  unresponsive: 'the watchdog stopped it, claude did not answer (often a server short of memory, or the shift at its own memory ceiling)',
+  stuck: 'the watchdog stopped it, 10 minutes mid-turn with no progress',
+  launch_failed: 'its shift failed to launch',
+};
+
 /** What the board and the queue say when the machine is too loaded to start a shift (#224). */
 export const BUSY_REASON = 'השרת עמוס';
 
@@ -216,12 +226,13 @@ export class Scheduler {
       // A failed launch frees nothing: refilling on it would spin (start → fail → ended → fill → …).
       if (row.kind === 'work' && !['launch_failed', 'account_switch', 'provider_change'].includes(reason)) this.store.bg(this.fill(), 'scheduler.fill');
     });
-    // A resting task worker woken by a message is working on its task again.
+    // A resting task worker woken by a message is working on its task again. So is one whose shift was stopped (interrupted)
+    // and came back on its task: a standing worker bound by shifts.request, or a task worker woken by a message (#521: on 08/11
+    // task 1602 ran 10 minutes as `interrupted`, still in the queue, and pressure-watch told yoav it was waiting).
     shifts.on('live', (row) => {
       if (row.task_id == null) return;
       const t = this.task(row.task_id);
-      // A standing worker woken on its interrupted task (shifts.request binds it) is back on it too.
-      if (t && (t.state === 'resting' || (t.state === 'interrupted' && this.standing(row.identity)))) this.setTaskState(t.id, 'running');
+      if (t && (t.state === 'resting' || t.state === 'interrupted')) this.setTaskState(t.id, 'running');
     });
   }
 
@@ -702,6 +713,53 @@ export class Scheduler {
     return told;
   }
 
+  /**
+   * Task 1605: a task whose shift was stopped mid-way (on 08/11 the watchdog stopped task 1599's as `unresponsive` while the
+   * machine choked) goes back to the head of the queue and starts again by itself (fill). When it has not, STOPPED_NOTIFY_MS
+   * later, its opener and the manager hear it once: which task, why it stopped, and why it is not up (waitReason). 1599 waited
+   * 24 minutes in silence until yoav woke it by hand. And a task back on its feet (its shift live on it) that still reads
+   * `interrupted` is running (#521; an hq restart can miss the `live`). Returns the tasks told of.
+   */
+  stoppedTasks(): number[] {
+    const told: number[] = [];
+    const now = this.store.now();
+    const rows = this.store.db.prepare(`SELECT key, value FROM meta WHERE key LIKE 'task_stopped.%'`).all() as { key: string; value: string }[];
+    const known = new Set(rows.map((r) => Number(r.key.slice('task_stopped.'.length))));
+    for (const t of this.store.db.prepare(`SELECT * FROM tasks WHERE state = 'interrupted'`).all() as TaskRow[]) {
+      const cur = t.identity ? this.shifts.current(t.identity) : undefined;
+      if (cur && cur.task_id === t.id && cur.state === 'live') this.setTaskState(t.id, 'running');
+      // Interrupted before this was deployed: its clock starts now (no burst of old notices at deploy), the reason unknown.
+      else if (!known.has(t.id)) { this.store.setMeta(STOPPED_META(t.id), JSON.stringify({ at: now, reason: null })); known.add(t.id); }
+    }
+    let slots: ReturnType<Scheduler['slots']> | undefined;
+    // The queue switched off on purpose: nothing starts, and that is not news (its clocks keep, and tell once it is on).
+    const quiet = !this.store.toggle('scheduler');
+    // Out of the queue on purpose (needs-decision) or out of tonight's scope is not waiting: no notice for it.
+    const queued = new Set(this.queue().map((q) => q.id));
+    for (const r of this.store.db.prepare(`SELECT key, value FROM meta WHERE key LIKE 'task_stopped.%'`).all() as { key: string; value: string }[]) {
+      const id = Number(r.key.slice('task_stopped.'.length));
+      const t = this.task(id);
+      // Started again (running, resting, done) or out of the queue on purpose: the stop is over.
+      if (!t || !['interrupted', 'queued'].includes(t.state)) { this.store.db.prepare('DELETE FROM meta WHERE key = ?').run(r.key); continue; }
+      let s: { at: number; reason: string | null; told?: boolean };
+      try { s = JSON.parse(r.value); } catch { this.store.db.prepare('DELETE FROM meta WHERE key = ?').run(r.key); continue; }
+      if (quiet || s.told || now - s.at < STOPPED_NOTIFY_MS || this.starting.has(id) || !queued.has(id)) continue;
+      slots ??= this.slots();
+      const { opener, lead } = this.openerAndLead(t, t.identity);
+      const to = [...new Set([opener, this.cfg.managerId, lead].filter((x): x is string => !!x && x !== t.identity))];
+      const mins = Math.round((now - s.at) / 60_000);
+      const why = !s.reason ? 'its shift ended' : STOP_WORDS[s.reason] ?? (s.reason.startsWith('crash:') ? `its process died (${s.reason.slice(6).trim()})` : `its shift ended (\`${s.reason}\`)`);
+      const body = [`Task ${t.ref ?? `#${t.id}`} (${t.title}), worker \`${t.identity ?? '—'}\`, stopped ${mins} minutes ago and has not started again. Why it stopped: ${why}.`,
+        `Why it is not up: ${this.waitReason(t, slots)}.`,
+        'hq starts it again by itself once it can. If it cannot wait: wake its worker with a `tell`, or free what holds the server.'].join('\n');
+      for (const id2 of to) this.mailbox.tell({ msg_id: `task-${t.id}-stopped-${s.at}-${id2}`, from: 'hq', to: id2, kind: 'system', priority: 'next', body });
+      this.store.setMeta(r.key, JSON.stringify({ ...s, told: true }));
+      this.store.emit('task.stopped_not_resumed', t.identity, { id: t.id, minutes: mins, reason: s.reason, to });
+      told.push(t.id);
+    }
+    return told;
+  }
+
   private standing(identity: string): boolean {
     return isStandingWorker(getIdentity(this.store, identity), this.cfg.managerId);
   }
@@ -981,6 +1039,8 @@ export class Scheduler {
     const next = reason === 'task_done' ? 'done' : reason === 'rest' ? 'resting' : t.worktree ? 'interrupted' : 'queued';
     this.store.db.prepare('UPDATE tasks SET state = ?, updated_at = ? WHERE id = ?').run(next, this.store.now(), taskId);
     this.store.emit('task.state', t.identity, { id: taskId, state: next, reason });
+    // Stopped mid-way (the watchdog, a crash): it goes back to the head of the queue, and stoppedTasks() tells if it does not come back.
+    if (next === 'interrupted' || next === 'queued') this.store.setMeta(STOPPED_META(taskId), JSON.stringify({ at: this.store.now(), reason }));
     if (next === 'done') { this.closeWorktree(taskId); this.handOverOpenGos(t); this.onTaskDone?.(taskId); }
   }
 
@@ -1448,6 +1508,7 @@ export class Scheduler {
     await this.restOnPressure();
     await this.fill();
     this.lateStarts();
+    this.stoppedTasks();
     // Empty-slot measurement (metric.empty_slot) is night.ts: per interval, with its reason.
     await this.retryCloses();
     this.onSweep?.();
