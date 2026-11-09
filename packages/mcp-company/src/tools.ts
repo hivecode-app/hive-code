@@ -120,6 +120,8 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       + 'A time estimate ("ready in 40 minutes") goes in the eta_min or eta_at, eta_kind and eta_what fields; after done or eta_done it closes with the real time.', {
       state: s('State, e.g. working | blocked | idle | done. On the second server: needs-local when the task needs an emulator, the browser or the main server itself, and it moves there'),
       note: s('Short note'),
+      task: s('A task assigned to you that you work on in this session, e.g. "1672": hq binds it to this session (running) and does not open another one for it. '
+        + 'Send it once, with state "working", the moment you start on an assigned task that hq has not started for you (you were asked to start now). Refused if the task is not yours or this session is on another open task'),
       summary: s('With done: one line in ' + his + ' words on what changed for ' + him + ', no PR or task numbers.' + WORDS + 'e.g. "Photos in the chat upload from the phone too"'),
       ...awaitingArgs,
       ...etaArgs,

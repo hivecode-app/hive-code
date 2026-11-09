@@ -346,6 +346,10 @@
             "type": "string",
             "description": "Short note"
           },
+          "task": {
+            "type": "string",
+            "description": "A task assigned to you that you work on in this session, e.g. \"1672\": hq binds it to this session (running) and does not open another one for it. Send it once, with state \"working\", the moment you start on an assigned task that hq has not started for you (you were asked to start now). Refused if the task is not yours or this session is on another open task"
+          },
           "summary": {
             "type": "string",
             "description": "With done: one line in his words on what changed for him, no PR or task numbers. no internal terms or acronyms, in his words: GO ← אישור · PR ← שינוי בקוד · CI ← בדיקות · p0–p3 ← דחוף, גבוה, רגיל, נמוך · awaiting ← מחכה לך · deploy ← שחרור · merge ← נכנס לקוד · review (בבדיקה) ← סקירה · lease ← הזמנה · sha ← גרסה · commit ← שינוי · task-1234 ← שם המשימה · hq ← השרת · ETA ← זמן משוער · FYI ← לידיעה · ticket ← משימה · shift ← עבודה · session ← שיחה · production ← השירות · build ← בנייה · feature ← יכולת חדשה · passkey ← מפתח גישה. e.g. \"Photos in the chat upload from the phone too\""

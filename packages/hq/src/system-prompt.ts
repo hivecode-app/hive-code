@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { LANGUAGE_NAME, loadNames, OWNER } from '@company/shared';
 import type { CompanyNames } from '@company/shared';
+import { isStandingWorker } from './org.ts';
 import type { IdentityRow } from './org.ts';
 import { readCharter } from './workspace.ts';
 
@@ -65,6 +66,9 @@ function howWeTalk(i: IdentityRow, managerId: string, n: CompanyNames): string {
     '- **The server is shared by all shifts.** In normal work run focused tests (a file or a test name). Before a full `build`, a full `flutter test`, `docker build`/`compose up` or a smoke run: `reserve`. Running: `company-run --lease … -- <command>`. Read `hq.db` without a copy (`sqlite3 "file:$COMPANY_STATE_DIR/hq.db?mode=ro"`); a copy only through `node ~/projects/agent-company/scripts/hq-db-copy.mjs`, which is deleted when the task closes, not to `/tmp`. Scratch files of a task go in `$TMPDIR` (`/tmp/t<task>`), which is cleaned after the task closes; a directory of your own in `/tmp` carries the task number in its name (`t<N>-…`), or nothing cleans it.',
     '- Knowledge that should last: `remember`. Before the end of a shift: `handoff`.',
     '- A memory file (what is open on your side, a log, lessons): `remember` with `file` (a path under `memory/`) and `mode` (`append` or `replace`; before `replace` read it with `recall` on the path and send the `base_sha` it returned). Registries of your project (`open-*.md`, `*-actions.md`, `customers.md`), and the `open-*.md` of a company team in your domain (`memory/company/<team>/`), go in right away; other files go through a PR for review. Do not edit files in the main checkout of agent-company (`~/projects/agent-company`), only in a worktree under `.worktrees/`.',
+    ...(isStandingWorker(i, managerId) ? ['- **A task assigned to you** (`open_team` with you as `assignee`) waits in the queue, and hq starts it by itself in a new session and its own worktree. '
+      + 'If you start it in this session instead (you were asked to start now), first call `status` with `task` (its id) and `state: "working"`: hq binds it to this session and does not open another one for it. '
+      + 'Close it with `status` `state: "done"` (or `close_team`).'] : []),
     `- You report to \`${boss}\`. The company manager is \`${managerId}\`.`,
   ].join('\n');
 }

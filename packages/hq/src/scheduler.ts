@@ -1245,6 +1245,49 @@ export class Scheduler {
     } finally { this.finishing.delete(id); }
   }
 
+  /**
+   * task-1676: `status` with `task` from the worker the task is assigned to: it works on it in this shift, so the task
+   * is bound to it (running, shift_id, shift.task_id) and fill() never opens another session for it. On 09/11 yael
+   * ran task-1672 in her standing session while hq still had it queued, and when a slot freed hq started it again in
+   * a new one, which stopped hers mid-rollout. Only an explicit call binds: nothing is inferred from text or a path.
+   * Returns the reason, in Hebrew, when it is refused.
+   */
+  claimTask(id: number, identity: string, shiftId: string | null | undefined): { ok: true; already?: boolean } | { ok: false; he: string } {
+    const t = this.task(id);
+    if (!t) return { ok: false, he: `אין משימה ${id}.` };
+    if (t.identity !== identity) return { ok: false, he: `המשימה ${t.ref ?? `#${id}`} לא הוקצתה לך${t.identity ? ` אלא ל-\`${t.identity}\`` : ''}.` };
+    if (t.state === 'done') return { ok: false, he: `המשימה ${t.ref ?? `#${id}`} כבר סגורה.` };
+    // Held back on purpose (a proposal waiting for his start, needs-decision, parked): not the worker's to take.
+    if (!['queued', 'open', 'interrupted', 'resting', 'running'].includes(t.state) || (JSON.parse(t.labels || '[]') as string[]).includes('needs-decision')) {
+      return { ok: false, he: `המשימה ${t.ref ?? `#${id}`} מחכה להחלטה (${t.state}). מי שפתח אותה מחליט מתי היא מתחילה.` };
+    }
+    const shift = shiftId ? this.shifts.get(shiftId) : undefined;
+    if (!shift || shift.identity !== identity || shift.kind === 'foreign' || !['starting', 'live'].includes(shift.state)) {
+      return { ok: false, he: 'לא נמצאה משמרת חיה שלך לקשר אליה את המשימה.' };
+    }
+    if (t.shift_id === shift.id && shift.task_id === id && t.state === 'running') return { ok: true, already: true };
+    if (this.starting.has(id)) return { ok: false, he: `hq כבר פותח את המשימה ${t.ref ?? `#${id}`} בסשן חדש. היא תגיע אלייך שם.` };
+    // Another task of its is starting: that start opens a new session (forceNew) and would stop this one, task and all.
+    const other = [...this.starting.keys()].map((k) => this.task(k)).find((x) => x && x.id !== id && x.identity === identity);
+    if (other) return { ok: false, he: `hq כבר פותח לך את המשימה ${other.ref ?? `#${other.id}`} בסשן חדש. ${t.ref ?? `#${id}`} מחכה בתור אחריה.` };
+    if (shift.task_id != null && shift.task_id !== id) {
+      const other = this.task(shift.task_id);
+      if (other && other.state !== 'done') {
+        return { ok: false, he: `המשמרת הזו כבר על משימה ${other.ref ?? `#${other.id}`}. קודם סוגרים אותה (\`status\` עם \`state: "done"\`), ואז לוקחים את ${t.ref ?? `#${id}`}.` };
+      }
+    }
+    const now = this.store.now();
+    // Its later shifts (a message after a rest) follow the machine this one runs on, unless hq already placed its worktree.
+    const machine = (shift.machine ?? LOCAL) === LOCAL ? null : shift.machine;
+    const r = this.store.db.prepare(`UPDATE tasks SET state = 'running', shift_id = ?, started_at = COALESCE(started_at, ?), updated_at = ?,
+      machine = CASE WHEN worktree IS NULL THEN ? ELSE machine END WHERE id = ? AND identity = ? AND state != 'done'`).run(shift.id, now, now, machine, id, identity);
+    if (!r.changes) return { ok: false, he: `המשימה ${t.ref ?? `#${id}`} לא נלקחה.` };
+    this.shifts.setFields(shift.id, { task_id: id });
+    this.store.db.prepare('DELETE FROM meta WHERE key = ?').run(STOPPED_META(id));
+    this.store.emit('task.state', identity, { id, state: 'running', shift: shift.id, reason: 'claimed' });
+    return { ok: true };
+  }
+
   /** close_team on a task that never started: it ends as `done` with the `cancelled` label, so the board and the feed say "בוטלה". */
   markCancelled(id: number): void {
     const t = this.task(id);
@@ -1403,9 +1446,12 @@ export class Scheduler {
     return rows[0] ? { task: rows[0] } : {};
   }
 
-  /** Who may close a task team: whoever opened it, that opener's manager, the worker's manager, or the company manager. */
+  /**
+   * Who may close a task team: the worker it is assigned to (task-1676: yael's own done task was refused), whoever
+   * opened it, that opener's manager, the worker's manager, or the company manager.
+   */
   canCloseTeam(t: TaskRow, by: string): boolean {
-    if (by === this.cfg.managerId) return true;
+    if (by === this.cfg.managerId || (!!t.identity && by === t.identity)) return true;
     const openedBy = (JSON.parse(t.labels || '[]') as string[]).find((l) => l.startsWith('opened-by:'))?.slice('opened-by:'.length);
     const allowed = new Set<string>();
     if (openedBy) { allowed.add(openedBy); const m = getIdentity(this.store, openedBy)?.reports_to; if (m) allowed.add(m); }

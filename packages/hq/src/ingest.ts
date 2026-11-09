@@ -236,6 +236,14 @@ export class Ingest {
           return { ok: true, id: e.id, result: { stored: true, moving: there ? t!.id : null,
             note: there ? 'בסוף הסבב המשמרת כאן נגמרת, והמשימה ממשיכה בשרת הראשי מהענף שלך' : 'המשימה כבר רצה בשרת הראשי: לא זז כלום' } };
         }
+        // task-1676: `task` = "I work on this task, assigned to me, in this shift". hq binds it here and does not open
+        // another session for it. Explicit only: a task is never inferred from the text or the cwd.
+        const claim = a.task != null && String(a.task).trim() !== '' ? Number(/^(?:t|task-|#)?(\d+)$/i.exec(String(a.task).trim())?.[1]) : null;
+        if (claim !== null) {
+          if (!claim) throw new IngestError(400, `status: bad task ${String(a.task)}`, `ה-\`task\` הוא מספר המשימה, למשל \`1672\``);
+          const r = this.hq.scheduler.claimTask(claim, e.identity, e.shift);
+          if (!r.ok) throw new IngestError(409, `status: task ${claim} not claimed by ${e.identity}`, `המשימה לא קושרה אלייך: ${r.he}`);
+        }
         const estimate = this.estimate(e, a, s(a.note) ?? null, done);
         if (done) {
           const t = this.hq.store.db.prepare(`SELECT id FROM tasks WHERE identity = ? AND state IN ('running','resting') ORDER BY updated_at DESC LIMIT 1`)
@@ -354,7 +362,21 @@ export class Ingest {
         }
         if (!t) reject(404, `close_team: no team ${team}`, `הצוות "${team}" לא נסגר: אין משימה כזו. אפשר לסגור לפי מזהה (t22), לפי ה-identity של העובד (lumo-t22) או לפי השם שלו.`);
         if (!this.hq.scheduler.canCloseTeam(t!, e.identity)) {
-          reject(403, `close_team: ${e.identity} may not close task ${t!.id}`, `הצוות "${team}" (t${t!.id}) לא נסגר: רק מי שפתח אותו, המנהל שלו, המנהל של העובד (או ראש הפרויקט, כשאין מי שפתח) או ${this.hq.cfg.managerId} יכולים לסגור.`);
+          reject(403, `close_team: ${e.identity} may not close task ${t!.id}`, `הצוות "${team}" (t${t!.id}) לא נסגר: רק העובד שהמשימה שלו, מי שפתח אותו, המנהל שלו, המנהל של העובד (או ראש הפרויקט, כשאין מי שפתח) או ${this.hq.cfg.managerId} יכולים לסגור.`);
+        }
+        // task-1676: its own worker closing the task it is on closes it like `status` done: after its turn, and not while
+        // he waits for its answer or its GO (finishByWorker tells it why, with no force). One that never started is not
+        // its to cancel: whoever opened it would not hear it was dropped.
+        if (t!.identity === e.identity && t!.state !== 'done' && t!.started_at == null) {
+          reject(403, `close_team: ${e.identity} may not cancel task ${t!.id}, assigned to it and not started`,
+            `הצוות "${team}" (t${t!.id}) לא נסגר: המשימה עוד לא התחילה, ומי שפתח אותה לא ידע שבוטלה. אם עבדת עליה בסשן הזה, קודם \`status\` עם \`task: "${t!.id}"\` ואז סגירה. אם היא לא נחוצה, כותבים למי שפתח אותה.`);
+        }
+        if (t!.identity === e.identity && t!.state !== 'done') {
+          if (taskSummary(a.summary)) this.hq.store.db.prepare('UPDATE tasks SET summary = ? WHERE id = ?').run(taskSummary(a.summary), t!.id);
+          this.hq.store.bg(this.hq.scheduler.finishByWorker(t!.id, e.identity, e.id, () => {
+            this.hq.awaiting.mark(t!.id, a, e.identity); this.hq.estimates.close(e.identity, { all: true });
+          }), 'task.complete');
+          return { ok: true, id: e.id, ref: `task-${t!.id}`, result: { task: t!.id, state: 'closing' } };
         }
         // He is still waiting for an answer from the worker (#118): a warning the closer may override with force.
         const left = t!.state !== 'done' && t!.identity && a.force !== true ? mailbox.unanswered(t!.identity, t!.started_at ?? t!.created_at) : [];
