@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { shiftCompanyHome, shiftDir, statePaths } from '@company/shared';
 import { buildMcpConfig, buildSettings, installedBrowserMcp, ownerMcpServers, shiftSessionId, type ShiftSpec } from '@company/adapter';
 import { ShiftHost } from './host.ts';
+import { taskTmpDir } from './tmp-dir.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '../../..');
@@ -108,6 +109,7 @@ if (v['oauth-token-file']) {
 }
 
 const companyHome = shiftCompanyHome(v['company-home'], process.env, stateRoot);
+const tmpDir = taskTmpDir(cwd);
 
 const spec: ShiftSpec = {
   identity, shift, sessionId, resume: v.resume === true, cwd, stateRoot,
@@ -122,6 +124,7 @@ const spec: ShiftSpec = {
     // COMPANY_HOME from the same hq.config.json hq reads, at every start: a `systemctl restart` of the shift follows a
     // change (the split, a rollback). Not configured: no COMPANY_HOME, and the worker reads the engine repo as before.
     ...(companyHome ? { COMPANY_HOME: companyHome } : {}),
+    ...(tmpDir ? { TMPDIR: tmpDir } : {}),
   },
 };
 

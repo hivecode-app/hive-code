@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pickTmp, byName, heldUnder, parseBytes, clean } from './disk-clean.mjs';
+import { pickTmp, byName, heldUnder, parseBytes, clean, taskOf, rootCache } from './disk-clean.mjs';
 
 const made = [];
 const mkdtemp = (prefix) => { const d = mkdtempSync(prefix); made.push(d); return d; };
@@ -41,7 +41,7 @@ test('clean מוחק רק /tmp ישן של משימה סגורה, לא נוגע 
   assert.equal(existsSync(join(tmp, 't347')), true);
   assert.equal(existsSync(join(tmp, 'keepme')), true);
   assert.equal(existsSync(join(tmp, 't500')), true);
-  assert.equal(existsSync(join(tmp, 't121.1')), true, 'קובץ ששמו דומה אינו של משימה');
+  assert.equal(existsSync(join(tmp, 't121.1')), false, 'גם קובץ של משימה סגורה (t1553-build.log)');
   assert.ok(r.steps.find((s) => s.name.startsWith('/tmp')));
   const dry = await clean({ tmp, home, stateDir: join(home, 's'), closedTasks: [121], dryRun: true, tmpOnly: true });
   assert.equal(dry.dry, true);
@@ -240,4 +240,124 @@ test('clean: mount של קונטיינר docker רץ שומר; ps שנכשל א�
   assert.match(await step(fake('ps) echo c1;; inspect) exit 1;;')), /לא ידוע מה קונטיינרים/);
   const note = await step(fake(`ps) echo c1;; inspect) echo ${join(tmp, 'mounted')}; echo /srv/x;;`));
   assert.match(note, /^1 פריטים.*loose$/);
+});
+
+test('taskOf: מספר המשימה בכל מקום בשם (#527), ושמות שאינם של משימה', () => {
+  const names = { 'asaf-t1622': 1622, t1517rev: 1517, 't1517-tinode': 1517, t1558apk: 1558, 't1602-apk.96nZ': 1602, 't1602-dl.7Pu9': 1602,
+    't1477-gocache': 1477, rev4586: 4586, 'task-400': 400, 'company-t1668': 1668, t121: 121, 'x_t19_y': 19 };
+  for (const [n, id] of Object.entries(names)) assert.equal(taskOf(n), id, n);
+  for (const n of ['claude-home-t5xTq2', 'mcp-wal-t9aRbO', 'f1-t1gnsT', 'hs-t2lKQC', 'sh-safe-t25xZZ', 'claude-home-t70m7g', 't5', 'nr369', 'tsx-1001', 'tmux-1001', 'v2t3', 'hq-abc', 'claude-1001', 'rev-112', 'node-compile-cache', 'go-build123']) assert.equal(taskOf(n), null, n);
+  const closed = new Set([1622, 1517, 1602, 1477]);
+  assert.deepEqual(pickTmp(Object.keys(names).map((n) => e(n)), closed), ['asaf-t1622', 't1517rev', 't1517-tinode', 't1602-apk.96nZ', 't1602-dl.7Pu9', 't1477-gocache']);
+  assert.equal(byName('asaf-t1622', 1001), false, 'של משימה: נקבע לפי המשימה, לא לפי גיל');
+});
+
+test('rootCache: מטמון Go שאינו של משימה', () => {
+  assert.deepEqual(['go-build123', 'go-build', 'x-gocache', 't1477-gocache', '.gocache', 'hq-abc'].filter(rootCache), ['go-build123', 'go-build', 'x-gocache']);
+});
+
+/** An hq.db with `rows` [id, state, updated_at]. */
+async function hqDb(stateDir, rows) {
+  const { DatabaseSync } = await import('node:sqlite');
+  mkdirSync(stateDir, { recursive: true });
+  const db = new DatabaseSync(join(stateDir, 'hq.db'));
+  db.exec('CREATE TABLE tasks (id INTEGER PRIMARY KEY, state TEXT, updated_at INTEGER)');
+  for (const r of rows) db.prepare('INSERT INTO tasks VALUES (?, ?, ?)').run(...r);
+  db.close();
+}
+
+test('clean: הדיסק מעל 85% → /tmp של משימה שנסגרה לפני 3 שעות נמחק; בלי לחץ נשאר יממה', async () => {
+  const now = Date.now();
+  const make = () => {
+    const tmp = mkdtemp(join(tmpdir(), 'dc-'));
+    const was = new Date(now - 3 * 3600_000);
+    for (const n of ['asaf-t1622', 't1700-apk.x', 't1701']) { mkdirSync(join(tmp, n)); writeFileSync(join(tmp, n, 'f'), 'x'.repeat(5000)); utimesSync(join(tmp, n, 'f'), was, was); utimesSync(join(tmp, n), was, was); }
+    return tmp;
+  };
+  const home = mkdtemp(join(tmpdir(), 'dch-'));
+  const stateDir = join(home, 's');
+  await hqDb(stateDir, [[1622, 'done', now - 3 * 3600_000], [1700, 'done', now - 3 * 3600_000], [1701, 'running', now - 3 * 3600_000]]);
+  let tmp = make();
+  const calm = await clean({ tmp, home, stateDir, tmpOnly: true, proc: null, pressed: false, now });
+  assert.equal(existsSync(join(tmp, 'asaf-t1622')), true, 'בלי לחץ: יממה אחרי סגירה');
+  assert.match(calm.steps.find((s) => s.name === '/tmp של משימות').note, /^0 פריטים של משימות שנסגרו לפני יממה/);
+  tmp = make();
+  const r = await clean({ tmp, home, stateDir, tmpOnly: true, proc: null, pressed: true, now });
+  assert.equal(existsSync(join(tmp, 'asaf-t1622')), false);
+  assert.equal(existsSync(join(tmp, 't1700-apk.x')), false);
+  assert.equal(existsSync(join(tmp, 't1701')), true, 'משימה פתוחה');
+  assert.match(r.steps.find((s) => s.name === '/tmp של משימות').note, /^2 פריטים של משימות שנסגרו לפני שעתיים \(הדיסק מעל 85%\)/);
+});
+
+test('clean: /tmp של משימה סגורה שתהליך עוד עובד בו נשאר', { skip: !existsSync('/proc/self/fd') }, async () => {
+  const tmp = mkdtemp(join(tmpdir(), 'dc-'));
+  const home = mkdtemp(join(tmpdir(), 'dch-'));
+  const old = new Date(Date.now() - 3 * 86400_000);
+  for (const n of ['t121-held', 't121-free']) { mkdirSync(join(tmp, n)); writeFileSync(join(tmp, n, 'f'), 'x'); utimesSync(join(tmp, n, 'f'), old, old); utimesSync(join(tmp, n), old, old); }
+  const p = spawn('sleep', ['30'], { cwd: join(tmp, 't121-held'), stdio: 'ignore' });
+  await new Promise((r) => setTimeout(r, 200));
+  try {
+    await clean({ tmp, home, stateDir: join(home, 's'), closedTasks: [121], tmpOnly: true });
+    assert.equal(existsSync(join(tmp, 't121-held')), true);
+    assert.equal(existsSync(join(tmp, 't121-free')), false);
+  } finally { p.kill(); }
+});
+
+test('clean: /tmp של משימה שלא נמחק כולו (קבצים של root בפנים) נמחק דרך sudo -n, ובלי sudo נרשם', { skip: process.getuid() === 0 || !existsSync('/proc/self/fd') }, async () => {
+  const home = mkdtemp(join(tmpdir(), 'dch-'));
+  const old = new Date(Date.now() - 3 * 86400_000);
+  const make = () => {
+    const tmp = mkdtemp(join(tmpdir(), 'dc-'));
+    mkdirSync(join(tmp, 't1477-gocache', 'ro'), { recursive: true }); writeFileSync(join(tmp, 't1477-gocache', 'ro', 'f'), 'x');
+    utimesSync(join(tmp, 't1477-gocache', 'ro', 'f'), old, old); utimesSync(join(tmp, 't1477-gocache', 'ro'), old, old);
+    chmodSync(join(tmp, 't1477-gocache', 'ro'), 0o500); utimesSync(join(tmp, 't1477-gocache'), old, old);
+    return tmp;
+  };
+  const bin = mkdtemp(join(tmpdir(), 'dcs-'));
+  // a sudo that can: "root" here is making the tree writable first
+  writeFileSync(join(bin, 'sudo'), '#!/bin/sh\n[ "$1" = -n ] && shift\nfor a; do last=$a; done\n[ "$1" = rm ] && chmod -R u+rwx "$last"\nexec "$@"\n', { mode: 0o755 });
+  writeFileSync(join(bin, 'nosudo'), '#!/bin/sh\necho "sudo: a password is required" >&2\nexit 1\n', { mode: 0o755 });
+  let tmp = make();
+  const r = await clean({ tmp, home, stateDir: join(home, 's'), closedTasks: [1477], tmpOnly: true, sudoBin: join(bin, 'sudo') });
+  assert.equal(existsSync(join(tmp, 't1477-gocache')), false);
+  assert.match(r.steps.find((s) => s.name === '/tmp של משימות').note, /^1 פריטים.*t1477-gocache$/);
+  tmp = make();
+  try {
+    const n = await clean({ tmp, home, stateDir: join(home, 's'), closedTasks: [1477], tmpOnly: true, sudoBin: join(bin, 'nosudo') });
+    assert.equal(existsSync(join(tmp, 't1477-gocache')), true);
+    assert.match(n.steps.find((s) => s.name === '/tmp של משימות').note, /^0 פריטים.*לא נמחקו: t1477-gocache \(sudo: a password is required\)/);
+  } finally { chmodSync(join(tmp, 't1477-gocache', 'ro'), 0o700); }
+});
+
+// root's entries, without being root: the test's own uid stands in for root (rootUid), and "we" are another uid.
+test('clean: פריט של root של משימה סגורה: נמחק דרך sudo; בלי sudo, או כשלא ידוע מי מחזיק, נשאר ונרשם בשמו', { skip: !existsSync('/proc/self/fd') }, async () => {
+  const home = mkdtemp(join(tmpdir(), 'dch-'));
+  const old = new Date(Date.now() - 3 * 86400_000);
+  const make = () => {
+    const tmp = mkdtemp(join(tmpdir(), 'dc-'));
+    mkdirSync(join(tmp, 't1477-gocache')); writeFileSync(join(tmp, 't1477-gocache', 'f'), 'x');
+    utimesSync(join(tmp, 't1477-gocache', 'f'), old, old); utimesSync(join(tmp, 't1477-gocache'), old, old);
+    return tmp;
+  };
+  const bin = mkdtemp(join(tmpdir(), 'dcs-'));
+  writeFileSync(join(bin, 'sudo'), '#!/bin/sh\n[ "$1" = -n ] && shift\necho "$@" >> "$(dirname "$0")/calls"\nexec "$@"\n', { mode: 0o755 });
+  writeFileSync(join(bin, 'nosudo'), '#!/bin/sh\necho "sudo: a password is required" >&2\nexit 1\n', { mode: 0o755 });
+  const as = { uid: 99999, rootUid: process.getuid(), closedTasks: [1477], tmpOnly: true, home, stateDir: join(home, 's') };
+  const note = (r) => r.steps.find((s) => s.name === '/tmp של משימות').note;
+
+  let tmp = make();
+  let r = await clean({ ...as, tmp, sudoBin: join(bin, 'sudo') });
+  assert.equal(existsSync(join(tmp, 't1477-gocache')), false);
+  assert.match(readFileSync(join(bin, 'calls'), 'utf8'), /^rm -rf --one-file-system -- .*t1477-gocache$/m);
+
+  tmp = make();
+  r = await clean({ ...as, tmp, sudoBin: join(bin, 'nosudo') });
+  assert.equal(existsSync(join(tmp, 't1477-gocache')), true);
+  assert.match(note(r), /^0 פריטים.*לא נמחקו: t1477-gocache \(sudo: a password is required\)/);
+
+  rmSync(join(bin, 'calls'));
+  r = await clean({ ...as, tmp, sudoBin: join(bin, 'sudo'), proc: null });
+  assert.equal(existsSync(join(tmp, 't1477-gocache')), true, 'לא ידוע מי מחזיק: לא מוחקים כ-root');
+  assert.match(note(r), /לא נמחקו: t1477-gocache \(של root, אין \/proc/);
+  assert.doesNotMatch(readFileSync(join(bin, 'calls'), 'utf8'), /^rm /m);
 });

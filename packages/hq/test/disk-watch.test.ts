@@ -162,3 +162,15 @@ test('remoteMachine: df, והניקוי עם רשימה ב-quoting', async () =>
   await r.clean([3, 7]);
   assert.match(cmds[1]!, /--closed-tasks '3,7'/);
 });
+
+test('85%: /tmp של משימה שנסגרה לפני יותר משעתיים נשלח לניקוי, שנסגרה עכשיו לא (#527)', async () => {
+  const { hq, clock } = await makeEnv({ org: ORG(true), noStart: false });
+  const add = (state: string, at: number) => Number(hq.store.db.prepare(`INSERT INTO tasks (title, state, created_at, updated_at) VALUES ('x', ?, 0, ?)`).run(state, at).lastInsertRowid);
+  const old = add('done', clock.t - 3 * 60 * MIN);
+  add('done', clock.t - 30 * MIN);
+  add('running', clock.t - 3 * 60 * MIN);
+  const log: string[] = [];
+  hq.diskWatch.machines = () => [fake('local', [88, 70], log)];
+  await hq.diskWatch.sweep();
+  assert.deepEqual(log, [`clean local closed=${old}`]);
+});

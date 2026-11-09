@@ -27,7 +27,8 @@ export const ALERT_AT = 92;
 /** A second, separate alert the same day: 92% that kept growing. */
 export const CRITICAL_AT = 97;
 export const CLEAN_EVERY_MS = 30 * 60_000;
-const KEEP_AFTER_CLOSE_MS = 24 * 3600_000;
+/** hq cleans only from CLEAN_AT, a disk under pressure: a closed task's /tmp goes 2 hours after close (#527, disk-clean.mjs). */
+export const KEEP_AFTER_CLOSE_MS = 2 * 3600_000;
 const SCRIPT = fileURLToPath(new URL('../../../scripts/disk-clean.mjs', import.meta.url));
 
 export interface Usage { pct: number; freeMb: number }
@@ -144,7 +145,7 @@ export class DiskWatch {
     return !!o && this.hq.store.toggle(`${o}/${AUTOMATION}`);
   }
 
-  /** Tasks known to be done for more than 24 hours: only their /tmp may go. */
+  /** Tasks known to be done for more than KEEP_AFTER_CLOSE_MS: only their /tmp may go. */
   closedTasks(): number[] {
     const { db } = this.hq.store;
     return (db.prepare(`SELECT id FROM tasks WHERE state = 'done' AND updated_at <= ?`).all(this.hq.store.now() - KEEP_AFTER_CLOSE_MS) as { id: number }[]).map((r) => r.id);
