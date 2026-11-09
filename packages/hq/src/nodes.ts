@@ -35,8 +35,8 @@ export interface NodeDef {
   /** No new shift while the 1-minute load average per CPU is above this. */
   maxLoad: number;
   /**
-   * A machine with a user of its own (the laptop, ci-host): the shifts run as that user, on the token of the account hq
-   * chose (RemoteLauncher.launch, #398; until then on its own login), and node-install leaves its ~/.claude, git identity, gh login and packages as they are.
+   * A machine with a user of its own (the laptop, ci-host): the shifts run as that user, and node-install leaves its ~/.claude,
+   * git identity, gh login and packages as they are. Not a login: a shift there runs on the account's token like anywhere (#398).
    */
   ownLogin?: boolean;
   /** A laptop: it sleeps and leaves the network. On battery it takes no new shift; its tasks do not wait for it (PORTABLE_AWAY_MS). */
@@ -317,13 +317,11 @@ export class RemoteLauncher {
     this.stateDir = stateDir;
   }
 
-  /** The token file there (node-install.sh): a shift with no account's token runs on it (Codex has none to run on). */
-  get tokenFile(): string { return join(this.stateDir, 'node-oauth-token'); }
-
   /**
    * A Claude shift runs on the token of the account hq chose (#398), like a shift here: hq holds it (accounts.ts) and
    * writes it there for every launch, so an account switch is a switch there too (09/11: ci-host looped on a spent account
-   * for two and a half hours while the other had room). What landed there is checked against the sha hq holds.
+   * for two and a half hours while the other had room). What landed there is checked against the sha hq holds. There
+   * is no other login there: not the node's ~/.claude, not a token file of its own.
    */
   async launch(spec: LaunchSpec): Promise<{ unit?: string }> {
     const args = hostArgs({ ...spec, oauthTokenFile: null }, this.stateDir);
@@ -334,11 +332,8 @@ export class RemoteLauncher {
     if (spec.oauthTokenFile && tokenThere) {
       files[tokenThere] = readFileSync(spec.oauthTokenFile, 'utf8');
       args['oauth-token-file'] = tokenThere;
-    } else if (!this.node.def.ownLogin || await this.node.exec(`test -s ${q(this.tokenFile)}`, undefined, 30_000)
-      .then(() => true, (e: { code?: unknown }) => { if (e?.code === 1) return false; throw e; })) {
-      // ownLogin: the login in that user's ~/.claude, as the CLI finds it by itself, unless the node has its own token
-      // file (claude setup-token, node-install.sh --token): an interactive login there expires when nobody refreshes it.
-      args['oauth-token-file'] = this.tokenFile;
+    } else if (spec.provider !== 'codex') {
+      throw new Error(`${this.node.def.name}: a Claude shift with no account token (accounts.ts choose)`);
     }
     files[join(this.stateDir, 'shifts', spec.shiftId, 'host-args.json')] = JSON.stringify(args, null, 2);
     for (const f of [join(this.stateDir, 'shifts', spec.shiftId, 'prime.json'), spec.systemPromptFile]) {

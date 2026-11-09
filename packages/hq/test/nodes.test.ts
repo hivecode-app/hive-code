@@ -153,7 +153,7 @@ test('nodes: a node that does not answer gets no task, and its load caps it', as
   } finally { await env.cleanup(); r.cleanup(); }
 });
 
-test('RemoteLauncher: the shift\'s files go to the same paths there, on the node\'s token, then its unit starts', async () => {
+test('RemoteLauncher: the shift\'s files go to the same paths there, then its unit starts', async () => {
   const calls: { args: string[]; input?: string }[] = [];
   const run: SshRun = async (args, input) => { calls.push({ args, input }); return ''; };
   // The ssh control socket is local: a temp dir, never the real state dir of this machine.
@@ -164,12 +164,12 @@ test('RemoteLauncher: the shift\'s files go to the same paths there, on the node
     const l = new RemoteLauncher(node, '/home/ran/.local/state/agent-company');
     const spec: LaunchSpec = { shiftId: 'p-t1-1', identity: 'p-t1', shiftNo: 1, sessionId: 's', resume: false, kind: 'work', cwd: '/w',
       socketPath: '/home/ran/.local/state/agent-company/shifts/p-t1-1.sock', taskId: 1, unit: 'company-shift@p-t1-1.service',
-      account: 'codex', machine: 'n2' };
+      account: 'codex', provider: 'codex', machine: 'n2' };
     await l.launch(spec);
     const write = calls.find((c) => c.args.at(-1)!.includes('; node -e'))!;
     const files = JSON.parse(write.input!) as Record<string, string>;
     const args = JSON.parse(files['/home/ran/.local/state/agent-company/shifts/p-t1-1/host-args.json']!) as Record<string, unknown>;
-    assert.equal(args['oauth-token-file'], '/home/ran/.local/state/agent-company/node-oauth-token');
+    assert.equal(args['oauth-token-file'], undefined, 'Codex runs on no Claude login, and never on node-oauth-token');
     assert.equal(args['config-dir'], undefined, 'never a config dir of here');
     assert.equal(args.cwd, '/w');
     assert.match(calls.at(-1)!.args.at(-1)!, /sc enable --now 'company-shift@p-t1-1.service'/);
@@ -539,39 +539,36 @@ test('a node whose fetch of the base fails: hq gets a BaseFetchFailed (the task 
   await assert.rejects(on('no checkout "proj"'), (e: Error) => !(e instanceof BaseFetchFailed) && /^n2: no checkout/.test(e.message));
 });
 
-test('RemoteLauncher ownLogin: a machine with a user of its own runs the shift on its own login, as that user', async () => {
+test('RemoteLauncher ownLogin: a machine with a user of its own runs the shift as that user, never on its own Claude login (#398)', async () => {
   const calls: { args: string[]; input?: string }[] = [];
-  let hasToken = false;
-  let sshDown = false;
-  const run: SshRun = async (args, input) => {
-    calls.push({ args, input });
-    if (args.at(-1)!.includes('test -s') && sshDown) throw Object.assign(new Error('ssh: connection closed'), { code: 255 });
-    if (args.at(-1)!.includes('test -s') && !hasToken) throw Object.assign(new Error('exit 1'), { code: 1 });
-    return '';
-  };
+  const run: SshRun = async (args, input) => { calls.push({ args, input }); return ''; };
   const state = mkdtempSync(join(tmpdir(), 'rl-'));
   const node = new RemoteNode({ ...NODE, ssh: 'ran@laptop.test', ownLogin: true }, state, run);
   node.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
-  const STATE = '/home/ran/.local/state/agent-company';
-  const launch = async () => {
-    calls.length = 0;
-    await new RemoteLauncher(node, STATE).launch({ shiftId: 'p-t1-1', identity: 'p-t1', shiftNo: 1, sessionId: 's', resume: false, kind: 'work', cwd: '/w',
-      socketPath: '/s.sock', taskId: 1, unit: 'company-shift@p-t1-1.service', account: 'codex', machine: 'n2' });
-    const write = calls.find((c) => c.args.at(-1)!.includes('; node -e'))!;
-    return JSON.parse((JSON.parse(write.input!) as Record<string, string>)[`${STATE}/shifts/p-t1-1/host-args.json`]!) as Record<string, unknown>;
-  };
+  const launch = (provider?: 'codex') => new RemoteLauncher(node, '/home/ran/.local/state/agent-company').launch({ shiftId: 'p-t1-1', identity: 'p-t1', shiftNo: 1,
+    sessionId: 's', resume: false, kind: 'work', cwd: '/w', socketPath: '/s.sock', taskId: 1, unit: 'company-shift@p-t1-1.service',
+    account: provider ?? 'main', provider, machine: 'n2' });
   try {
-    assert.equal((await launch())['oauth-token-file'], undefined, 'its ~/.claude login, no token file');
+    await launch('codex');
     const cmd = calls.at(-1)!.args.at(-1)!;
     assert.match(cmd, /systemctl --user/, 'not root: the user manager');
     assert.match(cmd, /PATH='\/[^']+\/\.local\/share\/agent-company\/bin':\/usr\/local\/bin:/, 'the node\'s own bin first');
-    hasToken = true;
-    assert.equal((await launch())['oauth-token-file'], `${STATE}/node-oauth-token`, 'a token file of its own (setup-token) wins: a login there expires');
-    sshDown = true;
-    await assert.rejects(launch(), NodeUnreachable, 'ssh failing on the check stops the launch: not "no token"');
-    assert.ok(!calls.some((c) => c.args.at(-1)!.includes('; node -e')), 'no host-args.json written');
-    assert.ok(!calls.some((c) => c.args.at(-1)!.includes('enable --now')), 'no unit enabled');
+    // A Claude shift with no token of an account: no fallback to the node's ~/.claude or node-oauth-token.
+    calls.length = 0;
+    await assert.rejects(launch(), /a Claude shift with no account token/);
+    assert.equal(calls.length, 0, 'nothing written, no unit enabled, nothing asked of the node');
   } finally { node.close(); rmSync(state, { recursive: true, force: true }); }
+  // The same on a node with no user of its own, where node-oauth-token used to be the fallback with no condition.
+  const state2 = mkdtempSync(join(tmpdir(), 'rl-'));
+  const root = new RemoteNode(NODE, state2, run);
+  root.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  try {
+    calls.length = 0;
+    await assert.rejects(new RemoteLauncher(root, '/root/.local/state/agent-company').launch({ shiftId: 'p-t1-1', identity: 'p-t1', shiftNo: 1,
+      sessionId: 's', resume: false, kind: 'work', cwd: '/w', socketPath: '/s.sock', taskId: 1, unit: 'company-shift@p-t1-1.service',
+      account: 'main', machine: 'n2' }), /a Claude shift with no account token/);
+    assert.equal(calls.length, 0);
+  } finally { root.close(); rmSync(state2, { recursive: true, force: true }); }
 });
 
 test('nodes: a laptop on battery takes no new task; its own reserve is kept; with no room 10 minutes (asleep, on battery), its task runs here', async () => {
@@ -830,7 +827,6 @@ test('#398 RemoteLauncher: a shift runs on the token hq holds for its account, w
     assert.equal(readFileSync(tokenThere('main'), 'utf8'), 'sk-ant-oat01-main\n');
     assert.equal(statSync(tokenThere('main')).mode & 0o777, 0o600);
     assert.ok(!existsSync(join(there, 'oauth-token')), 'no copy per shift');
-    assert.ok(!calls.some((c) => c.args.at(-1)!.includes('test -s')), 'ownLogin or not, the node\'s own login is never asked');
     // An account switch: the next launch writes the other account's token.
     await launch('second', tok('second', 'sk-ant-oat01-second'), sha('sk-ant-oat01-second'));
     assert.equal(JSON.parse(readFileSync(join(there, 'host-args.json'), 'utf8'))['oauth-token-file'], `${STATE}/accounts/second/oauth-token`);

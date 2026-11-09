@@ -2,7 +2,6 @@
 # Set up (or update) a node: another machine that takes task shifts over ssh (packages/hq/src/nodes.ts).
 #   scripts/node-install.sh <node>            full setup, idempotent: tools, checkouts, claude, gh, the shift unit
 #   scripts/node-install.sh <node> --update   the engine there to this checkout's commit (scripts/deploy.sh hq runs it)
-#   scripts/node-install.sh <node> --token <file>   the node's Claude token (claude setup-token), to its own file there
 #   scripts/node-install.sh <node> --projects  only the toolchains and the projects' checkouts (after adding a project)
 #   scripts/node-install.sh <node> --keys      what a task needs beyond code: ssh to the clusters, the registry login, the projects' keys (below)
 # <node> is a name in hq.config.json `nodes`. The node mirrors this machine's paths: $HOME is this machine's $HOME there too (a
@@ -12,11 +11,13 @@
 # A node with `ownLogin` (a machine with a user of its own: a laptop, a second server) is set up as that user, and only under
 # ~/.local/share/agent-company, ~/.local/state/agent-company, ~/.config/systemd/user and the checkouts: its packages,
 # ~/.claude (its login, CLAUDE.md), git identity and gh login stay as they are, and what is missing is only reported.
+# No Claude login is set up on a node: every shift there runs on the token of the account hq chose, which hq writes there
+# for each launch (nodes.ts RemoteLauncher, #398). Tokens go into hq: `company account-token <account> <file>`.
 # Its ~/flutter only follows this machine's version, as a fast-forward of its own channel (below).
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/.." && pwd)"
-name="${1:?usage: node-install.sh <node> [--update | --token <file>]}"
+name="${1:?usage: node-install.sh <node> [--update | --projects | --keys]}"
 mode="${2:-install}"
 STATE="${AGENT_COMPANY_STATE:-$HOME/.local/state/agent-company}"
 CONFIG="$STATE/hq.config.json"
@@ -39,10 +40,8 @@ on() { ssh "${ssh_args[@]}" "$ssh_target" "export HOME=$H PATH=$BIN:/usr/local/b
 say() { echo "• $name: $*"; }
 
 if [[ "$mode" == "--token" ]]; then
-  file="${3:?--token <file>}"
-  on "install -d -m700 $NSTATE && umask 077 && cat > $NSTATE/node-oauth-token.tmp && mv -f $NSTATE/node-oauth-token.tmp $NSTATE/node-oauth-token" <"$file"
-  say "הטוקן נכתב ל-$NSTATE/node-oauth-token (600)"
-  exit 0
+  echo "node-install.sh --token הוסר (#398): טוקן של חשבון נכנס ל-hq, \`company account-token <חשבון> <קובץ>\`, ו-hq כותב אותו בשרת בכל הפעלה." >&2
+  exit 2
 fi
 
 sha="$(git -C "$repo" rev-parse HEAD)"
@@ -53,6 +52,12 @@ current="$(readlink "$HOME/.local/share/agent-company/claude/current" 2>/dev/nul
 # A checkout node-install cloned carries this mark. On a machine with a user of its own, the engine and the company are
 # moved (checkout --detach, npm ci) only when they carry it: a checkout of his at that path is his, and stays as it is.
 MARK=.git/agent-company-node
+leftover_token() { # node-oauth-token* from before #398: no shift reads them; reported, not deleted
+  local left rc=0
+  left=$(on "ls -1 $NSTATE/node-oauth-token* 2>/dev/null || true" </dev/null) || rc=$?
+  ((rc != 255)) || { echo "node-install: $name does not answer (ssh)" >&2; exit 1; }
+  [[ -z "$left" ]] || say "יש שם node-oauth-token מלפני #398, לא בשימוש, ואפשר למחוק אותם: $(echo $left)"
+}
 ours() { # <path>: dies when it is there and is not ours (ownLogin only)
   [[ "$own" == 1 ]] || return 0
   local rc=0
@@ -333,8 +338,8 @@ TimeoutStopSec=20
 WantedBy=default.target
 UNIT
 say "company-shift@.service (systemd --user, linger)"
-on "[ -s $H/.claude/.credentials.json ]" && say "המשמרות רצות על ההתחברות של Claude שם" \
-  || say "אין שם התחברות של Claude: claude auth login שם, כמשתמש שלו"
+say "המשמרות רצות על הטוקן של החשבון ש-hq בוחר, וה-~/.claude שם לא משמש להתחברות"
+leftover_token
 exit 0
 fi
 
@@ -368,5 +373,4 @@ WantedBy=multi-user.target
 EOF
 say "company-shift@.service"
 
-on "[ -s $NSTATE/node-oauth-token ]" && say "יש טוקן" \
-  || say "אין עדיין טוקן: claude setup-token לחשבון, ואז scripts/node-install.sh $name --token <file>"
+leftover_token
