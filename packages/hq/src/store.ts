@@ -666,6 +666,20 @@ const MIGRATIONS: string[] = [
 
   // v45, task 1589: owner-completions looks up a task's report by `ref` every 30s, and nothing indexed it.
   `CREATE INDEX IF NOT EXISTS messages_ref ON messages(ref);`,
+
+  // v46, task 1725: the error-catcher's signature is the problem (type, area, message), not the worker or the message id
+  // (183 signatures were 29 errors, 151 of them muted). area: accounts | messages | servers | …; identities: {identity: n};
+  // rounds: how many times it came up; history: [{at, count, end, by, task}] of the rounds before; a mute has who, when,
+  // and how many came since (muted_count: over MUTE_WAKE it wakes). from_owner: his message that was not delivered, never muted.
+  // The old rows are grouped again by error-watch.ts regroup(), once, at the first sweep after deploy.
+  `ALTER TABLE error_signatures ADD COLUMN area TEXT NOT NULL DEFAULT '';
+   ALTER TABLE error_signatures ADD COLUMN identities TEXT NOT NULL DEFAULT '{}';
+   ALTER TABLE error_signatures ADD COLUMN rounds INTEGER NOT NULL DEFAULT 1;
+   ALTER TABLE error_signatures ADD COLUMN history TEXT NOT NULL DEFAULT '[]';
+   ALTER TABLE error_signatures ADD COLUMN muted_at INTEGER;
+   ALTER TABLE error_signatures ADD COLUMN muted_by TEXT;
+   ALTER TABLE error_signatures ADD COLUMN muted_count INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE error_signatures ADD COLUMN from_owner INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */

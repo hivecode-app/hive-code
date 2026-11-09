@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeEnv, type TestEnv } from './helpers.ts';
 import { CLIENT_ERRORS_MAX } from '../src/api.ts';
-import { wantsHandling, FIRST_WAIT_MS, HANDLE, MUTE_MS, NOT_NOW, STORM, WINDOW_MS, normalize, normalizePath, signature, known } from '../src/error-watch.ts';
+import { wantsHandling, FIRST_WAIT_MS, HANDLE, MUTE_MS, MUTE_WAKE, NOT_NOW, STORM, WINDOW_MS, area, normalize, normalizePath, signature, known, type SigRow } from '../src/error-watch.ts';
 
 const MIN = 60_000;
 
@@ -26,13 +26,19 @@ const undelivered = (e: TestEnv, to = 'yoav', why = 'המשמרת לא קמה א
 const asks = (e: TestEnv) => e.hq.store.db.prepare(`SELECT * FROM asks WHERE from_identity = 'hq' AND id LIKE 'err-%'`).all() as
   { id: string; question: string; options: string; state: string }[];
 const items = (e: TestEnv) => e.hq.inbox.open().filter((i) => i.kind === 'ask' && i.ref?.startsWith('err-'));
-const sigs = (e: TestEnv) => e.hq.store.db.prepare('SELECT * FROM error_signatures').all() as { sig: string; state: string; count: number; cycle_count: number; task_id: number | null; muted_until: number | null }[];
+const sigs = (e: TestEnv) => e.hq.store.db.prepare('SELECT * FROM error_signatures').all() as SigRow[];
+const toManager = (e: TestEnv, like: string) => e.hq.store.db.prepare(`SELECT * FROM messages WHERE from_identity = 'hq' AND to_identity = ? AND id LIKE ? ORDER BY created_at`)
+  .all(e.hq.cfg.managerId, like) as { id: string; body: string }[];
+const limit = (e: TestEnv, who: string) => e.hq.store.emit('turn.error', who, { identity: who, text: 'Failed to authenticate: OAuth session expired and could not be refreshed' });
 
-test('signature: the same error with other ids, numbers and paths is one; another component is another', () => {
+test('signature: the same error with other ids, numbers and paths is one; another worker is the same problem', () => {
   const a = { type: 'turn.error', component: 'agent-company-t244', message: 'API Error 500 at /home/ran/x.ts:12 for msg adi-1:mvigd529-2geca04177' };
   const b = { type: 'turn.error', component: 'agent-company-t251', message: 'API Error 503 at /tmp/y.ts:7 for msg yoav-3:mvi00000-0000000000' };
   assert.equal(signature(a), signature(b));
-  assert.notEqual(signature(a), signature({ ...a, component: 'dana' }));
+  assert.equal(signature(a), signature({ ...a, component: 'dana' }), 'the problem, not the worker');
+  // A place stays: another route, screen or loop is another problem.
+  const route = { type: 'api.5xx', component: 'GET /api/board', message: 'boom' };
+  assert.notEqual(signature(route), signature({ ...route, component: 'GET /api/inbox' }));
   assert.notEqual(signature(a), signature({ ...a, type: 'api.5xx' }));
   assert.equal(normalize('task t12 at 2026-10-22T01:08:00Z took 300ms'), 'task t# at <time> took #ms');
   assert.equal(normalizePath('/api/inbox/12/ack?x=1'), '/api/inbox/:id/ack');
@@ -112,7 +118,7 @@ test('"לטפל" opens one task in agent-company under adi, with the examples an
   } finally { await e.cleanup(); }
 });
 
-test('"לא עכשיו" mutes it for a day: counted, not asked; after the day it is asked again', async () => {
+test('"לא עכשיו" mutes it for a week, never for good: counted, not asked; after the week it is asked again', async () => {
   const e = await env();
   try {
     e.hq.store.emit('api.5xx', null, { method: 'GET', route: '/api/board', error: 'no such column: x', stack: 'at board' });
@@ -121,6 +127,8 @@ test('"לא עכשיו" mutes it for a day: counted, not asked; after the day it
     e.hq.mailbox.answer(asks(e)[0]!.id, NOT_NOW);
     await new Promise((r) => setImmediate(r));
     assert.equal(sigs(e)[0]!.state, 'muted');
+    assert.equal(MUTE_MS, 7 * 24 * 3_600_000);
+    assert.equal(sigs(e)[0]!.muted_until, e.clock.t + MUTE_MS);
     e.clock.advance(MIN);
     e.hq.store.emit('api.5xx', null, { method: 'GET', route: '/api/board', error: 'no such column: x', stack: 'at board' });
     e.clock.advance(FIRST_WAIT_MS);
@@ -303,5 +311,191 @@ test('POST /api/client-errors: one event per report, a rate limit per caller; a 
     const five = e.hq.store.eventsAfter(0, 5000).filter((x) => x.type === 'api.5xx');
     assert.equal(five.length, 1);
     assert.deepEqual({ ...(five[0]!.data as object), stack: undefined }, { method: 'POST', route: '/api/inbox/:id/ack', error: 'boom', stack: undefined });
+  } finally { await e.cleanup(); }
+});
+
+test('the same problem in five workers is one signature with a count per worker; the hash of a widget and the reset time are not the problem', async () => {
+  assert.equal(normalize('Bad state: RenderBox was not laid out: RenderIndexedSemantics#032ea'), normalize('Bad state: RenderBox was not laid out: RenderIndexedSemantics#5d097'));
+  assert.equal(normalize("You've hit your weekly limit · resets Nov 14, 5am (Europe/Berlin)"), normalize("You've hit your weekly limit · resets 10:20pm (Asia/Bangkok)"));
+  assert.equal(normalize('המסך נתקע בטעינה יותר מ-15 שניות'), normalize('המסך נתקע בטעינה יותר מ-\u206040 שניות'));
+  assert.equal(area({ type: 'turn.error', message: 'Your organization has disabled Claude subscription access for Claude Code' }), 'accounts');
+  assert.equal(area({ type: 'message.undelivered', message: 'לא נמסרה בזמן' }), 'messages');
+  assert.equal(area({ type: 'shift.launch_failed', message: 'laptop: ssh: connect to host 1.2.3.4 port 22: Connection timed out' }), 'servers');
+  assert.equal(area({ type: 'task.worktree_close_failed', message: 'not a linked worktree: refusing to reset, clean or remove it' }), 'worktrees');
+  assert.equal(area({ type: 'client.error', message: 'x' }), 'app');
+  const e = await env();
+  try {
+    for (const who of ['dana', 'yoav', 'ran', 'eli', 'noa']) limit(e, who);
+    limit(e, 'dana');
+    e.clock.advance(FIRST_WAIT_MS);
+    await e.hq.errorWatch.sweep();
+    const [s] = sigs(e);
+    assert.equal(sigs(e).length, 1);
+    assert.equal(s!.count, 6);
+    assert.equal(s!.area, 'accounts');
+    assert.deepEqual(JSON.parse(s!.identities), { dana: 2, yoav: 1, ran: 1, eli: 1, noa: 1 });
+    assert.equal(asks(e).length, 1, 'one card, not five');
+    assert.match(asks(e)[0]!.question, /סבבים של 5 עובדים נגמרו בשגיאה/);
+  } finally { await e.cleanup(); }
+});
+
+test('muted and happening more than MUTE_WAKE times: it wakes before the week is over, and the manager\'s "לא עכשיו" is a mute with an end', async () => {
+  const e = await env();
+  try {
+    const boom = () => e.hq.store.emit('api.5xx', null, { method: 'GET', route: '/api/board', error: 'no such column: x' });
+    boom();
+    e.clock.advance(FIRST_WAIT_MS);
+    await e.hq.errorWatch.sweep();
+    e.hq.mailbox.answer(asks(e)[0]!.id, NOT_NOW, 'manager');
+    await new Promise((r) => setImmediate(r));
+    const [m] = sigs(e);
+    assert.equal(m!.state, 'muted');
+    assert.equal(m!.muted_by, 'manager');
+    assert.ok(m!.muted_until! > e.clock.t, 'muted with an end, not deleted');
+    assert.deepEqual(JSON.parse(m!.history).map((x: { end: string; by: string }) => [x.end, x.by]), [['not_now', 'manager']]);
+
+    for (let i = 0; i < MUTE_WAKE; i++) { e.clock.advance(MIN); boom(); }
+    e.clock.advance(FIRST_WAIT_MS);
+    await e.hq.errorWatch.sweep();
+    assert.equal(asks(e).length, 1, `${MUTE_WAKE} while muted: still quiet`);
+    boom();
+    e.clock.advance(FIRST_WAIT_MS);
+    await e.hq.errorWatch.sweep();
+    assert.equal(asks(e).length, 2, 'one more: it wakes');
+    const [w] = sigs(e);
+    assert.equal(w!.rounds, 2);
+    assert.match(items(e)[0]!.body, new RegExp(`${MUTE_WAKE + 1} פעמים.*זו הפעם ה-2\\.$`));
+    // In hq, not accounts or messages: no owner is told.
+    assert.equal(toManager(e, 'error-recur-%').length, 0);
+  } finally { await e.cleanup(); }
+});
+
+test('a problem in accounts that comes back goes to the area\'s owner (the manager until there is one) with its count, history and "זו הפעם ה-N"', async () => {
+  const e = await env();
+  try {
+    limit(e, 'dana');
+    e.clock.advance(FIRST_WAIT_MS);
+    await e.hq.errorWatch.sweep();
+    assert.equal(toManager(e, 'error-recur-%').length, 0, 'the first time is not a return');
+    e.hq.mailbox.answer(asks(e)[0]!.id, NOT_NOW, 'manager');
+    await new Promise((r) => setImmediate(r));
+
+    e.clock.advance(MUTE_MS + MIN);
+    limit(e, 'yoav');
+    limit(e, 'ran');
+    e.clock.advance(FIRST_WAIT_MS);
+    await e.hq.errorWatch.sweep();
+    const [m] = toManager(e, 'error-recur-%');
+    assert.ok(m, 'it came back: the owner hears');
+    assert.match(m!.body, /^חשבונות: תקלה שחוזרת\. זו הפעם ה-2\./);
+    assert.match(m!.body, /בסך הכול 3 פעמים/);
+    assert.match(m!.body, /אצל 3 עובדים/);
+    assert.match(m!.body, /הפעמים הקודמות:\n {2}- \d\d\/\d\d \d\d:\d\d: פעם אחת, הושתקה \("לא עכשיו"\)/);
+    assert.equal(e.hq.errorWatch.areaOwner('accounts'), e.hq.cfg.managerId);
+    assert.match(items(e)[0]!.body, /זו הפעם ה-2\.$/);
+  } finally { await e.cleanup(); }
+});
+
+test('his message that was not delivered is never muted: the manager hears every time, "לא עכשיו" does not quiet it, a storm does not take it', async () => {
+  const e = await env();
+  try {
+    const his = () => e.hq.store.emit('message.undelivered', 'guy', { id: `m-${e.clock.t}`, from: 'owner', to: 'guy', why: 'המשימה כבר נסגרה' });
+    his();
+    await e.hq.errorWatch.sweep();
+    let told = toManager(e, 'error-owner-undelivered-%');
+    assert.equal(told.length, 1, 'at once, not after the first wait');
+    assert.match(told[0]!.body, /^הודעה של .* לא נמסרה: «המשימה כבר נסגרה»\. זו הפעם הראשונה/);
+    assert.notEqual(sigs(e)[0]!.state, 'known', 'a closed task is known for workers, not for him');
+    // A worker's message for the same reason is another signature, and known.
+    undelivered(e, 'guy', 'המשימה כבר נסגרה');
+    await e.hq.errorWatch.sweep();
+    assert.equal(sigs(e).length, 2);
+
+    e.clock.advance(FIRST_WAIT_MS);
+    await e.hq.errorWatch.sweep();
+    e.hq.mailbox.answer(asks(e)[0]!.id, NOT_NOW, 'manager');
+    await new Promise((r) => setImmediate(r));
+    e.clock.advance(MIN);
+    his();
+    // A storm at the same time.
+    for (let i = 0; i <= STORM; i++) e.hq.store.emit('client.error', null, { message: `boom ${'abcdefghijklmnopqrstuvwxyz'[i]}`, screen: `screen-${'abcdefghijklmnopqrstuvwxyz'[i]}` });
+    e.clock.advance(FIRST_WAIT_MS);
+    await e.hq.errorWatch.sweep();
+    told = toManager(e, 'error-owner-undelivered-%');
+    assert.equal(told.length, 2, 'every time');
+    assert.match(told[1]!.body, /זו הפעם ה-2/);
+    const own = sigs(e).find((x) => x.from_owner === 1)!;
+    assert.equal(own.state, 'asked', '"לא עכשיו" and the storm did not quiet it');
+    assert.equal(asks(e).filter((a) => a.state === 'open' || a.state === 'escalated').length, 1);
+    assert.match(items(e)[0]!.body, new RegExp(`הודעה של ${e.hq.mailbox.names.owner.name} ל.* לא נמסרה`));
+  } finally { await e.cleanup(); }
+});
+
+test('regroup: the signatures of before (one per worker) become one per problem, once, and the recurring ones go to the manager', async () => {
+  const e = await env();
+  try {
+    const db = e.hq.store.db;
+    db.prepare(`DELETE FROM meta WHERE key = 'error_watch.regrouped'`).run();
+    const ins = db.prepare(`INSERT INTO error_signatures (sig, type, component, message, identity, state, count, cycle_count, first_seen, last_seen,
+      cycle_start, window_start, window_count, muted_until, examples) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, '[]')`);
+    const t = e.clock.t;
+    const old = [
+      ['turn.error', 'dana', "You've hit your weekly limit · resets Oct 24, 11am (Asia/Bangkok)", 'muted', 8],
+      ['turn.error', 'yoav', "You've hit your weekly limit · resets Oct 25, 7pm (Asia/Bangkok)", 'muted', 14],
+      ['turn.error', 'adi', "You've hit your weekly limit · resets Nov 7, 5am (Europe/Berlin)", 'known', 5],
+      ['client.error', 'שיחות', 'Bad state: RenderBox was not laid out: RenderIndexedSemantics#032ea', 'muted', 1],
+      ['client.error', 'שיחות', 'Bad state: RenderBox was not laid out: RenderIndexedSemantics#5d097', 'muted', 6],
+      ['task.worktree_close_failed', 'yonatan', 'not a linked worktree: refusing to reset, clean or remove it', 'muted', 786],
+      ['task.worktree_close_failed', 'asaf', 'not a linked worktree: refusing to reset, clean or remove it', 'muted', 13],
+      ['task.worktree_close_failed', 'lumo-t577', 'not a linked worktree: refusing to reset, clean or remove it', 'done', 57],
+      ['loop.error', 'backup', 'database or disk is full', 'idle', 1],
+    ] as const;
+    old.forEach(([type, comp, msg, state, n], i) => ins.run(`old-${i}`, type, comp, msg, ['turn.error', 'task.worktree_close_failed'].includes(type) ? comp : null,
+      state, n, n, t - (10 - i) * MIN, t - i * MIN, t - (10 - i) * MIN, t - i * MIN, state === 'muted' ? t - MIN : null));
+    const out = e.hq.errorWatch.regroup()!;
+    const rows = sigs(e);
+    assert.equal(rows.length, 4, '9 rows, 4 problems');
+    const worktree = rows.find((r) => r.type === 'task.worktree_close_failed')!;
+    assert.equal(worktree.count, 786 + 13 + 57);
+    assert.deepEqual(JSON.parse(worktree.identities), { yonatan: 786, asaf: 13, 'lumo-t577': 57 });
+    assert.equal(worktree.rounds, 3);
+    assert.equal(worktree.state, 'muted');
+    assert.equal(JSON.parse(worktree.history).length, 3, 'each old round, the kept row\'s too');
+    const weekly = rows.find((r) => r.type === 'turn.error')!;
+    assert.equal(weekly.count, 27);
+    assert.equal(weekly.state, 'known');
+    assert.equal(weekly.area, 'accounts');
+    assert.equal(rows.find((r) => r.type === 'client.error')!.count, 7);
+    assert.deepEqual(out.map((g) => [g.type, g.count, g.signatures]), [['task.worktree_close_failed', 856, 3], ['turn.error', 27, 3], ['client.error', 7, 2]],
+      'the recurring ones, by count, known ones too');
+    const [m] = toManager(e, 'error-regrouped-%');
+    assert.match(m!.body, /^גלאי התקלות מקבץ מעכשיו לפי הבעיה ולא לפי העובד: 9 חתימות הן 4 בעיות\. 3 מהן חוזרות/);
+    assert.match(m!.body, /- חשבונות: .* · 27 פעמים, אצל 3 עובדים: .*מסומנת "ידועה ולא באג"/);
+    assert.match(m!.body, /- worktrees: .* · 856 פעמים, אצל 3 עובדים: .* · 3 חתימות ישנות · עלתה 3 פעמים/);
+    assert.equal(e.hq.errorWatch.regroup(), null, 'once');
+    // A new occurrence lands on the grouped row.
+    e.hq.store.emit('task.worktree_close_failed', 'eli', { error: 'not a linked worktree: refusing to reset, clean or remove it' });
+    await e.hq.errorWatch.sweep();
+    assert.equal(sigs(e).find((r) => r.type === 'task.worktree_close_failed')!.count, 857);
+  } finally { await e.cleanup(); }
+});
+
+test('a storm\'s mute is not a round: what nobody heard of does not come back as "זו הפעם ה-2", and the owner is not told', async () => {
+  const e = await env();
+  try {
+    limit(e, 'dana');
+    for (let i = 0; i <= STORM; i++) e.hq.store.emit('client.error', null, { message: `boom ${'abcdefghijklmnopqrstuvwxyz'[i]}`, screen: `screen-${'abcdefghijklmnopqrstuvwxyz'[i]}` });
+    e.clock.advance(FIRST_WAIT_MS);
+    await e.hq.errorWatch.sweep();
+    assert.equal(asks(e).length, 0, 'the storm took it');
+    e.clock.advance(WINDOW_MS + MIN);
+    limit(e, 'yoav');
+    e.clock.advance(FIRST_WAIT_MS);
+    await e.hq.errorWatch.sweep();
+    const s = sigs(e).find((x) => x.area === 'accounts')!;
+    assert.equal(s.state, 'asked');
+    assert.equal(s.rounds, 1, 'the first time anyone hears of it');
+    assert.doesNotMatch(items(e)[0]!.body, /זו הפעם/);
+    assert.equal(toManager(e, 'error-recur-%').length, 0);
   } finally { await e.cleanup(); }
 });
