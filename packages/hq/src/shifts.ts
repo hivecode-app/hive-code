@@ -18,11 +18,14 @@ import { prMergedFrom, recordPrMerged } from './merged.ts';
 import { noWorkers, readCharter, Workspaces, WorktreeMissing } from './workspace.ts';
 import { contextTokens, restRotationDue } from './rotation.ts';
 import { codexOf } from './codex-quota.ts';
+import { READ_WITHOUT_ECHO } from './delivery-read.ts';
 
 export type ShiftKind = 'work' | 'resident' | 'foreign';
 
 /** shifts.machine of this machine (nodes.ts LOCAL; not imported, nodes.ts imports this file). */
 const LOCAL = 'local';
+/** How long a stop waits for the host's exit frame: claude's grace on the host (5s) and the read of its transcript. */
+const EXIT_WAIT_MS = 8000;
 
 export interface ShiftRow {
   id: string; identity: string; shift_no: number; session_id: string | null; state: string; kind: ShiftKind;
@@ -355,16 +358,25 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     const unit = shiftUnit(shiftId);
     this.patch(shiftId, { unit });
     this.heldExits.delete(shiftId); // held exits belong to a previous connection/run
+    this.exits.delete(shiftId); // so does a reported exit
     let stage = 'stop_failed';
     try {
       // The previous run's host may still be up (it lingers 10 min after claude exits, and answers `stop`
       // before it is gone). Stop it and wait, so two hosts never serve one shift.
       if (last?.unit) await this.launcher.kill(last.id, last.unit, last.machine);
       stage = 'launch_failed';
-      // A new shift (not a resume) won't see what the old CLI still held in its own queue: send it again.
+      // A new shift (not a resume) won't see what the old CLI still held in its own queue: send it again. One only taken
+      // as held (2: its exit was never reported, mailbox.ts settle) and read without its echo is over: `seen`, never sent
+      // again (invariant 6). What the CLI reported holding (1) it never began on, whatever else that run did.
       if (!resume) {
-        this.store.db.prepare(`UPDATE messages SET state = 'queued', held_by_cli = 0, shift_id = NULL, resurrected = 0
-          WHERE to_identity = ? AND state = 'delivered' AND held_by_cli = 1`).run(identity);
+        const read = this.store.db.prepare(`SELECT m.id, m.from_identity FROM messages m WHERE m.to_identity = ? AND m.state = 'delivered'
+          AND m.held_by_cli = 2 AND ${READ_WITHOUT_ECHO}`).all(identity) as { id: string; from_identity: string }[];
+        for (const m of read) {
+          this.store.db.prepare(`UPDATE messages SET state = 'seen', held_by_cli = 0, seen_at = COALESCE(seen_at, ?) WHERE id = ?`).run(this.store.now(), m.id);
+          this.store.emit('message.state', identity, { id: m.id, state: 'seen', from: m.from_identity, to: identity });
+        }
+        this.store.db.prepare(`UPDATE messages SET state = 'queued', held_by_cli = 0, shift_id = NULL, resurrected = 0, delivered_at = NULL
+          WHERE to_identity = ? AND state = 'delivered' AND held_by_cli != 0`).run(identity);
       }
       this.writePrime(shiftId, identity);
       if (this.cfg.codexLean) this.writeContinuity(shiftId, identity, taskMachine);
@@ -660,8 +672,12 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
         for (const m of f.heldByCli) mark.run(m);
       }
       if (f.state === 'exited' && ours) {
+        // From here what the CLI holds is known: the end of the run sorts the rest of its mail by it (mailbox.ts). Not
+        // from a replay (an older run's exit can come back with the log before its run marker is in).
+        if (live) this.exits.set(id, { startedAt: row.started_at, held: f.heldByCli ?? [] });
         if (live) this.markEnded(id, 'ended', this.stopping.get(id) ?? exitReason(f), row.started_at);
         else this.heldExits.set(id, [...(this.heldExits.get(id) ?? []), f]); // decided at `live`
+        this.exitWaiters.get(id)?.();
       }
       this.emit('frame', this.get(id)!, f, live);
       return;
@@ -734,9 +750,14 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     const c = this.connection(id);
     let stopped = false;
     if (c) {
-      // The host's `exited` frame can land before c.stop resolves: it ends the shift with the reason we are stopping for.
+      // The host's `exited` frame ends the shift with the reason we are stopping for, whether it lands before c.stop
+      // resolves or after. The host answers the stop at once and exits after claude does: wait for that frame, which
+      // says what the CLI still holds (heldByCli), so the end of the run never sends that again (invariant 3).
       this.stopping.set(id, reason);
-      try { await c.stop(reason); stopped = true; } catch { /* host may already be gone */ }
+      try {
+        await c.stop(reason); stopped = true;
+        await this.exitOf(id, row.started_at, EXIT_WAIT_MS);
+      } catch { /* host may already be gone */ }
       finally { this.stopping.delete(id); }
     }
     // Not reachable over the socket (still booting, wedged): stop the unit so no orphan keeps running.
@@ -746,6 +767,30 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
 
   /** Shifts being stopped on purpose (id → reason), so an exit frame racing the stop keeps the stop's reason. */
   private stopping = new Map<string, string>();
+  /** Runs whose host reported their exit (id → started_at, and what its CLI held): what their CLI holds is known. */
+  private exits = new Map<string, { startedAt: number; held: string[] }>();
+  private exitWaiters = new Map<string, () => void>();
+
+  /** The host of this run reported its exit, with what its CLI still held. False after a kill, a lost host or a timeout. */
+  exitReported(row: Pick<ShiftRow, 'id' | 'started_at'>): boolean {
+    return this.exits.get(row.id)?.startedAt === row.started_at;
+  }
+
+  /** What the CLI of this run still held at its reported exit (heldByCli); null when the exit is not known. */
+  heldAtExit(row: Pick<ShiftRow, 'id' | 'started_at'>): string[] | null {
+    const e = this.exits.get(row.id);
+    return e?.startedAt === row.started_at ? e.held : null;
+  }
+
+  /** Resolves when this run's exit frame is in, or after `ms`. */
+  private exitOf(id: string, startedAt: number, ms: number): Promise<void> {
+    if (this.exits.get(id)?.startedAt === startedAt || this.get(id)?.started_at !== startedAt) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => { clearTimeout(t); if (this.exitWaiters.get(id) === done) this.exitWaiters.delete(id); resolve(); };
+      const t = setTimeout(done, ms);
+      this.exitWaiters.set(id, done);
+    });
+  }
 
   async interrupt(id: string): Promise<void> {
     const c = this.connection(id);
@@ -913,14 +958,18 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const handoffRow = this.store.db.prepare(`SELECT args FROM ops WHERE identity = ? AND op = 'handoff' ORDER BY received_at DESC LIMIT 1`)
       .get(identity) as { args: string } | undefined;
-    // An image sent alone has no text: the summary still says something is there.
-    const pending = this.store.db.prepare(`SELECT id, from_identity,
+    // Everything open for it picks the memory to load. The prime lists only what it read and has not handled yet
+    // (`seen`): what waits (`queued`) the flush on `live` sends on stdin, and a resume re-injects what the CLI held
+    // (`delivered`). Each is shown once (invariant 6). An image sent alone has no text: the summary still says so.
+    const msgs = (states: string) => this.store.db.prepare(`SELECT id, from_identity,
       CASE WHEN body = '' AND attachments IS NOT NULL THEN '(attached image)' ELSE body END AS body FROM messages WHERE to_identity = ?
-      AND state IN ('queued','delivered','seen') ORDER BY created_at LIMIT 20`).all(identity) as { id: string; from_identity: string; body: string }[];
+      AND state IN (${states}) ORDER BY created_at LIMIT 20`).all(identity) as { id: string; from_identity: string; body: string }[];
+    const open = msgs(`'queued','delivered','seen'`);
+    const pending = msgs(`'seen'`);
     const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
     const handoffArgs = handoffRow ? (JSON.parse(handoffRow.args) as Record<string, unknown>) : null;
     const project = (this.store.db.prepare('SELECT project FROM identities WHERE id = ?').get(identity) as { project: string | null } | undefined)?.project;
-    const query = [project, ...pending.map((m) => m.body.slice(0, 200)), ...(Array.isArray(handoffArgs?.next) ? handoffArgs!.next as string[] : [])]
+    const query = [project, ...open.map((m) => m.body.slice(0, 200)), ...(Array.isArray(handoffArgs?.next) ? handoffArgs!.next as string[] : [])]
       .filter(Boolean).join(' ');
     let mem: { top?: { ref: string; body: string }; others: string[] } = { others: [] };
     try { if (query && this.primeRecall) mem = this.primeRecall(identity, query); } catch { /* prime still gets written */ }

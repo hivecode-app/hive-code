@@ -140,7 +140,7 @@ test('every pending-mail check agrees on the same messages', { skip: '#261' }, a
   } finally { await env.cleanup(); }
 });
 
-test('no message stays delivered after its shift ended', { skip: '#261' }, async () => {
+test('no message stays delivered after its shift ended', async () => {
   const env = await makeEnv();
   try {
     const { hq, launcher } = env;
@@ -156,9 +156,180 @@ test('no message stays delivered after its shift ended', { skip: '#261' }, async
       await until(() => !hq.shifts.current(who), 3000, `${who} ended`);
     }
     await settle(100);
-    const stuck = (hq.store.db as Db).prepare(`SELECT m.id FROM messages m WHERE m.state = 'delivered' AND m.to_identity != 'owner'
+    // The one exception: what the CLI holds in its own queue at exit stays with it, and its resume delivers it once.
+    hq.mailbox.tell({ msg_id: 'd-held', from: 'yoav', to: 'eli', body: 'בתור של ה-CLI' });
+    await until(() => hq.mailbox.get('d-held')!.state === 'delivered', 3000, 'held delivered');
+    const host = launcher.hosts.get('eli-1')!;
+    launcher.disks.get('eli-1')!.cliQueue = ['d-held'];
+    host.push({ t: 'lifecycle', ts: host.iso(), state: 'exited', exitCode: 1, error: 'crashed', heldByCli: ['d-held'] } as Parameters<typeof host.push>[0]);
+    await until(() => hq.shifts.get('eli-1')!.state === 'ended', 3000, 'eli ended again');
+    const stuck = () => (hq.store.db as Db).prepare(`SELECT m.id FROM messages m WHERE m.state = 'delivered' AND m.to_identity != 'owner'
       AND NOT EXISTS (SELECT 1 FROM shifts s WHERE s.id = m.shift_id AND s.state IN ('starting','live'))`).pluck().all();
-    assert.deepEqual(stuck, []);
+    assert.deepEqual(stuck(), ['d-held'], 'only what the CLI holds waits, for its resume');
+    assert.equal(hq.mailbox.get('d-held')!.shift_id, 'eli-1');
+    assert.equal(hq.mailbox.get('d-held')!.state, 'delivered', 'held by the CLI: not put back');
+    await hq.shifts.request('eli', { reason: 'resurrect' });
+    await until(() => hq.shifts.get('eli-1')!.state === 'live', 3000, 'eli resumed');
+    assert.equal(launcher.launches.at(-1)!.resume, true);
+    await settle(100);
+    assert.ok(!launcher.hosts.get('eli-1')!.sent.some((x) => x.msgId === 'd-held'), 'a resume got it from the CLI, and again on stdin');
+    // The CLI re-injects it and begins on it: it is over, and the end of this run leaves nothing behind.
+    launcher.hosts.get('eli-1')!.deliveryState('d-held', 'started');
+    await until(() => hq.mailbox.get('d-held')!.state === 'seen', 3000, 'the resume began on it');
+    await hq.shifts.stop('eli-1', 'rest', hq.shifts.get('eli-1')!.started_at);
+    assert.deepEqual(stuck(), []);
+  } finally { await env.cleanup(); }
+});
+
+test('no message stays delivered after its shift ended: one read without its echo is seen, never sent again', async () => {
+  // Codex never echoes `started` (#448): a message it worked on stays `delivered` to the end of its shift.
+  for (const account of ['claude', 'codex']) {
+    const env = await makeEnv();
+    try {
+      const { hq, launcher } = env;
+      hq.mailbox.tell({ msg_id: 'r-1', from: 'yoav', to: 'eli', body: 'תבדוק את זה' });
+      await until(() => hq.mailbox.get('r-1')!.state === 'delivered', 3000, `${account}: delivered`);
+      hq.shifts.setFields('eli-1', { account });
+      const host = launcher.hosts.get('eli-1')!;
+      host.event({ kind: 'text', text: 'בודק', messageId: 'a-1' });
+      host.event({ kind: 'result', subtype: 'success', isError: false, text: 'בודק' });
+      await settle();
+      await hq.shifts.stop('eli-1', 'rest', hq.shifts.get('eli-1')!.started_at);
+      await until(() => !hq.shifts.current('eli'), 3000, `${account}: ended`);
+      assert.equal(hq.mailbox.get('r-1')!.state, 'seen', `${account}: read, yet not seen`);
+      for (let i = 0; i < 2; i++) { env.clock.advance(hq.cfg.timers.deliveryTimeoutMs + 1000); await hq.mailbox.sweep(); await settle(); }
+      assert.equal(launcher.launches.length, 1, `${account}: woken again for what it read`);
+    } finally { await env.cleanup(); }
+  }
+});
+
+test('no message stays delivered after its shift ended: a stop waits to know what the CLI holds, and never sends it twice', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher } = env;
+    const sentTo = (shift: string, id: string) => launcher.hosts.get(shift)!.sent.filter((x) => x.msgId === id).length;
+    // An account switch (B.7) stops the run and resumes the same session. The host answers the stop at once, and only
+    // its exit says what claude held: that one the resume re-injects itself, the other one it never took goes again.
+    hq.mailbox.tell({ msg_id: 'h-held', from: 'yoav', to: 'eli', body: 'בתור של ה-CLI' });
+    hq.mailbox.tell({ msg_id: 'h-lost', from: 'yoav', to: 'eli', body: 'לא נלקחה' });
+    await until(() => ['h-held', 'h-lost'].every((id) => hq.mailbox.get(id)!.state === 'delivered'), 3000, 'delivered');
+    const h1 = launcher.hosts.get('eli-1')!;
+    h1.heldOnExit = ['h-held'];
+    await hq.shifts.relaunch('eli-1', 'account_switch', hq.shifts.get('eli-1')!.started_at, { reason: 'account_switch' });
+    await until(() => hq.shifts.get('eli-1')?.state === 'live', 3000, 'resumed');
+    assert.equal(launcher.launches.at(-1)!.resume, true);
+    await until(() => sentTo('eli-1', 'h-lost') === 1, 3000, 'the one it never took goes again');
+    await settle(100);
+    assert.equal(sentTo('eli-1', 'h-held'), 0, 'held by the CLI, and sent again on the resume');
+    assert.equal(hq.mailbox.get('h-held')!.state, 'delivered');
+
+    // A host that never reports its exit (killed): what claude held is not known, so nothing unread is sent again on
+    // a resume (taken as held, 2). A new session (not a resume) does not have it: it gets what was not read at its
+    // start, and what the engine worked on after it is read, never sent again (invariant 6).
+    hq.mailbox.tell({ msg_id: 'k-1', from: 'yoav', to: 'eli', body: 'לפני ההריגה' });
+    await until(() => hq.mailbox.get('k-1')!.state === 'delivered' && hq.mailbox.get('k-1')!.shift_id === 'eli-1', 3000, 'k-1 delivered');
+    const h2 = launcher.hosts.get('eli-1')!;
+    // The engine works after it: on Claude, with the exit unknown, that is no evidence yet (only an answer would be).
+    h2.event({ kind: 'text', text: 'עובד על זה', messageId: 'a-k' });
+    await settle();
+    hq.mailbox.tell({ msg_id: 'k-2', from: 'yoav', to: 'eli', body: 'רגע לפני' });
+    await until(() => hq.mailbox.get('k-2')!.state === 'delivered', 3000, 'k-2 delivered');
+    h2.silentExit = true;
+    await hq.shifts.stop('eli-1', 'stuck', hq.shifts.get('eli-1')!.started_at);
+    for (const id of ['k-1', 'k-2']) {
+      assert.deepEqual(hq.store.db.prepare(`SELECT state, held_by_cli FROM messages WHERE id = ?`).get(id), { state: 'delivered', held_by_cli: 2 }, `${id}: unknown, taken as held`);
+    }
+    await hq.shifts.request('eli', { reason: 'rotation', forceNew: true });
+    assert.equal(launcher.launches.at(-1)!.resume, false);
+    await until(() => (launcher.hosts.get('eli-2')?.sent ?? []).some((x) => x.msgId === 'k-2'), 3000, 'a new session gets what was not read');
+    await settle(100);
+    assert.equal(hq.mailbox.get('k-1')!.state, 'seen');
+    assert.ok(!launcher.hosts.get('eli-2')!.sent.some((x) => x.msgId === 'k-1'), 'read, and sent again to the new session');
+
+    // hq's nudge to the shift that ended is over with it: never the first prompt of the next one.
+    hq.mailbox.tell({ msg_id: 'nudge-eli-2-1', from: 'hq', to: 'eli', kind: 'system', body: 'לא היה אירוע 10 דקות' });
+    await until(() => hq.mailbox.get('nudge-eli-2-1')!.state === 'delivered', 3000, 'nudge delivered');
+    await hq.shifts.stop('eli-2', 'stuck', hq.shifts.get('eli-2')!.started_at);
+    assert.equal(hq.mailbox.get('nudge-eli-2-1')!.state, 'failed');
+  } finally { await env.cleanup(); }
+
+  // Codex has no queue of its own (the host reads what is held from Claude's transcript only): an unknown exit there
+  // is no reason to hold it, and it goes again, or it would wait for a delivery that never comes.
+  const cx = await makeEnv();
+  try {
+    const { hq, launcher } = cx;
+    hq.mailbox.tell({ msg_id: 'c-1', from: 'yoav', to: 'eli', body: 'לקודקס' });
+    await until(() => hq.mailbox.get('c-1')!.state === 'delivered', 3000, 'c-1 delivered');
+    hq.shifts.setFields('eli-1', { account: 'codex' });
+    launcher.hosts.get('eli-1')!.silentExit = true;
+    await hq.shifts.stop('eli-1', 'rest', hq.shifts.get('eli-1')!.started_at);
+    assert.deepEqual(hq.store.db.prepare(`SELECT state, held_by_cli FROM messages WHERE id = 'c-1'`).get(), { state: 'queued', held_by_cli: 0 }, 'codex: held by no one');
+  } finally { await cx.cleanup(); }
+});
+
+test('no message stays delivered after its shift ended: what was taken as held has an end', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher } = env;
+    const sentTo = (id: string) => launcher.hosts.get('eli-1')!.sent.filter((x) => x.msgId === id).length;
+    // An exit that was never reported, after the engine worked on it: it is taken as held, though its CLI is done with it.
+    hq.mailbox.tell({ msg_id: 'e-1', from: 'yoav', to: 'eli', body: 'תבדוק' });
+    await until(() => hq.mailbox.get('e-1')!.state === 'delivered', 3000, 'delivered');
+    const h1 = launcher.hosts.get('eli-1')!;
+    h1.event({ kind: 'text', text: 'בודק', messageId: 'a-1' });
+    h1.event({ kind: 'result', subtype: 'success', isError: false, text: 'בודק' });
+    await settle();
+    launcher.disks.get('eli-1')!.cliQueue = [];
+    h1.silentExit = true;
+    await hq.shifts.stop('eli-1', 'rest', hq.shifts.get('eli-1')!.started_at);
+    assert.equal(hq.store.db.prepare(`SELECT held_by_cli FROM messages WHERE id = 'e-1'`).pluck().get(), 2);
+    // The resume's host finds it not in the CLI's queue, at its start: it was read, never sent again.
+    await hq.shifts.request('eli', { reason: 'resurrect' });
+    await until(() => hq.shifts.get('eli-1')?.state === 'live', 3000, 'resumed');
+    assert.equal(launcher.launches.at(-1)!.resume, true);
+    await until(() => hq.mailbox.get('e-1')!.state === 'seen', 3000, 'sorted at the resume');
+    assert.equal(hq.mailbox.get('e-1')!.error, null);
+    for (let i = 0; i < 2; i++) { env.clock.advance(hq.cfg.timers.deliveryTimeoutMs + 1000); await hq.mailbox.sweep(); await settle(); }
+    assert.equal(sentTo('e-1'), 0, 'sent again');
+    assert.equal(hq.store.db.prepare(`SELECT held_by_cli FROM messages WHERE id = 'e-1'`).pluck().get(), 0);
+
+    // One the CLI never got to: the resume's host does not find it either, and it goes again, once.
+    hq.mailbox.tell({ msg_id: 'e-2', from: 'yoav', to: 'eli', body: 'עוד אחת' });
+    await until(() => hq.mailbox.get('e-2')!.state === 'delivered' && sentTo('e-2') === 1, 3000, 'e-2 delivered');
+    launcher.disks.get('eli-1')!.cliQueue = [];
+    launcher.hosts.get('eli-1')!.silentExit = true;
+    await hq.shifts.stop('eli-1', 'rest', hq.shifts.get('eli-1')!.started_at);
+    assert.equal(hq.store.db.prepare(`SELECT held_by_cli FROM messages WHERE id = 'e-2'`).pluck().get(), 2);
+    await hq.shifts.request('eli', { reason: 'resurrect' });
+    await until(() => sentTo('e-2') === 1 && hq.shifts.get('eli-1')?.state === 'live', 3000, 'resumed');
+    await until(() => hq.mailbox.get('e-2')!.state === 'delivered' && hq.mailbox.get('e-2')!.held_by_cli === 0, 3000, 'sent again to the resume');
+    await settle(100);
+    assert.equal(sentTo('e-2'), 1);
+
+    // And the end of a run whose exit is known sorts what an earlier exit took as held and this CLI no longer holds.
+    launcher.hosts.get('eli-1')!.silentExit = false;
+    hq.store.db.prepare(`UPDATE messages SET held_by_cli = 1 WHERE id = 'e-2'`).run();
+    await hq.shifts.stop('eli-1', 'rest', hq.shifts.get('eli-1')!.started_at);
+    assert.equal(hq.mailbox.get('e-2')!.state, 'queued');
+  } finally { await env.cleanup(); }
+});
+
+test('no message stays delivered after its shift ended: an account switch keeps the brief its worker never began on', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher } = env;
+    const t = hq.scheduler.addTask({ title: 'בריף שעובר חשבון', project: 'agent-company' });
+    const who = `agent-company-t${t.id}`;
+    await until(() => hq.shifts.current(who)?.state === 'live', 3000, 'live');
+    const sh = hq.shifts.current(who)!;
+    const brief = `task-${t.id}-${sh.id}-${sh.started_at}`;
+    await until(() => hq.mailbox.get(brief)?.state === 'delivered', 3000, 'brief delivered');
+    // B.7: the same session goes on, on another account: no new run, so no brief of its own. Its claude never took it.
+    await hq.shifts.relaunch(sh.id, 'account_switch', sh.started_at, { reason: 'account_switch', taskId: t.id });
+    await until(() => hq.shifts.get(sh.id)?.state === 'live', 3000, 'resumed');
+    await until(() => launcher.hosts.get(sh.id)!.sent.some((x) => x.msgId === brief), 3000, 'the brief goes to the resumed session');
+    assert.notEqual(hq.mailbox.get(brief)!.state, 'failed');
+    assert.equal(hq.scheduler.task(t.id)!.state, 'running');
   } finally { await env.cleanup(); }
 });
 
@@ -253,7 +424,7 @@ test('every top-level text of his turn is stored exactly once', async () => {
   } finally { await env.cleanup(); }
 });
 
-test('a message is shown to the worker once, not in prime and again on stdin', { skip: 'דוח 1716, נספח מסירה' }, async () => {
+test('a message is shown to the worker once, not in prime and again on stdin', async () => {
   const env = await makeEnv();
   try {
     const { hq, launcher, cfg } = env;

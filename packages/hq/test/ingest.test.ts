@@ -102,7 +102,8 @@ test('handoff feeds prime.json of the next shift; open_ticket reports back; reca
     assert.equal(prime.language, '(Reminder: reply to רן in English, every text in this turn, also after tools.)');
     assert.match(prime.handoff, /state: תיקון ה-race מוזג/);
     assert.match(prime.handoff, /- להסיר retry מהלקוח/);
-    assert.match(prime.inbox, /p-1/);
+    // p-1 is its first prompt on stdin: not listed in the prime too (invariant 6).
+    assert.ok(!(prime.inbox ?? '').includes('p-1'));
     // topRecord: the body of the single most relevant memory record (bet 9).
     hq.mailbox.tell({ msg_id: 'p-2', to: 'rotem', body: 'בדקי rollout kubectl של לומו' });
     await until(() => launcher.launches.some((l) => l.identity === 'rotem'));

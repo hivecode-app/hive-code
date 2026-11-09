@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { makeEnv, until, type TestEnv } from './helpers.ts';
 import { contextTokens } from '../src/rotation.ts';
 import type { EngineEvent } from '@company/shared';
@@ -64,6 +65,11 @@ test('cap: over maxContextTokens at the end of a turn → handoff asked, the shi
     await until(() => launcher.launches.some((l) => l.shiftId === 'eli-2'), 3000, 'clean shift');
     assert.equal(launcher.launches.find((l) => l.shiftId === 'eli-2')!.resume, false);
     assert.equal(hq.shifts.get('eli-2')!.context_tokens, null);
+    // m-2 was delivered to eli-1 and never started: the clean shift gets it once, on stdin, and not in its prime too.
+    await until(() => !!launcher.hosts.get('eli-2')?.sent.some((x) => x.msgId === 'm-2'), 3000, 'm-2 on stdin');
+    assert.equal(launcher.hosts.get('eli-2')!.sent.filter((x) => x.msgId === 'm-2').length, 1);
+    const prime = JSON.parse(readFileSync(`${env.cfg.stateDir}/shifts/eli-2/prime.json`, 'utf8')) as { inbox?: string };
+    assert.ok(!(prime.inbox ?? '').includes('m-2'), 'm-2 in the prime and on stdin');
   } finally { await env.cleanup(); }
 });
 

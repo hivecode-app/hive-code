@@ -1255,7 +1255,7 @@ export class Scheduler {
     }
   }
 
-  private onTaskShiftEnded(taskId: number, reason: string, machine: string = LOCAL, row?: { id: string; started_at: number }): void {
+  private onTaskShiftEnded(taskId: number, reason: string, machine: string = LOCAL, row?: { id: string; started_at: number; account: string | null }): void {
     const t = this.task(taskId);
     // A deliberate provider switch parks work in place, including an unaccepted brief on a remote node.
     // It must not trigger failed-start retries, worktree cleanup or automatic node fallback.
@@ -1277,6 +1277,12 @@ export class Scheduler {
         this.mailbox.dropTaskPrompts(brief.to_identity, taskId, `brief not taken (${reason}): the task starts again`, `task-${taskId}-${brief.to_identity}-`);
         this.startFailed(taskId, brief.error ?? reason);
       } else if (['delivered', 'seen', 'handled'].includes(brief.state)) this.briefFails.delete(taskId);
+      // Taken in, never begun (invariant 3). A run that goes on in the same session (a rest, an account switch) gets no
+      // brief of its own: this one is sorted like any other message. Any other end starts a run with a brief of its own.
+      if (brief.state === 'delivered') {
+        if (['rest', 'account_switch'].includes(reason)) this.mailbox.settleBrief(row!, brief.id);
+        else this.mailbox.dropBrief(brief.id, `the run ended (${reason}) before the worker began on its brief`);
+      }
     }
     if (!t || t.state !== 'running') return;
     // B.7: the account manager resumes this same shift on another account right away; the task keeps running.

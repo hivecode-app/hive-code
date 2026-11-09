@@ -4,6 +4,7 @@
 // No `delivered` in 60s → one retry with resurrection → visible failure in the sender's inbox and the owner's.
 // msg_id is the idempotency key end to end (API, host `send`, retries after crash).
 import { artifactInfo, type ArtifactInfo } from './artifacts.ts';
+import { ANSWERED, READ_WITHOUT_ECHO } from './delivery-read.ts';
 import { ownerSystemCopy } from './system-copy.ts';
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
@@ -55,6 +56,8 @@ export interface MessageRow {
   waiting_on: WaitingOn | null;
   /** 1 = for the record only: never wakes the recipient, goes in with its next turn or shift (heldFyi). */
   fyi: number;
+  /** In the CLI's own queue at its exit: a resume delivers it (shifts.ts, releaseHeld). 1: its exit said so; 2: taken as held, the exit never reported. */
+  held_by_cli: number;
   /** His message: the worker's first streamed word after reading it (reply-times.ts). */
   first_word_at: number | null;
   alert_hint: 'fyi' | 'eta' | null;
@@ -565,6 +568,7 @@ export class Mailbox {
     if (!m) return;
     if (state === 'failed') {
       this.store.db.prepare('UPDATE messages SET error = ? WHERE id = ?').run(error ?? 'host reported failure', msgId);
+      if (m.held_by_cli) this.releaseHeld(row, msgId);
       if (this.cfg.codexLean) {
         if (this.leanMessage?.id === msgId) this.leanMessage = null;
         this.fail({ ...m, error: error ?? 'Codex לא קיבל את הפנייה; אפשר לשלוח מחדש' });
@@ -748,9 +752,64 @@ export class Mailbox {
       ORDER BY m.created_at, m.rowid`).all({ owner: OWNER, identity, since }) as StoredRow[]).map(r=>this.currentAttachments(hydrate(r)));
   }
 
-  /** A shift ended before echoing: its messages go back to waiting for the next shift. */
+  /**
+   * A shift ended: no message stays `delivered` to it (invariant 3, #261). Every one still `queued` on it waits for the
+   * next shift; what it took in is sorted by settle(). Not the brief of this very run: the scheduler first decides
+   * whether it was taken, then drops it (the next run sends its own) or settles it (settleBrief).
+   */
   private requeueUndelivered(row: ShiftRow): void {
     this.store.db.prepare(`UPDATE messages SET shift_id = NULL WHERE shift_id = ? AND state = 'queued'`).run(row.id);
+    this.settle(row, 'AND NOT m.id GLOB ?', `task-*-${row.id}-${row.started_at}`);
+  }
+
+  /** The brief of a run that ended and goes on in the same session (a rest, an account switch): sorted like the rest. */
+  settleBrief(row: Pick<ShiftRow, 'id' | 'started_at' | 'account'>, id: string): void {
+    this.settle(row, 'AND m.id = ?', id);
+  }
+
+  /**
+   * What a run that ended took in (`delivered`) and never echoed as begun:
+   * - read without its echo (an answer to it, or the shift worked after it: READ_WITHOUT_ECHO) is `seen`, never sent again;
+   * - hq's note about that very shift (a nudge, a handoff ask) is over with it: closed quietly;
+   * - what the CLI holds in its own queue (`held_by_cli`) stays: a resume delivers it, a new shift sends it at its start
+   *   (shifts.ts). When the host never reported its exit (killed, lost, too slow), what Claude's CLI holds is not known:
+   *   only an answer counts as read (engine work may be the turn the message was queued behind), and anything else is
+   *   taken as held (`held_by_cli = 2`), so a resume never gets it twice. Codex has no queue of its own to hold it in (the host reads
+   *   `heldByCli` from Claude's transcript only), so there it goes back to `queued` as with a known exit;
+   * - the rest goes back to `queued`, from scratch: the next sweep delivers it, waking the worker if no shift is up.
+   * `held_by_cli` has an end: one marked held earlier (a previous exit, or an unknown one) that this run's reported exit
+   * does not hold is sorted here like the rest, and a resume's host that finds it not in the CLI's queue says so at its
+   * start (releaseHeld).
+   */
+  private settle(row: Pick<ShiftRow, 'id' | 'started_at' | 'account'>, filter: string, arg: string): void {
+    const held = row.account === 'codex' ? [] : this.shifts.heldAtExit(row);
+    const known = held !== null;
+    const left = (this.store.db.prepare(`SELECT m.id, m.from_identity, ${known ? READ_WITHOUT_ECHO : ANSWERED} AS read FROM messages m WHERE m.shift_id = ?
+      AND m.state = 'delivered' AND (m.held_by_cli = 0 OR ?) AND m.to_identity != ? ${filter}`).all(row.id, known ? 1 : 0, OWNER, arg) as { id: string; from_identity: string; read: number }[])
+      .filter((m) => !held?.includes(m.id));
+    const own = (id: string) => ['nudge', 'rotate'].some((k) => id.startsWith(`${k}-${row.id}-`));
+    for (const m of left) {
+      if (m.read) this.setState(m.id, 'seen', { held_by_cli: 0 });
+      else if (m.from_identity === 'hq' && own(m.id)) this.setState(m.id, 'failed', { error: 'the shift it was about ended', held_by_cli: 0 });
+      else if (!known) this.store.db.prepare('UPDATE messages SET held_by_cli = 2 WHERE id = ?').run(m.id);
+      else this.requeue(m.id);
+    }
+  }
+
+  private requeue(id: string): void {
+    this.setState(id, 'queued', { shift_id: null, delivered_at: null, last_attempt_at: null, resurrected: 0, held_by_cli: 0, error: null });
+  }
+
+  /**
+   * A resume's host found a message marked held not in the CLI's queue ("host restarted", shift-host host.ts): the CLI
+   * does not hold it, and no resume ever delivers it. Read without its echo: `seen`; otherwise it goes again.
+   */
+  private releaseHeld(row: Pick<ShiftRow, 'id'>, id: string): void {
+    const m = this.store.db.prepare(`SELECT m.id, ${READ_WITHOUT_ECHO} AS read FROM messages m WHERE m.id = ? AND m.shift_id = ?
+      AND m.state = 'delivered' AND m.held_by_cli != 0`).get(id, row.id) as { id: string; read: number } | undefined;
+    if (!m) return;
+    if (m.read) this.setState(m.id, 'seen', { held_by_cli: 0, error: null });
+    else this.requeue(m.id);
   }
 
   /** B.4 visible failures: 60s → retry with resurrection; another 60s → failed, in both inboxes. */
@@ -836,6 +895,12 @@ export class Mailbox {
     const r = this.store.db.prepare(`SELECT t.state, t.started_at FROM tasks t JOIN identities i ON i.id = t.identity
       WHERE t.identity = ? AND i.team_kind = 'task' ORDER BY t.id DESC LIMIT 1`).get(identity) as { state: string; started_at: number | null } | undefined;
     return r?.state === 'queued' && r.started_at == null;
+  }
+
+  /** The brief of a task's run that ended before its worker began on it: the next run sends its own. Not one the CLI
+   *  holds for a resume of this same run. */
+  dropBrief(id: string, why: string): void {
+    if (this.store.db.prepare(`SELECT 1 FROM messages WHERE id = ? AND state = 'delivered' AND held_by_cli = 0`).get(id)) this.setState(id, 'failed', { error: why });
   }
 
   /** A task's prompts to its worker that it never took (on a node, fallbackLocal): failed quietly, its next start sends one. */

@@ -112,6 +112,8 @@ test('standing worker: own worktree and a new session per task, one at a time, t
     hq.mailbox.tell({ msg_id: 'm-1', from: 'proj-ceo', to: 'gal', body: 'איך מתקדם?' });
     await until(() => hq.mailbox.get('m-1')!.state === 'delivered', 3000, 'delivered');
     assert.equal(hq.mailbox.get('m-1')!.shift_id, 'gal-2');
+    // It reads it (the fake host does not begin a turn on its own): unread, the end of the shift would send it again.
+    launcher.hosts.get('gal-2')!.deliveryState('m-1', 'started');
 
     // Resting on its task: a message resumes the task's session in the task's worktree, and the next task still waits.
     await hq.shifts.stop('gal-2', 'rest');
@@ -122,6 +124,8 @@ test('standing worker: own worktree and a new session per task, one at a time, t
     await until(() => hq.scheduler.task(a.id)!.state === 'running', 3000, 'woken on its task');
     assert.equal(launcher.launches.at(-1)!.cwd, wa);
     assert.equal(launcher.launches.at(-1)!.resume, true);
+    await until(() => hq.mailbox.get('m-2')!.state === 'delivered', 3000, 'm-2 delivered');
+    launcher.hosts.get('gal-2')!.deliveryState('m-2', 'started');
 
     // Done (status done / close_team): the next task starts, in its own worktree, in a new session.
     await hq.scheduler.completeTask(a.id);
@@ -360,6 +364,9 @@ test('close_team on a standing worker: it is asked for a handoff, closes itself,
     await until(() => hq.scheduler.task(queued.id)!.state === 'done', 30000, 'queued task closed at once');
     assert.equal(hq.mailbox.get(`task-${queued.id}-closing`), undefined, 'no handoff asked for it');
     assert.match(hq.mailbox.get('proj-ceo-1:c0-close')!.body, /שחיכתה לך בתור בוטלה/, 'not "your shift stops now"');
+    // The CLI takes the note in (the fake host does not on its own): left unread, its shift's end would put it back.
+    await until(() => hq.mailbox.get('proj-ceo-1:c0-close')!.state === 'delivered', 3000, 'note delivered');
+    env.launcher.hosts.get('gal-1')!.deliveryState('proj-ceo-1:c0-close', 'started');
     assert.equal(hq.scheduler.task(a.id)!.state, 'running');
     // It writes a handoff and closes with status done.
     await post(sock, '/v1/ops', { id: 'gal-1:h', v: 1, ts: new Date().toISOString(), identity: 'gal', shift: 'gal-1', sessionId: null, op: 'handoff', args: { state: 'נסגר באמצע' } });

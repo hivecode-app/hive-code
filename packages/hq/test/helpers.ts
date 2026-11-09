@@ -29,6 +29,8 @@ export class ShiftDisk {
   log: LoggedFrame[] = [];
   logId = randomUUID();
   delivered = new Map<string, DeliveryRec>();
+  /** What claude's transcript still queues (null: not modeled). A resume re-injects those; the rest it took in it fails. */
+  cliQueue: string[] | null = null;
 }
 
 /**
@@ -63,7 +65,7 @@ export class FakeHost {
     this.push({ t: 'lifecycle', ts: this.iso(), state: 'starting', sessionId: spec.sessionId, resume: spec.resume } as Omit<LoggedFrame, 'seq'>);
     // Restart of a host on the same log: whatever claude never accepted is failed (real host: "host restarted").
     for (const [msgId, d] of disk.delivered) {
-      if (d.state === 'written') {
+      if (d.state === 'written' || (spec.resume && d.state === 'delivered' && disk.cliQueue && !disk.cliQueue.includes(msgId))) {
         d.state = 'failed';
         this.push({ t: 'delivery', ts: this.iso(), msgId, uuid: d.uuid, state: 'failed', error: 'host restarted' } as Omit<LoggedFrame, 'seq'>);
       }
@@ -150,8 +152,16 @@ export class FakeHost {
           write({ t: 'reply', re: f.id, ok: true, data: { stopping: true } });
           setTimeout(() => {
             // Already killed (systemd stop waits until the process is gone): a dead host writes nothing more.
-            if (this.closed) return;
-            this.push({ t: 'lifecycle', ts: this.iso(), state: 'exited', exitCode: 0, note: f.reason } as Omit<LoggedFrame, 'seq'>);
+            if (this.closed || this.silentExit) return;
+            // Like finishExit: what claude took in and did not hold in its queue is failed, so a resend writes it again.
+            for (const [msgId, d] of this.disk.delivered) {
+              if (d.state !== 'delivered' || this.heldOnExit.includes(msgId)) continue;
+              this.disk.delivered.set(msgId, { ...d, state: 'failed' });
+              this.push({ t: 'delivery', ts: this.iso(), msgId, uuid: d.uuid, state: 'failed', error: 'claude exited while queued' } as Omit<LoggedFrame, 'seq'>);
+            }
+            this.disk.cliQueue = [...this.heldOnExit];
+            this.push({ t: 'lifecycle', ts: this.iso(), state: 'exited', exitCode: 0, note: f.reason,
+              ...(this.heldOnExit.length ? { heldByCli: this.heldOnExit } : {}) } as Omit<LoggedFrame, 'seq'>);
             void this.close();
           }, 20);
           break;
@@ -162,6 +172,10 @@ export class FakeHost {
     s.on('error', () => {});
   }
 
+  /** What its claude still holds in its own queue when it exits on a stop (the real host reads it from the transcript). */
+  heldOnExit: string[] = [];
+  /** It answers a stop and never reports its exit (killed hard, the machine gone): what claude held is not known. */
+  silentExit = false;
   closed = false;
   async close(): Promise<void> {
     if (this.closed) return;
