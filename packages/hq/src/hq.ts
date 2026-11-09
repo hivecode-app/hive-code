@@ -183,6 +183,7 @@ export class Hq {
     this.mailbox = new Mailbox(this.store, cfg, this.shifts, this.inbox, deps.foreign ?? noForeignInjector, this.uploads);
     this.artifacts = new Artifacts(this.store, cfg.stateDir, this.mailbox, cfg.auth.appUrl);
     this.scheduler = new Scheduler(this.store, cfg, this.shifts, this.mailbox);
+    this.shifts.worktreeOk = (id) => this.scheduler.worktreeForSpawn(id);
     this.scheduler.nodes = this.nodes;
     this.scheduler.pollNode = (n) => this.pollNode(n);
     this.night = new Night(this.store, cfg, this.scheduler, this.mailbox, this.inbox, deps.issues);

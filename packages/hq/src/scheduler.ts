@@ -12,8 +12,9 @@ import { ShiftBusyError, type ShiftManager } from './shifts.ts';
 import { ensureRuntimeIdentity, getIdentity, isStandingWorker, projectLead, taskWorkerName } from './org.ts';
 import { HELPER_TEAM, taskSteps } from './system-prompt.ts';
 import { loadInfo, memInfoMb, type MemInfo } from './proc.ts';
-import { dirname, join } from 'node:path';
-import { BaseFetchFailed, noWorkers, readCharter, Workspaces, type CloseResult } from './workspace.ts';
+import { existsSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import { areaOwnerOf, BaseFetchFailed, NOT_LINKED, WORKTREE_MISSING, noWorkers, readCharter, Workspaces, WORKTREES_DOC, type CloseResult } from './workspace.ts';
 import { codexOf } from './codex-quota.ts';
 import { LOCAL, NEEDS_LOCAL, NodeUnreachable, nodeCanHost, PORTABLE_AWAY_MS, nodeToggle, RemoteWorkspaces, type Nodes, type RemoteNode } from './nodes.ts';
 
@@ -159,6 +160,31 @@ const p0NotStarted = (t: Pick<TaskRow, 'priority' | 'started_at' | 'worktree'>):
 /** A task's worktree is gone and its branch too (prepareWorktree). */
 class WorktreeGone extends Error { override name = 'WorktreeGone'; }
 
+/**
+ * What worktreeOk found (task 1730). ok · restored: brought back from its branch or preserved ref now · none: the task
+ * has no worktree · missing: gone, and nothing to bring it back from · not_worktree: there, and not a linked worktree ·
+ * not_restored: brought back, and its worktree_setup failed (the tree went again) · restoring: a look in the background
+ * (worktreeForSpawn) · unknown: could not tell (a node that did not answer, a charter that does not read): the caller goes
+ * on as before, and `cause` is what was thrown.
+ */
+export interface WorktreeCheck {
+  state: 'ok' | 'restored' | 'none' | 'missing' | 'not_worktree' | 'not_restored' | 'restoring' | 'unknown';
+  path: string | null; error?: string; cause?: Error;
+}
+
+/** retryCloses: a done task's worktree that does not close is tried this many times in all, then left to its owner. */
+export const CLOSE_TRIES = 6;
+/** The wait before the next try after the n-th failure: 10 minutes, doubling (10, 20, 40, 80, 160). */
+export const closeBackoffMs = (n: number) => 10 * 60_000 * 2 ** Math.max(0, n - 1);
+const CLOSE_META = (id: number) => `worktree_close.${id}`;
+/** How often the open tasks' worktrees are looked at (checkOpenWorktrees). */
+export const OPEN_CHECK_MS = 60 * 60_000;
+/** worktreeForSpawn: a node's worktree checked this recently is not checked again; a lost one fails wakes this long with no new look. */
+const CHECKED_FRESH_MS = 2 * 60_000;
+const LOST_FRESH_MS = 10 * 60_000;
+/** A task that ended: done, or closed (cancelled). Only its worktree is ever removed. */
+const ended = (state: string) => state === 'done' || state === 'closed';
+
 /** Task 1605: a task stopped mid-way that has not started again this long after is told of (stoppedTasks). */
 export const STOPPED_NOTIFY_MS = 5 * 60_000;
 const STOPPED_META = (id: number) => `task_stopped.${id}`;
@@ -219,7 +245,7 @@ export class Scheduler {
       return t ? this.fallbackLocal(t.id, 'not accepted') : false;
     };
     mailbox.briefStale = (m) => this.briefStale(m);
-    mailbox.startPending = (identity) => this.retrying(identity);
+    mailbox.startPending = (identity) => this.retrying(identity) || this.restoringFor(identity);
     // A slot frees the moment a shift ends: fill it now, don't wait for the next sweep.
     shifts.on('ended', (row, reason) => {
       if (row.task_id != null) this.onTaskShiftEnded(row.task_id, reason, row.machine, row);
@@ -848,10 +874,11 @@ export class Scheduler {
           body: `Task ${t.ref ?? `#${t.id}`} (${t.title}) did not start: ${(e as Error).message}. It was marked needs-decision and left the queue.` });
         throw e;
       }
-      // Closed (done, closed on GitHub…) during a long worktree_setup: no worker, and the worktree goes.
+      // Closed (done, closed on GitHub…) during a long worktree_setup: no worker, and the worktree goes. Only a done
+      // or closed task's: one that is not startable now for another reason keeps it (an open task's worktree is never removed).
       const now = this.task(t.id);
       if (!now || !['queued', 'open', 'interrupted'].includes(now.state)) {
-        if (now?.worktree) await this.closeWorktree(t.id);
+        if (now && ended(now.state) && now.worktree) await this.closeWorktree(t.id);
         return false;
       }
     }
@@ -920,8 +947,10 @@ export class Scheduler {
     const ch = t.project ? readCharter(this.cfg.companyDir, t.project) : null;
     const ws = this.workspacesFor(t.machine);
     if (t.worktree) {
-      const { c } = this.checkoutOf(t);
-      if (!(await ws.ensure(t.worktree, c?.path, ch ?? undefined))) throw new WorktreeGone(`task ${t.id}: worktree ${t.worktree} is gone and its branch too`);
+      const ok = await this.checkWorktree(t, true);
+      if (ok.state === 'missing') throw new WorktreeGone(`task ${t.id}: ${ok.error}`);
+      if (ok.state === 'not_worktree') throw new Error(ok.error);
+      if (ok.cause) throw ok.cause;
       return { path: t.worktree, note: worktreeNote(t.worktree, ch) + nodeNote(t.machine, this.mailbox.names.owner.name, !!(t.machine && this.nodes?.get(t.machine)?.def.keys)) + this.charterNote(t) };
     }
     // Started before hq made worktrees: its session and work live where it ran (hq's default cwd and
@@ -935,6 +964,162 @@ export class Scheduler {
     this.store.db.prepare('UPDATE tasks SET worktree = ?, updated_at = ? WHERE id = ?').run(w.path, this.store.now(), t.id);
     this.store.emit('task.worktree', null, { id: t.id, path: w.path, branch: w.branch, base: w.base });
     return { path: w.path, note: worktreeNote(w.path, ch, w.branch, w.base) + nodeNote(t.machine, this.mailbox.names.owner.name, !!(t.machine && this.nodes?.get(t.machine)?.def.keys)) + staleNote(w.stale) + this.charterNote(t) + movedNote(t) };
+  }
+
+  /**
+   * The one check of a task's worktree (task 1730), before a shift is spawned in it and before it is closed. A
+   * directory that is there and is a linked worktree of the checkout is fine. One that is gone comes back from its
+   * branch, else from refs/company/preserved/<task> (restore; never for a close), and the task goes on. Nothing to
+   * bring it back from: `missing`, and the caller fails with WORKTREE_MISSING, not with "claude not found".
+   * On a node the same runs there (RemoteWorkspaces.ensure); a close there is refused by close() itself (NOT_LINKED).
+   */
+  async worktreeOk(id: number, opts: { restore?: boolean } = {}): Promise<WorktreeCheck> {
+    const t = this.task(id);
+    if (!t?.worktree) return { state: 'none', path: null };
+    const ok = await this.checkWorktree(t, opts.restore ?? true);
+    this.afterCheck(t, ok, opts.restore ?? true);
+    return ok;
+  }
+
+  /** What a check leaves behind: a lost worktree told of once, a good one clears an old close count (a task reopened). */
+  private afterCheck(t: TaskRow, ok: WorktreeCheck, restore: boolean): void {
+    if (!restore || ended(t.state)) return;
+    // The wake that waits for this takes it as it is, not another look (no loop of looks on a node that does not answer).
+    this.lastCheck.set(t.id, { path: t.worktree!, at: this.store.now(), check: ok });
+    if (ok.state === 'missing' || ok.state === 'not_worktree') this.worktreeLost(t, ok);
+    if (ok.state === 'ok' || ok.state === 'restored') this.closeTriesReset(t.id);
+  }
+
+  /** Restores in flight, one per task: a wake, a start and the hourly look all wait for the same one, never two side by side. */
+  private restoring = new Map<number, { identity: string | null; p: Promise<WorktreeCheck> }>();
+  /** The last look per task: a spawn soon after takes it (CHECKED_FRESH_MS; a lost one LOST_FRESH_MS), with no ssh round per wake. */
+  private lastCheck = new Map<number, { path: string; at: number; check: WorktreeCheck }>();
+
+  /** A worktree of this identity's task is being brought back: its messages wait (mailbox.waitsForStart), not expire. */
+  restoringFor(identity: string): boolean {
+    for (const r of this.restoring.values()) if (r.identity === identity) return true;
+    return false;
+  }
+
+  /**
+   * Before a shift spawns in a task's worktree (shifts.ts). Here and there: answered at once (`ok`, or the lost check).
+   * Anything that needs git work (a directory that is gone here, or any look on a node) runs in the background, and
+   * this says `restoring`: the shift does not start now (ShiftBusyError), the message waits, and when the look is over
+   * the task's queued messages are delivered again (a wake then finds it there, or lost and fails at once).
+   */
+  async worktreeForSpawn(id: number): Promise<WorktreeCheck> {
+    const t = this.task(id);
+    if (!t?.worktree) return { state: 'none', path: null };
+    const local = !t.machine || t.machine === LOCAL;
+    const now = this.store.now();
+    if (!this.restoring.has(id)) {
+      if (local && existsSync(t.worktree)) return this.worktreeOk(id);
+      const last = this.lastCheck.get(id);
+      const lost = !!last && ['missing', 'not_worktree', 'not_restored'].includes(last.check.state);
+      if (last && last.path === t.worktree && now - last.at < (lost ? LOST_FRESH_MS : CHECKED_FRESH_MS)) return last.check;
+    }
+    const p = this.checkWorktree(t, true);
+    this.store.bg(p.then(async (ok) => {
+      this.afterCheck(t, ok, true);
+      if (!t.identity) return;
+      const queued = this.store.db.prepare(`SELECT id FROM messages WHERE to_identity = ? AND state = 'queued' ORDER BY created_at`).all(t.identity) as { id: string }[];
+      for (const m of queued) await this.mailbox.deliver(m.id, true).catch(() => {});
+    }), 'scheduler.worktree_restore');
+    return { state: 'restoring', path: t.worktree };
+  }
+
+  /** An open task whose worktree can't be brought back: an event and one message to the worktrees' owner, once per path. */
+  private worktreeLost(t: TaskRow, ok: WorktreeCheck): void {
+    const key = `worktree_missing.${t.id}`;
+    if (this.store.getMeta(key) === t.worktree) return;
+    this.store.setMeta(key, t.worktree!);
+    this.store.emit('task.worktree_missing', t.identity, { id: t.id, path: t.worktree, state: ok.state, machine: t.machine ?? LOCAL, error: `${WORKTREE_MISSING}: ${ok.error}` });
+    const why = ok.state === 'missing'
+      ? `נמחק, יחד עם הענף \`${basename(t.worktree!)}\` ועם \`refs/company/preserved/${basename(t.worktree!)}\`, ואין ממה לשחזר אותו`
+      : 'קיים, אבל אינו worktree מקושר של ה-checkout, ו-hq לא מריץ בו עובד';
+    this.mailbox.tell({ msg_id: `task-${t.id}-worktree-missing-${this.store.now()}`, from: 'hq', to: this.worktreesOwner(), kind: 'system', priority: 'next',
+      body: `משימה ${t.ref ?? `#${t.id}`} (${t.title}) פתוחה, וה-worktree שלה \`${t.worktree}\`${t.machine && t.machine !== LOCAL ? ` ב-\`${t.machine}\`` : ''} ${why}. `
+        + 'הודעה שתעיר את העובד שלה תיכשל מיד עם `worktree_missing`. צריך להחליט: לסגור את המשימה, או לפתוח אותה מחדש.' });
+  }
+
+  /** restore: through `restoring`, one at a time per task. A close only looks (lookWorktree). */
+  private checkWorktree(t: Pick<TaskRow, 'id' | 'project' | 'worktree'> & { identity?: string | null; machine?: string | null }, restore: boolean): Promise<WorktreeCheck> {
+    if (!restore) return this.lookWorktree(t);
+    const cur = this.restoring.get(t.id);
+    if (cur) return cur.p;
+    const p = this.restoreWorktree(t).finally(() => this.restoring.delete(t.id));
+    this.restoring.set(t.id, { identity: t.identity ?? null, p });
+    return p;
+  }
+
+  /** Before a close, here only: is it there, and a linked worktree (after repairGitFile). On a node, close() refuses one itself. */
+  private async lookWorktree(t: Pick<TaskRow, 'project' | 'worktree'> & { machine?: string | null }): Promise<WorktreeCheck> {
+    const path = t.worktree!;
+    const { c } = this.checkoutOf(t);
+    if (t.machine && t.machine !== LOCAL) return { state: 'unknown', path };
+    if (!existsSync(path)) return { state: 'missing', path };
+    const ws = this.workspaces;
+    if (await ws.isLinkedWorktree(path) || (await ws.repairGitFile(path) && await ws.isLinkedWorktree(path))) return { state: 'ok', path };
+    return { state: 'not_worktree', path, error: `${path} is ${NOT_LINKED}${c ? ` of ${c.path}` : ''}` };
+  }
+
+  private async restoreWorktree(t: Pick<TaskRow, 'id' | 'project' | 'worktree'> & { identity?: string | null; machine?: string | null }): Promise<WorktreeCheck> {
+    const path = t.worktree!;
+    const local = !t.machine || t.machine === LOCAL;
+    const { ch, c } = this.checkoutOf(t);
+    // An unreadable charter may be a passing typo: no verdict now.
+    if (ch?.status === 'invalid') return { state: 'unknown', path };
+    // A path put on the task by hand, outside every charter checkout's worktree_dir, that is there: not hq's to judge.
+    if (!c && local && existsSync(path)) return { state: 'ok', path };
+    try {
+      // Not under a charter checkout's worktree_dir (a path put on the task by hand): <checkout>/<dir>/<task> is assumed, as always.
+      const r = await this.workspacesFor(t.machine).ensure(path, c?.path, ch ?? undefined);
+      if (!r) {
+        return { state: 'missing', path, error: `the worktree ${path} is gone, and so are its branch ${basename(path)} and refs/company/preserved/${basename(path)}` };
+      }
+      if (r === 'restored') {
+        this.store.emit('task.worktree_restored', t.identity ?? null, { id: t.id, path, machine: t.machine ?? LOCAL });
+        this.store.db.prepare('DELETE FROM meta WHERE key = ?').run(`worktree_missing.${t.id}`);
+        return { state: 'restored', path };
+      }
+      return { state: 'ok', path };
+    } catch (e) {
+      const error = (e as Error).message;
+      if (error.includes(NOT_LINKED)) return { state: 'not_worktree', path, error };
+      // Brought back and its worktree_setup failed (the tree went again, the branch stays): nothing to spawn in now.
+      if (/worktree_setup failed/.test(error) || (local && !existsSync(path))) return { state: 'not_restored', path, error, cause: e as Error };
+      return { state: 'unknown', path, error, cause: e as Error };
+    }
+  }
+
+  /**
+   * Every open task's worktree here, once an hour (task 1730): one that went missing comes back now, not when a message
+   * finds it gone, and one that is there is locked (HQ_LOCK) if it is not yet. One with nothing to bring it back from is
+   * told to the worktrees' owner, once per task. Tasks on a node are checked when a shift starts there (worktreeForSpawn).
+   */
+  async checkOpenWorktrees(): Promise<{ restored: number[]; missing: number[] }> {
+    const out = { restored: [] as number[], missing: [] as number[] };
+    const rows = this.store.db.prepare(`SELECT * FROM tasks WHERE state NOT IN ('done','closed') AND worktree IS NOT NULL AND (machine IS NULL OR machine = ?)`).all(LOCAL) as TaskRow[];
+    for (const t of rows) {
+      if (this.starting.has(t.id)) continue;
+      if (existsSync(t.worktree!) && !this.restoring.has(t.id)) {
+        // One from before the lock (task 1730) gets it here, not only on its next start.
+        if (this.workspaces.lockReason(t.worktree!) == null && await this.workspaces.isLinkedWorktree(t.worktree!)) {
+          await this.workspaces.lock(t.worktree!).catch(() => {});
+        }
+        continue;
+      }
+      const ok = await this.checkWorktree(t, true);
+      this.afterCheck(t, ok, true);
+      if (ok.state === 'restored') out.restored.push(t.id);
+      if (ok.state === 'missing') out.missing.push(t.id);
+    }
+    return out;
+  }
+
+  /** Who hears of the worktrees' failures: the area's owner in the engine's charter, else the manager. */
+  private worktreesOwner(): string {
+    return areaOwnerOf(this.cfg.companyDir, WORKTREES_DOC) ?? this.cfg.managerId;
   }
 
   /**
@@ -974,7 +1159,8 @@ export class Scheduler {
   private closeAttemptAt = new Map<number, number>();
   private closeWorktree(id: number): Promise<void> {
     const t = this.task(id);
-    if (!t?.worktree) return Promise.resolve();
+    // Only an ended task's (done or closed): an open task's worktree is never removed.
+    if (!t?.worktree || !ended(t.state)) return Promise.resolve();
     this.closeAttemptAt.set(id, this.store.now());
     const { ch, c } = this.checkoutOf(t);
     // An unreadable charter may be a passing typo: keep the path, retryCloses tries again later.
@@ -988,22 +1174,83 @@ export class Scheduler {
       // The worker may still be exiting: let its unit go first.
       const live = t.identity ? this.shifts.current(t.identity) : undefined;
       if (live && live.task_id === id) return;
-      const r: CloseResult = await this.workspacesFor(t.machine).close(t.worktree!, c.defaultBranch);
+      // Through worktreeOk: a directory that is not a linked worktree is never handed to `git worktree remove`.
+      const ok = await this.checkWorktree(t, false);
+      if (ok.state === 'not_worktree') return this.notLinked(t, ok.error!);
+      let r: CloseResult;
+      try {
+        r = await this.workspacesFor(t.machine).close(t.worktree!, c.defaultBranch);
+      } catch (e) {
+        // A node that is gone from the config, did not answer or timed out: a failed try like any, counted.
+        const error = (e as Error).message;
+        this.closeFailed(t, error);
+        this.store.emit('task.worktree_close_failed', t.identity, { id, path: t.worktree, machine: t.machine ?? LOCAL, error });
+        return;
+      }
+      if (r.error?.includes(NOT_LINKED)) return this.notLinked(t, r.error); // on a node: close() there refused it
       if (r.removed || r.error === 'missing') {
         this.store.db.prepare('UPDATE tasks SET worktree = NULL WHERE id = ? AND worktree = ?').run(id, t.worktree);
         this.closeAttemptAt.delete(id);
-      }
+        this.closeTriesReset(id);
+      } else this.closeFailed(t, r.error ?? 'not removed');
       this.store.emit(r.error && r.error !== 'missing' ? 'task.worktree_close_failed' : 'task.worktree_closed', t.identity, { id, ...r });
     })();
     this.store.bg(run, 'task.worktree.close');
     return run;
   }
 
-  /** Done tasks whose worktree is still there (a close failed, or hq restarted mid-close): try again every 10 min. */
+  /**
+   * A done task's directory that is not a linked worktree (577, 619 and 750: 856 failures in three loops): marked, and
+   * not tried again. The task lets go of the path (`task.worktree_not_linked` keeps it); here, leftovers-gc reports the
+   * directory (not_worktree). One on a node is told to the worktrees' owner, since nothing sweeps the node's.
+   */
+  private notLinked(t: TaskRow, error: string): void {
+    this.store.db.prepare('UPDATE tasks SET worktree = NULL WHERE id = ? AND worktree = ?').run(t.id, t.worktree);
+    this.closeAttemptAt.delete(t.id);
+    this.closeTriesReset(t.id);
+    this.store.emit('task.worktree_not_linked', t.identity, { id: t.id, path: t.worktree, machine: t.machine ?? LOCAL, error });
+    if (t.machine && t.machine !== LOCAL) {
+      this.mailbox.tell({ msg_id: `task-${t.id}-worktree-not-linked-${this.store.now()}`, from: 'hq', to: this.worktreesOwner(), kind: 'system', priority: 'next',
+        body: `משימה ${t.ref ?? `#${t.id}`} נסגרה, והתיקייה שלה ב-\`${t.machine}\`, \`${t.worktree}\`, אינה worktree מקושר של ה-checkout. hq לא מסיר אותה ולא ינסה שוב. צריך לבדוק אותה שם ולהסיר ביד.` });
+    }
+  }
+
+  private closeTriesReset(id: number): void {
+    this.store.db.prepare('DELETE FROM meta WHERE key = ?').run(CLOSE_META(id));
+  }
+
+  /** A close that failed: counted (CLOSE_TRIES), and at the last one the worktrees' owner hears once, with the error. */
+  private closeFailed(t: TaskRow, error: string): void {
+    const prev = JSON.parse(this.store.getMeta(CLOSE_META(t.id)) ?? '{"n":0}') as { n: number; path?: string };
+    const n = (prev.path && prev.path !== t.worktree ? 0 : prev.n) + 1; // another worktree than the one that failed: from 1
+    this.store.setMeta(CLOSE_META(t.id), JSON.stringify({ n, at: this.store.now(), path: t.worktree }));
+    if (n !== CLOSE_TRIES) return;
+    this.store.emit('task.worktree_close_gave_up', t.identity, { id: t.id, path: t.worktree, machine: t.machine ?? LOCAL, tries: n, error });
+    this.mailbox.tell({ msg_id: `task-${t.id}-worktree-close-gave-up-${this.store.now()}`, from: 'hq', to: this.worktreesOwner(), kind: 'system', priority: 'next',
+      body: `ה-worktree של משימה ${t.ref ?? `#${t.id}`} שנסגרה, \`${t.worktree}\`${t.machine && t.machine !== LOCAL ? ` ב-\`${t.machine}\`` : ''}, לא הוסר אחרי ${n} ניסיונות, ו-hq הפסיק לנסות. `
+        + `השגיאה האחרונה: ${error.slice(0, 300)}\nצריך לבדוק ולהסיר ביד (העבודה שלא קומטה נשמרת ב-\`refs/company/preserved/${basename(t.worktree!)}\` לפני הסרה).` });
+  }
+
+  /**
+   * Done tasks whose worktree is still there (a close failed, or hq restarted mid-close): tried again with a growing
+   * wait (closeBackoffMs), CLOSE_TRIES times in all, then left alone: the owner was told once, and no event is written
+   * every round. One that gave up here and is gone since lets go of its path.
+   */
   async retryCloses(): Promise<void> {
-    const rows = this.store.db.prepare(`SELECT id FROM tasks WHERE state = 'done' AND worktree IS NOT NULL`).all() as { id: number }[];
-    for (const { id } of rows) {
-      if (this.store.now() - (this.closeAttemptAt.get(id) ?? -Infinity) < 10 * 60_000) continue;
+    const rows = this.store.db.prepare(`SELECT id, worktree, machine FROM tasks WHERE state = 'done' AND worktree IS NOT NULL`).all() as { id: number; worktree: string; machine: string | null }[];
+    const now = this.store.now();
+    for (const { id, worktree, machine } of rows) {
+      if (now - (this.closeAttemptAt.get(id) ?? -Infinity) < 10 * 60_000) continue;
+      const st = JSON.parse(this.store.getMeta(CLOSE_META(id)) ?? '{"n":0}') as { n: number; at?: number; path?: string };
+      if (st.path && st.path !== worktree) st.n = 0; // another worktree than the one that failed
+      if (st.n >= CLOSE_TRIES) {
+        if ((!machine || machine === LOCAL) && !existsSync(worktree)) {
+          this.store.db.prepare('UPDATE tasks SET worktree = NULL WHERE id = ? AND worktree = ?').run(id, worktree);
+          this.closeTriesReset(id);
+        }
+        continue;
+      }
+      if (st.n && now - (st.at ?? 0) < closeBackoffMs(st.n)) continue;
       await this.closeWorktree(id).catch(() => {});
     }
   }
@@ -1557,6 +1804,11 @@ export class Scheduler {
     this.stoppedTasks();
     // Empty-slot measurement (metric.empty_slot) is night.ts: per interval, with its reason.
     await this.retryCloses();
+    if (now - Number(this.store.getMeta('open_worktrees_at') ?? 0) >= OPEN_CHECK_MS) {
+      this.store.setMeta('open_worktrees_at', String(now));
+      // In the background: a restore runs worktree_setup (minutes), and the sweep (fill) does not wait for it.
+      this.store.bg(this.checkOpenWorktrees(), 'scheduler.open_worktrees');
+    }
     this.onSweep?.();
     this.store.setMeta('last_sweep_at', String(now));
   }

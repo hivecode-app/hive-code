@@ -163,7 +163,7 @@ test('worktree_setup runs in the new worktree with COMPANY_CHECKOUT, also when a
     assert.equal(readlinkSync(join(w.path, 'server')), join(r.checkout, 'server'));
     assert.equal(readFileSync(join(w.path, '.setup'), 'utf8'), 'done\n', 'bash, not sh: [[ ]] works');
     rmSync(w.path, { recursive: true, force: true });
-    assert.equal(await ws.ensure(w.path, r.checkout, ch), true);
+    assert.equal(await ws.ensure(w.path, r.checkout, ch), 'restored');
     assert.equal(readlinkSync(join(w.path, 'server')), join(r.checkout, 'server'));
   } finally { r.cleanup(); }
 });
@@ -254,7 +254,7 @@ test('worktree_setup: a failure when a missing tree is brought back keeps the br
     assert.equal(existsSync(w.path), false, 'the half-set-up tree is gone');
     assert.equal(git(r.checkout, 'branch', '--list', 'company-t1').trim(), 'company-t1', 'the branch stays');
     rmSync(flag);
-    assert.equal(await ws.ensure(w.path, r.checkout, ch), true);
+    assert.equal(await ws.ensure(w.path, r.checkout, ch), 'restored');
     assert.equal(existsSync(join(w.path, '.setup')), true, 'the setup ran again');
 
     const { runSetup } = await import('../src/workspace.ts');

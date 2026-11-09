@@ -14,6 +14,7 @@ import type { Inbox } from './inbox.ts';
 import type { ShiftManager, ShiftRow } from './shifts.ts';
 import { getIdentity, isStandingWorker, projectLead } from './org.ts';
 import { toDTO, type AttachmentDTO, type Uploads } from './uploads.ts';
+import { WorktreeMissing } from './workspace.ts';
 
 /**
  * A message that is nothing but a thank-you or a receipt ("תודה.", "קיבלתי, תודה!"): it asks nothing, so it waits for the
@@ -482,6 +483,8 @@ export class Mailbox {
         await this.shifts.request(m.to_identity, { reason: 'message', ...(bound != null ? { taskId: bound } : {}) });
       } catch (e) {
         if (bound != null && this.taskDone(bound)) { this.failBound(m); return; }
+        // Its worktree is gone with nothing to bring it back from: no later wake will do better. It fails now, with that reason.
+        if (e instanceof WorktreeMissing) { this.fail({ ...m, error: (e as Error).message }); return; }
         this.store.db.prepare('UPDATE messages SET error = ? WHERE id = ?').run(`wake failed: ${(e as Error).message}`, id);
       }
     }

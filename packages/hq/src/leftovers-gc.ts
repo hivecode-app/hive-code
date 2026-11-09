@@ -17,7 +17,7 @@ import { createHash } from 'node:crypto';
 import { hostname } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { Hq } from './hq.ts';
-import { readCharter, runGit, type Charter, type Git, type Workspaces } from './workspace.ts';
+import { HQ_LOCK, readCharter, runGit, type Charter, type Git, type Workspaces } from './workspace.ts';
 
 export const AUTOMATION = 'leftovers-gc';
 /** A worktree nobody holds goes after this long with no change (its top dir, index, HEAD or reflog). */
@@ -134,6 +134,9 @@ export class LeftoversGc {
     const { db } = this.hq.store;
     const taskOf = db.prepare(`SELECT id, state, updated_at FROM tasks WHERE worktree = ? ORDER BY id DESC LIMIT 1`);
     const openTask = db.prepare(`SELECT 1 FROM tasks WHERE id = ? AND state != 'done'`);
+    const real = (p: string) => { try { return realpathSync(p); } catch { return resolve(p); } };
+    // Every open task's worktree, as the disk sees it (a stored path through a symlink is the same tree): never closed here.
+    const held = new Set((db.prepare(`SELECT worktree FROM tasks WHERE state NOT IN ('done','closed') AND worktree IS NOT NULL`).all() as { worktree: string }[]).map((r) => real(r.worktree)));
     const seen = new Set<string>();
     for (const ch of this.charters()) {
       for (const c of ch.checkouts) {
@@ -145,7 +148,6 @@ export class LeftoversGc {
           await this.git(c.path, ['worktree', 'prune']); // records of directories that are gone
           list = parseWorktreeList(await this.git(c.path, ['worktree', 'list', '--porcelain']));
         } catch (e) { res.skipped.push(`${c.path}: ${(e as Error).message.slice(0, 200)}`); continue; }
-        const real = (p: string) => { try { return realpathSync(p); } catch { return resolve(p); } };
         const mine = list.filter((w) => dirname(real(w.path)) === real(wtDir));
         const known = new Set(mine.map((w) => real(w.path)));
         for (const name of readdirSync(wtDir)) {
@@ -172,7 +174,9 @@ export class LeftoversGc {
           // task in a library repo, t990-* in lumo): kept while that task is open.
           const n = /(?:^|[-_])t(\d+)(?=$|[-_])/.exec(w.path.split('/').pop()!)?.[1];
           if (!t && n && openTask.get(Number(n))) continue;
-          if (w.locked) { res.problems.push({ kind: 'locked', path: w.path, detail: 'נעול (`git worktree lock`): לא מסירים' }); continue; }
+          if (held.has(real(w.path))) continue;
+          // hq's own lock (HQ_LOCK) on a tree no task holds: close() lifts it like any. One a person put stays.
+          if (w.locked && this.workspaces.lockReason(w.path) !== HQ_LOCK) { res.problems.push({ kind: 'locked', path: w.path, detail: 'נעול (`git worktree lock`): לא מסירים' }); continue; }
           if (!cwds || !quiet || cwds.some((d) => under(d, w.path))) continue;
           // A worker's own branch (tamar-x on tamar-x) is never deleted here, even with nothing beyond main: only company-*.
           const r = await this.workspaces.close(w.path, c.defaultBranch, !w.branch?.startsWith('company-'));

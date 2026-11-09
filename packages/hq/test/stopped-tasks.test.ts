@@ -5,6 +5,9 @@
 // `interrupted` while it worked (#521).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { makeEnv, until } from './helpers.ts';
 import { BUSY_REASON, STOPPED_NOTIFY_MS } from '../src/scheduler.ts';
 import { cachedMachinePsi, machinePsi, readCgroupPsi, resetPsiCache } from '../src/proc.ts';
@@ -150,6 +153,7 @@ test('task 1605: a stopped task that comes back within minutes is told of to nob
 
 test('#521: a task worker woken by a message on its interrupted task is running, out of the queue, and pressure-watch does not see it', async () => {
   const env = await makeEnv();
+  const wt = mkdtempSync(join(tmpdir(), 'w-t-'));
   try {
     const { hq } = env;
     const t = hq.scheduler.addTask({ title: 'טלגרם ב-dev', project: 'agent-company', priority: 0 });
@@ -157,8 +161,9 @@ test('#521: a task worker woken by a message on its interrupted task is running,
     const sid = `${ident}-1`;
     await until(() => hq.shifts.get(sid)?.state === 'live' && hq.scheduler.task(t.id)!.state === 'running', 3000, 'running');
     // It had a worktree (an interrupted task keeps it), and the server is busy: fill does not bring it back.
-    hq.store.db.prepare('UPDATE tasks SET worktree = ? WHERE id = ?').run('/w/t', t.id);
-    hq.store.db.prepare('UPDATE shifts SET cwd = ? WHERE id = ?').run('/w/t', sid);
+    // A directory that is there: a wake checks it first (worktreeOk), and one that is gone fails with worktree_missing.
+    hq.store.db.prepare('UPDATE tasks SET worktree = ? WHERE id = ?').run(wt, t.id);
+    hq.store.db.prepare('UPDATE shifts SET cwd = ? WHERE id = ?').run(wt, sid);
     hq.scheduler.memInfo = () => ({ totalMb: 24_031, availableMb: 8000, psiSome10: 50 });
     await hq.shifts.stop(sid, 'unresponsive');
     await until(() => hq.scheduler.task(t.id)!.state === 'interrupted', 3000, 'interrupted');
@@ -170,7 +175,7 @@ test('#521: a task worker woken by a message on its interrupted task is running,
     assert.equal(hq.shifts.current(ident)!.task_id, t.id, 'resumed on its task');
     await until(() => hq.scheduler.task(t.id)!.state === 'running', 3000, 'running, not interrupted');
     assert.ok(!hq.scheduler.queue().some((q) => q.id === t.id), 'out of the queue');
-  } finally { await env.cleanup(); }
+  } finally { await env.cleanup(); rmSync(wt, { recursive: true, force: true }); }
 });
 
 test('#521: an interrupted task whose shift is already live on it (the `live` missed, e.g. across an hq restart) is set running by the sweep', async () => {

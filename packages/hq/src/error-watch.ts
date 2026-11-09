@@ -6,8 +6,8 @@
 // MUTE_MS, never for good, and more than MUTE_WAKE while muted wakes it before that.
 // The signature is the problem, not who hit it (task 1725, 09/11): the type, the area (accounts, messages, servers…)
 // and the normalized message, never the worker or the message id. The same failure in five workers is one signature with
-// a count per worker. A problem in accounts or messages that comes up again goes to the area's owner too (owner_reviews in
-// the charter: accounts tamar, messages lior; another area the manager), with its
+// a count per worker. A problem in accounts, messages or worktrees that comes up again goes to the area's owner too (owner_reviews in
+// the charter: accounts tamar, messages lior, worktrees adi; another area the manager), with its
 // history and "זו הפעם ה-N". His own message that was not delivered is never muted, and goes to the manager every time.
 // The events read (store `events`, from a cursor): turn.error, message.undelivered, api.5xx, client.error (the app,
 // POST /api/client-errors) open from one; hq's internal failures (loop.error and the like) only from INTERNAL_MIN in
@@ -43,7 +43,7 @@ const EXAMPLES = 3;
 const SHOWN = new Set(['turn.error', 'message.undelivered', 'api.5xx', 'client.error']);
 /** hq's own failures: only from INTERNAL_MIN in a window. */
 const INTERNAL = new Set(['loop.error', 'shift.launch_failed', 'shift.restore_failed', 'scheduler.start_failed',
-  'watchdog.resurrect_failed', 'task.worktree_close_failed', 'push.failed']);
+  'watchdog.resurrect_failed', 'task.worktree_close_failed', 'task.worktree_missing', 'push.failed']);
 export const WATCHED = [...SHOWN, ...INTERNAL];
 
 /** Known and not a bug of ours: counted, never asked. */
@@ -61,13 +61,16 @@ export type Area = 'accounts' | 'messages' | 'servers' | 'shifts' | 'worktrees' 
 export const AREAS: Record<Area, string> = { accounts: 'חשבונות', messages: 'הודעות', servers: 'שרתים', shifts: 'משמרות',
   worktrees: 'worktrees', app: 'אפליקציה', hq: 'hq', push: 'התראות' };
 /** A problem here that comes back goes to the area's owner, with its history. */
-export const RISING: ReadonlySet<Area> = new Set(['accounts', 'messages']);
+export const RISING: ReadonlySet<Area> = new Set(['accounts', 'messages', 'worktrees']);
 /** The area of an owner in the charter's `owner_reviews` (task 1724), by its invariants page. An area without one: the manager. */
-export const OWNER_DOCS: Partial<Record<string, Area>> = { 'docs/invariants/accounts.md': 'accounts', 'docs/invariants/delivery.md': 'messages' };
+export const OWNER_DOCS: Partial<Record<string, Area>> = { 'docs/invariants/accounts.md': 'accounts', 'docs/invariants/delivery.md': 'messages',
+  'docs/invariants/worktrees.md': 'worktrees' };
 const ACCOUNTS_RE = /hit your (?:[a-z]+ )?limit|usage limit|limit reached|rate.?limit|quota|credit balance|oauth|authenticat|subscription access|\b401\b|unauthori[sz]ed/i;
 const SERVERS_RE = /\bssh\b|timed out|connection refused|host socket|ECONNREFUSED|EHOSTUNREACH|ETIMEDOUT|disk is full|no space left/i;
 
 export function area(c: Pick<Caught, 'type' | 'message'>): Area {
+  // A message that failed because its worker's worktree is gone is a worktrees problem, not a delivery one (task 1730).
+  if (/\bworktree_missing\b/.test(c.message)) return 'worktrees';
   switch (c.type) {
     case 'client.error': return 'app';
     case 'api.5xx': return 'hq';
@@ -363,7 +366,7 @@ export class ErrorWatch {
     return o?.reviewer ?? this.hq.cfg.managerId;
   }
 
-  /** It came back in accounts or messages, or an account's limit hit while another had room: to the area's owner, with
+  /** It came back in accounts, messages or worktrees, or an account's limit hit while another had room: to the area's owner, with
    *  the count and the history, and "זו הפעם ה-N". */
   private toOwner(r: SigRow): void {
     const tz = this.hq.timeZone();

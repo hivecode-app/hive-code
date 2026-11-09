@@ -91,6 +91,9 @@ test('nodes: a task worker\'s task goes to the node, its worktree is made and cl
 
     // Woken again after a rest: the same machine and worktree.
     await hq.shifts.stop(sid, 'rest');
+    // Its worktree there is looked at first, in the background (worktreeOk, task 1730): the wake waits for that look.
+    await assert.rejects(hq.shifts.request(`proj-t${t.id}`, { reason: 'message' }), /being brought back/);
+    await until(() => !hq.scheduler.restoringFor(`proj-t${t.id}`), 8000, 'looked at on the node');
     await hq.shifts.request(`proj-t${t.id}`, { reason: 'message' });
     assert.equal(launcher.launches.at(-1)!.machine, 'n2');
 

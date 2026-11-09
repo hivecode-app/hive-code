@@ -78,7 +78,8 @@ test('Workspaces: create from origin/main, preserve dirty work on close, remove 
     // ensure() brings a hand-removed worktree back on its branch.
     const w3 = await ws.create(ch, c, 'company-t3');
     rmSync(w3.path, { recursive: true, force: true });
-    assert.equal(await ws.ensure(w3.path), true);
+    assert.equal(await ws.ensure(w3.path), 'restored');
+    assert.equal(await ws.ensure(w3.path), true, 'there now: nothing to bring back');
     assert.equal((await ws.inspect(w3.path)).branch, 'company-t3');
 
     assert.throws(() => new Workspaces(undefined, 'elsewhere').checkout(ch), /runs on/);

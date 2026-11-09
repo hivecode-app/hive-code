@@ -322,6 +322,8 @@ test('the same problem in five workers is one signature with a count per worker;
   assert.equal(normalize('המסך נתקע בטעינה יותר מ-15 שניות'), normalize('המסך נתקע בטעינה יותר מ-\u206040 שניות'));
   assert.equal(area({ type: 'turn.error', message: 'Your organization has disabled Claude subscription access for Claude Code' }), 'accounts');
   assert.equal(area({ type: 'message.undelivered', message: 'לא נמסרה בזמן' }), 'messages');
+  assert.equal(area({ type: 'message.undelivered', message: 'worktree_missing: the worktree /x is gone' }), 'worktrees');
+  assert.equal(area({ type: 'task.worktree_missing', message: 'worktree_missing: the worktree /x is gone' }), 'worktrees');
   assert.equal(area({ type: 'shift.launch_failed', message: 'laptop: ssh: connect to host 1.2.3.4 port 22: Connection timed out' }), 'servers');
   assert.equal(area({ type: 'task.worktree_close_failed', message: 'not a linked worktree: refusing to reset, clean or remove it' }), 'worktrees');
   assert.equal(area({ type: 'client.error', message: 'x' }), 'app');
@@ -404,6 +406,7 @@ status: active
 owner_reviews:
   - {reviewer: tamar, area: accounts and quota, doc: docs/invariants/accounts.md, paths: [packages/hq/src/accounts.ts]}
   - {reviewer: lior, area: message delivery, doc: docs/invariants/delivery.md, paths: [packages/hq/src/mailbox.ts]}
+  - {reviewer: adi, area: worktrees, doc: docs/invariants/worktrees.md, paths: [packages/hq/src/workspace.ts]}
 ---
 `;
 
@@ -414,6 +417,7 @@ test('the area\'s owner is the one in the charter\'s owner_reviews: accounts to 
     const w = e.hq.errorWatch;
     assert.equal(w.areaOwner('accounts'), 'tamar');
     assert.equal(w.areaOwner('messages'), 'lior');
+    assert.equal(w.areaOwner('worktrees'), 'adi');
     assert.equal(w.areaOwner('servers'), e.hq.cfg.managerId);
 
     limit(e, 'dana');

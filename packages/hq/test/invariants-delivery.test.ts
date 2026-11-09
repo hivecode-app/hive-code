@@ -29,7 +29,7 @@ const eventsOf = (env: TestEnv, type: string, id: string) => env.hq.store.events
 const undeliveredEvents = (env: TestEnv, id: string) => eventsOf(env, 'message.undelivered', id);
 
 test('owner message to a worker not done is delivered or visibly failed with a reason', async () => {
-  type Case = { name: string; to: string; setup?: (env: TestEnv) => Promise<void> | void };
+  type Case = { name: string; to: string; setup?: (env: TestEnv) => Promise<void> | void; expect?: RegExp };
   const cases: Case[] = [
     { name: 'live worker', to: 'eli', setup: async (env) => {
       env.hq.mailbox.tell({ msg_id: 'warm', from: 'hq', to: 'eli', kind: 'system', body: 'שלום' });
@@ -49,6 +49,14 @@ test('owner message to a worker not done is delivered or visibly failed with a r
         return r;
       };
     } },
+    // Task 1730: the same, caught before the spawn. Its worktree is gone and nothing to bring it back from: worktree_missing.
+    { name: 'worktree gone with nothing to restore', to: 'wt-gone', expect: /^worktree_missing: /, setup: (env) => {
+      const { hq } = env;
+      const t = hq.scheduler.addTask({ title: 'נחה', project: 'agent-company', worktree: '/nonexistent/.worktrees/company-t972', state: 'resting' });
+      hq.store.db.prepare(`INSERT INTO identities (id, name, team_kind, project, reports_to, lifecycle, source, updated_at)
+        VALUES ('wt-gone', 'גיא', 'task', 'agent-company', 'eli', 'ephemeral', 'runtime', 0)`).run();
+      hq.store.db.prepare('UPDATE tasks SET identity = ?, started_at = 1 WHERE id = ?').run('wt-gone', t.id);
+    } },
   ];
   for (const c of cases) {
     const env = await makeEnv();
@@ -65,6 +73,7 @@ test('owner message to a worker not done is delivered or visibly failed with a r
       }
       await settle(100);
       const m = hq.mailbox.get(id)!;
+      if (c.expect) assert.match(m.error ?? '', c.expect, `${c.name}: ${m.state}`);
       if (['delivered', 'seen', 'handled'].includes(m.state)) continue;
       assert.equal(m.state, 'failed', `${c.name}: neither delivered nor failed (${m.state})`);
       assert.ok(m.error?.trim(), `${c.name}: failed with no reason in messages.error`);

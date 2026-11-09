@@ -496,7 +496,7 @@ export class RemoteWorkspaces {
     return stale.length ? { ...w, stale } : w;
   }
 
-  ensure(path: string, checkout?: string, ch?: Charter): Promise<boolean> {
+  ensure(path: string, checkout?: string, ch?: Charter): Promise<boolean | 'restored'> {
     return this.op({ op: 'ensure', path, checkout: checkout ?? null, project: ch?.project ?? null });
   }
 

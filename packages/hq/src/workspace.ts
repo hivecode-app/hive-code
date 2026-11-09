@@ -219,6 +219,35 @@ export const runSetup: Setup = (cwd, command, checkout, timeoutMs = 15 * 60_000)
   });
 });
 
+/**
+ * The reason a task's worktree can't be used (worktreeOk, task 1730): its directory is gone and so are its branch and its
+ * refs/company/preserved/<task>, or it is there and is not a linked worktree of the checkout. A shift is never spawned
+ * there (claude would die on "spawn ENOENT"), and the message that woke it fails at once with this reason.
+ */
+export const WORKTREE_MISSING = 'worktree_missing';
+export class WorktreeMissing extends Error {
+  override name = 'WorktreeMissing';
+  constructor(why: string) { super(`${WORKTREE_MISSING}: ${why}`); }
+}
+
+/**
+ * The reason on hq's `git worktree lock` of a task's worktree (task 1730). On 29/10 and 08/11 workers cleaning a disk
+ * removed four open tasks' worktrees by hand (`git worktree remove`, then `prune`): a locked one refuses both. Only
+ * close() lifts it, and only this lock of hq's, never one a person put.
+ */
+export const HQ_LOCK = 'company task: hq removes it when the task is done';
+
+/** The start of close()'s and ensure()'s refusal of a directory that is not a linked worktree. */
+export const NOT_LINKED = 'not a linked worktree';
+
+/** The worktrees area's invariants page: its owner_reviews entry in the engine's charter names who hears of its failures. */
+export const WORKTREES_DOC = 'docs/invariants/worktrees.md';
+
+/** The reviewer of the area whose invariants page is `doc`, in the engine's charter (agent-company); null = none there. */
+export function areaOwnerOf(companyDir: string, doc: string): string | null {
+  return readCharter(companyDir, 'agent-company')?.ownerReviews.find((o) => o.doc === doc)?.reviewer ?? null;
+}
+
 /** The start of BaseFetchFailed's message: a node's workspace-cli sends only the message back (RemoteWorkspaces.op). */
 export const FETCH_FAILED = 'base fetch failed:';
 
@@ -323,6 +352,7 @@ export class Workspaces {
       if (!taken) {
         await this.git(c.path, ['worktree', 'add', '--quiet', '-b', branch, path, base]);
         await this.runSetup(ch, c, path, false);
+        await this.lock(path);
         return { path, branch, checkout: c.path, base };
       }
       if (i >= 5) throw new Error(`no free worktree name for ${task} in ${c.path}`);
@@ -378,26 +408,54 @@ export class Workspaces {
   }
 
   /**
-   * A worktree that went missing (removed by hand) comes back on its branch, if the branch is still there.
+   * A worktree that went missing (removed by hand, 09/11: lumo-t972 and three more) comes back on its branch, if the
+   * branch is still there, else as that branch again from refs/company/preserved/<task> (a close that kept the work).
    * `checkout` is the repository it belongs to (from the charter); without it, <checkout>/<dir>/<task> is assumed.
    * With the charter, a worktree brought back gets its commands.worktree_setup again; if that fails, the
    * tree goes again (the branch stays) and it throws, so a later try runs the setup again.
+   * A directory that is there and is not a linked worktree throws (NOT_LINKED): nothing is spawned or added there.
+   * 'restored' when it was brought back now (a node before task 1730 says true for that too).
    */
-  async ensure(path: string, checkout?: string, ch?: Charter): Promise<boolean> {
+  async ensure(path: string, checkout?: string, ch?: Charter): Promise<boolean | 'restored'> {
     if (existsSync(path)) {
-      if (!(await this.isLinkedWorktree(path))) throw new Error(`${path} is not a linked worktree (a main checkout?)`);
+      if (!(await this.isLinkedWorktree(path))) throw new Error(`${path} is ${NOT_LINKED} (a main checkout?)`);
+      await this.lock(path); // one from before the lock gets it on its next start
       return true;
     }
     const repo = checkout ?? dirname(dirname(path));
     if (!existsSync(join(repo, '.git'))) return false;
     const branch = path.split('/').pop()!;
-    const has = await this.git(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).then(() => true, () => false);
-    if (!has) return false;
+    const has = (ref: string) => this.git(repo, ['rev-parse', '--verify', '--quiet', ref]).then(() => true, () => false);
+    const fromBranch = await has(`refs/heads/${branch}`);
+    if (!fromBranch && !(await has(`refs/company/preserved/${branch}`))) return false;
+    // Its directory went with `rm -rf`, and hq's lock kept git's record of it: the record goes, then it comes back.
+    await this.git(repo, ['worktree', 'unlock', path]).catch(() => {});
     await this.git(repo, ['worktree', 'prune']);
-    await this.git(repo, ['worktree', 'add', '--quiet', path, branch]);
+    await this.git(repo, ['worktree', 'add', '--quiet', ...(fromBranch ? [path, branch] : ['-b', branch, path, `refs/company/preserved/${branch}`])]);
     const c = ch?.checkouts.find((x) => x.path === repo);
     if (ch && c) await this.runSetup(ch, c, path, true);
-    return true;
+    await this.lock(path);
+    return 'restored';
+  }
+
+  /** git's admin dir of a linked worktree (from its `.git` file), or null. */
+  private adminDir(path: string): string | null {
+    try {
+      const m = /^gitdir: (.+)$/m.exec(readFileSync(join(path, '.git'), 'utf8'));
+      return m ? resolve(path, m[1]!.trim()) : null;
+    } catch { return null; }
+  }
+
+  /** The reason of a worktree's lock: null = not locked. */
+  lockReason(path: string): string | null {
+    const admin = this.adminDir(path);
+    try { return admin ? readFileSync(join(admin, 'locked'), 'utf8').trim() : null; } catch { return null; }
+  }
+
+  /** hq's lock on a task's worktree (HQ_LOCK). Already locked (by hq or a person): left as it is. */
+  async lock(path: string): Promise<void> {
+    if (this.lockReason(path) != null) return;
+    await this.git(path, ['worktree', 'lock', '--reason', HQ_LOCK, path]);
   }
 
   /**
@@ -415,7 +473,7 @@ export class Workspaces {
     const out: CloseResult = { path, preserved: null, removed: false, branchDeleted: false, ignored: [] };
     if (!existsSync(path)) return { ...out, error: 'missing' };
     if (repaired || await this.repairGitFile(path)) out.repaired = true;
-    if (!(await this.isLinkedWorktree(path))) return { ...out, error: 'not a linked worktree: refusing to reset, clean or remove it' };
+    if (!(await this.isLinkedWorktree(path))) return { ...out, error: `${NOT_LINKED}: refusing to reset, clean or remove it` };
     const task = path.split('/').pop()!;
     const ref = `refs/company/preserved/${task}`;
     try {
@@ -462,6 +520,8 @@ export class Workspaces {
       }
       // A ref left by an earlier close that was cut off holds work too: callers (a node's close) fetch it.
       if (old) out.preserved = ref;
+      // hq's own lock goes (HQ_LOCK); one a person put stays, and the remove below refuses it.
+      if (this.lockReason(path) === HQ_LOCK) await this.git(repo, ['worktree', 'unlock', path]);
       await this.git(repo, ['worktree', 'remove', path]);
       out.removed = true;
       // The worktree dir itself (e.g. .worktrees/) goes too when this was its last worktree.

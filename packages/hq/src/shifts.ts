@@ -15,7 +15,7 @@ import { getIdentity, isStandingWorker, type IdentityRow } from './org.ts';
 import { buildSystemPrompt, writeSystemPrompt } from './system-prompt.ts';
 import { createdPrFrom, createsPr, recordTaskPr } from './task-prs.ts';
 import { prMergedFrom, recordPrMerged } from './merged.ts';
-import { noWorkers, readCharter, Workspaces } from './workspace.ts';
+import { noWorkers, readCharter, Workspaces, WorktreeMissing } from './workspace.ts';
 import { contextTokens, restRotationDue } from './rotation.ts';
 import { codexOf } from './codex-quota.ts';
 
@@ -298,6 +298,11 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       return cur;
     }
     if (cur && opts.forceNew && opts.spareTurn && this.midTurn(cur)) throw new ShiftBusyError(`${identity} is in the middle of a turn`);
+    // A worktree that is lost does not cost the running shift: the check comes before the stop.
+    if (cur && opts.forceNew && !opts.cwd) {
+      const pre = this.taskCwd(opts.taskId ?? null, identity);
+      if (pre) await this.checkTaskCwd(pre);
+    }
     if (cur && opts.forceNew) await this.stopUnlocked(cur.id, opts.reason);
     // Checked under the identity's lock: a request queued before close_team/status done never launches a closed task.
     if (opts.reason !== 'manual' && this.taskClosed(identity, opts.taskId)) throw new Error(`task of ${identity} is done: not starting a shift for it`);
@@ -318,6 +323,9 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     const remoteConversation = !!this.cfg.codexLean && taskMachine !== LOCAL;
     const machine = remoteConversation ? LOCAL : taskMachine;
     if (remoteConversation) cwd = this.cfg.defaultCwd; // Never silently edit another machine's worktree here.
+    // An open task's worktree, through worktreeOk before anything is spawned in it (task 1730). The scheduler's start passes
+    // a cwd it has just checked (prepareWorktree).
+    if (!opts.cwd && !remoteConversation) await this.checkTaskCwd(cwd);
     // The session lives where it ran (Claude Code keeps sessions per cwd, per machine): elsewhere, a new shift. Rows
     // from before v7 have no cwd and resume as before (on hq-host defaultCwd is the agent-company checkout itself).
     const moved = (!!last?.cwd && last.cwd !== cwd) || (!!last && (last.machine ?? LOCAL) !== machine);
@@ -870,6 +878,23 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       ...messages.reverse().map((m) => `${new Date(m.created_at).toISOString()} ${m.from_identity} → ${m.to_identity}: ${m.body.slice(0, 1500)}`),
     ].join('\n');
     writeFileSync(join(shiftDir(this.paths, shiftId), 'codex-continuity.txt'), text.slice(0, 32000), { mode: 0o600 });
+  }
+
+  /** The scheduler's worktreeForSpawn (set by hq): a task's worktree is checked, and brought back, before a shift spawns in it. */
+  worktreeOk: ((taskId: number) => Promise<{ state: string; error?: string }>) | null = null;
+
+  /**
+   * cwd is an open task's worktree: gone with nothing to bring it back from (or not a worktree, or its setup failed on
+   * the way back), the wake fails with worktree_missing, not "spawn claude ENOENT". Being brought back in the background:
+   * not now (ShiftBusyError), its messages wait and are delivered again when it is done.
+   */
+  private async checkTaskCwd(cwd: string): Promise<void> {
+    if (!this.worktreeOk) return;
+    const held = this.store.db.prepare(`SELECT id FROM tasks WHERE worktree = ? AND state NOT IN ('done','closed') ORDER BY id DESC LIMIT 1`).get(cwd) as { id: number } | undefined;
+    if (!held) return;
+    const ok = await this.worktreeOk(held.id);
+    if (['missing', 'not_worktree', 'not_restored'].includes(ok.state)) throw new WorktreeMissing(ok.error ?? cwd);
+    if (ok.state === 'restoring') throw new ShiftBusyError(`the worktree ${cwd} is being brought back`);
   }
 
   /** B.7: which account a run goes to (set by hq's AccountManager); it returning null stops a Claude launch (#398). */
