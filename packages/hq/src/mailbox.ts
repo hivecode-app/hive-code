@@ -537,6 +537,20 @@ export class Mailbox {
     return true;
   }
 
+  /**
+   * Invariant 7: a message for the record does not wait forever. It wakes no one, so a worker that rests for days never
+   * gets it, and when it does, it is old news it would act on. After `fyiExpireMs` it is closed `failed` with why, in
+   * the log and on the message, quietly: it asked nothing of anyone, so its sender is not told (as with a closed task).
+   */
+  private expireFyi(): void {
+    const cut = this.store.now() - this.cfg.timers.fyiExpireMs;
+    // Not one already on its way (sent, its ack awaited): if taken, it was read, and failing it would be a false record.
+    const old = this.store.db.prepare(`SELECT id FROM messages WHERE state = 'queued' AND fyi = 1 AND last_attempt_at IS NULL AND created_at <= ?`)
+      .pluck().all(cut) as string[];
+    const hours = Math.max(1, Math.round(this.cfg.timers.fyiExpireMs / 3_600_000));
+    for (const id of old) this.setState(id, 'failed', { error: `לידיעה בלבד, ולא נמסרה תוך ${hours} שעות: ישנה מכדי למסור` });
+  }
+
   /** What waited for the record goes in now, behind a turn that began. */
   private async flushFyi(identity: string): Promise<void> {
     const rows = this.store.db.prepare(`SELECT id FROM messages WHERE to_identity = ? AND state = 'queued' AND fyi = 1 ORDER BY created_at, rowid`)
@@ -842,6 +856,7 @@ export class Mailbox {
 
   /** B.4 visible failures: 60s → retry with resurrection; another 60s → failed, in both inboxes. */
   async sweep(): Promise<void> {
+    this.expireFyi();
     if (this.cfg.codexLean) {
       // No stale-message resurrection storms while other identities wait for the single active turn.
       if (this.leanMessage) {

@@ -457,7 +457,7 @@ test('a message is shown to the worker once, not in prime and again on stdin', a
   } finally { await env.cleanup(); }
 });
 
-test('an fyi message does not wake its worker and does not wait forever', { skip: 'דוח 1716, נספח מסירה' }, async () => {
+test('an fyi message does not wake its worker and does not wait forever', async () => {
   const env = await makeEnv();
   try {
     const { hq, launcher, clock } = env;
@@ -471,7 +471,22 @@ test('an fyi message does not wake its worker and does not wait forever', { skip
       }
     }
     await settle();
-    for (const id of ids) assert.notEqual(hq.mailbox.get(id)!.state, 'queued', `${id} still waits after a week`);
+    assert.equal(launcher.launches.length, 0, 'an fyi woke someone');
+    for (const id of ids) {
+      const m = hq.mailbox.get(id)!;
+      assert.notEqual(m.state, 'queued', `${id} still waits after a week`);
+      assert.equal(m.state, 'failed');
+      assert.match(m.error ?? '', /ישנה מכדי למסור/, `${id}: closed with no reason`);
+    }
+    // Quietly: it asked nothing, so nothing goes back to its sender.
+    assert.equal(hq.store.db.prepare(`SELECT COUNT(*) FROM messages WHERE to_identity = 'eli'`).pluck().get(), 0);
+    assert.equal(hq.store.db.prepare(`SELECT COUNT(*) FROM inbox WHERE kind = 'delivery_failure'`).pluck().get(), 0);
+    assert.equal(hq.store.db.prepare(`SELECT COUNT(*) FROM events WHERE type = 'message.undelivered'`).pluck().get(), 0);
+    // One younger than a day still waits for its next turn.
+    hq.mailbox.tell({ msg_id: 'fyi-new', from: 'eli', to: 'amit', body: 'עוד עדכון', fyi: true });
+    clock.advance(hq.cfg.timers.fyiExpireMs - 3600_000);
+    await hq.mailbox.sweep();
+    assert.equal(hq.mailbox.get('fyi-new')!.state, 'queued');
   } finally { await env.cleanup(); }
 });
 

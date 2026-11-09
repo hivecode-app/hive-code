@@ -50,6 +50,7 @@ export interface HqConfig {
   timers: {
     retryGraceMs: number;        // #237: an empty zero-token error result waits this long for a new `init` of the same shift (the CLI's own retry)
     deliveryTimeoutMs: number;   // B.4: 60s without `delivered` → retry with resurrection → visible failure
+    fyiExpireMs: number;         // a message for the record still waiting after this is closed `failed` with why (invariant 7): 24h
     watchdogMs: number;          // B.5: 15s
     schedulerMs: number;         // B.16: sweep every minute (also runs on slot-free)
     stuckAfterMs: number;        // B.5: 10 min without an event during a turn
@@ -231,6 +232,7 @@ export function loadConfig(overrides: Partial<HqConfig> = {}): HqConfig {
     timers: {
       retryGraceMs: 8_000,
       deliveryTimeoutMs: 60_000,
+      fyiExpireMs: 24 * 60 * 60_000,
       watchdogMs: 15_000,
       schedulerMs: 60_000,
       stuckAfterMs: 10 * 60_000,
