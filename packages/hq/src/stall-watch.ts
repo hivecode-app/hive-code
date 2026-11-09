@@ -12,6 +12,7 @@ import { OWNER, loadNames } from '@company/shared';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Hq } from './hq.ts';
+import { hasPendingMail } from './mailbox.ts';
 import { projectLead } from './org.ts';
 import { hhmm } from './timezone.ts';
 import { readCharter } from './workspace.ts';
@@ -115,8 +116,7 @@ export class StallWatch {
     if (!ids.length) return false;
     const inIds = `(${ids.map(() => '?').join(',')})`;
     if (this.db.prepare(`SELECT 1 FROM shifts WHERE identity IN ${inIds} AND (state = 'starting' OR (state = 'live' AND in_turn = 1)) LIMIT 1`).get(...ids)) return true;
-    return !!this.db.prepare(`SELECT 1 FROM messages WHERE to_identity IN ${inIds} AND state IN ('queued','delivered')
-      AND NOT (state = 'queued' AND fyi = 1) LIMIT 1`).get(...ids);
+    return hasPendingMail(this.db, ids);
   }
 
   /** The last news the project got: his answer or message to one of it, or a task of it starting or ending. */

@@ -112,6 +112,34 @@ export function tokenless(ev: { text?: string; usage?: unknown }): boolean {
   return !(Number(u.input_tokens) > 0) && !(Number(u.output_tokens) > 0);
 }
 
+/**
+ * The one definition of "mail waiting for a worker": every check that asks
+ * whether an identity has work in its mailbox (scheduler, watchdog, rotation, stall-watch) uses it.
+ * - `queued` and not `fyi`: on its way. A message for the record waits for its next turn and keeps no one up.
+ * - `delivered`: only to its current live shift, and only while that shift has not moved on since it took it in. A shift
+ *   that ends puts back what it never started (requeueUndelivered), so one it went past is not lost: if it rests, the
+ *   message waits again (#260: an idle worker whose ack was lost no longer stays up for good).
+ * - `delivered` and held by the CLI for a resume (`held_by_cli`): it waits for the next run of its shift, while that
+ *   shift is down. Once it is up again the CLI has it back, and the rule of the live shift above holds (an echo lost on
+ *   the resume keeps no one up for good either).
+ * `to` is a SQL expression for the identity (a column such as `s.identity`, or `?`). `exceptRotate` leaves out hq's own
+ * ask for a handoff (rotation.ts), which must not hold off the rotation it asks for.
+ */
+export function pendingFor(to: string, opts: { exceptRotate?: boolean } = {}): string {
+  return `EXISTS (SELECT 1 FROM messages m WHERE m.to_identity = ${to} AND ((m.state = 'queued' AND m.fyi = 0)
+    OR (m.state = 'delivered' AND m.held_by_cli != 0
+      AND NOT EXISTS (SELECT 1 FROM shifts hs WHERE hs.id = m.shift_id AND hs.state IN ('starting','live')))
+    OR (m.state = 'delivered' AND EXISTS (SELECT 1 FROM shifts ps WHERE ps.id = m.shift_id AND ps.identity = m.to_identity
+      AND ps.state IN ('starting','live') AND m.delivered_at >= COALESCE(ps.last_event_at, ps.started_at))))${
+    opts.exceptRotate ? `\n    AND NOT (m.from_identity = 'hq' AND m.id LIKE 'rotate-%')` : ''})`;
+}
+
+/** pendingFor for one identity or several: does any of them have mail waiting. */
+export function hasPendingMail(db: Store['db'], ids: string | string[], opts: { exceptRotate?: boolean } = {}): boolean {
+  const q = db.prepare(`SELECT ${pendingFor('?', opts)} p`);
+  return (typeof ids === 'string' ? [ids] : ids).some((id) => (q.get(id) as { p: number }).p === 1);
+}
+
 export class Mailbox {
   deliveryPaused = false;
   private leanDispatch: Promise<void> = Promise.resolve();

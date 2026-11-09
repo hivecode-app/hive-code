@@ -2,7 +2,7 @@
 // property over cases, not one incident. A skipped test is a rule the code breaks today: it passes once that is fixed.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { join } from 'node:path';
 import { makeEnv as makeEnvAny, ORG_YAML, until, type TestEnv } from './helpers.ts';
@@ -85,7 +85,7 @@ test('owner message to a worker not done is delivered or visibly failed with a r
   }
 });
 
-test('every pending-mail check agrees on the same messages', { skip: '#261' }, async () => {
+test('every pending-mail check agrees on the same messages', async () => {
   const env = await makeEnv();
   try {
     const { hq, clock } = env;
@@ -105,28 +105,36 @@ test('every pending-mail check agrees on the same messages', { skip: '#261' }, a
     const watchdog = hq.watchdog as unknown as { hasPending(id: string): boolean };
     const rotator = hq.rotator as unknown as { hasPending(id: string): boolean };
 
-    type Msg = { state: string; fyi?: number; shift?: string | null; deliveredAt?: number };
-    const cases: { name: string; who: 'eli' | 'amit'; m: Msg }[] = [];
+    type Msg = { state: string; fyi?: number; shift?: string | null; deliveredAt?: number; held?: number; from?: string; id?: string };
+    // pending: what the one definition says. `delivered` counts only while its own shift is up and has not moved past it.
+    const cases: { name: string; who: 'eli' | 'amit'; m: Msg; pending: boolean; rotation?: boolean }[] = [];
     for (const who of ['eli', 'amit'] as const) {
       const cur = who === 'eli' ? 'eli-2' : null;
       cases.push(
-        { name: 'queued', who, m: { state: 'queued' } },
-        { name: 'queued fyi', who, m: { state: 'queued', fyi: 1 } },
-        { name: 'delivered by an ended shift', who, m: { state: 'delivered', shift: `${who}-1`, deliveredAt: t0 - 8500 } },
-        { name: 'seen', who, m: { state: 'seen', shift: cur ?? `${who}-1`, deliveredAt: t0 - 8500 } },
-        { name: 'handled', who, m: { state: 'handled' } },
-        { name: 'failed', who, m: { state: 'failed' } },
+        { name: 'queued', who, m: { state: 'queued' }, pending: true },
+        { name: 'queued fyi', who, m: { state: 'queued', fyi: 1 }, pending: false },
+        { name: 'delivered by an ended shift', who, m: { state: 'delivered', shift: `${who}-1`, deliveredAt: t0 - 8500 }, pending: false },
+        { name: 'held by the CLI of an ended shift', who, m: { state: 'delivered', shift: `${who}-1`, deliveredAt: t0 - 8500, held: 1 }, pending: true },
+        { name: 'taken as held, its exit unknown', who, m: { state: 'delivered', shift: `${who}-1`, deliveredAt: t0 - 8500, held: 2 }, pending: true },
+        { name: 'seen', who, m: { state: 'seen', shift: cur ?? `${who}-1`, deliveredAt: t0 - 8500 }, pending: false },
+        { name: 'handled', who, m: { state: 'handled' }, pending: false },
+        { name: 'failed', who, m: { state: 'failed' }, pending: false },
       );
       if (cur) {
-        cases.push({ name: 'delivered to the live shift, unread', who, m: { state: 'delivered', shift: cur, deliveredAt: t0 - 2000 } },
-          { name: 'delivered to the live shift before its last event', who, m: { state: 'delivered', shift: cur, deliveredAt: t0 - 5000 } });
+        cases.push({ name: 'delivered to the live shift, unread', who, m: { state: 'delivered', shift: cur, deliveredAt: t0 - 2000 }, pending: true },
+          { name: 'delivered to the live shift before its last event', who, m: { state: 'delivered', shift: cur, deliveredAt: t0 - 5000 }, pending: false },
+          // Held for a resume, and the shift is up again: the CLI has it back, and the live shift's rule holds.
+          { name: 'held, its shift live again, unread', who, m: { state: 'delivered', shift: cur, deliveredAt: t0 - 2000, held: 1 }, pending: true },
+          { name: 'held, its shift live again, past its last event', who, m: { state: 'delivered', shift: cur, deliveredAt: t0 - 5000, held: 1 }, pending: false });
       }
+      // hq's own ask for a handoff is mail to everyone but the rotation it asks for.
+      cases.push({ name: 'the ask for a handoff', who, m: { state: 'queued', from: 'hq', id: 'rotate-x-1' }, pending: true, rotation: false });
     }
     const wrong: string[] = [];
     for (const c of cases) {
       db.prepare('DELETE FROM messages').run();
-      db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, fyi, shift_id, delivered_at, created_at)
-        VALUES ('p-1', 'yoav', ?, 'בדיקה', ?, ?, ?, ?, ?)`).run(c.who, c.m.state, c.m.fyi ?? 0, c.m.shift ?? null, c.m.deliveredAt ?? null, t0 - 8600);
+      db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, fyi, shift_id, delivered_at, held_by_cli, created_at)
+        VALUES (?, ?, ?, 'בדיקה', ?, ?, ?, ?, ?, ?)`).run(c.m.id ?? 'p-1', c.m.from ?? 'yoav', c.who, c.m.state, c.m.fyi ?? 0, c.m.shift ?? null, c.m.deliveredAt ?? null, c.m.held ?? 0, t0 - 8600);
       const verdicts: Record<string, boolean> = {
         watchdog: watchdog.hasPending(c.who),
         rotation: rotator.hasPending(c.who),
@@ -134,9 +142,16 @@ test('every pending-mail check agrees on the same messages', { skip: '#261' }, a
         // The scheduler: rests an idle live standing worker only with nothing pending; wakes a resting task only then.
         scheduler: c.who === 'eli' ? !(await hq.scheduler.restIdle('eli')) : !hq.scheduler.wakeResting().includes(task.id),
       };
-      if (new Set(Object.values(verdicts)).size > 1) wrong.push(`${c.who}/${c.name}: ${JSON.stringify(verdicts)}`);
+      const expect = (k: string) => (k === 'rotation' ? c.rotation ?? c.pending : c.pending);
+      if (Object.entries(verdicts).some(([k, v]) => v !== expect(k))) wrong.push(`${c.who}/${c.name}: ${JSON.stringify(verdicts)}, should be ${c.pending}`);
     }
     assert.deepEqual(wrong, []);
+    // One definition: no check outside mailbox.ts writes its own (pendingFor). It catches a copy of the old shape (both
+    // states in one IN, in either order, with others too), not every way to write one: the review checks the rest.
+    const dir = new URL('../src/', import.meta.url);
+    const own = (readdirSync(dir, { recursive: true }) as string[]).filter((f) => f.endsWith('.ts') && f !== 'mailbox.ts')
+      .filter((f) => /state\s+IN\s*\((?=[^)]*'queued')(?=[^)]*'delivered')[^)]*\)/i.test(readFileSync(new URL(f, dir), 'utf8')));
+    assert.deepEqual(own, [], 'a pending-mail check of its own, not pendingFor');
   } finally { await env.cleanup(); }
 });
 

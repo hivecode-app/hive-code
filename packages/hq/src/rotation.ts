@@ -15,7 +15,7 @@
 // `shift.rotated` carries the context the rotation dropped, for the weekly report.
 import { pre } from '@company/shared';
 import type { HqConfig } from './config.ts';
-import type { Mailbox } from './mailbox.ts';
+import { hasPendingMail, type Mailbox } from './mailbox.ts';
 import type { ShiftManager, ShiftRow } from './shifts.ts';
 import type { Store } from './store.ts';
 
@@ -246,7 +246,6 @@ export class Rotator {
 
   /** Mail on the way to it, other than hq's own ask for the handoff. */
   private hasPending(identity: string): boolean {
-    return !!this.store.db.prepare(`SELECT 1 FROM messages WHERE to_identity = ? AND state IN ('queued','delivered')
-      AND NOT (from_identity = 'hq' AND id LIKE 'rotate-%') AND NOT (state = 'queued' AND fyi = 1) LIMIT 1`).get(identity);
+    return hasPendingMail(this.store.db, identity, { exceptRotate: true });
   }
 }

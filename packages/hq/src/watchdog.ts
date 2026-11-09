@@ -8,7 +8,7 @@
 // A shift on a node (nodes.ts) has no process here to look at: its host socket, through the ssh forward, is the signal.
 import type { HqConfig } from './config.ts';
 import type { Store } from './store.ts';
-import type { Mailbox } from './mailbox.ts';
+import { hasPendingMail, type Mailbox } from './mailbox.ts';
 import type { Inbox } from './inbox.ts';
 import type { ShiftManager, ShiftRow } from './shifts.ts';
 import { procStart } from './proc.ts';
@@ -115,9 +115,7 @@ export class Watchdog {
   }
 
   private hasPending(identity: string): boolean {
-    // A message for the record waiting for its next turn is not work: it keeps no shift up (mailbox.ts heldFyi).
-    return !!this.store.db.prepare(`SELECT 1 FROM messages WHERE to_identity = ? AND state IN ('queued','delivered')
-      AND NOT (state = 'queued' AND fyi = 1) LIMIT 1`).get(identity);
+    return hasPendingMail(this.store.db, identity);
   }
 
   /** nudge → interrupt → new shift with handoff; each step waits one more stuck window. */

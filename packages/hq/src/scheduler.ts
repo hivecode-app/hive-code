@@ -7,7 +7,7 @@ import { setupMayRun } from './onboarding.ts';
 import { ENGINE_ROOT as ENGINE, g, pre } from '@company/shared';
 import type { HqConfig } from './config.ts';
 import type { Store } from './store.ts';
-import { waitingLine, type Mailbox } from './mailbox.ts';
+import { pendingFor, waitingLine, type Mailbox } from './mailbox.ts';
 import { ShiftBusyError, type ShiftManager } from './shifts.ts';
 import { ensureRuntimeIdentity, getIdentity, isStandingWorker, projectLead, taskWorkerName } from './org.ts';
 import { HELPER_TEAM, taskSteps } from './system-prompt.ts';
@@ -105,14 +105,6 @@ const STANDING_TASK = `(i.source = 'org' AND i.active = 1 AND i.team_kind != 'ta
  * resident (a lead, a standing worker). Without a task and out of a turn it holds no work slot (#128).
  */
 const STANDING_SHIFT = `(i.source = 'org' AND i.active = 1 AND COALESCE(i.team_kind, '') != 'task' AND i.lifecycle != 'resident' AND i.id != @mgr)`;
-
-/**
- * SQL over shifts s: a message to its identity not yet handled. A `delivered` one counts only while this shift has not
- * moved on since it took it in: one left `delivered` by an earlier shift (closed before it saw it) is not work waiting
- * here, and would keep an idle standing worker up for good.
- */
-const PENDING = `SELECT 1 FROM messages m WHERE m.to_identity = s.identity AND ((m.state = 'queued' AND m.fyi = 0)
-  OR (m.state = 'delivered' AND m.shift_id = s.id AND m.delivered_at >= COALESCE(s.last_event_at, s.started_at)))`;
 
 /** #175: how many times hq wakes one task whose worker rested before it leaves it for a message. */
 const REST_WAKES = 6;
@@ -437,14 +429,14 @@ export class Scheduler {
       WHERE s.state = 'live' AND s.kind = 'work' AND s.task_id IS NULL AND s.in_turn = 0 AND ${STANDING_SHIFT}
         AND (s.bg_tasks = '[]' OR COALESCE(s.last_event_at, s.started_at) <= @bgCutoff)
         AND COALESCE(s.last_event_at, s.started_at) <= @cutoff
-        AND NOT EXISTS (${PENDING})
+        AND NOT ${pendingFor('s.identity')}
       ORDER BY COALESCE(s.last_event_at, s.started_at)`).all({ mgr: this.cfg.managerId, cutoff, bgCutoff: this.store.now() - this.cfg.timers.restBgMaxMs }) as { id: string; identity: string; started_at: number }[];
     const rested: string[] = [];
     for (const r of rows) {
       // A message may have come in, or started a turn, since the read (the stops before this one await): never cut one.
       const cur = this.shifts.get(r.id);
       if (!cur || cur.started_at !== r.started_at || cur.state !== 'live' || cur.in_turn || cur.task_id != null) continue;
-      if (this.store.db.prepare(`SELECT 1 FROM shifts s WHERE s.id = ? AND EXISTS (${PENDING})`).get(r.id)) continue;
+      if (this.store.db.prepare(`SELECT 1 FROM shifts s WHERE s.id = ? AND ${pendingFor('s.identity')}`).get(r.id)) continue;
       await this.shifts.stop(r.id, 'rest', r.started_at);
       this.store.emit('scheduler.rest_on_pressure', r.identity, { shift: r.id });
       rested.push(r.id);
@@ -1567,7 +1559,7 @@ export class Scheduler {
     await this.shifts.waitTurnEnd(cur.id, this.cfg.timers.turnEndWaitMs);
     const now = this.shifts.get(cur.id);
     if (!now || now.state !== 'live' || now.in_turn || now.started_at !== cur.started_at || now.task_id != null || this.taskOf(identity)) return false;
-    if (this.store.db.prepare(`SELECT 1 FROM shifts s WHERE s.id = ? AND EXISTS (${PENDING})`).get(cur.id)) return false;
+    if (this.store.db.prepare(`SELECT 1 FROM shifts s WHERE s.id = ? AND ${pendingFor('s.identity')}`).get(cur.id)) return false;
     await this.shifts.stop(cur.id, 'rest', cur.started_at);
     this.store.emit('scheduler.rest_on_done', identity, { shift: cur.id });
     return true;
@@ -1649,8 +1641,7 @@ export class Scheduler {
     const rows = this.store.db.prepare(`SELECT t.id, t.identity, t.updated_at FROM tasks t WHERE t.state = 'resting' AND t.identity IS NOT NULL
         AND t.updated_at <= ?
         AND NOT EXISTS (SELECT 1 FROM shifts s WHERE s.identity = t.identity AND s.state IN ('starting','live'))
-        AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.to_identity = t.identity AND m.state IN ('queued','delivered')
-          AND NOT (m.state = 'queued' AND m.fyi = 1))
+        AND NOT ${pendingFor('t.identity')}
         AND NOT EXISTS (SELECT 1 FROM asks a WHERE a.from_identity = t.identity AND a.state IN ('open','escalated'))`)
       .all(cutoff) as { id: number; identity: string; updated_at: number }[];
     const woke: number[] = [];
