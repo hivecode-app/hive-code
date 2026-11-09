@@ -165,6 +165,11 @@ export class Mailbox {
     const h = this.heldErrors.get(shift);
     if (h) { clearTimeout(h.timer); this.heldErrors.delete(shift); }
   }
+  /** hq stops: a held error's grace timer must not fire into a closed store (#511); a restart drops it, as an exit did. */
+  stop(): void {
+    for (const h of this.heldErrors.values()) clearTimeout(h.timer);
+    this.heldErrors.clear();
+  }
   /** The grace ended (or the shift did, or another error came): the held error is real. */
   private raiseHeld(shift: string): void {
     const h = this.heldErrors.get(shift);

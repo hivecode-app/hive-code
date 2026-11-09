@@ -335,6 +335,24 @@ test('compact: a manual compaction without post_tokens leaves the context unknow
   } finally { await env.cleanup(); }
 });
 
+test('#529: a /compact still unanswered when hq stops does not fail into the closed store after it', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher, clock } = env;
+    await liveEli(env, 300_000);
+    // The reply that never came before the stop: the socket closes after the store did and rejects the send.
+    const conn = hq.shifts.connection('eli-1')!;
+    conn.send = () => new Promise((_, reject) => setTimeout(() => reject(new Error('host socket closed')), 50));
+    clock.advance(3 * 60_000);
+    pinged(env);
+    await hq.watchdog.sweep();
+    assert.ok(hq.store.eventsAfter(0, 5000).some((e) => e.type === 'shift.compact_asked'), 'compact asked');
+    assert.ok(!launcher.hosts.get('eli-1')!.sent.some((x) => x.text.startsWith('/compact ')), 'still on its way');
+  } finally { await env.cleanup(); }
+  // Before: its catch emitted shift.compact_failed into the closed DB here, an unhandledRejection that failed the file.
+  await new Promise((r) => setTimeout(r, 150));
+});
+
 test('compact: a task\'s shift compacts too, with what its task needs kept', async () => {
   const env = await makeEnv();
   try {

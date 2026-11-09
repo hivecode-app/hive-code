@@ -66,10 +66,12 @@ class _FakeHq {
   String get url => 'http://127.0.0.1:${server.port}';
 }
 
-Future<void> until(bool Function() ok, {int ms = 5000}) async {
+// A timeout fails here, with what was awaited, not at the next expect with a state that only says it did not come.
+Future<void> until(bool Function() ok, {int ms = 5000, String what = 'condition'}) async {
   for (var i = 0; i < ms ~/ 20 && !ok(); i++) {
     await Future<void>.delayed(const Duration(milliseconds: 20));
   }
+  if (!ok()) fail('timeout waiting for $what');
 }
 
 int unreadOf(HqBackend hq, String id) => hq.data!.conversation(id)?.unread ?? -1;
@@ -146,7 +148,8 @@ void main() {
     final hq = HqBackend(baseUrl: fake.url, token: 't');
     addTearDown(hq.dispose);
     await hq.start();
-    await until(() => hq.seenAt('chats') != null);
+    // `GET /api/seen` can answer before the socket is up, and an event the fake sends with no socket is lost (#477): wait for both.
+    await until(() => hq.seenAt('chats') != null && hq.status.state == LinkState.online, what: 'seen and the socket live');
     expect(hq.seenAt('chats'), DateTime.fromMillisecondsSinceEpoch(5000));
     // Left the chats screen on the laptop.
     fake.send({'seq': 101, 'type': 'seen.changed', 'identity': null, 'data': {'screen': 'chats', 'at': 8000}});

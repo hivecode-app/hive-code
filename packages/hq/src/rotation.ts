@@ -154,9 +154,9 @@ export class Rotator {
       this.compactCooldown.set(s.id, this.store.now() + r.handoffWaitMs * 3);
       this.store.emit('shift.compact_failed', s.identity, { shift: s.id, error });
     };
-    conn.send(`compact-${s.id}-${now}`, `/compact ${(s.task_id != null ? taskCompactInstructions : compactInstructions)(this.mailbox.names.owner.name)}`, 'next')
-      .then((reply) => { if (reply?.state === 'failed') failed('the host did not take the line'); })
-      .catch((e: Error) => failed(e.message));
+    // Through bg: the socket closing on hq stop rejects the send after the store closed, and `failed` must not throw then (#529).
+    this.store.bg(conn.send(`compact-${s.id}-${now}`, `/compact ${(s.task_id != null ? taskCompactInstructions : compactInstructions)(this.mailbox.names.owner.name)}`, 'next')
+      .then((reply) => { if (reply?.state === 'failed') failed('the host did not take the line'); }, (e: Error) => failed(e.message)), 'rotation.compact');
     return true;
   }
 

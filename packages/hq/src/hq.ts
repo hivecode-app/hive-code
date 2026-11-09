@@ -635,6 +635,8 @@ export class Hq {
     await this.ingest.drain();
     await this.shifts.drain();
     this.shifts.closeAll();
+    // After closeAll: until then a frame of an error result can still hold a new one during the waits above.
+    this.mailbox.stop();
     this.nodes.close();
     await this.uploads.drain();
     await this.artifacts.drain();

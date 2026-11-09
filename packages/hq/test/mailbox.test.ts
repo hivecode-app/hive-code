@@ -322,6 +322,27 @@ test('company#237: a tokenless error result is held; a new init of the shift dro
   } finally { await env.cleanup(); }
 });
 
+test('#511: an error held when hq stops, or held while it stops, does not fire into the closed store after it', async () => {
+  const env = await makeEnv();
+  const { hq, cfg } = env;
+  // Longer than the stop takes on a loaded runner: the timer must have been cleared, not have fired before the close.
+  (cfg.timers as { retryGraceMs: number }).retryGraceMs = 1000;
+  const bad = { t: 'event', seq: 999, ts: '', ev: { kind: 'result', subtype: 'error_during_execution', isError: true,
+    usage: { input_tokens: 0, output_tokens: 0 } } } as any;
+  let row;
+  try {
+    hq.mailbox.tell({ msg_id: 's-2', to: 'eli', body: 'א' });
+    await until(() => hq.mailbox.get('s-2')!.state === 'delivered');
+    row = hq.shifts.get('eli-1')!;
+    hq.shifts.emit('frame', row, bad, true);
+    // A result that comes in while hq.stop() waits for in-flight launches, before the shifts' listeners are gone: held too.
+    const drain = hq.shifts.drain.bind(hq.shifts);
+    hq.shifts.drain = () => { hq.shifts.emit('frame', row!, bad, true); return drain(); };
+  } finally { await env.cleanup(); }
+  // Before: the grace timer emitted turn.error into the closed DB here, an uncaughtException that failed the file.
+  await new Promise((r) => setTimeout(r, 1200));
+});
+
 test('tokenless: no text and no tokens in or out', () => {
   assert.equal(tokenless({ usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0 } }), true);
   assert.equal(tokenless({}), true);
