@@ -229,8 +229,8 @@ export class AccountManager {
     if (this.cfg.codexLean || row.account === 'codex') return;
     const pin = this.pinned();
     if (!pin || row.kind === 'foreign' || (row.account ?? this.primary) === pin || row.state !== 'live') return;
-    // A node's shift on the node's own login (node:<name>, no token there for an account) has nowhere to move.
-    if (row.account?.startsWith('node:')) return;
+    // A node's shift runs on that node's own login (nodes.ts): "everyone to X" does not move it here.
+    if ((row.machine ?? 'local') !== 'local') return;
     const r = this.get(pin);
     if (!r || !this.usable(r) || this.blocked(r)) return;
     const o = this.mailbox.names.owner;
@@ -243,7 +243,6 @@ export class AccountManager {
     if (f.t !== 'event' || f.ev.kind !== 'rate_limit') return;
     const ev = f.ev as { status?: string; resetsAt?: number; fiveHour?: number; sevenDay?: number };
     const name = row.account ?? this.primary;
-    if (name.startsWith('node:') && ev.status === 'rejected' && live) { this.nodeTokenMissing(row, toMs(ev.resetsAt)); return; }
     if (!this.get(name)) return;
     const pct = (v?: number) => (typeof v === 'number' ? Math.round(v * 1000) / 10 : undefined);
     const fields: Partial<AccountRow> = { snapshot_at: this.store.now() };
@@ -286,14 +285,6 @@ export class AccountManager {
         taskId: cur.task_id, account: to });
       if (!next) return false;
       const label = this.get(to)?.label ?? to;
-      // A node with no token for `to` (nodes.ts RemoteLauncher): it came up on the node's own token, not on `to`.
-      if (next.account !== to && next.account?.startsWith('node:')) {
-        this.store.emit('account.switched', cur.identity, { from: cur.account, to: next.account, wanted: to, shift: next.id, why });
-        this.mailbox.tell({ msg_id: `account-switch-${next.id}-${next.started_at}`, from: 'hq', to: cur.identity, priority: 'next',
-          body: `${why} המשמרת הופעלה מחדש על אותו סשן, אבל בשרת ${cur.machine} אין טוקן לחשבון ${label}, ולכן היא רצה על הטוקן של השרת. המשך מאיפה שעצרת.` });
-        this.nodeTokenMissing(next, null, to);
-        return true;
-      }
       this.store.emit('account.switched', cur.identity, { from: cur.account, to, shift: next.id, why });
       this.mailbox.tell({ msg_id: `account-switch-${next.id}-${next.started_at}`, from: 'hq', to: cur.identity, priority: 'next',
         body: `${why} המשמרת עברה לחשבון ${label}, על אותו סשן. המשך מאיפה שעצרת.` });
@@ -301,23 +292,6 @@ export class AccountManager {
     } finally {
       this.moving.delete(row.identity);
     }
-  }
-
-  /**
-   * A node's shift on the node's own token (no token there for the account it should be on): the accounts cannot move
-   * it, so its manager hears it, once per node and reset, with the command that fixes it. 09/11: ci-host looped on a spent
-   * account with nobody told.
-   */
-  private nodeTokenMissing(row: ShiftRow, until: number | null, wanted?: string): void {
-    const machine = row.machine ?? row.account?.slice('node:'.length) ?? '?';
-    const want = wanted ?? this.pick()?.name ?? null;
-    this.store.emit('account.node_token_missing', row.identity, { machine, shift: row.id, wanted: want, until });
-    if (!want) return;
-    const blocked = until != null;
-    this.mailbox.tell({ msg_id: `node-token-missing-${machine}-${want}-${blocked ? until : 'switch'}`, from: 'hq', to: this.cfg.managerId, priority: 'now',
-      body: `${blocked ? `המשמרת ${row.id} בשרת ${machine} נחסמה במכסה` : `המשמרת ${row.id} בשרת ${machine} הייתה אמורה לעבור לחשבון ${want}`}, `
-        + `אבל בשרת ${machine} אין טוקן לחשבון ${want}, ולכן היא רצה על הטוקן של השרת. `
-        + `תיקון: טוקן \`claude setup-token\` של ${want}, ואז \`scripts/node-install.sh ${machine} --token <קובץ> ${want}\`.` });
   }
 
   // ── quota ────────────────────────────────────────────────────────────────
