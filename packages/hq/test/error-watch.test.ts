@@ -1,9 +1,9 @@
 // error-catcher (22/10/2026): «לבנות, אבל עם אישור שלי לכל תקלה». Each new error signature is one item for him with
-// "לטפל" / "לא עכשיו"; it happening again moves the count on that item; "לטפל" opens a task, "לא עכשיו" mutes it for a day;
+// "לטפל" / "לא עכשיו"; it happening again moves the count on that item; "לטפל" opens a task, "לא עכשיו" mutes it for a week;
 // a storm goes to the monitoring lead in one message.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeEnv, type TestEnv } from './helpers.ts';
 import { CLIENT_ERRORS_MAX } from '../src/api.ts';
@@ -44,6 +44,8 @@ test('signature: the same error with other ids, numbers and paths is one; anothe
   assert.equal(normalizePath('/api/inbox/12/ack?x=1'), '/api/inbox/:id/ack');
   assert.equal(known({ type: 'turn.error', message: 'Claude AI usage limit reached|1792611158' }), true);
   assert.equal(known({ type: 'turn.error', message: "You've hit your weekly limit · resets Nov 7, 5am (Europe/Berlin)" }), true);
+  assert.equal(known({ type: 'turn.error', message: "You've hit your weekly limit · resets Nov 7, 5am (Europe/Berlin)" }, true), false, 'another account has room: a loop');
+  assert.equal(known({ type: 'turn.error', message: 'API Error: 429 rate_limit_error' }, true), true, 'not an account\'s limit');
   assert.equal(known({ type: 'turn.error', message: 'You have hit your context window limit' }), false);
   assert.equal(known({ type: 'turn.error', message: 'Prompt is too long' }), false);
 });
@@ -162,7 +164,7 @@ test('closing the card without an answer is "לא עכשיו"', async () => {
 test('known ones (a rate limit, a closed task) and internal ones under the threshold are counted only', async () => {
   const e = await env();
   try {
-    e.hq.store.emit('turn.error', 'yoav', { identity: 'yoav', text: "You've hit your usage limit · resets 3pm" });
+    e.hq.store.emit('turn.error', 'yoav', { identity: 'yoav', text: 'API Error: 429 {"type":"error","error":{"type":"rate_limit_error"}}' });
     undelivered(e, 'yoav', 'המשימה כבר נסגרה');
     e.hq.store.emit('loop.error', null, { loop: 'nodes', error: 'ssh: connect timed out' });
     e.clock.advance(FIRST_WAIT_MS);
@@ -393,6 +395,68 @@ test('a problem in accounts that comes back goes to the area\'s owner (the manag
     assert.match(m!.body, /הפעמים הקודמות:\n {2}- \d\d\/\d\d \d\d:\d\d: פעם אחת, הושתקה \("לא עכשיו"\)/);
     assert.equal(e.hq.errorWatch.areaOwner('accounts'), e.hq.cfg.managerId);
     assert.match(items(e)[0]!.body, /זו הפעם ה-2\.$/);
+  } finally { await e.cleanup(); }
+});
+
+const OWNERS_CHARTER = `---
+project: agent-company
+status: active
+owner_reviews:
+  - {reviewer: tamar, area: accounts and quota, doc: docs/invariants/accounts.md, paths: [packages/hq/src/accounts.ts]}
+  - {reviewer: lior, area: message delivery, doc: docs/invariants/delivery.md, paths: [packages/hq/src/mailbox.ts]}
+---
+`;
+
+test('the area\'s owner is the one in the charter\'s owner_reviews: accounts to tamar, messages to lior, an area without one to the manager', async () => {
+  const e = await env();
+  try {
+    writeFileSync(join(e.cfg.companyDir, 'projects', 'agent-company.md'), OWNERS_CHARTER);
+    const w = e.hq.errorWatch;
+    assert.equal(w.areaOwner('accounts'), 'tamar');
+    assert.equal(w.areaOwner('messages'), 'lior');
+    assert.equal(w.areaOwner('servers'), e.hq.cfg.managerId);
+
+    limit(e, 'dana');
+    e.clock.advance(FIRST_WAIT_MS);
+    await w.sweep();
+    e.hq.mailbox.answer(asks(e)[0]!.id, NOT_NOW, 'manager');
+    await new Promise((r) => setImmediate(r));
+    e.clock.advance(MUTE_MS + MIN);
+    limit(e, 'yoav');
+    e.clock.advance(FIRST_WAIT_MS);
+    await w.sweep();
+    const to = e.hq.store.db.prepare(`SELECT to_identity, body FROM messages WHERE id LIKE 'error-recur-%'`).all() as { to_identity: string; body: string }[];
+    assert.deepEqual(to.map((m) => m.to_identity), ['tamar'], 'it came back in accounts: tamar hears, not the manager');
+    assert.match(to[0]!.body, /^חשבונות: תקלה שחוזרת\. זו הפעם ה-2\./);
+  } finally { await e.cleanup(); }
+});
+
+test('"זו הפעם ה-N" is counted apart from the history: rounds past the last HISTORY (a storm\'s among them) do not bring it down', async () => {
+  const e = await env();
+  try {
+    limit(e, 'dana');
+    e.clock.advance(FIRST_WAIT_MS);
+    await e.hq.errorWatch.sweep();
+    e.hq.mailbox.answer(asks(e)[0]!.id, NOT_NOW, 'manager');
+    await new Promise((r) => setImmediate(r));
+    assert.equal(sigs(e)[0]!.heard, 1);
+    // 24 heard before, and 20 storms after them: the history holds only the storms.
+    const storms = Array.from({ length: 20 }, (_, i) => ({ at: e.clock.t + i, count: 1, end: 'storm', by: null }));
+    e.hq.store.db.prepare('UPDATE error_signatures SET heard = 24, history = ?').run(JSON.stringify(storms));
+
+    e.clock.advance(MUTE_MS + MIN);
+    limit(e, 'yoav');
+    e.clock.advance(FIRST_WAIT_MS);
+    await e.hq.errorWatch.sweep();
+    const [s] = sigs(e);
+    assert.equal(s!.rounds, 25);
+    assert.match(items(e)[0]!.body, /זו הפעם ה-25\.$/);
+    assert.match(toManager(e, 'error-recur-%')[0]!.body, /זו הפעם ה-25\./);
+    // Its round ends: the count goes on, the history stays HISTORY long.
+    e.hq.mailbox.answer(asks(e).at(-1)!.id, NOT_NOW, 'manager');
+    await new Promise((r) => setImmediate(r));
+    assert.equal(sigs(e)[0]!.heard, 25);
+    assert.equal(JSON.parse(sigs(e)[0]!.history).length, 20);
   } finally { await e.cleanup(); }
 });
 

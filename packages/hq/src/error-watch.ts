@@ -6,7 +6,8 @@
 // MUTE_MS, never for good, and more than MUTE_WAKE while muted wakes it before that.
 // The signature is the problem, not who hit it (task 1725, 09/11): the type, the area (accounts, messages, servers…)
 // and the normalized message, never the worker or the message id. The same failure in five workers is one signature with
-// a count per worker. A problem in accounts or messages that comes up again goes to the area's owner too, with its
+// a count per worker. A problem in accounts or messages that comes up again goes to the area's owner too (owner_reviews in
+// the charter: accounts tamar, messages lior; another area the manager), with its
 // history and "זו הפעם ה-N". His own message that was not delivered is never muted, and goes to the manager every time.
 // The events read (store `events`, from a cursor): turn.error, message.undelivered, api.5xx, client.error (the app,
 // POST /api/client-errors) open from one; hq's internal failures (loop.error and the like) only from INTERNAL_MIN in
@@ -17,6 +18,7 @@
 import { createHash } from 'node:crypto';
 import { OWNER, type HqEvent, type TellRequest } from '@company/shared';
 import type { Hq } from './hq.ts';
+import { readCharter } from './workspace.ts';
 import { hhmm } from './timezone.ts';
 
 export const AUTOMATION = 'error-catcher';
@@ -46,7 +48,7 @@ export const WATCHED = [...SHOWN, ...INTERNAL];
 
 /** Known and not a bug of ours: counted, never asked. */
 const KNOWN: { type?: string; re: RegExp }[] = [
-  { re: /rate.?limit|usage limit|limit reached|hit your (?:[a-z]+ )?limit\b|\b429\b|overloaded|\b529\b|credit balance/i },
+  { re: /rate.?limit|\b429\b|overloaded|\b529\b|credit balance/i },
   { re: /interrupted|aborted by user|request was aborted/i },
   { type: 'message.undelivered', re: /המשימה כבר נסגרה/ },
 ];
@@ -60,8 +62,8 @@ export const AREAS: Record<Area, string> = { accounts: 'חשבונות', message
   worktrees: 'worktrees', app: 'אפליקציה', hq: 'hq', push: 'התראות' };
 /** A problem here that comes back goes to the area's owner, with its history. */
 export const RISING: ReadonlySet<Area> = new Set(['accounts', 'messages']);
-/** The owner of each area (task 1725's sibling opens them); an area without one goes to the manager. */
-export const OWNERS: Partial<Record<Area, string>> = {};
+/** The area of an owner in the charter's `owner_reviews` (task 1724), by its invariants page. An area without one: the manager. */
+export const OWNER_DOCS: Partial<Record<string, Area>> = { 'docs/invariants/accounts.md': 'accounts', 'docs/invariants/delivery.md': 'messages' };
 const ACCOUNTS_RE = /hit your (?:[a-z]+ )?limit|usage limit|limit reached|rate.?limit|quota|credit balance|oauth|authenticat|subscription access|\b401\b|unauthori[sz]ed/i;
 const SERVERS_RE = /\bssh\b|timed out|connection refused|host socket|ECONNREFUSED|EHOSTUNREACH|ETIMEDOUT|disk is full|no space left/i;
 
@@ -136,7 +138,13 @@ export function signature(c: Pick<Caught, 'type' | 'component' | 'message' | 'fr
   return createHash('sha1').update(`2|${c.type}|${area(c)}|${place}|${normalize(c.message)}|${fromOwner(c) ? OWNER : ''}`).digest('hex');
 }
 
-export function known(c: Pick<Caught, 'type' | 'message'>): boolean {
+/** An account's limit (accounts invariant 8): known only when no other account has room. With one that has, the shift
+ *  should have moved to it: a loop, not a limit, and it goes to the area's owner. */
+const LIMIT_RE = /usage limit|limit reached|hit your (?:[a-z]+ )?limit\b/i;
+
+/** roomElsewhere: another Claude account has room now (ErrorWatch.roomElsewhere). */
+export function known(c: Pick<Caught, 'type' | 'message'>, roomElsewhere = false): boolean {
+  if (LIMIT_RE.test(c.message)) return !roomElsewhere;
   return KNOWN.some((k) => (!k.type || k.type === c.type) && k.re.test(c.message));
 }
 
@@ -147,7 +155,7 @@ export interface SigRow {
   ask_id: string | null; shown_count: number; task_id: number | null; muted_until: number | null; returned: number;
   examples: string; identity: string | null; answer: string | null;
   area: string; identities: string; rounds: number; history: string; muted_at: number | null; muted_by: string | null;
-  muted_count: number; from_owner: number;
+  muted_count: number; from_owner: number; heard: number;
 }
 interface Example { seq: number; ts: number; identity: string | null; data: unknown }
 /** A round that ended: when, how many it counted, how (muted / not_now / closed / storm / off / handling), by whom. */
@@ -240,7 +248,7 @@ export class ErrorWatch {
     const sig = signature(c);
     const r = this.get(sig);
     const own = fromOwner(c);
-    const isKnown = known(c) && !own;
+    const isKnown = known(c, LIMIT_RE.test(c.message) && this.roomElsewhere(c.identity ?? c.component)) && !own;
     const who = c.identity ?? (c.type === 'turn.error' || c.type === 'message.undelivered' ? c.component : '');
     const ids = JSON.parse(r?.identities ?? '{}') as Record<string, number>;
     if (who) ids[who] = (ids[who] ?? 0) + 1;
@@ -266,13 +274,15 @@ export class ErrorWatch {
     let pendingSince = r.pending_since;
     let cycleStart = r.cycle_start;
     let returned = r.returned;
-    let mutedCount = state === 'muted' ? r.muted_count + 1 : r.muted_count;
+    // Known now (every account full): counted, but it does not wake a mute.
+    let mutedCount = state === 'muted' && !isKnown ? r.muted_count + 1 : r.muted_count;
     // Quiet until now (new under the threshold, muted and over, its task done): enough in the window starts a new round,
     // counted from the window. Below it, it stays as it was. Muted and not over, but more than MUTE_WAKE since: it wakes,
     // counted from the mute.
-    const quiet = state === 'idle' || (state === 'muted' && (r.muted_until ?? 0) <= ex.ts) || state === 'done';
+    // Known, and now it is not (a limit while another account has room): quiet too. Known now: counted, no round.
+    const quiet = state === 'idle' || (state === 'muted' && (r.muted_until ?? 0) <= ex.ts) || state === 'done' || state === 'known';
     const woke = state === 'muted' && !quiet && mutedCount > MUTE_WAKE;
-    if ((quiet && windowCount >= threshold(r.type)) || woke) {
+    if (!isKnown && ((quiet && windowCount >= threshold(r.type)) || woke)) {
       if (state !== 'idle') {
         cycle = woke ? mutedCount : windowCount;
         cycleStart = woke ? (r.muted_at ?? windowStart) : windowStart;
@@ -286,8 +296,17 @@ export class ErrorWatch {
       examples = ?, state = ?, pending_since = ?, cycle_start = ?, returned = ?, muted_count = ?, identities = ? WHERE sig = ?`)
       .run(cycle, ex.ts, windowStart, windowCount, JSON.stringify(next), state, pendingSince, cycleStart, returned, mutedCount,
         JSON.stringify(ids), sig);
-    this.hq.store.emit('error.caught', c.identity, { sig, type: c.type, component: c.component, area: r.area, known: state === 'known', new: false,
+    this.hq.store.emit('error.caught', c.identity, { sig, type: c.type, component: c.component, area: r.area, known: isKnown, new: false,
       ...(woke ? { woke: true } : {}) });
+  }
+
+  /** Another Claude account has room: not the one the worker's last shift ran on (its read may lag behind the limit it hit).
+   *  A Codex worker never moves to Claude (shifts.ts): its limit is known, whatever Claude has. */
+  private roomElsewhere(identity: string): boolean {
+    const a = this.hq.accounts;
+    const hit = identity ? (this.db.prepare('SELECT account FROM shifts WHERE identity = ? ORDER BY started_at DESC LIMIT 1').get(identity) as { account: string | null } | undefined)?.account : null;
+    if (hit === 'codex' || this.hq.cfg.codexLean) return false;
+    return a.capacity().some((r) => r.name !== hit && !a.full(r));
   }
 
   /** His message that was not delivered: to the manager, every time, never muted. */
@@ -321,9 +340,10 @@ export class ErrorWatch {
       // His message that was not delivered is asked in a storm too.
       if (storming && !r.from_owner) continue;
       const id = `err-${r.sig.slice(0, 10)}-${now}`;
-      // The Nth time someone hears of it: the rounds that reached someone before, and this one.
-      this.db.prepare(`UPDATE error_signatures SET state = 'asked', ask_id = ?, shown_count = cycle_count, answer = NULL, rounds = ? WHERE sig = ?`)
-        .run(id, heard(r.history) + 1, r.sig);
+      // The Nth time someone hears of it: the rounds that reached someone before (counted apart from the history, which
+      // keeps only the last HISTORY), and this one.
+      this.db.prepare(`UPDATE error_signatures SET state = 'asked', ask_id = ?, shown_count = cycle_count, answer = NULL, rounds = heard + 1 WHERE sig = ?`)
+        .run(id, r.sig);
       const row = this.get(r.sig)!;
       // The card (design review, #207): the title carries how many times and since when, the headline what and where;
       // the error's own words are in the details.
@@ -331,14 +351,20 @@ export class ErrorWatch {
         options: [HANDLE, NOT_NOW], blocking: false, urgency: 'normal' });
       this.hq.store.emit('error.asked', r.identity, { sig: r.sig, ask: id, count: row.cycle_count, round: row.rounds });
       // His message that was not delivered already reached the manager, each time (ownerUndelivered).
-      if (row.rounds > 1 && RISING.has(row.area as Area) && !row.from_owner) this.toOwner(row);
+      // An account's limit asked at all is a loop (another account had room): the owner hears from the first time.
+      if ((row.rounds > 1 || LIMIT_RE.test(row.message)) && RISING.has(row.area as Area) && !row.from_owner) this.toOwner(row);
     }
   }
 
-  /** The owner of the area (OWNERS; until there is one, the manager). */
-  areaOwner(a: string): string { return OWNERS[a as Area] ?? this.hq.cfg.managerId; }
+  /** The owner of the area: its `owner_reviews` in the charter of agent-company (accounts: tamar, messages: lior), read
+   *  each time so a change in the charter holds at once. An area without one: the manager. */
+  areaOwner(a: string): string {
+    const o = readCharter(this.hq.cfg.companyDir, PROJECT)?.ownerReviews.find((x) => x.doc && OWNER_DOCS[x.doc] === a);
+    return o?.reviewer ?? this.hq.cfg.managerId;
+  }
 
-  /** It came back in accounts or messages: to the area's owner, with the count and the history, and "זו הפעם ה-N". */
+  /** It came back in accounts or messages, or an account's limit hit while another had room: to the area's owner, with
+   *  the count and the history, and "זו הפעם ה-N". */
   private toOwner(r: SigRow): void {
     const tz = this.hq.timeZone();
     const to = this.areaOwner(r.area);
@@ -347,7 +373,9 @@ export class ErrorWatch {
       handling: 'נפתחה משימה', muted: 'הושתקה', done: 'טופלה' };
     const by = (x: Round) => (x.by ? ` · ${x.by === 'manager' ? this.label(this.hq.cfg.managerId) : x.by === 'owner' ? this.hq.mailbox.names.owner.name : x.by}` : '');
     const body = [
-      `${AREAS[r.area as Area] ?? r.area}: תקלה שחוזרת. זו הפעם ה-${r.rounds}.`,
+      LIMIT_RE.test(r.message)
+        ? `${AREAS[r.area as Area] ?? r.area}: משמרת נתקעה על מגבלה של חשבון בזמן שבחשבון אחר יש מכסה. זו לולאה ולא מגבלה. ${r.rounds > 1 ? `זו הפעם ה-${r.rounds}.` : 'זו הפעם הראשונה.'}`
+        : `${AREAS[r.area as Area] ?? r.area}: תקלה שחוזרת. זו הפעם ה-${r.rounds}.`,
       `${what(r, this.label)}.`,
       `- בסך הכול ${times(r.count)}, מ-${day(r.first_seen, tz)} עד ${day(r.last_seen, tz)}${whoCount(r, this.label)}`,
       `- הפעם: ${times(r.cycle_count)} מ-${day(r.cycle_start, tz)}`,
@@ -406,15 +434,16 @@ export class ErrorWatch {
 
   /** The round ends muted until `until`: into its history, and counted from here. */
   private setMuted(r: SigRow, until: number, why: string, by: string | null): void {
+    const x: Round = { at: this.now, count: r.cycle_count, end: why, by };
     this.db.prepare(`UPDATE error_signatures SET state = 'muted', muted_until = ?, muted_at = ?, muted_by = ?, muted_count = 0, ask_id = NULL,
-      history = ? WHERE sig = ?`).run(until, this.now, by, addRound(r, { at: this.now, count: r.cycle_count, end: why, by }), r.sig);
+      history = ?, heard = heard + ? WHERE sig = ?`).run(until, this.now, by, addRound(r, x), wasHeard(x) ? 1 : 0, r.sig);
   }
 
   private handle(r: SigRow, words: string, by: string | null = null): void {
     const opener = this.owner() ?? this.hq.cfg.managerId;
     const task = this.hq.scheduler.addTask({ title: clip(`תקלה: ${what(r, this.label)}`, 120), body: this.brief(r, words),
       project: PROJECT, ref: `error:${r.sig.slice(0, 12)}:${r.ask_id ?? this.now}`, labels: [`opened-by:${opener}`, 'error-catcher'] });
-    this.db.prepare(`UPDATE error_signatures SET state = 'handling', task_id = ?, answer = ?, history = ? WHERE sig = ?`)
+    this.db.prepare(`UPDATE error_signatures SET state = 'handling', task_id = ?, answer = ?, history = ?, heard = heard + 1 WHERE sig = ?`)
       .run(task.id, words || HANDLE, addRound(r, { at: this.now, count: r.cycle_count, end: 'handling', by, task: task.id }), r.sig);
     this.hq.store.emit('error.handling', null, { sig: r.sig, task: task.id });
   }
@@ -539,7 +568,6 @@ function threshold(type: string): number { return INTERNAL.has(type) ? INTERNAL_
 
 /** A round that reached someone: a storm took it back before anyone answered. */
 const wasHeard = (x: Round): boolean => x.end !== 'storm';
-function heard(history: string): number { return (JSON.parse(history || '[]') as Round[]).filter(wasHeard).length; }
 const times = (n: number): string => (n === 1 ? 'פעם אחת' : `${n} פעמים`);
 
 function addRound(r: Pick<SigRow, 'history'>, x: Round): string {
@@ -617,6 +645,8 @@ export function regroupRows(rows: SigRow[], now: number): { rows: SigRow[]; grou
       if (r.state === 'asked' && r.ask_id) cancel.push(r.ask_id);
     }
     history.sort((a, b) => a.at - b.at);
+    // What a row's history no longer held (over HISTORY) is still in its count.
+    const heard = history.filter(wasHeard).length + rs.reduce((n, r) => n + Math.max(0, (r.heard ?? 0) - (JSON.parse(r.history || '[]') as Round[]).filter(wasHeard).length), 0);
     const mutedUntil = state === 'muted' ? (own ? Math.min(keep.muted_until ?? now, now) : keep.muted_until ?? now) : keep.muted_until;
     out.push({
       ...keep, sig, state: state as SigRow['state'], area: area(c), from_owner: own ? 1 : 0,
@@ -625,8 +655,8 @@ export function regroupRows(rows: SigRow[], now: number): { rows: SigRow[]; grou
       first_seen: Math.min(...rs.map((r) => r.first_seen)), last_seen: Math.max(...rs.map((r) => r.last_seen)),
       identities: JSON.stringify(ids),
       examples: JSON.stringify(examples.length <= EXAMPLES ? examples : [...examples.slice(0, EXAMPLES - 1), examples.at(-1)!]),
-      rounds: history.filter(wasHeard).length + (['asked', 'pending', 'handling'].includes(state) ? 1 : 0) || 1,
-      history: JSON.stringify(history.slice(-HISTORY)),
+      rounds: heard + (['asked', 'pending', 'handling'].includes(state) ? 1 : 0) || 1,
+      history: JSON.stringify(history.slice(-HISTORY)), heard,
       muted_until: mutedUntil, muted_count: keep.muted_count ?? 0,
     });
     groups.push({ sig, type: c.type, from_owner: own ? 1 : 0, area: area(c), component: rs[0]!.component, message: rs[0]!.message, count: out.at(-1)!.count,

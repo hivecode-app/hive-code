@@ -179,30 +179,67 @@ test('an account blocked until a future time is not shown as ok', { skip: 'דו�
   } finally { await e.cleanup(); }
 });
 
-test('a limit error is known only when every account is full, otherwise it is a fault', { skip: 'דוח 1716 נספח חשבונות: error-watch.ts KNOWN (#399)' }, async () => {
+test('a limit error is known only when every account is full, otherwise it is a fault', async () => {
   const e = await env();
   try {
     (e.hq.mailbox as unknown as { deliver: () => Promise<void> }).deliver = async () => {};
     e.hq.store.setToggle('adi/error-catcher', true, false);
+    writeFileSync(join(e.cfg.companyDir, 'projects', 'agent-company.md'),
+      '---\nproject: agent-company\nstatus: active\nowner_reviews:\n  - {reviewer: tamar, area: accounts, doc: docs/invariants/accounts.md, paths: [packages/hq/src/accounts.ts]}\n---\n');
     await e.hq.errorWatch.sweep();
-    const state = (who: string) => (e.hq.store.db.prepare(`SELECT state FROM error_signatures WHERE component = ?`).get(who) as { state: string } | undefined)?.state;
+    // One problem, whoever hits it: its state, and what reached the owner.
+    const state = () => (e.hq.store.db.prepare(`SELECT state FROM error_signatures WHERE type = 'turn.error'`).get() as { state: string } | undefined)?.state;
+    const toTamar = () => e.hq.store.db.prepare(`SELECT body FROM messages WHERE to_identity = 'tamar' AND id LIKE 'error-recur-%'`).all() as { body: string }[];
     const limitError = (who: string) => e.hq.store.emit('turn.error', who, { identity: who, text: "You've hit your weekly limit · resets Nov 14, 4am (UTC)" });
 
-    // One account full, the other open: a shift that still hits the limit is a fault.
-    fullWeek(e, 'owner-account');
-    await e.acct.refresh();
-    limitError('tamar-60');
-    await e.hq.errorWatch.sweep();
-    assert.ok(state('tamar-60'));
-    assert.notEqual(state('tamar-60'), 'known', 'an open account and a shift on the limit is a bug');
-
     // Every account full: expected, counted only (the all-full item tells him).
+    fullWeek(e, 'owner-account');
     fullWeek(e, 'hive-owner');
     await e.acct.refresh();
     assert.equal(e.acct.allFull(), true);
     limitError('asaf-38');
     await e.hq.errorWatch.sweep();
-    assert.equal(state('asaf-38'), 'known');
+    assert.equal(state(), 'known');
+
+    // One account's week resets, and a shift still hits the limit: a loop, a fault that reaches the owner.
+    e.clock.advance(4 * 24 * 3600_000);
+    fullWeek(e, 'owner-account');
+    e.usage.set('hive-owner', { fiveHour: 0, sevenDay: 0 });
+    await e.acct.refresh();
+    await e.acct.refresh();
+    assert.equal(e.acct.allFull(), false);
+    // The account with room is the one the worker's own shift was on (its read lags behind the limit), or the worker is
+    // on Codex, which never moves to Claude: still known.
+    const ranOn = (who: string, account: string) => e.hq.store.db.prepare(`INSERT INTO shifts (id, identity, shift_no, state, account, started_at)
+      VALUES (?, ?, 1, 'ended', ?, ?)`).run(`${who}-1`, who, account, e.clock.now());
+    ranOn('yoav', 'hive-owner');
+    ranOn('eli', 'codex');
+    limitError('yoav');
+    limitError('eli');
+    e.clock.advance(3 * MIN);
+    await e.hq.errorWatch.sweep();
+    assert.equal(state(), 'known', 'no other account has room for them');
+    e.clock.advance(MIN);
+    limitError('tamar-60');
+    e.clock.advance(3 * MIN);
+    await e.hq.errorWatch.sweep();
+    assert.notEqual(state(), 'known', 'an open account and a shift on the limit is a bug');
+    assert.equal(toTamar().length, 1, 'the owner of accounts hears of it');
+    assert.match(toTamar()[0]!.body, /לולאה ולא מגבלה/);
+
+    // Every account full again: the next one is counted on the same item, nothing new is asked or told.
+    const asked = () => (e.hq.store.db.prepare(`SELECT COUNT(*) n FROM asks WHERE id LIKE 'err-%'`).get() as { n: number }).n;
+    const before = asked();
+    fullWeek(e, 'hive-owner');
+    await e.acct.refresh();
+    assert.equal(e.acct.allFull(), true);
+    limitError('asaf-38');
+    e.clock.advance(3 * MIN);
+    await e.hq.errorWatch.sweep();
+    assert.equal(asked(), before);
+    assert.equal(toTamar().length, 1);
+    const last = e.hq.store.db.prepare(`SELECT data FROM events WHERE type = 'error.caught' ORDER BY seq DESC LIMIT 1`).get() as { data: string };
+    assert.equal(JSON.parse(last.data).known, true);
   } finally { await e.cleanup(); }
 });
 

@@ -680,6 +680,11 @@ const MIGRATIONS: string[] = [
    ALTER TABLE error_signatures ADD COLUMN muted_by TEXT;
    ALTER TABLE error_signatures ADD COLUMN muted_count INTEGER NOT NULL DEFAULT 0;
    ALTER TABLE error_signatures ADD COLUMN from_owner INTEGER NOT NULL DEFAULT 0;`,
+
+  // v47, task 1726: heard, how many rounds of a signature reached someone (not taken back by a storm), counted apart from
+  // its history, which keeps only the last 20: "זו הפעם ה-N" does not go down after a storm. From the history kept so far.
+  `ALTER TABLE error_signatures ADD COLUMN heard INTEGER NOT NULL DEFAULT 0;
+   UPDATE error_signatures SET heard = (SELECT COUNT(*) FROM json_each(error_signatures.history) WHERE json_extract(value, '$.end') IS NOT 'storm');`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */
