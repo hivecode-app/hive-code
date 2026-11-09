@@ -475,6 +475,7 @@ export class Hq {
       this.every(10 * 60_000, 'codemagic-minutes', () => this.codemagicWatch.sweep());
       // task-382: the disk at 85% → scripts/disk-clean.mjs now; at 92% after it → one urgent item with the biggest consumers.
       this.every(5 * 60_000, 'disk-watch', () => this.diskWatch.sweep());
+      // task-1662: ci-host or ci-host2 loaded for half an hour, or a CI job waiting 15 minutes for a runner → one message to its owner.
       // task-1531: worktrees no task holds (workers open their own), a task's close that keeps failing, copies of hq.db.
       this.every(60 * 60_000, 'leftovers-gc', () => this.leftovers.sweep());
       // resources stage 1: disk, memory, cgroups and docker of each machine, by project (reads a node only while its poll says it is up).
