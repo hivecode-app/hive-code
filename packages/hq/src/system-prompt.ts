@@ -98,6 +98,17 @@ export function taskSteps(project: string | null, companyDir: string, o: { stand
       + `(\`git diff --numstat origin/main...HEAD -- ${dr.paths.join(' ')}\`, added and deleted together), merge without the design review and write a comment on the PR that the design review did not arrive. `
       + `A bigger PR waits for the review. On \`changes\` in the design review, fix, push and send it to \`${dr.reviewer}\` again.`);
   }
+  // After the design review, so both come before the independent review, in the charter's order.
+  for (const [n, r] of (ch?.ownerReviews ?? []).entries()) {
+    const paths = r.paths.map((x) => `\`${x}\``).join(', ');
+    const regions = r.regions.length ? `, or changes one of these regions in a shared file: ${r.regions.join('; ')},` : '';
+    review.splice((dr ? 1 : 0) + n, 0, `A PR that touches ${paths}${regions} also needs the approval of \`${r.reviewer}\`, the owner of ${r.area}. `
+      + `As soon as it is opened, send it with \`tell\` to \`${r.reviewer}\`: the link, and in a line what changes in behavior. `
+      + (r.doc ? `If it changes behavior there, it also changes \`${r.doc}\` (the area's invariants) and their tests. ` : '')
+      + `The owner posts the review as a comment on the PR (\`## Owner review\` with \`**Decision: approve**\` or \`**Decision: changes**\`), and its approve is a condition for merging, on top of the independent review, whatever the size of the PR. `
+      + `If no answer came within ${r.waitMinutes} minutes, send it to \`${r.reviewer}\` again; the PR waits. On \`changes\`, fix, push and send it again. `
+      + `If you are \`${r.reviewer}\`, this step is yours to skip: the independent review is enough.`);
+  }
   const to = o.opener ? `to \`${o.opener}\`` : 'to whoever sent the task';
   const names = loadNames(companyDir);
   const own = names.owner;

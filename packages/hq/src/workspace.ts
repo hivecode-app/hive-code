@@ -23,6 +23,14 @@ export interface Checkout {
  */
 export interface DesignReview { reviewer: string; paths: string[]; waitMinutes: number; smallLines: number }
 
+/**
+ * `owner_reviews` in a charter (task 1724): the standing owner of an area (accounts, message delivery) approves every PR
+ * that touches the area's files (`paths`) or one of its regions in a shared file (`regions`, by name: the worker and the
+ * reviewer check them), like the design review but with no small-PR fallback: these are the files that broke again
+ * after every patch. `doc`: the area's invariants page, which a PR that changes behavior there updates too.
+ */
+export interface OwnerReview { reviewer: string; area: string; paths: string[]; regions: string[]; doc: string | null; waitMinutes: number }
+
 /** Never `default` (yet): a task goes to Codex only when whoever opens it asks (task 836). */
 export interface CodexCharter { tasks: 'off' | 'on-request'; model: string | null }
 
@@ -49,6 +57,7 @@ export interface Charter {
   ciCheck: string | null;
   mergeInstructions: string[] | null; // merge_instructions (a string, or one string per step): replaces the default review + merge steps in a task worker's prompt
   designReview: DesignReview | null;  // design_review: a second review, by a designer, for a PR that touches these paths
+  ownerReviews: OwnerReview[];        // owner_reviews: the approval of an area's owner, for a PR that touches its files
   /** `access:` — his past words on request_access: a resource, the verb classes, his quote and the date (A.7). A prod read runs without it and a prod write asks with it; a matching one only records `auto:grant` and the quote. */
   access: AccessGrant[];
   /** `heavy:` — what is heavy in this project (reserve): classes that replace the company's of the same name (heavy.ts). */
@@ -92,7 +101,7 @@ export function readCharter(companyDir: string, project: string): Charter | null
     const m = readFileSync(file, 'utf8').match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/);
     fm = ((m ? parse(m[1]!) : {}) ?? {}) as Record<string, unknown>;
   } catch (e) {
-    return { project, status: 'invalid', machine: null, checkouts: [], worktreeDir: '.worktrees', commands: {}, ciCheck: null, mergeInstructions: null, designReview: null, access: [], heavy: [], codex: { tasks: 'off', model: null }, live: [], paused: null, error: (e as Error).message };
+    return { project, status: 'invalid', machine: null, checkouts: [], worktreeDir: '.worktrees', commands: {}, ciCheck: null, mergeInstructions: null, designReview: null, ownerReviews: [], access: [], heavy: [], codex: { tasks: 'off', model: null }, live: [], paused: null, error: (e as Error).message };
   }
   const s = (v: unknown) => (typeof v === 'string' && v ? v : null);
   const checkouts: Checkout[] = [];
@@ -108,7 +117,7 @@ export function readCharter(companyDir: string, project: string): Charter | null
   return {
     project, status: s(fm.status) ?? 'active', machine: s(fm.machine), checkouts,
     worktreeDir: s(fm.worktree_dir) ?? '.worktrees', commands, ciCheck: s(fm.ci_check),
-    mergeInstructions: steps(fm.merge_instructions), designReview: designReview(fm.design_review), access: accessGrants(fm.access), heavy: parseHeavy(fm.heavy),
+    mergeInstructions: steps(fm.merge_instructions), designReview: designReview(fm.design_review), ownerReviews: ownerReviews(fm.owner_reviews), access: accessGrants(fm.access), heavy: parseHeavy(fm.heavy),
     codex: codexCharter(fm.codex), live: liveParts(fm.live, checkouts[0]?.repo ?? s(fm.repo)),
     paused: fm.paused === true ? 'מושהה' : s(fm.paused),
   };
@@ -151,6 +160,19 @@ function designReview(v: unknown): DesignReview | null {
   if (typeof o.reviewer !== 'string' || !o.reviewer || !paths.length) return null;
   const n = (x: unknown, d: number) => (typeof x === 'number' && x > 0 ? x : d);
   return { reviewer: o.reviewer, paths, waitMinutes: n(o.wait_minutes, 30), smallLines: n(o.small_lines, 50) };
+}
+
+/** Only a whole one counts: a reviewer, an area and at least one path. */
+function ownerReviews(v: unknown): OwnerReview[] {
+  const s = (x: unknown) => (typeof x === 'string' && x.trim() ? x.trim() : null);
+  const list = (x: unknown) => (Array.isArray(x) ? x : []).map(s).filter((y): y is string => !!y);
+  return (Array.isArray(v) ? v : []).flatMap((x): OwnerReview[] => {
+    const o = (x ?? {}) as Record<string, unknown>;
+    const reviewer = s(o.reviewer), area = s(o.area), paths = list(o.paths);
+    if (!reviewer || !area || !paths.length) return [];
+    const wait = typeof o.wait_minutes === 'number' && o.wait_minutes > 0 ? o.wait_minutes : 30;
+    return [{ reviewer, area, paths, regions: list(o.regions), doc: s(o.doc), waitMinutes: wait }];
+  });
 }
 
 /** A string or a list of strings → non-empty steps, or null. */

@@ -1,0 +1,314 @@
+// The delivery invariants: one test per invariant. Each checks a
+// property over cases, not one incident. A skipped test is a rule the code breaks today: it passes once that is fixed.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { makeEnv as makeEnvAny, ORG_YAML, until, type TestEnv } from './helpers.ts';
+
+const makeEnv = () => makeEnvAny({ org: `${ORG_YAML}owner_language: he\n` });
+const settle = (ms = 50) => new Promise((r) => setTimeout(r, ms));
+type Db = TestEnv['hq']['store']['db'];
+
+/** A task worker whose task is closed, opened by eli (so eli is responsible for it). */
+function closedWorker(env: TestEnv, title: string): string {
+  const { hq } = env;
+  const t = hq.scheduler.addTask({ title, project: 'agent-company', labels: ['opened-by:eli'] });
+  const worker = `agent-company-t${t.id}`;
+  hq.store.db.prepare(`INSERT INTO identities (id, name, team_kind, project, reports_to, lifecycle, source, updated_at)
+    VALUES (?, 'אביב', 'task', 'agent-company', 'eli', 'ephemeral', 'runtime', 0)`).run(worker);
+  hq.store.db.prepare('UPDATE tasks SET identity = ? WHERE id = ?').run(worker, t.id);
+  hq.scheduler.setTaskState(t.id, 'done');
+  return worker;
+}
+
+const undeliveredEvents = (env: TestEnv, id: string) => env.hq.store.eventsAfter(0, 100_000)
+  .filter((e) => e.type === 'message.undelivered' && (e.data as { id: string }).id === id);
+
+test('owner message to a worker not done is delivered or visibly failed with a reason', { skip: 'דוח 1716, נספח מסירה: failed בלי messages.error' }, async () => {
+  type Case = { name: string; to: string; setup?: (env: TestEnv) => Promise<void> | void };
+  const cases: Case[] = [
+    { name: 'live worker', to: 'eli', setup: async (env) => {
+      env.hq.mailbox.tell({ msg_id: 'warm', from: 'hq', to: 'eli', kind: 'system', body: 'שלום' });
+      await until(() => env.hq.shifts.current('eli')?.state === 'live', 3000, 'eli live');
+    } },
+    { name: 'resting worker', to: 'amit' },
+    { name: 'launch fails', to: 'amit', setup: (env) => { env.launcher.fail = true; } },
+    { name: 'host never accepts', to: 'amit', setup: (env) => { env.launcher.mode = 'mute'; } },
+    // 09/11 lumo-t972: the launch went through, and the shift died before it took anything (its worktree was gone).
+    { name: 'shift dies before it is up', to: 'amit', setup: (env) => {
+      const launch = env.launcher.launch.bind(env.launcher);
+      env.launcher.launch = async (spec) => {
+        const r = await launch(spec);
+        const h = env.launcher.hosts.get(spec.shiftId)!;
+        h.push({ t: 'lifecycle', ts: h.iso(), state: 'exited', exitCode: 1, note: 'spawn_failed' } as Parameters<typeof h.push>[0]);
+        await h.close();
+        return r;
+      };
+    } },
+  ];
+  for (const c of cases) {
+    const env = await makeEnv();
+    try {
+      const { hq, clock } = env;
+      await c.setup?.(env);
+      const id = `inv1-${c.name.replace(/\s/g, '-')}`;
+      hq.mailbox.tell({ msg_id: id, to: c.to, body: 'תבדוק את זה בבקשה' });
+      for (let i = 0; i < 4; i++) {
+        await settle(100);
+        clock.advance(hq.cfg.timers.deliveryTimeoutMs + 1000);
+        await hq.mailbox.sweep();
+        await hq.watchdog.sweep();
+      }
+      await settle(100);
+      const m = hq.mailbox.get(id)!;
+      if (['delivered', 'seen', 'handled'].includes(m.state)) continue;
+      assert.equal(m.state, 'failed', `${c.name}: neither delivered nor failed (${m.state})`);
+      assert.ok(m.error?.trim(), `${c.name}: failed with no reason in messages.error`);
+      assert.ok(hq.inbox.open().some((i) => i.kind === 'delivery_failure' && i.ref === id), `${c.name}: failed with no visible item`);
+    } finally { await env.cleanup(); }
+  }
+});
+
+test('every pending-mail check agrees on the same messages', { skip: '#261' }, async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, clock } = env;
+    const db = hq.store.db;
+    const t0 = clock.now();
+    // eli: an ended shift and a live idle one. amit: an ended shift, resting on a task.
+    const shift = db.prepare(`INSERT INTO shifts (id, identity, shift_no, state, kind, started_at, last_event_at, ended_at) VALUES (?, ?, ?, ?, 'work', ?, ?, ?)`);
+    shift.run('eli-1', 'eli', 1, 'ended', t0 - 9000, t0 - 8000, t0 - 7000);
+    shift.run('eli-2', 'eli', 2, 'live', t0 - 6000, t0 - 3000, null);
+    shift.run('amit-1', 'amit', 1, 'ended', t0 - 9000, t0 - 8000, t0 - 7000);
+    const task = hq.scheduler.addTask({ title: 'נח', project: 'agent-company' });
+    db.prepare(`UPDATE tasks SET identity = 'amit', state = 'resting', updated_at = 0 WHERE id = ?`).run(task.id);
+    hq.store.setToggle('scheduler', true);
+    hq.mailbox.deliveryPaused = true; // the rest wake is stored, never sent
+    hq.shifts.waitTurnEnd = async () => {};
+    hq.shifts.stop = async () => {};
+    const watchdog = hq.watchdog as unknown as { hasPending(id: string): boolean };
+    const rotator = hq.rotator as unknown as { hasPending(id: string): boolean };
+
+    type Msg = { state: string; fyi?: number; shift?: string | null; deliveredAt?: number };
+    const cases: { name: string; who: 'eli' | 'amit'; m: Msg }[] = [];
+    for (const who of ['eli', 'amit'] as const) {
+      const cur = who === 'eli' ? 'eli-2' : null;
+      cases.push(
+        { name: 'queued', who, m: { state: 'queued' } },
+        { name: 'queued fyi', who, m: { state: 'queued', fyi: 1 } },
+        { name: 'delivered by an ended shift', who, m: { state: 'delivered', shift: `${who}-1`, deliveredAt: t0 - 8500 } },
+        { name: 'seen', who, m: { state: 'seen', shift: cur ?? `${who}-1`, deliveredAt: t0 - 8500 } },
+        { name: 'handled', who, m: { state: 'handled' } },
+        { name: 'failed', who, m: { state: 'failed' } },
+      );
+      if (cur) {
+        cases.push({ name: 'delivered to the live shift, unread', who, m: { state: 'delivered', shift: cur, deliveredAt: t0 - 2000 } },
+          { name: 'delivered to the live shift before its last event', who, m: { state: 'delivered', shift: cur, deliveredAt: t0 - 5000 } });
+      }
+    }
+    const wrong: string[] = [];
+    for (const c of cases) {
+      db.prepare('DELETE FROM messages').run();
+      db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, fyi, shift_id, delivered_at, created_at)
+        VALUES ('p-1', 'yoav', ?, 'בדיקה', ?, ?, ?, ?, ?)`).run(c.who, c.m.state, c.m.fyi ?? 0, c.m.shift ?? null, c.m.deliveredAt ?? null, t0 - 8600);
+      const verdicts: Record<string, boolean> = {
+        watchdog: watchdog.hasPending(c.who),
+        rotation: rotator.hasPending(c.who),
+        'stall-watch': hq.stallWatch.busy('no-such-project', [c.who]),
+        // The scheduler: rests an idle live standing worker only with nothing pending; wakes a resting task only then.
+        scheduler: c.who === 'eli' ? !(await hq.scheduler.restIdle('eli')) : !hq.scheduler.wakeResting().includes(task.id),
+      };
+      if (new Set(Object.values(verdicts)).size > 1) wrong.push(`${c.who}/${c.name}: ${JSON.stringify(verdicts)}`);
+    }
+    assert.deepEqual(wrong, []);
+  } finally { await env.cleanup(); }
+});
+
+test('no message stays delivered after its shift ended', { skip: '#261' }, async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher } = env;
+    const ends: Record<string, (shift: string) => Promise<unknown>> = {
+      eli: (s) => hq.shifts.stop(s, 'rest', hq.shifts.get(s)!.started_at),
+      rotem: (s) => launcher.kill(s),
+      amit: (s) => launcher.restartBySystemd(s, { listen: false }),
+    };
+    for (const [who, end] of Object.entries(ends)) {
+      hq.mailbox.tell({ msg_id: `d-${who}`, from: 'yoav', to: who, body: 'משהו לבדוק' });
+      await until(() => hq.mailbox.get(`d-${who}`)!.state === 'delivered', 3000, `${who} delivered`);
+      await end(`${who}-1`);
+      await until(() => !hq.shifts.current(who), 3000, `${who} ended`);
+    }
+    await settle(100);
+    const stuck = (hq.store.db as Db).prepare(`SELECT m.id FROM messages m WHERE m.state = 'delivered' AND m.to_identity != 'owner'
+      AND NOT EXISTS (SELECT 1 FROM shifts s WHERE s.id = m.shift_id AND s.state IN ('starting','live'))`).pluck().all();
+    assert.deepEqual(stuck, []);
+  } finally { await env.cleanup(); }
+});
+
+test('a successful forward to the responsible worker is not message.undelivered', { skip: 'דוח 1716, נספח מסירה' }, async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    const worker = closedWorker(env, 'נסגרה');
+    const sent = [
+      { msg_id: 'fw-1', to: worker, body: 'עוד משהו?' },
+      { msg_id: 'fw-2', to: worker, body: 'דחוף', urgency: 'urgent' as const },
+      { msg_id: 'fw-3', to: worker, body: 'תשובה', kind: 'answer' as const, ref: 'ask-x' },
+    ];
+    for (const s of sent) {
+      hq.mailbox.tell(s);
+      await until(() => hq.mailbox.get(s.msg_id)!.state === 'failed', 3000, `${s.msg_id} closed`);
+      assert.ok(hq.mailbox.get(`${s.msg_id}-fwd`), `${s.msg_id} forwarded`);
+      assert.deepEqual(undeliveredEvents(env, s.msg_id), [], `${s.msg_id}: forwarded, yet reported undelivered`);
+    }
+  } finally { await env.cleanup(); }
+});
+
+test('every top-level text of his turn is stored exactly once', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher } = env;
+    const db = hq.store.db;
+    // A small deterministic PRNG: the same sequences on every run.
+    let seed = 1716;
+    const rnd = (n: number) => { seed = (seed * 1103515245 + 12345) % 2 ** 31; return seed % n; };
+    const kinds = ['text', 'text', 'bash', 'tellOwner', 'ask', 'go', 'tellOther', 'subagentText', 'joins'] as const;
+    for (let n = 0; n < 12; n++) {
+      const id = `t5-${n}`;
+      hq.mailbox.tell({ msg_id: id, to: 'eli', body: `שאלה ${n}` });
+      await until(() => hq.mailbox.get(id)!.state === 'delivered', 3000, 'delivered');
+      const host = launcher.hosts.get('eli-1')!;
+      host.deliveryState(id, 'started');
+      await until(() => hq.mailbox.get(id)!.state === 'seen', 3000, 'seen');
+      const texts: string[] = [];
+      const steps = 2 + rnd(6);
+      let joined = false;
+      for (let k = 0; k < steps || !texts.length; k++) {
+        const kind = k >= steps ? 'text' : kinds[rnd(kinds.length)]!;
+        const tid = `tu-${n}-${k}`;
+        if (kind === 'text') {
+          const t = `קטע ${n}.${k} של התשובה`;
+          texts.push(t);
+          host.event({ kind: 'text', text: t, messageId: `msg-${n}-${k}` });
+        } else if (kind === 'subagentText') {
+          host.event({ kind: 'text', text: `דוח של סוכן ${n}.${k}`, messageId: `sub-${n}-${k}`, parentToolUseId: 'agent-1' });
+        } else if (kind === 'joins' && !joined) {
+          // A second message of his joins the running turn.
+          joined = true;
+          hq.mailbox.tell({ msg_id: `${id}-b`, to: 'eli', body: `ועוד ${n}` });
+          await until(() => hq.mailbox.get(`${id}-b`)!.state === 'delivered', 3000, 'second delivered');
+          host.deliveryState(`${id}-b`, 'started');
+          await until(() => hq.mailbox.get(`${id}-b`)!.state === 'seen', 3000, 'second seen');
+        } else {
+          const tool = { bash: 'Bash', tellOwner: 'mcp__company__tell', ask: 'mcp__company__ask', go: 'mcp__company__request_go',
+            tellOther: 'mcp__company__tell', joins: 'Read', subagentText: 'Read' }[kind];
+          const input = kind === 'tellOwner' ? { to: 'owner', body: `עדכון ${n}.${k}` } : kind === 'tellOther' ? { to: 'yoav', body: 'x' } : {};
+          host.event({ kind: 'tool_use', toolUseId: tid, name: tool, input });
+          if (kind === 'tellOwner') hq.mailbox.tell({ msg_id: `eli-tell-${n}-${k}`, from: 'eli', to: 'owner', body: `עדכון ${n}.${k}`, ...(rnd(2) ? { ref: id } : {}) });
+          host.event({ kind: 'tool_result', toolUseId: tid, isError: false, preview: '' });
+        }
+      }
+      host.event({ kind: 'result', subtype: 'success', isError: false, text: texts.at(-1) });
+      await until(() => !!db.prepare(`SELECT 1 FROM messages WHERE id LIKE ? AND id LIKE '%-reply'`).get(`${id}%`), 3000, `reply ${n}`);
+      // A replayed result (an hq restart) stores nothing more.
+      host.event({ kind: 'result', subtype: 'success', isError: false, text: texts.at(-1) });
+      await settle();
+      const stored = db.prepare(`SELECT body FROM messages WHERE from_identity = 'eli' AND to_identity = 'owner'`).pluck().all() as string[];
+      for (const t of texts) {
+        const times = stored.filter((b) => b.split('\n\n').includes(t)).length;
+        assert.equal(times, 1, `turn ${n}: «${t}» stored ${times} times`);
+      }
+    }
+  } finally { await env.cleanup(); }
+});
+
+test('a message is shown to the worker once, not in prime and again on stdin', { skip: 'דוח 1716, נספח מסירה' }, async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher, cfg } = env;
+    hq.mailbox.deliveryPaused = true;
+    hq.mailbox.tell({ msg_id: 'p-1', to: 'eli', body: 'ההודעה הראשונה' });
+    hq.mailbox.tell({ msg_id: 'p-2', from: 'amit', to: 'eli', body: 'שאלה מעמית' });
+    hq.mailbox.deliveryPaused = false;
+    hq.mailbox.tell({ msg_id: 'p-3', from: 'hq', to: 'eli', kind: 'system', body: 'הודעת מערכת' });
+    await until(() => (launcher.hosts.get('eli-1')?.sent.length ?? 0) >= 1, 3000, 'woken');
+    await until(() => ['p-1', 'p-2', 'p-3'].every((id) => hq.mailbox.get(id)!.state !== 'queued'), 3000, 'flushed');
+    const prime = JSON.parse(readFileSync(`${cfg.stateDir}/shifts/eli-1/prime.json`, 'utf8')) as { inbox?: string };
+    const sent = new Set(launcher.hosts.get('eli-1')!.sent.map((s) => s.msgId));
+    const twice = ['p-1', 'p-2', 'p-3'].filter((id) => sent.has(id) && (prime.inbox ?? '').includes(`- ${id} `));
+    assert.deepEqual(twice, []);
+  } finally { await env.cleanup(); }
+});
+
+test('an fyi message does not wake its worker and does not wait forever', { skip: 'דוח 1716, נספח מסירה' }, async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher, clock } = env;
+    const ids = ['amit', 'rotem'].map((to, i) => hq.mailbox.tell({ msg_id: `fyi-${i}`, from: 'eli', to, body: 'לידיעתך: מוזג', fyi: true }).id);
+    for (let h = 0; h < 7 * 24; h++) {
+      clock.advance(3600_000);
+      await hq.mailbox.sweep();
+      if (h === 0) {
+        await settle();
+        assert.equal(launcher.launches.length, 0, 'an fyi woke someone');
+      }
+    }
+    await settle();
+    for (const id of ids) assert.notEqual(hq.mailbox.get(id)!.state, 'queued', `${id} still waits after a week`);
+  } finally { await env.cleanup(); }
+});
+
+test('a message to a closed task worker never wakes it, and reaches someone', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher, clock } = env;
+    const worker = closedWorker(env, 'נסגרה');
+    const senders = [
+      { msg_id: 'c-owner', to: worker, body: 'עוד משהו?' },
+      { msg_id: 'c-owner-urgent', to: worker, body: 'דחוף', urgency: 'urgent' as const },
+      { msg_id: 'c-eli', from: 'eli', to: worker, body: 'תוסיף בדיקה' },
+      { msg_id: 'c-amit', from: 'amit', to: worker, body: 'שאלה', priority: 'now' as const },
+      { msg_id: 'c-hq', from: 'hq', to: worker, kind: 'system' as const, body: 'הודעת מערכת' },
+    ];
+    for (const s of senders) hq.mailbox.tell(s);
+    await until(() => senders.every((s) => hq.mailbox.get(s.msg_id)!.state === 'failed'), 3000, 'all closed');
+    // What went on to the living (the forward, the sender's notice) is delivered before the clock moves.
+    await until(() => !hq.store.db.prepare(`SELECT 1 FROM messages WHERE id LIKE 'c-%-%' AND state = 'queued'`).get(), 3000, 'notices delivered');
+    for (let i = 0; i < 3; i++) { clock.advance(hq.cfg.timers.deliveryTimeoutMs + 1000); await hq.mailbox.sweep(); await settle(); }
+    await settle();
+    assert.equal(launcher.launches.filter((l) => l.identity === worker).length, 0, 'the closed worker was woken');
+    for (const s of senders) {
+      const m = hq.mailbox.get(s.msg_id)!;
+      assert.match(m.error ?? '', /נסגרה/, `${s.msg_id}: no reason`);
+      if (!s.from) assert.equal(hq.mailbox.get(`${s.msg_id}-fwd`)?.to_identity, 'eli', `${s.msg_id}: his words not forwarded`);
+      else if (s.from !== 'hq') assert.equal(hq.mailbox.get(`${s.msg_id}-failed`)?.to_identity, s.from, `${s.msg_id}: sender not told`);
+    }
+    assert.equal(hq.inbox.open().filter((i) => i.kind === 'delivery_failure').length, 0, 'a forward is no failure card');
+  } finally { await env.cleanup(); }
+});
+
+test('his message cuts a running turn only when it asks to stop', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher } = env;
+    const cases: { body: string; from?: string; urgent?: boolean; stop: boolean }[] = [
+      { body: 'עצור', stop: true },
+      { body: 'תפסיק, זה לא זה', stop: true },
+      { body: 'די!', stop: true },
+      { body: 'רגע, עצרי', stop: true },
+      { body: 'די טוב ככה', stop: false },
+      { body: 'stop the server and check', stop: false },
+      { body: 'דחוף: תבדוק את הפריסה', urgent: true, stop: false },
+      { body: 'אל תעצור עכשיו', urgent: true, stop: false },
+      { body: 'עצור', from: 'yoav', urgent: true, stop: false },
+    ];
+    for (const [i, c] of cases.entries()) {
+      hq.mailbox.tell({ msg_id: `s-${i}`, to: 'eli', body: c.body, ...(c.from ? { from: c.from } : {}), ...(c.urgent ? { urgency: 'urgent' as const } : {}) });
+      await until(() => !!launcher.hosts.get('eli-1')?.sent.some((s) => s.msgId === `s-${i}`), 3000, `s-${i} sent`);
+      const s = launcher.hosts.get('eli-1')!.sent.find((x) => x.msgId === `s-${i}`)!;
+      assert.equal(s.stopIfSafe, c.stop, `«${c.body}»: stop`);
+      assert.equal(s.priority, c.stop ? 'now' : 'next', `«${c.body}»: wire priority`);
+    }
+  } finally { await env.cleanup(); }
+});

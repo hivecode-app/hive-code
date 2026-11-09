@@ -497,6 +497,21 @@ export function main() {
         if (!isObj(dr) || !Array.isArray(dr.paths) || !dr.paths.length || !dr.paths.every((v) => typeof v === 'string' && v)) err(`${rel(charter)}: design_review needs "paths", a list of paths`);
         for (const k of ['wait_minutes', 'small_lines']) if (isObj(dr) && dr[k] != null && !(Number.isInteger(dr[k]) && dr[k] > 0)) err(`${rel(charter)}: design_review "${k}" must be a positive whole number`);
       }
+      // owner_reviews: an area's owner approves a PR in its files (packages/hq/src/workspace.ts, task 1724). One hq would drop is an error.
+      if (fm.owner_reviews != null) {
+        if (!Array.isArray(fm.owner_reviews)) err(`${rel(charter)}: "owner_reviews" must be a list`);
+        const str = (x) => typeof x === 'string' && !!x.trim();
+        const strs = (v) => Array.isArray(v) && v.every(str);
+        for (const r of Array.isArray(fm.owner_reviews) ? fm.owner_reviews : []) {
+          const at = isObj(r) && str(r.area) ? `owner_reviews "${r.area}"` : 'owner_reviews';
+          if (!isObj(r) || !identityIds.has(r.reviewer)) err(`${rel(charter)}: ${at} needs "reviewer", an identity`);
+          if (!isObj(r) || !str(r.area)) err(`${rel(charter)}: ${at} needs "area", what the owner owns`);
+          if (!isObj(r) || !strs(r.paths) || !r.paths.length) err(`${rel(charter)}: ${at} needs "paths", a list of paths`);
+          if (isObj(r) && r.regions != null && !strs(r.regions)) err(`${rel(charter)}: ${at} "regions" must be a list of strings`);
+          if (isObj(r) && r.doc != null && !str(r.doc)) err(`${rel(charter)}: ${at} "doc" must be a path`);
+          if (isObj(r) && r.wait_minutes != null && !(Number.isInteger(r.wait_minutes) && r.wait_minutes > 0)) err(`${rel(charter)}: ${at} "wait_minutes" must be a positive whole number`);
+        }
+      }
       // live: what runs in production and how hq reads it (packages/hq/src/live.ts, task 1476). A part hq would drop is an error.
       if (fm.live != null) {
         if (!Array.isArray(fm.live)) err(`${rel(charter)}: "live" must be a list of parts`);

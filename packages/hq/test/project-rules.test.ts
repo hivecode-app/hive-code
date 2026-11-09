@@ -126,6 +126,30 @@ test('design_review: a PR in those paths also goes to the designer, before the m
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test('owner_reviews: a PR in an area goes to its owner after the design review, with no small-PR fallback', () => {
+  const d = mkdtempSync(join(tmpdir(), 'co-'));
+  try {
+    mkdirSync(join(d, 'projects'));
+    writeFileSync(join(d, 'projects', 'core.md'), charter('/x', 'design_review:\n  reviewer: noa\n  paths: [packages/app/lib/]\n'
+      + 'owner_reviews:\n  - reviewer: tamar\n    area: accounts\n    paths: [packages/hq/src/accounts.ts]\n    regions: ["shifts.ts: the account choice"]\n    doc: docs/invariants/accounts.md\n'
+      + '  - reviewer: lior\n    area: message delivery\n    paths: [packages/hq/src/mailbox.ts]\n  - reviewer: half\n    paths: [x.ts]\n'));
+    assert.deepEqual(readCharter(d, 'core')!.ownerReviews, [
+      { reviewer: 'tamar', area: 'accounts', paths: ['packages/hq/src/accounts.ts'], regions: ['shifts.ts: the account choice'], doc: 'docs/invariants/accounts.md', waitMinutes: 30 },
+      { reviewer: 'lior', area: 'message delivery', paths: ['packages/hq/src/mailbox.ts'], regions: [], doc: null, waitMinutes: 30 },
+    ], 'one without an area is dropped');
+    const w = { id: 'core-t1', name: 'דנה', title: 'מפתחת', symbol: 'build', team: null, team_kind: 'task', project: 'core',
+      reports_to: 'adi', lifecycle: 'ephemeral', source: 'runtime', active: 1, data: '{}', updated_at: 0 } as IdentityRow;
+    const p = buildSystemPrompt(d, w, 'yoav').split('\n---\n')[0]!;
+    assert.match(p, /^3\. A PR that touches `packages\/app\/lib\/` also gets a design review/m);
+    assert.match(p, /^4\. A PR that touches `packages\/hq\/src\/accounts\.ts`, or changes one of these regions in a shared file: shifts\.ts: the account choice, also needs the approval of `tamar`, the owner of accounts\..*`docs\/invariants\/accounts\.md`.*whatever the size of the PR/m);
+    assert.match(p, /^5\. A PR that touches `packages\/hq\/src\/mailbox\.ts` also needs the approval of `lior`/m);
+    assert.doesNotMatch(p.split('\n').find((l) => l.startsWith('4.'))!, /under \d+ lines/);
+    assert.match(p, /`## Owner review` with `\*\*Decision: approve\*\*`.*If you are `tamar`, this step is yours to skip/);
+    assert.match(p, /^6\. An independent review/m);
+    assert.match(p, /^7\. Merge yourself/m);
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test('worktree_setup runs in the new worktree with COMPANY_CHECKOUT, also when a missing tree is brought back', async () => {
   const r = repo();
   try {
