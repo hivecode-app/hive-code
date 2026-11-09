@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { makeEnv, until } from './helpers.ts';
 import { parseCharterProbes } from '../src/probes.ts';
@@ -558,4 +560,27 @@ test('queue depth: a queue filling to 5× its usual depth, over 2,000, with a yo
   const f = at(26314);
   assert.deepEqual(f.map((x) => x.key), [`queue-depth/p/db/app/${Q}`]);
   assert.match(f[0]!.text, /מתמלא: 26,314 ממתינים, בדרך כלל 40/);
+});
+
+test('CLUSTER_SCRIPT: psql connects as ops_ro only where the role is there with pg_monitor and the socket lets it in', () => {
+  const pg = CLUSTER_SCRIPT.slice(CLUSTER_SCRIPT.indexOf("PG=$(cat <<'PGEOF'\n") + 18, CLUSTER_SCRIPT.indexOf('\nPGEOF\n'));
+  const dir = mkdtempSync(join(tmpdir(), 'pg-user-'));
+  try {
+    // A psql that logs who it connected as, says whether ops_ro is a pg_monitor member ($MON), lets ops_ro in or not ($PEER), and has one database.
+    writeFileSync(join(dir, 'psql'), `#!/bin/sh
+u=; prev=; for a in "$@"; do [ "$prev" = -U ] && u=$a; prev=$a; done
+echo "$u" >> "$LOG"
+case "$*" in *pg_has_role*) echo "$MON" ;; *'select 1'*) [ "$u" != ops_ro ] || [ "$PEER" = ok ] || exit 2 ;; *datname*) [ "$u" != ops_ro ] || [ "$PEER" = ok ] || exit 2; echo db1 ;; esac
+cat >/dev/null
+`);
+    chmodSync(join(dir, 'psql'), 0o755);
+    const users = (mon: string, peer: string) => {
+      const log = join(dir, `log-${mon}-${peer}`);
+      execFileSync('bash', ['-c', pg], { env: { PATH: `${dir}:${process.env.PATH}`, LOG: log, MON: mon, PEER: peer } });
+      return readFileSync(log, 'utf8').trim().split('\n');
+    };
+    assert.deepEqual(users('t', 'ok'), ['postgres', 'ops_ro', 'ops_ro', 'ops_ro'], 'asked as postgres, tried, then every query as ops_ro');
+    assert.deepEqual(users('f', 'ok'), ['postgres', 'postgres', 'postgres'], 'no pg_monitor (or no role): never tries ops_ro, so no failed login');
+    assert.deepEqual(users('t', 'no'), ['postgres', 'ops_ro', 'postgres', 'postgres'], 'the socket refuses ops_ro (no pg_ident line): postgres');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

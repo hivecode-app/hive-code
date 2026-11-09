@@ -1,7 +1,10 @@
 // Root signals (memory/company/monitoring/root-signals-spec.md, 26/10): the layer under the services, read-only, the same for every
 // service with nothing declared per service. A `cluster:` probe in a charter names a k3s master; every round one ssh runs
 // CLUSTER_SCRIPT there, which only reads: kubectl get (nodes, pods, /metrics, the kubelets' /metrics), `cat /proc/stat` and a tiny
-// shell loop inside a DaemonSet pod on each node, and psql with default_transaction_read_only in the primary of every CNPG cluster.
+// shell loop inside a DaemonSet pod on each node, and psql with default_transaction_read_only in the primary of every CNPG cluster:
+// as `ops_ro` where that role is there with `pg_monitor` (Lumo's, lumo-app deploy/db/ops-ro-role.sql), as `postgres` elsewhere, since
+// without `pg_monitor` it sees neither the other sessions in pg_stat_activity nor the text in pg_stat_statements. The limits are the same either way.
+// Asked as postgres first, so a cluster without the role does not log a failed login every round.
 // Findings: kubelet newer than the apiserver, one node flooding the apiserver, steal, a node getting less CPU than it used to (with steal), a
 // container killed on memory in a loop, a container crash-looping, a query running long (and the analyze/vacuum just before it),
 // a statement whose mean jumped (when pg_stat_statements is there), a queue whose oldest row is far older than it usually is.
@@ -48,9 +51,13 @@ wait
 for f in "$T"/*; do [ -f "$f" ] && out "node $(basename "$f")" "$(cat "$f")"; done
 rm -rf "$T"
 PG=$(cat <<'PGEOF'
-for db in $(psql -XAtq -U postgres -c "select datname from pg_database where not datistemplate and datallowconn and datname <> 'postgres'"); do
+U=postgres
+if [ "$(psql -XAtq -U postgres -d postgres -c "select exists(select 1 from pg_roles where rolname = 'ops_ro' and pg_has_role(oid, 'pg_monitor', 'member'))" 2>/dev/null)" = t ]; then
+  psql -XAtq -U ops_ro -d postgres -c 'select 1' >/dev/null 2>&1 && U=ops_ro
+fi
+for db in $(psql -XAtq -U "$U" -d postgres -c "select datname from pg_database where not datistemplate and datallowconn and datname <> 'postgres'"); do
 printf '@@@ %s\n' "$db"
-PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=5000 -c lock_timeout=1000' psql -XAtq -F "$(printf '\t')" -U postgres -d "$db" 2>/dev/null <<'SQL'
+PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=5000 -c lock_timeout=1000 -c max_parallel_workers_per_gather=0' psql -XAtq -F "$(printf '\t')" -U "$U" -d "$db" 2>/dev/null <<'SQL'
 select 'act', md5(left(regexp_replace(query, '\s+', ' ', 'g'), 200)), extract(epoch from now() - query_start)::int, left(regexp_replace(query, '\s+', ' ', 'g'), 200)
   from pg_stat_activity where datname = current_database() and backend_type = 'client backend' and state = 'active' and pid <> pg_backend_pid() and now() - query_start > interval '5 seconds';
 select 'maint', schemaname || '.' || relname, coalesce(extract(epoch from greatest(last_autoanalyze, last_analyze))::bigint, 0), coalesce(extract(epoch from greatest(last_autovacuum, last_vacuum))::bigint, 0)
