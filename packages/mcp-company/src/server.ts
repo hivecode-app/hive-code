@@ -13,6 +13,7 @@ import { Wal } from './wal.ts';
 
 const OPS_TIMEOUT_MS = 10_000;
 const ACCESS_TIMEOUT_MS = 130_000;
+const REACH_TIMEOUT_MS = 2_000;
 const env = process.env;
 const log = (msg: string) => { process.stderr.write(`[company-mcp] ${msg}\n`); };
 
@@ -55,6 +56,11 @@ const server = createServer({
     if (r.status >= 200 && r.status < 300) return r.body;
     const b = (r.body ?? {}) as { error?: unknown };
     throw new Error(typeof b.error === 'string' ? b.error : `HTTP ${r.status}`);
+  },
+  reach: async (to) => {
+    // Short: a slow hq never holds a tell back, it only loses the early refusal (the bounce still comes).
+    const r = await postJson(target, '/v1/reach', { identity, to }, REACH_TIMEOUT_MS);
+    return r.status >= 200 && r.status < 300 ? r.body as { refused: boolean; reason?: string } : null;
   },
   append: (e) => wal.append(e),
   waitSettled: (id, ms) => wal.waitSettled(id, ms),

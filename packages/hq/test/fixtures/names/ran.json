@@ -42,7 +42,7 @@
     },
     {
       "name": "tell",
-      "description": "Send a message to a teammate by identity. When the message promises a time (\"ready in an hour\"), record it in the eta_min or eta_at, eta_kind and eta_what fields, not only in the text; hq answers with a suggestion based on how such estimates turn out in practice. When it is ready: eta_done.",
+      "description": "Send a message to a teammate by identity. When the message promises a time (\"ready in an hour\"), record it in the eta_min or eta_at, eta_kind and eta_what fields, not only in the text; hq answers with a suggestion based on how such estimates turn out in practice. When it is ready: eta_done (with eta_what to name which one). A tell to the worker of a closed task is refused at once, with who is responsible for that task.",
       "inputSchema": {
         "type": "object",
         "properties": {

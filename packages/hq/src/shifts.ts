@@ -188,7 +188,7 @@ export interface ShiftEvents {
   live: [ShiftRow];
   delta: [ShiftRow, EngineDelta];
   frame: [ShiftRow, LoggedFrame, boolean]; // live=false: replayed after a reconnect
-  ended: [ShiftRow, string];
+  ended: [ShiftRow, string, string]; // the row, why, the state it ended from (`starting`: it never came up)
   launchFailed: [string, string, Error]; // identity, shiftId, error
   codexLimit: [ShiftRow, string]; // a Codex task worker's turn hit the usage limit: the error text
 }
@@ -662,7 +662,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     this.conns.delete(id);
     this.compacted.delete(id);
     this.store.emit('shift.state', row.identity, { shift: id, state, reason });
-    this.emit('ended', this.get(id)!, reason);
+    this.emit('ended', this.get(id)!, reason, row.state);
   }
 
   /** Stop a run and start the next one under a single lock (B.7 account switch: same session, other account). */

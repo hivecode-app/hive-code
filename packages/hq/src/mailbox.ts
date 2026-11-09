@@ -78,6 +78,19 @@ export const noForeignInjector: ForeignInjector = {
 /** The manager's explicit decision on an escalated ask, as the escalation message asks for it. */
 const MANAGER_DECISION = /^\s*החלטתי במקומך\s*[:,\-–]?\s*/;
 
+/**
+ * Why a shift ended before it came up, in his words: the host's exit (shifts.ts exitReason), a launch that failed, the
+ * watchdog's `crash: never came up`, hq restarting it still not up. Null: hq stopped it for its own reason (task_done, an
+ * account switch), no reason to show.
+ */
+const START_FAILED: Record<string, string> = {
+  spawn_failed: 'העבודה לא עלתה: התהליך לא הצליח להתחיל', session_id_in_use: 'העבודה לא עלתה: השיחה כבר פתוחה במקום אחר',
+  resume_rejected: 'העבודה לא עלתה: אי אפשר היה להמשיך את השיחה הקודמת', crash: 'העבודה קרסה בעלייה', crashed: 'העבודה קרסה בעלייה',
+  no_result: 'העבודה נעצרה בעלייה', launch_failed: 'הפעלת העבודה נכשלה',
+  // hq restarts a shift that is still `starting` after the delivery timeout: it did not come up in time.
+  resurrect: 'העבודה לא עלתה בזמן',
+};
+const startFailed = (reason: string): string | null => START_FAILED[reason] ?? (reason.startsWith('crash:') ? 'העבודה לא עלתה בזמן' : null);
 const URGENCY_WORD: Record<Urgency, string> = { urgent: 'urgent', normal: 'normal', low: 'low' };
 
 interface AskRow { id: string; from_identity: string; question: string; headline: string | null; options: string; blocking: number; urgency: Urgency;
@@ -150,7 +163,14 @@ export class Mailbox {
         this.turnEndAt.set(row.identity, this.store.now());
       }
     });
-    shifts.on('ended', (row) => {
+    shifts.on('ended', (row, reason, was) => {
+      // A shift that never came up (spawn_failed, 09/11 lumo-t972): what waits for it carries why, so its failure says so.
+      // hq's own stop of a shift still coming up (resurrect, task_done, an account switch) is no reason to show.
+      const why = startFailed(reason);
+      if (was === 'starting' && why) {
+        this.store.db.prepare(`UPDATE messages SET error = ? WHERE to_identity = ? AND state = 'queued' AND (shift_id IS NULL OR shift_id = ?)`)
+          .run(`${why} (${reason})`, row.identity, row.id);
+      }
       if (this.leanMessage?.identity === row.identity) {
         const m = this.get(this.leanMessage.id);
         this.leanMessage = null;
@@ -244,6 +264,27 @@ export class Mailbox {
     if (state === 'delivered' && m.to_identity === this.cfg.managerId) {
       const open = this.store.db.prepare(`SELECT id FROM inbox WHERE kind = 'delivery_failure' AND from_identity = ? AND state = 'open'`).all(m.to_identity) as { id: number }[];
       for (const r of open) this.inbox.resolve(r.id);
+    }
+    if (state === 'delivered' || state === 'seen') this.reached(m);
+  }
+
+  /**
+   * A message reached its worker: an open "לא נמסרה" item about it, or about the one it carries, is over (09/11: yoav
+   * passed on his 10:32 message to lumo-t972, and the card stayed). Carries: the same id acked late (lateAck), its `ref`,
+   * or his words quoted in it (20 characters at least, not by hq), to the same worker after it failed.
+   */
+  private reached(m: MessageRow): void {
+    const open = this.store.db.prepare(`SELECT id, ref FROM inbox WHERE kind = 'delivery_failure' AND from_identity = ? AND state = 'open' AND ref IS NOT NULL`)
+      .all(m.to_identity) as { id: number; ref: string }[];
+    const flat = (t: string) => t.replace(/\s+/g, ' ').trim();
+    for (const item of open) {
+      const orig = item.ref === m.id ? m : this.get(item.ref);
+      if (!orig) continue;
+      const head = flat(orig.body).slice(0, 80);
+      // A quote is someone passing it on by hand (hq never does), and long enough not to be a common phrase.
+      const carries = orig.id === m.id || (orig.state === 'failed' && (orig.failed_at ?? 0) <= m.created_at
+        && (m.ref === orig.id || (m.from_identity !== 'hq' && head.length >= 20 && flat(m.body).includes(head))));
+      if (carries) this.inbox.resolve(item.id);
     }
   }
 
@@ -528,10 +569,29 @@ export class Mailbox {
       return;
     }
     if (state === 'written') return;
+    // It failed here, and the worker took it after all (a late ack): failed stays final (a brief failed on purpose must
+    // not come back next to the new one), but it did arrive, and his "לא נמסרה" card closes.
+    if (m.state === 'failed') { this.lateAck(m, row.id); return; }
     if (m.state === 'queued') this.setState(msgId, 'delivered', { shift_id: row.id, error: null });
     if ((state === 'started' || state === 'completed') && this.get(msgId)!.state === 'delivered') {
       this.setState(msgId, 'seen');
       if (m.from_identity === OWNER && m.kind === 'tell') this.awaitingWord.set(m.to_identity, true);
+    }
+  }
+
+  /**
+   * A failed message its worker took after all. Once (frames replay after a reconnect): `message.late_ack`, his card
+   * about it closes, and a sender told "not delivered" hears it arrived, so it does not send it again.
+   */
+  private lateAck(m: MessageRow, shift: string): void {
+    const seen = this.store.db.prepare(`SELECT 1 FROM events WHERE identity = ? AND type = 'message.late_ack' AND json_extract(data, '$.id') = ? LIMIT 1`)
+      .get(m.to_identity, m.id);
+    if (seen) return;
+    this.store.emit('message.late_ack', m.to_identity, { id: m.id, shift, from: m.from_identity, to: m.to_identity });
+    this.reached(m);
+    if (this.get(`${m.id}-failed`)) {
+      this.tell({ msg_id: `${m.id}-arrived`, from: 'hq', to: m.from_identity, kind: 'system', ref: m.id, priority: 'next',
+        body: `Your message ${m.id} to ${this.label(m.to_identity)} did arrive after all, late. No need to send it again.` });
     }
   }
 
@@ -791,6 +851,19 @@ export class Mailbox {
   }
 
   /**
+   * A worker's tell to [to] that would only bounce: its task is closed, and the worker is not brought back. The reason
+   * for the tool to return in the same turn (the MCP asks before it writes the op), with whoever is responsible for the
+   * task. Null: it goes through. His messages and hq's are never refused here: his are forwarded (failClosed).
+   */
+  refusal(from: string, to: string): string | null {
+    if (from === OWNER || from === 'hq' || to === OWNER || to === 'hq' || !this.taskClosed(to)) return null;
+    const who = this.responsibleFor(to);
+    // The sender itself is often the one responsible (it opened the task): no "write to yourself".
+    const resp = who && who !== to && who !== from ? ` האחראי על המשימה: ${this.label(who)} (\`${who}\`), ואליו כותבים אם זה נוגע לה.` : '';
+    return `ההודעה ל-${this.label(to)} (\`${to}\`) לא נשלחה: המשימה הזו כבר נסגרה, והעובד לא חוזר.${resp} אם צריך להמשיך את העבודה, פותחים צוות חדש (\`open_team\`).`;
+  }
+
+  /**
    * Who hears what was meant for [identity] when its task is closed: whoever opened the task, else its project's lead,
    * else the manager (never a closed task worker). The identity itself while its task is open. Null: nobody else.
    */
@@ -848,25 +921,30 @@ export class Mailbox {
     if (m.kind === 'system' || m.from_identity === 'hq') return;
     if (this.fromInboxClose(m)) return;
     const title = `הודעה ל-${this.label(m.to_identity)} לא נמסרה: ${why}`;
-    this.store.emit('message.undelivered', m.to_identity, { id: m.id, from: m.from_identity, to: m.to_identity, why });
+    const ev = { id: m.id, from: m.from_identity, to: m.to_identity, why };
     if (m.from_identity === OWNER) {
       // His words are never lost to a closed worker: whoever is responsible for the task gets them, with the context.
-      if (this.forwardToResponsible(m, why)) return;
+      // That reached someone: `message.forwarded`, not a failure (only what reached no one is `message.undelivered`).
+      const to = this.forwardToResponsible(m, why);
+      if (to) { this.store.emit('message.forwarded', m.to_identity, { ...ev, forwarded_to: to, forward_id: `${m.id}-fwd` }); return; }
+      this.store.emit('message.undelivered', m.to_identity, ev);
       this.inbox.add({ kind: 'delivery_failure', title, body: m.body.slice(0, 400), from_identity: m.to_identity, urgency: 'normal',
         ref: m.id, dedupe_key: `delivery_failure:${m.id}` });
       return;
     }
+    // A worker's message goes back to its sender with the reason: it reached someone, so `message.bounced`.
+    this.store.emit('message.bounced', m.to_identity, ev);
     this.tell({ msg_id: `${m.id}-failed`, from: 'hq', to: m.from_identity, kind: 'system', ref: m.id, priority: 'next',
       body: `Your message ${m.id} to ${this.label(m.to_identity)} was not delivered: the task is already closed, and the worker is not brought back. If the work needs to continue, open a new team (open_team).` });
   }
 
-  /** His message to a worker whose task closed, passed on to the one responsible for it. False: nobody to pass it to. */
-  private forwardToResponsible(m: MessageRow, why: string): boolean {
+  /** His message to a worker whose task closed, passed on to the one responsible for it. Who got it; null: nobody to pass it to. */
+  private forwardToResponsible(m: MessageRow, why: string): string | null {
     const to = this.responsibleFor(m.to_identity);
-    if (!to || to === m.to_identity) return false;
+    if (!to || to === m.to_identity) return null;
     this.tell({ msg_id: `${m.id}-fwd`, from: OWNER, to, kind: m.kind === 'answer' ? 'answer' : 'tell', priority: 'next', urgency: m.urgency, attachments: m.attachments?.map((a) => a.id),
       body: `${this.names.owner.name} כתב ל-${this.label(m.to_identity)}, שכבר נסגר (${why}), ולכן זה מגיע אליך:\n${m.body}` });
-    return true;
+    return to;
   }
 
   /**

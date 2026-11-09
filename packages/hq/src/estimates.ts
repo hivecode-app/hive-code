@@ -247,12 +247,14 @@ export class Estimates {
   }
 
   /**
-   * Closes open estimates with the real time. `what` closes the one on it, else the newest; `all` closes all of the
+   * Closes open estimates with the real time. `what` closes the one on it, else (none named, or none matches) the newest; `all` closes all of the
    * worker's (status done: it finished, whatever it promised). Already-missed ones close too.
    */
   close(identity: string, opts: { what?: string | null; all?: boolean } = {}): EstimateRow[] {
     const open = this.open(identity);
-    const pick = opts.all ? open : opts.what ? open.filter((x) => norm(x.what) === norm(opts.what!)) : open.slice(-1);
+    const named = opts.what ? open.filter((x) => norm(x.what) === norm(opts.what!)) : [];
+    // A `what` that names none of them (reworded) closes the newest, as without one.
+    const pick = opts.all ? open : named.length ? named : open.slice(-1);
     const now = this.store.now();
     for (const x of pick) {
       this.store.db.prepare(`UPDATE estimates SET closed_at = ?, outcome = 'done', missed_at = CASE WHEN ? > due_at THEN due_at ELSE missed_at END WHERE id = ?`).run(now, now, x.id);

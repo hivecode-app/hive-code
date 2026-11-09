@@ -3,7 +3,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { request } from 'node:http';
+import { join } from 'node:path';
 import { makeEnv as makeEnvAny, ORG_YAML, until, type TestEnv } from './helpers.ts';
+import { WATCHED } from '../src/error-watch.ts';
 
 const makeEnv = () => makeEnvAny({ org: `${ORG_YAML}owner_language: he\n` });
 const settle = (ms = 50) => new Promise((r) => setTimeout(r, ms));
@@ -21,10 +24,11 @@ function closedWorker(env: TestEnv, title: string): string {
   return worker;
 }
 
-const undeliveredEvents = (env: TestEnv, id: string) => env.hq.store.eventsAfter(0, 100_000)
-  .filter((e) => e.type === 'message.undelivered' && (e.data as { id: string }).id === id);
+const eventsOf = (env: TestEnv, type: string, id: string) => env.hq.store.eventsAfter(0, 100_000)
+  .filter((e) => e.type === type && (e.data as { id: string }).id === id);
+const undeliveredEvents = (env: TestEnv, id: string) => eventsOf(env, 'message.undelivered', id);
 
-test('owner message to a worker not done is delivered or visibly failed with a reason', { skip: 'דוח 1716, נספח מסירה: failed בלי messages.error' }, async () => {
+test('owner message to a worker not done is delivered or visibly failed with a reason', async () => {
   type Case = { name: string; to: string; setup?: (env: TestEnv) => Promise<void> | void };
   const cases: Case[] = [
     { name: 'live worker', to: 'eli', setup: async (env) => {
@@ -40,7 +44,7 @@ test('owner message to a worker not done is delivered or visibly failed with a r
       env.launcher.launch = async (spec) => {
         const r = await launch(spec);
         const h = env.launcher.hosts.get(spec.shiftId)!;
-        h.push({ t: 'lifecycle', ts: h.iso(), state: 'exited', exitCode: 1, note: 'spawn_failed' } as Parameters<typeof h.push>[0]);
+        h.push({ t: 'lifecycle', ts: h.iso(), state: 'exited', exitCode: 1, error: 'spawn_failed', note: 'ENOENT: no such file or directory, uv_cwd' } as Parameters<typeof h.push>[0]);
         await h.close();
         return r;
       };
@@ -64,7 +68,10 @@ test('owner message to a worker not done is delivered or visibly failed with a r
       if (['delivered', 'seen', 'handled'].includes(m.state)) continue;
       assert.equal(m.state, 'failed', `${c.name}: neither delivered nor failed (${m.state})`);
       assert.ok(m.error?.trim(), `${c.name}: failed with no reason in messages.error`);
-      assert.ok(hq.inbox.open().some((i) => i.kind === 'delivery_failure' && i.ref === id), `${c.name}: failed with no visible item`);
+      assert.notEqual(m.error, 'לא נמסרה בזמן', `${c.name}: a timeout is no reason`);
+      const item = hq.inbox.open().find((i) => i.kind === 'delivery_failure' && i.ref === id);
+      assert.ok(item, `${c.name}: failed with no visible item`);
+      assert.ok(item.body.includes(m.error!), `${c.name}: the item does not say why`);
     } finally { await env.cleanup(); }
   }
 });
@@ -146,7 +153,7 @@ test('no message stays delivered after its shift ended', { skip: '#261' }, async
   } finally { await env.cleanup(); }
 });
 
-test('a successful forward to the responsible worker is not message.undelivered', { skip: 'דוח 1716, נספח מסירה' }, async () => {
+test('a successful forward to the responsible worker is not message.undelivered', async () => {
   const env = await makeEnv();
   try {
     const { hq } = env;
@@ -161,7 +168,21 @@ test('a successful forward to the responsible worker is not message.undelivered'
       await until(() => hq.mailbox.get(s.msg_id)!.state === 'failed', 3000, `${s.msg_id} closed`);
       assert.ok(hq.mailbox.get(`${s.msg_id}-fwd`), `${s.msg_id} forwarded`);
       assert.deepEqual(undeliveredEvents(env, s.msg_id), [], `${s.msg_id}: forwarded, yet reported undelivered`);
+      assert.equal(eventsOf(env, 'message.forwarded', s.msg_id).length, 1, `${s.msg_id}: no message.forwarded`);
     }
+    // A worker's message goes back to its sender: bounced, not undelivered.
+    hq.mailbox.tell({ msg_id: 'fw-amit', from: 'amit', to: worker, body: 'שאלה' });
+    await until(() => hq.mailbox.get('fw-amit')!.state === 'failed', 3000, 'fw-amit closed');
+    assert.ok(hq.mailbox.get('fw-amit-failed'), 'the sender was not told');
+    assert.deepEqual(undeliveredEvents(env, 'fw-amit'), [], 'bounced, yet reported undelivered');
+    assert.equal(eventsOf(env, 'message.bounced', 'fw-amit').length, 1, 'no message.bounced');
+    // Nobody responsible (eli is gone): his words reached no one, and that alone is message.undelivered.
+    hq.store.db.prepare(`UPDATE identities SET active = 0 WHERE id IN ('eli', 'ac-ceo', 'yoav')`).run();
+    hq.mailbox.tell({ msg_id: 'fw-none', to: worker, body: 'ועוד' });
+    await until(() => hq.mailbox.get('fw-none')!.state === 'failed', 3000, 'fw-none closed');
+    assert.equal(undeliveredEvents(env, 'fw-none').length, 1, 'reached no one, and not reported');
+    // The error-catcher hears failures only: a forward or a bounce is no fault.
+    assert.ok(!WATCHED.includes('message.forwarded') && !WATCHED.includes('message.bounced'));
   } finally { await env.cleanup(); }
 });
 
@@ -310,5 +331,96 @@ test('his message cuts a running turn only when it asks to stop', async () => {
       assert.equal(s.stopIfSafe, c.stop, `«${c.body}»: stop`);
       assert.equal(s.priority, c.stop ? 'now' : 'next', `«${c.body}»: wire priority`);
     }
+  } finally { await env.cleanup(); }
+});
+
+test('a failure card closes once the message reached its worker after all', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher, clock } = env;
+    const failOn = async (id: string) => {
+      hq.mailbox.tell({ msg_id: id, to: 'amit', body: `מה קורה עם המסכים שביקשתי מדנה? ${id}` });
+      for (let i = 0; i < 4 && hq.mailbox.get(id)!.state !== 'failed'; i++) {
+        await settle(100);
+        clock.advance(hq.cfg.timers.deliveryTimeoutMs + 1000);
+        await hq.mailbox.sweep();
+      }
+      assert.equal(hq.mailbox.get(id)!.state, 'failed', `${id} failed`);
+      assert.ok(card(id), `${id}: no card`);
+    };
+    const card = (id: string) => hq.inbox.open().find((i) => i.kind === 'delivery_failure' && i.ref === id);
+    launcher.mode = 'mute';
+    await failOn('late');
+    await failOn('quoted');
+    await failOn('reffed');
+    await failOn('other');
+    const shift = hq.shifts.current('amit');
+    // The same id, acked late by the shift it was sent to.
+    const host = shift && launcher.hosts.get(shift.id);
+    assert.ok(host, 'amit has a shift');
+    host.push({ t: 'delivery', ts: host.iso(), msgId: 'late', uuid: 'u-late', state: 'delivered' } as Parameters<typeof host.push>[0]);
+    await until(() => eventsOf(env, 'message.late_ack', 'late').length === 1, 3000, 'late ack');
+    assert.equal(card('late'), undefined, 'a late delivery left the card open');
+    assert.equal(hq.mailbox.get('late')!.state, 'failed', 'failed is final');
+    // Replayed after a reconnect: nothing more.
+    host.push({ t: 'delivery', ts: host.iso(), msgId: 'late', uuid: 'u-late', state: 'started' } as Parameters<typeof host.push>[0]);
+    await settle();
+    assert.equal(eventsOf(env, 'message.late_ack', 'late').length, 1);
+    // A brief failed on purpose (dropTaskPrompts: its next start sends one) stays failed on a late ack: never two briefs.
+    hq.store.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, created_at) VALUES ('task-77-prompt', 'hq', 'amit', 'בריף', 'queued', ?)`).run(clock.now());
+    hq.mailbox.dropTaskPrompts('amit', 77, 'עבר לשרת הזה');
+    assert.equal(hq.mailbox.get('task-77-prompt')!.state, 'failed');
+    host.push({ t: 'delivery', ts: host.iso(), msgId: 'task-77-prompt', uuid: 'u-brief', state: 'delivered' } as Parameters<typeof host.push>[0]);
+    await until(() => eventsOf(env, 'message.late_ack', 'task-77-prompt').length === 1, 3000, 'brief late ack');
+    assert.equal(hq.mailbox.get('task-77-prompt')!.state, 'failed', 'a dropped brief came back');
+    assert.equal(hq.mailbox.get('task-77-prompt-arrived'), undefined, 'hq is told nothing');
+    // A worker told "not delivered" hears it arrived after all, and does not send it again.
+    hq.store.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, created_at, failed_at) VALUES ('w-late', 'eli', 'amit', 'שאלה', 'failed', ?, ?)`).run(clock.now(), clock.now());
+    hq.mailbox.tell({ msg_id: 'w-late-failed', from: 'hq', to: 'eli', kind: 'system', body: 'Your message w-late to amit was not delivered.' });
+    host.push({ t: 'delivery', ts: host.iso(), msgId: 'w-late', uuid: 'u-w', state: 'delivered' } as Parameters<typeof host.push>[0]);
+    await until(() => !!hq.mailbox.get('w-late-arrived'), 3000, 'sender told it arrived');
+    assert.equal(hq.mailbox.get('w-late-arrived')!.to_identity, 'eli');
+    // A shift that takes messages again.
+    launcher.mode = 'echo';
+    await launcher.kill(shift.id);
+    await until(() => !hq.shifts.current('amit'), 3000, 'amit ended');
+    // Passed on by hand (09/11, yoav to lumo-t972): his words quoted, or the message named in ref.
+    hq.mailbox.tell({ msg_id: 'by-hand-1', from: 'yoav', to: 'amit', body: `הודעה מרן שלא הגיעה אליך: «מה קורה עם המסכים שביקשתי מדנה? quoted»` });
+    hq.mailbox.tell({ msg_id: 'by-hand-2', from: 'yoav', to: 'amit', body: 'ראה את ההודעה שלו', ref: 'reffed' });
+    await until(() => ['by-hand-1', 'by-hand-2'].every((id) => hq.mailbox.get(id)!.state !== 'queued'), 3000, 'passed on');
+    assert.equal(card('quoted'), undefined, 'a quoted forward left the card open');
+    assert.equal(card('reffed'), undefined, 'a forward with ref left the card open');
+    assert.ok(card('other'), 'an unrelated message closed a card');
+  } finally { await env.cleanup(); }
+});
+
+test('a tell to a closed task worker is refused by the tool, in the same turn', async () => {
+  const env = await makeEnvAny({ org: `${ORG_YAML}owner_language: he\n`, noStart: true });
+  await env.hq.start({ listen: true, timers: false });
+  try {
+    const { hq } = env;
+    const worker = closedWorker(env, 'נסגרה');
+    const r = hq.ingest.reach({ identity: 'amit', to: worker });
+    assert.equal(r.refused, true);
+    assert.match(r.reason!, /`eli`/, 'names the one responsible');
+    assert.match(r.reason!, /open_team/, 'says to open a new team');
+    assert.equal(hq.ingest.reach({ identity: 'amit', to: 'eli' }).refused, false, 'an open worker');
+    // The one responsible writing is not told to write to itself.
+    const own = hq.ingest.reach({ identity: 'eli', to: worker });
+    assert.equal(own.refused, true);
+    assert.doesNotMatch(own.reason!, /האחראי/);
+    // Through the socket, as the MCP asks.
+    const sock = join(env.cfg.stateDir, 'hq.sock');
+    const http = await new Promise<{ refused: boolean; reason?: string }>((resolve, reject) => {
+      const payload = Buffer.from(JSON.stringify({ identity: 'amit', to: worker }));
+      const req = request({ socketPath: sock, path: '/v1/reach', method: 'POST', headers: { 'content-type': 'application/json', 'content-length': payload.length } }, (res) => {
+        let b = ''; res.on('data', (c: Buffer) => { b += c; }); res.on('end', () => resolve(JSON.parse(b)));
+      });
+      req.on('error', reject); req.end(payload);
+    });
+    assert.equal(http.refused, true);
+    // His words and hq's are never refused: they are forwarded (or dropped quietly) as before.
+    assert.equal(hq.ingest.reach({ identity: 'owner', to: worker }).refused, false);
+    assert.equal(hq.ingest.reach({ identity: 'hq', to: worker }).refused, false);
   } finally { await env.cleanup(); }
 });

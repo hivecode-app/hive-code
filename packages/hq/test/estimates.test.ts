@@ -157,6 +157,24 @@ test('eta_done closes the open estimate with the real time; late is kept', async
   } finally { await env.cleanup(); }
 });
 
+test('eta_done with eta_what and no time closes the estimate and is not rejected (inbal-9, 09/11)', async () => {
+  const env = await makeEnv();
+  try {
+    op(env, 'tell', { to: 'yoav', body: 'a', eta_min: 30, eta_kind: 'report', eta_what: 'מספרי שגיאות לפי עיר' });
+    op(env, 'tell', { to: 'yoav', body: 'b', eta_min: 30, eta_kind: 'report', eta_what: 'תכנית למילון הערים' });
+    env.clock.advance(5 * MIN);
+    // As in production: tell with eta_done and eta_what, no eta_min.
+    const a = op(env, 'tell', { to: 'yoav', body: 'סוגרת את ההערכה של מספרי ה-שגיאות', eta_done: true, eta_what: 'מספרי שגיאות לפי עיר' });
+    assert.equal(said(env, `${a.id}-estimate-rejected`), undefined, 'rejected for a missing eta_min');
+    assert.equal(env.hq.estimates.list().find((x) => x.what === 'מספרי שגיאות לפי עיר')!.state, 'done');
+    assert.equal(env.hq.estimates.list().find((x) => x.what === 'תכנית למילון הערים')!.state, 'open');
+    // A what reworded from the one it was given: the newest open one closes.
+    const b = op(env, 'tell', { to: 'yoav', body: 'גם השנייה נסגרה', eta_done: true, eta_what: 'התכנית' });
+    assert.equal(said(env, `${b.id}-estimate-rejected`), undefined);
+    assert.equal(env.hq.estimates.list({ state: 'open' }).length, 0);
+  } finally { await env.cleanup(); }
+});
+
 test('status done closes every open estimate of the worker as done', async () => {
   const env = await makeEnv();
   try {

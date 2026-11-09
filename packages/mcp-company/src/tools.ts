@@ -60,7 +60,8 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       network: { type: 'boolean', description: 'Default false; true allows network access and marks it on the card' },
     }, ['title']),
     tool('tell', 'Send a message to a teammate by identity. When the message promises a time ("ready in an hour"), record it in the eta_min or eta_at, eta_kind and eta_what fields, not only in the text; '
-      + 'hq answers with a suggestion based on how such estimates turn out in practice. When it is ready: eta_done.', {
+      + 'hq answers with a suggestion based on how such estimates turn out in practice. When it is ready: eta_done (with eta_what to name which one). '
+      + 'A tell to the worker of a closed task is refused at once, with who is responsible for that task.', {
       files: strs('Up to 20 file paths: the task directory, /tmp, or the files of the message you are answering. They are copied into the chat; if it came back queued, keep the sources until acknowledged'),
       to: s('Recipient identity, e.g. "dana"'),
       body: s('Message text'),

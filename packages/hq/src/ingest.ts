@@ -3,6 +3,7 @@
 //   POST /v1/recall  RecallRequest → RecallResponse
 //   POST /v1/resources {} → {text}: the machines' resources as short lines (resources.ts, read-only)
 //   POST /v1/lease   {op: reserve|release|attach|beat|finish, …} → LeaseReply (leases.ts: a place for a heavy command)
+//   POST /v1/reach   {identity, to} → {refused, reason?}: a tell that would only bounce (a closed task's worker), refused before it is written
 //   POST /v1/access  {identity, shift, resource, argv, why?, wait?} | {identity, shift, request|cancel} → AccessReply (access.ts: hq runs it in the worker's name)
 //   POST /v1/handoffs              {identity, target?, url?, what?, need?, ttl_min?} → {handoff, link, inbox_id} | 409 {busy}
 //   GET  /v1/handoffs/<id>?wait=ms  long-poll until it ends (browser_ask_user's wake-up, B.9)
@@ -492,6 +493,8 @@ export class Ingest {
       if (closed.length) out.closed = closed.map((x) => estimates.view(x));
     }
     if (taskDone) return out.closed ? out : undefined; // no new estimate with done
+    // eta_done with eta_what and no time names the one it closes, it is not a new estimate (inbal-9, 09/11).
+    if (a.eta_done === true && a.eta_min == null && a.eta_at == null) return out.closed ? out : undefined;
     let eta;
     const now = store.now();
     const tz = this.hq.etaTimeZone();
@@ -670,6 +673,14 @@ export class Ingest {
     throw new IngestError(405, 'method not allowed');
   }
 
+  /** Before a worker's tell is written (mcp-company): would it only bounce? {refused, reason} for the tool to return now. */
+  reach(raw: unknown): { refused: boolean; reason?: string } {
+    const b = (raw ?? {}) as { identity?: unknown; to?: unknown };
+    if (typeof b.identity !== 'string' || typeof b.to !== 'string') throw new IngestError(400, 'reach: identity and to are required');
+    const reason = this.hq.mailbox.refusal(b.identity, b.to);
+    return reason ? { refused: true, reason } : { refused: false };
+  }
+
   async receive(raw: unknown): Promise<OpAck> {
     const ack = await this.receiveFiles(raw);
     if ((raw as WalEntry).op !== 'show') return ack;
@@ -686,7 +697,7 @@ export class Ingest {
     if (!url) return false;
     const path = url.pathname;
     const handoff = /^\/v1\/handoffs(?:\/(h-[0-9a-f]+)(\/end)?)?$/.exec(path);
-    if (!handoff && (req.method !== 'POST' || (path !== '/v1/ops' && path !== '/v1/recall' && path !== '/v1/access' && path !== '/v1/resources' && path !== '/v1/lease'))) return false;
+    if (!handoff && (req.method !== 'POST' || (path !== '/v1/ops' && path !== '/v1/recall' && path !== '/v1/access' && path !== '/v1/resources' && path !== '/v1/lease' && path !== '/v1/reach'))) return false;
     let status = 200, out: unknown;
     try {
       if (handoff) {
@@ -697,7 +708,7 @@ export class Ingest {
       }
       else {
         const body = await readBody();
-        out = path === '/v1/ops' ? await this.receive(body) : path === '/v1/resources' ? { text: this.hq.resources.text() } : path === '/v1/access' ? await this.hq.access.request(body) : path === '/v1/lease' ? await this.hq.leases.request(body) : await this.recallWithFiles(body);
+        out = path === '/v1/ops' ? await this.receive(body) : path === '/v1/reach' ? this.reach(body) : path === '/v1/resources' ? { text: this.hq.resources.text() } : path === '/v1/access' ? await this.hq.access.request(body) : path === '/v1/lease' ? await this.hq.leases.request(body) : await this.recallWithFiles(body);
       }
     } catch (e) {
       status = e instanceof IngestError || e instanceof HandoffError || e instanceof AccessError || e instanceof LeaseError ? e.status : (e as { status?: number }).status ?? 500;

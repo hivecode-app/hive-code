@@ -375,3 +375,32 @@ test('tell with files waits for hq copy acknowledgment and returns a clear rejec
     assert.equal(answer.result.isError,true);assert.match(answer.result.content[0].text,/הקובץ מחוץ לתיקיית המשימה/);
   }finally{await c.close();hq.close();}
 });
+
+test('tell to a closed task worker: hq refuses it before the op is written, and the reason comes back in the same call', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'mcp-reach-'));
+  const ops: string[] = [];
+  const hq = createHttpServer((req, res) => {
+    let b = '';
+    req.on('data', (c: Buffer) => { b += c; });
+    req.on('end', () => {
+      if (req.url === '/v1/reach') {
+        const { to } = JSON.parse(b) as { to: string };
+        res.writeHead(200).end(JSON.stringify(to === 'lumo-t972' ? { refused: true, reason: 'ההודעה לגיא לא נשלחה: המשימה הזו כבר נסגרה. האחראי: dana' } : { refused: false }));
+        return;
+      }
+      ops.push((JSON.parse(b) as WalEntry).args.to as string);
+      res.writeHead(200).end(JSON.stringify({ ok: true }));
+    });
+  });
+  await new Promise<void>((r) => hq.listen(join(root, 'hq.sock'), r));
+  const c = new Client({ COMPANY_STATE_DIR: root, COMPANY_SHIFT: 'eli-reach', COMPANY_IDENTITY: 'eli', COMPANY_REPO: root });
+  try {
+    const refused = await c.call('tools/call', { name: 'tell', arguments: { to: 'lumo-t972', body: 'עוד משהו' } });
+    assert.equal(refused.result.isError, true);
+    assert.match(refused.result.content[0].text, /המשימה הזו כבר נסגרה.*dana/);
+    const open = await c.call('tools/call', { name: 'tell', arguments: { to: 'dana', body: 'שאלה' } });
+    assert.equal(open.result.isError, undefined);
+    for (let i = 0; i < 50 && !ops.length; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(ops, ['dana'], 'only the open one was written');
+  } finally { await c.close(); hq.close(); }
+});
