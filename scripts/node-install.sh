@@ -2,7 +2,9 @@
 # Set up (or update) a node: another machine that takes task shifts over ssh (packages/hq/src/nodes.ts).
 #   scripts/node-install.sh <node>            full setup, idempotent: tools, checkouts, claude, gh, the shift unit
 #   scripts/node-install.sh <node> --update   the engine there to this checkout's commit (scripts/deploy.sh hq runs it)
-#   scripts/node-install.sh <node> --token <file>   the node's Claude token (claude setup-token), to its own file there
+#   scripts/node-install.sh <node> --token <file> [<account>]   a Claude token (claude setup-token) to its file there: with an
+#                                             account of hq.config.json `accounts`, that account's (node-oauth-token.<account>,
+#                                             what a shift there runs on when hq puts it on that account); without, the node's own
 #   scripts/node-install.sh <node> --projects  only the toolchains and the projects' checkouts (after adding a project)
 #   scripts/node-install.sh <node> --keys      what a task needs beyond code: ssh to the clusters, the registry login, the projects' keys (below)
 # <node> is a name in hq.config.json `nodes`. The node mirrors this machine's paths: $HOME is this machine's $HOME there too (a
@@ -39,9 +41,16 @@ on() { ssh "${ssh_args[@]}" "$ssh_target" "export HOME=$H PATH=$BIN:/usr/local/b
 say() { echo "• $name: $*"; }
 
 if [[ "$mode" == "--token" ]]; then
-  file="${3:?--token <file>}"
-  on "install -d -m700 $NSTATE && umask 077 && cat > $NSTATE/node-oauth-token.tmp && mv -f $NSTATE/node-oauth-token.tmp $NSTATE/node-oauth-token" <"$file"
-  say "הטוקן נכתב ל-$NSTATE/node-oauth-token (600)"
+  file="${3:?--token <file> [<account>]}"
+  account="${4:-}"
+  dest="node-oauth-token"
+  if [[ -n "$account" ]]; then
+    node -e 'const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+      if (!(c.accounts || []).some((a) => a.name === process.argv[2])) { console.error(`no account ${process.argv[2]} in ${process.argv[1]}`); process.exit(1); }' "$CONFIG" "$account"
+    dest="node-oauth-token.$account"
+  fi
+  on "install -d -m700 $NSTATE && umask 077 && cat > $NSTATE/$dest.tmp && mv -f $NSTATE/$dest.tmp $NSTATE/$dest" <"$file"
+  say "הטוקן נכתב ל-$NSTATE/$dest (600)"
   exit 0
 fi
 

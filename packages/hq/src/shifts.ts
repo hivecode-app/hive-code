@@ -66,7 +66,8 @@ export interface LaunchSpec {
 
 /** Starts a shift-host process. Default: systemd-run --user (B.5); tests inject a fake. */
 export interface Launcher {
-  launch(spec: LaunchSpec): Promise<{ unit?: string }>;
+  /** account: what the shift really runs on, when it differs from spec.account (a node without that account's token). */
+  launch(spec: LaunchSpec): Promise<{ unit?: string; account?: string }>;
   /** Stop a host we can't reach over its socket (still booting, or wedged). machine: where it runs (default here). */
   kill(shiftId: string, unit: string | null, machine?: string | null): Promise<void>;
 }
@@ -353,17 +354,19 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       this.writePrime(shiftId, identity);
       if (this.cfg.codexLean) this.writeContinuity(shiftId, identity, taskMachine);
       const systemPromptFile = this.writeSystem(shiftId, identity);
-      // A node runs on its own login (nodes.ts): not one of the accounts here, and never moved between them.
-      const acct = onCodex ? { name: 'codex', configDir: null }
-        : machine === LOCAL ? this.chooseAccount?.(identity, opts.account) ?? null : { name: nodeAccount(machine), configDir: null };
+      // A node runs on the chosen account's token there, like here (nodes.ts RemoteLauncher); without that token, on
+      // its own login (node:<name>), which is never moved between accounts.
+      const chosen = onCodex ? { name: 'codex', configDir: null } : this.chooseAccount?.(identity, opts.account) ?? null;
+      const acct = onCodex || machine === LOCAL ? chosen : { name: chosen?.name ?? nodeAccount(machine), configDir: null };
       this.patch(shiftId, { account: acct?.name ?? null });
-      await this.launcher.launch({
+      const launched = await this.launcher.launch({
         shiftId, identity, shiftNo, sessionId, resume, kind, socketPath, taskId, unit,
         cwd, systemPromptFile, account: acct?.name ?? null, configDir: acct?.configDir ?? null, machine,
         ...(this.cfg.codexLean ? { provider: 'codex' as const, codexModel: this.cfg.codexModel }
           : codexTask ? { provider: 'codex' as const, codexMode: 'task' as const, codexModel: codexTask.model ?? this.cfg.codexModel }
           : this.engineFor(identity)),
       });
+      if (launched?.account && launched.account !== acct?.name) this.patch(shiftId, { account: launched.account });
     } catch (e) {
       this.markEnded(shiftId, 'dead', stage);
       this.emit('launchFailed', identity, shiftId, e as Error);

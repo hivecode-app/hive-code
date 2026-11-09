@@ -12,6 +12,7 @@ import { HostClient } from '../src/host-client.ts';
 import { syncCompany } from '../src/workspace-cli.ts';
 import { NodeUnreachable, RemoteLauncher, RemoteNode, RemoteWorkspaces, nodeCanHost, nodeToggle, type NodeDef, type SshRun } from '../src/nodes.ts';
 import type { LaunchSpec } from '../src/shifts.ts';
+import type { EngineEvent } from '@company/shared';
 import { BaseFetchFailed, Workspaces } from '../src/workspace.ts';
 
 test('nodeCanHost: a need goes only to a node that has it; needs-local never leaves the main server', () => {
@@ -75,7 +76,7 @@ test('nodes: a task worker\'s task goes to the node, its worktree is made and cl
     const spec = launcher.launches.at(-1)!;
     assert.equal(spec.machine, 'n2');
     assert.equal(spec.cwd, wt);
-    assert.equal(spec.account, 'node:n2', 'its own login there, not an account here');
+    assert.equal(spec.account, hq.accounts.pick()!.name, 'the account chosen here: RemoteLauncher runs it on that account\'s token there, if it has one');
     const sid = `proj-t${t.id}-1`;
     assert.equal(hq.shifts.get(sid)!.machine, 'n2');
     assert.ok(calls.some((a) => a.includes('-O') && a.includes('forward') && a.some((x) => x.endsWith(`${sid}.sock:${hq.shifts.get(sid)!.socket_path}`))),
@@ -540,8 +541,8 @@ test('RemoteLauncher ownLogin: a machine with a user of its own runs the shift o
   let sshDown = false;
   const run: SshRun = async (args, input) => {
     calls.push({ args, input });
-    if (args.at(-1)!.includes('test -s') && sshDown) throw Object.assign(new Error('ssh: connection closed'), { code: 255 });
-    if (args.at(-1)!.includes('test -s') && !hasToken) throw Object.assign(new Error('exit 1'), { code: 1 });
+    if (args.at(-1)!.includes('[ -s') && sshDown) throw Object.assign(new Error('ssh: connection closed'), { code: 255 });
+    if (args.at(-1)!.includes('[ -s')) return hasToken ? '/home/ran/.local/state/agent-company/node-oauth-token\n' : '';
     return '';
   };
   const state = mkdtempSync(join(tmpdir(), 'rl-'));
@@ -790,4 +791,155 @@ test('RemoteWorkspaces.create: the checkout\'s nested repos and the node\'s mirr
     syncFails = new NodeUnreachable('laptop: gone');
     assert.deepEqual((await ws.create(ch, co, 'company-t11')).stale, ['repo-sync failed: laptop: gone']);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('RemoteLauncher: a shift on an account runs on that account\'s token there; without one, on the node\'s own (node:<name>)', async () => {
+  const STATE = '/home/ran/.local/state/agent-company';
+  const calls: { args: string[]; input?: string }[] = [];
+  const present = new Set<string>();
+  // Like the remote loop: the first candidate that is there, in order.
+  const run: SshRun = async (args, input) => {
+    calls.push({ args, input });
+    const cmd = args.at(-1)!;
+    if (!cmd.includes('[ -s')) return '';
+    const files = [...cmd.matchAll(/'([^']+)'/g)].map((m) => m[1]!).filter((f) => f.includes('node-oauth-token'));
+    const hit = files.find((f) => present.has(f));
+    return hit ? `${hit}\n` : '';
+  };
+  const state = mkdtempSync(join(tmpdir(), 'rl-'));
+  for (const ownLogin of [true, false]) {
+    const node = new RemoteNode({ ...NODE, ownLogin }, state, run);
+    node.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    const launch = async (account: string | null) => {
+      calls.length = 0;
+      const res = await new RemoteLauncher(node, STATE).launch({ shiftId: 'p-t1-1', identity: 'p-t1', shiftNo: 1, sessionId: 's', resume: true,
+        kind: 'work', cwd: '/w', socketPath: '/s.sock', taskId: 1, unit: 'company-shift@p-t1-1.service', account, configDir: null, machine: 'n2' });
+      const write = calls.find((c) => c.args.at(-1)!.includes('; node -e'))!;
+      const args = JSON.parse((JSON.parse(write.input!) as Record<string, string>)[`${STATE}/shifts/p-t1-1/host-args.json`]!) as Record<string, unknown>;
+      return { token: args['oauth-token-file'], account: res.account };
+    };
+    try {
+      present.clear();
+      present.add(`${STATE}/node-oauth-token`);
+      present.add(`${STATE}/node-oauth-token.second`);
+      assert.deepEqual(await launch('second'), { token: `${STATE}/node-oauth-token.second`, account: 'second' }, `ownLogin ${ownLogin}: the account's own token`);
+      // 09/11: the main account ran out, hq moved everyone here to the other one; the node must follow, not stay on the spent token.
+      present.add(`${STATE}/node-oauth-token.main`);
+      assert.deepEqual(await launch('main'), { token: `${STATE}/node-oauth-token.main`, account: 'main' });
+      present.delete(`${STATE}/node-oauth-token.main`);
+      assert.deepEqual(await launch('main'), { token: `${STATE}/node-oauth-token`, account: 'node:n2' },
+        'no token there for that account: the node\'s own, reported as node:n2 so the accounts never move it');
+      assert.deepEqual(await launch('node:n2'), { token: `${STATE}/node-oauth-token`, account: 'node:n2' });
+      assert.deepEqual(await launch("x'; rm -rf ~; '"), { token: `${STATE}/node-oauth-token`, account: 'node:n2' }, 'a name that is not a plain name is never put in a path');
+      present.clear();
+      assert.deepEqual(await launch('second'), ownLogin ? { token: undefined, account: 'node:n2' } : { token: `${STATE}/node-oauth-token`, account: 'node:n2' },
+        'no token at all: its own login (ownLogin), or the token file as always');
+    } finally { node.close(); }
+  }
+  rmSync(state, { recursive: true, force: true });
+});
+
+/** A task on n2 with two accounts here (main has the most room), the accounts automation on; the task's shift is live. */
+async function nodeTaskOnAccounts() {
+  const r = repo();
+  const calls: string[][] = [];
+  const claudeHome = mkdtempSync(join(tmpdir(), 'claude-home-'));
+  const profiles: Record<string, { email: string; accountUuid: string; org: null; plan: null }> = {
+    main: { email: 'main@example.com', accountUuid: 'u-main', org: null, plan: null },
+    second: { email: 'second@example.com', accountUuid: 'u-second', org: null, plan: null },
+  };
+  const env = await makeEnv({
+    projects: { proj: charter(r.checkout) },
+    cfg: { nodes: [NODE], claudeHome, accounts: [
+      { name: 'main', label: 'הראשי', expect: 'main@example.com', managed: false },
+      { name: 'second', label: 'השני', expect: 'second@example.com', managed: true },
+    ] },
+    deps: { ssh: fakeSsh(calls), accounts: {
+      profile: async (dir) => profiles[dir ? 'second' : 'main']!,
+      usage: async (a) => ({ fiveHour: 10, sevenDay: a.name === 'main' ? 20 : 60, resetsAt: {}, raw: null }),
+    } },
+    noStart: true,
+  });
+  const { hq } = env;
+  git(env.dir, 'init', '--quiet', '--initial-branch=main');
+  git(env.dir, 'add', 'company');
+  git(env.dir, 'commit', '--quiet', '-m', 'company');
+  hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  (hq.scheduler.workspacesFor('n2') as RemoteWorkspaces).fetch = async () => {};
+  hq.store.setToggle('yoav/accounts', true);
+  await hq.start({ listen: false, timers: false });
+  hq.store.db.prepare(`UPDATE accounts SET health = 'ok'`).run();
+  await hq.accounts.refresh();
+  const t = hq.scheduler.addTask({ title: 'על השרת השני', project: 'proj' });
+  await until(() => hq.scheduler.task(t.id)!.state === 'running', 8000, 'running');
+  const sid = `proj-t${t.id}-1`;
+  await until(() => hq.shifts.get(sid)?.state === 'live', 3000, 'live');
+  return { ...env, sid, identity: `proj-t${t.id}`, cleanup: async () => { await env.cleanup(); r.cleanup(); rmSync(claudeHome, { recursive: true, force: true }); } };
+}
+
+test('09/11: the account a node\'s shift runs on runs out → it resumes there on the account with room, like a shift here', async () => {
+  const env = await nodeTaskOnAccounts();
+  try {
+    const { hq, launcher, clock, sid } = env;
+    assert.equal(launcher.launches.at(-1)!.machine, 'n2');
+    assert.equal(launcher.launches.at(-1)!.account, 'main', 'the account with the most room, not the node\'s own login');
+    assert.equal(hq.shifts.get(sid)!.account, 'main');
+
+    const before = launcher.launches.length;
+    const resetsAt = Math.floor(clock.now() / 1000) + 5 * 24 * 3600;
+    launcher.hosts.get(sid)!.event({ kind: 'rate_limit', status: 'rejected', rateLimitType: 'seven_day', resetsAt, sevenDay: 1 } as EngineEvent);
+    await until(() => launcher.launches.length === before + 1 && hq.shifts.get(sid)?.state === 'live', 3000, 'resumed on the other account');
+    const l = launcher.launches.at(-1)!;
+    assert.equal(l.machine, 'n2', 'still there: the session lives on that machine');
+    assert.equal(l.resume, true);
+    assert.equal(l.account, 'second', 'on the account with room: RemoteLauncher takes its token there');
+    assert.equal(hq.shifts.get(sid)!.account, 'second');
+    // The token it runs on there is that account's (the launcher's half, run on the spec hq sent).
+    const sent: { input?: string }[] = [];
+    const node = new RemoteNode(NODE, mkdtempSync(join(tmpdir(), 'rl-')), async (args, input) => {
+      sent.push({ input });
+      return args.at(-1)!.includes('[ -s') ? '/st/node-oauth-token.second\n' : '';
+    });
+    node.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    try {
+      assert.equal((await new RemoteLauncher(node, '/st').launch(l)).account, 'second');
+      const files = JSON.parse(sent.find((c) => c.input?.includes('host-args.json'))!.input!) as Record<string, string>;
+      assert.equal((JSON.parse(files[`/st/shifts/${sid}/host-args.json`]!) as Record<string, unknown>)['oauth-token-file'], '/st/node-oauth-token.second');
+    } finally { node.close(); }
+  } finally { await env.cleanup(); }
+});
+
+test('09/11: no token there for the account it should move to: it runs on the node\'s own, is never moved again, and the manager hears it', async () => {
+  const env = await nodeTaskOnAccounts();
+  try {
+    const { hq, launcher, clock, sid, identity } = env;
+    // n2 has no token for `second` (RemoteLauncher reports node:n2), as on a node where only one account has one.
+    const fake = launcher.launch.bind(launcher);
+    launcher.launch = async (spec) => ({ ...(await fake(spec)), ...(spec.machine === 'n2' && spec.account === 'second' ? { account: 'node:n2' } : {}) });
+    const runs = () => launcher.launches.filter((l) => l.shiftId === sid).length; // the manager wakes up for its message too
+    const before = runs();
+    const resetsAt = Math.floor(clock.now() / 1000) + 5 * 24 * 3600;
+    launcher.hosts.get(sid)!.event({ kind: 'rate_limit', status: 'rejected', rateLimitType: 'seven_day', resetsAt, sevenDay: 1 } as EngineEvent);
+    await until(() => runs() === before + 1 && hq.shifts.get(sid)?.state === 'live', 3000, 'relaunched');
+    assert.equal(hq.shifts.get(sid)!.account, 'node:n2');
+    const told = (to: string, like: string) => hq.store.db.prepare(`SELECT body FROM messages WHERE to_identity = ? AND from_identity = 'hq' AND body LIKE ?`).all(to, `%${like}%`) as { body: string }[];
+    await until(() => told(identity, 'אין טוקן לחשבון השני').length === 1, 2000, 'the worker hears where it really runs');
+    assert.equal(told(identity, 'המשמרת עברה לחשבון').length, 0, 'not told it moved to an account it is not on');
+    await until(() => told(hq.cfg.managerId, 'node-install.sh n2 --token').length === 1, 2000, 'the manager hears it, with the fix');
+
+    // "Everyone to second", and turns that end: a node:n2 shift is never moved (each move would come up on node:n2 again).
+    hq.accounts.setPinned('second');
+    const host = launcher.hosts.get(sid)!;
+    for (let i = 0; i < 3; i++) host.push({ t: 'lifecycle', ts: host.iso(), state: 'idle' } as never);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(runs(), before + 1, 'no relaunch loop');
+
+    // Its own token runs out too: nothing to move, but no silent loop either; one message per reset.
+    host.event({ kind: 'rate_limit', status: 'rejected', rateLimitType: 'seven_day', resetsAt: resetsAt + 60, sevenDay: 1 } as EngineEvent);
+    host.event({ kind: 'rate_limit', status: 'rejected', rateLimitType: 'seven_day', resetsAt: resetsAt + 60, sevenDay: 1 } as EngineEvent);
+    await until(() => told(hq.cfg.managerId, 'נחסמה במכסה').length === 1, 2000, 'blocked on the node\'s token: the manager hears it');
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(told(hq.cfg.managerId, 'נחסמה במכסה').length, 1, 'once');
+    assert.equal(runs(), before + 1);
+  } finally { await env.cleanup(); }
 });

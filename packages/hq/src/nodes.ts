@@ -36,7 +36,8 @@ export interface NodeDef {
   maxLoad: number;
   /**
    * A machine with a user of its own (the laptop, ci-host): the shifts run as that user, on its own Claude login (its
-   * ~/.claude, or node-oauth-token there when node-install.sh --token wrote one: never ours), and node-install leaves its ~/.claude, git identity, gh login and packages as they are.
+   * ~/.claude, or node-oauth-token there when node-install.sh --token wrote one: never ours; an account's own token there
+   * wins, RemoteLauncher.launch), and node-install leaves its ~/.claude, git identity, gh login and packages as they are.
    */
   ownLogin?: boolean;
   /** A laptop: it sleeps and leaves the network. On battery it takes no new shift; its tasks do not wait for it (PORTABLE_AWAY_MS). */
@@ -320,12 +321,29 @@ export class RemoteLauncher {
   /** The token file there (node-install.sh): the shift runs on it, with that node's own ~/.claude (never ours). */
   get tokenFile(): string { return join(this.stateDir, 'node-oauth-token'); }
 
-  async launch(spec: LaunchSpec): Promise<{ unit?: string }> {
+  /** An account's token there (node-install.sh --token <file> <account>): what a shift on that account runs on. */
+  accountTokenFile(account: string): string { return `${this.tokenFile}.${account}`; }
+
+  /**
+   * The shift runs on the account hq chose (spec.account) when the node has that account's token, so switching
+   * accounts here switches the node too (09/11: ci-host stayed on a spent account while the other had room). Without it:
+   * the node's own token, or its own login (ownLogin), as `node:<name>`, which the accounts never move.
+   */
+  async launch(spec: LaunchSpec): Promise<{ unit?: string; account?: string }> {
     const args = hostArgs({ ...spec, configDir: null }, this.stateDir);
-    // ownLogin: the login in that user's ~/.claude, as the CLI finds it by itself, unless the node has its own token
-    // file (claude setup-token, node-install.sh --token): an interactive login there expires when nobody refreshes it.
-    if (!this.node.def.ownLogin || await this.node.exec(`test -s ${q(this.tokenFile)}`, undefined, 30_000)
-      .then(() => true, (e: { code?: unknown }) => { if (e?.code === 1) return false; throw e; })) {
+    const acct = spec.account && spec.account !== 'codex' && !spec.account.startsWith('node:') && /^[\w.@-]+$/.test(spec.account) ? spec.account : null;
+    const candidates = [...(acct ? [this.accountTokenFile(acct)] : []), ...(this.node.def.ownLogin ? [this.tokenFile] : [])];
+    // An ssh failure stops the launch: it is not "no token" (an ownLogin shift would silently go to the node's login).
+    const found = candidates.length
+      ? (await this.node.exec(`for f in ${candidates.map(q).join(' ')}; do if [ -s "$f" ]; then echo "$f"; break; fi; done`, undefined, 30_000)).trim()
+      : '';
+    let account = `node:${this.node.def.name}`;
+    if (acct && found === this.accountTokenFile(acct)) {
+      args['oauth-token-file'] = found;
+      account = acct;
+    } else if (!this.node.def.ownLogin || found === this.tokenFile) {
+      // ownLogin: the login in that user's ~/.claude, as the CLI finds it by itself, unless the node has its own token
+      // file (claude setup-token, node-install.sh --token): an interactive login there expires when nobody refreshes it.
       args['oauth-token-file'] = this.tokenFile;
     }
     const files: Record<string, string> = { [join(this.stateDir, 'shifts', spec.shiftId, 'host-args.json')]: JSON.stringify(args, null, 2) };
@@ -334,7 +352,7 @@ export class RemoteLauncher {
     }
     await this.node.exec(`node -e ${q(WRITE_FILES)}`, JSON.stringify(files), 30_000);
     await this.node.exec(`${SC} sc reset-failed ${q(spec.unit)} 2>/dev/null; sc enable --now ${q(spec.unit)}`, undefined, 60_000);
-    return { unit: spec.unit };
+    return { unit: spec.unit, account };
   }
 
   async kill(shiftId: string, unit: string | null): Promise<void> {
@@ -386,7 +404,7 @@ export class RoutingLauncher implements Launcher {
     if (!r) throw new Error(`no node ${machine} in hq.config.json`);
     return r;
   }
-  launch(spec: LaunchSpec): Promise<{ unit?: string }> { return this.of(spec.machine).launch(spec); }
+  launch(spec: LaunchSpec): Promise<{ unit?: string; account?: string }> { return this.of(spec.machine).launch(spec); }
   kill(shiftId: string, unit: string | null, machine?: string | null): Promise<void> { return this.of(machine).kill(shiftId, unit); }
 }
 
