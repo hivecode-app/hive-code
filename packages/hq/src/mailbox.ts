@@ -7,7 +7,7 @@ import { artifactInfo, type ArtifactInfo } from './artifacts.ts';
 import { ownerSystemCopy } from './system-copy.ts';
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
-import { g, loadNames, OWNER, englishLines, hebrewLines, type OwnerLanguage, type CompanyNames, type AskDTO, type InboxItemDTO, type AskRequest, type DeliveryState, type MessageKind, type MessageState, type Priority, type TellRequest, type Urgency, type WaitingOn } from '@company/shared';
+import { g, loadNames, OWNER, englishLines, hebrewLines, ownerLanguageReminder, type OwnerLanguage, type CompanyNames, type AskDTO, type InboxItemDTO, type AskRequest, type DeliveryState, type MessageKind, type MessageState, type Priority, type TellRequest, type Urgency, type WaitingOn } from '@company/shared';
 import type { Store } from './store.ts';
 import type { HqConfig } from './config.ts';
 import type { Inbox } from './inbox.ts';
@@ -208,7 +208,9 @@ export class Mailbox {
   envelope(m: Pick<MessageRow, 'id' | 'from_identity' | 'urgency' | 'body' | 'kind' | 'ref'> & { attachments?: AttachmentDTO[] | null }): string {
     const ref = m.ref ? ` · ref: ${m.ref}` : '';
     const files = (m.attachments ?? []).map((a) => this.uploads?.description(a.id) ?? '[attached file: the file is not on the server]');
-    const body = [m.body, ...files].filter(Boolean).join('\n');
+    // His messages end with a line in his language: the turn that answers him stays in it (ownerLanguageReminder).
+    const names = m.from_identity === OWNER ? this.names : null;
+    const body = [m.body, ...files, names && `\n${ownerLanguageReminder(names.language, names.owner.name)}`].filter(Boolean).join('\n');
     return `[Message from ${this.label(m.from_identity)} (${m.from_identity}) · urgency: ${URGENCY_WORD[m.urgency]} · ${m.id}${ref}]\n${body}`;
   }
 

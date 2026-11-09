@@ -80,6 +80,9 @@ export interface PrimeFile {
   memoryIndex?: string;    // short L3 index, budget 1000
   inbox?: string;          // unhandled messages digest, budget 1000
   pointers?: string;       // "details: recall dir-0142", budget 200
+  /** The owner's language, one line in it (ownerLanguageReminder), right under the header: after a compact the
+   *  summary is English and this is the freshest line about it. Never cut. */
+  language?: string;
 }
 
 /** Sums to 10,000; the header line is cut by the hard cap. A compact_summary

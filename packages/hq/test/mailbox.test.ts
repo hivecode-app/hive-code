@@ -14,7 +14,8 @@ test('tell to a resting identity wakes a shift, delivers, then seen → handled 
     assert.equal(launcher.launches[0]!.resume, false);
     assert.equal(launcher.launches[0]!.shiftId, 'eli-1');
     const host = launcher.hosts.get('eli-1')!;
-    assert.match(host.sent[0]!.text, /^\[Message from רן \(owner\) · urgency: normal · m-1\]\nתבדוק את הביטוח$/);
+    // His message ends with a line in his language, so the turn that answers him stays in it (boaz 08/11).
+    assert.match(host.sent[0]!.text, /^\[Message from רן \(owner\) · urgency: normal · m-1\]\nתבדוק את הביטוח\n\n\(Reminder: reply to רן in English, every text in this turn, also after tools\.\)$/);
     assert.equal(host.sent[0]!.priority, 'next');
 
     host.event({ kind: 'text', text: 'בודק' });
@@ -476,4 +477,16 @@ test('isStopRequest: his stop words at the start, not a stop word inside a sente
     assert.equal(isStopRequest(t), true, t);
   for (const t of ['תפצל לי להודעות שאפשר להעתיק', 'דיברנו על זה', 'עצורה', 'stopwatch', 'אל תעצור', 'מה קורה שם', 'די טוב, עכשיו תעלה את זה', 'די הרבה זמן לוקח לך', 'די דחוף, תסתכל', 'stop the server and redeploy', ''])
     assert.equal(isStopRequest(t), false, t);
+});
+
+test('the language reminder goes only on his messages, in his language', async () => {
+  const { ORG_YAML } = await import('./helpers.ts');
+  const env = await makeEnv({ org: ORG_YAML.replace(/^(owner_name:.*)$/m, '$1\nowner_language: he') });
+  try {
+    const m = { id: 'x-1', urgency: 'normal' as const, body: 'בדיקה', kind: 'tell' as const, ref: null };
+    assert.ok(env.hq.mailbox.envelope({ ...m, from_identity: 'owner' }).endsWith('בדיקה\n\n(תזכורת: התשובה לרן בעברית, כל הטקסט בתור הזה, גם אחרי כלים.)'));
+    // A teammate's or hq's message is unchanged: the worker answers them with tell, and the tell guard holds the language.
+    assert.equal(env.hq.mailbox.envelope({ ...m, from_identity: 'eli' }), '[Message from אלי (eli) · urgency: normal · x-1]\nבדיקה');
+    assert.ok(!env.hq.mailbox.envelope({ ...m, from_identity: 'hq' }).includes('תזכורת'));
+  } finally { await env.cleanup(); }
 });

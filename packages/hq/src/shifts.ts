@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve as resolvePath } from 'node:path';
-import { statePaths, shiftSocketPath, shiftDir, PRIME_BUDGETS, type EngineDelta, type LoggedFrame, type HostInfo, type PrimeFile } from '@company/shared';
+import { statePaths, shiftSocketPath, shiftDir, PRIME_BUDGETS, loadNames, ownerLanguageReminder, type EngineDelta, type LoggedFrame, type HostInfo, type PrimeFile } from '@company/shared';
 import { HostClient, type HostConnection } from './host-client.ts';
 import { procStart, sessionIdFor } from './proc.ts';
 import type { Store } from './store.ts';
@@ -889,8 +889,11 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       .filter(Boolean).join(' ');
     let mem: { top?: { ref: string; body: string }; others: string[] } = { others: [] };
     try { if (query && this.primeRecall) mem = this.primeRecall(identity, query); } catch { /* prime still gets written */ }
+    const names = loadNames(this.cfg.companyDir, this.cfg.managerId);
     const prime: PrimeFile = {
       v: 1, shift: shiftId, identity, updatedAt: new Date(this.store.now()).toISOString(),
+      // SessionStart reads it on startup, resume and compact: after a compact his language is in the fresh context.
+      language: ownerLanguageReminder(names.language, names.owner.name),
       ...(handoffArgs ? { handoff: cut(handoffYaml(handoffArgs), PRIME_BUDGETS.handoff) } : {}),
       ...(mem.top ? { topRecord: cut(`[${mem.top.ref}]\n${mem.top.body}`, PRIME_BUDGETS.topRecord) } : {}),
       ...(mem.others.length ? { memoryIndex: cut(mem.others.map((r) => `- ${r}`).join('\n'), PRIME_BUDGETS.memoryIndex) } : {}),

@@ -89,7 +89,7 @@ test('exit code 0 even when the state dir is unwritable', async () => {
 
 test('SessionStart prints hookSpecificOutput from prime.json', async () => {
   const root = tmpState();
-  writePrimeFile(root, 'yoav-3', prime({ handoff: 'עבדתי על X', inbox: 'm-1 מדנה' }));
+  writePrimeFile(root, 'yoav-3', prime({ handoff: 'עבדתי על X', inbox: 'm-1 מדנה', language: '(תזכורת: התשובה לרן בעברית.)' }));
   const r = await runCli(['hook', 'SessionStart'],
     JSON.stringify({ hook_event_name: 'SessionStart', source: 'compact' }),
     { COMPANY_STATE_DIR: root, COMPANY_SHIFT: 'yoav-3' });
@@ -98,6 +98,8 @@ test('SessionStart prints hookSpecificOutput from prime.json', async () => {
   assert.equal(out.hookSpecificOutput.hookEventName, 'SessionStart');
   const ctx = out.hookSpecificOutput.additionalContext;
   assert.match(ctx, /source: compact/);
+  // After a compact his language is the line right under the header, before the English summary sections.
+  assert.equal(ctx.split('\n\n')[1], '(תזכורת: התשובה לרן בעברית.)');
   assert.match(ctx, /עבדתי על X/);
   assert.ok(ctx.indexOf('## Handoff from the previous shift') < ctx.indexOf('## Unhandled messages'));
   assert.equal(spoolLines(root, 'yoav-3').length, 1);

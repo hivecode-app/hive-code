@@ -98,6 +98,8 @@ test('handoff feeds prime.json of the next shift; open_ticket reports back; reca
     await until(() => launcher.launches.length === 1);
     const prime = JSON.parse(readFileSync(join(env.cfg.stateDir, 'shifts', 'eli-1', 'prime.json'), 'utf8'));
     assert.equal(prime.v, 1);
+    // SessionStart reads it after a compact too: his language comes back with the fresh context.
+    assert.equal(prime.language, '(Reminder: reply to רן in English, every text in this turn, also after tools.)');
     assert.match(prime.handoff, /state: תיקון ה-race מוזג/);
     assert.match(prime.handoff, /- להסיר retry מהלקוח/);
     assert.match(prime.inbox, /p-1/);
