@@ -24,9 +24,6 @@ export type ShiftKind = 'work' | 'resident' | 'foreign';
 /** shifts.machine of this machine (nodes.ts LOCAL; not imported, nodes.ts imports this file). */
 const LOCAL = 'local';
 
-/** The account a node's shift is recorded on: its own login there, none of the accounts here. */
-export const nodeAccount = (machine: string) => `node:${machine}`;
-
 export interface ShiftRow {
   id: string; identity: string; shift_no: number; session_id: string | null; state: string; kind: ShiftKind;
   host_pid: number | null; pid: number | null; proc_start: string | null; host_seq: number; host_log_id: string | null; spool_cursor: string | null;
@@ -57,9 +54,12 @@ export interface LaunchSpec {
   unit: string;
   /** L0 + L1 (B.3), passed as --append-system-prompt-file. */
   systemPromptFile?: string;
-  /** Account the shift runs on (B.7); configDir absent = the CLI's own ~/.claude login. */
+  /** Account the shift runs on (B.7, #398): a row of `accounts`, on every machine. */
   account?: string | null;
-  configDir?: string | null;
+  /** The account's token here (accounts.ts setToken), and its sha256: the shift runs on it (CLAUDE_CODE_OAUTH_TOKEN). A
+   *  node gets it written there for every launch (nodes.ts RemoteLauncher). Absent: Codex, or no account manager. */
+  oauthTokenFile?: string | null;
+  tokenSha?: string | null;
   /** Where it runs: 'local' (this machine) or a node's name (nodes.ts). */
   machine?: string;
 }
@@ -92,8 +92,15 @@ export interface RequestOpts {
 /** request({forceNew, spareTurn}) found the identity's current shift in the middle of something. */
 export class ShiftBusyError extends Error {}
 
-/** The account a new run goes to (B.7). configDir null = the CLI's own ~/.claude login (dir-0016). */
-export interface AccountChoice { name: string; configDir: string | null }
+/** The account a new run goes to (B.7, #398): its token, on whatever machine it runs. */
+export interface AccountChoice { name: string; tokenFile: string | null; tokenSha: string | null }
+
+/** The token a node holds for a shift is not the one hq sent (nodes.ts RemoteLauncher): drift, the accounts' owner hears it. */
+export class TokenDrift extends Error {
+  readonly account: string;
+  readonly machine: string;
+  constructor(account: string, machine: string, msg: string) { super(msg); this.account = account; this.machine = machine; }
+}
 
 const NEW_SHIFT_REASONS = new Set(['rotation', 'task_done', 'role_change', 'machine_move', 'resume_rejected', 'stuck']);
 
@@ -129,7 +136,7 @@ export function hostArgs(spec: LaunchSpec, stateDir: string): Record<string, str
     ...(spec.model && spec.provider !== 'codex' ? { model: spec.model } : {}),
     ...(spec.effort && spec.provider !== 'codex' ? { effort: spec.effort } : {}),
     ...(spec.systemPromptFile ? { 'append-system-prompt-file': spec.systemPromptFile } : {}),
-    ...(spec.configDir ? { 'config-dir': spec.configDir } : {}),
+    ...(spec.oauthTokenFile ? { 'oauth-token-file': spec.oauthTokenFile } : {}),
   };
 }
 
@@ -190,6 +197,7 @@ export interface ShiftEvents {
   frame: [ShiftRow, LoggedFrame, boolean]; // live=false: replayed after a reconnect
   ended: [ShiftRow, string, string]; // the row, why, the state it ended from (`starting`: it never came up)
   launchFailed: [string, string, Error]; // identity, shiftId, error
+  tokenDrift: [ShiftRow, TokenDrift];
   codexLimit: [ShiftRow, string]; // a Codex task worker's turn hit the usage limit: the error text
 }
 
@@ -353,19 +361,21 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       this.writePrime(shiftId, identity);
       if (this.cfg.codexLean) this.writeContinuity(shiftId, identity, taskMachine);
       const systemPromptFile = this.writeSystem(shiftId, identity);
-      // A node runs on its own login (nodes.ts): not one of the accounts here, and never moved between them.
-      const acct = onCodex ? { name: 'codex', configDir: null }
-        : machine === LOCAL ? this.chooseAccount?.(identity, opts.account) ?? null : { name: nodeAccount(machine), configDir: null };
+      // Every machine the same (#398): the account with room, and its token, here or on a node. Never a login that is
+      // not a row of `accounts` (a node's own, `node:<name>` until #398, which the accounts never saw).
+      const acct: AccountChoice | null = onCodex ? { name: 'codex', tokenFile: null, tokenSha: null } : this.chooseAccount ? this.chooseAccount(identity, opts.account) : null;
+      if (!acct && this.chooseAccount) throw new Error('אין חשבון Claude עם טוקן מוכן להפעלה');
       this.patch(shiftId, { account: acct?.name ?? null });
       await this.launcher.launch({
         shiftId, identity, shiftNo, sessionId, resume, kind, socketPath, taskId, unit,
-        cwd, systemPromptFile, account: acct?.name ?? null, configDir: acct?.configDir ?? null, machine,
+        cwd, systemPromptFile, account: acct?.name ?? null, oauthTokenFile: acct?.tokenFile ?? null, tokenSha: acct?.tokenSha ?? null, machine,
         ...(this.cfg.codexLean ? { provider: 'codex' as const, codexModel: this.cfg.codexModel }
           : codexTask ? { provider: 'codex' as const, codexMode: 'task' as const, codexModel: codexTask.model ?? this.cfg.codexModel }
           : this.engineFor(identity)),
       });
     } catch (e) {
       this.markEnded(shiftId, 'dead', stage);
+      if (e instanceof TokenDrift) this.emit('tokenDrift', this.get(shiftId)!, e);
       this.emit('launchFailed', identity, shiftId, e as Error);
       throw e;
     }
@@ -862,7 +872,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     writeFileSync(join(shiftDir(this.paths, shiftId), 'codex-continuity.txt'), text.slice(0, 32000), { mode: 0o600 });
   }
 
-  /** B.7: which account a run goes to (set by hq's AccountManager); null = the CLI's own login. */
+  /** B.7: which account a run goes to (set by hq's AccountManager); it returning null stops a Claude launch (#398). */
   chooseAccount: ((identity: string, want?: string) => AccountChoice | null) | null = null;
 
   /** Memory lookup for prime.json (set by hq: ingest recall over memory/). */

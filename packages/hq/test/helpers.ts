@@ -1,7 +1,7 @@
 // Test doubles: a protocol-speaking fake shift-host on a real unix socket, and a launcher that starts it.
 import { createServer, type Server, type Socket } from 'node:net';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -326,7 +326,12 @@ export async function makeEnv(opts: { cfg?: Partial<HqConfig>; deps?: HqDeps; pr
     telegram: async (t) => { telegrams.push(t); },
     webPush: async (sub, payload) => { webPushes.push({ endpoint: sub.endpoint, payload }); },
     ...opts.deps,
+    // Never a real `claude -p` on a token from a test.
+    accounts: { probe: async () => { throw new Error('no token probe in this test'); }, ...opts.deps?.accounts },
   });
+  // Every account has its token (#398), as after `company account-token`: a test of a missing one takes it away.
+  hq.accounts.sync();
+  for (const a of cfg.accounts) giveToken(hq, a.name);
   hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 19_000 });
   hq.scheduler.loadInfo = () => ({ load1: 0.5, cpus: 8 });
   if (!opts.noStart) await hq.start({ listen: false, timers: false });
@@ -339,6 +344,16 @@ export async function makeEnv(opts: { cfg?: Partial<HqConfig>; deps?: HqDeps; pr
       liveEnvDirs.delete(dir);
     },
   };
+}
+
+/** An account's token, as setToken leaves it (without its probe): the file (600) and its row. */
+export function giveToken(hq: Hq, name: string, token = `sk-ant-oat01-test-${name}`): string {
+  const file = hq.accounts.tokenPath(name);
+  mkdirSync(join(file, '..'), { recursive: true, mode: 0o700 });
+  writeFileSync(file, `${token}\n`, { mode: 0o600 });
+  hq.store.db.prepare('UPDATE accounts SET token_path = ?, token_sha = ?, expires_at = ? WHERE name = ?')
+    .run(file, createHash('sha256').update(readFileSync(file)).digest('hex'), hq.store.now() + 365 * 24 * 3600_000, name);
+  return file;
 }
 
 export async function until(cond: () => boolean, ms = 3000, what = 'condition'): Promise<void> {

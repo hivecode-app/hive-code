@@ -685,6 +685,14 @@ const MIGRATIONS: string[] = [
   // its history, which keeps only the last 20: "זו הפעם ה-N" does not go down after a storm. From the history kept so far.
   `ALTER TABLE error_signatures ADD COLUMN heard INTEGER NOT NULL DEFAULT 0;
    UPDATE error_signatures SET heard = (SELECT COUNT(*) FROM json_each(error_signatures.history) WHERE json_extract(value, '$.end') IS NOT 'storm');`,
+
+  // v48, #398: every shift on every machine runs on the token of an account hq holds (accounts.ts setToken). token_path
+  // and expires_at were there since v1 and never written. token_sha: sha256 of the file, checked at every launch (drift);
+  // expires_estimated: a token from before, whose expiry is its file's mtime + a year; expiry_told_at: the reminder 14
+  // days before it, once per expiry.
+  `ALTER TABLE accounts ADD COLUMN token_sha TEXT;
+   ALTER TABLE accounts ADD COLUMN expires_estimated INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE accounts ADD COLUMN expiry_told_at INTEGER;`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */

@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { lstatSync, mkdirSync, mkdtempSync, readlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { EngineEvent, UsageReply } from '@company/shared';
 import { makeEnv, until } from './helpers.ts';
 import { hostArgs } from '../src/shifts.ts';
-import { matchesExpect, readProfile, type LoginProcess, type Profile } from '../src/accounts.ts';
+import { EXPIRY_WARN_MS, matchesExpect, parseProbe, readProfile, type LoginProcess, type Profile, type TokenProbe } from '../src/accounts.ts';
 import { buildEnv } from '../../adapter/src/spec.ts';
 import { whenLocal } from '../src/timezone.ts';
 import { pushWorthy } from '../src/inbox.ts';
@@ -20,8 +20,10 @@ function fakes() {
   const profiles = new Map<string | null, Profile>([[null, PRIMARY]]);
   const usage = new Map<string, Partial<UsageReply>>();
   const logins: { dir: string; codes: string[]; exit: (c: number) => void; killed: boolean }[] = [];
+  const probes = new Map<string, TokenProbe>();
   let nextProfile: Profile = SECOND;
   const deps = {
+    probe: async (t: string) => probes.get(t) ?? { sevenDayResetsAt: null, error: 'Failed to authenticate: OAuth token revoked.' },
     profile: async (dir: string | null) => {
       const p = profiles.get(dir);
       if (!p) throw new Error('no credentials');
@@ -41,7 +43,7 @@ function fakes() {
       };
     },
   };
-  return { claudeHome, profiles, usage, logins, deps, setNext: (p: Profile) => { nextProfile = p; } };
+  return { claudeHome, profiles, usage, logins, probes, deps, setNext: (p: Profile) => { nextProfile = p; } };
 }
 
 // The two accounts hq-host runs on (company/hq.config.json); the generic default is the global login only.
@@ -198,7 +200,7 @@ test('automatic switch: rate limit rejected → same session resumes on the othe
     const row = await hq.shifts.request('rotem', { reason: 'manual', kind: 'work' });
     await until(() => hq.shifts.get(row.id)!.state === 'live', 2000, 'live');
     assert.equal(hq.shifts.get(row.id)!.account, 'owner-account');
-    assert.equal(launcher.launches.at(-1)!.configDir, null);
+    assert.equal(launcher.launches.at(-1)!.oauthTokenFile, e.acct.tokenPath('owner-account'), 'its token, ~/.claude untouched (dir-0016)');
 
     const host = launcher.hosts.get(row.id)!;
     const resetsAt = Math.floor(clock.now() / 1000) + 3 * 3600;
@@ -210,8 +212,9 @@ test('automatic switch: rate limit rejected → same session resumes on the othe
     assert.equal(l.resume, true, '--resume of the same session');
     assert.equal(l.sessionId, row.session_id);
     assert.equal(l.account, 'hive-owner');
-    assert.equal(l.configDir, join(e.cfg.stateDir, 'accounts', 'hive-owner'));
-    assert.equal(hostArgs(l, e.cfg.stateDir)['config-dir'], l.configDir);
+    assert.equal(l.oauthTokenFile, join(e.cfg.stateDir, 'accounts', 'hive-owner', 'oauth-token'));
+    assert.equal(hostArgs(l, e.cfg.stateDir)['oauth-token-file'], l.oauthTokenFile);
+    assert.equal(hostArgs(l, e.cfg.stateDir)['config-dir'], undefined, 'runs on the token: the config dir is for reading quota only');
     assert.equal(hq.shifts.get(row.id)!.account, 'hive-owner');
     const a = e.acct.get('owner-account')!;
     assert.equal(a.blocked_until, resetsAt * 1000);
@@ -420,4 +423,117 @@ test('whenLocal: today, tomorrow, or the weekday and date, in the company zone',
   // Summer time until 25/10 (+3): after 21:00 UTC it is already the next day; the 25th onwards is +2.
   assert.equal(whenLocal(Date.parse('2026-10-24T21:30:00Z'), now, 'Asia/Jerusalem'), 'מחר ב-00:30');
   assert.equal(whenLocal(Date.parse('2026-10-31T04:00:00Z'), now, 'Asia/Jerusalem'), 'יום שבת 31/10 ב-06:00');
+});
+
+const DAY = 24 * 3600_000;
+const told = (e: { hq: { store: { db: { prepare(q: string): { all(...a: unknown[]): unknown[] } } } } }, to: string, like: string) =>
+  e.hq.store.db.prepare(`SELECT body FROM messages WHERE to_identity = ? AND body LIKE ?`).all(to, `%${like}%`) as { body: string }[];
+
+test('#398 setToken: a token goes in only when one run on it names the account\'s own weekly reset; kept 600, never by hand', async () => {
+  const e = await env();
+  try {
+    const { acct, f, clock } = e;
+    acct.verify('hive-owner');
+    e.hq.store.db.prepare(`UPDATE accounts SET health = 'ok' WHERE name = 'hive-owner'`).run();
+    f.usage.set('owner-account', { resetsAt: { sevenDay: new Date(clock.now() + 2 * DAY).toISOString() } });
+    f.usage.set('hive-owner', { resetsAt: { sevenDay: new Date(clock.now() + 5 * DAY).toISOString() } });
+    await acct.refresh();
+    const before = readFileSync(acct.tokenPath('owner-account'), 'utf8');
+    // hive-owner's token offered as the main account's.
+    f.probes.set('sk-ant-oat01-hive-owner-real', { sevenDayResetsAt: clock.now() + 5 * DAY + 1000, error: null });
+    await assert.rejects(acct.setToken('owner-account', 'sk-ant-oat01-hive-owner-real'), /שייך לחשבון hive-owner/);
+    await assert.rejects(acct.setToken('owner-account', 'sk-ant-oat01-revoked-token'), /הטוקן לא עבד: Failed to authenticate/);
+    await assert.rejects(acct.setToken('owner-account', 'not a token'), /לא נראה כמו טוקן/);
+    f.probes.set('sk-ant-oat01-off-subscription', { sevenDayResetsAt: null, error: 'Your organization has disabled Claude subscription access.' });
+    await assert.rejects(acct.setToken('owner-account', 'sk-ant-oat01-off-subscription'), /המנוי של החשבון שמאחורי הטוקן חסום/);
+    assert.equal(readFileSync(acct.tokenPath('owner-account'), 'utf8'), before, 'a rejected token leaves the old one');
+
+    f.probes.set('sk-ant-oat01-owner-real', { sevenDayResetsAt: clock.now() + 2 * DAY - 60_000, error: null });
+    const r = await acct.setToken('owner-account', '  sk-ant-oat01-owner-real\n');
+    assert.equal(readFileSync(acct.tokenPath('owner-account'), 'utf8'), 'sk-ant-oat01-owner-real\n');
+    assert.equal(statSync(acct.tokenPath('owner-account')).mode & 0o777, 0o600);
+    assert.equal(r.token_path, acct.tokenPath('owner-account'));
+    assert.equal(r.expires_at, clock.now() + 365 * DAY);
+    assert.equal(r.health, 'ok');
+    assert.ok(!JSON.stringify(acct.view()).includes('sk-ant-oat01-owner-real'), 'the token never leaves in the view');
+    // A token from before: its expiry is an estimate (`company account-token --estimate-from-mtime`).
+    f.probes.set('sk-ant-oat01-hive-real-2', { sevenDayResetsAt: clock.now() + 5 * DAY, error: null });
+    await acct.setToken('hive-owner', 'sk-ant-oat01-hive-real-2', { expiresAt: clock.now() + 100 * DAY, estimated: true });
+    assert.equal(acct.view().accounts[1]!.token?.estimated, true);
+    assert.equal(acct.get('hive-owner')!.expires_at, clock.now() + 100 * DAY);
+  } finally { await e.cleanup(); }
+});
+
+test('#398 a token file that is not what hq wrote is drift: the account takes no run, the next one is used, its owner hears', async () => {
+  const e = await env();
+  try {
+    const { acct, hq } = e;
+    e.hq.store.db.prepare(`UPDATE accounts SET health = 'ok' WHERE name = 'hive-owner'`).run();
+    acct.setPinned('owner-account');
+    writeFileSync(acct.tokenPath('owner-account'), 'sk-ant-oat01-put-there-by-hand\n');
+    const row = await hq.shifts.request('rotem', { reason: 'manual', kind: 'work' });
+    assert.equal(row.account, 'hive-owner');
+    assert.equal(e.launcher.launches.at(-1)!.oauthTokenFile, acct.tokenPath('hive-owner'));
+    const a = acct.get('owner-account')!;
+    assert.equal(a.health, 'needs_token');
+    assert.equal(a.token_sha, null);
+    assert.ok(!acct.usable(a));
+    assert.equal(told(e, hq.cfg.managerId, 'drift בטוקן של החשבון החשבון הראשי').length, 1, 'no charter here: the manager');
+    // The sweep's identity check does not make it ok again: only a new token does.
+    await acct.verify('owner-account');
+    assert.equal(acct.get('owner-account')!.health, 'needs_token');
+  } finally { await e.cleanup(); }
+});
+
+test('#398 no account with a token: a Claude shift does not start on some other login, and the owner of accounts hears why', async () => {
+  const e = await env();
+  try {
+    const { acct, hq } = e;
+    e.hq.store.db.prepare(`UPDATE accounts SET token_path = NULL, token_sha = NULL`).run();
+    await acct.verify('owner-account');
+    assert.equal(acct.get('owner-account')!.health, 'needs_token');
+    assert.equal(told(e, hq.cfg.managerId, 'אין טוקן מוכן להפעלה').length, 1);
+    await acct.verify('owner-account');
+    assert.equal(told(e, hq.cfg.managerId, 'אין טוקן מוכן להפעלה').length, 1, 'once, when it turns so');
+    await assert.rejects(hq.shifts.request('rotem', { reason: 'manual', kind: 'work' }), /אין חשבון Claude עם טוקן/);
+    assert.equal(e.launcher.launches.length, 0);
+  } finally { await e.cleanup(); }
+});
+
+test('#398 a token\'s expiry: the owner of accounts hears 14 days before, once; an expired one runs nothing', async () => {
+  const e = await env();
+  try {
+    const { acct, hq, clock } = e;
+    e.hq.store.db.prepare(`UPDATE accounts SET expires_at = ?, expires_estimated = 1 WHERE name = 'owner-account'`).run(clock.now() + EXPIRY_WARN_MS + DAY);
+    await acct.refresh();
+    assert.equal(told(e, hq.cfg.managerId, 'הטוקן של החשבון החשבון הראשי').length, 0, 'no charter here: the manager stands in for tamar');
+    clock.advance(2 * DAY);
+    await acct.refresh();
+    await acct.refresh();
+    const m = told(e, hq.cfg.managerId, 'הטוקן של החשבון החשבון הראשי');
+    assert.equal(told(e, 'owner', 'הטוקן של החשבון').length, 0, 'not to him');
+    assert.equal(m.length, 1);
+    assert.match(m[0]!.body, /\(הערכה: שנה מיום שנוצר\)/);
+    assert.match(m[0]!.body, /company account-token owner-account/);
+    // It expires: the sweep alone sees it (no identity check reaches the main account), with the automation off too.
+    e.hq.store.setToggle('yoav/accounts', false);
+    clock.advance(EXPIRY_WARN_MS);
+    assert.ok(!acct.usable(acct.get('owner-account')!), 'expired');
+    assert.equal(acct.view().accounts[0]!.health, 'needs_token', 'never shown as ok');
+    acct.watchFull();
+    acct.watchFull();
+    assert.equal(acct.get('owner-account')!.health, 'needs_token');
+    assert.equal(acct.get('owner-account')!.note, 'הטוקן פג');
+    assert.equal(told(e, hq.cfg.managerId, 'פג, והוא לא מקבל משמרות').length, 1, 'its owner hears it once, at the sweep');
+  } finally { await e.cleanup(); }
+});
+
+test('parseProbe: the weekly reset of a probe\'s rate_limit_event, or the error of its result', () => {
+  const ev = (o: unknown) => JSON.stringify(o);
+  assert.deepEqual(parseProbe([ev({ type: 'system' }), ev({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', resetsAt: 1794744000, rateLimitType: 'seven_day',
+    unifiedWindows: { seven_day: { utilization: 0.37, resetsAt: 1794744000 } } } }), ev({ type: 'result', is_error: false, result: 'ok' })].join('\n')),
+  { sevenDayResetsAt: 1794744000_000, error: null });
+  assert.deepEqual(parseProbe(ev({ type: 'result', is_error: true, result: 'Failed to authenticate: OAuth token revoked.' })),
+    { sevenDayResetsAt: null, error: 'Failed to authenticate: OAuth token revoked.' });
+  assert.deepEqual(parseProbe('', 'command not found'), { sevenDayResetsAt: null, error: 'command not found' });
 });

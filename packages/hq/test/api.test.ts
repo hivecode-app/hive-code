@@ -346,3 +346,14 @@ test('API: a busy conversation\'s history ends at now (tail=1): its latest text 
     assert.deepEqual(texts(tail), ['t25', 't26', 't27', 't28', 't29'], 'the newest, oldest first');
   } finally { await env.cleanup(); }
 });
+
+test('API: PUT /api/accounts/:name/token checks the token before it goes in, and never echoes it', async () => {
+  const env = await apiEnv();
+  try {
+    assert.equal((await env.call('PUT', '/api/accounts/nobody/token', { token: 'sk-ant-oat01-xxxxxxxxxxxxxxxxxxxx' })).status, 404);
+    const bad = await env.call('PUT', '/api/accounts/claude/token', { token: 'not a token' });
+    assert.equal(bad.status, 400);
+    assert.match(bad.json.error, /לא נראה כמו טוקן/);
+    assert.equal((await env.call('PUT', '/api/accounts/claude/token', { token: 'sk-ant-oat01-xxxxxxxxxxxxxxxxxxxx' }, false)).status, 401);
+  } finally { await env.cleanup(); }
+});

@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { EngineEvent, UsageReply } from '@company/shared';
 import { makeEnv, until, type TestEnv } from './helpers.ts';
-import type { Profile } from '../src/accounts.ts';
+import type { Profile, TokenProbe } from '../src/accounts.ts';
 import type { ShiftRow } from '../src/shifts.ts';
 
 const MIN = 60_000;
@@ -25,10 +25,13 @@ const NODE = 'n2';
 async function env() {
   const claudeHome = mkdtempSync(join(tmpdir(), 'claude-home-'));
   const usage = new Map<string, Partial<UsageReply>>();
+  // What one tiny run on a token answers (accounts.ts probeToken), by token.
+  const probes = new Map<string, TokenProbe>();
   const deps = {
     profile: async (dir: string | null) => (dir == null ? PRIMARY : SECOND),
     usage: async (a: { name: string }) => ({ fiveHour: 10, sevenDay: 20, resetsAt: {}, raw: null, ...usage.get(a.name) }),
     login: () => { throw new Error('no login in these tests'); },
+    probe: async (t: string) => probes.get(t) ?? { sevenDayResetsAt: null, error: 'Failed to authenticate: OAuth token revoked.' },
   };
   const e = await makeEnv({ cfg: { claudeHome, accounts: ACCOUNTS }, deps: { accounts: deps } });
   e.hq.store.setToggle('yoav/accounts', true);
@@ -37,7 +40,7 @@ async function env() {
   await e.hq.accounts.refresh();
   // The fake launcher runs a node's host here too: its socket needs no ssh forward.
   e.hq.shifts.nodes = { forward: async () => {} };
-  return { ...e, usage, acct: e.hq.accounts };
+  return { ...e, usage, probes, acct: e.hq.accounts };
 }
 
 /** A live shift: here, or on the node (its task is placed there, as the scheduler does). */
@@ -60,7 +63,7 @@ const reject = (e: TestEnv, row: ShiftRow, resetsAt: number) =>
 const fullWeek = (e: Awaited<ReturnType<typeof env>>, name: string) =>
   e.usage.set(name, { fiveHour: 10, sevenDay: 100, resetsAt: { sevenDay: new Date(e.clock.now() + 3 * 24 * 3600_000).toISOString() } });
 
-test('every Claude shift runs on an account that is a row in accounts, on any machine', { skip: '#398, דוח 1716 נספח חשבונות: node:<name>' }, async () => {
+test('every Claude shift runs on an account that is a row in accounts, on any machine', async () => {
   const e = await env();
   try {
     const names = e.acct.rows().map((r) => r.name);
@@ -72,7 +75,7 @@ test('every Claude shift runs on an account that is a row in accounts, on any ma
   } finally { await e.cleanup(); }
 });
 
-test('a new shift on any machine starts on an account with room while there is one', { skip: '#398, דוח 1716 נספח חשבונות: shifts.ts nodeAccount' }, async () => {
+test('a new shift on any machine starts on an account with room while there is one', async () => {
   const e = await env();
   try {
     fullWeek(e, 'owner-account');
@@ -85,7 +88,7 @@ test('a new shift on any machine starts on an account with room while there is o
   } finally { await e.cleanup(); }
 });
 
-test('rate_limit rejected on any machine blocks the account and emits account.exhausted', { skip: '#398, דוח 1716 נספח חשבונות: onFrame בולע node:<name>' }, async () => {
+test('rate_limit rejected on any machine blocks the account and emits account.exhausted', async () => {
   const e = await env();
   try {
     // The automation off: nothing moves, so each machine's rejection is seen on its own.
@@ -107,7 +110,7 @@ test('rate_limit rejected on any machine blocks the account and emits account.ex
   } finally { await e.cleanup(); }
 });
 
-test('a rejected shift on any machine is on another account with room within one quota sweep', { skip: '#398, דוח 1716 נספח חשבונות: 09/11 ci-host' }, async () => {
+test('a rejected shift on any machine is on another account with room within one quota sweep', async () => {
   const e = await env();
   try {
     for (const [id, m] of [['rotem', 'local'], ['eli', NODE]] as const) {
@@ -122,8 +125,12 @@ test('a rejected shift on any machine is on another account with room within one
       await new Promise((r) => setTimeout(r, 50));
       await e.acct.refresh();
       await until(() => e.hq.shifts.get(s.id)?.account === 'hive-owner' && e.hq.shifts.get(s.id)?.state === 'live', 3000, `${m}: on hive-owner`);
-      assert.equal(e.launcher.launches.at(-1)!.machine, m, 'still where its work is');
-      assert.equal(e.launcher.launches.at(-1)!.resume, true, 'same session');
+      // Its own last launch: the other machine's shift moves too (it was on the account that ran out).
+      const last = e.launcher.launches.filter((l) => l.shiftId === s.id).at(-1)!;
+      assert.equal(last.machine, m, 'still where its work is');
+      assert.equal(last.resume, true, 'same session');
+      assert.equal(last.account, 'hive-owner');
+      assert.equal(last.oauthTokenFile, e.acct.tokenPath('hive-owner'), 'on that account\'s token');
     }
   } finally { await e.cleanup(); }
 });
@@ -163,7 +170,7 @@ test('the same Claude account twice counts as one account of capacity', async ()
   } finally { await e.cleanup(); }
 });
 
-test('an account blocked until a future time is not shown as ok', { skip: 'דוח 1716 נספח חשבונות: health=ok לחשבון חסום עד 14/11' }, async () => {
+test('an account blocked until a future time is not shown as ok', async () => {
   const e = await env();
   try {
     fullWeek(e, 'owner-account');
@@ -243,28 +250,94 @@ test('a limit error is known only when every account is full, otherwise it is a 
   } finally { await e.cleanup(); }
 });
 
-test('every connected account has a known login expiry', { skip: 'דוח 1716 נספח חשבונות: B.7 תפוגה, expires_at לא נכתב' }, async () => {
-  // The real profile reader over real credential files: what the CLI writes holds the expiry.
-  const claudeHome = join(mkdtempSync(join(tmpdir(), 'home-')), '.claude');
-  const exp = Date.UTC(2026, 11, 1);
-  const creds = (dir: string, p: Profile, cache: string) => {
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'x', expiresAt: exp, subscriptionType: 'max' } }));
-    writeFileSync(cache, JSON.stringify({ oauthAccount: { emailAddress: p.email, accountUuid: p.accountUuid } }));
-  };
-  creds(claudeHome, PRIMARY, `${claudeHome}.json`);
-  const realFetch = globalThis.fetch;
-  globalThis.fetch = (async () => { throw new Error('offline'); }) as typeof fetch;
-  const e = await makeEnv({ cfg: { claudeHome, accounts: ACCOUNTS }, deps: { accounts: { usage: async () => ({ fiveHour: 0, sevenDay: 0, resetsAt: {}, raw: null }) } } });
+test('every connected account has a known login expiry', async () => {
+  const e = await env();
   try {
-    const managed = join(e.cfg.stateDir, 'accounts', 'hive-owner');
-    creds(managed, SECOND, join(managed, '.claude.json'));
-    await e.hq.accounts.verify('owner-account');
-    await e.hq.accounts.verify('hive-owner');
-    const rows = e.hq.store.db.prepare('SELECT name, health, expires_at FROM accounts').all() as { name: string; health: string; expires_at: number | null }[];
-    assert.equal(rows.filter((r) => r.health === 'ok').length, 2);
-    for (const r of rows) assert.equal(r.expires_at, exp, `${r.name}: expiry known`);
-  } finally { globalThis.fetch = realFetch; await e.cleanup(); }
+    const DAY = 24 * 3600_000;
+    const weekly = (name: string, at: number) => e.usage.set(name, { resetsAt: { sevenDay: new Date(at).toISOString() } });
+    weekly('owner-account', e.clock.now() + 2 * DAY);
+    weekly('hive-owner', e.clock.now() + 5 * DAY);
+    await e.acct.refresh();
+    // A new token (claude setup-token): a year. One from before: its file's mtime + a year, marked as an estimate.
+    e.probes.set('sk-ant-oat01-new-owner-token', { sevenDayResetsAt: e.clock.now() + 2 * DAY, error: null });
+    e.probes.set('sk-ant-oat01-old-hive-token', { sevenDayResetsAt: e.clock.now() + 5 * DAY, error: null });
+    await e.acct.setToken('owner-account', 'sk-ant-oat01-new-owner-token');
+    const old = e.clock.now() + 200 * DAY;
+    await e.acct.setToken('hive-owner', 'sk-ant-oat01-old-hive-token', { expiresAt: old, estimated: true });
+    assert.equal(e.acct.get('owner-account')!.expires_at, e.clock.now() + 365 * DAY);
+    assert.equal(e.acct.get('hive-owner')!.expires_at, old);
+    assert.deepEqual(e.acct.view().accounts.map((a) => a.token?.estimated), [false, true]);
+    // An account without a token is not connected: not ok, and nothing runs on it.
+    e.hq.store.db.prepare(`UPDATE accounts SET token_path = NULL, token_sha = NULL WHERE name = 'hive-owner'`).run();
+    await e.acct.verify('hive-owner');
+    assert.equal(e.acct.get('hive-owner')!.health, 'needs_token');
+    assert.deepEqual(e.acct.capacity().map((r) => r.name), ['owner-account']);
+    for (const r of e.acct.rows()) if (r.health === 'ok') assert.ok(r.expires_at != null && r.expires_at > e.clock.now(), `${r.name}: expiry known`);
+  } finally { await e.cleanup(); }
+});
+
+test('a subscription disabled for payment marks the account disabled, skips it, and the manager hears at once', async () => {
+  const e = await env();
+  try {
+    (e.hq.mailbox as unknown as { deliver: () => Promise<void> }).deliver = async () => {};
+    for (const [id, m] of [['rotem', 'local'], ['eli', NODE]] as const) {
+      e.hq.store.db.prepare(`UPDATE accounts SET health = 'ok', note = NULL`).run();
+      e.acct.setPinned('owner-account');
+      const s = await shift(e, id, m);
+      e.acct.setPinned(null);
+      assert.equal(s.account, 'owner-account');
+      const text = 'Your organization has disabled Claude subscription access. Please contact your administrator.';
+      e.launcher.hosts.get(s.id)!.event({ kind: 'result', subtype: 'success', isError: true, text } as EngineEvent);
+      await until(() => e.acct.get('owner-account')!.health === 'disabled', 2000, `${m}: disabled`);
+      assert.ok(!e.acct.usable(e.acct.get('owner-account')!), 'not capacity');
+      assert.notEqual(e.acct.pick()?.name, 'owner-account');
+      assert.equal(e.acct.view().accounts[0]!.health, 'disabled');
+      const told = () => e.hq.store.db.prepare(`SELECT body FROM messages WHERE to_identity = ? AND id LIKE 'account-disabled-owner-account-%'`).all(e.cfg.managerId) as { body: string }[];
+      await until(() => told().length >= 1, 2000, 'the manager hears');
+      assert.match(told().at(-1)!.body, /^חשבון החשבון הראשי נחסם, צריך תשלום/);
+      // Its shift moves to the account with room, where its work is.
+      await until(() => e.hq.shifts.get(s.id)?.account === 'hive-owner' && e.hq.shifts.get(s.id)?.state === 'live', 3000, `${m}: moved`);
+      // The profile read every sweep does not undo it; only a run on its token that works again does.
+      await e.acct.verify('owner-account');
+      assert.equal(e.acct.get('owner-account')!.health, 'disabled');
+      e.clock.advance(MIN);
+      // The same text replayed after a restart is history: it marks nothing.
+      e.hq.store.db.prepare(`UPDATE accounts SET health = 'ok', note = NULL WHERE name = 'owner-account'`).run();
+      (e.acct as unknown as { onFrame(r: ShiftRow, f: unknown, live: boolean): void }).onFrame(e.hq.shifts.get(s.id)!,
+        { t: 'event', seq: 1, ts: '', ev: { kind: 'result', subtype: 'success', isError: true, text } }, false);
+      assert.equal(e.acct.get('owner-account')!.health, 'ok', 'a replayed frame does not disable');
+    }
+    assert.equal((e.hq.store.db.prepare(`SELECT COUNT(*) n FROM messages WHERE id LIKE 'account-disabled-%'`).get() as { n: number }).n, 2, 'once per time it turns off');
+    e.probes.set('sk-ant-oat01-test-owner-account', { sevenDayResetsAt: e.clock.now() + 3600_000, error: null });
+    await e.acct.refresh();
+    assert.equal(e.acct.get('owner-account')!.health, 'ok');
+  } finally { await e.cleanup(); }
+});
+
+test('no account to run on raises exactly one urgent item, and the first usable account closes it', async () => {
+  const e = await env();
+  try {
+    const items = () => e.hq.store.db.prepare(`SELECT state, urgency, body FROM inbox WHERE ref = 'accounts-none-usable'`).all() as { state: string; urgency: string; body: string }[];
+    // The automation off too: launches fail either way.
+    e.hq.store.setToggle('yoav/accounts', false);
+    e.usage.set('owner-account', { resetsAt: { sevenDay: new Date(e.clock.now() + 2 * 24 * 3600_000).toISOString() } });
+    await e.acct.refresh();
+    e.hq.store.db.prepare(`UPDATE accounts SET token_path = NULL, token_sha = NULL`).run();
+    assert.equal(items().length, 0);
+    for (const n of ['owner-account', 'hive-owner']) await e.acct.verify(n);
+    await assert.rejects(e.hq.shifts.request('rotem', { reason: 'manual', kind: 'work' }), /אין חשבון Claude עם טוקן/);
+    for (let i = 0; i < 3; i++) { await e.acct.verify('owner-account'); e.acct.watchFull(); }
+    assert.equal(items().length, 1, 'one item, however many checks');
+    assert.equal(items()[0]!.state, 'open');
+    assert.equal(items()[0]!.urgency, 'urgent');
+    assert.match(items()[0]!.body, /החשבון הראשי: אין טוקן להפעלה/);
+    assert.equal(e.acct.allFull(), false, 'not "all full": nothing there is capacity at all');
+    // A token comes in: the item closes by itself, and work starts again.
+    e.probes.set('sk-ant-oat01-owner-again', { sevenDayResetsAt: e.clock.now() + 2 * 24 * 3600_000, error: null });
+    await e.acct.setToken('owner-account', 'sk-ant-oat01-owner-again');
+    assert.deepEqual(items().map((i) => i.state), ['resolved']);
+    await shift(e, 'rotem', 'local');
+  } finally { await e.cleanup(); }
 });
 
 test('the usage card never reads the whole event log after its first answer', async () => {

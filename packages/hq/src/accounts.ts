@@ -8,9 +8,13 @@ import { autoAccounts } from './onboarding.ts';
 //  - placement: a new run goes to the account with the most room; ties → the week that resets first;
 //  - automatic switch: rate_limit rejected → stop the shift and resume the same session on the other account;
 //  - "כולם ל-X": pinned account for new runs; live shifts move at their next turn boundary.
+//  - #398, one way in on every machine: each account has a token hq holds (setToken, state/accounts/<name>/oauth-token),
+//    and every shift, here or on a node, runs on it. The quota and the profile are still read from the config dir here: a
+//    setup token runs shifts but reads neither (tamar, 09/11).
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { g, OWNER, type LoggedFrame, type UsageReply } from '@company/shared';
 import type { AccountDef, HqConfig } from './config.ts';
@@ -19,6 +23,7 @@ import type { AccountChoice, ShiftManager, ShiftRow } from './shifts.ts';
 import type { Mailbox } from './mailbox.ts';
 import type { Inbox } from './inbox.ts';
 import { readTimeZone, whenLocal } from './timezone.ts';
+import { readCharter } from './workspace.ts';
 
 export interface Profile { email: string; accountUuid: string | null; org: string | null; plan: string | null }
 
@@ -30,11 +35,18 @@ export interface LoginProcess {
   kill(): void;
 }
 
+/** One tiny `claude -p` on a token: the weekly reset its rate_limit_event names (ms), or what failed. */
+export interface TokenProbe { sevenDayResetsAt: number | null; error: string | null }
+
+/** Where an account's quota is read: its config dir here (null = ~/.claude), never its token. */
+export interface UsageTarget { name: string; configDir: string | null }
+
 export interface AccountDeps {
-  usage?: (a: AccountChoice) => Promise<UsageReply>;
+  usage?: (a: UsageTarget) => Promise<UsageReply>;
   /** configDir null = the owner's ~/.claude (read-only). */
   profile?: (configDir: string | null) => Promise<Profile>;
   login?: (configDir: string, email?: string) => LoginProcess | Promise<LoginProcess>;
+  probe?: (token: string) => Promise<TokenProbe>;
 }
 
 export interface AccountRow {
@@ -42,6 +54,7 @@ export interface AccountRow {
   plan: string | null; account_uuid: string | null; health: string; note: string | null; verified_at: number | null;
   five_hour_pct: number | null; seven_day_pct: number | null; five_hour_resets_at: number | null;
   seven_day_resets_at: number | null; snapshot_at: number | null; blocked_until: number | null;
+  token_path: string | null; token_sha: string | null; expires_at: number | null; expires_estimated: number; expiry_told_at: number | null;
 }
 
 /** Directories every account shares with ~/.claude: transcripts (resume), live sessions (ListAgents), skills,
@@ -52,9 +65,20 @@ const PIN_KEY = 'accounts.pinned';
 const LOGIN_TTL_MS = 12 * 3600_000;
 /** "All accounts full" (23/10: both at 100% weekly, the company stood ~36 hours and nobody told him): one item, by ref. */
 export const ALL_FULL_REF = 'accounts-all-full';
+/** No account a Claude shift can run on at all (no token, disabled, not connected): every launch fails, one item for him. */
+export const NONE_REF = 'accounts-none-usable';
+const NONE_META = 'accounts.none_since';
 const ALL_FULL_META = 'accounts.all_full_since';
 
 const QUOTA_FAILED = 'קריאת מכסה נכשלה:';
+const YEAR_MS = 365 * 24 * 3600_000;
+/** The reminder before a token expires (a new one is `claude setup-token`, his login in a browser). */
+export const EXPIRY_WARN_MS = 14 * 24 * 3600_000;
+/** A token is the account's when its weekly reset is the account's: each account resets at its own time. */
+const RESET_MATCH_MS = 10 * 60_000;
+/** The subscription itself is off (07/11: a payment): no account switch fixes it, he has to pay. */
+export const SUBSCRIPTION_DISABLED = /organization has disabled Claude subscription access/i;
+const sha256 = (s: string | Buffer) => createHash('sha256').update(s).digest('hex');
 const ms = (iso?: string): number | null => { const t = iso ? Date.parse(iso) : NaN; return Number.isFinite(t) ? t : null; };
 const toMs = (sec?: number): number | null => (typeof sec === 'number' ? sec * (sec < 1e12 ? 1000 : 1) : null);
 
@@ -88,11 +112,13 @@ export class AccountManager {
         const { resolveClaudeBin } = (await import('@company/adapter' as string)) as { resolveClaudeBin: () => string };
         return spawnLogin(dir, email, resolveClaudeBin());
       }),
+      probe: deps.probe ?? (async (token) => {
+        const { resolveClaudeBin } = (await import('@company/adapter' as string)) as { resolveClaudeBin: () => string };
+        return probeToken(token, resolveClaudeBin());
+      }),
     };
-    shifts.chooseAccount = (_identity, want) => {
-      const r = this.pick(want);
-      return r ? { name: r.name, configDir: r.config_dir } : null;
-    };
+    shifts.chooseAccount = (_identity, want) => this.choose(want);
+    shifts.on('tokenDrift', (_row, e) => this.drift(e.account, e.message));
     // Replayed frames (reattach after an hq restart) are history, not a reason to switch now.
     shifts.on('frame', (row: ShiftRow, f: LoggedFrame, live?: boolean) => this.onFrame(row, f, live !== false));
     mailbox.onHqAnswer = (askId, answer) => {
@@ -104,6 +130,12 @@ export class AccountManager {
   private def(name: string): AccountDef | undefined { return this.cfg.accounts.find((a) => a.name === name); }
   private dirOf(d: AccountDef): string | null { return d.managed ? join(this.cfg.stateDir, 'accounts', d.name) : null; }
   private get primary(): string { return this.cfg.accounts.find((a) => !a.managed)?.name ?? this.cfg.accounts[0]?.name ?? ''; }
+  /** The owner of accounts (the charter's owner_reviews, tamar), read each time like error-watch.ts areaOwner; none: the manager. */
+  private get owner(): string {
+    return readCharter(this.cfg.companyDir, 'agent-company')?.ownerReviews.find((x) => x.doc === 'docs/invariants/accounts.md')?.reviewer ?? this.cfg.managerId;
+  }
+  /** The token hq holds for an account (setToken): the only login a shift runs on, on any machine. */
+  tokenPath(name: string): string { return join(this.cfg.stateDir, 'accounts', name, 'oauth-token'); }
 
   /** Upsert the configured accounts. A managed one without credentials waits for a login. */
   sync(): void {
@@ -146,7 +178,16 @@ export class AccountManager {
   // ── placement ────────────────────────────────────────────────────────────
   /** The CLI's own login is always usable (it is what every shift ran on before); a managed one only once verified.
    *  Never a duplicate: the same Claude account twice is one account's quota, not two. */
-  usable(r: AccountRow, rows?: AccountRow[]): boolean { return (r.config_dir == null || r.health === 'ok') && !this.duplicateOf(r, rows); }
+  usable(r: AccountRow, rows?: AccountRow[]): boolean {
+    return this.hasToken(r) && r.health !== 'disabled' && (r.config_dir == null || r.health === 'ok') && !this.duplicateOf(r, rows);
+  }
+  /** A token in hq's hands that has not expired (an expired one stopped the work 14 days after he was told). */
+  hasToken(r: AccountRow): boolean { return !!r.token_path && !!r.token_sha && (r.expires_at == null || r.expires_at > this.store.now()); }
+  /** What the app shows: an account blocked until a future time is not ok (invariant 7), whatever its login is. */
+  shownHealth(r: AccountRow): string {
+    if (r.health === 'ok' && !this.hasToken(r)) return 'needs_token';
+    return r.health === 'ok' && this.blocked(r) ? 'blocked' : r.health;
+  }
   /** The account registered earlier (hq.config.json order) with the same account_uuid; the first one is the real one. */
   duplicateOf(r: Pick<AccountRow, 'name' | 'account_uuid'>, rows = this.rows()): AccountRow | undefined {
     if (!r.account_uuid) return undefined;
@@ -193,6 +234,33 @@ export class AccountManager {
       || (a.seven_day_resets_at ?? Infinity) - (b.seven_day_resets_at ?? Infinity))[0]!;
   }
 
+  /**
+   * The account a run goes to, with its token (#398). The file must still be what hq wrote (its sha): anything else is
+   * drift, the owner of accounts hears it, and the next account is tried.
+   */
+  choose(want?: string): AccountChoice | null {
+    for (let i = 0; i <= this.cfg.accounts.length; i++) {
+      const r = this.pick(want);
+      if (!r) { this.watchNone(); return null; }
+      let sha: string | null = null;
+      try { sha = sha256(readFileSync(r.token_path!)); } catch { /* gone: drift too */ }
+      if (sha === r.token_sha) return { name: r.name, tokenFile: r.token_path, tokenSha: r.token_sha };
+      this.drift(r.name, `הטוקן של ${r.label} ב-${r.token_path} ${sha ? 'שונה מזה ש-hq כתב' : 'חסר'}`);
+    }
+    return null;
+  }
+
+  /** The token is not what hq holds: the account stops taking runs until a new one comes in (setToken), and tamar hears. */
+  drift(name: string, why: string): void {
+    const r = this.get(name);
+    if (!r) return;
+    this.set(name, { token_sha: null, health: 'needs_token', note: `${why}. צריך להכניס טוקן מחדש.` });
+    this.store.emit('account.token_drift', null, { name, why });
+    this.mailbox.tell({ msg_id: `account-token-drift-${name}-${this.store.now()}`, from: 'hq', to: this.owner, priority: 'now',
+      body: `drift בטוקן של החשבון ${r.label}: ${why}. החשבון לא מקבל משמרות עד שנכניס טוקן מחדש (\`company account-token ${name} <קובץ>\`).` });
+    this.watchNone();
+  }
+
   view() {
     const active = this.pick()?.name ?? null;
     const counts = new Map<string, number>();
@@ -201,7 +269,8 @@ export class AccountManager {
     return {
       pinned: this.pinned(), active,
       accounts: rows.map((r) => ({
-        name: r.name, label: r.label, email: r.email, plan: r.plan, health: r.health, note: r.note, verified_at: r.verified_at,
+        name: r.name, label: r.label, email: r.email, plan: r.plan, health: this.shownHealth(r), note: r.note, verified_at: r.verified_at,
+        token: r.token_path ? { ready: this.hasToken(r), expires_at: r.expires_at, estimated: !!r.expires_estimated } : null,
         managed: r.config_dir != null, usable: this.usable(r, rows), blocked_until: this.blocked(r) ? r.blocked_until : null,
         duplicate_of: this.duplicateOf(r, rows)?.name ?? null,
         five_hour_pct: r.five_hour_pct, seven_day_pct: r.seven_day_pct, five_hour_resets_at: r.five_hour_resets_at,
@@ -229,8 +298,6 @@ export class AccountManager {
     if (this.cfg.codexLean || row.account === 'codex') return;
     const pin = this.pinned();
     if (!pin || row.kind === 'foreign' || (row.account ?? this.primary) === pin || row.state !== 'live') return;
-    // A node's shift runs on that node's own login (nodes.ts): "everyone to X" does not move it here.
-    if ((row.machine ?? 'local') !== 'local') return;
     const r = this.get(pin);
     if (!r || !this.usable(r) || this.blocked(r)) return;
     const o = this.mailbox.names.owner;
@@ -240,6 +307,11 @@ export class AccountManager {
   // ── automatic switch ─────────────────────────────────────────────────────
   private onFrame(row: ShiftRow, f: LoggedFrame, live: boolean): void {
     if (f.t === 'lifecycle' && f.state === 'idle') { if (live) this.store.bg(this.follow(row), 'accounts.follow'); return; }
+    if (f.t === 'event' && f.ev.kind === 'result' && f.ev.isError && SUBSCRIPTION_DISABLED.test(f.ev.text ?? '')) {
+      // A replayed one (reattach after a restart) is history: the subscription may be back since.
+      if (live) this.disable(row.account ?? this.primary, f.ev.text ?? '', row);
+      return;
+    }
     if (f.t !== 'event' || f.ev.kind !== 'rate_limit') return;
     const ev = f.ev as { status?: string; resetsAt?: number; fiveHour?: number; sevenDay?: number };
     const name = row.account ?? this.primary;
@@ -258,6 +330,24 @@ export class AccountManager {
     this.store.emit('account.exhausted', row.identity, { account: name, until, shift: row.id });
     this.watchFull();
     if (this.store.toggle('yoav/accounts')) this.store.bg(this.switchAway(row), 'accounts.switch');
+  }
+
+  /**
+   * "Your organization has disabled Claude subscription access" (07/11): the subscription is off for a payment. The account
+   * is `disabled` (no shift goes to it), the manager hears it at once, since paying is his to do, and a live shift moves.
+   * It comes back by itself once a probe on its token runs again (refresh).
+   */
+  disable(name: string, text: string, row: ShiftRow | null): void {
+    const r = this.get(name);
+    if (!r || name === 'codex') return;
+    if (r.health !== 'disabled') {
+      this.set(name, { health: 'disabled', note: `המנוי של החשבון נחסם, צריך תשלום (${text.slice(0, 120)})` });
+      this.store.emit('account.disabled', row?.identity ?? null, { account: name, shift: row?.id ?? null });
+      this.mailbox.tell({ msg_id: `account-disabled-${name}-${this.store.now()}`, from: 'hq', to: this.cfg.managerId, priority: 'now',
+        body: `חשבון ${r.label} נחסם, צריך תשלום. Claude עונה: "${text.slice(0, 200)}". שום משמרת לא תעלה עליו עד שהוא חוזר, ואני בודק אותו בכל קריאת מכסה. זו פעולה של ${this.mailbox.names.owner.name}.` });
+      this.watchFull();
+    }
+    if (row && this.store.toggle('yoav/accounts')) this.store.bg(this.switchAway(row), 'accounts.switch');
   }
 
   /** The shift's account ran out: resume the same session on the account with the most room, if there is one. */
@@ -298,22 +388,94 @@ export class AccountManager {
   /** get_usage per usable account (B.7: every 10 minutes, no inference). */
   async refresh(): Promise<void> {
     for (const r of this.rows()) {
-      if (!this.usable(r)) continue;
-      try {
-        const u = await this.deps.usage({ name: r.name, configDir: r.config_dir });
-        const five = ms(u.resetsAt.fiveHour), seven = ms(u.resetsAt.sevenDay);
-        const full = (u.fiveHour ?? 0) >= 100 ? five : (u.sevenDay ?? 0) >= 100 ? seven : null;
-        this.set(r.name, { five_hour_pct: u.fiveHour, seven_day_pct: u.sevenDay, five_hour_resets_at: five, seven_day_resets_at: seven,
-          snapshot_at: this.store.now(), blocked_until: full ?? (this.blocked(r) ? r.blocked_until : null),
-          // A failed read from before is no longer true.
-          ...(r.note?.startsWith(QUOTA_FAILED) ? { note: null } : {}) });
-      } catch (e) {
-        this.set(r.name, { note: `${QUOTA_FAILED} ${(e as Error).message.slice(0, 160)}` });
-      }
+      if (this.usable(r)) await this.readUsage(r);
     }
+    await this.recheckDisabled();
+    this.remindExpiry();
     this.watchFull();
     this.store.emit('accounts.quota', null, { full: this.allFull() });
     if (this.store.toggle('yoav/accounts')) await this.rebalance();
+  }
+
+  /** get_usage of one account, from its config dir here (a setup token reads no quota). */
+  private async readUsage(r: AccountRow): Promise<void> {
+    try {
+      const u = await this.deps.usage({ name: r.name, configDir: r.config_dir });
+      const five = ms(u.resetsAt.fiveHour), seven = ms(u.resetsAt.sevenDay);
+      const full = (u.fiveHour ?? 0) >= 100 ? five : (u.sevenDay ?? 0) >= 100 ? seven : null;
+      this.set(r.name, { five_hour_pct: u.fiveHour, seven_day_pct: u.sevenDay, five_hour_resets_at: five, seven_day_resets_at: seven,
+        snapshot_at: this.store.now(), blocked_until: full ?? (this.blocked(r) ? r.blocked_until : null),
+        // A failed read from before is no longer true.
+        ...(r.note?.startsWith(QUOTA_FAILED) ? { note: null } : {}) });
+    } catch (e) {
+      this.set(r.name, { note: `${QUOTA_FAILED} ${(e as Error).message.slice(0, 160)}` });
+    }
+  }
+
+  /** A disabled account (its subscription off) back once a probe on its token runs: the manager hears it is back. */
+  private async recheckDisabled(): Promise<void> {
+    for (const r of this.rows()) {
+      if (r.health !== 'disabled' || !r.token_path) continue;
+      let p: TokenProbe;
+      try { p = await this.deps.probe(readFileSync(r.token_path, 'utf8').trim()); } catch { continue; }
+      if (p.error || p.sevenDayResetsAt == null) continue;
+      this.set(r.name, { health: 'unknown', note: null });
+      const v = await this.verify(r.name);
+      this.store.emit('account.enabled', null, { account: r.name });
+      this.mailbox.tell({ msg_id: `account-enabled-${r.name}-${this.store.now()}`, from: 'hq', to: this.cfg.managerId, priority: 'next',
+        body: `חשבון ${r.label} פתוח שוב: המנוי חזר${v.health === 'ok' ? ', והוא מקבל משמרות.' : `, אבל ${v.note ?? 'הוא עוד לא תקין'}.`}` });
+    }
+  }
+
+  /** 14 days before a token expires, the owner of accounts (tamar) hears it once: a new one is `claude setup-token`. */
+  private remindExpiry(): void {
+    const now = this.store.now();
+    const tz = readTimeZone(this.cfg.companyDir);
+    for (const r of this.rows()) {
+      if (!r.token_path || r.expires_at == null || r.expiry_told_at != null || r.expires_at - now > EXPIRY_WARN_MS) continue;
+      this.set(r.name, { expiry_told_at: now });
+      this.mailbox.tell({ msg_id: `account-token-expiry-${r.name}-${r.expires_at}`, from: 'hq', to: this.owner, priority: 'next',
+        body: `הטוקן של החשבון ${r.label} ${r.expires_at > now ? `פג ${whenLocal(r.expires_at, now, tz)}` : 'פג'}${r.expires_estimated ? ' (הערכה: שנה מיום שנוצר)' : ''}. `
+          + `צריך טוקן חדש: \`claude setup-token\` בהתחברות של ${r.expect}, ואז \`company account-token ${r.name} <קובץ>\`.` });
+    }
+  }
+
+  /**
+   * A token for an account, from the API or `company account-token` (#398), never by hand. It is the account's when one
+   * tiny run on it names the account's own weekly reset (each account resets at its own time; a setup token reads no
+   * profile). Then it is written here (600) and every shift of the account runs on it, on any machine.
+   * expiresAt: a token from before, whose real expiry nobody wrote down (its file's mtime + a year, `estimated`).
+   */
+  async setToken(name: string, token: string, opts: { expiresAt?: number; estimated?: boolean } = {}): Promise<AccountRow> {
+    const t = token.trim();
+    if (!this.def(name)) throw new Error(`אין חשבון ${name}`);
+    if (!/^[\w.~+/=-]{20,}$/.test(t)) throw new Error('זה לא נראה כמו טוקן של claude setup-token');
+    let r = this.get(name)!;
+    if (r.seven_day_resets_at == null && r.health !== 'disabled') { await this.readUsage(r); r = this.get(name)!; }
+    if (r.seven_day_resets_at == null) throw new Error(`זמן האיפוס השבועי של ${r.label} לא ידוע עדיין, ואין למה להשוות. נסה שוב אחרי קריאת מכסה.`);
+    const p = await this.deps.probe(t);
+    if (p.error && SUBSCRIPTION_DISABLED.test(p.error)) throw new Error(`המנוי של החשבון שמאחורי הטוקן חסום: ${p.error.slice(0, 160)}`);
+    if (p.error || p.sevenDayResetsAt == null) throw new Error(`הטוקן לא עבד: ${(p.error ?? 'אין זמן איפוס שבועי בתשובה').slice(0, 200)}`);
+    const near = (x: number | null) => x != null && Math.abs(x - p.sevenDayResetsAt!) <= RESET_MATCH_MS;
+    if (!near(r.seven_day_resets_at)) {
+      const other = this.rows().find((o) => o.name !== name && near(o.seven_day_resets_at));
+      throw new Error(other ? `הטוקן שייך לחשבון ${other.label}, לא ל-${r.label}.`
+        : `הטוקן לא של ${r.label}: האיפוס השבועי שלו ${new Date(p.sevenDayResetsAt).toISOString()}, של ${r.label} ${new Date(r.seven_day_resets_at).toISOString()}.`);
+    }
+    const twin = this.rows().find((o) => o.name !== name && near(o.seven_day_resets_at));
+    if (twin) throw new Error(`ל-${r.label} ול-${twin.label} אותו זמן איפוס שבועי, ואי אפשר לדעת של מי הטוקן. נסה שוב אחרי האיפוס.`);
+    const file = this.tokenPath(name);
+    mkdirSync(join(file, '..'), { recursive: true, mode: 0o700 });
+    writeFileSync(`${file}.tmp`, `${t}\n`, { mode: 0o600 });
+    chmodSync(`${file}.tmp`, 0o600);
+    renameSync(`${file}.tmp`, file);
+    const now = this.store.now();
+    this.set(name, { token_path: file, token_sha: sha256(readFileSync(file)), expires_at: opts.expiresAt ?? now + YEAR_MS,
+      expires_estimated: opts.estimated ? 1 : 0, expiry_told_at: null });
+    this.store.emit('account.token', null, { name, expires_at: opts.expiresAt ?? now + YEAR_MS, estimated: !!opts.estimated });
+    if (this.get(name)!.health !== 'disabled') await this.verify(name);
+    this.watchFull();
+    return this.get(name)!;
   }
 
   /** Each account as the home shows it (home.ts): both windows, when they reset, and whether it is full now. */
@@ -333,6 +495,8 @@ export class AccountManager {
    * again, and then he gets a short message that we are back. Part of the `accounts` automation.
    */
   watchFull(): void {
+    this.expireTokens();
+    this.watchNone();
     const now = this.store.now();
     const since = Number(this.store.getMeta(ALL_FULL_META) || 0);
     // Turned off: nothing is read any more, so an open item would only grow stale. It closes without a "חזרנו".
@@ -377,6 +541,54 @@ export class AccountManager {
     this.store.emit('accounts.back', null, { account: back?.name ?? null, since });
   }
 
+  /**
+   * A token that expired since the last check: not ok any more, and its owner hears it now, on the sweep (watchFull runs
+   * every sweep, the automation on or off), not at the next restart. The main account has no config dir, so the sweep's
+   * identity check (hq.ts) never reaches it.
+   */
+  private expireTokens(): void {
+    const now = this.store.now();
+    for (const r of this.rows()) {
+      if (!r.token_path || r.expires_at == null || r.expires_at > now || r.health === 'needs_token' || r.health === 'disabled') continue;
+      this.set(r.name, { health: 'needs_token', note: 'הטוקן פג' });
+      this.store.emit('account.token_expired', null, { name: r.name, expires_at: r.expires_at });
+      this.mailbox.tell({ msg_id: `account-token-expired-${r.name}-${r.expires_at}`, from: 'hq', to: this.owner, priority: 'now',
+        body: `הטוקן של החשבון ${r.label} פג, והוא לא מקבל משמרות. טוקן חדש: \`claude setup-token\` בהתחברות של ${r.expect}, ואז \`company account-token ${r.name} <קובץ>\`.` });
+    }
+  }
+
+  /**
+   * Not one account to run on (#547): capacity is empty, so allFull() is false and nothing above tells him, while every
+   * Claude launch fails (shifts.ts). One urgent item, whatever the `accounts` automation says (launches fail either way),
+   * with each account's state; it closes by itself once one account is usable again.
+   */
+  watchNone(): void {
+    const rows = this.rows();
+    const since = Number(this.store.getMeta(NONE_META) || 0);
+    if (rows.length && !this.capacity().length && !this.cfg.codexLean) {
+      const state: Record<string, string> = { needs_token: 'אין טוקן להפעלה', disabled: 'המנוי חסום, צריך תשלום', needs_login: 'לא מחובר', wrong_account: 'מחובר לחשבון אחר' };
+      const title = 'אין אף חשבון Claude שאפשר להריץ עליו, ושום עבודה לא מתחילה';
+      const body = [
+        ...rows.map((r) => `- ${r.label}: ${r.note ?? state[r.health] ?? r.health}.`),
+        '',
+        `טוקן נכנס ב-\`company account-token <חשבון> <קובץ>\`. כשחשבון אחד חוזר הפריט נסגר לבד.`,
+      ].join('\n');
+      if (!since) {
+        this.store.setMeta(NONE_META, String(this.store.now()));
+        this.inbox.add({ kind: 'incident', urgency: 'urgent', from_identity: this.owner, ref: NONE_REF, title, body });
+        this.store.emit('accounts.none_usable', null, {});
+      } else {
+        const open = this.inbox.open().find((i) => i.kind === 'incident' && i.ref === NONE_REF);
+        if (open && open.body !== body) this.inbox.updateByRef('incident', NONE_REF, { title, body });
+      }
+      return;
+    }
+    if (!since) return;
+    this.store.setMeta(NONE_META, '');
+    this.inbox.resolveByRef('incident', NONE_REF);
+    this.store.emit('accounts.usable_again', null, { since });
+  }
+
   /** Live shifts still on a blocked account (a rejection missed while hq was down) move if another account is open. */
   async rebalance(): Promise<void> {
     if (this.cfg.codexLean) return;
@@ -401,13 +613,24 @@ export class AccountManager {
     // Only an account registered before this one: two rows that verify each other must not both turn wrong.
     const dup = this.duplicateOf({ name, account_uuid: p.accountUuid });
     const base = { email: p.email, org: p.org, plan: p.plan, account_uuid: p.accountUuid, verified_at: this.store.now() };
+    // A subscription that is off stays off until a run on its token works again (recheckDisabled), whatever the profile says.
+    if (r.health === 'disabled') { this.set(name, base); return this.get(name)!; }
     if (!matchesExpect(p.email, r.expect)) {
       this.set(name, { ...base, health: 'wrong_account', note: `התחברת כ-${p.email}, ביקשת ${r.expect}. נסה שוב.` });
     } else if (dup) {
       this.set(name, { ...base, health: 'wrong_account', note: `זה אותו חשבון כמו ${dup.label}. נסה שוב עם ${r.expect}.` });
+    } else if (!this.hasToken(r)) {
+      // #398: read here, but nothing to run on. Its owner hears it once, when it turns so.
+      const why = r.token_path && r.expires_at != null && r.expires_at <= this.store.now() ? 'הטוקן פג' : r.note?.includes('צריך להכניס טוקן מחדש') ? r.note : 'אין טוקן להפעלה';
+      this.set(name, { ...base, health: 'needs_token', note: why });
+      if (r.health !== 'needs_token') {
+        this.mailbox.tell({ msg_id: `account-token-missing-${name}-${this.store.now()}`, from: 'hq', to: this.owner, priority: 'next',
+          body: `לחשבון ${r.label} אין טוקן מוכן להפעלה (${why}), ולכן הוא לא מקבל משמרות. טוקן נכנס ב-\`company account-token ${name} <קובץ>\`.` });
+      }
     } else {
       this.set(name, { ...base, health: 'ok', note: null });
     }
+    this.watchNone();
     return this.get(name)!;
   }
 
@@ -497,7 +720,7 @@ export class AccountManager {
 
 // ── defaults (real Claude Code) ────────────────────────────────────────────
 
-function defaultUsage(cfg: HqConfig): (a: AccountChoice) => Promise<UsageReply> {
+function defaultUsage(cfg: HqConfig): (a: UsageTarget) => Promise<UsageReply> {
   let engine: { usage(a: { name: string; configDir?: string }): Promise<UsageReply> } | null = null;
   return async (a) => {
     if (!engine) {
@@ -527,6 +750,48 @@ export async function readProfile(configDir: string | null, claudeHome: string):
   const o = (JSON.parse(readFileSync(cache, 'utf8')) as { oauthAccount?: { emailAddress?: string; accountUuid?: string; organizationName?: string; organizationRateLimitTier?: string } }).oauthAccount;
   if (!o?.emailAddress) throw new Error('הפרופיל לא נקרא');
   return { email: o.emailAddress, accountUuid: o.accountUuid ?? null, org: o.organizationName ?? null, plan: o.organizationRateLimitTier ?? cred.claudeAiOauth?.subscriptionType ?? null };
+}
+
+/**
+ * One tiny run on a setup token, in an empty config dir of its own (never ~/.claude, dir-0016), no session kept: the
+ * weekly reset its rate_limit_event names, or the error it answered with.
+ */
+export function probeToken(token: string, bin = 'claude', timeoutMs = 120_000): Promise<TokenProbe> {
+  const dir = mkdtempSync(join(tmpdir(), 'company-token-'));
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const k of Object.keys(env)) if (k.startsWith('CLAUDE_CODE_') || k === 'CLAUDECODE' || k === 'CLAUDE_CONFIG_DIR' || k === 'ANTHROPIC_API_KEY') delete env[k];
+  Object.assign(env, { CLAUDE_CONFIG_DIR: dir, CLAUDE_CODE_OAUTH_TOKEN: token });
+  return new Promise((resolve) => {
+    const p = spawn(bin, ['-p', '--model', 'haiku', '--output-format', 'stream-json', '--verbose', '--setting-sources', '',
+      '--strict-mcp-config', '--no-session-persistence', '--max-turns', '1', 'ok'], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '', err = '';
+    const timer = setTimeout(() => p.kill('SIGTERM'), timeoutMs);
+    p.stdout.on('data', (d) => { out += String(d); });
+    p.stderr.on('data', (d) => { err += String(d); });
+    const done = (spawnError?: Error) => {
+      clearTimeout(timer);
+      rmSync(dir, { recursive: true, force: true });
+      resolve(spawnError ? { sevenDayResetsAt: null, error: spawnError.message } : parseProbe(out, err));
+    };
+    p.on('error', done);
+    p.on('exit', () => done());
+  });
+}
+
+/** stream-json of a probe → the weekly reset (ms) of its rate_limit_event, or the error of its result. */
+export function parseProbe(out: string, err = ''): TokenProbe {
+  let reset: number | null = null, error: string | null = null;
+  for (const line of out.split('\n')) {
+    let o: { type?: string; is_error?: boolean; result?: string; rate_limit_info?: { resetsAt?: number; rateLimitType?: string; unifiedWindows?: { seven_day?: { resetsAt?: number } } } };
+    try { o = JSON.parse(line); } catch { continue; }
+    if (o.type === 'rate_limit_event') {
+      const i = o.rate_limit_info ?? {};
+      const sec = i.unifiedWindows?.seven_day?.resetsAt ?? (i.rateLimitType === 'seven_day' ? i.resetsAt : undefined);
+      if (typeof sec === 'number') reset = toMs(sec);
+    } else if (o.type === 'result' && o.is_error) error = o.result || 'שגיאה בלי טקסט';
+  }
+  if (reset == null && !error) error = err.trim().slice(-300) || 'אין תשובה';
+  return { sevenDayResetsAt: reset, error };
 }
 
 /** `claude auth login` with its own CLAUDE_CONFIG_DIR: prints the link, then reads the pasted code from stdin. */

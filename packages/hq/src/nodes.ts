@@ -16,7 +16,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { BaseFetchFailed, FETCH_FAILED, type Charter, type Checkout, type CloseResult, type Worktree } from './workspace.ts';
 import type { Launcher, LaunchSpec } from './shifts.ts';
-import { hostArgs, shiftUnit } from './shifts.ts';
+import { hostArgs, shiftUnit, TokenDrift } from './shifts.ts';
 
 /** A machine in hq.config.json `nodes`. */
 export interface NodeDef {
@@ -35,8 +35,8 @@ export interface NodeDef {
   /** No new shift while the 1-minute load average per CPU is above this. */
   maxLoad: number;
   /**
-   * A machine with a user of its own (the laptop, ci-host): the shifts run as that user, on its own Claude login (its
-   * ~/.claude, or node-oauth-token there when node-install.sh --token wrote one: never ours), and node-install leaves its ~/.claude, git identity, gh login and packages as they are.
+   * A machine with a user of its own (the laptop, ci-host): the shifts run as that user, on the token of the account hq
+   * chose (RemoteLauncher.launch, #398; until then on its own login), and node-install leaves its ~/.claude, git identity, gh login and packages as they are.
    */
   ownLogin?: boolean;
   /** A laptop: it sleeps and leaves the network. On battery it takes no new shift; its tasks do not wait for it (PORTABLE_AWAY_MS). */
@@ -317,22 +317,42 @@ export class RemoteLauncher {
     this.stateDir = stateDir;
   }
 
-  /** The token file there (node-install.sh): the shift runs on it, with that node's own ~/.claude (never ours). */
+  /** The token file there (node-install.sh): a shift with no account's token runs on it (Codex has none to run on). */
   get tokenFile(): string { return join(this.stateDir, 'node-oauth-token'); }
 
+  /**
+   * A Claude shift runs on the token of the account hq chose (#398), like a shift here: hq holds it (accounts.ts) and
+   * writes it there for every launch, so an account switch is a switch there too (09/11: ci-host looped on a spent account
+   * for two and a half hours while the other had room). What landed there is checked against the sha hq holds.
+   */
   async launch(spec: LaunchSpec): Promise<{ unit?: string }> {
-    const args = hostArgs({ ...spec, configDir: null }, this.stateDir);
-    // ownLogin: the login in that user's ~/.claude, as the CLI finds it by itself, unless the node has its own token
-    // file (claude setup-token, node-install.sh --token): an interactive login there expires when nobody refreshes it.
-    if (!this.node.def.ownLogin || await this.node.exec(`test -s ${q(this.tokenFile)}`, undefined, 30_000)
+    const args = hostArgs({ ...spec, oauthTokenFile: null }, this.stateDir);
+    const files: Record<string, string> = {};
+    // One file per account there, written again at every launch: no copy per shift left behind (tamar, #547).
+    const tokenThere = spec.account && /^[\w.@-]+$/.test(spec.account) ? join(this.stateDir, 'accounts', spec.account, 'oauth-token') : null;
+    if (spec.oauthTokenFile && !tokenThere) throw new Error(`${this.node.def.name}: account name ${JSON.stringify(spec.account)} is not a plain name`);
+    if (spec.oauthTokenFile && tokenThere) {
+      files[tokenThere] = readFileSync(spec.oauthTokenFile, 'utf8');
+      args['oauth-token-file'] = tokenThere;
+    } else if (!this.node.def.ownLogin || await this.node.exec(`test -s ${q(this.tokenFile)}`, undefined, 30_000)
       .then(() => true, (e: { code?: unknown }) => { if (e?.code === 1) return false; throw e; })) {
+      // ownLogin: the login in that user's ~/.claude, as the CLI finds it by itself, unless the node has its own token
+      // file (claude setup-token, node-install.sh --token): an interactive login there expires when nobody refreshes it.
       args['oauth-token-file'] = this.tokenFile;
     }
-    const files: Record<string, string> = { [join(this.stateDir, 'shifts', spec.shiftId, 'host-args.json')]: JSON.stringify(args, null, 2) };
+    files[join(this.stateDir, 'shifts', spec.shiftId, 'host-args.json')] = JSON.stringify(args, null, 2);
     for (const f of [join(this.stateDir, 'shifts', spec.shiftId, 'prime.json'), spec.systemPromptFile]) {
       if (f && existsSync(f)) files[f] = readFileSync(f, 'utf8');
     }
-    await this.node.exec(`node -e ${q(WRITE_FILES)}`, JSON.stringify(files), 30_000);
+    const written = await this.node.exec(`node -e ${q(WRITE_FILES)}`, JSON.stringify(files), 30_000);
+    if (spec.oauthTokenFile) {
+      let sha: string | undefined;
+      try { sha = (JSON.parse(written) as Record<string, string>)[tokenThere!]; } catch { /* below */ }
+      if (!sha || sha !== spec.tokenSha) {
+        throw new TokenDrift(spec.account ?? '', this.node.def.name,
+          `הטוקן של ${spec.account} ב-${this.node.def.name} לא תואם לזה ש-hq מחזיק (sha ${sha?.slice(0, 12) ?? 'לא נקרא'}, ציפינו ${spec.tokenSha?.slice(0, 12) ?? 'לא ידוע'})`);
+      }
+    }
     await this.node.exec(`${SC} sc reset-failed ${q(spec.unit)} 2>/dev/null; sc enable --now ${q(spec.unit)}`, undefined, 60_000);
     return { unit: spec.unit };
   }
@@ -369,8 +389,10 @@ export function nestedRepos(checkout: string, worktreeDir = '.worktrees'): strin
 }
 
 /** Writes {path: content} from stdin, owner-only, atomically (the remote half of RemoteLauncher.launch). */
-const WRITE_FILES = `const fs=require('fs'),p=require('path');let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{
-for(const [f,c] of Object.entries(JSON.parse(s))){fs.mkdirSync(p.dirname(f),{recursive:true,mode:0o700});fs.writeFileSync(f+'.tmp',c,{mode:0o600});fs.renameSync(f+'.tmp',f);}})`;
+/** Writes each file (600), then prints the sha256 of each oauth-token as it is there (RemoteLauncher's drift check). */
+const WRITE_FILES = `const fs=require('fs'),p=require('path'),h=require('crypto');let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{
+const sha={};for(const [f,c] of Object.entries(JSON.parse(s))){fs.mkdirSync(p.dirname(f),{recursive:true,mode:0o700});const t=f+'.'+process.pid+'.tmp';fs.writeFileSync(t,c,{mode:0o600});fs.renameSync(t,f);
+if(p.basename(f)==='oauth-token')sha[f]=h.createHash('sha256').update(fs.readFileSync(f)).digest('hex');}process.stdout.write(JSON.stringify(sha));})`;
 
 /** Local shifts go to the template launcher, a node's to its RemoteLauncher. */
 export class RoutingLauncher implements Launcher {

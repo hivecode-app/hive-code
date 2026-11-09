@@ -2,8 +2,9 @@
 // fake ssh that executes here), the forward of the shift's socket, the switch, and the remote launcher's commands.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
@@ -11,7 +12,7 @@ import { charter, git, makeEnv, repo, until } from './helpers.ts';
 import { HostClient } from '../src/host-client.ts';
 import { syncCompany } from '../src/workspace-cli.ts';
 import { NodeUnreachable, RemoteLauncher, RemoteNode, RemoteWorkspaces, nodeCanHost, nodeToggle, type NodeDef, type SshRun } from '../src/nodes.ts';
-import type { LaunchSpec } from '../src/shifts.ts';
+import { TokenDrift, type LaunchSpec } from '../src/shifts.ts';
 import { BaseFetchFailed, Workspaces } from '../src/workspace.ts';
 
 test('nodeCanHost: a need goes only to a node that has it; needs-local never leaves the main server', () => {
@@ -75,7 +76,8 @@ test('nodes: a task worker\'s task goes to the node, its worktree is made and cl
     const spec = launcher.launches.at(-1)!;
     assert.equal(spec.machine, 'n2');
     assert.equal(spec.cwd, wt);
-    assert.equal(spec.account, 'node:n2', 'its own login there, not an account here');
+    assert.equal(spec.account, 'claude', 'an account here, as a shift here (#398): never the node\'s own login');
+    assert.equal(spec.oauthTokenFile, hq.accounts.tokenPath('claude'), 'its token, which RemoteLauncher writes there');
     const sid = `proj-t${t.id}-1`;
     assert.equal(hq.shifts.get(sid)!.machine, 'n2');
     assert.ok(calls.some((a) => a.includes('-O') && a.includes('forward') && a.some((x) => x.endsWith(`${sid}.sock:${hq.shifts.get(sid)!.socket_path}`))),
@@ -159,7 +161,7 @@ test('RemoteLauncher: the shift\'s files go to the same paths there, on the node
     const l = new RemoteLauncher(node, '/home/ran/.local/state/agent-company');
     const spec: LaunchSpec = { shiftId: 'p-t1-1', identity: 'p-t1', shiftNo: 1, sessionId: 's', resume: false, kind: 'work', cwd: '/w',
       socketPath: '/home/ran/.local/state/agent-company/shifts/p-t1-1.sock', taskId: 1, unit: 'company-shift@p-t1-1.service',
-      account: 'node:n2', configDir: '/here/accounts/x', machine: 'n2' };
+      account: 'codex', machine: 'n2' };
     await l.launch(spec);
     const write = calls.find((c) => c.args.at(-1)!.includes('; node -e'))!;
     const files = JSON.parse(write.input!) as Record<string, string>;
@@ -551,7 +553,7 @@ test('RemoteLauncher ownLogin: a machine with a user of its own runs the shift o
   const launch = async () => {
     calls.length = 0;
     await new RemoteLauncher(node, STATE).launch({ shiftId: 'p-t1-1', identity: 'p-t1', shiftNo: 1, sessionId: 's', resume: false, kind: 'work', cwd: '/w',
-      socketPath: '/s.sock', taskId: 1, unit: 'company-shift@p-t1-1.service', account: 'node:n2', configDir: null, machine: 'n2' });
+      socketPath: '/s.sock', taskId: 1, unit: 'company-shift@p-t1-1.service', account: 'codex', machine: 'n2' });
     const write = calls.find((c) => c.args.at(-1)!.includes('; node -e'))!;
     return JSON.parse((JSON.parse(write.input!) as Record<string, string>)[`${STATE}/shifts/p-t1-1/host-args.json`]!) as Record<string, unknown>;
   };
@@ -790,4 +792,65 @@ test('RemoteWorkspaces.create: the checkout\'s nested repos and the node\'s mirr
     syncFails = new NodeUnreachable('laptop: gone');
     assert.deepEqual((await ws.create(ch, co, 'company-t11')).stale, ['repo-sync failed: laptop: gone']);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('#398 RemoteLauncher: a shift runs on the token hq holds for its account, written there for every launch, sha checked', async () => {
+  const STATE = '/home/ran/.local/state/agent-company';
+  const here = mkdtempSync(join(tmpdir(), 'rl-tok-'));
+  const tok = (name: string, t: string) => { const f = join(here, name); writeFileSync(f, `${t}\n`, { mode: 0o600 }); return f; };
+  const sha = (t: string) => createHash('sha256').update(`${t}\n`).digest('hex');
+  const calls: { args: string[]; input?: string }[] = [];
+  let tamper = false;
+  // The node runs WRITE_FILES for real (into a temp root), so the sha it prints is of what landed there.
+  const root = mkdtempSync(join(tmpdir(), 'rl-root-'));
+  const run: SshRun = async (args, input) => {
+    calls.push({ args, input });
+    const cmd = args.at(-1)!;
+    if (cmd.includes('test -s')) throw Object.assign(new Error('exit 1'), { code: 1 });
+    if (!cmd.includes('; node -e')) return '';
+    const files = Object.fromEntries(Object.entries(JSON.parse(input!) as Record<string, string>)
+      .map(([f, c]) => [join(root, f), tamper && f.endsWith('/oauth-token') ? 'sk-ant-oat01-other\n' : c]));
+    const out = execFileSync('bash', ['-c', cmd], { input: JSON.stringify(files) }).toString();
+    return JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(out) as Record<string, string>).map(([f, v]) => [f.slice(root.length), v])));
+  };
+  const node = new RemoteNode({ ...NODE, ownLogin: true }, here, run);
+  node.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  const launch = (account: string, file: string, tokenSha: string) => new RemoteLauncher(node, STATE).launch({ shiftId: 'p-t1-1', identity: 'p-t1', shiftNo: 1,
+    sessionId: 's', resume: true, kind: 'work', cwd: '/w', socketPath: '/s.sock', taskId: 1, unit: 'company-shift@p-t1-1.service', account,
+    oauthTokenFile: file, tokenSha, machine: 'n2' });
+  const there = join(root, STATE, 'shifts', 'p-t1-1');
+  const tokenThere = (a: string) => join(root, STATE, 'accounts', a, 'oauth-token');
+  try {
+    await launch('main', tok('main', 'sk-ant-oat01-main'), sha('sk-ant-oat01-main'));
+    const args = JSON.parse(readFileSync(join(there, 'host-args.json'), 'utf8')) as Record<string, unknown>;
+    assert.equal(args['oauth-token-file'], `${STATE}/accounts/main/oauth-token`, 'one file per account there, not node-oauth-token');
+    assert.equal(readFileSync(tokenThere('main'), 'utf8'), 'sk-ant-oat01-main\n');
+    assert.equal(statSync(tokenThere('main')).mode & 0o777, 0o600);
+    assert.ok(!existsSync(join(there, 'oauth-token')), 'no copy per shift');
+    assert.ok(!calls.some((c) => c.args.at(-1)!.includes('test -s')), 'ownLogin or not, the node\'s own login is never asked');
+    // An account switch: the next launch writes the other account's token.
+    await launch('second', tok('second', 'sk-ant-oat01-second'), sha('sk-ant-oat01-second'));
+    assert.equal(JSON.parse(readFileSync(join(there, 'host-args.json'), 'utf8'))['oauth-token-file'], `${STATE}/accounts/second/oauth-token`);
+    assert.equal(readFileSync(tokenThere('second'), 'utf8'), 'sk-ant-oat01-second\n');
+    // The same account again: its one file is written again (a token hq replaced reaches the node at the next launch).
+    await launch('main', tok('main', 'sk-ant-oat01-main-2'), sha('sk-ant-oat01-main-2'));
+    assert.equal(readFileSync(tokenThere('main'), 'utf8'), 'sk-ant-oat01-main-2\n');
+    assert.deepEqual(readdirSync(join(root, STATE, 'accounts', 'main')), ['oauth-token'], 'no tmp left behind');
+    // What landed there is not what hq holds: drift, and no unit is enabled.
+    tamper = true;
+    calls.length = 0;
+    await assert.rejects(launch('second', join(here, 'second'), sha('sk-ant-oat01-second')), (e: Error) => e instanceof TokenDrift && e.account === 'second' && e.machine === 'n2');
+    assert.ok(!calls.some((c) => c.args.at(-1)!.includes('enable --now')));
+  } finally { node.close(); rmSync(here, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('#398 drift on a node: the launch fails, the account takes no run, its owner hears', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    const row = (await hq.shifts.request('rotem', { reason: 'manual', kind: 'work' }));
+    hq.shifts.emit('tokenDrift', row, new TokenDrift('claude', 'n2', 'הטוקן של claude ב-n2 לא תואם'));
+    assert.equal(hq.accounts.get('claude')!.health, 'needs_token');
+    assert.ok(hq.store.db.prepare(`SELECT 1 FROM messages WHERE id LIKE 'account-token-drift-claude-%'`).get());
+  } finally { await env.cleanup(); }
 });

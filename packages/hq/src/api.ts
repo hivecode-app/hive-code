@@ -566,6 +566,18 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     return { account: await hq.accounts.verify(decodeURIComponent(params[0]!)) };
   });
   route('POST', '/api/accounts/refresh', async () => { await hq.accounts.refresh(); return hq.accounts.view(); });
+  // #398: the token an account's shifts run on, on every machine (`company account-token`). Never echoed back.
+  route('PUT', '/api/accounts/:name/token', async ({ params, body }) => {
+    const name = decodeURIComponent(params[0]!);
+    if (!hq.accounts.get(name)) throw new HttpError(404, 'no such account');
+    const b = await body();
+    const expiresAt = b.expires_at == null ? undefined : Number(b.expires_at);
+    if (expiresAt != null && !Number.isFinite(expiresAt)) throw new HttpError(400, 'expires_at: ms since epoch');
+    try {
+      const r = await hq.accounts.setToken(name, str(b.token, 'token')!, { expiresAt, estimated: b.estimated === true });
+      return { account: hq.accounts.view().accounts.find((a) => a.name === r.name) };
+    } catch (e) { throw e instanceof HttpError ? e : new HttpError(400, (e as Error).message); }
+  });
 
   // Devices and passkeys (settings → devices). The caller's own device is marked `current`.
   // The in-app update (app-release.ts): the newest APK deploy put out, or null.
