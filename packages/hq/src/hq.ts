@@ -40,7 +40,6 @@ import { PressureWatch } from './pressure-watch.ts';
 import { UnidentifiedWatch } from './unidentified-watch.ts';
 import { CodemagicWatch } from './codemagic-watch.ts';
 import { DiskWatch } from './disk-watch.ts';
-import { CiNightlyWatch, CHECK_EVERY_MS as CI_NIGHTLY_EVERY_MS } from './ci-nightly.ts';
 import { LeftoversGc } from './leftovers-gc.ts';
 import { Resources, SAMPLE_EVERY_MS } from './resources.ts';
 import { StallWatch, type OpenFilesReader } from './stall-watch.ts';
@@ -150,7 +149,6 @@ export class Hq {
   readonly unidentifiedWatch: UnidentifiedWatch;
   readonly codemagicWatch: CodemagicWatch;
   readonly diskWatch: DiskWatch;
-  readonly ciNightly: CiNightlyWatch;
   readonly leftovers: LeftoversGc;
   readonly resources: Resources;
   readonly nodes: Nodes;
@@ -216,7 +214,6 @@ export class Hq {
     this.unidentifiedWatch = new UnidentifiedWatch(this);
     this.codemagicWatch = new CodemagicWatch(this);
     this.diskWatch = new DiskWatch(this);
-    this.ciNightly = new CiNightlyWatch(this);
     this.leftovers = new LeftoversGc(this);
     this.resources = new Resources(this);
     this.shifts.primeRecall = (identity, query) => this.ingest.primeRecall(identity, query);
@@ -480,8 +477,6 @@ export class Hq {
       // task-382: the disk at 85% → scripts/disk-clean.mjs now; at 92% after it → one urgent item with the biggest consumers.
       this.every(5 * 60_000, 'disk-watch', () => this.diskWatch.sweep());
       // task-1662: ci-host or ci-host2 loaded for half an hour, or a CI job waiting 15 minutes for a runner → one message to its owner.
-      // task-1813: a red run of a charter's `ci_nightly` workflow on main, or a night it did not run → one message to `to`.
-      this.every(CI_NIGHTLY_EVERY_MS, 'ci-nightly', () => this.ciNightly.sweep());
       // task-1531: worktrees no task holds (workers open their own), a task's close that keeps failing, copies of hq.db.
       this.every(60 * 60_000, 'leftovers-gc', () => this.leftovers.sweep());
       // resources stage 1: disk, memory, cgroups and docker of each machine, by project (reads a node only while its poll says it is up).

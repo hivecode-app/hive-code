@@ -544,14 +544,6 @@ export function main() {
           else if (h.timeout != null && !/^\s*\d+(\.\d+)?\s*[smh]?\s*$/i.test(String(h.timeout))) err(`${rel(charter)}: heavy "${h.class}" "timeout" must be a duration (30m, 90s, 2h)`);
         }
       }
-      // ci_nightly: the nightly workflow hq reads (packages/hq/src/ci-nightly.ts). `to` must hold the `ci-nightly` automation,
-      // or hq reads nothing and a red night stays quiet.
-      if (fm.ci_nightly != null) {
-        const cn = fm.ci_nightly;
-        if (!isObj(cn) || !(typeof cn.workflow === 'string' && cn.workflow) || !(typeof cn.to === 'string' && cn.to)) err(`${rel(charter)}: ci_nightly needs "workflow" (the file under .github/workflows) and "to" (an identity)`);
-        else if (!(org.identities ?? []).some((i) => i?.id === cn.to && Array.isArray(i.automations) && i.automations.some((a) => a?.id === 'ci-nightly')))
-          err(`${rel(charter)}: ci_nightly "to: ${cn.to}" must be an identity with the "ci-nightly" automation in org.yaml`);
-      }
       // paused: he put the project on hold. hq does not wake it when it stands with work open (stall-watch).
       if (fm.paused != null && fm.paused !== true && !(typeof fm.paused === 'string' && fm.paused.trim())) err(`${rel(charter)}: "paused" must be true or the reason (a string)`);
       checkCharterPaths(charter, companyDir);
