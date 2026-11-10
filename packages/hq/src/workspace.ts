@@ -45,6 +45,13 @@ export interface CodexCharter { tasks: 'off' | 'on-request'; model: string | nul
  */
 export interface LivePart { part: string; repo: string; paths: string[] | null; sha: string | null }
 
+/**
+ * `ci_nightly:` in a charter (task 1813): the workflow whose runs on the default branch are the project's nightly check.
+ * A red one (scheduled or manual), or a night with no scheduled run at all, reaches `to` from hq (ci-nightly.ts),
+ * instead of an issue the workflow would open on GitHub.
+ */
+export interface CiNightly { repo: string; workflow: string; branch: string; to: string }
+
 export interface AccessGrant { resource: string; verbs: ('read' | 'write' | 'exec')[]; quote: string; date: string }
 
 export interface Charter {
@@ -66,6 +73,8 @@ export interface Charter {
   codex: CodexCharter;
   /** `live:` — what runs in production and how to read it (LivePart). Empty: hq can't tell, only a deploy report clears. */
   live: LivePart[];
+  /** `ci_nightly:` — the nightly workflow and who hears when it is red (CiNightly). Null: hq does not read it. */
+  ciNightly: CiNightly | null;
   paused: string | null;  // paused: he put the project on hold (the reason, or "מושהה"). Workers still run; hq doesn't wake it (stall-watch.ts)
   error?: string;         // status "invalid": why the charter could not be read
 }
@@ -101,7 +110,7 @@ export function readCharter(companyDir: string, project: string): Charter | null
     const m = readFileSync(file, 'utf8').match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/);
     fm = ((m ? parse(m[1]!) : {}) ?? {}) as Record<string, unknown>;
   } catch (e) {
-    return { project, status: 'invalid', machine: null, checkouts: [], worktreeDir: '.worktrees', commands: {}, ciCheck: null, mergeInstructions: null, designReview: null, ownerReviews: [], access: [], heavy: [], codex: { tasks: 'off', model: null }, live: [], paused: null, error: (e as Error).message };
+    return { project, status: 'invalid', machine: null, checkouts: [], worktreeDir: '.worktrees', commands: {}, ciCheck: null, mergeInstructions: null, designReview: null, ownerReviews: [], access: [], heavy: [], codex: { tasks: 'off', model: null }, live: [], ciNightly: null, paused: null, error: (e as Error).message };
   }
   const s = (v: unknown) => (typeof v === 'string' && v ? v : null);
   const checkouts: Checkout[] = [];
@@ -119,6 +128,7 @@ export function readCharter(companyDir: string, project: string): Charter | null
     worktreeDir: s(fm.worktree_dir) ?? '.worktrees', commands, ciCheck: s(fm.ci_check),
     mergeInstructions: steps(fm.merge_instructions), designReview: designReview(fm.design_review), ownerReviews: ownerReviews(fm.owner_reviews), access: accessGrants(fm.access), heavy: parseHeavy(fm.heavy),
     codex: codexCharter(fm.codex), live: liveParts(fm.live, checkouts[0]?.repo ?? s(fm.repo)),
+    ciNightly: ciNightly(fm.ci_nightly, checkouts[0]?.repo ?? s(fm.repo), checkouts[0]?.defaultBranch ?? 'main'),
     paused: fm.paused === true ? 'מושהה' : s(fm.paused),
   };
 }
@@ -146,6 +156,14 @@ export function liveParts(v: unknown, repo: string | null): LivePart[] {
     const paths = (Array.isArray(o.paths) ? o.paths : []).map(s).filter((p): p is string => !!p);
     return [{ part, repo: r, paths: paths.length ? paths : null, sha: sha === 'report' ? null : sha }];
   });
+}
+
+/** Only a whole one counts: a workflow file, a recipient, and a repo (its own or the charter's). */
+export function ciNightly(v: unknown, repo: string | null, branch: string): CiNightly | null {
+  const o = (v && typeof v === 'object' ? v : {}) as Record<string, unknown>;
+  const s = (x: unknown) => (typeof x === 'string' && x.trim() ? x.trim() : null);
+  const workflow = s(o.workflow), to = s(o.to), r = s(o.repo) ?? repo;
+  return workflow && to && r ? { repo: r, workflow, branch: s(o.branch) ?? branch, to } : null;
 }
 
 function codexCharter(v: unknown): CodexCharter {
