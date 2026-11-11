@@ -528,12 +528,78 @@ test('#398 a token\'s expiry: the owner of accounts hears 14 days before, once; 
   } finally { await e.cleanup(); }
 });
 
+test('task 1837: a token that runs allowed (or allowed_warning) clears a rejection from before', async () => {
+  const e = await env();
+  try {
+    const { acct, f, clock } = e;
+    f.usage.set('owner-account', { resetsAt: {} });
+    f.usage.set('hive-owner', { resetsAt: { sevenDay: new Date(clock.now() + 5 * DAY).toISOString() } });
+    await acct.refresh();
+    e.hq.store.db.prepare(`UPDATE accounts SET blocked_until = ? WHERE name = 'owner-account'`).run(clock.now() + 2 * DAY);
+    assert.ok(acct.blocked(acct.get('owner-account')!));
+    // A run that did not say allowed proves nothing about the rejection: it stays.
+    f.probes.set('sk-ant-oat01-owner-quiet', { sevenDayResetsAt: clock.now() + 2 * DAY, error: null });
+    await acct.setToken('owner-account', 'sk-ant-oat01-owner-quiet');
+    assert.ok(acct.blocked(acct.get('owner-account')!));
+    f.probes.set('sk-ant-oat01-owner-allowed-warn', { sevenDayResetsAt: clock.now() + 2 * DAY, error: null, status: 'allowed_warning' });
+    await acct.setToken('owner-account', 'sk-ant-oat01-owner-allowed-warn');
+    assert.equal(acct.get('owner-account')!.blocked_until, null);
+    assert.ok(!acct.full(acct.get('owner-account')!));
+  } finally { await e.cleanup(); }
+});
+
+test('task 1837: a token that goes in clears "no token" and "token expired", with no config dir to verify by', async () => {
+  const f = fakes();
+  // The main account's profile cannot be read, with what readProfile used to throw then ("אין טוקן"): it is not the note.
+  f.deps.profile = async (dir: string | null) => { const p = f.profiles.get(dir); if (!p || dir == null) throw new Error('אין טוקן'); return p; };
+  const e = await makeEnv({ cfg: { claudeHome: f.claudeHome, accounts: ACCOUNTS }, deps: { accounts: f.deps } });
+  try {
+    const { hq, clock } = e;
+    const acct = hq.accounts;
+    hq.store.setToggle('yoav/accounts', true);
+    await until(() => !!acct.get('owner-account')!.note, 2000, 'start verify');
+    f.usage.set('owner-account', { resetsAt: {} });
+    for (const note of ['אין טוקן להפעלה', 'הטוקן פג', 'drift. צריך להכניס טוקן מחדש.']) {
+      hq.store.db.prepare(`UPDATE accounts SET health = 'needs_token', note = ? WHERE name = 'owner-account'`).run(note);
+      const t = `sk-ant-oat01-owner-${note.length}`;
+      f.probes.set(t, { sevenDayResetsAt: clock.now() + 2 * DAY, error: null, status: 'allowed' });
+      await acct.setToken('owner-account', t);
+      const r = acct.get('owner-account')!;
+      assert.equal(r.config_dir, null);
+      assert.ok(!/^(אין טוקן|הטוקן פג)|צריך להכניס טוקן מחדש/.test(r.note ?? ''), `${note}: ${r.note}`);
+      assert.notEqual(acct.view().accounts[0]!.health, 'needs_token', note);
+      assert.ok(acct.usable(r), note);
+    }
+  } finally { await e.cleanup(); }
+});
+
+test('task 1837: a weekly reset that passed is not the account\'s reset: its own token goes in, a week on', async () => {
+  const e = await env();
+  try {
+    const { acct, f, clock } = e;
+    // hive-owner lost its token two days after its reset was read: not usable, so not read since.
+    e.hq.store.db.prepare(`UPDATE accounts SET health = 'needs_token', token_sha = NULL, seven_day_resets_at = ? WHERE name = 'hive-owner'`).run(clock.now() - 2 * DAY);
+    f.usage.set('hive-owner', { resetsAt: {} });
+    f.usage.set('owner-account', { resetsAt: { sevenDay: new Date(clock.now() + 2 * DAY).toISOString() } });
+    await acct.refresh();
+    f.probes.set('sk-ant-oat01-hive-next-week', { sevenDayResetsAt: clock.now() + 5 * DAY, error: null, status: 'allowed' });
+    // Not the main account's: the passed reset of hive-owner, a week on, is the one it names.
+    await assert.rejects(acct.setToken('owner-account', 'sk-ant-oat01-hive-next-week'), /שייך לחשבון hive-owner/);
+    const r = await acct.setToken('hive-owner', 'sk-ant-oat01-hive-next-week');
+    assert.equal(r.seven_day_resets_at, clock.now() + 5 * DAY);
+  } finally { await e.cleanup(); }
+});
+
 test('parseProbe: the weekly reset of a probe\'s rate_limit_event, or the error of its result', () => {
   const ev = (o: unknown) => JSON.stringify(o);
   assert.deepEqual(parseProbe([ev({ type: 'system' }), ev({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', resetsAt: 1794744000, rateLimitType: 'seven_day',
     unifiedWindows: { seven_day: { utilization: 0.37, resetsAt: 1794744000 } } } }), ev({ type: 'result', is_error: false, result: 'ok' })].join('\n')),
-  { sevenDayResetsAt: 1794744000_000, error: null });
+  { sevenDayResetsAt: 1794744000_000, error: null, status: 'allowed' });
   assert.deepEqual(parseProbe(ev({ type: 'result', is_error: true, result: 'Failed to authenticate: OAuth token revoked.' })),
-    { sevenDayResetsAt: null, error: 'Failed to authenticate: OAuth token revoked.' });
-  assert.deepEqual(parseProbe('', 'command not found'), { sevenDayResetsAt: null, error: 'command not found' });
+    { sevenDayResetsAt: null, error: 'Failed to authenticate: OAuth token revoked.', status: null });
+  assert.deepEqual(parseProbe('', 'command not found'), { sevenDayResetsAt: null, error: 'command not found', status: null });
+  // One rejection in the run is its status, whatever came after it.
+  const rl = (status: string) => ev({ type: 'rate_limit_event', rate_limit_info: { status, unifiedWindows: { seven_day: { resetsAt: 1794744000 } } } });
+  assert.equal(parseProbe([rl('rejected'), rl('allowed')].join('\n')).status, 'rejected');
+  assert.equal(parseProbe(rl('allowed_warning')).status, 'allowed_warning');
 });

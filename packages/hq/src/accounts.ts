@@ -35,8 +35,8 @@ export interface LoginProcess {
   kill(): void;
 }
 
-/** One tiny `claude -p` on a token: the weekly reset its rate_limit_event names (ms), or what failed. */
-export interface TokenProbe { sevenDayResetsAt: number | null; error: string | null }
+/** One tiny `claude -p` on a token: the weekly reset its rate_limit_event names (ms), its status, or what failed. */
+export interface TokenProbe { sevenDayResetsAt: number | null; error: string | null; status?: string | null }
 
 /** Where an account's quota is read: its config dir here (null = ~/.claude), never its token. */
 export interface UsageTarget { name: string; configDir: string | null }
@@ -72,10 +72,16 @@ const ALL_FULL_META = 'accounts.all_full_since';
 
 const QUOTA_FAILED = 'קריאת מכסה נכשלה:';
 const YEAR_MS = 365 * 24 * 3600_000;
+const WEEK_MS = 7 * 24 * 3600_000;
+/** A weekly reset that passed, as the same hour in the nearest week still ahead: each account resets at its own fixed time. */
+export const resetAhead = (x: number | null, now: number): number | null =>
+  (x == null || x > now ? x : x + Math.ceil((now - x + 1) / WEEK_MS) * WEEK_MS);
 /** The reminder before a token expires (a new one is `claude setup-token`, his login in a browser). */
 export const EXPIRY_WARN_MS = 14 * 24 * 3600_000;
 /** A token is the account's when its weekly reset is the account's: each account resets at its own time. */
 const RESET_MATCH_MS = 10 * 60_000;
+/** The notes that say an account has no token to run on (verify, expireTokens, drift). */
+const TOKEN_MISSING = /^(אין טוקן|הטוקן פג)|צריך להכניס טוקן מחדש/;
 /** The subscription itself is off (07/11: a payment): no account switch fixes it, he has to pay. */
 export const SUBSCRIPTION_DISABLED = /organization has disabled Claude subscription access/i;
 const sha256 = (s: string | Buffer) => createHash('sha256').update(s).digest('hex');
@@ -403,7 +409,7 @@ export class AccountManager {
       const u = await this.deps.usage({ name: r.name, configDir: r.config_dir });
       const five = ms(u.resetsAt.fiveHour), seven = ms(u.resetsAt.sevenDay);
       const full = (u.fiveHour ?? 0) >= 100 ? five : (u.sevenDay ?? 0) >= 100 ? seven : null;
-      this.set(r.name, { five_hour_pct: u.fiveHour, seven_day_pct: u.sevenDay, five_hour_resets_at: five, seven_day_resets_at: seven,
+      this.set(r.name, { five_hour_pct: u.fiveHour, seven_day_pct: u.sevenDay, five_hour_resets_at: five, seven_day_resets_at: seven ?? resetAhead(r.seven_day_resets_at, this.store.now()),
         snapshot_at: this.store.now(), blocked_until: full ?? (this.blocked(r) ? r.blocked_until : null),
         // A failed read from before is no longer true.
         ...(r.note?.startsWith(QUOTA_FAILED) ? { note: null } : {}) });
@@ -451,27 +457,38 @@ export class AccountManager {
     if (!this.def(name)) throw new Error(`אין חשבון ${name}`);
     if (!/^[\w.~+/=-]{20,}$/.test(t)) throw new Error('זה לא נראה כמו טוקן של claude setup-token');
     let r = this.get(name)!;
-    if (r.seven_day_resets_at == null && r.health !== 'disabled') { await this.readUsage(r); r = this.get(name)!; }
-    if (r.seven_day_resets_at == null) throw new Error(`זמן האיפוס השבועי של ${r.label} לא ידוע עדיין, ואין למה להשוות. נסה שוב אחרי קריאת מכסה.`);
+    const now = this.store.now();
+    // A weekly reset that passed (an account not read since it lost its token) is read again, and if still not known,
+    // its next one (resetAhead).
+    if ((r.seven_day_resets_at == null || r.seven_day_resets_at <= now) && r.health !== 'disabled') { await this.readUsage(r); r = this.get(name)!; }
+    const own = resetAhead(r.seven_day_resets_at, now);
     const p = await this.deps.probe(t);
     if (p.error && SUBSCRIPTION_DISABLED.test(p.error)) throw new Error(`המנוי של החשבון שמאחורי הטוקן חסום: ${p.error.slice(0, 160)}`);
     if (p.error || p.sevenDayResetsAt == null) throw new Error(`הטוקן לא עבד: ${(p.error ?? 'אין זמן איפוס שבועי בתשובה').slice(0, 200)}`);
     const near = (x: number | null) => x != null && Math.abs(x - p.sevenDayResetsAt!) <= RESET_MATCH_MS;
-    if (!near(r.seven_day_resets_at)) {
-      const other = this.rows().find((o) => o.name !== name && near(o.seven_day_resets_at));
+    const other = this.rows().find((o) => o.name !== name && near(resetAhead(o.seven_day_resets_at, now)));
+    // An account whose reset is not known (no token, so its quota was never read; task 1837) has none to match: the
+    // token is its own when its reset is no other account's.
+    if (own != null && !near(own)) {
       throw new Error(other ? `הטוקן שייך לחשבון ${other.label}, לא ל-${r.label}.`
-        : `הטוקן לא של ${r.label}: האיפוס השבועי שלו ${new Date(p.sevenDayResetsAt).toISOString()}, של ${r.label} ${new Date(r.seven_day_resets_at).toISOString()}.`);
+        : `הטוקן לא של ${r.label}: האיפוס השבועי שלו ${new Date(p.sevenDayResetsAt).toISOString()}, של ${r.label} ${new Date(own).toISOString()}.`);
     }
-    const twin = this.rows().find((o) => o.name !== name && near(o.seven_day_resets_at));
-    if (twin) throw new Error(`ל-${r.label} ול-${twin.label} אותו זמן איפוס שבועי, ואי אפשר לדעת של מי הטוקן. נסה שוב אחרי האיפוס.`);
+    if (other) {
+      throw new Error(own == null ? `הטוקן שייך לחשבון ${other.label}, לא ל-${r.label} (או שלשניהם אותו זמן איפוס שבועי, ואז אי אפשר לדעת של מי הוא).`
+        : `ל-${r.label} ול-${other.label} אותו זמן איפוס שבועי, ואי אפשר לדעת של מי הטוקן. נסה שוב אחרי האיפוס.`);
+    }
     const file = this.tokenPath(name);
     mkdirSync(join(file, '..'), { recursive: true, mode: 0o700 });
     writeFileSync(`${file}.tmp`, `${t}\n`, { mode: 0o600 });
     chmodSync(`${file}.tmp`, 0o600);
     renameSync(`${file}.tmp`, file);
-    const now = this.store.now();
     this.set(name, { token_path: file, token_sha: sha256(readFileSync(file)), expires_at: opts.expiresAt ?? now + YEAR_MS,
-      expires_estimated: opts.estimated ? 1 : 0, expiry_told_at: null });
+      expires_estimated: opts.estimated ? 1 : 0, expiry_told_at: null, seven_day_resets_at: p.sevenDayResetsAt,
+      // A run on it just worked: a rejection from before is not true any more.
+      ...(p.status?.startsWith('allowed') ? { blocked_until: null } : {}),
+      // What said there is no token is not true any more, with or without a config dir to verify by.
+      ...(r.health === 'needs_token' ? { health: 'unknown' } : {}),
+      ...(TOKEN_MISSING.test(r.note ?? '') ? { note: null } : {}) });
     this.store.emit('account.token', null, { name, expires_at: opts.expiresAt ?? now + YEAR_MS, estimated: !!opts.estimated });
     if (this.get(name)!.health !== 'disabled') await this.verify(name);
     this.watchFull();
@@ -607,7 +624,8 @@ export class AccountManager {
     let p: Profile;
     try { p = await this.deps.profile(r.config_dir); }
     catch (e) {
-      this.set(name, r.config_dir ? { health: 'needs_login', note: `אין התחברות תקפה (${(e as Error).message.slice(0, 120)})` } : { note: (e as Error).message.slice(0, 160) });
+      // The main account runs on its token, not on ~/.claude: a profile not read there is said as such, never as "no token".
+      this.set(name, r.config_dir ? { health: 'needs_login', note: `אין התחברות תקפה (${(e as Error).message.slice(0, 120)})` } : { note: `קריאת הפרופיל מ-~/.claude נכשלה (${(e as Error).message.slice(0, 140)})` });
       return this.get(name)!;
     }
     // Only an account registered before this one: two rows that verify each other must not both turn wrong.
@@ -736,7 +754,7 @@ export async function readProfile(configDir: string | null, claudeHome: string):
   const dir = configDir ?? claudeHome;
   const cred = JSON.parse(readFileSync(join(dir, '.credentials.json'), 'utf8')) as { claudeAiOauth?: { accessToken?: string; subscriptionType?: string } };
   const token = cred.claudeAiOauth?.accessToken;
-  if (!token) throw new Error('אין טוקן');
+  if (!token) throw new Error('אין accessToken ב-.credentials.json');
   try {
     const res = await fetch('https://api.anthropic.com/api/oauth/profile', {
       headers: { authorization: `Bearer ${token}`, 'anthropic-beta': 'oauth-2025-04-20' }, signal: AbortSignal.timeout(15_000) });
@@ -780,18 +798,20 @@ export function probeToken(token: string, bin = 'claude', timeoutMs = 120_000): 
 
 /** stream-json of a probe → the weekly reset (ms) of its rate_limit_event, or the error of its result. */
 export function parseProbe(out: string, err = ''): TokenProbe {
-  let reset: number | null = null, error: string | null = null;
+  let reset: number | null = null, error: string | null = null, status: string | null = null;
   for (const line of out.split('\n')) {
-    let o: { type?: string; is_error?: boolean; result?: string; rate_limit_info?: { resetsAt?: number; rateLimitType?: string; unifiedWindows?: { seven_day?: { resetsAt?: number } } } };
+    let o: { type?: string; is_error?: boolean; result?: string; rate_limit_info?: { status?: string; resetsAt?: number; rateLimitType?: string; unifiedWindows?: { seven_day?: { resetsAt?: number } } } };
     try { o = JSON.parse(line); } catch { continue; }
     if (o.type === 'rate_limit_event') {
       const i = o.rate_limit_info ?? {};
       const sec = i.unifiedWindows?.seven_day?.resetsAt ?? (i.rateLimitType === 'seven_day' ? i.resetsAt : undefined);
       if (typeof sec === 'number') reset = toMs(sec);
+      // One rejection in the run is the answer, whatever came after it.
+      if (typeof i.status === 'string' && status !== 'rejected') status = i.status;
     } else if (o.type === 'result' && o.is_error) error = o.result || 'שגיאה בלי טקסט';
   }
   if (reset == null && !error) error = err.trim().slice(-300) || 'אין תשובה';
-  return { sevenDayResetsAt: reset, error };
+  return { sevenDayResetsAt: reset, error, status };
 }
 
 /** `claude auth login` with its own CLAUDE_CONFIG_DIR: prints the link, then reads the pasted code from stdin. */

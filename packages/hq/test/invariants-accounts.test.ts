@@ -276,6 +276,35 @@ test('every connected account has a known login expiry', async () => {
   } finally { await e.cleanup(); }
 });
 
+test('an account without a config dir takes a token', async () => {
+  const e = await env();
+  try {
+    const DAY = 24 * 3600_000;
+    // The main account has no config dir. With no token it is not usable, so its quota is not read and its weekly reset
+    // is not known (11/11).
+    e.usage.set('owner-account', { resetsAt: {} });
+    e.usage.set('hive-owner', { resetsAt: { sevenDay: new Date(e.clock.now() + 5 * DAY).toISOString() } });
+    await e.acct.refresh();
+    assert.equal(e.acct.get('owner-account')!.config_dir, null);
+    assert.equal(e.acct.get('owner-account')!.seven_day_resets_at, null);
+    // Another account's token is still not its own.
+    e.probes.set('sk-ant-oat01-hive-token', { sevenDayResetsAt: e.clock.now() + 5 * DAY + 1000, error: null });
+    await assert.rejects(e.acct.setToken('owner-account', 'sk-ant-oat01-hive-token'), /שייך לחשבון hive-owner/);
+    // Its own token goes in, and the reset the run named is kept.
+    e.probes.set('sk-ant-oat01-owner-token', { sevenDayResetsAt: e.clock.now() + 2 * DAY, error: null });
+    const r = await e.acct.setToken('owner-account', 'sk-ant-oat01-owner-token');
+    assert.equal(r.seven_day_resets_at, e.clock.now() + 2 * DAY);
+    assert.ok(e.acct.usable(r));
+    // A quota read with no weekly reset in it keeps the one the run named.
+    await e.acct.refresh();
+    assert.equal(e.acct.get('owner-account')!.seven_day_resets_at, e.clock.now() + 2 * DAY);
+    // Once it passed, a read with no reset moves it to the same hour next week, never to nothing.
+    e.clock.advance(3 * DAY);
+    await e.acct.refresh();
+    assert.equal(e.acct.get('owner-account')!.seven_day_resets_at, e.clock.now() + 6 * DAY);
+  } finally { await e.cleanup(); }
+});
+
 test('a subscription disabled for payment marks the account disabled, skips it, and the manager hears at once', async () => {
   const e = await env();
   try {
