@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AwaitingBoard } from '../src/awaiting.ts';
-import { containsOrPicked, LiveWatch, partsFor, shasOf, type CompareApi, type LiveGit } from '../src/live.ts';
+import { asideFor, containsOrPicked, LiveWatch, partFile, partsFor, pathMatches, shasOf, type CompareApi, type LiveGit } from '../src/live.ts';
 import { Store } from '../src/store.ts';
 import { liveParts, type LivePart } from '../src/workspace.ts';
 
@@ -299,4 +299,63 @@ test('each: a PR is live when its merge commit is one the command printed, not b
 test('liveParts: each only when the charter says each: true', () => {
   assert.deepEqual(liveParts([{ part: 'p', sha: 'x', each: true }, { part: 'q', sha: 'y', each: 'yes' }], 'o/r'),
     [{ part: 'p', repo: 'o/r', paths: null, sha: 'x', each: true }, { part: 'q', repo: 'o/r', paths: null, sha: 'y' }]);
+});
+
+test('paths: `*` is any run inside one component, and a `!` entry sets a file aside', () => {
+  assert.equal(pathMatches('user-flow-worker/release-*.json', 'user-flow-worker/release-1.2.3.json'), true);
+  assert.equal(pathMatches('user-flow-worker/release-*.json', 'user-flow-worker/sub/release-1.json'), false, '* is not /');
+  assert.equal(pathMatches('user-flow-worker/release-*.json', 'user-flow-worker/release-1.jsonx'), false);
+  assert.equal(pathMatches('a.b', 'aXb'), false, 'a dot is a dot');
+  assert.equal(pathMatches('user-flow-worker/', 'user-flow-worker/main.go'), true);
+  const w = part({ part: 'worker', repo: 'o/bot', paths: ['user-flow-worker/', '!user-flow-worker/release-*.json'] });
+  assert.equal(partFile(w, 'user-flow-worker/main.go'), 'take');
+  assert.equal(partFile(w, 'user-flow-worker/release-9.json'), 'aside');
+  assert.equal(partFile(w, 'docs/a.md'), 'none');
+  const allBut = part({ part: 'all', repo: 'o/bot', paths: ['!release-*.json'] });
+  assert.equal(partFile(allBut, 'x/y.go'), 'take', 'only ! entries: every other file');
+  assert.equal(partFile(allBut, 'release-3.json'), 'aside');
+});
+
+test('a file written after the build: a release-only PR is live once merged; release + code still waits; the ! stays in its part', async () => {
+  // tiki-bot-go #587: user-flow-worker/release-*.json is written after the image is built, so its commit never runs.
+  const worker = part({ part: 'worker', repo: 'o/bot', paths: ['user-flow-worker/', 'ridematch/', '!user-flow-worker/release-*.json'] });
+  const site = part({ part: 'site', repo: 'o/bot', paths: ['web/'] });
+  const s = setup({ bot: [worker, site] }, { 'sha-of worker': 'c000001', 'sha-of site': 'c000001' },
+    { 'o/bot': { history: { c000001: null }, prs: {
+      '587': { sha: 'c000005', files: ['user-flow-worker/release-1.4.0.json'] },
+      '588': { sha: 'c000006', files: ['user-flow-worker/release-1.4.1.json', 'user-flow-worker/main.go'] },
+      '589': { sha: 'c000007', files: ['user-flow-worker/release-1.4.2.json', 'docs/a.md'] } } } },
+    { bot: 'o/bot' });
+  const release = s.task('bot', { pr: '587' });
+  const mixed = s.task('bot', { pr: '588' });
+  const withDocs = s.task('bot', { pr: '589' });
+  assert.deepEqual(await s.live.tick(), [release]);
+  assert.equal(s.awaiting.get(release), null);
+  const ev = s.store.db.prepare(`SELECT data FROM events WHERE type = 'task.awaiting' AND json_extract(data, '$.id') = ?`).all(release).map((r: any) => JSON.parse(r.data));
+  assert.equal(ev.at(-1).by, 'live:aside:worker');
+  assert.deepEqual(s.live.verdicts.get(mixed), { id: mixed, live: false, why: 'behind', parts: ['worker'] }, 'the code still waits for the worker');
+  assert.equal((s.live.verdicts.get(withDocs) as any).why, 'no-part', 'a file no part knows still keeps it');
+  assert.deepEqual(partsFor([worker, site], 'o/bot', ['user-flow-worker/release-1.json', 'web/release-1.json']).map((p) => p.part), ['site'],
+    'the ! of one part does not set aside a file another part takes');
+  assert.deepEqual(asideFor([worker, part({ part: 'all', repo: 'o/bot' })], 'o/bot', ['user-flow-worker/release-1.json']), [],
+    'nor when another part (no paths) takes it');
+  assert.deepEqual(partsFor([worker, part({ part: 'all', repo: 'o/bot' })], 'o/bot', ['user-flow-worker/release-1.json']).map((p) => p.part), ['all']);
+  assert.deepEqual(asideFor([worker], 'o/other', ['user-flow-worker/release-1.json']), [], 'only in the part\'s own repo');
+});
+
+test('a file set aside in an each part and in a part read by ancestry (and patch-id): a release-only PR asks neither', async () => {
+  const s = setup({ app: [part({ part: 'pins', repo: 'o/app', paths: ['dev/', '!dev/lock-*.json'], each: true }), part({ part: 'srv', repo: 'o/app', paths: ['srv/', '!srv/release-*.json'] })] },
+    { 'sha-of pins': 'c000001\n', 'sha-of srv': 'c000001\n' },
+    { 'o/app': { history: { c000001: null }, prs: {
+      '1': { sha: 'c000009', files: ['dev/lock-2.json', 'srv/release-2.json'] },
+      '2': { sha: 'c000008', files: ['dev/lock-3.json', 'dev/pins.yaml'] },
+      '3': { sha: 'c000001', files: ['dev/pins.yaml', 'srv/release-3.json'] } } } },
+    { app: 'o/app' });
+  const [a, b, c] = ['1', '2', '3'].map((pr) => s.task('app', { pr }));
+  assert.deepEqual((await s.live.tick()).sort(), [a, c]);
+  const by = (id: number) => s.store.db.prepare(`SELECT data FROM events WHERE type = 'task.awaiting' AND json_extract(data, '$.id') = ?`).all(id).map((r: any) => JSON.parse(r.data).by).at(-1);
+  assert.equal(by(a), 'live:aside:pins,srv');
+  assert.equal(by(c), 'live:pins', 'the release file asks nothing of srv');
+  assert.deepEqual(s.live.verdicts.get(b), { id: b, live: false, why: 'behind', parts: ['pins'] }, 'the pin itself is not one production carries');
+  assert.equal(s.calls.contains, 0, 'neither an each part nor a set-aside file asks for ancestry or patch-id');
 });

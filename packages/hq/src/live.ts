@@ -15,6 +15,11 @@
 //
 // A part no command can read (a store release) is `sha: report`: it runs what the last deploy report with `target` =
 // its name said (POST /api/deploys), so a PR that also changes the app waits for the release, not only for the server.
+//
+// Task 1961: a file written after the build (tiki-bot-go's user-flow-worker/release-*.json, the record of the release
+// itself) is never in the image that runs, so a PR of only such files waited for ever. `paths` takes `!` entries for
+// them (`'!user-flow-worker/release-*.json'`, quoted: a bare `!` is a YAML tag): the part sets that file aside (partFile). A PR whose every file is set
+// aside has nothing to deploy and is live once merged; a PR that also changes code still waits for the part.
 import { execFile } from 'node:child_process';
 import { homedir } from 'node:os';
 import type { AwaitingBoard } from './awaiting.ts';
@@ -37,7 +42,8 @@ export interface LiveGit {
 export type LiveRun = (cmd: string) => Promise<string>;
 
 export type LiveVerdict =
-  | { id: number; live: true; parts: string[] }
+  // aside: the PR touched only files its parts set aside (`!` in paths), so there was nothing to deploy.
+  | { id: number; live: true; parts: string[]; aside?: true }
   | { id: number; live: false; why: 'no-pr' | 'no-repo' | 'not-merged' | 'no-part' | 'unknown' | 'behind' | 'error'; parts?: string[]; detail?: string };
 
 /** Every commit-looking word a command printed (7 to 40 hex), in order, once each. */
@@ -46,10 +52,36 @@ export function shasOf(out: string): string[] {
   return [...new Set([...out.matchAll(/\b(?=[0-9]*[a-f])[0-9a-f]{7,40}\b/g)].map((m) => m[0]))];
 }
 
-/** The parts of `repo` a PR with these files needs: a part with no paths takes every file; else a prefix match. */
+/** Does a `paths` entry take this file: the path itself or anything under it, and `*` is any run of characters
+ * inside one path component (`release-*.json`), never a `/`. Not a full glob: no `**`, `?` or braces. */
+export function pathMatches(entry: string, file: string): boolean {
+  const x = entry.replace(/\/+$/, '');
+  if (!x.includes('*')) return file === x || file.startsWith(`${x}/`);
+  const re = x.split('*').map((s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('[^/]*');
+  return new RegExp(`^${re}(?:/.*)?$`).test(file);
+}
+
+/** How one part sees a file: `take` = it deploys it; `aside` = its paths reach it but a `!` entry takes it out (a file
+ * written after the build, like a release record: the image never carries its commit); `none` = not its file. A part
+ * whose paths are only `!` entries takes every other file, as a part with no paths takes every file. */
+export function partFile(p: LivePart, file: string): 'take' | 'aside' | 'none' {
+  const pos = (p.paths ?? []).filter((x) => !x.startsWith('!'));
+  const neg = (p.paths ?? []).filter((x) => x.startsWith('!')).map((x) => x.slice(1));
+  if (pos.length && !pos.some((x) => pathMatches(x, file))) return 'none';
+  return neg.some((x) => pathMatches(x, file)) ? 'aside' : 'take';
+}
+
+/** The parts of `repo` a PR with these files needs: each part that takes one of its files (partFile). */
 export function partsFor(parts: LivePart[], repo: string, files: string[]): LivePart[] {
+  return parts.filter((p) => p.repo.toLowerCase() === repo.toLowerCase() && files.some((f) => partFile(p, f) === 'take'));
+}
+
+/** The parts that set aside every file of a PR no part takes (none of its files is any part's to deploy): the PR has nothing to deploy, so it is live once merged.
+ * Empty when some file is no part's at all (docs/): that PR stays, as before, since hq can't tell what deploys it. */
+export function asideFor(parts: LivePart[], repo: string, files: string[]): LivePart[] {
   const mine = parts.filter((p) => p.repo.toLowerCase() === repo.toLowerCase());
-  return mine.filter((p) => !p.paths || files.some((f) => p.paths!.some((x) => f === x || f.startsWith(x.endsWith('/') ? x : `${x}/`))));
+  if (!files.length || partsFor(mine, repo, files).length || !files.every((f) => mine.some((p) => partFile(p, f) === 'aside'))) return [];
+  return mine.filter((p) => files.some((f) => partFile(p, f) === 'aside'));
 }
 
 const run = (cmd: string, args: string[], timeout: number, env?: NodeJS.ProcessEnv): Promise<string> => new Promise((resolve, reject) =>
@@ -203,7 +235,7 @@ export class LiveWatch {
       const v = await this.verdict(id, parts, live).catch((e: Error): LiveVerdict => ({ id, live: false, why: 'error', detail: e.message.slice(0, 200) }));
       this.verdicts.set(id, v);
       if (!v.live) continue;
-      const by = `live:${v.parts.join(',')}`;
+      const by = `live:${v.aside ? 'aside:' : ''}${v.parts.join(',')}`;
       if (this.awaiting.clear(id, by, 'deployed')) {
         cleared.push(id);
         this.store.emit('live.deployed', null, { id, project, parts: v.parts });
@@ -228,7 +260,10 @@ export class LiveWatch {
     }
     if (!pr.merged || !pr.sha) return { id, live: false, why: 'not-merged' };
     const need = partsFor(parts, repo, pr.files);
-    if (!need.length) return { id, live: false, why: 'no-part' };
+    if (!need.length) {
+      const aside = asideFor(parts, repo, pr.files);
+      return aside.length ? { id, live: true, parts: aside.map((p) => p.part), aside: true } : { id, live: false, why: 'no-part' };
+    }
     const unknown = need.filter((p) => !(live.get(p.part)?.length));
     if (unknown.length) return { id, live: false, why: 'unknown', parts: unknown.map((p) => p.part) };
     const behind: string[] = [];

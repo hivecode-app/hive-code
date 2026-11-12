@@ -13,7 +13,7 @@ import { join, dirname, resolve, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { parse as yamlParse } from 'yaml';
+import { parseDocument } from 'yaml';
 import { resolveCompanyHome } from '../packages/shared/src/company-home.ts';
 import { TONES } from '../packages/shared/src/index.ts';
 
@@ -134,11 +134,16 @@ export function parseYaml(src, file = '<yaml>') {
 // hq reads org.yaml and charters with the `yaml` package, and marks a file it cannot
 // parse invalid. Parse with it too, so the contract never passes what hq would reject.
 // firstLine: the file line where src starts (2 for frontmatter, after the opening ---).
+// A warning counts too: an unquoted `!x` is an unresolved tag, which hq reads as "" (a `!` entry in live paths that
+// vanishes in silence) while parseYaml below keeps the text.
 export function strictYaml(src, file, firstLine = 1) {
-  try { yamlParse(src); } catch (e) {
+  const doc = parseDocument(src);
+  const e = doc.errors[0] ?? doc.warnings[0];
+  if (e) {
     const line = e.linePos?.[0]?.line;
     const msg = String(e.message).split('\n')[0].replace(/ at line \d+, column \d+:?$/, '');
-    throw new Error(`${file}:${line ? line + firstLine - 1 : '?'}: invalid YAML: ${msg}`);
+    const hint = e.code === 'TAG_RESOLVE_FAILED' ? ' (a value that starts with "!" needs quotes)' : '';
+    throw new Error(`${file}:${line ? line + firstLine - 1 : '?'}: invalid YAML: ${msg}${hint}`);
   }
   return parseYaml(src, file);
 }
@@ -526,6 +531,8 @@ export function main() {
             err(`${rel(charter)}: live part "${name}" needs "repo" (owner/name), or the charter's repo`);
           if (p.paths != null && !(Array.isArray(p.paths) && p.paths.length && p.paths.every((v) => typeof v === 'string' && v)))
             err(`${rel(charter)}: live part "${name}" "paths" must be a list of paths`);
+          else if (Array.isArray(p.paths) && p.paths.some((v) => typeof v === 'string' && /^!\/*$/.test(v)))
+            err(`${rel(charter)}: live part "${name}" "paths": "!" needs a path after it (a file set aside, like !dir/release-*.json)`);
         }
       }
       // codex: Codex as a task worker (packages/hq/src/workspace.ts codexCharter). No `default`: a task goes to Codex only when its opener asks.

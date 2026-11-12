@@ -39,7 +39,9 @@ export interface CodexCharter { tasks: 'off' | 'on-request'; model: string | nul
  * `sha` is a shell command (from $HOME, with COMPANY_DIR set: the long ones are scripts in company/live/<project>/)
  * that prints the commit(s) the part runs now, one per line (every instance of a fleet: a
  * PR is live only when all of them contain it). `paths`: a PR needs this part only when it touches one of them
- * (prefixes); none = every file of the repo. hq clears "מחכה לפריסה" by itself once every part a PR needs runs it.
+ * (prefixes; `*` inside one component); none = every file of the repo. An entry that starts with `!` sets a file
+ * aside (`'!user-flow-worker/release-*.json'`, quoted in YAML; written after the build): a PR of only such files has nothing to deploy
+ * (live.ts partFile). hq clears "מחכה לפריסה" by itself once every part a PR needs runs it.
  * `sha: report` (sha null here): no command can tell (a store release); the part runs what the last deploy report with
  * `target` = its name said, and is unknown until one comes.
  */
