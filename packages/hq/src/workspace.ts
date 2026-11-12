@@ -43,7 +43,10 @@ export interface CodexCharter { tasks: 'off' | 'on-request'; model: string | nul
  * `sha: report` (sha null here): no command can tell (a store release); the part runs what the last deploy report with
  * `target` = its name said, and is unknown until one comes.
  */
-export interface LivePart { part: string; repo: string; paths: string[] | null; sha: string | null }
+/** each: the command prints every commit production carries (not the newest it runs), and a PR is live when its merge
+ * commit is one of them: for a part whose commits each carry their own change, so the newest one carried says nothing
+ * about the ones before it (lumo's dev pins, when prod runs a hotfix that took one pin's change and not another's). */
+export interface LivePart { part: string; repo: string; paths: string[] | null; sha: string | null; each?: boolean }
 
 export interface AccessGrant { resource: string; verbs: ('read' | 'write' | 'exec')[]; quote: string; date: string }
 
@@ -144,7 +147,7 @@ export function liveParts(v: unknown, repo: string | null): LivePart[] {
     const part = s(o.part), sha = s(o.sha), r = s(o.repo) ?? repo;
     if (!part || !sha || !r) return [];
     const paths = (Array.isArray(o.paths) ? o.paths : []).map(s).filter((p): p is string => !!p);
-    return [{ part, repo: r, paths: paths.length ? paths : null, sha: sha === 'report' ? null : sha }];
+    return [{ part, repo: r, paths: paths.length ? paths : null, sha: sha === 'report' ? null : sha, ...(o.each === true ? { each: true } : {}) }];
   });
 }
 

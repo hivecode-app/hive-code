@@ -1,7 +1,9 @@
 // Task 1476: "מחכה לפריסה" clears by what production runs, not by who remembered to say so. A charter's `live:` names
 // each part of the project that runs in production and a command that prints the commit(s) it runs (LivePart). hq
 // reads them every LIVE_EVERY_MS (30 minutes: a round of ssh and GitHub calls takes minutes), keeps the answer in live_parts, and clears `deploy` on every task whose merged PR is
-// in every part it needs: the PR's merge commit is an ancestor of each commit that part runs (GitHub's compare).
+// in every part it needs: the PR's merge commit is an ancestor of each commit that part runs (GitHub's compare), or a
+// commit with the same patch-id is, when production runs a hotfix branch that carries the PR as a cherry-pick. A part
+// marked `each` prints every commit production carries, and the PR's merge commit has to be one of them (LivePart).
 //
 // Before this, only a deploy report naming a task or its PR cleared it (awaiting.deployed). Six of the seven projects
 // that had tasks waiting never reported (their deploys are a kubectl, a GitOps promote, a store release), and the
@@ -57,6 +59,52 @@ const run = (cmd: string, args: string[], timeout: number, env?: NodeJS.ProcessE
 /** A part's command, from $HOME, with COMPANY_DIR = the company's `company/` (its scripts live in company/live/). */
 export const shellRun = (companyDir: string): LiveRun => (cmd) => run('bash', ['-c', cmd], CMD_TIMEOUT_MS, { ...process.env, COMPANY_DIR: companyDir });
 
+/** The GitHub reads `contains` makes (tests replace them). */
+export interface CompareApi {
+  /** compare base...head: its status, and the non-merge commits head has past the merge base. */
+  compare(repo: string, base: string, head: string): Promise<{ status: string; ahead: string[] }>;
+  /** `git patch-id --stable` of one commit's change, or null when it has none (an empty commit). */
+  patchId(repo: string, sha: string): Promise<string | null>;
+}
+
+/** Is `ancestor` in `tip`, by history or as a cherry-pick? A production branch cut for a hotfix (lumo's prod-hotfix,
+ * the fork's hotfix-*) carries a PR as a copy of its commit, never as the commit itself, so ancestry alone leaves
+ * that PR waiting for ever. The copy has the same patch-id: the change without line numbers or whitespace. A pick
+ * whose conflict was resolved by hand changes the change, and stays not-contained: hq can't tell it carries the PR. */
+export async function containsOrPicked(api: CompareApi, repo: string, ancestor: string, tip: string): Promise<boolean> {
+  const { status, ahead } = await api.compare(repo, ancestor, tip);
+  // "ahead" = tip has ancestor in its history; "identical" = the same commit. "diverged" = a branch of its own.
+  if (status === 'ahead' || status === 'identical') return true;
+  if (status !== 'diverged' || !ahead.length) return false;
+  const want = await api.patchId(repo, ancestor);
+  if (!want) return false;
+  for (const c of ahead) if (await api.patchId(repo, c) === want) return true;
+  return false;
+}
+
+const patchIdOf = (diff: string): Promise<string | null> => new Promise((resolve, reject) => {
+  const p = execFile('git', ['patch-id', '--stable'], { timeout: 30_000, maxBuffer: 1024 * 1024, cwd: homedir() },
+    (err, out) => (err ? reject(err) : resolve(String(out).split(/\s/)[0] || null)));
+  p.stdin!.end(diff);
+});
+
+/** Over `gh` (hq's own login). A commit's patch-id never changes: kept per repo and sha. */
+const ids = new Map<string, string | null>();
+export const ghCompare: CompareApi = {
+  async compare(repo, base, head) {
+    // --paginate: a branch more than 250 commits past its base still lists them all (one JSON per page).
+    const out = await run('gh', ['api', '--paginate', `repos/${repo}/compare/${base}...${head}?per_page=100`,
+      '--jq', '{status, ahead: [.commits[] | select((.parents | length) == 1) | .sha]}'], 60_000);
+    const pages = out.split('\n').filter(Boolean).map((l) => JSON.parse(l) as { status: string; ahead: string[] });
+    return { status: pages[0]?.status ?? '', ahead: pages.flatMap((p) => p.ahead) };
+  },
+  async patchId(repo, sha) {
+    const k = `${repo}:${sha}`;
+    if (!ids.has(k)) ids.set(k, await patchIdOf(await run('gh', ['api', '-H', 'Accept: application/vnd.github.diff', `repos/${repo}/commits/${sha}`], 60_000)));
+    return ids.get(k)!;
+  },
+};
+
 /** GitHub through `gh` (hq's own login). Merged PRs and ancestry never change, so callers may cache them. */
 export const ghLiveGit: LiveGit = {
   async pr(repo, n) {
@@ -65,11 +113,7 @@ export const ghLiveGit: LiveGit = {
     const files = (await run('gh', ['api', '--paginate', `repos/${repo}/pulls/${n}/files?per_page=100`, '--jq', '.[].filename'], 60_000)).split('\n').filter(Boolean);
     return { merged: true, sha: head.sha, files };
   },
-  async contains(repo, ancestor, tip) {
-    // compare base...head: "ahead" = head has base in its history; "identical" = the same commit.
-    const status = (await run('gh', ['api', `repos/${repo}/compare/${ancestor}...${tip}`, '--jq', '.status'], 30_000)).trim();
-    return status === 'ahead' || status === 'identical';
-  },
+  contains: (repo, ancestor, tip) => containsOrPicked(ghCompare, repo, ancestor, tip),
 };
 
 export class LiveWatch {
@@ -189,6 +233,7 @@ export class LiveWatch {
     if (unknown.length) return { id, live: false, why: 'unknown', parts: unknown.map((p) => p.part) };
     const behind: string[] = [];
     for (const p of need) {
+      if (p.each) { if (!live.get(p.part)!.includes(pr.sha.toLowerCase())) behind.push(p.part); continue; }
       for (const tip of live.get(p.part)!) {
         const k = `${repo}:${pr.sha}:${tip}`;
         let yes = this.contained.get(k);

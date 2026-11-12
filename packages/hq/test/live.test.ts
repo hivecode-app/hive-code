@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AwaitingBoard } from '../src/awaiting.ts';
-import { LiveWatch, partsFor, shasOf, type LiveGit } from '../src/live.ts';
+import { containsOrPicked, LiveWatch, partsFor, shasOf, type CompareApi, type LiveGit } from '../src/live.ts';
 import { Store } from '../src/store.ts';
 import { liveParts, type LivePart } from '../src/workspace.ts';
 
@@ -263,4 +263,40 @@ test('one round at a time: a refresh during a tick waits for it, so a part\'s co
   awaiting.mark(id, { awaiting: 'deploy', pr: '7' }, 'w');
   await Promise.all([live.tick(), live.refresh('bot'), live.tick()]);
   assert.equal(most, 1);
+});
+
+test('a hotfix branch carries a PR as a cherry-pick: contained by patch-id, and only the PR it picked', async () => {
+  // master: base → p412 → p416. prod-hotfix: base → pick416 (the same change) → own. Neither PR is an ancestor of own.
+  const patch: Record<string, string | null> = { p412: 'id412', p416: 'id416', pick416: 'id416', own: 'idown', empty: null };
+  const asked: string[] = [];
+  const api: CompareApi = {
+    async compare(_repo, base, head) {
+      if (head === 'p416') return { status: base === 'base' ? 'ahead' : 'identical', ahead: [] };
+      return { status: 'diverged', ahead: ['pick416', 'own'] };
+    },
+    async patchId(_repo, sha) { asked.push(sha); return patch[sha] ?? null; },
+  };
+  assert.equal(await containsOrPicked(api, 'o/f', 'p416', 'own'), true, '#416 was picked');
+  assert.equal(await containsOrPicked(api, 'o/f', 'p412', 'own'), false, '#412 was not');
+  assert.equal(await containsOrPicked(api, 'o/f', 'empty', 'own'), false, 'an empty change matches nothing');
+  assert.equal(await containsOrPicked(api, 'o/f', 'base', 'p416'), true, 'history still decides first');
+  assert.equal(await containsOrPicked(api, 'o/f', 'p416', 'p416'), true);
+  assert.deepEqual(asked.filter((c) => c === 'base'), [], 'an ancestor needs no patch-id');
+});
+
+test('each: a PR is live when its merge commit is one the command printed, not by ancestry of the newest', async () => {
+  // c3 (newest) carried, c2 not (the hotfix took c3's change, not c2's), c1 carried. Ancestry of c3 would clear c2 too.
+  const s = setup({ app: [part({ part: 'pins', repo: 'o/app', paths: ['dev.yaml'], each: true })] }, { 'sha-of pins': 'c000003\nc000001\n' },
+    { 'o/app': { history: { c000003: 'c000002', c000002: 'c000001', c000001: null },
+      prs: { '1': { sha: 'c000001', files: ['dev.yaml'] }, '2': { sha: 'c000002', files: ['dev.yaml'] }, '3': { sha: 'c000003', files: ['dev.yaml'] } } } },
+    { app: 'o/app' });
+  const [a, b, c] = ['1', '2', '3'].map((pr) => s.task('app', { pr }));
+  assert.deepEqual((await s.live.tick()).sort(), [a, c]);
+  assert.deepEqual(s.live.verdicts.get(b), { id: b, live: false, why: 'behind', parts: ['pins'] });
+  assert.equal(s.calls.contains, 0, 'no ancestry asked for an each part');
+});
+
+test('liveParts: each only when the charter says each: true', () => {
+  assert.deepEqual(liveParts([{ part: 'p', sha: 'x', each: true }, { part: 'q', sha: 'y', each: 'yes' }], 'o/r'),
+    [{ part: 'p', repo: 'o/r', paths: null, sha: 'x', each: true }, { part: 'q', repo: 'o/r', paths: null, sha: 'y' }]);
 });
