@@ -3,13 +3,14 @@
 // the prime context. Always exits 0, never touches the network (B.3.3, B.5).
 import { appendFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { ENV, shiftDir, statePaths } from '@company/shared';
+import { ENV, shiftDir, statePaths, WAKE_HOOK_EVENT } from '@company/shared';
 import { writeCompactHandoff } from './compact.ts';
 import { checkToolUse, companySetupPending } from './guard.ts';
 import { checkAuthority } from './authority.ts';
 import { HEAVY_EVENT, heavyReminder } from './heavy.ts';
 import { checkMerge, detectMerges } from './merge.ts';
 import { appendSpool, mkdirp, UNKNOWN_SHIFT } from './spool.ts';
+import { wakeFromTool } from './wake.ts';
 
 // Last-resort guard: a hook must never hold up the turn.
 const guardTimer = setTimeout(() => process.exit(0), 3000);
@@ -83,6 +84,17 @@ async function main(): Promise<void> {
       reason = checkToolUse((payload ?? {}) as object, { repo: process.env[ENV.repo], company: process.env[ENV.home], identity: process.env[ENV.identity],
         setupPending: companySetupPending(process.env[ENV.home]) });
     } catch (e) { logError('guard', e); }
+    if (!reason && shift !== UNKNOWN_SHIFT) {
+      // Task 1955: a timer in the session becomes a wake in hq. If the spool cannot take it, the session's own timer runs.
+      try {
+        const w = wakeFromTool((payload ?? {}) as object, Date.now());
+        if (w?.wake) appendSpool(stateRoot, shift, { ts: new Date().toISOString(), event: WAKE_HOOK_EVENT, pid: process.pid, payload: w.wake });
+        if (w) {
+          process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: w.reason } }));
+          return;
+        }
+      } catch (e) { logError('wake', e); }
+    }
     if (!reason) reason = await mergeGate(payload);
     if (!reason) {
       // Stage 4 of resource management: a reminder, never a block. The event is how the false-positive rate is measured.

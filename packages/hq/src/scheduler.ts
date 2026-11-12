@@ -106,9 +106,6 @@ const STANDING_TASK = `(i.source = 'org' AND i.active = 1 AND i.team_kind != 'ta
  */
 const STANDING_SHIFT = `(i.source = 'org' AND i.active = 1 AND COALESCE(i.team_kind, '') != 'task' AND i.lifecycle != 'resident' AND i.id != @mgr)`;
 
-/** #175: how many times hq wakes one task whose worker rested before it leaves it for a message. */
-const REST_WAKES = 6;
-
 /**
  * Label on a task closed before it started (close_team on one still waiting): its state is `done` like any closed
  * task, so every query that skips done tasks keeps working, but it was cancelled or handed over, not finished.
@@ -280,13 +277,17 @@ export class Scheduler {
     return this.store.db.prepare(`SELECT * FROM tasks ORDER BY CASE WHEN state IN ('done') THEN 1 ELSE 0 END, updated_at DESC LIMIT 500`).all() as TaskRow[];
   }
 
-  /** Runs at the end of every sweep (estimates.ts remind: no timer of its own per estimate). */
+  /** Runs at the end of every sweep (estimates.ts remind, wakes.ts sweep: no timer of their own, the state is in hq.db). */
   onSweep?: () => void;
 
   /** A task that ends (any way) cancels the estimates still open on it; the ones its worker closed with status done are already closed. */
   onTaskDone?: (id: number) => void;
   /** A task parked or marked needs-decision freezes the estimates open on it (estimates.ts freezeForTask); `by` = who did it. */
   onTaskFrozen?: (id: number, by: string) => void;
+  /** The wakes' pass (wakes.ts sweep), first in every sweep and in its own try. */
+  onWakes?: () => void;
+  /** A task whose worker rested, with no one on it now: hq wakes it later (wakes.ts onRest). */
+  onTaskRested?: (id: number) => void;
   /** Why a Codex task can't start now (codex-quota.ts blocked), wired by hq. */
   codexBlocked?: () => string | null;
 
@@ -1252,7 +1253,7 @@ export class Scheduler {
     // A deliberate provider switch parks work in place, including an unaccepted brief on a remote node.
     // It must not trigger failed-start retries, worktree cleanup or automatic node fallback.
     if (reason === 'provider_change') {
-      if (t?.state === 'running') this.setTaskState(taskId, 'resting');
+      if (t?.state === 'running') { this.setTaskState(taskId, 'resting'); this.onTaskRested?.(taskId); }
       return;
     }
     // On a node and its worker never took the task (did not come up, exited before accepting): it runs here instead.
@@ -1284,6 +1285,8 @@ export class Scheduler {
     const next = reason === 'task_done' ? 'done' : reason === 'rest' ? 'resting' : t.worktree ? 'interrupted' : 'queued';
     this.store.db.prepare('UPDATE tasks SET state = ?, updated_at = ? WHERE id = ?').run(next, this.store.now(), taskId);
     this.store.emit('task.state', t.identity, { id: taskId, state: next, reason });
+    // #175: no one is on it now; whatever it waited for told a process that is gone. hq wakes it (wakes.ts onRest).
+    if (next === 'resting') this.onTaskRested?.(taskId);
     // Stopped mid-way (the watchdog, a crash): it goes back to the head of the queue, and stoppedTasks() tells if it does not come back.
     if (next === 'interrupted' || next === 'queued') this.store.setMeta(STOPPED_META(taskId), JSON.stringify({ at: this.store.now(), reason }));
     if (next === 'done') { this.closeWorktree(taskId); this.handOverOpenGos(t); this.onTaskDone?.(taskId); }
@@ -1628,38 +1631,6 @@ export class Scheduler {
     return true;
   }
 
-  /**
-   * #175: a task whose worker rested (idle, no message waiting) is left with no one on it: whatever it waited for (CI, a
-   * simulator) told its end to a process that is gone. restWakeMs after the rest hq wakes it once with a note; the id is
-   * fixed per rest (updated_at), so a sweep or a restart never sends it twice. A worker waiting for his answer, or with
-   * mail on the way, is woken by that. At most REST_WAKES per task: past that it waits for a message (stall-watch sees
-   * the project standing). Returns the tasks it woke.
-   */
-  wakeResting(): number[] {
-    if (!this.store.toggle('scheduler')) return [];
-    const cutoff = this.store.now() - this.cfg.timers.restWakeMs;
-    const rows = this.store.db.prepare(`SELECT t.id, t.identity, t.updated_at FROM tasks t WHERE t.state = 'resting' AND t.identity IS NOT NULL
-        AND t.updated_at <= ?
-        AND NOT EXISTS (SELECT 1 FROM shifts s WHERE s.identity = t.identity AND s.state IN ('starting','live'))
-        AND NOT ${pendingFor('t.identity')}
-        AND NOT EXISTS (SELECT 1 FROM asks a WHERE a.from_identity = t.identity AND a.state IN ('open','escalated'))`)
-      .all(cutoff) as { id: number; identity: string; updated_at: number }[];
-    const woke: number[] = [];
-    for (const t of rows) {
-      const msgId = `task-${t.id}-rest-wake-${t.updated_at}`;
-      if (this.mailbox.get(msgId)) continue;
-      const n = (this.store.db.prepare(`SELECT COUNT(*) n FROM messages WHERE id LIKE ?`).get(`task-${t.id}-rest-wake-%`) as { n: number }).n;
-      if (n >= REST_WAKES) continue;
-      this.mailbox.tell({ msg_id: msgId, from: 'hq', to: t.identity, kind: 'system', priority: 'next',
-        body: [`You rested in the middle of the task for ${Math.round(this.cfg.timers.restWakeMs / 60_000)} minutes, and no one worked on it. Check what you were waiting for and carry on.`,
-          'Work you ran in the background before you rested is no longer running, and the notice that it finished will not come: check the result yourself (for example `gh pr checks`), or run it again.',
-          'If the task is finished, close it with `status`. If you are waiting for someone, write to them with `tell` or `ask`.'].join('\n') });
-      this.store.emit('scheduler.rest_wake', t.identity, { task: t.id, msg: msgId });
-      woke.push(t.id);
-    }
-    return woke;
-  }
-
   /** Tasks close_team is closing whose grace is over: closed now. */
   async closeOverdue(): Promise<void> {
     const rows = this.store.db.prepare(`SELECT id, labels FROM tasks WHERE state != 'done' AND labels LIKE '%"${CLOSING}%'`).all() as { id: number; labels: string }[];
@@ -1791,10 +1762,10 @@ export class Scheduler {
     if (!setupMayRun(this.store, this.cfg.companyDir)) { this.store.setMeta('last_sweep_at', String(this.store.now())); return; }
     if (this.cfg.codexLean) { this.store.setMeta('last_sweep_at', String(this.store.now())); return; }
     const now = this.store.now();
+    try { this.onWakes?.(); } catch (e) { this.store.emit('loop.error', null, { loop: 'wakes', error: (e as Error).message }); }
     this.escalateAsks();
     await this.ensureResidents();
     await this.closeOverdue();
-    this.wakeResting();
     await this.restOnPressure();
     await this.fill();
     this.lateStarts();

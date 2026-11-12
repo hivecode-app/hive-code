@@ -716,6 +716,43 @@ const MIGRATIONS: string[] = [
    UPDATE messages SET state = 'queued', shift_id = NULL, delivered_at = NULL, last_attempt_at = NULL, resurrected = 0
      WHERE held_by_cli = 0 AND id IN (SELECT id FROM stale_delivered WHERE NOT read AND NOT closed AND NOT old);
    DROP TABLE stale_delivered;`,
+
+  // v50, task 1955: a wake at a time a worker committed to (wakes.ts), kept here and not in its session: a timer inside
+  // the session (CronCreate, ScheduleWakeup, a loop) died with it when it rested or rotated. One table for the three
+  // kinds: the worker's own (`status` wake_at, or its CronCreate/ScheduleWakeup turned into one by the hook), an
+  // estimate's reminder (due − lead), and hq's wake of a task that rested (was scheduler.wakeResting).
+  // Pending: fired_at and closed_at NULL. Fired, waiting for a turn: fired_at set, closed_at NULL.
+  // outcome: taken (a turn took it) | escalated | fired (no follow-up for its kind) | replaced | cancelled.
+  `CREATE TABLE IF NOT EXISTS wakes (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     identity TEXT NOT NULL,
+     task INTEGER,                           -- the task it was set on; it closes with it
+     at INTEGER NOT NULL,
+     reason TEXT NOT NULL,                   -- one line
+     source TEXT NOT NULL,                   -- worker | estimate | rest
+     ref TEXT,                               -- estimate: its id · worker: the op or tool_use id · rest: the message id
+     created_at INTEGER NOT NULL,
+     fired_at INTEGER,
+     msg_id TEXT,
+     escalated_to TEXT,
+     closed_at INTEGER,
+     outcome TEXT
+   );
+   CREATE INDEX IF NOT EXISTS wakes_open ON wakes(closed_at, at);
+   CREATE INDEX IF NOT EXISTS wakes_identity ON wakes(identity, closed_at);
+   CREATE INDEX IF NOT EXISTS wakes_ref ON wakes(ref);
+   CREATE INDEX IF NOT EXISTS wakes_task ON wakes(task, source);
+   -- What was open when this went in: a task that rests now is woken as if it rested now (it was, by wakeResting),
+   -- and an open estimate not reminded yet gets its reminder (estimates.ts remindLead), if there is still time for it.
+   INSERT INTO wakes (identity, task, at, reason, source, ref, created_at)
+     SELECT t.identity, t.id, CAST(strftime('%s','now') AS INTEGER) * 1000 + 600000, 'המשימה נחה באמצע', 'rest',
+       'task-' || t.id || '-rest-wake-' || t.updated_at, CAST(strftime('%s','now') AS INTEGER) * 1000
+     FROM tasks t WHERE t.state = 'resting' AND t.identity IS NOT NULL;
+   INSERT INTO wakes (identity, task, at, reason, source, ref, created_at)
+     SELECT e.identity, e.task, e.due_at - MIN(MAX((e.due_at - e.created_at) * 0.2, 120000), 600000), e.what, 'estimate', CAST(e.id AS TEXT),
+       CAST(strftime('%s','now') AS INTEGER) * 1000
+     FROM estimates e WHERE e.closed_at IS NULL AND e.reminded_at IS NULL AND e.due_at > CAST(strftime('%s','now') AS INTEGER) * 1000
+       AND MIN(MAX((e.due_at - e.created_at) * 0.2, 120000), 600000) < e.due_at - e.created_at;`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */

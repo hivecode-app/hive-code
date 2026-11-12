@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve as resolvePath } from 'node:path';
-import { statePaths, shiftSocketPath, shiftDir, PRIME_BUDGETS, loadNames, ownerLanguageReminder, type EngineDelta, type LoggedFrame, type HostInfo, type PrimeFile } from '@company/shared';
+import { statePaths, WAKE_HOOK_EVENT, shiftSocketPath, shiftDir, PRIME_BUDGETS, loadNames, ownerLanguageReminder, type EngineDelta, type LoggedFrame, type HostInfo, type PrimeFile } from '@company/shared';
 import { HostClient, type HostConnection } from './host-client.ts';
 import { procStart, sessionIdFor } from './proc.ts';
 import type { Store } from './store.ts';
@@ -202,6 +202,7 @@ export interface ShiftEvents {
   launchFailed: [string, string, Error]; // identity, shiftId, error
   tokenDrift: [ShiftRow, TokenDrift];
   codexLimit: [ShiftRow, string]; // a Codex task worker's turn hit the usage limit: the error text
+  wakeHook: [ShiftRow, Record<string, unknown>]; // a CronCreate/ScheduleWakeup the hook turned into a wake (WAKE_HOOK_EVENT)
 }
 
 export class ShiftManager extends EventEmitter<ShiftEvents> {
@@ -859,6 +860,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
           for (const e of r.entries) {
             this.store.emit(`hook.${e.event}`, row.identity, { shift: id, ts: e.ts, payload: e.payload });
             if (e.event === 'PostToolUse') this.noteMerge(row, e.payload);
+            if (e.event === WAKE_HOOK_EVENT && e.payload && typeof e.payload === 'object') this.emit('wakeHook', row, e.payload as Record<string, unknown>);
           }
           if (r.cursor && r.cursor !== cursor) this.patch(id, { spool_cursor: r.cursor });
         })();

@@ -17,6 +17,7 @@ import { AwaitingBoard, DEPLOY_STUCK_MS } from './awaiting.ts';
 import { LIVE_EVERY_MS, LiveWatch, type LiveGit, type LiveRun } from './live.ts';
 import { recordedTaskPrs } from './task-prs.ts';
 import { Estimates } from './estimates.ts';
+import { Wakes } from './wakes.ts';
 import { Access, type JobRunner } from './access.ts';
 import { Leases } from './leases.ts';
 import { ShiftManager, TemplateLauncher, type Launcher, type ConnectionFactory } from './shifts.ts';
@@ -120,6 +121,7 @@ export class Hq {
   readonly awaiting: AwaitingBoard;
   readonly live: LiveWatch;
   readonly estimates: Estimates;
+  readonly wakes: Wakes;
   readonly access: Access;
   readonly leases: Leases;
   readonly shifts: ShiftManager;
@@ -276,6 +278,14 @@ export class Hq {
     this.night.estimates = this.estimates;
     this.scheduler.onTaskDone = (id) => { this.estimates.cancelForTask(id); this.awaiting.followUpDone(id); this.store.db.prepare('UPDATE tasks SET owner_done_at = COALESCE(owner_done_at, ?) WHERE id = ? AND for_owner = 1').run(this.store.now(), id); };
     this.scheduler.onTaskFrozen = (id, by) => this.estimates.freezeForTask(id, by);
+    this.wakes = new Wakes({ store: this.store, mailbox: this.mailbox, tz: () => this.etaTimeZone(), restWakeMs: this.cfg.timers.restWakeMs,
+      managerId: this.cfg.managerId, estimateReminder: (id) => this.estimates.reminder(id, this.etaTimeZone(), this.mailbox.names.owner.name) });
+    this.scheduler.onTaskRested = (id) => { this.wakes.onRest(id); };
+    // A CronCreate or ScheduleWakeup the worker called, turned by the hook into a wake here (packages/hooks/src/wake.ts).
+    this.shifts.on('wakeHook', (row, payload) => { this.wakes.fromHook(row.identity, payload); });
+    // First in every sweep, apart from the rest of it: a step that throws there does not hold back a worker's wake.
+    // A worker's wake is its commitment, not an automation of hq's: it is sent with the scheduler off too, and at night.
+    this.scheduler.onWakes = () => { this.wakes.sweep({ hq: this.store.toggle('scheduler') }); };
     this.scheduler.onSweep = () => {
       if (!this.store.toggle('scheduler')) return;
       this.estimates.remind((to, msg_id, body) => { this.mailbox.tell({ msg_id, from: 'hq', to, kind: 'system', priority: 'next', body }); }, this.etaTimeZone(),
@@ -332,7 +342,7 @@ export class Hq {
   }
 
   /** "בעבודה ובתור" (#128): every task not done, with who opened it, who is on it and why it waits. */
-  openTasks(b = this.board()) { return openTasks(this.store, this.scheduler, b, () => this.resources.busy()); }
+  openTasks(b = this.board()) { return openTasks(this.store, this.scheduler, b, () => this.resources.busy(), this.timeZone()); }
 
   teams() {
     // A project's team shows the owner's name for the project (org.yaml `projects[].name`), or null.

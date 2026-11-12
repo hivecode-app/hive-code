@@ -41,8 +41,9 @@ export const SPOOLED_HOOK_EVENTS = [
   'PostToolUse',
 ] as const;
 
-/** Tools the PreToolUse guard checks (hooks guard.ts GUARD_MATCHER; kept here so the adapter needs no hooks import). */
-export const PRE_TOOL_USE_MATCHER = 'Write|Edit|NotebookEdit|Bash';
+/** Tools the PreToolUse hook sees: the guard's (hooks guard.ts GUARD_MATCHER) and the in-session timers it turns into a
+ *  wake in hq (hooks wake.ts WAKE_TOOLS). Kept here so the adapter needs no hooks import. */
+export const PRE_TOOL_USE_MATCHER = 'Write|Edit|NotebookEdit|Bash|CronCreate|ScheduleWakeup';
 
 export interface SettingsInput {
   /** Command prefix that runs the hooks CLI, e.g. `node /abs/packages/hooks/src/cli.ts`. */

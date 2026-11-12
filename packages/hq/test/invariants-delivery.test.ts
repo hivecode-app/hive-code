@@ -7,6 +7,7 @@ import { request } from 'node:http';
 import { join } from 'node:path';
 import { makeEnv as makeEnvAny, ORG_YAML, until, type TestEnv } from './helpers.ts';
 import { WATCHED } from '../src/error-watch.ts';
+import { insertWake } from '../src/wakes.ts';
 
 const makeEnv = () => makeEnvAny({ org: `${ORG_YAML}owner_language: he\n` });
 const settle = (ms = 50) => new Promise((r) => setTimeout(r, ms));
@@ -100,6 +101,12 @@ test('every pending-mail check agrees on the same messages', async () => {
     db.prepare(`UPDATE tasks SET identity = 'amit', state = 'resting', updated_at = 0 WHERE id = ?`).run(task.id);
     hq.store.setToggle('scheduler', true);
     hq.mailbox.deliveryPaused = true; // the rest wake is stored, never sent
+    // The task's rest wake (wakes.ts onRest), due now: sent only with no mail waiting that would wake it anyway.
+    const restWake = insertWake(hq.store, { identity: 'amit', task: task.id, at: 0, reason: 'נח', source: 'rest', ref: `task-${task.id}-rest-wake-0` });
+    const restWakes = () => {
+      db.prepare('UPDATE wakes SET fired_at = NULL, msg_id = NULL, closed_at = NULL, outcome = NULL WHERE id = ?').run(restWake);
+      return hq.wakes.sweep().fired.includes(restWake);
+    };
     hq.shifts.waitTurnEnd = async () => {};
     hq.shifts.stop = async () => {};
     const watchdog = hq.watchdog as unknown as { hasPending(id: string): boolean };
@@ -139,8 +146,8 @@ test('every pending-mail check agrees on the same messages', async () => {
         watchdog: watchdog.hasPending(c.who),
         rotation: rotator.hasPending(c.who),
         'stall-watch': hq.stallWatch.busy('no-such-project', [c.who]),
-        // The scheduler: rests an idle live standing worker only with nothing pending; wakes a resting task only then.
-        scheduler: c.who === 'eli' ? !(await hq.scheduler.restIdle('eli')) : !hq.scheduler.wakeResting().includes(task.id),
+        // The scheduler: rests an idle live standing worker only with nothing pending; wakes a resting task only then (wakes.ts).
+        scheduler: c.who === 'eli' ? !(await hq.scheduler.restIdle('eli')) : !restWakes(),
       };
       const expect = (k: string) => (k === 'rotation' ? c.rotation ?? c.pending : c.pending);
       if (Object.entries(verdicts).some(([k, v]) => v !== expect(k))) wrong.push(`${c.who}/${c.name}: ${JSON.stringify(verdicts)}, should be ${c.pending}`);
@@ -632,5 +639,31 @@ test('a tell to a closed task worker is refused by the tool, in the same turn', 
     // His words and hq's are never refused: they are forwarded (or dropped quietly) as before.
     assert.equal(hq.ingest.reach({ identity: 'owner', to: worker }).refused, false);
     assert.equal(hq.ingest.reach({ identity: 'hq', to: worker }).refused, false);
+  } finally { await env.cleanup(); }
+});
+
+test('a worker\'s wake is sent at its time, also with a held message waiting', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, clock } = env;
+    const db = hq.store.db;
+    const t0 = clock.now();
+    // amit rests on a task, and a message its CLI held for a resume waits (#555): pendingFor says mail is on the way.
+    db.prepare(`INSERT INTO shifts (id, identity, shift_no, state, kind, started_at, last_event_at, ended_at) VALUES ('amit-1', 'amit', 1, 'ended', 'work', ?, ?, ?)`).run(t0 - 9000, t0 - 8000, t0 - 7000);
+    const task = hq.scheduler.addTask({ title: 'נח', project: 'agent-company' });
+    db.prepare(`UPDATE tasks SET identity = 'amit', state = 'resting', updated_at = ? WHERE id = ?`).run(t0, task.id);
+    db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, shift_id, delivered_at, held_by_cli, created_at)
+      VALUES ('held-1', 'yoav', 'amit', 'בדיקה', 'delivered', 'amit-1', ?, 1, ?)`).run(t0 - 8500, t0 - 8600);
+    hq.mailbox.deliveryPaused = true; // stored, not sent: what is checked is that hq sends it
+    const rest = hq.wakes.onRest(task.id)!;
+    const own = hq.wakes.set('amit', t0 + 30 * 60_000, 'להריץ בדיקות');
+    assert.equal(hq.wakes.get(rest)!.outcome, 'cancelled', 'its own time replaces the rest wake');
+    clock.advance(31 * 60_000);
+    const { fired } = hq.wakes.sweep();
+    assert.deepEqual(fired, [own.id], 'sent although mail "waits" for it');
+    assert.equal(hq.mailbox.get(`wake-${own.id}`)!.priority, 'now');
+    // The rest wake still waits for the mail, which would wake it.
+    const again = hq.wakes.onRest(task.id);
+    assert.equal(again, null, 'one rest wake per rest');
   } finally { await env.cleanup(); }
 });

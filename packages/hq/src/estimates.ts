@@ -5,12 +5,14 @@
 //   the task closes any other way → cancelled, but one already past due stays missed (a promise that was not kept)
 //   the task is frozen (parked, needs-decision) → frozen, "הוקפא על ידי <מי>": not a promise that was broken, and no reminder
 //   past due and still open → missed (swept; closing it later still keeps the real time, and `missed` stays on the row)
-// remind() is the scheduler's every-minute pass: the reminder before the due time, the one after it, the manager at +10 minutes.
+// The reminder before the due time is a wake (wakes.ts, due − remindLead); remind() is the scheduler's every-minute pass for
+// the one after it and the manager at +10 minutes.
 // A new estimate of the same worker on the same `what` is an update: the old row stays as given, closed as cancelled
 // with superseded_by pointing at the new one.
 import { DEFAULT_NAMES, pre } from '@company/shared';
 import type { Store } from './store.ts';
 import { hhmm, nextLocal, tzOffsetMs, wallToUtc } from './timezone.ts';
+import { insertWake } from './wakes.ts';
 
 export const ETA_KINDS = ['small-fix', 'feature', 'investigation', 'report', 'build', 'deploy', 'release'] as const;
 export type EtaKind = (typeof ETA_KINDS)[number];
@@ -52,6 +54,13 @@ export interface EstimateView extends EstimateRow {
 export const REMIND_FRACTION = 0.2;
 export const REMIND_MIN_MIN = 2;
 export const REMIND_MAX_MIN = 10;
+/** How long before the due time an estimate made at `created` is reminded; null when it is too short to have a reminder. */
+export function remindLead(created: number, due: number): number | null {
+  const total = due - created;
+  const lead = Math.min(Math.max(total * REMIND_FRACTION, REMIND_MIN_MIN * 60_000), REMIND_MAX_MIN * 60_000);
+  return lead >= total ? null : lead;
+}
+
 /** A worker still silent this long after the due time is reported to their manager. */
 export const ESCALATE_AFTER_MS = 10 * 60_000;
 
@@ -106,24 +115,30 @@ export function parseEta(a: Record<string, unknown>, now: number, tz: string, fa
     if (typeof m !== 'number' || !Number.isFinite(m) || m <= 0 || m > MAX_ETA_MIN) bad('eta: eta_min must be minutes, 0 < n <= 20160', 'ההערכה לא נרשמה: `eta_min` הוא מספר דקות (עד שבועיים).');
     dueAt = now + Math.round((m as number) * 60_000);
   } else {
-    const v = a.eta_at;
-    let t = NaN;
-    const hm = typeof v === 'string' ? /^(\d{1,2}):(\d{2})$/.exec(v.trim()) : null;
-    // #301: a date and time with no zone is in `tz` too, not in the server's zone (Date.parse would read it as local).
-    const bare = typeof v === 'string' ? /^(\d{4}-\d{2}-\d{2})[T ](\d{1,2}):(\d{2}(:\d{2}(\.\d+)?)?)$/.exec(v.trim()) : null;
-    if (hm && +hm[1]! < 24 && +hm[2]! < 60) t = nextLocal(now, +hm[1]!, +hm[2]!, tz);
-    else if (typeof v === 'number') t = v < 1e11 ? v * 1000 : v;
-    else if (bare) {
-      t = wallToUtc(Date.parse(`${bare[1]}T${bare[2]!.padStart(2, '0')}:${bare[3]}Z`), tz);
-    } else if (typeof v === 'string') t = Date.parse(v);
-    if (!Number.isFinite(t) || t <= now || t - now > MAX_ETA_MIN * 60_000) {
-      bad('eta: eta_at must be a time in the next two weeks (HH:MM or ISO)', 'ההערכה לא נרשמה: `eta_at` צריך להיות שעה עתידית (HH:MM, או תאריך ושעה מלאים).');
-    }
-    dueAt = Math.round(t);
+    const t = parseWhen(a.eta_at, now, tz);
+    if (t == null) bad('eta: eta_at must be a time in the next two weeks (HH:MM or ISO)', 'ההערכה לא נרשמה: `eta_at` צריך להיות שעה עתידית (HH:MM, או תאריך ושעה מלאים).');
+    dueAt = t!;
   }
   const what = oneLine(a.eta_what) ?? fallbackWhat;
   if (!what) bad('eta: eta_what is required', 'ההערכה לא נרשמה: חסר `eta_what`, מה יהיה מוכן, בשורה אחת.');
   return { dueAt, kind: a.eta_kind as EtaKind, what: what! };
+}
+
+/**
+ * A time a worker writes (`eta_at`, `wake_at`): HH:MM (the next one, in `tz`), a date and time with no zone (in `tz`, #301),
+ * ISO with a zone, or epoch seconds or ms. Null when it is not one, or not in the next two weeks.
+ */
+export function parseWhen(v: unknown, now: number, tz: string): number | null {
+  let t = NaN;
+  const hm = typeof v === 'string' ? /^(\d{1,2}):(\d{2})$/.exec(v.trim()) : null;
+  // #301: a date and time with no zone is in `tz` too, not in the server's zone (Date.parse would read it as local).
+  const bare = typeof v === 'string' ? /^(\d{4}-\d{2}-\d{2})[T ](\d{1,2}):(\d{2}(:\d{2}(\.\d+)?)?)$/.exec(v.trim()) : null;
+  if (hm && +hm[1]! < 24 && +hm[2]! < 60) t = nextLocal(now, +hm[1]!, +hm[2]!, tz);
+  else if (typeof v === 'number') t = v < 1e11 ? v * 1000 : v;
+  else if (bare) t = wallToUtc(Date.parse(`${bare[1]}T${bare[2]!.padStart(2, '0')}:${bare[3]}Z`), tz);
+  else if (typeof v === 'string') t = Date.parse(v);
+  if (!Number.isFinite(t) || t <= now || t - now > MAX_ETA_MIN * 60_000) return null;
+  return Math.round(t);
 }
 
 /** #301: an estimate further than this is kept, and the worker is told how hq read it (most often a time read in the wrong zone). */
@@ -170,30 +185,34 @@ export class Estimates {
   }
 
   /**
+   * The reminder of estimate `id`, at its wake (wakes.ts, due − remindLead): its text, marked as sent, if it still stands
+   * (open, before its due time, its task not frozen). Null otherwise: the wake is dropped.
+   */
+  reminder(id: number, tz: string, owner = DEFAULT_NAMES.owner.name): { body: string } | null {
+    this.freezeFrozenTasks();
+    const now = this.store.now();
+    const x = this.get(id);
+    if (!x || x.closed_at != null || x.reminded_at != null || x.due_at <= now) return null;
+    if (this.store.db.prepare('UPDATE estimates SET reminded_at = ? WHERE id = ? AND reminded_at IS NULL').run(now, x.id).changes === 0) return null;
+    const left = Math.max(1, Math.round((x.due_at - now) / 60_000));
+    this.store.emit('estimate.reminded', x.identity, { id: x.id, left_min: left });
+    return { body: `הבטחת ${pre('ל', owner)} "${x.what}" עד ${hhmm(x.due_at, tz)}. נשארו ${minutes(left)}. אם לא תעמוד בזה, תגיד לו עכשיו עם הערכה חדשה (\`eta_min\`), או תסגור עם \`eta_done\`.` };
+  }
+
+  /**
    * The scheduler's sweep (scheduler.ts), every minute: the state is in the table, so a restart of hq sends nothing twice and loses nothing.
-   *  1. reminder: 20% left (2 to 10 minutes) → the worker, once per estimate (an update is a new row, so it starts over);
+   *  1. the reminder before the due time is a wake (wakes.ts), set when the estimate is registered: see reminder();
    *  2. past due and open → missed, and the worker hears it once more;
    *  3. ESCALATE_AFTER_MS past due and still open → `managerOf(worker)`, once. Null = nobody to tell.
    * The owner is not told: `missed` shows in the API (GET /api/estimates) and is not a push.
    */
-  remind(say: Say, tz: string, managerOf: (identity: string) => string | null, owner = DEFAULT_NAMES.owner.name): { reminded: number; missed: number; escalated: number } {
+  remind(say: Say, tz: string, managerOf: (identity: string) => string | null, owner = DEFAULT_NAMES.owner.name): { missed: number; escalated: number } {
     const db = this.store.db;
     const now = this.store.now();
     const toOwner = pre('ל', owner);
-    const out = { reminded: 0, missed: 0, escalated: 0 };
+    const out = { missed: 0, escalated: 0 };
     const open = `closed_at IS NULL`;
     this.freezeFrozenTasks();
-    for (const x of db.prepare(`SELECT * FROM estimates WHERE ${open} AND reminded_at IS NULL AND due_at > ?`).all(now) as EstimateRow[]) {
-      const total = x.due_at - x.created_at;
-      const lead = Math.min(Math.max(total * REMIND_FRACTION, REMIND_MIN_MIN * 60_000), REMIND_MAX_MIN * 60_000);
-      // An estimate no longer than the lead has no time to be reminded in.
-      if (lead >= total || now < x.due_at - lead) continue;
-      if (db.prepare('UPDATE estimates SET reminded_at = ? WHERE id = ? AND reminded_at IS NULL').run(now, x.id).changes === 0) continue;
-      const left = Math.max(1, Math.round((x.due_at - now) / 60_000));
-      say(x.identity, `estimate-${x.id}-remind`, `הבטחת ${toOwner} "${x.what}" עד ${hhmm(x.due_at, tz)}. נשארו ${minutes(left)}. אם לא תעמוד בזה, תגיד לו עכשיו עם הערכה חדשה (\`eta_min\`), או תסגור עם \`eta_done\`.`);
-      this.store.emit('estimate.reminded', x.identity, { id: x.id, left_min: left });
-      out.reminded++;
-    }
     this.sweepMissed();
     for (const x of db.prepare(`SELECT * FROM estimates WHERE ${open} AND missed_at IS NOT NULL AND missed_told_at IS NULL`).all() as EstimateRow[]) {
       if (db.prepare('UPDATE estimates SET missed_told_at = ? WHERE id = ? AND missed_told_at IS NULL').run(now, x.id).changes === 0) continue;
@@ -224,6 +243,9 @@ export class Estimates {
       .run(p.identity, p.shift ?? null, p.task ?? null, p.project ?? null, p.kind, p.what, p.messageId ?? null, now, p.dueAt);
     const id = Number(r.lastInsertRowid);
     if (prev) db.prepare(`UPDATE estimates SET closed_at = ?, outcome = 'cancelled', superseded_by = ? WHERE id = ?`).run(now, id, prev.id);
+    // Its reminder is a wake like any other (wakes.ts): it reaches the worker after a rest or a rotation too.
+    const lead = remindLead(now, p.dueAt);
+    if (lead != null) insertWake(this.store, { identity: p.identity, task: p.task ?? null, at: p.dueAt - lead, reason: p.what, source: 'estimate', ref: String(id) });
     const estimate = this.view(this.get(id)!);
     this.store.emit('estimate.registered', p.identity, { id, kind: p.kind, what: p.what, due_at: p.dueAt, message_id: p.messageId ?? null, updates: prev?.id ?? null });
     return { estimate, suggestion: this.suggest(p.project ?? null, p.kind, estimate.estimated_min), updated: prev?.id ?? null };

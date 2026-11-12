@@ -455,7 +455,7 @@ test('survives a restart: the marks are in the table, a fresh Estimates sends no
       const say = (_to: string, id: string) => { sent.push(id); };
       const again = new Estimates(reopened).remind(say, 'UTC', () => 'yoav');
       assert.deepEqual(sent, []);
-      assert.deepEqual(again, { reminded: 0, missed: 0, escalated: 0 });
+      assert.deepEqual(again, { missed: 0, escalated: 0 });
       // The escalation was not yet due, and it still comes after the restart, once.
       env.clock.advance(10 * MIN);
       new Estimates(reopened).remind(say, 'UTC', () => 'yoav');

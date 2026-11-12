@@ -1070,6 +1070,8 @@ export class Mailbox {
     this.setState(m.id, 'failed', { error: m.error });
     if (this.fromInboxClose(m)) return;
     this.store.emit('message.undelivered', m.to_identity, { id: m.id, from: m.from_identity, to: m.to_identity, why: m.error ?? 'לא נמסרה בזמן' });
+    // A worker's wake has its own way up (wakes.ts escalates it to whoever opened the task), and never to him (rule 12).
+    if (m.from_identity === 'hq' && this.store.db.prepare(`SELECT 1 FROM wakes WHERE msg_id = ? AND source = 'worker'`).get(m.id)) return;
     const why = m.error ? ` (${m.error})` : '';
     const title = `הודעה ל-${this.label(m.to_identity)} לא נמסרה`;
     const body = `${m.body.slice(0, 400)}${why}`;

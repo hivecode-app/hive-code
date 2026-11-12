@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { bashWrite, checkToolUse, companyRoot, companySetupPending, GUARD_MATCHER, protectedRoot } from '../src/index.ts';
+import { bashWrite, checkToolUse, companyRoot, companySetupPending, GUARD_MATCHER, protectedRoot, WAKE_TOOLS } from '../src/index.ts';
 
 const HOME = '/home/u';
 const ROOT = `${HOME}/projects/agent-company`;
@@ -149,8 +149,8 @@ test('bashWrite reports what it saw', () => {
   assert.match(bashWrite('echo > a', ROOT, ROOT, HOME)!, new RegExp(`${ROOT}/a`));
 });
 
-test('the matcher is the one the adapter registers (packages/adapter PRE_TOOL_USE_MATCHER)', () => {
-  assert.equal(GUARD_MATCHER, 'Write|Edit|NotebookEdit|Bash');
+test('the matcher is the one the adapter registers (packages/adapter PRE_TOOL_USE_MATCHER), with the timers wake.ts takes', () => {
+  assert.equal([GUARD_MATCHER, ...WAKE_TOOLS].join('|'), 'Write|Edit|NotebookEdit|Bash|CronCreate|ScheduleWakeup');
 });
 
 const CLI = new URL('../src/cli.ts', import.meta.url).pathname;

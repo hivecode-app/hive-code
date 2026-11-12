@@ -28,7 +28,8 @@ import { GoCloseError, isBareAck, waitingLine } from './mailbox.ts';
 import { FILE_MODES, memoryFilePath } from './memory-files.ts';
 import { blobSha, MAX_TEXT_BYTES, secretIn } from './memory-registry.ts';
 import { guarded, requestUrl } from './http-guard.ts';
-import { EstimateError, longEtaWarning, parseEta } from './estimates.ts';
+import { EstimateError, longEtaWarning, parseEta, parseWhen } from './estimates.ts';
+import { hhmm } from './timezone.ts';
 import { AccessError } from './access.ts';
 import { LeaseError } from './leases.ts';
 import type { ShowArgs, ShowResult } from './artifacts.ts';
@@ -246,6 +247,7 @@ export class Ingest {
           if (!r.ok) throw new IngestError(409, `status: task ${claim} not claimed by ${e.identity}`, `המשימה לא קושרה אלייך: ${r.he}`);
         }
         const estimate = this.estimate(e, a, s(a.note) ?? null, done);
+        const wake = this.wake(e, a);
         if (done) {
           const t = this.hq.store.db.prepare(`SELECT id FROM tasks WHERE identity = ? AND state IN ('running','resting') ORDER BY updated_at DESC LIMIT 1`)
             .get(e.identity) as { id: number } | undefined;
@@ -257,9 +259,9 @@ export class Ingest {
             // A standing worker with no task open: done means "I am finished", so its shift rests now (not a manager or a resident).
             this.hq.store.bg(this.hq.scheduler.restIdle(e.identity), 'worker.rest_on_done');
           }
-          return { ok: true, id: e.id, result: { stored: true, task_done: t?.id ?? null, ...(estimate ? { estimate } : {}) } };
+          return { ok: true, id: e.id, result: { stored: true, task_done: t?.id ?? null, ...(estimate ? { estimate } : {}), ...(wake ? { wake } : {}) } };
         }
-        return { ok: true, id: e.id, result: { stored: true, ...(estimate ? { estimate } : {}) } };
+        return { ok: true, id: e.id, result: { stored: true, ...(estimate ? { estimate } : {}), ...(wake ? { wake } : {}) } };
       }
       case 'open_team': {
         // Phase 1: a team opened by a worker is a task team = a task in the scheduler queue (B.16). The
@@ -517,6 +519,28 @@ export class Ingest {
       if (long) { say('estimate-long', long); out.warning = long; }
     }
     return Object.keys(out).length ? out : undefined;
+  }
+
+  /**
+   * `wake_at` + `wake_reason` of a status (wakes.ts): hq wakes the worker then, whatever happened to its session meanwhile.
+   * `wake_cancel` drops the ones it set. Like the estimate, a bad one does not reject the op: hq answers in the mailbox.
+   */
+  private wake(e: WalEntry, a: Record<string, unknown>): Record<string, unknown> | undefined {
+    const { wakes, mailbox, store } = this.hq;
+    const say = (suffix: string, body: string) => mailbox.tell({ msg_id: `${e.id}-${suffix}`, from: 'hq', to: e.identity, kind: 'system', priority: 'next', ref: e.id, body });
+    const out: Record<string, unknown> = {};
+    if (a.wake_cancel === true) out.cancelled = wakes.cancel(e.identity);
+    if (a.wake_at == null || a.wake_at === '') return Object.keys(out).length ? out : undefined;
+    const tz = this.hq.etaTimeZone();
+    const at = parseWhen(a.wake_at, store.now(), tz);
+    const reason = s(a.wake_reason)?.split('\n').map((x) => x.trim()).find(Boolean) ?? s(a.note)?.split('\n').map((x) => x.trim()).find(Boolean);
+    if (at == null || !reason) {
+      const he = at == null ? '`wake_at` צריך להיות שעה עתידית בשבועיים הקרובים (HH:MM, או תאריך ושעה מלאים).' : 'חסר `wake_reason`: למה להעיר, בשורה אחת.';
+      say('wake-rejected', `ההשכמה לא נקבעה: ${he}`);
+      return { ...out, error: he };
+    }
+    const w = wakes.set(e.identity, at, reason, e.id);
+    return { ...out, id: w.id, at: w.at, local: `${hhmm(w.at, tz)} (${tz})`, task: w.task };
   }
 
   /**

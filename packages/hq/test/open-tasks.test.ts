@@ -44,7 +44,7 @@ test('#128: queued tasks are on the board with their opener, place in line and w
     assert.deepEqual(open.map((t) => t.id), [a.id, b.id, c.id, d.id], 'running, the queue in its order, the blocked; done is gone');
     const [ra, rb, rc, rd] = open;
     assert.deepEqual({ ...ra, since: undefined }, { id: a.id, ref: null, project: 'agent-company', title: 'שגיאת המפתח בקבלות', opened_by: 'yoav',
-      worker: `agent-company-t${a.id}`, state: 'running', position: null, reason: null, since: undefined });
+      worker: `agent-company-t${a.id}`, state: 'running', position: null, reason: null, since: undefined, wake_at: null });
     assert.equal(ra.since, hq.scheduler.task(a.id)!.started_at);
     // Slots follow the free memory, so a full slot is a memory wait.
     assert.deepEqual([rb.state, rb.position, rb.reason, rb.worker, rb.title, rb.opened_by], ['queued', 1, 'מחכה לזיכרון', null, 'דבר שני', 'yoav']);

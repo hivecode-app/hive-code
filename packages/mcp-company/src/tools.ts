@@ -118,7 +118,9 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       + 'Without summary ' + he + ' sees only the task title. '
       + 'If something still waits on ' + him + ' (a deploy after approval, or something ' + he + ' must check ' + himself + '), add awaiting and awaiting_note; check or verify reach ' + him + ' as a message in the chat with "Works" and "Doesn\'t work". '
       + 'The task closes when the turn ends, and only if you answered every message ' + O + ' sent you. Otherwise hq tells you "' + O + ' is waiting for an answer on…" and it stays open. '
-      + 'A time estimate ("ready in 40 minutes") goes in the eta_min or eta_at, eta_kind and eta_what fields; after done or eta_done it closes with the real time.', {
+      + 'A time estimate ("ready in 40 minutes") goes in the eta_min or eta_at, eta_kind and eta_what fields; after done or eta_done it closes with the real time. '
+      + 'A time you committed to ("run the tests at 06:00", "check the CI in 20 minutes") goes in wake_at and wake_reason: hq keeps it and wakes you then, also after you rested or your shift rotated. '
+      + 'A timer inside the session (CronCreate, ScheduleWakeup, Monitor, a loop in the background) dies when the session rests.', {
       state: s('State, e.g. working | blocked | idle | done. On the second server: needs-local when the task needs an emulator, the browser or the main server itself, and it moves there'),
       note: s('Short note'),
       task: s('A task assigned to you that you work on in this session, e.g. "1672": hq binds it to this session (running) and does not open another one for it. '
@@ -126,6 +128,9 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       summary: s('With done: one line in ' + his + ' words on what changed for ' + him + ', no PR or task numbers.' + WORDS + 'e.g. "Photos in the chat upload from the phone too"'),
       ...awaitingArgs,
       ...etaArgs,
+      wake_at: s('When hq wakes you: HH:MM (the next one, in the time zone eta_at is read in), or a date and time. Up to two weeks ahead'),
+      wake_reason: s('With wake_at: why, one line, e.g. "להריץ את הבדיקות על המכשיר"'),
+      wake_cancel: { type: 'boolean', description: 'true cancels the wakes you set' },
     }, ['state']),
     tool('open_team', 'Open a task team: it is queued, a fresh worker starts in a free slot and reports back to you when done. With assignee the task goes to the standing worker whose domain it is: '
       + 'its own worktree and a fresh session, and if that worker is in the middle of another task it waits in their queue. If hq rejects it (e.g. a dormant project or an invalid assignee), the rejection and the reason come back as an error. '
@@ -281,7 +286,7 @@ const PERSON_TEXT: Partial<Record<ToolDef['name'], string[]>> = {
 };
 const PERSON_TITLE: Partial<Record<ToolDef['name'], string[]>> = {
   show: ['title'], open_team: ['name'], open_ticket: ['title'], ask: ['headline'], request_go: ['headline'],
-  tell: ['eta_what'], status: ['awaiting_note', 'eta_what'], close_team: ['awaiting_note'],
+  tell: ['eta_what'], status: ['awaiting_note', 'eta_what', 'wake_reason'], close_team: ['awaiting_note'],
 };
 /** compose_home: every text a block shows him (headline, note, caption, since items) is in his language too. */
 const BLOCK_TEXT = ['text', 'note', 'caption'];

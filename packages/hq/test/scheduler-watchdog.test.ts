@@ -492,10 +492,10 @@ test('#175: a rested task is not shown as running, and hq wakes it after restWak
     const head = hq.home.defaultRecipe().blocks.find((b) => b.type === 'headline') as { text: string };
     assert.doesNotMatch(head.text, /משימה אחת בעבודה/, 'the home headline does not count it as running');
 
-    assert.deepEqual(hq.scheduler.wakeResting(), [], 'not before restWakeMs');
+    assert.deepEqual(hq.wakes.sweep().fired, [], 'not before restWakeMs');
     clock.advance(hq.cfg.timers.restWakeMs);
-    assert.deepEqual(hq.scheduler.wakeResting(), [t.id]);
-    assert.deepEqual(hq.scheduler.wakeResting(), [], 'once per rest');
+    assert.equal(hq.wakes.sweep().fired.length, 1);
+    assert.deepEqual(hq.wakes.sweep().fired, [], 'once per rest');
     await until(() => hq.scheduler.task(t.id)!.state === 'running', 3000, 'woken by hq');
     assert.equal(launcher.launches.at(-1)!.resume, true);
     const wake = hq.store.db.prepare(`SELECT body, from_identity FROM messages WHERE id LIKE ?`).get(`task-${t.id}-rest-wake-%`) as { body: string; from_identity: string };

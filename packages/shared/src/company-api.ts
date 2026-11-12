@@ -100,6 +100,10 @@ export interface SpoolLine {
   payload: unknown;        // the hook's stdin JSON (or {raw} if unparseable)
 }
 
+/** Spool event of a CronCreate or ScheduleWakeup the hook turned into a wake in hq (hooks wake.ts → hq wakes.ts). Payload: WakeHookPayload. */
+export const WAKE_HOOK_EVENT = 'PreToolUse.wake';
+export interface WakeHookPayload { at: number; reason: string; tool: string; tool_use_id: string | null; input: unknown }
+
 /** Environment every shift child (hooks, mcp-company) receives. */
 export const ENV = {
   identity: 'COMPANY_IDENTITY',
