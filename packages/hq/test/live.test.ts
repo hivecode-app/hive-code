@@ -11,6 +11,7 @@ type History = Record<string, string | null>;
 
 function fakeGit(repos: Record<string, { history: History; prs: Record<string, { sha: string | null; files: string[] }> }>) {
   const calls = { pr: 0, contains: 0 };
+  const asked: string[][] = [];
   const git: LiveGit = {
     async pr(repo, n) {
       calls.pr++;
@@ -18,14 +19,15 @@ function fakeGit(repos: Record<string, { history: History; prs: Record<string, {
       if (!p) throw new Error(`no PR ${repo}#${n}`);
       return p.sha ? { merged: true, sha: p.sha, files: p.files } : { merged: false, sha: null, files: [] };
     },
-    async contains(repo, ancestor, tip) {
+    async contains(repo, ancestor, tip, files) {
       calls.contains++;
+      asked.push(files);
       const h = repos[repo]!.history;
       for (let c: string | null | undefined = tip; c; c = h[c]) if (c === ancestor) return true;
       return false;
     },
   };
-  return { git, calls };
+  return { git, calls, asked };
 }
 
 function setup(parts: Record<string, LivePart[]>, out: Record<string, string | Error>, repos: Parameters<typeof fakeGit>[0], defaults: Record<string, string> = {}) {
@@ -34,7 +36,7 @@ function setup(parts: Record<string, LivePart[]>, out: Record<string, string | E
   const awaiting = new AwaitingBoard(store);
   awaiting.defaultRepoOf = (p) => defaults[p] ?? null;
   awaiting.repoOf = (p) => defaults[p] ?? null; // a project with one checkout: its worktree tells the repo
-  const { git, calls } = fakeGit(repos);
+  const { git, calls, asked } = fakeGit(repos);
   const ran: string[] = [];
   const live = new LiveWatch(store, awaiting, (p) => parts[p] ?? [], {
     git, run: async (cmd) => { ran.push(cmd); const o = out[cmd]; if (o instanceof Error) throw o; return o ?? ''; },
@@ -44,7 +46,7 @@ function setup(parts: Record<string, LivePart[]>, out: Record<string, string | E
     awaiting.mark(id, { awaiting: a.awaiting ?? 'deploy', pr: a.pr }, 'w');
     return id;
   };
-  return { store, awaiting, live, task, calls, ran, advance: (ms: number) => { t += ms; } };
+  return { store, awaiting, live, task, calls, asked, ran, advance: (ms: number) => { t += ms; } };
 }
 
 const part = (p: Partial<LivePart> & { part: string; repo: string }): LivePart => ({ paths: null, sha: `sha-of ${p.part}`, ...p });
@@ -272,16 +274,81 @@ test('a hotfix branch carries a PR as a cherry-pick: contained by patch-id, and 
   const api: CompareApi = {
     async compare(_repo, base, head) {
       if (head === 'p416') return { status: base === 'base' ? 'ahead' : 'identical', ahead: [] };
-      return { status: 'diverged', ahead: ['pick416', 'own'] };
+      return { status: 'diverged', ahead: [{ sha: 'pick416', message: 'fix x (#416)' }, { sha: 'own', message: 'hotfix line' }] };
     },
     async patchId(_repo, sha) { asked.push(sha); return patch[sha] ?? null; },
+    async files() { return []; },
   };
-  assert.equal(await containsOrPicked(api, 'o/f', 'p416', 'own'), true, '#416 was picked');
-  assert.equal(await containsOrPicked(api, 'o/f', 'p412', 'own'), false, '#412 was not');
-  assert.equal(await containsOrPicked(api, 'o/f', 'empty', 'own'), false, 'an empty change matches nothing');
-  assert.equal(await containsOrPicked(api, 'o/f', 'base', 'p416'), true, 'history still decides first');
-  assert.equal(await containsOrPicked(api, 'o/f', 'p416', 'p416'), true);
+  assert.equal(await containsOrPicked(api, 'o/f', 'p416', 'own', ['a.go']), true, '#416 was picked');
+  assert.equal(await containsOrPicked(api, 'o/f', 'p412', 'own', ['a.go']), false, '#412 was not');
+  assert.equal(await containsOrPicked(api, 'o/f', 'empty', 'own', ['a.go']), false, 'an empty change matches nothing');
+  assert.equal(await containsOrPicked(api, 'o/f', 'base', 'p416', ['a.go']), true, 'history still decides first');
+  assert.equal(await containsOrPicked(api, 'o/f', 'p416', 'p416', ['a.go']), true);
   assert.deepEqual(asked.filter((c) => c === 'base'), [], 'an ancestor needs no patch-id');
+});
+
+test('a copy whose change differs is contained when its messages name the merge commit and carry all its files', async () => {
+  // Task 2038. lumo-tinode: #434 squashed as eb4e9531…, the hotfix line carries it re-split (another patch-id), and
+  // prod-manifests' promote-prod lands only deploy/ of a PR. Neither copy's patch-id is the PR's.
+  const pr434 = 'eb4e9531a6c1f0d2b3e4f5a6b7c8d9e0f1a2b3c4';
+  const pr5024 = '5f3c2a1b0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b';
+  const pr5013 = '13c0ffee13c0ffee13c0ffee13c0ffee13c0ffee';
+  const pr4861 = '2f954161e70a1111111111111111111111111111';
+  const pr77 = '77aa77aa77aa77aa77aa77aa77aa77aa77aa77aa';
+  const ahead: Record<string, { sha: string; message: string }[]> = {
+    tinode: [{ sha: '1053d5a8', message: 'push/fcm: ring now (lumo-app task-2027)\n\nSame content as #434 (eb4e9531), split for image provenance.\n\n(cherry picked from commit adc29fa501e62599a137e1fbf99bc18037e97c70)' }],
+    manifests: [
+      { sha: 'h1', message: `prod hotfix: deploy/ of ${pr5024.slice(0, 7)} (#5024)` },
+      { sha: 'h2', message: `chore: bump\n\n(cherry picked from commit ${pr5013})` },
+      // lumo's 8d271b91: one file of #4861, which changed two.
+      { sha: 'h3', message: `prod hotfix: deploy/k8s/cluster/traefik-config.yaml of ${pr4861.slice(0, 12)} (#4861)` },
+    ],
+    split: [{ sha: 'p1', message: `part 1 of ${pr4861.slice(0, 8)}` }, { sha: 'p2', message: `part 2 of ${pr4861.slice(0, 8)}` }],
+    reverted: [{ sha: 'r1', message: `Revert "prod hotfix: deploy/ of ${pr77.slice(0, 8)} (#77)"\n\nThis reverts commit 9999999.` }],
+    reverts: [{ sha: 'r2', message: `undo it\n\nThis reverts commit ${pr77}.` }],
+    short: [{ sha: 's1', message: `prod hotfix: deploy/ of ${pr77.slice(0, 6)} (#77)` }],
+    glued: [{ sha: 'g1', message: `see x${pr77.slice(0, 8)} and ${pr77.slice(0, 8)}g` }],
+    number: [{ sha: 'n1', message: 'prod hotfix: the same as (#77)' }],
+    upper: [{ sha: 'u1', message: `prod hotfix: deploy/ of ${pr77.slice(0, 9).toUpperCase()} (#77)` }],
+    both: [{ sha: 'b1', message: `prod hotfix: deploy/ of ${pr77.slice(0, 7)} (#77)` }, { sha: 'b2', message: `Revert "x"\n\nThis reverts commit ${pr77}.` }],
+  };
+  const changed: Record<string, string[]> = {
+    '1053d5a8': ['push.go', 'ring_test.go'], h1: ['deploy/a.yaml', 'deploy/b.yaml'], h2: ['deploy/pg.yaml'], h3: ['deploy/traefik.yaml'],
+    p1: ['deploy/traefik.yaml'], p2: ['deploy/rules.yml'], r1: ['deploy/x.yaml'], r2: ['deploy/x.yaml'], s1: ['deploy/x.yaml'],
+    g1: ['deploy/x.yaml'], n1: ['deploy/x.yaml'], u1: ['deploy/x.yaml'], b1: ['deploy/x.yaml'], b2: ['deploy/x.yaml'],
+  };
+  const asked: string[] = [];
+  const api: CompareApi = {
+    async compare(_repo, _base, head) { return { status: 'diverged', ahead: ahead[head] }; },
+    async patchId(_repo, sha) { asked.push(sha); return `id-${sha}`; },
+    async files(_repo, sha) { return changed[sha] ?? []; },
+  };
+  const x = ['deploy/x.yaml'];
+  assert.equal(await containsOrPicked(api, 'o/f', pr434, 'tinode', ['push.go']), true, 'an 8-char prefix in the message');
+  assert.equal(await containsOrPicked(api, 'o/f', pr5024, 'manifests', ['deploy/a.yaml', 'deploy/b.yaml']), true, 'a 7-char prefix: promote-prod pick');
+  assert.equal(await containsOrPicked(api, 'o/f', pr5013, 'manifests', ['deploy/pg.yaml']), true, 'the full sha in a cherry-pick trailer');
+  assert.equal(await containsOrPicked(api, 'o/f', pr4861, 'manifests', ['deploy/traefik.yaml', 'deploy/rules.yml']), false, 'a copy of one of its files is not the PR');
+  assert.equal(await containsOrPicked(api, 'o/f', pr4861, 'manifests', ['deploy/traefik.yaml']), true, 'when that file is all the part runs of it, it is');
+  assert.equal(await containsOrPicked(api, 'o/f', pr4861, 'split', ['deploy/traefik.yaml', 'deploy/rules.yml']), true, 'two naming commits carry its files between them');
+  assert.equal(await containsOrPicked(api, 'o/f', pr77, 'manifests', x), false, 'a PR no commit names');
+  assert.equal(await containsOrPicked(api, 'o/f', pr77, 'reverted', x), false, 'a Revert title naming it is no copy');
+  assert.equal(await containsOrPicked(api, 'o/f', pr77, 'reverts', x), false, '"This reverts commit <sha>" is no copy');
+  assert.equal(await containsOrPicked(api, 'o/f', pr77, 'short', x), false, 'a 6-char prefix is too short');
+  assert.equal(await containsOrPicked(api, 'o/f', pr77, 'glued', x), false, 'a prefix inside a longer word is not the sha');
+  assert.equal(await containsOrPicked(api, 'o/f', pr77, 'number', x), false, 'the PR number alone is not a sign');
+  assert.equal(await containsOrPicked(api, 'o/f', pr77, 'both', x), true, 'a later revert does not undo a copy');
+  assert.equal(await containsOrPicked(api, 'o/f', pr77, 'upper', x), true, 'a sha in capitals is the same sha');
+  assert.equal(await containsOrPicked(api, 'o/f', pr77, 'upper', []), false, 'no files to carry: the message alone is not enough');
+  assert.ok(!asked.includes('1053d5a8'), 'a commit naming the PR needs no patch-id');
+});
+
+test('contains is asked with the PR\'s files that part runs, per part', async () => {
+  const s = setup({ app: [part({ part: 'api', repo: 'o/app', paths: ['api/', '!api/release.json'] }), part({ part: 'web', repo: 'o/app', paths: ['web/'] })] },
+    { 'sha-of api': 'abc0002\n', 'sha-of web': 'abc0002\n' },
+    { 'o/app': { history: { abc0002: 'abc0001', abc0001: null }, prs: { '5': { sha: 'abc0001', files: ['api/a.go', 'api/release.json', 'web/i.html', 'docs/x.md'] } } } }, { app: 'o/app' });
+  s.task('app', { pr: '5' });
+  await s.live.tick();
+  assert.deepEqual(s.asked, [['api/a.go'], ['web/i.html']]);
 });
 
 test('each: a PR is live when its merge commit is one the command printed, not by ancestry of the newest', async () => {

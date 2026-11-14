@@ -2,8 +2,9 @@
 // each part of the project that runs in production and a command that prints the commit(s) it runs (LivePart). hq
 // reads them every LIVE_EVERY_MS (30 minutes: a round of ssh and GitHub calls takes minutes), keeps the answer in live_parts, and clears `deploy` on every task whose merged PR is
 // in every part it needs: the PR's merge commit is an ancestor of each commit that part runs (GitHub's compare), or a
-// commit with the same patch-id is, when production runs a hotfix branch that carries the PR as a cherry-pick. A part
-// marked `each` prints every commit production carries, and the PR's merge commit has to be one of them (LivePart).
+// commit with the same patch-id is, or commits whose messages name it and that change all its files the part runs,
+// when production runs a hotfix branch that carries the PR as a copy (containsOrPicked). A part marked `each` prints every commit production carries, and the PR's merge
+// commit has to be one of them (LivePart).
 //
 // Before this, only a deploy report naming a task or its PR cleared it (awaiting.deployed). Six of the seven projects
 // that had tasks waiting never reported (their deploys are a kubectl, a GitOps promote, a store release), and the
@@ -34,8 +35,9 @@ const CMD_TIMEOUT_MS = 90_000;
 export interface LiveGit {
   /** A PR: merged or not, its merge commit, and the files it changed. */
   pr(repo: string, n: string): Promise<{ merged: boolean; sha: string | null; files: string[] }>;
-  /** Is `ancestor` in the history of `tip` (or the same commit)? */
-  contains(repo: string, ancestor: string, tip: string): Promise<boolean>;
+  /** Is `ancestor` in the history of `tip` (or the same commit), or carried there as a copy of its change to `files`
+   * (the PR's files the part runs: containsOrPicked)? */
+  contains(repo: string, ancestor: string, tip: string, files: string[]): Promise<boolean>;
 }
 
 /** Runs a part's command; its stdout, or throws. */
@@ -93,24 +95,51 @@ export const shellRun = (companyDir: string): LiveRun => (cmd) => run('bash', ['
 
 /** The GitHub reads `contains` makes (tests replace them). */
 export interface CompareApi {
-  /** compare base...head: its status, and the non-merge commits head has past the merge base. */
-  compare(repo: string, base: string, head: string): Promise<{ status: string; ahead: string[] }>;
+  /** compare base...head: its status, and the non-merge commits head has past the merge base, with their messages. */
+  compare(repo: string, base: string, head: string): Promise<{ status: string; ahead: { sha: string; message: string }[] }>;
   /** `git patch-id --stable` of one commit's change, or null when it has none (an empty commit). */
   patchId(repo: string, sha: string): Promise<string | null>;
+  /** The files one commit changed. */
+  files(repo: string, sha: string): Promise<string[]>;
 }
 
-/** Is `ancestor` in `tip`, by history or as a cherry-pick? A production branch cut for a hotfix (lumo's prod-hotfix,
- * the fork's hotfix-*) carries a PR as a copy of its commit, never as the commit itself, so ancestry alone leaves
- * that PR waiting for ever. The copy has the same patch-id: the change without line numbers or whitespace. A pick
- * whose conflict was resolved by hand changes the change, and stays not-contained: hq can't tell it carries the PR. */
-export async function containsOrPicked(api: CompareApi, repo: string, ancestor: string, tip: string): Promise<boolean> {
+/** Is `ancestor` in `tip`, by history or as a copy? A production branch cut for a hotfix (lumo's prod-hotfix, the
+ * fork's hotfix-*) carries a PR as a copy of its commit, never as the commit itself, so ancestry alone leaves that PR
+ * waiting for ever. Two signs that commits past the merge base are such a copy:
+ * - one has the same patch-id: the change without line numbers or whitespace (a clean cherry-pick);
+ * - the ones whose message names the ancestor's sha (all of it, or a prefix of 7 or more), as `git cherry-pick -x`
+ *   writes it ("cherry picked from commit <sha>") or a person does, change between them every file in `files` (the
+ *   PR's files this part runs). Task 2038: a copy whose change differs, so its patch-id does: lumo-tinode's 1053d5a8
+ *   re-split #434 for the hotfix line ("Same content as #434 (eb4e9531)"), and promote-prod's pick mode lands only
+ *   deploy/ of a PR ("prod hotfix: deploy/ of <sha> (#N)"). The files are what keeps a partial copy out: lumo's
+ *   8d271b91 names #4861 and #4878 but took one file of each ("traefik-config.yaml of <sha>"), and their other files
+ *   are not in prod. A revert ("Revert …", "This reverts commit <sha>") names the sha too, and is no copy: it doesn't
+ *   count, and it doesn't undo another sign either (hq reads what production carries, not what it took back). A
+ *   known gap: any other mention ("follow-up to <sha>") that changes the same files counts too; the files make it rare.
+ * The PR number ("(#N)") is not a sign: a squash title carries its own number, and text may cite any other PR's. A
+ * copy that neither names the sha with all its files nor has the same change stays not-contained: hq can't tell. */
+export async function containsOrPicked(api: CompareApi, repo: string, ancestor: string, tip: string, files: string[]): Promise<boolean> {
   const { status, ahead } = await api.compare(repo, ancestor, tip);
   // "ahead" = tip has ancestor in its history; "identical" = the same commit. "diverged" = a branch of its own.
   if (status === 'ahead' || status === 'identical') return true;
   if (status !== 'diverged' || !ahead.length) return false;
+  const naming = ahead.filter((c) => namesCommit(c.message, ancestor));
+  if (naming.length && files.length) {
+    const copied = new Set<string>();
+    for (const c of naming) for (const f of await api.files(repo, c.sha)) copied.add(f);
+    if (files.every((f) => copied.has(f))) return true;
+  }
   const want = await api.patchId(repo, ancestor);
   if (!want) return false;
-  for (const c of ahead) if (await api.patchId(repo, c) === want) return true;
+  for (const c of ahead) if (await api.patchId(repo, c.sha) === want) return true;
+  return false;
+}
+
+/** Does a commit message name `sha` (a prefix of 7+ hex, as its own word), outside a revert? */
+export function namesCommit(message: string, sha: string): boolean {
+  const full = sha.toLowerCase();
+  if (/^revert\b/i.test(message.trimStart()) || /this reverts commit/i.test(message)) return false;
+  for (const m of message.matchAll(/(?<![0-9a-z])[0-9a-f]{7,40}(?![0-9a-z])/gi)) if (full.startsWith(m[0].toLowerCase())) return true;
   return false;
 }
 
@@ -120,20 +149,27 @@ const patchIdOf = (diff: string): Promise<string | null> => new Promise((resolve
   p.stdin!.end(diff);
 });
 
-/** Over `gh` (hq's own login). A commit's patch-id never changes: kept per repo and sha. */
+/** Over `gh` (hq's own login). A commit's patch-id and files never change: kept per repo and sha. */
 const ids = new Map<string, string | null>();
+const changed = new Map<string, string[]>();
 export const ghCompare: CompareApi = {
   async compare(repo, base, head) {
     // --paginate: a branch more than 250 commits past its base still lists them all (one JSON per page).
     const out = await run('gh', ['api', '--paginate', `repos/${repo}/compare/${base}...${head}?per_page=100`,
-      '--jq', '{status, ahead: [.commits[] | select((.parents | length) == 1) | .sha]}'], 60_000);
-    const pages = out.split('\n').filter(Boolean).map((l) => JSON.parse(l) as { status: string; ahead: string[] });
+      '--jq', '{status, ahead: [.commits[] | select((.parents | length) == 1) | {sha, message: .commit.message}]}'], 60_000);
+    const pages = out.split('\n').filter(Boolean).map((l) => JSON.parse(l) as { status: string; ahead: { sha: string; message: string }[] });
     return { status: pages[0]?.status ?? '', ahead: pages.flatMap((p) => p.ahead) };
   },
   async patchId(repo, sha) {
     const k = `${repo}:${sha}`;
     if (!ids.has(k)) ids.set(k, await patchIdOf(await run('gh', ['api', '-H', 'Accept: application/vnd.github.diff', `repos/${repo}/commits/${sha}`], 60_000)));
     return ids.get(k)!;
+  },
+  async files(repo, sha) {
+    // --paginate: a commit lists 300 files a page.
+    const k = `${repo}:${sha}`;
+    if (!changed.has(k)) changed.set(k, (await run('gh', ['api', '--paginate', `repos/${repo}/commits/${sha}`, '--jq', '.files[].filename'], 60_000)).split('\n').filter(Boolean));
+    return changed.get(k)!;
   },
 };
 
@@ -145,7 +181,7 @@ export const ghLiveGit: LiveGit = {
     const files = (await run('gh', ['api', '--paginate', `repos/${repo}/pulls/${n}/files?per_page=100`, '--jq', '.[].filename'], 60_000)).split('\n').filter(Boolean);
     return { merged: true, sha: head.sha, files };
   },
-  contains: (repo, ancestor, tip) => containsOrPicked(ghCompare, repo, ancestor, tip),
+  contains: (repo, ancestor, tip, files) => containsOrPicked(ghCompare, repo, ancestor, tip, files),
 };
 
 export class LiveWatch {
@@ -269,10 +305,12 @@ export class LiveWatch {
     const behind: string[] = [];
     for (const p of need) {
       if (p.each) { if (!live.get(p.part)!.includes(pr.sha.toLowerCase())) behind.push(p.part); continue; }
+      const files = pr.files.filter((f) => partFile(p, f) === 'take');
       for (const tip of live.get(p.part)!) {
-        const k = `${repo}:${pr.sha}:${tip}`;
+        // The part is in the key: a copy is judged by the PR's files that part runs.
+        const k = `${repo}:${pr.sha}:${tip}:${p.part}`;
         let yes = this.contained.get(k);
-        if (yes === undefined) { yes = await this.git.contains(repo, pr.sha, tip); this.contained.set(k, yes); }
+        if (yes === undefined) { yes = await this.git.contains(repo, pr.sha, tip, files); this.contained.set(k, yes); }
         if (!yes) { behind.push(p.part); break; }
       }
     }
