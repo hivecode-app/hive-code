@@ -1,6 +1,6 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, utimesSync, existsSync, symlinkSync, readFileSync, rmSync, openSync, closeSync, chmodSync } from 'node:fs';
+import { linkSync, mkdtempSync, mkdirSync, writeFileSync, utimesSync, existsSync, symlinkSync, readFileSync, rmSync, openSync, closeSync, chmodSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -360,4 +360,68 @@ test('clean: פריט של root של משימה סגורה: נמחק דרך sudo
   assert.equal(existsSync(join(tmp, 't1477-gocache')), true, 'לא ידוע מי מחזיק: לא מוחקים כ-root');
   assert.match(note(r), /לא נמחקו: t1477-gocache \(של root, אין \/proc/);
   assert.doesNotMatch(readFileSync(join(bin, 'calls'), 'utf8'), /^rm /m);
+});
+
+test('Go build cache: entry שלא השתמשו בו 24 שעות נמחק, חדש וקובץ זר נשארים, והשחרור נספר', async () => {
+  const home = mkdtemp(join(tmpdir(), 'dch-'));
+  const cache = join(home, 'gocache');
+  const old = new Date(Date.now() - 2 * 86400_000);
+  const h = (c) => c.repeat(64);
+  mkdirSync(join(cache, 'ab'), { recursive: true }); mkdirSync(join(cache, 'cd'));
+  for (const f of [`ab/${h('a')}-d`, `ab/${h('b')}-a`, 'ab/notes.txt', 'trim.txt']) { writeFileSync(join(cache, f), 'x'.repeat(8192)); utimesSync(join(cache, f), old, old); }
+  writeFileSync(join(cache, 'cd', `${h('c')}-d`), 'x'.repeat(8192)); // used just now
+  symlinkSync(join(cache, 'trim.txt'), join(cache, 'cd', `${h('d')}-a`));
+  const bin = join(home, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'go'), `#!/bin/sh\necho "${cache}"\n`, { mode: 0o755 });
+  const opts = { tmp: mkdtemp(join(tmpdir(), 'dc-')), home, stateDir: join(home, 's'), closedTasks: [], tmpOnly: true, proc: null, goBin: join(bin, 'go') };
+  const dry = (await clean({ ...opts, dryRun: true })).steps.find((s) => s.name === 'Go build cache');
+  assert.match(dry.note, /^2 קבצים .*היו משחררים/);
+  assert.equal(existsSync(join(cache, 'ab', `${h('a')}-d`)), true);
+  const step = (await clean(opts)).steps.find((s) => s.name === 'Go build cache');
+  assert.equal(existsSync(join(cache, 'ab', `${h('a')}-d`)), false);
+  assert.equal(existsSync(join(cache, 'ab', `${h('b')}-a`)), false);
+  assert.equal(existsSync(join(cache, 'cd', `${h('c')}-d`)), true, 'השתמשו בו עכשיו');
+  assert.equal(existsSync(join(cache, 'ab', 'notes.txt')), true, 'לא entry של Go');
+  assert.equal(existsSync(join(cache, 'trim.txt')), true);
+  assert.ok(existsSync(join(cache, 'cd', `${h('d')}-a`)), 'סימלינק');
+  assert.ok(step.freed >= 2 * 8192, `${step.freed}`);
+  assert.match(step.note, /^2 קבצים/);
+});
+
+test('Go build cache: בלי go נלקח ~/.cache/go-build; GOCACHE=off ותיקייה שאינה cache לא נוגעים', async () => {
+  const home = mkdtemp(join(tmpdir(), 'dch-'));
+  const base = { tmp: mkdtemp(join(tmpdir(), 'dc-')), home, stateDir: join(home, 's'), closedTasks: [], tmpOnly: true, proc: null };
+  const old = new Date(Date.now() - 2 * 86400_000);
+  const entry = join(home, '.cache', 'go-build', '0f', `${'e'.repeat(64)}-a`);
+  mkdirSync(join(home, '.cache', 'go-build', '0f'), { recursive: true }); writeFileSync(entry, 'x'); utimesSync(entry, old, old);
+  const prev = process.env.XDG_CACHE_HOME; delete process.env.XDG_CACHE_HOME;
+  try { await clean({ ...base, goBin: join(home, 'no-go') }); } finally { if (prev !== undefined) process.env.XDG_CACHE_HOME = prev; }
+  assert.equal(existsSync(entry), false);
+  const bin = join(home, 'bin'); mkdirSync(bin);
+  writeFileSync(join(bin, 'off'), '#!/bin/sh\necho off\n', { mode: 0o755 });
+  assert.match((await clean({ ...base, goBin: join(bin, 'off') })).steps.find((s) => s.name === 'Go build cache').note, /GOCACHE off/);
+  writeFileSync(join(bin, 'broken'), '#!/bin/sh\necho boom >&2\nexit 1\n', { mode: 0o755 });
+  assert.match((await clean({ ...base, goBin: join(bin, 'broken') })).steps.find((s) => s.name === 'Go build cache').note, /go env GOCACHE נכשל: boom/);
+  const other = join(home, 'other'); mkdirSync(join(other, 'src'), { recursive: true });
+  writeFileSync(join(bin, 'go'), `#!/bin/sh\necho "${other}"\n`, { mode: 0o755 });
+  assert.match((await clean({ ...base, goBin: join(bin, 'go') })).steps.find((s) => s.name === 'Go build cache').note, /לא נראה כמו cache של Go/);
+});
+
+test('Go build cache: קובץ של משתמש אחר נשאר; קובץ עם עוד link נמחק ולא נספר', async () => {
+  const home = mkdtemp(join(tmpdir(), 'dch-'));
+  const cache = join(home, 'gocache');
+  const old = new Date(Date.now() - 2 * 86400_000);
+  mkdirSync(join(cache, '1a'), { recursive: true });
+  const f = join(cache, '1a', `${'1'.repeat(64)}-d`);
+  writeFileSync(f, 'x'.repeat(8192)); utimesSync(f, old, old);
+  linkSync(f, join(home, 'keep'));
+  const bin = join(home, 'bin'); mkdirSync(bin);
+  writeFileSync(join(bin, 'go'), `#!/bin/sh\necho "${cache}"\n`, { mode: 0o755 });
+  const base = { tmp: mkdtemp(join(tmpdir(), 'dc-')), home, stateDir: join(home, 's'), closedTasks: [], tmpOnly: true, proc: null, goBin: join(bin, 'go') };
+  await clean({ ...base, uid: process.getuid() + 1 });
+  assert.equal(existsSync(f), true, 'לא שלנו');
+  const step = (await clean(base)).steps.find((s) => s.name === 'Go build cache');
+  assert.equal(existsSync(f), false);
+  assert.equal(step.freed, 0, 'עוד link מחזיק את הבלוקים');
 });

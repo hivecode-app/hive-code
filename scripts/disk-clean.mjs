@@ -7,6 +7,7 @@
 //   node scripts/disk-clean.mjs [--dry-run] [--json] [--closed-tasks 3,7,12]
 //
 // It prunes docker build cache (6h) and unused images (24h), cuts to 0 a running container's log over 1GB, verifies the npm cache, trims the user journal to 300MB,
+// removes entries of the user's Go build cache unused for 24 hours,
 // and removes /tmp entries of tasks (a task id in the name, directories and files, never a symlink) that closed more than 24 hours ago (2 above 85%), plus audit-*
 // directories nobody touched for 24 hours. It never touches docker volumes, and never a /tmp of a task that is open.
 //
@@ -43,6 +44,14 @@
 // found anywhere in the name (TASK_NAME), a closed task's directory nothing holds goes, and what is root's or will not go
 // as ours goes through `sudo -n rm`, or is reported. Every shift of a task gets TMPDIR=/tmp/t<N> (shift-host cli.ts), so
 // what its tools put in a temp dir is the task's by name. Above PRESSED_AT the wait after close is 2 hours, not 24.
+//
+// Task 2043: on 15/11 the disk of ci-host hit 93%, 18GB of it the user's own Go build cache (~/.cache/go-build), which Go trims
+// only of entries unused for 5 days. Go touches an entry it uses (at most once an hour) and builds again one that is missing,
+// so an entry nobody used for 24 hours goes: only cache files (<hex>-a, <hex>-d) in the two-hex directories, ours, never a
+// symlink. The other caches in the home were looked at on ci-host the same day and left alone: ~/go/pkg/mod (3.7GB) is the
+// module sources, read-only and all or nothing (`go clean -modcache`); ~/.gradle (6.6GB) trims itself after 30 days;
+// ~/.cache/uv (0.5GB) holds the packages installed tools are linked to; ~/.cache/ms-playwright (0.7GB) is browsers whose
+// files are never touched while they are in use, so age says nothing about them.
 import { execFile } from 'node:child_process';
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, statfsSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -57,6 +66,7 @@ export const TMP_AGE_MS = 24 * 3600_000;
 export const PRESSED_AT = 85;
 export const TMP_AGE_PRESSED_MS = 2 * 3600_000;
 export const DOCKER_LOG_MAX = 1024 ** 3;
+export const GOCACHE_AGE_MS = 24 * 3600_000;
 
 /**
  * `/tmp` names a task leaves behind, with its id anywhere in them: t121, task-121, rev49, asaf-t1622, t1517rev,
@@ -278,6 +288,48 @@ async function capLogs(docker, sudo) {
   return { name, freed, note };
 }
 
+/**
+ * The user's Go build cache: `go env GOCACHE`, or ~/.cache/go-build without go (over ssh /usr/local/go/bin is often not
+ * on PATH). { dir } or { why } when it is off or `go env` failed.
+ */
+async function goCacheDir(goBin, home) {
+  const r = await run(goBin, ['env', 'GOCACHE'], 30_000);
+  if (r.missing) return { dir: join(process.env.XDG_CACHE_HOME || join(home, '.cache'), 'go-build') };
+  if (!r.ok) return { why: `go env GOCACHE נכשל: ${r.err}` };
+  const d = r.out.trim();
+  return d.startsWith('/') ? { dir: d } : { why: `GOCACHE ${d || 'ריק'}, אין מה לנקות` };
+}
+
+const GO_SUBDIR = /^[0-9a-f]{2}$/;
+const GO_ENTRY = /^[0-9a-f]{64}-[ad]$/;
+
+/** Removes the entries of Go's build cache `dir` nobody used since `since` (task 2043). Freed counts only what had one link. */
+function trimGoCache(dir, since, uid, dry) {
+  const name = 'Go build cache';
+  let subs;
+  try { subs = readdirSync(dir).filter((n) => GO_SUBDIR.test(n)); } catch (e) { return { name, freed: 0, note: e.code === 'ENOENT' ? `אין ${dir}` : `לא נקרא: ${e.code ?? e}` }; }
+  if (!subs.length) return { name, freed: 0, note: `${dir} לא נראה כמו cache של Go, לא נגעתי` };
+  let freed = 0;
+  let count = 0;
+  let failed = 0;
+  let firstErr = '';
+  for (const sub of subs) {
+    let names;
+    try { names = readdirSync(join(dir, sub)); } catch { continue; }
+    for (const n of names) {
+      if (!GO_ENTRY.test(n)) continue;
+      const p = join(dir, sub, n);
+      let st;
+      try { st = lstatSync(p); } catch { continue; }
+      if (!st.isFile() || st.uid !== uid || st.mtimeMs > since) continue;
+      if (!dry) { try { rmSync(p, { force: true }); } catch (e) { failed++; firstErr ||= e.code ?? String(e); continue; } }
+      if (st.nlink === 1) freed += st.blocks * 512;
+      count++;
+    }
+  }
+  return { name, freed: dry ? 0 : freed, note: `${count} קבצים ב-${dir} שלא השתמשו בהם 24 שעות${dry ? ` (היו משחררים ${human(freed)})` : ''}${failed ? `, ${failed} לא נמחקו (${firstErr})` : ''}` };
+}
+
 const used = (path) => { const s = statfsSync(path); return (s.blocks - s.bfree) * s.bsize; };
 
 /** One run. Returns { steps: [{ name, freed, note }], freed, skipped } and logs it. `opts` is for tests. */
@@ -323,6 +375,10 @@ export async function clean(opts = {}) {
   else { const r = await run('journalctl', ['--user', `--vacuum-size=${JOURNAL_SIZE}`], 120_000); const m = /freed ([\d.]+[KMGT]?)/.exec(r.out + r.err); steps.push({ name: 'journal', freed: m ? parseBytes(`${m[1]}B`) ?? 0 : 0, note: r.ok ? '' : r.err }); }
 
   const uid = opts.uid ?? process.getuid?.() ?? 0;
+  if (system || opts.goBin) {
+    const g = await goCacheDir(opts.goBin ?? 'go', home);
+    steps.push(g.dir ? trimGoCache(g.dir, now - GOCACHE_AGE_MS, uid, dry) : { name: 'Go build cache', freed: 0, note: g.why });
+  }
   const rootUid = opts.rootUid ?? 0; // tests stand in for root with a uid of their own
   const proc = opts.proc ?? '/proc';
   let why = '';
