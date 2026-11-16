@@ -37,6 +37,17 @@ test('the example company passes', () => {
   assert.equal(r.code, 0, r.out);
 });
 
+test('charter YAML that hq reads passes: a flow list over two lines, a flow mapping (lumo-bot #335)', () => {
+  const dir = copy();
+  try {
+    edit(dir, 'company/projects/engine.md', 'merge: worker-squash', 'design_review:\n  reviewer: lior\n  paths: [packages/app/lib/,\n    packages/app/test/]\n  meta: {wait_minutes: 30}\nmerge: worker-squash');
+    const r = run(dir);
+    assert.equal(r.code, 0, r.out);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
 test('a team tone from the eight passes, though "blue" is a colour word', () => {
   const dir = copy();
   try {
@@ -95,7 +106,7 @@ const cases = [
   ['worktree_dir outside the checkout', 'inside the checkout', (d) => edit(d, 'company/projects/shop.md', 'worktree_dir: .worktrees', 'worktree_dir: ../wt')],
   ['required CI without a check name', 'needs "ci_check"', (d) => edit(d, 'company/projects/engine.md', 'ci_check: engine-ci', 'ci_check: null')],
   ['unquoted ": " in a charter value (#70)', 'company/projects/shop.md:', (d) => edit(d, 'company/projects/shop.md', 'worktree_dir: .worktrees', 'worktree_dir: a: b')],
-  ['charter YAML the subset accepts but yaml rejects', 'invalid YAML', (d) => edit(d, 'company/projects/shop.md', 'worktree_dir: .worktrees', 'worktree_dir: "a" b')],
+  ['charter YAML that yaml rejects', 'invalid YAML', (d) => edit(d, 'company/projects/shop.md', 'worktree_dir: .worktrees', 'worktree_dir: "a" b')],
   ['broken YAML in org.yaml', 'company/org.yaml:', (d) => edit(d, 'company/org.yaml', 'home: srv1', 'home: srv1: x')],
   ['team tone outside the eight', 'tone "purple" is not one of', (d) => edit(d, 'company/org.yaml', '    symbol: tune\n', '    symbol: tune\n    tone: purple\n')],
   ['tone on an identity, not its team', 'colour value', (d) => edit(d, 'company/org.yaml', '    symbol: shield\n', '    symbol: shield\n    tone: blue\n')],

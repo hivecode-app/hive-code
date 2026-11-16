@@ -28,114 +28,12 @@ const err = (m) => errors.push(m);
 const warn = (m) => warnings.push(m);
 const rel = (p) => relative(root, p);
 
-// ---------------------------------------------------------------------------
-// Minimal YAML subset parser: block mappings, block sequences (of scalars or
-// mappings), flow sequences of scalars ([a, b], []), empty flow map ({}),
-// quoted and plain scalars, comments. Enough for org.yaml and frontmatter;
-// anything outside the subset is a parse error, not a silent misread.
-// ---------------------------------------------------------------------------
-export function parseYaml(src, file = '<yaml>') {
-  const lines = [];
-  src.split(/\r?\n/).forEach((raw, n) => {
-    if (/^\s*#/.test(raw) || raw.trim() === '') return;
-    if (/\t/.test(raw.match(/^\s*/)[0])) throw new Error(`${file}:${n + 1}: tab indentation`);
-    lines.push({ indent: raw.match(/^ */)[0].length, text: stripComment(raw.trim()), n: n + 1 });
-  });
-  let i = 0;
-
-  function stripComment(t) {
-    let q = null;
-    for (let k = 0; k < t.length; k++) {
-      const c = t[k];
-      if (q) { if (c === q && t[k - 1] !== '\\') q = null; continue; }
-      if (c === '"' || c === "'") { if (k === 0 || /[\s:\[,{-]/.test(t[k - 1])) q = c; continue; }
-      if (c === '#' && k > 0 && /\s/.test(t[k - 1])) return t.slice(0, k).trimEnd();
-    }
-    return t;
-  }
-
-  function scalar(v, n) {
-    if (v === '' || v === '~' || v === 'null') return null;
-    if (v === 'true') return true;
-    if (v === 'false') return false;
-    if (/^-?\d+(\.\d+)?$/.test(v)) return Number(v);
-    if (v.startsWith('"')) {
-      if (!v.endsWith('"') || v.length < 2) throw new Error(`${file}:${n}: unterminated string`);
-      return JSON.parse(v);
-    }
-    if (v.startsWith("'")) {
-      if (!v.endsWith("'") || v.length < 2) throw new Error(`${file}:${n}: unterminated string`);
-      return v.slice(1, -1).replace(/''/g, "'");
-    }
-    if (v.startsWith('[')) {
-      if (!v.endsWith(']')) throw new Error(`${file}:${n}: unterminated flow sequence`);
-      const inner = v.slice(1, -1).trim();
-      if (inner === '') return [];
-      if (/[\[\]{}]/.test(inner)) throw new Error(`${file}:${n}: nested flow collections are outside the subset`);
-      return inner.split(',').map((s) => scalar(s.trim(), n));
-    }
-    if (v === '{}') return {};
-    if (v.startsWith('{')) throw new Error(`${file}:${n}: flow mappings are outside the subset; use block style`);
-    return v;
-  }
-
-  const KEY = /^([A-Za-z0-9_\-]+):(?:\s+(.*))?$/;
-
-  function parseBlock(indent) {
-    const first = lines[i];
-    if (!first || first.indent < indent) return null;
-    return first.text === '-' || first.text.startsWith('- ') ? parseSeq(first.indent) : parseMap(first.indent);
-  }
-
-  function parseSeq(indent) {
-    const out = [];
-    while (i < lines.length && lines[i].indent === indent && (lines[i].text === '-' || lines[i].text.startsWith('- '))) {
-      const line = lines[i];
-      const rest = line.text === '-' ? '' : line.text.slice(2).trim();
-      if (rest === '') { i++; out.push(parseBlock(indent + 1)); continue; }
-      if (KEY.test(rest)) {
-        // "- key: value" starts a mapping whose keys sit at indent + 2.
-        lines[i] = { indent: indent + 2, text: rest, n: line.n };
-        out.push(parseMap(indent + 2));
-      } else {
-        i++;
-        out.push(scalar(rest, line.n));
-      }
-    }
-    if (i < lines.length && lines[i].indent > indent) throw new Error(`${file}:${lines[i].n}: unexpected indentation`);
-    return out;
-  }
-
-  function parseMap(indent) {
-    const out = {};
-    while (i < lines.length && lines[i].indent === indent) {
-      const line = lines[i];
-      if (line.text.startsWith('- ')) break;
-      const m = line.text.match(KEY);
-      if (!m) throw new Error(`${file}:${line.n}: expected "key: value", got "${line.text}"`);
-      const [, key, val = ''] = m;
-      if (Object.hasOwn(out, key)) throw new Error(`${file}:${line.n}: duplicate key "${key}"`);
-      i++;
-      if (val.trim() !== '') { out[key] = scalar(val.trim(), line.n); continue; }
-      const next = lines[i];
-      if (next && next.indent > indent) out[key] = parseBlock(next.indent);
-      else if (next && next.indent === indent && next.text.startsWith('- ')) out[key] = parseSeq(indent);
-      else out[key] = null;
-    }
-    if (i < lines.length && lines[i].indent > indent) throw new Error(`${file}:${lines[i].n}: unexpected indentation`);
-    return out;
-  }
-
-  const doc = parseBlock(0);
-  if (i < lines.length) throw new Error(`${file}:${lines[i].n}: could not parse "${lines[i].text}"`);
-  return doc;
-}
-
 // hq reads org.yaml and charters with the `yaml` package, and marks a file it cannot
-// parse invalid. Parse with it too, so the contract never passes what hq would reject.
+// parse invalid. The contract reads them with the same package and checks the value it returns, so it never passes
+// what hq would reject, nor rejects what hq reads (a flow list over two lines, lumo-bot #335).
 // firstLine: the file line where src starts (2 for frontmatter, after the opening ---).
 // A warning counts too: an unquoted `!x` is an unresolved tag, which hq reads as "" (a `!` entry in live paths that
-// vanishes in silence) while parseYaml below keeps the text.
+// vanishes in silence).
 export function strictYaml(src, file, firstLine = 1) {
   const doc = parseDocument(src);
   const e = doc.errors[0] ?? doc.warnings[0];
@@ -145,7 +43,7 @@ export function strictYaml(src, file, firstLine = 1) {
     const hint = e.code === 'TAG_RESOLVE_FAILED' ? ' (a value that starts with "!" needs quotes)' : '';
     throw new Error(`${file}:${line ? line + firstLine - 1 : '?'}: invalid YAML: ${msg}${hint}`);
   }
-  return parseYaml(src, file);
+  return doc.toJS();
 }
 
 function frontmatter(path) {
@@ -656,5 +554,5 @@ export function main() {
   console.log(`check:contract ok (${warnings.length} warning(s))`);
 }
 
-// Run only when executed directly, so tests can import parseYaml.
+// Run only when executed directly, so tests can import strictYaml.
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();
