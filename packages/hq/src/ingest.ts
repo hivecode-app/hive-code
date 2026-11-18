@@ -21,7 +21,7 @@ import {
 import type { Hq } from './hq.ts';
 import { noWorkers, readCharter } from './workspace.ts';
 import { getIdentity, isStandingWorker } from './org.ts';
-import { prNumber } from './awaiting.ts';
+import { prNumber, taskIds } from './awaiting.ts';
 import { HandoffError } from './tab/handoffs.ts';
 import { HomeError } from './home.ts';
 import { GoCloseError, isBareAck, waitingLine } from './mailbox.ts';
@@ -219,7 +219,7 @@ export class Ingest {
         const risk = s(a.risk) ? `סיכון: ${RISK_HE[String(a.risk)] ?? String(a.risk)}` : '';
         const item = inbox.add({ kind: 'go', from_identity: e.identity, title: headline.slice(0, 200), blocking: true,
           urgency: a.risk === 'high' ? 'urgent' : 'normal', ref: e.id, dedupe_key: `op:${e.id}`, headline,
-          links,
+          links, tasks: taskIds(a.tasks),
           body: [what, s(a.pr) && !links.some((l) => l.kind === 'pr') ? `שינוי בקוד: ${String(a.pr)}` : '', risk].filter(Boolean).join('\n') });
         return { ok: true, id: e.id, ref: `inbox-${item.id}` };
       }

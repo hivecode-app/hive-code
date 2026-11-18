@@ -17,7 +17,7 @@ import { createReadStream, statSync, existsSync, readFileSync, writeFileSync, mk
 import { join, resolve, sep, basename } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { Hq } from './hq.ts';
-import type { AwaitingOutcome } from './awaiting.ts';
+import { taskIds, type AwaitingOutcome } from './awaiting.ts';
 import { AuthError, type Caller } from './auth.ts';
 import { proxyDictate } from './dictate.ts';
 import { MUTE_FOR } from './conversations.ts';
@@ -203,7 +203,7 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     const key = str(b.msg_id, 'msg_id', false);
     return { item: hq.inbox.add({ kind, from_identity: from, title: str(b.title, 'title')!, body: str(b.body, 'body', false),
       urgency: oneOf(b.urgency, URGENCIES, 'urgency'), blocking: b.blocking !== false, ref: str(b.ref, 'ref', false),
-      headline: str(b.headline, 'headline', false), dedupe_key: key ? `api:${key}` : null }) };
+      headline: str(b.headline, 'headline', false), tasks: kind === 'go' ? taskIds(b.tasks) : null, dedupe_key: key ? `api:${key}` : null }) };
   });
   // Only a device (the app) is him (#208). hq's admin token is a worker or a script: it closes in the name it gives
   // in `from`, or as hq, and its words never reach the requester as his.

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeEnv } from './helpers.ts';
-import { prNumber } from '../src/awaiting.ts';
+import type { WalEntry } from '@company/shared';
+import { prNumber, taskIds } from '../src/awaiting.ts';
 
 test('prNumber: number, #n and a PR url are the same; anything else is none', () => {
   assert.equal(prNumber(12), '12');
@@ -197,6 +198,47 @@ test('task 986: a deploy is never his card; stuck 6 hours with no GO about it, i
     heard.splice(0);
     awaiting.sweep();
     assert.ok(!(heard as number[]).includes(a), 'deployed: nothing to remind');
+  } finally { await env.cleanup(); }
+});
+
+test('task 2145: a GO that bundles a release names its tasks in `tasks`; they are not stuck, a task it does not name is', async () => {
+  const env = await makeEnv({ noStart: true });
+  try {
+    await env.hq.start({ timers: false });
+    const { scheduler, awaiting, inbox } = env.hq;
+    const heard: number[] = [];
+    awaiting.onStuck = (t) => { heard.push(t.id); };
+    awaiting.openerOf = () => 'inbal';
+    const mk = (pr: string) => {
+      const t = scheduler.addTask({ title: 'x', project: 'bot' });
+      scheduler.setTaskState(t.id, 'done');
+      awaiting.mark(t.id, { awaiting: 'deploy', pr }, 'w');
+      return t.id;
+    };
+    const a = mk('645'), b = mk('646'), out = mk('647');
+    // The lead's words to him have no numbers; the only link is the release PR.
+    inbox.add({ kind: 'go', from_identity: 'inbal', title: 'להחליט אם לשחרר את גרסה 1.2.95', body: 'שיפורים בבוט', blocking: true,
+      links: [{ kind: 'pr', url: 'https://github.com/o/bot/pull/664' }], tasks: [a, b] });
+    env.clock.advance(7 * 3600_000);
+    awaiting.sweep();
+    assert.deepEqual(heard, [out], 'listed in the GO: not stuck; not listed: stuck');
+    assert.deepEqual(awaiting.waitingDeploy('bot').tasks.map((t) => t.id).sort((x, y) => x - y), [a, b, out].sort((x, y) => x - y));
+    // waitingDeploy counts a listed task that no longer waits as covered by the GO.
+    env.hq.store.db.prepare("UPDATE tasks SET awaiting = NULL WHERE id = ?").run(a);
+    assert.deepEqual(awaiting.waitingDeploy('bot').tasks.find((t) => t.id === a)?.why, 'go');
+  } finally { await env.cleanup(); }
+});
+
+test('task 2145: request_go takes `tasks` as ids or t<id>, and keeps it on the GO', async () => {
+  assert.deepEqual(taskIds([2087, '2089', 't2123', 'task-2134', 'משימה 2137', 'x', 0, 1.5, 2087]), [2087, 2089, 2123, 2134, 2137]);
+  assert.deepEqual(taskIds('2087'), []);
+  const env = await makeEnv({ noStart: true });
+  try {
+    await env.hq.start({ timers: false });
+    const r = await env.hq.ingest.op({ id: 'ac-ceo-1:op2145', v: 1, ts: '', identity: 'ac-ceo', shift: 'ac-ceo-1', sessionId: null, op: 'request_go',
+      args: { headline: 'להחליט אם לשחרר את הבוט', what: 'שיפורים', tasks: [12, 13] } } as WalEntry) as { ref?: string };
+    const row = env.hq.store.db.prepare('SELECT tasks FROM inbox WHERE id = ?').get(Number(r.ref!.slice(6))) as { tasks: string | null };
+    assert.deepEqual(JSON.parse(row.tasks!), [12, 13]);
   } finally { await env.cleanup(); }
 });
 

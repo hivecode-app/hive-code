@@ -20,6 +20,8 @@ export interface NewInboxItem {
   link?: string | null;
   headline?: string | null;
   links?: InboxLink[] | null;
+  /** A GO: the task ids it covers (awaiting.ts goAbout). */
+  tasks?: number[] | null;
   dedupe_key?: string | null;
 }
 
@@ -93,9 +95,10 @@ export class Inbox {
       const ex = this.store.db.prepare('SELECT * FROM inbox WHERE dedupe_key = ?').get(n.dedupe_key) as InboxRow | undefined;
       if (ex) return toDTO(ex);
     }
-    const r = this.store.db.prepare(`INSERT INTO inbox (kind, title, body, from_identity, urgency, blocking, ref, link, headline, links, dedupe_key, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(n.kind, n.title, n.body ?? '', n.from_identity ?? null, n.urgency ?? 'normal',
-      n.blocking ? 1 : 0, n.ref ?? null, n.link ?? null, n.headline ?? null, n.links?.length ? JSON.stringify(n.links) : null, n.dedupe_key ?? null, now);
+    const r = this.store.db.prepare(`INSERT INTO inbox (kind, title, body, from_identity, urgency, blocking, ref, link, headline, links, tasks, dedupe_key, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(n.kind, n.title, n.body ?? '', n.from_identity ?? null, n.urgency ?? 'normal',
+      n.blocking ? 1 : 0, n.ref ?? null, n.link ?? null, n.headline ?? null, n.links?.length ? JSON.stringify(n.links) : null,
+      n.tasks?.length ? JSON.stringify(n.tasks) : null, n.dedupe_key ?? null, now);
     const item = this.get(Number(r.lastInsertRowid))!;
     this.store.emit('inbox.new', item.from_identity, item);
     if (this.toManager(item)) this.route(item);

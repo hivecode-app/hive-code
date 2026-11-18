@@ -268,7 +268,7 @@ export class Hq {
     this.awaiting.onStuck = (t, to) => {
       this.mailbox.tell({ msg_id: `task-${t.id}-deploy-stuck-${t.awaiting_at}`, from: 'hq', to, kind: 'system', ref: `task-${t.id}`, priority: 'next',
         body: `משימה ${t.id} (${t.title}${t.pr ? `, PR #${t.pr}` : ''}) מוזגה ומחכה לפריסה כבר ${Math.round(DEPLOY_STUCK_MS / 3600_000)} שעות, בלי בקשת GO. `
-          + `מאחדים את כל מה שמחכה לפריסה בפרויקט לבקשת GO אחת (request_go). אם היא כבר נפרסה ו-hq לא ראה: חסר באמנה חלק ב-\`live:\` שמראה מה רץ בפרודקשן (למה היא נשארת: GET /api/deploys/live). עד שיתוקן: status עם awaiting: "none" על המשימה.` });
+          + `מאחדים את כל מה שמחכה לפריסה בפרויקט לבקשת GO אחת (request_go). בבקשת GO שמאגדת כמה משימות, ציינו אותן ב-tasks. אם היא כבר נפרסה ו-hq לא ראה: חסר באמנה חלק ב-\`live:\` שמראה מה רץ בפרודקשן (למה היא נשארת: GET /api/deploys/live). עד שיתוקן: status עם awaiting: "none" על המשימה.` });
     };
     this.estimates = new Estimates(this.store);
     this.access = new Access(this, deps.accessRunner);

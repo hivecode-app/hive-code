@@ -753,6 +753,10 @@ const MIGRATIONS: string[] = [
        CAST(strftime('%s','now') AS INTEGER) * 1000
      FROM estimates e WHERE e.closed_at IS NULL AND e.reminded_at IS NULL AND e.due_at > CAST(strftime('%s','now') AS INTEGER) * 1000
        AND MIN(MAX((e.due_at - e.created_at) * 0.2, 120000), 600000) < e.due_at - e.created_at;`,
+  // v51, task 2145: the tasks a GO covers, as the requester named them (request_go `tasks`, a JSON array of task ids).
+  // A lead's GO that bundles a release is written to him in product words, with no numbers: without this, every task
+  // in it was "stuck with no GO" after 6 hours (awaiting.ts goAbout) and woke its opener for nothing.
+  `ALTER TABLE inbox ADD COLUMN tasks TEXT;`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */

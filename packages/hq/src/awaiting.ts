@@ -75,6 +75,14 @@ export function prNumber(v: unknown): string | null {
   return m ? m[1]! : null;
 }
 
+/** request_go `tasks`: the task ids a GO covers. A number, "2087", "t2087" or "task-2087"; anything else is dropped. */
+export function taskIds(v: unknown): number[] {
+  if (!Array.isArray(v)) return [];
+  const ids = v.map((x) => typeof x === 'number' ? x : typeof x === 'string' ? Number(/^\s*(?:t|task-|משימה\s*)?(\d+)\s*$/i.exec(x)?.[1] ?? NaN) : NaN)
+    .filter((n) => Number.isInteger(n) && n > 0);
+  return [...new Set(ids)];
+}
+
 export class AwaitingBoard {
   private store: Store;
   private inbox: Inbox | null;
@@ -292,17 +300,19 @@ export class AwaitingBoard {
 
   /**
    * A GO about this task that is asked (already his card) or given (waits on the deployer). A declined one is not:
-   * the deploy is stuck again. About it = asked by the task's own worker, or naming its PR (a GO from the same
-   * project: a PR number means nothing outside its repo) or `t<id>` / `task-<id>` / "משימה <id>".
+   * the deploy is stuck again. About it = listed in its `tasks` (request_go: a lead's GO that bundles a release is
+   * written to him in product words, with no numbers, task 2145), asked by the task's own worker, or naming its PR
+   * (a GO from the same project: a PR number means nothing outside its repo) or `t<id>` / `task-<id>` / "משימה <id>".
    */
   private goAbout(t: AwaitingTask): boolean {
     const since = (this.store.db.prepare('SELECT created_at FROM tasks WHERE id = ?').get(t.id) as { created_at: number } | undefined)?.created_at ?? 0;
-    const gos = this.store.db.prepare(`SELECT g.from_identity, g.title, g.body, g.headline, i.project, i.team_kind FROM inbox g
+    const gos = this.store.db.prepare(`SELECT g.from_identity, g.title, g.body, g.headline, g.tasks, i.project, i.team_kind FROM inbox g
       LEFT JOIN identities i ON i.id = g.from_identity WHERE g.kind = 'go' AND g.state != 'dismissed' AND g.created_at >= ?`)
-      .all(since) as { from_identity: string | null; title: string; body: string; headline: string | null; project: string | null; team_kind: string | null }[];
+      .all(since) as { from_identity: string | null; title: string; body: string; headline: string | null; tasks: string | null; project: string | null; team_kind: string | null }[];
     const pr = t.pr ? new RegExp(`#${t.pr}(?!\\d)`) : null;
     const id = new RegExp(`(?:\\bt|task-|משימה )${t.id}(?!\\d)`);
     return gos.some((g) => {
+      if (listed(g.tasks, t.id)) return true;
       const text = `${g.title}\n${g.headline ?? ''}\n${g.body}`;
       if (t.identity && g.from_identity === t.identity && g.team_kind === 'task') return true;
       if (pr && t.project && g.project === t.project && pr.test(text)) return true;
@@ -355,6 +365,12 @@ export class AwaitingBoard {
     this.store.emit('deploy.recorded', null, { id, project: r.project, sha: r.sha, target: r.target ?? null, cleared });
     return { id, cleared };
   }
+}
+
+/** A GO's `tasks` column (a JSON array of ids) names [id]. */
+function listed(tasks: string | null, id: number): boolean {
+  if (!tasks) return false;
+  try { const v = JSON.parse(tasks) as unknown; return Array.isArray(v) && v.includes(id); } catch { return false; }
 }
 
 const COLS = 'id, ref, project, title, summary, identity, awaiting, awaiting_note, awaiting_at, pr, pr_repo';

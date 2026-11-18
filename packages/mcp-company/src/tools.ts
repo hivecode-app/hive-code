@@ -185,6 +185,8 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       pr: s('PR url or number. A full link becomes the "Code change" button on the decision'),
       report: s('Link to the full report (https), if any. The "Full report" button on the decision'),
       risk: oneOf(['low', 'medium', 'high'], 'Risk level'),
+      tasks: { type: 'array', items: { type: 'integer' }, description: 'The task ids this GO covers (e.g. [2087, 2089]). A GO that bundles several merged tasks into one release or deploy lists them all here: '
+        + 'the text to ' + him + ' has no numbers, and without them each task is reminded as stuck with no GO after 6 hours' },
     }, ['what']),
     tool('compose_home', 'Compose the head of ' + O + '\'s conversations screen: which blocks, in what order and with what wording. Only ' + (n.composer ? `${n.composer.name} and ${n.manager.name}` : n.manager.name) + '. '
       + 'The app draws each block from a fixed component and fills it from live data, so data is referenced by id, and the text is in the owner\'s language,' + WORDS
@@ -273,6 +275,8 @@ export function validateArgs(def: ToolDef, args: unknown): string | null {
       case 'array':
         if ((p.items as Schema | undefined)?.type === 'object') {
           if (!Array.isArray(v) || v.some((x) => typeof x !== 'object' || x === null || Array.isArray(x))) return `${k} must be an array of objects`;
+        } else if ((p.items as Schema | undefined)?.type === 'integer') {
+          if (!Array.isArray(v) || v.some((x) => !Number.isInteger(x))) return `${k} must be an array of integers`;
         } else if (!Array.isArray(v) || v.some((x) => typeof x !== 'string')) return `${k} must be an array of strings`;
         break;
     }

@@ -649,6 +649,13 @@
               "high"
             ],
             "description": "Risk level"
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "description": "The task ids this GO covers (e.g. [2087, 2089]). A GO that bundles several merged tasks into one release or deploy lists them all here: the text to him has no numbers, and without them each task is reminded as stuck with no GO after 6 hours"
           }
         },
         "required": [
