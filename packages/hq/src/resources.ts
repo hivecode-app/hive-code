@@ -169,6 +169,9 @@ export interface AttrCtx {
 
 /** Pseudo-project for what is not a project of org.yaml but is known: the owner's own Claude sessions. */
 export const OWNER_SESSIONS = 'owner-sessions';
+/** Pseudo-project for the shared browser (Chrome, its Playwright and its screen): a row of its own, not "the company" (task 2223).
+ *  Its units are named per machine in `resources.map` (`"chrome-personal.service": "browser"`). */
+export const BROWSER = 'browser';
 /** What the company runs on a machine by the unit's own name (hq's user, the browser, a deploy runner) is per machine:
  *  `resources.map` in hq.config.json. The default knows only the owner's remote sessions. */
 const DEFAULT_PATTERNS: [RegExp, string][] = [[/^claude-remote@.+\.service$/, OWNER_SESSIONS]];
@@ -385,7 +388,7 @@ export class Resources {
       const by = new Map<string, MachineView['holders'][number]>();
       for (const u of rows) {
         const key = u.project ?? '';
-        const h = by.get(key) ?? { project: u.project, name: u.project ? (u.project === OWNER_SESSIONS ? `הסשנים של ${this.hq.mailbox.names.owner.name}` : this.hq.projectName(u.project)) : 'לא מזוהה', mem_mb: 0, cpu_pct: null, count: 0, kinds: [] };
+        const h = by.get(key) ?? { project: u.project, name: u.project ? (u.project === OWNER_SESSIONS ? `הסשנים של ${this.hq.mailbox.names.owner.name}` : u.project === BROWSER ? 'הדפדפן' : this.hq.projectName(u.project)) : 'לא מזוהה', mem_mb: 0, cpu_pct: null, count: 0, kinds: [] };
         h.mem_mb = Math.round((h.mem_mb + u.mem_mb) * 10) / 10;
         if (u.cpu_pct != null) h.cpu_pct = Math.round(((h.cpu_pct ?? 0) + u.cpu_pct) * 10) / 10;
         h.count++;
@@ -442,6 +445,15 @@ export class Resources {
     return lines.length ? lines.join(' · ') : null;
   }
 
+  /** `, 6 לשוניות: 4 של עבודות, 1 של רן, 1 לא ידועה` for the browser's row; empty before hq read Chrome. */
+  private tabsNote(): string {
+    const t = this.hq.browserTabs.summary();
+    if (!t) return '';
+    const parts = [t.agent && `${t.agent} של עבודות`, t.person && `${t.person} של ${this.hq.mailbox.names.owner.name}`,
+      t.orphan && `${t.orphan} בלי בעלים`, t.unknown && `${t.unknown} לא ידועות`].filter(Boolean);
+    return `, ${t.open === 1 ? 'לשונית אחת' : `${t.open} לשוניות`}${parts.length ? `: ${parts.join(', ')}` : ''}`;
+  }
+
   /** The worker's tool: short lines per machine, who holds what by project, who waits. */
   text(): string {
     const v = this.view();
@@ -458,7 +470,8 @@ export class Resources {
       const miss = m.unmeasured.filter((p) => p !== 'memory' && p !== 'disk');
       if (miss.length) lines.push(`  לא נמדד: ${miss.join(', ')}`);
       for (const h of m.holders.slice(0, 6)) {
-        lines.push(`  ${h.project ? h.name : 'לא מזוהה'}: ${gb(h.mem_mb)}GB${h.cpu_pct != null ? `, מעבד ${h.cpu_pct}%` : ''} (${h.count} ${h.kinds.join('/')})`);
+        const tabs = h.project === BROWSER && m.name === 'local' ? this.tabsNote() : '';
+        lines.push(`  ${h.project ? h.name : 'לא מזוהה'}: ${gb(h.mem_mb)}GB${h.cpu_pct != null ? `, מעבד ${h.cpu_pct}%` : ''} (${h.count} ${h.kinds.join('/')})${tabs}`);
       }
       for (const u of m.unidentified.slice(0, 4)) lines.push(`  לא מזוהה · ${u.name} · ${gb(u.mem_mb)}GB`);
       if (m.docker_df?.length) lines.push(`  docker בדיסק: ${m.docker_df.map((d) => `${d.type} ${gb(d.size_mb)}GB`).join(', ')}`);

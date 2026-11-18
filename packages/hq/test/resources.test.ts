@@ -314,3 +314,21 @@ test('ברירת מחדל: claude-remote ומשמרת בלי משימה מזוה
 test('docker-df שלא נשאל בסבב הזה אינו "לא נמדד"', () => {
   assert.deepEqual(parseRaw(FAST_OUT, `##docker-ps\n##rc docker-ps 0\n##docker\n##rc docker 0\n`).unmeasured, []);
 });
+
+test('הדפדפן הוא שורה משלו, עם מספר הלשוניות לפי בעלים (task 2223)', async () => {
+  const tabsCdp = {
+    tabs: [{ targetId: 'A', type: 'page', url: 'about:blank' }, { targetId: 'B', type: 'page', url: 'https://x.example/' }],
+    onTargetInfo: () => {}, onTargetGone: () => {}, onConnect: () => {}, onDisconnect: () => {},
+    async send() { return {}; }, async pages() { return this.tabs; }, close() {},
+  };
+  const env = await makeEnv({ org: ORG, noStart: false, cfg: { resources: { map: { 'chrome-personal.service': 'browser' } } }, deps: { tabsCdp } });
+  const { hq } = env;
+  const out = FAST_OUT.replace('##rc cgroups 0', 'system.slice/chrome-personal.service\t2147483648\t1\n##rc cgroups 0');
+  hq.resources.machines = () => [{ name: 'local', run: async (s) => (s.includes('docker-ps') ? DOCKER_OUT : out) }];
+  await hq.resources.sample();
+  assert.ok(hq.resources.view().machines[0]!.holders.some((h) => h.project === 'browser' && h.name === 'הדפדפן' && h.mem_mb === 2048));
+  assert.match(hq.resources.text(), /  הדפדפן: 2\.0GB \(1 other\)\n/);
+  await hq.browserTabs.sweep();
+  assert.match(hq.resources.text(), /  הדפדפן: 2\.0GB \(1 other\), 2 לשוניות: 2 לא ידועות\n/);
+  await env.cleanup();
+});

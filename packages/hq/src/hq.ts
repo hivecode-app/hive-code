@@ -53,6 +53,8 @@ import { TabHandoffs } from './tab/handoffs.ts';
 import { CdpTabBrowser, type TabBrowser } from './tab/browser.ts';
 import { startTabServer, type TabServer } from './tab/server.ts';
 import { PasskeyVault } from './tab/passkeys.ts';
+import { BrowserTabs, AUTOMATION as BROWSER_TABS, type TabsCdp } from './tab/tabs.ts';
+import { Cdp } from './tab/cdp.ts';
 import { clockOf, hhmm, readTimeZone } from './timezone.ts';
 import { LoopWatch } from './loop-watch.ts';
 import { UsageFeed } from './usage.ts';
@@ -79,6 +81,8 @@ export interface HqDeps {
   issues?: IssueSource;
   accounts?: AccountDeps;
   tabBrowser?: TabBrowser;
+  /** The connection the tab keeper watches Chrome on (tab/tabs.ts); tests inject a fake. */
+  tabsCdp?: TabsCdp;
   /** git/gh runner for the rolling memory PR (memory-files.ts). */
   memoryRun?: Run;
   /** The open-*.md of a project, for stall-watch.ts (default: the company repo). */
@@ -140,6 +144,8 @@ export class Hq {
   /** Codex's weekly quota, for task workers on Codex (codex-quota.ts). */
   readonly codexQuota: CodexQuota;
   readonly tab: TabHandoffs;
+  /** Who owns each tab of the shared Chrome, and closing what nobody needs (task 2223). */
+  readonly browserTabs: BrowserTabs;
   passkeys?: PasskeyVault;
   readonly home: Home;
   /** The usage card's events, kept in memory (usage.ts, task 1505): GET /api/home never reads the log. */
@@ -205,6 +211,15 @@ export class Hq {
     this.auth.onRevoke((ids) => { for (const id of ids) this.pusher.unregisterFcm(id); });
     // The CDP connection is opened on first use, so an hq with no handoff never touches Chrome.
     this.tab = new TabHandoffs(this.store, this.inbox, this.mailbox, cfg.tab, deps.tabBrowser ?? new CdpTabBrowser(cfg.tab.cdpUrl, tabLog));
+    // Its own connection, like the passkeys': it listens to every target Chrome creates, from the first sweep on.
+    this.browserTabs = new BrowserTabs({
+      store: this.store,
+      cdp: deps.tabsCdp ?? new Cdp(cfg.tab.cdpUrl),
+      enabled: () => this.automationOn(BROWSER_TABS),
+      shiftLive: (id) => { const r = this.store.db.prepare('SELECT state FROM shifts WHERE id = ?').get(id) as { state: string } | undefined; return !r || r.state === 'starting' || r.state === 'live'; },
+      held: () => new Set((this.store.db.prepare(`SELECT target_id FROM tab_handoffs WHERE state = 'live'`).all() as { target_id: string }[]).map((r) => r.target_id)),
+      log: tabLog,
+    });
     this.ingest = new Ingest(this, deps.ticketer);
     this.usageFeed = new UsageFeed(this.store);
     this.freezeWatch = new FreezeWatch(join(cfg.stateDir, 'freeze.json'));
@@ -275,6 +290,8 @@ export class Hq {
     this.leases = new Leases(this);
     this.scheduler.heldMb = () => this.leases.heldMb(LOCAL) + this.leases.waitingMb(LOCAL);
     this.shifts.on('ended', (row) => this.leases.releaseShift(row.id));
+    // A shift that ended (and a closed task's, whose shift ends with it) leaves no tab behind: its tabs close now, not in a minute.
+    this.shifts.on('ended', () => { if (this.browserTabs.watching) this.store.bg(this.browserTabs.sweep(), 'browser-tabs'); });
     this.night.estimates = this.estimates;
     this.scheduler.onTaskDone = (id) => { this.estimates.cancelForTask(id); this.awaiting.followUpDone(id); this.store.db.prepare('UPDATE tasks SET owner_done_at = COALESCE(owner_done_at, ?) WHERE id = ? AND for_owner = 1').run(this.store.now(), id); };
     this.scheduler.onTaskFrozen = (id, by) => this.estimates.freezeForTask(id, by);
@@ -456,6 +473,8 @@ export class Hq {
       // A handoff link never outlives its 10 minutes, and never leaves a phone viewport on a tab.
       this.every(15_000, 'tab', () => this.tab.sweep());
       this.store.bg(this.tab.clearStale(), 'tab.clearStale');
+      // task 2223: the shared Chrome's tabs, by owner. Off (org.yaml) = recorded, nothing closed.
+      if (this.cfg.tab.cdpUrl) this.every(60_000, 'browser-tabs', () => this.browserTabs.sweep());
       // Passkeys the server answers itself (tab/passkeys.ts). The timer also covers a Chrome that was down at start.
       if (this.cfg.tab.passkeys) {
         this.passkeys = new PasskeyVault(join(this.cfg.stateDir, 'passkeys.json'), this.cfg.tab.cdpUrl, tabLog);
@@ -596,6 +615,12 @@ export class Hq {
     }
   }
 
+  /** An automation of org.yaml, by its id under whichever identity holds it: on only when it is written there and switched on. */
+  automationOn(id: string): boolean {
+    const r = this.store.db.prepare(`SELECT key FROM toggles WHERE key LIKE ? ORDER BY key LIMIT 1`).get(`%/${id}`) as { key: string } | undefined;
+    return !!r && this.store.toggle(r.key);
+  }
+
   /** The identity whose org.yaml automations hold `freeze-watch`; null = no such automation. */
   private freezeOwner(): string | null {
     const r = this.store.db.prepare(`SELECT key FROM toggles WHERE key LIKE ? ORDER BY key LIMIT 1`).get(`%/${FREEZE_AUTOMATION}`) as { key: string } | undefined;
@@ -603,8 +628,7 @@ export class Hq {
   }
 
   private freezeArmed(): boolean {
-    const o = this.freezeOwner();
-    return !!o && this.store.toggle(`${o}/${FREEZE_AUTOMATION}`);
+    return this.automationOn(FREEZE_AUTOMATION);
   }
 
   /** The last hq froze and was killed (freeze-watch.ts): one urgent item for him, from the automation's owner. Freezing again
@@ -640,6 +664,7 @@ export class Hq {
     await this.tabServer?.close();
     this.tab.browser.close?.();
     this.passkeys?.close();
+    this.browserTabs.close();
     await new Promise<void>((r) => (this.healthServer ? this.healthServer.close(() => r()) : r()));
     if (this.ingestServer) { this.ingestServer.closeAllConnections(); await new Promise<void>((r) => this.ingestServer!.close(() => r())); }
     // Shift-hosts are separate units and keep running across hq restarts (B.5): only drop our sockets.

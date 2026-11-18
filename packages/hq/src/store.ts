@@ -757,6 +757,19 @@ const MIGRATIONS: string[] = [
   // A lead's GO that bundles a release is written to him in product words, with no numbers: without this, every task
   // in it was "stuck with no GO" after 6 hours (awaiting.ts goAbout) and woke its opener for nothing.
   `ALTER TABLE inbox ADD COLUMN tasks TEXT;`,
+  // v52, task 2223: who owns each tab of the shared Chrome (tab/tabs.ts). A tab is closed when its owners are gone or it was
+  // left untouched, so 35 tabs of finished work no longer hold 10GB of the server (18/11/2026).
+  `CREATE TABLE IF NOT EXISTS browser_tabs (
+    target TEXT PRIMARY KEY,                 -- CDP target id
+    kind TEXT NOT NULL,                      -- agent | person | orphan | unknown
+    owners TEXT NOT NULL DEFAULT '[]',       -- JSON [{session, pid, start, identity, shift}] of the agent kind
+    url TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    touched_at INTEGER NOT NULL,
+    gone_at INTEGER,                         -- no longer in Chrome; kept a day to know a tab Chrome restored by its url
+    closed TEXT,                             -- hq closed it: owner-gone | idle | orphan | unknown
+    told INTEGER NOT NULL DEFAULT 0          -- its living owners were told (\`lost\` on their next call)
+  );`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */

@@ -8,6 +8,8 @@
 //   POST /v1/handoffs              {identity, target?, url?, what?, need?, ttl_min?} → {handoff, link, inbox_id} | 409 {busy}
 //   GET  /v1/handoffs/<id>?wait=ms  long-poll until it ends (browser_ask_user's wake-up, B.9)
 //   POST /v1/handoffs/<id>/end     {state: done|cancelled, final_url?}  (the worker's page watcher saw it done)
+//   POST /v1/browser  {op: begin|end|bye, session, pid, identity?, shift?, target?} → {ok, lost?}: the browser gateway around each
+//                     call, so every tab of the shared Chrome has an owner (tab/tabs.ts). `lost`: hq closed this session's tab
 // Served on the unix socket <state>/hq.sock (0600, no token: filesystem permissions are the auth) and
 // on the TCP API behind the token. Every op is stored first (ops table), then applied.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -697,6 +699,16 @@ export class Ingest {
     throw new IngestError(405, 'method not allowed');
   }
 
+  /** The browser gateway's report around a call (tab/tabs.ts). */
+  browser(raw: unknown): { ok: true; lost?: true } {
+    const b = (raw ?? {}) as Record<string, unknown>;
+    const op = b.op;
+    if ((op !== 'begin' && op !== 'end' && op !== 'bye') || typeof b.session !== 'string' || !Number.isInteger(b.pid)) {
+      throw new IngestError(400, 'browser: op (begin|end|bye), session and pid are required');
+    }
+    return this.hq.browserTabs.activity({ op, session: b.session, pid: b.pid as number, identity: s(b.identity) ?? null, shift: s(b.shift) ?? null, target: s(b.target) ?? null });
+  }
+
   /** Before a worker's tell is written (mcp-company): would it only bounce? {refused, reason} for the tool to return now. */
   reach(raw: unknown): { refused: boolean; reason?: string } {
     const b = (raw ?? {}) as { identity?: unknown; to?: unknown };
@@ -721,7 +733,7 @@ export class Ingest {
     if (!url) return false;
     const path = url.pathname;
     const handoff = /^\/v1\/handoffs(?:\/(h-[0-9a-f]+)(\/end)?)?$/.exec(path);
-    if (!handoff && (req.method !== 'POST' || (path !== '/v1/ops' && path !== '/v1/recall' && path !== '/v1/access' && path !== '/v1/resources' && path !== '/v1/lease' && path !== '/v1/reach'))) return false;
+    if (!handoff && (req.method !== 'POST' || (path !== '/v1/ops' && path !== '/v1/recall' && path !== '/v1/access' && path !== '/v1/resources' && path !== '/v1/lease' && path !== '/v1/reach' && path !== '/v1/browser'))) return false;
     let status = 200, out: unknown;
     try {
       if (handoff) {
@@ -732,7 +744,7 @@ export class Ingest {
       }
       else {
         const body = await readBody();
-        out = path === '/v1/ops' ? await this.receive(body) : path === '/v1/reach' ? this.reach(body) : path === '/v1/resources' ? { text: this.hq.resources.text() } : path === '/v1/access' ? await this.hq.access.request(body) : path === '/v1/lease' ? await this.hq.leases.request(body) : await this.recallWithFiles(body);
+        out = path === '/v1/ops' ? await this.receive(body) : path === '/v1/browser' ? this.browser(body) : path === '/v1/reach' ? this.reach(body) : path === '/v1/resources' ? { text: this.hq.resources.text() } : path === '/v1/access' ? await this.hq.access.request(body) : path === '/v1/lease' ? await this.hq.leases.request(body) : await this.recallWithFiles(body);
       }
     } catch (e) {
       status = e instanceof IngestError || e instanceof HandoffError || e instanceof AccessError || e instanceof LeaseError ? e.status : (e as { status?: number }).status ?? 500;
