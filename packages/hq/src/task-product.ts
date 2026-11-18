@@ -1,7 +1,7 @@
 // Phase C: task progress, worker presence and owner requests are separate facts.
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { OWNER } from '@company/shared';
+import { OWNER, reviewDecision } from '@company/shared';
 import type { Hq } from './hq.ts';
 import type { TaskRow } from './scheduler.ts';
 import { projectLead } from './org.ts';
@@ -149,10 +149,9 @@ export function reviewQuote(body: string | null | undefined): string | null {
 
 /** Parse GitHub facts. A review comment approves only the exact head it names. A green check for a
  * different head, a stale approve, an empty rollup or a failed read never becomes "passed". */
-// The decision line of a review comment, in either language: the reviewer skill writes `**Decision: …**` since the
-// instructions went English (08/11/2026), and older comments `**החלטה: …**`.
-const said = (body: string | undefined, word: 'approve' | 'changes'): boolean =>
-  !!body && (body.includes(`**החלטה: ${word}**`) || new RegExp(`\\*\\*Decision: ${word}\\*\\*`, 'i').test(body));
+// The decision line of a review comment: the first one, by the same parser as the merge hook (@company/shared,
+// review-format.ts). The hook reads the first one after the `reviewed:` of the head; a review has one decision line.
+const said = (body: string | undefined, word: 'approve' | 'changes'): boolean => reviewDecision(body) === word;
 
 export function prEvidence(j: Record<string, any>, now: number, requiredCheck: string | null): PrEvidence {
   const comments = (j.comments ?? []) as { body: string; createdAt?: string }[];

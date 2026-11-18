@@ -1,0 +1,44 @@
+// The review comment that skills/reviewer posts on a PR, read in one place: the merge hook (packages/hooks/src/merge.ts)
+// and the task view (packages/hq/src/task-product.ts). The skill writes the form below; this reads it and the forms
+// reviewers actually write next to it (task 2225: a narrow review on shop#58 had a heading in each language and
+// `**החלטה: שינויים**`, and the merge gate did not see it).
+//
+//   ## Independent review · <name>        (or `## Narrow review · <name>`; one heading line, or one per language)
+//   reviewed: <headRefOid>
+//
+//   **Decision: approve**                 (or changes; `**החלטה: …**`, and אישור / שינויים, count the same)
+
+export type ReviewDecision = 'approve' | 'changes';
+
+// A whole line only: a sentence that quotes the marker must not count. `**Decision: approve**` or `**Decision:** approve`.
+const DECISION = /^\*\*(?:החלטה|decision):(?:[ \t]*(approve|changes|אישור|שינויים)\*\*|\*\*[ \t]*(approve|changes|אישור|שינויים))[ \t]*$/im;
+const WORD: Record<string, ReviewDecision> = { approve: 'approve', changes: 'changes', 'אישור': 'approve', 'שינויים': 'changes' };
+
+/** `text` with its fenced code blocks (``` or ~~~) blanked: a template or an example pasted in one is not a marker.
+ * An unclosed fence runs to the end, as in Markdown: what follows it counts for nothing. */
+export function withoutCodeBlocks(text: string | null | undefined): string {
+  let fence: string | null = null;
+  return (text ?? '').replace(/\r/g, '').split('\n').map((line) => {
+    const f = /^[ ]{0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence) { if (f && f[0] === fence[0] && f.length >= fence.length && !line.trim().slice(f.length)) fence = null; return ''; }
+    if (f) { fence = f; return ''; }
+    return line;
+  }).join('\n');
+}
+
+/** The first decision line in `text` outside a code block, or null when it has none. */
+export function reviewDecision(text: string | null | undefined): ReviewDecision | null {
+  const m = DECISION.exec(withoutCodeBlocks(text));
+  return m ? WORD[(m[1] ?? m[2])!.toLowerCase()] ?? null : null;
+}
+
+const NARROW_HEADING = /^##(?!#)[ \t]*(?:סקירה מצומצמת(?![\u0590-\u05ff])|narrow review\b)/i;
+
+/** A narrow review in the skill's shape: the comment opens with its heading lines (`##`, one of them the narrow
+ * heading), and the line right after them is `reviewed: <sha>`. A quoted template or a mention inside text is not one. */
+export function isNarrowReview(body: string | null | undefined): boolean {
+  const lines = (body ?? '').replace(/\r/g, '').trimStart().split('\n');
+  let i = 0; let narrow = false;
+  while (i < lines.length && /^##(?!#)/.test(lines[i]!)) { if (NARROW_HEADING.test(lines[i]!)) narrow = true; i++; }
+  return narrow && /^reviewed:[ \t]*[0-9a-f]{7,40}[ \t]*$/i.test(lines[i] ?? '');
+}

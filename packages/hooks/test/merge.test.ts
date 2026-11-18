@@ -169,3 +169,54 @@ test('fixed-after-narrow counts only after a real narrow review that asked for c
   await blocked([at(`## סקירה מצומצמת · נ\nreviewed: ${OLD}\n\n**החלטה: changes**\n`), { ...fixed, body: `לא לכתוב fixed-after-narrow: ${SHA} עדיין` }], 'inside a sentence');
   assert.equal(await checkMerge('gh pr merge 5', W, gh(view([at(`## סקירה מצומצמת · נ\r\nreviewed: ${OLD}\r\n\r\n**החלטה: changes**\r\n`), { ...fixed, body: `## תיקון\n\`fixed-after-narrow: ${SHA}\`\n` }]))), null, 'CRLF and backticks');
 });
+
+// The skill's own templates (~/company/company/skills/reviewer/SKILL.md, "The output"), filled in as a reviewer fills them.
+const skillFull = (sha: string, d: string) => `## Independent review · Noa\nreviewed: ${sha}\n\n**Decision: ${d}**\n\n### Findings\n1. [medium] a.ts:3 · x\n\n### What I checked\n- npm test → ok\n`;
+const skillNarrow = (sha: string, d: string) => `## Narrow review · Noa\nreviewed: ${sha}\n\n**Decision: ${d}**\n\n### Findings\n1. [medium] a.ts:3 · x\n\n### What I checked\n- npm test → ok\n`;
+
+test("the skill's templates pass the gate as written", async () => {
+  assert.equal(await checkMerge('gh pr merge 5', W, gh(view([{ body: skillFull(SHA, 'approve'), createdAt: '1' }]))), null);
+  assert.match((await checkMerge('gh pr merge 5', W, gh(view([{ body: skillFull(SHA, 'changes'), createdAt: '1' }]))))!, /`changes`/);
+  const full = { body: skillFull(OLD, 'changes'), createdAt: '2026-01-01T09:00' };
+  assert.equal(await checkMerge('gh pr merge 5', W, gh(view([full, { body: skillNarrow(SHA, 'approve'), createdAt: '2026-01-01T10:00' }]))), null);
+  const narrow = { body: skillNarrow('c'.repeat(40), 'changes'), createdAt: '2026-01-01T10:00' };
+  const fixed = { body: `## After the narrow review\nfixed-after-narrow: ${SHA}\n`, createdAt: '2026-01-01T11:00' };
+  assert.equal(await checkMerge('gh pr merge 5', W, gh(view([full, narrow, fixed]))), null);
+});
+
+test('shop#58: a narrow review with a heading in each language and `**החלטה: שינויים**` lets fixed-after-narrow through', async () => {
+  // The comments of the PR as posted (findings cut short), 18/11/2026.
+  const full = { body: `## Independent review · Claude (סוקר בלתי תלוי, t2193)\nreviewed: ce5da26b4fcf52c496e1793fae73f2ae2fc40723\n\n**Decision: changes**\n\n### Findings\n1. [medium] \`publisher.ts:317\` · …\n`, createdAt: '2026-11-18T14:27:29Z' };
+  const narrow = { body: `## סקירה מצומצמת\n## Narrow review · Claude (סוקר בלתי תלוי, t2193)\nreviewed: 2eef467ae43403e998235195a6eda75e655909fd\n\n**החלטה: שינויים**\n\nהדיף שנסקר: \`ce5da26..2eef467\`\n\n### ממצאים\n1. [medium] …\n`, createdAt: '2026-11-18T14:40:26Z' };
+  const fixed = { body: `## אחרי הסקירה המצומצמת\n\nfixed-after-narrow: 9b99f52316802eebbf13532f6c93c35788addc7f\n\nהממצאים תוקנו ב-\`a5e472c\`.\n`, createdAt: '2026-11-18T18:02:23Z' };
+  const head = '9b99f52316802eebbf13532f6c93c35788addc7f';
+  assert.equal(await checkMerge('gh pr merge 58', W, gh(view([full, narrow, fixed], head))), null);
+  assert.equal(verdictFor({ headRefOid: '2eef467ae43403e998235195a6eda75e655909fd', comments: [full, narrow] }), 'changes', 'שינויים is changes');
+});
+
+test('the Hebrew decision words: אישור approves, שינויים asks for changes', async () => {
+  assert.equal(await checkMerge('gh pr merge 5', W, gh(view([{ body: `## סקירה בלתי תלויה · נ\nreviewed: ${SHA}\n\n**החלטה: אישור**\n`, createdAt: '1' }]))), null);
+  assert.match((await checkMerge('gh pr merge 5', W, gh(view([{ body: `reviewed: ${SHA}\n**החלטה: שינויים**`, createdAt: '1' }]))))!, /`changes`/);
+  assert.equal(await checkMerge('gh pr merge 5', W, gh(view([{ body: `reviewed: ${SHA}\n**Decision:** approve`, createdAt: '1' }]))), null, 'bold on the label');
+  assert.match((await checkMerge('gh pr merge 5', W, gh(view([{ body: `reviewed: ${SHA}\nההחלטה **החלטה: אישור** תבוא`, createdAt: '1' }]))))!, /no recorded approve/, 'inside a sentence');
+});
+
+test('two heading lines count as a narrow review only when one of them is the narrow heading and `reviewed:` follows them', async () => {
+  const full = { body: skillFull(OLD, 'changes'), createdAt: '2026-01-01T09:00' };
+  const fixed = { body: `fixed-after-narrow: ${SHA}`, createdAt: '2026-01-01T11:00' };
+  const at = (body: string) => ({ body, createdAt: '2026-01-01T10:00' });
+  const C = 'c'.repeat(40);
+  assert.equal(await checkMerge('gh pr merge 5', W, gh(view([full, at(`## Narrow review · x\n## סקירה מצומצמת · x\nreviewed: ${C}\n**Decision: changes**`), fixed]))), null);
+  assert.match((await checkMerge('gh pr merge 5', W, gh(view([full, at(`## Independent review\n## Notes\nreviewed: ${C}\n**Decision: changes**`), fixed]))))!, /no recorded approve/, 'no narrow heading');
+  assert.match((await checkMerge('gh pr merge 5', W, gh(view([full, at(`## Narrow review\n## Notes\ntext\nreviewed: ${C}\n**Decision: changes**`), fixed]))))!, /no recorded approve/, 'reviewed: not right after the headings');
+});
+
+test('a decision or a mark inside a code block counts for nothing', async () => {
+  const fence = (s: string) => `\`\`\`\n${s}\n\`\`\``;
+  assert.match((await checkMerge('gh pr merge 5', W, gh(view([{ body: `reviewed: ${SHA}\n\n${fence('**Decision: approve**')}\n`, createdAt: '1' }]))))!, /no recorded approve|`changes`/, 'decision in a fence');
+  assert.match((await checkMerge('gh pr merge 5', W, gh(view([{ body: `## x\n~~~md\nreviewed: ${SHA}\n**Decision: approve**\n~~~\n`, createdAt: '1' }]))))!, /no recorded approve/, 'the whole template in a fence');
+  assert.equal(await checkMerge('gh pr merge 5', W, gh(view([{ body: `${fence(`**Decision: changes**`)}\nreviewed: ${SHA}\n\n**Decision: approve**\n`, createdAt: '1' }]))), null, 'the real line after an example');
+  const full = { body: skillFull(OLD, 'changes'), createdAt: '2026-01-01T09:00' };
+  const narrow = { body: skillNarrow('c'.repeat(40), 'changes'), createdAt: '2026-01-01T10:00' };
+  assert.match((await checkMerge('gh pr merge 5', W, gh(view([full, narrow, { body: fence(`fixed-after-narrow: ${SHA}`), createdAt: '2026-01-01T11:00' }]))))!, /no recorded approve/, 'the mark in a fence');
+});
