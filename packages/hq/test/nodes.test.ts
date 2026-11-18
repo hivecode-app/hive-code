@@ -244,6 +244,108 @@ test('nodes: a worker there that never takes its task: the task runs here, and h
   } finally { await env.cleanup(); r.cleanup(); }
 });
 
+test('task 2218: a message that goes stale while the task\'s worktree is still being made there does not move it mid-start', async () => {
+  const r = repo();
+  const calls: string[][] = [];
+  const env = await makeEnv({ projects: { proj: charter(r.checkout) }, cfg: { nodes: [NODE] }, deps: { ssh: fakeSsh(calls) }, noStart: true });
+  try {
+    const { hq, launcher, clock } = env;
+    git(env.dir, 'init', '--quiet', '--initial-branch=main');
+    git(env.dir, 'add', 'company');
+    git(env.dir, 'commit', '--quiet', '-m', 'company');
+    hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    const ws = hq.scheduler.workspacesFor('n2') as RemoteWorkspaces;
+    ws.fetch = async () => {};
+    // The worktree there and its repo-sync took 90 seconds on 18/11 (nws 2214): held here until released.
+    let release!: () => void;
+    const held = new Promise<void>((res) => { release = res; });
+    let made = 0;
+    const create = ws.create.bind(ws);
+    ws.create = async (...a) => { const w = await create(...a); made++; await held; return w; };
+    await hq.start({ listen: false, timers: false });
+    const t = hq.scheduler.addTask({ title: 'מתחילה לאט שם', project: 'proj' });
+    await until(() => made === 1, 8000, 'its worktree made there');
+    assert.equal(hq.scheduler.task(t.id)!.machine, 'n2');
+    // Its opener's message, before the brief: stale before the start is over.
+    hq.mailbox.tell({ msg_id: 'report', from: 'eli', to: `proj-t${t.id}`, body: 'מצורף הדוח' });
+    clock.advance(61_000);
+    await hq.mailbox.sweep();
+    assert.equal(hq.scheduler.task(t.id)!.machine, 'n2', 'not moved here while its start there is under way');
+    assert.ok(!hq.store.eventsAfter(0, 5000).some((e) => e.type === 'task.node_fallback'));
+    assert.equal(hq.mailbox.get('report')!.state, 'queued', 'it waits for the start');
+
+    release();
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 8000, 'running');
+    const wt = join(r.checkout, '.worktrees', `company-t${t.id}`);
+    assert.equal(hq.scheduler.task(t.id)!.machine, 'n2');
+    assert.equal(hq.scheduler.task(t.id)!.worktree, wt);
+    assert.deepEqual(launcher.launches.map((l) => [l.machine, l.cwd]), [['n2', wt]], 'one launch, there, where its worktree is');
+    await until(() => hq.mailbox.get('report')!.state !== 'queued', 3000, 'delivered by the start');
+    assert.notEqual(hq.mailbox.get('report')!.state, 'failed');
+    assert.ok(!hq.inbox.open().some((i) => i.kind === 'delivery_failure'), 'nothing for him');
+  } finally { await env.cleanup(); r.cleanup(); }
+});
+
+test('task 2218: a task that moves while its worktree is made there does not spawn here in that path; the one made there closes', async () => {
+  const r = repo();
+  const calls: string[][] = [];
+  const env = await makeEnv({ projects: { proj: charter(r.checkout) }, cfg: { nodes: [NODE] }, deps: { ssh: fakeSsh(calls) }, noStart: true });
+  try {
+    const { hq, launcher } = env;
+    git(env.dir, 'init', '--quiet', '--initial-branch=main');
+    git(env.dir, 'add', 'company');
+    git(env.dir, 'commit', '--quiet', '-m', 'company');
+    hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    const ws = hq.scheduler.workspacesFor('n2') as RemoteWorkspaces;
+    ws.fetch = async () => {};
+    let release!: () => void;
+    const held = new Promise<void>((res) => { release = res; });
+    let made = 0;
+    const create = ws.create.bind(ws);
+    ws.create = async (...a) => { const w = await create(...a); made++; await held; return w; };
+    const closed: string[] = [];
+    const close = ws.close.bind(ws);
+    ws.close = async (path, ...rest) => { closed.push(path); return close(path, ...rest); };
+    await hq.start({ listen: false, timers: false });
+    const t = hq.scheduler.addTask({ title: 'זזה באמצע', project: 'proj' });
+    await until(() => made === 1, 8000, 'its worktree made there');
+    // Whatever moves it (as fallbackLocal did on 18/11): it is here now, unplaced, and the queue holds still.
+    hq.store.setToggle('scheduler', false);
+    hq.store.db.prepare(`UPDATE tasks SET machine = NULL, worktree = NULL WHERE id = ?`).run(t.id);
+    release();
+    const wt = join(r.checkout, '.worktrees', `company-t${t.id}`);
+    await until(() => closed.includes(wt), 5000, 'the worktree made there is closed there');
+    await until(() => !existsSync(wt), 5000, 'removed there');
+    assert.equal(launcher.launches.length, 0, 'nothing spawned in a path that is not where the task is');
+    assert.equal(hq.scheduler.task(t.id)!.worktree, null, 'the path there is not recorded on the task');
+    assert.equal(hq.scheduler.task(t.id)!.machine, null);
+    assert.ok(hq.store.eventsAfter(0, 5000).some((e) => e.type === 'task.worktree_dropped'));
+    assert.equal(hq.scheduler.task(t.id)!.state, 'queued', 'it waits for its start here');
+  } finally { await env.cleanup(); r.cleanup(); }
+});
+
+test('task 2218: a launch that fails there (after its worktree was made) still moves the task here', async () => {
+  const r = repo();
+  const calls: string[][] = [];
+  const env = await makeEnv({ projects: { proj: charter(r.checkout) }, cfg: { nodes: [NODE] }, deps: { ssh: fakeSsh(calls) }, noStart: true });
+  try {
+    const { hq, launcher } = env;
+    git(env.dir, 'init', '--quiet', '--initial-branch=main');
+    git(env.dir, 'add', 'company');
+    git(env.dir, 'commit', '--quiet', '-m', 'company');
+    hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    (hq.scheduler.workspacesFor('n2') as RemoteWorkspaces).fetch = async () => {};
+    const launch = launcher.launch.bind(launcher);
+    // systemd-run there fails (ssh, TokenDrift…); here it works.
+    launcher.launch = async (spec) => { if (spec.machine === 'n2') { launcher.launches.push(spec); throw new Error('systemd-run failed there (test)'); } return launch(spec); };
+    await hq.start({ listen: false, timers: false });
+    const t = hq.scheduler.addTask({ title: 'לא עולה שם', project: 'proj' });
+    await until(() => hq.store.eventsAfter(0, 5000).some((e) => e.type === 'task.node_fallback'), 8000, 'moved here');
+    assert.equal(hq.scheduler.task(t.id)!.machine, null);
+    assert.ok(JSON.parse(hq.scheduler.task(t.id)!.labels).includes('needs-local'));
+  } finally { await env.cleanup(); r.cleanup(); }
+});
+
 test('nodes: a worker there that finds it needs the main server (status needs-local): the task moves here with its work (task-235)', async () => {
   const r = repo();
   const calls: string[][] = [];

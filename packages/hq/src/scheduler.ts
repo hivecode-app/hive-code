@@ -149,6 +149,9 @@ const p0NotStarted = (t: Pick<TaskRow, 'priority' | 'started_at' | 'worktree'>):
 /** A task's worktree is gone and its branch too (prepareWorktree). */
 class WorktreeGone extends Error { override name = 'WorktreeGone'; }
 
+/** A task that moved to another machine while its start made its worktree (prepareWorktree): that start stops. */
+class TaskMoved extends Error { override name = 'TaskMoved'; }
+
 /**
  * What worktreeOk found (task 1730). ok · restored: brought back from its branch or preserved ref now · none: the task
  * has no worktree · missing: gone, and nothing to bring it back from · not_worktree: there, and not a linked worktree ·
@@ -525,6 +528,8 @@ export class Scheduler {
    * overlaps the new shift row briefly: never too many, and the pass after the starts settle fills what it hid.
    */
   private starting = new Map<number, string>(); // task → the machine it starts on
+  /** Starts still making (or looking at) the task's worktree, before the launch: the task does not move machines now (task 2218). */
+  private preparing = new Set<number>();
   /** A task placed on a portable node: since when that node has had no room for it (fill). */
   private noRoomSince = new Map<number, number>();
 
@@ -828,52 +833,68 @@ export class Scheduler {
     const assigned = !!t.identity && this.standing(identity);
     const taskIdentity = !t.identity || assigned || (getIdentity(this.store, identity)?.team_kind === 'task');
     let ws: { path: string; note: string } | null = null;
-    if (taskIdentity) {
-      // Placed now, before the worktree: the worktree and every shift of the task follow it (shifts.taskMachine).
-      if (!t.machine && machine !== LOCAL) {
-        this.store.db.prepare('UPDATE tasks SET machine = ? WHERE id = ? AND machine IS NULL').run(machine, t.id);
-        t = { ...t, machine };
-      }
-      try {
-        ws = await this.prepareWorktree(t);
-      } catch (e) {
-        // The node could not be reached: not a fault of the task. It goes back unplaced, and tries again (here, or
-        // on a node that answers) after the backoff.
-        if (e instanceof NodeUnreachable) {
-          if (!t.worktree) this.store.db.prepare('UPDATE tasks SET machine = NULL WHERE id = ? AND worktree IS NULL').run(t.id);
+    // Its worktree is being made (or looked at) where it was placed: it does not move to another machine now
+    // (fallbackLocal, moveLocal; task 2218). Over before the launch, so a launch that fails there still moves it here.
+    this.preparing.add(t.id);
+    try {
+      if (taskIdentity) {
+        // Placed now, before the worktree: the worktree and every shift of the task follow it (shifts.taskMachine).
+        if (!t.machine && machine !== LOCAL) {
+          this.store.db.prepare('UPDATE tasks SET machine = ? WHERE id = ? AND machine IS NULL').run(machine, t.id);
+          t = { ...t, machine };
+        }
+        try {
+          ws = await this.prepareWorktree(t);
+        } catch (e) {
+          // Moved meanwhile: its start where it is now is the queue's (fill), not this one's.
+          if (e instanceof TaskMoved) return false;
+          // The node could not be reached: not a fault of the task. It goes back unplaced, and tries again (here, or
+          // on a node that answers) after the backoff.
+          if (e instanceof NodeUnreachable) {
+            if (!t.worktree) this.store.db.prepare('UPDATE tasks SET machine = NULL WHERE id = ? AND worktree IS NULL').run(t.id);
+            throw e;
+          }
+          // The base could not be fetched (origin/<default>): the task does not start from a local branch that may be
+          // weeks behind. It waits and tries again after the backoff, unplaced (another machine may fetch), and
+          // monitoring hears of it when it keeps failing.
+          if (e instanceof BaseFetchFailed) {
+            if (!t.worktree) this.store.db.prepare('UPDATE tasks SET machine = NULL WHERE id = ? AND worktree IS NULL').run(t.id);
+            this.store.emit('task.base_fetch_failed', t.identity, { id: t.id, machine: t.machine ?? LOCAL, why: e.message.slice(0, 400) });
+            this.startFailed(t.id, `fetch: ${e.message}`, `The worktree was not created: the \`git fetch\` of the main branch failed, and hq does not start a task from the local branch, which may be behind. hq keeps trying with a longer wait. Check the remote and the GitHub login on \`${t.machine ?? LOCAL}\`.`);
+            throw e;
+          }
+          // #224: on a node, its worktree there is gone and its branch too: nothing there to go back to. It goes back to
+          // the queue unplaced, not out of it. Any other failure there is what it is for a task here (below).
+          if (e instanceof WorktreeGone && t.machine && t.machine !== LOCAL) {
+            const cur = this.task(t.id);
+            if (cur && await this.unpin(cur, e.message, false)) return false;
+          }
+          // Wrong machine, no repository, worktree and branch gone: retrying will not help. Out of the
+          // queue (needs-decision) and the opener hears why.
+          const labels = [...new Set([...(JSON.parse(t.labels || '[]') as string[]), 'needs-decision'])];
+          this.store.db.prepare('UPDATE tasks SET labels = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(labels), this.store.now(), t.id);
+          this.onTaskFrozen?.(t.id, 'hq');
+          this.mailbox.tell({ msg_id: `task-${t.id}-worktree-failed-${this.store.now()}`, from: 'hq', to: openedBy ?? lead ?? this.cfg.managerId, priority: 'next',
+            body: `Task ${t.ref ?? `#${t.id}`} (${t.title}) did not start: ${(e as Error).message}. It was marked needs-decision and left the queue.` });
           throw e;
         }
-        // The base could not be fetched (origin/<default>): the task does not start from a local branch that may be
-        // weeks behind. It waits and tries again after the backoff, unplaced (another machine may fetch), and
-        // monitoring hears of it when it keeps failing.
-        if (e instanceof BaseFetchFailed) {
-          if (!t.worktree) this.store.db.prepare('UPDATE tasks SET machine = NULL WHERE id = ? AND worktree IS NULL').run(t.id);
-          this.store.emit('task.base_fetch_failed', t.identity, { id: t.id, machine: t.machine ?? LOCAL, why: e.message.slice(0, 400) });
-          this.startFailed(t.id, `fetch: ${e.message}`, `The worktree was not created: the \`git fetch\` of the main branch failed, and hq does not start a task from the local branch, which may be behind. hq keeps trying with a longer wait. Check the remote and the GitHub login on \`${t.machine ?? LOCAL}\`.`);
-          throw e;
+        // Closed (done, closed on GitHub…) during a long worktree_setup: no worker, and the worktree goes. Only a done
+        // or closed task's: one that is not startable now for another reason keeps it (an open task's worktree is never removed).
+        const now = this.task(t.id);
+        if (!now || !['queued', 'open', 'interrupted'].includes(now.state)) {
+          if (now && ended(now.state) && now.worktree) await this.closeWorktree(t.id);
+          return false;
         }
-        // #224: on a node, its worktree there is gone and its branch too: nothing there to go back to. It goes back to
-        // the queue unplaced, not out of it. Any other failure there is what it is for a task here (below).
-        if (e instanceof WorktreeGone && t.machine && t.machine !== LOCAL) {
-          const cur = this.task(t.id);
-          if (cur && await this.unpin(cur, e.message, false)) return false;
+        // Moved to another machine while its worktree was made or looked at there: its shift never spawns on the
+        // machine it left, in a path that exists only there. Nothing moves a task while it is preparing (fallbackLocal,
+        // moveLocal; fill skips a starting task): a guard for whatever path may yet.
+        if ((now.machine ?? LOCAL) !== (t.machine ?? LOCAL) || (ws && now.worktree !== ws.path)) {
+          this.store.emit('task.start_moved', t.identity ?? null, { id: t.id, machine: t.machine ?? LOCAL, now: now.machine ?? LOCAL });
+          return false;
         }
-        // Wrong machine, no repository, worktree and branch gone: retrying will not help. Out of the
-        // queue (needs-decision) and the opener hears why.
-        const labels = [...new Set([...(JSON.parse(t.labels || '[]') as string[]), 'needs-decision'])];
-        this.store.db.prepare('UPDATE tasks SET labels = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(labels), this.store.now(), t.id);
-        this.onTaskFrozen?.(t.id, 'hq');
-        this.mailbox.tell({ msg_id: `task-${t.id}-worktree-failed-${this.store.now()}`, from: 'hq', to: openedBy ?? lead ?? this.cfg.managerId, priority: 'next',
-          body: `Task ${t.ref ?? `#${t.id}`} (${t.title}) did not start: ${(e as Error).message}. It was marked needs-decision and left the queue.` });
-        throw e;
       }
-      // Closed (done, closed on GitHub…) during a long worktree_setup: no worker, and the worktree goes. Only a done
-      // or closed task's: one that is not startable now for another reason keeps it (an open task's worktree is never removed).
-      const now = this.task(t.id);
-      if (!now || !['queued', 'open', 'interrupted'].includes(now.state)) {
-        if (now && ended(now.state) && now.worktree) await this.closeWorktree(t.id);
-        return false;
-      }
+    } finally {
+      this.preparing.delete(t.id);
     }
     // A standing worker starts each task clean: a new session, not its previous task's or a conversation's. A
     // restart of this same task (crash, stuck) follows the usual resume rules.
@@ -954,7 +975,19 @@ export class Scheduler {
     const c = ws.checkout(ch, repoLabel);
     if (!c) return null;
     const w = await ws.create(ch, c, `company-t${t.id}`);
-    this.store.db.prepare('UPDATE tasks SET worktree = ?, updated_at = ? WHERE id = ?').run(w.path, this.store.now(), t.id);
+    // Recorded only while the task is still where it was made: one that moved meanwhile (another machine, or another
+    // worktree already) does not get a path that does not exist where it runs now. The one made here is no task's: it
+    // closes here like any (preserved first), and the start stops (task 2218).
+    const set = this.store.db.prepare(`UPDATE tasks SET worktree = ?, updated_at = ? WHERE id = ? AND worktree IS NULL AND COALESCE(machine, ?) = ?`)
+      .run(w.path, this.store.now(), t.id, LOCAL, t.machine ?? LOCAL);
+    if (!set.changes) {
+      const now = this.task(t.id);
+      this.store.emit('task.worktree_dropped', t.identity ?? null, { id: t.id, path: w.path, machine: t.machine ?? LOCAL, now: now?.machine ?? LOCAL });
+      this.store.bg(ws.close(w.path, c.defaultBranch).then((r) => {
+        if (r.error && r.error !== 'missing') this.store.emit('task.worktree_close_failed', t.identity ?? null, { id: t.id, path: w.path, machine: t.machine ?? LOCAL, error: r.error });
+      }, (e: Error) => this.store.emit('task.worktree_close_failed', t.identity ?? null, { id: t.id, path: w.path, machine: t.machine ?? LOCAL, error: e.message })), 'task.worktree_dropped.close');
+      throw new TaskMoved(`task ${t.id} moved from ${t.machine ?? LOCAL} while its worktree there was made`);
+    }
     this.store.emit('task.worktree', null, { id: t.id, path: w.path, branch: w.branch, base: w.base });
     return { path: w.path, note: worktreeNote(w.path, ch, w.branch, w.base) + nodeNote(t.machine, this.mailbox.names.owner.name, !!(t.machine && this.nodes?.get(t.machine)?.def.keys)) + staleNote(w.stale) + this.charterNote(t) + movedNote(t) };
   }
@@ -1308,7 +1341,10 @@ export class Scheduler {
   async fallbackLocal(taskId: number, why: string): Promise<boolean> {
     const t = this.task(taskId);
     if (!t || !t.machine || t.machine === LOCAL || t.state === 'done' || !this.neverTook(t)) return false;
-    if (this.fallingBack.has(taskId)) return true;
+    // Its start there is still making its worktree (and repo-sync), before the launch: it has not had the chance to take
+    // anything. A launch that fails there is past this, and moves it as before. Its messages wait for that start, which delivers them; moving it now would leave the start spawning
+    // here in the worktree it is making there (task 2218: nws 2214 and 2215, 18/11).
+    if (this.fallingBack.has(taskId) || this.preparing.has(taskId)) return true;
     this.fallingBack.add(taskId);
     try {
       const db = this.store.db;
@@ -1338,7 +1374,8 @@ export class Scheduler {
    */
   async moveLocal(taskId: number, why: string): Promise<boolean> {
     const t = this.task(taskId);
-    if (!t || !t.machine || t.machine === LOCAL || t.state === 'done' || this.fallingBack.has(taskId) || this.movingLocal.has(taskId)) return false;
+    if (!t || !t.machine || t.machine === LOCAL || t.state === 'done' || this.fallingBack.has(taskId) || this.movingLocal.has(taskId)
+      || this.preparing.has(taskId)) return false;
     this.movingLocal.add(taskId);
     let moved = false;
     try {

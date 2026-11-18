@@ -225,7 +225,7 @@ test('a close that keeps failing is tried CLOSE_TRIES times with a growing wait,
 
 // ── The same rules on a node (ci-host), through RemoteWorkspaces, and the races between wakes, starts and the hourly look. ──
 
-type Remote = { checkout: () => null; create: () => Promise<never>; ensure: () => Promise<boolean | 'restored'>; close: () => Promise<Record<string, unknown>> };
+type Remote = { checkout: () => unknown; create: () => Promise<unknown>; ensure: () => Promise<boolean | 'restored'>; close: () => Promise<Record<string, unknown>> };
 /** A node's workspaces, as an older or newer workspace-cli there answers them. */
 function onNode(env: TestEnv, w: Partial<Remote>): void {
   const fake: Remote = { checkout: () => null, create: async () => { throw new Error('no'); }, ensure: async () => true,
@@ -343,5 +343,45 @@ test('an open task\'s worktree is never closed, whoever asks; one that is not li
     clock.advance(25 * 3600_000);
     const res = await hq.leftovers.sweep();
     assert.ok(res!.problems.some((p) => p.kind === 'not_worktree' && p.path === dir));
+  } finally { await env.cleanup(); r.cleanup(); }
+});
+
+test('a task\'s worktree and its shift are on the same machine: no move mid-start, and a worktree made where the task left is closed, not recorded', async () => {
+  const r = repo();
+  const env = await makeEnv({ projects: { proj: charter(r.checkout) } });
+  try {
+    const { hq, launcher } = env;
+    hq.store.setToggle('scheduler', false);
+    const sched = hq.scheduler as unknown as { preparing: Set<number> };
+    const there = join(r.checkout, '.worktrees', 'company-t2214');
+    let release!: () => void;
+    const held = new Promise<void>((res) => { release = res; });
+    let made = 0;
+    const closed: string[] = [];
+    onNode(env, {
+      checkout: () => ({ name: 'proj', path: r.checkout, defaultBranch: 'main' }),
+      create: async () => { made++; await held; return { path: there, branch: 'company-t2214', base: 'origin/main' }; },
+      close: async (...a: unknown[]) => { closed.push(String(a[0])); return { removed: true, preserved: null, branchDeleted: true, ignored: [] }; },
+    } as Partial<Remote>);
+    const t = hq.scheduler.addTask({ title: 'מתחילה בשרת השני', project: 'proj' });
+    hq.store.db.prepare(`UPDATE tasks SET machine = 'ci-host' WHERE id = ?`).run(t.id);
+
+    // Its start there is under way: a stale message does not move it here (its messages wait for that start).
+    sched.preparing.add(t.id);
+    assert.equal(await hq.scheduler.fallbackLocal(t.id, 'not accepted'), true);
+    assert.equal(await hq.scheduler.moveLocal(t.id, 'needs-local'), false);
+    assert.equal(hq.scheduler.task(t.id)!.machine, 'ci-host');
+    sched.preparing.delete(t.id);
+
+    // Moved anyway while the worktree there was being made: the path there is not recorded, it closes there, nothing spawns.
+    const making = hq.scheduler.prepareWorktree(hq.scheduler.task(t.id)!);
+    await until(() => made === 1, 2000, 'making it there');
+    hq.store.db.prepare(`UPDATE tasks SET machine = NULL WHERE id = ?`).run(t.id);
+    release();
+    await assert.rejects(making, /moved from ci-host/);
+    await until(() => closed.includes(there), 2000, 'closed there');
+    assert.equal(hq.scheduler.task(t.id)!.worktree, null);
+    assert.equal(launcher.launches.length, 0);
+    assert.equal(events(env, 'task.worktree_dropped', t.id).length, 1);
   } finally { await env.cleanup(); r.cleanup(); }
 });
