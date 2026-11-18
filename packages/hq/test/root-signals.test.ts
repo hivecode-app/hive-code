@@ -319,6 +319,42 @@ test('queues: a queue whose oldest is always old (reports nobody handles) is its
   assert.equal(evaluate(null, s, h(2, 288)).findings[0]!.signal, 'queue-stall');
 });
 
+test('queues: a queue with its own threshold in the charter alerts only past it, with no baseline; one without behaves as before', () => {
+  const h = (median: number, n: number): History => ({ stats: () => ({ median, n }), sum: () => 0 });
+  const rules = { 'public.reports': { minAgeS: 172_800, why: 'דיווח מחכה למפעיל אנושי' } };
+  const at = (ageS: number, q = 'public.reports (handledat IS NULL)') => snap(out({ ts: T('16:00:00'), pg: { 'p/db': { app: [`queue\t${q}\t3\t${ageS}`] } } }));
+  // Under its threshold: nothing, even though the median would have called it a stall (and even with no baseline at all).
+  assert.equal(evaluate(null, at(172_000), h(2, 288), [], new Set(), rules).findings.length, 0);
+  assert.equal(evaluate(null, at(172_000), h(0, 0), [], new Set(), rules).findings.length, 0);
+  // Over it: a stall, from the first round, saying the threshold and why.
+  for (const b of [h(2, 288), h(0, 0)]) {
+    const f = evaluate(null, at(200_000), b, [], new Set(), rules).findings;
+    assert.deepEqual(f.map((x) => x.key), ['queue/p/db/app/public.reports (handledat IS NULL)']);
+    assert.match(f[0]!.text, /2\.3 ימים, מעבר לסף שלו \(2 ימים: דיווח מחכה למפעיל אנושי\)/);
+  }
+  // Matched by the full name too; still sampled, so the history stays whole.
+  assert.equal(evaluate(null, at(1_000), h(2, 288), [], new Set(), { 'public.reports (handledat IS NULL)': rules['public.reports'] }).findings.length, 0);
+  assert.deepEqual(evaluate(null, at(1_000), h(2, 288), [], new Set(), rules).samples.map((x) => x.key), ['queue-age:p/db/app/public.reports (handledat IS NULL)', 'queue-depth:p/db/app/public.reports (handledat IS NULL)']);
+  // Another queue in the same db, with no rule: as today (5× the median, at least 10 minutes, a baseline first).
+  const other = 'app.jobs (done_at IS NULL)';
+  assert.equal(evaluate(null, at(1_000, other), h(2, 288), [], new Set(), rules).findings[0]!.key, `queue/p/db/app/${other}`);
+  assert.equal(evaluate(null, at(500, other), h(2, 288), [], new Set(), rules).findings.length, 0);
+  assert.equal(evaluate(null, at(1_000, other), h(2, 5), [], new Set(), rules).findings.length, 0);
+});
+
+test('charter: `queues` on a cluster probe needs a min_age and a written why for every queue, or the probe is unsupported', () => {
+  const md = (q: string) => `# lumo\n\n\`\`\`yaml\nprobes:\n  - {id: cluster, cluster: root@203.0.113.15, queues: ${q}}\n\`\`\`\n`;
+  const [ok] = parseCharterProbes('lumo', md('{public.reports: {min_age: 2d, why: "waits on a person"}}'));
+  assert.equal(ok!.kind, 'cluster');
+  assert.deepEqual(ok!.cluster!.queues, { 'public.reports': { minAgeS: 172_800, why: 'waits on a person' } });
+  for (const bad of ['{public.reports: {min_age: 2d}}', '{public.reports: {min_age: 2d, why: " "}}', '{public.reports: {min_age: soon, why: x}}', '{public.reports: {min_age: 300ms, why: x}}', '[public.reports]']) {
+    const [p] = parseCharterProbes('lumo', md(bad));
+    assert.equal(p!.kind, 'unsupported', bad);
+    assert.match(p!.reason!, /^queues: /, bad);
+  }
+  assert.equal(parseCharterProbes('lumo', md('{}'))[0]!.cluster!.queues, undefined);
+});
+
 test('pg: a query that is slow every day (a report) is not a root; pg_stat_statements: a mean 5× its median after an analyze is', () => {
   const s = snap(out({ ts: T('16:00:00'), pg: { 'p/db': { app: [`act\th1\t40\tSELECT count(*) FROM public.messages`] } } }));
   const chronic: History = { stats: () => ({ median: 0, n: 0 }), sum: (k) => k.startsWith('act:') ? 20 : 0 };

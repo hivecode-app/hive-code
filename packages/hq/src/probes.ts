@@ -18,7 +18,7 @@
 // Latency (memory/company/monitoring/probe-alerts-spec.md, 26/10): over avg/mdev with the loss under its threshold is jitter,
 // recorded and counted in a daily digest by node; it wakes the monitoring lead only when it lasts JITTER_SUSTAIN_ROUNDS samples in a row and it has
 // an impact (jitterImpact, 28/10): a service probe of its project failing, or the node not Ready, in that window. Without one it
-// is noted quietly (probe.jitter_quiet) and counted in the digest, which drafts a Contabo ticket only for a node that had an impact. More than SHARED_MIN_NODES nodes losing pings in one round
+// is noted quietly (probe.jitter_quiet) and counted in the digest, which drafts a provider ticket only for a node that had an impact. More than SHARED_MIN_NODES nodes losing pings in one round
 // is one event; it reaches the owner only when it lasts past SHARED_PERSIST_MS and http fails too or there is no witness.
 // `prod: false` (http only, 03/11): its anomaly arrives at `later`, low urgency, and its failure is no impact for jitter,
 // a shared event or a root signal.
@@ -40,7 +40,7 @@ import type { HqConfig } from './config.ts';
 import type { Store } from './store.ts';
 import type { Mailbox } from './mailbox.ts';
 import type { Inbox } from './inbox.ts';
-import { RootWatch, isSshTarget, type ClusterSpec } from './root-signals.ts';
+import { RootWatch, isSshTarget, type ClusterSpec, type QueueRule } from './root-signals.ts';
 import { amRound, isNamespace, readAlertmanager, NS_TIMEOUT_S, RESOLVE_AFTER_MS, type AlertmanagerSpec, type AmReading, type AmState, type LabelSelector } from './alertmanager.ts';
 import { createHash } from 'node:crypto';
 
@@ -152,6 +152,20 @@ export function parseDuration(v: unknown, dflt: number): number {
   return n * ({ ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 }[m[2] ?? 's'] ?? 1000);
 }
 
+/** A cluster probe's `queues`: each a `min_age` duration and a non-empty `why`. null when any is not. */
+export function clusterQueues(v: unknown): Record<string, QueueRule> | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const out: Record<string, QueueRule> = {};
+  for (const [name, x] of Object.entries(v as Record<string, unknown>)) {
+    const o = x && typeof x === 'object' ? x as { min_age?: unknown; why?: unknown } : null;
+    const s = o ? Math.round(parseDuration(o.min_age, NaN) / 1000) : NaN;
+    const why = o && typeof o.why === 'string' ? o.why.trim() : '';
+    if (!name.trim() || !(s >= 1) || !why) return null;
+    out[name.trim()] = { minAgeS: s, why };
+  }
+  return out;
+}
+
 /** `root@host:/path` or `local:/path`. null when it isn't one. */
 export function parseDiskTarget(s: string): { host: string | null; path: string } | null {
   const i = s.indexOf(':');
@@ -228,8 +242,11 @@ export function parseCharterProbes(project: string, md: string): ProbeSpec[] {
     // `root@host`: never something ssh could read as an option.
     const kubelet = typeof r.kubelet === 'string' && /^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9.:-]*$/.test(r.kubelet.trim())
       ? { target: r.kubelet.trim(), identityFile } : undefined;
-    const cluster: ClusterSpec | undefined = typeof r.cluster === 'string' && isSshTarget(r.cluster.trim())
-      ? { ssh: r.cluster.trim(), identityFile, ignore: Array.isArray(r.ignore) ? r.ignore.map(String) : [] }
+    // `queues: {schema.table: {min_age: 2d, why: …}}`: a queue's own age threshold (root-signals.ts QueueRule). A duration and a
+    // written reason, every one: otherwise the probe is unsupported, not a queue silently left on the median.
+    const queues = r.queues == null ? {} : clusterQueues(r.queues);
+    const cluster: ClusterSpec | undefined = typeof r.cluster === 'string' && isSshTarget(r.cluster.trim()) && queues
+      ? { ssh: r.cluster.trim(), identityFile, ignore: Array.isArray(r.ignore) ? r.ignore.map(String) : [], ...(Object.keys(queues).length ? { queues } : {}) }
       : undefined;
     // fail_for is for http; anywhere else, or not a duration, the probe is unsupported (listed, not silently dropped).
     const failForMs = r.fail_for == null ? null : parseDuration(r.fail_for, NaN);
@@ -270,6 +287,7 @@ export function parseCharterProbes(project: string, md: string): ProbeSpec[] {
       : badFailFor ? 'fail_for הוא ל-http בלבד, ומשך חיובי'
       : badProd ? 'prod הוא true או false, ו-false ל-http בלבד'
       : clash ? `כמה סוגים ברשומה אחת: ${named.join(', ')}`
+      : !queues ? 'queues: לכל תור צריך min_age (משך של שנייה לפחות) ו-why (הסיבה, כתובה)'
       : named.length ? `הרשומה של ${named[0]} לא תקינה (יעד, סף או שדה)`
       : `אין ב-hq הזה סוג probe לאף שדה ברשומה (${fields.filter((k) => k !== 'id').join(', ') || 'ריקה'}): ${loadErrors.length
         ? `מודול מקומי לא נטען (${loadErrors.map((e) => `${e.file}: ${e.error}`).join('; ')})`
@@ -512,7 +530,7 @@ const ROUND_SLACK_MS = 60_000;
 export const JITTER_SUSTAIN_ROUNDS = 6;
 /** The daily jitter digest goes out from this hour, Israel time. */
 export const DIGEST_HOUR = 6;
-/** Chronic jitter: more than CHRONIC_PER_DAY jitter samples a day, CHRONIC_DAYS days in a row → a ticket draft for Contabo. */
+/** Chronic jitter: more than CHRONIC_PER_DAY jitter samples a day, CHRONIC_DAYS days in a row → a ticket draft for the provider. */
 export const CHRONIC_PER_DAY = 3;
 export const CHRONIC_DAYS = 3;
 const DAY_MS = 86_400_000;
@@ -597,7 +615,7 @@ const vpsName = (p: ProbeSpec): string => /vmi\d+/.exec(p.id)?.[0] ?? p.id;
 interface DigestRow { ok: number; jitter: number; loss_percent: number | null; avg_ms: number | null; mdev_ms: number | null; latency_ms: number | null; ts: number }
 
 /** The daily digest (spec §4): the last 24 hours by node; a node with chronic jitter is "למעקב", and gets a recommendation for a
- *  Contabo ticket with a ready draft only when its jitter had an impact (jitterImpact) in the days counted. null = no latency probes. */
+ *  the provider ticket with a ready draft only when its jitter had an impact (jitterImpact) in the days counted. null = no latency probes. */
 export function jitterDigest(db: Store['db'], probes: ProbeSpec[], now: number): string | null {
   const latency = probes.filter((p) => p.kind === 'latency');
   if (!latency.length) return null;
@@ -640,7 +658,7 @@ export function jitterDigest(db: Store['db'], probes: ProbeSpec[], now: number):
       '```',
     ].join('\n'));
   }
-  if (tickets.length) lines.push('', `jitter קבוע (יותר מ-${CHRONIC_PER_DAY} ביום, ${CHRONIC_DAYS} ימים ברצף ויותר) עם השפעה: המלצה לטיקט ב-Contabo, נוסח מוכן להדבקה.`, ...tickets);
+  if (tickets.length) lines.push('', `jitter קבוע (יותר מ-${CHRONIC_PER_DAY} ביום, ${CHRONIC_DAYS} ימים ברצף ויותר) עם השפעה: המלצה לטיקט ב-the provider, נוסח מוכן להדבקה.`, ...tickets);
   if (watch.length) lines.push('', 'למעקב: jitter קבוע בלי השפעה. אין המלצה לטיקט.', ...watch);
   if (!tickets.length && !watch.length) lines.push('', 'אין נוד עם jitter קבוע.');
   return lines.join('\n');
@@ -837,7 +855,7 @@ export class ProbeRunner {
     const alsoLost = there.filter(({ p, s }) => s && s.lossPercent > p.latency!.maxLossPercent).length;
     const read = there.filter(({ s }) => s).length;
     return { available: true, lines: [
-      `ping מ-${name}: ${alsoLost} מתוך ${read} מאבדים גם משם. ${alsoLost === 0 ? `מ-${name} הנודים תקינים: כנראה הנתיב של ${this.machine}, לא הנודים.` : alsoLost * 2 > read ? `גם ${name} רואה אובדן: כנראה בנודים או ב-Contabo.` : 'תמונה חלקית.'}`,
+      `ping מ-${name}: ${alsoLost} מתוך ${read} מאבדים גם משם. ${alsoLost === 0 ? `מ-${name} הנודים תקינים: כנראה הנתיב של ${this.machine}, לא הנודים.` : alsoLost * 2 > read ? `גם ${name} רואה אובדן: כנראה בנודים או ב-the provider.` : 'תמונה חלקית.'}`,
       ...there.map(({ p, s }) => `- ${p.key} מ-${name}: ${s ? pingEvidence(s) : 'אין סיכום מובן'}`),
     ] };
   }

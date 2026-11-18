@@ -16,7 +16,17 @@ import type { Store } from './store.ts';
 import type { Mailbox } from './mailbox.ts';
 import type { Inbox } from './inbox.ts';
 
-export interface ClusterSpec { ssh: string; identityFile: string | null; ignore: string[] }
+/** A queue's own age threshold, from the charter: its oldest row alerts only past `minAgeS`, instead of QUEUE_FACTOR × its median.
+ *  For a queue whose rows wait on a person by design. `why` is required: a threshold nobody can explain is not kept. */
+export interface QueueRule { minAgeS: number; why: string }
+/** `queues`: by table (`schema.table`, as the collector names it before ` (… IS NULL)`) or by the full queue name. */
+export interface ClusterSpec { ssh: string; identityFile: string | null; ignore: string[]; queues?: Record<string, QueueRule> }
+
+/** The rule for a queue named `schema.table (col IS NULL)`: by its full name, or by its table. */
+export const queueRule = (rules: Record<string, QueueRule>, name: string): QueueRule | undefined =>
+  Object.hasOwn(rules, name) ? rules[name] : (() => { const i = name.indexOf(' ('); return i > 0 && Object.hasOwn(rules, name.slice(0, i)) ? rules[name.slice(0, i)] : undefined; })();
+
+const ageText = (s: number): string => s >= 2 * 86_400 ? `${round1(s / 86_400)} ימים` : s >= 2 * 3600 ? `${round1(s / 3600)} שעות` : `${Math.round(s / 60)} דקות`;
 
 /** `root@host` or `host`: never something ssh could read as an option. */
 export const isSshTarget = (s: string): boolean => /^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9.:-]*$/.test(s);
@@ -270,7 +280,8 @@ const ignored = (ignore: string[], ns: string, pod: string): boolean => ignore.s
 /** `open`: the findings open now. A loop that is open stays a loop when its restarts pass CHRONIC_RESTARTS: only what was
  *  already looping when we first saw it is chronic. */
 /** `unknown`: more key prefixes this round could not see, beyond the snapshot's own (no steal without the round before). */
-export function evaluate(prev: Snapshot | null, cur: Snapshot, h: History, ignore: string[] = [], open: Set<string> = new Set()): { findings: Finding[]; samples: Sample[]; unknown: string[] } {
+/** `queues`: the charter's own age thresholds per queue (QueueRule). */
+export function evaluate(prev: Snapshot | null, cur: Snapshot, h: History, ignore: string[] = [], open: Set<string> = new Set(), queues: Record<string, QueueRule> = {}): { findings: Finding[]; samples: Sample[]; unknown: string[] } {
   const findings: Finding[] = [];
   const samples: Sample[] = [];
   const now = cur.ts;
@@ -406,6 +417,14 @@ export function evaluate(prev: Snapshot | null, cur: Snapshot, h: History, ignor
       const key = `queue-age:${at}/${q.name}`;
       const b = h.stats(key, dayAgo, now);
       samples.push({ key, value: q.ageS });
+      const rule = queueRule(queues, q.name);
+      if (rule) {
+        // Its own threshold, no baseline: the median of a queue that waits on a person is not what normal looks like.
+        if (q.ageS < rule.minAgeS) continue;
+        findings.push({ key: `queue/${at}/${q.name}`, signal: 'queue-stall', subject: `${at} ${q.name}`,
+          text: `התור ${q.name} ב-${at}: ${q.depth > 100_000 ? 'יותר מ-100,000' : q.depth.toLocaleString('en-US')} ממתינים, הישן ביותר בן ${ageText(q.ageS)}, מעבר לסף שלו (${ageText(rule.minAgeS)}: ${rule.why}).` });
+        continue;
+      }
       if (b.n < BASELINE_MIN || q.ageS < Math.max(QUEUE_MIN_AGE_S, QUEUE_FACTOR * b.median)) continue;
       findings.push({ key: `queue/${at}/${q.name}`, signal: 'queue-stall', subject: `${at} ${q.name}`,
         text: `התור ${q.name} ב-${at} עומד: ${q.depth > 100_000 ? 'יותר מ-100,000' : q.depth.toLocaleString('en-US')} ממתינים, הישן ביותר מ-${hhmm(now - q.ageS * 1000)} UTC (${Math.round(q.ageS / 60)} דקות). בדרך כלל הישן ביותר בן ${Math.round(b.median)} שניות.` });
@@ -481,16 +500,16 @@ export class RootWatch {
     if (streak >= UNKNOWN_ROUNDS) this.mailbox.tell({ msg_id: `roots-${cluster}-sees-${this.store.now()}`, from: 'hq', to: this.lead, kind: 'system', priority: 'next',
       body: `אותות השורש של ${cluster} חזרו לראות, אחרי ${streak} סבבים בלי תשובה.` });
     if (streak) this.store.setMeta(key, '0');
-    this.observe(cluster, snap, spec.ignore);
+    this.observe(cluster, snap, spec.ignore, spec.queues);
     return 'ok';
   }
 
   /** Evaluate a snapshot and move the findings along: open, last, tell, close. */
-  observe(cluster: string, snap: Snapshot, ignore: string[] = []): Finding[] {
+  observe(cluster: string, snap: Snapshot, ignore: string[] = [], queues: Record<string, QueueRule> = {}): Finding[] {
     const prev = this.last.get(cluster) ?? null;
     const db = this.store.db;
     const rows = new Map((db.prepare('SELECT * FROM root_findings WHERE cluster = ?').all(cluster) as FindingRow[]).map((r) => [r.key, r]));
-    const { findings, samples, unknown } = evaluate(prev, snap, this.history(cluster), ignore, new Set(rows.keys()));
+    const { findings, samples, unknown } = evaluate(prev, snap, this.history(cluster), ignore, new Set(rows.keys()), queues);
     this.last.set(cluster, snap);
     const now = snap.ts;
     const ins = db.prepare('INSERT INTO root_samples (cluster, key, ts, value) VALUES (?, ?, ?, ?)');
