@@ -129,8 +129,9 @@ function checkRoot(input: GuardInput, env: GuardEnv, root: string, reason: (what
  * tracked across `&&`/`;` (and undone when a subshell ends). Quotes, heredoc bodies, `$(…)`, `((…))` and `[[…]]` are not
  * commands, and a target hidden in a variable is not guessed at. `deployer`: the command that runs `scripts/deploy.sh`
  * passes (only that one, not the rest of the line). Returns what wrote into the main checkout, or null.
+ * `$(…)` nested deeper than MAX_NEST is blocked, not opened: the stack stays bounded on any input.
  */
-export function bashWrite(command: string, cwd0: string, root: string, home: string, deployer = false): string | null {
+export function bashWrite(command: string, cwd0: string, root: string, home: string, deployer = false, depth = 0): string | null {
   let cwd = cwd0;
   const stack: string[] = [];
   const abs = (p: string): string => { const e = expandHome(p, home); return isAbsolute(e) ? resolve(e) : resolve(cwd, e); };
@@ -151,7 +152,11 @@ export function bashWrite(command: string, cwd0: string, root: string, home: str
       if (hit(next)) redirect = `Writing to \`${abs(next)}\``;
     }
     // `$(…)` and backticks run too (lex keeps what bash would run: not in single quotes, not escaped, not `$((…))`).
-    for (const t of seg) for (const inner of t.subs ?? []) { const r = bashWrite(inner, cwd, root, home); if (r) return r; }
+    for (const t of seg) for (const inner of t.subs ?? []) {
+      // No real command nests this deep; past it the guard blocks instead of passing what it did not read.
+      if (depth >= MAX_NEST) return `\`$(…)\` nested more than ${MAX_NEST} levels deep, which the guard does not read`;
+      const r = bashWrite(inner, cwd, root, home, false, depth + 1); if (r) return r;
+    }
     while (words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0]!)) words.shift();
     const [cmd, ...args] = words;
     const deploy = (w: string | undefined) => !!w && /(^|\/)scripts\/deploy\.sh$/.test(w);
@@ -197,6 +202,7 @@ export function bashWrite(command: string, cwd0: string, root: string, home: str
   return null;
 }
 
+const MAX_NEST = 16;
 const WRITE_REDIRECTS = new Set(['>', '>>', '>|', '&>', '&>>', '>&']);
 const SEPARATORS = new Set(['&&', '||', ';', ';;', '|', '|&', '&', '(', ')']);
 
@@ -219,9 +225,10 @@ function groupEnd(s: string, i: number, open: string, close: string): number {
 
 /**
  * Words (quotes removed) and operators. A digit fd prefix (`2>`) folds into its operator; heredoc bodies are skipped;
- * `$(…)`, backticks, `((…))` and `[[…]]` stay inside one opaque word.
+ * `$(…)`, backticks, `((…))` and `[[…]]` stay inside one opaque word. What bash runs inside them, `$(…)` and backticks
+ * (also within `((…))`, `[[…]]` and `$((…))`), goes to the word's `subs`. Past MAX_NEST groups a group's whole text does.
  */
-export function lex(s: string): Tok[] {
+export function lex(s: string, depth = 0): Tok[] {
   const out: Tok[] = [];
   const heredocs: string[] = [];
   let cur = ''; let inWord = false; let wantDelim = false; let i = 0;
@@ -232,10 +239,16 @@ export function lex(s: string): Tok[] {
     if (wantDelim) { heredocs.push(cur); wantDelim = false; }
     cur = ''; inWord = false; subs = [];
   };
-  /** `$(…)` at i (s[i] === '$'): its command, unless it is `$((…))`; returns the end. */
+  /** The commands inside an arithmetic or test group (its text without the brackets): what lex finds in it. */
+  const nested = (into: string[], inner: string): void => {
+    if (depth >= MAX_NEST) { into.push(inner); return; }
+    for (const t of lex(inner, depth + 1)) into.push(...(t.subs ?? []));
+  };
+  /** `$(…)` at i (s[i] === '$'): its command, or for `$((…))` the commands inside it; returns the end. */
   const dollar = (i: number): number => {
     const e = groupEnd(s, i + 1, '(', ')');
     if (s[i + 2] !== '(') subs.push(s.slice(i + 2, e - 1));
+    else nested(subs, s.slice(i + 3, Math.max(i + 3, e - 2)));
     return e;
   };
   const tick = (i: number): number => {
@@ -252,7 +265,9 @@ export function lex(s: string): Tok[] {
     if (c === '$' && s[i + 1] === '(') { const e = dollar(i); cur += s.slice(i, e); inWord = true; i = e; continue; }
     if (c === '`') { const e = tick(i); cur += s.slice(i, e); inWord = true; i = e; continue; }
     if (!inWord && (s.startsWith('((', i) || s.startsWith('[[', i))) {
-      const e = groupEnd(s, i, s.slice(i, i + 2), s[i] === '(' ? '))' : ']]'); out.push({ w: s.slice(i, e) }); i = e; continue;
+      const e = groupEnd(s, i, s.slice(i, i + 2), s[i] === '(' ? '))' : ']]');
+      const g: string[] = []; nested(g, s.slice(i + 2, Math.max(i + 2, e - 2)));
+      out.push(g.length ? { w: s.slice(i, e), subs: g } : { w: s.slice(i, e) }); i = e; continue;
     }
     if (c === '"') {
       let j = i + 1;

@@ -16,8 +16,8 @@ export interface MergeTarget {
   cwd: string;
   /** GH_REPO from the command's own env prefix: the check must run with it too. */
   env?: string;
-  /** A merge we cannot tie to a PR (GraphQL mutation): blocked. */
-  unverifiable?: boolean;
+  /** A merge we cannot tie to a PR: a GraphQL mutation, or one nested deeper than MAX_DEPTH. Blocked. */
+  unverifiable?: 'graphql' | 'depth';
 }
 
 export type GhRun = (args: string[], cwd: string, env?: Record<string, string>) => Promise<string>;
@@ -28,17 +28,28 @@ const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
 const SEP = new Set(['&&', '||', ';', ';;', '|', '|&', '&', '(', ')']);
 const PR_URL = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/pull\/(\d+)/;
 const API_MERGE = /^\/?repos\/([^/]+\/[^/]+)\/pulls\/(\d+)\/merge\/?(\?.*)?$/;
+/** How deep `bash -c`, `eval` and `$(…)` nest before the scan stops. Real commands nest two or three levels. */
+export const MAX_DEPTH = 16;
+/** Past MAX_DEPTH any `merge` blocks: the raw text there is not lexed, so quotes or escapes could hide `pr merge`. */
+const MERGE_HINT = /merge/i;
 
 /** Every PR merge the command performs: `gh pr merge` (any flags), and `gh api …/pulls/<n>/merge`. */
 export function detectMerges(command: string, cwd0: string): MergeTarget[] {
   const out: MergeTarget[] = [];
-  const scan = (cmd: string, startCwd: string): void => {
+  const scan = (cmd: string, startCwd: string, depth: number): void => {
+    if (depth > MAX_DEPTH) {
+      if (MERGE_HINT.test(cmd)) out.push({ ref: undefined, cwd: startCwd, unverifiable: 'depth' });
+      return;
+    }
     let cwd = startCwd;
+    // A word, or the text of a `$(…)`, scanned as a command of its own. Each is a part of `cmd`, so it is shorter, except
+    // a word lex returns whole (`[[ … ]]`, `((…))`, an unclosed backtick): that is `cmd` itself, and it is no command.
+    const inner = (s: string): void => { if (s !== cmd) scan(s, cwd, depth + 1); };
     const stack: string[] = [];
     let seg: Tok[] = [];
     const flush = (): void => {
       const words = seg.map((t) => t.w ?? '');
-      for (const t of seg) for (const sub of t.subs ?? []) scan(sub, cwd);
+      for (const t of seg) for (const sub of t.subs ?? []) inner(sub);
       seg = [];
       let i = 0; let envRepo: string | undefined;
       for (;;) {
@@ -49,8 +60,8 @@ export function detectMerges(command: string, cwd0: string): MergeTarget[] {
         break;
       }
       // `bash -c "…"`, `eval "…"` (a wrapper, so the string is the command word), `xargs -I{} sh -c '…'`
-      if (/\s/.test(words[i] ?? '')) { scan(words[i]!, cwd); return; }
-      if (SHELLS.has((words[i] ?? '').replace(/^.*\//, ''))) { for (const w of words.slice(i + 1)) if (/\s/.test(w)) scan(w, cwd); return; }
+      if (/\s/.test(words[i] ?? '')) { inner(words[i]!); return; }
+      if (SHELLS.has((words[i] ?? '').replace(/^.*\//, ''))) { for (const w of words.slice(i + 1)) if (/\s/.test(w)) inner(w); return; }
       if (words[i] === 'cd' && words[i + 1]) {
         const d = words[i + 1]!;
         cwd = isAbsolute(d) ? resolve(d) : resolve(cwd, d);
@@ -78,7 +89,7 @@ export function detectMerges(command: string, cwd0: string): MergeTarget[] {
         for (const a of rest.slice(1)) {
           const m = API_MERGE.exec(a);
           if (m) out.push({ repo: /[{:]/.test(m[1]!) ? envRepo : m[1], ref: m[2], cwd, env: envRepo });
-          if (/mergePullRequest|enablePullRequestAutoMerge/.test(a)) out.push({ ref: undefined, cwd, unverifiable: true });
+          if (/mergePullRequest|enablePullRequestAutoMerge/.test(a)) out.push({ ref: undefined, cwd, unverifiable: 'graphql' });
         }
       }
     };
@@ -90,7 +101,7 @@ export function detectMerges(command: string, cwd0: string): MergeTarget[] {
       } else seg.push(t);
     }
   };
-  scan(command, cwd0);
+  scan(command, cwd0, 0);
   return out;
 }
 
@@ -142,7 +153,8 @@ export const defaultGh: GhRun = (args, cwd, env) => new Promise((res, rej) => {
 export async function checkMerge(command: string, cwd: string, run: GhRun = defaultGh, exists: (p: string) => boolean = existsSync): Promise<string | null> {
   const targets = detectMerges(command, cwd);
   for (const t of targets) {
-    if (t.unverifiable) return 'Merge through `gh api graphql` blocked: it cannot be tied to a PR to check its review. Merge with `gh pr merge <n>`.';
+    if (t.unverifiable === 'graphql') return 'Merge through `gh api graphql` blocked: it cannot be tied to a PR to check its review. Merge with `gh pr merge <n>`.';
+    if (t.unverifiable) return `Merge blocked: it is nested more than ${MAX_DEPTH} levels deep (\`bash -c\`, \`eval\`, \`$(…)\`), so the review check cannot tie it to a PR. Run \`gh pr merge <n>\` on its own.`;
     const what = `${t.repo ?? 'the current repo'}${t.ref ? `#${t.ref}` : " (the current branch's PR)"}`;
     // A `cd` into a directory that does not exist yet (a worktree about to be made): gh cannot start there.
     // Run it from the hook's own cwd when the repo is known without a directory; otherwise say exactly that.

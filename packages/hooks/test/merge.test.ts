@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { checkMerge, detectMerges, verdictFor, type GhRun } from '../src/index.ts';
+import { checkMerge, detectMerges, MAX_DEPTH, verdictFor, type GhRun } from '../src/index.ts';
+import { bashWrite, lex } from '../src/guard.ts';
 
 const W = process.cwd(); // a directory that exists
 const SHA = 'a'.repeat(40);
@@ -219,4 +220,62 @@ test('a decision or a mark inside a code block counts for nothing', async () => 
   const full = { body: skillFull(OLD, 'changes'), createdAt: '2026-01-01T09:00' };
   const narrow = { body: skillNarrow('c'.repeat(40), 'changes'), createdAt: '2026-01-01T10:00' };
   assert.match((await checkMerge('gh pr merge 5', W, gh(view([full, narrow, { body: fence(`fixed-after-narrow: ${SHA}`), createdAt: '2026-01-01T11:00' }]))))!, /no recorded approve/, 'the mark in a fence');
+});
+
+// 17-19/11: `[[ … ]]`, `((…))` and an unclosed backtick come back from lex as one word equal to the whole text, and the
+// scan ran on it again forever (RangeError); the hook then blocked commands with no merge in them.
+test('detectMerges: a word that is the whole command is not scanned again', () => {
+  for (const c of [
+    '` \\', '(`;\n#aa', '[[ a b ]]', '(( x + 1 ))', 'echo `x y',
+    // from hooks-errors.log
+    'until s=$(gh run view 1234567 -R o/r --json status,conclusion --jq \'.status+" "+.conclusion\'); [[ $s == completed* ]]; do sleep 30; done; echo "$s"',
+    'until s=$(gh run view 1 --json status,conclusion -q \'.status+" "+.conclusion\' 2>/dev/null) && [[ "$s" == completed* ]]; do sleep 30; done; echo "CI: $s"',
+    "BODY=$(cat <<'EOF'\n## Narrow review\nreviewed: abc\n- `x`: `'$reason: stuck'` and `y`\nEOF\n) && gh pr comment 229 --body \"$BODY\" && gh pr view 229 --json comments -q '.comments[-1].url'",
+  ]) assert.deepEqual(detectMerges(c, '/w'), [], c);
+  assert.equal(detectMerges('until [[ $(gh pr checks 5) == *pass* ]]; do sleep 30; done; gh pr merge 5 --squash', '/w')[0]!.ref, '5');
+});
+
+test('detectMerges: a merge nested in bash -c and $(…) is still found; past MAX_DEPTH it is unverifiable', async () => {
+  assert.equal(detectMerges(`bash -c "cd /x && bash -c 'gh pr merge 7 --squash'"`, '/w')[0]!.ref, '7');
+  assert.equal(detectMerges('sh -c "echo \\"$(eval \'gh pr merge 8\')\\""', '/w')[0]!.ref, '8');
+  const nest = (n: number, inner: string): string => (n ? `echo $(${nest(n - 1, inner)})` : inner);
+  assert.equal(detectMerges(nest(MAX_DEPTH, 'gh pr merge 9'), '/w')[0]!.ref, '9');
+  assert.deepEqual(detectMerges(nest(MAX_DEPTH + 3, 'gh pr merge 9'), '/w').map((t) => t.unverifiable), ['depth']);
+  assert.deepEqual(detectMerges(nest(MAX_DEPTH + 3, 'gh run view 9'), '/w'), []);
+  assert.match((await checkMerge(nest(40, 'gh pr merge 9'), W, gh(view([]))))!, /nested more than/);
+  assert.deepEqual(detectMerges(nest(5000, 'true'), '/w'), [], 'deep nesting: no RangeError');
+});
+
+test('fuzz: detectMerges, lex and bashWrite end on any input (fixed seed)', () => {
+  let seed = 0x2257;
+  const rnd = (): number => { seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t ^= t + Math.imul(t ^ (t >>> 7), 61 | t); return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32; };
+  const parts = ['`', '\\', ' ', '\n', '(', ')', '((', '[[', ']]', '$(', '"', "'", ';', '#', '|', '&&', '<<', 'EOF', 'a', 'bash -c ', 'eval ', 'gh pr merge 5', 'cd /x', '=', '{', '}', '$', '>'];
+  for (let n = 0; n < 4000; n++) {
+    let c = ''; const len = 1 + Math.floor(rnd() * 14);
+    for (let k = 0; k < len; k++) c += parts[Math.floor(rnd() * parts.length)];
+    assert.doesNotThrow(() => { detectMerges(c, '/w'); lex(c); bashWrite(c, '/w', '/r', '/h'); }, JSON.stringify(c));
+  }
+});
+
+// Review of #587: bash runs `$(…)` and backticks inside `[[…]]`, `((…))` and `$((…))` too.
+test('a merge inside [[ … ]], (( … )) and $(( … )) is found', () => {
+  for (const c of [
+    '[[ $(gh pr merge 5 --squash) == x ]]',
+    'until [[ "$(gh pr merge 5 --squash 2>&1)" == *Merged* ]]; do sleep 30; done',
+    'true && [[ `gh pr merge 5` ]]',
+    '(( $(gh pr merge 5 | wc -l) > 0 ))',
+    'echo $(( $(gh pr merge 5 | wc -l) + 1 ))',
+    '[[ -n $([[ x ]] && gh pr merge 5) ]]',
+  ]) assert.equal(detectMerges(c, '/w')[0]?.ref, '5', c);
+  assert.equal(detectMerges('gh pr view 1; [[ -n $(gh api -X PUT repos/o/r/pulls/5/merge) ]]', '/w')[0]?.ref, '5');
+  const nest = (n: number, inner: string): string => (n ? `echo $(${nest(n - 1, inner)})` : inner);
+  assert.deepEqual(detectMerges(nest(20, 'gh pr "merge" 9'), '/w').map((t) => t.unverifiable), ['depth'], 'quotes past the cap');
+});
+
+test('bashWrite: a write inside [[ … ]] is seen; past the nesting cap it blocks; arithmetic is no redirect', () => {
+  assert.match(bashWrite('[[ -n $(echo x > a) ]]', '/r', '/r', '/h')!, /\/r\/a/);
+  assert.equal(bashWrite('(( a > 3 )) && [[ $b > c ]]', '/r', '/r', '/h'), null);
+  const nest = (n: number, inner: string): string => (n ? `echo $(${nest(n - 1, inner)})` : inner);
+  assert.match(bashWrite(nest(20, 'echo x > /tmp/f'), '/w', '/r', '/h')!, /nested more than/);
+  assert.equal(bashWrite(nest(5, 'echo x > /tmp/f'), '/w', '/r', '/h'), null);
 });
