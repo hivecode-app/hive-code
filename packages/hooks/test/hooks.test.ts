@@ -12,11 +12,10 @@ import {
 
 const CLI = new URL('../src/cli.ts', import.meta.url).pathname;
 
-interface Run { code: number | null; stdout: string; stderr: string; ms: number }
+interface Run { code: number | null; stdout: string; stderr: string }
 
 function runCli(args: string[], stdin: string, env: Record<string, string>): Promise<Run> {
   return new Promise((resolve, reject) => {
-    const t0 = performance.now();
     const child = spawn(process.execPath, [CLI, ...args], {
       env: { PATH: process.env.PATH ?? '', HOME: tmpdir(), ...env },
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -25,21 +24,12 @@ function runCli(args: string[], stdin: string, env: Record<string, string>): Pro
     child.stdout.on('data', (d) => { stdout += d; });
     child.stderr.on('data', (d) => { stderr += d; });
     child.on('error', reject);
-    child.on('close', (code) => resolve({ code, stdout, stderr, ms: performance.now() - t0 }));
+    child.on('close', (code) => resolve({ code, stdout, stderr }));
     child.stdin.end(stdin);
   });
 }
 
 /** Wall-clock of a bare node on a tiny .ts file: the spawn + type-strip floor the hook pays too. */
-function runNode(file: string): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const t0 = performance.now();
-    const child = spawn(process.execPath, [file], { stdio: 'ignore' });
-    child.on('error', reject);
-    child.on('close', () => resolve(performance.now() - t0));
-  });
-}
-
 function tmpState(): string { return mkdtempSync(join(tmpdir(), 'hooks-test-')); }
 
 function spoolLines(root: string, shift: string): SpoolLine[] {
@@ -136,39 +126,69 @@ test('total is hard-capped at ADDITIONAL_CONTEXT_CAP, cut from the end', () => {
   assert.equal(truncate('short', 100), 'short');
 });
 
-// A hook runs on every tool call, so the CLI must stay a cheap spool write: no network, no heavy
-// imports. Wall-clock on a loaded box (#72: load 6.7, SessionStart 878ms) slows every process
-// spawn, so the budget is relative to a bare node that starts in the same run, interleaved with the
-// hooks so both see the same load. A heavy import still fails; the cap below cli.ts's 3s guard
-// keeps a hang (network) failing however loaded the box is.
-const median = (xs: number[]): number => [...xs].sort((a, b) => a - b)[xs.length >> 1]!;
-const hookBudget = (base: number): number => Math.min(2500, Math.max(500, base * 6));
+// A hook runs on every tool call, so the CLI must stay a cheap spool write: no network, no heavy imports. This was a
+// wall-clock budget against a bare node, and on a loaded box it failed with nothing heavier in it (task 2292: load 28,
+// bare node 1.3s, PreToolUse 2.4s, SessionStart 2.9s). What makes a hook slow is what it loads, so that is what is checked:
+// every module either hook loads, recorded by a resolve hook, against what it is allowed to load. A hang is cli.ts's 3s
+// guard, a separate concern.
+const NETWORK = new Set(['net', 'http', 'https', 'http2', 'tls', 'dns', 'dgram', 'undici', 'inspector', 'worker_threads']);
+/** The third-party packages a hook may load: yaml, for the company's org.yaml through @company/shared. */
+const HOOK_PACKAGES = new Set(['yaml']);
+const RECORD = `import { registerHooks } from 'node:module';
+import { appendFileSync } from 'node:fs';
+registerHooks({ resolve(spec, ctx, next) { const r = next(spec, ctx); appendFileSync(process.env.HOOK_LOADS, r.url + '\\n'); return r; } });
+`;
 
-test('latency budget is relative to the baseline, with a floor', () => {
-  assert.equal(hookBudget(40), 500); // quiet box: the absolute budget
-  assert.equal(hookBudget(300), 1800); // loaded box (#72): every spawn is slower
-  assert.equal(hookBudget(800), 2500); // capped below the 3s guard: a hang always fails
-  assert.equal(median([5, 1, 9, 3, 7]), 5);
+function runCliRecorded(root: string, args: string[], stdin: string, env: Record<string, string>): Promise<{ run: Run; loads: string[] }> {
+  const rec = join(root, 'record.mjs');
+  writeFileSync(rec, RECORD);
+  const out = join(root, `loads-${args.join('-')}.txt`);
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--import', rec, CLI, ...args], {
+      env: { PATH: process.env.PATH ?? '', HOME: tmpdir(), HOOK_LOADS: out, ...env }, stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = ''; let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.stderr.on('data', (d) => { stderr += d; });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ run: { code, stdout, stderr },
+      loads: [...new Set(readFileSync(out, 'utf8').split('\n').filter(Boolean))] }));
+    child.stdin.end(stdin);
+  });
+}
+
+/** What of `loads` a hook should not load: a network module, a package outside HOOK_PACKAGES, or a file outside hooks and shared. */
+function heavyLoads(loads: string[]): string[] {
+  const src = (pkg: string) => new URL(`../../${pkg}/src/`, import.meta.url).href;
+  return loads.filter((u) => {
+    if (u.startsWith('node:')) return NETWORK.has(u.slice(5).split('/')[0]!);
+    const pkg = /\/node_modules\/((?:@[^/]+\/)?[^/]+)\//.exec(u)?.[1];
+    if (pkg) return !HOOK_PACKAGES.has(pkg);
+    return !u.startsWith(src('hooks')) && !u.startsWith(src('shared'));
+  });
+}
+
+test('heavyLoads: a network module, another package or a file elsewhere is heavy', () => {
+  const here = (p: string) => new URL(`../../${p}`, import.meta.url).href;
+  assert.deepEqual(heavyLoads(['node:fs', 'node:child_process', here('hooks/src/cli.ts'), here('shared/src/index.ts'),
+    'file:///x/node_modules/yaml/dist/index.js']), []);
+  assert.deepEqual(heavyLoads(['node:https', 'node:net', 'node:dns/promises', 'file:///x/node_modules/@aws-sdk/client-s3/index.js',
+    'file:///x/node_modules/undici/index.js', here('hq/src/store.ts')]),
+  ['node:https', 'node:net', 'node:dns/promises', 'file:///x/node_modules/@aws-sdk/client-s3/index.js',
+    'file:///x/node_modules/undici/index.js', here('hq/src/store.ts')]);
 });
 
-test('CLI latency (spool only)', async () => {
+test('CLI stays a cheap spool write: no network and nothing heavy loads', async () => {
   const root = tmpState();
   const env = { COMPANY_STATE_DIR: root, COMPANY_SHIFT: 'lat-1' };
-  const bare = join(root, 'bare.ts');
-  writeFileSync(bare, 'const x: number = 0; export default x;\n');
   writePrimeFile(root, 'lat-1', prime({ handoff: 'h'.repeat(3000) }));
-  await runCli(['hook', 'PreToolUse'], '{}', env); // warm the fs cache
-  const base: number[] = []; const pre: number[] = []; const ss: number[] = [];
-  for (let i = 0; i < 7; i++) {
-    base.push(await runNode(bare));
-    pre.push((await runCli(['hook', 'PreToolUse'], '{"tool_name":"Bash"}', env)).ms);
-    ss.push((await runCli(['hook', 'SessionStart'], '{"source":"startup"}', env)).ms);
+  for (const [args, stdin] of [[['hook', 'PreToolUse'], '{"tool_name":"Bash"}'], [['hook', 'SessionStart'], '{"source":"startup"}']] as const) {
+    const { run, loads } = await runCliRecorded(root, [...args], stdin, env);
+    assert.equal(run.code, 0, run.stderr);
+    assert.ok(loads.some((u) => u.endsWith('/hooks/src/cli.ts')), `the recorder saw the CLI load (${loads.length})`);
+    assert.deepEqual(heavyLoads(loads), [], `${args[1]} loads what a hook should not`);
   }
-  const fmt = (xs: number[]): string => `${median(xs).toFixed(0)}ms (${xs.map((t) => t.toFixed(0)).join(',')})`;
-  const budget = hookBudget(median(base));
-  console.log(`hook CLI latency: bare node ${fmt(base)}, PreToolUse ${fmt(pre)}, SessionStart ${fmt(ss)}, budget ${budget.toFixed(0)}ms`);
-  assert.ok(median(pre) < budget, `PreToolUse median ${median(pre).toFixed(0)}ms, budget ${budget.toFixed(0)}ms`);
-  assert.ok(median(ss) < budget, `SessionStart median ${median(ss).toFixed(0)}ms, budget ${budget.toFixed(0)}ms`);
+  assert.ok(spoolLines(root, 'lat-1').some((l) => l.event === 'SessionStart'), 'it still spools');
 });
 
 test('Stop: an English reply is not blocked, only spooled (owner, 07/11: the block made duplicate replies)', async () => {

@@ -133,17 +133,29 @@ test('API: org/board with derived status, tell, asks/answer, toggles, tasks, inb
 
 test('WS: says ping when nothing else happens, so a client can tell a dead link from a quiet one', async () => {
   const env = await apiEnv();
-  const was = wsPing.ms;
-  wsPing.ms = 50;
+  // The tick is driven here, not by a real interval (task 2292): a loaded machine is not a dead link.
+  const was = wsPing.every;
+  const ticks: (() => void)[] = [];
+  wsPing.every = (fn) => { ticks.push(fn); return () => { ticks.splice(ticks.indexOf(fn), 1); }; };
   try {
     const { hq, token } = env;
     const got: { type: string; seq: number }[] = [];
     const ws = new WebSocket(`ws://127.0.0.1:${hq.port}/ws`, [`token.${token}`]);
     ws.on('message', (d) => got.push(JSON.parse(String(d))));
-    await until(() => got.filter((e) => e.type === 'ping').length >= 2, 20_000, 'pings');
+    let protocolPings = 0;
+    ws.on('ping', () => { protocolPings++; });
+    await until(() => got.some((e) => e.type === 'live') && ticks.length === 1, 'the stream is up');
+    for (let n = 1; n <= 2; n++) {
+      ticks[0]!();
+      await until(() => got.filter((e) => e.type === 'ping').length === n && protocolPings === n, `ping ${n}`);
+      // Our own ping comes back only after hq read everything before it, our pong to its ping included: the link is
+      // alive for its next tick, however slow the machine.
+      await new Promise<void>((r) => { ws.once('pong', () => r()); ws.ping(); });
+    }
     assert.ok(got.filter((e) => e.type === 'ping').every((e) => e.seq === 0), 'not an event: no seq to resume from');
+    assert.equal(ws.readyState, ws.OPEN, 'a link that answers is kept');
     ws.close();
-  } finally { wsPing.ms = was; await env.cleanup(); }
+  } finally { wsPing.every = was; await env.cleanup(); }
 });
 
 test('WS: replays after seq, then streams live; rejects bad token', async () => {
@@ -155,11 +167,11 @@ test('WS: replays after seq, then streams live; rejects bad token', async () => 
     const got: { type: string; seq: number }[] = [];
     const ws = new WebSocket(`ws://127.0.0.1:${hq.port}/ws?after=${seq0}`, [`token.${token}`]);
     ws.on('message', (d) => got.push(JSON.parse(String(d))));
-    await until(() => got.some((e) => e.type === 'live'), 3000, 'live marker');
+    await until(() => got.some((e) => e.type === 'live'), 'live marker');
     assert.ok(got.some((e) => e.type === 'ask.new'), 'replayed');
     assert.ok(got.every((e) => e.type === 'live' || e.seq > seq0));
     hq.store.setToggle('focus', true);
-    await until(() => got.some((e) => e.type === 'toggle.changed'), 3000, 'live event');
+    await until(() => got.some((e) => e.type === 'toggle.changed'), 'live event');
     const seqs = got.filter((e) => e.type !== 'live').map((e) => e.seq);
     assert.deepEqual(seqs, [...seqs].sort((a, b) => a - b), 'ordered, no duplicates');
     assert.equal(new Set(seqs).size, seqs.length);
@@ -187,7 +199,7 @@ test('hq restart: reattaches to live shift-hosts and replays only what it missed
     const hq2 = new Hq(cfg, { launcher, now: clock.now, telegram: async () => {}, webPush: async () => {} });
     env.hq = hq2 as typeof env.hq;
     await hq2.start({ listen: false, timers: false });
-    await until(() => hq2.mailbox.get('r-1')!.state === 'seen', 3000, 'missed event folded after restart');
+    await until(() => hq2.mailbox.get('r-1')!.state === 'seen', 'missed event folded after restart');
     assert.equal(launcher.launches.length, 1, 'no new shift: same host');
     const hello = host.received.filter((f) => f.t === 'hello');
     assert.equal(hello.length, 2);
@@ -208,8 +220,8 @@ test('boot/systemd restart while hq was down: replayed exited → starting keeps
     const hq2 = new Hq(cfg, { launcher, now: clock.now, telegram: async () => {}, webPush: async () => {} });
     env.hq = hq2 as typeof env.hq;
     await hq2.start({ listen: false, timers: false });
-    await until(() => hq2.shifts.connection('eli-1')?.isLive === true, 3000, 'reattached');
-    await new Promise((r) => setTimeout(r, 50));
+    await until(() => hq2.shifts.connection('eli-1')?.isLive === true, 'reattached');
+    await hq2.store.idle();
     assert.equal(hq2.shifts.get('eli-1')!.state, 'live', 'old exited is history');
     assert.equal(launcher.launches.length, 1);
   } finally { await env.cleanup(); }
@@ -229,9 +241,9 @@ test('boot restart that hq misses at reattach: restoreLost resumes, every older 
     hq2.watchdog.procCheck = () => null;
     clock.advance(1000);
     await hq2.start({ listen: false, timers: false });
-    await until(() => launcher.launches.length === 2, 3000, 'resumed by restoreLost');
-    await until(() => hq2.shifts.connection('eli-1')?.isLive === true, 3000, 'attached to the new run');
-    await new Promise((r) => setTimeout(r, 50));
+    await until(() => launcher.launches.length === 2, 'resumed by restoreLost');
+    await until(() => hq2.shifts.connection('eli-1')?.isLive === true, 'attached to the new run');
+    await hq2.store.idle();
     const log = launcher.disks.get('eli-1')!.log.filter((f) => f.t === 'lifecycle').map((f) => (f as { state: string }).state);
     assert.deepEqual(log, ['starting', 'exited', 'starting', 'exited', 'starting']);
     assert.equal(hq2.shifts.get('eli-1')!.state, 'live');

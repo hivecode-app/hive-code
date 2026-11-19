@@ -479,7 +479,7 @@ export class Mailbox {
         await this.foreign.injectForeign(shift.pid, this.envelope(m), { fromName: this.label(m.from_identity), priority: m.priority });
         this.setState(id, 'delivered', { shift_id: shift.id });
       } catch (e) {
-        this.store.db.prepare('UPDATE messages SET error = ? WHERE id = ?').run((e as Error).message, id);
+        this.noteError(id, (e as Error).message);
       }
       return;
     }
@@ -505,7 +505,7 @@ export class Mailbox {
       } catch (e) {
         // A timeout/disconnect is not proof of rejection: the host may already be running this prompt.
         // Keep the durable slot until its delivery/result/exit is reconciled.
-        this.store.db.prepare('UPDATE messages SET error = ? WHERE id = ?').run((e as Error).message, id);
+        this.noteError(id, (e as Error).message);
       }
       return;
     }
@@ -523,7 +523,7 @@ export class Mailbox {
         if (bound != null && this.taskDone(bound)) { this.failBound(m); return; }
         // Its worktree is gone with nothing to bring it back from: no later wake will do better. It fails now, with that reason.
         if (e instanceof WorktreeMissing) { this.fail({ ...m, error: (e as Error).message }); return; }
-        this.store.db.prepare('UPDATE messages SET error = ? WHERE id = ?').run(`wake failed: ${(e as Error).message}`, id);
+        this.noteError(id, `wake failed: ${(e as Error).message}`);
       }
     }
     // shift exists but not live yet: `live` → flush() delivers it.
@@ -616,8 +616,11 @@ export class Mailbox {
     const m = this.get(msgId);
     if (!m) return;
     if (state === 'failed') {
-      this.store.db.prepare('UPDATE messages SET error = ? WHERE id = ?').run(error ?? 'host reported failure', msgId);
+      this.noteError(msgId, error ?? 'host reported failure');
       if (m.held_by_cli) this.releaseHeld(row, msgId);
+      if (this.cfg.codexLean && this.leanMessage?.id === msgId && m.state === 'failed') this.leanMessage = null;
+      // Already failed (a restarted host's late frame): its reason and its card stay as they are, in lean mode too.
+      if (m.state === 'failed') return;
       if (this.cfg.codexLean) {
         if (this.leanMessage?.id === msgId) this.leanMessage = null;
         this.fail({ ...m, error: error ?? 'Codex לא קיבל את הפנייה; אפשר לשלוח מחדש' });
@@ -861,6 +864,16 @@ export class Mailbox {
     else this.requeue(m.id);
   }
 
+  /**
+   * What an attempt ran into, kept for the reason the message fails with. A failed message's error is final: it is the
+   * reason his card and its sender were given, and what comes after (a restarted host's late `failed` frame, a send that
+   * timed out after the sweep failed it) does not change it (task 2292: the card said "host socket closed", the message
+   * "host restarted").
+   */
+  private noteError(id: string, error: string): void {
+    this.store.db.prepare(`UPDATE messages SET error = ? WHERE id = ? AND state != 'failed'`).run(error, id);
+  }
+
   /** B.4 visible failures: 60s → retry with resurrection; another 60s → failed, in both inboxes. */
   async sweep(): Promise<void> {
     this.expireFyi();
@@ -931,8 +944,7 @@ export class Mailbox {
         // The task may have closed while the old shift was stopping.
         if ((!cur || cur.kind !== 'foreign') && !this.taskClosed(identity)) await this.shifts.request(identity, { reason: 'resurrect' });
       } catch (e) {
-        const err = this.store.db.prepare('UPDATE messages SET error = ? WHERE id = ?');
-        for (const m of msgs) err.run(`resurrect failed: ${(e as Error).message}`, m.id);
+        for (const m of msgs) this.noteError(m.id, `resurrect failed: ${(e as Error).message}`);
       }
       for (const m of msgs) await this.deliver(m.id, true);
     }

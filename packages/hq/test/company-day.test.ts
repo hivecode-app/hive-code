@@ -49,9 +49,9 @@ test('the day: lines carry no text, his answer time, merges once per PR, and a l
     // A worker's `gh pr merge` in the hook spool becomes `pr.merged` with its task's project; a retried spool and a POST
     // for the same PR add nothing; a POST for another PR is its own merge.
     const task = hq.scheduler.addTask({ title: 'מפה', project: 'agent-company' });
-    await until(() => hq.scheduler.task(task.id)!.state === 'running', 3000, 'running');
+    await until(() => hq.scheduler.task(task.id)!.state === 'running', 'running');
     const shift = `agent-company-t${task.id}-1`;
-    await until(() => hq.shifts.get(shift)?.state === 'live', 3000, 'live');
+    await until(() => hq.shifts.get(shift)?.state === 'live', 'live');
     const merged = (stdout: string, command = 'gh pr merge --squash') => ({ tool_name: 'Bash', tool_input: { command }, tool_response: { stdout }, cwd: '/p/agent-company/.worktrees/company-t1' });
     const host = launcher.hosts.get(shift)!;
     host.spool.push(

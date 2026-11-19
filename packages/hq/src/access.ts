@@ -100,6 +100,9 @@ export class Access {
   private hq: Hq;
   runner: JobRunner;
   private cache: { at: number; mtime: number; catalog: Catalog } | null = null;
+  /** The wall clock and the sleep of a call that waits (`wait`, seconds). A test drives them (task 2292): its waits end by
+   *  what they wait for, not by a machine fast enough to beat the clock. */
+  wall = { now: (): number => Date.now(), sleep };
 
   constructor(hq: Hq, runner: JobRunner = new SystemdRunner()) {
     this.hq = hq;
@@ -231,11 +234,11 @@ export class Access {
 
   /** The state of a request after the worker came back for it: wait for the decision, wait for the job, or tell how it ended. The row is read again at every step: another call may have moved it. */
   private async advance(row: AccessRow, waitS: number, plan?: Plan): Promise<AccessReply> {
-    const until = Date.now() + waitS * 1000;
+    const until = this.wall.now() + waitS * 1000;
     let r = row;
     while (r.state === 'pending') {
       const d = this.decision(r);
-      if (d === 'yes') return this.start(r, plan ?? this.replan(r), Math.max(0, (until - Date.now()) / 1000), r.approved_by ? undefined : 'owner');
+      if (d === 'yes') return this.start(r, plan ?? this.replan(r), Math.max(0, (until - this.wall.now()) / 1000), r.approved_by ? undefined : 'owner');
       if (d === 'no' || d === 'closed') {
         // Only his own no is "he declined": a card someone else closed ran nothing, and the worker should not read it as his answer.
         const owner = this.hq.mailbox.names.owner;
@@ -246,11 +249,11 @@ export class Access {
         r = this.row(r.id)!;
         continue;
       }
-      if (Date.now() >= until) {
+      if (this.wall.now() >= until) {
         return { status: 'pending', request: `acc-${r.id}`,
           message: `מחכה לאישור של ${this.hq.mailbox.names.owner.name} על: ${r.shown}. המשך במה שלא תלוי בזה, וחזור עם \`request: "acc-${r.id}"\`. ${g(this.hq.mailbox.names.owner, 'הוא ידע', 'היא תדע')} שחיכית.` };
       }
-      await sleep(Math.min(1000, until - Date.now()));
+      await this.wall.sleep(Math.min(1000, until - this.wall.now()));
       r = this.row(r.id)!;
     }
     if (r.state === 'running') return this.watch(r, until);
@@ -308,14 +311,14 @@ export class Access {
       const out = await this.query(plan.sql);
       writeFileSync(this.logPath(r.id), out.text);
       writeFileSync(this.exitPath(r.id), `${out.code}\n`);
-      return this.watch(cur, Date.now() + 1000);
+      return this.watch(cur, this.wall.now() + 1000);
     }
     try {
       await this.runner.start({ id: r.id, cmd: run!.cmd, args: run!.args, logPath: this.logPath(r.id), exitPath: this.exitPath(r.id), timeoutSec: timeoutOf(r.resource) });
     } catch (e) {
       return this.finish(cur, 127, `לא הצלחתי להפעיל: ${(e as Error).message}`, true);
     }
-    return this.watch(cur, Date.now() + waitS * 1000);
+    return this.watch(cur, this.wall.now() + waitS * 1000);
   }
 
   /** The place for a heavy request on this machine: granted → the command wrapped in company-run; queued → pending (the request waits with its place); not possible → failed with the reason. */
@@ -344,8 +347,8 @@ export class Access {
       }
       // Gone without an exit file (the unit died with the machine): the job is lost, say so.
       if (r.started_at && this.now() - r.started_at > (timeoutOf(r.resource) + 60) * 1000) return this.finish(r, 1, 'הפעולה נעלמה בלי קוד יציאה', true);
-      if (Date.now() >= until) break;
-      await sleep(Math.min(250, until - Date.now()));
+      if (this.wall.now() >= until) break;
+      await this.wall.sleep(Math.min(250, until - this.wall.now()));
     }
     return { status: 'running', request: `acc-${r.id}`, message: `עדיין רץ: ${r.shown}. חזור עם \`request: "acc-${r.id}"\` (ואפשר \`wait\` עד ${MAX_WAIT_S} שניות). הפלט נשמר גם אם hq יופעל מחדש.` };
   }

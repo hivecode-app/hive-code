@@ -4,7 +4,8 @@
 // `every()` and the API routes that began before it ended and had not finished before it began).
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 
-type IntervalHistogram = ReturnType<typeof monitorEventLoopDelay>;
+/** What check() reads: monitorEventLoopDelay's histogram (max in ns), or a test's (task 2292). */
+type Delays = Pick<ReturnType<typeof monitorEventLoopDelay>, 'max' | 'reset'>;
 
 /** A freeze this long is a stall: one second, well past a GC pause or a slow query, short of a 5s host timeout. */
 export const STALL_MS = 1000;
@@ -48,23 +49,29 @@ export interface StallReport {
 }
 
 export class LoopWatch {
-  private h: IntervalHistogram | null = null;
+  private h: Delays | null = null;
+  private real: ReturnType<typeof monitorEventLoopDelay> | null = null;
   private timer: NodeJS.Timeout | null = null;
   private recent: Activity[] = [];
   private readonly report: (r: StallReport) => void;
   private readonly stallMs: number;
   private readonly checkMs: number;
   private readonly onBegin: ((what: string) => void) | null;
-  private win: IntervalHistogram | null = null;
+  private readonly now: () => number;
+  private win: ReturnType<typeof monitorEventLoopDelay> | null = null;
   private winTimer: NodeJS.Timeout | null = null;
   private winStart = 0;
   private tick: NodeJS.Timeout | null = null;
   private frozenMs = 0;
   private readonly summary: ((s: LoopSummary) => void) | null;
 
-  constructor(report: (r: StallReport) => void, opts: { stallMs?: number; checkMs?: number; onBegin?: (what: string) => void; summary?: (s: LoopSummary) => void } = {}) {
+  /** `delays` and `now` replace the event loop's histogram and performance.now(): a test sets the stall, and calls check(). */
+  constructor(report: (r: StallReport) => void, opts: { stallMs?: number; checkMs?: number; onBegin?: (what: string) => void;
+    summary?: (s: LoopSummary) => void; delays?: Delays; now?: () => number } = {}) {
     this.report = report;
     this.summary = opts.summary ?? null;
+    this.h = opts.delays ?? null;
+    this.now = opts.now ?? (() => performance.now());
     this.onBegin = opts.onBegin ?? null;
     this.stallMs = opts.stallMs ?? STALL_MS;
     this.checkMs = opts.checkMs ?? CHECK_MS;
@@ -72,7 +79,7 @@ export class LoopWatch {
 
   /** Marks the start of `what`; call the returned function when it ends. Cheap enough for every API call. */
   begin(what: string): () => void {
-    const a: Activity = { what, start: performance.now(), end: null };
+    const a: Activity = { what, start: this.now(), end: null };
     this.onBegin?.(what);
     this.recent.push(a);
     if (this.recent.length > RECENT_MAX) {
@@ -80,13 +87,16 @@ export class LoopWatch {
       const i = this.recent.findIndex((x) => x.end !== null);
       this.recent.splice(i < 0 ? 0 : i, 1);
     }
-    return () => { a.end = performance.now(); };
+    return () => { a.end = this.now(); };
   }
 
   start(): void {
-    if (this.h) return;
-    this.h = monitorEventLoopDelay({ resolution: 20 });
-    this.h.enable();
+    if (this.timer) return;
+    if (!this.h) {
+      this.real = monitorEventLoopDelay({ resolution: 20 });
+      this.real.enable();
+      this.h = this.real;
+    }
     this.timer = setInterval(() => this.check(), this.checkMs);
     this.timer.unref();
     if (this.summary) {
@@ -130,11 +140,14 @@ export class LoopWatch {
     this.tick = null;
     this.win?.disable();
     this.win = null;
-    this.h?.disable();
-    this.h = null;
+    if (this.real) { this.real.disable(); this.real = null; this.h = null; }
   }
 
-  private check(): void {
+  /** How many delays the real histogram has measured: it measures none in its first interval, so a block then is lost. */
+  get samples(): number { return this.real?.count ?? 0; }
+
+  /** Reads the delays once: a stall of stallMs or more is reported. Runs every checkMs once started. */
+  check(): void {
     const h = this.h;
     if (!h) return;
     const ms = Math.round(h.max / 1e6);
@@ -142,7 +155,7 @@ export class LoopWatch {
     // Only after a stall: a reset also forgets when the histogram's own timer last ran, so the delay it measures next
     // (a stall that ends right then) is not recorded. Resetting on every check lost every stall the check ran just before.
     h.reset();
-    const now = performance.now();
+    const now = this.now();
     const from = now - ms - this.checkMs; // the stall ended before this check, at most one interval ago
     const to = now - this.checkMs; // the stall's end, at the earliest: what began after it is not a suspect
     const ran = this.recent

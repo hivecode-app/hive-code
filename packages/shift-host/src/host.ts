@@ -18,6 +18,8 @@ export interface HostOptions {
   spec: ShiftSpec;
   /** Keep serving this long after claude exits, so hq can read the tail. */
   lingerMs?: number;
+  /** How long his `now` waits for a text block to close (NOW_HOLD_MS). A test that releases the block itself sets it. */
+  nowHoldMs?: number;
   /** Factory for tests (fake claude). */
   makeProcess?: (spec: ShiftSpec, h: ConstructorParameters<typeof ClaudeProcess>[1]) => WorkerProcess;
   onExit?: (code: number) => void;
@@ -259,7 +261,7 @@ export class ShiftHost {
    */
   private async sendNow(msgId: string, text: string, retry: boolean): Promise<SendReply> {
     // Mid-text, the line waits for the block to close (seconds), so it never cuts what he is reading; then as below.
-    if (this.writing && !retry && !this.deliveries.has(msgId)) await this.blockEnd(NOW_HOLD_MS);
+    if (this.writing && !retry && !this.deliveries.has(msgId)) await this.blockEnd(this.o.nowHoldMs ?? NOW_HOLD_MS);
     const known = this.deliveries.get(msgId);
     if (!this.turnOpen || retry || known) return this.send(msgId, text, 'now', retry);
     const running = [...this.activeTools.values()];

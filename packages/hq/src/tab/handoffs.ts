@@ -78,6 +78,11 @@ export class TabHandoffs {
   private cfg: TabConfig;
   readonly browser: TabBrowser;
   private waiters = new Map<string, Set<(v: HandoffView) => void>>();
+  /** The long-poll's own end, after `ms`; returns its cancel. A test replaces it (task 2292): its long-poll ends with the handoff. */
+  after = (fn: () => void, ms: number): (() => void) => { const t = setTimeout(fn, ms); return () => clearTimeout(t); };
+
+  /** How many long-polls wait on this handoff now. */
+  waiting(id: string): number { return this.waiters.get(id)?.size ?? 0; }
 
   constructor(store: Store, inbox: Inbox, mailbox: Mailbox, cfg: TabConfig, browser: TabBrowser) {
     this.store = store;
@@ -219,14 +224,14 @@ export class TabHandoffs {
       const set = this.waiters.get(id) ?? new Set();
       this.waiters.set(id, set);
       const done = (v: HandoffView) => {
-        clearTimeout(timer);
+        cancel();
         signal?.removeEventListener('abort', gone);
         set.delete(done);
         if (!set.size) this.waiters.delete(id);
         resolve(v);
       };
       const gone = () => done(this.get(id)!);
-      const timer = setTimeout(gone, Math.max(0, Math.min(ms, 60_000)));
+      const cancel = this.after(gone, Math.max(0, Math.min(ms, 60_000)));
       set.add(done);
       signal?.addEventListener('abort', gone, { once: true });
       if (signal?.aborted) gone();

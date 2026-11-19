@@ -18,7 +18,7 @@ async function onTask(env: TestEnv) {
   const t = hq.scheduler.addTask({ title: 'hq: בדיקות על המכשיר', project: 'agent-company', labels: ['opened-by:ac-ceo'] });
   const who = `agent-company-t${t.id}`;
   const sid = `${who}-1`;
-  await until(() => hq.shifts.get(sid)?.state === 'live', 3000, 'task shift live');
+  await until(() => hq.shifts.get(sid)?.state === 'live', 'task shift live');
   hq.watchdog.procCheck = () => hq.shifts.get(sid)!.proc_start;
   hq.store.db.prepare(`UPDATE messages SET state = 'handled' WHERE to_identity = ?`).run(who);
   return { t, who, sid };
@@ -60,7 +60,7 @@ test('rest, and a wake at T: the worker rested, no rest wakes come before T, and
     assert.ok(w, 'woken at T');
     assert.match(w.body, /להריץ את הבדיקות על המכשיר/);
     assert.equal((hq.mailbox.get(w.id)!).priority, 'now');
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 3000, 'its shift came up');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'its shift came up');
     assert.equal(launcher.launches.at(-1)!.resume, true);
     assert.equal(hq.wakes.next(who), null);
   } finally { await env.cleanup(); }
@@ -77,12 +77,12 @@ test('rotation, and a wake at T: the session that set it is gone, and the next s
     await hq.shifts.request(who, { reason: 'rotation' });
     const next = hq.shifts.current(who)!;
     assert.notEqual(next.id, sid);
-    await until(() => hq.shifts.get(next.id)?.state === 'live', 3000, 'the next shift live');
+    await until(() => hq.shifts.get(next.id)?.state === 'live', 'the next shift live');
     clock.advance(61 * MIN);
     await hq.scheduler.sweep();
     const [w] = wakeMsgs(env, who);
     assert.ok(w, 'woken at T');
-    await until(() => hq.mailbox.get(w.id)!.shift_id === next.id, 3000, 'reached the new shift');
+    await until(() => hq.mailbox.get(w.id)!.shift_id === next.id, 'reached the new shift');
   } finally { await env.cleanup(); }
 });
 

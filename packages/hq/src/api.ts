@@ -865,8 +865,18 @@ function lastSeq(hq: Hq): number {
   return (hq.store.db.prepare('SELECT COALESCE(MAX(seq), 0) s FROM events').get() as { s: number }).s;
 }
 
-/** How often /ws says `{type:'ping'}` when nothing else is said (a test shortens it). */
-export const wsPing = { ms: 20_000 };
+/**
+ * How often /ws says `{type:'ping'}` when nothing else is said, and the timer that does it. A test replaces `every` with
+ * a tick it drives itself (task 2292): a real short interval raced the client's pong on a loaded machine.
+ */
+export const wsPing = {
+  ms: 20_000,
+  every(fn: () => void, ms: number): () => void {
+    const t = setInterval(fn, ms);
+    t.unref?.();
+    return () => clearInterval(t);
+  },
+};
 const PING = JSON.stringify({ type: 'ping', seq: 0 });
 
 function streamEvents(hq: Hq, ws: WebSocket, url: URL): void {
@@ -888,15 +898,14 @@ function streamEvents(hq: Hq, ws: WebSocket, url: URL): void {
   // away does not keep counting as "the app is connected" (push.ts sends Telegram only when it is not).
   let alive = true;
   ws.on('pong', () => { alive = true; });
-  const ping = setInterval(() => {
+  const stopPing = wsPing.every(() => {
     if (ws.readyState !== ws.OPEN) return;
     if (!alive) { ws.terminate(); return; }
     alive = false;
     ws.ping();
     ws.send(PING);
   }, wsPing.ms);
-  ping.unref?.();
-  const stop = (): void => { off(); clearInterval(ping); };
+  const stop = (): void => { off(); stopPing(); };
   ws.on('close', stop);
   ws.on('error', stop);
   // Replay from the log, then hand over to the live listener without gaps or duplicates.

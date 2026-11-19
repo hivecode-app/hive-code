@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse } from 'yaml';
-import { makeEnv, until } from './helpers.ts';
+import { HANG_MS, makeEnv, until } from './helpers.ts';
 import { ProbeRunner, loadProbes, parseCharterProbes, parseDuration, runHttpProbe, runDiskProbe, runLatencyProbe, parsePing, pingBreaches, sshWitness, sshPingWitness, jitterDigest, backfillLatencyRows, parsePingEvidence, runKubeletProbe, parseKubeletVersions } from '../src/probes.ts';
 
 // The example company (fixtures/README.md): its charters declare probes the way a real company's do.
@@ -48,12 +48,13 @@ test('http probe: status, latency budget, connection errors', async () => {
   const url = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
   try {
     const [health, slow] = parseCharterProbes('lumo', CHARTER(url));
-    assert.equal((await runHttpProbe(health!)).ok, true);
+    // The answer is what is checked, not how soon a loaded machine gets it (task 2292): HANG_MS for its timeout.
+    assert.equal((await runHttpProbe({ ...health!, timeoutMs: HANG_MS })).ok, true);
     status = 502;
-    const bad = await runHttpProbe(health!);
+    const bad = await runHttpProbe({ ...health!, timeoutMs: HANG_MS });
     assert.equal(bad.ok, false);
     assert.equal(bad.status, 502);
-    const s = await runHttpProbe(slow!);
+    const s = await runHttpProbe({ ...slow!, timeoutMs: HANG_MS });
     assert.equal(s.ok, false);
     assert.match(s.error!, /latency/);
   } finally { srv.close(); }
@@ -142,7 +143,7 @@ test('#26: a simulated outage on a charter\'s probe wakes the monitoring lead wi
     assert.equal(anomaly[0]!.priority, 'now');
     assert.match(anomaly[0]!.body, /shop\/api \(GET https:\/\/api\.shop\.example\/v1\/products\)/);
     assert.equal(anomaly[0]!.body.match(/status=502 latency=41ms/g)!.length, 3, 'three lines of evidence');
-    await until(() => hq.mailbox.get(anomaly[0]!.id)!.state === 'delivered', 3000, 'רותם woken and the anomaly delivered');
+    await until(() => hq.mailbox.get(anomaly[0]!.id)!.state === 'delivered', 'רותם woken and the anomaly delivered');
     assert.ok(launcher.launches.some((l) => l.shiftId.startsWith('rotem-')));
   } finally { await env.cleanup(); }
 });
@@ -553,7 +554,7 @@ test('latency rounds stay in step: a node a few seconds off joins the round of t
   } finally { await env.cleanup(); }
 });
 
-test('spec 5: 4 jitter samples a day for 3 days with an impact → a Contabo ticket draft; for 2 days → none', async () => {
+test('spec 5: 4 jitter samples a day for 3 days with an impact → a provider ticket draft; for 2 days → none', async () => {
   const env = await makeEnv({ projects: { 'tiki-bot-go': NODES(2) } });
   try {
     const { hq, clock } = env;
@@ -567,7 +568,7 @@ test('spec 5: 4 jitter samples a day for 3 days with an impact → a Contabo tic
     assert.match(body, /tiki-bot-go\/net-vmi1000 \(10\.0\.0\.1\): jitter 4, אובדן 0, avg מקסימלי 53ms/);
     assert.match(body, /tiki-bot-go\/net-vmi1001 \(10\.0\.0\.2\): jitter 4/);
     assert.match(body, /vmi1000 \(10\.0\.0\.1\), 3 ימים ברצף\. השפעה בזמן ה-jitter: tiki-bot-go\/api נכשל פעם אחת\./);
-    assert.match(body, /עם השפעה: המלצה לטיקט ב-Contabo/);
+    assert.match(body, /עם השפעה: המלצה לטיקט ב-the provider/);
     assert.doesNotMatch(body, /למעקב/);
     assert.match(body, /Subject: Recurring network jitter on vmi1000 \(10\.0\.0\.1\)/);
     assert.match(body, /- 24h to 20\/10: 4 samples/);
@@ -954,8 +955,10 @@ test('http probe: a timeout, a refused connection, a name that does not exist (N
   await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
   const url = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
   try {
-    const mk = (u: string) => parseCharterProbes('x', `\`\`\`yaml\nprobes:\n  - {id: h, http: '${u}', timeout: 300ms, fail_for: 30s}\n\`\`\`\n`)[0]!;
-    const hang = await runHttpProbe(mk(`${url}/hang`));
+    // Only the hang waits out its timeout. The others answer, so theirs is the hang guard: a short one raced the answer
+    // on a loaded machine and turned the 503 into a timeout (task 2292).
+    const mk = (u: string, timeout = `${HANG_MS}ms`) => parseCharterProbes('x', `\`\`\`yaml\nprobes:\n  - {id: h, http: '${u}', timeout: ${timeout}, fail_for: 30s}\n\`\`\`\n`)[0]!;
+    const hang = await runHttpProbe(mk(`${url}/hang`, '300ms'));
     assert.equal(hang.ok, false);
     assert.equal(hang.noAnswer, undefined, 'a timeout starts fail_for like a status');
     const dns = await runHttpProbe(mk('http://nothing-here.invalid/'));

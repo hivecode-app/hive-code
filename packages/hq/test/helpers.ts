@@ -1,5 +1,6 @@
 // Test doubles: a protocol-speaking fake shift-host on a real unix socket, and a launcher that starts it.
-import { createServer, type Server, type Socket } from 'node:net';
+import { createServer, type Server as NetServer, type Socket } from 'node:net';
+import type { Server } from 'node:http';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -40,7 +41,7 @@ export class ShiftDisk {
  * before the host is gone.
  */
 export class FakeHost {
-  server: Server;
+  server: NetServer;
   sent: { msgId: string; text: string; priority: string; retry: boolean; stopIfSafe: boolean }[] = [];
   /** What a real host would say the next `stopIfSafe` send waits for (an unsafe tool running). */
   waitingOn: Record<string, unknown> | null = null;
@@ -350,6 +351,21 @@ export async function makeEnv(opts: { cfg?: Partial<HqConfig>; deps?: HqDeps; pr
   hq.scheduler.loadInfo = () => ({ load1: 0.5, cpus: 8 });
   // Task 2278: the CPU gate of reserve reads /proc/stat; a test gives it a machine whose CPU it does not know, unless it sets one.
   hq.leases.cpuNow = () => null;
+  // A test's client (fetch, http's global agent) keeps an idle socket for its next call, and drops it on a timer of its own
+  // (4 s) a loaded machine runs late, after the server already closed it (keepAliveTimeout, 5 s): the next call got
+  // ECONNRESET (task 2292). Here hq's servers never close an idle socket on a clock; stop() closes them all.
+  const start = hq.start.bind(hq);
+  hq.start = async (o) => {
+    await start(o);
+    const own = hq as unknown as { api: { server: Server } | null; ingestServer: Server | null };
+    for (const s of [own.api?.server, own.ingestServer]) if (s) s.keepAliveTimeout = 0;
+  };
+  // idle() has no deadline either: HANG_MS names the background work that never ended, instead of a silent hang.
+  const idle = hq.store.idle.bind(hq.store);
+  hq.store.idle = () => new Promise<void>((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`never idle in ${HANG_MS / 1000}s: ${hq.store.busy.join(', ')}`)), HANG_MS);
+    idle().then(() => { clearTimeout(t); resolve(); }, (e: unknown) => { clearTimeout(t); reject(e); });
+  });
   if (!opts.noStart) await hq.start({ listen: false, timers: false });
   return {
     hq, cfg, clock, launcher, dir, telegrams, webPushes, tabBrowser,
@@ -372,13 +388,21 @@ export function giveToken(hq: Hq, name: string, token = `sk-ant-oat01-test-${nam
   return file;
 }
 
-export async function until(cond: () => boolean, ms = 3000, what = 'condition'): Promise<void> {
+/**
+ * Waits for a condition. It has no deadline of its own: how long a step takes on the wall clock depends on how loaded the
+ * machine is (task 2292: load 28 on 8 cores, and waits of 2-8 s failed tests that passed again unchanged). HANG_MS only
+ * turns a test that will never get there into a failure that says what it waited for, instead of a hang.
+ */
+export async function until(cond: () => boolean, what = 'condition'): Promise<void> {
   const t0 = Date.now();
   while (!cond()) {
-    if (Date.now() - t0 > ms) throw new Error(`timeout waiting for ${what}`);
+    if (Date.now() - t0 > HANG_MS) throw new Error(`never happened: ${what} (${HANG_MS / 1000}s)`);
     await new Promise((r) => setTimeout(r, 10));
   }
 }
+
+/** The hang guard of every wait in the tests: not a timing the test relies on, see until(). */
+export const HANG_MS = 60_000;
 
 // A real temp repository and a charter over it, for worktree tests (B.5).
 const ENV = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };

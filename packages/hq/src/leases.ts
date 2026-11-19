@@ -96,6 +96,9 @@ export class Leases {
   private hq: Hq;
   private startedAt: number;
   private localCpu = new CpuMeter();
+  /** The wall clock and the sleep of a call that waits (`wait`, seconds). A test drives them (task 2292): its waits end by
+   *  what they wait for, not by a machine fast enough to beat the clock. */
+  wall = { now: (): number => Date.now(), sleep };
 
   /**
    * Task 2278: the CPU of a machine now: the share idle over the last minute and its cpus; null = not known (the gate then
@@ -411,7 +414,7 @@ export class Leases {
 
   /** Waits (up to waitS) for a queued lease to be granted, then answers by where it is. */
   private async advance(first: LeaseRow, waitS: number): Promise<LeaseReply> {
-    const until = Date.now() + waitS * 1000;
+    const until = this.wall.now() + waitS * 1000;
     let row = first;
     for (;;) {
       row = this.row(row.id)!;
@@ -420,8 +423,8 @@ export class Leases {
         this.promote(row.machine, row.id);
         row = this.row(row.id)!;
       }
-      if (row.state !== 'queued' || Date.now() >= until) break;
-      await sleep(Math.min(500, until - Date.now()));
+      if (row.state !== 'queued' || this.wall.now() >= until) break;
+      await this.wall.sleep(Math.min(500, until - this.wall.now()));
     }
     return this.reply(row);
   }

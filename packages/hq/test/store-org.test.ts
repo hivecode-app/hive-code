@@ -368,7 +368,7 @@ test('27/10 eli: every Claude shift starts with --model (a resume never keeps a 
     assert.deepEqual(hq.shifts.engineFor('eli'), { model: 'claude-opus-5-5', effort: 'medium' }, 'personal team');
     assert.deepEqual(hq.shifts.engineFor('yoav'), { model: 'claude-opus-5-5' }, 'no effort: the CLI default');
     await hq.shifts.request('eli', { reason: 'message' });
-    await until(() => launcher.launches.length === 1, 3000, 'launched');
+    await until(() => launcher.launches.length === 1, 'launched');
     const args = hostArgs(launcher.launches[0]!, cfg.stateDir);
     assert.equal(args.model, 'claude-opus-5-5');
     assert.equal(args.effort, 'medium');

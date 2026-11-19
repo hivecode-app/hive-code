@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { EngineEvent, UsageReply } from '@company/shared';
 import { makeEnv, until, type TestEnv } from './helpers.ts';
+import { quiet } from './quiet.ts';
 import type { Profile, TokenProbe } from '../src/accounts.ts';
 import type { ShiftRow } from '../src/shifts.ts';
 import { usage } from '../src/usage.ts';
@@ -36,7 +37,7 @@ async function env() {
   };
   const e = await makeEnv({ cfg: { claudeHome, accounts: ACCOUNTS }, deps: { accounts: deps } });
   e.hq.store.setToggle('yoav/accounts', true);
-  await until(() => e.hq.accounts.get('owner-account')!.health === 'ok', 2000, 'start verify');
+  await until(() => e.hq.accounts.get('owner-account')!.health === 'ok', 'start verify');
   e.hq.store.db.prepare(`UPDATE accounts SET health = 'ok' WHERE name = 'hive-owner'`).run();
   await e.hq.accounts.refresh();
   // The fake launcher runs a node's host here too: its socket needs no ssh forward.
@@ -53,7 +54,7 @@ async function shift(e: TestEnv, identity: string, machine: 'local' | typeof NOD
       VALUES ('t', 'running', ?, ?, ?, ?, ?)`).run(identity, machine, now, now, now).lastInsertRowid);
   }
   const row = await e.hq.shifts.request(identity, { reason: 'manual', kind: 'work', taskId });
-  await until(() => e.hq.shifts.get(row.id)?.state === 'live', 2000, `${identity} live`);
+  await until(() => e.hq.shifts.get(row.id)?.state === 'live', `${identity} live`);
   assert.equal(e.hq.shifts.get(row.id)!.machine, machine);
   return e.hq.shifts.get(row.id)!;
 }
@@ -101,7 +102,7 @@ test('rate_limit rejected on any machine blocks the account and emits account.ex
       const resetsAt = Math.floor(e.clock.now() / 1000) + 3600;
       reject(e, s, resetsAt);
       const exhausted = () => e.hq.store.db.prepare(`SELECT data FROM events WHERE type = 'account.exhausted' AND data LIKE ?`).get(`%"shift":"${s.id}"%`) as { data: string } | undefined;
-      await until(() => !!exhausted(), 2000, `${m}: account.exhausted`);
+      await until(() => !!exhausted(), `${m}: account.exhausted`);
       const blocked = e.acct.rows().find((r) => r.name === JSON.parse(exhausted()!.data).account);
       assert.ok(blocked, `${m}: exhausted names a row in accounts`);
       assert.ok(e.acct.blocked(blocked), `${m}: blocked`);
@@ -123,9 +124,9 @@ test('a rejected shift on any machine is on another account with room within one
       reject(e, s, Math.floor(e.clock.now() / 1000) + 3 * 3600);
       // The live switch, or at the latest the next sweep (rebalance).
       e.clock.advance(SWEEP_MS);
-      await new Promise((r) => setTimeout(r, 50));
+      await quiet(e);
       await e.acct.refresh();
-      await until(() => e.hq.shifts.get(s.id)?.account === 'hive-owner' && e.hq.shifts.get(s.id)?.state === 'live', 3000, `${m}: on hive-owner`);
+      await until(() => e.hq.shifts.get(s.id)?.account === 'hive-owner' && e.hq.shifts.get(s.id)?.state === 'live', `${m}: on hive-owner`);
       // Its own last launch: the other machine's shift moves too (it was on the account that ran out).
       const last = e.launcher.launches.filter((l) => l.shiftId === s.id).at(-1)!;
       assert.equal(last.machine, m, 'still where its work is');
@@ -318,15 +319,15 @@ test('a subscription disabled for payment marks the account disabled, skips it, 
       assert.equal(s.account, 'owner-account');
       const text = 'Your organization has disabled Claude subscription access. Please contact your administrator.';
       e.launcher.hosts.get(s.id)!.event({ kind: 'result', subtype: 'success', isError: true, text } as EngineEvent);
-      await until(() => e.acct.get('owner-account')!.health === 'disabled', 2000, `${m}: disabled`);
+      await until(() => e.acct.get('owner-account')!.health === 'disabled', `${m}: disabled`);
       assert.ok(!e.acct.usable(e.acct.get('owner-account')!), 'not capacity');
       assert.notEqual(e.acct.pick()?.name, 'owner-account');
       assert.equal(e.acct.view().accounts[0]!.health, 'disabled');
       const told = () => e.hq.store.db.prepare(`SELECT body FROM messages WHERE to_identity = ? AND id LIKE 'account-disabled-owner-account-%'`).all(e.cfg.managerId) as { body: string }[];
-      await until(() => told().length >= 1, 2000, 'the manager hears');
+      await until(() => told().length >= 1, 'the manager hears');
       assert.match(told().at(-1)!.body, /^חשבון החשבון הראשי נחסם, צריך תשלום/);
       // Its shift moves to the account with room, where its work is.
-      await until(() => e.hq.shifts.get(s.id)?.account === 'hive-owner' && e.hq.shifts.get(s.id)?.state === 'live', 3000, `${m}: moved`);
+      await until(() => e.hq.shifts.get(s.id)?.account === 'hive-owner' && e.hq.shifts.get(s.id)?.state === 'live', `${m}: moved`);
       // The profile read every sweep does not undo it; only a run on its token that works again does.
       await e.acct.verify('owner-account');
       assert.equal(e.acct.get('owner-account')!.health, 'disabled');
@@ -415,23 +416,23 @@ test('an account switch never leaves an open task with no live shift and nothing
       VALUES ('t', 'running', ?, ?, '/srv/proj/.worktrees/company-t1', ?, ?, ?)`).run(identity, NODE, now, now, now).lastInsertRowid);
     e.acct.setPinned('owner-account');
     await assert.rejects(e.hq.shifts.request(identity, { reason: 'manual', kind: 'work', taskId }), /being brought back/);
-    await until(() => !e.hq.scheduler.restoringFor(identity), 2000, 'first look');
+    await until(() => !e.hq.scheduler.restoringFor(identity), 'first look');
     const s = await e.hq.shifts.request(identity, { reason: 'manual', kind: 'work', taskId });
-    await until(() => e.hq.shifts.get(s.id)?.state === 'live', 2000, 'live');
+    await until(() => e.hq.shifts.get(s.id)?.state === 'live', 'live');
     e.acct.setPinned(null);
 
     // The worktree is being looked at again (its last look is old) when the account runs out.
     e.clock.advance(5 * MIN);
     gate = new Promise((r) => { release = r; });
     reject(e, e.hq.shifts.get(s.id)!, Math.floor(e.clock.now() / 1000) + 3 * 3600);
-    await until(() => looks === 2, 2000, 'looking at the worktree');
+    await until(() => looks === 2, 'looking at the worktree');
     assert.ok(tended(e, identity), 'while the look runs');
     release();
-    await until(() => e.hq.shifts.current(identity)?.account === 'hive-owner' && e.hq.shifts.current(identity)?.state === 'live', 3000, 'on hive-owner once the look is done');
+    await until(() => e.hq.shifts.current(identity)?.account === 'hive-owner' && e.hq.shifts.current(identity)?.state === 'live', 'on hive-owner once the look is done');
 
     // A look that does not end in time: no switch now, and the running shift stays (the next sweep tries again).
     e.hq.store.db.prepare('UPDATE accounts SET blocked_until = NULL').run();
-    await until(() => !e.hq.scheduler.restoringFor(identity), 2000, 'the look done');
+    await until(() => !e.hq.scheduler.restoringFor(identity), 'the look done');
     e.hq.store.db.prepare(`UPDATE messages SET state = 'handled' WHERE to_identity = ? AND state = 'queued'`).run(identity);
     let cur = e.hq.shifts.current(identity)!;
     e.clock.advance(5 * MIN);
@@ -442,7 +443,7 @@ test('an account switch never leaves an open task with no live shift and nothing
     assert.equal(e.hq.shifts.current(identity)?.started_at, cur.started_at, 'the same run, not stopped');
     assert.equal(e.hq.shifts.current(identity)?.state, 'live');
     release();
-    await until(() => !e.hq.scheduler.restoringFor(identity), 2000, 'the slow look done');
+    await until(() => !e.hq.scheduler.restoringFor(identity), 'the slow look done');
     e.hq.store.db.prepare(`UPDATE messages SET state = 'handled' WHERE to_identity = ? AND state = 'queued'`).run(identity);
 
     // The start after the stop fails anyway (the launch here): a message waits, and its delivery brings the task back.
@@ -455,7 +456,7 @@ test('an account switch never leaves an open task with no live shift and nothing
     assert.ok(wake, 'stopped and not started again: the switch\'s wake message is queued');
     e.launcher.fail = false;
     await e.hq.mailbox.deliver(wake, true);
-    await until(() => e.hq.shifts.current(identity)?.state === 'live', 3000, 'woken by the message');
+    await until(() => e.hq.shifts.current(identity)?.state === 'live', 'woken by the message');
   } finally { await e.cleanup(); }
 });
 
@@ -472,15 +473,23 @@ test('the first GET /api/home after a start never reads the event log on hq\'s l
     })();
     const read: string[] = [];
     const prepare = hq.store.db.prepare.bind(hq.store.db);
-    hq.store.db.prepare = ((sql: string) => { read.push(sql); return prepare(sql); }) as typeof prepare;
+    // What the answer costs, counted in rows read rather than in wall time: a loaded machine slows the same work down.
+    let rows = 0;
+    hq.store.db.prepare = ((sql: string) => {
+      read.push(sql);
+      const st = prepare(sql);
+      const all = st.all.bind(st); const get = st.get.bind(st); const iterate = st.iterate.bind(st);
+      st.all = ((...a: unknown[]) => { const r = all(...(a as [])); rows += r.length; return r; }) as typeof st.all;
+      st.get = ((...a: unknown[]) => { const r = get(...(a as [])); if (r !== undefined) rows++; return r; }) as typeof st.get;
+      st.iterate = (function* (...a: unknown[]) { for (const r of iterate(...(a as []))) { rows++; yield r; } }) as typeof st.iterate;
+      return st;
+    }) as typeof prepare;
     let first;
-    const t0 = performance.now();
     try { first = hq.home.current(); } finally { hq.store.db.prepare = prepare; }
-    const ms = performance.now() - t0;
     // The board's "restarting" (board.ts endedQ) is the one other read of the log here: one worker's shift.state rows.
     const endedQ = /^SELECT 1 FROM events WHERE type = 'shift\.state' AND identity = \?\s+AND json_extract\(data, '\$\.state'\) IN \('ended', 'dead'\) LIMIT 1$/;
     assert.deepEqual(read.filter((s) => /FROM events/.test(s) && !endedQ.test(s)), [], 'the log is read on its own thread, not on the loop');
-    assert.ok(ms < 1000, `the first answer took ${Math.round(ms)}ms`);
+    assert.ok(rows < 1_000, `the first answer returned ${rows} rows, of a log of 40,000`);
     assert.equal(first.usage, undefined, 'no usage card until that read is back');
     // What hq writes while it runs, before and after the last row the thread read: each kept, once.
     let back = false;

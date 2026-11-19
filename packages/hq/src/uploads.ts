@@ -107,6 +107,8 @@ export class Uploads {
     if (this.running < 2) this.running++; else await new Promise<void>(r=>this.waiting.push(r));
     try { await work(); } finally { const next=this.waiting.shift(); if(next) next(); else this.running--; }
   }
+  /** Conversions waiting for one of the two helpers to free up. */
+  get waitingJobs(): number { return this.waiting.length; }
   async drain(): Promise<void> { await Promise.allSettled([...this.imports,...this.completing.values()]); await Promise.allSettled(this.jobs.values()); }
   private async derive(id: string): Promise<void> {
     const u = this.get(id);

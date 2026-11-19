@@ -57,7 +57,7 @@ test('alerts: a worker message alerts with name and team; muted, on screen, focu
     hq.pusher.subscribe({ endpoint: 'https://push.example/1', keys: { p256dh: 'p', auth: 'a' } });
     hq.mailbox.tell({ msg_id: 'e1', from: 'eli', to: 'owner', body: 'העדכון עלה' });
     flush(env);
-    await until(() => env.webPushes.length === 1, 2000, 'push');
+    await until(() => env.webPushes.length === 1, 'push');
     const a = alerts(env);
     assert.equal(a.length, 1);
     assert.equal(a[0]!.identity, 'eli');
@@ -117,7 +117,7 @@ test('the inbox push is unchanged, and a message with no browser subscribed is n
   try {
     const { hq } = env;
     hq.mailbox.tell({ msg_id: 'e1', from: 'eli', to: 'owner', body: 'העדכון עלה' });
-    await new Promise((r) => setTimeout(r, 20));
+    await hq.store.idle(); // the push it started ran (task 2292: not a 20 ms sleep)
     assert.equal(env.webPushes.length, 0);
     assert.equal(hq.store.eventsAfter(0, 1000).filter((e) => e.type === 'push.failed').length, 0);
     assert.equal(alerts(env).length, 1, 'the phone still hears it over its link');

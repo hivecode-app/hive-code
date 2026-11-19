@@ -90,7 +90,7 @@ test('tell files copies PNG and PDF; envelope describes every kind; closed-task 
     assert.equal(env.hq.mailbox.taskClosed('agent-company-t777'),true);
     assert.equal(env.hq.mailbox.responsibleFor('agent-company-t777'),'eli');
     const sent = env.hq.mailbox.tell({priority:'now',msg_id:'closed-files',from:'owner',to:'agent-company-t777',body:'תבדוק את הקובץ',attachments:message.attachments!.map(a=>a.id)});
-    await until(()=>!!env.hq.mailbox.get(`${sent.id}-fwd`),2000,'forwarded');
+    await until(()=>!!env.hq.mailbox.get(`${sent.id}-fwd`),'forwarded');
     assert.deepEqual(env.hq.mailbox.get(`${sent.id}-fwd`)!.attachments?.map(a=>a.id),message.attachments?.map(a=>a.id));
     assert.ok(t.id);
   } finally { await env.cleanup(); rmSync(dir,{recursive:true,force:true}); }
@@ -136,11 +136,11 @@ test('small direct uploads and peer attachments are readable before a worker rec
     assert.equal(response.status,200);const upload=((await response.json()) as any).upload;
     await env.call('/api/messages/tell',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({msg_id:'direct-document',to:'eli',body:'לקרוא את המסמך',attachments:[upload.id]})});
     // Real Office conversion competes with the full suite on the shared CI runner.
-    await until(()=>!!env.launcher.hosts.get('eli-1')?.sent.some(m=>m.msgId==='direct-document'),20_000,'direct document delivered');
+    await until(()=>!!env.launcher.hosts.get('eli-1')?.sent.some(m=>m.msgId==='direct-document'),'direct document delivered');
     assert.match(env.launcher.hosts.get('eli-1')!.sent.find(m=>m.msgId==='direct-document')!.text,/גרסה קריאה:.*document.md/);
     const ack=await env.hq.ingest.receive({v:1,id:'peer-document',identity:'eli',shift:'eli-1',sessionId:null,ts:new Date().toISOString(),op:'tell',args:{to:'rotem',body:'תקראי את המסמך',urgency:'now',files:[doc]}});
     assert.equal(ack.ok,true);
-    await until(()=>!!env.launcher.hosts.get('rotem-1')?.sent.some(m=>m.msgId==='peer-document'),20_000,'peer document delivered');
+    await until(()=>!!env.launcher.hosts.get('rotem-1')?.sent.some(m=>m.msgId==='peer-document'),'peer document delivered');
     assert.match(env.launcher.hosts.get('rotem-1')!.sent.find(m=>m.msgId==='peer-document')!.text,/גרסה קריאה:.*document.md/);
   }finally{await env.cleanup();rmSync(dir,{recursive:true,force:true});}
 });
@@ -279,8 +279,9 @@ test('a direct upload responds before slow conversion completes',async()=>{
   try {
     env.hq.uploads.prepare=()=>gate;
     response=env.call('/api/uploads',{method:'POST',body:Buffer.from('data')});
-    const quick=await Promise.race([response.then(()=>true),new Promise<boolean>(r=>setTimeout(()=>r(false),2000))]);
-    assert.equal(quick,true,'the upload response must not wait for conversion');
+    // The conversion stays held until the end: an answer at all means it did not wait for it (task 2292: not a 2 s race).
+    let answered=false;void response.then(()=>{answered=true;});
+    await until(()=>answered,'the upload answered while its conversion is held');
   }finally{release();await response;await env.cleanup();}
 });
 

@@ -45,10 +45,13 @@ test('company-run: GRADLE_OPTS the project set stay and the class adds to them',
   assert.equal(mergeEnv({ MODE: 'a' }, { MODE: 'b' }).MODE, 'b');
 });
 
-function run(env: Record<string, string>, args: string[]): Promise<{ code: number; stderr: string; stdout: string }> {
+/** The hang guard of a run here: not a timing the test relies on (task 2292). A run it ends says so (`hung`). */
+const HANG_MS = 60_000;
+
+function run(env: Record<string, string>, args: string[]): Promise<{ code: number; stderr: string; stdout: string; hung: boolean }> {
   return new Promise((resolve) => {
-    execFile(process.execPath, [RUN, ...args], { env: { PATH: process.env.PATH ?? '', HOME: tmpdir(), ...env }, timeout: 30_000 }, (err, stdout, stderr) => {
-      resolve({ code: err ? (err as { code?: number }).code ?? 1 : 0, stderr, stdout });
+    execFile(process.execPath, [RUN, ...args], { env: { PATH: process.env.PATH ?? '', HOME: tmpdir(), ...env }, timeout: HANG_MS }, (err, stdout, stderr) => {
+      resolve({ code: err ? (err as { code?: number }).code ?? 1 : 0, stderr, stdout, hung: !!(err as { killed?: boolean } | null)?.killed });
     });
   });
 }
@@ -108,11 +111,11 @@ test('company-run: when hq says the lease ended, the command is stopped and hq i
   const hq = await fakeHq((b) => b.op === 'attach' ? { status: 200, body: { lease: b.lease, class: 'build', memoryMax: '2048M', cpuWeight: 50, env: {}, remainingMs: 60_000 } }
     : b.op === 'beat' ? { status: 200, body: ++beats > 1 ? { state: 'released', reason: 'timeout' } : { state: 'granted' } } : { status: 200, body: { ok: true } });
   try {
-    const t0 = Date.now();
+    // A command that never ends on its own: it ends only because hq said the lease ended, however long that takes.
     const r = await run({ COMPANY_HQ_URL: hq.url, COMPANY_RUN_BEAT_MS: '100', COMPANY_IDENTITY: 'lumo-t9', COMPANY_STATE_DIR: mkdtempSync(join(tmpdir(), 'run-')) },
-      ['--lease', 'lease-3', '--', 'sleep', '30']);
-    assert.ok(Date.now() - t0 < 10_000, 'sleep 30 was stopped');
-    assert.notEqual(r.code, 0);
+      ['--lease', 'lease-3', '--', 'sleep', '3600']);
+    assert.equal(r.hung, false, 'the sleep was stopped, not left running');
+    assert.equal(r.code, 143, 'stopped by SIGTERM');
     assert.match(r.stderr, /timeout/);
     const fin = hq.seen.find((s) => s.body.op === 'finish');
     assert.ok(fin, 'hq was told it ended');

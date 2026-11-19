@@ -8,8 +8,8 @@ import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
-import { makeEnv } from './helpers.ts';
-import { execFile, MAX_CRASHES, onSpawnerDown, run, setSpawnerChild, setSpawnerEnabled, spawnerPid } from '../src/spawner.ts';
+import { makeEnv, until } from './helpers.ts';
+import { execFile, MAX_CRASHES, onSpawnerDown, run, setSpawnerChild, setSpawnerEnabled, spawnerCommandPids, spawnerPid } from '../src/spawner.ts';
 import { parsedFile } from '../src/file-cache.ts';
 import { forLog, HOOK_TEXT_MAX } from '../src/shifts.ts';
 import { overTargetPct, LoopWatch, type LoopSummary } from '../src/loop-watch.ts';
@@ -47,7 +47,7 @@ test('the spawner: a command runs in its child, not forked from hq, with execFil
   assert.notEqual(Number(stdout.trim()), process.pid, 'the command\'s parent is the spawner, not hq');
   assert.equal((await run('cat', [], { input: 'שלום' })).stdout, 'שלום', 'stdin');
   await assert.rejects(run('sh', ['-c', 'echo out; echo err >&2; exit 3']), (e: any) => e.code === 3 && e.stdout === 'out\n' && e.stderr === 'err\n');
-  await assert.rejects(run('sleep', ['5'], { timeout: 200 }), (e: any) => e.killed === true || e.signal === 'SIGTERM');
+  await assert.rejects(run('sleep', ['600'], { timeout: 200 }), (e: any) => e.killed === true || e.signal === 'SIGTERM');
   await assert.rejects(run('no-such-command-t2287', []), (e: any) => e.code === 'ENOENT');
   await new Promise<void>((res) => execFile('sh', ['-c', 'echo $X'], { env: { X: 'from env', PATH: process.env.PATH } }, (e, out) => {
     assert.equal(e, null); assert.equal(out, 'from env\n'); res();
@@ -60,10 +60,12 @@ test('the spawner: a command runs in its child, not forked from hq, with execFil
   } finally { setSpawnerEnabled(true); }
 });
 
-const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-const waitFor = async (ok: () => boolean, what: string) => {
-  for (let i = 0; i < 200 && !ok(); i++) await new Promise((r) => setTimeout(r, 25));
-  assert.ok(ok(), what);
+/** Running: a killed command that nobody reaped yet is a zombie, which `kill(pid, 0)` still finds. It is dead. */
+const alive = (pid: number) => {
+  try { process.kill(pid, 0); } catch { return false; }
+  let stat: string;
+  try { stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); } catch { return false; } // reaped since
+  return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) !== 'Z'; // pid (comm) state: comm may hold parens
 };
 
 test('the spawner: a child that dies mid-command kills the command and fails it (never runs it twice); a new child takes the next', async () => {
@@ -74,19 +76,22 @@ test('the spawner: a child that dies mid-command kills the command and fails it 
     for (let i = 0; i < MAX_CRASHES - 1; i++) {
       const pidFile = join(dir, `pid${i}`);
       const runs = join(dir, `runs${i}`);
-      const p = run('sh', ['-c', `echo x >> ${runs}; echo $$ > ${pidFile}; exec sleep 30`]);
-      await waitFor(() => { try { return readFileSync(pidFile, 'utf8').trim() !== ''; } catch { return false; } }, 'the command started');
+      // Longer than any wait here (HANG_MS): a command left alive never ends by itself before the test fails (task 2292).
+      const p = run('sh', ['-c', `echo x >> ${runs}; echo $$ > ${pidFile}; exec sleep 600`]);
+      await until(() => { try { return readFileSync(pidFile, 'utf8').trim() !== ''; } catch { return false; } }, 'the command started');
       const cmd = Number(readFileSync(pidFile, 'utf8'));
+      // The child dies after hq heard the command's pid: what hq kills when the child is gone (task 2292).
+      await until(() => spawnerCommandPids().includes(cmd), 'hq knows the command\'s pid');
       process.kill(spawnerPid()!, 'SIGKILL');
       await assert.rejects(p, (e: any) => /spawner exited/.test(e.message) && e.killed === true);
-      await waitFor(() => !alive(cmd), 'the orphaned command is killed with it');
+      await until(() => !alive(cmd), 'the orphaned command is killed with it');
       assert.equal(readFileSync(runs, 'utf8'), 'x\n', 'ran once');
       assert.equal((await run('echo', ['next'])).stdout, 'next\n');
     }
     assert.deepEqual(downs, []);
     // One more within the window: the spawner gives up, says so once, and commands run from hq.
-    const p = run('sleep', ['30']);
-    await waitFor(() => spawnerPid() != null, 'a child');
+    const p = run('sleep', ['600']);
+    await until(() => spawnerCommandPids().length === 1, 'a child, running it');
     process.kill(spawnerPid()!, 'SIGKILL');
     await assert.rejects(p);
     assert.equal(downs.length, 1);
@@ -350,6 +355,11 @@ test('the loop summary: its worst, its percentiles and the share past 200ms', as
   assert.equal(out.length, 1);
   assert.ok(out[0]!.max >= 250, `max ${out[0]!.max}`);
   assert.ok(out[0]!.over_target_samples_pct > 0);
-  assert.ok(out[0]!.over_target_ms >= 200 && out[0]!.over_target_ms < 1500, `frozen ${out[0]!.over_target_ms}ms`);
-  assert.ok(out[0]!.over_target_time_pct > 30, `of the window: ${out[0]!.over_target_time_pct}%`);
+  // Not a wall-clock ceiling: on a loaded machine the waits around the freeze freeze too (task 2292). The frozen time is
+  // the 300ms freeze at least, and never more than the window it was measured in.
+  assert.ok(out[0]!.over_target_ms >= 200 && out[0]!.over_target_ms <= out[0]!.window_ms, `frozen ${out[0]!.over_target_ms}ms of ${out[0]!.window_ms}ms`);
+  // The share is the frozen time over the window, not a threshold: on a loaded machine the window stretches (task 2292).
+  const share = (out[0]!.over_target_ms / out[0]!.window_ms) * 100; // both rounded to the ms: within a point of it
+  assert.ok(Math.abs(out[0]!.over_target_time_pct - share) < 1, `${out[0]!.over_target_time_pct}% of the window, ${share}% by its ms`);
+  assert.ok(out[0]!.over_target_time_pct > 0);
 });

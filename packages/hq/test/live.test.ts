@@ -259,7 +259,7 @@ test('one round at a time: a refresh during a tick waits for it, so a part\'s co
   let now = 0, most = 0;
   const live = new LiveWatch(store, awaiting, () => [part({ part: 'w', repo: 'o/bot' })], {
     git: fakeGit({ 'o/bot': { history: { abc0001: null }, prs: { '7': { sha: null, files: [] } } } }).git,
-    run: async () => { most = Math.max(most, ++now); await new Promise((r) => setTimeout(r, 20)); now--; return 'abc0001'; },
+    run: async () => { most = Math.max(most, ++now); for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r)); now--; return 'abc0001'; },
   });
   const id = Number(store.db.prepare(`INSERT INTO tasks (project, title, state, created_at, updated_at) VALUES ('bot', 't', 'done', 0, 0)`).run().lastInsertRowid);
   awaiting.mark(id, { awaiting: 'deploy', pr: '7' }, 'w');

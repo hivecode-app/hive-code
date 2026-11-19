@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { makeEnv, until, type TestEnv } from './helpers.ts';
+import { quiet } from './quiet.ts';
 import { contextTokens } from '../src/rotation.ts';
 import type { EngineEvent } from '@company/shared';
 
@@ -28,14 +29,13 @@ async function liveEli(env: TestEnv, ctx: number) {
   await until(() => hq.mailbox.get('m-1')?.state === 'delivered');
   hq.mailbox.markHandled('m-1');
   launcher.hosts.get('eli-1')!.event(result(ctx));
-  await until(() => hq.shifts.get('eli-1')!.context_tokens === ctx, 3000, 'context stored');
+  await until(() => hq.shifts.get('eli-1')!.context_tokens === ctx, 'context stored');
   await new Promise((r) => setImmediate(r));
 }
 
 /** claude answered its liveness ping just now (the watchdog would take a clock jump for a frozen process). */
 const pinged = (env: TestEnv) => env.hq.shifts.setFields('eli-1', { last_ping_ok_at: env.clock.now() });
 
-const flush = () => new Promise((r) => setTimeout(r, 30));
 
 test('contextTokens: the last iteration of the turn, not the turn\'s sum', () => {
   assert.equal(contextTokens((result(250_000) as { usage?: unknown }).usage), 250_000);
@@ -48,25 +48,25 @@ test('cap: over maxContextTokens at the end of a turn → handoff asked, the shi
   try {
     const { hq, launcher } = env;
     await liveEli(env, 650_000);
-    await until(() => rotateAsk(env, 'eli').length === 1, 3000, 'handoff asked');
+    await until(() => rotateAsk(env, 'eli').length === 1, 'handoff asked');
     assert.match(rotateAsk(env, 'eli')[0]!.body, /handoff/);
     // A turn that ends without the handoff: the shift is not stopped.
     launcher.hosts.get('eli-1')!.event(result(660_000));
-    await flush();
+    await quiet(env);
     assert.equal(hq.shifts.get('eli-1')!.state, 'live', 'never stopped before the handoff is written');
     handoff(env, 'eli', 'eli-1:h1');
     hq.mailbox.tell({ msg_id: 'm-2', to: 'eli', body: 'עוד משהו' }); // mail on the way: the clean shift starts at once
     launcher.hosts.get('eli-1')!.event(result(670_000));
-    await until(() => hq.shifts.get('eli-1')!.state === 'ended', 3000, 'rotated');
+    await until(() => hq.shifts.get('eli-1')!.state === 'ended', 'rotated');
     assert.equal(hq.shifts.get('eli-1')!.end_reason, 'rotation');
     const rotated = events(env, 'shift.rotated');
     assert.equal(rotated.length, 1);
     assert.deepEqual([rotated[0]!.trigger, rotated[0]!.context_tokens], ['cap', 670_000]);
-    await until(() => launcher.launches.some((l) => l.shiftId === 'eli-2'), 3000, 'clean shift');
+    await until(() => launcher.launches.some((l) => l.shiftId === 'eli-2'), 'clean shift');
     assert.equal(launcher.launches.find((l) => l.shiftId === 'eli-2')!.resume, false);
     assert.equal(hq.shifts.get('eli-2')!.context_tokens, null);
     // m-2 was delivered to eli-1 and never started: the clean shift gets it once, on stdin, and not in its prime too.
-    await until(() => !!launcher.hosts.get('eli-2')?.sent.some((x) => x.msgId === 'm-2'), 3000, 'm-2 on stdin');
+    await until(() => !!launcher.hosts.get('eli-2')?.sent.some((x) => x.msgId === 'm-2'), 'm-2 on stdin');
     assert.equal(launcher.hosts.get('eli-2')!.sent.filter((x) => x.msgId === 'm-2').length, 1);
     const prime = JSON.parse(readFileSync(`${env.cfg.stateDir}/shifts/eli-2/prime.json`, 'utf8')) as { inbox?: string };
     assert.ok(!(prime.inbox ?? '').includes('m-2'), 'm-2 in the prime and on stdin');
@@ -80,18 +80,18 @@ test('cap: deferred while background work runs or an ask to him is open; asked o
     await liveEli(env, 100);
     hq.shifts.setFields('eli-1', { bg_tasks: '["b1"]' });
     launcher.hosts.get('eli-1')!.event(result(700_000));
-    await flush();
+    await quiet(env);
     assert.equal(rotateAsk(env, 'eli').length, 0);
     hq.shifts.setFields('eli-1', { bg_tasks: '[]' });
     hq.store.db.prepare(`INSERT INTO asks (id, from_identity, question, created_at) VALUES ('ask-1', 'eli', 'לשלם?', ?)`).run(env.clock.now());
     launcher.hosts.get('eli-1')!.event(result(710_000));
     launcher.hosts.get('eli-1')!.event(result(720_000));
-    await flush();
+    await quiet(env);
     assert.equal(rotateAsk(env, 'eli').length, 0);
     assert.deepEqual(events(env, 'shift.rotation_deferred').map((e) => e.why), ['background', 'ask'], 'one event per reason');
     hq.store.db.prepare(`UPDATE asks SET state = 'answered' WHERE id = 'ask-1'`).run();
     launcher.hosts.get('eli-1')!.event(result(730_000));
-    await until(() => rotateAsk(env, 'eli').length === 1, 3000, 'asked after');
+    await until(() => rotateAsk(env, 'eli').length === 1, 'asked after');
     assert.equal(hq.shifts.get('eli-1')!.state, 'live');
   } finally { await env.cleanup(); }
 });
@@ -104,7 +104,7 @@ test('cap: an open GO of its own defers it too', async () => {
     hq.inbox.add({ kind: 'go', title: 'GO: פריסה', from_identity: 'eli', blocking: true });
     launcher.hosts.get('eli-1')!.event(result(700_000));
     // A busy CI runner can take more than one flush to get there (31/10, #376).
-    await until(() => events(env, 'shift.rotation_deferred').length > 0, 3000, 'deferred');
+    await until(() => events(env, 'shift.rotation_deferred').length > 0, 'deferred');
     assert.equal(rotateAsk(env, 'eli').length, 0);
     assert.deepEqual(events(env, 'shift.rotation_deferred').map((e) => e.why), ['go']);
   } finally { await env.cleanup(); }
@@ -124,7 +124,7 @@ test('rest: a big lead writes a handoff before it rests; woken within the hour i
     hq.mailbox.markHandled(rotateAsk(env, 'eli')[0]!.id);
     handoff(env, 'eli', 'eli-1:h1');
     launcher.hosts.get('eli-1')!.event(result(205_000));
-    await until(() => hq.shifts.get('eli-1')!.state === 'ended', 3000, 'rested');
+    await until(() => hq.shifts.get('eli-1')!.state === 'ended', 'rested');
     assert.equal(hq.shifts.get('eli-1')!.end_reason, 'rest');
     assert.ok(hq.shifts.get('eli-1')!.rest_handoff_at);
 
@@ -145,7 +145,7 @@ test('rest: a big lead writes a handoff before it rests; woken within the hour i
     hq.mailbox.markHandled(rotateAsk(env, 'eli')[1]!.id);
     handoff(env, 'eli', 'eli-1:h2');
     launcher.hosts.get('eli-1')!.event(result(206_000));
-    await until(() => hq.shifts.get('eli-1')!.state === 'ended', 3000, 'rested again');
+    await until(() => hq.shifts.get('eli-1')!.state === 'ended', 'rested again');
     clock.advance(61 * 60_000);
     hq.mailbox.tell({ msg_id: 'm-3', to: 'eli', body: 'בוקר' });
     await until(() => hq.mailbox.get('m-3')?.state === 'delivered');
@@ -225,16 +225,16 @@ test('cap: an ask opened in the handoff turn holds the rotation; it goes with th
   try {
     const { hq, launcher } = env;
     await liveEli(env, 650_000);
-    await until(() => rotateAsk(env, 'eli').length === 1, 3000, 'handoff asked');
+    await until(() => rotateAsk(env, 'eli').length === 1, 'handoff asked');
     handoff(env, 'eli', 'eli-1:h1');
     hq.store.db.prepare(`INSERT INTO asks (id, from_identity, question, created_at) VALUES ('ask-1', 'eli', 'לפרוס?', ?)`).run(env.clock.now());
     launcher.hosts.get('eli-1')!.event(result(660_000));
-    await flush();
+    await quiet(env);
     assert.equal(hq.shifts.get('eli-1')!.state, 'live', 'not rotated with his question open');
     assert.deepEqual(events(env, 'shift.rotation_deferred').map((e) => [e.why, e.for]), [['ask', 'cap']]);
     hq.store.db.prepare(`UPDATE asks SET state = 'answered' WHERE id = 'ask-1'`).run();
     launcher.hosts.get('eli-1')!.event(result(670_000));
-    await until(() => hq.shifts.get('eli-1')!.state === 'ended', 3000, 'rotated');
+    await until(() => hq.shifts.get('eli-1')!.state === 'ended', 'rotated');
     assert.equal(hq.shifts.get('eli-1')!.end_reason, 'rotation');
     assert.equal(rotateAsk(env, 'eli').length, 1, 'the handoff already written is the one used');
   } finally { await env.cleanup(); }
@@ -253,7 +253,7 @@ test('rest: background work started in the handoff turn keeps the shift up', asy
     handoff(env, 'eli', 'eli-1:h1');
     hq.shifts.setFields('eli-1', { bg_tasks: '["b1"]' });
     launcher.hosts.get('eli-1')!.event(result(205_000));
-    await flush();
+    await quiet(env);
     assert.equal(hq.shifts.get('eli-1')!.state, 'live');
     assert.equal(hq.shifts.get('eli-1')!.rest_handoff_at, null);
   } finally { await env.cleanup(); }
@@ -277,25 +277,25 @@ test('compact: a big standing shift compacts in a quiet moment, keeps its sessio
     assert.equal(host.sent.filter((x) => x.text.startsWith('/compact')).length, 0, 'not with mail on the way');
     hq.mailbox.markHandled('m-q');
     host.event(result(300_000));
-    await until(() => hq.shifts.get('eli-1')!.in_turn === 0, 3000, 'turn over');
+    await until(() => hq.shifts.get('eli-1')!.in_turn === 0, 'turn over');
     await hq.watchdog.sweep();
     assert.equal(host.sent.filter((x) => x.text.startsWith('/compact')).length, 0, 'a turn just ended: not quiet yet');
     clock.advance(3 * 60_000);
     pinged(env);
     await hq.watchdog.sweep();
-    await until(() => host.sent.some((x) => x.text.startsWith('/compact ')), 3000, 'compact sent');
+    await until(() => host.sent.some((x) => x.text.startsWith('/compact ')), 'compact sent');
     assert.equal(events(env, 'shift.compact_asked').length, 1);
     await hq.watchdog.sweep();
     assert.equal(host.sent.filter((x) => x.text.startsWith('/compact')).length, 1, 'asked once');
 
     host.event({ kind: 'compact', trigger: 'manual', preTokens: 300_000, postTokens: 12_000 } as EngineEvent);
     host.event(result(300_500)); // the compaction's own result reports the summary call over the whole conversation
-    await until(() => events(env, 'shift.compacted').length === 1, 3000, 'compacted');
-    await flush();
+    await until(() => events(env, 'shift.compacted').length === 1, 'compacted');
+    await quiet(env);
     assert.equal(hq.shifts.get('eli-1')!.context_tokens, 12_000);
     assert.equal(hq.shifts.get('eli-1')!.state, 'live', 'the same shift, the same session');
     host.event(result(40_000));
-    await until(() => hq.shifts.get('eli-1')!.context_tokens === 40_000, 3000, 'the next turn counts again');
+    await until(() => hq.shifts.get('eli-1')!.context_tokens === 40_000, 'the next turn counts again');
   } finally { await env.cleanup(); }
 });
 
@@ -318,7 +318,7 @@ test('compact: never while an ask to him is open, and not under the threshold', 
     assert.equal(host.sent.filter((x) => x.text.startsWith('/compact')).length, 0, 'waiting on him');
     hq.store.db.prepare(`UPDATE asks SET state = 'answered' WHERE id = 'ask-c'`).run();
     await hq.watchdog.sweep();
-    await until(() => host.sent.some((x) => x.text.startsWith('/compact ')), 3000, 'compact once the ask is answered');
+    await until(() => host.sent.some((x) => x.text.startsWith('/compact ')), 'compact once the ask is answered');
     assert.equal(hq.shifts.get('eli-1')!.state, 'live');
   } finally { await env.cleanup(); }
 });
@@ -331,24 +331,25 @@ test('compact: a manual compaction without post_tokens leaves the context unknow
     const host = launcher.hosts.get('eli-1')!;
     host.event({ kind: 'compact', trigger: 'manual', preTokens: 300_000 } as EngineEvent);
     host.event(result(300_500));
-    await until(() => events(env, 'shift.compacted').length === 1, 3000, 'compacted');
-    await flush();
+    await until(() => events(env, 'shift.compacted').length === 1, 'compacted');
+    await quiet(env);
     assert.equal(hq.shifts.get('eli-1')!.context_tokens, null);
     // An automatic one mid-turn: the result's last call is on the compacted context, and counts.
     host.event({ kind: 'compact', trigger: 'auto', preTokens: 960_000, postTokens: 15_000 } as EngineEvent);
     host.event(result(30_000));
-    await until(() => hq.shifts.get('eli-1')!.context_tokens === 30_000, 3000, 'auto: the turn counts');
+    await until(() => hq.shifts.get('eli-1')!.context_tokens === 30_000, 'auto: the turn counts');
   } finally { await env.cleanup(); }
 });
 
 test('#529: a /compact still unanswered when hq stops does not fail into the closed store after it', async () => {
   const env = await makeEnv();
+  let fail: (() => void) | null = null;
   try {
     const { hq, launcher, clock } = env;
     await liveEli(env, 300_000);
     // The reply that never came before the stop: the socket closes after the store did and rejects the send.
     const conn = hq.shifts.connection('eli-1')!;
-    conn.send = () => new Promise((_, reject) => setTimeout(() => reject(new Error('host socket closed')), 50));
+    conn.send = () => new Promise((_, reject) => { fail = () => reject(new Error('host socket closed')); });
     clock.advance(3 * 60_000);
     pinged(env);
     await hq.watchdog.sweep();
@@ -356,7 +357,12 @@ test('#529: a /compact still unanswered when hq stops does not fail into the clo
     assert.ok(!launcher.hosts.get('eli-1')!.sent.some((x) => x.text.startsWith('/compact ')), 'still on its way');
   } finally { await env.cleanup(); }
   // Before: its catch emitted shift.compact_failed into the closed DB here, an unhandledRejection that failed the file.
-  await new Promise((r) => setTimeout(r, 150));
+  // The send fails now, after the stop; its catch runs in the microtasks, and an unhandled rejection is raised before the
+  // next macrotask.
+  const failSend = fail as (() => void) | null; // set inside a callback: TS does not see it
+  assert.ok(failSend, 'the /compact was sent');
+  failSend();
+  await new Promise((r) => setImmediate(r));
 });
 
 test('compact: a task\'s shift compacts too, with what its task needs kept', async () => {
@@ -369,7 +375,7 @@ test('compact: a task\'s shift compacts too, with what its task needs kept', asy
     clock.advance(3 * 60_000);
     pinged(env);
     await hq.watchdog.sweep();
-    await until(() => host.sent.some((x) => x.text.startsWith('/compact ')), 3000, 'compact sent');
+    await until(() => host.sent.some((x) => x.text.startsWith('/compact ')), 'compact sent');
     assert.match(host.sent.find((x) => x.text.startsWith('/compact '))!.text, /המשימה כמו שנשלחה/);
   } finally { await env.cleanup(); }
 });

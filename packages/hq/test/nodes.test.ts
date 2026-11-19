@@ -68,7 +68,7 @@ test('nodes: a task worker\'s task goes to the node, its worktree is made and cl
     assert.deepEqual(hq.scheduler.nodeSlots().map((n) => [n.name, n.total, n.free]), [['n2', 2, 2]]);
 
     const t = hq.scheduler.addTask({ title: 'על השרת השני', project: 'proj' });
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 8000, 'running');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running');
     const wt = join(r.checkout, '.worktrees', `company-t${t.id}`);
     assert.equal(hq.scheduler.task(t.id)!.machine, 'n2');
     assert.equal(hq.scheduler.task(t.id)!.worktree, wt);
@@ -87,48 +87,48 @@ test('nodes: a task worker\'s task goes to the node, its worktree is made and cl
     assert.equal(hq.board().find((b) => b.id === `proj-t${t.id}`)!.shift!.machine, 'n2');
     // The task's prompt reaches the shift there: `live` comes in the same read as hello, and the flush finds the connection.
     const prompt = hq.mailbox.list(`proj-t${t.id}`).find((m) => m.to_identity === `proj-t${t.id}`)!;
-    await until(() => hq.mailbox.get(prompt.id)!.state !== 'queued', 3000, 'task prompt delivered on the node');
+    await until(() => hq.mailbox.get(prompt.id)!.state !== 'queued', 'task prompt delivered on the node');
 
     // Woken again after a rest: the same machine and worktree.
     await hq.shifts.stop(sid, 'rest');
     // Its worktree there is looked at first, in the background (worktreeOk, task 1730): the wake waits for that look.
     await assert.rejects(hq.shifts.request(`proj-t${t.id}`, { reason: 'message' }), /being brought back/);
-    await until(() => !hq.scheduler.restoringFor(`proj-t${t.id}`), 8000, 'looked at on the node');
+    await until(() => !hq.scheduler.restoringFor(`proj-t${t.id}`), 'looked at on the node');
     await hq.shifts.request(`proj-t${t.id}`, { reason: 'message' });
     assert.equal(launcher.launches.at(-1)!.machine, 'n2');
 
     // The default (22/10): any task may go there; this one takes the node's second slot.
     const plain = hq.scheduler.addTask({ title: 'רגילה', project: 'proj' });
-    await until(() => hq.scheduler.task(plain.id)!.state === 'running', 8000, 'plain running');
+    await until(() => hq.scheduler.task(plain.id)!.state === 'running', 'plain running');
     assert.equal(hq.scheduler.task(plain.id)!.machine, 'n2');
     await hq.scheduler.completeTask(plain.id);
-    await until(() => hq.scheduler.nodeSlots()[0]!.running === 1, 8000, 'its slot there is free again');
+    await until(() => hq.scheduler.nodeSlots()[0]!.running === 1, 'its slot there is free again');
     // Marked needs-local while it waits (PATCH /api/tasks/:id): here, though the node has room.
     hq.store.setToggle('scheduler', false);
     const marked = hq.scheduler.addTask({ title: 'צריכה kubectl', project: 'proj' });
     hq.scheduler.setTaskLabels(marked.id, ['needs-local'], []);
     hq.store.setToggle('scheduler', true);
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(marked.id)!.state === 'running', 8000, 'marked running');
+    await until(() => hq.scheduler.task(marked.id)!.state === 'running', 'marked running');
     assert.equal(hq.scheduler.task(marked.id)!.machine, null);
     assert.equal(launcher.launches.at(-1)!.machine, 'local');
     // A task that needs the browser stays here; so does everything while the switch is off.
     const local = hq.scheduler.addTask({ title: 'עם דפדפן', project: 'proj', labels: ['needs-browser'] });
-    await until(() => hq.scheduler.task(local.id)!.state === 'running', 8000, 'local running');
+    await until(() => hq.scheduler.task(local.id)!.state === 'running', 'local running');
     assert.equal(launcher.launches.at(-1)!.machine, 'local');
     assert.equal(hq.scheduler.task(local.id)!.machine, null);
     hq.store.setToggle(nodeToggle('n2'), false);
     assert.equal(hq.scheduler.nodeSlots()[0]!.enabled, false, 'off: no new task goes there (one already there keeps its slot)');
     const off = hq.scheduler.addTask({ title: 'כשהמתג כבוי', project: 'proj' });
-    await until(() => hq.scheduler.task(off.id)!.state === 'running', 8000, 'off running');
+    await until(() => hq.scheduler.task(off.id)!.state === 'running', 'off running');
     assert.equal(launcher.launches.at(-1)!.machine, 'local');
 
     // Done: the worktree closes there, uncommitted work is preserved and fetched back here.
     writeFileSync(join(wt, 'wip.txt'), 'half done\n');
     await hq.scheduler.completeTask(t.id);
-    await until(() => !existsSync(wt), 8000, 'worktree removed on the node');
+    await until(() => !existsSync(wt), 'worktree removed on the node');
     assert.equal(git(r.checkout, 'show', `refs/company/preserved/company-t${t.id}:wip.txt`), 'half done');
-    await until(() => fetched.length > 0, 8000, 'preserved ref fetched back');
+    await until(() => fetched.length > 0, 'preserved ref fetched back');
     assert.deepEqual(fetched, [`${r.checkout} refs/company/preserved/company-t${t.id}`]);
   } finally { await env.cleanup(); r.cleanup(); }
 });
@@ -218,19 +218,19 @@ test('nodes: a worker there that never takes its task: the task runs here, and h
     await hq.start({ listen: false, timers: false });
     launcher.mode = 'mute'; // the CLI there never accepts the prompt
     const t = hq.scheduler.addTask({ title: 'לא נלקחה שם', project: 'proj' });
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 8000, 'running on the node');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running on the node');
     assert.equal(hq.scheduler.task(t.id)!.machine, 'n2');
     const prompt = hq.mailbox.list(`proj-t${t.id}`).find((m) => m.to_identity === `proj-t${t.id}`)!;
-    await until(() => (launcher.hosts.get(`proj-t${t.id}-1`)?.sent.length ?? 0) === 1, 3000, 'sent there');
+    await until(() => (launcher.hosts.get(`proj-t${t.id}-1`)?.sent.length ?? 0) === 1, 'sent there');
 
     launcher.mode = 'echo';
     clock.advance(61_000);
     const before = launcher.launches.length;
     await hq.mailbox.sweep();
     hq.mailbox.tell({ msg_id: 'during-setup', from: 'eli', to: `proj-t${t.id}`, body: 'עוד פרט למשימה' });
-    await until(() => hq.scheduler.task(t.id)!.state === 'running' && hq.scheduler.task(t.id)!.machine === null, 8000, 'running here');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running' && hq.scheduler.task(t.id)!.machine === null, 'running here');
     assert.deepEqual(launcher.launches.slice(before).map((l) => l.cwd), [hq.scheduler.task(t.id)!.worktree], 'one launch here, in its worktree');
-    await until(() => hq.mailbox.get('during-setup')!.state !== 'queued', 3000, 'the message during setup is delivered by the start');
+    await until(() => hq.mailbox.get('during-setup')!.state !== 'queued', 'the message during setup is delivered by the start');
     const here = launcher.launches.at(-1)!;
     assert.equal(here.machine, 'local');
     // One filesystem in this test: the node's worktree may still be there, so the one here can get a suffix.
@@ -238,7 +238,7 @@ test('nodes: a worker there that never takes its task: the task runs here, and h
     assert.equal(hq.scheduler.task(t.id)!.worktree, here.cwd);
     assert.ok(JSON.parse(hq.scheduler.task(t.id)!.labels).includes('needs-local'));
     assert.equal(hq.mailbox.get(prompt.id)!.state, 'failed', 'the prompt there is dropped');
-    await until(() => hq.mailbox.list(`proj-t${t.id}`).some((m) => m.to_identity === `proj-t${t.id}` && m.id !== prompt.id && m.state !== 'queued'), 3000, 'the prompt here is taken');
+    await until(() => hq.mailbox.list(`proj-t${t.id}`).some((m) => m.to_identity === `proj-t${t.id}` && m.id !== prompt.id && m.state !== 'queued'), 'the prompt here is taken');
     assert.ok(!hq.inbox.open().some((i) => i.kind === 'delivery_failure'), 'nothing for him');
     assert.ok(hq.store.eventsAfter(0, 5000).some((e) => e.type === 'task.node_fallback'));
   } finally { await env.cleanup(); r.cleanup(); }
@@ -264,7 +264,7 @@ test('task 2218: a message that goes stale while the task\'s worktree is still b
     ws.create = async (...a) => { const w = await create(...a); made++; await held; return w; };
     await hq.start({ listen: false, timers: false });
     const t = hq.scheduler.addTask({ title: 'מתחילה לאט שם', project: 'proj' });
-    await until(() => made === 1, 8000, 'its worktree made there');
+    await until(() => made === 1, 'its worktree made there');
     assert.equal(hq.scheduler.task(t.id)!.machine, 'n2');
     // Its opener's message, before the brief: stale before the start is over.
     hq.mailbox.tell({ msg_id: 'report', from: 'eli', to: `proj-t${t.id}`, body: 'מצורף הדוח' });
@@ -275,12 +275,12 @@ test('task 2218: a message that goes stale while the task\'s worktree is still b
     assert.equal(hq.mailbox.get('report')!.state, 'queued', 'it waits for the start');
 
     release();
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 8000, 'running');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running');
     const wt = join(r.checkout, '.worktrees', `company-t${t.id}`);
     assert.equal(hq.scheduler.task(t.id)!.machine, 'n2');
     assert.equal(hq.scheduler.task(t.id)!.worktree, wt);
     assert.deepEqual(launcher.launches.map((l) => [l.machine, l.cwd]), [['n2', wt]], 'one launch, there, where its worktree is');
-    await until(() => hq.mailbox.get('report')!.state !== 'queued', 3000, 'delivered by the start');
+    await until(() => hq.mailbox.get('report')!.state !== 'queued', 'delivered by the start');
     assert.notEqual(hq.mailbox.get('report')!.state, 'failed');
     assert.ok(!hq.inbox.open().some((i) => i.kind === 'delivery_failure'), 'nothing for him');
   } finally { await env.cleanup(); r.cleanup(); }
@@ -308,14 +308,14 @@ test('task 2218: a task that moves while its worktree is made there does not spa
     ws.close = async (path, ...rest) => { closed.push(path); return close(path, ...rest); };
     await hq.start({ listen: false, timers: false });
     const t = hq.scheduler.addTask({ title: 'זזה באמצע', project: 'proj' });
-    await until(() => made === 1, 8000, 'its worktree made there');
+    await until(() => made === 1, 'its worktree made there');
     // Whatever moves it (as fallbackLocal did on 18/11): it is here now, unplaced, and the queue holds still.
     hq.store.setToggle('scheduler', false);
     hq.store.db.prepare(`UPDATE tasks SET machine = NULL, worktree = NULL WHERE id = ?`).run(t.id);
     release();
     const wt = join(r.checkout, '.worktrees', `company-t${t.id}`);
-    await until(() => closed.includes(wt), 5000, 'the worktree made there is closed there');
-    await until(() => !existsSync(wt), 5000, 'removed there');
+    await until(() => closed.includes(wt), 'the worktree made there is closed there');
+    await until(() => !existsSync(wt), 'removed there');
     assert.equal(launcher.launches.length, 0, 'nothing spawned in a path that is not where the task is');
     assert.equal(hq.scheduler.task(t.id)!.worktree, null, 'the path there is not recorded on the task');
     assert.equal(hq.scheduler.task(t.id)!.machine, null);
@@ -340,7 +340,7 @@ test('task 2218: a launch that fails there (after its worktree was made) still m
     launcher.launch = async (spec) => { if (spec.machine === 'n2') { launcher.launches.push(spec); throw new Error('systemd-run failed there (test)'); } return launch(spec); };
     await hq.start({ listen: false, timers: false });
     const t = hq.scheduler.addTask({ title: 'לא עולה שם', project: 'proj' });
-    await until(() => hq.store.eventsAfter(0, 5000).some((e) => e.type === 'task.node_fallback'), 8000, 'moved here');
+    await until(() => hq.store.eventsAfter(0, 5000).some((e) => e.type === 'task.node_fallback'), 'moved here');
     assert.equal(hq.scheduler.task(t.id)!.machine, null);
     assert.ok(JSON.parse(hq.scheduler.task(t.id)!.labels).includes('needs-local'));
   } finally { await env.cleanup(); r.cleanup(); }
@@ -359,12 +359,12 @@ test('nodes: a worker there that finds it needs the main server (status needs-lo
     (hq.scheduler.workspacesFor('n2') as RemoteWorkspaces).fetch = async () => {};
     await hq.start({ listen: false, timers: false });
     const t = hq.scheduler.addTask({ title: 'צריכה .env', project: 'proj' });
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 8000, 'running on the node');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running on the node');
     assert.equal(hq.scheduler.task(t.id)!.machine, 'n2');
     const there = hq.scheduler.task(t.id)!.worktree!;
     const brief = hq.mailbox.list(`proj-t${t.id}`).find((m) => m.to_identity === `proj-t${t.id}`)!;
     assert.match(brief.body, /Running on the second server \(`n2`\)/, 'the brief says where it runs and how to move');
-    await until(() => hq.mailbox.get(brief.id)!.state !== 'queued', 3000, 'taken there');
+    await until(() => hq.mailbox.get(brief.id)!.state !== 'queued', 'taken there');
 
     const before = launcher.launches.length;
     const moving = hq.scheduler.moveLocal(t.id, 'אין .env');
@@ -372,9 +372,9 @@ test('nodes: a worker there that finds it needs the main server (status needs-lo
     // A message while it moves does not wake it there: the start here delivers it.
     hq.mailbox.tell({ msg_id: 'while-moving', from: 'eli', to: `proj-t${t.id}`, body: 'עוד פרט' });
     assert.equal(await moving, true);
-    await until(() => hq.scheduler.task(t.id)!.state === 'running' && hq.scheduler.task(t.id)!.machine === null, 8000, 'running here');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running' && hq.scheduler.task(t.id)!.machine === null, 'running here');
     assert.deepEqual(launcher.launches.slice(before).map((l) => l.machine), ['local'], 'one launch, here');
-    await until(() => hq.mailbox.get('while-moving')!.state !== 'queued', 3000, 'delivered by the start here');
+    await until(() => hq.mailbox.get('while-moving')!.state !== 'queued', 'delivered by the start here');
     const labels = JSON.parse(hq.scheduler.task(t.id)!.labels) as string[];
     assert.ok(labels.includes('needs-local'), 'stays here');
     assert.ok(labels.includes(`moved-from:n2:${there}`), 'the brief here says where the work from there is');
@@ -403,7 +403,7 @@ test('#224: memory and load there are read again right before a start: a node th
     health.availableMb = 1000;
     clock.advance(20_000);
     const t = hq.scheduler.addTask({ title: 'כשהשני נחנק', project: 'proj' });
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 8000, 'running');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running');
     assert.equal(hq.scheduler.task(t.id)!.machine, null, 'here, not on the choked node');
     assert.equal(launcher.launches.at(-1)!.machine, 'local');
     const n = hq.scheduler.nodeSlots()[0]!;
@@ -433,7 +433,7 @@ test('#224: a task placed on a node that is switched off, or whose worktree ther
     hq.store.setToggle('scheduler', true);
     assert.equal(hq.scheduler.waitReason(hq.scheduler.task(off.id)!, hq.scheduler.slots()), 'מתחילה עכשיו', 'not "waiting for n2"');
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(off.id)!.state === 'running', 8000, 'running here');
+    await until(() => hq.scheduler.task(off.id)!.state === 'running', 'running here');
     const t1 = hq.scheduler.task(off.id)!;
     assert.equal(t1.machine, null);
     assert.ok(t1.worktree && t1.worktree !== gone && existsSync(t1.worktree), 'a new worktree here');
@@ -454,7 +454,7 @@ test('#224: a task placed on a node that is switched off, or whose worktree ther
     hq.store.db.prepare(`UPDATE tasks SET machine = 'n2', worktree = ?, state = 'interrupted', started_at = 1 WHERE id = ?`).run(there, stuck.id);
     hq.store.setToggle('scheduler', true);
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(stuck.id)!.state === 'running', 8000, 'running here');
+    await until(() => hq.scheduler.task(stuck.id)!.state === 'running', 'running here');
     const b3 = hq.mailbox.list(`proj-t${stuck.id}`).filter((m) => m.to_identity === `proj-t${stuck.id}`).at(-1)!;
     assert.match(b3.body, /and the work from there may not have been fetched/);
     assert.ok(b3.body.includes(there), 'where it stayed');
@@ -470,7 +470,7 @@ test('#224: a task placed on a node that is switched off, or whose worktree ther
     hq.store.db.prepare(`UPDATE tasks SET machine = 'n2', worktree = ?, state = 'interrupted', started_at = 1 WHERE id = ?`).run(nothing, lost.id);
     hq.store.setToggle('scheduler', true);
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(lost.id)!.state === 'running', 8000, 'running');
+    await until(() => hq.scheduler.task(lost.id)!.state === 'running', 'running');
     const t2 = hq.scheduler.task(lost.id)!;
     assert.ok(t2.worktree && t2.worktree !== nothing && existsSync(t2.worktree), 'a new worktree');
     assert.ok(!JSON.parse(t2.labels).includes('needs-decision'));
@@ -498,12 +498,12 @@ test('#224: a fill never waits on a node\'s ssh: tasks for here start now, a tas
     const here = hq.scheduler.addTask({ title: 'רק כאן', project: 'proj', labels: ['needs-local'] });
     hq.store.setToggle('scheduler', true);
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(here.id)!.state === 'running', 8000, 'the task for here runs while the node is read');
+    await until(() => hq.scheduler.task(here.id)!.state === 'running', 'the task for here runs while the node is read');
     assert.equal(hq.scheduler.task(remote.id)!.state, 'queued', 'waits for the read');
     await hq.scheduler.fill();
     assert.equal(reads, 1, 'one read at a time');
     release();
-    await until(() => hq.scheduler.task(remote.id)!.state === 'running', 8000, 'starts once read');
+    await until(() => hq.scheduler.task(remote.id)!.state === 'running', 'starts once read');
     assert.equal(hq.scheduler.task(remote.id)!.machine, 'n2');
   } finally { await env.cleanup(); r.cleanup(); }
 });
@@ -524,7 +524,7 @@ test('task-288: local under load, the head of the queue cannot go to the node: a
     const other = hq.scheduler.addTask({ title: 'פרויקט אחר', project: 'other' });
     const free = hq.scheduler.addTask({ title: 'יכולה לצאת', project: 'proj' });
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(free.id)!.state === 'running', 8000, 'runs on the node');
+    await until(() => hq.scheduler.task(free.id)!.state === 'running', 'runs on the node');
     assert.equal(hq.scheduler.task(free.id)!.machine, 'n2');
     assert.equal(hq.scheduler.task(head.id)!.state, 'queued');
     assert.equal(hq.scheduler.task(other.id)!.state, 'queued');
@@ -548,7 +548,7 @@ test('task 1596: the main server full, a p0 and a task that needs what the node 
     const emu = hq.scheduler.addTask({ title: 'צריכה אמולטור', project: 'proj', labels: ['needs-emulator'] });
     const main = hq.scheduler.addTask({ title: 'פריסת hq', project: 'proj', labels: ['needs-local'] });
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(p0.id)!.state === 'running' && hq.scheduler.task(emu.id)!.state === 'running', 8000, 'both run on the node');
+    await until(() => hq.scheduler.task(p0.id)!.state === 'running' && hq.scheduler.task(emu.id)!.state === 'running', 'both run on the node');
     assert.equal(hq.scheduler.task(p0.id)!.machine, 'n2', 'a p0 does not wait for the main server');
     assert.equal(hq.scheduler.task(emu.id)!.machine, 'n2', 'the node has an emulator');
     assert.equal(hq.scheduler.task(browser.id)!.state, 'queued', 'the node has no browser: it waits for the main server');
@@ -571,10 +571,10 @@ test('task 1596: a node set up with the keys goes first, though another has more
     await hq.start({ listen: false, timers: false });
     hq.scheduler.loadInfo = () => ({ load1: 16, cpus: 8 });
     const first = hq.scheduler.addTask({ title: 'ראשונה', project: 'proj' });
-    await until(() => hq.scheduler.task(first.id)!.state === 'running', 8000, 'first running');
+    await until(() => hq.scheduler.task(first.id)!.state === 'running', 'first running');
     assert.equal(hq.scheduler.task(first.id)!.machine, 'n2', 'the node with the keys, though n3 has 4 free and n2 1');
     const second = hq.scheduler.addTask({ title: 'שנייה', project: 'proj' });
-    await until(() => hq.scheduler.task(second.id)!.state === 'running', 8000, 'second running');
+    await until(() => hq.scheduler.task(second.id)!.state === 'running', 'second running');
     assert.equal(hq.scheduler.task(second.id)!.machine, 'n3', 'n2 is full: the other node, not the main server');
     const msgs = hq.store.db.prepare('SELECT to_identity AS t, body FROM messages WHERE to_identity IN (?, ?)').all(hq.scheduler.task(first.id)!.identity, hq.scheduler.task(second.id)!.identity) as { t: string; body: string }[];
     const of = (id: number) => msgs.filter((m) => m.t === hq.scheduler.task(id)!.identity).map((m) => m.body).join('\n');
@@ -602,7 +602,7 @@ test('task-288: a task handed to a standing worker goes to the node like a task 
     assert.equal(hq.scheduler.placeFor(hq.scheduler.task(worker.id)!, free), 'n2');
     assert.equal(hq.scheduler.placeFor(hq.scheduler.task(lead.id)!, free), 'local');
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(worker.id)!.state === 'running', 8000, 'the standing worker\'s task runs');
+    await until(() => hq.scheduler.task(worker.id)!.state === 'running', 'the standing worker\'s task runs');
     assert.equal(hq.scheduler.task(worker.id)!.machine, 'n2');
     assert.equal(env.launcher.launches.find((l) => l.identity === 'amit')!.machine, 'n2');
   } finally { await env.cleanup(); r.cleanup(); }
@@ -712,7 +712,7 @@ test('nodes: a laptop on battery takes no new task; its own reserve is kept; wit
     assert.equal(hq.scheduler.task(b.id)!.machine, 'n2', 'a short while: it waits for it');
     clock.advance(6 * 60_000);
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(b.id)!.state === 'running', 8000, 'running here');
+    await until(() => hq.scheduler.task(b.id)!.state === 'running', 'running here');
     assert.equal(hq.scheduler.task(b.id)!.machine, null);
     assert.equal(launcher.launches.at(-1)!.machine, 'local');
 
@@ -733,7 +733,7 @@ test('nodes: a laptop on battery takes no new task; its own reserve is kept; wit
     assert.ok(!falling() && hq.scheduler.task(back.id)!.machine === 'n2', '13 minutes since it first waited, 5 since it came back: it still waits');
     clock.advance(6 * 60_000);
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(back.id)!.state === 'running', 8000, 'running here');
+    await until(() => hq.scheduler.task(back.id)!.state === 'running', 'running here');
     assert.equal(hq.scheduler.task(back.id)!.machine, null);
 
     // Asleep: no word to the manager (nothing ran there), and its task runs here after a while too.
@@ -749,7 +749,7 @@ test('nodes: a laptop on battery takes no new task; its own reserve is kept; wit
     await hq.scheduler.fill();
     clock.advance(11 * 60_000);
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 8000, 'running here');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running here');
     assert.equal(hq.scheduler.task(t.id)!.machine, null);
     assert.ok(JSON.parse(hq.scheduler.task(t.id)!.labels).some((l: string) => l.startsWith('left-on:n2:')), 'its brief says the work stayed there');
   } finally { await env.cleanup(); r.cleanup(); }

@@ -13,7 +13,7 @@ test('blocking ask: owner first, pushed, escalated to יואב after 10 min, man
     const item = hq.inbox.open()[0]!;
     assert.equal(item.kind, 'ask');
     assert.equal(item.from_identity, 'eli', 'comes from whoever asks, not relayed');
-    await until(() => env.webPushes.length === 1, 2000, 'push');
+    await until(() => env.webPushes.length === 1, 'push');
     assert.equal(env.telegrams.length, 0);
 
     clock.advance(9 * 60_000);
@@ -75,7 +75,7 @@ test('owner "done" on a tab handoff tells the requester now and closes the item 
     assert.equal(message!.ref, 'tab-77');
     assert.equal(hq.inbox.get(item.id)!.state, 'resolved');
     // It wakes the resting requester: a shift is requested and the message delivered.
-    await until(() => hq.mailbox.get(message!.id)!.state === 'delivered', 3000, 'wake + deliver');
+    await until(() => hq.mailbox.get(message!.id)!.state === 'delivered', 'wake + deliver');
     assert.match(launcher.hosts.get('eli-1')!.sent[0]!.text, /רן סיים: כניסה ל-Cloudflare\nנכנסתי/);
     // Idempotent.
     assert.equal(hq.mailbox.complete(item.id).message, null);
@@ -103,7 +103,7 @@ test('push only when blocked on him; an incident never (the manager has it), foc
     const { hq, clock } = env;
     // No device at all: the app is not connected, a GO goes to Telegram at once.
     hq.inbox.add({ kind: 'go', from_identity: 'ac-ceo', title: 'GO לפרודקשן', blocking: true });
-    await until(() => env.telegrams.length === 1, 2000, 'telegram when offline');
+    await until(() => env.telegrams.length === 1, 'telegram when offline');
     assert.match(env.telegrams[0]!, /GO לפרודקשן/);
 
     // The app connected, with a push subscription: pushed, and Telegram only for an urgent item he hasn't taken in
@@ -112,7 +112,7 @@ test('push only when blocked on him; an incident never (the manager has it), foc
     hq.pusher.subscribe({ endpoint: 'https://push.example/2', keys: { p256dh: 'p', auth: 'a' } });
     const login = hq.inbox.add({ kind: 'login', from_identity: 'eli', title: 'קוד ל-Mercury', blocking: true });
     const urgent = hq.inbox.add({ kind: 'ask', from_identity: 'rotem', title: 'prod למטה', blocking: true, urgency: 'urgent' });
-    await until(() => env.webPushes.length === 2 && hq.inbox.get(urgent.id)!.pushed_at != null, 2000, 'pushes');
+    await until(() => env.webPushes.length === 2 && hq.inbox.get(urgent.id)!.pushed_at != null, 'pushes');
     clock.advance(4 * 60_000);
     await hq.pusher.sweepUnacked();
     assert.equal(env.telegrams.length, 1);
@@ -129,7 +129,7 @@ test('push only when blocked on him; an incident never (the manager has it), foc
     assert.ok(login.id);
 
     const acked = hq.inbox.add({ kind: 'ask', from_identity: 'rotem', title: 'שני', blocking: true, urgency: 'urgent' });
-    await until(() => env.webPushes.length === 3, 2000, 'push 3');
+    await until(() => env.webPushes.length === 3, 'push 3');
     hq.inbox.ack(acked.id);
     clock.advance(20 * 60_000);
     await hq.pusher.sweepUnacked();
@@ -157,7 +157,7 @@ test('a failed Telegram fallback is retried (up to 5), and stays visible', async
   try {
     const { hq } = env;
     const it = hq.inbox.add({ kind: 'go', from_identity: 'ac-ceo', title: 'GO', blocking: true });
-    await until(() => hq.store.db.prepare('SELECT telegram_failures n FROM inbox WHERE id = ?').pluck().get(it.id) === 1, 2000, 'first failure');
+    await until(() => hq.store.db.prepare('SELECT telegram_failures n FROM inbox WHERE id = ?').pluck().get(it.id) === 1, 'first failure');
     assert.ok(hq.store.eventsAfter(0, 10_000).some((e) => e.type === 'push.telegram_failed'), 'visible');
     fail = false;
     await hq.pusher.sweepUnacked();

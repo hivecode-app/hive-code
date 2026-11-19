@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeEnv as makeEnvAny, ORG_YAML, until, type TestEnv } from './helpers.ts';
+import { quiet } from './quiet.ts';
 
 // A Hebrew-speaking owner, like רן: the worker texts below are Hebrew, and a note keeps only his language.
 const makeEnv = () => makeEnvAny({ org: `${ORG_YAML}owner_language: he\n` });
@@ -12,10 +13,10 @@ const makeEnv = () => makeEnvAny({ org: `${ORG_YAML}owner_language: he\n` });
 async function ownerTurn(env: TestEnv, id: string, body: string) {
   const { hq, launcher } = env;
   hq.mailbox.tell({ msg_id: id, to: 'eli', body });
-  await until(() => hq.mailbox.get(id)!.state === 'delivered', 3000, 'delivered');
+  await until(() => hq.mailbox.get(id)!.state === 'delivered', 'delivered');
   const host = launcher.hosts.get('eli-1')!;
   host.deliveryState(id, 'started');
-  await until(() => hq.mailbox.get(id)!.state === 'seen', 3000, 'seen');
+  await until(() => hq.mailbox.get(id)!.state === 'seen', 'seen');
   return host;
 }
 
@@ -30,7 +31,7 @@ test('owner-triggered turn: the final assistant text becomes exactly one stored 
     host.event({ kind: 'tool_result', toolUseId: 't1', isError: false, preview: '' });
     host.event({ kind: 'text', text: 'היי רן. PR #17 מוזג. לפתוח צוות ל-CI?', messageId: 'msg_b' });
     host.event({ kind: 'result', subtype: 'success', isError: false, text: 'היי רן. PR #17 מוזג. לפתוח צוות ל-CI?' });
-    await until(() => toOwner(env).length === 1, 3000, 'reply stored');
+    await until(() => toOwner(env).length === 1, 'reply stored');
     const [r] = toOwner(env);
     assert.equal(r!.id, 'm-hi-reply');
     assert.equal(r!.ref, 'm-hi');
@@ -42,7 +43,7 @@ test('owner-triggered turn: the final assistant text becomes exactly one stored 
 
     // A replay of the same result (hq restart) does not store a second reply.
     host.event({ kind: 'result', subtype: 'success', isError: false, text: 'היי רן. PR #17 מוזג. לפתוח צוות ל-CI?' });
-    await new Promise((r) => setTimeout(r, 50));
+    await quiet(env);
     assert.equal(toOwner(env).length, 1);
   } finally { await env.cleanup(); }
 });
@@ -59,7 +60,7 @@ test('08/11 adi: a tell to him in his turn is a separate message; the text writt
     const text = 'שלחתי לך הודעת בדיקה.\n\n**מה נשאר לפני ההשקה:** …';
     host.event({ kind: 'text', text, messageId: 'msg_launch' });
     host.event({ kind: 'result', subtype: 'success', isError: false, text });
-    await until(() => toOwner(env).length === 2, 3000, 'reply stored next to the tell');
+    await until(() => toOwner(env).length === 2, 'reply stored next to the tell');
     const r = env.hq.mailbox.get('m-1794073849539-0-reply')!;
     assert.equal(r.body, text);
     assert.equal(r.ref, 'm-1794073849539-0');
@@ -77,7 +78,7 @@ test('a tell stored with no tool call (the API from Bash) does not suppress the 
     assert.equal(env.hq.mailbox.get('m-hi2')!.state, 'seen');
     host.event({ kind: 'text', text: 'PR #17 מוזג.', messageId: 'msg_c' });
     host.event({ kind: 'result', subtype: 'success', isError: false, text: 'PR #17 מוזג.' });
-    await until(() => toOwner(env).length === 2, 3000, 'reply stored');
+    await until(() => toOwner(env).length === 2, 'reply stored');
     assert.deepEqual(toOwner(env).map((m) => m.id).sort(), ['eli-1:tell', 'm-hi2-reply']);
     assert.equal(env.hq.mailbox.get('m-hi2')!.state, 'handled');
   } finally { await env.cleanup(); }
@@ -92,10 +93,10 @@ test('a tell to him with ref (his message handled on the spot) still leaves the 
     assert.equal(env.hq.mailbox.get('m-r')!.state, 'handled');
     host.event({ kind: 'text', text: 'הנה מה שנשאר: X', messageId: 'msg_r' });
     host.event({ kind: 'result', subtype: 'success', isError: false, text: 'הנה מה שנשאר: X' });
-    await until(() => !!env.hq.mailbox.get('m-r-reply'), 3000, 'reply stored');
+    await until(() => !!env.hq.mailbox.get('m-r-reply'), 'reply stored');
     assert.equal(env.hq.mailbox.get('m-r-reply')!.body, 'הנה מה שנשאר: X');
     host.event({ kind: 'result', subtype: 'success', isError: false, text: 'הנה מה שנשאר: X' });
-    await new Promise((r) => setTimeout(r, 50));
+    await quiet(env);
     assert.deepEqual(toOwner(env).map((m) => m.id).sort(), ['eli-1:t', 'm-r-reply']);
   } finally { await env.cleanup(); }
 });
@@ -107,7 +108,7 @@ test('a tell to a name instead of an id ("רן") is rejected; the turn\'s text i
     host.event({ kind: 'tool_use', toolUseId: 't1', name: 'mcp__company__tell', input: { to: 'רן', body: 'היי' } });
     host.event({ kind: 'text', text: 'היי רן.', messageId: 'msg_n' });
     host.event({ kind: 'result', subtype: 'success', isError: false, text: 'היי רן.' });
-    await until(() => toOwner(env).length === 1, 3000, 'reply stored');
+    await until(() => toOwner(env).length === 1, 'reply stored');
     assert.equal(toOwner(env)[0]!.id, 'm-n-reply');
   } finally { await env.cleanup(); }
 });
@@ -123,7 +124,7 @@ test('text, then tools (request_go among them), then a round with no text: every
     host.event({ kind: 'text', text: 'ביקשתי GO.', messageId: 'msg_l3' });
     host.event({ kind: 'tool_use', toolUseId: 't3', name: 'mcp__company__remember', input: {} });
     host.event({ kind: 'result', subtype: 'success', isError: false, text: '' });
-    await until(() => toOwner(env).length === 1, 3000, 'reply stored');
+    await until(() => toOwner(env).length === 1, 'reply stored');
     const [r] = toOwner(env);
     assert.equal(r!.body, 'התשובה הארוכה על 4% ועצירות.\n\nGood — deploying.\n\nביקשתי GO.', 'a GO card cuts nothing');
     assert.equal(r!.text_ref, 'msg_l3');
@@ -137,7 +138,7 @@ test('an ask alone, with no text: his message is answered by the card, and no em
     const host = await ownerTurn(env, 'm-q', 'מה המצב?');
     host.event({ kind: 'tool_use', toolUseId: 't1', name: 'mcp__company__ask', input: { question: 'למזג?', options: ['כן', 'לא'] } });
     host.event({ kind: 'result', subtype: 'success', isError: false, text: '' });
-    await until(() => env.hq.mailbox.get('m-q')!.state === 'handled', 3000, 'handled by the card');
+    await until(() => env.hq.mailbox.get('m-q')!.state === 'handled', 'handled by the card');
     assert.equal(toOwner(env).length, 0);
   } finally { await env.cleanup(); }
 });
@@ -174,7 +175,7 @@ test('07/11 dana: his messages read after an ask, his answer to it mid-turn, the
     const last = 'בדקתי את שני התנאים.';
     host.event({ kind: 'text', text: last, messageId: 'msg_both' });
     host.event({ kind: 'result', subtype: 'success', isError: false, text: last });
-    await until(() => !!hq.mailbox.get('q-answer-reply'), 3000, 'reply stored');
+    await until(() => !!hq.mailbox.get('q-answer-reply'), 'reply stored');
     const r = hq.mailbox.get('q-answer-reply')!;
     assert.equal(r.body, 'שתי תשובות.\n\nבודקת את Hetzner באינטרנט ואת המחיר.\n\nבדקתי את שני התנאים.');
     assert.equal(r.text_ref, 'msg_both');
@@ -194,7 +195,7 @@ test('his message read after all the text of the turn is not what the reply answ
     await until(() => hq.mailbox.get('m-2')!.state === 'seen');
     host.event({ kind: 'tool_use', toolUseId: 't1', name: 'Bash', input: { command: 'true' } });
     host.event({ kind: 'result', subtype: 'success', isError: false, text: '' });
-    await until(() => !!hq.mailbox.get('m-1-reply'), 3000, 'reply stored');
+    await until(() => !!hq.mailbox.get('m-1-reply'), 'reply stored');
     assert.equal(hq.mailbox.get('m-1-reply')!.ref, 'm-1');
     assert.equal(hq.mailbox.get('m-2-reply'), undefined);
     assert.equal(hq.mailbox.get('m-1')!.state, 'handled');
@@ -208,7 +209,7 @@ test('his message read after all the text of the turn is not what the reply answ
     await until(() => hq.mailbox.get('m-3')!.state === 'seen');
     host.event({ kind: 'text', text: 'השרת תקין, סליחה.', messageId: 'msg_srv' });
     host.event({ kind: 'result', subtype: 'success', isError: false, text: 'השרת תקין, סליחה.' });
-    await until(() => !!hq.mailbox.get('m-3-reply'), 3000, 'second reply stored');
+    await until(() => !!hq.mailbox.get('m-3-reply'), 'second reply stored');
     assert.deepEqual(hq.mailbox.unanswered('eli').map((m) => m.id), []);
   } finally { await env.cleanup(); }
 });
@@ -229,8 +230,8 @@ test('his message read after the last thing that reached him stays unanswered, e
     await until(() => hq.mailbox.get('m-late')!.state === 'seen');
     host.event({ kind: 'tool_use', toolUseId: 't2', name: 'Bash', input: { command: 'true' } });
     host.event({ kind: 'result', subtype: 'success', isError: false, text: '' });
-    await until(() => hq.shifts.get('eli-1')!.in_turn === 0, 3000, 'turn over');
-    await new Promise((r) => setTimeout(r, 50));
+    await until(() => hq.shifts.get('eli-1')!.in_turn === 0, 'turn over');
+    await quiet(env);
     assert.equal(hq.mailbox.get('m-late')!.state, 'seen');
     assert.deepEqual(hq.mailbox.unanswered('eli').map((m) => m.id), ['m-late']);
   } finally { await env.cleanup(); }
@@ -242,7 +243,7 @@ test('his message left from an errored turn does not make a later, unrelated tur
     const { hq } = env;
     const host = await ownerTurn(env, 'm-err', 'היי');
     host.event({ kind: 'result', subtype: 'error_during_execution', isError: true });
-    await until(() => hq.shifts.get('eli-1')!.in_turn === 0, 3000, 'turn over');
+    await until(() => hq.shifts.get('eli-1')!.in_turn === 0, 'turn over');
     assert.equal(hq.mailbox.get('m-err')!.state, 'seen', 'not answered, not hidden');
     hq.mailbox.tell({ msg_id: 'r-2', from: 'rotem', to: 'eli', body: 'תבדוק' });
     await until(() => hq.mailbox.get('r-2')!.state === 'delivered');
@@ -251,8 +252,8 @@ test('his message left from an errored turn does not make a later, unrelated tur
     host.event({ kind: 'text', text: 'קיבלתי מרותם, בודק לבד.', messageId: 'msg_r' });
     host.event({ kind: 'result', subtype: 'success', isError: false, text: 'קיבלתי מרותם, בודק לבד.' });
     // The second result processed, not only a fixed 100ms: on a loaded CI runner it was handled after cleanup closed the DB (#529).
-    await until(() => (hq.store.db.prepare(`SELECT COUNT(*) n FROM events WHERE type = 'engine.result'`).get() as { n: number }).n >= 2, 3000, 'second turn over');
-    await new Promise((r) => setTimeout(r, 100));
+    await until(() => (hq.store.db.prepare(`SELECT COUNT(*) n FROM events WHERE type = 'engine.result'`).get() as { n: number }).n >= 2, 'second turn over');
+    await quiet(env);
     assert.equal(toOwner(env).length, 0, 'internal text of a turn rotem started is not a reply to him');
   } finally { await env.cleanup(); }
 });
@@ -272,7 +273,7 @@ test('lumo-t552 25/10: the text of a turn he did not start, that he saw stream i
     host.event({ kind: 'text', text: 'כשענבל תאשר, אעדכן אותך.', messageId: 'msg_f' });
     host.event({ kind: 'result', subtype: 'success', isError: false, text: 'כשענבל תאשר, אעדכן אותך.' });
     const notes = () => hq.mailbox.list('eli').filter((m) => m.kind === 'note');
-    await until(() => notes().length === 1, 3000, 'note stored');
+    await until(() => notes().length === 1, 'note stored');
     const [n] = notes();
     assert.equal(n!.to_identity, 'owner');
     assert.equal(n!.body, 'כשענבל תאשר, אעדכן אותך.', 'the final text only, not what came before the tools');
@@ -284,7 +285,7 @@ test('lumo-t552 25/10: the text of a turn he did not start, that he saw stream i
     assert.ok(!hq.store.eventsAfter(0, 5000).some((e) => e.type === 'conv.alert'), 'no alert');
     // A replay of the same result (hq restart) keeps one.
     host.event({ kind: 'result', subtype: 'success', isError: false, text: 'כשענבל תאשר, אעדכן אותך.' });
-    await new Promise((r) => setTimeout(r, 50));
+    await quiet(env);
     assert.equal(notes().length, 1);
   } finally { await env.cleanup(); }
 });
@@ -306,12 +307,12 @@ test('no note for a turn that only wrote "בודק" before its tools, or that re
     host.event({ kind: 'tool_use', toolUseId: 't2', name: 'Bash', input: { command: 'ls' } });
     host.event({ kind: 'tool_result', toolUseId: 't2', isError: false, preview: '' });
     host.event({ kind: 'result', subtype: 'success', isError: false, text: '' });
-    await until(() => hq.shifts.get('eli-1')!.in_turn === 0, 3000, 'turn over');
+    await until(() => hq.shifts.get('eli-1')!.in_turn === 0, 'turn over');
     host = await turn('r-5');
     hq.mailbox.tell({ msg_id: 'eli-api', from: 'eli', to: 'owner', body: 'הפרומו יצא.' }); // the API from Bash: no tool call to see
     host.event({ kind: 'text', text: 'שלחתי לרן שהפרומו יצא.', messageId: 'msg_i' });
     host.event({ kind: 'result', subtype: 'success', isError: false, text: 'שלחתי לרן שהפרומו יצא.' });
-    await new Promise((r) => setTimeout(r, 150));
+    await quiet(env);
     assert.deepEqual(hq.mailbox.list('eli').filter((m) => m.kind === 'note').map((m) => m.body), []);
   } finally { await env.cleanup(); }
 });
@@ -330,7 +331,7 @@ test('p0 08/11: a turn he did not start that ends in English, an empty line or a
       host.event({ kind: 'tool_result', toolUseId: `t-${id}`, isError: false, preview: '' });
       host.event({ kind: 'text', text, messageId: `msg-${id}` });
       host.event({ kind: 'result', subtype: 'success', isError: false, text });
-      await until(() => hq.shifts.get('eli-1')!.in_turn === 0, 3000, 'turn over');
+      await until(() => hq.shifts.get('eli-1')!.in_turn === 0, 'turn over');
     };
     await ending('r-en', "I'll wait for the run to finish."); // lumo-t1509, 07/11
     await ending('r-en2', 'Dana knows. I\'m waiting for the second verifier before I write the fixes.\n\n- **What happened:** the probe timed out twice.');
@@ -347,23 +348,23 @@ test('p0 08/11: a turn he did not start that ends in English, an empty line or a
     ];
     for (const [i, text] of kept.entries()) await ending(`r-ok${i}`, text);
     const notes = () => hq.mailbox.list('eli').filter((m) => m.kind === 'note').map((m) => m.body);
-    await until(() => notes().length === kept.length, 3000, 'the notes in his language');
+    await until(() => notes().length === kept.length, 'the notes in his language');
     assert.deepEqual(notes().sort(), [...kept].sort(), 'a line that waits on him, a wait with content, Hebrew with English errors in it: kept');
     const dropped = () => hq.store.eventsAfter(0, 5000).filter((e) => e.type === 'note.dropped').map((e) => (e.data as { reason: string }).reason);
     assert.deepEqual(dropped(), ['language', 'language', 'empty', 'waiting', 'waiting', 'waiting', 'language'], 'dropped, and not silently');
     // hq replays a dropped turn (a restart): the drop is logged once.
     await ending('r-done2', 'Done.');
-    await until(() => dropped().length === 8, 3000, 'r-done2 dropped');
+    await until(() => dropped().length === 8, 'r-done2 dropped');
     const last = hq.store.eventsAfter(0, 5000).filter((e) => e.type === 'engine.result').at(-1)!;
     (hq.mailbox as unknown as { onTurnEnd(row: { id: string; identity: string }, ev: { isError: boolean; text?: string }): void })
       .onTurnEnd({ id: 'eli-1', identity: 'eli' }, { isError: false, text: 'Done.', ...(last.data as object) });
-    await new Promise((r) => setTimeout(r, 50));
+    await quiet(env);
     assert.equal(dropped().length, 8, 'r-done2 once, not twice');
 
     // A broken org.yaml mid-run keeps his language (the last one that parsed): a Hebrew note is still kept.
     writeFileSync(join(env.cfg.companyDir, 'org.yaml'), 'owner: [\n');
     await ending('r-broken', 'הבדיקות ירוקות, ממזגת אחרי הסקירה.');
-    await until(() => notes().includes('הבדיקות ירוקות, ממזגת אחרי הסקירה.'), 3000, 'Hebrew note kept with a broken org.yaml');
+    await until(() => notes().includes('הבדיקות ירוקות, ממזגת אחרי הסקירה.'), 'Hebrew note kept with a broken org.yaml');
   } finally { await env.cleanup(); }
 });
 
@@ -379,9 +380,9 @@ test('an English-speaking owner: a note in Hebrew is not kept, one in English is
       await until(() => hq.mailbox.get(id!)!.state === 'seen');
       host.event({ kind: 'text', text: text!, messageId: `msg-${id}` });
       host.event({ kind: 'result', subtype: 'success', isError: false, text: text! });
-      await until(() => hq.shifts.get('eli-1')!.in_turn === 0, 3000, 'turn over');
+      await until(() => hq.shifts.get('eli-1')!.in_turn === 0, 'turn over');
     }
-    await until(() => hq.mailbox.list('eli').some((m) => m.kind === 'note'), 3000, 'note stored');
+    await until(() => hq.mailbox.list('eli').some((m) => m.kind === 'note'), 'note stored');
     assert.deepEqual(hq.mailbox.list('eli').filter((m) => m.kind === 'note').map((m) => m.body), ['Once Inbal approves, I will update you on the result.']);
   } finally { await env.cleanup(); }
 });
@@ -400,7 +401,7 @@ test('a note is the worker\'s own final text: a subagent\'s report after its Age
     host.event({ kind: 'tool_result', toolUseId: 'a1', isError: false, preview: '' });
     host.event({ kind: 'text', text: 'הסוכן סיים, הכול תקין.', messageId: 'msg_top' });
     host.event({ kind: 'result', subtype: 'success', isError: false, text: 'הסוכן סיים, הכול תקין.' });
-    await until(() => hq.mailbox.list('eli').some((m) => m.kind === 'note'), 3000, 'note stored');
+    await until(() => hq.mailbox.list('eli').some((m) => m.kind === 'note'), 'note stored');
     assert.deepEqual(hq.mailbox.list('eli').filter((m) => m.kind === 'note').map((m) => m.body), ['הסוכן סיים, הכול תקין.']);
   } finally { await env.cleanup(); }
 });
@@ -421,7 +422,7 @@ test('his message mid-turn: the text before it is a note, unless the turn alread
     await until(() => hq.mailbox.get('m-mid')!.state === 'seen');
     host.event({ kind: 'text', text: 'הכול תקין אצלי.', messageId: 'msg_ans' });
     host.event({ kind: 'result', subtype: 'success', isError: false, text: 'הכול תקין אצלי.' });
-    await until(() => hq.mailbox.get('m-mid-reply') != null, 3000, 'reply stored');
+    await until(() => hq.mailbox.get('m-mid-reply') != null, 'reply stored');
     assert.equal(hq.mailbox.get('m-mid-reply')!.body, 'הכול תקין אצלי.');
     assert.deepEqual(hq.mailbox.list('eli').filter((m) => m.kind === 'note').map((m) => m.body), ['רותם, בדקתי: תקין.']);
   } finally { await env.cleanup(); }
@@ -433,14 +434,14 @@ test('a note answers nothing: his message waiting from an errored turn stays una
     const { hq } = env;
     const host = await ownerTurn(env, 'm-wait', 'היי');
     host.event({ kind: 'result', subtype: 'error_during_execution', isError: true });
-    await until(() => hq.shifts.get('eli-1')!.in_turn === 0, 3000, 'turn over');
+    await until(() => hq.shifts.get('eli-1')!.in_turn === 0, 'turn over');
     hq.mailbox.tell({ msg_id: 'r-3', from: 'rotem', to: 'eli', body: 'תבדוק' });
     await until(() => hq.mailbox.get('r-3')!.state === 'delivered');
     host.deliveryState('r-3', 'started');
     await until(() => hq.mailbox.get('r-3')!.state === 'seen');
     host.event({ kind: 'text', text: 'בודק לרותם.', messageId: 'msg_g' });
     host.event({ kind: 'result', subtype: 'success', isError: false, text: 'בודק לרותם.' });
-    await until(() => hq.mailbox.list('eli').some((m) => m.kind === 'note'), 3000, 'note stored');
+    await until(() => hq.mailbox.list('eli').some((m) => m.kind === 'note'), 'note stored');
     assert.deepEqual(hq.mailbox.unanswered('eli').map((m) => m.id), ['m-wait']);
   } finally { await env.cleanup(); }
 });
@@ -451,7 +452,7 @@ test('board: a live idle shift is "free" (פנוי), never "resting" (נח); no 
     const host = await ownerTurn(env, 'm-s', 'היי');
     host.event({ kind: 'text', text: 'היי', messageId: 'msg_f' });
     host.event({ kind: 'result', subtype: 'success', isError: false, text: 'היי' });
-    await until(() => env.hq.shifts.get('eli-1')!.in_turn === 0, 3000, 'turn over');
+    await until(() => env.hq.shifts.get('eli-1')!.in_turn === 0, 'turn over');
     const b = env.hq.board();
     const eli = b.find((x) => x.id === 'eli')!;
     assert.equal(eli.live, true);
@@ -472,12 +473,12 @@ test('reply times: from his message to the first streamed word after it was read
     const host = await ownerTurn(env, 'm-time', 'תפצל לי להודעות שאפשר להעתיק');
     clock.advance(4000);
     host.live({ t: 'delta', ev: { kind: 'text_delta', text: 'הנה' } });
-    await until(() => hq.mailbox.get('m-time')!.first_word_at != null, 3000, 'first word');
+    await until(() => hq.mailbox.get('m-time')!.first_word_at != null, 'first word');
     clock.advance(3000);
     host.live({ t: 'delta', ev: { kind: 'text_delta', text: ' הכול' } });
     host.event({ kind: 'text', text: 'הנה הכול', messageId: 'msg_t' });
     host.event({ kind: 'result', subtype: 'success', isError: false, text: 'הנה הכול' });
-    await until(() => hq.mailbox.get('m-time')!.state === 'handled', 3000, 'handled');
+    await until(() => hq.mailbox.get('m-time')!.state === 'handled', 'handled');
     const [t] = replyTimes(hq.store, sent - 1);
     assert.equal(t!.first_word_ms, 4000, 'the first word, not the last');
     assert.equal(t!.reply_ms, 7000);
@@ -487,7 +488,7 @@ test('reply times: from his message to the first streamed word after it was read
     clock.advance(2000);
     hq.mailbox.tell({ msg_id: 'eli-1:t2', from: 'eli', to: 'owner', body: 'שלחתי', ref: 'm-tool' });
     host2.event({ kind: 'result', subtype: 'success', isError: false, text: '' });
-    await until(() => hq.mailbox.get('m-tool')!.state === 'handled', 3000, 'handled by the tell');
+    await until(() => hq.mailbox.get('m-tool')!.state === 'handled', 'handled by the tell');
     const w = replyTimesByWorker(replyTimes(hq.store, sent - 1));
     assert.equal(w.length, 1);
     assert.equal(w[0]!.identity, 'eli');
@@ -503,14 +504,14 @@ test('reply times: two messages read together share the first word; one left una
     const { hq, clock } = env;
     const host = await ownerTurn(env, 'm-thanks', 'תודה');
     host.event({ kind: 'result', subtype: 'success', isError: false, text: '' });
-    await until(() => hq.store.db.prepare(`SELECT 1 FROM events WHERE type = 'engine.result'`).get() != null, 3000, 'turn ended');
-    await new Promise((r) => setTimeout(r, 30));
+    await until(() => hq.store.db.prepare(`SELECT 1 FROM events WHERE type = 'engine.result'`).get() != null, 'turn ended');
+    await quiet(env);
     clock.advance(60_000);
     await ownerTurn(env, 'm-a', 'תפצל');
     await ownerTurn(env, 'm-b', 'ותוסיף את הקישור');
     clock.advance(2000);
     host.live({ t: 'delta', ev: { kind: 'text_delta', text: 'הנה' } });
-    await until(() => hq.mailbox.get('m-b')!.first_word_at != null, 3000, 'first word');
+    await until(() => hq.mailbox.get('m-b')!.first_word_at != null, 'first word');
     assert.equal(hq.mailbox.get('m-a')!.first_word_at, hq.mailbox.get('m-b')!.first_word_at);
     assert.equal(hq.mailbox.get('m-thanks')!.first_word_at, null, 'read in an earlier turn');
   } finally { await env.cleanup(); }

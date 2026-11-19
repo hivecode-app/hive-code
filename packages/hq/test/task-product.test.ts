@@ -166,7 +166,7 @@ test("a PR from the task's own branch belongs to it: one read per repo, not per 
     catalog.readBranches = async () => { lists++; return [{ url, head: `company-t${t.id}` }, { url: `https://github.com/${repo}/pull/8`, head: `company-t${t.id}0` }]; };
     catalog.readPr = async () => ({ ...pr, url });
     await catalog.list();
-    await new Promise((r) => setTimeout(r, 20));
+    await hq.store.idle(); // the branches read in the background
     const listed = await catalog.list();
     assert.equal(lists, 1, 'one gh read for the repo');
     assert.deepEqual(listed.pipeline.find((p) => p.id === t.id)!.prs.map((p) => p.url), [url]);
@@ -183,17 +183,17 @@ test('a repo that could not be read is said, once, and its tasks with no known P
     const catalog = new TaskCatalog(hq); let lists = 0;
     catalog.readBranches = async () => { lists++; throw new Error('gh: not logged in'); };
     await catalog.list();
-    await new Promise((r) => setTimeout(r, 20));
+    await hq.store.idle();
     assert.equal((await catalog.item(hq.scheduler.task(t.id)!)).stage, null);
     const row = hq.scheduler.task(t.id)!;
     assert.equal(catalog.knownStage(row, catalog.context([row])), null, 'search says the same as the board');
     const said = () => (hq.store.db.prepare("SELECT COUNT(*) n FROM events WHERE type = 'tasks.branches.error'").get() as { n: number }).n;
     assert.equal(said(), 1);
-    env.clock.t += 200_000; await catalog.list(); await new Promise((r) => setTimeout(r, 20));
+    env.clock.t += 200_000; await catalog.list(); await hq.store.idle();
     assert.equal(lists, 2, 'read again after the wait, not on every poll');
     assert.equal(said(), 1, 'a failure that goes on is not said again');
     catalog.readBranches = async () => [];
-    env.clock.t += 200_000; await catalog.list(); await new Promise((r) => setTimeout(r, 20));
+    env.clock.t += 200_000; await catalog.list(); await hq.store.idle();
     assert.equal((await catalog.item(hq.scheduler.task(t.id)!)).stage, 'development', 'read again: no PR yet is development');
   } finally { await env.cleanup(); }
 });
@@ -321,11 +321,37 @@ test('polling hundreds of tasks does not scan thousands of notes and reuses a sh
       const msg = hq.store.db.prepare('INSERT INTO messages (id, from_identity, to_identity, body, created_at) VALUES (?, ?, ?, ?, ?)');
       for (let i = 0; i < 12000; i++) msg.run(`load-${i}`, 'eli', 'owner', `Compare ${pr.url}`, i);
     })();
+    // What list() runs against the DB, with its arguments (task 2292: a 1.5 s bound on the wall clock failed on a loaded
+    // machine; what makes it slow is a statement per task or a scan of the notes, and that is what is checked).
+    const db = hq.store.db;
+    const ran: { sql: string; args: unknown[] }[] = [];
+    const prepare = db.prepare.bind(db);
+    db.prepare = ((sql: string) => {
+      const st = prepare(sql);
+      for (const m of ['get', 'all', 'run', 'iterate'] as const) {
+        const f = (st[m] as (...a: unknown[]) => unknown).bind(st);
+        (st as unknown as Record<string, unknown>)[m] = (...args: unknown[]) => { ran.push({ sql, args }); return f(...args); };
+      }
+      return st;
+    }) as typeof db.prepare;
     const catalog = new TaskCatalog(hq);
     catalog.readPr = async () => { throw new Error('list must not inspect mentioned PRs'); };
-    const start = performance.now(), first = await catalog.list();
+    let first;
+    try { first = await catalog.list(); } finally { db.prepare = prepare; }
     assert.equal(first.pipeline.length, 600); assert.equal(first.groups.find((g) => g.stage === 'development')!.tasks.length, 600);
-    assert(performance.now() - start < 1500, 'local projection finishes within 1.5 seconds with 600 tasks / 12000 messages');
+    // No statement runs once per task, on any table. The one exception today: two reads of `meta` by its key per task
+    // (cheap, by the primary key); it is held at that, so another one per task fails here.
+    const by = new Map<string, number>(); for (const r of ran) by.set(r.sql, (by.get(r.sql) ?? 0) + 1);
+    for (const [sql, n] of by) {
+      if (sql === 'SELECT value FROM meta WHERE key = ?') assert.ok(n <= 2 * 600, `meta read ${n} times for 600 tasks`);
+      else assert.ok(n < 20, `${n} times for 600 tasks: ${sql}`);
+    }
+    const notes = ran.filter((r) => /\bmessages\b/.test(r.sql));
+    assert.ok(notes.length < 20, `the notes are read a few times for 600 tasks, not once per task (${notes.length})`);
+    for (const { sql, args } of notes) {
+      const plan = JSON.stringify(prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args));
+      assert.doesNotMatch(plan, /SCAN messages\b/, `the notes are not scanned: ${sql}`);
+    }
     assert.equal(await catalog.list(), first, 'unchanged polling uses the same cached projection');
     const plan = hq.store.db.prepare(`EXPLAIN QUERY PLAN SELECT id FROM tasks WHERE identity = ? AND started_at <= ?`).all('eli', 1);
     assert(JSON.stringify(plan).includes('tasks_identity_start'));

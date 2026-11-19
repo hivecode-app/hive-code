@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { WalEntry } from '@company/shared';
-import { makeEnv, type TestEnv } from './helpers.ts';
+import { makeEnv, until, type TestEnv } from './helpers.ts';
 import { Estimates, longEtaWarning, median, parseEta } from '../src/estimates.ts';
 import { Store } from '../src/store.ts';
 
@@ -185,7 +185,7 @@ test('status done closes every open estimate of the worker as done', async () =>
     assert.equal(env.hq.estimates.list()[0]!.task, t.id);
     env.clock.advance(12 * MIN);
     op(env, 'status', { state: 'done', summary: 'גמור' });
-    for (let i = 0; i < 100 && env.hq.estimates.list({ state: 'open' }).length; i++) await new Promise((r) => setTimeout(r, 20));
+    await until(() => !env.hq.estimates.list({ state: 'open' }).length, 'the estimates closed'); // not a 2 s budget (task 2292)
     const rows = env.hq.estimates.list();
     assert.deepEqual(rows.map((x) => x.state), ['done', 'done']);
     assert.deepEqual(rows.map((x) => x.actual_min), [12, 12]);

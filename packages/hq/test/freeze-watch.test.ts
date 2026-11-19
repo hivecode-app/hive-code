@@ -13,23 +13,23 @@ import { FreezeWatch, freezeItem, type FreezeReport } from '../src/freeze-watch.
 
 const SRC = new URL('../src/freeze-watch.ts', import.meta.url).pathname;
 
-/** A process that starts the watch, marks what it begins, and then blocks its event loop for `blockMs`. */
-function frozenChild(file: string, armed: boolean, blockMs: number): Promise<{ code: number | null; signal: string | null; ms: number }> {
+/**
+ * A process that starts the watch, marks what it begins, and blocks its event loop for `blockMs`: nothing in it beats
+ * again until the block ends. Armed, the only way it ends with SIGKILL is the watch; disarmed, it runs to its exit.
+ */
+function frozenChild(file: string, armed: boolean, blockMs: number): Promise<{ code: number | null; signal: string | null }> {
   const script = `
     import { FreezeWatch } from ${JSON.stringify(SRC)};
     const w = new FreezeWatch(${JSON.stringify(file)}, { freezeMs: 1500, checkMs: 100, beatMs: 100 });
     w.start(() => ${armed});
-    setTimeout(() => {
-      w.mark('GET /api/home');
-      // One synchronous call that does not return: the event loop, the beat and every timer stop with it.
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${blockMs});
-      process.exit(0);
-    }, 300);
+    w.mark('GET /api/home');
+    // One synchronous call that does not return: the event loop, the beat and every timer stop with it.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${blockMs});
+    process.exit(0);
   `;
-  const t0 = Date.now();
   return new Promise((resolve) => {
     const c = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: 'inherit' });
-    c.on('exit', (code, signal) => resolve({ code, signal, ms: Date.now() - t0 }));
+    c.on('exit', (code, signal) => resolve({ code, signal }));
   });
 }
 
@@ -37,9 +37,9 @@ test('a main thread stuck in a synchronous call is killed, and leaves what it wa
   const dir = mkdtempSync(join(tmpdir(), 'freeze-'));
   try {
     const file = join(dir, 'freeze.json');
-    const r = await frozenChild(file, true, 30_000);
-    assert.equal(r.signal, 'SIGKILL', 'killed, for systemd to restart');
-    assert.ok(r.ms < 10_000, `within seconds of the threshold, not after the 30s block (${r.ms}ms)`);
+    // Blocked far longer than any loaded machine delays a check: an exit 0 would be the block ending, not the watch.
+    const r = await frozenChild(file, true, 120_000);
+    assert.equal(r.signal, 'SIGKILL', 'killed during the block, for systemd to restart');
     const rep = JSON.parse(readFileSync(file, 'utf8')) as FreezeReport;
     assert.equal(rep.last?.what, 'GET /api/home', 'the last thing it began');
     assert.ok(rep.silent_ms >= 1500, `${rep.silent_ms}`);
@@ -63,14 +63,42 @@ test('switched off: the same freeze is left alone', async () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+/**
+ * The watch on a clock the test sets (task 2292: a real 800 ms stall against a real 1500 ms threshold was killed on a
+ * loaded machine). It kills a stand-in process, not this one. `stall(ms)` moves the clock while this thread is blocked
+ * in Atomics.wait, so no beat comes in between, and returns once the worker made two more checks.
+ */
+function onClock(file: string) {
+  const clock = new SharedArrayBuffer(8);
+  const now = new Float64Array(clock);
+  now[0] = 1_000;
+  const victim = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const killed = new Promise<string | null>((r) => victim.on('exit', (_c, sig) => r(sig)));
+  const w = new FreezeWatch(file, { freezeMs: 1500, checkMs: 20, beatMs: 20, clock, pid: victim.pid! });
+  const checks = new Int32Array(w.checks);
+  const stall = (ms: number) => {
+    now[0]! += ms;
+    for (const until = Atomics.load(checks, 0) + 2; Atomics.load(checks, 0) < until;) {
+      assert.notEqual(Atomics.wait(checks, 0, Atomics.load(checks, 0), 60_000), 'timed-out', 'the worker never checked');
+    }
+  };
+  return { w, stall, killed, victim };
+}
+
 test('a short stall is not a freeze', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'freeze-'));
+  const { w, stall, killed, victim } = onClock(join(dir, 'freeze.json'));
   try {
-    const file = join(dir, 'freeze.json');
-    const r = await frozenChild(file, true, 800);
-    assert.equal(r.code, 0);
-    assert.equal(existsSync(file), false);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+    w.start(() => true);
+    stall(0); // the worker is up and checking
+    stall(1_499);
+    // The worker writes its report before it kills, in the same check: no report after two checks = no kill.
+    assert.equal(existsSync(w.file), false, 'not a freeze');
+    // The same watch, a moment past the threshold: killed. The short one was below it, not missed.
+    stall(1);
+    assert.equal(await killed, 'SIGKILL');
+    assert.equal((JSON.parse(readFileSync(w.file, 'utf8')) as FreezeReport).silent_ms, 1500);
+  } finally { victim.kill('SIGKILL'); await w.stop(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 const ORG = ORG_YAML.replace('      - {id: ci-host-heartbeat, what: heartbeat, enabled: false}',

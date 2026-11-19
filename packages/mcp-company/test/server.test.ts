@@ -48,6 +48,17 @@ class Client {
   }
 }
 
+// No wait here has a deadline of its own (task 2292): on a loaded machine a step takes longer. HANG_MS only turns a wait
+// that will never end into a failure that says what it waited for.
+const HANG_MS = 60_000;
+async function until(cond: () => boolean, what: string): Promise<void> {
+  const t0 = Date.now();
+  while (!cond()) {
+    if (Date.now() - t0 > HANG_MS) throw new Error(`never happened: ${what} (${HANG_MS / 1000}s)`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
 function walLines(root: string, shift: string, file: string): unknown[] {
   try {
     return readFileSync(join(root, 'shifts', shift, 'wal', file), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
@@ -143,8 +154,9 @@ test('handshake, tools/list, write tools queue to WAL while hq is down', async (
     const recNone = await c.call('tools/call', { name: 'recall', arguments: {} });
     assert.equal(recNone.result.isError, true);
 
+    const before = c.stdoutLines.length;
     c.raw('{not json');
-    await new Promise((r) => setTimeout(r, 50));
+    await until(() => c.stdoutLines.length > before, 'an answer to the bad line');
     const parseErr = JSON.parse(c.stdoutLines.at(-1)!) as Rpc & { id: null };
     assert.equal(parseErr.error?.code, -32700);
     assert.equal(parseErr.id, null);
@@ -194,7 +206,7 @@ test('restarted server re-sends pending WAL entries to hq over the unix socket',
     const id2 = (JSON.parse(r2.result.content[0].text) as { id: string }).id;
     const rec = await c2.call('tools/call', { name: 'recall', arguments: { query: 'x' } });
     assert.equal((JSON.parse(rec.result.content[0].text) as { items: Array<{ text: string }> }).items[0]!.text, 'from hq');
-    for (let i = 0; i < 100 && received.length < 2; i++) await new Promise((r) => setTimeout(r, 20));
+    await until(() => received.length >= 2, 'both ops at hq');
     await c2.close();
     assert.deepEqual(received.map((e) => e.id), [id1, id2]);
     assert.equal(received[0]!.op, 'handoff');
@@ -400,7 +412,7 @@ test('tell to a closed task worker: hq refuses it before the op is written, and 
     assert.match(refused.result.content[0].text, /המשימה הזו כבר נסגרה.*dana/);
     const open = await c.call('tools/call', { name: 'tell', arguments: { to: 'dana', body: 'שאלה' } });
     assert.equal(open.result.isError, undefined);
-    for (let i = 0; i < 50 && !ops.length; i++) await new Promise((r) => setTimeout(r, 20));
+    await until(() => ops.length > 0, 'the open one written');
     assert.deepEqual(ops, ['dana'], 'only the open one was written');
   } finally { await c.close(); hq.close(); }
 });

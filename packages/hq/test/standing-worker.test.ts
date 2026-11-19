@@ -85,7 +85,7 @@ test('standing worker: own worktree and a new session per task, one at a time, t
     hq.scheduler.memInfo = () => ({ totalMb: 4096 + 450 + 2 * 1300 + 100, availableMb: 4096 + 2 * 1300 + 100 }); // 2 slots
 
     const a = hq.scheduler.addTask({ title: 'ראשונה', project: 'proj', identity: 'gal', labels: ['opened-by:proj-ceo'], priority: 2 });
-    await until(() => hq.scheduler.task(a.id)!.state === 'running', 5000, 'first task running');
+    await until(() => hq.scheduler.task(a.id)!.state === 'running', 'first task running');
     const wa = join(r.checkout, '.worktrees', `company-t${a.id}`);
     const la = launcher.launches.at(-1)!;
     assert.equal(la.identity, 'gal');
@@ -100,7 +100,7 @@ test('standing worker: own worktree and a new session per task, one at a time, t
     // Its second task waits (even at a better priority, short of p0: #408); a temporary worker's task takes the free slot.
     const b = hq.scheduler.addTask({ title: 'שנייה', project: 'proj', identity: 'gal', labels: ['opened-by:proj-ceo'], priority: 1 });
     const c = hq.scheduler.addTask({ title: 'של עובד זמני', project: 'proj' });
-    await until(() => hq.scheduler.task(c.id)!.state === 'running', 5000, 'the slot goes on to the next task');
+    await until(() => hq.scheduler.task(c.id)!.state === 'running', 'the slot goes on to the next task');
     await hq.scheduler.fill();
     assert.equal(hq.scheduler.task(b.id)!.state, 'queued');
 
@@ -110,31 +110,31 @@ test('standing worker: own worktree and a new session per task, one at a time, t
 
     // A message during the task goes to the task's shift.
     hq.mailbox.tell({ msg_id: 'm-1', from: 'proj-ceo', to: 'gal', body: 'איך מתקדם?' });
-    await until(() => hq.mailbox.get('m-1')!.state === 'delivered', 3000, 'delivered');
+    await until(() => hq.mailbox.get('m-1')!.state === 'delivered', 'delivered');
     assert.equal(hq.mailbox.get('m-1')!.shift_id, 'gal-2');
     // It reads it (the fake host does not begin a turn on its own): unread, the end of the shift would send it again.
     launcher.hosts.get('gal-2')!.deliveryState('m-1', 'started');
 
     // Resting on its task: a message resumes the task's session in the task's worktree, and the next task still waits.
     await hq.shifts.stop('gal-2', 'rest');
-    await until(() => hq.scheduler.task(a.id)!.state === 'resting', 3000, 'resting');
+    await until(() => hq.scheduler.task(a.id)!.state === 'resting', 'resting');
     await hq.scheduler.fill();
     assert.equal(hq.scheduler.task(b.id)!.state, 'queued', 'resting is still busy');
     hq.mailbox.tell({ msg_id: 'm-2', from: 'proj-ceo', to: 'gal', body: 'עוד שאלה' });
-    await until(() => hq.scheduler.task(a.id)!.state === 'running', 3000, 'woken on its task');
+    await until(() => hq.scheduler.task(a.id)!.state === 'running', 'woken on its task');
     assert.equal(launcher.launches.at(-1)!.cwd, wa);
     assert.equal(launcher.launches.at(-1)!.resume, true);
-    await until(() => hq.mailbox.get('m-2')!.state === 'delivered', 3000, 'm-2 delivered');
+    await until(() => hq.mailbox.get('m-2')!.state === 'delivered', 'm-2 delivered');
     launcher.hosts.get('gal-2')!.deliveryState('m-2', 'started');
 
     // Done (status done / close_team): the next task starts, in its own worktree, in a new session.
     await hq.scheduler.completeTask(a.id);
-    await until(() => hq.scheduler.task(b.id)!.state === 'running', 5000, 'second task starts when the first is done');
+    await until(() => hq.scheduler.task(b.id)!.state === 'running', 'second task starts when the first is done');
     const lb = launcher.launches.at(-1)!;
     assert.equal(lb.cwd, join(r.checkout, '.worktrees', `company-t${b.id}`));
     assert.equal(lb.resume, false);
     assert.equal(lb.shiftId, 'gal-3');
-    await until(() => !existsSync(wa), 5000, 'the first worktree is removed');
+    await until(() => !existsSync(wa), 'the first worktree is removed');
     assert.equal(board().current_task?.id, b.id);
     assert.equal(board().queued, 0);
 
@@ -143,7 +143,7 @@ test('standing worker: own worktree and a new session per task, one at a time, t
     assert.equal(hq.shifts.current('gal'), undefined);
     assert.equal(board().current_task, null);
     hq.mailbox.tell({ msg_id: 'm-3', from: 'proj-ceo', to: 'gal', body: 'מה למדת?' });
-    await until(() => hq.mailbox.get('m-3')!.state === 'delivered', 3000, 'woken by a message');
+    await until(() => hq.mailbox.get('m-3')!.state === 'delivered', 'woken by a message');
     const lm = launcher.launches.at(-1)!;
     assert.equal(lm.cwd, r.checkout, 'the project checkout');
     assert.equal(lm.resume, false);
@@ -158,11 +158,11 @@ test('#408: a p0 for a busy standing worker does not wait: it starts now in a cl
     const { hq, launcher } = env;
     hq.scheduler.memInfo = () => ({ totalMb: 4096 + 450 + 2 * 1300 + 100, availableMb: 4096 + 2 * 1300 + 100 }); // 2 slots
     const a = hq.scheduler.addTask({ title: 'ישנה', project: 'proj', identity: 'gal', labels: ['opened-by:proj-ceo'], priority: 2 });
-    await until(() => hq.scheduler.task(a.id)!.state === 'running', 5000, 'first task running');
+    await until(() => hq.scheduler.task(a.id)!.state === 'running', 'first task running');
     // A p1 waits for it, as before.
     const p1 = hq.scheduler.addTask({ title: 'רגילה', project: 'proj', identity: 'gal', labels: ['opened-by:proj-ceo'], priority: 1 });
     const p0 = hq.scheduler.addTask({ title: 'הגיבוי נכשל', project: 'proj', identity: 'gal', labels: ['opened-by:yoav'], priority: 0 });
-    await until(() => hq.scheduler.task(p0.id)!.state === 'running', 5000, 'the p0 starts');
+    await until(() => hq.scheduler.task(p0.id)!.state === 'running', 'the p0 starts');
     const t = hq.scheduler.task(p0.id)!;
     assert.equal(t.identity, `proj-t${p0.id}`, 'a clean task worker');
     assert.ok(JSON.parse(t.labels).includes('assigned-to:gal'));
@@ -184,7 +184,7 @@ test('#408: a p0 for a busy standing worker with no slot free stays its, and nob
     const { hq } = env;
     hq.scheduler.memInfo = () => ({ totalMb: 4096 + 450 + 1300 + 100, availableMb: 4096 + 1300 + 100 }); // 1 slot
     const a = hq.scheduler.addTask({ title: 'ישנה', project: 'proj', identity: 'gal', labels: ['opened-by:proj-ceo'], priority: 2 });
-    await until(() => hq.scheduler.task(a.id)!.state === 'running', 5000, 'first task running');
+    await until(() => hq.scheduler.task(a.id)!.state === 'running', 'first task running');
     const p0 = hq.scheduler.addTask({ title: 'הגיבוי נכשל', project: 'proj', identity: 'gal', labels: ['opened-by:yoav'], priority: 0 });
     await hq.scheduler.fill();
     assert.equal(hq.scheduler.task(p0.id)!.state, 'queued');
@@ -200,7 +200,7 @@ test('#408: a p0 for a busy standing worker in backoff or in a dormant project i
     const { hq } = env;
     hq.scheduler.memInfo = () => ({ totalMb: 4096 + 450 + 3 * 1300 + 100, availableMb: 4096 + 3 * 1300 + 100 }); // 3 slots
     const a = hq.scheduler.addTask({ title: 'ישנה', project: 'proj', identity: 'gal', labels: ['opened-by:proj-ceo'], priority: 2 });
-    await until(() => hq.scheduler.task(a.id)!.state === 'running', 5000, 'first task running');
+    await until(() => hq.scheduler.task(a.id)!.state === 'running', 'first task running');
     const p0 = hq.scheduler.addTask({ title: 'הגיבוי נכשל', project: 'proj', identity: 'gal', labels: ['opened-by:yoav'], priority: 0 });
     const kept = () => {
       const t = hq.scheduler.task(p0.id)!;
@@ -220,7 +220,7 @@ test('#408: a p0 for a busy standing worker in backoff or in a dormant project i
     kept();
     s.dormant = dormant;
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(p0.id)!.state === 'running', 5000, 'handed off once it can start');
+    await until(() => hq.scheduler.task(p0.id)!.state === 'running', 'handed off once it can start');
     assert.equal(hq.scheduler.task(p0.id)!.identity, `proj-t${p0.id}`);
   } finally { await env.cleanup(); r.cleanup(); }
 });
@@ -232,7 +232,7 @@ test('#408: a p0 or p1 not started 10 minutes after it was opened: its opener an
     const { hq, clock } = env;
     hq.scheduler.memInfo = () => ({ totalMb: 4096 + 450 + 2 * 1300 + 100, availableMb: 4096 + 2 * 1300 + 100 }); // 2 slots
     const a = hq.scheduler.addTask({ title: 'ישנה', project: 'proj', identity: 'gal', labels: ['opened-by:proj-ceo'], priority: 2 });
-    await until(() => hq.scheduler.task(a.id)!.state === 'running', 5000, 'first task running');
+    await until(() => hq.scheduler.task(a.id)!.state === 'running', 'first task running');
     const p1 = hq.scheduler.addTask({ title: 'דחופה', project: 'proj', identity: 'gal', labels: ['opened-by:yoav'], priority: 1 });
     const p2 = hq.scheduler.addTask({ title: 'רגילה', project: 'proj', identity: 'gal', labels: ['opened-by:yoav'], priority: 2 });
     const held = hq.scheduler.addTask({ title: 'מחכה להחלטה', project: 'proj', labels: ['opened-by:yoav', 'needs-decision'], priority: 0 });
@@ -267,7 +267,7 @@ test('a company-level standing worker (no project) runs a project task in that p
   try {
     const { hq, launcher } = env;
     const t = hq.scheduler.addTask({ title: 'מסך', project: 'proj', identity: 'amit', labels: ['opened-by:proj-ceo'] });
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 5000, 'task running');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'task running');
     const l = launcher.launches.at(-1)!;
     assert.equal(l.identity, 'amit');
     assert.equal(l.cwd, join(r.checkout, '.worktrees', `company-t${t.id}`));
@@ -278,7 +278,7 @@ test('a company-level standing worker (no project) runs a project task in that p
     assert.ok(prompt.body.includes(join(env.cfg.companyDir, 'projects', 'proj.md')));
     // A worker of the project hears nothing new.
     const g = hq.scheduler.addTask({ title: 'שרת', project: 'proj', identity: 'gal', labels: ['opened-by:proj-ceo'] });
-    await until(() => hq.scheduler.task(g.id)!.state === 'running', 5000, 'gal running');
+    await until(() => hq.scheduler.task(g.id)!.state === 'running', 'gal running');
     assert.doesNotMatch(hq.mailbox.list('gal').find((m) => m.id.startsWith(`task-${g.id}-`))!.body, /\*\*The charter:\*\*/);
   } finally { await env.cleanup(); r.cleanup(); }
 });
@@ -289,7 +289,7 @@ test('standing worker: a task never cuts a conversation in the middle of a turn,
   try {
     const { hq, launcher } = env;
     await hq.shifts.request('gal', { reason: 'message' });
-    await until(() => hq.shifts.current('gal')?.state === 'live', 3000, 'live');
+    await until(() => hq.shifts.current('gal')?.state === 'live', 'live');
     hq.shifts.setFields('gal-1', { in_turn: 1 });
     const t = hq.scheduler.addTask({ title: 'משימה', project: 'proj', identity: 'gal' });
     await hq.scheduler.fill();
@@ -299,13 +299,13 @@ test('standing worker: a task never cuts a conversation in the middle of a turn,
     assert.equal(hq.shifts.get('gal-1')!.state, 'live');
     hq.shifts.setFields('gal-1', { in_turn: 0 });
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 5000, 'starts once the conversation is idle');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'starts once the conversation is idle');
     assert.equal(hq.shifts.get('gal-1')!.state, 'ended');
     assert.equal(launcher.launches.at(-1)!.shiftId, 'gal-2');
 
     // A lead (no assignee path): unchanged, it runs where it runs and gets no worktree.
     const own = hq.scheduler.addTask({ title: 'לראש הצוות', project: 'proj', identity: 'proj-ceo' });
-    await until(() => hq.scheduler.task(own.id)!.state === 'running', 5000, 'lead task running');
+    await until(() => hq.scheduler.task(own.id)!.state === 'running', 'lead task running');
     assert.equal(hq.scheduler.task(own.id)!.worktree, null);
     assert.equal(launcher.launches.find((l) => l.identity === 'proj-ceo')!.cwd, r.checkout);
   } finally { await env.cleanup(); r.cleanup(); }
@@ -317,21 +317,21 @@ test('standing worker: woken by a message on an interrupted task, it works on th
   try {
     const { hq, launcher } = env;
     const t = hq.scheduler.addTask({ title: 'משימה', project: 'proj', identity: 'gal' });
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 5000, 'running');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running');
     const wt = hq.scheduler.task(t.id)!.worktree!;
     // The watchdog ends a stuck task shift; the task waits at the head of the queue (here: no free slot).
     hq.store.setToggle('scheduler', false);
     await hq.shifts.stop(hq.shifts.current('gal')!.id, 'stuck');
-    await until(() => hq.scheduler.task(t.id)!.state === 'interrupted', 3000, 'interrupted');
+    await until(() => hq.scheduler.task(t.id)!.state === 'interrupted', 'interrupted');
     assert.equal(hq.scheduler.findTeam('gal').task?.id, t.id, 'close_team finds it by the worker too');
     assert.equal(hq.scheduler.findTeam('גל').task?.id, t.id);
     hq.mailbox.tell({ msg_id: 'm-1', from: 'proj-ceo', to: 'gal', body: 'מה המצב?' });
-    await until(() => hq.mailbox.get('m-1')!.state === 'delivered', 3000, 'delivered');
+    await until(() => hq.mailbox.get('m-1')!.state === 'delivered', 'delivered');
     const l = launcher.launches.at(-1)!;
     assert.equal(l.cwd, wt, 'the task worktree, not the checkout');
     assert.equal(l.taskId, t.id);
     assert.equal(l.resume, false, 'stuck: a new session');
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 3000, 'back on its task');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'back on its task');
     // A lead's identity is not a way to its tasks.
     const lead = hq.scheduler.addTask({ title: 'לראש הצוות', project: 'proj', identity: 'proj-ceo', state: 'running' });
     assert.equal(hq.scheduler.findTeam('proj-ceo').task?.id === lead.id, false);
@@ -349,7 +349,7 @@ test('close_team on a standing worker: it is asked for a handoff, closes itself,
       sessionId: null, op: 'close_team', args: { team, reason: 'עדיפות אחרת' } });
 
     const a = hq.scheduler.addTask({ title: 'ראשונה', project: 'proj', identity: 'gal', labels: ['opened-by:proj-ceo'] });
-    await until(() => hq.scheduler.task(a.id)!.state === 'running', 30000, 'running');
+    await until(() => hq.scheduler.task(a.id)!.state === 'running', 'running');
     const res = await close(`t${a.id}`, 'proj-ceo-1:c1');
     assert.equal(res.json.result.state, 'closing');
     const ask = hq.mailbox.get(`task-${a.id}-closing`)!;
@@ -361,21 +361,21 @@ test('close_team on a standing worker: it is asked for a handoff, closes itself,
     const queued = hq.scheduler.addTask({ title: 'בתור', project: 'proj', identity: 'gal', labels: ['opened-by:proj-ceo'] });
     const q = await close(`t${queued.id}`, 'proj-ceo-1:c0');
     assert.equal(q.json.result.state, 'closing');
-    await until(() => hq.scheduler.task(queued.id)!.state === 'done', 30000, 'queued task closed at once');
+    await until(() => hq.scheduler.task(queued.id)!.state === 'done', 'queued task closed at once');
     assert.equal(hq.mailbox.get(`task-${queued.id}-closing`), undefined, 'no handoff asked for it');
     assert.match(hq.mailbox.get('proj-ceo-1:c0-close')!.body, /שחיכתה לך בתור בוטלה/, 'not "your shift stops now"');
     // The CLI takes the note in (the fake host does not on its own): left unread, its shift's end would put it back.
-    await until(() => hq.mailbox.get('proj-ceo-1:c0-close')!.state === 'delivered', 3000, 'note delivered');
+    await until(() => hq.mailbox.get('proj-ceo-1:c0-close')!.state === 'delivered', 'note delivered');
     env.launcher.hosts.get('gal-1')!.deliveryState('proj-ceo-1:c0-close', 'started');
     assert.equal(hq.scheduler.task(a.id)!.state, 'running');
     // It writes a handoff and closes with status done.
     await post(sock, '/v1/ops', { id: 'gal-1:h', v: 1, ts: new Date().toISOString(), identity: 'gal', shift: 'gal-1', sessionId: null, op: 'handoff', args: { state: 'נסגר באמצע' } });
     await post(sock, '/v1/ops', { id: 'gal-1:d', v: 1, ts: new Date().toISOString(), identity: 'gal', shift: 'gal-1', sessionId: null, op: 'status', args: { state: 'done' } });
-    await until(() => hq.scheduler.task(a.id)!.state === 'done', 30000, 'closed by the worker');
+    await until(() => hq.scheduler.task(a.id)!.state === 'done', 'closed by the worker');
 
     // It never answers: the sweep closes it once the grace is over.
     const b = hq.scheduler.addTask({ title: 'שנייה', project: 'proj', identity: 'gal', labels: ['opened-by:proj-ceo'] });
-    await until(() => hq.scheduler.task(b.id)!.state === 'running', 30000, 'second running');
+    await until(() => hq.scheduler.task(b.id)!.state === 'running', 'second running');
     await close(`t${b.id}`, 'proj-ceo-1:c2');
     await hq.scheduler.sweep();
     assert.equal(hq.scheduler.task(b.id)!.state, 'running');
@@ -392,7 +392,7 @@ test('a lead whose task closed while it rested still resumes its session', async
     const { hq, launcher } = env;
     const t = hq.scheduler.addTask({ title: 'לראש הצוות', project: 'proj', identity: 'proj-ceo' });
     await until(() => hq.scheduler.task(t.id)!.state === 'running' && hq.shifts.current('proj-ceo')?.state === 'live'
-      && hq.shifts.current('proj-ceo')!.host_seq > 0, 5000, 'running, and its session ran');
+      && hq.shifts.current('proj-ceo')!.host_seq > 0, 'running, and its session ran');
     await hq.shifts.stop(hq.shifts.current('proj-ceo')!.id, 'rest');
     hq.scheduler.setTaskState(t.id, 'done');
     await hq.shifts.request('proj-ceo', { reason: 'message' });
@@ -409,7 +409,7 @@ test('close_team on a standing worker: a handoff ask still queued at the close n
     const launch = launcher.launch.bind(launcher);
     launcher.launch = async (spec) => (spec.identity === 'gal' ? (launcher.launches.push(spec), { unit: spec.unit }) : launch(spec));
     const t = hq.scheduler.addTask({ title: 'משימה', project: 'proj', identity: 'gal', labels: ['opened-by:proj-ceo'] });
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 5000, 'running');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running');
     assert.equal(hq.scheduler.closeWithHandoff(t.id, 'proj-ceo', 'עדיפות אחרת'), true);
     const ask = `task-${t.id}-closing`;
     assert.equal(hq.mailbox.get(ask)!.state, 'queued');
@@ -433,7 +433,7 @@ test('close_team on a standing worker: a handoff ask still queued at the close n
     // A plain message after the close still wakes it, in the checkout.
     launcher.launch = launch;
     hq.mailbox.tell({ msg_id: 'm-1', from: 'proj-ceo', to: 'gal', body: 'מה למדת?' });
-    await until(() => hq.mailbox.get('m-1')!.state === 'delivered', 3000, 'woken by a message');
+    await until(() => hq.mailbox.get('m-1')!.state === 'delivered', 'woken by a message');
     assert.equal(launcher.launches.at(-1)!.cwd, r.checkout);
   } finally { await env.cleanup(); r.cleanup(); }
 });
@@ -450,7 +450,7 @@ test('task-1676: a standing worker that takes its assigned task in its own sessi
     // No slot for it (09/11: task-1672 stayed queued), while a message has gal up in the checkout.
     hq.store.setToggle('scheduler', false);
     await hq.shifts.request('gal', { reason: 'message' });
-    await until(() => hq.shifts.current('gal')?.state === 'live', 3000, 'live');
+    await until(() => hq.shifts.current('gal')?.state === 'live', 'live');
     const t = hq.scheduler.addTask({ title: 'פנוי ותפוס', project: 'proj', identity: 'gal', labels: ['opened-by:proj-ceo'], priority: 0 });
     const other = hq.scheduler.addTask({ title: 'של מישהו אחר', project: 'proj', labels: ['opened-by:proj-ceo'] });
 
@@ -497,7 +497,7 @@ test('task-1676: a standing worker that takes its assigned task in its own sessi
 
     // Done closes the bound task, like any task of its.
     await op('gal', 'gal-1', 'gal-1:d', 'status', { state: 'done', summary: 'הפורמט מסודר' });
-    await until(() => hq.scheduler.task(t.id)!.state === 'done', 30000, 'closed by the worker');
+    await until(() => hq.scheduler.task(t.id)!.state === 'done', 'closed by the worker');
     assert.equal(hq.scheduler.task(t.id)!.summary, 'הפורמט מסודר');
   } finally { await env.cleanup(); r.cleanup(); }
 });
@@ -514,10 +514,10 @@ test('task-1676: the worker a task is assigned to may close it with close_team; 
 
     // Opened by yoav (09/11: inbal opened 1648 on yael): gal closes the task it is on, with no handoff ask.
     const a = hq.scheduler.addTask({ title: 'גמורה', project: 'proj', identity: 'gal', labels: ['opened-by:yoav'] });
-    await until(() => hq.scheduler.task(a.id)!.state === 'running', 30000, 'running');
+    await until(() => hq.scheduler.task(a.id)!.state === 'running', 'running');
     const res = await close('gal', `t${a.id}`, 'gal-1:c1');
     assert.equal(res.status, 200);
-    await until(() => hq.scheduler.task(a.id)!.state === 'done', 30000, 'closed by its worker');
+    await until(() => hq.scheduler.task(a.id)!.state === 'done', 'closed by its worker');
     assert.equal(hq.mailbox.get(`task-${a.id}-closing`), undefined, 'not asked for a handoff by itself');
     // Again after status done already closed it: the same task, already done, not a rejection that wakes it.
     const again = await close('gal', `t${a.id}`, 'gal-1:c2');
@@ -550,7 +550,7 @@ test('task-1676: no claim while hq is starting another task of the same worker (
     const sock = join(cfg.stateDir, 'hq.sock');
     hq.store.setToggle('scheduler', false);
     await hq.shifts.request('gal', { reason: 'message' });
-    await until(() => hq.shifts.current('gal')?.state === 'live', 3000, 'live');
+    await until(() => hq.shifts.current('gal')?.state === 'live', 'live');
     const a = hq.scheduler.addTask({ title: 'א', project: 'proj', identity: 'gal', labels: ['opened-by:proj-ceo'], priority: 2 });
     const b = hq.scheduler.addTask({ title: 'ב', project: 'proj', identity: 'gal', labels: ['opened-by:proj-ceo'], priority: 1 });
     // B's start hangs in its worktree setup (a slow `flutter pub get`).
@@ -561,7 +561,7 @@ test('task-1676: no claim while hq is starting another task of the same worker (
     sched.prepareWorktree = async (t) => { await gate; return prepare(t); };
     hq.store.setToggle('scheduler', true);
     const filling = hq.scheduler.fill();
-    await until(() => hq.scheduler.isStarting(b.id), 3000, 'B starting');
+    await until(() => hq.scheduler.isStarting(b.id), 'B starting');
     const res = await post(sock, '/v1/ops', { id: 'gal-1:c', v: 1, ts: new Date().toISOString(), identity: 'gal', shift: 'gal-1', sessionId: null,
       op: 'status', args: { state: 'working', task: String(a.id) } });
     assert.equal(res.status, 409);
@@ -569,6 +569,6 @@ test('task-1676: no claim while hq is starting another task of the same worker (
     assert.equal(hq.scheduler.task(a.id)!.state, 'queued');
     release();
     await filling;
-    await until(() => hq.scheduler.task(b.id)!.state === 'running', 5000, 'B runs');
+    await until(() => hq.scheduler.task(b.id)!.state === 'running', 'B runs');
   } finally { await env.cleanup(); r.cleanup(); }
 });

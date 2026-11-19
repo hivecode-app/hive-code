@@ -24,9 +24,11 @@ function mk(root: string, shift: string, sessionId = 'S-' + shift) {
   return { host, done, log, send };
 }
 
-const until = async (pred: () => boolean, ms = 5000): Promise<void> => {
+// No deadline of its own (task 2292): a loaded machine takes longer. HANG_MS only names a wait that never ends.
+const HANG_MS = 60_000;
+const until = async (pred: () => boolean): Promise<void> => {
   const t = Date.now();
-  while (!pred()) { if (Date.now() - t > ms) throw new Error('until timeout'); await new Promise((r) => setTimeout(r, 20)); }
+  while (!pred()) { if (Date.now() - t > HANG_MS) throw new Error(`never happened in ${HANG_MS / 1000}s`); await new Promise((r) => setTimeout(r, 20)); }
 };
 
 test('a requested stop exits 0 so systemd does not resurrect it', async () => {

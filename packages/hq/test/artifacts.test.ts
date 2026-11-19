@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { ARTIFACT_LINK_TTL, ARTIFACT_TTL, csvRows, type ShowResult } from '../src/artifacts.ts';
 import sharp from 'sharp';
 import { vendorAssets } from '../src/artifact-vendor.ts';
-import { makeEnv, until } from './helpers.ts';
+import { HANG_MS, makeEnv, until } from './helpers.ts';
 
 async function apiEnv() {
   const env = await makeEnv({noStart:true}); await env.hq.start({listen:true,timers:false});
@@ -125,7 +125,7 @@ test('a slow older version cannot replace the latest card or thumbnail',async()=
   try {
     const port=(server.address() as any).port;
     const slow=env.show('slow-version',{html:`<link rel="stylesheet" href="http://127.0.0.1:${port}/style.css"><p>ישן</p>`,title:'ישן'});
-    await until(()=>!!release,2000,'old version download');
+    await until(()=>!!release,'old version download');
     const id=(env.hq.store.db.prepare('SELECT artifact FROM artifact_versions WHERE op_id = ?').get('slow-version') as {artifact:string}).artifact;
     env.clock.advance(ARTIFACT_TTL+1);env.hq.artifacts.sweep();
     assert.equal(env.hq.artifacts.get(id)!.expired,0,'do not delete a preparation at the TTL boundary');
@@ -217,7 +217,8 @@ test('the real Caddy artifact route preserves sandbox headers and denies app/API
   const base=`http://127.0.0.1:${port}`;
   try {
     let ready=false;
-    for(let attempt=0;attempt<100&&!ready;attempt++) {
+    // Caddy is up when it answers: polled until then, not for a fixed 5 s (task 2292). HANG_MS only names one that never comes up.
+    for(const end=Date.now()+HANG_MS;!ready&&Date.now()<end;) {
       if(error)throw error;
       try{ready=(await fetch(base+'/api/artifacts')).status===403;}catch{/* wait for this test's listener */}
       if(!ready)await new Promise(r=>setTimeout(r,50));

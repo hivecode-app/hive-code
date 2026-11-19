@@ -12,6 +12,11 @@ import {
 import { createServer } from 'node:net';
 
 const FAKE = join(dirname(fileURLToPath(import.meta.url)), 'fixtures/fake-claude.mjs');
+// No deadline of its own (task 2292): a loaded machine takes longer. The 60 s only names a wait that never ends.
+async function until(cond: () => boolean, what: string) {
+  const end = Date.now() + 60_000;
+  while (!cond()) { if (Date.now() > end) throw new Error(`never happened: ${what}`); await new Promise((r) => setTimeout(r, 10)); }
+}
 chmodSync(FAKE, 0o755);
 
 test('uuidv5 matches RFC 4122 reference vector', () => {
@@ -134,11 +139,12 @@ test('ClaudeProcess over a fake CLI: echo, lifecycle, control, stop', async () =
   for await (const ev of p.events()) { if (ev.kind === 'result') { resultText = ev.text ?? ''; break; } }
   assert.equal(resultText, 'ECHO:ping');
   assert.ok(kinds.includes('user_echo') && kinds.includes('text_delta') && kinds.includes('init'));
-  await new Promise((r) => setTimeout(r, 50));
+  await until(() => life.includes('completed'), 'the completed lifecycle');
   assert.deepEqual(life, ['queued', 'started', 'completed']);
   assert.ok(uuid);
   await p.stop(2000);
-  assert.equal(p.exited, true);
+  // stop() escalates on timers of its own (TERM, KILL); the process is gone once its exit is seen, however loaded.
+  await until(() => p.exited, 'claude exited after stop');
   await assert.rejects(p.usage(), /stdin closed|exited/);
 });
 
@@ -149,7 +155,7 @@ test('injectForeign writes auth-less envelope line to the socket', async () => {
   const srv = createServer((s) => { s.on('data', (d) => { got += d; }); });
   await new Promise<void>((r) => srv.listen(sockPath, r));
   await injectForeign(1, 'BODY', { socketPath: sockPath, fromName: 'yoav' });
-  await new Promise((r) => setTimeout(r, 50));
+  await until(() => got.endsWith('\n'), 'the whole line on the socket');
   srv.close();
   const line = JSON.parse(got.trim());
   assert.equal(line.type, 'user');

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { makeEnv } from './helpers.ts';
+import { makeEnv, until } from './helpers.ts';
 import { CpuMeter, parseCpuStat } from '../src/proc.ts';
 import { RemoteNode } from '../src/nodes.ts';
 import { ABANDONED_MS, BEAT_LOST_MS, LeaseError, UNCLAIMED_MS } from '../src/leases.ts';
@@ -136,12 +136,15 @@ test('reserve: a wait inside the call ends the moment the place frees', async ()
   const { env, a, b } = await setup();
   try {
     const first = await a({ class: 'build' });
-    const waiting = b({ class: 'build', wait: 5 });
-    setTimeout(() => { void a({ op: 'release', lease: first.lease }); }, 150);
-    const t0 = Date.now();
+    // The wait's own clock stands still (task 2292): the call can only end by the place freeing, never by its 5 s.
+    env.hq.leases.wall = { now: () => 0, sleep: () => new Promise<void>((r) => setImmediate(r)) };
+    let ended = false;
+    const waiting = b({ class: 'build', wait: 5 }).finally(() => { ended = true; });
+    await until(() => (env.hq.store.db.prepare(`SELECT COUNT(*) n FROM leases WHERE state = 'queued'`).get() as { n: number }).n === 1, 'queued');
+    assert.equal(ended, false, 'it waits');
+    await a({ op: 'release', lease: first.lease });
     const r = await waiting;
     assert.equal(r.status, 'granted');
-    assert.ok(Date.now() - t0 < 3000);
   } finally { await env.cleanup(); }
 });
 

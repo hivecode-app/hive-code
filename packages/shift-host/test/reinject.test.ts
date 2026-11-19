@@ -10,9 +10,11 @@ import { ShiftHost } from '../src/index.ts';
 const FAKE = join(dirname(fileURLToPath(import.meta.url)), '../../adapter/test/fixtures/fake-claude.mjs');
 chmodSync(FAKE, 0o755);
 
-const until = async (pred: () => boolean, ms = 5000): Promise<void> => {
+// No deadline of its own (task 2292): a loaded machine takes longer. HANG_MS only names a wait that never ends.
+const HANG_MS = 60_000;
+const until = async (pred: () => boolean): Promise<void> => {
   const t = Date.now();
-  while (!pred()) { if (Date.now() - t > ms) throw new Error('until timeout'); await new Promise((r) => setTimeout(r, 20)); }
+  while (!pred()) { if (Date.now() - t > HANG_MS) throw new Error(`never happened in ${HANG_MS / 1000}s`); await new Promise((r) => setTimeout(r, 20)); }
 };
 
 test('crash with a queued message: CLI-held message is not failed, and is matched by content after resume (bet 2)', async () => {
@@ -26,7 +28,8 @@ test('crash with a queued message: CLI-held message is not failed, and is matche
     const sessionId = 'sess-ri-1';
     const mk = (onExit: (c: number) => void) => new ShiftHost({
       spec: { identity: 't', shift: 'ri-1', sessionId, resume: false, cwd, settingsFile: '', stateRoot: root, claudeBin: FAKE,
-        env: { FAKE_CLAUDE_TURN_MS: '4000' } },
+        // m-1's turn never ends by itself (a path the test never creates): it is mid-turn when killed, however slow the box.
+        env: { FAKE_CLAUDE_TURN_MS: join(root, 'never') } },
       lingerMs: 10, onExit,
     });
     const log = () => readFileSync(join(root, 'shifts/ri-1.ndjson'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));

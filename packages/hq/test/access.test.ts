@@ -292,6 +292,8 @@ test('access: two calls with the same request after his yes run the command once
     assert.deepEqual([a.status, b.status].sort(), ['done', 'done']);
     // a cancel that came in while another call waited is not undone by it
     const w = await ask({ resource: 'kube:lumo-prod', argv: ['scale', 'deploy/api', '--replicas=2'], wait: 0 }) as any;
+    // The wait's own clock stands still (task 2292): it ends by the cancel, never by its 3 s.
+    env.hq.access.wall = { now: () => 0, sleep: () => new Promise<void>((r) => setImmediate(r)) };
     const waiting = ask({ request: w.request, wait: 3 });
     await ask({ cancel: w.request });
     assert.equal(((await waiting) as any).status, 'cancelled');

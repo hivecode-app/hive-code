@@ -49,6 +49,11 @@ export function onSpawnerDown(fn: (why: string) => void): void { downListener = 
 /** Tests: the child's pid, or null when there is none. */
 export function spawnerPid(): number | null { return current?.proc.pid ?? null; }
 
+/** Tests: the pids of the commands the child said it started, as hq holds them (what it kills if the child dies). */
+export function spawnerCommandPids(): number[] {
+  return [...(current?.pending.values() ?? [])].flatMap((p) => (p.pid ? [p.pid] : []));
+}
+
 export function stopSpawner(): void {
   const b = current;
   current = null;

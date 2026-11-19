@@ -101,11 +101,11 @@ test('task 1605 (1599): a task whose shift the watchdog stopped is told of to it
     const { hq, clock } = env;
     const t = hq.scheduler.addTask({ title: 'Hive Code, השקה', project: 'agent-company', priority: 0, labels: ['opened-by:eli'] });
     const sid = `agent-company-t${t.id}-1`;
-    await until(() => hq.shifts.get(sid)?.state === 'live' && hq.scheduler.task(t.id)!.state === 'running', 3000, 'running');
+    await until(() => hq.shifts.get(sid)?.state === 'live' && hq.scheduler.task(t.id)!.state === 'running', 'running');
     // The machine chokes, and the watchdog stops the shift.
     hq.scheduler.memInfo = () => ({ totalMb: 24_031, availableMb: 8000, swapTotalMb: 4095, swapFreeMb: 30, psiSome10: 72 });
     await hq.shifts.stop(sid, 'unresponsive');
-    await until(() => hq.scheduler.task(t.id)!.state === 'queued', 3000, 'back in the queue');
+    await until(() => hq.scheduler.task(t.id)!.state === 'queued', 'back in the queue');
     await hq.scheduler.fill();
     assert.equal(hq.shifts.current(`agent-company-t${t.id}`), undefined, 'not up while memory stalls');
     const told = () => hq.store.db.prepare(`SELECT to_identity, body FROM messages WHERE id LIKE ? ORDER BY to_identity`).all(`task-${t.id}-stopped-%`) as { to_identity: string; body: string }[];
@@ -127,7 +127,7 @@ test('task 1605 (1599): a task whose shift the watchdog stopped is told of to it
     // Memory back: it starts again by itself, and its stop is over.
     hq.scheduler.memInfo = () => ({ totalMb: 24_031, availableMb: 15_000, swapTotalMb: 4095, swapFreeMb: 3000, psiSome10: 0.2 });
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 3000, 'running again');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running again');
     hq.scheduler.stoppedTasks();
     assert.ok(!hq.store.getMeta(`task_stopped.${t.id}`), 'its stop is forgotten');
   } finally { await env.cleanup(); }
@@ -139,12 +139,12 @@ test('task 1605: a stopped task that comes back within minutes is told of to nob
     const { hq, clock } = env;
     const t = hq.scheduler.addTask({ title: 'קם לבד', project: 'agent-company', labels: ['opened-by:eli'] });
     const sid = `agent-company-t${t.id}-1`;
-    await until(() => hq.shifts.get(sid)?.state === 'live', 3000, 'live');
+    await until(() => hq.shifts.get(sid)?.state === 'live', 'live');
     await hq.shifts.stop(sid, 'unresponsive');
     // Past the backoff after a start, the next fill brings it back.
     clock.advance(env.cfg.timers.taskRetryMs);
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(t.id)!.state === 'running' && hq.shifts.current(`agent-company-t${t.id}`)?.state === 'live', 3000, 'back by itself');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running' && hq.shifts.current(`agent-company-t${t.id}`)?.state === 'live', 'back by itself');
     clock.advance(STOPPED_NOTIFY_MS * 2);
     assert.deepEqual(hq.scheduler.stoppedTasks(), []);
     assert.equal((hq.store.db.prepare(`SELECT COUNT(*) n FROM messages WHERE id LIKE 'task-%-stopped-%'`).get() as { n: number }).n, 0);
@@ -159,21 +159,21 @@ test('#521: a task worker woken by a message on its interrupted task is running,
     const t = hq.scheduler.addTask({ title: 'טלגרם ב-dev', project: 'agent-company', priority: 0 });
     const ident = `agent-company-t${t.id}`;
     const sid = `${ident}-1`;
-    await until(() => hq.shifts.get(sid)?.state === 'live' && hq.scheduler.task(t.id)!.state === 'running', 3000, 'running');
+    await until(() => hq.shifts.get(sid)?.state === 'live' && hq.scheduler.task(t.id)!.state === 'running', 'running');
     // It had a worktree (an interrupted task keeps it), and the server is busy: fill does not bring it back.
     // A directory that is there: a wake checks it first (worktreeOk), and one that is gone fails with worktree_missing.
     hq.store.db.prepare('UPDATE tasks SET worktree = ? WHERE id = ?').run(wt, t.id);
     hq.store.db.prepare('UPDATE shifts SET cwd = ? WHERE id = ?').run(wt, sid);
     hq.scheduler.memInfo = () => ({ totalMb: 24_031, availableMb: 8000, psiSome10: 50 });
     await hq.shifts.stop(sid, 'unresponsive');
-    await until(() => hq.scheduler.task(t.id)!.state === 'interrupted', 3000, 'interrupted');
+    await until(() => hq.scheduler.task(t.id)!.state === 'interrupted', 'interrupted');
     assert.ok(hq.scheduler.queue().some((q) => q.id === t.id));
 
     // A message wakes its worker on the task (08/11: yoav's tell to 1599, dana's to 1602).
     hq.mailbox.tell({ msg_id: 'wake-1', from: 'yoav', to: ident, body: 'העומס ירד, תמשיך' });
-    await until(() => hq.shifts.current(ident)?.state === 'live', 3000, 'woken');
+    await until(() => hq.shifts.current(ident)?.state === 'live', 'woken');
     assert.equal(hq.shifts.current(ident)!.task_id, t.id, 'resumed on its task');
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 3000, 'running, not interrupted');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running, not interrupted');
     assert.ok(!hq.scheduler.queue().some((q) => q.id === t.id), 'out of the queue');
   } finally { await env.cleanup(); rmSync(wt, { recursive: true, force: true }); }
 });
@@ -184,7 +184,7 @@ test('#521: an interrupted task whose shift is already live on it (the `live` mi
     const { hq } = env;
     const t = hq.scheduler.addTask({ title: 'כבר רצה', project: 'agent-company' });
     const sid = `agent-company-t${t.id}-1`;
-    await until(() => hq.shifts.get(sid)?.state === 'live' && hq.scheduler.task(t.id)!.state === 'running', 3000, 'running');
+    await until(() => hq.shifts.get(sid)?.state === 'live' && hq.scheduler.task(t.id)!.state === 'running', 'running');
     hq.store.db.prepare(`UPDATE tasks SET state = 'interrupted', worktree = '/w/t' WHERE id = ?`).run(t.id);
     hq.scheduler.stoppedTasks();
     assert.equal(hq.scheduler.task(t.id)!.state, 'running');

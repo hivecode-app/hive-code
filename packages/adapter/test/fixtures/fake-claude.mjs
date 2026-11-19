@@ -2,14 +2,26 @@
 // Minimal stand-in for `claude -p --input-format stream-json ...` (wire shapes
 // as observed on 2.1.303). Replies "ECHO:<text>" to each user line, one turn at
 // a time, honoring the queue. FAKE_CLAUDE_TURN_MS slows a turn down.
+// Every duration here (FAKE_CLAUDE_TURN_MS, a TOOL's ms, WRITE and THINK) is ms or an absolute file path: a path holds
+// that step until the test creates the file, so a test that needs "still running" never races the wall clock (task 2292).
 // `TOOL {"name":"Bash","input":{...},"ms":N}` runs one tool for N ms first. As measured on 2.1.289, a `now`
 // line queued meanwhile ends the turn right after the tool (before the next step), and an interrupt cuts it.
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 
 const args = process.argv.slice(2);
 const sid = args[args.indexOf('--session-id') + 1] || args[args.indexOf('--resume') + 1] || randomUUID();
-const turnMs = Number(process.env.FAKE_CLAUDE_TURN_MS ?? 20);
+const turnMs = process.env.FAKE_CLAUDE_TURN_MS ?? 20;
+/** Runs fn after `spec`: ms, or once the file at that path exists. The handle clears with clearTimeout either way. */
+function after(spec, fn, dflt = 1000) {
+  if (typeof spec === 'string' && spec.startsWith('/')) {
+    const t = setInterval(() => { if (existsSync(spec)) { clearInterval(t); fn(); } }, 10);
+    return t;
+  }
+  const ms = Number(spec);
+  return setTimeout(fn, spec !== '' && Number.isFinite(ms) ? ms : dflt);
+}
 if (process.env.FAKE_CLAUDE_IN_USE) {
   process.stderr.write(`Error: Session ID ${sid} is already in use.\n`);
   process.exit(1);
@@ -43,7 +55,7 @@ function runNext() {
     delta(m.written);
     m.writing = true;
     m.tick = setInterval(() => { m.written += 'x'; delta('x'); }, 10);
-    m.timer = setTimeout(() => { clearInterval(m.tick); m.writing = false; endTurn(m, m.written + ':END'); }, Number(content.slice(6)) || 1000);
+    m.timer = after(content.slice(6), () => { clearInterval(m.tick); m.writing = false; endTurn(m, m.written + ':END'); });
     return;
   }
   if (!content.startsWith('THINK ')) out({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } } });
@@ -52,37 +64,37 @@ function runNext() {
     const tool = JSON.parse(content.slice(5));
     const id = 'toolu_' + m.uuid.slice(0, 8);
     out({ type: 'assistant', message: { id: 'msg_t' + m.uuid.slice(0, 8), role: 'assistant', content: [{ type: 'tool_use', id, name: tool.name, input: tool.input }] } });
-    m.timer = setTimeout(() => {
+    m.timer = after(tool.ms ?? 50, () => {
       out({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok', is_error: false }] }, parent_tool_use_id: null });
       if (queue[0]?.priority === 'now') return endTurn(m, '');
-      m.timer = setTimeout(() => endTurn(m, text), turnMs);
-    }, tool.ms ?? 50);
+      m.timer = after(turnMs, () => endTurn(m, text));
+    });
     return;
   }
   // `THINK <ms>`: the model thinks for ms with no tool. As seen on rotem 21/10 (2.1.303), a `now` line meanwhile
   // ends the turn at once with error_during_execution, and the line starts the next one.
   // `FAIL`: the turn fails by itself (no one cut it).
   if (content === 'FAIL') {
-    m.timer = setTimeout(() => {
+    m.timer = after(turnMs, () => {
       out({ type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 1 });
       busy = false; current = null;
       runNext();
-    }, turnMs);
+    });
     return;
   }
   if (content.startsWith('THINK ')) {
     m.thinking = true;
-    m.timer = setTimeout(() => endTurn(m, text), Number(content.slice(6)) || 1000);
+    m.timer = after(content.slice(6), () => endTurn(m, text));
     return;
   }
-  m.timer = setTimeout(() => {
+  m.timer = after(turnMs, () => {
     out({ type: 'assistant', message: { id: 'msg_' + m.uuid.slice(0, 8), role: 'assistant', content: [{ type: 'text', text }] } });
     out({ type: 'result', subtype: 'success', is_error: false, result: text, num_turns: 1, total_cost_usd: 0,
       modelUsage: { 'fake-haiku': { contextWindow: 200000 } } });
     out({ type: 'command_lifecycle', command_uuid: m.uuid, state: 'completed', uuid: randomUUID() });
     busy = false; current = null;
     runNext();
-  }, turnMs);
+  });
 }
 
 function endTurn(m, text) {

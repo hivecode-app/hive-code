@@ -7,11 +7,11 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { charter, git, makeEnv, repo, until, type TestEnv } from './helpers.ts';
+import { quiet } from './quiet.ts';
 import { CLOSE_TRIES, closeBackoffMs } from '../src/scheduler.ts';
 import { linkedWorktreeRepo } from '../src/leftovers-gc.ts';
 import { HQ_LOCK, Workspaces } from '../src/workspace.ts';
 
-const settle = (ms = 50) => new Promise((r) => setTimeout(r, ms));
 
 /** The engine's charter, with adi as the worktrees' owner (owner_reviews). */
 const ENGINE_CHARTER = `---
@@ -29,11 +29,11 @@ const events = (env: TestEnv, type: string, id?: number) => env.hq.store.eventsA
 async function restingTask(env: TestEnv, checkout: string) {
   const { hq } = env;
   const t = hq.scheduler.addTask({ title: 'משימה', project: 'proj' });
-  await until(() => hq.scheduler.task(t.id)!.state === 'running', 5000, 'running');
+  await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running');
   const identity = `proj-t${t.id}`;
   const wt = join(checkout, '.worktrees', `company-t${t.id}`);
   await hq.shifts.stop(`${identity}-1`, 'rest');
-  await until(() => hq.scheduler.task(t.id)!.state === 'resting', 2000, 'resting');
+  await until(() => hq.scheduler.task(t.id)!.state === 'resting', 'resting');
   return { id: t.id, identity, wt };
 }
 
@@ -58,7 +58,7 @@ test('a missing worktree comes back from its branch before anything is spawned i
     removeByHand(r.checkout, wt);
     const before = launcher.launches.length;
     hq.mailbox.tell({ msg_id: 'wake-1', to: identity, body: 'מה המצב?' });
-    await until(() => launcher.launches.length > before, 5000, 'launched');
+    await until(() => launcher.launches.length > before, 'launched');
     assert.equal(launcher.launches.at(-1)!.cwd, wt);
     assert.equal(existsSync(join(wt, 'mine.txt')), true, 'back on its branch, with its commits');
     assert.equal(events(env, 'task.worktree_restored', id).length, 1);
@@ -91,14 +91,14 @@ test('with nothing to bring it back from: no spawn, the message fails at once wi
     removeByHand(r.checkout, wt, true);
     const before = launcher.launches.filter((l) => l.identity === identity).length;
     hq.mailbox.tell({ msg_id: 'wake-2', to: identity, body: 'תמשיך בבקשה' });
-    await until(() => hq.mailbox.get('wake-2')!.state === 'failed', 5000, 'failed');
+    await until(() => hq.mailbox.get('wake-2')!.state === 'failed', 'failed');
     assert.equal(launcher.launches.filter((l) => l.identity === identity).length, before, 'nothing spawned in a directory that is not there');
     assert.match(hq.mailbox.get('wake-2')!.error!, /^worktree_missing: /);
     assert.doesNotMatch(hq.mailbox.get('wake-2')!.error!, /ENOENT/);
     const item = hq.store.db.prepare(`SELECT body FROM inbox WHERE kind = 'delivery_failure' AND ref = 'wake-2'`).get() as { body: string } | undefined;
     assert.match(item!.body, /worktree_missing/);
     hq.mailbox.tell({ msg_id: 'wake-3', to: identity, body: 'ועוד אחת' });
-    await until(() => hq.mailbox.get('wake-3')!.state === 'failed', 5000, 'failed too');
+    await until(() => hq.mailbox.get('wake-3')!.state === 'failed', 'failed too');
     assert.equal(events(env, 'task.worktree_missing', id).length, 1, 'one event per lost path, not one per wake');
     const told = hq.mailbox.list('adi').filter((m) => m.id.startsWith(`task-${id}-worktree-missing`));
     assert.equal(told.length, 1);
@@ -131,7 +131,7 @@ test('an open task\'s worktree is locked: a remove or prune by hand refuses it',
     assert.equal(new Workspaces().lockReason(wt), HQ_LOCK, 'locked again');
     // Done: hq's own close lifts its lock and removes it, without --force.
     await hq.scheduler.completeTask(id);
-    await until(() => !existsSync(wt), 5000, 'removed on done');
+    await until(() => !existsSync(wt), 'removed on done');
   } finally { await env.cleanup(); r.cleanup(); }
 });
 
@@ -168,7 +168,7 @@ test('a close preserves uncommitted work in refs/company/preserved before it rem
     const { id, wt } = await restingTask(env, r.checkout);
     writeFileSync(join(wt, 'wip.txt'), 'half done\n');
     await hq.scheduler.completeTask(id);
-    await until(() => !existsSync(wt), 5000, 'removed');
+    await until(() => !existsSync(wt), 'removed');
     assert.equal(git(r.checkout, 'show', `refs/company/preserved/company-t${id}:wip.txt`), 'half done');
   } finally { await env.cleanup(); r.cleanup(); }
 });
@@ -185,7 +185,7 @@ test('a directory that is not a linked worktree is marked, never removed, and no
     const t = hq.scheduler.addTask({ title: 'סגורה', project: 'proj', worktree: dir, state: 'done' });
     for (let i = 0; i < 5; i++) {
       await hq.scheduler.retryCloses();
-      await settle();
+      await quiet(env);
       clock.advance(3 * 3600_000);
     }
     assert.equal(events(env, 'task.worktree_not_linked', t.id).length, 1);
@@ -208,15 +208,15 @@ test('a close that keeps failing is tried CLOSE_TRIES times with a growing wait,
     const failed = () => events(env, 'task.worktree_close_failed', t.id).length;
     for (let n = 1; n <= CLOSE_TRIES; n++) {
       await hq.scheduler.retryCloses();
-      await until(() => failed() === n, 5000, `try ${n}`);
+      await until(() => failed() === n, `try ${n}`);
       // Not before its wait is over.
       clock.advance(closeBackoffMs(n) - 60_000);
       await hq.scheduler.retryCloses();
-      await settle();
+      await quiet(env);
       assert.equal(failed(), n, `no try ${n + 1} before ${closeBackoffMs(n) / 60_000} minutes`);
       clock.advance(60_000);
     }
-    for (let i = 0; i < 10; i++) { clock.advance(24 * 3600_000); await hq.scheduler.retryCloses(); await settle(); }
+    for (let i = 0; i < 10; i++) { clock.advance(24 * 3600_000); await hq.scheduler.retryCloses(); await quiet(env); }
     assert.equal(failed(), CLOSE_TRIES, 'no row every round after the limit');
     assert.equal(events(env, 'task.worktree_close_gave_up', t.id).length, 1);
     assert.equal(hq.mailbox.list('adi').filter((m) => m.id.startsWith(`task-${t.id}-worktree-close-gave-up`)).length, 1);
@@ -245,8 +245,8 @@ test('on a node: a spawn waits for the look there, and an older workspace-cli (t
     const t = hq.scheduler.addTask({ title: 'בשרת השני', project: 'proj', worktree: join(r.checkout, '.worktrees', 'company-t40'), state: 'resting' });
     hq.store.db.prepare(`UPDATE tasks SET machine = 'ci-host' WHERE id = ?`).run(t.id);
     assert.equal((await hq.scheduler.worktreeForSpawn(t.id)).state, 'restoring', 'never an ssh round inside the wake');
-    await until(() => looks === 1, 2000, 'looked there');
-    await settle();
+    await until(() => looks === 1, 'looked there');
+    await quiet(env);
     assert.equal((await hq.scheduler.worktreeForSpawn(t.id)).state, 'ok', 'checked a moment ago: no second round');
     assert.equal(looks, 1);
 
@@ -255,8 +255,8 @@ test('on a node: a spawn waits for the look there, and an older workspace-cli (t
     const u = hq.scheduler.addTask({ title: 'בלי תשובה', project: 'proj', worktree: join(r.checkout, '.worktrees', 'company-t41'), state: 'resting' });
     hq.store.db.prepare(`UPDATE tasks SET machine = 'ci-host' WHERE id = ?`).run(u.id);
     assert.equal((await hq.scheduler.worktreeForSpawn(u.id)).state, 'restoring');
-    await until(() => looks === 2, 2000, 'looked');
-    await settle();
+    await until(() => looks === 2, 'looked');
+    await quiet(env);
     assert.equal((await hq.scheduler.worktreeForSpawn(u.id)).state, 'unknown');
     assert.equal(looks, 2);
   } finally { await env.cleanup(); r.cleanup(); }
@@ -271,7 +271,7 @@ test('on a node: a close refused as not linked is marked once and told to the ow
     onNode(env, { close: async () => ({ removed: false, preserved: null, branchDeleted: false, ignored: [], error: 'not a linked worktree: refusing to reset, clean or remove it' }) });
     const a = hq.scheduler.addTask({ title: 'א', project: 'proj', worktree: join(r.checkout, '.worktrees', 'company-t750'), state: 'done' });
     hq.store.db.prepare(`UPDATE tasks SET machine = 'ci-host' WHERE id = ?`).run(a.id);
-    for (let i = 0; i < 3; i++) { await hq.scheduler.retryCloses(); await settle(); clock.advance(3 * 3600_000); }
+    for (let i = 0; i < 3; i++) { await hq.scheduler.retryCloses(); await quiet(env); clock.advance(3 * 3600_000); }
     assert.equal(events(env, 'task.worktree_not_linked', a.id).length, 1);
     assert.equal(hq.scheduler.task(a.id)!.worktree, null);
     assert.equal(hq.mailbox.list('adi').filter((m) => m.id.startsWith(`task-${a.id}-worktree-not-linked`)).length, 1);
@@ -280,7 +280,7 @@ test('on a node: a close refused as not linked is marked once and told to the ow
     onNode(env, { close: async () => { throw new Error('ci-host: ssh exit 255'); } });
     const b = hq.scheduler.addTask({ title: 'ב', project: 'proj', worktree: join(r.checkout, '.worktrees', 'company-t478'), state: 'done' });
     hq.store.db.prepare(`UPDATE tasks SET machine = 'ci-host' WHERE id = ?`).run(b.id);
-    for (let i = 0; i < 20; i++) { await hq.scheduler.retryCloses(); await settle(); clock.advance(6 * 3600_000); }
+    for (let i = 0; i < 20; i++) { await hq.scheduler.retryCloses(); await quiet(env); clock.advance(6 * 3600_000); }
     assert.equal(events(env, 'task.worktree_close_failed', b.id).length, CLOSE_TRIES);
     assert.equal(events(env, 'task.worktree_close_gave_up', b.id).length, 1);
   } finally { await env.cleanup(); r.cleanup(); }
@@ -297,7 +297,7 @@ test('a restore whose worktree_setup fails: no spawn in the empty path, the mess
     writeFileSync(flag, '');
     const before = launcher.launches.filter((l) => l.identity === identity).length;
     hq.mailbox.tell({ msg_id: 'wake-setup', to: identity, body: 'תמשיך' });
-    await until(() => hq.mailbox.get('wake-setup')!.state === 'failed', 5000, 'failed');
+    await until(() => hq.mailbox.get('wake-setup')!.state === 'failed', 'failed');
     assert.match(hq.mailbox.get('wake-setup')!.error!, /^worktree_missing: .*worktree_setup failed/);
     assert.equal(launcher.launches.filter((l) => l.identity === identity).length, before);
     assert.equal(existsSync(wt), false);
@@ -337,7 +337,7 @@ test('an open task\'s worktree is never closed, whoever asks; one that is not li
     mkdirSync(dir, { recursive: true });
     const t = hq.scheduler.addTask({ title: 'סגורה', project: 'proj', worktree: dir, state: 'done' });
     await hq.scheduler.retryCloses();
-    await settle();
+    await quiet(env);
     assert.equal(hq.scheduler.task(t.id)!.worktree, null);
     hq.leftovers.cwds = () => [];
     hq.leftovers.enabled = () => true;
@@ -376,11 +376,11 @@ test('a task\'s worktree and its shift are on the same machine: no move mid-star
 
     // Moved anyway while the worktree there was being made: the path there is not recorded, it closes there, nothing spawns.
     const making = hq.scheduler.prepareWorktree(hq.scheduler.task(t.id)!);
-    await until(() => made === 1, 2000, 'making it there');
+    await until(() => made === 1, 'making it there');
     hq.store.db.prepare(`UPDATE tasks SET machine = NULL WHERE id = ?`).run(t.id);
     release();
     await assert.rejects(making, /moved from ci-host/);
-    await until(() => closed.includes(there), 2000, 'closed there');
+    await until(() => closed.includes(there), 'closed there');
     assert.equal(hq.scheduler.task(t.id)!.worktree, null);
     assert.equal(launcher.launches.length, 0);
     assert.equal(events(env, 'task.worktree_dropped', t.id).length, 1);

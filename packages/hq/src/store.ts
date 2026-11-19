@@ -957,10 +957,29 @@ export class Store {
 
   /** Run fire-and-forget work: errors become visible `loop.error` events; after close() they are dropped. */
   bg(p: Promise<unknown>, what: string): void {
+    this.inFlight.set(p, what);
+    void p.then(() => this.inFlight.delete(p), () => this.inFlight.delete(p));
     p.catch((e: unknown) => {
       if (this.closed) return;
       try { this.emit('loop.error', null, { loop: what, error: e instanceof Error ? e.message : String(e) }); } catch { /* closing */ }
     });
+  }
+
+  /** What bg() started and has not ended yet, by what it is. */
+  private readonly inFlight = new Map<Promise<unknown>, string>();
+
+  /** What bg() work is still running, by name: what idle() still waits for. */
+  get busy(): string[] { return [...this.inFlight.values()]; }
+
+  /** Resolves once nothing bg() started is still running, including what that work started in turn: a test's signal that
+   *  a step ran to its end, instead of a sleep that a loaded machine outlasts (task 2292). */
+  async idle(): Promise<void> {
+    for (;;) {
+      // One turn of the event loop first: what a microtask or a callback is about to start is started.
+      await new Promise((r) => setImmediate(r));
+      if (!this.inFlight.size) return;
+      await Promise.allSettled([...this.inFlight.keys()]);
+    }
   }
 
   close(): void {
