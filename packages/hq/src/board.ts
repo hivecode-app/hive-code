@@ -28,7 +28,11 @@ export interface BoardEntry {
   derived_at: number; last_seen_at: number | null;
 }
 
-export function deriveStatus(i: IdentityRow, s: ShiftRow | undefined, f: {
+/** What the board reads of a shift: a row of every shift ever (2,698 on 19/11) has 37 columns, read on every refresh (task 2331). */
+type BoardShift = Pick<ShiftRow, 'id' | 'identity' | 'state' | 'started_at' | 'last_event_at' | 'in_turn' | 'machine'
+  | 'rate_limited_until' | 'stuck_since' | 'last_ping_ok_at' | 'bg_tasks'>;
+
+export function deriveStatus(i: IdentityRow, s: BoardShift | undefined, f: {
   openAsks: number; taskState: string | null; now: number; hadEarlierShift: boolean; unresponsiveAfterMs?: number; tz?: string;
 }): { status: DerivedStatus; blocked_on: string | null; stuck_since?: number } {
   if (i.lifecycle === 'ephemeral' && f.taskState === 'done') return { status: 'done', blocked_on: null };
@@ -59,8 +63,9 @@ export function board(store: Store, unresponsiveAfterMs?: number, tz?: string,
   const now = store.now();
   // Set-based, not per worker (task 2287): every task worker that ever ran stays an identity (1,600 on 19/11), and
   // seven queries per worker were 11,000 queries a board, read on every /api/board, /api/home and /api/tasks.
-  const shifts = new Map<string, ShiftRow[]>();
-  for (const r of store.db.prepare(`SELECT * FROM shifts ORDER BY identity, shift_no DESC, started_at DESC`).all() as ShiftRow[]) {
+  const shifts = new Map<string, BoardShift[]>();
+  for (const r of store.db.prepare(`SELECT id, identity, state, started_at, last_event_at, in_turn, machine, rate_limited_until, stuck_since,
+    last_ping_ok_at, bg_tasks FROM shifts ORDER BY identity, shift_no DESC, started_at DESC`).all() as BoardShift[]) {
     const l = shifts.get(r.identity);
     if (!l) shifts.set(r.identity, [r]); else if (l.length < 2) l.push(r);
   }

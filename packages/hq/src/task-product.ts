@@ -205,9 +205,16 @@ export class TaskCatalog {
     const [open, all] = await Promise.all([read('open'), read('all')]);
     return [...new Map([...all, ...open].map((p) => [p.url, { url: p.url, head: p.headRefName }])).values()];
   };
+  /** Parsed once per saved value: the list asks for it for every task (and again for its stage), and each is up to 400 PRs. */
+  private branchCache = new Map<string, { saved: string; prs: BranchPrs }>();
   private branches(repo: string): BranchPrs | null {
     const saved = this.hq.store.getMeta(`task-branch-prs:${repo}`);
-    return saved ? JSON.parse(saved) as BranchPrs : null;
+    if (!saved) return null;
+    const hit = this.branchCache.get(repo);
+    if (hit && hit.saved === saved) return hit.prs;
+    const prs = JSON.parse(saved) as BranchPrs;
+    this.branchCache.set(repo, { saved, prs });
+    return prs;
   }
   /** null when what is known is fresh: nothing to read, nothing to announce. */
   private refreshBranches(repo: string): Promise<void> | null {
@@ -244,8 +251,10 @@ export class TaskCatalog {
   };
   private known(url: string, check: string | null): PrEvidence | undefined {
     const key = `${url}:${check ?? ''}`;
+    const cached = this.cache.get(key);
+    if (cached) return cached;
     const saved = this.hq.store.getMeta(`task-pr:${key}`);
-    return this.cache.get(key) ?? (saved ? JSON.parse(saved) as PrEvidence : undefined);
+    return saved ? JSON.parse(saved) as PrEvidence : undefined;
   }
   private async pr(url: string, check: string | null): Promise<PrEvidence> {
     const key = `${url}:${check ?? ''}`, cached = this.known(url, check);
@@ -422,14 +431,28 @@ export interface TaskList {
 export function orgTree(hq: Hq) {
   const people = hq.store.db.prepare('SELECT id, name, title, project, reports_to, active FROM identities ORDER BY name, id').all() as
     { id: string; name: string; title: string; project: string | null; reports_to: string | null; active: number }[];
-  const tasks = hq.store.db.prepare('SELECT * FROM tasks ORDER BY updated_at DESC').all() as TaskRow[];
-  const nodes = people.map((p) => ({ ...p, tasks: tasks.filter((t) => t.identity === p.id).map((t) => ({ id: t.id, title: t.title, state: t.state })) }));
+  // Task 2331: every worker that ever ran stays here (1,658 on 19/11), with every task (2,334). A scan of all tasks per
+  // worker and of all workers per node was 0.4 to 2 s of a frozen loop; one pass into maps, and only the columns sent.
+  const tasks = hq.store.db.prepare('SELECT id, title, state, identity FROM tasks WHERE identity IS NOT NULL ORDER BY updated_at DESC').all() as
+    { id: number; title: string; state: string; identity: string }[];
+  const byWorker = new Map<string, { id: number; title: string; state: string }[]>();
+  for (const t of tasks) {
+    const l = byWorker.get(t.identity);
+    const row = { id: t.id, title: t.title, state: t.state };
+    if (l) l.push(row); else byWorker.set(t.identity, [row]);
+  }
+  const nodes = people.map((p) => ({ ...p, tasks: byWorker.get(p.id) ?? [] }));
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const reports = new Map<string, typeof nodes>();
+  for (const n of nodes) if (n.reports_to) { const l = reports.get(n.reports_to); if (l) l.push(n); else reports.set(n.reports_to, [n]); }
   const build = (id: string, path: Set<string>): any => {
     if (path.has(id)) return null;
-    const node = nodes.find((p) => p.id === id)!;
-    return { ...node, children: nodes.filter((p) => p.reports_to === id).map((p) => build(p.id, new Set([...path, id]))).filter(Boolean) };
+    path.add(id);
+    const out = { ...byId.get(id)!, children: (reports.get(id) ?? []).map((p) => build(p.id, path)).filter(Boolean) };
+    path.delete(id);
+    return out;
   };
-  const roots = nodes.filter((p) => !p.reports_to || !nodes.some((n) => n.id === p.reports_to));
+  const roots = nodes.filter((p) => !p.reports_to || !byId.has(p.reports_to));
   const covered = new Set<string>();
   const mark = (n: any) => { covered.add(n.id); n.children.forEach(mark); };
   const tree = roots.map((p) => build(p.id, new Set())); tree.forEach(mark);

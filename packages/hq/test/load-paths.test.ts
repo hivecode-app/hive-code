@@ -8,12 +8,14 @@ import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
-import { makeEnv, until } from './helpers.ts';
+import { charter, makeEnv, until } from './helpers.ts';
 import { execFile, MAX_CRASHES, onSpawnerDown, run, setSpawnerChild, setSpawnerEnabled, spawnerCommandPids, spawnerPid } from '../src/spawner.ts';
 import { parsedFile } from '../src/file-cache.ts';
 import { forLog, HOOK_TEXT_MAX } from '../src/shifts.ts';
 import { overTargetPct, LoopWatch, type LoopSummary } from '../src/loop-watch.ts';
 import { TaskCatalog } from '../src/task-product.ts';
+import { buildRoutes } from '../src/api.ts';
+import { readCharter } from '../src/workspace.ts';
 
 /** How many statements `fn` runs against the db (each get/all/run/iterate is one). */
 function countRuns(db: Database.Database, fn: () => void): number {
@@ -389,4 +391,118 @@ test('the loop summary: its worst, its percentiles and the share past 200ms', as
   const share = (out[0]!.over_target_ms / out[0]!.window_ms) * 100; // both rounded to the ms: within a point of it
   assert.ok(Math.abs(out[0]!.over_target_time_pct - share) < 1, `${out[0]!.over_target_time_pct}% of the window, ${share}% by its ms`);
   assert.ok(out[0]!.over_target_time_pct > 0);
+});
+
+// Task 2331: after 2287, GET /api/org/tree still froze hq 0.9 to 2.1 s, /api/board 1 s and /api/tasks 0.9 s on 19/11:
+// a scan of every task for every worker and of every worker for every node of the tree (1,658 x 2,334), and the
+// body of 500 tasks read and serialized on every refresh. A company of production's size (19/11), every route under
+// 100 ms of the main thread's CPU: what the loop is busy with, not how long a loaded machine (CI's too) kept it waiting for
+// a core, nor GC's own threads; the best of five, so one slow run does not fail it, and a path that grows with the history does.
+test('/api/org/tree, /api/board and /api/tasks answer under 100 ms on a company of production size', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    const db = hq.store.db;
+    const now = hq.store.now();
+    const body = 'פירוט המשימה. '.repeat(90); // ~1.2 KB, production's average
+    const worker = db.prepare(`INSERT INTO identities (id, name, title, reports_to, lifecycle, source, active, updated_at) VALUES (?, ?, 'מפתחת', ?, 'ephemeral', 'runtime', 1, ?)`);
+    const task = db.prepare(`INSERT INTO tasks (title, body, state, identity, labels, created_at, updated_at) VALUES (?, ?, ?, ?, '[]', ?, ?)`);
+    const shift = db.prepare(`INSERT INTO shifts (id, identity, shift_no, state, started_at, cwd, socket_path) VALUES (?, ?, ?, 'ended', ?, ?, ?)`);
+    const told = db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, created_at) VALUES (?, ?, ?, ?, 'handled', ?)`);
+    db.transaction(() => {
+      for (let i = 0; i < 1700; i++) {
+        const id = `t${i}-1`;
+        worker.run(id, `צוות ${i}`, i % 3 ? 'adi' : 'yoav', now);
+        task.run(`משימה ${i}`, body, i < 1660 ? 'done' : 'queued', id, now - i * 60_000, now - i * 60_000);
+        if (i % 2) task.run(`עוד משימה ${i}`, body, 'done', id, now - i * 60_000, now - i * 60_000);
+        for (let n = 1; n <= (i % 5 ? 1 : 3); n++) shift.run(`${id}-${n}`, id, n, now - i * 60_000, `/home/x/.worktrees/company-t${i}`, `/run/x/${id}-${n}.sock`);
+        if (i < 900) {
+          told.run(`m-${i}`, 'owner', id, 'מה המצב', now - (i + 10) * 60_000);
+          told.run(`r-${i}`, id, 'owner', 'סיימתי', now - i * 60_000);
+        }
+      }
+    })();
+    const routes = buildRoutes(hq);
+    const call = (path: string) => {
+      const h = routes.find(([m, re]) => m === 'GET' && re.test(path))![2];
+      return h({ url: new URL(`http://hq${path}`), caller: { kind: 'device', id: 'd' }, body: async () => ({}), params: [] } as never);
+    };
+    const cpu: (prev?: NodeJS.CpuUsage) => NodeJS.CpuUsage = (process as { threadCpuUsage?: typeof process.cpuUsage }).threadCpuUsage?.bind(process) ?? process.cpuUsage.bind(process);
+    for (const path of ['/api/org/tree', '/api/board', '/api/tasks']) {
+      JSON.stringify(await call(path)); // its statements prepared and its code compiled, as in a running hq
+      let best = Infinity;
+      for (let i = 0; i < 5; i++) {
+        hq.store.emit('test.tick', null, {}); // what changed since the last read: no cached list answers it
+        const t0 = cpu();
+        JSON.stringify(await call(path));
+        const used = cpu(t0);
+        best = Math.min(best, (used.user + used.system) / 1000);
+      }
+      assert.ok(best < 100, `${path}: ${best.toFixed(0)} ms of CPU at best of 5`);
+    }
+    // The tree still has every worker, with its tasks, under whom it reports.
+    const tree = await call('/api/org/tree') as { people: { id: string; tasks: unknown[] }[]; tree: { id: string; children: { id: string }[] }[] };
+    assert.equal(tree.people.find((p) => p.id === 't1-1')!.tasks.length, 2);
+    // The list of tasks the board sends has no body; a task's own page has it.
+    const board = await call('/api/board') as { tasks: Record<string, unknown>[] };
+    assert.ok(board.tasks.length && board.tasks.every((t) => !('body' in t)));
+  } finally { await env.cleanup(); }
+});
+
+test("his requests ('ביקשת'): one read of replies per worker, not one per message of his", async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    const db = hq.store.db;
+    const now = hq.store.now();
+    const told = db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, created_at) VALUES (?, ?, ?, ?, 'delivered', ?)`);
+    let n = 0;
+    // As in production (880 of his messages to 25 workers): a worker gets many, and answers some of them.
+    const add = (perWorker: number) => db.transaction(() => {
+      for (let w = 0; w < 5; w++) for (let i = 0; i < perWorker; i++) {
+        const at = now - 3 * 86_400_000 + (n++) * 60_000;
+        told.run(`m-${n}`, 'owner', `w${w}`, 'מה המצב', at);
+        if (i % 4 === 3) told.run(`r-${n}`, `w${w}`, 'owner', 'הנה', at + 10 * 60_000);
+      }
+    })();
+    add(4);
+    const few = countRuns(db, () => hq.home.asked());
+    add(60);
+    const many = countRuns(db, () => hq.home.asked());
+    assert.equal(many, few, `asked: ${few} statements for 20 of his messages, ${many} for 320`);
+    assert.ok(hq.home.asked().some((a) => a.state === 'answered'), 'the replies are still found');
+  } finally { await env.cleanup(); }
+});
+
+test("the tasks list parses a repo's known PRs once, not once or twice for every task", async () => {
+  const env = await makeEnv({ noStart: true, projects: { proj: charter('/srv/proj') } });
+  try {
+    const { hq } = env;
+    const now = hq.store.now();
+    for (let i = 0; i < 40; i++) hq.scheduler.addTask({ title: `t${i}`, project: 'proj', state: 'running' });
+    const catalog = new TaskCatalog(hq);
+    const prs = Array.from({ length: 400 }, (_, i) => ({ url: `https://github.com/x/y/pull/${i}`, head: `company-t${10_000 + i}` }));
+    for (const r of new Set(readCharter(hq.cfg.companyDir, 'proj')!.checkouts.map((c) => c.repo).filter(Boolean))) {
+      hq.store.setMeta(`task-branch-prs:${r}`, JSON.stringify({ at: now, prs })); // fresh: no gh read
+    }
+    const parse = JSON.parse;
+    let big = 0;
+    JSON.parse = ((text: string, ...rest: unknown[]) => { if (typeof text === 'string' && text.length > 10_000) big++; return (parse as (...a: unknown[]) => unknown)(text, ...rest); }) as typeof JSON.parse;
+    try { await catalog.list(); } finally { JSON.parse = parse; }
+    assert.ok(big >= 1 && big <= 2, `the known PRs were parsed ${big} times for 40 tasks`);
+  } finally { await env.cleanup(); }
+});
+
+test('the board reads of shifts only the columns it shows, not every column of every shift ever', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    const db = hq.store.db;
+    const orig = db.prepare.bind(db);
+    const sqls: string[] = [];
+    db.prepare = ((sql: string) => { sqls.push(sql); return orig(sql); }) as typeof db.prepare;
+    try { hq.board(); } finally { db.prepare = orig as typeof db.prepare; }
+    assert.ok(sqls.some((s) => /FROM shifts/.test(s)));
+    assert.ok(!sqls.some((s) => /SELECT \* FROM shifts/.test(s)), 'SELECT * FROM shifts on every refresh');
+  } finally { await env.cleanup(); }
 });

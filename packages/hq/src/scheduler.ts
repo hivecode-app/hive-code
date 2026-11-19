@@ -30,6 +30,10 @@ export interface TaskRow {
   machine?: string | null;
 }
 
+/** Every column of tasks but `body`. */
+const TASK_LIST_COLUMNS = `id, ref, project, title, source, state, labels, priority, night_weight, worktree, carried_over, identity, shift_id,
+  created_at, updated_at, started_at, summary, awaiting, awaiting_note, awaiting_at, pr, machine, for_owner, owner_done_at, pr_repo`;
+
 export interface NewTask {
   ref?: string; project?: string; title: string; body?: string; source?: 'store' | 'github'; state?: string;
   for_owner?: boolean; labels?: string[]; priority?: number; night_weight?: number; worktree?: string; identity?: string;
@@ -276,8 +280,10 @@ export class Scheduler {
     return this.store.db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as TaskRow | undefined;
   }
 
-  tasks(): TaskRow[] {
-    return this.store.db.prepare(`SELECT * FROM tasks ORDER BY CASE WHEN state IN ('done') THEN 1 ELSE 0 END, updated_at DESC LIMIT 500`).all() as TaskRow[];
+  /** The list /api/board and /api/tasks send: without `body` (task 2331), which no client reads from it and which was
+   *  most of its 0.9MB, read and serialized on the loop on every refresh. A task's own page reads it (task()). */
+  tasks(): Omit<TaskRow, 'body'>[] {
+    return this.store.db.prepare(`SELECT ${TASK_LIST_COLUMNS} FROM tasks ORDER BY CASE WHEN state IN ('done') THEN 1 ELSE 0 END, updated_at DESC LIMIT 500`).all() as Omit<TaskRow, 'body'>[];
   }
 
   /** Runs at the end of every sweep (estimates.ts remind, wakes.ts sweep: no timer of their own, the state is in hq.db). */

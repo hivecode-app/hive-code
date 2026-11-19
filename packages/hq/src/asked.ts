@@ -32,19 +32,29 @@ export function askedList(store: Store): AskedItem[] {
   const now = store.now();
   const mine = db.prepare(`SELECT id, to_identity, body, created_at, state FROM messages WHERE from_identity = ? AND kind = 'tell'
     AND to_identity != 'hq' AND created_at >= ? ORDER BY created_at, rowid`).all(OWNER, now - ASKED_WINDOW_MS) as Row[];
+  // A reply is the worker's first message to him at or after his: read once per worker (25 on 19/11), not once for each
+  // of his messages (880), and walked in order, since his come oldest first (task 2331: the board read it on every refresh).
   const replyStmt = db.prepare(`SELECT id, body, created_at FROM messages WHERE from_identity = ? AND to_identity = ? AND kind NOT IN ('system','note')
-    AND created_at >= ? ORDER BY created_at, rowid LIMIT 1`);
+    AND created_at >= ? ORDER BY created_at, rowid`);
   const readStmt = db.prepare('SELECT read_at FROM conversations WHERE identity = ?');
-  const readAt = (identity: string) => (readStmt.get(identity) as { read_at: number } | undefined)?.read_at ?? 0;
+  const workers = new Map<string, { replies: Reply[]; next: number; readAt: number }>();
+  const worker = (identity: string, from: number) => {
+    let w = workers.get(identity);
+    if (!w) workers.set(identity, w = { replies: replyStmt.all(identity, OWNER, from) as Reply[], next: 0,
+      readAt: (readStmt.get(identity) as { read_at: number } | undefined)?.read_at ?? 0 });
+    return w;
+  };
   const rows = new Map<string, AskedItem>();
   for (const m of mine) {
-    const reply = replyStmt.get(m.to_identity, OWNER, m.created_at) as Reply | undefined;
+    const w = worker(m.to_identity, m.created_at);
+    while (w.next < w.replies.length && w.replies[w.next]!.created_at < m.created_at) w.next++;
+    const reply = w.replies[w.next];
     // One row per worker and answer: his follow-ups to the same request don't each get a line.
     const key = `${m.to_identity}\u0000${reply?.id ?? ''}`;
     const row = rows.get(key);
     if (row) { row.count++; continue; }
     if (reply) {
-      if (reply.created_at <= readAt(m.to_identity)) continue;
+      if (reply.created_at <= w.readAt) continue;
       // Answered in the same breath is a conversation, not a request he waited on.
       if (reply.created_at - m.created_at < ASKED_AFTER_MS) continue;
     } else if (m.state === 'handled' || m.state === 'failed' || now - m.created_at < ASKED_AFTER_MS) {

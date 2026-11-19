@@ -108,7 +108,7 @@ export const CLIENT_ERRORS_MAX = 30;
 const CLIENT_ERRORS_PER_MS = 60_000;
 
 /** The app shows `done` as finished by us and hides `closed` ("nobody works on it"): a task cancelled before it started goes out as the latter. */
-export function forApp(tasks: TaskRow[]): TaskRow[] {
+export function forApp<T extends Pick<TaskRow, 'state' | 'labels'>>(tasks: T[]): T[] {
   return tasks.map((t) => (t.state === 'done' && isCancelled(t) ? { ...t, state: 'closed' } : t));
 }
 
