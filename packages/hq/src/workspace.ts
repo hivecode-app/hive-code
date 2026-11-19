@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { homedir, hostname, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { parse } from 'yaml';
+import { parseOwnerReviews, type OwnerReview } from '@company/shared';
 import { parsedFile } from './file-cache.ts';
 import { parseHeavy, type HeavyClass } from './heavy.ts';
 
@@ -25,13 +26,8 @@ export interface Checkout {
  */
 export interface DesignReview { reviewer: string; paths: string[]; waitMinutes: number; smallLines: number }
 
-/**
- * `owner_reviews` in a charter (task 1724): the standing owner of an area (accounts, message delivery) approves every PR
- * that touches the area's files (`paths`) or one of its regions in a shared file (`regions`, by name: the worker and the
- * reviewer check them), like the design review but with no small-PR fallback: these are the files that broke again
- * after every patch. `doc`: the area's invariants page, which a PR that changes behavior there updates too.
- */
-export interface OwnerReview { reviewer: string; area: string; paths: string[]; regions: string[]; doc: string | null; waitMinutes: number }
+/** `owner_reviews` in a charter: the type and its parser live in @company/shared (owner-reviews.ts), read by the merge hook too. */
+export type { OwnerReview } from '@company/shared';
 
 /** Never `default` (yet): a task goes to Codex only when whoever opens it asks (task 836). */
 export interface CodexCharter { tasks: 'off' | 'on-request'; model: string | null }
@@ -131,7 +127,7 @@ export function readCharter(companyDir: string, project: string): Charter | null
   return {
     project, status: s(fm.status) ?? 'active', machine: s(fm.machine), checkouts,
     worktreeDir: s(fm.worktree_dir) ?? '.worktrees', commands, ciCheck: s(fm.ci_check),
-    mergeInstructions: steps(fm.merge_instructions), designReview: designReview(fm.design_review), ownerReviews: ownerReviews(fm.owner_reviews), access: accessGrants(fm.access), heavy: parseHeavy(fm.heavy),
+    mergeInstructions: steps(fm.merge_instructions), designReview: designReview(fm.design_review), ownerReviews: parseOwnerReviews(fm.owner_reviews), access: accessGrants(fm.access), heavy: parseHeavy(fm.heavy),
     codex: codexCharter(fm.codex), live: liveParts(fm.live, checkouts[0]?.repo ?? s(fm.repo)),
     paused: fm.paused === true ? 'מושהה' : s(fm.paused),
   };
@@ -176,18 +172,6 @@ function designReview(v: unknown): DesignReview | null {
   return { reviewer: o.reviewer, paths, waitMinutes: n(o.wait_minutes, 30), smallLines: n(o.small_lines, 50) };
 }
 
-/** Only a whole one counts: a reviewer, an area and at least one path. */
-function ownerReviews(v: unknown): OwnerReview[] {
-  const s = (x: unknown) => (typeof x === 'string' && x.trim() ? x.trim() : null);
-  const list = (x: unknown) => (Array.isArray(x) ? x : []).map(s).filter((y): y is string => !!y);
-  return (Array.isArray(v) ? v : []).flatMap((x): OwnerReview[] => {
-    const o = (x ?? {}) as Record<string, unknown>;
-    const reviewer = s(o.reviewer), area = s(o.area), paths = list(o.paths);
-    if (!reviewer || !area || !paths.length) return [];
-    const wait = typeof o.wait_minutes === 'number' && o.wait_minutes > 0 ? o.wait_minutes : 30;
-    return [{ reviewer, area, paths, regions: list(o.regions), doc: s(o.doc), waitMinutes: wait }];
-  });
-}
 
 /** A string or a list of strings → non-empty steps, or null. */
 function steps(v: unknown): string[] | null {

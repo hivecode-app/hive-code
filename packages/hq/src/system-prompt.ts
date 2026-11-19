@@ -105,7 +105,8 @@ export function taskSteps(project: string | null, companyDir: string, o: { stand
     review.splice((dr ? 1 : 0) + n, 0, `A PR that touches ${paths}${regions} also needs the approval of \`${r.reviewer}\`, the owner of ${r.area}. `
       + `As soon as it is opened, send it with \`tell\` to \`${r.reviewer}\`: the link, and in a line what changes in behavior. `
       + (r.doc ? `If it changes behavior there, it also changes \`${r.doc}\` (the area's invariants) and their tests. ` : '')
-      + `The owner posts the review as a comment on the PR (\`## Owner review\` with \`**Decision: approve**\` or \`**Decision: changes**\`), and its approve is a condition for merging, on top of the independent review, whatever the size of the PR. `
+      + `The owner posts the review as a comment on the PR (\`## Owner review · ${r.reviewer}\`, a line \`reviewed: <headRefOid>\`, and \`**Decision: approve**\` or \`**Decision: changes**\`), and its approve is a condition for merging, on top of the independent review, whatever the size of the PR. `
+      + `It covers the commit it names: a commit after it that touches the area's paths, or a file of its regions, needs the owner's review again, and the merge is blocked until then. `
       + `If no answer came within ${r.waitMinutes} minutes, send it to \`${r.reviewer}\` again; the PR waits. On \`changes\`, fix, push and send it again. `
       + `If you are \`${r.reviewer}\`, this step is yours to skip: the independent review is enough.`);
   }

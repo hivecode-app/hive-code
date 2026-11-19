@@ -42,3 +42,36 @@ export function isNarrowReview(body: string | null | undefined): boolean {
   while (i < lines.length && /^##(?!#)/.test(lines[i]!)) { if (NARROW_HEADING.test(lines[i]!)) narrow = true; i++; }
   return narrow && /^reviewed:[ \t]*[0-9a-f]{7,40}[ \t]*$/i.test(lines[i] ?? '');
 }
+
+const OTHER_HEADING = /^##(?!#)[ \t]*(?:owner review\b|סקירת בעלים(?![֐-׿])|design review\b|סקירת עיצוב(?![֐-׿]))/i;
+const OWNER_HEADING = /^##(?!#)[ \t]*(?:owner review\b|סקירת בעלים(?![֐-׿]))/i;
+
+/** The heading lines a comment opens with (`##`, one per language at most). */
+function headings(body: string | null | undefined): string[] {
+  const lines = (body ?? '').replace(/\r/g, '').trimStart().split('\n');
+  const out: string[] = [];
+  for (const l of lines) { if (!/^##(?!#)/.test(l)) break; out.push(l); }
+  return out;
+}
+
+/** An area owner's review (`## Owner review · <owner>`, the charter's owner_reviews). */
+export function isOwnerReview(body: string | null | undefined): boolean {
+  return headings(body).some((h) => OWNER_HEADING.test(h));
+}
+
+/** An owner's or the designer's review: its `reviewed:` and decision are theirs, not the independent review's. */
+export function isSideReview(body: string | null | undefined): boolean {
+  return headings(body).some((h) => OTHER_HEADING.test(h));
+}
+
+/** The lines of an owner review that may name its owner: its headings (`## Owner review · Tamar`), and an `area:` line
+ *  (`area: worktrees (adi)`), which is free text and is read only when the headings name no one. */
+export function ownerReviewLines(body: string | null | undefined): { headings: string; area: string } {
+  const clean = withoutCodeBlocks(body);
+  return { headings: headings(clean).join('\n'), area: clean.split('\n').filter((l) => /^[ \t]*(?:area|owner|תחום|בעלים):/i.test(l)).join('\n') };
+}
+
+/** The first `reviewed: <sha>` of a review, outside a code block; null when it has none. */
+export function reviewedSha(body: string | null | undefined): string | null {
+  return /(?<![\w-])reviewed:[ \t]*([0-9a-f]{7,40})\b/i.exec(withoutCodeBlocks(body))?.[1]?.toLowerCase() ?? null;
+}

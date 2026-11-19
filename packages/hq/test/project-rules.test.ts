@@ -144,7 +144,7 @@ test('owner_reviews: a PR in an area goes to its owner after the design review, 
     assert.match(p, /^4\. A PR that touches `packages\/hq\/src\/accounts\.ts`, or changes one of these regions in a shared file: shifts\.ts: the account choice, also needs the approval of `tamar`, the owner of accounts\..*`docs\/invariants\/accounts\.md`.*whatever the size of the PR/m);
     assert.match(p, /^5\. A PR that touches `packages\/hq\/src\/mailbox\.ts` also needs the approval of `lior`/m);
     assert.doesNotMatch(p.split('\n').find((l) => l.startsWith('4.'))!, /under \d+ lines/);
-    assert.match(p, /`## Owner review` with `\*\*Decision: approve\*\*`.*If you are `tamar`, this step is yours to skip/);
+    assert.match(p, /`## Owner review · tamar`, a line `reviewed: <headRefOid>`, and `\*\*Decision: approve\*\*`.*needs the owner's review again.*If you are `tamar`, this step is yours to skip/);
     assert.match(p, /^6\. An independent review/m);
     assert.match(p, /^7\. Merge yourself/m);
   } finally { rmSync(d, { recursive: true, force: true }); }

@@ -3,12 +3,12 @@
 // the prime context. Always exits 0, never touches the network (B.3.3, B.5).
 import { appendFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { ENV, shiftDir, statePaths, WAKE_HOOK_EVENT } from '@company/shared';
+import { companyDirOf, ENV, ownerReviewsOfRepo, shiftCompanyHome, shiftDir, statePaths, WAKE_HOOK_EVENT } from '@company/shared';
 import { writeCompactHandoff } from './compact.ts';
 import { checkToolUse, companySetupPending } from './guard.ts';
 import { checkAuthority } from './authority.ts';
 import { HEAVY_EVENT, heavyReminder } from './heavy.ts';
-import { checkMerge, detectMerges } from './merge.ts';
+import { checkMerge, detectMerges, type OwnersFor } from './merge.ts';
 import { appendSpool, mkdirp, UNKNOWN_SHIFT } from './spool.ts';
 import { wakeFromTool } from './wake.ts';
 
@@ -55,7 +55,13 @@ async function mergeGate(payload: unknown): Promise<string | null> {
     const late = new Promise<string>((res) => {
       timer = setTimeout(() => res('Merge blocked: the review check did not run (the `gh` call did not finish in time), and there is no merge without it passing. Try again.'), 8000);
     });
-    try { return await Promise.race([checkMerge(command, cwd), late]); } finally { clearTimeout(timer); }
+    // The area owners' approvals (owner_reviews) are read from the company's charters, by the PR's repo:
+    // COMPANY_HOME, else hq.config.json's companyHome, as shift-host gives it.
+    const home = shiftCompanyHome(undefined, process.env, stateRoot);
+    const owners: OwnersFor | undefined = home
+      ? (repo) => ({ ...ownerReviewsOfRepo(companyDirOf(home), repo), self: process.env[ENV.identity] || undefined })
+      : undefined;
+    try { return await Promise.race([checkMerge(command, cwd, undefined, undefined, owners), late]); } finally { clearTimeout(timer); }
   } catch (e) {
     logError('merge-gate', e);
     return 'Merge blocked: the review check did not run (an internal error in the hook), and there is no merge without it passing.';
