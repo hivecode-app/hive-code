@@ -888,8 +888,9 @@ function streamEvents(hq: Hq, ws: WebSocket, url: URL): void {
   let replaying = true;
   const off = hq.store.onEvent((e) => {
     if (identity && e.identity !== identity) return;
-    if (e.seq === 0) { if (!replaying) ws.send(JSON.stringify(e)); return; } // live-only (deltas)
+    // Live-only events (deltas, seq 0) wait in the buffer too while the replay runs; see the drain below.
     if (replaying) buffered.push(e);
+    else if (e.seq === 0) ws.send(JSON.stringify(e));
     else if (e.seq > cursor) { cursor = e.seq; ws.send(JSON.stringify(e)); }
   });
   // A word every 20 s even when nothing happens: a phone whose socket died in its sleep (no close, no
@@ -908,13 +909,38 @@ function streamEvents(hq: Hq, ws: WebSocket, url: URL): void {
   const stop = (): void => { off(); stopPing(); };
   ws.on('close', stop);
   ws.on('error', stop);
-  // Replay from the log, then hand over to the live listener without gaps or duplicates.
-  for (;;) {
-    const batch = hq.store.eventsAfter(cursor, 1000, identity);
-    for (const e of batch) { ws.send(JSON.stringify(e)); cursor = e.seq; }
-    if (batch.length < 1000) break;
-  }
-  replaying = false;
-  for (const e of buffered as { seq: number }[]) if (e.seq > cursor) { cursor = e.seq; ws.send(JSON.stringify(e)); }
-  ws.send(JSON.stringify({ type: 'live', seq: cursor }));
+  // Replay from the log, then hand over to the live listener without gaps or duplicates. One batch per turn of the loop
+  // (task 2309): a phone 30k events behind was 3.8 seconds of a frozen hq in one go, and after a restart every app
+  // reconnects at once. What hq writes meanwhile waits in `buffered`, and goes out after the replay, once and in order.
+  // A batch runs outside the upgrade's try (guardedUpgrade): its own catch closes this socket, never hq.
+  const done = hq.loopWatch.begin('WS /ws replay');
+  const step = (): void => {
+    let more = false;
+    try {
+      if (ws.readyState !== ws.OPEN) return;
+      const batch = hq.store.eventsAfter(cursor, REPLAY_BATCH, identity);
+      for (const e of batch) { ws.send(JSON.stringify(e)); cursor = e.seq; }
+      if (batch.length === REPLAY_BATCH) { more = true; setImmediate(step); return; }
+      replaying = false;
+      // A delta is sent only when it came after every buffered event the replay already sent: one before them would
+      // land after its own final text (engine.text), and the app would open a second, half-written message.
+      const evs = buffered as { seq: number }[];
+      let sentUpTo = -1;
+      evs.forEach((e, i) => { if (e.seq > 0 && e.seq <= cursor) sentUpTo = i; });
+      evs.forEach((e, i) => {
+        if (e.seq === 0) { if (i > sentUpTo) ws.send(JSON.stringify(e)); }
+        else if (e.seq > cursor) { cursor = e.seq; ws.send(JSON.stringify(e)); }
+      });
+      buffered.length = 0;
+      ws.send(JSON.stringify({ type: 'live', seq: cursor }));
+    } catch (e) {
+      console.error(`api: ws replay ${url.pathname} failed: ${(e as Error)?.stack ?? e}`);
+      ws.close(1011, 'internal error');
+    } finally { if (!more) done(); }
+  };
+  step();
 }
+
+/** Events per turn of the loop in a WebSocket's replay. Measured on 19/11 against hq.db: 1,000 events in 90 ms warm
+ *  and 660 ms cold, so a batch is a few tens of ms, and N apps reconnecting together are N of those per turn. */
+export const REPLAY_BATCH = 250;

@@ -227,6 +227,8 @@ export class Hq {
     this.ingest = new Ingest(this, deps.ticketer);
     this.usageFeed = new UsageFeed(this.store);
     this.freezeWatch = new FreezeWatch(join(cfg.stateDir, 'freeze.json'));
+    // After freezeWatch: loopWatch's onBegin marks it.
+    this.store.onBg = (what) => this.loopWatch.begin(`bg ${what}`);
     this.home = new Home(this);
     this.memoryFiles = new MemoryFiles(this, deps.memoryRun);
     this.stallWatch = new StallWatch(this, deps.openFiles);
@@ -561,7 +563,7 @@ export class Hq {
           tabLog);
       }
       // mcp-company and hooks write here (company-api.ts); 0600 socket, no token.
-      this.ingestServer = await startIngestSocket(this.ingest, join(this.cfg.stateDir, 'hq.sock'));
+      this.ingestServer = await startIngestSocket(this.ingest, join(this.cfg.stateDir, 'hq.sock'), (w) => this.loopWatch.begin(w));
     }
   }
 

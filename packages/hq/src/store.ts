@@ -958,12 +958,17 @@ export class Store {
   /** Run fire-and-forget work: errors become visible `loop.error` events; after close() they are dropped. */
   bg(p: Promise<unknown>, what: string): void {
     this.inFlight.set(p, what);
-    void p.then(() => this.inFlight.delete(p), () => this.inFlight.delete(p));
+    const done = this.onBg?.(what);
+    void p.then(() => { this.inFlight.delete(p); done?.(); }, () => { this.inFlight.delete(p); done?.(); });
     p.catch((e: unknown) => {
       if (this.closed) return;
       try { this.emit('loop.error', null, { loop: what, error: e instanceof Error ? e.message : String(e) }); } catch { /* closing */ }
     });
   }
+
+  /** Told of every bg() work as it starts; what it returns is called when the work ends. hq's LoopWatch (task 2309): a
+   *  stall during startup's background work named nothing (`ran: []`). */
+  onBg: ((what: string) => () => void) | null = null;
 
   /** What bg() started and has not ended yet, by what it is. */
   private readonly inFlight = new Map<Promise<unknown>, string>();

@@ -183,6 +183,74 @@ test('WS: replays after seq, then streams live; rejects bad token', async () => 
   } finally { await env.cleanup(); }
 });
 
+test('WS: a long replay goes a batch per turn of the loop, and an event written meanwhile arrives once, in order (task 2309)', async () => {
+  const env = await apiEnv();
+  try {
+    const { hq, token } = env;
+    const seq0 = hq.store.eventsAfter(0, 10_000).at(-1)!.seq;
+    for (let i = 0; i < 2500; i++) hq.store.emit('test.bulk', null, { i });
+    // Between the first batch and the second, hq writes an event: it waits in the buffer, and comes after the replay.
+    const real = hq.store.eventsAfter.bind(hq.store);
+    let calls = 0;
+    let turnAfter: number | null = null;
+    hq.store.eventsAfter = (...a: Parameters<typeof real>) => {
+      // What the loop would run next, scheduled from the first batch: it runs before the second batch, not after the last.
+      if (++calls === 1) setImmediate(() => { turnAfter = calls; });
+      // A delta, then its final text, then another delta: the first must not come after the text it led to.
+      if (calls === 2) { hq.store.setToggle('focus', true); hq.store.publish('test.delta', null, { text: 'old' }); }
+      if (calls === 3) { hq.store.emit('test.final', null, {}); hq.store.publish('test.delta', null, { text: 'new' }); }
+      return real(...a);
+    };
+    const got: { type: string; seq: number }[] = [];
+    const ws = new WebSocket(`ws://127.0.0.1:${hq.port}/ws?after=${seq0}`, [`token.${token}`]);
+    ws.on('message', (d) => got.push(JSON.parse(String(d))));
+    await until(() => got.some((e) => e.type === 'live'), 'live marker');
+    assert.ok(calls >= 3, `three batches at least (${calls})`);
+    assert.equal(turnAfter, 1, 'the loop turned between the first batch and the second');
+    const seqs = got.filter((e) => e.type !== 'live' && e.seq > 0).map((e) => e.seq);
+    assert.equal(got.filter((e) => e.type === 'test.bulk').length, 2500);
+    assert.equal(got.filter((e) => e.type === 'toggle.changed').length, 1, 'the event written mid-replay, once');
+    const deltas = got.flatMap((e, i) => (e.type === 'test.delta' ? [{ i, text: (e as { data?: { text?: string } }).data?.text }] : []));
+    const final = got.findIndex((e) => e.type === 'test.final');
+    assert.deepEqual(deltas.map((d) => d.text), ['new'], 'the delta before its final text is dropped, the one after it is kept');
+    assert.ok(deltas[0]!.i > final && deltas[0]!.i < got.findIndex((e) => e.type === 'live'), 'after the final text, before live');
+    assert.deepEqual(seqs, [...seqs].sort((a, b) => a - b), 'ordered');
+    assert.equal(new Set(seqs).size, seqs.length, 'no duplicates');
+    ws.close();
+  } finally { await env.cleanup(); }
+});
+
+test('WS: a socket closed mid-replay stops it; a batch that throws closes that socket with 1011, and hq goes on (task 2309)', async () => {
+  const env = await apiEnv();
+  try {
+    const { hq, token } = env;
+    const seq0 = hq.store.eventsAfter(0, 10_000).at(-1)!.seq;
+    for (let i = 0; i < 2000; i++) hq.store.emit('test.bulk', null, { i });
+    const real = hq.store.eventsAfter.bind(hq.store);
+    const open = (onCall: (n: number, ws: WebSocket) => void) => {
+      let calls = 0;
+      const ws = new WebSocket(`ws://127.0.0.1:${hq.port}/ws?after=${seq0}`, [`token.${token}`]);
+      hq.store.eventsAfter = (...a: Parameters<typeof real>) => { onCall(++calls, ws); return real(...a); };
+      // Terminated before its own 'open' arrived, the client says so as an error: expected here.
+      ws.on('error', () => {});
+      const closed = new Promise<number>((r) => ws.on('close', (code) => r(code)));
+      return { ws, closed, calls: () => calls };
+    };
+    // Closed by the client after the second batch: no third one.
+    const a = open((n, ws) => { if (n === 2) ws.terminate(); });
+    await a.closed;
+    await until(() => a.calls() >= 2, 'two batches');
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(a.calls() <= 3, `stopped (${a.calls()} batches)`);
+    // The third batch throws: this socket closes with 1011, and hq still answers.
+    const b = open((n) => { if (n === 3) throw new Error('disk'); });
+    assert.equal(await b.closed, 1011);
+    hq.store.eventsAfter = real;
+    const c = await env.call('GET', '/api/inbox');
+    assert.equal(c.status, 200, 'hq is up');
+  } finally { await env.cleanup(); }
+});
+
 test('hq restart: reattaches to live shift-hosts and replays only what it missed', async () => {
   const env = await makeEnv();
   try {

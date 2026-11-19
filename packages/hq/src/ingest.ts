@@ -784,14 +784,18 @@ export function readJson(req: IncomingMessage, limit = 1 << 20): Promise<unknown
   });
 }
 
-/** The local ingest socket: `<state>/hq.sock`, mode 0600. */
-export async function startIngestSocket(ingest: Ingest, path: string): Promise<Server> {
+/** The local ingest socket: `<state>/hq.sock`, mode 0600. begin: hq's LoopWatch, so a stall names the hook or tool
+ *  call that ran in it (task 2309: the workers' calls were not in `ran`). */
+export async function startIngestSocket(ingest: Ingest, path: string, begin?: (what: string) => () => void): Promise<Server> {
   if (existsSync(path)) rmSync(path, { force: true }); // stale socket from a previous run
   const srv = createServer(guarded(async (req, res) => {
-    if (!(await ingest.handle(req, res, () => readJson(req)))) {
-      res.writeHead(404, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'not found' }));
-    }
+    const done = begin?.(`ingest ${req.method} ${req.url?.split('?')[0]}`);
+    try {
+      if (!(await ingest.handle(req, res, () => readJson(req)))) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'not found' }));
+      }
+    } finally { done?.(); }
   }));
   await new Promise<void>((resolve, reject) => { srv.once('error', reject); srv.listen(path, () => resolve()); });
   chmodSync(path, 0o600);
