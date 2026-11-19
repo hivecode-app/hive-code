@@ -920,17 +920,39 @@ export class Store {
     return this.pruneTypeEvents('hook.PostToolUse', maxAgeMs, batch, maxRows);
   }
 
+  /**
+   * Task 2361: a worker's turns in the log (engine.other, tool_use, tool_result, text, result…) were 950MB of hq.db on
+   * 19/11, kept 30 days. No reader goes back more than two days: the app's conversation (the last 2,000 of a worker),
+   * the usage card (48 hours of engine.result), and the reply and delivery windows (the current turn of a live shift).
+   * A week stays, for whoever looks into a fault. Every engine.* type, also one the adapter adds later: the types are
+   * found one seek at a time in events_type, never by reading the rows. One budget for all of them, in the same steps
+   * as the hooks (a tool's result is as big): the log grew about 85k rows a day on 08/11, all types, so the three weeks
+   * the first runs find go within about a day and a half, and after that one run a hour takes what aged in it.
+   */
+  async pruneEngineEvents(maxAgeMs = 7 * 86_400_000, batch = 500, maxRows = 50_000): Promise<number> {
+    const next = this.db.prepare(`SELECT type FROM events WHERE type > ? AND type < 'engine/' ORDER BY type LIMIT 1`).pluck();
+    let n = 0;
+    for (let type = next.get('engine.') as string | undefined; type && n < maxRows; type = next.get(type) as string | undefined) {
+      n += await this.pruneTypeEvents(type, maxAgeMs, batch, maxRows - n);
+      // A type that ended on a part of a step returns without a turn of the loop; the next one waits for one.
+      await new Promise((r) => setImmediate(r));
+    }
+    return n;
+  }
+
   private async pruneTypeEvents(type: string, maxAgeMs: number, batch: number, maxRows: number): Promise<number> {
     const cutoff = this.now() - maxAgeMs;
     const oldest = this.db.prepare(`SELECT seq, ts FROM events WHERE type = ? ORDER BY seq LIMIT ?`);
     const del = this.db.prepare(`DELETE FROM events WHERE type = ? AND seq <= ?`);
     let n = 0;
     while (n < maxRows) {
-      const rows = oldest.all(type, batch) as { seq: number; ts: number }[];
+      // The last step is cut to what is left of the budget: pruneEngineEvents shares one budget across the types.
+      const step = Math.min(batch, maxRows - n);
+      const rows = oldest.all(type, step) as { seq: number; ts: number }[];
       const old = rows.filter((r) => r.ts < cutoff);
       if (!old.length) break;
       n += del.run(type, old[old.length - 1]!.seq).changes;
-      if (old.length < rows.length || rows.length < batch) break;
+      if (old.length < rows.length || rows.length < step) break;
       await new Promise((r) => setImmediate(r));
     }
     return n;

@@ -543,6 +543,8 @@ export class Hq {
         // Task 2287: so do the tools' hooks and everything past the month, which waited on a backup that succeeded.
         await this.store.pruneProbeEvents();
         await this.store.pruneHookEvents();
+        // Task 2361: a worker's turns after a week.
+        await this.store.pruneEngineEvents();
         this.store.pruneEvents();
         this.probes.prune();
         if (!this.store.toggle('backup')) return;

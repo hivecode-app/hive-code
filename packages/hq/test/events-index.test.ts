@@ -59,6 +59,38 @@ test('pruneEvents: what is older than the month goes, by seq, and the rest stays
   } finally { await env.cleanup(); }
 });
 
+test('task 2361: a worker\'s turns (engine.*) leave the log after a week, every engine type, in steps, and the rest stays', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, clock } = env;
+    const day = 86_400_000;
+    const kinds = ['engine.other', 'engine.result', 'engine.text', 'engine.tool_result', 'engine.tool_use', 'engine.zz_new'];
+    for (const k of kinds) for (let i = 0; i < 4; i++) hq.store.emit(k, 'eli', { shift: 's1', n: i });
+    hq.store.emit('task.state', null, { id: 1, state: 'running' });
+    hq.store.emit('enginex.other', 'eli', {}); // only the engine.* prefix
+    clock.advance(6 * day);
+    for (const k of kinds) hq.store.emit(k, 'eli', { shift: 's1', n: 'six days' });
+    clock.advance(2 * day); // the first ones are 8 days old, the second 2 days
+    const count = (sql: string) => (hq.store.db.prepare(sql).get() as { n: number }).n;
+    const engine = `SELECT COUNT(*) n FROM events WHERE type LIKE 'engine.%'`;
+    // 3 a step, at most 10 a call, across the types: the 24 old ones over three calls.
+    assert.equal(await hq.store.pruneEngineEvents(7 * day, 3, 10), 10);
+    assert.equal(await hq.store.pruneEngineEvents(7 * day, 3, 10), 10);
+    assert.equal(await hq.store.pruneEngineEvents(7 * day, 3, 10), 4);
+    assert.equal(await hq.store.pruneEngineEvents(7 * day, 3, 10), 0);
+    assert.deepEqual(hq.store.db.prepare(`SELECT type, json_extract(data, '$.n') n FROM events WHERE type LIKE 'engine.%' ORDER BY seq`).all(),
+      kinds.map((type) => ({ type, n: 'six days' })), 'the last week stays, of every type');
+    assert.equal(count(engine), kinds.length);
+    assert.equal(count(`SELECT COUNT(*) n FROM events WHERE type IN ('task.state', 'enginex.other')`), 2, 'other types are not touched');
+    // The default is a week.
+    clock.advance(4 * day);
+    assert.equal(await hq.store.pruneEngineEvents(), 0, 'six days old: inside the week');
+    clock.advance(2 * day);
+    assert.equal(await hq.store.pruneEngineEvents(), kinds.length);
+    // The plans of its statements: HQ_SCAN_GUARD fails a walk of events where it is prepared.
+  } finally { await env.cleanup(); }
+});
+
 test('task 1547: probe results older than two days leave the log in steps, by the type index, and the rest stays', async () => {
   const env = await makeEnv();
   try {
