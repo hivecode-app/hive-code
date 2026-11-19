@@ -5,8 +5,11 @@
 //
 // When the child is gone:
 // - It never started (no `ready`): nothing it was sent ran, so those commands run from hq, as before.
-// - It died with commands running: each is killed (its pid came back when it started) and fails, as a command killed
-//   by a timeout does. Running them again could do twice what is not safe twice (`git worktree add`, a push).
+// - It died with commands running: they are killed and fail, as a command killed by a timeout does. Running them again
+//   could do twice what is not safe twice (`git worktree add`, a push). The child leads its own process group, and its
+//   commands and everything they started are in it (task 2313): hq kills the group, so a command dies with the child
+//   also when its pid never reached hq, and so do its children (git's hooks, ssh). A command that makes a group of
+//   its own (`setsid`, `timeout`) leaves it: that one is killed by its pid, if it came.
 // - The next command starts a new child. After MAX_CRASHES in CRASH_WINDOW_MS, or a child that cannot start,
 //   every command runs from hq, and `onSpawnerDown` hears it once.
 import { execFile as nodeExecFile, fork, type ChildProcess } from 'node:child_process';
@@ -71,10 +74,13 @@ function down(why: string): void {
 
 /** A child gone: what it never started runs from hq; what it was running is killed and fails. */
 function orphaned(b: Broker, why: string): void {
+  // The group outlives its leader while a member lives, and its id is not reused until then: no other process is hit.
+  if (b.proc.pid) try { process.kill(-b.proc.pid, 'SIGKILL'); } catch { /* none left */ }
   for (const [id, p] of b.pending) {
     b.pending.delete(id);
     if (p.timer) clearTimeout(p.timer);
     if (!b.ready) { direct(p.cmd, p.args, p.opts, p.cb); continue; }
+    // A command that left the group for one of its own (`setsid`, `timeout`) is not in it: by its pid, when that came.
     if (p.pid) try { process.kill(p.pid, 'SIGKILL'); } catch { /* already gone */ }
     p.cb(Object.assign(new Error(`${p.cmd}: ${why}`), { cmd: p.cmd, stdout: '', stderr: '', code: null, killed: true }), '', '');
   }
@@ -94,8 +100,9 @@ function broker(): Broker | null {
   if (current?.proc.connected) return current;
   let proc: ChildProcess;
   try {
-    // No execArgv: hq's own flags (--inspect, --cpu-prof) are not the child's.
-    proc = fork(childPath, [], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'], execArgv: [] });
+    // No execArgv: hq's own flags (--inspect, --cpu-prof) are not the child's. detached: its own process group, which
+    // its commands join (orphaned). It still exits with hq, when the IPC channel closes.
+    proc = fork(childPath, [], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'], execArgv: [], detached: true });
   } catch (e) {
     down(`fork: ${(e as Error).message}`);
     return null;

@@ -77,7 +77,7 @@ test('the spawner: a child that dies mid-command kills the command and fails it 
       const pidFile = join(dir, `pid${i}`);
       const runs = join(dir, `runs${i}`);
       // Longer than any wait here (HANG_MS): a command left alive never ends by itself before the test fails (task 2292).
-      const p = run('sh', ['-c', `echo x >> ${runs}; echo $$ > ${pidFile}; exec sleep 600`]);
+      const p = run('sh', ['-c', `echo x >> ${runs}; echo $$ > ${pidFile}; exec setsid sleep 600`]); // out of the group (task 2313): by its pid
       await until(() => { try { return readFileSync(pidFile, 'utf8').trim() !== ''; } catch { return false; } }, 'the command started');
       const cmd = Number(readFileSync(pidFile, 'utf8'));
       // The child dies after hq heard the command's pid: what hq kills when the child is gone (task 2292).
@@ -97,6 +97,33 @@ test('the spawner: a child that dies mid-command kills the command and fails it 
     assert.equal(downs.length, 1);
     assert.equal(Number((await run('sh', ['-c', 'echo $PPID'])).stdout.trim()), process.pid);
   } finally { onSpawnerDown(() => {}); setSpawnerEnabled(true); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the spawner: a child that dies before the command\'s pid reached hq still takes the command, and what it started, with it', async () => {
+  // Task 2313: the pid came too late (or never), so hq could not kill by it, and the command ran on orphaned. Here the
+  // child never sends it: hq knows nothing of the command but the child it ran in.
+  const dir = mkdtempSync(join(tmpdir(), 't2313-spawn-'));
+  const src = readFileSync(join(import.meta.dirname, '../src/spawner-child.ts'), 'utf8');
+  const silent = src.replace(/^\s*if \(c\.pid\) process\.send\?\.\(\{ id: r\.id, pid: c\.pid \}\);\n/m, '');
+  assert.notEqual(silent, src, 'the child sends the pid in one line');
+  writeFileSync(join(dir, 'silent-child.ts'), silent);
+  try {
+    setSpawnerEnabled(false); setSpawnerEnabled(true);
+    setSpawnerChild(join(dir, 'silent-child.ts'));
+    for (let i = 0; i < 2; i++) {
+      assert.equal((await run('echo', ['up'])).stdout, 'up\n', 'the child is up');
+      const runs = join(dir, `runs${i}`), pids = join(dir, `pids${i}`);
+      // The command and a child of its own (a hook of git, ssh under it).
+      const p = run('sh', ['-c', `echo x >> ${runs}; sleep 600 & echo "$$ $!" > ${pids}.tmp; mv ${pids}.tmp ${pids}; wait`]);
+      await until(() => { try { return readFileSync(pids, 'utf8').trim() !== ''; } catch { return false; } }, 'the command started');
+      const [cmd, kid] = readFileSync(pids, 'utf8').trim().split(' ').map(Number);
+      process.kill(spawnerPid()!, 'SIGKILL');
+      await assert.rejects(p, (e: any) => /spawner exited/.test(e.message) && e.killed === true);
+      await until(() => !alive(cmd!), 'the command dies with the child');
+      await until(() => !alive(kid!), 'and so does what it started');
+      assert.equal(readFileSync(runs, 'utf8'), 'x\n', 'ran once');
+    }
+  } finally { setSpawnerChild(); setSpawnerEnabled(true); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('the spawner: a child that never starts runs what it was sent from hq, and it is said once', async () => {
