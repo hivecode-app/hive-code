@@ -591,11 +591,14 @@ export class Mailbox {
       WHERE to_identity = ? AND state = 'queued' AND last_attempt_at IS NULL ORDER BY created_at, rowid`).all(m.to_identity) as
       (Pick<MessageRow, 'from_identity' | 'to_identity' | 'priority' | 'kind' | 'state' | 'ref'> & { created_at: number })[]).find((o) => this.gathers(o));
     if (!waiting) return 0;
-    const last = this.store.db.prepare(`SELECT MAX(delivered_at) AS t FROM messages WHERE to_identity = ? AND delivered_at IS NOT NULL
+    // Newest first by messages_to_delivered, stopping at the first that counts: MAX() read every message ever delivered to
+    // this recipient, 14,090 pages from disk for the owner's (task 2335).
+    const last = this.store.db.prepare(`SELECT delivered_at AS t FROM messages WHERE to_identity = ? AND delivered_at IS NOT NULL
       AND delivered_at <= ? AND priority != 'now' AND kind NOT IN ('answer','escalation') AND from_identity NOT IN (?, 'hq')
-      AND NOT EXISTS (SELECT 1 FROM messages o WHERE o.id = messages.ref AND o.from_identity = messages.to_identity)`)
-      .get(m.to_identity, waiting.created_at, OWNER) as { t: number | null };
-    return last.t == null ? 0 : last.t + gather;
+      AND NOT EXISTS (SELECT 1 FROM messages o WHERE o.id = messages.ref AND o.from_identity = messages.to_identity)
+      ORDER BY delivered_at DESC LIMIT 1`)
+      .get(m.to_identity, waiting.created_at, OWNER) as { t: number } | undefined;
+    return last == null ? 0 : last.t + gather;
   }
 
   private gathers(m: Pick<MessageRow, 'from_identity' | 'to_identity' | 'priority' | 'kind' | 'state' | 'ref'>): boolean {
@@ -663,8 +666,9 @@ export class Mailbox {
   private firstWord(row: Pick<ShiftRow, 'id' | 'identity'>): void {
     if (this.awaitingWord.get(row.identity) === false) return;
     this.awaitingWord.set(row.identity, false);
-    const since = this.turnEndAt.get(row.identity) ?? (this.store.db.prepare(`SELECT MAX(ts) FROM events WHERE identity = ? AND type = 'engine.result'`)
-      .pluck().get(row.identity) as number | null) ?? 0;
+    // The newest by seq (it grows with ts), one row of events_identity_type: MAX(ts) read every result of the worker (task 2335).
+    const since = this.turnEndAt.get(row.identity) ?? (this.store.db.prepare(`SELECT ts FROM events WHERE identity = ? AND type = 'engine.result' ORDER BY seq DESC LIMIT 1`)
+      .pluck().get(row.identity) as number | undefined) ?? 0;
     this.store.db.prepare(`UPDATE messages SET first_word_at = ? WHERE to_identity = ? AND from_identity = ? AND kind = 'tell'
       AND state = 'seen' AND shift_id = ? AND first_word_at IS NULL AND seen_at > ?`).run(this.store.now(), row.identity, OWNER, row.id, since);
   }

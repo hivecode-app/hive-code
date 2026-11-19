@@ -5,6 +5,7 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DEFAULT_NAMES, pre, type HqEvent, type IdentityId } from '@company/shared';
 import { READ_WITHOUT_ECHO } from './delivery-read.ts';
+import { guardScans } from './scan-guard.ts';
 
 export type DB = Database.Database;
 
@@ -779,6 +780,20 @@ const MIGRATIONS: string[] = [
   `CREATE INDEX IF NOT EXISTS messages_to_at ON messages(to_identity, created_at) WHERE created_at > 0;
    CREATE INDEX IF NOT EXISTS messages_from_at ON messages(from_identity, created_at) WHERE created_at > 0;
    CREATE INDEX IF NOT EXISTS messages_to_from ON messages(to_identity, from_identity, created_at, kind) WHERE created_at > 0;`,
+  // Task 2335: the history walks that froze hq for 3 to 30 seconds, read from disk one page at a time (measured on 19/11).
+  // Partial, so only a query that names their WHERE uses them (see v53): the memory files' pending writes read every
+  // `ops` row (13,004 pages for 3 rows; now 62, with the query in memory-files.ts), recall read every `ops` row for
+  // its newest 2,000 remembers (13,810 pages; now 1,743), and the gathering window read every message ever delivered to
+  // its recipient for the last one (14,090 pages; now 15). The tickets left unopened by a crash (ingest.ts
+  // drainPendingTickets) read every `ops` row on each start, and so did the PR backfill (awaiting.ts backfillPrRepos), once
+  // per task it fills. The company's day (company-day.ts) read every message for one day's. Built on `ops` and `messages`
+  // only, none on `events`.
+  `CREATE INDEX IF NOT EXISTS ops_memory_file ON ops(received_at, id) WHERE op = 'remember' AND json_extract(args, '$.file') IS NOT NULL;
+   CREATE INDEX IF NOT EXISTS ops_recall ON ops(received_at) WHERE op IN ('remember','handoff');
+   CREATE INDEX IF NOT EXISTS messages_to_delivered ON messages(to_identity, delivered_at) WHERE delivered_at IS NOT NULL;
+   CREATE INDEX IF NOT EXISTS ops_open_ticket ON ops(id) WHERE op = 'open_ticket';
+   CREATE INDEX IF NOT EXISTS ops_close_team ON ops(received_at) WHERE op = 'close_team';
+   CREATE INDEX IF NOT EXISTS messages_day ON messages(created_at) WHERE kind != 'note';`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */
@@ -802,6 +817,9 @@ export class Store {
   constructor(path: string, opts: { now?: () => number; managerName?: string } = {}) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new Database(path);
+    // The test run (HQ_SCAN_GUARD=1): a statement that walks all of a history table fails where it is prepared (scan-guard.ts).
+    const guard = process.env.HQ_SCAN_GUARD;
+    if (guard === '1' || guard === 'report') guardScans(this.db, { mode: guard === '1' ? 'throw' : 'report' });
     // Messages and asks are his private life (B.3 ⚠): owner-only. -wal/-shm inherit this mode.
     if (path !== ':memory:') chmodSync(path, 0o600);
     this.db.pragma('journal_mode = WAL');

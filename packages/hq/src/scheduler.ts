@@ -1584,8 +1584,11 @@ export class Scheduler {
   markCancelled(id: number): void {
     const t = this.task(id);
     if (!t || t.state === 'done' || t.started_at != null) return;
-    // started_at is cleared when a task goes back to the queue (moved between machines): ask the history instead.
-    if (this.store.db.prepare(`SELECT 1 FROM events WHERE type = 'task.state' AND json_extract(data, '$.id') = ? AND json_extract(data, '$.state') = 'running' LIMIT 1`).get(id)
+    // started_at is cleared when a task goes back to the queue (moved between machines): ask the history instead. By the
+    // task's own events (events_task_activity, which only a query naming its `type IN` uses): by `type` alone it read every
+    // task.state there was, 23.7 seconds from disk on 19/11 (task 2335).
+    if (this.store.db.prepare(`SELECT 1 FROM events WHERE type IN ('task.new','task.state','task.awaiting','task.labels','task.priority')
+      AND json_extract(data, '$.id') = ? AND type = 'task.state' AND json_extract(data, '$.state') = 'running' LIMIT 1`).get(id)
       || this.store.db.prepare('SELECT 1 FROM shifts WHERE task_id = ? LIMIT 1').get(id)) return;
     const labels = JSON.parse(t.labels || '[]') as string[];
     if (labels.includes(CANCELLED)) return;

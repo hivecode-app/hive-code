@@ -161,10 +161,14 @@ export class AwaitingBoard {
     let n = 0;
     for (const t of rows) {
       // `status` comes from the task's worker; `close_team` from whoever closed it, naming the team (t<N> or its identity).
+      // Two halves, not an OR: each by its index (ops_identity, ops_close_team), where the OR read every `ops` row (task 2335).
+      const to = (t.awaiting_at ?? this.store.now()) + 60_000;
+      const like = `%/pull/${t.pr}`;
       const urls = (this.store.db.prepare(`SELECT json_extract(args, '$.pr') AS pr FROM ops
-        WHERE ((op = 'status' AND identity = ?) OR (op = 'close_team' AND json_extract(args, '$.team') IN (?, ?)))
-        AND received_at BETWEEN ? AND ? AND json_extract(args, '$.pr') LIKE ?`)
-        .all(t.identity ?? '', `t${t.id}`, t.identity ?? '', t.created_at, (t.awaiting_at ?? this.store.now()) + 60_000, `%/pull/${t.pr}`) as { pr: string }[]).map((r) => r.pr);
+        WHERE identity = ? AND op = 'status' AND received_at BETWEEN ? AND ? AND json_extract(args, '$.pr') LIKE ?
+        UNION ALL SELECT json_extract(args, '$.pr') AS pr FROM ops
+        WHERE op = 'close_team' AND received_at BETWEEN ? AND ? AND json_extract(args, '$.team') IN (?, ?) AND json_extract(args, '$.pr') LIKE ?`)
+        .all(t.identity ?? '', t.created_at, to, like, t.created_at, to, `t${t.id}`, t.identity ?? '', like) as { pr: string }[]).map((r) => r.pr);
       const repos = new Set([...urls, ...this.prLinksOf(t.id)].filter((u) => prNumber(u) === t.pr).map(prRepo).filter((r): r is string => !!r));
       const repo = repos.size === 1 ? [...repos][0]! : repos.size > 1 ? null : this.resolvePrRepo(t.id, t.pr);
       if (repo) { this.store.db.prepare('UPDATE tasks SET pr_repo = ? WHERE id = ?').run(repo, t.id); n++; }

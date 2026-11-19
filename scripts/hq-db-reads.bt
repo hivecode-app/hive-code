@@ -1,0 +1,54 @@
+// What freezes hq on the database (task 2335): every SQL step of hq's main thread that took 100ms or more, with its SQL and
+// the disk reads (pread64) it waited on; every WAL checkpoint and how long its fsyncs took; and at the end, per statement,
+// the total wait on disk. Read-only: uprobes and tracepoints, nothing in hq changes.
+//
+//   scripts/hq-db-reads.sh [seconds] > $TMPDIR/reads.out     (needs sudo; default 900 seconds)
+//
+// Then set the STEP lines against `hq.event_loop_stall` (its `ts` is when the freeze was reported, up to 500ms after it ended).
+// On 19/11 the freezes of 2s and more were at least 76% pread on hq.db, and no checkpoint took over 350ms. A statement
+// prepared before the trace started has no SQL in the output: run it for a while, hq prepares most statements on each call.
+// @LIB@ is better-sqlite3's addon as hq loaded it (hq-db-reads.sh reads it from /proc/<pid>/maps); it carries SQLite's symbols.
+
+uprobe:@LIB@:sqlite3_prepare_v3
+/tid == $1/ { @pz[tid] = arg1; @pp[tid] = arg4; }
+uretprobe:@LIB@:sqlite3_prepare_v3
+/tid == $1 && @pp[tid]/
+{ $s = *(uint64 *)@pp[tid]; if ($s) { @sql[$s] = str(@pz[tid], 160); } delete(@pp[tid]); delete(@pz[tid]); }
+uprobe:@LIB@:sqlite3_prepare_v2
+/tid == $1/ { @pz[tid] = arg1; @pp[tid] = arg3; }
+uretprobe:@LIB@:sqlite3_prepare_v2
+/tid == $1 && @pp[tid]/
+{ $s = *(uint64 *)@pp[tid]; if ($s) { @sql[$s] = str(@pz[tid], 160); } delete(@pp[tid]); delete(@pz[tid]); }
+uprobe:@LIB@:sqlite3_finalize
+/tid == $1/ { delete(@sql[arg0]); }
+
+uprobe:@LIB@:sqlite3_step
+/tid == $1/ { @st = nsecs; @stmt = arg0; @rd = 0; @rdns = 0; }
+uretprobe:@LIB@:sqlite3_step
+/tid == $1 && @st/
+{
+  $d = (nsecs - @st) / 1000000;
+  if ($d >= 100) {
+    printf("%s STEP ms=%d preads=%d pread_ms=%d sql=%s\n", strftime("%H:%M:%S", nsecs), $d, @rd, @rdns / 1000000, @sql[@stmt]);
+  }
+  @wait_ms[@sql[@stmt]] = sum(@rdns / 1000000);
+  @st = 0;
+}
+
+tracepoint:syscalls:sys_enter_pread64 /tid == $1/ { @pr = nsecs; }
+tracepoint:syscalls:sys_exit_pread64 /tid == $1 && @pr/
+{ $d = nsecs - @pr; @pr = 0; if (@st) { @rd = @rd + 1; @rdns = @rdns + $d; } }
+
+uprobe:@LIB@:walCheckpoint
+/tid == $1/ { @ck = nsecs; @ckfs = 0; }
+tracepoint:syscalls:sys_enter_fsync,tracepoint:syscalls:sys_enter_fdatasync /tid == $1/ { @fs = nsecs; }
+tracepoint:syscalls:sys_exit_fsync,tracepoint:syscalls:sys_exit_fdatasync /tid == $1 && @fs/ { if (@ck) { @ckfs = @ckfs + (nsecs - @fs); } @fs = 0; }
+uretprobe:@LIB@:walCheckpoint
+/tid == $1 && @ck/
+{
+  $d = (nsecs - @ck) / 1000000;
+  if ($d >= 1) { printf("%s CKPT ms=%d fsync_ms=%d\n", strftime("%H:%M:%S", nsecs), $d, @ckfs / 1000000); }
+  @ck = 0;
+}
+
+END { clear(@sql); clear(@pz); clear(@pp); }
