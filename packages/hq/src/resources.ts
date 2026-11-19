@@ -9,7 +9,7 @@
 //   anything else              → "לא מזוהה", always shown, with the cgroup's name.
 // Memory is anon + shmem from `memory.stat` (not `memory.current`, which includes cache) so the holders add up to what "used" says.
 // A part that failed to read is "לא נמדד" (`unmeasured`), never "fine" (principle 5). Samples are kept for a few hours.
-import { execFile } from 'node:child_process';
+import { execFile } from './spawner.ts';
 import { hostname } from 'node:os';
 import type { Hq } from './hq.ts';
 import { q } from './nodes.ts';

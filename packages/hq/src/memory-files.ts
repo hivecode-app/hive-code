@@ -4,7 +4,7 @@
 // PR that is still open. It flushes when enough updates wait or the oldest has waited long enough, so at least daily.
 // The automation is `memory-files` in org.yaml; its owner gets the PR to review and merge.
 // Registries (open-*.md, *-actions.md, customers.md; a company team's memory/company/<team>/open-*.md) skip the PR and land on main at once: memory-registry.ts.
-import { execFile } from 'node:child_process';
+import { execFile } from './spawner.ts';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, normalize } from 'node:path';

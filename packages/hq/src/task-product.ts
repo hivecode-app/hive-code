@@ -1,6 +1,5 @@
 // Phase C: task progress, worker presence and owner requests are separate facts.
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { run } from './spawner.ts';
 import { OWNER, reviewDecision } from '@company/shared';
 import type { Hq } from './hq.ts';
 import type { TaskRow } from './scheduler.ts';
@@ -181,7 +180,7 @@ export function prEvidence(j: Record<string, any>, now: number, requiredCheck: s
     reviewed_at: decided, checks_at: done.length ? Math.max(...done) : null };
 }
 
-const exec = promisify(execFile);
+const exec = run;
 export class TaskCatalog {
   private cache = new Map<string, PrEvidence>();
   private pending = new Map<string, Promise<PrEvidence>>();

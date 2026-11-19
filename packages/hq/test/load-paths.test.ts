@@ -1,0 +1,355 @@
+// Task 2287: hq's paths do not grow with the company's history, and hq never forks. On 19/11 /api/tasks froze hq's loop
+// 3 to 5 seconds a call (a fork of hq for every `gh`), /api/home 1 to 2 (the board read three times, 7 queries per
+// worker, 1,600 workers), /api/conversations and /api/messages 15 to 19 (two queries per conversation, 1,087 of them,
+// and an OR that sorted every message of a worker), and the tools' hooks were a third of hq.db.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type Database from 'better-sqlite3';
+import { makeEnv } from './helpers.ts';
+import { execFile, MAX_CRASHES, onSpawnerDown, run, setSpawnerChild, setSpawnerEnabled, spawnerPid } from '../src/spawner.ts';
+import { parsedFile } from '../src/file-cache.ts';
+import { forLog, HOOK_TEXT_MAX } from '../src/shifts.ts';
+import { overTargetPct, LoopWatch, type LoopSummary } from '../src/loop-watch.ts';
+import { TaskCatalog } from '../src/task-product.ts';
+
+/** How many statements `fn` runs against the db (each get/all/run/iterate is one). */
+function countRuns(db: Database.Database, fn: () => void): number {
+  let n = 0;
+  const prepare = db.prepare.bind(db);
+  db.prepare = ((sql: string) => {
+    const st = prepare(sql);
+    for (const m of ['get', 'all', 'run', 'iterate'] as const) {
+      const orig = (st as any)[m].bind(st);
+      (st as any)[m] = (...a: unknown[]) => { n++; return orig(...a); };
+    }
+    return st;
+  }) as typeof db.prepare;
+  try { fn(); } finally { db.prepare = prepare as typeof db.prepare; }
+  return n;
+}
+
+function addWorkers(db: Database.Database, from: number, count: number, now: number) {
+  const ins = db.prepare(`INSERT INTO identities (id, name, lifecycle, source, active, updated_at) VALUES (?, ?, 'ephemeral', 'runtime', 1, ?)`);
+  const task = db.prepare(`INSERT INTO tasks (title, state, identity, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`);
+  db.transaction(() => {
+    for (let i = from; i < from + count; i++) {
+      ins.run(`w${i}`, `w${i}`, now);
+      task.run(`old ${i}`, 'done', `w${i}`, now, now);
+    }
+  })();
+}
+
+test('the spawner: a command runs in its child, not forked from hq, with execFile\'s answer', async () => {
+  const { stdout } = await run('sh', ['-c', 'echo $PPID']);
+  assert.notEqual(Number(stdout.trim()), process.pid, 'the command\'s parent is the spawner, not hq');
+  assert.equal((await run('cat', [], { input: 'שלום' })).stdout, 'שלום', 'stdin');
+  await assert.rejects(run('sh', ['-c', 'echo out; echo err >&2; exit 3']), (e: any) => e.code === 3 && e.stdout === 'out\n' && e.stderr === 'err\n');
+  await assert.rejects(run('sleep', ['5'], { timeout: 200 }), (e: any) => e.killed === true || e.signal === 'SIGTERM');
+  await assert.rejects(run('no-such-command-t2287', []), (e: any) => e.code === 'ENOENT');
+  await new Promise<void>((res) => execFile('sh', ['-c', 'echo $X'], { env: { X: 'from env', PATH: process.env.PATH } }, (e, out) => {
+    assert.equal(e, null); assert.equal(out, 'from env\n'); res();
+  }));
+  // Off (or failed to start): the same answer, run from hq.
+  setSpawnerEnabled(false);
+  try {
+    const { stdout: direct } = await run('sh', ['-c', 'echo $PPID']);
+    assert.equal(Number(direct.trim()), process.pid);
+  } finally { setSpawnerEnabled(true); }
+});
+
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const waitFor = async (ok: () => boolean, what: string) => {
+  for (let i = 0; i < 200 && !ok(); i++) await new Promise((r) => setTimeout(r, 25));
+  assert.ok(ok(), what);
+};
+
+test('the spawner: a child that dies mid-command kills the command and fails it (never runs it twice); a new child takes the next', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 't2287-spawn-'));
+  const downs: string[] = [];
+  onSpawnerDown((why) => downs.push(why));
+  try {
+    for (let i = 0; i < MAX_CRASHES - 1; i++) {
+      const pidFile = join(dir, `pid${i}`);
+      const runs = join(dir, `runs${i}`);
+      const p = run('sh', ['-c', `echo x >> ${runs}; echo $$ > ${pidFile}; exec sleep 30`]);
+      await waitFor(() => { try { return readFileSync(pidFile, 'utf8').trim() !== ''; } catch { return false; } }, 'the command started');
+      const cmd = Number(readFileSync(pidFile, 'utf8'));
+      process.kill(spawnerPid()!, 'SIGKILL');
+      await assert.rejects(p, (e: any) => /spawner exited/.test(e.message) && e.killed === true);
+      await waitFor(() => !alive(cmd), 'the orphaned command is killed with it');
+      assert.equal(readFileSync(runs, 'utf8'), 'x\n', 'ran once');
+      assert.equal((await run('echo', ['next'])).stdout, 'next\n');
+    }
+    assert.deepEqual(downs, []);
+    // One more within the window: the spawner gives up, says so once, and commands run from hq.
+    const p = run('sleep', ['30']);
+    await waitFor(() => spawnerPid() != null, 'a child');
+    process.kill(spawnerPid()!, 'SIGKILL');
+    await assert.rejects(p);
+    assert.equal(downs.length, 1);
+    assert.equal(Number((await run('sh', ['-c', 'echo $PPID'])).stdout.trim()), process.pid);
+  } finally { onSpawnerDown(() => {}); setSpawnerEnabled(true); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the spawner: a child that never starts runs what it was sent from hq, and it is said once', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 't2287-spawn-'));
+  const downs: string[] = [];
+  try {
+    setSpawnerEnabled(false); setSpawnerEnabled(true);
+    writeFileSync(join(dir, 'bad.mjs'), 'process.exit(3);\n');
+    setSpawnerChild(join(dir, 'bad.mjs'));
+    onSpawnerDown((why) => downs.push(why));
+    const [a, b] = await Promise.all([run('sh', ['-c', 'echo $PPID']), run('echo', ['b'])]);
+    assert.equal(Number(a.stdout.trim()), process.pid);
+    assert.equal(b.stdout, 'b\n');
+    assert.equal(downs.length, 1);
+    assert.match(downs[0]!, /never started/);
+  } finally { onSpawnerDown(() => {}); setSpawnerChild(); setSpawnerEnabled(true); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('hq forks nothing outside the spawner, except the long-lived and interactive processes named here', () => {
+  // A new `node:child_process` in hq is a new fork of hq on its loop (task 2287): it goes through spawner.ts, or here, with why.
+  const allowed: Record<string, string> = {
+    'spawner.ts': 'the spawner itself, and its fallback when it is down',
+    'spawner-child.ts': 'the child that runs the commands',
+    'nodes.ts': 'the ssh master to a node: one process for the life of hq, and the forwards of live shifts',
+    'accounts.ts': 'claude auth login and a token probe: interactive, rare, on his request',
+    'codex-quota.ts': 'codex app-server: a JSON-RPC conversation over stdio, not a command',
+    'access.ts': 'a request_access command when there is no systemd-run: detached, its group id kept for a cancel',
+    'workspace.ts': 'worktree_setup: its own process group, killed whole on a timeout',
+    'media-process.ts': 'ffmpeg and LibreOffice on an upload: their own process group, killed whole on a timeout',
+  };
+  const src = join(import.meta.dirname, '..', 'src');
+  const users = readdirSync(src).filter((f) => f.endsWith('.ts') && /from 'node:child_process'/.test(readFileSync(join(src, f), 'utf8')));
+  assert.deepEqual(users.filter((f) => !(f in allowed)), [], 'run it through spawner.ts, or name it here with the reason');
+});
+
+test('/api/tasks: the task list reads GitHub through the spawner, never a fork of hq', async () => {
+  const env = await makeEnv();
+  const bin = mkdtempSync(join(tmpdir(), 't2287-gh-'));
+  const PATH = process.env.PATH;
+  try {
+    const log = join(bin, 'ppid');
+    writeFileSync(join(bin, 'gh'), `#!/bin/sh\necho $PPID >> ${log}\necho '[{"url":"https://github.com/o/r/pull/1","headRefName":"company-t1"}]'\n`);
+    chmodSync(join(bin, 'gh'), 0o755);
+    process.env.PATH = `${bin}:${PATH}`;
+    const prs = await new TaskCatalog(env.hq).readBranches('o/r');
+    assert.deepEqual(prs, [{ url: 'https://github.com/o/r/pull/1', head: 'company-t1' }]);
+    const parents = readFileSync(log, 'utf8').trim().split('\n').map(Number);
+    assert.equal(parents.length, 2);
+    for (const p of parents) assert.notEqual(p, process.pid);
+  } finally { process.env.PATH = PATH; rmSync(bin, { recursive: true, force: true }); await env.cleanup(); }
+});
+
+test('contract files: parsed once per version of the file, fresh after an edit, and shared frozen', () => {
+  const dir = mkdtempSync(join(tmpdir(), 't2287-yaml-'));
+  try {
+    const f = join(dir, 'org.yaml');
+    let parses = 0;
+    const parse = (t: string) => { parses++; return { text: t.trim() }; };
+    assert.equal(parsedFile(f, parse), undefined, 'no file');
+    writeFileSync(f, 'a\n');
+    const a = parsedFile(f, parse)!;
+    assert.equal(parsedFile(f, parse), a);
+    assert.equal(parses, 1, 'read again only when it changed');
+    assert.throws(() => { (a as { text: string }).text = 'x'; }, 'callers share it: frozen');
+    writeFileSync(f, 'bb\n');
+    assert.equal(parsedFile(f, parse)!.text, 'bb');
+    assert.equal(parses, 2);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('/api/board and /api/home: the board reads the same number of statements for 10 workers or 300', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    const db = hq.store.db;
+    const now = hq.store.now();
+    addWorkers(db, 0, 10, now);
+    const small = countRuns(db, () => hq.board());
+    addWorkers(db, 10, 290, now);
+    const big = countRuns(db, () => hq.board());
+    assert.equal(big, small, `board: ${small} statements for 10 workers, ${big} for 300`);
+    // One /api/home builds the board once, not once for each of its parts.
+    let boards = 0;
+    const orig = db.prepare.bind(db);
+    db.prepare = ((sql: string) => { if (/FROM shifts ORDER BY identity, shift_no DESC/.test(sql)) boards++; return orig(sql); }) as typeof db.prepare;
+    try { hq.home.current(); } finally { db.prepare = orig as typeof db.prepare; }
+    assert.equal(boards, 1);
+    // Outside one read, a write and the read after it never disagree, with no event in between.
+    hq.board();
+    db.prepare(`INSERT INTO tasks (title, state, identity, created_at, updated_at) VALUES ('new', 'queued', 'w1', ?, ?)`).run(now, now);
+    assert.equal(hq.board().find((b) => b.id === 'w1')!.queued, 1);
+  } finally { await env.cleanup(); }
+});
+
+test('the board: running first, then the latest; what it is on now; queued and asks counted per worker', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, clock } = env;
+    const db = hq.store.db;
+    const now = hq.store.now();
+    db.prepare(`INSERT INTO identities (id, name, lifecycle, source, active, updated_at) VALUES ('x', 'x', 'ephemeral', 'runtime', 1, ?)`).run(now);
+    const task = db.prepare(`INSERT INTO tasks (title, state, identity, created_at, updated_at, started_at) VALUES (?, ?, 'x', ?, ?, ?)`);
+    task.run('running old', 'running', now, now, now);
+    task.run('done newer', 'done', now, now + 10, now);
+    task.run('interrupted', 'interrupted', now, now + 5, now);
+    task.run('q1', 'queued', now, now + 20, null);
+    task.run('q2', 'queued', now, now + 21, null);
+    clock.advance(1);
+    const x = hq.board().find((b) => b.id === 'x')!;
+    assert.equal(x.task?.title, 'running old', 'running before a newer one');
+    assert.equal(x.current_task?.title, 'running old');
+    assert.equal(x.queued, 2);
+    db.prepare(`UPDATE tasks SET state = 'done' WHERE title = 'running old'`).run();
+    const y = hq.board().find((b) => b.id === 'x')!;
+    assert.equal(y.task?.title, 'q2', 'else the latest');
+    assert.equal(y.current_task?.title, 'interrupted', 'an interrupted one it started is what it is on');
+  } finally { await env.cleanup(); }
+});
+
+test('/api/conversations: the same number of statements for 5 conversations or 200, and the total skips muted ones', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, clock } = env;
+    const db = hq.store.db;
+    const talk = (from: number, to: number) => {
+      for (let i = from; i < to; i++) {
+        hq.mailbox.tell({ msg_id: `o${i}`, from: 'owner', to: `c${i}`, body: 'מה המצב?' });
+        clock.advance(1);
+        hq.mailbox.tell({ msg_id: `r${i}`, from: `c${i}`, to: 'owner', body: `תשובה ${i}` });
+      }
+    };
+    talk(0, 5);
+    const small = countRuns(db, () => { hq.conversations.list(); hq.conversations.unreadTotal(); });
+    hq.conversations.markRead('c0');
+    for (let i = 1; i < 5; i++) hq.conversations.markRead(`c${i}`);
+    talk(5, 200);
+    for (let i = 5; i < 200; i++) hq.conversations.markRead(`c${i}`);
+    clock.advance(1);
+    hq.mailbox.tell({ msg_id: 'late', from: 'c3', to: 'owner', body: 'עוד אחת' });
+    const big = countRuns(db, () => { hq.conversations.list(); hq.conversations.unreadTotal(); });
+    assert.ok(big <= small, `conversations: ${small} statements for 5, ${big} for 200`);
+    const list = hq.conversations.list();
+    assert.equal(list.length, 200);
+    assert.equal(list[0]!.identity, 'c3', 'newest first');
+    assert.equal(list[0]!.unread, 1);
+    assert.deepEqual(list[0]!.recent.map((m) => m.body), ['עוד אחת']);
+    assert.equal(hq.conversations.unreadTotal(), 1);
+    hq.conversations.mute('c3', '8h');
+    assert.equal(hq.conversations.unreadTotal(), 0);
+    assert.equal(hq.conversations.get('c3').unread, 1, 'still unread, only not counted');
+  } finally { await env.cleanup(); }
+});
+
+test('/api/messages: newest first across what it sent and got, each side by its own index', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, clock } = env;
+    for (let i = 0; i < 6; i++) {
+      hq.mailbox.tell({ msg_id: `in${i}`, from: 'eli', to: 'dana', body: `in ${i}` });
+      clock.advance(1);
+      hq.mailbox.tell({ msg_id: `out${i}`, from: 'dana', to: 'yoav', body: `out ${i}` });
+      clock.advance(1);
+    }
+    hq.mailbox.tell({ msg_id: 'other', from: 'eli', to: 'yoav', body: 'not hers' });
+    assert.deepEqual(hq.mailbox.list('dana', 4).map((m) => m.id), ['out5', 'in5', 'out4', 'in4']);
+    const before = hq.mailbox.list('dana', 100).find((m) => m.id === 'in2')!.created_at;
+    assert.deepEqual(hq.mailbox.list('dana', 2, before).map((m) => m.id), ['out1', 'in1']);
+    assert.ok(!hq.mailbox.list('dana', 100).some((m) => '_rid' in m), 'no helper column leaks');
+    for (const sql of [`SELECT rowid AS _rid, * FROM messages WHERE to_identity = 'dana' AND created_at > 0 AND created_at < 9e15 ORDER BY created_at DESC, rowid DESC LIMIT 200`,
+      `SELECT rowid AS _rid, * FROM messages WHERE from_identity = 'dana' AND to_identity != 'dana' AND created_at > 0 AND created_at < 9e15 ORDER BY created_at DESC, rowid DESC LIMIT 200`]) {
+      const plan = (hq.store.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).map((r) => r.detail);
+      assert.ok(plan.some((d) => /USING INDEX messages_(to|from)_at/.test(d)) && !plan.some((d) => /TEMP B-TREE/.test(d)), plan.join(' / '));
+    }
+  } finally { await env.cleanup(); }
+});
+
+/** Put together at run time (`${filter}`, a column list…). None says `created_at > 0`, and SQLite uses a partial index
+ *  only for a WHERE that holds its condition word for word: they cannot reach the new indexes. */
+const SKIPPED_SQL: string[] = [
+  'files.ts: SELECT m.id AS message, m.from_identity AS sender, m.created',
+  'mailbox.ts: UPDATE messages SET 1 WHERE id = @id',
+  'mailbox.ts: SELECT m.id, m.from_identity, 1 AS read FROM messages m WHER',
+  'task-product.ts: SELECT 1 FROM messages WHERE ((from_identity = ? AND to_iden',
+];
+
+test('the new message indexes are used only by a query that asks for them: every other plan stays as it was tuned', async () => {
+  // hq.db has no ANALYZE statistics: a new index on to_identity would win on shape over messages_to (pending mail) and
+  // messages_ref (a report by its ref). Partial on `created_at > 0`, only a statement that says so may use them.
+  const env = await makeEnv();
+  try {
+    const db = env.hq.store.db;
+    const src = join(import.meta.dirname, '..', 'src');
+    let checked = 0;
+    const skipped: string[] = [];
+    for (const f of readdirSync(src).filter((n) => n.endsWith('.ts'))) {
+      for (const m of readFileSync(join(src, f), 'utf8').matchAll(/`[^`]*`|'[^'\n]*'/g)) {
+        const sql = m[0].slice(1, -1).replace(/\$\{[^}]*\}/g, '1');
+        if (!/\b(FROM|JOIN|UPDATE)\s+messages\b/.test(sql) || !/^\s*(SELECT|UPDATE|DELETE|WITH)/i.test(sql) || /created_at > 0/.test(sql)) continue;
+        let plan: string;
+        try {
+          const names = [...new Set([...sql.matchAll(/@([a-zA-Z_]\w*)/g)].map((x) => x[1]!))];
+          const st = db.prepare(`EXPLAIN QUERY PLAN ${sql}`);
+          plan = (st.all(...(names.length ? [Object.fromEntries(names.map((n) => [n, null]))] : []), ...(sql.match(/\?/g) ?? []).map(() => null)) as { detail: string }[]).map((r) => r.detail).join(' / ');
+        } catch { skipped.push(`${f}: ${sql.replace(/\s+/g, ' ').trim().slice(0, 60)}`); continue; }
+        checked++;
+        assert.doesNotMatch(plan, /messages_(to_at|from_at|to_from)\b/, `${f}: ${sql.replace(/\s+/g, ' ').slice(0, 160)}`);
+      }
+    }
+    assert.ok(checked > 40, `checked ${checked} statements`);
+    // SQL put together at run time does not prepare from its literal: a new one is added here after a look at its plan.
+    assert.deepEqual(skipped, SKIPPED_SQL, 'a statement that did not prepare: check its plan by hand, then list it');
+  } finally { await env.cleanup(); }
+});
+
+test('hooks: the log keeps the head of a long text; tool calls past two days leave it in steps', async () => {
+  const long = 'x'.repeat(HOOK_TEXT_MAX + 500);
+  const logged = forLog({ tool_name: 'Read', tool_response: { file: { content: long } }, list: [long, 1] }) as any;
+  assert.equal(logged.tool_name, 'Read');
+  assert.ok(logged.tool_response.file.content.length < HOOK_TEXT_MAX + 50);
+  assert.match(logged.tool_response.file.content, new RegExp(`\\[${long.length} תווים\\]$`));
+  assert.equal(logged.list[1], 1);
+  const many = forLog({ tool_name: 'Glob', tool_response: { filenames: Array.from({ length: 5000 }, (_, i) => `src/file-${i}.ts`) } }) as any;
+  assert.equal(many.tool_response.filenames.length, 51);
+  assert.equal(many.tool_response.filenames.at(-1), '… [5000 פריטים]');
+  const wide = forLog({ tool_name: 'Grep', session_id: 's', tool_response: Object.fromEntries(Array.from({ length: 2000 }, (_, i) => [`k${i}`, 'v'.repeat(100)])) }) as any;
+  assert.deepEqual(Object.keys(wide), ['tool_name', 'session_id', '_trimmed']);
+
+  const env = await makeEnv();
+  try {
+    const { hq, clock } = env;
+    const day = 86_400_000;
+    for (let i = 0; i < 12; i++) hq.store.emit('hook.PostToolUse', 'eli', { i });
+    hq.store.emit('hook.Stop', 'eli', {});
+    clock.advance(3 * day);
+    hq.store.emit('hook.PostToolUse', 'eli', { i: 'new' });
+    assert.equal(await hq.store.pruneHookEvents(2 * day, 5, 10), 10);
+    assert.equal(await hq.store.pruneHookEvents(2 * day, 5, 10), 2);
+    const left = hq.store.db.prepare(`SELECT type FROM events WHERE type LIKE 'hook.%' ORDER BY seq`).all() as { type: string }[];
+    assert.deepEqual(left.map((r) => r.type), ['hook.Stop', 'hook.PostToolUse']);
+  } finally { await env.cleanup(); }
+});
+
+test('the loop summary: its worst, its percentiles and the share past 200ms', async () => {
+  assert.equal(overTargetPct(new Map([[0, 10e6], [50, 20e6], [99, 30e6], [100, 40e6]])), 0);
+  assert.equal(overTargetPct(new Map([[0, 10e6], [90, 20e6], [99, 250e6], [100, 900e6]])), 10);
+  assert.equal(overTargetPct(new Map([[0, 300e6], [100, 400e6]])), 100);
+  const out: LoopSummary[] = [];
+  const w = new LoopWatch(() => {}, { summary: (s) => out.push(s) });
+  w.start();
+  try {
+    await new Promise((r) => setTimeout(r, 100));
+    const t0 = Date.now(); while (Date.now() - t0 < 300) { /* frozen */ }
+    await new Promise((r) => setTimeout(r, 100));
+    w.summarize();
+  } finally { w.stop(); }
+  assert.equal(out.length, 1);
+  assert.ok(out[0]!.max >= 250, `max ${out[0]!.max}`);
+  assert.ok(out[0]!.over_target_samples_pct > 0);
+  assert.ok(out[0]!.over_target_ms >= 200 && out[0]!.over_target_ms < 1500, `frozen ${out[0]!.over_target_ms}ms`);
+  assert.ok(out[0]!.over_target_time_pct > 30, `of the window: ${out[0]!.over_target_time_pct}%`);
+});

@@ -7,6 +7,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parse } from 'yaml';
+import { parsedFile } from './file-cache.ts';
 import { COMPANY_HOME_ENV, ENGINE_ROOT, companyDirOf, expandHome } from '@company/shared';
 import type { TabConfig } from './tab/handoffs.ts';
 import type { DictateConfig } from './dictate.ts';
@@ -177,7 +178,7 @@ interface OrgDefaults { manager?: string; monitoringLead?: string; residents: st
 /** What hq takes from company/org.yaml as defaults. A missing or broken file gives none. */
 export function orgDefaults(companyDir: string): OrgDefaults {
   try {
-    const org = parse(readFileSync(join(companyDir, 'org.yaml'), 'utf8')) as Record<string, unknown> | null;
+    const org = parsedFile(join(companyDir, 'org.yaml'), parse) as Record<string, unknown> | null;
     if (!org || typeof org !== 'object') return { residents: [] };
     const str = (v: unknown) => (typeof v === 'string' && v ? v : undefined);
     const people = Array.isArray(org.identities) ? org.identities as { id?: unknown; resident?: unknown }[] : [];

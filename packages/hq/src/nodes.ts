@@ -11,6 +11,7 @@
 //   commands (systemctl, the worktree ops of workspace-cli.ts, the health read) over the same connection.
 // The master is a child of hq: an hq restart opens it again, and attach() forwards each live shift again.
 import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile } from './spawner.ts';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -134,19 +135,15 @@ export class NodeUnreachable extends Error { override name = 'NodeUnreachable'; 
 export type SshRun = (args: string[], input?: string, timeoutMs?: number) => Promise<string>;
 
 export const runSsh: SshRun = (args, input, timeoutMs = 60_000) => new Promise((res, rej) => {
-  const p = spawn('ssh', args, { stdio: ['pipe', 'pipe', 'pipe'] });
-  let out = '', err = '';
-  const timer = setTimeout(() => { p.kill('SIGKILL'); }, timeoutMs);
-  p.stdout.on('data', (d) => { out += String(d); });
-  p.stderr.on('data', (d) => { err = (err + String(d)).slice(-2000); });
-  p.on('error', (e) => { clearTimeout(timer); rej(e); });
-  p.on('close', (code, signal) => {
-    clearTimeout(timer);
-    if (code === 0) res(out);
-    else rej(Object.assign(new Error(err.trim() || (signal ? `ssh killed (${signal})` : `ssh exit ${code}`)), { code }));
+  // Through the spawner (spawner.ts): ssh runs every few seconds per node, and a fork from hq froze its loop each time.
+  execFile('ssh', args, { input: input ?? '', timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 64 << 20 }, (e, out, stderr) => {
+    if (!e) return res(out);
+    const err = stderr.slice(-2000).trim();
+    const code = typeof e.code === 'number' ? e.code : null;
+    // No exit code and no signal: ssh never ran or never answered (ENOENT, the spawner gone): its own message.
+    if (code == null && !e.signal) return rej(e);
+    rej(Object.assign(new Error(err || (e.signal ? `ssh killed (${e.signal})` : `ssh exit ${code}`)), { code }));
   });
-  p.stdin.on('error', () => { /* the remote side closed early: the exit code tells */ });
-  p.stdin.end(input ?? '');
 });
 
 /** One argument for the remote shell. */

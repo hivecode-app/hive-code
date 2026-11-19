@@ -282,8 +282,15 @@ export class Mailbox {
 
   /** His (OWNER) is the last line of every conversation: a note is not one, or a busy worker's notes push the others out. */
   list(identity: string, limit = 200, beforeTs?: number): MessageRow[] {
-    return (this.store.db.prepare(`SELECT * FROM messages WHERE (to_identity = ? OR from_identity = ?) AND created_at < ?
-      ${identity === OWNER ? "AND kind != 'note'" : ''} ORDER BY created_at DESC, rowid DESC LIMIT ?`).all(identity, identity, beforeTs ?? Number.MAX_SAFE_INTEGER, limit) as StoredRow[]).map(r=>this.currentAttachments(hydrate(r)));
+    // Each side newest first by its own index (messages_to_at, messages_from_at), then merged: an OR of the two sorted
+    // every message the worker ever had, on every open of a conversation (task 2287). `created_at > 0` (every message)
+    // is what lets the planner use those partial indexes (store.ts).
+    const note = identity === OWNER ? "AND kind != 'note'" : '';
+    const side = (where: string) => `SELECT * FROM (SELECT rowid AS _rid, * FROM messages WHERE ${where} AND created_at > 0 AND created_at < @before ${note}
+      ORDER BY created_at DESC, rowid DESC LIMIT @limit)`;
+    const rows = this.store.db.prepare(`SELECT * FROM (${side('to_identity = @id')} UNION ALL ${side('from_identity = @id AND to_identity != @id')})
+      ORDER BY created_at DESC, _rid DESC LIMIT @limit`).all({ id: identity, before: beforeTs ?? Number.MAX_SAFE_INTEGER, limit }) as (StoredRow & { _rid?: number })[];
+    return rows.map(({ _rid, ...r }) => this.currentAttachments(hydrate(r as StoredRow)));
   }
 
   private setState(id: string, state: MessageState, extra: Record<string, unknown> = {}): void {

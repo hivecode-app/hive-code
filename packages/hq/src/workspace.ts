@@ -2,11 +2,13 @@
 // a machine; hq creates one worktree per task there (`git worktree add -b`), runs the shift in it, and
 // on close preserves anything uncommitted under refs/company/preserved/<task> before removing the
 // worktree without --force.
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { execFile } from './spawner.ts';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, hostname, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { parse } from 'yaml';
+import { parsedFile } from './file-cache.ts';
 import { parseHeavy, type HeavyClass } from './heavy.ts';
 
 export interface Checkout {
@@ -93,18 +95,25 @@ export function repoOfWorktree(ch: Charter | null, worktree: string | null | und
   return ch.checkouts.length === 1 ? ch.checkouts[0]!.repo : null;
 }
 
-/** The charter's frontmatter, or null when the project has no charter. Read fresh on every call. */
+/** A charter's frontmatter, parsed (file-cache.ts keeps it per version of the file). */
+function frontmatter(text: string): Record<string, unknown> {
+  const m = text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/);
+  return ((m ? parse(m[1]!) : {}) ?? {}) as Record<string, unknown>;
+}
+
+/** The charter's frontmatter, or null when the project has no charter. Fresh on every call: parsed again only when
+ *  the file changed (file-cache.ts). */
 export function readCharter(companyDir: string, project: string): Charter | null {
   if (!SLUG.test(project)) return null;
   const file = join(companyDir, 'projects', `${project}.md`);
-  if (!existsSync(file)) return null;
   let fm: Record<string, unknown>;
   // A broken charter must not throw into the scheduler or ingest (a 5xx there is retried forever).
   // check:contract keeps it valid in CI; here it reads as status "invalid": no workers, and the
   // scheduler reports it (charter.invalid).
   try {
-    const m = readFileSync(file, 'utf8').match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/);
-    fm = ((m ? parse(m[1]!) : {}) ?? {}) as Record<string, unknown>;
+    const parsed = parsedFile(file, frontmatter);
+    if (!parsed) return null;
+    fm = parsed;
   } catch (e) {
     return { project, status: 'invalid', machine: null, checkouts: [], worktreeDir: '.worktrees', commands: {}, ciCheck: null, mergeInstructions: null, designReview: null, ownerReviews: [], access: [], heavy: [], codex: { tasks: 'off', model: null }, live: [], paused: null, error: (e as Error).message };
   }

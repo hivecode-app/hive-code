@@ -11,7 +11,7 @@
 // consumers list has every charter's worktree_dir, the backups and hq.db; and at 92%, and again at 97%, the
 // automation's owner gets a `now` message too, so a worker acts and not only an inbox item waits for him.
 // The automation is `disk-watch` in org.yaml; off, nothing is read and nothing is deleted.
-import { execFile } from 'node:child_process';
+import { execFile } from './spawner.ts';
 import { existsSync, readdirSync, statfsSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';

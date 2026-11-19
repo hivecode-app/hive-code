@@ -6,7 +6,8 @@
 //   write or exec in prod, whatever grants    → a GO card with the exact command, every time; the worker comes back with `request`
 //   not in the lists                         → `unfit` (an event, counted after a week), with a hint
 // Nothing here copies a secret anywhere: the catalog (<state>/access/catalog.json) only points at what is already on this machine.
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { execFile } from './spawner.ts';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync, openSync, readSync, closeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';

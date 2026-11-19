@@ -10,7 +10,7 @@ import { notificationTitle, productPreferences } from './i18n.ts';
 // push; one it has not acked in fcmAckMs means FCM does not reach him, and Telegram goes as if the app were not connected.
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile } from './spawner.ts';
 import webpush from 'web-push';
 import type { InboxItemDTO } from '@company/shared';
 import type { Store } from './store.ts';

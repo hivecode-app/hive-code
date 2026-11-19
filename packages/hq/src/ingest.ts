@@ -14,7 +14,7 @@
 // on the TCP API behind the token. Every op is stored first (ops table), then applied.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { existsSync, readdirSync, readFileSync, lstatSync, chmodSync, rmSync } from 'node:fs';
-import { execFile } from 'node:child_process';
+import { execFile } from './spawner.ts';
 import { join, relative } from 'node:path';
 import {
   COMPANY_API_VERSION, g, OWNER, pre, type OpAck, type OpName, type Priority, type RecallItem, type RecallRequest, type RecallResponse,

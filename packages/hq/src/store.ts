@@ -770,6 +770,15 @@ const MIGRATIONS: string[] = [
     closed TEXT,                             -- hq closed it: owner-gone | idle | orphan | unknown
     told INTEGER NOT NULL DEFAULT 0          -- its living owners were told (\`lost\` on their next call)
   );`,
+  // Task 2287: a worker's messages newest first (mailbox.list), and his conversations' last message per worker
+  // and his unread per worker (conversations.ts), by index: an OR over to and from sorted every message of that worker,
+  // every time, and the unread count read every message to him for its kind (with kind in the index, none is read).
+  // Partial (`created_at > 0`, true of every message): hq.db has no ANALYZE statistics, so the planner picks among
+  // indexes by their shape, and a plain index on to_identity took over the queries tuned for messages_to and
+  // messages_ref (pending mail, a report by its ref). Only a query that says `created_at > 0` can use these.
+  `CREATE INDEX IF NOT EXISTS messages_to_at ON messages(to_identity, created_at) WHERE created_at > 0;
+   CREATE INDEX IF NOT EXISTS messages_from_at ON messages(from_identity, created_at) WHERE created_at > 0;
+   CREATE INDEX IF NOT EXISTS messages_to_from ON messages(to_identity, from_identity, created_at, kind) WHERE created_at > 0;`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */
@@ -880,15 +889,29 @@ export class Store {
    * Returns how many went.
    */
   async pruneProbeEvents(maxAgeMs = 2 * 86_400_000, batch = 5000, maxRows = 300_000): Promise<number> {
+    return this.pruneTypeEvents('probe.result', maxAgeMs, batch, maxRows);
+  }
+
+  /**
+   * Task 2287: a tool call's hook (hook.PostToolUse) is read live, never from the log: not by hq, not by the app. With
+   * the tool's whole output it was 1.2GB of hq.db on 19/11, a third of it, kept 30 days. Two days stay, for whoever looks
+   * into a shift. Small steps (a row carries its output across overflow pages, and freeing them reads them): the first
+   * runs have a month of them and catch up over a few hours.
+   */
+  async pruneHookEvents(maxAgeMs = 2 * 86_400_000, batch = 500, maxRows = 50_000): Promise<number> {
+    return this.pruneTypeEvents('hook.PostToolUse', maxAgeMs, batch, maxRows);
+  }
+
+  private async pruneTypeEvents(type: string, maxAgeMs: number, batch: number, maxRows: number): Promise<number> {
     const cutoff = this.now() - maxAgeMs;
-    const oldest = this.db.prepare(`SELECT seq, ts FROM events WHERE type = 'probe.result' ORDER BY seq LIMIT ?`);
-    const del = this.db.prepare(`DELETE FROM events WHERE type = 'probe.result' AND seq <= ?`);
+    const oldest = this.db.prepare(`SELECT seq, ts FROM events WHERE type = ? ORDER BY seq LIMIT ?`);
+    const del = this.db.prepare(`DELETE FROM events WHERE type = ? AND seq <= ?`);
     let n = 0;
     while (n < maxRows) {
-      const rows = oldest.all(batch) as { seq: number; ts: number }[];
+      const rows = oldest.all(type, batch) as { seq: number; ts: number }[];
       const old = rows.filter((r) => r.ts < cutoff);
       if (!old.length) break;
-      n += del.run(old[old.length - 1]!.seq).changes;
+      n += del.run(type, old[old.length - 1]!.seq).changes;
       if (old.length < rows.length || rows.length < batch) break;
       await new Promise((r) => setImmediate(r));
     }

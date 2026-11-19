@@ -30,7 +30,7 @@ import { OWNER, pre } from '@company/shared';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { loadavg, cpus, homedir, hostname } from 'node:os';
-import { execFile } from 'node:child_process';
+import { execFile } from './spawner.ts';
 import { memInfoMb } from './proc.ts';
 import { tzOffsetMs } from './timezone.ts';
 import { runSsh, q, type SshRun } from './nodes.ts';

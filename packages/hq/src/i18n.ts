@@ -2,12 +2,13 @@ import type { InboxItemDTO } from '@company/shared';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse } from 'yaml';
+import { parsedFile } from './file-cache.ts';
 
 import type { OwnerLanguage } from '@company/shared';
 export type { OwnerLanguage };
 export function productPreferences(companyDir: string): { owner_language: OwnerLanguage } {
   try {
-    const org = parse(readFileSync(join(companyDir, 'org.yaml'), 'utf8')) as Record<string, unknown> | null;
+    const org = parsedFile(join(companyDir, 'org.yaml'), parse) as Record<string, unknown> | null;
     return { owner_language: org?.owner_language === 'he' ? 'he' : 'en' };
   } catch { return { owner_language: 'en' }; }
 }

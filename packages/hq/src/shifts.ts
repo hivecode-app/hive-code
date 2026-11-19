@@ -2,7 +2,7 @@ import { setupMayRun } from './onboarding.ts';
 // Shift lifecycle in hq (B.2, B.5): request (new or resume), connect to the shift-host socket,
 // fold its logged frames into facts on the shift row, reconnect after hq restarts.
 import { EventEmitter } from 'node:events';
-import { spawn } from 'node:child_process';
+import { execFile as spawnerExec } from './spawner.ts';
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve as resolvePath } from 'node:path';
@@ -92,6 +92,27 @@ export interface RequestOpts {
   spareTurn?: boolean;
 }
 
+/** Task 2287: a hook's payload as the log keeps it. A tool's whole output (a file read, a diff, a build log) went into
+ *  every hook.PostToolUse row, 1.2GB of hq.db, and nothing reads it back: each long text keeps its head and its length,
+ *  a long list its first items, and a payload still over HOOK_PAYLOAD_MAX (many short texts) only its top-level
+ *  scalars (tool_name, session_id…). What acts on a hook (noteMerge, the wake hook) gets the payload whole. */
+export const HOOK_TEXT_MAX = 2000;
+export const HOOK_LIST_MAX = 50;
+export const HOOK_PAYLOAD_MAX = 32_000;
+export function forLog(v: unknown): unknown {
+  const out = trimmed(v);
+  const size = JSON.stringify(out)?.length ?? 0;
+  if (size <= HOOK_PAYLOAD_MAX || !out || typeof out !== 'object' || Array.isArray(out)) return out;
+  const top = Object.fromEntries(Object.entries(out).filter(([, x]) => x === null || typeof x !== 'object'));
+  return { ...top, _trimmed: size };
+}
+function trimmed(v: unknown): unknown {
+  if (typeof v === 'string') return v.length > HOOK_TEXT_MAX ? `${v.slice(0, HOOK_TEXT_MAX)}… [${v.length} תווים]` : v;
+  if (Array.isArray(v)) return v.length > HOOK_LIST_MAX ? [...v.slice(0, HOOK_LIST_MAX).map(trimmed), `… [${v.length} פריטים]`] : v.map(trimmed);
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, trimmed(x)]));
+  return v;
+}
+
 /** request({forceNew, spareTurn}) found the identity's current shift in the middle of something. */
 export class ShiftBusyError extends Error {}
 
@@ -113,13 +134,15 @@ function userBusEnv(): NodeJS.ProcessEnv {
   return process.env.XDG_RUNTIME_DIR || uid == null ? process.env : { ...process.env, XDG_RUNTIME_DIR: `/run/user/${uid}` };
 }
 
+/** Through the spawner (spawner.ts), not a fork of hq: four at a shift's start, two at its stop. */
 function systemctl(args: string[]): Promise<{ code: number | null; err: string }> {
   return new Promise((resolve) => {
-    const p = spawn('systemctl', ['--user', ...args], { stdio: ['ignore', 'ignore', 'pipe'], env: userBusEnv() });
-    let err = '';
-    p.stderr.on('data', (d) => { err += String(d); });
-    p.on('error', (e) => resolve({ code: -1, err: e.message }));
-    p.on('exit', (code) => resolve({ code, err: err.trim() }));
+    spawnerExec('systemctl', ['--user', ...args], { env: userBusEnv() }, (e, _out, stderr) => {
+      if (!e) return resolve({ code: 0, err: stderr.trim() });
+      if (typeof e.code === 'number') return resolve({ code: e.code, err: stderr.trim() });
+      // Killed by a signal: no exit code. A spawn error (ENOENT…): -1 with its message, as before.
+      resolve(e.signal || e.killed ? { code: null, err: stderr.trim() || e.message } : { code: -1, err: e.message });
+    });
   });
 }
 
@@ -864,7 +887,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
         const r = await c.readSpool(cursor);
         this.store.db.transaction(() => {
           for (const e of r.entries) {
-            this.store.emit(`hook.${e.event}`, row.identity, { shift: id, ts: e.ts, payload: e.payload });
+            this.store.emit(`hook.${e.event}`, row.identity, { shift: id, ts: e.ts, payload: forLog(e.payload) });
             if (e.event === 'PostToolUse') this.noteMerge(row, e.payload);
             if (e.event === WAKE_HOOK_EVENT && e.payload && typeof e.payload === 'object') this.emit('wakeHook', row, e.payload as Record<string, unknown>);
           }

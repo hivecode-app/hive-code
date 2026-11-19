@@ -8,7 +8,8 @@ import { join } from 'node:path';
 import type { HqConfig } from './config.ts';
 import { Store } from './store.ts';
 import { readCharter, repoOfWorktree } from './workspace.ts';
-import { syncOrg, getIdentity, listIdentities, listProjects, listTones, projectLead, renameTaskWorkers } from './org.ts';
+import { onSpawnerDown } from './spawner.ts';
+import { syncOrg, getIdentity, listIdentities, listProjects, listTones, projectLead, renameTaskWorkers, type IdentityRow } from './org.ts';
 import { Inbox } from './inbox.ts';
 import { Artifacts } from './artifacts.ts';
 import { ownerCompletions } from './owner-completions.ts';
@@ -160,8 +161,9 @@ export class Hq {
   readonly leftovers: LeftoversGc;
   readonly resources: Resources;
   readonly nodes: Nodes;
-  /** hq's own event loop, frozen (loop-watch.ts): `hq.event_loop_stall`. */
-  readonly loopWatch = new LoopWatch((r) => this.store.emit('hq.event_loop_stall', null, r), { onBegin: (w) => this.freezeWatch.mark(w) });
+  /** hq's own event loop, frozen (loop-watch.ts): `hq.event_loop_stall`, and every 10 minutes `hq.event_loop`. */
+  readonly loopWatch = new LoopWatch((r) => this.store.emit('hq.event_loop_stall', null, r), { onBegin: (w) => this.freezeWatch.mark(w),
+    summary: (s) => this.store.emit('hq.event_loop', null, s) });
   /** hq frozen for 45 seconds: a worker thread kills it for systemd to restart, and the next one tells him (freeze-watch.ts). */
   readonly freezeWatch: FreezeWatch;
   private tabServer: TabServer | null = null;
@@ -207,6 +209,8 @@ export class Hq {
       deps.telegram ?? telegramVia(cfg.telegramCmd, cfg.telegramChat), deps.webPush,
       deps.fcm !== undefined ? deps.fcm : fcmOrOff(join(cfg.stateDir, 'fcm-service-account.json')));
     this.store.onEvent((e) => this.pusher.onEvent(e.type));
+    // Commands back on hq's own forks (spawner.ts): the stalls return, so it is said, not quiet.
+    onSpawnerDown((why) => this.store.emit('hq.spawner_down', null, { why }));
     // A revoked device's phone stops getting pushes at once, as its socket closes (api.ts).
     this.auth.onRevoke((ids) => { for (const id of ids) this.pusher.unregisterFcm(id); });
     // The CDP connection is opened on first use, so an hq with no handoff never touches Chrome.
@@ -308,7 +312,7 @@ export class Hq {
       this.estimates.remind((to, msg_id, body) => { this.mailbox.tell({ msg_id, from: 'hq', to, kind: 'system', priority: 'next', body }); }, this.etaTimeZone(),
         (id) => { const m = getIdentity(this.store, id)?.reports_to ?? this.cfg.managerId; return m === 'owner' || m === id ? null : m; }, this.mailbox.names.owner.name);
     };
-    this.conversations = new Conversations(this.store, (id) => this.conversationTitle(id));
+    this.conversations = new Conversations(this.store, (id, row) => this.conversationTitle(id, row));
     this.conversations.setAlert((m) => this.store.bg(this.pusher.notifyMessage(m), 'push.message'));
     this.pusher.titleOf = (id) => this.conversationTitle(id);
     this.shifts.on('delta', (row, ev) => this.store.publish('engine.delta', row.identity, { shift: row.id, ...ev }));
@@ -348,7 +352,24 @@ export class Hq {
   /** For the app: the zone and its offset now. */
   clock() { return clockOf(this.timeZone(), this.store.now()); }
 
-  board() { return board(this.store, this.cfg.timers.livenessMs * 3, this.timeZone(), this.tones()); }
+  board() { return this.memo('board', () => board(this.store, this.cfg.timers.livenessMs * 3, this.timeZone(), this.tones())); }
+
+  /**
+   * Task 2287: one /api/home asked for the board three times over (its refs, the default recipe, the facts), and each
+   * board reads every worker. Inside `oneRead`, the board and the open tasks are built once and shared; outside it
+   * every call reads fresh, as code that writes and then reads the board expects.
+   */
+  private memos: Map<string, unknown> | null = null;
+  oneRead<T>(fn: () => T): T {
+    if (this.memos) return fn();
+    this.memos = new Map();
+    try { return fn(); } finally { this.memos = null; }
+  }
+  private memo<T>(key: string, make: () => T): T {
+    if (!this.memos) return make();
+    if (!this.memos.has(key)) this.memos.set(key, make());
+    return this.memos.get(key) as T;
+  }
 
   /** org.yaml's tones, read at most once a minute: the board is asked for on every refresh. */
   private toneCache: { at: number; tones: ReturnType<typeof listTones> } | null = null;
@@ -359,7 +380,10 @@ export class Hq {
   }
 
   /** "בעבודה ובתור" (#128): every task not done, with who opened it, who is on it and why it waits. */
-  openTasks(b = this.board()) { return openTasks(this.store, this.scheduler, b, () => this.resources.busy(), this.timeZone()); }
+  openTasks(b?: ReturnType<Hq['board']>) {
+    const make = () => openTasks(this.store, this.scheduler, b ?? this.board(), () => this.resources.busy(), this.timeZone());
+    return b ? make() : this.memo('openTasks', make);
+  }
 
   teams() {
     // A project's team shows the owner's name for the project (org.yaml `projects[].name`), or null.
@@ -375,8 +399,8 @@ export class Hq {
   }
 
   /** "קרן · מפתחת · voice-bot": the worker, its title, and the project its team works on when the title doesn't say it. */
-  conversationTitle(id: string): string {
-    const i = getIdentity(this.store, id);
+  conversationTitle(id: string, row?: IdentityRow | null): string {
+    const i = row === undefined ? getIdentity(this.store, id) : row;
     if (!i) return id;
     const project = i.team_kind === 'project' && i.project ? this.projectName(i.project) : null;
     const title = i.title && project && !i.title.includes(project) ? `${i.title} · ${project}` : i.title || project || '';
@@ -514,11 +538,13 @@ export class Hq {
       this.every(SAMPLE_EVERY_MS, 'resources', () => this.resources.sample());
       this.every(T.backupMs, 'backup', async () => {
         // Task 1547: the probe results leave the log whatever the backup does (off, or failing): they are what grew hq.db.
+        // Task 2287: so do the tools' hooks and everything past the month, which waited on a backup that succeeded.
         await this.store.pruneProbeEvents();
+        await this.store.pruneHookEvents();
+        this.store.pruneEvents();
+        this.probes.prune();
         if (!this.store.toggle('backup')) return;
         await backupOnce(this.store, join(this.cfg.stateDir, 'backups'), this.cfg.backups, { isolate: true });
-        this.probes.prune();
-        this.store.pruneEvents();
       });
       // First quota read right away, so placement doesn't wait 10 minutes for numbers.
       if (this.store.toggle('yoav/accounts')) this.store.bg(this.accounts.refresh(), 'accounts.refresh');

@@ -21,7 +21,7 @@
 // itself) is never in the image that runs, so a PR of only such files waited for ever. `paths` takes `!` entries for
 // them (`'!user-flow-worker/release-*.json'`, quoted: a bare `!` is a YAML tag): the part sets that file aside (partFile). A PR whose every file is set
 // aside has nothing to deploy and is live once merged; a PR that also changes code still waits for the part.
-import { execFile } from 'node:child_process';
+import { execFile } from './spawner.ts';
 import { homedir } from 'node:os';
 import type { AwaitingBoard } from './awaiting.ts';
 import type { Store } from './store.ts';
@@ -144,9 +144,8 @@ export function namesCommit(message: string, sha: string): boolean {
 }
 
 const patchIdOf = (diff: string): Promise<string | null> => new Promise((resolve, reject) => {
-  const p = execFile('git', ['patch-id', '--stable'], { timeout: 30_000, maxBuffer: 1024 * 1024, cwd: homedir() },
+  execFile('git', ['patch-id', '--stable'], { timeout: 30_000, maxBuffer: 1024 * 1024, cwd: homedir(), input: diff },
     (err, out) => (err ? reject(err) : resolve(String(out).split(/\s/)[0] || null)));
-  p.stdin!.end(diff);
 });
 
 /** Over `gh` (hq's own login). A commit's patch-id and files never change: kept per repo and sha. */

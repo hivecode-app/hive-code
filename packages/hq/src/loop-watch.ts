@@ -14,6 +14,29 @@ const CHECK_MS = 500;
 const RECENT_MAX = 64;
 const SHOWN = 6;
 
+/** Task 2287: the goal is no freeze over this, and a stall event starts at a second. The summary says how close we are. */
+export const TARGET_MS = 200;
+/** How often the summary (`hq.event_loop`) is written: a few rows an hour, not one per freeze. */
+const SUMMARY_MS = 10 * 60_000;
+
+/** A tick to time the freezes by: a freeze is how late it came. */
+const TICK_MS = 50;
+
+/** The loop over a window, ms: its worst delay, the 99th and 99.9th percentiles of the histogram's samples, the share
+ *  of samples at TARGET_MS or more (`over_target_samples_pct`: one 26s freeze is one sample), and the time the loop
+ *  was frozen past TARGET_MS, as ms and as a share of the window (`over_target_ms`, `over_target_time_pct`). */
+export interface LoopSummary { window_ms: number; max: number; p99: number; p999: number; over_target_samples_pct: number; over_target_ms: number; over_target_time_pct: number }
+
+/** From a histogram: the share (percent) of samples at TARGET_MS or more, read off its percentile map. */
+export function overTargetPct(percentiles: Map<number, number>, targetNs = TARGET_MS * 1e6): number {
+  let below = 0;
+  for (const [p, v] of [...percentiles].sort((a, b) => a[0] - b[0])) {
+    if (v >= targetNs) return Math.round((100 - below) * 1000) / 1000;
+    below = p;
+  }
+  return 0;
+}
+
 interface Activity { what: string; start: number; end: number | null }
 export interface StallReport {
   ms: number;
@@ -32,9 +55,16 @@ export class LoopWatch {
   private readonly stallMs: number;
   private readonly checkMs: number;
   private readonly onBegin: ((what: string) => void) | null;
+  private win: IntervalHistogram | null = null;
+  private winTimer: NodeJS.Timeout | null = null;
+  private winStart = 0;
+  private tick: NodeJS.Timeout | null = null;
+  private frozenMs = 0;
+  private readonly summary: ((s: LoopSummary) => void) | null;
 
-  constructor(report: (r: StallReport) => void, opts: { stallMs?: number; checkMs?: number; onBegin?: (what: string) => void } = {}) {
+  constructor(report: (r: StallReport) => void, opts: { stallMs?: number; checkMs?: number; onBegin?: (what: string) => void; summary?: (s: LoopSummary) => void } = {}) {
     this.report = report;
+    this.summary = opts.summary ?? null;
     this.onBegin = opts.onBegin ?? null;
     this.stallMs = opts.stallMs ?? STALL_MS;
     this.checkMs = opts.checkMs ?? CHECK_MS;
@@ -59,11 +89,47 @@ export class LoopWatch {
     this.h.enable();
     this.timer = setInterval(() => this.check(), this.checkMs);
     this.timer.unref();
+    if (this.summary) {
+      this.win = monitorEventLoopDelay({ resolution: 20 });
+      this.win.enable();
+      this.winStart = performance.now();
+      this.winTimer = setInterval(() => this.summarize(), SUMMARY_MS);
+      this.winTimer.unref();
+      let last = performance.now();
+      this.tick = setInterval(() => {
+        const now = performance.now();
+        const late = now - last - TICK_MS;
+        last = now;
+        if (late >= TARGET_MS) this.frozenMs += late;
+      }, TICK_MS);
+      this.tick.unref();
+    }
+  }
+
+  /** The window's summary, then a new window. */
+  summarize(): void {
+    const h = this.win;
+    if (!h || !h.count) return;
+    const ms = (ns: number) => Math.round(ns / 1e6);
+    const window = performance.now() - this.winStart;
+    const s: LoopSummary = { window_ms: Math.round(window), max: ms(h.max), p99: ms(h.percentile(99)), p999: ms(h.percentile(99.9)),
+      over_target_samples_pct: overTargetPct(h.percentiles), over_target_ms: Math.round(this.frozenMs),
+      over_target_time_pct: Math.round((this.frozenMs / window) * 100_000) / 1000 };
+    h.reset();
+    this.frozenMs = 0;
+    this.winStart = performance.now();
+    try { this.summary?.(s); } catch { /* store closed (hq stopping) */ }
   }
 
   stop(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    if (this.winTimer) clearInterval(this.winTimer);
+    this.winTimer = null;
+    if (this.tick) clearInterval(this.tick);
+    this.tick = null;
+    this.win?.disable();
+    this.win = null;
     this.h?.disable();
     this.h = null;
   }

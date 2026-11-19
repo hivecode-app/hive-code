@@ -333,7 +333,9 @@ export class Home {
   }
 
   /** The recipe in force right now, with live data applied (closed references gone, new blocking items in). */
-  current(): HomeRecipe {
+  current(): HomeRecipe { return this.hq.oneRead(() => this.build()); }
+
+  private build(): HomeRecipe {
     const now = this.hq.store.now();
     const row = this.latest();
     const refs = this.refs();
