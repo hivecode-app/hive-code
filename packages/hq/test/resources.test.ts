@@ -294,6 +294,22 @@ test('מסך המשאבים: הזמנות פעילות ותור, ומשימה ש
   await env.cleanup();
 });
 
+test('הכלי resources: ליבות פנויות לכל מכונה, והזמנה שמחכה למעבד אומרת זאת (task 2278)', async () => {
+  const env = await makeEnv({ org: ORG, noStart: false, cfg: { heavy: { classes: DEFAULT_HEAVY, budgetPct: 65, machines: { local: { memMb: 10_000 } }, liveSharePct: 50 } } });
+  const { hq, clock } = env;
+  hq.resources.machines = () => [{ name: 'local', run: async (s) => (s.includes('docker-ps') ? DOCKER_OUT : FAST_OUT) }];
+  await hq.resources.sample();
+  assert.doesNotMatch(hq.resources.text(), /פנויות/, 'CPU not known: no figure');
+  hq.leases.cpuNow = () => ({ idlePct: 5, cpus: 8 });
+  hq.store.db.prepare(`INSERT INTO leases (identity, shift, task, project, class, machine, note, priority, mem_mb, cpu, exclusive, timeout_ms, state, created_at, polled_at)
+    VALUES ('eli', 'c-1', 7, 'agent-company', 'build', 'local', NULL, 2, 2048, 4, NULL, 1800000, 'queued', ?, ?)`).run(clock.t - 3 * 60_000, clock.t);
+  assert.equal(hq.resources.view().machines[0]!.cpu_free, 0.4);
+  const text = hq.resources.text();
+  assert.match(text, /עומס [\d.]+ על \d+ ליבות, פנויות 0\.4 בדקה האחרונה/);
+  assert.match(text, /הזמנות בתור: lease-\d+ build ב-\S+ \(3 דקות, מחכה ל: המעבד ב-local עמוס/);
+  await env.cleanup();
+});
+
 test('ברירת מחדל: claude-remote ומשמרת בלי משימה מזוהים; יחידות של המכונה (user@1001, דפדפן, gha-deploy) מ-map; השאר נשאר "לא מזוהה"', () => {
   const MBc = 1024 ** 2;
   const raw = { unmeasured: [], cgroups: [

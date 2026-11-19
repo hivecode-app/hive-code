@@ -281,6 +281,8 @@ export interface MachineView {
   mem: { total_mb: number; avail_mb: number; used_mb: number } | null;
   load1: number | null;
   cpus: number | null;
+  /** Task 2278: cpus idle on average over the last minute, as reserve's gate reads them; null = not known */
+  cpu_free: number | null;
   disk: { pct: number; free_mb: number } | null;
   docker_df: { type: string; size_mb: number; reclaimable_mb: number }[] | null;
   /** who holds what, by project, biggest first; project null = לא מזוהה */
@@ -380,7 +382,7 @@ export class Resources {
       const r = db.prepare(`SELECT * FROM resource_machine WHERE machine = ? ORDER BY at DESC LIMIT 1`).get(name) as
         { at: number; error: string | null; mem_total_mb: number | null; mem_avail_mb: number | null; load1: number | null; cpus: number | null;
           disk_pct: number | null; disk_free_mb: number | null; unmeasured: string; docker_df: string | null } | undefined;
-      if (!r) return { name, label, measured: false, at: null, error: 'עוד לא נקרא (אין קריאה אחת שנשמרה)', unmeasured: ['memory', 'disk', 'cgroups', 'docker'], mem: null, load1: null, cpus: null, disk: null, docker_df: null, holders: [], unidentified: [] };
+      if (!r) return { name, label, measured: false, at: null, error: 'עוד לא נקרא (אין קריאה אחת שנשמרה)', unmeasured: ['memory', 'disk', 'cgroups', 'docker'], mem: null, load1: null, cpus: null, cpu_free: null, disk: null, docker_df: null, holders: [], unidentified: [] };
       const unmeasured = JSON.parse(r.unmeasured) as Part[];
       const stale = now - r.at > 3 * SAMPLE_EVERY_MS;
       const rows = db.prepare(`SELECT kind, project, name, mem_mb, cpu_pct FROM resource_usage WHERE machine = ? AND at = ?`).all(name, r.at) as
@@ -398,7 +400,7 @@ export class Resources {
       return {
         name, label, measured: !stale && !r.error, at: r.at, error: stale ? `אין קריאה חדשה מ-${new Date(r.at).toISOString().slice(11, 19)}` : r.error, unmeasured,
         mem: r.mem_total_mb != null ? { total_mb: r.mem_total_mb, avail_mb: r.mem_avail_mb!, used_mb: r.mem_total_mb - r.mem_avail_mb! } : null,
-        load1: r.load1, cpus: r.cpus, disk: r.disk_pct != null ? { pct: r.disk_pct, free_mb: r.disk_free_mb! } : null,
+        load1: r.load1, cpus: r.cpus, cpu_free: this.cpuFree(name), disk: r.disk_pct != null ? { pct: r.disk_pct, free_mb: r.disk_free_mb! } : null,
         docker_df: r.docker_df ? (JSON.parse(r.docker_df) as { type: string; sizeMb: number; reclaimableMb: number }[]).map((d) => ({ type: d.type, size_mb: d.sizeMb, reclaimable_mb: d.reclaimableMb })) : null,
         holders: [...by.values()].sort((a, b) => b.mem_mb - a.mem_mb),
         unidentified: rows.filter((u) => !u.project).sort((a, b) => b.mem_mb - a.mem_mb).map((u) => ({ kind: u.kind, name: u.name, mem_mb: u.mem_mb })),
@@ -410,6 +412,11 @@ export class Resources {
     const waiting = scheduler.queue().filter((t) => scheduler.waitReason(t, slots) === BUSY_REASON)
       .map((t): WaitingTask => ({ task: t.id, ref: t.ref ?? null, title: t.title, project: t.project ?? null, waiting_min: Math.max(0, Math.round((now - (t.created_at ?? now)) / 60_000)), waiting_for: busy.waiting_for, eta_min: busy.eta_min }));
     return { at: now, machines, waiting, leases: this.hq.leases.active() };
+  }
+
+  private cpuFree(machine: string): number | null {
+    const c = this.hq.leases.cpuNow(machine);
+    return c ? Math.round((c.idlePct / 100) * c.cpus * 10) / 10 : null;
   }
 
   /**
@@ -463,7 +470,7 @@ export class Resources {
       if (!m.at) { lines.push(`${m.label}: לא נמדד (אין קריאה עדיין)`); continue; }
       const head = [
         m.mem ? `זיכרון ${gb(m.mem.used_mb)} מתוך ${gb(m.mem.total_mb)}GB` : 'זיכרון: לא נמדד',
-        m.load1 != null && m.cpus ? `עומס ${m.load1.toFixed(1)} על ${m.cpus} ליבות` : 'עומס: לא נמדד',
+        m.load1 != null && m.cpus ? `עומס ${m.load1.toFixed(1)} על ${m.cpus} ליבות${m.cpu_free != null ? `, פנויות ${m.cpu_free.toFixed(1)} בדקה האחרונה` : ''}` : 'עומס: לא נמדד',
         m.disk ? `דיסק ${m.disk.pct}% (פנוי ${gb(m.disk.free_mb)}GB)` : 'דיסק: לא נמדד',
       ].join(' · ');
       lines.push(`${m.label}${m.measured ? '' : ` (לא נמדד עכשיו: ${m.error ?? 'בלי פרטים'})`}: ${head}`);
@@ -478,6 +485,9 @@ export class Resources {
     }
     if (v.waiting.length) lines.push(`מחכים למקום: ${v.waiting.map((w) => `${w.ref ?? `#${w.task}`} ${w.title} (${w.waiting_min} דקות)`).join(' · ')}`);
     else lines.push('אף אחד לא מחכה למקום.');
+    // Task 2278: a worker that waits for a lease sees here for what: the lease before it, the memory or the CPU.
+    const queued = v.leases.filter((l) => l.state === 'queued');
+    if (queued.length) lines.push(`הזמנות בתור: ${queued.map((l) => `${l.id} ${l.class} ב-${l.machine === 'local' ? this.label : l.machine} (${l.age_min} דקות${l.waiting_for ? `, מחכה ל: ${l.waiting_for}` : ''})`).join(' · ')}`);
     return lines.join('\n');
   }
 }

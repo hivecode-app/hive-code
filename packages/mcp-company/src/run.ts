@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // `company-run --lease lease-N -- <cmd>`: runs a heavy command under the lease `reserve` gave (resources-design.md §1).
-// The command runs in a systemd scope with the class's MemoryMax/CPUWeight, and the scope is stopped when the command
+// The command runs in a systemd scope with the class's MemoryMax/CPUWeight/CPUQuota, and the scope is stopped when the command
 // ends, so nothing it started (a Gradle daemon) stays behind holding memory. Every 15s a sign of life goes to hq; when
 // hq says the lease ended (released, over its ceiling, the shift closed) the scope is stopped. When the command ends hq
 // is told, and the lease is released. A lease hq does not know or has ended is refused; hq itself not answering is not:
