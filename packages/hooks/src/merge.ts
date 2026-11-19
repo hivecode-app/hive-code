@@ -6,8 +6,7 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
-import { inArea, inPaths, isNarrowReview, isOwnerReview, isSideReview, reviewDecision, reviewOwner, reviewedSha, REVIEWED_LINE, withoutCodeBlocks,
-  type OwnerReview } from '@company/shared';
+import { inArea, inPaths, isOwnerReview, reviewDecision, reviewItems, reviewOwner, reviewedSha, reviewVerdict, type OwnerReview } from '@company/shared';
 import { lex, type Tok } from './guard.ts';
 
 export interface MergeTarget {
@@ -111,43 +110,10 @@ export function detectMerges(command: string, cwd0: string): MergeTarget[] {
 interface Dated { body?: string; createdAt?: string; submittedAt?: string }
 interface PrView { headRefOid?: string; url?: string; files?: Array<{ path?: string }>; changedFiles?: number; comments?: Dated[]; reviews?: Dated[] }
 
-// The mark is a whole line of its own (REVIEWED_LINE, as review-format.ts reads it), and so is lumo's: a sentence that
-// mentions an earlier `reviewed:` is not a review of that commit, and must not turn it into `changes` (task 2336).
-const MARKER = new RegExp(`${REVIEWED_LINE.source}|^[ \\t]*\`?ship-step-4:[ \\t]*reviewed[ \\t]+([0-9a-f]{7,40})\`?[ \\t]*$`, 'gim');
-// The one narrow review (on the fixes of the full one): after it there is no further round. A regression it found is
-// fixed with a test, and the author marks that commit `fixed-after-narrow: <sha>` (01/11/2026). The review's shape and
-// its decision line are read by @company/shared (review-format.ts), the one parser of what skills/reviewer writes.
-// The mark is a whole line of its own: a sentence that mentions it counts for nothing.
-const FIXED = /^[ \t]*`?fixed-after-narrow:[ \t]*([0-9a-f]{7,40})`?[ \t]*$/gim;
-
-/** Comments and reviews, oldest first. A marker inside a code block (a quoted template, an example) counts for nothing. */
-function byTime(view: PrView): Array<{ body: string; t: string }> {
-  return [...(view.comments ?? []), ...(view.reviews ?? [])]
-    .map((x, n) => ({ body: withoutCodeBlocks(x.body), t: x.createdAt ?? x.submittedAt ?? '', n }))
-    .sort((a, b) => (a.t < b.t ? -1 : a.t > b.t ? 1 : a.n - b.n));
-}
-
-/** The verdict of the latest comment/review that names `oid`: 'approve', 'changes', or null when none does. */
+/** The verdict of the latest comment/review that names the head: 'approve', 'changes', or null when none does. Read by
+ *  @company/shared (review-format.ts), the one parser of what skills/reviewer writes, which the task view uses too. */
 export function verdictFor(view: PrView): 'approve' | 'changes' | null {
-  const oid = (view.headRefOid ?? '').toLowerCase();
-  if (!oid) return null;
-  // An owner's or the designer's review is not the independent one, though it carries a `reviewed:` and a decision too.
-  const items = byTime(view).filter((it) => !isSideReview(it.body));
-  let verdict: 'approve' | 'changes' | null = null;
-  let narrow = false; // a narrow review was posted before this item
-  for (const it of items) {
-    for (const m of it.body.matchAll(MARKER)) {
-      const sha = (m[1] ?? m[2] ?? '').toLowerCase();
-      if (!oid.startsWith(sha)) continue;
-      if (m[2]) { verdict = 'approve'; continue; } // the lumo mark: written only once the findings are closed
-      verdict = reviewDecision(it.body.slice(m.index! + m[0].length)) === 'approve' ? 'approve' : 'changes';
-    }
-    const body = it.body.replace(/\r/g, '').trimStart();
-    // A fix after a narrow review that asked for changes; before one it counts for nothing.
-    if (narrow) for (const m of body.matchAll(FIXED)) if (oid.startsWith(m[1]!.toLowerCase())) verdict = 'approve';
-    if (isNarrowReview(body) && reviewDecision(body) === 'changes') narrow = true;
-  }
-  return verdict;
+  return reviewVerdict(view)?.verdict ?? null;
 }
 
 /** The owner_reviews that apply to a PR's repo, and who is merging: an owner merging their own PR skips their step. */
@@ -175,7 +141,7 @@ export async function ownersProblem(view: PrView, gate: OwnerGate, run: GhRun, c
       return `the PR has ${view.changedFiles} files, and the list past the first ${files.length} could not be read (${e instanceof Error ? e.message.split('\n')[0] : String(e)}).`;
     }
   }
-  const owned = byTime(view).filter((it) => isOwnerReview(it.body))
+  const owned = reviewItems(view).filter((it) => isOwnerReview(it.body))
     .map((it) => ({ ...it, owner: reviewOwner(it.body, gate.aliases) }));
   const since = new Map<string, string[]>();
   for (const r of gate.rules) {

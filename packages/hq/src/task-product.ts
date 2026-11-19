@@ -1,6 +1,6 @@
 // Phase C: task progress, worker presence and owner requests are separate facts.
 import { run } from './spawner.ts';
-import { OWNER, reviewDecision } from '@company/shared';
+import { OWNER, reviewDecision, reviewVerdict } from '@company/shared';
 import type { Hq } from './hq.ts';
 import type { TaskRow } from './scheduler.ts';
 import { projectLead } from './org.ts';
@@ -149,22 +149,23 @@ export function reviewQuote(body: string | null | undefined): string | null {
 /** Parse GitHub facts. A review comment approves only the exact head it names. A green check for a
  * different head, a stale approve, an empty rollup or a failed read never becomes "passed". */
 // The decision line of a review comment: the first one, by the same parser as the merge hook (@company/shared,
-// review-format.ts). The hook reads the first one after the `reviewed:` of the head; a review has one decision line.
+// review-format.ts).
 const said = (body: string | undefined, word: 'approve' | 'changes'): boolean => reviewDecision(body) === word;
 
 export function prEvidence(j: Record<string, any>, now: number, requiredCheck: string | null): PrEvidence {
   const comments = (j.comments ?? []) as { body: string; createdAt?: string }[];
-  const current = comments.filter((c) => c.body.split('\n').some((line) => line.trim() === `reviewed: ${j.headRefOid}`)).at(-1)?.body;
-  const formal = (j.reviews ?? []).filter((r: any) => r.commit?.oid === j.headRefOid).at(-1);
-  const review = said(current, 'changes') || formal?.state === 'CHANGES_REQUESTED' ? 'changes'
-    : said(current, 'approve') || formal?.state === 'APPROVED' ? 'approved' : 'pending';
+  // The review of the head, read by the merge hook's own parser (review-format.ts, task 2337): a `reviewed:` line of
+  // its own (backticks and a short sha too) outside a code block, the decision after it, `fixed-after-narrow`, comments
+  // and review bodies alike, and not an owner's or the designer's. A GitHub review's state alone does not pass the gate.
+  const ofHead = reviewVerdict(j);
+  const current = ofHead?.item.body;
+  const review = ofHead?.verdict === 'changes' ? 'changes' : ofHead?.verdict === 'approve' ? 'approved' : 'pending';
   const checks = (j.statusCheckRollup ?? []).filter((c: any) => !requiredCheck || c.name === requiredCheck || c.context === requiredCheck);
   const states = checks.map((c: any) => c.conclusion || c.state || c.status);
   const ci = !states.length ? 'unknown' : states.some((s: string) => ['FAILURE','ERROR','CANCELLED','TIMED_OUT','ACTION_REQUIRED'].includes(s)) ? 'failed'
     : states.every((s: string) => ['SUCCESS','NEUTRAL','SKIPPED'].includes(s)) ? 'passed' : 'pending';
   const ms = (v: unknown) => typeof v === 'string' && !Number.isNaN(Date.parse(v)) ? Date.parse(v) : null;
-  const decided = review === 'pending' ? null : current
-    ? ms(comments.filter((c) => c.body === current).at(-1)?.createdAt) : ms(formal?.submittedAt);
+  const decided = ofHead ? ms(ofHead.item.t) : null;
   const decision = (body: string) => said(body, 'changes') ? 'changes' as const : said(body, 'approve') ? 'approved' as const : null;
   const reviews = [
     ...comments.flatMap((c) => { const r = decision(c.body), at = ms(c.createdAt); return r && at != null ? [{ at, review: r, quote: reviewQuote(c.body) }] : []; }),
@@ -175,7 +176,7 @@ export function prEvidence(j: Record<string, any>, now: number, requiredCheck: s
   ].sort((a, b) => a.at - b.at);
   const done = ci === 'passed' || ci === 'failed' ? checks.map((c: any) => ms(c.completedAt) ?? ms(c.startedAt)).filter((v: number | null): v is number => v != null) : [];
   return { url: j.url, head: j.headRefOid, state: j.state, draft: j.isDraft === true, merged: !!j.mergedAt,
-    review, ci, quote: reviewQuote(current ?? formal?.body), checked_at: now, reviews,
+    review, ci, quote: reviewQuote(current), checked_at: now, reviews,
     number: typeof j.number === 'number' ? j.number : undefined, opened_at: ms(j.createdAt), merged_at: ms(j.mergedAt),
     reviewed_at: decided, checks_at: done.length ? Math.max(...done) : null };
 }

@@ -30,6 +30,33 @@ test('the English review markers count as the Hebrew ones (the instructions went
   assert.equal(prEvidence(j, 1, null).review, 'approved');
 });
 
+test('the task view reads a review as the merge gate does: `reviewed:` in backticks, a short sha, not in a code block or a sentence (task 2337)', () => {
+  const j = { url: pr.url, headRefOid: pr.head, state: 'OPEN', comments: [{ body: `## Independent review · x\n\`reviewed: ${pr.head}\`\n\n**Decision: approve**` }], statusCheckRollup: [] };
+  assert.equal(prEvidence(j, 1, null).review, 'approved', 'a line in backticks passes the gate, so it counts here too');
+  j.comments = [{ body: `## Narrow review · x\nreviewed: ${pr.head.slice(0, 7)}\n\n**Decision: changes**` }];
+  assert.equal(prEvidence(j, 1, null).review, 'changes', 'a short sha names the head, as in the gate');
+  j.comments = [{ body: `the template:\n\`\`\`\nreviewed: ${pr.head}\n**Decision: approve**\n\`\`\`` }];
+  assert.equal(prEvidence(j, 1, null).review, 'pending', 'a code block is not a review');
+  j.comments = [{ body: `as said in reviewed: ${pr.head}\n**Decision: approve**` }];
+  assert.equal(prEvidence(j, 1, null).review, 'pending', 'a mention inside a sentence is not a review');
+  j.comments = [{ body: `## Owner review · tamar\nreviewed: ${pr.head}\n\n**Decision: approve**` }];
+  assert.equal(prEvidence(j, 1, null).review, 'pending', "an owner's review is not the independent one");
+  j.comments = [{ body: `reviewed: ${pr.head}\nno decision line` }];
+  assert.equal(prEvidence(j, 1, null).review, 'changes', 'a review of the head without a decision blocks the gate');
+  j.comments = [
+    { body: `## Narrow review · x\nreviewed: ${'b'.repeat(40)}\n\n**Decision: changes**`, createdAt: '2026-11-01T10:00:00Z' },
+    { body: `fixed-after-narrow: ${pr.head}`, createdAt: '2026-11-01T10:30:00Z' },
+  ] as any;
+  const fixed = prEvidence(j, 1, null);
+  assert.equal(fixed.review, 'approved', 'a fix after the narrow review passes the gate');
+  assert.equal(fixed.reviewed_at, Date.parse('2026-11-01T10:30:00Z'));
+  const reviewBody = { ...j, comments: [], reviews: [{ state: 'COMMENTED', body: `reviewed: ${pr.head}\n**Decision: approve**`, submittedAt: '2026-11-01T11:00:00Z' }] };
+  assert.equal(prEvidence(reviewBody, 1, null).review, 'approved', 'the body of a GitHub review counts, as in the gate');
+  assert.equal(prEvidence({ ...j, comments: [{ body: `ship-step-4: reviewed ${pr.head}` }] }, 1, null).review, 'approved', "lumo's mark");
+  const formalOnly = { ...j, comments: [], reviews: [{ state: 'APPROVED', body: '', submittedAt: '2026-11-01T11:00:00Z', commit: { oid: pr.head } }] };
+  assert.equal(prEvidence(formalOnly, 1, null).review, 'pending', 'a GitHub approve without `reviewed:` does not pass the gate');
+});
+
 test('six tasks: proposals, development with an ask, review, approval, release, completed report', async () => {
   const env = await makeEnv({ noStart: true });
   try {

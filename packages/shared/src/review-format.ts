@@ -79,3 +79,46 @@ export const REVIEWED_LINE = /^[ \t]*`?reviewed:[ \t]*([0-9a-f]{7,40})`?[ \t]*$/
 export function reviewedSha(body: string | null | undefined): string | null {
   return REVIEWED_LINE.exec(withoutCodeBlocks(body))?.[1]?.toLowerCase() ?? null;
 }
+
+export interface ReviewItem { body?: string; createdAt?: string; submittedAt?: string }
+
+// lumo's mark is a whole line of its own too: a sentence that mentions an earlier `reviewed:` is not a review of that
+// commit, and must not turn it into `changes` (task 2336).
+const MARKER = new RegExp(`${REVIEWED_LINE.source}|^[ \\t]*\`?ship-step-4:[ \\t]*reviewed[ \\t]+([0-9a-f]{7,40})\`?[ \\t]*$`, 'gim');
+// The one narrow review (on the fixes of the full one): after it there is no further round. A regression it found is
+// fixed with a test, and the author marks that commit `fixed-after-narrow: <sha>` (01/11/2026).
+// The mark is a whole line of its own: a sentence that mentions it counts for nothing.
+const FIXED = /^[ \t]*`?fixed-after-narrow:[ \t]*([0-9a-f]{7,40})`?[ \t]*$/gim;
+
+/** Comments and reviews, oldest first. A marker inside a code block (a quoted template, an example) counts for nothing. */
+export function reviewItems(view: { comments?: ReviewItem[]; reviews?: ReviewItem[] }): Array<{ body: string; t: string }> {
+  return [...(view.comments ?? []), ...(view.reviews ?? [])]
+    .map((x, n) => ({ body: withoutCodeBlocks(x.body), t: x.createdAt ?? x.submittedAt ?? '', n }))
+    .sort((a, b) => (a.t < b.t ? -1 : a.t > b.t ? 1 : a.n - b.n));
+}
+
+/** The independent review of a PR's head, read once for the merge hook and the task view (task 2337): the latest
+ * comment or review body with a `reviewed:` (or lumo's) line naming the head, the full sha or a prefix of 7 or more,
+ * and the decision after it (none counts as `changes`); after a narrow review that asked for changes, the author's
+ * `fixed-after-narrow: <head>`. An owner's or the designer's review does not count. null when nothing names the head;
+ * `item` is the comment that decided. */
+export function reviewVerdict(view: { headRefOid?: string; comments?: ReviewItem[]; reviews?: ReviewItem[] }):
+  { verdict: ReviewDecision; item: { body: string; t: string } } | null {
+  const oid = (view.headRefOid ?? '').toLowerCase();
+  if (!oid) return null;
+  let out: { verdict: ReviewDecision; item: { body: string; t: string } } | null = null;
+  let narrow = false; // a narrow review was posted before this item
+  for (const it of reviewItems(view).filter((x) => !isSideReview(x.body))) {
+    for (const m of it.body.matchAll(MARKER)) {
+      const sha = (m[1] ?? m[2] ?? '').toLowerCase();
+      if (!oid.startsWith(sha)) continue;
+      if (m[2]) { out = { verdict: 'approve', item: it }; continue; } // the lumo mark: written only once the findings are closed
+      out = { verdict: reviewDecision(it.body.slice(m.index! + m[0].length)) === 'approve' ? 'approve' : 'changes', item: it };
+    }
+    const body = it.body.replace(/\r/g, '').trimStart();
+    // A fix after a narrow review that asked for changes; before one it counts for nothing.
+    if (narrow) for (const m of body.matchAll(FIXED)) if (oid.startsWith(m[1]!.toLowerCase())) out = { verdict: 'approve', item: it };
+    if (isNarrowReview(body) && reviewDecision(body) === 'changes') narrow = true;
+  }
+  return out;
+}
