@@ -4,10 +4,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { charter, git, makeEnv, repo, until, type TestEnv } from './helpers.ts';
 import { CLOSE_TRIES, closeBackoffMs } from '../src/scheduler.ts';
+import { linkedWorktreeRepo } from '../src/leftovers-gc.ts';
 import { HQ_LOCK, Workspaces } from '../src/workspace.ts';
 
 const settle = (ms = 50) => new Promise((r) => setTimeout(r, ms));
@@ -384,4 +385,40 @@ test('a task\'s worktree and its shift are on the same machine: no move mid-star
     assert.equal(launcher.launches.length, 0);
     assert.equal(events(env, 'task.worktree_dropped', t.id).length, 1);
   } finally { await env.cleanup(); r.cleanup(); }
+});
+
+test('leftovers reports a directory only when it is a worktree of no repository, and not while its task\'s close may still run', async () => {
+  const r = repo();
+  const lib = repo();
+  const env = await makeEnv({ projects: { proj: charter(r.checkout) } });
+  try {
+    const { hq, clock } = env;
+    clock.t = Date.now();
+    hq.leftovers.cwds = () => [];
+    hq.leftovers.enabled = () => true;
+    // A library repo's worktree, opened from the library into this project's worktree dir (a library repo, 19/11).
+    const other = join(r.checkout, '.worktrees', 'a library repo');
+    mkdirSync(join(r.checkout, '.worktrees'), { recursive: true });
+    git(lib.checkout, 'worktree', 'add', '--quiet', '-b', 'lib-x', other, 'origin/main');
+    assert.equal(linkedWorktreeRepo(other), realpathSync(join(lib.checkout, '.git')));
+    // A `.git` file whose admin dir points back elsewhere is no worktree.
+    const fake = join(r.checkout, '.worktrees', 'fake');
+    mkdirSync(fake);
+    writeFileSync(join(fake, '.git'), `gitdir: ${join(lib.checkout, '.git', 'worktrees', 'a library repo')}\n`);
+    assert.equal(linkedWorktreeRepo(fake), null);
+    // A task that just ended, its close halfway: git's record is gone, the directory not yet (company-t2287, 19/11).
+    const t = hq.scheduler.addTask({ title: 'נסגרת', project: 'proj' });
+    const closing = join(r.checkout, '.worktrees', `company-t${t.id}`);
+    mkdirSync(join(closing, 'src'), { recursive: true });
+    hq.store.db.prepare(`UPDATE tasks SET state = 'done', updated_at = ?, worktree = NULL WHERE id = ?`).run(clock.t - 5 * 60_000, t.id);
+
+    const res = await hq.leftovers.sweep();
+    assert.deepEqual(res!.problems.map((p) => [p.kind, p.path]), [['not_worktree', fake]]);
+    assert.deepEqual(res!.removed, []);
+    assert.equal(existsSync(join(other, 'README.md')), true, 'another repository\'s worktree is not touched');
+    // An hour on, a directory its close left behind is a leftover.
+    clock.advance(2 * 3600_000);
+    const later = await hq.leftovers.sweep();
+    assert.deepEqual(later!.problems.map((p) => [p.kind, p.path]).sort(), [['not_worktree', closing], ['not_worktree', fake]].sort());
+  } finally { await env.cleanup(); r.cleanup(); lib.cleanup(); }
 });

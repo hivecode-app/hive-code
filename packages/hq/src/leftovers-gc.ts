@@ -7,8 +7,8 @@
 //     changed for 24 hours and that no process has as its cwd, is closed like a task's: uncommitted work to
 //     refs/company/preserved/<name>, then `git worktree remove` without --force (Workspaces.close);
 //   - what is left and should not be (a close that failed, a locked worktree, a directory there that is not a
-//     worktree, a task resting or interrupted with no activity for 7 days) is one message to the automation's owner,
-//     again only when that list grows: never a silent leftover;
+//     worktree of any repository, a task resting or interrupted with no activity for 7 days) is one message to the
+//     automation's owner, again only when that list grows: never a silent leftover;
 //   - copies of hq.db made with `company db-copy` (state/db-copies/<identity>/) go when no open task has that identity,
 //     or after 48 hours.
 // The automation is `leftovers-gc` in org.yaml; off, nothing is read and nothing is removed.
@@ -75,6 +75,28 @@ export function zPaths(out: string, status: boolean): string[] {
 
 const under = (p: string, dir: string) => p === dir || p.startsWith(`${dir}/`);
 
+/**
+ * The repository a directory is a linked worktree of, as git itself decides it: its `.git` file names an admin dir
+ * (`gitdir: …`), and that admin dir's `gitdir` file points back to this very directory. Returns the repository's common
+ * dir (`commondir`), or null when the directory is not a linked worktree of any repository (a clone, a plain directory,
+ * a `.git` file whose admin dir is gone or belongs to another path). Any repository, not only the checkout's: a library
+ * repo's worktree in a project's worktree_dir (a library repo in shop-lib, 19/11) is somebody's.
+ */
+export function linkedWorktreeRepo(path: string): string | null {
+  const real = (p: string) => { try { return realpathSync(p); } catch { return null; } };
+  try {
+    const m = /^gitdir: (.+)$/m.exec(readFileSync(join(path, '.git'), 'utf8'));
+    if (!m) return null;
+    const admin = resolve(path, m[1]!.trim());
+    const back = readFileSync(join(admin, 'gitdir'), 'utf8').trim();
+    const self = real(path);
+    if (!self || real(dirname(resolve(admin, back))) !== self) return null;
+    let common = admin;
+    try { common = resolve(admin, readFileSync(join(admin, 'commondir'), 'utf8').trim()); } catch { /* no commondir: the admin dir is the repo */ }
+    return real(common);
+  } catch { return null; }
+}
+
 export interface Problem { kind: 'close_failed' | 'locked' | 'not_worktree' | 'stale_task'; path: string; detail: string }
 export interface Removed { path: string; branch: string | null; branchDeleted: boolean; preserved: string | null; ignored: string[] }
 export interface SweepResult { removed: Removed[]; problems: Problem[]; dbCopies: string[]; skipped: string[] }
@@ -134,6 +156,9 @@ export class LeftoversGc {
     const { db } = this.hq.store;
     const taskOf = db.prepare(`SELECT id, state, updated_at FROM tasks WHERE worktree = ? ORDER BY id DESC LIMIT 1`);
     const openTask = db.prepare(`SELECT 1 FROM tasks WHERE id = ? AND state != 'done'`);
+    // A task that ended (done or closed) less than an hour ago: its close (closeWorktree, retryCloses) may be running
+    // right now, between this sweep's `worktree list` and its look at the directory (company-t2287, 19/11).
+    const justEnded = db.prepare(`SELECT 1 FROM tasks WHERE id = ? AND state IN ('done','closed') AND updated_at > ?`);
     const real = (p: string) => { try { return realpathSync(p); } catch { return resolve(p); } };
     // Every open task's worktree, as the disk sees it (a stored path through a symlink is the same tree): never closed here.
     const held = new Set((db.prepare(`SELECT worktree FROM tasks WHERE state NOT IN ('done','closed') AND worktree IS NOT NULL`).all() as { worktree: string }[]).map((r) => real(r.worktree)));
@@ -150,10 +175,16 @@ export class LeftoversGc {
         } catch (e) { res.skipped.push(`${c.path}: ${(e as Error).message.slice(0, 200)}`); continue; }
         const mine = list.filter((w) => dirname(real(w.path)) === real(wtDir));
         const known = new Set(mine.map((w) => real(w.path)));
+        const strays: string[] = [];
         for (const name of readdirSync(wtDir)) {
           const p = join(wtDir, name);
           let st; try { st = lstatSync(p); } catch { continue; }
-          if (st.isDirectory() && !known.has(real(p))) res.problems.push({ kind: 'not_worktree', path: p, detail: 'תיקייה ב-worktree_dir שאינה worktree של ה-checkout (clone נפרד? משהו שנשאר מהסרה ידנית?)' });
+          if (!st.isDirectory() || known.has(real(p))) continue;
+          // A linked worktree of another repository is that repository's: not a leftover of this checkout.
+          if (linkedWorktreeRepo(p)) continue;
+          const n = /(?:^|[-_])t(\d+)(?=$|[-_])/.exec(name)?.[1];
+          if (n && justEnded.get(Number(n), now - 3600_000)) continue;
+          strays.push(p);
         }
         for (const w of mine) {
           const t = taskOf.get(w.path) as { id: number; state: string; updated_at: number } | undefined;
@@ -182,6 +213,11 @@ export class LeftoversGc {
           const r = await this.workspaces.close(w.path, c.defaultBranch, !w.branch?.startsWith('company-'));
           if (r.removed) res.removed.push({ path: w.path, branch: w.branch, branchDeleted: r.branchDeleted, preserved: r.preserved, ignored: r.ignored });
           else if (r.error !== 'missing') res.problems.push({ kind: 'close_failed', path: w.path, detail: (r.error ?? '').slice(0, 300) });
+        }
+        // Looked at again after the closes above: a directory a close removed meanwhile is not a leftover.
+        for (const p of strays) {
+          if (!existsSync(p) || linkedWorktreeRepo(p)) continue;
+          res.problems.push({ kind: 'not_worktree', path: p, detail: 'תיקייה ב-worktree_dir שאינה worktree של אף repo (clone נפרד? משהו שנשאר מהסרה ידנית?)' });
         }
       }
     }
