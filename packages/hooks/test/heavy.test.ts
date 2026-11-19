@@ -45,6 +45,86 @@ test('company-run, focused tests and other commands pass', () => {
   assert.equal(what('cargo fmt'), null);
 });
 
+// Task 2269: what ran unreserved on hq-host on 17–19/11 (the transcripts of the shifts), word for word.
+test('full runs of jest, vitest, playwright, node --test, pytest and npm test scripts are heavy', () => {
+  assert.equal(what('cd backend && npm test 2>&1 | tail -30'), 'npm test');
+  assert.equal(scan('TZ=Asia/Jerusalem npm test 2>&1')?.class, 'test-full');
+  assert.equal(what('npm test > /tmp/t2190/test_app.log 2>&1'), 'npm test', 'a redirect target is not a test file');
+  assert.equal(what('npm --prefix backend test'), 'npm test');
+  assert.equal(what('npm run test:unit 2>&1'), 'npm run test:unit');
+  assert.equal(what('pnpm test'), 'pnpm test');
+  assert.equal(what('yarn jest --ci'), 'jest');
+  assert.equal(what('timeout 2400 npx jest --maxWorkers=2 > /tmp/t2241/test.log 2>&1'), 'jest');
+  assert.equal(what('cd backend && npx jest 2>&1 | tail -60 > /tmp/t2259-test.log'), 'jest');
+  assert.equal(what('TZ=Asia/Jerusalem npx jest src/__tests__/v2 --maxWorkers=3 --silent 2>&1'), 'jest', 'a test tree, not one file');
+  assert.equal(what('npx jest --runInBand > /tmp/t2154/test2.log 2>&1'), 'jest');
+  assert.equal(what('timeout 300 npx --prefix backend jest --rootDir backend $(ls backend/src/__tests__/v2/*.test.ts)'), 'jest', 'a list built at run time');
+  assert.equal(what('npx vitest run 2>&1'), 'vitest');
+  assert.equal(what('NWS_API=http://127.0.0.1:5887 STAGING_DB=nws_t2187 WEB_PORT=5188 npx playwright test 2>&1'), 'playwright test');
+  assert.equal(scan('npx playwright test')?.class, 'smoke');
+  assert.equal(what("node --test --experimental-strip-types 'packages/*/test/**/*.test.ts'"), 'node --test');
+  assert.equal(what('HQ_PROBE_KIT=x node --test company/local/hq-probes/test/*.test.ts 2>&1'), 'node --test');
+  assert.equal(what('pytest'), 'pytest');
+  assert.equal(what('python3 -m pytest tests/'), 'pytest');
+  assert.equal(what('uv run pytest -x'), 'pytest');
+  assert.equal(what('flutter test > /tmp/t2269/out.log 2>&1'), 'flutter test', 'the log path is not a test path');
+});
+
+test('go with a list of packages instead of ./... is heavy; one package or a test name is not', () => {
+  assert.equal(what('go test ./internal/app/ ./internal/send/ ./internal/users/ ./internal/matcher/ 2>&1'), 'go test (4 packages)');
+  assert.equal(scan('go vet ./ride ./sameclaim ./relays')?.class, 'build');
+  assert.equal(what('timeout 900 go test ./relay ./bridge -count=1 2>&1'), 'go test (2 packages)', 'the whole tests of two packages');
+  assert.equal(what('go test $(go list ./... | grep -v /e2e)'), 'go test $(go list)');
+  assert.equal(what("go test -count=1 -run 'TestPersonal' ./relay ./bridge"), null, 'a test name narrows it');
+  assert.equal(what('go vet ./cmd/fake ./cmd/load'), null);
+  assert.equal(what("nice go test -count=1 -run 'TestUnknownSave|TestPlainRepeat' . 2>&1 | tail -30"), null);
+  assert.equal(what('go vet -tags postgres .'), null, '-tags takes a value, it is not a package');
+});
+
+test('focused runs of the same runners pass', () => {
+  assert.equal(what('npx jest src/__tests__/v2/submit.test.ts -t "races" 2>&1 | grep -E "^Tests:"'), null);
+  assert.equal(what('npx jest --silent src/__tests__/v2/admin10.test.ts src/__tests__/v2/shift14.test.ts'), null);
+  assert.equal(what('TZ=Asia/Jerusalem npx jest src/__tests__/v2/admin10 2>&1'), null, 'a jest pattern that names one file');
+  assert.equal(what('for f in a b; do npx jest $f 2>&1; done'), null);
+  assert.equal(what('npx vitest run test/mock.test.ts -t "taken topic group" --reporter verbose'), null);
+  assert.equal(what('npx vitest run -t "card submit followed"'), null);
+  assert.equal(what('npx playwright test e2e/ads.spec.ts:24 e2e/login.spec.ts:98 --project=phone'), null);
+  assert.equal(what('npx playwright test -g "wrong password"'), null);
+  assert.equal(what('npx playwright test --list'), null);
+  assert.equal(what('node --test --experimental-strip-types packages/hooks/test/heavy.test.ts'), null);
+  assert.equal(what('node --test --test-name-pattern="v24" test/nodes.test.ts'), null);
+  assert.equal(what('npm test -- src/foo.test.ts'), null);
+  assert.equal(what('npm run test:unit -- -t "sends"'), null);
+  assert.equal(what('python3 -m pytest tests/test_api.py::test_send -q'), null);
+  assert.equal(what('pytest -k send'), null);
+  assert.equal(what('npx jest --config jest.config.ts'), 'jest', 'a config file is not a test file');
+  assert.equal(what('npm ci'), null);
+  assert.equal(what('npm run build'), null);
+  assert.equal(what('yarn install'), null);
+  assert.equal(what('npx tsc --noEmit -p .'), null);
+  assert.equal(what('cat backend/jest.config.json'), null);
+  assert.equal(what('pgrep -af jest'), null);
+  assert.equal(what('git commit -m "npm test passes"'), null);
+});
+
+// The review of task 2269: a flag the lists do not know, and the package managers' own forms.
+test('a value after an unknown flag does not make a full run focused; package managers and go flags in their other forms', () => {
+  assert.equal(what('npx playwright test --retries 2'), 'playwright test');
+  assert.equal(what('npx jest --testTimeout 30000'), 'jest');
+  assert.equal(what('npx vitest run --someNewFlag forks'), 'vitest', 'a flag nobody listed: its value is not a filter');
+  assert.equal(what('npx jest --someNewFlag x src/a.test.ts'), null, 'a test file is focused whatever comes before it');
+  assert.equal(what('npx jest --silent admin10'), null, 'a known flag without a value');
+  assert.equal(what('npm test -- admin10'), null, 'what follows the script is read as the runner reads it');
+  assert.equal(what('pytest --co -q'), null);
+  assert.equal(what('go test --run TestX ./a ./b'), null);
+  assert.equal(what('go test -cpuprofile cpu.out ./a ./b'), 'go test (2 packages)');
+  assert.equal(what('go test -run=TestX -cpuprofile cpu.out ./a ./b'), null);
+  assert.equal(what('yarn workspace web test'), 'yarn test');
+  assert.equal(what('pnpm -w test'), 'pnpm test');
+  assert.equal(scan('npm run e2e')?.class, 'smoke');
+  assert.equal(what('yarn workspace web build'), null);
+});
+
 test('the reminder says there is no reservation and what the server looks like; unreadable numbers are not guessed', () => {
   const r = heavyReminder('docker build .', { memAvailMb: 6144, memTotalMb: 16384, load1: 2.5, cpus: 8 })!;
   assert.match(r.text, /it has no reservation/);

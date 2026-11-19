@@ -10,7 +10,7 @@ export const HEAVY_EVENT = 'PreToolUse.heavy-unreserved';
 
 export interface HeavyHit {
   /** the reservation class (`reserve` class name) the command belongs to */
-  class: 'test-full' | 'build' | 'docker';
+  class: 'test-full' | 'build' | 'docker' | 'smoke';
   /** the command as detected, e.g. `flutter test` */
   what: string;
 }
@@ -24,6 +24,121 @@ const NARROW_FLAGS = /^(--name|--plain-name|-n|-N|--tags|-t|--exclude-tags|-x)(=
 /** A positional word of `flutter test` that names a file or a directory: a focused run. */
 function focusedFlutterTest(rest: string[]): boolean {
   return rest.some((a) => (!a.startsWith('-') && (a.endsWith('.dart') || a.includes('/') || a === 'test' || a === 'integration_test')) || NARROW_FLAGS.test(a));
+}
+
+/**
+ * Task 2269: a full run of a JS or Python test runner (jest, vitest, playwright, node --test, pytest), and of a package
+ * script that runs one (`npm test`, `npm run test:unit`), loaded hq-host to 52 on 19/11 next to an unreserved go build.
+ * A run is focused when a word names a test file (`a.test.ts`, `e2e/x.spec.ts:24`, `t.py::case`) or a test name
+ * (`-t`, `-g`, `-k`, `--test-name-pattern`); a directory, a glob or a list built at run time (`$(ls …)`) is the full run.
+ */
+const TEST_FILE = /\.([cm]?[jt]sx?|py)(:\d+)?$|::/;
+/** Flags that narrow a run to a test name, or that only list the tests and run none. */
+const NAME_FILTER = /^(-t|-g|-k|--grep|--testNamePattern|--testPathPattern|--test-name-pattern|--findRelatedTests|--list|--listTests|--co|--collect-only|--help|-h|--version)(=|$)/;
+/** Flags whose next word is a value, not a test file (`--config jest.config.ts`). */
+const VALUE_FLAGS = new Set(['--testTimeout', '--timeout', '--retries', '-j', '--pool', '--environment', '--testEnvironment', '-c', '--config', '--rootDir', '--root', '--dir', '--reporter', '--project', '--projects', '--selectProjects', '--outputFile', '--shard',
+  '-w', '--maxWorkers', '--workers', '-r', '--require', '--import', '--loader', '--test-reporter', '--test-reporter-destination', '--test-concurrency', '-p']);
+
+/** Flags known to take no value, so the word after them is still a filter (`npx jest --silent admin10`). */
+const BOOL_FLAGS = new Set(['--silent', '--ci', '--runInBand', '-i', '--verbose', '--coverage', '--detectOpenHandles', '--forceExit', '--passWithNoTests',
+  '--bail', '--no-cache', '--clearCache', '--watch', '--headed', '--debug', '-x', '-q', '-v', '-s', '--experimental-strip-types', '--test-only']);
+
+/** The last part of a path that names a whole test tree, not one test: `src`, `src/__tests__/v2`, `test/`. */
+const TREE = /(^|\/)(\.|src|lib|app|tests?|__tests__|specs?|e2e|unit|integration|v\d+)\/?$/;
+
+/**
+ * Whether the arguments narrow a test run. With `filters` (jest, vitest, playwright) a positional word is a pattern
+ * on the file path, so `src/__tests__/v2/contract` is one file and only a tree root is the full run; without it
+ * (node --test, pytest) a positional word is a path, and only a file is focused. `$f` is a file from a loop.
+ * A word right after a flag nobody listed may be its value (`--retries 2`, `--pool forks`): it counts only when it
+ * names a test file, so an unknown flag makes a reminder too many, never one too few.
+ */
+function focusedRun(args: string[], filters = false): boolean {
+  let afterFlag = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    const after = afterFlag; afterFlag = false;
+    if (VALUE_FLAGS.has(a)) { i++; continue; }
+    if (NAME_FILTER.test(a)) return true;
+    if (a.startsWith('-')) { afterFlag = !a.includes('=') && !BOOL_FLAGS.has(a); continue; }
+    if (a.includes('*') || a.includes('$(') || a.includes('`')) continue;
+    if (TEST_FILE.test(a)) return true;
+    if (!after && (a.startsWith('$') || (filters && !TREE.test(a)))) return true;
+  }
+  return false;
+}
+
+/** A package script that runs the tests: `test`, `test:unit`, `test-all`, `e2e`. */
+const TEST_SCRIPT = /^(test|e2e)([:-].*)?$/;
+/** npm/pnpm/yarn flags before the verb that take a value (`npm --prefix backend test`); pnpm's `-w` is the workspace root, no value. */
+const PM_VALUE_FLAGS = new Set(['--prefix', '-C', '--dir', '--cwd', '--workspace', '-F', '--filter']);
+const pmValue = (name: string, a: string): boolean => PM_VALUE_FLAGS.has(a) || (a === '-w' && name !== 'pnpm');
+/** pnpm/yarn verbs that are not a script name. */
+const PM_BUILTIN = new Set(['install', 'i', 'add', 'remove', 'ci', 'list', 'ls', 'why', 'outdated', 'audit', 'info', 'view', 'publish', 'pack', 'link', 'init', 'create', 'config', 'set', 'up', 'upgrade', 'update', 'dedupe', 'store', 'cache', 'version', 'help']);
+
+function packageScript(name: string, args: string[]): HeavyHit | null {
+  let i = 0;
+  while (i < args.length && args[i]!.startsWith('-')) i += pmValue(name, args[i]!) ? 2 : 1;
+  // `yarn workspace web test`: the workspace's name, then the verb.
+  if (args[i] === 'workspace' && name === 'yarn') i += 2;
+  const verb = args[i] ?? '';
+  const rest = args.slice(i + 1);
+  if (['exec', 'x', 'dlx'].includes(verb)) return classify(rest[0] === '--' ? rest.slice(1) : rest);
+  let script: string | null = null; let scriptArgs = rest;
+  if (['test', 't', 'tst'].includes(verb)) script = 'test';
+  else if (['run', 'run-script', 'rum', 'urn'].includes(verb)) {
+    let j = 0;
+    while (j < rest.length && rest[j]!.startsWith('-')) j += pmValue(name, rest[j]!) ? 2 : 1;
+    script = rest[j] ?? null; scriptArgs = rest.slice(j + 1);
+  } else if (name !== 'npm' && verb && !PM_BUILTIN.has(verb)) {
+    // `yarn jest`, `pnpm vitest run`: a binary of the package, or a script by its name.
+    if (!TEST_SCRIPT.test(verb)) return classify([verb, ...rest]);
+    script = verb;
+  }
+  if (!script || !TEST_SCRIPT.test(script)) return null;
+  // What follows the script goes to its runner, most often jest or vitest: read as their filters.
+  if (focusedRun(scriptArgs.filter((a) => a !== '--'), true)) return null;
+  return { class: /e2e|playwright|smoke/.test(script) ? 'smoke' : 'test-full', what: `${name} ${script === 'test' ? 'test' : `run ${script}`}` };
+}
+
+/** jest, vitest, playwright, node --test, pytest: the full run, or null. */
+function testRunner(name: string, args: string[]): HeavyHit | null {
+  if (name === 'jest' || name === 'vitest') {
+    const rest = name === 'vitest' && ['run', 'watch', 'dev'].includes(args[0] ?? '') ? args.slice(1) : args;
+    if (name === 'vitest' && ['related', 'list', 'bench', 'init'].includes(rest[0] ?? '')) return null;
+    return focusedRun(rest, true) ? null : { class: 'test-full', what: name };
+  }
+  if (name === 'playwright') {
+    if (args[0] !== 'test') return null;
+    return focusedRun(args.slice(1), true) ? null : { class: 'smoke', what: 'playwright test' };
+  }
+  if (name === 'node' && args.includes('--test')) return focusedRun(args) ? null : { class: 'test-full', what: 'node --test' };
+  if (name === 'pytest' || name === 'py.test') return focusedRun(args) ? null : { class: 'test-full', what: 'pytest' };
+  if (/^python[0-9.]*$/.test(name) && args[0] === '-m' && args[1] === 'pytest') return focusedRun(args.slice(2)) ? null : { class: 'test-full', what: 'pytest' };
+  return null;
+}
+
+/** go flags whose next word is a value, not a package (`-run TestX`, `-tags postgres`). */
+const GO_VALUE_FLAGS = new Set(['-run', '-skip', '-tags', '-count', '-timeout', '-o', '-p', '-parallel', '-bench', '-benchtime', '-cpu', '-coverprofile',
+  '-covermode', '-coverpkg', '-modfile', '-ldflags', '-gcflags', '-asmflags', '-exec', '-vet', '-mod', '-shuffle', '-fuzz', '-fuzztime', '-outputdir',
+  '-cpuprofile', '-memprofile', '-blockprofile', '-mutexprofile', '-trace', '-list', '-pgo', '-overlay', '-toolexec', '-installsuffix', '-pkgdir']);
+
+/** The packages a `go vet|test|build` names, and whether it narrows to a test name. */
+function goPackages(args: string[]): { pkgs: string[]; named: boolean } {
+  const pkgs: string[] = []; let named = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === '-args') break;
+    if (a.startsWith('-')) {
+      // go reads `--run` as `-run`, and `-test.run` as the test binary's own `-run`.
+      const flag = a.replace(/^--/, '-').replace(/^-test\./, '-').split('=')[0]!;
+      if (flag === '-run' || flag === '-list') named = true;
+      if (!a.includes('=') && GO_VALUE_FLAGS.has(flag)) i++;
+      continue;
+    }
+    pkgs.push(a);
+  }
+  return { pkgs, named };
 }
 
 function classify(words: string[]): HeavyHit | null {
@@ -53,11 +168,24 @@ function classify(words: string[]): HeavyHit | null {
     let sub = 0;
     while (sub < args.length && args[sub]!.startsWith('-')) sub += args[sub] === '-C' ? 2 : 1; // `go -C dir vet`
     const verb = args[sub] ?? '';
-    if (['vet', 'test', 'build'].includes(verb) && args.slice(sub + 1).some((a) => a === './...' || a.endsWith('/...'))) {
-      return { class: 'build', what: `go ${verb} ./...` };
-    }
+    if (!['vet', 'test', 'build'].includes(verb)) return null;
+    const { pkgs, named } = goPackages(args.slice(sub + 1));
+    if (pkgs.some((a) => a === './...' || a.endsWith('/...'))) return { class: 'build', what: `go ${verb} ./...` };
+    // Task 2269: the module by another name. A list built at run time (`$(go list ./...)`), three packages or more, or
+    // the whole tests of two packages; one package, or a test name, is still a focused run.
+    if (pkgs.some((a) => a.includes('$(') || a.includes('`'))) return { class: 'build', what: `go ${verb} $(go list)` };
+    if (pkgs.length >= 3 || (verb === 'test' && !named && pkgs.length >= 2)) return { class: 'build', what: `go ${verb} (${pkgs.length} packages)` };
     return null;
   }
+  if (['npm', 'pnpm', 'yarn', 'bun'].includes(name)) return packageScript(name, args);
+  if (name === 'npx' || name === 'bunx') {
+    let i = 0;
+    while (i < args.length && args[i]!.startsWith('-')) i += ['--prefix', '-p', '--package', '-c', '--call'].includes(args[i]!) ? 2 : 1;
+    return classify(args.slice(i));
+  }
+  if ((name === 'uv' || name === 'poetry' || name === 'pipenv') && args[0] === 'run') return classify(args.slice(1));
+  const runner = testRunner(name, args);
+  if (runner) return runner;
   // cargo compiles the whole crate whatever the filter.
   if (name === 'cargo') {
     const verb = args.find((a) => !a.startsWith('-') && !a.startsWith('+'));
@@ -78,12 +206,17 @@ function classify(words: string[]): HeavyHit | null {
 export function scan(command: string): HeavyHit | null {
   let seg: string[] = [];
   const subs: string[] = [];
+  let redirect = false;
   for (const t of [...lex(command), { op: ';' }]) {
     if (t.op && SEPARATORS.has(t.op)) {
       const hit = classify(seg);
       if (hit) return hit;
-      seg = [];
-    } else if (t.w !== undefined) { seg.push(t.w); subs.push(...(t.subs ?? [])); }
+      seg = []; redirect = false;
+    } else if (t.op) redirect = true; // `> out.log`, `2>&1`, `<<EOF`: the next word is where, not an argument
+    else if (t.w !== undefined) {
+      if (!redirect) seg.push(t.w);
+      redirect = false; subs.push(...(t.subs ?? []));
+    }
   }
   for (const s of subs) { const hit = scan(s); if (hit) return hit; }
   return null;
