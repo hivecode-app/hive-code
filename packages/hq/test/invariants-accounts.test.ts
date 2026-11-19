@@ -10,6 +10,7 @@ import type { EngineEvent, UsageReply } from '@company/shared';
 import { makeEnv, until, type TestEnv } from './helpers.ts';
 import type { Profile, TokenProbe } from '../src/accounts.ts';
 import type { ShiftRow } from '../src/shifts.ts';
+import { usage } from '../src/usage.ts';
 
 const MIN = 60_000;
 const SWEEP_MS = 10 * MIN;
@@ -374,7 +375,7 @@ test('the usage card never reads the whole event log after its first answer', as
   try {
     const { hq, clock } = e;
     const names = (id: string) => hq.mailbox.label(id);
-    hq.usageFeed.usage(['owner-account', 'hive-owner'], names);
+    await hq.usageFeed.warm();
     const read: string[] = [];
     const prepare = hq.store.db.prepare.bind(hq.store.db);
     hq.store.db.prepare = ((sql: string) => { read.push(sql); return prepare(sql); }) as typeof prepare;
@@ -455,5 +456,42 @@ test('an account switch never leaves an open task with no live shift and nothing
     e.launcher.fail = false;
     await e.hq.mailbox.deliver(wake, true);
     await until(() => e.hq.shifts.current(identity)?.state === 'live', 3000, 'woken by the message');
+  } finally { await e.cleanup(); }
+});
+
+test('the first GET /api/home after a start never reads the event log on hq\'s loop, however big the log is', async () => {
+  const e = await env();
+  try {
+    const { hq, clock } = e;
+    // Two busy days of turns, each with its text, as on hq-host: the card's first read is all of them.
+    const now = clock.now();
+    const ins = hq.store.db.prepare(`INSERT INTO events (ts, type, identity, data) VALUES (?, 'engine.result', 'eli', ?)`);
+    const text = 'x'.repeat(200);
+    hq.store.db.transaction(() => {
+      for (let i = 0; i < 40_000; i++) ins.run(now - 47 * 60 * MIN + i * 2_800, JSON.stringify({ shift: 'eli-1', ev: { kind: 'result', costUsd: i / 100, text } }));
+    })();
+    const read: string[] = [];
+    const prepare = hq.store.db.prepare.bind(hq.store.db);
+    hq.store.db.prepare = ((sql: string) => { read.push(sql); return prepare(sql); }) as typeof prepare;
+    let first;
+    const t0 = performance.now();
+    try { first = hq.home.current(); } finally { hq.store.db.prepare = prepare; }
+    const ms = performance.now() - t0;
+    // The board's "restarting" (board.ts endedQ) is the one other read of the log here: one worker's shift.state rows.
+    const endedQ = /^SELECT 1 FROM events WHERE type = 'shift\.state' AND identity = \?\s+AND json_extract\(data, '\$\.state'\) IN \('ended', 'dead'\) LIMIT 1$/;
+    assert.deepEqual(read.filter((s) => /FROM events/.test(s) && !endedQ.test(s)), [], 'the log is read on its own thread, not on the loop');
+    assert.ok(ms < 1000, `the first answer took ${Math.round(ms)}ms`);
+    assert.equal(first.usage, undefined, 'no usage card until that read is back');
+    // What hq writes while it runs, before and after the last row the thread read: each kept, once.
+    let back = false;
+    const warm = hq.usageFeed.warm().then(() => { back = true; });
+    for (let i = 0; !back; i++) {
+      hq.store.emit('engine.result', 'eli', { shift: 'eli-1', ev: { kind: 'result', costUsd: 400 + i } });
+      await new Promise((r) => setImmediate(r));
+    }
+    await warm;
+    const names = (id: string) => hq.mailbox.label(id);
+    assert.deepEqual(hq.usageFeed.usage(['owner-account'], names), usage(hq.store, ['owner-account'], names), 'the same as a read of the whole log');
+    assert.ok(hq.home.current().usage!.people.length, 'and then the card is there');
   } finally { await e.cleanup(); }
 });

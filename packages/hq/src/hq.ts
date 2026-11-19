@@ -446,6 +446,8 @@ export class Hq {
     if (opts.timers !== false) {
       const T = this.cfg.timers;
       this.loopWatch.start();
+      // The usage card's first read of the log, on its own thread: ready before the app that reconnects asks for it.
+      void this.usageFeed.warm();
       // Armed only from here: the start above (migrations, reattaching shifts) may be long, and it is not a freeze.
       this.freezeWatch.start(() => this.freezeArmed());
       this.every(1_000, 'conversation-alerts', () => this.conversations.flush());
@@ -655,6 +657,7 @@ export class Hq {
 
   async stop(): Promise<void> {
     await this.freezeWatch.stop();
+    await this.usageFeed.stop();
     this.loopWatch.stop();
     this.pusher.stop();
     for (const t of this.timers) clearInterval(t);
