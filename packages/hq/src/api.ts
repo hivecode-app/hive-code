@@ -12,6 +12,7 @@ import { productPreferences } from './i18n.ts';
 // GET /api/app/latest and /api/app/apk/:code: the in-app update of the Android app (app-release.ts).
 import { ETA_KINDS } from './estimates.ts';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { outliveProxy } from './keep-alive.ts';
 import { timingSafeEqual, randomBytes } from 'node:crypto';
 import { createReadStream, statSync, existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, resolve, sep, basename } from 'node:path';
@@ -844,6 +845,7 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
     });
   }));
 
+  outliveProxy(server);
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, () => resolve());

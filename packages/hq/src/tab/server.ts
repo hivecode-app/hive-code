@@ -3,6 +3,7 @@
 // reachable here. Link-preview fetchers (Telegram, WhatsApp…) open the URL before the person does: they get
 // an inert page and never claim the link (20/10, the spike's first real test).
 import { createServer, type IncomingMessage } from 'node:http';
+import { outliveProxy } from '../keep-alive.ts';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { WebSocketServer } from 'ws';
@@ -80,6 +81,7 @@ export function startTabServer(tab: TabHandoffs, host: string, port: number, log
     });
   }, log));
 
+  outliveProxy(server);
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, () => {
