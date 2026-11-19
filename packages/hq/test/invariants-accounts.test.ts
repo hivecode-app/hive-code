@@ -390,3 +390,70 @@ test('the usage card never reads the whole event log after its first answer', as
     assert.deepEqual(read.filter((s) => /FROM events/.test(s)), [], 'no scan of the event log');
   } finally { await e.cleanup(); }
 });
+
+/** A task's worker is on a live shift, or a message queued to it will wake it. */
+const tended = (e: TestEnv, identity: string) => {
+  const cur = e.hq.shifts.current(identity);
+  if (cur && (cur.state === 'live' || cur.state === 'starting')) return true;
+  return !!e.hq.store.db.prepare(`SELECT 1 FROM messages WHERE to_identity = ? AND state = 'queued'`).get(identity);
+};
+
+test('an account switch never leaves an open task with no live shift and nothing queued to wake it', async () => {
+  const e = await env();
+  try {
+    // A task on the node, with a worktree there: every look at it there goes through the background (worktreeForSpawn).
+    let release!: () => void;
+    let gate: Promise<void> = Promise.resolve();
+    let looks = 0;
+    const ws = { checkout: () => null, create: async () => { throw new Error('no'); }, close: async () => ({ removed: true, preserved: null, branchDeleted: false, ignored: [] }),
+      ensure: async () => { looks++; await gate; return true as const; } };
+    (e.hq.scheduler as unknown as { remoteWs: Map<string, typeof ws> }).remoteWs.set(NODE, ws);
+    const now = e.clock.now();
+    const identity = 'eli';
+    const taskId = Number(e.hq.store.db.prepare(`INSERT INTO tasks (title, state, identity, machine, worktree, created_at, updated_at, started_at)
+      VALUES ('t', 'running', ?, ?, '/srv/proj/.worktrees/company-t1', ?, ?, ?)`).run(identity, NODE, now, now, now).lastInsertRowid);
+    e.acct.setPinned('owner-account');
+    await assert.rejects(e.hq.shifts.request(identity, { reason: 'manual', kind: 'work', taskId }), /being brought back/);
+    await until(() => !e.hq.scheduler.restoringFor(identity), 2000, 'first look');
+    const s = await e.hq.shifts.request(identity, { reason: 'manual', kind: 'work', taskId });
+    await until(() => e.hq.shifts.get(s.id)?.state === 'live', 2000, 'live');
+    e.acct.setPinned(null);
+
+    // The worktree is being looked at again (its last look is old) when the account runs out.
+    e.clock.advance(5 * MIN);
+    gate = new Promise((r) => { release = r; });
+    reject(e, e.hq.shifts.get(s.id)!, Math.floor(e.clock.now() / 1000) + 3 * 3600);
+    await until(() => looks === 2, 2000, 'looking at the worktree');
+    assert.ok(tended(e, identity), 'while the look runs');
+    release();
+    await until(() => e.hq.shifts.current(identity)?.account === 'hive-owner' && e.hq.shifts.current(identity)?.state === 'live', 3000, 'on hive-owner once the look is done');
+
+    // A look that does not end in time: no switch now, and the running shift stays (the next sweep tries again).
+    e.hq.store.db.prepare('UPDATE accounts SET blocked_until = NULL').run();
+    await until(() => !e.hq.scheduler.restoringFor(identity), 2000, 'the look done');
+    e.hq.store.db.prepare(`UPDATE messages SET state = 'handled' WHERE to_identity = ? AND state = 'queued'`).run(identity);
+    let cur = e.hq.shifts.current(identity)!;
+    e.clock.advance(5 * MIN);
+    gate = new Promise((r) => { release = r; });
+    e.hq.shifts.relaunchWaitMs = 100;
+    await assert.rejects(e.acct.move(cur, 'owner-account', 'בדיקה.'), /being brought back/);
+    assert.equal(e.hq.shifts.current(identity)?.id, cur.id);
+    assert.equal(e.hq.shifts.current(identity)?.started_at, cur.started_at, 'the same run, not stopped');
+    assert.equal(e.hq.shifts.current(identity)?.state, 'live');
+    release();
+    await until(() => !e.hq.scheduler.restoringFor(identity), 2000, 'the slow look done');
+    e.hq.store.db.prepare(`UPDATE messages SET state = 'handled' WHERE to_identity = ? AND state = 'queued'`).run(identity);
+
+    // The start after the stop fails anyway (the launch here): a message waits, and its delivery brings the task back.
+    e.hq.shifts.relaunchWaitMs = 3 * MIN;
+    (e.hq.scheduler as unknown as { lastCheck: Map<number, unknown> }).lastCheck.set(taskId, { path: '/srv/proj/.worktrees/company-t1', at: e.clock.now(), check: { state: 'ok', path: '/srv/proj/.worktrees/company-t1' } });
+    cur = e.hq.shifts.current(identity)!;
+    e.launcher.fail = true;
+    await assert.rejects(e.acct.move(cur, 'owner-account', 'בדיקה.'));
+    const wake = e.hq.store.db.prepare(`SELECT id FROM messages WHERE to_identity = ? AND state = 'queued' AND id LIKE 'account-switch-%-wake'`).pluck().get(identity) as string | undefined;
+    assert.ok(wake, 'stopped and not started again: the switch\'s wake message is queued');
+    e.launcher.fail = false;
+    await e.hq.mailbox.deliver(wake, true);
+    await until(() => e.hq.shifts.current(identity)?.state === 'live', 3000, 'woken by the message');
+  } finally { await e.cleanup(); }
+});

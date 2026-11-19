@@ -377,8 +377,20 @@ export class AccountManager {
       if (!cur || cur.state !== 'live' || cur.started_at !== row.started_at) return false;
       // One lock for stop + resume: nothing can start this identity in between. The task's worktree comes from
       // the shift manager (taskCwd), same as any resume.
-      const next = await this.shifts.relaunch(cur.id, 'account_switch', cur.started_at, { reason: 'account_switch', kind: cur.kind,
-        taskId: cur.task_id, account: to });
+      let next: ShiftRow | null;
+      try {
+        next = await this.shifts.relaunch(cur.id, 'account_switch', cur.started_at, { reason: 'account_switch', kind: cur.kind,
+          taskId: cur.task_id, account: to });
+      } catch (e) {
+        // Stopped and not started again: a message waits for it, and its delivery wakes it (on any open account, or
+        // once its worktree is back). Never a task left with no shift and nothing queued to wake it.
+        if (!this.shifts.current(cur.identity)) {
+          this.store.emit('account.switch_failed', cur.identity, { from: cur.account, to, shift: cur.id, error: (e as Error).message });
+          this.mailbox.tell({ msg_id: `account-switch-${cur.id}-${cur.started_at}-wake`, from: 'hq', to: cur.identity, priority: 'next',
+            body: `${why} המשמרת נעצרה כדי לעבור לחשבון אחר, ועולה שוב עם ההודעה הזו, על אותו סשן. המשך מאיפה שעצרת.` });
+        }
+        throw e;
+      }
       if (!next) return false;
       const label = this.get(to)?.label ?? to;
       this.store.emit('account.switched', cur.identity, { from: cur.account, to, shift: next.id, why });

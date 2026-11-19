@@ -707,6 +707,12 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     return this.locked(row.identity, async () => {
       const cur = this.get(id);
       if (!cur || cur.state !== 'live' || cur.started_at !== startedAt) return null;
+      // The worktree it resumes in is known good before the stop, waiting for a look in progress (a node's, one being
+      // brought back): the start after the stop must not find it `restoring` and leave the task with no shift. Lost, or
+      // the look past relaunchWaitMs: it throws here, and the running shift stays (the next sweep's rebalance tries again).
+      const pre = opts.cwd ? undefined : cur.cwd ?? this.taskCwd(opts.taskId ?? null, row.identity);
+      if (pre) await this.checkTaskCwd(pre, true);
+      if (this.get(id)?.started_at !== startedAt || this.get(id)?.state !== 'live') return null;
       await this.stopUnlocked(id, reason, startedAt);
       return this.requestUnlocked(row.identity, opts);
     });
@@ -928,18 +934,24 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
   }
 
   /** The scheduler's worktreeForSpawn (set by hq): a task's worktree is checked, and brought back, before a shift spawns in it. */
-  worktreeOk: ((taskId: number) => Promise<{ state: string; error?: string }>) | null = null;
+  worktreeOk: ((taskId: number, opts?: { wait?: boolean }) => Promise<{ state: string; error?: string }>) | null = null;
+  /** How long an account switch waits for a look at the worktree under the identity's lock: past it, no switch now. */
+  relaunchWaitMs = 3 * 60_000;
 
   /**
    * cwd is an open task's worktree: gone with nothing to bring it back from (or not a worktree, or its setup failed on
    * the way back), the wake fails with worktree_missing, not "spawn claude ENOENT". Being brought back in the background:
-   * not now (ShiftBusyError), its messages wait and are delivered again when it is done.
+   * not now (ShiftBusyError), its messages wait and are delivered again when it is done. wait: until that is done.
    */
-  private async checkTaskCwd(cwd: string): Promise<void> {
+  private async checkTaskCwd(cwd: string, wait = false): Promise<void> {
     if (!this.worktreeOk) return;
     const held = this.store.db.prepare(`SELECT id FROM tasks WHERE worktree = ? AND state NOT IN ('done','closed') ORDER BY id DESC LIMIT 1`).get(cwd) as { id: number } | undefined;
     if (!held) return;
-    const ok = await this.worktreeOk(held.id);
+    let timer: NodeJS.Timeout | undefined;
+    const ok = await (wait
+      ? Promise.race([this.worktreeOk(held.id, { wait }), new Promise<{ state: string; error?: string }>((r) => { timer = setTimeout(() => r({ state: 'restoring' }), this.relaunchWaitMs); })])
+        .finally(() => clearTimeout(timer))
+      : this.worktreeOk(held.id));
     if (['missing', 'not_worktree', 'not_restored'].includes(ok.state)) throw new WorktreeMissing(ok.error ?? cwd);
     if (ok.state === 'restoring') throw new ShiftBusyError(`the worktree ${cwd} is being brought back`);
   }

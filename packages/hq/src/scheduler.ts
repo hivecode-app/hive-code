@@ -1032,8 +1032,9 @@ export class Scheduler {
    * Anything that needs git work (a directory that is gone here, or any look on a node) runs in the background, and
    * this says `restoring`: the shift does not start now (ShiftBusyError), the message waits, and when the look is over
    * the task's queued messages are delivered again (a wake then finds it there, or lost and fails at once).
+   * wait: the caller would rather wait for that look than not start (an account switch, whose shift is still running).
    */
-  async worktreeForSpawn(id: number): Promise<WorktreeCheck> {
+  async worktreeForSpawn(id: number, opts: { wait?: boolean } = {}): Promise<WorktreeCheck> {
     const t = this.task(id);
     if (!t?.worktree) return { state: 'none', path: null };
     const local = !t.machine || t.machine === LOCAL;
@@ -1051,7 +1052,7 @@ export class Scheduler {
       const queued = this.store.db.prepare(`SELECT id FROM messages WHERE to_identity = ? AND state = 'queued' ORDER BY created_at`).all(t.identity) as { id: string }[];
       for (const m of queued) await this.mailbox.deliver(m.id, true).catch(() => {});
     }), 'scheduler.worktree_restore');
-    return { state: 'restoring', path: t.worktree };
+    return opts.wait ? p : { state: 'restoring', path: t.worktree };
   }
 
   /** An open task whose worktree can't be brought back: an event and one message to the worktrees' owner, once per path. */
