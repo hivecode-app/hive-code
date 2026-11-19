@@ -8,7 +8,9 @@
 // line queued meanwhile ends the turn right after the tool (before the next step), and an interrupt cuts it.
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 
 const args = process.argv.slice(2);
 const sid = args[args.indexOf('--session-id') + 1] || args[args.indexOf('--resume') + 1] || randomUUID();
@@ -21,6 +23,16 @@ function after(spec, fn, dflt = 1000) {
   }
   const ms = Number(spec);
   return setTimeout(fn, spec !== '' && Number.isFinite(ms) ? ms : dflt);
+}
+// As the real CLI: --resume of a session with no transcript in the config dir's projects ends at once (task 2353).
+if (process.env.FAKE_CLAUDE_STRICT_RESUME && args.includes('--resume')) {
+  const root = join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'), 'projects');
+  let found = false;
+  try { found = readdirSync(root).some((d) => existsSync(join(root, d, `${sid}.jsonl`))); } catch { /* none */ }
+  if (!found) {
+    process.stderr.write(`No conversation found with session ID: ${sid}\n`);
+    process.exit(1);
+  }
 }
 if (process.env.FAKE_CLAUDE_IN_USE) {
   process.stderr.write(`Error: Session ID ${sid} is already in use.\n`);

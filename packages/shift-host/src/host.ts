@@ -9,7 +9,7 @@ import {
   type DeliveryState, type EngineEvent, type HostInfo, type HostState, type HostToHq, type HqToHost,
   type LoggedFrame, type ErrorCode, type SendReply,
 } from '@company/shared';
-import { ClaudeProcess, CodexProcess, consumeSegments, pendingQueued, procStartOf, readTranscript, toContextReply, toUsageReply, type ShiftSpec, type WorkerProcess } from '@company/adapter';
+import { ClaudeProcess, CodexProcess, consumeSegments, findTranscript, pendingQueued, procStartOf, projectsDir, readTranscript, toContextReply, toUsageReply, type ShiftSpec, type WorkerProcess } from '@company/adapter';
 import { DurableLog, type FrameInput } from './log.ts';
 import { SpoolReader } from './spool.ts';
 import { safeToInterrupt } from './safe-tools.ts';
@@ -74,6 +74,7 @@ export class ShiftHost {
   private writing = false;
   private readonly onBlockEnd: Array<() => void> = [];
   private sawInit = false;
+  private freshNote: string | null = null;   // asked to resume, started a new conversation instead
   private exitDone: Promise<void> | null = null;          // a turn started and has not produced a result
   private closing = false;
 
@@ -114,7 +115,12 @@ export class ShiftHost {
     this.claude = this.o.makeProcess ? this.o.makeProcess(this.spec, handlers)
       : this.spec.provider === 'codex' ? new CodexProcess(this.spec, handlers) : new ClaudeProcess(this.spec, handlers);
     this.record({ t: 'lifecycle', state: 'starting', sessionId: this.spec.sessionId, resume: this.spec.resume,
-      note: `claude pid ${this.claude.pid}${this.spec.resume ? ' (resume)' : ''}` }, true);
+      note: `claude pid ${this.claude.pid}${this.spec.resume ? ' (resume)' : this.freshNote ? ` (${this.freshNote})` : ''}` }, true);
+  }
+
+  /** Where the CLI keeps this session's transcript: the config dir it runs with (spec.ts buildEnv), by cwd. */
+  private transcriptAt(): { cwd: string; projects?: string } {
+    return { cwd: this.spec.cwd, ...(this.spec.configDir ? { projects: projectsDir(this.spec.configDir) } : {}) };
   }
 
   private onEngineEvent(ev: EngineEvent): void {
@@ -179,7 +185,7 @@ export class ShiftHost {
     // Queued-but-unconsumed messages live in the CLI's transcript queue and are
     // re-injected by a --resume (bet 2): keep those `delivered` (heldByCli), fail the rest.
     let pending: string[] = [];
-    try { pending = pendingQueued(await readTranscript(this.spec.sessionId, { cwd: this.spec.cwd })); } catch { /* none */ }
+    try { pending = pendingQueued(await readTranscript(this.spec.sessionId, this.transcriptAt())); } catch { /* none */ }
     const heldByCli: string[] = [];
     const why: Record<string, string> = {
       written: 'claude exited before accepting', delivered: 'claude exited while queued',
@@ -237,10 +243,17 @@ export class ShiftHost {
     // Our own log shows this session already started: a restart (systemd, boot)
     // must --resume it. A transcript WITHOUT our log is a collision -> loud failure.
     if (!this.spec.resume && this.sawInit) this.spec.resume = true;
+    // The CLI resumes only from its transcript, which it writes at the first turn: a run killed before that (mid
+    // SessionStart hook, task 2353) left an init in our log or a run row in hq, and no conversation. A --resume
+    // there ends at once ("No conversation found") with every line sent to it: a new conversation in the same session id.
+    if (this.spec.resume && this.spec.provider !== 'codex' && !findTranscript(this.spec.sessionId, this.transcriptAt())) {
+      this.spec.resume = false;
+      this.freshNote = 'no transcript to resume: a new conversation';
+    }
     // On --resume the CLI re-injects what it had queued but not consumed (bet 2).
     let pending: string[] = [];
     if (this.spec.resume) {
-      try { pending = pendingQueued(await readTranscript(this.spec.sessionId, { cwd: this.spec.cwd })); } catch { /* none */ }
+      try { pending = pendingQueued(await readTranscript(this.spec.sessionId, this.transcriptAt())); } catch { /* none */ }
     }
     for (const [msgId, d] of this.deliveries) {
       if (d.state !== 'written' && d.state !== 'delivered' && d.state !== 'started') continue;
