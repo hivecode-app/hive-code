@@ -36,6 +36,8 @@ test('an owner review: its heading, the owner it names, its reviewed sha', () =>
   assert.deepEqual(ownersNamed('## Owner review · Liora', aliases), []);
   assert.equal(reviewedSha(body), 'a'.repeat(40));
   assert.equal(reviewedSha('```\nreviewed: abcdef1\n```'), null);
+  assert.equal(reviewedSha('ראיתי את reviewed: abcdef1 הקודם\nreviewed: 1234567\n'), '1234567', 'a mention inside a sentence is not the mark (task 2336)');
+  assert.equal(reviewedSha('  `reviewed: ABCDEF1`  '), 'abcdef1');
 });
 
 test('ownerReviewsOfRepo: the charter of the repo, and the owners by id and name', () => {

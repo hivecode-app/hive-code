@@ -65,6 +65,16 @@ test('the decision must be a whole line', async () => {
   assert.ok(await checkMerge('gh pr merge 5', W, gh(view([{ body: inline, createdAt: '1' }]))));
 });
 
+test('reviewed: counts only on a line of its own, not mentioned inside a sentence (task 2336)', async () => {
+  // A narrow review with approve that mentions, below its decision, the sha of a review: the mention is not a review.
+  const mention = `${approve(SHA)}\nהסקירה המלאה (reviewed: ${SHA}) ביקשה תיקון אחד, והוא נסגר.\n`;
+  assert.equal(await checkMerge('gh pr merge 5', W, gh(view([{ body: mention, createdAt: '1' }]))), null, 'a mention does not turn approve into changes');
+  assert.match((await checkMerge('gh pr merge 5', W, gh(view([{ body: `ראיתי ש-reviewed: ${SHA} נכתב קודם\n**החלטה: approve**`, createdAt: '1' }]))))!, /no recorded approve/, 'a mention is not a review');
+  // The real mark, alone on its line (in backticks too), still counts.
+  assert.equal(await checkMerge('gh pr merge 5', W, gh(view([{ body: `## סקירה\n\n  \`reviewed: ${SHA}\`  \n\n**החלטה: approve**\n`, createdAt: '1' }]))), null);
+  assert.match((await checkMerge('gh pr merge 5', W, gh(view([{ body: approve(SHA), createdAt: '1' }, { body: changes(SHA), createdAt: '2' }]))))!, /`changes`/);
+});
+
 test("lumo's mark passes", async () => {
   assert.equal(await checkMerge('gh pr merge 5', W, gh(view([{ body: `ship-step-4: reviewed ${SHA}`, createdAt: '1' }]))), null);
   assert.ok(await checkMerge('gh pr merge 5', W, gh(view([{ body: `ship-step-4: reviewed ${OLD}`, createdAt: '1' }]))));

@@ -6,7 +6,7 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
-import { inArea, inPaths, isNarrowReview, isOwnerReview, isSideReview, reviewDecision, reviewOwner, reviewedSha, withoutCodeBlocks,
+import { inArea, inPaths, isNarrowReview, isOwnerReview, isSideReview, reviewDecision, reviewOwner, reviewedSha, REVIEWED_LINE, withoutCodeBlocks,
   type OwnerReview } from '@company/shared';
 import { lex, type Tok } from './guard.ts';
 
@@ -111,7 +111,9 @@ export function detectMerges(command: string, cwd0: string): MergeTarget[] {
 interface Dated { body?: string; createdAt?: string; submittedAt?: string }
 interface PrView { headRefOid?: string; url?: string; files?: Array<{ path?: string }>; changedFiles?: number; comments?: Dated[]; reviews?: Dated[] }
 
-const MARKER = /(?<![\w-])reviewed:[ \t]*([0-9a-f]{7,40})\b|ship-step-4:[ \t]*reviewed[ \t]+([0-9a-f]{7,40})\b/gi;
+// The mark is a whole line of its own (REVIEWED_LINE, as review-format.ts reads it), and so is lumo's: a sentence that
+// mentions an earlier `reviewed:` is not a review of that commit, and must not turn it into `changes` (task 2336).
+const MARKER = new RegExp(`${REVIEWED_LINE.source}|^[ \\t]*\`?ship-step-4:[ \\t]*reviewed[ \\t]+([0-9a-f]{7,40})\`?[ \\t]*$`, 'gim');
 // The one narrow review (on the fixes of the full one): after it there is no further round. A regression it found is
 // fixed with a test, and the author marks that commit `fixed-after-narrow: <sha>` (01/11/2026). The review's shape and
 // its decision line are read by @company/shared (review-format.ts), the one parser of what skills/reviewer writes.

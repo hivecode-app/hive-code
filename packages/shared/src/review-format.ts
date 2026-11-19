@@ -71,7 +71,11 @@ export function ownerReviewLines(body: string | null | undefined): { headings: s
   return { headings: headings(clean).join('\n'), area: clean.split('\n').filter((l) => /^[ \t]*(?:area|owner|תחום|בעלים):/i.test(l)).join('\n') };
 }
 
-/** The first `reviewed: <sha>` of a review, outside a code block; null when it has none. */
+/** `reviewed: <sha>` as a whole line of its own (spaces at the ends and backticks allowed), as the decision line is:
+ * a sentence that mentions an earlier review's sha is not a review of it (task 2336). `m` flag; group 1 is the sha. */
+export const REVIEWED_LINE = /^[ \t]*`?reviewed:[ \t]*([0-9a-f]{7,40})`?[ \t]*$/im;
+
+/** The first `reviewed: <sha>` line of a review, outside a code block; null when it has none. */
 export function reviewedSha(body: string | null | undefined): string | null {
-  return /(?<![\w-])reviewed:[ \t]*([0-9a-f]{7,40})\b/i.exec(withoutCodeBlocks(body))?.[1]?.toLowerCase() ?? null;
+  return REVIEWED_LINE.exec(withoutCodeBlocks(body))?.[1]?.toLowerCase() ?? null;
 }
