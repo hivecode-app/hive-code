@@ -124,6 +124,7 @@ export class AccountManager {
       }),
     };
     shifts.chooseAccount = (_identity, want) => this.choose(want);
+    shifts.quotaParked = () => (this.parkedUntil() == null ? null : this.parkNote());
     mailbox.leaveBlocked = (row) => this.leaveBlocked(row);
     shifts.on('tokenDrift', (_row, e) => this.drift(e.account, e.message));
     // Replayed frames (reattach after an hq restart) are history, not a reason to switch now.
@@ -378,20 +379,54 @@ export class AccountManager {
   /**
    * A message for a live shift, not in a turn, on a blocked account (invariant 16): it cannot take that turn there, so the
    * shift comes up on an open account, same session, whatever the automation says (that one decides only the moves hq
-   * starts on its own: switchAway, rebalance, follow). true = it moved, or is moving: the message waits for the new shift's `live`.
+   * starts on its own: switchAway, rebalance, follow). `moved`: the message waits for the new shift's `live`. `park`: every
+   * account is blocked, and the message waits, never sent into a turn that can only fail (invariant 17). null: delivered as
+   * before. A move that fails with the shift still up stops it: it cannot work there, and the wake brings it up on an open
+   * account through `request`, whose worktree check fails visibly if it must (never a park with no bound).
    */
-  async leaveBlocked(row: ShiftRow): Promise<boolean> {
-    if (this.cfg.codexLean || row.account === 'codex' || row.kind === 'foreign' || row.state !== 'live') return false;
+  async leaveBlocked(row: ShiftRow): Promise<{ moved: true } | { park: string } | null> {
+    if (this.cfg.codexLean || row.account === 'codex' || row.kind === 'foreign' || row.state !== 'live') return null;
     const from = this.get(row.account ?? this.primary);
-    if (!from || !this.blocked(from)) return false;
-    if (this.moving.has(row.identity)) return true;
+    if (!from || !this.blocked(from)) return null;
+    if (this.moving.has(row.identity)) return { moved: true };
     const next = this.pick();
-    if (!next || this.blocked(next) || next.name === from.name) return false;
-    try { if (await this.move(row, next.name, `המכסה של החשבון ${from.label} נגמרה.`)) return true; }
-    // Stopped and not up again: move queued a wake for it, which brings this message too. Still up: delivered as before.
-    catch { return !this.shifts.current(row.identity); }
+    // No capacity at all is invariant 12 (watchNone), not a park: delivered as before.
+    if (!next) return null;
+    if (this.blocked(next) || next.name === from.name) return { park: this.parkNote() };
+    const why = `המכסה של החשבון ${from.label} נגמרה.`;
+    try { if (await this.move(row, next.name, why)) return { moved: true }; }
+    catch (e) {
+      // Stopped and not up again: move queued a wake for it, which brings this message too.
+      const cur = this.shifts.current(row.identity);
+      if (!cur) return { moved: true };
+      if (cur.id !== row.id || cur.started_at !== row.started_at) return null;
+      try { await this.shifts.stop(cur.id, 'account_switch', cur.started_at); }
+      catch { return { park: `${why} המעבר לחשבון ${next.label} נכשל (${(e as Error).message.slice(0, 120)}), מנסים שוב` }; }
+      this.store.emit('account.switch_failed', cur.identity, { from: cur.account, to: next.name, shift: cur.id, error: (e as Error).message, stopped: true });
+      this.mailbox.tell({ msg_id: `account-switch-${cur.id}-${cur.started_at}-wake`, from: 'hq', to: cur.identity, priority: 'next',
+        body: `${why} המשמרת נעצרה כדי לעבור לחשבון אחר, ועולה שוב עם ההודעה הזו, על אותו סשן. המשך מאיפה שעצרת.` });
+      return { moved: true };
+    }
     // Nothing moved (the shift changed under it, or another move holds it): delivered as before, never left with no wake.
-    return this.moving.has(row.identity);
+    return this.moving.has(row.identity) ? { moved: true } : null;
+  }
+
+  /**
+   * Every account that is capacity is blocked (invariant 17): no run starts until the first one reopens, at the time
+   * returned. Not "no account to run on" (invariant 12, watchNone): with no capacity at all this is null.
+   */
+  parkedUntil(): number | null {
+    if (this.cfg.codexLean) return null;
+    const cap = this.capacity();
+    if (!cap.length || cap.some((r) => !this.blocked(r))) return null;
+    return Math.min(...cap.map((r) => r.blocked_until!));
+  }
+
+  /** What holds a parked message, for its sender (messages.error): which accounts ran out and when the first reopens. */
+  parkNote(): string {
+    const until = this.parkedUntil();
+    const names = this.capacity().filter((r) => this.blocked(r)).map((r) => r.label).join(', ');
+    return `המכסה נגמרה בכל החשבונות (${names})${until ? `, והראשון נפתח ${whenLocal(until, this.store.now(), readTimeZone(this.cfg.companyDir))}` : ''}`;
   }
 
   /** Stop at the turn boundary and --resume the same session id on `to` (B.7 "החלפה באמצע"). */
@@ -553,6 +588,8 @@ export class AccountManager {
   watchFull(): void {
     this.expireTokens();
     this.watchNone();
+    // An account open again: what waited on quota goes now (invariant 17), whatever the automation.
+    if (this.parkedUntil() == null) this.store.bg(this.mailbox.retryParked(), 'mailbox.retryParked');
     const now = this.store.now();
     const since = Number(this.store.getMeta(ALL_FULL_META) || 0);
     // Turned off: nothing is read any more, so an open item would only grow stale. It closes without a "חזרנו".

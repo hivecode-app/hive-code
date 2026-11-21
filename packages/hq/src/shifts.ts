@@ -115,6 +115,11 @@ function trimmed(v: unknown): unknown {
 
 /** request({forceNew, spareTurn}) found the identity's current shift in the middle of something. */
 export class ShiftBusyError extends Error {}
+/**
+ * Every Claude account is blocked (accounts.ts parkedUntil, invariant 17): no run starts until one reopens. A ShiftBusyError,
+ * so the scheduler waits with no backoff; a message keeps its place (mailbox QUOTA_PARKED).
+ */
+export class QuotaParked extends ShiftBusyError {}
 
 /** The account a new run goes to (B.7, #398): its token, on whatever machine it runs. */
 export interface AccountChoice { name: string; tokenFile: string | null; tokenSha: string | null }
@@ -325,6 +330,9 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       return cur;
     }
     if (cur && opts.forceNew && opts.spareTurn && this.midTurn(cur)) throw new ShiftBusyError(`${identity} is in the middle of a turn`);
+    // Every account blocked: nothing starts, and a running shift is not stopped for a start that would only fail.
+    const parked = onCodex ? null : this.quotaParked?.() ?? null;
+    if (parked) throw new QuotaParked(parked);
     // A worktree that is lost does not cost the running shift: the check comes before the stop.
     if (cur && opts.forceNew && !opts.cwd) {
       const pre = this.taskCwd(opts.taskId ?? null, identity);
@@ -981,6 +989,8 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
 
   /** B.7: which account a run goes to (set by hq's AccountManager); it returning null stops a Claude launch (#398). */
   chooseAccount: ((identity: string, want?: string) => AccountChoice | null) | null = null;
+  /** Why no Claude run can start now (every account blocked), or null (accounts.ts). */
+  quotaParked: (() => string | null) | null = null;
 
   /** Memory lookup for prime.json (set by hq: ingest recall over memory/). */
   primeRecall: ((identity: string, query: string) => { top?: { ref: string; body: string }; others: string[] }) | null = null;

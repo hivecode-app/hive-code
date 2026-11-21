@@ -12,10 +12,13 @@ import { g, loadNames, OWNER, englishLines, hebrewLines, ownerLanguageReminder, 
 import type { Store } from './store.ts';
 import type { HqConfig } from './config.ts';
 import type { Inbox } from './inbox.ts';
-import type { ShiftManager, ShiftRow } from './shifts.ts';
+import { QuotaParked, type ShiftManager, type ShiftRow } from './shifts.ts';
 import { getIdentity, isStandingWorker, projectLead } from './org.ts';
 import { toDTO, type AttachmentDTO, type Uploads } from './uploads.ts';
 import { WorktreeMissing } from './workspace.ts';
+
+/** messages.error of a message parked on quota (park): what holds it, for its sender. */
+export const QUOTA_PARKED = 'חונה על מכסה';
 
 /**
  * A message that is nothing but a thank-you or a receipt ("תודה.", "קיבלתי, תודה!"): it asks nothing, so it waits for the
@@ -115,7 +118,9 @@ export function tokenless(ev: { text?: string; usage?: unknown }): boolean {
 /**
  * The one definition of "mail waiting for a worker": every check that asks
  * whether an identity has work in its mailbox (scheduler, watchdog, rotation, stall-watch) uses it.
- * - `queued` and not `fyi`: on its way. A message for the record waits for its next turn and keeps no one up.
+ * - `queued` and not `fyi`: on its way. A message for the record waits for its next turn and keeps no one up, and so does
+ *   one parked on quota (QUOTA_PARKED, invariant 17 in accounts): its worker can run nowhere until an account reopens,
+ *   so its shift rests as usual, and retryParked wakes it then.
  * - `delivered`: only to its current live shift, and only while that shift has not moved on since it took it in. A shift
  *   that ends puts back what it never started (requeueUndelivered), so one it went past is not lost: if it rests, the
  *   message waits again (#260: an idle worker whose ack was lost no longer stays up for good).
@@ -126,7 +131,8 @@ export function tokenless(ev: { text?: string; usage?: unknown }): boolean {
  * ask for a handoff (rotation.ts), which must not hold off the rotation it asks for.
  */
 export function pendingFor(to: string, opts: { exceptRotate?: boolean } = {}): string {
-  return `EXISTS (SELECT 1 FROM messages m WHERE m.to_identity = ${to} AND ((m.state = 'queued' AND m.fyi = 0)
+  return `EXISTS (SELECT 1 FROM messages m WHERE m.to_identity = ${to} AND ((m.state = 'queued' AND m.fyi = 0
+      AND (m.error IS NULL OR m.error NOT LIKE '${QUOTA_PARKED}%'))
     OR (m.state = 'delivered' AND m.held_by_cli != 0
       AND NOT EXISTS (SELECT 1 FROM shifts hs WHERE hs.id = m.shift_id AND hs.state IN ('starting','live')))
     OR (m.state = 'delivered' AND EXISTS (SELECT 1 FROM shifts ps WHERE ps.id = m.shift_id AND ps.identity = m.to_identity
@@ -238,8 +244,8 @@ export class Mailbox {
   briefStale: ((m: MessageRow) => Promise<boolean>) | null = null;
   /** #224: a task worker between failed starts: its next start brings it up, so nothing here wakes it. */
   startPending: ((identity: string) => boolean) | null = null;
-  /** A live shift on an account that ran out (accounts.ts leaveBlocked): true = it is moving to an open one. */
-  leaveBlocked: ((row: ShiftRow) => Promise<boolean>) | null = null;
+  /** A live shift on an account that ran out (accounts.ts leaveBlocked): moving to an open one, parked, or null. */
+  leaveBlocked: ((row: ShiftRow) => Promise<{ moved: true } | { park: string } | null>) | null = null;
 
   /** The owner's and the manager's names in texts, from org.yaml (re-read when it changes). */
   get names(): CompanyNames { return loadNames(this.cfg.companyDir, this.cfg.managerId); }
@@ -457,6 +463,8 @@ export class Mailbox {
     // Gathered (24/10, quota): a worker's message that can wait waits for the batch, and wakes the worker once for all of it.
     if (!force && this.heldUntil(m) > this.store.now()) return;
     this.store.db.prepare('UPDATE messages SET attempts = attempts + 1, last_attempt_at = ? WHERE id = ?').run(this.store.now(), id);
+    // Parked before: this try decides again (it parks again, or goes).
+    if (m.error?.startsWith(QUOTA_PARKED)) this.store.db.prepare('UPDATE messages SET error = NULL WHERE id = ?').run(id);
 
     if (m.to_identity === 'hq') {
       // hq is not a worker: a reply to a system notice is recorded and closed, never delivered to a shift.
@@ -487,7 +495,9 @@ export class Mailbox {
     }
     // A live shift on a blocked account would only fail this turn: it comes up on an open account (same session), and the
     // flush on its `live` delivers this, as after a wake.
-    if (shift && !this.shifts.midTurn(shift) && await this.leaveBlocked?.(shift)) return;
+    const away = shift && !this.shifts.midTurn(shift) ? await this.leaveBlocked?.(shift) : null;
+    if (away && 'moved' in away) return;
+    if (away) { this.park(m, away.park); return; }
     const conn = shift ? this.shifts.connection(shift.id) : undefined;
     if (shift && conn?.isLive) {
       try {
@@ -528,6 +538,7 @@ export class Mailbox {
         if (bound != null && this.taskDone(bound)) { this.failBound(m); return; }
         // Its worktree is gone with nothing to bring it back from: no later wake will do better. It fails now, with that reason.
         if (e instanceof WorktreeMissing) { this.fail({ ...m, error: (e as Error).message }); return; }
+        if (e instanceof QuotaParked) { this.park(m, e.message); return; }
         this.noteError(id, `wake failed: ${(e as Error).message}`);
       }
     }
@@ -874,6 +885,37 @@ export class Mailbox {
   }
 
   /**
+   * Invariant 17 (accounts): its worker can run nowhere now, every account blocked (or, rarely, its live shift on one that
+   * ran out could neither move nor stop). Not a failure: it stays queued, its sender sees why (`error`), it keeps no one
+   * up (pendingFor), and every sweep tries it again (retryParked), with no resurrection. Once an account is open it goes
+   * as a first delivery.
+   */
+  private park(m: Pick<MessageRow, 'id' | 'to_identity' | 'error'>, why: string): void {
+    if (!m.error?.startsWith(QUOTA_PARKED)) this.store.emit('message.parked', m.to_identity, { id: m.id, why });
+    this.noteError(m.id, `${QUOTA_PARKED}: ${why}`);
+    // Not a resurrection spent: once an account reopens it goes as a first delivery, with the whole window again.
+    this.store.db.prepare('UPDATE messages SET resurrected = 0 WHERE id = ?').run(m.id);
+  }
+
+  /** The parked messages, tried again: by the sweep once per deliveryTimeoutMs each, and all at once when an account reopens. */
+  async retryParked(olderThan = Infinity): Promise<void> {
+    // The gates of deliver(): a mode switch in progress, or Codex lean, where what waited is never replayed (deliver).
+    if (this.deliveryPaused || this.cfg.codexLean) return;
+    const ids = this.store.db.prepare(`SELECT id FROM messages WHERE state = 'queued' AND error LIKE ? AND last_attempt_at <= ?
+      ORDER BY created_at, rowid`).pluck().all(`${QUOTA_PARKED}%`, Math.min(olderThan, Number.MAX_SAFE_INTEGER)) as string[];
+    // One try per worker a round (a failed move is a relaunch): the rest of its parked mail waits for the next round.
+    const tried = new Set<string>();
+    const touch = this.store.db.prepare('UPDATE messages SET last_attempt_at = ? WHERE id = ?');
+    for (const id of ids) {
+      const to = this.get(id)?.to_identity;
+      if (!to) continue;
+      if (tried.has(to)) { touch.run(this.store.now(), id); continue; }
+      await this.deliverOne(id);
+      if (this.get(id)?.error?.startsWith(QUOTA_PARKED)) tried.add(to);
+    }
+  }
+
+  /**
    * What an attempt ran into, kept for the reason the message fails with. A failed message's error is final: it is the
    * reason his card and its sender were given, and what comes after (a restarted host's late `failed` frame, a send that
    * timed out after the sweep failed it) does not change it (task 2292: the card said "host socket closed", the message
@@ -907,9 +949,11 @@ export class Mailbox {
     const held = this.store.db.prepare(`SELECT id FROM messages WHERE state = 'queued' AND last_attempt_at IS NULL ORDER BY created_at, rowid`)
       .all() as { id: string }[];
     for (const r of held) await this.deliver(r.id);
+    // Parked on quota (invariant 17 in accounts): never stale, never resurrected; tried again here.
     const cutoff = this.store.now() - this.cfg.timers.deliveryTimeoutMs;
+    await this.retryParked(cutoff);
     let stale = (this.store.db.prepare(`SELECT * FROM messages WHERE state = 'queued' AND last_attempt_at IS NOT NULL AND last_attempt_at <= ?
-      ORDER BY created_at, rowid`).all(cutoff) as StoredRow[]).map(r=>this.currentAttachments(hydrate(r)));
+      AND (error IS NULL OR error NOT LIKE ?) ORDER BY created_at, rowid`).all(cutoff, `${QUOTA_PARKED}%`) as StoredRow[]).map(r=>this.currentAttachments(hydrate(r)));
     // A worker on a node that never took its task: the task moves here (scheduler fallbackLocal), its messages wait
     // for the shift here. Not a failure for him, and no resurrection there. A task worker whose task has not started
     // yet is not resurrected either: its start delivers them.
@@ -932,7 +976,11 @@ export class Mailbox {
     // One resurrection per identity, however many of its messages are stale.
     const byIdentity = new Map<string, MessageRow[]>();
     for (const m of stale.filter((x) => !x.resurrected && this.get(x.id)!.state === 'queued')) byIdentity.set(m.to_identity, [...(byIdentity.get(m.to_identity) ?? []), m]);
+    // Every account blocked (invariant 17 in accounts): no resurrection, and no stop of a running shift, for a start that
+    // can only fail. Its messages park, and go once an account reopens.
+    const parkedWhy = this.shifts.quotaParked?.() ?? null;
     for (const [identity, msgs] of byIdentity) {
+      if (parkedWhy && this.shifts.current(identity)?.account !== 'codex') { for (const m of msgs) this.park(m, parkedWhy); continue; }
       const mark = this.store.db.prepare('UPDATE messages SET resurrected = 1, last_attempt_at = ? WHERE id = ?');
       for (const m of msgs) { mark.run(this.store.now(), m.id); this.store.emit('message.retry', identity, { id: m.id }); }
       const cur = this.shifts.current(identity);

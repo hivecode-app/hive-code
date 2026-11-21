@@ -563,3 +563,132 @@ test('a message for a live shift on a blocked account brings it up on an open ac
     } finally { await e.cleanup(); }
   }
 });
+
+/** Every account blocked until tomorrow (a weekly limit, as on 21/11), with no rejection to read. */
+const blockAll = (e: TestEnv) => e.hq.store.db.prepare('UPDATE accounts SET blocked_until = ?').run(e.clock.now() + 24 * 3600_000);
+const reopen = (e: TestEnv, name: string) => e.hq.store.db.prepare('UPDATE accounts SET blocked_until = NULL WHERE name = ?').run(name);
+const sentTo = (e: TestEnv, msgId: string) => [...e.launcher.hosts.values()].flatMap((h) => h.sent).filter((x) => x.msgId === msgId).length;
+const turnErrors = (e: TestEnv) => e.hq.store.db.prepare(`SELECT COUNT(*) FROM events WHERE type = 'turn.error'`).pluck().get() as number;
+const failures = (e: TestEnv) => e.hq.store.db.prepare(`SELECT COUNT(*) FROM inbox WHERE kind IN ('delivery_failure', 'shift_failure')`).pluck().get() as number;
+/** Sweeps past the delivery windows (60s → resurrection → failed), as hq's clock would. */
+async function pastWindows(e: TestEnv) {
+  for (let i = 0; i < 4; i++) { e.clock.advance(70_000); await e.hq.mailbox.sweep(); await quiet(e); }
+}
+
+test('every account blocked: a message waits for the first one to reopen, with no start, no turn.error and no failure, then goes once', async () => {
+  for (const live of [false, true]) {
+    const e = await env();
+    try {
+      e.hq.store.setToggle('yoav/accounts', false);
+      let s: ShiftRow | null = null;
+      if (live) s = await shift(e, 'rotem', 'local');
+      // The account it reopens on: for a live shift, not its own (so it moves there, same session).
+      const other = s?.account === 'hive-owner' ? 'owner-account' : 'hive-owner';
+      blockAll(e);
+      const launched = e.launcher.launches.length;
+      const errs = turnErrors(e);
+      const id = `parked-${live}`;
+      e.hq.mailbox.tell({ msg_id: id, from: 'yoav', to: 'rotem', priority: 'next', body: 'בוקר' });
+      await quiet(e);
+      await pastWindows(e);
+      const m = e.hq.mailbox.get(id)!;
+      assert.equal(m.state, 'queued', `live ${live}: waits`);
+      assert.match(m.error ?? '', /^חונה על מכסה: המכסה נגמרה בכל החשבונות/, `live ${live}: its sender sees what holds it`);
+      assert.equal(e.launcher.launches.length, launched, `live ${live}: nothing started on a blocked account`);
+      assert.equal(sentTo(e, id), 0, `live ${live}: never sent into a turn that can only fail`);
+      assert.equal(turnErrors(e), errs, `live ${live}: no turn.error`);
+      assert.equal(failures(e), 0, `live ${live}: no delivery_failure, no shift_failure`);
+      assert.equal(e.hq.store.db.prepare(`SELECT COUNT(*) FROM inbox WHERE ref = 'accounts-none-usable' AND resolved_at IS NULL`).pluck().get(), 0,
+        'every account full is not "no account to run on" (invariant 12)');
+      if (live) {
+        assert.equal(e.hq.shifts.get(s!.id)!.state, 'live', 'the running shift is not stopped for a start that would fail');
+        // A parked message is not mail waiting (pendingFor): idle past restAfterMs, the shift rests, never up till the reset.
+        e.clock.advance(e.cfg.timers.restAfterMs);
+        // Its host answers pings (the fake clock jumped past them): only the quiet decides.
+        e.hq.shifts.setFields(s!.id, { last_ping_ok_at: e.clock.now() });
+        await e.hq.watchdog.sweep();
+        await quiet(e);
+        assert.notEqual(e.hq.shifts.get(s!.id)!.state, 'live', 'it rests');
+        assert.ok(!e.hq.shifts.current('rotem'), 'no live shift');
+        assert.equal(e.hq.mailbox.get(id)!.state, 'queued', 'and the message still waits');
+        assert.equal(e.launcher.launches.length, launched, 'nothing started on a blocked account');
+      }
+      reopen(e, other);
+      e.acct.watchFull();
+      await until(() => sentTo(e, id) === 1, `live ${live}: delivered once an account reopens`);
+      await pastWindows(e);
+      assert.equal(sentTo(e, id), 1, `live ${live}: once`);
+      assert.equal(e.hq.shifts.current('rotem')!.account, other);
+      assert.equal(e.hq.mailbox.get(id)!.error ?? null, null, 'what held it is gone');
+      assert.equal(turnErrors(e), errs);
+      assert.equal(failures(e), 0);
+    } finally { await e.cleanup(); }
+  }
+});
+
+test('a live shift on a blocked account whose move fails is stopped and comes up on the open account, never a turn there', async () => {
+  const e = await env();
+  try {
+    e.hq.store.setToggle('yoav/accounts', false);
+    e.acct.setPinned('owner-account');
+    const s = await shift(e, 'rotem', 'local');
+    reject(e, s, Math.floor(e.clock.now() / 1000) + 24 * 3600);
+    await until(() => e.acct.blocked(e.acct.get('owner-account')!), 'blocked');
+    await quiet(e);
+    // Every move fails, for good (a worktree check that keeps timing out): no park with no bound.
+    e.hq.shifts.relaunch = async () => { throw new Error('worktree check timed out'); };
+    const errs = turnErrors(e);
+    e.hq.mailbox.tell({ msg_id: 'move-fails', from: 'yoav', to: 'rotem', priority: 'next', body: 'בוקר' });
+    await until(() => sentTo(e, 'move-fails') === 1, 'delivered on the open account');
+    const last = e.launcher.launches.at(-1)!;
+    assert.equal(last.account, 'hive-owner', 'up again on the open account');
+    assert.equal(last.resume, true, 'same session');
+    assert.equal(e.hq.shifts.current('rotem')!.account, 'hive-owner');
+    assert.ok(e.hq.store.db.prepare(`SELECT 1 FROM events WHERE type = 'account.switch_failed'`).get(), 'the failed move is in the log');
+    await pastWindows(e);
+    assert.equal(sentTo(e, 'move-fails'), 1, 'once');
+    assert.equal(turnErrors(e), errs, 'no turn.error');
+    assert.equal(failures(e), 0, 'no failure item');
+  } finally { await e.cleanup(); }
+});
+
+test('every account blocked: a stale message parks with no resurrection and no stop of the running shift', async () => {
+  const e = await env();
+  try {
+    const s = await shift(e, 'rotem', 'local');
+    blockAll(e);
+    e.hq.mailbox.tell({ msg_id: 'stale', from: 'yoav', to: 'rotem', priority: 'next', body: 'בוקר' });
+    await quiet(e);
+    // As if its last try ran into something else (a host that did not answer): stale, not parked.
+    e.hq.store.db.prepare(`UPDATE messages SET error = 'host busy', last_attempt_at = ? WHERE id = 'stale'`).run(e.clock.now() - 5 * MIN);
+    await e.hq.mailbox.sweep();
+    await quiet(e);
+    const m = e.hq.store.db.prepare(`SELECT state, resurrected, error FROM messages WHERE id = 'stale'`).get() as { state: string; resurrected: number; error: string };
+    assert.equal(m.state, 'queued');
+    assert.equal(m.resurrected, 0, 'no resurrection spent');
+    assert.match(m.error, /^חונה על מכסה/);
+    assert.equal(e.hq.shifts.get(s.id)!.state, 'live', 'the running shift is not stopped for a start that can only fail');
+    assert.equal(e.hq.store.db.prepare(`SELECT COUNT(*) FROM events WHERE type = 'message.retry'`).pluck().get(), 0);
+    assert.equal(sentTo(e, 'stale'), 0);
+  } finally { await e.cleanup(); }
+});
+
+test('a parked message is not replayed while delivery is paused', async () => {
+  const e = await env();
+  try {
+    blockAll(e);
+    e.hq.mailbox.tell({ msg_id: 'paused', from: 'yoav', to: 'rotem', priority: 'next', body: 'בוקר' });
+    await quiet(e);
+    assert.match(e.hq.mailbox.get('paused')!.error ?? '', /^חונה על מכסה/);
+    const launched = e.launcher.launches.length;
+    e.hq.mailbox.deliveryPaused = true;
+    reopen(e, 'hive-owner');
+    e.acct.watchFull();
+    await quiet(e);
+    assert.equal(e.launcher.launches.length, launched, 'nothing starts during a mode switch');
+    assert.match(e.hq.mailbox.get('paused')!.error ?? '', /^חונה על מכסה/, 'still parked, not a wake failure');
+    e.hq.mailbox.deliveryPaused = false;
+    e.acct.watchFull();
+    await until(() => sentTo(e, 'paused') === 1, 'goes once delivery is back');
+  } finally { await e.cleanup(); }
+});
