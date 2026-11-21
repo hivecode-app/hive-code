@@ -238,6 +238,8 @@ export class Mailbox {
   briefStale: ((m: MessageRow) => Promise<boolean>) | null = null;
   /** #224: a task worker between failed starts: its next start brings it up, so nothing here wakes it. */
   startPending: ((identity: string) => boolean) | null = null;
+  /** A live shift on an account that ran out (accounts.ts leaveBlocked): true = it is moving to an open one. */
+  leaveBlocked: ((row: ShiftRow) => Promise<boolean>) | null = null;
 
   /** The owner's and the manager's names in texts, from org.yaml (re-read when it changes). */
   get names(): CompanyNames { return loadNames(this.cfg.companyDir, this.cfg.managerId); }
@@ -483,6 +485,9 @@ export class Mailbox {
       }
       return;
     }
+    // A live shift on a blocked account would only fail this turn: it comes up on an open account (same session), and the
+    // flush on its `live` delivers this, as after a wake.
+    if (shift && !this.shifts.midTurn(shift) && await this.leaveBlocked?.(shift)) return;
     const conn = shift ? this.shifts.connection(shift.id) : undefined;
     if (shift && conn?.isLive) {
       try {

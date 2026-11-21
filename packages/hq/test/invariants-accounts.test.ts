@@ -504,3 +504,62 @@ test('the first GET /api/home after a start never reads the event log on hq\'s l
     assert.ok(hq.home.current().usage!.people.length, 'and then the card is there');
   } finally { await e.cleanup(); }
 });
+
+test('a blocked account takes no start and no resume, whatever the automation and the pin, while another is open', async () => {
+  // 21/11 (feab273d2be6): pinned to the account that ran out, the automation off, and every message woke the worker on it.
+  for (const auto of [false, true]) {
+    const e = await env();
+    try {
+      e.hq.store.setToggle('yoav/accounts', false);
+      e.hq.store.setMeta('work.settings', JSON.stringify({ parallel: e.cfg.capacity.maxSlots, autoAccounts: auto }));
+      e.acct.setPinned('owner-account');
+      const s = await shift(e, 'rotem', 'local');
+      assert.equal(s.account, 'owner-account');
+      reject(e, s, Math.floor(e.clock.now() / 1000) + 24 * 3600);
+      await until(() => e.acct.blocked(e.acct.get('owner-account')!), `auto ${auto}: blocked`);
+      await e.hq.shifts.stop(s.id, 'rest', s.started_at);
+      const launched = e.launcher.launches.length;
+      const errors = () => e.hq.store.db.prepare(`SELECT COUNT(*) FROM events WHERE type = 'turn.error'`).pluck().get() as number;
+      const before = errors();
+      e.hq.mailbox.tell({ msg_id: `wake-${auto}`, from: 'yoav', to: 'rotem', priority: 'next', body: 'בוקר' });
+      await until(() => e.hq.shifts.current('rotem')?.state === 'live', `auto ${auto}: rotem up`);
+      await quiet(e);
+      assert.equal(e.hq.shifts.current('rotem')!.account, 'hive-owner', `auto ${auto}: up on the open account`);
+      assert.deepEqual(e.launcher.launches.slice(launched).map((l) => l.account), ['hive-owner'], `auto ${auto}: no launch on the blocked one`);
+      assert.equal(errors(), before, `auto ${auto}: no turn.error`);
+      assert.equal(e.acct.pinned(), 'owner-account', 'the pin stays as he set it');
+    } finally { await e.cleanup(); }
+  }
+});
+
+test('a message for a live shift on a blocked account brings it up on an open account, same session, the automation off too', async () => {
+  for (const auto of [false, true]) {
+    const e = await env();
+    try {
+      e.hq.store.setToggle('yoav/accounts', false);
+      e.hq.store.setMeta('work.settings', JSON.stringify({ parallel: e.cfg.capacity.maxSlots, autoAccounts: auto }));
+      e.acct.setPinned('owner-account');
+      const s = await shift(e, 'rotem', 'local');
+      assert.equal(s.account, 'owner-account');
+      reject(e, s, Math.floor(e.clock.now() / 1000) + 24 * 3600);
+      await until(() => e.acct.blocked(e.acct.get('owner-account')!), `auto ${auto}: blocked`);
+      await quiet(e);
+      // The automation off: hq moves nothing on its own, the shift is still live on the account that ran out.
+      assert.equal(e.hq.shifts.get(s.id)!.state, 'live', `auto ${auto}: not moved by the rejection`);
+      assert.equal(e.hq.shifts.get(s.id)!.account, 'owner-account');
+      const launched = e.launcher.launches.length;
+      const errors = () => e.hq.store.db.prepare(`SELECT COUNT(*) FROM events WHERE type = 'turn.error'`).pluck().get() as number;
+      const before = errors();
+      e.hq.mailbox.tell({ msg_id: `live-${auto}`, from: 'yoav', to: 'rotem', priority: 'next', body: 'בוקר' });
+      await until(() => e.hq.shifts.current('rotem')?.account === 'hive-owner' && e.hq.shifts.current('rotem')?.state === 'live', `auto ${auto}: on hive-owner`);
+      await until(() => ['delivered', 'handled', 'seen'].includes(e.hq.mailbox.get(`live-${auto}`)?.state ?? ''), `auto ${auto}: delivered`);
+      const sent = e.hq.store.db.prepare('SELECT shift_id FROM messages WHERE id = ?').pluck().get(`live-${auto}`);
+      assert.equal(sent, e.hq.shifts.current('rotem')!.id, `auto ${auto}: delivered to the shift on the open account`);
+      const after = e.launcher.launches.slice(launched);
+      assert.deepEqual(after.map((l) => l.account), ['hive-owner'], `auto ${auto}: no launch on the blocked one`);
+      assert.equal(after[0]!.resume, true, 'same session');
+      assert.equal(errors(), before, `auto ${auto}: no turn.error`);
+      assert.equal(e.acct.pinned(), 'owner-account', 'the pin stays as he set it');
+    } finally { await e.cleanup(); }
+  }
+});

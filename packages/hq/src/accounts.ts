@@ -124,6 +124,7 @@ export class AccountManager {
       }),
     };
     shifts.chooseAccount = (_identity, want) => this.choose(want);
+    mailbox.leaveBlocked = (row) => this.leaveBlocked(row);
     shifts.on('tokenDrift', (_row, e) => this.drift(e.account, e.message));
     // Replayed frames (reattach after an hq restart) are history, not a reason to switch now.
     shifts.on('frame', (row: ShiftRow, f: LoggedFrame, live?: boolean) => this.onFrame(row, f, live !== false));
@@ -228,11 +229,18 @@ export class AccountManager {
   /** Every account the company can run on is full: nothing starts until one resets. */
   allFull(): boolean { const c = this.capacity(); return c.length > 0 && c.every((r) => this.full(r)); }
 
+  /**
+   * The account a run goes to. Never a blocked one while another is open (invariant 16), whatever the automation, the
+   * pin or `want`: the automation off means a live shift is not moved, not that a run goes where it can only fail (21/11).
+   */
   pick(want?: string): AccountRow | null {
     const all = this.capacity();
-    if (want) { const w = all.find((r) => r.name === want); if (w) return w; }
-    if (!autoAccounts(this.store)) return all.find(r => r.name === this.pinned()) ?? all.find(r => r.name === this.primary) ?? all[0] ?? null;
     const open = all.filter((r) => !this.blocked(r));
+    if (want) { const w = open.find((r) => r.name === want); if (w) return w; }
+    if (!autoAccounts(this.store)) {
+      return open.find((r) => r.name === this.pinned()) ?? open.find((r) => r.name === this.primary) ?? open[0]
+        ?? all.find((r) => r.name === this.pinned()) ?? all.find((r) => r.name === this.primary) ?? all[0] ?? null;
+    }
     const pin = open.find((r) => r.name === this.pinned());
     if (pin) return pin;
     if (!open.length) return [...all].sort((a, b) => (a.blocked_until ?? 0) - (b.blocked_until ?? 0))[0] ?? null;
@@ -365,6 +373,25 @@ export class AccountManager {
     if (!next || next.name === from?.name || this.blocked(next)) return null;
     await this.move(row, next.name, `המכסה של החשבון ${from?.label ?? row.account} נגמרה.`);
     return next.name;
+  }
+
+  /**
+   * A message for a live shift, not in a turn, on a blocked account (invariant 16): it cannot take that turn there, so the
+   * shift comes up on an open account, same session, whatever the automation says (that one decides only the moves hq
+   * starts on its own: switchAway, rebalance, follow). true = it moved, or is moving: the message waits for the new shift's `live`.
+   */
+  async leaveBlocked(row: ShiftRow): Promise<boolean> {
+    if (this.cfg.codexLean || row.account === 'codex' || row.kind === 'foreign' || row.state !== 'live') return false;
+    const from = this.get(row.account ?? this.primary);
+    if (!from || !this.blocked(from)) return false;
+    if (this.moving.has(row.identity)) return true;
+    const next = this.pick();
+    if (!next || this.blocked(next) || next.name === from.name) return false;
+    try { if (await this.move(row, next.name, `המכסה של החשבון ${from.label} נגמרה.`)) return true; }
+    // Stopped and not up again: move queued a wake for it, which brings this message too. Still up: delivered as before.
+    catch { return !this.shifts.current(row.identity); }
+    // Nothing moved (the shift changed under it, or another move holds it): delivered as before, never left with no wake.
+    return this.moving.has(row.identity);
   }
 
   /** Stop at the turn boundary and --resume the same session id on `to` (B.7 "החלפה באמצע"). */
