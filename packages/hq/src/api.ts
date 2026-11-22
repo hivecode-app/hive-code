@@ -566,6 +566,13 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     if (!hq.accounts.get(decodeURIComponent(params[0]!))) throw new HttpError(404, 'no such account');
     return { account: await hq.accounts.verify(decodeURIComponent(params[0]!)) };
   });
+  // Task 2470: a `claude` outside a shift (a systemd unit, a script by hand) runs on an account as a shift does
+  // (packages/adapter/bin/claude), never on ~/.claude. The token's path only, never the token.
+  route('POST', '/api/accounts/choose', () => {
+    const c = hq.accounts.choose();
+    if (!c?.tokenFile) throw new HttpError(503, 'no account with a token to run on');
+    return { name: c.name, token_file: c.tokenFile };
+  });
   route('POST', '/api/accounts/refresh', async () => { await hq.accounts.refresh(); return hq.accounts.view(); });
   // #398: the token an account's shifts run on, on every machine (`company account-token`). Never echoed back.
   route('PUT', '/api/accounts/:name/token', async ({ params, body }) => {

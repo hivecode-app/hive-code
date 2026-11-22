@@ -276,6 +276,11 @@ deploy_hq() {
     rm -f "$UNITS/actions-runner-company.service"
     say "היחידה actions-runner-company הוסרה (company-ci רץ ב-ci-host)"
   fi
+  # `company-claude` (task 2470): claude on the account hq chooses, for a unit or a script outside a shift. A link to
+  # this checkout, like the units.
+  mkdir -p "$HOME/.local/bin"
+  [[ "$(readlink "$HOME/.local/bin/company-claude" || true)" == "$repo/packages/adapter/bin/claude" ]] \
+    || { ln -sfn "$repo/packages/adapter/bin/claude" "$HOME/.local/bin/company-claude"; say "company-claude מקושר ל-repo"; }
   systemctl --user daemon-reload
   # daemon-reload gives the shifts already running their MemoryHigh; Nice and OOMScoreAdjust are set per process when a
   # shift starts, so the ones running before task 1505 still had 0 and 200 on 08/11 (yoav-7, lumo-t1503-1). Now they too.

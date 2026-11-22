@@ -8,6 +8,7 @@
 // line queued meanwhile ends the turn right after the tool (before the next step), and an interrupt cuts it.
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -81,6 +82,14 @@ function runNext() {
       if (queue[0]?.priority === 'now') return endTurn(m, '');
       m.timer = after(turnMs, () => endTurn(m, text));
     });
+    return;
+  }
+  // `BASH <command>`: the Bash tool, as on 2.1.303 (checked on ci-host, 22/11): the command gets the CLI's environment
+  // without CLAUDE_CODE_*, the PATH as it is. The turn's text is its output (task 2470).
+  if (content.startsWith('BASH ')) {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('CLAUDE_CODE_')));
+    const r = spawnSync('/bin/sh', ['-c', content.slice(5)], { env, encoding: 'utf8', timeout: 30_000 });
+    m.timer = after(turnMs, () => endTurn(m, `EXIT:${r.status}\n${r.stdout}${r.stderr}`));
     return;
   }
   // `THINK <ms>`: the model thinks for ms with no tool. As seen on rotem 21/10 (2.1.303), a `now` line meanwhile

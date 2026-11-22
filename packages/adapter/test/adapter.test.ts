@@ -59,6 +59,16 @@ test('buildEnv strips parent session identity and sets COMPANY_*', () => {
   assert.equal(env.DISABLE_AUTOUPDATER, '1');
 });
 
+test('buildEnv: the shift\'s Bash gets its account\'s token file and bin/claude first on the PATH (task 2470)', async () => {
+  const { SHIFT_CLAUDE_DIR } = await import('../src/spec.ts');
+  const spec = { identity: 'a', shift: 'a-1', sessionId: 'S', resume: false, cwd: '/', settingsFile: '', stateRoot: '/st', oauthToken: 'tok' };
+  const env = buildEnv({ ...spec, oauthTokenFile: '/st/accounts/x/oauth-token' }, { PATH: `/bin:${SHIFT_CLAUDE_DIR}:/usr/bin` });
+  assert.equal(env.COMPANY_OAUTH_TOKEN_FILE, '/st/accounts/x/oauth-token');
+  assert.equal(env.PATH, `${SHIFT_CLAUDE_DIR}:/bin:/usr/bin`, 'first, once');
+  // No token file of its own: a parent's never rides along.
+  assert.equal(buildEnv(spec, { COMPANY_OAUTH_TOKEN_FILE: '/other' }).COMPANY_OAUTH_TOKEN_FILE, undefined);
+});
+
 test('normalize: wire shapes observed on 2.1.303', () => {
   assert.deepEqual(normalize({ type: 'user', message: { role: 'user', content: 'hi' }, uuid: 'u1', isReplay: true }).events,
     [{ kind: 'user_echo', uuid: 'u1', text: 'hi' }]);
@@ -211,4 +221,29 @@ test('buildEnv: the CLI compacts on its own near AUTO_COMPACT_WINDOW, not near a
   const base = { identity: 'eli', shift: 'eli-1', sessionId: 's', cwd: '/tmp', stateRoot: '/tmp' } as Parameters<typeof buildEnv>[0];
   assert.equal(buildEnv(base, { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '900000' }).CLAUDE_CODE_AUTO_COMPACT_WINDOW, String(AUTO_COMPACT_WINDOW));
   assert.equal(buildEnv({ ...base, env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '400000' } }, {}).CLAUDE_CODE_AUTO_COMPACT_WINDOW, '400000');
+});
+
+test('accountTokenIfAny (canary): the account\'s token, else nothing with why, never a throw (task 2470)', async () => {
+  const { accountTokenIfAny } = await import('../bin/account-token-file.mjs');
+  const { createServer } = await import('node:http');
+  const { mkdtempSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'canary-login-'));
+  writeFileSync(join(dir, 'tok'), 'sk-ant-oat01-x\n');
+  assert.deepEqual(await accountTokenIfAny({ COMPANY_OAUTH_TOKEN_FILE: join(dir, 'tok') }), { token: 'sk-ant-oat01-x', why: null });
+  // A new install: no hq yet.
+  const none = await accountTokenIfAny({ COMPANY_STATE_DIR: join(dir, 'nothing') });
+  assert.equal(none.token, undefined);
+  assert.match(none.why!, /no hq/);
+  // `company update` against an hq from before /api/accounts/choose: 404.
+  const old = createServer((_q, r) => { r.statusCode = 404; r.end('{"error":"not found"}'); });
+  await new Promise<void>((res) => old.listen(0, '127.0.0.1', res));
+  try {
+    writeFileSync(join(dir, 'hq.config.json'), JSON.stringify({ port: (old.address() as { port: number }).port }));
+    writeFileSync(join(dir, 'api-token'), 'k');
+    const r = await accountTokenIfAny({ COMPANY_STATE_DIR: dir });
+    assert.equal(r.token, undefined);
+    assert.match(r.why!, /hq chose no account: not found/);
+  } finally { old.close(); }
 });

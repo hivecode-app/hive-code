@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import type { IdentityId, ShiftId } from '@company/shared';
 
 export interface ShiftSpec {
@@ -21,6 +21,9 @@ export interface ShiftSpec {
   settingsFile: string;
   /** Account token (B.7); absent = the CLI's own login. */
   oauthToken?: string;
+  /** The file it came from (shift-host --oauth-token-file): COMPANY_OAUTH_TOKEN_FILE, for a `claude` the shift runs
+   *  itself (bin/claude, task 2470). */
+  oauthTokenFile?: string;
   /** Managed config dir of a second account (B.7, issue #25); absent = the CLI's own ~/.claude login. */
   configDir?: string;
   /** Extra env for the child (COMPANY_* is filled in by the adapter). */
@@ -116,12 +119,18 @@ export function buildArgs(spec: ShiftSpec): string[] {
 /** Tokens: the CLI compacts on its own as the context nears this (CLAUDE_CODE_AUTO_COMPACT_WINDOW, 100k-1M). */
 export const AUTO_COMPACT_WINDOW = 300_000;
 
+/** bin/claude: first on a shift's PATH, it runs a `claude` from the shift's Bash on the shift's account (task 2470). */
+export const SHIFT_CLAUDE_DIR = join(import.meta.dirname, '..', 'bin');
+
 export function buildEnv(spec: ShiftSpec, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
   // Never let a parent session's identity leak into a worker.
   for (const k of Object.keys(env)) {
-    if (k.startsWith('CLAUDE_CODE_') || k === 'CLAUDECODE' || k === 'CLAUDE_CONFIG_DIR') delete env[k];
+    if (k.startsWith('CLAUDE_CODE_') || k === 'CLAUDECODE' || k === 'CLAUDE_CONFIG_DIR' || k === 'COMPANY_OAUTH_TOKEN_FILE') delete env[k];
   }
+  // The CLI drops CLAUDE_CODE_* from its Bash, so a `claude -p` there fell to ~/.claude, an empty login on hq-host and
+  // ci-host (22/11). COMPANY_* reaches it: the path of the account's token, read by bin/claude, first on the PATH.
+  env.PATH = [SHIFT_CLAUDE_DIR, ...(env.PATH ?? '').split(delimiter).filter((d) => d && d !== SHIFT_CLAUDE_DIR)].join(delimiter);
   Object.assign(env, {
     DISABLE_AUTOUPDATER: '1',
     // The CLI's own compaction: on a 1M-context model it would wait for ~1M, so a turn that never pauses (a task worker
@@ -134,6 +143,7 @@ export function buildEnv(spec: ShiftSpec, base: NodeJS.ProcessEnv = process.env)
     COMPANY_STATE_DIR: spec.stateRoot,
   }, spec.env ?? {});
   if (spec.oauthToken) env.CLAUDE_CODE_OAUTH_TOKEN = spec.oauthToken;
+  if (spec.oauthTokenFile) env.COMPANY_OAUTH_TOKEN_FILE = spec.oauthTokenFile;
   if (spec.configDir) env.CLAUDE_CONFIG_DIR = spec.configDir;
   return env;
 }

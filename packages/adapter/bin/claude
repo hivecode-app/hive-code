@@ -1,0 +1,36 @@
+#!/bin/sh
+# `claude` on an account of the company (B.7, task 2470), never on ~/.claude (dir-0016: that login is not touched, and
+# it is empty on hq-host since 9/11 and on ci-host since 18/10).
+#  - In a shift: buildEnv (spec.ts) puts this directory first on the shift's PATH. The CLI drops CLAUDE_CODE_* from its
+#    Bash, so a `claude -p` there, or in a script it runs, fell to ~/.claude ("OAuth session expired", 22/11). Here it
+#    runs on the token of the account hq chose for the shift (COMPANY_OAUTH_TOKEN_FILE), read at every call, so an
+#    account switch or a new token is followed at once.
+#  - Outside a shift (a systemd unit, a script by hand: `company-claude`, install.sh): hq chooses the account, as for a
+#    shift (POST /api/accounts/choose).
+# A token the caller set itself (CLAUDE_CODE_OAUTH_TOKEN, e.g. a check of a new one) is kept. No account: an error.
+set -u
+self=$(readlink -f "$0")
+here=$(cd "$(dirname "$self")" && pwd -P)
+
+fail() { echo "claude (company): $1. Not falling back to ~/.claude." >&2; exit 1; }
+
+if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
+  token=$CLAUDE_CODE_OAUTH_TOKEN
+else
+  f=${COMPANY_OAUTH_TOKEN_FILE:-}
+  if [ -z "$f" ]; then
+    f=$(node "$here/account-token-file.mjs") || fail "no account for this call"
+  fi
+  token=$(cat "$f" 2>/dev/null) || token=
+  [ -n "$token" ] || fail "cannot read the account token at $f"
+fi
+
+# The next `claude` on the PATH, without this directory. Its own PATH keeps this directory first, so a claude it runs
+# from its Bash comes back here too.
+path=$(printf '%s' "$PATH" | tr ':' '\n' | while IFS= read -r d; do
+  [ -n "$d" ] && [ "$(cd "$d" 2>/dev/null && pwd -P)" != "$here" ] && [ "$(readlink -f "$d/claude" 2>/dev/null)" != "$self" ] && printf '%s:' "$d"
+done)
+bin=$(PATH=${path%:} command -v claude 2>/dev/null || true)
+[ -n "$bin" ] || bin=${COMPANY_CLAUDE_BIN:-$HOME/.local/share/agent-company/claude/current/claude}
+[ -x "$bin" ] || { echo "claude (company): no claude CLI on the PATH and none at $bin" >&2; exit 127; }
+CLAUDE_CODE_OAUTH_TOKEN=$token exec "$bin" "$@"

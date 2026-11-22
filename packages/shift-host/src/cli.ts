@@ -115,7 +115,7 @@ const spec: ShiftSpec = {
   identity, shift, sessionId, resume: v.resume === true, cwd, stateRoot,
   model: v.model, effort: v.effort,
   appendSystemPromptFile: v['append-system-prompt-file'],
-  mcpConfigFile, settingsFile, oauthToken, configDir: v['config-dir'],
+  mcpConfigFile, settingsFile, oauthToken, oauthTokenFile: v['oauth-token-file'] ? resolve(v['oauth-token-file']) : undefined, configDir: v['config-dir'],
   claudeBin: v['claude-bin'],
   provider: v.provider === 'codex' ? 'codex' : 'claude', codexBin: v['codex-bin'], codexModel: v['codex-model'],
   ...(v['codex-mode'] === 'task' ? { codexMode: 'task' as const } : {}),

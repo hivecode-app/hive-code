@@ -3,14 +3,17 @@
 // code breaks today; its reason names the issue or the report (task 1716, accounts annex).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import type { EngineEvent, UsageReply } from '@company/shared';
+import { dirname, join } from 'node:path';
+import { LineSplitter, decodeHostFrame, encodeFrame, type EngineEvent, type HostToHq, type UsageReply } from '@company/shared';
 import { makeEnv, until, type TestEnv } from './helpers.ts';
 import { quiet } from './quiet.ts';
 import type { Profile, TokenProbe } from '../src/accounts.ts';
-import type { ShiftRow } from '../src/shifts.ts';
+import { RemoteLauncher, RemoteNode, type SshRun } from '../src/nodes.ts';
+import { hostArgs, type LaunchSpec, type ShiftRow } from '../src/shifts.ts';
 import { usage } from '../src/usage.ts';
 
 const MIN = 60_000;
@@ -24,7 +27,7 @@ const ACCOUNTS = [
 const NODE = 'n2';
 
 /** Two connected accounts, both with room, the automation on. Usage reads come from `usage`. */
-async function env() {
+async function env(o: { listen?: boolean } = {}) {
   const claudeHome = mkdtempSync(join(tmpdir(), 'claude-home-'));
   const usage = new Map<string, Partial<UsageReply>>();
   // What one tiny run on a token answers (accounts.ts probeToken), by token.
@@ -35,7 +38,8 @@ async function env() {
     login: () => { throw new Error('no login in these tests'); },
     probe: async (t: string) => probes.get(t) ?? { sevenDayResetsAt: null, error: 'Failed to authenticate: OAuth token revoked.' },
   };
-  const e = await makeEnv({ cfg: { claudeHome, accounts: ACCOUNTS }, deps: { accounts: deps } });
+  const e = await makeEnv({ cfg: { claudeHome, accounts: ACCOUNTS }, deps: { accounts: deps }, noStart: o.listen });
+  if (o.listen) await e.hq.start({ listen: true, timers: false });
   e.hq.store.setToggle('yoav/accounts', true);
   await until(() => e.hq.accounts.get('owner-account')!.health === 'ok', 'start verify');
   e.hq.store.db.prepare(`UPDATE accounts SET health = 'ok' WHERE name = 'hive-owner'`).run();
@@ -691,4 +695,170 @@ test('a parked message is not replayed while delivery is paused', async () => {
     e.acct.watchFull();
     await until(() => sentTo(e, 'paused') === 1, 'goes once delivery is back');
   } finally { await e.cleanup(); }
+});
+
+const ROOT = join(import.meta.dirname, '..', '..', '..');
+const FAKE_CLAUDE = join(ROOT, 'packages/adapter/test/fixtures/fake-claude.mjs');
+
+/** A machine as hq-host and ci-host are: HOME with an empty ~/.claude login, and a `claude` on the PATH that stands in for
+ *  the owner's CLI. It answers with the token it ran on; with none it falls to ~/.claude and fails as on 22/11. */
+function machine(): { dir: string; home: string; bin: string; env: NodeJS.ProcessEnv } {
+  const dir = mkdtempSync(join(tmpdir(), 'inv-claude-'));
+  const home = join(dir, 'home');
+  mkdirSync(join(home, '.claude'), { recursive: true });
+  writeFileSync(join(home, '.claude', '.credentials.json'), '{}');
+  const bin = join(dir, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'claude'), `#!/bin/sh
+if [ -n "\${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then echo "ran-on:$CLAUDE_CODE_OAUTH_TOKEN"; exit 0; fi
+grep -q accessToken "$HOME/.claude/.credentials.json" 2>/dev/null && { echo "ran-on:~/.claude"; exit 0; }
+echo "OAuth session expired and could not be refreshed" >&2; exit 1
+`);
+  chmodSync(join(bin, 'claude'), 0o755);
+  return { dir, home, bin, env: { HOME: home, PATH: `${bin}:/usr/local/bin:/usr/bin:/bin:${dirname(process.execPath)}` } };
+}
+
+/**
+ * The real shift-host (shift-host cli.ts) from the flags hq wrote for a shift, on the stand-in CLI, whose Bash drops
+ * CLAUDE_CODE_* as the real one does, on a machine(). Returns what `cmd` printed in the shift's Bash.
+ */
+async function bashInShift(args: Record<string, unknown>, cmd: string): Promise<string> {
+  const { dir, env } = machine();
+  chmodSync(FAKE_CLAUDE, 0o755);
+  const argsFile = join(dir, 'host-args.json');
+  // Its own state dir and cwd: the fake launcher of this hq listens on the shift's socket path.
+  writeFileSync(argsFile, JSON.stringify({ ...args, 'state-dir': join(dir, 'state'), cwd: dir }));
+  const host = spawn(process.execPath, [join(ROOT, 'packages/shift-host/src/cli.ts'), '--args-file', argsFile,
+    '--claude-bin', FAKE_CLAUDE, '--settings', join(dir, 'settings.json'), '--mcp-config', join(dir, 'mcp.json')],
+  { env, stdio: ['ignore', 'ignore', 'pipe'] });
+  let err = '';
+  host.stderr.on('data', (d) => { err += String(d); });
+  try {
+    const sock = join(dir, 'state', 'shifts', `${String(args.shift)}.sock`);
+    await until(() => err.includes(' socket '), `shift-host up (${err})`);
+    const c = createConnection(sock);
+    const frames: HostToHq[] = [];
+    const sp = new LineSplitter((l) => { const f = decodeHostFrame(l); if (f) frames.push(f); });
+    c.on('data', (d) => sp.push(d));
+    c.write(encodeFrame({ t: 'hello', v: 1, client: 'inv', logId: null, since: 0 }));
+    await until(() => frames.some((f) => f.t === 'live'), 'live');
+    c.write(encodeFrame({ t: 'send', id: 'c1', msgId: 'm-bash', text: `BASH ${cmd}`, priority: 'next' }));
+    let text = '';
+    await until(() => {
+      const r = frames.find((f) => f.t === 'event' && f.ev.kind === 'result') as Extract<HostToHq, { t: 'event' }> | undefined;
+      if (r) text = String((r.ev as { text?: string }).text ?? '');
+      return !!r;
+    }, 'the Bash turn ends');
+    c.end();
+    return text;
+  } finally { host.kill('SIGTERM'); }
+}
+
+test('a claude a shift runs from its Bash, on any machine, runs on the shift\'s account token, never on ~/.claude', async () => {
+  const e = await env();
+  try {
+    e.probes.set('sk-ant-oat01-owner-a', { sevenDayResetsAt: e.clock.now() + 2 * 24 * 3600_000, error: null });
+    await e.acct.setToken('owner-account', 'sk-ant-oat01-owner-a');
+    e.hq.store.db.prepare(`UPDATE accounts SET health = 'needs_token', token_path = NULL, token_sha = NULL WHERE name = 'hive-owner'`).run();
+    const tokenOf = (s: LaunchSpec) => readFileSync(s.oauthTokenFile!, 'utf8').trim();
+
+    // Here: the flags hq's launcher passes (TemplateLauncher writes hostArgs).
+    const local = await shift(e, 'rotem', 'local');
+    const here = e.launcher.launches.findLast((l) => l.shiftId === local.id)!;
+    assert.equal(here.account, 'owner-account');
+    const args = hostArgs(here, e.hq.cfg.stateDir);
+    assert.match(await bashInShift(args, 'claude -p hi'), new RegExp(`EXIT:0\\nran-on:${tokenOf(here)}`));
+    // A script the shift runs, in a shell of its own, the same.
+    assert.match(await bashInShift(args, `sh -c 'claude -p hi'`), new RegExp(`EXIT:0\\nran-on:${tokenOf(here)}`));
+    // The account's token changes (a new one in, setToken): the next call runs on it, with no new shift.
+    e.probes.set('sk-ant-oat01-owner-b', { sevenDayResetsAt: e.clock.now() + 2 * 24 * 3600_000, error: null });
+    await e.acct.setToken('owner-account', 'sk-ant-oat01-owner-b');
+    assert.match(await bashInShift(args, 'claude -p hi'), /EXIT:0\nran-on:sk-ant-oat01-owner-b/);
+    // A shift with no account token (Codex) asks hq (the next test); with no hq on the machine, as ci-host: an error, not ~/.claude.
+    const none = await bashInShift({ ...args, 'oauth-token-file': undefined }, 'claude -p hi');
+    assert.doesNotMatch(none, /ran-on/);
+    assert.match(none, /COMPANY_OAUTH_TOKEN_FILE/);
+
+    // On a node: the flags RemoteLauncher writes there, with the account's token file there.
+    const there = mkdtempSync(join(tmpdir(), 'inv-node-'));
+    const run: SshRun = (sshArgs, input) => new Promise((res, rej) => {
+      const cmd = sshArgs.at(-1)!;
+      if (cmd.includes('systemctl') || sshArgs.includes('-O')) return res('');
+      const p = spawn('bash', ['-c', cmd], { stdio: ['pipe', 'pipe', 'pipe'] });
+      let out = '';
+      p.stdout.on('data', (d) => { out += String(d); });
+      p.on('close', (code) => (code === 0 ? res(out) : rej(new Error(`exit ${code}`))));
+      p.stdin.end(input ?? '');
+    });
+    const node = new RemoteNode({ name: NODE, ssh: 'n2.test', projects: [], maxSlots: 1, maxLoad: 1, identityFile: null }, there, run);
+    node.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    try {
+      const remote = await shift(e, 'eli', NODE);
+      const spec = e.launcher.launches.findLast((l) => l.shiftId === remote.id)!;
+      await new RemoteLauncher(node, there).launch(spec);
+      const written = JSON.parse(readFileSync(join(there, 'shifts', spec.shiftId, 'host-args.json'), 'utf8')) as Record<string, unknown>;
+      assert.equal(written['oauth-token-file'], join(there, 'accounts', 'owner-account', 'oauth-token'));
+      assert.match(await bashInShift(written, 'claude -p hi'), /EXIT:0\nran-on:sk-ant-oat01-owner-b/);
+    } finally { node.close(); }
+  } finally { await e.cleanup(); }
+});
+
+test('a claude outside a shift runs on the account hq chooses, never on ~/.claude', async () => {
+  const e = await env({ listen: true });
+  try {
+    e.probes.set('sk-ant-oat01-owner-c', { sevenDayResetsAt: e.clock.now() + 2 * 24 * 3600_000, error: null });
+    await e.acct.setToken('owner-account', 'sk-ant-oat01-owner-c');
+    e.hq.store.db.prepare(`UPDATE accounts SET health = 'needs_token', token_path = NULL, token_sha = NULL WHERE name = 'hive-owner'`).run();
+    const m = machine();
+    // hq's state dir as a unit outside a shift reads it: its port and its api-token.
+    const st = join(m.dir, 'state');
+    mkdirSync(st);
+    writeFileSync(join(st, 'hq.config.json'), JSON.stringify({ port: e.hq.port }));
+    copyFileSync(join(e.cfg.stateDir, 'api-token'), join(st, 'api-token'));
+    // `company-claude` (install.sh): a link to bin/claude.
+    const link = join(m.dir, 'company-claude');
+    symlinkSync(join(ROOT, 'packages/adapter/bin/claude'), link);
+    // Not spawnSync: hq answers on this process's loop.
+    const run = (envOver: NodeJS.ProcessEnv) => new Promise<{ status: number | null; stdout: string; stderr: string }>((res) => {
+      const p = spawn(link, ['-p', 'hi'], { env: { ...m.env, ...envOver }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = '', stderr = '';
+      p.stdout.on('data', (d) => { stdout += String(d); });
+      p.stderr.on('data', (d) => { stderr += String(d); });
+      p.on('close', (status) => res({ status, stdout, stderr }));
+    });
+    const ok = await run({ COMPANY_STATE_DIR: st });
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.equal(ok.stdout.trim(), 'ran-on:sk-ant-oat01-owner-c');
+    // No hq on the machine (ci-host): an error, not ~/.claude.
+    const none = await run({ COMPANY_STATE_DIR: join(m.dir, 'nothing') });
+    assert.notEqual(none.status, 0);
+    assert.doesNotMatch(none.stdout, /ran-on/);
+    // No account with a token: hq says so, and nothing runs.
+    e.hq.store.db.prepare(`UPDATE accounts SET health = 'needs_token', token_path = NULL, token_sha = NULL`).run();
+    const empty = await run({ COMPANY_STATE_DIR: st });
+    assert.notEqual(empty.status, 0);
+    assert.match(empty.stderr, /hq chose no account/);
+  } finally { await e.cleanup(); }
+});
+
+test('nothing in the engine runs the claude CLI by name, so every run is on an account (bin/claude, or a token passed)', () => {
+  // A new caller here goes through bin/claude, or passes the account's token itself (accounts.ts, engine.ts usage): a
+  // `claude -p` by name from a unit or a script outside a shift would sign in with ~/.claude. In a shift, bin/claude is
+  // first on the PATH, so a caller in any repo is caught at run time. Read line by line, comments left out. Not caught:
+  // the name in a variable first (`const bin = 'claude'; spawn(bin)`, onboarding.ts reads ~/.claude's status that way).
+  const allowed: Record<string, string> = {
+    // The instructions to a Codex task worker: its `claude -p` runs in its shift, through bin/claude on its PATH.
+    'packages/adapter/src/codex-process.ts': 'a Codex shift',
+  };
+  const files = execFileSync('git', ['ls-files', ':(glob)packages/*/src/**', 'scripts', 'deploy', 'packages/shift-host/systemd'], { cwd: ROOT, encoding: 'utf8' })
+    .split('\n').filter((f) => f && !/\.(md|arb|json)$|\.test\.[mc]?[jt]s$/.test(f) && !(f in allowed));
+  assert.ok(files.some((f) => f.startsWith('packages/hq/src/')), 'the engine\'s code is read');
+  const byName = [
+    /\b(spawn|spawnSync|execFile|execFileSync|exec|execSync)\(\s*['"`]claude['"`]/,
+    /(^|[\s;&|(`'"=/])claude\b[^\n]*\s(-p|--print)\b/,
+  ];
+  const hits = files.flatMap((f) => readFileSync(join(ROOT, f), 'utf8').split('\n')
+    .map((line, i) => ({ line, at: `${f}:${i + 1}` }))
+    .filter(({ line }) => !/^\s*(\/\/|\/\*|\*|#)/.test(line) && byName.some((r) => r.test(line))).map(({ at }) => at));
+  assert.deepEqual(hits, [], 'runs claude by name, outside an account');
 });

@@ -14,6 +14,7 @@ import { randomUUID } from 'node:crypto';
 import {
   ClaudeProcess, buildSettings, injectForeign, readTranscript, readLiveSession, resolveClaudeBin, PINNED_VERSION,
 } from '../packages/adapter/src/index.ts';
+import { accountTokenIfAny } from '../packages/adapter/bin/account-token-file.mjs';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const { values: opt } = parseArgs({ options: {
@@ -77,8 +78,12 @@ const onEvent = (ev) => {
 };
 const next = (pred, ms, what) => withTimeout(new Promise((res) => waiters.push({ pred, res })), ms, what);
 
+// On an account of the company, as a shift (task 2470): the adapter drops the caller's CLAUDE_CODE_*. No account yet
+// (a new install, an older hq during `company update`): the CLI's own login, as before.
+const { token: oauthToken, why } = await accountTokenIfAny();
+if (why) console.error(`canary: ${why}; running on the CLI's own login`);
 const p = new ClaudeProcess({
-  identity: 'canary', shift, sessionId, resume: false, cwd, settingsFile, stateRoot, claudeBin: bin, model: opt.model,
+  identity: 'canary', shift, sessionId, resume: false, cwd, settingsFile, stateRoot, claudeBin: bin, model: opt.model, oauthToken,
 }, {
   onEvent,
   onLifecycle: (l) => { const a = lifecycle.get(l.commandUuid) ?? []; a.push(l.state); lifecycle.set(l.commandUuid, a); },
@@ -164,7 +169,7 @@ try {
   const out = await new Promise((res) => {
     execFile(bin, ['-p', '--session-id', sessionId, '--setting-sources', 'project,local', '--strict-mcp-config',
       '--model', opt.model, '--output-format', 'json', '--', 'Reply OK'],
-    { cwd, timeout: 60_000, env: { ...process.env, DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_SESSION_ID: '' } },
+    { cwd, timeout: 60_000, env: { ...process.env, DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_SESSION_ID: '', ...(oauthToken ? { CLAUDE_CODE_OAUTH_TOKEN: oauthToken } : {}) } },
     (err, stdout, stderr) => res({ code: err?.code ?? 0, stdout, stderr }));
   });
   const inUse = /already in use/i.test(out.stderr + out.stdout);
