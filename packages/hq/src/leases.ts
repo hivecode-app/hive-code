@@ -15,7 +15,7 @@ import { getIdentity } from './org.ts';
 import { readCharter } from './workspace.ts';
 import { classesFor, scopeProps, type HeavyClass } from './heavy.ts';
 import { LOCAL } from './nodes.ts';
-import { totalmem } from 'node:os';
+import { hostname, totalmem } from 'node:os';
 import { memPressure } from './scheduler.ts';
 import { CpuMeter, readCpuTimes, type MemInfo } from './proc.ts';
 
@@ -27,6 +27,7 @@ const RAMP_MS = 2 * 60_000;
  * lost it: the engine's own script, at the same path on every machine (nodes.ts: the node mirrors this one's paths).
  */
 const RUN_FALLBACK = 'אם `company-run` לא נמצא: `~/projects/agent-company/scripts/company-run`.';
+const RUN_PATH = '~/projects/agent-company/scripts/company-run';
 
 export const DEFAULT_WAIT_S = 90;
 export const MAX_WAIT_S = 100;
@@ -176,6 +177,25 @@ export class Leases {
   }
 
   private machines(): string[] { return [LOCAL, ...this.hq.nodes.list.map((n) => n.def.name)]; }
+
+  /** This server's own name (`hq-host`) is `local`: a worker on a node knows it by the name it ssh-es to (task 2477). */
+  host = hostname();
+  private machineOf(name: string | undefined): string | undefined {
+    return name && name !== LOCAL && name === this.host && !this.machines().includes(name) ? LOCAL : name;
+  }
+
+  /**
+   * The line to run under the lease. A worker on a node that holds a lease here runs it over ssh, and then the scope is
+   * made here: without company-run on this side the build's daemons stay in the ssh session's scope, which no project
+   * owns, after the build ended (task 2477: a Gradle and a Kotlin daemon held 2.4GB for an hour). A non-interactive ssh
+   * reads no profile, so the path is the full one.
+   */
+  private runOf(r: LeaseRow): string {
+    const run = `company-run --lease ${leaseName(r.id)} -- <הפקודה>`;
+    if (r.machine !== LOCAL || !r.shift) return run;
+    const at = (this.db.prepare('SELECT machine FROM shifts WHERE id = ?').get(r.shift) as { machine: string | null } | undefined)?.machine ?? LOCAL;
+    return at === LOCAL ? run : `ssh ${this.host} '${RUN_PATH} --lease ${leaseName(r.id)} -- <הפקודה>'`;
+  }
 
   /** The memory the leases of a machine may hold together; null = the machine is not known or does not answer. */
   budgetMb(machine: string): number | null {
@@ -331,7 +351,7 @@ export class Leases {
   private grantedFromQueue(r: LeaseRow): void {
     this.hq.mailbox.tell({
       msg_id: `lease-${r.id}-granted`, from: 'hq', to: r.identity, kind: 'system', priority: 'next',
-      body: `יש מקום ל-${r.class} ב-${r.machine}: ${leaseName(r.id)} ניתנה לך מהתור. מריצים דרך \`company-run --lease ${leaseName(r.id)} -- <הפקודה>\`; ` +
+      body: `יש מקום ל-${r.class} ב-${r.machine}: ${leaseName(r.id)} ניתנה לך מהתור. מריצים דרך \`${this.runOf(r)}\`; ` +
         `אם אף פקודה לא רצה תחתיה תוך ${UNCLAIMED_MS / 60_000} דקות היא חוזרת, כדי שמי שמחכה אחריך יקבל מקום. ${RUN_FALLBACK}`,
     });
   }
@@ -362,7 +382,7 @@ export class Leases {
     } else {
       const name = asS(b.class);
       if (!name) throw new LeaseError(400, 'reserve: pass class, or lease to go on with one');
-      const machine = asS(b.machine) ?? who.machine;
+      const machine = this.machineOf(asS(b.machine)) ?? who.machine;
       // A retry (the reply was lost) is the same lease: one that waits, or was granted and nobody ran under yet.
       const open = this.db.prepare(`SELECT * FROM leases WHERE shift = ? AND class = ? AND machine = ? AND (state = 'queued' OR (state = 'granted' AND attached_at IS NULL)) ORDER BY id LIMIT 1`)
         .get(shift, name, machine) as LeaseRow | undefined;
@@ -437,8 +457,8 @@ export class Leases {
     if (r.state === 'granted') {
       const left = Math.max(0, r.timeout_ms - (this.now() - (r.granted_at ?? this.now())));
       return {
-        status: 'granted', lease, machine: r.machine, run: `company-run --lease ${lease} -- <הפקודה>`,
-        message: `יש מקום ב-${r.machine}: ${lease} (${r.class}, עד ${r.mem_mb}MB זיכרון ו-${r.cpu} ליבות, ${mins(left)} דקות). מריצים דרך \`company-run --lease ${lease} -- <הפקודה>\`; ההזמנה משתחררת לבד כשהפקודה נגמרת, וגם אפשר \`release\`. ${RUN_FALLBACK}`,
+        status: 'granted', lease, machine: r.machine, run: this.runOf(r),
+        message: `יש מקום ב-${r.machine}: ${lease} (${r.class}, עד ${r.mem_mb}MB זיכרון ו-${r.cpu} ליבות, ${mins(left)} דקות). מריצים דרך \`${this.runOf(r)}\`; ההזמנה משתחררת לבד כשהפקודה נגמרת, וגם אפשר \`release\`. ${RUN_FALLBACK}`,
       };
     }
     const queue = this.queue(r.machine);

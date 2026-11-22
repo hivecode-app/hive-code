@@ -45,6 +45,25 @@ test('company-run, focused tests and other commands pass', () => {
   assert.equal(what('cargo fmt'), null);
 });
 
+// Task 2477: a worker on ci-host built the APK on hq-host over ssh, word for word, and its daemons stayed there.
+test('flutter build, and a heavy command run over ssh, are found with the machine they run on', () => {
+  const cmd = `ssh hq-host 'cd ~/projects/small-apps/.worktrees/t2468-apk && ~/flutter/bin/flutter pub get >/dev/null 2>&1; cd apps/puzzle_he && nice -n 10 timeout 1500 ~/flutter/bin/flutter build apk --release 2>&1 | tail -4'`;
+  assert.deepEqual(scan(cmd), { class: 'build', what: 'flutter build apk', host: 'hq-host' });
+  assert.deepEqual(scan('flutter build appbundle --release'), { class: 'build', what: 'flutter build appbundle' });
+  assert.equal(what('flutter --no-version-check build apk'), 'flutter build apk');
+  assert.equal(what('nice -n 10 ./gradlew build'), 'gradlew', "nice's value is not the command");
+  assert.equal(what('sudo -u builder -H ./gradlew build'), 'gradlew');
+  assert.equal(what('gradle assembleRelease'), 'gradle');
+  assert.equal(scan('ssh -i ~/.ssh/k -p 2222 -o BatchMode=yes ran@hq-host "./gradlew assembleDebug"')?.host, 'hq-host');
+  assert.equal(what('flutter build --help'), null);
+  assert.equal(what('ssh hq-host uptime'), null);
+  assert.equal(what('ssh hq-host'), null, 'an interactive ssh runs nothing yet');
+  assert.equal(what(`ssh hq-host '~/projects/agent-company/scripts/company-run --lease lease-9 -- flutter build apk'`), null);
+  const r = heavyReminder(cmd, { memAvailMb: 4096, memTotalMb: 16384, load1: 2, cpus: 8 })!;
+  assert.match(r.text, /machine: "hq-host"/);
+  assert.match(r.text, /ssh hq-host '~\/projects\/agent-company\/scripts\/company-run --lease <lease> -- <command>'/);
+});
+
 // Task 2269: what ran unreserved on hq-host on 17–19/11 (the transcripts of the shifts), word for word.
 test('full runs of jest, vitest, playwright, node --test, pytest and npm test scripts are heavy', () => {
   assert.equal(what('cd backend && npm test 2>&1 | tail -30'), 'npm test');

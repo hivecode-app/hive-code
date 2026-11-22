@@ -108,6 +108,27 @@ test('reserve: more than the machine can ever hold is unavailable, with another 
   } finally { await env.cleanup(); }
 });
 
+test('reserve: a worker on a node names this server by its host name, and runs here through ssh and company-run (task 2477)', async () => {
+  const { env, b, db } = await setup();
+  try {
+    env.hq.leases.host = 'hq-host';
+    db.prepare(`UPDATE shifts SET machine = 'ci-host' WHERE id = 'b-1'`).run();
+    const r = await b({ class: 'build', machine: 'hq-host', note: 'APK' });
+    assert.equal(r.status, 'granted');
+    assert.equal(r.machine, 'local');
+    // a non-interactive ssh reads no profile: the full path, and the scope is made on this side
+    assert.equal(r.run, `ssh hq-host '~/projects/agent-company/scripts/company-run --lease ${r.lease} -- <הפקודה>'`);
+    assert.ok(r.message.includes(r.run));
+    // a shift here keeps the short line
+    const { env: env2, a } = await setup();
+    try {
+      const here = await a({ class: 'build', machine: env2.hq.leases.host });
+      assert.equal(here.machine, 'local');
+      assert.equal(here.run, `company-run --lease ${here.lease} -- <הפקודה>`);
+    } finally { await env2.cleanup(); }
+  } finally { await env.cleanup(); }
+});
+
 test('reserve: no place → queued with the holder, the place in the queue and an estimate; the next call goes on from the same place', async () => {
   const { env, a, b } = await setup();
   try {

@@ -13,11 +13,33 @@ export interface HeavyHit {
   class: 'test-full' | 'build' | 'docker' | 'smoke';
   /** the command as detected, e.g. `flutter test` */
   what: string;
+  /** the machine it runs on, when it runs over `ssh <host> '<command>'`: the reservation and the scope are made there */
+  host?: string;
 }
+
+/** ssh flags whose next word is a value, not the host (`ssh -i key -p 22 host cmd`). */
+const SSH_VALUE_FLAGS = new Set('BbcDEeFIiJLlmOoPpQRSWw'.split('').map((c) => `-${c}`));
+
+/** `ssh [flags] host <command…>` → the host and the command it runs there, or null for an interactive ssh. */
+function sshCommand(args: string[]): { host: string; command: string } | null {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === '--') continue;
+    if (a.startsWith('-')) { if (SSH_VALUE_FLAGS.has(a)) i++; continue; }
+    const rest = args.slice(i + 1);
+    return rest.length ? { host: a.replace(/^[^@]*@/, ''), command: rest.join(' ') } : null;
+  }
+  return null;
+}
+
+/** `flutter build <target>` runs Gradle (apk, appbundle) or a native toolchain: a build, whatever the target. */
+const FLUTTER_BUILD = /^(apk|appbundle|aar|ios|ipa|ios-framework|macos|linux|windows|web|bundle)$/;
 
 const SEPARATORS = new Set(['&&', '||', ';', ';;', '|', '|&', '&', '(', ')']);
 /** Words that run the next command without changing what it is. */
 const WRAPPERS = new Set(['env', 'time', 'nice', 'sudo', 'nohup', 'exec', 'command', 'ionice', 'stdbuf']);
+/** A wrapper's flags whose next word is a value (`nice -n 10 cmd`, `sudo -u builder cmd`): not the command. */
+const WRAPPER_VALUE_FLAGS: Record<string, string[]> = { nice: ['-n'], ionice: ['-c', '-n', '-p'], env: ['-u', '-C', '-S'], sudo: ['-u', '-g', '-C', '-D', '-h', '-p'] };
 /** `flutter test` flags that narrow a run to a few tests. */
 const NARROW_FLAGS = /^(--name|--plain-name|-n|-N|--tags|-t|--exclude-tags|-x)(=|$)/;
 
@@ -145,7 +167,11 @@ function classify(words: string[]): HeavyHit | null {
   let w = [...words];
   for (;;) {
     while (w.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(w[0]!)) w.shift();
-    if (w.length && WRAPPERS.has(w[0]!)) { w.shift(); continue; }
+    if (w.length && WRAPPERS.has(w[0]!)) {
+      const values = WRAPPER_VALUE_FLAGS[w.shift()!] ?? [];
+      while (w[0]?.startsWith('-')) { if (values.includes(w.shift()!)) w.shift(); }
+      continue;
+    }
     // `timeout 30m cmd`, `flock file cmd`: not a reservation, so the command under them is still unreserved.
     if (w[0] === 'timeout' || w[0] === 'flock') { w.shift(); while (w[0]?.startsWith('-')) w.shift(); w.shift(); continue; }
     break;
@@ -155,12 +181,21 @@ function classify(words: string[]): HeavyHit | null {
   const name = basename(cmd);
   if (name === 'company-run') return null;
   if ((name === 'bash' || name === 'sh') && args[0] === '-c' && typeof args[1] === 'string') return scan(args[1]);
+  // Task 2477: a worker on a node built an APK with `ssh hq-host '… flutter build apk'`; its Gradle and Kotlin daemons
+  // stayed in the ssh session's scope, 2.4GB that no project owned, for an hour after the build.
+  if (name === 'ssh') {
+    const remote = sshCommand(args);
+    const hit = remote && scan(remote.command);
+    return hit ? { ...hit, host: hit.host ?? remote.host } : null;
+  }
   if (name === 'flutter') {
     const sub = args.findIndex((a) => !a.startsWith('-'));
     if (sub >= 0 && args[sub] === 'test' && !focusedFlutterTest(args.slice(sub + 1))) return { class: 'test-full', what: 'flutter test' };
+    const target = args.slice(sub + 1).find((a) => !a.startsWith('-'));
+    if (sub >= 0 && args[sub] === 'build' && target && FLUTTER_BUILD.test(target)) return { class: 'build', what: `flutter build ${target}` };
     return null;
   }
-  if (name === 'gradlew' || name === 'gradlew.bat') return { class: 'build', what: 'gradlew' };
+  if (name === 'gradlew' || name === 'gradlew.bat' || name === 'gradle') return { class: 'build', what: name };
   // Task 1547: `go vet ./...` and the links of a Go test (0.5–0.75GB each, three at once) were what froze hq on 08/11 at 07:12.
   // The whole module (`./...`) is heavy; one package is a focused run, as `flutter test <file>`.
   // `build` for all three: `test-full` waits for every `flutter test` in the company (its exclusive key).
@@ -251,7 +286,9 @@ export function heavyReminder(command: string, state: ServerState = serverState(
   return {
     hit,
     text: `Reminder: \`${hit.what}\` is a heavy command, and it has no reservation (\`company-run\`). The server is shared by all shifts. Server state now: ${describeState(state)}. `
-      + `The command is not blocked. Before running it: \`reserve\` with \`class: "${hit.class}"\`, then \`company-run --lease <lease> -- <command>\`. `
+      + (hit.host
+        ? `The command is not blocked. It runs on \`${hit.host}\`, so the reservation and the scope are made there: \`reserve\` with \`class: "${hit.class}"\` and \`machine: "${hit.host}"\`, then \`ssh ${hit.host} '~/projects/agent-company/scripts/company-run --lease <lease> -- <command>'\` (a non-interactive ssh has no \`company-run\` on its PATH). Without it, what the build leaves behind (a Gradle daemon) stays on that machine, in a session no project owns. `
+        : `The command is not blocked. Before running it: \`reserve\` with \`class: "${hit.class}"\`, then \`company-run --lease <lease> -- <command>\`. `)
       + 'If this is not a heavy run (for example a focused test that was not recognized, or docker for something small), carry on as usual.',
   };
 }

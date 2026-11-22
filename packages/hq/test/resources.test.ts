@@ -101,6 +101,23 @@ test('משמרות כיחידות user: user@1000.service נספר רק על מ�
   assert.equal(rows.filter((r) => r.kind === 'shift').length, 1);
 });
 
+test('company-run: ה-scope שלו נספר לפי ה-lease, למשימה ולפרויקט שלה, ולא כחלק מ-user@1001.service (משימה 2477)', () => {
+  const MBc = 1024 ** 2;
+  const raw = { unmeasured: [], cgroups: [
+    { path: 'user.slice/user-1001.slice/user@1001.service', memBytes: 4000 * MBc, cpuUsec: null },
+    { path: 'user.slice/user-1001.slice/user@1001.service/app.slice/company-run-lease-2817.scope', memBytes: 2400 * MBc, cpuUsec: null },
+    { path: 'user.slice/user-1001.slice/user@1001.service/app.slice/company-run-lease-9.scope', memBytes: 100 * MBc, cpuUsec: null },
+  ] };
+  const lease = (id: number) => (id === 2817 ? { task: 2468, project: 'small-apps', title: 'החידון', class: 'build' } : null);
+  const rows = attribute(raw, ctx({ map: { 'user@1001.service': 'agent-company' }, lease }), new Map(), 'local', 1);
+  assert.deepEqual(rows.filter((r) => r.kind === 'shift').map((r) => [r.project, r.task, r.memMb, r.name]), [
+    ['small-apps', 2468, 2400, 'build של עבודה על החידון'],
+    [null, null, 100, 'user.slice/user-1001.slice/user@1001.service/app.slice/company-run-lease-9.scope'],
+  ]);
+  // the user manager keeps only what is its own
+  assert.deepEqual(rows.filter((r) => r.kind === 'other').map((r) => [r.project, r.memMb]), [['agent-company', 1500]]);
+});
+
 test('סקריפט הקריאה רץ באמת: זיכרון, דיסק ו-cgroups נקראים כאן, לא רק פלט מוכן', () => {
   const raw = parseRaw(execFileSync('bash', ['-c', FAST], { encoding: 'utf8', maxBuffer: 8 << 20 }), null);
   assert.deepEqual(raw.unmeasured.filter((p) => p !== 'docker'), []);

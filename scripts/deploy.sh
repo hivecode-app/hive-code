@@ -294,6 +294,14 @@ deploy_hq() {
   mkdir -p "$HOME/.local/bin"
   [[ "$(readlink "$HOME/.local/bin/company-claude" || true)" == "$repo/packages/adapter/bin/claude" ]] \
     || { ln -sfn "$repo/packages/adapter/bin/claude" "$HOME/.local/bin/company-claude"; say "company-claude מקושר ל-repo"; }
+  # task-2477: a Gradle daemon a worker started outside company-run (an APK built over ssh from a node, on 22/11) stops
+  # after 10 idle minutes, not Gradle's 3 hours. Under company-run the build class runs without a daemon anyway. A value
+  # already set in the user's gradle.properties stays.
+  if ! grep -qs '^org.gradle.daemon.idletimeout=' "$HOME/.gradle/gradle.properties"; then
+    mkdir -p "$HOME/.gradle"
+    printf '# scripts/deploy.sh (task 2477): an idle Gradle daemon stops after 10 minutes.\norg.gradle.daemon.idletimeout=600000\n' >>"$HOME/.gradle/gradle.properties"
+    say "ל-daemon של gradle נקבעו 10 דקות חוסר פעילות (~/.gradle/gradle.properties)"
+  fi
   systemctl --user daemon-reload
   # daemon-reload gives the shifts already running their MemoryHigh; Nice and OOMScoreAdjust are set per process when a
   # shift starts, so the ones running before task 1505 still had 0 and 200 on 08/11 (yoav-7, lumo-t1503-1). Now they too.

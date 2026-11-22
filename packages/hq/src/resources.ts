@@ -165,6 +165,8 @@ export interface AttrCtx {
   map: Readonly<Record<string, string>>;
   /** docker was read: its containers are counted from `docker stats`, so their scopes in the cgroup tree are not counted again */
   dockerRead: boolean;
+  /** lease number → its task and project: company-run's scope (`company-run-lease-N.scope`) is the work of that task */
+  lease?: (id: number) => { task: number | null; project: string | null; title?: string | null; class: string } | null;
 }
 
 /** Pseudo-project for what is not a project of org.yaml but is known: the owner's own Claude sessions. */
@@ -213,7 +215,9 @@ export function attribute(raw: Raw, ctx: AttrCtx, prev: Map<string, { usec: numb
   };
   // A unit that holds shifts or CI slices (hq runs shifts as user units: user@1000.service/app.slice/company-shift@X.service) already
   // contains their memory: only its remainder is its own, never the whole again.
-  const counted = (raw.cgroups ?? []).filter((c) => /(^|\/)(company-shift@.+\.service|ci-.+\.slice)$/.test(c.path));
+  // Task 2477: company-run's scope sits beside the shift, not inside it (user@1001.service/app.slice/company-run-lease-N.scope),
+  // and with it what the command started (a Gradle daemon): the lease says whose it is.
+  const counted = (raw.cgroups ?? []).filter((c) => /(^|\/)(company-shift@.+\.service|company-run-lease-\d+\.scope|ci-.+\.slice)$/.test(c.path));
   for (const c of raw.cgroups ?? []) {
     const seg = c.path.split('/');
     const last = seg[seg.length - 1]!;
@@ -221,7 +225,12 @@ export function attribute(raw: Raw, ctx: AttrCtx, prev: Map<string, { usec: numb
     const shiftAt = seg.findIndex((s) => /^company-shift@.+\.service$/.test(s));
     const ciAt = seg.findIndex((s) => /^ci-.+\.slice$/.test(s));
     const dockerAt = seg.findIndex((s) => /^docker-[0-9a-f]{12,}\.scope$/.test(s));
-    if (shiftAt >= 0) {
+    const leaseAt = seg.findIndex((s) => /^company-run-lease-\d+\.scope$/.test(s));
+    if (leaseAt >= 0 && shiftAt < 0) {
+      if (leaseAt !== seg.length - 1) continue;
+      const hit = ctx.lease?.(Number(/(\d+)\.scope$/.exec(last)![1]));
+      out.push({ kind: 'shift', project: hit ? (hit.project ?? COMPANY) : null, task: hit?.task ?? null, name: hit ? `${hit.class} של ${hit.title ? `עבודה על ${hit.title}` : 'עבודה'}` : c.path, memMb, cpuPct: cpuOf(c.path, c.cpuUsec) });
+    } else if (shiftAt >= 0) {
       if (shiftAt !== seg.length - 1) continue;
       const id = /^company-shift@(.+)\.service$/.exec(last)![1]!;
       const hit = ctx.shift(id);
@@ -321,11 +330,14 @@ export class Resources {
     const { db } = this.hq.store;
     const q1 = db.prepare(`SELECT s.task_id AS task, COALESCE(t.project, i.project) AS project, t.title AS title FROM shifts s
       LEFT JOIN tasks t ON t.id = s.task_id LEFT JOIN identities i ON i.id = s.identity WHERE s.id = ?`);
+    const q2 = db.prepare(`SELECT l.task AS task, COALESCE(l.project, t.project) AS project, t.title AS title, l.class AS class FROM leases l
+      LEFT JOIN tasks t ON t.id = l.task WHERE l.id = ?`);
     return {
       shift: (id) => (q1.get(id) as { task: number | null; project: string | null; title: string | null } | undefined) ?? null,
       projects: new Set(this.hq.projects().map((p) => p.id)),
       map: this.hq.cfg.resources.map,
       dockerRead,
+      lease: (id) => (q2.get(id) as { task: number | null; project: string | null; title: string | null; class: string } | undefined) ?? null,
     };
   }
 
