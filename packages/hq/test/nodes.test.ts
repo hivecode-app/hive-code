@@ -46,6 +46,8 @@ function fakeSsh(calls: string[][], health: { totalMb: number; availableMb: numb
     p.stdout.on('data', (d) => { out += String(d); });
     p.stderr.on('data', (d) => { err += String(d); });
     p.on('close', (code) => (code === 0 ? res(out) : rej(Object.assign(new Error(err || `exit ${code}`), { code }))));
+    // A command that reads no stdin may exit before the write: EPIPE under a loaded full suite (22/11), not a failure.
+    p.stdin.on('error', () => {});
     p.stdin.end(input ?? '');
   });
 }

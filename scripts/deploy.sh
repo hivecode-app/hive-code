@@ -117,13 +117,26 @@ rollback() {
     fi
   fi
   if ((moved_company)); then
-    git -C "$CHOME" reset -q --keep "$company_prev"
-    say "החברה ב-$CHOME חזרה ל-${company_prev:0:7}"
+    git -C "$CHOME" update-index -q --refresh || true
+    if git -C "$CHOME" reset -q --keep "$company_prev"; then
+      say "החברה ב-$CHOME חזרה ל-${company_prev:0:7}"
+    else
+      say "החברה ב-$CHOME לא חזרה: היא עדיין על $(git -C "$CHOME" rev-parse --short HEAD), צריך לבדוק ידנית (git -C $CHOME status)"
+    fi
   fi
   if ((moved_checkout)); then
-    git reset -q --keep "$prev_sha"
-    if ! git diff --quiet "$prev_sha" "$sha" -- package-lock.json; then npm ci --no-audit --no-fund >/dev/null; rm -f "$DSTATE/npm-lock.sha256"; fi
-    say "ה-checkout חזר ל-${prev_sha:0:7}"
+    # The tests chmod tracked fixtures (same mode, new ctime): without a refresh, --keep sees a stale stat as a local
+    # change and refuses ("not uptodate", 22/11, a fixture changed in the range).
+    # A failed reset is said as it is (22/11 the summary said "back" while the checkout stayed on the new commit), and
+    # hq is not restarted: it would come up on the new code and report the old sha.
+    git update-index -q --refresh || true
+    if git reset -q --keep "$prev_sha"; then
+      if ! git diff --quiet "$prev_sha" "$sha" -- package-lock.json; then npm ci --no-audit --no-fund >/dev/null; rm -f "$DSTATE/npm-lock.sha256"; fi
+      say "ה-checkout חזר ל-${prev_sha:0:7}"
+    else
+      say "ה-checkout לא חזר: הוא עדיין על $(git rev-parse --short HEAD), ולא ${prev_sha:0:7}. צריך לבדוק ידנית (git status), ו-hq לא הופעל מחדש"
+      hq_restarted=0
+    fi
   fi
   if ((hq_restarted)); then
     systemctl --user restart agent-company-hq

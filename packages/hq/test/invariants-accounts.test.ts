@@ -788,6 +788,8 @@ test('a claude a shift runs from its Bash, on any machine, runs on the shift\'s 
       let out = '';
       p.stdout.on('data', (d) => { out += String(d); });
       p.on('close', (code) => (code === 0 ? res(out) : rej(new Error(`exit ${code}`))));
+      // A command that reads no stdin may exit before the write: EPIPE under a loaded full suite (22/11), not a failure.
+      p.stdin.on('error', () => {});
       p.stdin.end(input ?? '');
     });
     const node = new RemoteNode({ name: NODE, ssh: 'n2.test', projects: [], maxSlots: 1, maxLoad: 1, identityFile: null }, there, run);
