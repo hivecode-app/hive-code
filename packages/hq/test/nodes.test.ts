@@ -746,7 +746,7 @@ test('nodes: a laptop on battery takes no new task; its own reserve is kept; wit
     health.down = true;
     await hq.pollNodes();
     assert.equal(n.status?.up, false);
-    assert.ok(!hq.mailbox.list('yoav').some((m) => m.body.includes('לא עונה')), 'a laptop asleep with nothing running is not news');
+    assert.ok(!hq.mailbox.list('yoav').some((m) => m.body.includes('אין חיבור מכאן')), 'a laptop asleep with nothing running is not news');
     hq.store.setToggle('scheduler', true);
     await hq.scheduler.fill();
     clock.advance(11 * 60_000);

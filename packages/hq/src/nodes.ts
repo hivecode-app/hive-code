@@ -107,6 +107,8 @@ export interface NodeStatus {
   cpuIdlePct?: number | null;
   /** On battery (a laptop unplugged); null = no power supply to read (a server). */
   onBattery?: boolean | null;
+  /** Down: since its first failed poll in a row (the watchdog's NODE_AWAY_MS counts from it). In memory: an hq restart starts it again. */
+  downSince?: number;
 }
 
 /**
@@ -115,6 +117,13 @@ export interface NodeStatus {
  * its end is disabled when the node answers again (ShiftManager.releaseEnded).
  */
 export const PORTABLE_AWAY_MS = 10 * 60_000;
+
+/**
+ * A shift on a node that does not answer while the node itself does not answer is not dead yet, this long: hq's own way
+ * out may be what is down (22/11: hq-host lost its outbound network for minutes at a time while ci-host and its shifts were
+ * fine, task 2478). Only new starts wait for the node meanwhile (scheduler). Past it, the watchdog's usual rule holds.
+ */
+export const NODE_AWAY_MS = 10 * 60_000;
 
 /**
  * The node's own bin dir, first on the PATH of every command and shift there (node-install.sh): a private node where
@@ -272,7 +281,8 @@ export class RemoteNode {
       if (![s.totalMb, s.availableMb, s.load1, s.cpus].every(Number.isFinite)) throw new Error(`unreadable health: ${out.slice(0, 200)}`);
       this.status = s;
     } catch (e) {
-      this.status = { up: false, at: now, error: (e as Error).message.slice(0, 300), totalMb: 0, availableMb: 0, load1: 0, cpus: 0 };
+      const downSince = this.status && !this.status.up ? (this.status.downSince ?? this.status.at) : now;
+      this.status = { up: false, at: now, error: (e as Error).message.slice(0, 300), totalMb: 0, availableMb: 0, load1: 0, cpus: 0, downSince };
     }
     return this.status;
   }

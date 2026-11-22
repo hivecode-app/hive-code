@@ -61,7 +61,7 @@ import { LoopWatch } from './loop-watch.ts';
 import { UsageFeed } from './usage.ts';
 import { AUTOMATION as FREEZE_AUTOMATION, FREEZE_COUNT, FREEZE_REF, FreezeWatch, freezeItem } from './freeze-watch.ts';
 import { CodexQuota, type CodexLimitsReader } from './codex-quota.ts';
-import { LOCAL, Nodes, RoutingLauncher, nodeToggle, type RemoteNode, type SshRun } from './nodes.ts';
+import { LOCAL, NODE_AWAY_MS, Nodes, RoutingLauncher, nodeToggle, type RemoteNode, type SshRun } from './nodes.ts';
 
 /** A broken key file turns FCM off (the old socket and Telegram still work) rather than keeping hq down. */
 function fcmOrOff(file: string): FcmSend | null {
@@ -204,6 +204,12 @@ export class Hq {
     this.watchdog = new Watchdog(this.store, cfg, this.shifts, this.mailbox, this.inbox);
     this.rotator = new Rotator(this.store, cfg, this.shifts, this.mailbox);
     this.watchdog.rotator = this.rotator;
+    this.watchdog.nodeStatus = async (machine) => {
+      const n = this.nodes.get(machine);
+      if (!n) return null;
+      await this.pollNode(n);
+      return n.status;
+    };
     this.probes = new ProbeRunner(this.store, cfg, this.mailbox, this.inbox);
     this.pusher = new Pusher(this.store, this.inbox, this.auth, cfg, loadOrCreateVapid(cfg.stateDir, cfg.pushContact),
       deps.telegram ?? telegramVia(cfg.telegramCmd, cfg.telegramChat), deps.webPush,
@@ -603,7 +609,7 @@ export class Hq {
     // A laptop that sleeps with nothing of ours running is its everyday, not news.
     if (!st.up && (running || !n.def.portable)) {
       this.mailbox.tell({ msg_id: `node-down-${name}-${this.store.now()}`, from: 'hq', to: this.cfg.managerId, priority: 'next',
-        body: `השרת ${name} לא עונה (${st.error ?? 'בלי פרטים'}). ${running ? `${running} משמרות רצות שם, וה-watchdog יסמן אותן כמתות. ` : ''}משימות חדשות לא יוצאות אליו עד שיחזור. כיבוי: המתג \`${nodeToggle(name)}\` באוטומציות.` });
+        body: `אין חיבור מכאן לשרת ${name} (${st.error ?? 'בלי פרטים'}). ייתכן שנפלה הרשת של hq עצמו. ${running ? `${running} משמרות רשומות שם. ה-watchdog לא יסמן אותן כמתות לפני ${NODE_AWAY_MS / 60_000} דקות בלי חיבור. ` : ''}משימות חדשות לא יוצאות אליו עד שיחזור. כיבוי: המתג \`${nodeToggle(name)}\` באוטומציות.` });
     }
   }
 

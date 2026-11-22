@@ -6,12 +6,14 @@
 //                 or the same single signal on two consecutive sweeps. Then: resurrect (resume) if it has work.
 // Also: rest an idle non-resident shift after 20 min (B.2), unless background work of its own still runs (#175).
 // A shift on a node (nodes.ts) has no process here to look at: its host socket, through the ssh forward, is the signal.
+// While the node itself does not answer, that signal says nothing about the shift: it is suspect, not dead, for NODE_AWAY_MS.
 import type { HqConfig } from './config.ts';
 import type { Store } from './store.ts';
 import { hasPendingMail, type Mailbox } from './mailbox.ts';
 import type { Inbox } from './inbox.ts';
 import { QuotaParked, type ShiftManager, type ShiftRow } from './shifts.ts';
 import { procStart } from './proc.ts';
+import { NODE_AWAY_MS, type NodeStatus } from './nodes.ts';
 
 export type Health = 'alive' | 'progressing' | 'stuck' | 'dead' | 'suspect';
 
@@ -19,6 +21,9 @@ export class Watchdog {
   procCheck: (pid: number) => string | null = procStart;
   /** rotation.ts (set by hq): asks a big lead for its handoff before the rest, and compacts it in a quiet moment. */
   rotator: { beforeRest(s: ShiftRow): boolean; compactIfDue(s: ShiftRow): boolean } | null = null;
+  /** hq: a node's state, polled now (one poll per node at a time); null = no such node. */
+  nodeStatus: ((machine: string) => Promise<NodeStatus | null>) | null = null;
+  private nodesNow = new Map<string, Promise<NodeStatus | null>>();
 
   private store: Store;
   private cfg: HqConfig;
@@ -35,6 +40,8 @@ export class Watchdog {
 
   async sweep(): Promise<Record<string, Health>> {
     const out: Record<string, Health> = {};
+    // One poll per node a sweep, whatever the number of its shifts: in an outage each poll waits out its timeout.
+    this.nodesNow = new Map();
     for (const s of this.shifts.active()) {
       if (s.kind === 'foreign') continue;
       if (this.cfg.codexLean && s.account !== 'codex') continue;
@@ -59,6 +66,18 @@ export class Watchdog {
       conn = this.shifts.connection(s.id);
     }
     const hostOk = conn ? await conn.ping(3000) : false;
+    if (remote && !hostOk && this.nodeStatus) {
+      let p = this.nodesNow.get(s.machine!);
+      if (!p) this.nodesNow.set(s.machine!, p = this.nodeStatus(s.machine!).catch(() => null));
+      const st = await p;
+      const since = st && !st.up ? (st.downSince ?? st.at) : null;
+      if (since != null && this.store.now() - since < NODE_AWAY_MS) {
+        // A failed ping from before the outage does not add up with one after it: two in a row are about the shift.
+        if (s.dead_signals) this.shifts.setFields(s.id, { dead_signals: 0 });
+        this.store.emit('watchdog.suspect', s.identity, { shift: s.id, procOk, hostOk, nodeDown: s.machine });
+        return 'suspect';
+      }
+    }
     // The awaits above can take seconds; another loop may have stopped or resumed this shift meanwhile.
     const fresh = this.shifts.get(s.id);
     if (!fresh || fresh.started_at !== s.started_at || (fresh.state !== 'starting' && fresh.state !== 'live')) return 'alive';
