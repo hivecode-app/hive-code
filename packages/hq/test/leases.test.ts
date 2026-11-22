@@ -236,7 +236,7 @@ test('company-run: attach gives the ceiling and the environment, finish releases
     assert.equal(plan.cpuWeight, 100);
     assert.equal(plan.cpuQuota, '400%', 'a ceiling of the class\'s cpus, not only a weight (task 2278)');
     assert.equal(plan.env.GRADLE_OPTS, '-Dorg.gradle.daemon=false');
-    assert.equal(plan.remainingMs, 30 * 60_000);
+    assert.equal(plan.remainingMs, 240 * 60_000, 'company-run\'s ceiling is the upper one: a running lease is renewed up to it (task 2482)');
     const beat = await env.hq.leases.request({ op: 'beat', lease: r.lease }) as any;
     assert.equal(beat.state, 'granted');
     await env.hq.leases.request({ op: 'finish', lease: r.lease, exit_code: 3 });
@@ -259,28 +259,31 @@ test('company-run: a lease that waits or ended is refused', async () => {
   } finally { await env.cleanup(); }
 });
 
-test('auto release: the ceiling of the class, with a message to the worker, and the next in the queue is served', async () => {
+test('auto release: past the class\'s timeout a running lease is renewed; at its upper ceiling it goes, with a message, and the next in the queue is served', async () => {
   const { env, a, b, db } = await setup();
   try {
     const held = await a({ class: 'build' });
     await env.hq.leases.request({ op: 'attach', lease: held.lease });
     const q = await b({ class: 'build' });
-    env.clock.advance(29 * 60_000);
-    await env.hq.leases.request({ op: 'beat', lease: held.lease });
-    await b({ lease: q.lease }); // still asking
-    env.hq.leases.sweep();
-    assert.equal(env.hq.leases.row(Number(held.lease.slice(6)))!.state, 'granted');
-    env.clock.advance(2 * 60_000);
-    await env.hq.leases.request({ op: 'beat', lease: held.lease });
-    await b({ lease: q.lease });
-    env.hq.leases.sweep();
-    const row = env.hq.leases.row(Number(held.lease.slice(6)))!;
+    const id = Number(held.lease.slice(6));
+    // Every few minutes company-run beats and whoever waits asks again, up to past the class's 30 minutes.
+    const step = async (ms: number) => {
+      env.clock.advance(ms);
+      await env.hq.leases.request({ op: 'beat', lease: held.lease });
+      await b({ lease: q.lease });
+      env.hq.leases.sweep();
+    };
+    for (let t = 0; t < 31; t += 1) await step(60_000);
+    assert.equal(env.hq.leases.row(id)!.state, 'granted', 'renewed: its company-run still beats');
+    for (let t = 31; t < 240; t += 4) await step(4 * 60_000);
+    await step(2 * 60_000);
+    const row = env.hq.leases.row(id)!;
     assert.equal(row.state, 'released');
     assert.equal(row.release_reason, 'timeout');
     assert.equal(env.hq.leases.row(Number(q.lease.slice(6)))!.state, 'granted');
     const msg = db.prepare(`SELECT to_identity, body FROM messages WHERE id = ?`).get(`${held.lease}-timeout`) as { to_identity: string; body: string };
     assert.equal(msg.to_identity, 'ac-ceo');
-    assert.match(msg.body, /30 דקות/);
+    assert.match(msg.body, /240 דקות/);
     // company-run hears it with its next beat.
     const beat = await env.hq.leases.request({ op: 'beat', lease: held.lease }) as any;
     assert.deepEqual([beat.state, beat.reason], ['released', 'timeout']);

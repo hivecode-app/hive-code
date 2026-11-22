@@ -224,12 +224,15 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       + 'granted (there is room: run it with `company-run --lease <lease> -- <command>`, and the reservation is released by itself when the command ends), '
       + 'queued (no room now: the answer comes back within up to 90 seconds with who holds it, the place in the queue and an estimate; carry on with what does not depend on it and come back with `lease` to keep the same place in the queue) '
       + 'or unavailable (there will be no room, or the class is not defined; with an alternative). An urgent task (p0) is not overtaken, and hq does not stop an existing reservation for it. '
-      + 'A reservation is released by itself at the end of the command, after the class\'s ceiling (default 30 minutes) and when the shift closes.', {
+      + 'Say how long it will take in minutes (default: the class\'s timeout, 30 minutes for the company\'s classes), up to the class\'s upper ceiling (max_minutes in the heavy block of the charter, default 4 hours); more than that is unavailable, with the reason. '
+      + 'Whoever waits sees who holds and the minutes asked. While company-run runs and beats, the reservation is renewed past the minutes asked, up to the upper ceiling, and you hear so once. '
+      + 'A reservation is released by itself at the end of the command, at the upper ceiling, when nobody runs under it, and when the shift closes. Long work runs under a reservation too: do not run it without one.', {
       class: s('The class: build | test-full | docker | smoke, or a class the project charter defines in its heavy block'),
       machine: s('The machine (default: your shift\'s), local or a node name'),
       note: s('What you run, one line in the owner\'s language: shown to whoever waits'),
       lease: s('lease-N: continue a lease that came back queued, from the same place in the queue'),
       wait: { type: 'number', description: 'Seconds to wait for a place, up to 100 (default 90)' },
+      minutes: { type: 'number', description: 'How long the command will take, in minutes, up to the class\'s upper ceiling (default: the class\'s timeout). The queue and the estimate of whoever waits use it' },
     }, []),
     tool('release', 'Release a reservation (`reserve`) when the place is no longer needed, or leave the queue. Not needed after `company-run`: it releases by itself when the command ends.', {
       lease: s('lease-N, the lease id'),

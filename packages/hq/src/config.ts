@@ -112,7 +112,7 @@ export interface HqConfig {
   };
   /** B.11: hq.db backups kept (backup.ts): the newest `hourly`, and the newest of each of the last `daily` days. */
   backups: { hourly: number; daily: number };
-  /** resources-design.md §1, `reserve`: the classes of heavy work (heavy.ts parseHeavy: class, mem, cpu, disk, timeout, exclusive, env), and
+  /** resources-design.md §1, `reserve`: the classes of heavy work (heavy.ts parseHeavy: class, mem, cpu, disk, timeout, max_minutes, exclusive, env), and
    *  the memory the leases of one machine may hold together: `machines.<name>.memMb` (`local` = this one), else `budgetPct` of its total. */
   heavy: { classes: unknown[]; budgetPct: number; machines: Record<string, { memMb?: number }>;
     /** Task 1547: a lease here also needs this share of its ceiling free now, over the reserve (leases.ts blockedBy). */

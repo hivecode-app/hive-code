@@ -794,6 +794,12 @@ const MIGRATIONS: string[] = [
    CREATE INDEX IF NOT EXISTS ops_open_ticket ON ops(id) WHERE op = 'open_ticket';
    CREATE INDEX IF NOT EXISTS ops_close_team ON ops(received_at) WHERE op = 'close_team';
    CREATE INDEX IF NOT EXISTS messages_day ON messages(created_at) WHERE kind != 'note';`,
+  // Task 2482: a lease's duration as the worker asked it in reserve (`minutes`; null = the class's timeout), its upper ceiling
+  // (the class's max_minutes; null on a lease from before, whose ceiling is timeout_ms), and when it went past what it asked
+  // while company-run still beat and was renewed (leases.ts sweep): the worker hears that once.
+  `ALTER TABLE leases ADD COLUMN asked_ms INTEGER;
+   ALTER TABLE leases ADD COLUMN max_ms INTEGER;
+   ALTER TABLE leases ADD COLUMN renewed_at INTEGER;`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */

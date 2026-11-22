@@ -216,6 +216,7 @@ test('v50 backfill: a task resting at deploy gets its rest wake, an open estimat
     db.prepare(`INSERT INTO estimates (identity, task, project, kind, what, created_at, due_at) VALUES ('amit', ?, 'agent-company', 'feature', 'עבר', ?, ?)`).run(t.id, now - 60 * MIN, now - MIN);
     db.prepare('DELETE FROM wakes').run();
     db.exec('ALTER TABLE inbox DROP COLUMN tasks'); // v51
+    for (const c of ['asked_ms', 'max_ms', 'renewed_at']) db.exec(`ALTER TABLE leases DROP COLUMN ${c}`); // v55
     db.pragma('user_version = 49');
     (hq.store as unknown as { migrate(): void }).migrate();
     const rows = db.prepare('SELECT source, ref, at FROM wakes ORDER BY source').all() as { source: string; ref: string; at: number }[];
