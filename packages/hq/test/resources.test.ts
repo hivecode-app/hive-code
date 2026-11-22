@@ -27,6 +27,9 @@ system.slice/docker-0123456789abcdef.scope\t999999999\t1
 system.slice/gradle.service\t7516192768\t1
 system.slice/tiny.service\t1048576\t1
 ##rc cgroups 0
+##threads
+system.slice/system-company\\x2dshift.slice/company-shift@agent-company-t394-1.service/app.scope\t2
+##rc threads 0
 `;
 const DOCKER_OUT = `##docker-ps
 c1c1c1c1c1c1\teasy
@@ -65,7 +68,7 @@ test('חלק שנכשל או נחתך מסומן "לא נמדד", לא נעלם'
   const raw = parseRaw(cut, `##docker-ps\n##rc docker-ps 1\n`);
   assert.ok(raw.unmeasured.includes('disk') && raw.unmeasured.includes('cgroups') && raw.unmeasured.includes('docker'));
   assert.equal(raw.disk, undefined);
-  assert.deepEqual(parseRaw(null, null).unmeasured.sort(), ['cgroups', 'disk', 'docker', 'memory']);
+  assert.deepEqual(parseRaw(null, null).unmeasured.sort(), ['cgroups', 'disk', 'docker', 'memory', 'threads']);
   assert.equal(sections('##a\nx\n').get('a')!.rc, null);
 });
 

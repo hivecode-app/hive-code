@@ -40,6 +40,7 @@ import { Home } from './home.ts';
 import { MemoryFiles, type Run } from './memory-files.ts';
 import { PressureWatch } from './pressure-watch.ts';
 import { UnidentifiedWatch } from './unidentified-watch.ts';
+import { UnreservedWatch } from './unreserved-watch.ts';
 import { CodemagicWatch } from './codemagic-watch.ts';
 import { DiskWatch } from './disk-watch.ts';
 import { LeftoversGc } from './leftovers-gc.ts';
@@ -156,6 +157,7 @@ export class Hq {
   readonly errorWatch: ErrorWatch;
   readonly pressureWatch: PressureWatch;
   readonly unidentifiedWatch: UnidentifiedWatch;
+  readonly unreservedWatch: UnreservedWatch;
   readonly codemagicWatch: CodemagicWatch;
   readonly diskWatch: DiskWatch;
   readonly leftovers: LeftoversGc;
@@ -241,6 +243,7 @@ export class Hq {
     this.errorWatch = new ErrorWatch(this);
     this.pressureWatch = new PressureWatch(this);
     this.unidentifiedWatch = new UnidentifiedWatch(this);
+    this.unreservedWatch = new UnreservedWatch(this);
     this.codemagicWatch = new CodemagicWatch(this);
     this.diskWatch = new DiskWatch(this);
     this.leftovers = new LeftoversGc(this);
@@ -544,6 +547,9 @@ export class Hq {
       this.every(60 * 60_000, 'leftovers-gc', () => this.leftovers.sweep());
       // resources stage 1: disk, memory, cgroups and docker of each machine, by project (reads a node only while its poll says it is up).
       this.every(SAMPLE_EVERY_MS, 'resources', () => this.resources.sample());
+      // task-2479: a shift or a scope with no lease over 3 cores, 16 running threads or 4GB for a minute → it hears; 2 minutes
+      // more on CPU → its CPU weight goes down; 5 calm minutes → back. Twice a reading, so none is missed (unreserved-watch.ts).
+      this.every(SAMPLE_EVERY_MS / 2, 'unreserved-watch', () => this.unreservedWatch.sweep());
       this.every(T.backupMs, 'backup', async () => {
         // Task 1547: the probe results leave the log whatever the backup does (off, or failing): they are what grew hq.db.
         // Task 2287: so do the tools' hooks and everything past the month, which waited on a backup that succeeded.
