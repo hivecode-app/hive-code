@@ -73,7 +73,7 @@ say() { summary+=("$1"); echo "• $1"; }
 step() { echo; echo "── $1"; }
 
 # What this run changed, for the rollback.
-prev_sha=""; sha=""; range_log=""; moved_checkout=0; company_prev=""; moved_company=0; lock_changed=1; hq_restarted=0; app_swapped=0; prev_release=""; caddy_changed=0; config_changed=0
+prev_sha=""; sha=""; range_log=""; lease=""; moved_checkout=0; company_prev=""; moved_company=0; lock_changed=1; hq_restarted=0; app_swapped=0; prev_release=""; caddy_changed=0; config_changed=0
 
 finish() {
   local rc=$1
@@ -144,12 +144,16 @@ rollback() {
   fi
 }
 
+# The checks' lease (task 2497), given back when the run stops before or during them: else it holds the place of whoever
+# waits for 5 minutes. After company-run it is already released, and this is a no-op.
+release_lease() { [[ "$lease" != lease-* ]] || node "$repo/scripts/lib/deploy-lease.mjs" --release "$lease" || true; }
 fail() {
   # The ERR trap also fires inside $(...) subshells (set -E): only the main shell rolls back.
   [[ $BASHPID == "$$" ]] || exit 1
   trap - ERR
   set +e
   say "נכשל: $1"
+  release_lease
   rollback
   finish 1
   exit 1
@@ -158,6 +162,7 @@ trap 'fail "פקודה נכשלה בשורה $LINENO: $BASH_COMMAND"' ERR
 # A refusal in the preflight: nothing to undo, unless this is a re-exec whose old copy already moved the checkout.
 refuse() {
   if ((moved_checkout)); then fail "$1"; fi
+  release_lease
   echo "$1" >&2
   if [[ -n "${2:-}" ]]; then echo "$2" >&2; fi
   exit 1
@@ -166,7 +171,7 @@ refuse() {
 # now on (not only after deploy_move_or_reexec) puts the checkout back.
 if [[ "${DEPLOY_REEXEC:-}" == 1 && -n "${DEPLOY_PREV:-}" && "${DEPLOY_SHA_TO:-}" == "$(git -C "$repo" rev-parse HEAD)" ]]; then
   cd "$repo"
-  prev_sha="$DEPLOY_PREV"; sha="$DEPLOY_SHA_TO"; moved_checkout="${DEPLOY_MOVED:-0}"
+  prev_sha="$DEPLOY_PREV"; sha="$DEPLOY_SHA_TO"; moved_checkout="${DEPLOY_MOVED:-0}"; lease="${DEPLOY_LEASE:-}"; lease="${lease%% *}"
 fi
 
 # wait_health, active_shifts, hq_safe_restart: the same safe restart `company update` uses.
@@ -183,7 +188,15 @@ cd "$repo"
 [[ -z "$(git status --porcelain)" ]] || refuse "ה-checkout לא נקי:" "$(git status --short)"
 # A re-exec already has origin/main from the old copy's fetch.
 [[ "${DEPLOY_REEXEC:-}" == 1 ]] || git fetch -q origin main
+# The checks' lease (task 2497), before the checkout moves: a wait in the queue changes nothing in production, and a stop
+# there leaves nothing to roll back. A re-exec inherits it (DEPLOY_LEASE); one from a deploy.sh older than this asks here.
+if [[ "${DEPLOY_REEXEC:-}" == 1 && -n "${DEPLOY_LEASE:-}" ]]; then lease_line="$DEPLOY_LEASE"
+else lease_line="$(node scripts/lib/deploy-lease.mjs test-full "פריסה ($target)")" || lease_line="none deploy-lease.mjs נכשל"; fi
+lease="${lease_line%% *}"
+export DEPLOY_LEASE="$lease_line"
 deploy_move_or_reexec "$repo/scripts/deploy.sh" "${orig_args[@]}" || refuse "$DEPLOY_SHA_ERR."
+export -n DEPLOY_LEASE
+if [[ "$lease" == lease-* ]]; then say "הבדיקות רצות תחת $lease (test-full)"; else say "הבדיקות רצות בלי הזמנה: ${lease_line#none }"; fi
 prev_sha="$DEPLOY_PREV"; sha="$DEPLOY_SHA_TO"; moved_checkout="$DEPLOY_MOVED"
 range_log="$(git log --oneline "$prev_sha..$sha")"
 if [[ -n "$range_log" ]]; then echo "הטווח שנפרס (${prev_sha:0:7}..${sha:0:7}):"; sed 's/^/  /' <<<"$range_log"; fi
@@ -235,19 +248,22 @@ if [[ "$target" != all ]] && ! node scripts/caddy-main.mjs --check </etc/caddy/C
 fi
 
 step "בדיקות"
-# npm ci replaces node_modules under the running hq and shifts: only when the lock file changed.
-if ((lock_changed)); then npm ci --no-audit --no-fund >/dev/null; echo "$lock_hash" >"$DSTATE/npm-lock.sha256"; say "npm ci (package-lock.json השתנה)"; fi
-npm run -s check:contract >/dev/null || fail "check:contract"
-npm run -s test:contract >/dev/null 2>&1 || fail "test:contract"
-npm run -s test:deploy >/dev/null 2>&1 || fail "test:deploy"
-npm run -s typecheck || fail "typecheck"
-npm test >"$DSTATE/last-test.log" 2>&1 || fail "npm test (הלוג: $DSTATE/last-test.log)"
-say "contract, typecheck ו-npm test עברו ($(grep -m1 -o 'pass [0-9]*' "$DSTATE/last-test.log" | tail -1 || true))"
-if [[ "$target" == app || "$target" == all ]]; then
-  (cd packages/app && "$FLUTTER" pub get >/dev/null && "$FLUTTER" analyze >/dev/null) || fail "flutter analyze"
-  (cd packages/app && "$FLUTTER" test >"$DSTATE/last-flutter-test.log" 2>&1) || fail "flutter test (הלוג: $DSTATE/last-flutter-test.log)"
-  say "flutter analyze ו-flutter test עברו"
+# Under the lease taken before the move, like any heavy run (task 2497): no exception in unreserved-watch for the deploy.
+# npm ci replaces node_modules under the running hq and shifts: only when the lock file changed. It runs inside the lease.
+checks_failed="$DSTATE/checks-failed"
+rm -f "$checks_failed"
+checks=(env DSTATE="$DSTATE" FLUTTER="$FLUTTER" NPM_CI="$lock_changed" DEPLOY_CHECKS_FAILED="$checks_failed" bash scripts/lib/deploy-checks.sh "$target")
+if [[ "$lease" == lease-* ]]; then checks=(scripts/company-run --lease "$lease" -- "${checks[@]}"); fi
+rc=0
+"${checks[@]}" || rc=$?
+if ((rc)); then
+  if [[ -s "$checks_failed" ]]; then fail "$(tail -1 "$checks_failed")"
+  elif ((rc == 125)); then fail "company-run לא קיבל את $lease (קוד 125, הסיבה בשורת company-run למעלה): הבדיקות לא רצו"
+  else fail "הבדיקות נעצרו באמצע (קוד $rc; ראו את שורת company-run למעלה: ההזמנה הסתיימה, או OOM בתקרה)"; fi
 fi
+if ((lock_changed)); then echo "$lock_hash" >"$DSTATE/npm-lock.sha256"; say "npm ci (package-lock.json השתנה)"; fi
+say "contract, typecheck ו-npm test עברו ($(grep -m1 -o 'pass [0-9]*' "$DSTATE/last-test.log" | tail -1 || true))"
+if [[ "$target" == app || "$target" == all ]]; then say "flutter analyze ו-flutter test עברו"; fi
 
 # ── hq ───────────────────────────────────────────────────────────────────────
 deploy_hq() {

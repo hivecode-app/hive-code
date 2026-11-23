@@ -1,0 +1,142 @@
+// scripts/lib/deploy-lease.mjs and deploy-checks.sh (task 2497): deploy.sh's checks run under a lease, wait their turn
+// in the queue and say so, and run without one, in words, when hq does not answer or the deploy is not inside a shift.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { spawn, spawnSync } from 'node:child_process';
+
+const REPO = join(import.meta.dirname, '..');
+const LEASE = join(REPO, 'scripts/lib/deploy-lease.mjs');
+const CHECKS = join(REPO, 'scripts/lib/deploy-checks.sh');
+const SHIFT = { COMPANY_IDENTITY: 'w', COMPANY_SHIFT: 'w-1' };
+
+/** A fake hq that answers /v1/lease from `replies` in order, and records the requests. */
+async function fakeHq(replies) {
+  const seen = [];
+  const s = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      seen.push(JSON.parse(body));
+      const [status, reply] = replies.shift() ?? [500, { error: 'no more' }];
+      res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(reply));
+    });
+  });
+  await new Promise((r) => s.listen(0, '127.0.0.1', r));
+  return { url: `http://127.0.0.1:${s.address().port}`, seen, close: () => s.close() };
+}
+
+function run(env) {
+  return new Promise((resolve) => {
+    const p = spawn(process.execPath, [LEASE, 'test-full', 'פריסה (hq)'], { env: { PATH: process.env.PATH, ...env } });
+    let out = '', err = '';
+    p.stdout.on('data', (c) => { out += c; });
+    p.stderr.on('data', (c) => { err += c; });
+    p.on('exit', (code) => resolve({ code, out: out.trim(), err }));
+  });
+}
+
+test('no place: the deploy waits in the queue, says where it stands, and goes on with the same lease once granted', async () => {
+  const hq = await fakeHq([
+    [200, { status: 'queued', lease: 'lease-7', position: 2, holder: 'משימה 351 · build', eta_min: 12, message: '' }],
+    [200, { status: 'queued', lease: 'lease-7', position: 1, message: '' }],
+    [200, { status: 'granted', lease: 'lease-7', message: '' }],
+  ]);
+  const r = await run({ ...SHIFT, COMPANY_HQ_URL: hq.url });
+  hq.close();
+  assert.equal(r.code, 0);
+  assert.equal(r.out, 'lease-7');
+  assert.match(r.err, /מחכה ל-test-full \(lease-7\): מקום 2 בתור · מחזיק: משימה 351 · build · בערך 12 דקות/);
+  assert.match(r.err, /מקום 1 בתור/);
+  assert.deepEqual(hq.seen.map((s) => [s.op, s.class ?? null, s.lease ?? null, s.identity, s.shift]), [
+    ['reserve', 'test-full', null, 'w', 'w-1'], ['reserve', null, 'lease-7', 'w', 'w-1'], ['reserve', null, 'lease-7', 'w', 'w-1'],
+  ]);
+});
+
+test('hq down: no lease, and a clear line that the checks run without one', async () => {
+  const hq = await fakeHq([]);
+  hq.close();
+  const r = await run({ ...SHIFT, COMPANY_HQ_URL: hq.url });
+  assert.equal(r.code, 0);
+  assert.match(r.out, /^none hq לא עונה .*הבדיקות רצות בלי הזמנה ובלי תקרה\.$/);
+  assert.match(r.err, /hq לא עונה .*הבדיקות רצות בלי הזמנה ובלי תקרה/);
+});
+
+test('a deploy by hand, outside a shift: no lease, in words, and hq is not asked', async () => {
+  const hq = await fakeHq([]);
+  const r = await run({ COMPANY_HQ_URL: hq.url });
+  hq.close();
+  assert.match(r.out, /^none הפריסה לא רצה בתוך משמרת.*בלי הזמנה/);
+  assert.equal(hq.seen.length, 0);
+});
+
+test('hq refuses (no live shift, no such class): no lease, and the reason is said', async () => {
+  const hq = await fakeHq([[403, { error: 'reserve: no live shift w-1 of w' }], [503, { error: 'starting' }]]);
+  const refused = await run({ ...SHIFT, COMPANY_HQ_URL: hq.url });
+  const broken = await run({ ...SHIFT, COMPANY_HQ_URL: hq.url });
+  hq.close();
+  assert.match(refused.out, /^none hq סירב לבקשה \(reserve: no live shift w-1 of w\)/);
+  // A 5xx is hq failing, not a refusal.
+  assert.match(broken.out, /^none hq ענה בשגיאה \(starting\)/);
+});
+
+test('--release gives back the lease the deploy will not run under', async () => {
+  const hq = await fakeHq([[200, { status: 'released' }]]);
+  const r = await new Promise((resolve) => {
+    spawn(process.execPath, [LEASE, '--release', 'lease-9'], { env: { PATH: process.env.PATH, ...SHIFT, COMPANY_HQ_URL: hq.url } }).on('exit', resolve);
+  });
+  hq.close();
+  assert.equal(r, 0);
+  assert.deepEqual(hq.seen, [{ op: 'release', identity: 'w', lease: 'lease-9' }]);
+});
+
+test('deploy-checks.sh: the failing step is written for deploy.sh, and the app checks run only for app and all', () => {
+  const t = mkdtempSync(join(tmpdir(), 'deploy-checks-'));
+  const npm = join(t, 'npm');
+  // A fake npm: logs its args, and fails on typecheck when FAIL_TYPECHECK is set.
+  writeFileSync(npm, `#!/usr/bin/env bash\necho "$*" >>"${t}/calls"\n[[ "$*" == *typecheck* && -n "\${FAIL_TYPECHECK:-}" ]] && exit 1\nexit 0\n`);
+  chmodSync(npm, 0o755);
+  const go = (target, extra = {}) => spawnSync('bash', [CHECKS, target], {
+    cwd: t, encoding: 'utf8',
+    env: { PATH: `${t}:${process.env.PATH}`, DSTATE: t, FLUTTER: '/bin/false', DEPLOY_CHECKS_FAILED: join(t, 'failed'), ...extra },
+  });
+  assert.equal(go('hq', { NPM_CI: '1' }).status, 0);
+  assert.deepEqual(readFileSync(join(t, 'calls'), 'utf8').trim().split('\n'), ['ci --no-audit --no-fund', 'run -s check:contract', 'run -s test:contract', 'run -s test:deploy', 'run -s typecheck', 'test']);
+  assert.equal(go('hq', { FAIL_TYPECHECK: '1' }).status, 1);
+  assert.equal(readFileSync(join(t, 'failed'), 'utf8').trim(), 'typecheck');
+  assert.equal(go('app').status, 1);
+  assert.equal(readFileSync(join(t, 'failed'), 'utf8').trim(), 'flutter analyze');
+});
+
+test('deploy.sh takes the lease before the checkout moves, and runs its checks under company-run with it', () => {
+  const src = readFileSync(join(REPO, 'scripts/deploy.sh'), 'utf8');
+  const reserve = src.indexOf('node scripts/lib/deploy-lease.mjs test-full');
+  const move = src.indexOf('deploy_move_or_reexec "$repo/scripts/deploy.sh"');
+  const checks = src.indexOf('checks=(scripts/company-run --lease "$lease" -- "${checks[@]}")');
+  assert.ok(reserve > 0 && move > 0 && checks > 0);
+  // A wait in the queue happens while production is untouched: nothing to roll back if it is stopped there.
+  assert.ok(reserve < move, 'the lease is taken before deploy_move_or_reexec');
+  assert.ok(move < checks);
+  // A re-exec inherits the lease rather than asking again, and a stop before the checks gives it back.
+  assert.match(src, /export DEPLOY_LEASE="\$lease_line"/);
+  assert.match(src, /refuse\(\) \{\n.*\n  release_lease/);
+  // No npm ci, test or typecheck runs in deploy.sh itself, outside the lease (the rollback's npm ci aside).
+  assert.doesNotMatch(src, /^\s*(npm (test|run -s typecheck)|if \(\(lock_changed\)\); then npm ci)/m);
+});
+
+test('a re-exec from a deploy.sh older than the lease (no DEPLOY_LEASE) gets past its first lines under set -u', () => {
+  // The first deploy that brings task 2497: the old deploy.sh re-execs the new one with DEPLOY_REEXEC and no DEPLOY_LEASE.
+  // Every line of deploy.sh that reads DEPLOY_LEASE runs here as deploy.sh runs it, with the variable unset.
+  const lines = readFileSync(join(REPO, 'scripts/deploy.sh'), 'utf8').split('\n').filter((l) => l.includes('DEPLOY_LEASE') && !l.trim().startsWith('#'));
+  assert.ok(lines.length > 0);
+  for (const l of lines) {
+    const read = l.match(/lease(_line)?="\$\{DEPLOY_LEASE[^}]*\}"(; lease="\$\{lease%% \*\}")?/g) ?? [];
+    for (const stmt of read) {
+      const r = spawnSync('bash', ['-c', `set -Eeuo pipefail; trap 'exit 99' ERR; ${stmt}; echo "ok:$lease"`], { encoding: 'utf8', env: { PATH: process.env.PATH } });
+      assert.equal(r.status, 0, `${stmt}: ${r.stderr}`);
+    }
+  }
+});
