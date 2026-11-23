@@ -612,6 +612,54 @@ test('ci-host sees 0% to one node past fail_after: no anomaly, one note while it
   } finally { await env.cleanup(); }
 });
 
+// Task 2515: 23/11 15:49Z, 10 of 18 nodes lost 10–20% from hq-host; ci-host saw all ten at 0% loss, but with avg 40–90ms and mdev
+// 60–80ms from where it sits (the nodes' thresholds: avg 10ms, mdev 20ms). That is no loss there: a quiet note, not an urgent alert.
+test('ci-host at 0% loss but with jitter over the node thresholds: still the measurer\'s, a quiet note (shared and one node)', async () => {
+  const shared = await netEnv(18, (h) => Number(h.split('.')[3]) <= 10);
+  try {
+    shared.hq.probes.pingWitness = async (hosts) => new Map(hosts.map((h) => [h, parsePing(PING_JITTER)]));
+    for (let i = 0; i < 3; i++) await shared.step();
+    assert.equal(shared.to('rotem', 'probe_anomaly').length, 0, 'not urgent');
+    const note = shared.to('rotem', 'system').filter((m) => /אירוע מדידה על hq-host/.test(m.body));
+    assert.equal(note.length, 1);
+    assert.equal(note[0]!.priority, 'next');
+    assert.match(note[0]!.body, /0 מתוך 10 מאבדים גם משם/);
+    assert.match(note[0]!.body, /mdev 0\.419\/82\.263\/199\.829\/64\.863ms, אובדן 0%/);
+    const ev = measurerEvents(shared.hq);
+    assert.equal(ev.length, 3, 'asked every round, still the measurer\'s');
+    assert.deepEqual(ev[0].nodes[0].witness, { loss_percent: 0, avg_ms: 82.263, mdev_ms: 64.863 });
+    assert.equal(shared.to('owner').length, 0);
+  } finally { await shared.env.cleanup(); }
+  const one = await netEnv(1, () => true);
+  try {
+    one.hq.probes.pingWitness = async (hosts) => new Map(hosts.map((h) => [h, parsePing(PING_JITTER)]));
+    for (let i = 0; i < 4; i++) await one.step();
+    assert.equal(one.to('rotem', 'probe_anomaly').length, 0, 'no anomaly');
+    assert.equal(one.to('rotem', 'system').filter((m) => /אירוע מדידה על hq-host/.test(m.body)).length, 1);
+  } finally { await one.env.cleanup(); }
+  // Any loss there is not clean, also under the node's loss threshold (5%): it wakes.
+  const some = await netEnv(1, () => true);
+  try {
+    some.hq.probes.pingWitness = async (hosts) => new Map(hosts.map((h) => [h, parsePing(lossOut(5))]));
+    for (let i = 0; i < 3; i++) await some.step();
+    const a = some.to('rotem', 'probe_anomaly');
+    assert.equal(a.length, 1);
+    assert.match(a[0]!.body, /אובדן 5%\. מאומת גם משם\./);
+  } finally { await some.env.cleanup(); }
+  // A shared event: a node at 5% from ci-host counts as losing there too, and one without a reading isn't called clean in the text either.
+  for (const [w, line] of [[lossOut(5), /1 מתוך 10 מאבדים גם משם\. תמונה חלקית\./], [null, /0 מתוך 9 מאבדים גם משם\. לא לכל הנודים יש סיכום מ-ci-host/]] as const) {
+    const mixed = await netEnv(18, (h) => Number(h.split('.')[3]) <= 10);
+    try {
+      mixed.hq.probes.pingWitness = async (hosts) => new Map(hosts.map((h) => [h, h === '10.0.0.1' ? (w === null ? null : parsePing(w)) : parsePing(PING_JITTER)]));
+      await mixed.step();
+      const a = mixed.to('rotem', 'probe_anomaly');
+      assert.equal(a.length, 1, 'urgent');
+      assert.match(a[0]!.body, line);
+      assert.doesNotMatch(a[0]!.body, /הנודים תקינים/);
+    } finally { await mixed.env.cleanup(); }
+  }
+});
+
 test('a long measurement event that turns real: רותם is woken, and the owner only after SHARED_PERSIST_MS from then', async () => {
   for (const after of ['unavailable', 'loss'] as const) {
     const { env, hq, step, to } = await netEnv(18, (h) => Number(h.split('.')[3]) <= 15);

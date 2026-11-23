@@ -22,7 +22,7 @@
 // is one event; it reaches the owner only when it lasts past SHARED_PERSIST_MS and http fails too or there is no witness.
 // Before loss wakes the monitoring lead (a shared event, or one node past fail_after), the witness pings the same nodes at once
 // (task 2508: on 23/11 15 of 18 nodes "lost" pings from hq-host while ci-host saw 0%). The witness sees every one of them clean
-// (witnessClean: 0% loss, avg and mdev under the thresholds): a measurement event (probe.measurer_fault, kind latency, both sides'
+// (witnessClean: replies and 0% loss; its avg and mdev aren't weighed, ci-host sits elsewhere in the network, task 2515): a measurement event (probe.measurer_fault, kind latency, both sides'
 // readings) and one quiet note, as with http, not an urgent alert. Witness loss, a node it couldn't read, or no witness: as before.
 // No PSI or load threshold decides it: a loaded measurer must not hide a real outage, so only the second point does.
 // `prod: false` (http only, 03/11): its anomaly arrives at `later`, low urgency, and its failure is no impact for jitter,
@@ -357,9 +357,11 @@ export function pingBreaches(s: PingStats, t: { maxAvgMs: number; maxMdevMs: num
   ];
 }
 
-/** The witness saw this node clean: a summary, 0% loss (not only under the threshold) and avg/mdev under the thresholds. */
-export const witnessClean = (s: PingStats | null | undefined, t: { maxAvgMs: number; maxMdevMs: number; maxLossPercent: number }): boolean =>
-  !!s && s.received > 0 && s.lossPercent === 0 && !pingBreaches(s, t).length;
+/** The witness saw no loss to this node: a summary, replies, and 0% loss (not only under the threshold). It judges loss only:
+ *  avg and mdev from it are not weighed, since the node's thresholds are for this machine's vantage point, and ci-host sits elsewhere
+ *  in the network (task 2515: 23/11, ci-host at 0% loss with avg 40–90ms and mdev 60–80ms to nodes whose thresholds are 10/20ms,
+ *  so it was never "clean" and loss from hq-host woke רותם urgently). Jitter from here is its own path (jitterOnly), not this one. */
+export const witnessClean = (s: PingStats | null | undefined): boolean => !!s && s.received > 0 && s.lossPercent === 0;
 
 /** Runs ping and returns its output, also when it exits non-zero (no reply at all is exit 1). -W 2: no 10s linger after the last one. */
 export type PingRun = (host: string, timeoutMs: number) => Promise<string>;
@@ -866,10 +868,11 @@ export class ProbeRunner {
     const name = this.witnessName;
     if ('unavailable' in w) return { available: false, clean: false, readings: new Map(), lines: [`ping מ-${name}: אין witness (${w.unavailable}).`] };
     const there = lost.map(({ p }) => ({ p, s: w.get(p.latency!.host) ?? null }));
-    const alsoLost = there.filter(({ p, s }) => s && s.lossPercent > p.latency!.maxLossPercent).length;
+    const alsoLost = there.filter(({ s }) => s && !witnessClean(s)).length;  // any loss there, the same bar as clean
     const read = there.filter(({ s }) => s).length;
-    return { available: true, clean: there.every(({ p, s }) => witnessClean(s, p.latency!)), readings: new Map(there.map(({ p, s }) => [p.key, s])), lines: [
-      `ping מ-${name}: ${alsoLost} מתוך ${read} מאבדים גם משם. ${alsoLost === 0 ? `מ-${name} הנודים תקינים: כנראה הנתיב של ${this.machine}, לא הנודים.` : alsoLost * 2 > read ? `גם ${name} רואה אובדן: כנראה בנודים או ב-the provider.` : 'תמונה חלקית.'}`,
+    const clean = there.every(({ s }) => witnessClean(s));  // the line says "clean" only when the decision does (a node without a reading isn't)
+    return { available: true, clean, readings: new Map(there.map(({ p, s }) => [p.key, s])), lines: [
+      `ping מ-${name}: ${alsoLost} מתוך ${read} מאבדים גם משם. ${clean ? `מ-${name} הנודים תקינים: כנראה הנתיב של ${this.machine}, לא הנודים.` : alsoLost * 2 > read ? `גם ${name} רואה אובדן: כנראה בנודים או ב-the provider.` : alsoLost ? 'תמונה חלקית.' : `לא לכל הנודים יש סיכום מ-${name}, ולכן זה לא אומת משם.`}`,
       ...there.map(({ p, s }) => `- ${p.key} מ-${name}: ${s ? pingEvidence(s) : 'אין סיכום מובן'}`),
     ] };
   }
@@ -1029,7 +1032,7 @@ export class ProbeRunner {
    *  (PATH_TOLD_META, so a restart doesn't tell it again), asked again next round while it lasts; loss there, no reading, or no witness → the anomaly, as before. */
   private async confirmLatency(lost: { p: ProbeSpec; o: ProbeOutcome }[]): Promise<void> {
     const seen = await this.witnessPing(lost);
-    const clean = lost.filter(({ p }) => witnessClean(seen.readings.get(p.key), p.latency!));
+    const clean = lost.filter(({ p }) => witnessClean(seen.readings.get(p.key)));
     for (const { p } of lost.filter((x) => !clean.includes(x))) {
       const s = seen.readings.get(p.key);
       this.openAnomaly(p, !seen.available ? `לא אומת מנקודה שנייה: ${seen.lines[0]}`
