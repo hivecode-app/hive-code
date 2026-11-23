@@ -1,7 +1,6 @@
 // Dictation: the WAV the service gets, the client's Hebrew errors, and the composer's mic flow
 // (record -> transcribe -> text in the field, not sent). The real service: dictate_live_test.dart.
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -93,59 +92,9 @@ void main() {
       fail('expected DictationError');
     }
 
-    test('network failure: one more try, then Hebrew, and it is not a fault', () async {
-      var calls = 0;
-      final c = DictateClient(baseUrl: 'https://d.example', token: 't', client: MockClient((_) {
-        calls++;
-        throw http.ClientException('down');
-      }));
+    test('network failure is reported in Hebrew', () async {
+      final c = DictateClient(baseUrl: 'https://d.example', token: 't', client: MockClient((_) => throw const SocketException('down')));
       expect(await err(c), 'אין חיבור לשירות ההכתבה, ולכן ההקלטה לא תומללה. אפשר לנסות שוב.');
-      expect(calls, 2);
-      await expectLater(c.transcribe(Uint8List(0)), throwsA(isA<DictationError>().having((e) => e.fault, 'fault', isFalse)));
-    });
-
-    test('a connection that breaks once: the second try brings the text', () async {
-      final bodies = <int>[];
-      final c = DictateClient(baseUrl: 'https://d.example', token: 't', client: MockClient((r) async {
-        bodies.add(r.bodyBytes.length);
-        if (bodies.length == 1) throw http.ClientException('Connection closed before full header was received');
-        return http.Response('{"text":"שלום"}', 200, headers: {'content-type': 'application/json; charset=utf-8'});
-      }));
-      expect(await c.transcribe(wavFromPcm(Uint8List(4))), 'שלום');
-      expect(bodies, hasLength(2));
-      expect(bodies.last, bodies.first);
-    });
-
-    test('an error that is not the connection: not tried again, and it is a fault', () async {
-      var calls = 0;
-      final c = DictateClient(baseUrl: 'https://d.example', token: 't', client: MockClient((_) {
-        calls++;
-        throw const HandshakeException('certificate expired');
-      }));
-      await expectLater(c.transcribe(Uint8List(0)), throwsA(isA<DictationError>().having((e) => e.fault, 'fault', isTrue)));
-      expect(calls, 1);
-    });
-
-    test('the second try does not move the progress back', () async {
-      var calls = 0;
-      final c = DictateClient(baseUrl: 'https://d.example', token: 't', client: _BreakOnceAfterUpload(() => ++calls));
-      final seen = <double>[];
-      expect(await c.transcribe(Uint8List(40000), onProgress: seen.add), 'שלום');
-      expect(calls, 2);
-      expect(seen.last, 1);
-      for (var i = 1; i < seen.length; i++) {
-        expect(seen[i], greaterThanOrEqualTo(seen[i - 1]));
-      }
-    });
-
-    test('an answer is not tried again', () async {
-      var calls = 0;
-      final c = client((_) {
-        calls++;
-        return http.Response('openai 500', 502);
-      });
-      expect(await err(c), contains('לא הצליח לתמלל'));
-      expect(calls, 1);
     });
     test('bad token, server error, empty text', () async {
       expect(await err(client((_) => http.Response('bad token', 401))), contains('החיבור'));
@@ -200,7 +149,7 @@ void main() {
     testWidgets('a network error shows in Hebrew and the field stays empty', (tester) async {
       Dictation.instance = Dictation(
           recorder: FakeRecorder(),
-          client: DictateClient(baseUrl: 'https://d.example', token: 't', client: MockClient((_) => throw http.ClientException('down'))));
+          client: DictateClient(baseUrl: 'https://d.example', token: 't', client: MockClient((_) => throw const SocketException('down'))));
       final store = await pumpApp(tester, size: const Size(342, 1500), home: const ChatScreen(identityId: 'ido'));
       await tester.tap(find.bySemanticsLabel('הכתבה'));
       await tester.pump();
@@ -208,7 +157,6 @@ void main() {
       await tester.pump();
       await tester.pump();
       expect(store.error, 'אין חיבור לשירות ההכתבה, ולכן ההקלטה לא תומללה. אפשר לנסות שוב.');
-      expect(store.errorReported, isFalse);
       expect(find.bySemanticsLabel('הכתבה'), findsOneWidget);
     });
 
@@ -274,7 +222,7 @@ void main() {
         recorder: FakeRecorder(),
         jobs: jobs,
         client: DictateClient(baseUrl: 'https://d.example', token: 't', client: MockClient((_) async {
-          if (!up) throw http.ClientException('down');
+          if (!up) throw const SocketException('down');
           return http.Response('{"text":"עכשיו זה עבר"}', 200, headers: {'content-type': 'application/json; charset=utf-8'});
         })),
       );
@@ -343,8 +291,7 @@ void main() {
 
     testWidgets('no answer: the request is dropped after the timeout and the recording is kept', (tester) async {
       final jobs = DictationJobs(MemoryDictationFiles());
-      final hanging = _Hanging();
-      Dictation.instance = Dictation(recorder: FakeRecorder(), jobs: jobs, client: DictateClient(baseUrl: 'https://d.example', token: 't', client: hanging));
+      Dictation.instance = Dictation(recorder: FakeRecorder(), jobs: jobs, client: DictateClient(baseUrl: 'https://d.example', token: 't', client: _Hanging()));
       final store = await pumpApp(tester, size: const Size(342, 1500), home: const ChatScreen(identityId: 'ido'));
       await tester.tap(find.bySemanticsLabel('הכתבה'));
       await tester.pump();
@@ -355,8 +302,6 @@ void main() {
       await tester.pump(DictateClient.answerTimeout + const Duration(seconds: 1));
       await tester.pump();
       expect(store.error, contains('אין חיבור'));
-      expect(store.errorReported, isTrue); // it all left the phone: hq or the service hangs
-      expect(hanging.sends, 1);
       expect(find.text('לנסות שוב'), findsOneWidget);
       expect(jobs.of('ido'), hasLength(1));
     });
@@ -516,13 +461,11 @@ void main() {
 
     testWidgets('no upload progress for 30 s: the request is dropped', (tester) async {
       Object? err;
-      final stuck = _Stuck();
-      unawaited(DictateClient(baseUrl: 'https://d.example', token: 't', client: stuck).transcribe(Uint8List(100)).then((_) {}, onError: (Object e) => err = e));
+      unawaited(DictateClient(baseUrl: 'https://d.example', token: 't', client: _Stuck()).transcribe(Uint8List(100)).then((_) {}, onError: (Object e) => err = e));
       await tester.pump(DictateClient.stallTimeout - const Duration(seconds: 1));
       expect(err, isNull);
       await tester.pump(const Duration(seconds: 2));
-      expect(err, isA<DictationError>().having((e) => e.message, 'message', contains('אין חיבור')).having((e) => e.fault, 'fault', isFalse));
-      expect(stuck.sends, 1);
+      expect(err, isA<DictationError>().having((e) => e.message, 'message', contains('אין חיבור')));
     });
 
     test('a piece that fails keeps what was done; the retry sends only the rest', () async {
@@ -565,10 +508,8 @@ void main() {
 
 /// Takes no byte of the upload and never answers, until the request is aborted.
 class _Stuck extends http.BaseClient {
-  int sends = 0;
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
-    sends++;
     await (request as http.Abortable).abortTrigger;
     throw http.RequestAbortedException(request.url);
   }
@@ -599,25 +540,11 @@ class _Desk extends StatelessWidget {
 
 /// Takes the whole upload and never answers, until the request is aborted.
 class _Hanging extends http.BaseClient {
-  int sends = 0;
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
-    sends++;
     await request.finalize().drain<void>();
     await (request as http.Abortable).abortTrigger;
     throw http.RequestAbortedException(request.url);
-  }
-}
-
-/// Takes the whole upload, then the first connection breaks; the second answers.
-class _BreakOnceAfterUpload extends http.BaseClient {
-  _BreakOnceAfterUpload(this.count);
-  final int Function() count;
-  @override
-  Future<http.StreamedResponse> send(http.BaseRequest request) async {
-    await request.finalize().drain<void>();
-    if (count() == 1) throw http.ClientException('Connection reset by peer');
-    return http.StreamedResponse(Stream.value(utf8.encode('{"text":"שלום"}')), 200);
   }
 }
 

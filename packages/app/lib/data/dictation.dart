@@ -186,41 +186,38 @@ class DictateClient {
 
   /// [transcribe] for one piece of a longer recording, where silence is '' and not an error.
   /// [onProgress]: the share of the WAV that has left the device, 0..1.
-  ///
-  /// A request whose connection breaks before any answer ([http.ClientException]: the socket or
-  /// HTTP failed, not our timers) goes once more: three times it was the recording right after one
-  /// that worked, failing at once while the rest of the app kept talking to hq and never reaching
-  /// dictate-server, most likely the connection kept from that one and dropped on the way.
-  /// Transcribing is safe to repeat. A connection that breaks again, or an upload that stops
-  /// moving, is the phone's network, not a fault: shown only, like a command that did not reach hq
-  /// (store.dart). No answer after the whole recording left, or any other error, is ours: sent.
   Future<String> transcribePart(Uint8List wav, {void Function(double sent)? onProgress}) async {
     final (url, bearer) = await _target();
     final base = url.endsWith('/') ? url.substring(0, url.length - 1) : url;
     final uri = Uri.parse('$base/transcribe');
-    final form = http.MultipartRequest('POST', uri)
-      ..fields['engine'] = engine
-      ..files.add(http.MultipartFile.fromBytes('audio', wav, filename: 'audio.wav'));
-    final body = await form.finalize().toBytes();
-    final headers = {...form.headers, 'authorization': 'Bearer $bearer'}; // the boundary is set by finalize
-    var shown = 0.0; // the bar does not go back on the second try
-    void progress(double s) {
-      if (s < shown) return;
-      shown = s;
-      onProgress?.call(s);
+    final abort = Completer<void>();
+    Timer? timer;
+    void arm(Duration d) {
+      timer?.cancel();
+      timer = Timer(d, () {
+        if (!abort.isCompleted) abort.complete();
+      });
     }
 
-    http.Response? r;
-    for (var attempt = 0; r == null; attempt++) {
-      try {
-        r = await _post(uri, headers, body, progress);
-      } on _TimedOut catch (t) {
-        throw DictationError.localized(() => UiCopy.copy.noConnectionDictation, fault: t.answering);
-      } on http.ClientException {
-        if (attempt > 0) throw DictationError.localized(() => UiCopy.copy.noConnectionDictation, fault: false);
-      } catch (_) {
-        throw DictationError.localized(() => UiCopy.copy.noConnectionDictation);
-      }
+    final http.Response r;
+    try {
+      final form = http.MultipartRequest('POST', uri)
+        ..fields['engine'] = engine
+        ..files.add(http.MultipartFile.fromBytes('audio', wav, filename: 'audio.wav'));
+      final body = await form.finalize().toBytes();
+      final req = _Upload(uri, body, abort.future, (sent) {
+        onProgress?.call(body.isEmpty ? 1 : sent / body.length);
+        arm(sent < body.length ? stallTimeout : answerTimeout);
+      })
+        ..headers.addAll(form.headers)
+        ..headers['authorization'] = 'Bearer $bearer';
+      arm(stallTimeout);
+      r = await http.Response.fromStream(await _http.send(req));
+    } catch (_) {
+      if (!abort.isCompleted) abort.complete();
+      throw DictationError.localized(() => UiCopy.copy.noConnectionDictation);
+    } finally {
+      timer?.cancel();
     }
     if (r.statusCode == 401 && _session != null) throw DictationError.localized(() => UiCopy.copy.thisDeviceDisconnected);
     if (r.statusCode == 401) throw DictationError.localized(() => UiCopy.copy.dictationServiceDid);
@@ -231,43 +228,6 @@ class DictateClient {
       throw DictationError.localized(() => UiCopy.copy.dictationServiceReturned);
     }
   }
-
-  /// One request. Throws [_TimedOut] when no byte moved for [stallTimeout], or no answer came [answerTimeout] after the last.
-  Future<http.Response> _post(Uri uri, Map<String, String> headers, Uint8List body, void Function(double sent) onProgress) async {
-    final abort = Completer<void>();
-    var timedOut = false, answering = false;
-    Timer? timer;
-    void arm(Duration d) {
-      timer?.cancel();
-      timer = Timer(d, () {
-        timedOut = true;
-        if (!abort.isCompleted) abort.complete();
-      });
-    }
-
-    try {
-      final req = _Upload(uri, body, abort.future, (sent) {
-        onProgress(body.isEmpty ? 1 : sent / body.length);
-        answering = sent >= body.length;
-        arm(answering ? answerTimeout : stallTimeout);
-      })
-        ..headers.addAll(headers);
-      arm(stallTimeout);
-      return await http.Response.fromStream(await _http.send(req));
-    } catch (_) {
-      if (!abort.isCompleted) abort.complete();
-      if (timedOut) throw _TimedOut(answering: answering);
-      rethrow;
-    } finally {
-      timer?.cancel();
-    }
-  }
-}
-
-/// [answering]: all of it left the device and no answer came (hq or the service hangs), not a stalled upload.
-class _TimedOut implements Exception {
-  const _TimedOut({required this.answering});
-  final bool answering;
 }
 
 final kNoSpeech = DictationError.localized(() => UiCopy.copy.noSpeechDetected, fault: false);
