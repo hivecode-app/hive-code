@@ -20,6 +20,11 @@
 // an impact (jitterImpact, 28/10): a service probe of its project failing, or the node not Ready, in that window. Without one it
 // is noted quietly (probe.jitter_quiet) and counted in the digest, which drafts a provider ticket only for a node that had an impact. More than SHARED_MIN_NODES nodes losing pings in one round
 // is one event; it reaches the owner only when it lasts past SHARED_PERSIST_MS and http fails too or there is no witness.
+// Before loss wakes the monitoring lead (a shared event, or one node past fail_after), the witness pings the same nodes at once
+// (task 2508: on 23/11 15 of 18 nodes "lost" pings from hq-host while ci-host saw 0%). The witness sees every one of them clean
+// (witnessClean: 0% loss, avg and mdev under the thresholds): a measurement event (probe.measurer_fault, kind latency, both sides'
+// readings) and one quiet note, as with http, not an urgent alert. Witness loss, a node it couldn't read, or no witness: as before.
+// No PSI or load threshold decides it: a loaded measurer must not hide a real outage, so only the second point does.
 // `prod: false` (http only, 03/11): its anomaly arrives at `later`, low urgency, and its failure is no impact for jitter,
 // a shared event or a root signal.
 // `alertmanager` reads the cluster's own critical alerts over ssh (alertmanager.ts): one message per fingerprint, held until it is gone.
@@ -352,6 +357,10 @@ export function pingBreaches(s: PingStats, t: { maxAvgMs: number; maxMdevMs: num
   ];
 }
 
+/** The witness saw this node clean: a summary, 0% loss (not only under the threshold) and avg/mdev under the thresholds. */
+export const witnessClean = (s: PingStats | null | undefined, t: { maxAvgMs: number; maxMdevMs: number; maxLossPercent: number }): boolean =>
+  !!s && s.received > 0 && s.lossPercent === 0 && !pingBreaches(s, t).length;
+
 /** Runs ping and returns its output, also when it exits non-zero (no reply at all is exit 1). -W 2: no 10s linger after the last one. */
 export type PingRun = (host: string, timeoutMs: number) => Promise<string>;
 const localPing: PingRun = (host, timeoutMs) => new Promise((res, rej) =>
@@ -666,10 +675,14 @@ export function jitterDigest(db: Store['db'], probes: ProbeSpec[], now: number):
 
 /** One network event: more than SHARED_MIN_NODES latency probes lost pings in one round. Kept in meta, so a restart
  *  continues it (and closes what the owner was sent) instead of opening a second one. */
-interface SharedOutage { since: number; lastRound: number; rounds: number; members: Set<string>; owner: boolean; held: boolean }
+interface SharedOutage { since: number; lastRound: number; rounds: number; members: Set<string>; owner: boolean; held: boolean;
+  /** Opened while the witness saw every lost node clean: a measurement event, the monitoring lead wasn't woken. Ends when the witness doesn't. */
+  measurer?: boolean }
 const OUTAGE_META = 'probes.shared_outage';
 /** The last shared event that ended: its members' loss inside it doesn't count toward sustained jitter after it. */
 const OUTAGE_LAST_META = 'probes.shared_outage_last';
+/** Per latency probe (`<this>.<key>`): its loss here that the witness saw clean was already told. Cleared by a healthy sample. */
+const PATH_TOLD_META = 'probes.latency_path_told';
 
 /** An open failure of a fail_for probe: since = its first failure that got an answer, moved on by every stretch without an answer
  *  (from the answered failure before it to the one after it: the clock is frozen there); answered = the last answered failure;
@@ -789,7 +802,7 @@ export class ProbeRunner {
     for (const p of sustained) if (!this.outage?.members.has(p.key) && this.state(p.key)?.anomaly_open !== 1 && this.badRun(p, now) >= JITTER_SUSTAIN_ROUNDS) this.sustainedJitter(p, now);
     // A node inside an open shared event has no anomaly of its own: the event speaks for it.
     const own = crossed.filter((p) => !this.outage?.members.has(p.key));
-    if (own.length) await this.confirm(own);
+    if (own.length) await this.confirm(own, round);
     // The measurer episode is about http (the witness): a disk or a jittery node failing for days must not keep it muted.
     else if (!crossed.length && !this.probes.some((p) => p.kind === 'http' && p.prod !== false && (this.state(p.key)?.consecutive_failures ?? 0) > 0)) this.measurerEpisode = false;
     this.digest(now);
@@ -845,19 +858,27 @@ export class ProbeRunner {
     });
   }
 
-  /** The witness's ping to the nodes that lost here: a line per node, and whether it could be asked at all. */
-  private async witnessPing(lost: { p: ProbeSpec; o: ProbeOutcome }[]): Promise<{ available: boolean; lines: string[] }> {
+  /** The witness's ping to the nodes that lost here: a line per node, whether it could be asked at all, and whether it saw
+   *  every one of them clean (witnessClean). `readings` by probe key, for the measurement event. */
+  private async witnessPing(lost: { p: ProbeSpec; o: ProbeOutcome }[]): Promise<{ available: boolean; clean: boolean; lines: string[]; readings: Map<string, PingStats | null> }> {
     const w = this.pingWitness ? await this.pingWitness(lost.map(({ p }) => p.latency!.host), Math.max(...lost.map(({ p }) => p.timeoutMs)))
       : { unavailable: 'לא הוגדרה נקודה שנייה' };
     const name = this.witnessName;
-    if ('unavailable' in w) return { available: false, lines: [`ping מ-${name}: אין witness (${w.unavailable}).`] };
+    if ('unavailable' in w) return { available: false, clean: false, readings: new Map(), lines: [`ping מ-${name}: אין witness (${w.unavailable}).`] };
     const there = lost.map(({ p }) => ({ p, s: w.get(p.latency!.host) ?? null }));
     const alsoLost = there.filter(({ p, s }) => s && s.lossPercent > p.latency!.maxLossPercent).length;
     const read = there.filter(({ s }) => s).length;
-    return { available: true, lines: [
+    return { available: true, clean: there.every(({ p, s }) => witnessClean(s, p.latency!)), readings: new Map(there.map(({ p, s }) => [p.key, s])), lines: [
       `ping מ-${name}: ${alsoLost} מתוך ${read} מאבדים גם משם. ${alsoLost === 0 ? `מ-${name} הנודים תקינים: כנראה הנתיב של ${this.machine}, לא הנודים.` : alsoLost * 2 > read ? `גם ${name} רואה אובדן: כנראה בנודים או ב-the provider.` : 'תמונה חלקית.'}`,
       ...there.map(({ p, s }) => `- ${p.key} מ-${name}: ${s ? pingEvidence(s) : 'אין סיכום מובן'}`),
     ] };
+  }
+
+  /** Loss here that the witness saw clean: the measurer's, recorded with both sides' readings (as measurerFault does for http). */
+  private latencyMeasurerEvent(lost: { p: ProbeSpec; o: ProbeOutcome }[], readings: Map<string, PingStats | null>, shared: boolean): void {
+    const side = (s: PingStats | null | undefined) => s ? { loss_percent: s.lossPercent, avg_ms: s.avg, mdev_ms: s.mdev } : null;
+    this.store.emit('probe.measurer_fault', this.cfg.monitoringLeadId, { kind: 'latency', shared, machine: this.machine, witness: this.witnessName,
+      nodes: lost.map(({ p, o }) => ({ probe: p.key, host: p.latency!.host, here: side(o.ping), witness: side(readings.get(p.key)) })), ...this.host() });
   }
 
   /** The shared-event part of a body: the nodes, how many were checked, the measurer, and http at this moment. */
@@ -883,13 +904,19 @@ export class ProbeRunner {
     const o = this.outage;
     if (lost.length > SHARED_MIN_NODES) {
       if (!o) {
-        this.outage = { since: now, lastRound: now, rounds: 1, members: new Set(lost.map(({ p }) => p.key)), owner: false, held: false };
         const seen = await this.witnessPing(lost);
-        this.mailbox.tell({ msg_id: `probe-shared-${now}`, from: 'hq', to: lead, kind: 'probe_anomaly', urgency: 'urgent', priority: 'now', body: [
-          'נפילה משותפת ברשת: אירוע אחד, לא התראה לכל נוד.', ...this.sharedFacts(lost, known.length), ...seen.lines,
-          `אם זה נמשך גם בסבב הבא (יותר מ-${SHARED_PERSIST_MS / 60_000} דקות), תצא התראה דחופה ${pre('ל', this.mailbox.names.owner.name)}, אבל רק אם נכשל גם probe של http או שאין witness.`,
-        ].join('\n') });
-        this.store.emit('probe.shared_outage', lead, { nodes: lost.map(({ p }) => p.key), checked: known.length, witness: seen.available });
+        this.outage = { since: now, lastRound: now, rounds: 1, members: new Set(lost.map(({ p }) => p.key)), owner: false, held: false, ...(seen.clean ? { measurer: true } : {}) };
+        if (seen.clean) {
+          // The witness sees every one of them clean: the measurer's path, not the nodes. Recorded, one quiet note, no alert.
+          this.latencyMeasurerEvent(lost, seen.readings, true);
+          this.mailbox.tell({ msg_id: `probe-shared-${now}-measurer`, from: 'hq', to: lead, kind: 'system', priority: 'next', body: [
+            `אירוע מדידה על ${this.machine}, לא נפילה ברשת: ${lost.length} נודים איבדו pings מכאן, ו-${this.witnessName} רואה את כולם תקינים (0% אובדן).`,
+            ...this.sharedFacts(lost, known.length), ...seen.lines,
+            `לא הערתי אותך כתקלה. כל עוד זה נמשך ${this.witnessName} בודק שוב בכל סבב, ואם גם הוא יראה אובדן או לא יענה, תצא התראה דחופה.`,
+          ].join('\n') });
+          return;
+        }
+        this.sharedAlert(lost, known.length, now, seen);
         return;
       }
       if (now > o.lastRound) { o.rounds++; o.lastRound = now; }
@@ -897,13 +924,27 @@ export class ProbeRunner {
       const joined = lost.filter(({ p }) => !o.members.has(p.key));
       for (const { p } of joined) o.members.add(p.key);
       if (joined.length) this.mailbox.tell({ msg_id: `probe-shared-${o.since}-joined-${now}`, from: 'hq', to: lead, kind: 'system', priority: 'next',
-        body: [`הצטרפו לנפילה המשותפת ברשת (עכשיו ${lost.length} מתוך ${known.length} נודים):`,
+        body: [`הצטרפו ${o.measurer ? `לאירוע המדידה על ${this.machine}` : 'לנפילה המשותפת ברשת'} (עכשיו ${lost.length} מתוך ${known.length} נודים):`,
           ...joined.map(({ p, o: r }) => `- ${p.key} (${p.latency!.host}): אובדן ${r.ping?.lossPercent ?? '?'}%, avg ${r.ping?.avg ?? '—'}ms`)].join('\n') });
       this.outage = o;
+      let seen: Awaited<ReturnType<ProbeRunner['witnessPing']>> | undefined;
+      if (o.measurer) {
+        // Still the measurer's only while the witness keeps seeing them clean, asked again every round.
+        seen = await this.witnessPing(lost);
+        if (seen.clean) { this.latencyMeasurerEvent(lost, seen.readings, true); return; }
+        // From here it is a network event that starts now: רותם gets the urgent alert and the usual SHARED_PERSIST_MS before the
+        // owner, not a clock that ran while it was only the measurer's.
+        o.measurer = false;
+        o.since = now;
+        o.rounds = 1;
+        this.outage = o;
+        this.sharedAlert(lost, known.length, now, { available: seen.available, lines: [`עד עכשיו ${this.witnessName} ראה את הנודים תקינים, וזה נרשם כאירוע מדידה. בסבב הזה כבר לא.`, ...seen.lines] });
+        return;
+      }
       if (o.owner || o.rounds < 2 || now - o.since < SHARED_PERSIST_MS) return;
       // Lasting. The owner hears of it only when something says it is real: http failing too, or no second point to say otherwise.
       const bad = this.failingHttp();
-      const seen = await this.witnessPing(lost);
+      seen ??= await this.witnessPing(lost);
       const minutes = Math.round((now - o.since) / 60_000);
       if (bad.length || !seen.available) {
         o.owner = true;
@@ -928,13 +969,23 @@ export class ProbeRunner {
     this.outage = null;
     this.store.setMeta(OUTAGE_LAST_META, JSON.stringify({ end: now, members: [...o.members] }));
     const minutes = Math.round((now - o.since) / 60_000);
-    const body = `הנפילה המשותפת ברשת נגמרה אחרי ${minutes} דקות: בסבב האחרון ${lost.length} מתוך ${known.length} נודים איבדו pings.`;
+    const body = `${o.measurer ? `אירוע המדידה על ${this.machine}` : 'הנפילה המשותפת ברשת'} נגמר${o.measurer ? '' : 'ה'} אחרי ${minutes} דקות: בסבב האחרון ${lost.length} מתוך ${known.length} נודים איבדו pings.`;
     this.mailbox.tell({ msg_id: `probe-shared-${o.since}-recovered`, from: 'hq', to: lead, kind: 'system', priority: 'next', body });
     if (o.owner) {
       this.mailbox.tell({ msg_id: `probe-shared-${o.since}-owner-recovered`, from: lead, to: OWNER, priority: 'next', body: `חזר לתקין. ${body}` });
       this.inbox?.resolveByRef('incident', `probe-shared-${o.since}`);
     }
-    this.store.emit('probe.shared_recovered', lead, { since: o.since, owner: o.owner });
+    this.store.emit('probe.shared_recovered', lead, { since: o.since, owner: o.owner, ...(o.measurer ? { measurer: true } : {}) });
+  }
+
+  /** The urgent shared-event alert to the monitoring lead (its msg_id by the event's start, so it goes out once). */
+  private sharedAlert(lost: { p: ProbeSpec; o: ProbeOutcome }[], checked: number, since: number, seen: { available: boolean; lines: string[] }): void {
+    const lead = this.cfg.monitoringLeadId;
+    this.mailbox.tell({ msg_id: `probe-shared-${since}`, from: 'hq', to: lead, kind: 'probe_anomaly', urgency: 'urgent', priority: 'now', body: [
+      'נפילה משותפת ברשת: אירוע אחד, לא התראה לכל נוד.', ...this.sharedFacts(lost, checked), ...seen.lines,
+      `אם זה נמשך גם בסבב הבא (יותר מ-${SHARED_PERSIST_MS / 60_000} דקות), תצא התראה דחופה ${pre('ל', this.mailbox.names.owner.name)}, אבל רק אם נכשל גם probe של http או שאין witness.`,
+    ].join('\n') });
+    this.store.emit('probe.shared_outage', lead, { nodes: lost.map(({ p }) => p.key), checked, witness: seen.available });
   }
 
   /** More than half of the http probes failing at once points at the measurer, not at the projects. */
@@ -945,11 +996,13 @@ export class ProbeRunner {
   }
 
   /** Probes that reached fail_after: ask the second vantage point before waking anyone. */
-  private async confirm(crossedAll: ProbeSpec[]): Promise<void> {
+  private async confirm(crossedAll: ProbeSpec[], round: { p: ProbeSpec; o: ProbeOutcome }[] = []): Promise<void> {
     let crossed = crossedAll;
     const majority = this.majorityFailing();
-    // Disk, latency and the other kinds are measured from here only: the witness checks http, nothing to verify from there.
-    for (const p of crossed.filter((c) => c.kind !== 'http')) this.openAnomaly(p);
+    // Disk and the other kinds are measured from here only. Latency is pinged again from the witness (confirmLatency); http by curl below.
+    for (const p of crossed.filter((c) => c.kind !== 'http' && c.kind !== 'latency')) this.openAnomaly(p);
+    const lat = round.filter(({ p }) => p.kind === 'latency' && crossed.includes(p));
+    if (lat.length) await this.confirmLatency(lat);
     crossed = crossed.filter((c) => c.kind === 'http');
     if (!crossed.length) return;
     const verdicts = await Promise.all(crossed.map(async (p) => ({ p, w: this.witness ? await this.witness(p) : { unavailable: 'לא הוגדרה נקודה שנייה' } as WitnessOutcome })));
@@ -970,6 +1023,29 @@ export class ProbeRunner {
     }
     if (!measurer.length) this.measurerEpisode = false;
     else this.measurerFault(measurer.map(({ p, w }) => ({ p, w: w as ProbeOutcome })), majority);
+  }
+
+  /** Nodes past fail_after on loss: the witness pings them now. Clean from there → a measurement event and one quiet note per stretch
+   *  (PATH_TOLD_META, so a restart doesn't tell it again), asked again next round while it lasts; loss there, no reading, or no witness → the anomaly, as before. */
+  private async confirmLatency(lost: { p: ProbeSpec; o: ProbeOutcome }[]): Promise<void> {
+    const seen = await this.witnessPing(lost);
+    const clean = lost.filter(({ p }) => witnessClean(seen.readings.get(p.key), p.latency!));
+    for (const { p } of lost.filter((x) => !clean.includes(x))) {
+      const s = seen.readings.get(p.key);
+      this.openAnomaly(p, !seen.available ? `לא אומת מנקודה שנייה: ${seen.lines[0]}`
+        : `ping מ-${this.witnessName}: ${s ? `${pingEvidence(s)}. מאומת גם משם.` : 'אין סיכום מובן, לא אומת משם.'}`);
+    }
+    if (!clean.length) return;
+    this.latencyMeasurerEvent(clean, seen.readings, false);
+    const fresh = clean.filter(({ p }) => !this.store.getMeta(`${PATH_TOLD_META}.${p.key}`));
+    if (!fresh.length) return;
+    for (const { p } of fresh) this.store.setMeta(`${PATH_TOLD_META}.${p.key}`, String(this.store.now()));
+    this.mailbox.tell({ msg_id: `probe-measurer-latency-${this.store.now()}`, from: 'hq', to: this.cfg.monitoringLeadId, kind: 'system', priority: 'next',
+      body: [
+        `אירוע מדידה על ${this.machine}, לא תקלה בנודים: ${fresh.map(({ p }) => p.key).join(', ')} מאבדים pings מכאן, ו-${this.witnessName} רואה אותם תקינים (0% אובדן).`,
+        ...fresh.flatMap(({ p, o }) => [`- ${p.key} מ-${this.machine}: ${o.ping ? pingEvidence(o.ping) : o.error ?? '—'}`, `- ${p.key} מ-${this.witnessName}: ${pingEvidence(seen.readings.get(p.key)!)}`]),
+        `לא נפתחה חריגה ולא הערתי אותך כתקלה. ${this.witnessName} בודק שוב בכל סבב, ואם גם הוא יראה אובדן או לא יענה, תצא חריגה כרגיל.`,
+      ].join('\n') });
   }
 
   /** The probe failed here and passed there: an incident on the measuring host, not a production anomaly. */
@@ -1008,6 +1084,8 @@ export class ProbeRunner {
     // Jitter without loss is noted (ok=0, jitter=1) and doesn't advance the loss streak; alone it wakes no one until it lasts (JITTER_SUSTAIN_ROUNDS).
     const jitter = jitterOnly(p, o);
     const healthy = o.ok || jitter;
+    // A stretch of loss the witness saw clean ends with a healthy sample: the next one is told again.
+    if (healthy && p.kind === 'latency' && this.store.getMeta(`${PATH_TOLD_META}.${p.key}`)) this.store.setMeta(`${PATH_TOLD_META}.${p.key}`, '');
     // A retry that passes ends the retries, but the streak of scheduled failures stays (a flapping service still reaches fail_after);
     // with an anomaly open it is a recovery like any other.
     const fails = retry ? (healthy && prev?.anomaly_open === 1 ? 0 : prev?.consecutive_failures ?? 0)

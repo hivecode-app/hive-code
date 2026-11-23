@@ -465,7 +465,7 @@ test('spec 3: 12 nodes losing in one round → one combined message with 12 name
   const lossy = new Set(Array.from({ length: 12 }, (_, i) => `10.0.0.${i + 1}`));
   const { env, hq, step, to } = await netEnv(16, (h, r) => r === 0 && lossy.has(h));
   try {
-    hq.probes.pingWitness = async (hosts) => new Map(hosts.map((h) => [h, parsePing(PING_OK)]));
+    hq.probes.pingWitness = async (hosts) => new Map(hosts.map((h) => [h, parsePing(lossOut(20))]));
     await step();
     const a = to('rotem', 'probe_anomaly');
     assert.equal(a.length, 1);
@@ -474,7 +474,7 @@ test('spec 3: 12 nodes losing in one round → one combined message with 12 name
     for (let i = 0; i < 12; i++) assert.match(a[0]!.body, new RegExp(`net-vmi${1000 + i} \\(10\\.0\\.0\\.${i + 1}\\): אובדן 20%`));
     assert.match(a[0]!.body, /load 0\.5 על 8 ליבות/);
     assert.match(a[0]!.body, /כל ה-1 תקינים/);
-    assert.match(a[0]!.body, /ping מ-ci-host: 0 מתוך 12 מאבדים גם משם/);
+    assert.match(a[0]!.body, /ping מ-ci-host: 12 מתוך 12 מאבדים גם משם/);
     await step(); // back to normal
     assert.equal(to('rotem', 'probe_anomaly').length, 1);
     assert.ok(to('rotem', 'system').some((m) => /הנפילה המשותפת ברשת נגמרה/.test(m.body)));
@@ -509,12 +509,13 @@ test('spec 4 (yoav): lasting, but every http fine and ci-host answers → stays 
   const lossy = (h: string) => Number(h.split('.')[3]) <= 6;
   const a = await netEnv(8, lossy);
   try {
-    a.hq.probes.pingWitness = async (hosts) => new Map(hosts.map((h) => [h, parsePing(PING_OK)]));
+    // ci-host sees one of the six losing too: not the measurer's alone (that is a measurement event, below), but no http fails.
+    a.hq.probes.pingWitness = async (hosts) => new Map(hosts.map((h) => [h, parsePing(h === '10.0.0.1' ? lossOut(20) : PING_OK)]));
     for (let i = 0; i < 4; i++) await a.step();
     assert.equal(a.to('owner').length, 0);
     const held = a.to('rotem', 'system').filter((m) => /לא יצאה התראה/.test(m.body));
     assert.equal(held.length, 1, 'one note that it was held');
-    assert.match(held[0]!.body, /מ-ci-host הנודים תקינים/);
+    assert.match(held[0]!.body, /ping מ-ci-host: 1 מתוך 6 מאבדים גם משם\. תמונה חלקית/);
   } finally { await a.env.cleanup(); }
   const b = await netEnv(8, lossy);
   try {
@@ -535,12 +536,156 @@ test('spec 6: 3 nodes losing together alert per node as usual; 4 nodes give one 
   } finally { await three.env.cleanup(); }
   const four = await netEnv(8, (h) => Number(h.split('.')[3]) <= 4);
   try {
-    four.hq.probes.pingWitness = async (hosts) => new Map(hosts.map((h) => [h, parsePing(PING_OK)]));
+    four.hq.probes.pingWitness = async (hosts) => new Map(hosts.map((h) => [h, parsePing(lossOut(20))]));
     for (let i = 0; i < 3; i++) await four.step();
     const a = four.to('rotem', 'probe_anomaly');
     assert.equal(a.length, 1);
     assert.match(a[0]!.body, /4 מתוך 8 נודים/);
   } finally { await four.env.cleanup(); }
+});
+
+// Task 2508: loss from here is checked from ci-host (the witness) at once, before it wakes רותם. 23/11: 15 of 18 nodes "lost"
+// pings from hq-host while ci-host saw 0% to them.
+const measurerEvents = (hq: { store: { db: { prepare: (q: string) => { all: () => unknown[] } } } }) =>
+  (hq.store.db.prepare(`SELECT data FROM events WHERE type = 'probe.measurer_fault'`).all() as { data: string }[]).map((r) => JSON.parse(r.data));
+
+test('ci-host sees 0% to the nodes that lost here: a measurement event, not an urgent alert; witness loss later wakes רותם once', async () => {
+  const { env, hq, step, to } = await netEnv(18, (h) => Number(h.split('.')[3]) <= 15);
+  try {
+    let witnessLoses = false;
+    const asked: string[][] = [];
+    hq.probes.pingWitness = async (hosts) => { asked.push(hosts); return new Map(hosts.map((h) => [h, parsePing(witnessLoses ? lossOut(20) : PING_OK)])); };
+    await step();
+    assert.equal(asked.length, 1);
+    assert.equal(asked[0]!.length, 15, 'the same nodes, from ci-host');
+    assert.equal(to('rotem', 'probe_anomaly').length, 0, 'not urgent');
+    const note = to('rotem', 'system').filter((m) => /אירוע מדידה על hq-host/.test(m.body));
+    assert.equal(note.length, 1);
+    assert.equal(note[0]!.priority, 'next');
+    assert.match(note[0]!.body, /15 נודים איבדו pings מכאן, ו-ci-host רואה את כולם תקינים \(0% אובדן\)/);
+    assert.match(note[0]!.body, /net-vmi1000 מ-ci-host: min\/avg\/max\/mdev/);
+    const ev = measurerEvents(hq);
+    assert.equal(ev.length, 1);
+    assert.equal(ev[0].kind, 'latency');
+    assert.equal(ev[0].shared, true);
+    assert.equal(ev[0].nodes.length, 15);
+    assert.deepEqual(ev[0].nodes[0], { probe: 'tiki-bot-go/net-vmi1000', host: '10.0.0.1', here: { loss_percent: 20, avg_ms: 0.4, mdev_ms: 0.1 },
+      witness: { loss_percent: 0, avg_ms: 0.39, mdev_ms: 0.165 } }, 'both sides');
+    for (let i = 0; i < 3; i++) await step(); // lasting, ci-host still clean: asked every round, no alert, no second note, not to the owner
+    assert.equal(asked.length, 4);
+    assert.equal(to('rotem', 'probe_anomaly').length, 0);
+    assert.equal(to('rotem', 'system').filter((m) => /אירוע מדידה/.test(m.body)).length, 1);
+    assert.equal(to('owner').length, 0);
+    assert.equal(measurerEvents(hq).length, 4);
+    witnessLoses = true;
+    await step();
+    const a = to('rotem', 'probe_anomaly');
+    assert.equal(a.length, 1, 'ci-host sees it too: one urgent alert');
+    assert.equal(a[0]!.priority, 'now');
+    assert.match(a[0]!.body, /נפילה משותפת ברשת/);
+    assert.match(a[0]!.body, /עד עכשיו ci-host ראה את הנודים תקינים/);
+    assert.match(a[0]!.body, /15 מתוך 15 מאבדים גם משם/);
+    await step();
+    assert.equal(to('rotem', 'probe_anomaly').length, 1, 'not again');
+  } finally { await env.cleanup(); }
+});
+
+test('ci-host sees 0% to one node past fail_after: no anomaly, one note while it lasts; ci-host loss opens it', async () => {
+  const { env, hq, step, to } = await netEnv(1, () => true);
+  try {
+    let witnessLoses = false;
+    hq.probes.pingWitness = async (hosts) => new Map(hosts.map((h) => [h, parsePing(witnessLoses ? lossOut(20) : PING_OK)]));
+    for (let i = 0; i < 6; i++) await step();
+    assert.equal(to('rotem', 'probe_anomaly').length, 0, 'not urgent');
+    const note = to('rotem', 'system').filter((m) => /אירוע מדידה על hq-host/.test(m.body));
+    assert.equal(note.length, 1, 'once for the stretch');
+    assert.match(note[0]!.body, /net-vmi1000 מ-hq-host: .*אובדן 20%/);
+    assert.match(note[0]!.body, /net-vmi1000 מ-ci-host: .*0\.39/);
+    const ev = measurerEvents(hq);
+    assert.equal(ev.length, 4, 'every round from fail_after on, measured from ci-host again');
+    assert.equal(ev[0].shared, false);
+    witnessLoses = true;
+    await step();
+    const a = to('rotem', 'probe_anomaly');
+    assert.equal(a.length, 1);
+    assert.match(a[0]!.body, /ping מ-ci-host: .*אובדן 20%\. מאומת גם משם\./);
+  } finally { await env.cleanup(); }
+});
+
+test('a long measurement event that turns real: רותם is woken, and the owner only after SHARED_PERSIST_MS from then', async () => {
+  for (const after of ['unavailable', 'loss'] as const) {
+    const { env, hq, step, to } = await netEnv(18, (h) => Number(h.split('.')[3]) <= 15);
+    try {
+      let clean = true;
+      hq.probes.pingWitness = async (hosts) => clean ? new Map(hosts.map((h) => [h, parsePing(PING_OK)]))
+        : after === 'unavailable' ? { unavailable: 'ssh timeout' } : new Map(hosts.map((h) => [h, parsePing(h === '10.0.0.1' ? lossOut(20) : PING_OK)]));
+      for (let i = 0; i < 4; i++) await step(); // 15 minutes of a measurement event
+      clean = false;
+      await step();
+      assert.equal(to('rotem', 'probe_anomaly').length, 1, `${after}: רותם is woken`);
+      assert.equal(to('owner').length, 0, `${after}: not the owner in the same tick`);
+      assert.equal(to('rotem', 'system').filter((m) => /לא יצאה התראה/.test(m.body)).length, 0, `${after}: no "held" note right after the alert`);
+      await step(); // five minutes after it turned real
+      if (after === 'unavailable') assert.equal(to('owner').length, 1, 'then the owner, as with any shared event without a witness');
+      else assert.equal(to('rotem', 'system').filter((m) => /לא יצאה התראה/.test(m.body)).length, 1);
+    } finally { await env.cleanup(); }
+  }
+});
+
+test('a node that joins a measurement event is told as joining it, not a network outage', async () => {
+  const { env, hq, step, to } = await netEnv(8, (h, r) => Number(h.split('.')[3]) <= (r === 0 ? 4 : 5));
+  try {
+    hq.probes.pingWitness = async (hosts) => new Map(hosts.map((h) => [h, parsePing(PING_OK)]));
+    await step(); await step();
+    const j = to('rotem', 'system').filter((m) => /^הצטרפו/.test(m.body));
+    assert.equal(j.length, 1);
+    assert.match(j[0]!.body, /^הצטרפו לאירוע המדידה על hq-host/);
+  } finally { await env.cleanup(); }
+});
+
+test('one node seen clean from ci-host: a restart doesn\'t tell it again', async () => {
+  const { env, hq, step, to } = await netEnv(1, () => true);
+  try {
+    hq.probes.pingWitness = async (hosts) => new Map(hosts.map((h) => [h, parsePing(PING_OK)]));
+    for (let i = 0; i < 4; i++) await step();
+    const fresh = new ProbeRunner(hq.store, env.cfg, hq.mailbox, hq.inbox);
+    fresh.probes = hq.probes.probes; fresh.run = hq.probes.run; fresh.host = hq.probes.host;
+    fresh.pingWitness = hq.probes.pingWitness; fresh.witnessName = 'ci-host'; fresh.machine = 'hq-host';
+    await fresh.tick();
+    assert.equal(to('rotem', 'system').filter((m) => /אירוע מדידה/.test(m.body)).length, 1);
+    assert.equal(to('rotem', 'probe_anomaly').length, 0);
+  } finally { await env.cleanup(); }
+});
+
+test('ci-host unavailable: loss from here wakes רותם as before, one node and a shared event alike', async () => {
+  const one = await netEnv(1, () => true);
+  try {
+    one.hq.probes.pingWitness = async () => ({ unavailable: 'ssh timeout' });
+    for (let i = 0; i < 3; i++) await one.step();
+    const a = one.to('rotem', 'probe_anomaly');
+    assert.equal(a.length, 1);
+    assert.equal(a[0]!.priority, 'now');
+    assert.match(a[0]!.body, /לא אומת מנקודה שנייה: ping מ-ci-host: אין witness \(ssh timeout\)/);
+    assert.equal(measurerEvents(one.hq).length, 0);
+  } finally { await one.env.cleanup(); }
+  const many = await netEnv(18, (h) => Number(h.split('.')[3]) <= 15);
+  try {
+    many.hq.probes.pingWitness = async () => ({ unavailable: 'ssh timeout' });
+    await many.step();
+    const a = many.to('rotem', 'probe_anomaly');
+    assert.equal(a.length, 1);
+    assert.equal(a[0]!.priority, 'now');
+    assert.match(a[0]!.body, /נפילה משותפת ברשת/);
+    assert.match(a[0]!.body, /אין witness \(ssh timeout\)/);
+    assert.equal(measurerEvents(many.hq).length, 0);
+  } finally { await many.env.cleanup(); }
+  // ci-host answers but has no reading for one of the nodes: not "0% to them", so it wakes.
+  const partial = await netEnv(1, () => true);
+  try {
+    partial.hq.probes.pingWitness = async () => new Map([['10.0.0.1', null]]);
+    for (let i = 0; i < 3; i++) await partial.step();
+    assert.equal(partial.to('rotem', 'probe_anomaly').length, 1);
+  } finally { await partial.env.cleanup(); }
 });
 
 test('latency rounds stay in step: a node a few seconds off joins the round of the others', async () => {
@@ -695,7 +840,7 @@ test('shared event: a restart continues it, and the owner\'s item still closes w
 test('shared event: a node that starts losing after it was reported is told to רותם', async () => {
   const { env, hq, step, to } = await netEnv(8, (h, r) => Number(h.split('.')[3]) <= (r === 0 ? 4 : 5));
   try {
-    hq.probes.pingWitness = async (hosts) => new Map(hosts.map((h) => [h, parsePing(PING_OK)]));
+    hq.probes.pingWitness = async (hosts) => new Map(hosts.map((h) => [h, parsePing(lossOut(20))]));
     await step(); await step(); await step();
     const j = to('rotem', 'system').filter((m) => /הצטרפו לנפילה המשותפת/.test(m.body));
     assert.equal(j.length, 1);
