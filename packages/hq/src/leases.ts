@@ -467,6 +467,8 @@ export class Leases {
     if (askedMs === null || askedMs === r.asked_ms || r.state === 'released' || r.attached_at) return null;
     const over = this.overMax(r.project, r.class, askedMs, r.machine);
     if (over) {
+      // Asking again is asking: the place it keeps does not go back as abandoned five minutes later (task 2484).
+      if (r.state === 'queued') this.db.prepare('UPDATE leases SET polled_at = ? WHERE id = ?').run(this.now(), r.id);
       return { ...over, lease: leaseName(r.id), message: `${over.message} ${leaseName(r.id)} נשארת כמו שהייתה (${mins(r.timeout_ms)} דקות)${r.state === 'queued' ? ', במקום שלה בתור' : ''}; לא צריכים אותה? \`release\`.` };
     }
     this.db.prepare('UPDATE leases SET asked_ms = ?, timeout_ms = ? WHERE id = ?').run(askedMs, askedMs, r.id);

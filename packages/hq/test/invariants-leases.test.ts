@@ -17,6 +17,15 @@ heavy:
     cpu: 1
     timeout: 60m
     max_minutes: 180
+  - class: long-gen
+    mem: 1GB
+    cpu: 1
+    timeout: 90m
+    max_minutes: 240
+  - class: plain-gen
+    mem: 1GB
+    cpu: 1
+    timeout: 20m
 ---
 `;
 
@@ -48,7 +57,7 @@ test('a lease of 60 minutes asked runs 45 minutes under company-run and is not s
     assert.equal(r.status, 'granted');
     assert.match(r.message, /60 דקות/);
     const plan = await run(r.lease).attach();
-    assert.equal(plan.remainingMs, 240 * 60_000, 'the scope\'s RuntimeMaxSec is the upper ceiling');
+    assert.equal(plan.remainingMs, 60 * 60_000, 'the scope\'s RuntimeMaxSec is the upper ceiling: build sets none, an hour (task 2484)');
     for (let t = 0; t < 45; t += 1) {
       env.clock.advance(60_000);
       assert.equal((await run(r.lease).beat()).state, 'granted');
@@ -65,7 +74,7 @@ test('a lease asked over its class\'s upper ceiling is refused with the reason',
     const over = await a({ class: 'build', minutes: 300 });
     assert.equal(over.status, 'unavailable');
     assert.match(over.message, /300 דקות/);
-    assert.match(over.message, /240 דקות/);
+    assert.match(over.message, /60 דקות/);
     assert.match(over.message, /max_minutes/);
     // A charter's class sets its own.
     const own = await a({ class: 'board-gen', minutes: 200 });
@@ -141,15 +150,15 @@ test('a call on an open lease that says how long changes it until company-run ru
     const q = await b({ class: 'build', minutes: 20 });
     assert.equal(q.status, 'queued');
     // Going on with `lease` says a new duration: it holds.
-    await b({ lease: q.lease, minutes: 90 });
-    assert.equal(env.hq.leases.row(idOf(q.lease))!.timeout_ms, 90 * 60_000);
+    await b({ lease: q.lease, minutes: 50 });
+    assert.equal(env.hq.leases.row(idOf(q.lease))!.timeout_ms, 50 * 60_000);
     // Over the ceiling: refused, and the lease keeps its place in the queue and its duration.
     const over = await b({ lease: q.lease, minutes: 500 });
     assert.equal(over.status, 'unavailable');
     assert.equal(over.lease, q.lease);
-    assert.match(over.message, /נשארת כמו שהייתה \(90 דקות\), במקום שלה בתור/);
+    assert.match(over.message, /נשארת כמו שהייתה \(50 דקות\), במקום שלה בתור/);
     assert.equal(env.hq.leases.row(idOf(q.lease))!.state, 'queued');
-    assert.equal(env.hq.leases.row(idOf(q.lease))!.timeout_ms, 90 * 60_000);
+    assert.equal(env.hq.leases.row(idOf(q.lease))!.timeout_ms, 50 * 60_000);
     // Once company-run runs under it the duration no longer changes.
     await run(held.lease).attach();
     await a({ lease: held.lease, minutes: 10 });
@@ -167,5 +176,45 @@ test('a lease that asked nothing is renewed past its class\'s timeout, and hears
     const told = db.prepare(`SELECT body FROM messages WHERE id = ?`).get(`${r.lease}-renewed`) as { body: string };
     assert.match(told.body, /15 הדקות של המחלקה/);
     assert.doesNotMatch(told.body, /שביקשת/);
+  } finally { await env.cleanup(); }
+});
+
+test('a call over the ceiling on a queued lease is still asking: its place does not go back as abandoned', async () => {
+  const { env, a, b, run, idOf } = await setup();
+  try {
+    const held = await a({ class: 'build', minutes: 60 });
+    await run(held.lease).attach();
+    const q = await b({ class: 'build', minutes: 20 });
+    const step = async (ms: number) => { env.clock.advance(ms); await run(held.lease).beat(); env.hq.leases.sweep(); };
+    for (let t = 0; t < 4; t += 1) await step(60_000);
+    assert.equal((await b({ lease: q.lease, minutes: 500 })).status, 'unavailable');
+    for (let t = 0; t < 4; t += 1) await step(60_000);
+    assert.equal(env.hq.leases.row(idOf(q.lease))!.state, 'queued', 'eight minutes after it was made, four after it asked: kept');
+    for (let t = 0; t < 2; t += 1) await step(60_000);
+    assert.equal(env.hq.leases.row(idOf(q.lease))!.release_reason, 'abandoned', 'five minutes with no call at all: it goes, as before');
+  } finally { await env.cleanup(); }
+});
+
+test('a class that sets no max_minutes stops at an hour; only one that sets it reaches longer', async () => {
+  const { env, a, run, idOf } = await setup();
+  try {
+    // The company's classes set none: a stuck build does not hold its 8GB for four hours.
+    for (const cls of ['build', 'test-full', 'docker', 'smoke']) {
+      const over = await a({ class: cls, minutes: 61 });
+      assert.equal(over.status, 'unavailable', cls);
+      assert.match(over.message, /60 דקות/, cls);
+    }
+    const plain = await a({ class: 'plain-gen', minutes: 61 });
+    assert.equal(plain.status, 'unavailable', 'a charter\'s class without max_minutes: an hour too');
+    // A class that set it (content-gen of small-apps sets 240) gets it.
+    const long = await a({ class: 'long-gen', minutes: 240 });
+    assert.equal(long.status, 'granted');
+    // A running build is renewed only up to the hour.
+    const b = await a({ class: 'build' });
+    assert.equal((await run(b.lease).attach()).remainingMs, 60 * 60_000);
+    for (let t = 0; t < 59; t += 1) { env.clock.advance(60_000); await run(b.lease).beat(); env.hq.leases.sweep(); }
+    assert.equal(env.hq.leases.row(idOf(b.lease))!.state, 'granted', 'renewed past its 30 minutes');
+    env.clock.advance(2 * 60_000); await run(b.lease).beat(); env.hq.leases.sweep();
+    assert.equal(env.hq.leases.row(idOf(b.lease))!.release_reason, 'timeout', 'at the hour it stops');
   } finally { await env.cleanup(); }
 });

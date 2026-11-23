@@ -236,7 +236,7 @@ test('company-run: attach gives the ceiling and the environment, finish releases
     assert.equal(plan.cpuWeight, 100);
     assert.equal(plan.cpuQuota, '400%', 'a ceiling of the class\'s cpus, not only a weight (task 2278)');
     assert.equal(plan.env.GRADLE_OPTS, '-Dorg.gradle.daemon=false');
-    assert.equal(plan.remainingMs, 240 * 60_000, 'company-run\'s ceiling is the upper one: a running lease is renewed up to it (task 2482)');
+    assert.equal(plan.remainingMs, 60 * 60_000, 'company-run\'s ceiling is the upper one: a running lease is renewed up to it (task 2482), an hour for a class that sets none (task 2484)');
     const beat = await env.hq.leases.request({ op: 'beat', lease: r.lease }) as any;
     assert.equal(beat.state, 'granted');
     await env.hq.leases.request({ op: 'finish', lease: r.lease, exit_code: 3 });
@@ -275,7 +275,7 @@ test('auto release: past the class\'s timeout a running lease is renewed; at its
     };
     for (let t = 0; t < 31; t += 1) await step(60_000);
     assert.equal(env.hq.leases.row(id)!.state, 'granted', 'renewed: its company-run still beats');
-    for (let t = 31; t < 240; t += 4) await step(4 * 60_000);
+    for (let t = 31; t < 60; t += 4) await step(4 * 60_000);
     await step(2 * 60_000);
     const row = env.hq.leases.row(id)!;
     assert.equal(row.state, 'released');
@@ -283,7 +283,7 @@ test('auto release: past the class\'s timeout a running lease is renewed; at its
     assert.equal(env.hq.leases.row(Number(q.lease.slice(6)))!.state, 'granted');
     const msg = db.prepare(`SELECT to_identity, body FROM messages WHERE id = ?`).get(`${held.lease}-timeout`) as { to_identity: string; body: string };
     assert.equal(msg.to_identity, 'ac-ceo');
-    assert.match(msg.body, /240 דקות/);
+    assert.match(msg.body, /60 דקות/);
     // company-run hears it with its next beat.
     const beat = await env.hq.leases.request({ op: 'beat', lease: held.lease }) as any;
     assert.deepEqual([beat.state, beat.reason], ['released', 'timeout']);

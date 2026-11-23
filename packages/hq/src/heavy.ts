@@ -11,7 +11,7 @@ export interface HeavyClass {
   timeoutMs: number;
   /**
    * Task 2482: the upper ceiling (`max_minutes`). A worker may ask up to it in `reserve`, and a lease whose company-run still
-   * beats is renewed past what it asked, up to it. Never below timeoutMs.
+   * beats is renewed past what it asked, up to it. Never below timeoutMs. A class that sets none: DEFAULT_MAX_MS (task 2484).
    */
   maxMs: number;
   /** One lease at a time per key, whatever the memory (the old `flock`): `flutter-test`. */
@@ -42,8 +42,11 @@ export function parseDurationMs(v: unknown): number | null {
 }
 
 export const DEFAULT_TIMEOUT_MS = 30 * 60_000;
-/** The upper ceiling of a class that sets none (task 2482): a board of small-apps with rounds of `claude -p` takes over an hour. */
-export const DEFAULT_MAX_MS = 4 * 3_600_000;
+/**
+ * The upper ceiling of a class that sets none (task 2484): an hour, so a stuck `build` does not hold its 8GB for hours. A
+ * class whose work really runs longer (a board of small-apps with rounds of `claude -p`) sets its own `max_minutes`.
+ */
+export const DEFAULT_MAX_MS = 60 * 60_000;
 const NAME = /^[a-z][a-z0-9-]{0,31}$/;
 
 /** The company's classes when hq.config.json says nothing. `build` keeps Gradle from leaving a daemon behind. */
