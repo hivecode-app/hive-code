@@ -501,7 +501,7 @@ export class Ingest {
     if (a.eta_done === true && a.eta_min == null && a.eta_at == null) return out.closed ? out : undefined;
     let eta;
     const now = store.now();
-    const tz = this.hq.etaTimeZone();
+    const tz = this.hq.timeZone();
     try { eta = parseEta(a, now, tz, fallbackWhat); }
     catch (err) {
       if (!(err instanceof EstimateError)) throw err;
@@ -533,7 +533,7 @@ export class Ingest {
     const out: Record<string, unknown> = {};
     if (a.wake_cancel === true) out.cancelled = wakes.cancel(e.identity);
     if (a.wake_at == null || a.wake_at === '') return Object.keys(out).length ? out : undefined;
-    const tz = this.hq.etaTimeZone();
+    const tz = this.hq.timeZone();
     const at = parseWhen(a.wake_at, store.now(), tz);
     const reason = s(a.wake_reason)?.split('\n').map((x) => x.trim()).find(Boolean) ?? s(a.note)?.split('\n').map((x) => x.trim()).find(Boolean);
     if (at == null || !reason) {

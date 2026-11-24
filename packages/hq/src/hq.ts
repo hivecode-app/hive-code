@@ -310,8 +310,8 @@ export class Hq {
     this.night.estimates = this.estimates;
     this.scheduler.onTaskDone = (id) => { this.estimates.cancelForTask(id); this.awaiting.followUpDone(id); this.store.db.prepare('UPDATE tasks SET owner_done_at = COALESCE(owner_done_at, ?) WHERE id = ? AND for_owner = 1').run(this.store.now(), id); };
     this.scheduler.onTaskFrozen = (id, by) => this.estimates.freezeForTask(id, by);
-    this.wakes = new Wakes({ store: this.store, mailbox: this.mailbox, tz: () => this.etaTimeZone(), restWakeMs: this.cfg.timers.restWakeMs,
-      managerId: this.cfg.managerId, estimateReminder: (id) => this.estimates.reminder(id, this.etaTimeZone(), this.mailbox.names.owner.name) });
+    this.wakes = new Wakes({ store: this.store, mailbox: this.mailbox, tz: () => this.timeZone(), restWakeMs: this.cfg.timers.restWakeMs,
+      managerId: this.cfg.managerId, estimateReminder: (id) => this.estimates.reminder(id, this.timeZone(), this.mailbox.names.owner.name) });
     this.scheduler.onTaskRested = (id) => { this.wakes.onRest(id); };
     // A CronCreate or ScheduleWakeup the worker called, turned by the hook into a wake here (packages/hooks/src/wake.ts).
     this.shifts.on('wakeHook', (row, payload) => { this.wakes.fromHook(row.identity, payload); });
@@ -320,7 +320,7 @@ export class Hq {
     this.scheduler.onWakes = () => { this.wakes.sweep({ hq: this.store.toggle('scheduler') }); };
     this.scheduler.onSweep = () => {
       if (!this.store.toggle('scheduler')) return;
-      this.estimates.remind((to, msg_id, body) => { this.mailbox.tell({ msg_id, from: 'hq', to, kind: 'system', priority: 'next', body }); }, this.etaTimeZone(),
+      this.estimates.remind((to, msg_id, body) => { this.mailbox.tell({ msg_id, from: 'hq', to, kind: 'system', priority: 'next', body }); }, this.timeZone(),
         (id) => { const m = getIdentity(this.store, id)?.reports_to ?? this.cfg.managerId; return m === 'owner' || m === id ? null : m; }, this.mailbox.names.owner.name);
     };
     this.conversations = new Conversations(this.store, (id, row) => this.conversationTitle(id, row));
@@ -353,14 +353,11 @@ export class Hq {
     });
   }
 
-  /** The company's time zone, org.yaml `timezone` (#121). Everything that knows what hour it is for him reads this. */
+  /** The company's time zone, org.yaml `timezone` (#121). Everything that knows what hour it is for him reads this,
+   *  and a worker's `eta_at` and `wake_at` without a zone are read in it too (#301): the workers write on his clock. */
   timeZone(): string { return readTimeZone(this.cfg.companyDir); }
 
-  /** #301: the zone a worker's `eta_at` without a zone is read in (hq.config.json `etaTimeZone`). Workers think in Israel time,
-   *  wherever he is: org.yaml's `timezone` follows him, this does not. */
-  etaTimeZone(): string { return this.cfg.etaTimeZone; }
-
-  /** For the app: the zone and its offset now. */
+  /** For the app: the zone, its offset now and its offsets around now. */
   clock() { return clockOf(this.timeZone(), this.store.now()); }
 
   board() { return this.memo('board', () => board(this.store, this.cfg.timers.livenessMs * 3, this.timeZone(), this.tones())); }

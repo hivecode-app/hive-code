@@ -40,10 +40,9 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
 
   // Time estimates (estimates.ts): a promise of "X will be ready in Y" goes in these fields, not only in the text. hq keeps the register,
   // answers with the company's calibration in a message, and closes it with the real time.
-  // eta_at's "Israel time" is hq's default etaTimeZone (hq.config.json, #301); a company that changes it changes this text too.
   const etaArgs: Record<string, Schema> = {
     eta_min: { type: 'number', description: 'Estimate: in how many minutes what is in eta_what will be ready. Or eta_at' },
-    eta_at: s('Estimate: at what time it will be ready, HH:MM or a full date and time (ISO). A time with no zone is read as Israel time (Asia/Jerusalem), not the server\'s clock. Or eta_min'),
+    eta_at: s('Estimate: at what time it will be ready, HH:MM or a full date and time (ISO). A time with no zone is read in the company\'s time zone (`timezone` in org.yaml, named in your instructions), not the server\'s clock. Or eta_min'),
     eta_kind: oneOf(['small-fix', 'feature', 'investigation', 'report', 'build', 'deploy', 'release'],
       'The kind of work the estimate is for. release = store release or a release chain, deploy = server rollout, build = a build or CI'),
     eta_what: s('What will be ready, one line in the owner\'s language,' + NO_TERMS + 'e.g. "The change is ready for review"'),

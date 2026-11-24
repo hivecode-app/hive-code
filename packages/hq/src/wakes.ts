@@ -47,7 +47,7 @@ export function insertWake(store: Store, w: { identity: string; task?: number | 
 export interface WakeDeps {
   store: Store;
   mailbox: Pick<Mailbox, 'tell' | 'get' | 'label'>;
-  /** The zone the times in the messages to workers are written in (hq's etaTimeZone, the one they write wake_at in). */
+  /** The zone the times in the messages to workers are written in (org.yaml `timezone`, the one they write wake_at in). */
   tz: () => string;
   restWakeMs: number;
   managerId: string;

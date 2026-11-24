@@ -665,7 +665,7 @@ class _ChatScreenState extends State<ChatScreen> {
   List<_Entry> _entries(Conversation chat) {
     final items = chat.items;
     // The zone too: day separators follow org.yaml's `timezone` once hq sends it (#121).
-    final sig = (items.length, items.firstOrNull?.id, items.lastOrNull?.id, CompanyTime.offset);
+    final sig = (items.length, items.firstOrNull?.id, items.lastOrNull?.id, CompanyTime.stamp);
     if (identical(items, _entryItems) && _entrySig == sig && _entryCache != null) return _entryCache!;
     final out = <_Entry>[];
     // Row keys of our own start with \u0000, so they can never equal an item id.
