@@ -61,8 +61,8 @@ test('hq down: no lease, and a clear line that the checks run without one', asyn
   hq.close();
   const r = await run({ ...SHIFT, COMPANY_HQ_URL: hq.url });
   assert.equal(r.code, 0);
-  assert.match(r.out, /^none hq לא עונה .*הבדיקות רצות בלי הזמנה ובלי תקרה\.$/);
-  assert.match(r.err, /hq לא עונה .*הבדיקות רצות בלי הזמנה ובלי תקרה/);
+  assert.match(r.out, /^none hq לא עונה .*השלב רץ בלי הזמנה ובלי תקרה\.$/);
+  assert.match(r.err, /hq לא עונה .*השלב רץ בלי הזמנה ובלי תקרה/);
 });
 
 test('a deploy by hand, outside a shift: no lease, in words, and hq is not asked', async () => {
@@ -139,4 +139,76 @@ test('a re-exec from a deploy.sh older than the lease (no DEPLOY_LEASE) gets pas
       assert.equal(r.status, 0, `${stmt}: ${r.stderr}`);
     }
   }
+});
+
+/**
+ * deploy.sh's build_app, run as deploy.sh runs it, in a scratch git checkout: the real deploy-lease.mjs against a fake
+ * hq, a fake company-run that logs its args and runs the command, and a fake flutter that logs its own.
+ */
+async function buildApp(replies, env = SHIFT) {
+  const hq = await fakeHq(replies);
+  const t = mkdtempSync(join(tmpdir(), 'deploy-build-'));
+  spawnSync('bash', ['-c', `cd "${t}" && mkdir -p scripts packages/app && ln -s "${join(REPO, 'scripts/lib')}" scripts/lib && git init -q && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m one`]);
+  writeFileSync(join(t, 'scripts/company-run'), `#!/usr/bin/env bash\necho "$*" >>"${t}/run"\n[[ "$1" == --lease && "$3" == -- ]] || exit 2\nshift 3\nexec "$@"\n`);
+  writeFileSync(join(t, 'flutter'), `#!/usr/bin/env bash\necho "$PWD $*" >>"${t}/flutter.log"\n`);
+  chmodSync(join(t, 'scripts/company-run'), 0o755);
+  chmodSync(join(t, 'flutter'), 0o755);
+  const src = readFileSync(join(REPO, 'scripts/deploy.sh'), 'utf8');
+  const fn = src.match(/^build_app\(\) \{\n[\s\S]*?\n\}\n/m)?.[0];
+  assert.ok(fn, 'build_app in deploy.sh');
+  const script = `set -Eeuo pipefail; say() { echo "say: $1"; }; step() { :; }; fail() { echo "fail: $1"; exit 1; }
+    target=app; CHOME="${t}"; FLUTTER="${t}/flutter"; lease=""
+    ${fn}
+    build_app; echo "lease after: [$lease]"`;
+  // Not spawnSync: the fake hq answers from this process's event loop.
+  const r = await new Promise((resolve) => {
+    const p = spawn('bash', ['-c', script], { cwd: t, env: { PATH: process.env.PATH, COMPANY_HQ_URL: hq.url, ...env } });
+    let stdout = '', stderr = '';
+    p.stdout.on('data', (c) => { stdout += c; });
+    p.stderr.on('data', (c) => { stderr += c; });
+    p.on('exit', (status) => resolve({ status, stdout, stderr }));
+  });
+  hq.close();
+  const read = (f) => { try { return readFileSync(join(t, f), 'utf8').trim(); } catch { return ''; } };
+  return { ...r, seen: hq.seen, run: read('run'), flutter: read('flutter.log'), t };
+}
+
+test("deploy.sh builds the app (web and APK) under a lease of build, through company-run", async () => {
+  const r = await buildApp([
+    [200, { status: 'queued', lease: 'lease-4', position: 1, holder: 'משימה 351 · build', message: '' }],
+    [200, { status: 'granted', lease: 'lease-4', message: '' }],
+  ]);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(r.seen[0].class, 'build');
+  // No place: it waited in the queue and said so, and did not fail.
+  assert.match(r.stderr, /מחכה ל-build \(lease-4\): מקום 1 בתור · מחזיק: משימה 351 · build/);
+  assert.match(r.stdout, /say: ה-build של האפליקציה רץ תחת lease-4 \(build\)/);
+  assert.match(r.run, /^--lease lease-4 -- env FLUTTER=\S+ APP_BUILD=1 bash -c /);
+  // Both builds ran, from packages/app, inside the command company-run ran.
+  assert.deepEqual(r.flutter.split('\n'), [
+    `${r.t}/packages/app build web --release --base-href / --no-web-resources-cdn`,
+    `${r.t}/packages/app build apk --release --split-per-abi --build-number=1`,
+  ]);
+  // company-run released it: a later fail() has nothing to give back.
+  assert.match(r.stdout, /lease after: \[\]/);
+});
+
+test('deploy.sh builds the app without a lease, in words, when there is none (by hand, outside a shift)', async () => {
+  const r = await buildApp([], {});
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(r.seen.length, 0);
+  assert.equal(r.run, '');
+  assert.match(r.stdout, /say: ה-build של האפליקציה רץ בלי הזמנה: הפריסה לא רצה בתוך משמרת/);
+  assert.equal(r.flutter.split('\n').length, 2);
+});
+
+test('deploy.sh builds the app under its lease after hq in all, and nowhere outside build_app', () => {
+  const src = readFileSync(join(REPO, 'scripts/deploy.sh'), 'utf8');
+  assert.match(src, /^  app\) build_app; deploy_app ;;$/m);
+  // hq's restart does not wait on the build queue with the checkout already moved.
+  assert.match(src, /^  all\) deploy_hq; build_app; deploy_app; deploy_caddy ;;$/m);
+  // flutter build runs only inside build_app, not in deploy_app outside the lease.
+  const app = src.match(/^deploy_app\(\) \{\n[\s\S]*?\n\}\n/m)?.[0] ?? '';
+  assert.ok(app);
+  assert.doesNotMatch(app, /FLUTTER/);
 });

@@ -1,13 +1,14 @@
 #!/usr/bin/env node
-// A lease for scripts/deploy.sh's checks (task 2497): `node scripts/lib/deploy-lease.mjs <class> [note]`.
+// A lease for scripts/deploy.sh's heavy steps: its checks under `test-full` (task 2497) and the app's build under `build`
+// (task 2536). `node scripts/lib/deploy-lease.mjs <class> [note]`.
 // On 23/11 the deploy ran typecheck and npm test inside the shift that ran it, without a lease, at 3.4 cores, and hq's
 // unreserved-watch warned it like any other run. The rule stays one: the deploy reserves like everyone, and waits its turn.
-// stdout: the lease (lease-N) when hq gave one, else `none <why>` and the checks run without one. The waiting is on stderr.
+// stdout: the lease (lease-N) when hq gave one, else `none <why>` and the step runs without one. The waiting is on stderr.
 //   granted       lease-N on stdout
 //   queued        a line with the place in the queue and who holds, and the same lease is asked again until granted
 //   no lease      hq does not answer, the deploy is not inside a shift (COMPANY_SHIFT; by hand from a terminal), or hq
 //                 refused the request: a clear line, and the deploy goes on without a lease, as it did before there was one
-// `--release lease-N`: gives back a lease the deploy took and will not run under (it stopped before its checks). Quiet.
+// `--release lease-N`: gives back a lease the deploy took and will not run under (it stopped before the step). Quiet.
 import { homedir } from 'node:os';
 import { postJson } from '../../packages/mcp-company/src/hq-client.ts';
 
@@ -16,7 +17,7 @@ if (!cls) { process.stderr.write('usage: deploy-lease.mjs <class> [note] | --rel
 const env = process.env;
 const say = (msg) => { process.stderr.write(`הזמנה: ${msg}\n`); };
 const without = (why) => {
-  const line = `${why}. הבדיקות רצות בלי הזמנה ובלי תקרה.`;
+  const line = `${why}. השלב רץ בלי הזמנה ובלי תקרה.`;
   say(line);
   process.stdout.write(`none ${line}\n`);
   process.exit(0);

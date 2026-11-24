@@ -351,22 +351,43 @@ deploy_hq() {
 }
 
 # ── app ──────────────────────────────────────────────────────────────────────
-deploy_app() {
-  step "app"
-  # A new dir per build (sha + time): a rerun at the same commit never touches the live release.
-  local rel="$WWW/releases/$sha-$(date +%Y%m%d%H%M%S)" apk size hex got want build code name
+# The build (web and APK) runs under a lease of `build`, through company-run, like the checks (task 2536): on 24/11 Gradle
+# ran in the deploying shift at 4.3 cores and 4.8GB without one, and unreserved-watch caught it. Its own lease, asked
+# when the build starts: one nobody runs under goes back after 5 minutes, and the checks take 10. In `all` it comes after
+# deploy_hq, so hq does not wait on the build queue with the checkout already moved. No place: it waits, and says so.
+build_app() {
+  step "build של האפליקציה"
   # No hq address goes into the APK: one app for every server, which it learns from a pairing link or
   # its sign-in screen (packages/app/lib/data/backend_select.dart). One APK per ABI keeps the download small; the owner's phone (OnePlus 13) is arm64.
   # The build number is the commit count of main, so every deploy has a higher versionCode than the
   # one before (Android adds 1000 x ABI on top); the in-app update compares exactly that number.
   [[ "$(git rev-parse --is-shallow-repository)" == false ]] || fail "ה-checkout רדוד, ולכן מספר ה-build לא אמין"
-  build="$(git rev-list --count HEAD)"
+  local app_build
+  app_build="$(git rev-list --count HEAD)"
   # The owner's own Android values (applicationId, google-services.json), outside the engine: packages/app/android/app/build.gradle.kts.
   local android_cfg="${HIVECODE_ANDROID_CONFIG:-$CHOME/company/local/android}"
   if [[ -d "$android_cfg" ]]; then export HIVECODE_ANDROID_CONFIG="$android_cfg"; else unset HIVECODE_ANDROID_CONFIG; fi
-  (cd packages/app \
+  local line cmd rc=0
+  line="$(node scripts/lib/deploy-lease.mjs build "פריסה ($target): build של האפליקציה")" || line="none deploy-lease.mjs נכשל"
+  lease="${line%% *}"
+  cmd=(env FLUTTER="$FLUTTER" APP_BUILD="$app_build" bash -c 'cd packages/app \
     && "$FLUTTER" build web --release --base-href / --no-web-resources-cdn >/dev/null \
-    && "$FLUTTER" build apk --release --split-per-abi --build-number="$build" >/dev/null) || fail "flutter build"
+    && "$FLUTTER" build apk --release --split-per-abi --build-number="$APP_BUILD" >/dev/null')
+  if [[ "$lease" == lease-* ]]; then
+    cmd=(scripts/company-run --lease "$lease" -- "${cmd[@]}")
+    say "ה-build של האפליקציה רץ תחת $lease (build)"
+  else say "ה-build של האפליקציה רץ בלי הזמנה: ${line#none }"; fi
+  "${cmd[@]}" || rc=$?
+  # company-run gave the lease back when the build ended.
+  lease=""
+  if ((rc == 125)); then fail "company-run לא קיבל את ההזמנה של ה-build (קוד 125, הסיבה בשורת company-run למעלה)"
+  elif ((rc)); then fail "flutter build (קוד $rc; תחת הזמנה ראו את שורת company-run למעלה: ההזמנה הסתיימה, או OOM בתקרה)"; fi
+}
+
+deploy_app() {
+  step "app"
+  # A new dir per build (sha + time): a rerun at the same commit never touches the live release.
+  local rel="$WWW/releases/$sha-$(date +%Y%m%d%H%M%S)" apk size hex got want code name
   apk=packages/app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
   size="$(stat -c %s "$apk")"
   ((size > 5 * 1024 * 1024)) || fail "ה-APK קטן מדי ($size bytes)"
@@ -464,9 +485,9 @@ deploy_caddy() {
 
 case "$target" in
   hq) deploy_hq ;;
-  app) deploy_app ;;
+  app) build_app; deploy_app ;;
   caddy) deploy_caddy ;;
-  all) deploy_hq; deploy_app; deploy_caddy ;;
+  all) deploy_hq; build_app; deploy_app; deploy_caddy ;;
 esac
 
 # ── end to end ───────────────────────────────────────────────────────────────
