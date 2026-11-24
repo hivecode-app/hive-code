@@ -1498,16 +1498,17 @@ export class Scheduler {
   }
 
   /** Tasks whose worker's status done waits for its turn: the latest call's op and onClose win. */
-  private finishing = new Map<number, { opId: string; onClose?: () => void }>();
+  private finishing = new Map<number, { opId: string; doneAt: number; onClose?: () => void }>();
 
   /**
    * status done from the worker (#118). Its turn ends first: the text it is still writing may be his reply, and a stop
    * mid-turn loses it. Then, if he is still waiting for an answer from it, the task stays open and the worker hears
-   * so; otherwise [onClose] runs and the task completes. Returns what happened.
+   * so; otherwise [onClose] runs and the task completes. [doneAt]: when the worker said done (its call, not when hq read
+   * it). Returns what happened.
    */
-  async finishByWorker(id: number, identity: string, opId: string, onClose?: () => void): Promise<'done' | 'waiting' | 'skipped'> {
+  async finishByWorker(id: number, identity: string, opId: string, onClose?: () => void, doneAt = this.store.now()): Promise<'done' | 'waiting' | 'skipped'> {
     const again = this.finishing.has(id);
-    this.finishing.set(id, { opId, onClose });
+    this.finishing.set(id, { opId, doneAt, onClose });
     if (again) return 'skipped';
     try {
       const cur = this.shifts.current(identity);
@@ -1529,6 +1530,17 @@ export class Scheduler {
           body: `The task was not closed: the GO request "${gos[0]!.headline ?? gos[0]!.title}" (inbox ${gos[0]!.id}) is still open with ${this.mailbox.names.owner.name}. `
             + `Wait for the answer (it reaches you as a message), act on it, then \`status\` with \`state: "done"\` again.` });
         this.store.emit('task.close_waiting', identity, { id, go: gos.map((x) => x!.id) });
+        return 'waiting';
+      }
+      // Mail that reached it after it said done (his answer to its GO, a question): the worker never saw it when it chose
+      // to close, and the CLI starts a turn on it as this one ends. Closing now would kill that turn, and the message with
+      // it (24/11, task 2527: his GO came 3 seconds after its done and reached no one).
+      const after = this.mailbox.sinceDone(identity, last.doneAt);
+      if (after.length) {
+        this.mailbox.tell({ msg_id: `${last.opId}-mail-after`, from: 'hq', to: identity, kind: 'system', priority: 'next', ref: after.at(-1)!.id,
+          body: `The task was not closed: ${after.length === 1 ? `a message (${after[0]!.id}) reached you` : `${after.length} messages (${after.map((m) => m.id).join(', ')}) reached you`} after your \`status\` done. `
+            + 'Act on it, then `status` with `state: "done"` again.' });
+        this.store.emit('task.close_waiting', identity, { id, after: after.map((m) => m.id) });
         return 'waiting';
       }
       last.onClose?.();
@@ -1625,6 +1637,7 @@ export class Scheduler {
   async completeTask(id: number): Promise<TaskRow | undefined> {
     const t = this.task(id);
     if (!t || t.state === 'done') return t;
+    const since = this.store.now();
     // A task worker's identity exists only for its task: any shift of it goes (also one a message woke, task_id null).
     const owns = (s: { task_id: number | null }) => s.task_id === id || (s.task_id == null && getIdentity(this.store, t.identity!)?.team_kind === 'task');
     const cur = t.identity ? this.shifts.current(t.identity) : undefined;
@@ -1637,8 +1650,11 @@ export class Scheduler {
     if (this.task(id)!.state !== 'done') {
       this.setTaskState(id, 'done');
       this.closeWorktree(id);
-      this.handOverOpenGos(t);
     }
+    // Also when the end of its shift already marked it done (task_done): both are once only.
+    this.handOverOpenGos(t);
+    // What reached it while its shift was stopping, or what its CLI still held: the worker never acts on it now.
+    if (t.identity) this.mailbox.passOnUntaken(t.identity, since);
     // A standing worker's next task may be waiting for this one.
     queueMicrotask(() => this.store.bg(this.fill(), 'scheduler.fill'));
     return this.task(id);

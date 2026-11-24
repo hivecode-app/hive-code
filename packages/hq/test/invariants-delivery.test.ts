@@ -696,3 +696,130 @@ test('a worker\'s wake is sent at its time, also with a held message waiting', a
     assert.equal(again, null, 'one rest wake per rest');
   } finally { await env.cleanup(); }
 });
+
+/** A task worker that is up, opened by eli. */
+async function liveTaskWorker(env: TestEnv, title: string): Promise<{ id: number; worker: string }> {
+  const { hq } = env;
+  const t = hq.scheduler.addTask({ title, project: 'agent-company', labels: ['opened-by:eli'] });
+  await hq.scheduler.fill();
+  const worker = hq.scheduler.task(t.id)!.identity!;
+  await until(() => hq.shifts.current(worker)?.state === 'live', 'task worker live');
+  return { id: t.id, worker };
+}
+
+test('what reaches a task worker as it closes is acted on or passed on, never lost', async () => {
+  // 24/11, task 2527: done was called, his GO came in the same turn, the CLI began a turn on it, and the close killed it.
+  {
+    const env = await makeEnv();
+    try {
+      const { hq } = env;
+      const { id, worker } = await liveTaskWorker(env, 'שעון ישראל');
+      const go = hq.inbox.add({ kind: 'go', from_identity: worker, title: 'לשחרר את שעון ישראל', headline: 'לשחרר את שעון ישראל',
+        body: 'מה נכנס: שעון ישראל', blocking: true, ref: 'op-go', links: [{ kind: 'pr', url: 'https://github.com/x/y/pull/634' }] });
+      // What it took before it said done does not hold the task.
+      hq.mailbox.tell({ msg_id: 'before', from: 'amit', to: worker, body: 'תעדכן כשמוזג' });
+      await until(() => hq.mailbox.get('before')!.state !== 'queued', 'before delivered');
+      hq.store.db.prepare(`UPDATE messages SET state = 'seen', seen_at = ? WHERE id = 'before'`).run(hq.store.now() - 1);
+      const doneAt = hq.store.now();
+      // His GO is written after its done call, before hq read the op (the MCP acks from its WAL), and begun only as the
+      // turn ends: by when it was written it is "before"; by when it was taken, it is after.
+      env.clock.advance(1000);
+      hq.mailbox.complete(go.id, { note: 'GO' });
+      await until(() => hq.mailbox.get(`inbox-${go.id}-done`)!.state !== 'queued', 'GO delivered');
+      const wait = hq.shifts.waitTurnEnd.bind(hq.shifts);
+      let ended = false;
+      hq.shifts.waitTurnEnd = async (...a: Parameters<typeof wait>) => {
+        await wait(...a);
+        if (!ended) {
+          ended = true; env.clock.advance(1000);
+          hq.store.db.prepare(`UPDATE messages SET state = 'seen', seen_at = ? WHERE id = ?`).run(hq.store.now(), `inbox-${go.id}-done`);
+        }
+      };
+      // Through ingest: the op carries the time of its call, and hq reads it only now, after his GO.
+      hq.ingest.op({ id: 'done-1', v: 1, ts: new Date(doneAt).toISOString(), identity: worker, shift: `${worker}-1`, sessionId: null,
+        op: 'status', args: { state: 'done', summary: 'שעון ישראל' } } as Parameters<typeof hq.ingest.op>[0]);
+      await until(() => !!hq.mailbox.get('done-1-mail-after') || hq.scheduler.task(id)!.state === 'done', 'done-1 decided');
+      assert.doesNotMatch(hq.mailbox.get('done-1-mail-after')!.body, /before/, 'what it took before done holds nothing');
+      assert.equal(hq.scheduler.task(id)!.state, 'running');
+      assert.equal(hq.mailbox.get(`inbox-${go.id}-done`)!.to_identity, worker, 'his GO goes to the worker that asked');
+      assert.match(hq.mailbox.get('done-1-mail-after')!.body, new RegExp(`inbox-${go.id}-done`), 'the worker hears why it stays');
+      // An hq restart meanwhile does not close it under the worker either: it was told why it stays.
+      hq.mailbox.markHandled(`inbox-${go.id}-done`);
+      assert.equal(hq.ingest.resumePendingDone(), 0, 'a restart closed it while it acted on his GO');
+      // It acts on it and says done again: now it closes.
+      assert.equal(await hq.scheduler.finishByWorker(id, worker, 'done-2'), 'done');
+      assert.equal(hq.scheduler.task(id)!.state, 'done');
+    } finally { await env.cleanup(); }
+  }
+  // What reaches it while its shift stops, and what its CLI held for a resume that will not come: passed on.
+  {
+    const env = await makeEnv();
+    try {
+      const { hq, launcher } = env;
+      const { id, worker } = await liveTaskWorker(env, 'פריסה');
+      hq.mailbox.tell({ msg_id: 'held', to: worker, body: 'עוד משהו מקודם' });
+      await until(() => hq.mailbox.get('held')!.state === 'delivered', 'held delivered');
+      hq.store.db.prepare(`UPDATE messages SET held_by_cli = 1, created_at = 0 WHERE id = 'held'`).run();
+      // One a resume gave it again and it read: `seen`, with its flag still set. Done with, not passed on.
+      hq.mailbox.tell({ msg_id: 'read-held', to: worker, body: 'GO ישן שכבר בוצע' });
+      await until(() => hq.mailbox.get('read-held')!.state === 'delivered', 'read-held delivered');
+      hq.store.db.prepare(`UPDATE messages SET state = 'seen', seen_at = 0, held_by_cli = 1, created_at = 0 WHERE id = 'read-held'`).run();
+      // Its shift began on something (the brief): what is delivered after that waits in the CLI's queue.
+      launcher.hosts.get(`${worker}-1`)!.event({ kind: 'user_echo', uuid: 'u-brief', text: 'brief' });
+      await until(() => hq.store.eventsAfter(0, 100_000).some((e) => e.type === 'engine.user_echo' && e.identity === worker), 'echo recorded');
+      env.clock.advance(1000);
+      // Written and delivered before the close began, begun on only as the shift stops: never taken in time.
+      hq.mailbox.tell({ msg_id: 'pre-stop', to: worker, body: 'שאלה לפני הסגירה' });
+      await until(() => hq.mailbox.get('pre-stop')!.state === 'delivered', 'pre-stop delivered');
+      env.clock.advance(1000);
+      const go = hq.inbox.add({ kind: 'go', from_identity: worker, title: 'לפרוס', headline: 'לפרוס', body: 'פריסה של PR 9', blocking: true, ref: 'op-9' });
+      const stop = hq.shifts.stop.bind(hq.shifts);
+      hq.shifts.stop = async (...a: Parameters<typeof stop>) => {
+        hq.mailbox.tell({ msg_id: 'late-owner', to: worker, body: 'ועוד שאלה' });
+        hq.mailbox.tell({ msg_id: 'late-amit', from: 'amit', to: worker, body: 'בדקת?' });
+        hq.mailbox.tell({ msg_id: 'late-fyi', from: 'amit', to: worker, body: 'לידיעה', fyi: true });
+        hq.mailbox.complete(go.id, { note: 'GO' });
+        env.clock.advance(1000);
+        for (const m of ['late-owner', 'late-amit', `inbox-${go.id}-done`, 'pre-stop']) {
+          hq.store.db.prepare(`UPDATE messages SET state = 'seen', seen_at = ? WHERE id = ?`).run(hq.store.now(), m);
+        }
+        return stop(...a);
+      };
+      await hq.scheduler.completeTask(id);
+      assert.equal(hq.scheduler.task(id)!.state, 'done');
+      await quiet(env);
+      for (const m of ['held', 'late-owner', `inbox-${go.id}-done`, 'pre-stop']) {
+        assert.equal(hq.mailbox.get(m)!.state, 'failed', `${m}: still taken by the closed worker`);
+        assert.equal(hq.mailbox.get(`${m}-fwd`)?.to_identity, 'eli', `${m}: his words reached no one`);
+      }
+      assert.equal(hq.mailbox.get('read-held')!.state, 'seen', 'what it read is not acted on twice');
+      assert.equal(hq.mailbox.get('read-held-fwd'), undefined);
+      assert.match(hq.mailbox.get(`inbox-${go.id}-done-fwd`)!.body, /פריסה של PR 9/, 'the one responsible hears what was approved');
+      assert.equal(hq.mailbox.get('late-amit-failed')?.to_identity, 'amit', 'a worker hears its message reached no one');
+      assert.equal(hq.mailbox.get('late-fyi-failed'), undefined, 'an fyi asks nothing: its sender is not told');
+      assert.equal(hq.inbox.open().filter((i) => i.kind === 'delivery_failure').length, 0, 'a forward is no failure card');
+    } finally { await env.cleanup(); }
+  }
+  // No echo (Codex): a message it was given before the close, and worked after, is read. The end of its shift marks it
+  // `seen` only then, and that is no reason to pass it on.
+  {
+    const env = await makeEnv();
+    try {
+      const { hq } = env;
+      const { id, worker } = await liveTaskWorker(env, 'קודקס');
+      hq.mailbox.tell({ msg_id: 'codex-read', to: worker, body: 'תפרוס אחרי ה-GO' });
+      await until(() => hq.mailbox.get('codex-read')!.state === 'delivered', 'codex-read delivered');
+      env.clock.advance(1000);
+      const stop = hq.shifts.stop.bind(hq.shifts);
+      hq.shifts.stop = async (...a: Parameters<typeof stop>) => {
+        env.clock.advance(1000);
+        hq.store.db.prepare(`UPDATE messages SET state = 'seen', seen_at = ? WHERE id = 'codex-read'`).run(hq.store.now());
+        return stop(...a);
+      };
+      await hq.scheduler.completeTask(id);
+      await quiet(env);
+      assert.equal(hq.mailbox.get('codex-read')!.state, 'seen', 'what it read is not acted on twice');
+      assert.equal(hq.mailbox.get('codex-read-fwd'), undefined);
+    } finally { await env.cleanup(); }
+  }
+});

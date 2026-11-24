@@ -270,6 +270,9 @@ test('task lifecycle: rest parks the task (no restart loop), a message wakes it,
     await until(() => hq.scheduler.task(t.id)!.state === 'running', 'woken by mail');
     assert.equal(launcher.launches[1]!.resume, true);
     assert.equal(hq.shifts.get(sid)!.task_id, t.id);
+    // It says done after it took the message that woke it: one it never got would keep the task open (invariant 15).
+    await until(() => hq.mailbox.get('wake-1')!.state === 'delivered', 'wake-1 delivered');
+    hq.mailbox.markHandled('wake-1');
 
     hq.ingest.op({ id: `${sid}:done`, v: 1, ts: '', identity: `agent-company-t${t.id}`, shift: sid, sessionId: null, op: 'status', args: { state: 'done' } });
     await until(() => hq.scheduler.task(t.id)!.state === 'done', 'done');

@@ -17,6 +17,20 @@ import { getIdentity, isStandingWorker, projectLead } from './org.ts';
 import { toDTO, type AttachmentDTO, type Uploads } from './uploads.ts';
 import { WorktreeMissing } from './workspace.ts';
 
+/**
+ * SQL over messages m: its worker had not taken it by @at. Waiting; still held by its CLI; or delivered after the last
+ * message its shift began on by @at, and not begun on by then (`delivered`, or `seen` only after @at). Claude echoes each
+ * message as it takes it, so one delivered after that echo sits in its queue behind the turn (task 2527: his GO,
+ * delivered mid-turn, began only as the turn ended). With no echo by then (Codex never sends one), only what was
+ * delivered after @at: a Codex message is `seen` only when its shift ends (settle), long after it was read. Not the
+ * scheduler's own messages about the task (`task-<id>-…`: its brief, a handoff ask), sent in the opener's name.
+ */
+const AFTER_LAST_TAKEN = `COALESCE(m.delivered_at, m.created_at) > COALESCE((SELECT MAX(e.ts) FROM events e
+  WHERE e.identity = m.to_identity AND e.type = 'engine.user_echo' AND e.ts <= @at AND json_extract(e.data, '$.shift') = m.shift_id), @at)`;
+const UNTAKEN_SINCE = `NOT m.id GLOB 'task-*' AND (m.state = 'queued'
+  OR (m.state = 'seen' AND m.seen_at > @at AND ${AFTER_LAST_TAKEN})
+  OR (m.state = 'delivered' AND (m.held_by_cli > 0 OR ${AFTER_LAST_TAKEN})))`;
+
 /** messages.error of a message parked on quota (park): what holds it, for its sender. */
 export const QUOTA_PARKED = 'חונה על מכסה';
 
@@ -1100,20 +1114,46 @@ export class Mailbox {
     this.setState(m.id, 'failed', { error: 'המשימה כבר נסגרה' });
   }
 
+  /**
+   * Mail that reached [identity] and that it had not taken when it said done ([doneAt]), and asks something of it: not
+   * fyi, not hq's (UNTAKEN_SINCE). By when it was taken, not when it was written: his GO written before
+   * hq read the done, and begun only as that turn ended, is still untaken (task 2527, Lior's review on #636).
+   */
+  sinceDone(identity: string, doneAt: number): MessageRow[] {
+    return (this.store.db.prepare(`SELECT m.* FROM messages m WHERE m.to_identity = @id AND m.fyi = 0
+      AND m.from_identity != 'hq' AND m.kind NOT IN ('system','note') AND ${UNTAKEN_SINCE}
+      ORDER BY m.created_at, m.rowid`).all({ id: identity, at: doneAt }) as StoredRow[]).map((r) => hydrate(r));
+  }
+
+  /**
+   * A task closed, and [identity] will never act on what it had not taken by the time the close began ([since]): what
+   * waits, what its CLI still holds for a resume that will not come, and what it began on only as its shift was stopping.
+   * Each goes on as to a closed worker: his words to whoever is responsible, a worker's back to its sender. Never
+   * swallowed as `seen` on a shift that is gone (24/11, task 2527).
+   */
+  passOnUntaken(identity: string, since: number): number {
+    if (!this.taskClosed(identity)) return 0;
+    const rows = this.store.db.prepare(`SELECT m.* FROM messages m WHERE m.to_identity = @id AND m.fyi = 0
+      AND m.from_identity != 'hq' AND m.kind NOT IN ('system','note') AND ${UNTAKEN_SINCE}
+      ORDER BY m.created_at, m.rowid`).all({ id: identity, at: since }) as StoredRow[];
+    for (const r of rows) this.failClosed(hydrate(r), 'המשימה נסגרה לפני שהעובד פעל על ההודעה');
+    return rows.length;
+  }
+
   /** A message to a closed task's worker: failed with the reason, and the sender hears the task is closed. */
-  private failClosed(m: MessageRow): void {
-    const why = 'המשימה כבר נסגרה';
-    this.setState(m.id, 'failed', { error: why });
+  private failClosed(m: MessageRow, why = 'המשימה כבר נסגרה'): void {
+    this.setState(m.id, 'failed', { error: why, held_by_cli: 0 });
     // System notes (a close reason that didn't make it before the stop, hq notices) are not re-reported.
     if (m.kind === 'system' || m.from_identity === 'hq') return;
-    if (this.fromInboxClose(m)) return;
     const title = `הודעה ל-${this.label(m.to_identity)} לא נמסרה: ${why}`;
     const ev = { id: m.id, from: m.from_identity, to: m.to_identity, why };
     if (m.from_identity === OWNER) {
       // His words are never lost to a closed worker: whoever is responsible for the task gets them, with the context.
       // That reached someone: `message.forwarded`, not a failure (only what reached no one is `message.undelivered`).
+      // His "GO" or "סיימתי" on its card too: the worker that asked will never act on it (24/11, task 2527).
       const to = this.forwardToResponsible(m, why);
       if (to) { this.store.emit('message.forwarded', m.to_identity, { ...ev, forwarded_to: to, forward_id: `${m.id}-fwd` }); return; }
+      if (this.fromInboxClose(m)) return;
       this.store.emit('message.undelivered', m.to_identity, ev);
       this.inbox.add({ kind: 'delivery_failure', title, body: m.body.slice(0, 400), from_identity: m.to_identity, urgency: 'normal',
         ref: m.id, dedupe_key: `delivery_failure:${m.id}` });
@@ -1129,9 +1169,28 @@ export class Mailbox {
   private forwardToResponsible(m: MessageRow, why: string): string | null {
     const to = this.responsibleFor(m.to_identity);
     if (!to || to === m.to_identity) return null;
-    this.tell({ msg_id: `${m.id}-fwd`, from: OWNER, to, kind: m.kind === 'answer' ? 'answer' : 'tell', priority: 'next', urgency: m.urgency, attachments: m.attachments?.map((a) => a.id),
-      body: `${this.names.owner.name} כתב ל-${this.label(m.to_identity)}, שכבר נסגר (${why}), ולכן זה מגיע אליך:\n${m.body}` });
+    const item = /^inbox-(\d+)-/.exec(m.id)?.[1];
+    this.tell({ msg_id: `${m.id}-fwd`, from: OWNER, to, kind: m.kind === 'answer' ? 'answer' : 'tell', priority: item ? 'now' : 'next', urgency: m.urgency,
+      attachments: m.attachments?.map((a) => a.id), ref: m.ref ?? undefined,
+      body: `${this.names.owner.name} כתב ל-${this.label(m.to_identity)}, שכבר נסגר (${why}), ולכן זה מגיע אליך:\n${m.body}${this.closedContext(m.to_identity, item ? Number(item) : null)}` });
     return to;
+  }
+
+  /**
+   * What the one responsible needs to act on something meant for a closed worker: its task, and when it answers a card
+   * (a GO, a question), what that card asked and its links (the PR).
+   */
+  private closedContext(identity: string, itemId: number | null): string {
+    const t = this.store.db.prepare('SELECT id, ref, title FROM tasks WHERE identity = ? ORDER BY id DESC LIMIT 1').get(identity) as
+      { id: number; ref: string | null; title: string } | undefined;
+    const lines = t ? [`המשימה: ${t.ref ?? `#${t.id}`} (${t.title})`] : [];
+    const item = itemId != null ? this.inbox.get(itemId) : null;
+    if (item) {
+      lines.push(`${item.kind === 'go' ? 'בקשת ה-GO' : 'הבקשה'}: ${item.headline ?? item.title}`);
+      if (item.body) lines.push(item.body.slice(0, 600));
+      for (const l of item.links ?? []) if (l.url && !item.body?.includes(l.url)) lines.push(l.url);
+    }
+    return lines.length ? `\n\n${lines.join('\n')}` : '';
   }
 
   /**
@@ -1229,7 +1288,7 @@ export class Mailbox {
     const message = this.tell({
       msg_id: `inbox-${itemId}-${opts.declined ? 'declined' : 'done'}`, from: by, to: target, kind: 'answer',
       ref: item.ref ?? `inbox-${itemId}`, priority: 'now', urgency: item.urgency,
-      body: `${target === requester ? '' : `${this.closedNote(requester)}\n`}${body}${opts.note ? `\n${opts.note}` : ''}`,
+      body: `${target === requester ? '' : `${this.closedNote(requester)}\n`}${body}${opts.note ? `\n${opts.note}` : ''}${target === requester ? '' : this.closedContext(requester, itemId)}`,
     });
     this.store.emit('inbox.completed', requester, { id: itemId, declined: !!opts.declined, by, message: message.id });
     return { item: this.inbox.get(itemId), message };

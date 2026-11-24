@@ -255,7 +255,8 @@ export class Ingest {
             .get(e.identity) as { id: number } | undefined;
           if (t && taskSummary(a.summary)) this.hq.store.db.prepare('UPDATE tasks SET summary = ? WHERE id = ?').run(taskSummary(a.summary), t.id);
           // After its turn ends, and only if he isn't waiting for an answer from it (#118): else it stays open and hears why.
-          if (t) this.hq.store.bg(this.hq.scheduler.finishByWorker(t.id, e.identity, e.id, () => { this.hq.awaiting.mark(t.id, a, e.identity); this.hq.estimates.close(e.identity, { all: true }); }), 'task.complete');
+          if (t) this.hq.store.bg(this.hq.scheduler.finishByWorker(t.id, e.identity, e.id, () => { this.hq.awaiting.mark(t.id, a, e.identity); this.hq.estimates.close(e.identity, { all: true }); },
+            doneAt(e.ts, this.hq.store.now())), 'task.complete');
           if (!t) {
             this.hq.estimates.close(e.identity, { all: true });
             // A standing worker with no task open: done means "I am finished", so its shift rests now (not a manager or a resident).
@@ -380,7 +381,7 @@ export class Ingest {
           if (taskSummary(a.summary)) this.hq.store.db.prepare('UPDATE tasks SET summary = ? WHERE id = ?').run(taskSummary(a.summary), t!.id);
           this.hq.store.bg(this.hq.scheduler.finishByWorker(t!.id, e.identity, e.id, () => {
             this.hq.awaiting.mark(t!.id, a, e.identity); this.hq.estimates.close(e.identity, { all: true });
-          }), 'task.complete');
+          }, doneAt(e.ts, this.hq.store.now())), 'task.complete');
           return { ok: true, id: e.id, ref: `task-${t!.id}`, result: { task: t!.id, state: 'closing' } };
         }
         // He is still waiting for an answer from the worker (#118): a warning the closer may override with force.
@@ -568,16 +569,17 @@ export class Ingest {
    * still running whose worker's latest status since it started is done, and that was not already sent back.
    */
   resumePendingDone(): number {
-    const rows = this.hq.store.db.prepare(`SELECT t.id AS task, t.identity, o.id, o.args FROM tasks t JOIN ops o ON o.identity = t.identity
+    const rows = this.hq.store.db.prepare(`SELECT t.id AS task, t.identity, o.id, o.args, o.ts, o.received_at FROM tasks t JOIN ops o ON o.identity = t.identity
       AND o.op = 'status' AND o.received_at >= COALESCE(t.started_at, t.created_at)
       WHERE t.state IN ('running','resting') AND t.identity IS NOT NULL
         AND o.received_at = (SELECT MAX(received_at) FROM ops x WHERE x.identity = t.identity AND x.op = 'status')`).all() as
-      { task: number; identity: string; id: string; args: string }[];
+      { task: number; identity: string; id: string; args: string; ts: string | null; received_at: number }[];
     let n = 0;
     for (const r of rows) {
       const a = JSON.parse(r.args) as Record<string, unknown>;
-      if ((a.state !== 'done' && a.state !== 'task_done') || this.hq.mailbox.get(`${r.id}-waiting`)) continue;
-      this.hq.store.bg(this.hq.scheduler.finishByWorker(r.task, r.identity, r.id, () => this.hq.awaiting.mark(r.task, a, r.identity)), 'task.complete');
+      // Already told why it stays open (he waits, its GO, mail after its done): it is acting on that, and says done again.
+      if ((a.state !== 'done' && a.state !== 'task_done') || ['waiting', 'go-open', 'mail-after'].some((x) => this.hq.mailbox.get(`${r.id}-${x}`))) continue;
+      this.hq.store.bg(this.hq.scheduler.finishByWorker(r.task, r.identity, r.id, () => this.hq.awaiting.mark(r.task, a, r.identity), doneAt(r.ts, r.received_at)), 'task.complete');
       n++;
     }
     return n;
@@ -825,4 +827,13 @@ export function goHeadline(action: string | undefined, what: string): string {
   const hebrew = /[\u0590-\u05ff]/.test(subject);
   const verbs: Record<string, [string, string]> = { release: ['לשחרר', 'Release'], deploy: ['לשחרר', 'Release'], publish: ['לפרסם', 'Publish'], run: ['להריץ', 'Run'] };
   return `${(verbs[action ?? 'deploy'] ?? verbs.deploy)![hebrew ? 0 : 1]} ${subject}?`;
+}
+
+/**
+ * When a worker said done: its tool call's time (the MCP stamps the op before hq reads it from the WAL), never after hq
+ * read it. The earlier of the two, so a clock that runs ahead on its machine only costs it one more turn.
+ */
+function doneAt(ts: string | null | undefined, received: number): number {
+  const at = ts ? Date.parse(ts) : NaN;
+  return Number.isFinite(at) ? Math.min(at, received) : received;
 }
