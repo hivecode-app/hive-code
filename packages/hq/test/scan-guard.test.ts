@@ -4,8 +4,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store.ts';
-import { guardScans, historyNames, params, plan, walksHistory } from '../src/scan-guard.ts';
+import { ALLOWED, guardScans, historyNames, params, plan, walksHistory } from '../src/scan-guard.ts';
 import { PENDING_MEMORY_OPS } from '../src/memory-files.ts';
+import { OPEN_TEAM_OPS } from '../src/task-product.ts';
 
 test('params: positional, numbered and named, not inside a string literal', () => {
   assert.deepEqual(params(`SELECT * FROM t WHERE a = ? AND b = '?' AND c = @x AND d = :y AND e = "@z"`), { positional: 1, named: ['x', 'y'] });
@@ -21,6 +22,14 @@ test('walksHistory: a SCAN of a history table, by its name or its alias, through
   assert.equal(walksHistory('SCAN o USING INDEX ops_recall', names), 'ops');
   assert.equal(walksHistory('SCAN o USING COVERING INDEX ops_identity', names), 'ops');
   assert.equal(walksHistory('SEARCH o USING INDEX ops_identity (identity=?)', names), null);
+  // A range on the key open at one end reads to the end of the table; from 0 (a cursor in memory, after a start) that is
+  // all of it. With a LIMIT it stops (usage.ts seqAt, the app's replay).
+  assert.equal(walksHistory('SEARCH o USING INTEGER PRIMARY KEY (rowid>?)', names), 'ops');
+  assert.equal(walksHistory('SEARCH events USING INTEGER PRIMARY KEY (rowid>=?)', names), 'events');
+  assert.equal(walksHistory('SEARCH events USING INTEGER PRIMARY KEY (rowid<?)', names), 'events');
+  assert.equal(walksHistory('SEARCH events USING INTEGER PRIMARY KEY (rowid>?)', names, true), null);
+  assert.equal(walksHistory('SEARCH events USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)', names), null);
+  assert.equal(walksHistory('SEARCH o USING INTEGER PRIMARY KEY (rowid=?)', names), null);
 });
 
 test('historyNames: a comma join, a quoted name, and an alias that starts like a keyword', () => {
@@ -106,5 +115,17 @@ test('the queries that froze hq on 19/11 are planned by index (task 2335)', () =
   uses(`SELECT * FROM messages WHERE to_identity = ? AND state = 'queued'`, 'messages_to');
   uses(`SELECT from_identity, to_identity, body, created_at FROM messages
     WHERE (from_identity = ? OR to_identity = ?) AND kind != 'note' ORDER BY created_at DESC, rowid DESC LIMIT 20`, 'messages_pair');
+  store.db.close();
+});
+
+test('the task list\'s first read after a start is by index, not every `ops` row from rowid 0 (task 2545)', () => {
+  const store = new Store(':memory:');
+  // 24/11: the first /api/tasks after a deploy froze hq 46 seconds, reading all of `ops` for its open_team calls.
+  assert.ok(ALLOWED.some((a) => OPEN_TEAM_OPS.startsWith(a.sql)), 'the statement openOps prepares is the one allowed');
+  const p = plan(store.db, OPEN_TEAM_OPS).join('\n');
+  assert.ok(p.includes('ops_open_team') && !/INTEGER PRIMARY KEY/.test(p), p);
+  // What it was: a SEARCH by the key from 0, which the guard now counts as a walk of the table.
+  const was = plan(store.db, `SELECT rowid, id, json_extract(ack, '$.result.task') AS task FROM ops WHERE rowid > ? AND op = 'open_team'`);
+  assert.ok(was.some((l) => walksHistory(l, historyNames('FROM ops')) === 'ops'), was.join('\n'));
   store.db.close();
 });

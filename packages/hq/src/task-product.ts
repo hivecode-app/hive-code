@@ -182,6 +182,9 @@ export function prEvidence(j: Record<string, any>, now: number, requiredCheck: s
 }
 
 const exec = run;
+/** The task list's open_team calls since a rowid: by ops_open_team (scan-guard.ts ALLOWED, task 2545). */
+export const OPEN_TEAM_OPS = `SELECT rowid, id, json_extract(ack, '$.result.task') AS task FROM ops WHERE op = 'open_team' AND +rowid > ?`;
+
 export class TaskCatalog {
   private cache = new Map<string, PrEvidence>();
   private pending = new Map<string, Promise<PrEvidence>>();
@@ -313,9 +316,10 @@ export class TaskCatalog {
   private opsRowid = 0;
   /** The open_team call that opened each task: the conversation puts the task's card under the message it was opened in,
    *  also when the worker's tool heard only {queued, id} from hq (rpc.ts SYNC_OPS timeout). An open_team's ack is written
-   *  with its row (ingest.ts op), so only the rows added since the last read are read. */
+   *  with its row (ingest.ts op), so only the rows added since the last read are kept. By ops_open_team, never by rowid
+   *  (`+rowid`): from 0, as on every start, a range on the key reads all of `ops` (task 2545). */
   private openOps() {
-    const rows = this.hq.store.db.prepare(`SELECT rowid, id, json_extract(ack, '$.result.task') AS task FROM ops WHERE rowid > ? AND op = 'open_team'`)
+    const rows = this.hq.store.db.prepare(OPEN_TEAM_OPS)
       .all(this.opsRowid) as { rowid: number; id: string; task: number | null }[];
     for (const r of rows) {
       if (typeof r.task === 'number') this.opsByTask.set(r.task, r.id);

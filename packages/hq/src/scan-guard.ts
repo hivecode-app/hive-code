@@ -16,6 +16,8 @@ export const HISTORY = ['events', 'ops', 'messages'] as const;
  * index it instead (see store.ts MIGRATIONS for the partial indexes and why a query must name their WHERE).
  */
 export const ALLOWED: { sql: string; why: string }[] = [
+  { sql: 'DELETE FROM events WHERE seq < ?',
+    why: 'pruneEvents: a range on the key from the start, and every row it reads is one it deletes' },
   { sql: 'SELECT seq FROM events WHERE ts >= ? ORDER BY seq LIMIT 1',
     why: 'pruneEvents: in seq order, which is ts order, it stops at the first event inside the month; it reads only what is about to go' },
   { sql: `SELECT id, identity, op, args FROM ops WHERE op IN ('remember','handoff') ORDER BY received_at DESC LIMIT 2000`,
@@ -24,6 +26,8 @@ export const ALLOWED: { sql: string; why: string }[] = [
     why: 'memory files and registries: PENDING_MEMORY_OPS walks only ops_memory_file, the remembers that name a file (62 pages on 19/11), and reads a row only for one that waits' },
   { sql: `SELECT * FROM ops o WHERE op = 'open_ticket'`,
     why: 'drainPendingTickets, once at start: walks only ops_open_ticket, the tickets ever opened (180 pages on 19/11)' },
+  { sql: `SELECT rowid, id, json_extract(ack, '$.result.task') AS task FROM ops WHERE op = 'open_team' AND +rowid > ?`,
+    why: 'the task list (task-product.ts openOps): walks only ops_open_team, which holds the task too, so no row is read (2,537 calls, 11 ms on a cold disk on 24/11)' },
 ];
 
 /**
@@ -43,11 +47,14 @@ export function historyNames(sql: string): Map<string, string> {
 
 /**
  * A plan line that walks all of a history table: `SCAN events`, `SCAN o` for `ops o`, and also through an index (`SCAN
- * messages USING INDEX messages_from_at` reads every row in the index's order, and a covering one every index entry). Only
- * a SEARCH is bounded. Its table, or null.
+ * messages USING INDEX messages_from_at` reads every row in the index's order, and a covering one every index entry). A
+ * SEARCH is bounded, except a range on the key open at one end (`USING INTEGER PRIMARY KEY (rowid>?)`, or `<`) in a
+ * statement with no LIMIT ([limited]): it reads from that row to the end of the table, and from 0, as a cursor kept in memory
+ * is on every start, that is all of it (task 2545: /api/tasks read every `ops` row on its first call after a start). With a
+ * LIMIT it stops after that many rows. Its table, or null.
  */
-export function walksHistory(line: string, names: Map<string, string>): string | null {
-  const m = /^SCAN (\w+)\b/.exec(line);
+export function walksHistory(line: string, names: Map<string, string>, limited = false): string | null {
+  const m = /^SCAN (\w+)\b/.exec(line) ?? (limited ? null : /^SEARCH (\w+) USING INTEGER PRIMARY KEY \(rowid[<>]=?\?\)$/.exec(line));
   return m ? names.get(m[1]!) ?? null : null;
 }
 
@@ -100,8 +107,9 @@ export function guardScans(db: Database, opts: { mode?: 'throw' | 'report'; allo
         let lines: string[] = [];
         try { lines = plan(db, sql); } catch { /* not plannable alone (e.g. a temp table not there yet): nothing to say */ }
         const names = historyNames(sql);
+        const limited = /\bLIMIT\b/i.test(sql);
         for (const l of lines) {
-          const t = walksHistory(l, names);
+          const t = walksHistory(l, names, limited);
           if (!t) continue;
           const msg = `scan-guard: this statement walks all of \`${t}\` (${l}). Index it, or add it to ALLOWED in scan-guard.ts with why:\n${flat}`;
           console.error(msg);

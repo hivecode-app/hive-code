@@ -800,6 +800,11 @@ const MIGRATIONS: string[] = [
   `ALTER TABLE leases ADD COLUMN asked_ms INTEGER;
    ALTER TABLE leases ADD COLUMN max_ms INTEGER;
    ALTER TABLE leases ADD COLUMN renewed_at INTEGER;`,
+  // Task 2545: the task list's open_team calls (task-product.ts openOps) read every `ops` row on the first call after each
+  // start: `rowid > 0` is a SEARCH by the primary key from the first row to the last (15,886 pages, 0.6 to 1 second on a cold
+  // disk, more under load). On 24/11 hq froze 46 seconds on its first /api/tasks and was restarted. Partial, with the
+  // task in it: the list reads the 2,537 calls from the index alone (11 ms cold).
+  `CREATE INDEX IF NOT EXISTS ops_open_team ON ops(json_extract(ack, '$.result.task'), id) WHERE op = 'open_team';`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */
