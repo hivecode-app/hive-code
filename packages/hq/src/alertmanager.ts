@@ -17,7 +17,10 @@ export type LabelSelector = Record<string, string>;
 export interface AmFilter { match?: LabelSelector; exclude?: LabelSelector[]; critical?: string[]; warning?: string[] }
 
 export interface AlertmanagerSpec extends AmFilter { target: string; identityFile: string | null; namespaces: string[]; nonProd?: string[]; resolveAfterMs?: number;
-  notify?: string; cc?: string[] }
+  notify?: string; cc?: string[];
+  /** `service_alerts`: the alertnames that are the service failing (MessageNotDelivered), what brings a lasting root to the owner
+   *  (root-signals.ts, failingService). Not every critical alert: a certificate expiring in days is not the service failing now. */
+  serviceAlerts?: string[] }
 
 export type AmSeverity = 'critical' | 'warning';
 

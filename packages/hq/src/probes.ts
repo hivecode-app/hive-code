@@ -171,6 +171,17 @@ export function clusterQueues(v: unknown): Record<string, QueueRule> | null {
   return out;
 }
 
+/** A cluster probe's `side_tables`: tables off the service path, each with a written why (`public.push_audit: "…"`). null when any is not. */
+export function clusterSide(v: unknown): Record<string, string> | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const out: Record<string, string> = {};
+  for (const [name, why] of Object.entries(v as Record<string, unknown>)) {
+    if (!/^(?:\w+\.)?\w+\*?$/.test(name.trim()) || typeof why !== 'string' || !why.trim()) return null;
+    out[name.trim()] = why.trim();
+  }
+  return out;
+}
+
 /** `root@host:/path` or `local:/path`. null when it isn't one. */
 export function parseDiskTarget(s: string): { host: string | null; path: string } | null {
   const i = s.indexOf(':');
@@ -250,8 +261,11 @@ export function parseCharterProbes(project: string, md: string): ProbeSpec[] {
     // `queues: {schema.table: {min_age: 2d, why: …}}`: a queue's own age threshold (root-signals.ts QueueRule). A duration and a
     // written reason, every one: otherwise the probe is unsupported, not a queue silently left on the median.
     const queues = r.queues == null ? {} : clusterQueues(r.queues);
-    const cluster: ClusterSpec | undefined = typeof r.cluster === 'string' && isSshTarget(r.cluster.trim()) && queues
-      ? { ssh: r.cluster.trim(), identityFile, ignore: Array.isArray(r.ignore) ? r.ignore.map(String) : [], ...(Object.keys(queues).length ? { queues } : {}) }
+    // `side_tables: {schema.table: why}`: queries only on these are off the service path, and stay with רותם (root-signals.ts).
+    const side = r.side_tables == null ? {} : clusterSide(r.side_tables);
+    const cluster: ClusterSpec | undefined = typeof r.cluster === 'string' && isSshTarget(r.cluster.trim()) && queues && side
+      ? { ssh: r.cluster.trim(), identityFile, ignore: Array.isArray(r.ignore) ? r.ignore.map(String) : [], ...(Object.keys(queues).length ? { queues } : {}),
+          ...(Object.keys(side).length ? { side } : {}) }
       : undefined;
     // fail_for is for http; anywhere else, or not a duration, the probe is unsupported (listed, not silently dropped).
     const failForMs = r.fail_for == null ? null : parseDuration(r.fail_for, NaN);
@@ -272,14 +286,16 @@ export function parseCharterProbes(project: string, md: string): ProbeSpec[] {
     const amWarning = r.warning == null ? [] : stringList(r.warning);
     const amNotify = r.notify == null ? undefined : typeof r.notify === 'string' && isIdentityId(r.notify.trim()) ? r.notify.trim() : null;
     const amCc = r.cc == null ? [] : stringList(typeof r.cc === 'string' ? [r.cc] : r.cc);
-    const amOk = amMatch !== null && amExclude.every((x) => x !== null) && amCritical && amWarning && amNotify !== null && amCc && amCc.every(isIdentityId)
+    const amService = r.service_alerts == null ? [] : stringList(r.service_alerts);
+    const amOk = amMatch !== null && amExclude.every((x) => x !== null) && amCritical && amWarning && amNotify !== null && amCc && amCc.every(isIdentityId) && amService
       && !amCritical.some((n) => amWarning.includes(n));
     const alertmanager: AlertmanagerSpec | undefined = typeof r.alertmanager === 'string' && isSshTarget(r.alertmanager.trim()) && nss.length && nss.every(isNamespace)
       && resolveAfterMs >= 0 && amOk
       ? { target: r.alertmanager.trim(), identityFile, namespaces: [...new Set(nss)], nonProd: [...new Set(nsEntries.filter((n) => !n.prod).map((n) => n.name))], resolveAfterMs,
           ...(amMatch ? { match: amMatch } : {}), ...(amExclude.length ? { exclude: amExclude as LabelSelector[] } : {}),
           ...(amCritical!.length ? { critical: amCritical! } : {}), ...(amWarning!.length ? { warning: amWarning! } : {}),
-          ...(amNotify ? { notify: amNotify } : {}), ...(amCc!.length ? { cc: [...new Set(amCc!)].filter((c) => c !== amNotify) } : {}) } : undefined;
+          ...(amNotify ? { notify: amNotify } : {}), ...(amCc!.length ? { cc: [...new Set(amCc!)].filter((c) => c !== amNotify) } : {}),
+          ...(amService!.length ? { serviceAlerts: [...new Set(amService!)] } : {}) } : undefined;
     // A registered kind is the entry's only kind: beside another one it is unsupported, not swallowed by it.
     const fields = Object.keys(r).filter((k) => r[k] != null);
     const ownKind = fields.filter((k) => kinds.has(k));
@@ -293,6 +309,7 @@ export function parseCharterProbes(project: string, md: string): ProbeSpec[] {
       : badProd ? 'prod הוא true או false, ו-false ל-http בלבד'
       : clash ? `כמה סוגים ברשומה אחת: ${named.join(', ')}`
       : !queues ? 'queues: לכל תור צריך min_age (משך של שנייה לפחות) ו-why (הסיבה, כתובה)'
+      : !side ? 'side_tables: לכל טבלה (schema.table) צריך סיבה כתובה'
       : named.length ? `הרשומה של ${named[0]} לא תקינה (יעד, סף או שדה)`
       : `אין ב-hq הזה סוג probe לאף שדה ברשומה (${fields.filter((k) => k !== 'id').join(', ') || 'ריקה'}): ${loadErrors.length
         ? `מודול מקומי לא נטען (${loadErrors.map((e) => `${e.file}: ${e.error}`).join('; ')})`
@@ -737,7 +754,7 @@ export class ProbeRunner {
       known: (id) => getIdentity(this.store, id)?.active === 1,
     };
     this.roots = new RootWatch(store, mailbox, inbox, cfg.monitoringLeadId);
-    this.roots.failingHttp = () => this.failingHttp().map((p) => p.key);
+    this.roots.failingService = (cluster) => this.failingService(this.probes.find((p) => p.key === cluster)?.project ?? cluster.split('/')[0]!);
   }
 
   get toggleKey(): string { return `${this.cfg.monitoringLeadId}/prod-probes`; }
@@ -858,6 +875,30 @@ export class ProbeRunner {
       const s = this.state(p.key);
       return !!s && (s.anomaly_open === 1 || s.consecutive_failures >= p.failAfter);
     });
+  }
+
+  /** What of `project`'s service fails now, a line each: the service path as its charter defines it. An http probe that isn't
+   *  `prod: false` (e2e among them) past its fail_after or with an anomaly open; a registered kind marked `service` the same way;
+   *  an alert of its Alertmanager named in `service_alerts` (MessageNotDelivered), open in production and not on its way out. Not
+   *  any critical alert (a certificate expiring in days), and not another project's failure. */
+  private failingService(project: string): string[] {
+    const out: string[] = [];
+    for (const p of this.probes) {
+      if (p.project !== project || !isService(p.kind) || p.prod === false) continue;
+      if (p.kind === 'alertmanager') {
+        const names = new Set(p.alertmanager!.serviceAlerts ?? []);
+        if (!names.size) continue;
+        let st: Partial<AmState> = {};
+        try { st = JSON.parse(this.store.getMeta(`probes.alertmanager.${p.key}`) || '{}') as Partial<AmState>; } catch { /* unreadable: nothing open */ }
+        const nonProd = new Set(p.alertmanager!.nonProd ?? []);
+        const open = [...new Set(Object.values(st.open ?? {}).filter((o) => names.has(o.alertname) && !o.warning && o.goneSince == null && !nonProd.has(o.ns)).map((o) => o.alertname))];
+        if (open.length) out.push(`${p.key}: ${open.join(', ')}`);
+        continue;
+      }
+      const s = this.state(p.key);
+      if (s && (s.anomaly_open === 1 || s.consecutive_failures >= p.failAfter)) out.push(p.key);
+    }
+    return out;
   }
 
   /** The witness's ping to the nodes that lost here: a line per node, whether it could be asked at all, and whether it saw
@@ -1293,7 +1334,8 @@ export class ProbeRunner {
       ...(p.alertmanager ? { alertmanager: p.alertmanager.target, namespaces: p.alertmanager.namespaces, non_prod: p.alertmanager.nonProd ?? [], resolve_after_ms: p.alertmanager.resolveAfterMs ?? RESOLVE_AFTER_MS,
         ...(p.alertmanager.match ? { match: p.alertmanager.match } : {}), ...(p.alertmanager.exclude ? { exclude: p.alertmanager.exclude } : {}),
         ...(p.alertmanager.critical ? { critical: p.alertmanager.critical } : {}), ...(p.alertmanager.warning ? { warning: p.alertmanager.warning } : {}),
-        ...(p.alertmanager.notify ? { notify: p.alertmanager.notify } : {}), ...(p.alertmanager.cc ? { cc: p.alertmanager.cc } : {}) } : {}),
+        ...(p.alertmanager.notify ? { notify: p.alertmanager.notify } : {}), ...(p.alertmanager.cc ? { cc: p.alertmanager.cc } : {}),
+        ...(p.alertmanager.serviceAlerts ? { service_alerts: p.alertmanager.serviceAlerts } : {}) } : {}),
       every_ms: p.everyMs, ...(p.failForMs != null ? { fail_for_ms: p.failForMs } : {}), ...(this.state(p.key) ?? {}) }));
   }
 

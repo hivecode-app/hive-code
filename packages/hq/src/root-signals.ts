@@ -8,7 +8,10 @@
 // Findings: kubelet newer than the apiserver, one node flooding the apiserver, steal, a node getting less CPU than it used to (with steal), a
 // container killed on memory in a loop, a container crash-looping, a query running long (and the analyze/vacuum just before it),
 // a statement whose mean jumped (when pg_stat_statements is there), a queue whose oldest row is far older than it usually is.
-// A finding that lasts reaches רותם; a root (not a symptom) that lasts OWNER_ROUNDS reaches the owner, with the symptoms beside it.
+// A finding that lasts reaches רותם; a root (not a symptom) that lasts OWNER_ROUNDS reaches the owner only beside a real failure of
+// the service: a service probe of its project failing (http, e2e, its Alertmanager's critical alerts; failingService). A stalled queue
+// or a crash loop in the cluster is not that: it may be anything in the same DB (24/11: a stale report beside a cleanup of push_audit).
+// A query on the charter's `side_tables` (off the service path) stays with רותם whatever fails beside it.
 // The cluster's own roots (version skew, a flood of over half the apiserver's requests) reach him after ROOT_ALONE_MS even with none.
 import { OWNER, pre } from '@company/shared';
 import { runSsh, type SshRun } from './nodes.ts';
@@ -19,12 +22,22 @@ import type { Inbox } from './inbox.ts';
 /** A queue's own age threshold, from the charter: its oldest row alerts only past `minAgeS`, instead of QUEUE_FACTOR × its median.
  *  For a queue whose rows wait on a person by design. `why` is required: a threshold nobody can explain is not kept. */
 export interface QueueRule { minAgeS: number; why: string }
-/** `queues`: by table (`schema.table`, as the collector names it before ` (… IS NULL)`) or by the full queue name. */
-export interface ClusterSpec { ssh: string; identityFile: string | null; ignore: string[]; queues?: Record<string, QueueRule> }
+/** `queues`: by table (`schema.table`, as the collector names it before ` (… IS NULL)`) or by the full queue name.
+ *  `side`: the charter's `side_tables`, tables off the service path, each with why (a cleanup of a diagnostics table). */
+export interface ClusterSpec { ssh: string; identityFile: string | null; ignore: string[]; queues?: Record<string, QueueRule>; side?: Record<string, string> }
 
 /** The rule for a queue named `schema.table (col IS NULL)`: by its full name, or by its table. */
 export const queueRule = (rules: Record<string, QueueRule>, name: string): QueueRule | undefined =>
   Object.hasOwn(rules, name) ? rules[name] : (() => { const i = name.indexOf(' ('); return i > 0 && Object.hasOwn(rules, name.slice(0, i)) ? rules[name.slice(0, i)] : undefined; })();
+
+/** The `side_tables` entry a table belongs to, as a query names it: `public.push_audit`, or bare against the table part. An entry
+ *  ending in `*` is a prefix (`public.push_audit*`: its day partitions, `push_audit_ack`). */
+export const sideTable = (side: Record<string, string>, table: string): string | undefined => {
+  const bare = (x: string) => x.slice(x.lastIndexOf('.') + 1);
+  const t = table.toLowerCase();
+  const eq = (k: string, x: string) => k.endsWith('*') ? x.startsWith(k.slice(0, -1)) : k === x;
+  return Object.keys(side).find((k) => { const l = k.toLowerCase(); return eq(l, t) || ((!l.includes('.') || !t.includes('.')) && eq(bare(l), bare(t))); });
+};
 
 const ageText = (s: number): string => s >= 2 * 86_400 ? `${round1(s / 86_400)} ימים` : s >= 2 * 3600 ? `${round1(s / 3600)} שעות` : `${Math.round(s / 60)} דקות`;
 
@@ -229,7 +242,8 @@ export const QUEUE_MIN_DEPTH = 2000;
 const DAY = 86_400_000;
 
 export type Signal = 'kubelet-skew' | 'api-source' | 'cpu-steal' | 'cpu-received' | 'oom-loop' | 'crashloop' | 'pg-slow' | 'pg-stmt' | 'queue-stall';
-/** root: a cause, may reach the owner. symptom: what a cause does, listed beside it. note: a state for רותם only. */
+/** root: a cause, may reach the owner beside a failing service probe. symptom: what a cause does in the cluster, for רותם: never
+ *  what brings a root to the owner (failingService is). note: a state for רותם only. */
 export type Role = 'root' | 'symptom' | 'note';
 export const ROLE: Record<Signal, Role> = {
   'kubelet-skew': 'root', 'api-source': 'root', 'cpu-steal': 'root', 'cpu-received': 'root', 'oom-loop': 'root',
@@ -239,7 +253,7 @@ export const ROLE: Record<Signal, Role> = {
 export const SUSTAIN: Record<Signal, number> = {
   'kubelet-skew': 2, 'api-source': 2, 'cpu-steal': 3, 'cpu-received': 3, 'oom-loop': 2, 'crashloop': 2, 'pg-slow': 2, 'pg-stmt': 2, 'queue-stall': 2,
 };
-/** A root reaches the owner after this many rounds and ROOT_OWNER_MS, and only with a symptom beside it. */
+/** A root reaches the owner after this many rounds and ROOT_OWNER_MS, and only with a service probe of its project failing beside it. */
 export const OWNER_ROUNDS = 3;
 export const ROOT_OWNER_MS = 10 * 60_000;
 /** A root of the cluster itself (`alone`: version skew, or sources with more than API_ALONE_SHARE of the apiserver's requests)
@@ -252,8 +266,8 @@ export const CLEAR_ROUNDS = 2;
 /** Rounds in a row with no answer from a cluster before רותם hears its signals are blind (15 minutes at `every: 5m`). */
 export const UNKNOWN_ROUNDS = 3;
 
-/** `alone`: reaches the owner after ROOT_ALONE_MS without a symptom. */
-export interface Finding { key: string; signal: Signal; subject: string; text: string; alone?: boolean }
+/** `alone`: reaches the owner after ROOT_ALONE_MS without a symptom. `side`: a query on the charter's `side_tables` only, for רותם only. */
+export interface Finding { key: string; signal: Signal; subject: string; text: string; alone?: boolean; side?: boolean }
 export interface Sample { key: string; value: number }
 
 /** What the past says, from root_samples. `to` is exclusive: the round being evaluated is not in it yet. */
@@ -269,19 +283,27 @@ const round1 = (n: number): number => Math.round(n * 10) / 10;
 /** The workload a pod belongs to, stable when the pod is recreated: `wabridge-dc5bfb87c-wgpgm` → `wabridge`. Kubernetes' random
  *  suffixes have no vowels (`node-exporter-qxjps` → `node-exporter`, not `node`). */
 export const workload = (pod: string): string => pod.replace(/-[bcdfghjklmnpqrstvwxz2-9]{6,10}-[bcdfghjklmnpqrstvwxz2-9]{5}$/, '').replace(/-[bcdfghjklmnpqrstvwxz2-9]{5}$/, '');
-/** The tables a query reads or writes, as written in it (`botgw.deliveries`). */
+/** The tables a query reads or writes, as written in it (`botgw.deliveries`): after FROM, JOIN, UPDATE, INTO and USING, and every
+ *  item of a comma list after them (`FROM a x, b y`). */
+const TABLE = String.raw`(?:"?\w+"?\.)?"?\w+"?`;
+const ALIAS = String.raw`(?:\s+(?:as\s+)?(?!(?:where|on|join|inner|left|right|full|cross|natural|lateral|using|set|group|order|limit|returning|values|select|union|window|having|offset|for)\b)\w+)?`;
+const TABLE_LIST = new RegExp(String.raw`\b(?:from|join|update|into|using)\s+(${TABLE}${ALIAS}(?:\s*,\s*${TABLE}${ALIAS})*)`, 'gi');
 export const queryTables = (q: string): string[] => {
   const ctes = new Set([...q.matchAll(/(?:\bwith(?:\s+recursive)?|,)\s+"?(\w+)"?\s+as\s*\(/gi)].map((m) => m[1]!.toLowerCase()));
-  return [...new Set([...q.matchAll(/\b(?:from|join|update|into)\s+((?:"?\w+"?\.)?"?\w+"?)/gi)].map((m) => m[1]!.replace(/"/g, '').toLowerCase()))].filter((t) => !ctes.has(t));
+  const names = [...q.matchAll(TABLE_LIST)].flatMap((m) => m[1]!.split(',').map((x) => new RegExp(`^\\s*(${TABLE})`).exec(x)![1]!.replace(/"/g, '').toLowerCase()));
+  return [...new Set(names)].filter((t) => !ctes.has(t));
 };
+/** The collector cuts a query at this many characters (CLUSTER_SCRIPT). */
+const QUERY_CUT = 200;
 const ignored = (ignore: string[], ns: string, pod: string): boolean => ignore.some((i) => i === ns || i === `${ns}/${workload(pod)}`);
 
 /** One round: what is wrong now, and the samples that future rounds compare to. Pure: the history in, findings out. */
 /** `open`: the findings open now. A loop that is open stays a loop when its restarts pass CHRONIC_RESTARTS: only what was
  *  already looping when we first saw it is chronic. */
 /** `unknown`: more key prefixes this round could not see, beyond the snapshot's own (no steal without the round before). */
-/** `queues`: the charter's own age thresholds per queue (QueueRule). */
-export function evaluate(prev: Snapshot | null, cur: Snapshot, h: History, ignore: string[] = [], open: Set<string> = new Set(), queues: Record<string, QueueRule> = {}): { findings: Finding[]; samples: Sample[]; unknown: string[] } {
+/** `queues`: the charter's own age thresholds per queue (QueueRule). `side`: its `side_tables` (ClusterSpec). */
+export function evaluate(prev: Snapshot | null, cur: Snapshot, h: History, ignore: string[] = [], open: Set<string> = new Set(), queues: Record<string, QueueRule> = {},
+  side: Record<string, string> = {}): { findings: Finding[]; samples: Sample[]; unknown: string[] } {
   const findings: Finding[] = [];
   const samples: Sample[] = [];
   const now = cur.ts;
@@ -377,7 +399,14 @@ export function evaluate(prev: Snapshot | null, cur: Snapshot, h: History, ignor
       text: `${where} ב-CrashLoopBackOff: ${c.restarts} restarts, הסיבה האחרונה ${c.lastReason || 'לא ידועה'}.` });
   }
 
-  // Postgres, every database of every CNPG primary.
+  // Postgres, every database of every CNPG primary. A query whose every table is on `side_tables` is off the service path: רותם's only.
+  // A query the collector cut may name a table after the cut: never off the path.
+  const offPath = (q: string): string | null => {
+    if (q.length >= QUERY_CUT) return null;
+    const hits = queryTables(q).map((t) => sideTable(side, t));
+    if (!hits.length || !hits.every(Boolean)) return null;
+    return `מחוץ למסלול השירות לפי האמנה (${[...new Set(hits as string[])].map((k) => `${k}: ${side[k]}`).join('; ')}): לא עולה כתקלה בשירות, גם כשבדיקת שירות נכשלת.`;
+  };
   const prevDb = new Map(prev?.pg.map((d) => [`${d.cluster}/${d.db}`, d]) ?? []);
   for (const d of cur.pg) {
     const at = `${d.cluster}/${d.db}`;
@@ -393,9 +422,10 @@ export function evaluate(prev: Snapshot | null, cur: Snapshot, h: History, ignor
       samples.push({ key: `act:${at}/${a.hash}`, value: 1 });
       if (h.sum(`act:${at}/${a.hash}`, dayAgo, now - PG_MAINT_WINDOW_MS) >= PG_CHRONIC_ROUNDS) continue;
       const m = before(queryTables(a.query));
-      findings.push({ key: `pg-slow/${at}/${a.hash}`, signal: 'pg-slow', subject: at,
+      const off = offPath(a.query);
+      findings.push({ key: `pg-slow/${at}/${a.hash}`, signal: 'pg-slow', subject: at, ...(off ? { side: true } : {}),
         text: [`שאילתה ב-${at} רצה ${a.secs} שניות (הסף ${PG_SLOW_S}): ${a.query.slice(0, 160)}${a.query.length > 160 ? '…' : ''}`,
-          m.length ? `ממש לפני: ${m.join('; ')}. כנראה התוכנית של השאילתה התחלפה.` : 'לא היה analyze או vacuum על הטבלאות שלה בחצי השעה שלפני.'].join('\n') });
+          m.length ? `ממש לפני: ${m.join('; ')}. כנראה התוכנית של השאילתה התחלפה.` : 'לא היה analyze או vacuum על הטבלאות שלה בחצי השעה שלפני.', ...(off ? [off] : [])].join('\n') });
     }
     const p = prevDb.get(at);
     if (d.stmts && p?.stmts) {
@@ -408,9 +438,10 @@ export function evaluate(prev: Snapshot | null, cur: Snapshot, h: History, ignor
         samples.push({ key: `stmt:${at}/${s.id}`, value: mean });
         if (b.n < BASELINE_MIN / 2 || mean < PG_STMT_MIN_MS || mean <= PG_STMT_FACTOR * b.median) continue;
         const m = before(queryTables(s.query));
-        findings.push({ key: `pg-stmt/${at}/${s.id}`, signal: 'pg-stmt', subject: at,
+        const off = offPath(s.query);
+        findings.push({ key: `pg-stmt/${at}/${s.id}`, signal: 'pg-stmt', subject: at, ...(off ? { side: true } : {}),
           text: [`הזמן הממוצע של שאילתה ב-${at} קפץ ל-${Math.round(mean)}ms מול ${round1(b.median)}ms ביום האחרון (${s.calls - o.calls} קריאות בסבב): ${s.query.slice(0, 160)}`,
-            m.length ? `ממש לפני: ${m.join('; ')}. כנראה התוכנית של השאילתה התחלפה.` : 'לא היה analyze או vacuum על הטבלאות שלה בחצי השעה שלפני.'].join('\n') });
+            m.length ? `ממש לפני: ${m.join('; ')}. כנראה התוכנית של השאילתה התחלפה.` : 'לא היה analyze או vacuum על הטבלאות שלה בחצי השעה שלפני.', ...(off ? [off] : [])].join('\n') });
       }
     }
     for (const q of d.queues) {
@@ -450,8 +481,9 @@ export const collectCluster = (c: ClusterSpec, timeoutMs: number, run: SshRun = 
 
 interface FindingRow { cluster: string; key: string; signal: Signal; subject: string; text: string; first_seen: number; last_seen: number; rounds: number; misses: number; alone: number; lead_at: number | null; owner_at: number | null }
 
-/** The http probes that fail now, for the owner's message beside a root (they are symptoms too). */
-export type FailingHttp = () => string[];
+/** The service probes of the cluster's project that fail now (probes.ts failingService): the service path as its charter defines it.
+ *  The only thing beside a root that brings it to the owner. */
+export type FailingService = (cluster: string) => string[];
 
 export class RootWatch {
   private store: Store;
@@ -461,7 +493,7 @@ export class RootWatch {
   /** The last snapshot of each cluster, for the deltas (counters, restarts). In memory: after a restart the first round has no deltas. */
   private last = new Map<string, Snapshot>();
   collect: (c: ClusterSpec, timeoutMs: number) => Promise<string> = (c, t) => collectCluster(c, t);
-  failingHttp: FailingHttp = () => [];
+  failingService: FailingService = () => [];
 
   constructor(store: Store, mailbox: Mailbox, inbox: Inbox | null, lead: string) {
     this.store = store;
@@ -500,16 +532,18 @@ export class RootWatch {
     if (streak >= UNKNOWN_ROUNDS) this.mailbox.tell({ msg_id: `roots-${cluster}-sees-${this.store.now()}`, from: 'hq', to: this.lead, kind: 'system', priority: 'next',
       body: `אותות השורש של ${cluster} חזרו לראות, אחרי ${streak} סבבים בלי תשובה.` });
     if (streak) this.store.setMeta(key, '0');
-    this.observe(cluster, snap, spec.ignore, spec.queues);
+    this.observe(cluster, snap, spec.ignore, spec.queues, spec.side);
     return 'ok';
   }
 
   /** Evaluate a snapshot and move the findings along: open, last, tell, close. */
-  observe(cluster: string, snap: Snapshot, ignore: string[] = [], queues: Record<string, QueueRule> = {}): Finding[] {
+  observe(cluster: string, snap: Snapshot, ignore: string[] = [], queues: Record<string, QueueRule> = {}, side: Record<string, string> = {}): Finding[] {
     const prev = this.last.get(cluster) ?? null;
     const db = this.store.db;
     const rows = new Map((db.prepare('SELECT * FROM root_findings WHERE cluster = ?').all(cluster) as FindingRow[]).map((r) => [r.key, r]));
-    const { findings, samples, unknown } = evaluate(prev, snap, this.history(cluster), ignore, new Set(rows.keys()), queues);
+    const { findings, samples, unknown } = evaluate(prev, snap, this.history(cluster), ignore, new Set(rows.keys()), queues, side);
+    // Off the service path this round (side_tables): what is told goes only by rows seen this round, so this round's findings say it.
+    const offPath = new Set(findings.filter((f) => f.side).map((f) => f.key));
     this.last.set(cluster, snap);
     const now = snap.ts;
     const ins = db.prepare('INSERT INTO root_samples (cluster, key, ts, value) VALUES (?, ?, ?, ?)');
@@ -529,8 +563,8 @@ export class RootWatch {
         else db.prepare('UPDATE root_findings SET misses = misses + 1 WHERE cluster = ? AND key = ?').run(cluster, r.key);
       }
     })();
-    this.tellLead(cluster, now);
-    this.tellOwner(cluster, now);
+    this.tellLead(cluster, now, offPath);
+    this.tellOwner(cluster, now, offPath);
     this.recovered(cluster, closed, now);
     this.store.emit('roots.round', this.lead, { cluster, findings: findings.map((f) => f.key) });
     return findings;
@@ -541,35 +575,34 @@ export class RootWatch {
   }
 
   /** What lasted SUSTAIN rounds and רותם hasn't heard of: one message for the cluster, `now` when a root is in it. */
-  private tellLead(cluster: string, now: number): void {
+  private tellLead(cluster: string, now: number, offPath: Set<string>): void {
     const due = this.open(cluster).filter((r) => r.misses === 0 && !r.lead_at && r.rounds >= SUSTAIN[r.signal]);
     if (!due.length) return;
-    const roots = due.filter((r) => ROLE[r.signal] === 'root');
+    // A root off the service path is not urgent: it never goes further.
+    const roots = due.filter((r) => ROLE[r.signal] === 'root' && !offPath.has(r.key));
     const others = this.open(cluster).filter((r) => r.misses === 0 && !due.includes(r) && r.lead_at);
-    const label = (r: FindingRow) => `${ROLE[r.signal] === 'root' ? 'שורש' : ROLE[r.signal] === 'symptom' ? 'סימפטום' : 'מצב'} (${r.signal}), מ-${hhmm(r.first_seen)} UTC, ${r.rounds} סבבים:\n${r.text}`;
+    const label = (r: FindingRow) => `${ROLE[r.signal] === 'root' ? (offPath.has(r.key) ? 'שורש מחוץ למסלול השירות' : 'שורש') : ROLE[r.signal] === 'symptom' ? 'סימפטום' : 'מצב'} (${r.signal}), מ-${hhmm(r.first_seen)} UTC, ${r.rounds} סבבים:\n${r.text}`;
     this.mailbox.tell({ msg_id: `roots-${cluster}-${now}`, from: 'hq', to: this.lead, kind: roots.length ? 'probe_anomaly' : 'system',
       ...(roots.length ? { urgency: 'urgent' as const } : {}), priority: roots.length ? 'now' : 'next',
       body: [`אותות שורש בקלאסטר ${cluster}:`, ...due.map(label),
         ...(others.length ? [['עדיין פתוחים מקודם:', ...others.map((r) => `- ${r.signal}: ${r.subject}`)].join('\n')] : []),
-        roots.length ? `שורש שנמשך ${OWNER_ROUNDS} סבבים ויש לצידו סימפטום מגיע גם ${pre('ל', this.mailbox.names.owner.name)}; version skew, או נודים עם יותר מ-${API_ALONE_SHARE}% מהבקשות ל-apiserver, מגיעים אליו אחרי ${ROOT_ALONE_MS / 60_000} דקות גם בלי סימפטום. observe-only: לא נעשתה פעולה.` : 'observe-only: לא נעשתה פעולה.'].join('\n\n') });
+        roots.length ? `שורש שנמשך ${OWNER_ROUNDS} סבבים מגיע גם ${pre('ל', this.mailbox.names.owner.name)} רק כשבדיקת שירות של הפרויקט נכשלת לצידו (http, ‏e2e, התראה קריטית); תור עומד או CrashLoop בקלאסטר לא נחשבים פגיעה בשירות. version skew, או נודים עם יותר מ-${API_ALONE_SHARE}% מהבקשות ל-apiserver, מגיעים אליו אחרי ${ROOT_ALONE_MS / 60_000} דקות גם בלי סימפטום. observe-only: לא נעשתה פעולה.` : 'observe-only: לא נעשתה פעולה.'].join('\n\n') });
     const set = this.store.db.prepare('UPDATE root_findings SET lead_at = ? WHERE cluster = ? AND key = ?');
     for (const r of due) set.run(now, cluster, r.key);
     this.store.emit('roots.lead', this.lead, { cluster, keys: due.map((r) => r.key) });
   }
 
-  /** A root that lasted, with a symptom beside it (in this cluster, or an http probe failing): one urgent message to the owner.
-   *  An `alone` root (the cluster's own: skew, an apiserver flood) also without one, once it lasted ROOT_ALONE_MS. For those,
-   *  a CPU signal on the cluster (steal, a node getting less CPU) is a symptom: what the flood costs the machines. */
-  private tellOwner(cluster: string, now: number): void {
+  /** A root that lasted, with a real failure of the service beside it (a service probe of its project failing): one urgent message
+   *  to the owner. Nothing in the cluster is that: a stalled queue, a crash loop or another root in the same DB may be anything
+   *  (24/11: a report nobody handled beside a cleanup of push_audit, while e2e answered 200). A root off the service path (side_tables)
+   *  never. An `alone` root (the cluster's own: skew, an apiserver flood) also without a failure, once it lasted ROOT_ALONE_MS. */
+  private tellOwner(cluster: string, now: number, offPath: Set<string>): void {
     const open = this.open(cluster).filter((r) => r.misses === 0);
-    const lasted = open.filter((r) => ROLE[r.signal] === 'root' && !r.owner_at && r.rounds >= OWNER_ROUNDS && now - r.first_seen >= ROOT_OWNER_MS);
+    const lasted = open.filter((r) => ROLE[r.signal] === 'root' && !offPath.has(r.key) && !r.owner_at && r.rounds >= OWNER_ROUNDS && now - r.first_seen >= ROOT_OWNER_MS);
     if (!lasted.length) return;
-    const clusterRoot = (r: FindingRow) => r.signal === 'kubelet-skew' || r.signal === 'api-source';
-    const cpu = lasted.some(clusterRoot) ? open.filter((r) => (r.signal === 'cpu-steal' || r.signal === 'cpu-received') && r.rounds >= SUSTAIN[r.signal]) : [];
-    const symptoms = [...open.filter((r) => ROLE[r.signal] === 'symptom'), ...cpu];
-    const http = this.failingHttp();
+    const failing = this.failingService(cluster);
     const alone = lasted.filter((r) => r.alone === 1);
-    const roots = symptoms.length || http.length ? lasted.filter((r) => !cpu.includes(r)) : alone.some((r) => now - r.first_seen >= ROOT_ALONE_MS) ? alone : [];
+    const roots = failing.length ? lasted : alone.some((r) => now - r.first_seen >= ROOT_ALONE_MS) ? alone : [];
     if (!roots.length) return;
     const set = this.store.db.prepare('UPDATE root_findings SET owner_at = ? WHERE cluster = ? AND key = ?');
     // He already has this cluster's incident open: what joined it is one quiet line, not a second alarm.
@@ -582,15 +615,15 @@ export class RootWatch {
     const ref = `roots-${cluster}-${roots[0]!.key}-${roots[0]!.first_seen}`;
     const minutes = Math.round((now - roots[0]!.first_seen) / 60_000);
     const body = [`תקלה בשירות, בקלאסטר ${cluster}, כבר ${minutes} דקות:`, ...roots.map((r) => r.text),
-      'מה הוא גורם:', ...symptoms.map((r) => `- ${r.text}`), ...http.map((k) => `- בדיקת זמינות נכשלה: ${k}`),
-      ...(symptoms.length || http.length ? [] : [`- אף סימפטום לא עבר סף, אבל זה שורש של הקלאסטר עצמו שנמשך יותר מ-${ROOT_ALONE_MS / 60_000} דקות. כך רצה לולאת ה-PATCH של 26/10 תשעה ימים, וכילתה את ה-CPU credits של המאסטר.`]),
+      'מה נפגע בשירות:', ...failing.map((k) => `- בדיקת השירות נכשלת: ${k}`),
+      ...(failing.length ? [] : [`- אף בדיקת שירות לא נכשלת, אבל זה שורש של הקלאסטר עצמו שנמשך יותר מ-${ROOT_ALONE_MS / 60_000} דקות. כך רצה לולאת ה-PATCH של 26/10 תשעה ימים, וכילתה את ה-CPU credits של המאסטר.`]),
       `${this.mailbox.label(this.lead)} כבר על זה. רק מעקב: לא נעשתה פעולה בשירות.`].join('\n');
     this.mailbox.tell({ msg_id: `${ref}-owner`, from: this.lead, to: OWNER, kind: 'probe_anomaly', urgency: 'urgent', priority: 'now', body });
     this.inbox?.add({ kind: 'incident', urgency: 'urgent', from_identity: this.lead, ref, dedupe_key: ref,
       title: `תקלה בשירות: ${roots.map((r) => `${r.signal} ${r.subject}`).join(', ')}`, body });
     for (const r of roots) set.run(now, cluster, r.key);
     this.store.setMeta(`roots.owner_ref.${cluster}`, ref);
-    this.store.emit('roots.owner', this.lead, { cluster, roots: roots.map((r) => r.key), symptoms: symptoms.map((r) => r.key), http });
+    this.store.emit('roots.owner', this.lead, { cluster, roots: roots.map((r) => r.key), failing });
   }
 
   private recovered(cluster: string, closed: FindingRow[], now: number): void {

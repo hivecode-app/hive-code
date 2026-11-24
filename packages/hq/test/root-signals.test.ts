@@ -37,13 +37,15 @@ function out(o: { ts: number; api?: string; nodes?: { name: string; v: string; i
 }
 const snap = (text: string) => parseSnapshot(text, 0)!;
 
-async function rootEnv(failingHttp: string[] = []) {
+async function rootEnv(failing: string[] = []) {
   const env = await makeEnv();
   const w = env.hq.probes.roots;
-  w.failingHttp = () => failingHttp;
+  w.failingService = () => failing;
+  /** The service probes failing from now on (failingService). */
+  const fail = (keys: string[]) => { failing = keys; };
   const to = (who: string) => env.hq.store.db.prepare('SELECT kind, priority, urgency, body FROM messages WHERE to_identity = ? ORDER BY rowid').all(who) as { kind: string; priority: string; urgency: string; body: string }[];
   const open = () => (env.hq.store.db.prepare('SELECT key, rounds FROM root_findings ORDER BY key').all() as { key: string; rounds: number }[]).map((r) => r.key);
-  return { env, w, to, open };
+  return { env, w, to, open, fail };
 }
 
 // ---------- (1) kubelet 1.34 against apiserver 1.33: the PATCH loop ----------
@@ -112,7 +114,7 @@ test('(1) kubelet 1.34 vs apiserver 1.33: the six nodes flood the apiserver; ר�
     assert.equal(o.length, 1, 'skew and the flood together, one message');
     assert.equal(o[0]!.urgency, 'urgent');
     assert.match(o[0]!.body, /כבר 60 דקות:\nversion skew: 6 kubelets[\s\S]*6 נודים מציפים את ה-apiserver/);
-    assert.match(o[0]!.body, /אף סימפטום לא עבר סף, אבל זה שורש של הקלאסטר עצמו שנמשך יותר מ-60 דקות/);
+    assert.match(o[0]!.body, /אף בדיקת שירות לא נכשלת, אבל זה שורש של הקלאסטר עצמו שנמשך יותר מ-60 דקות/);
     w.observe('tiki-bot-go/cluster', snap(c.next(true)));
     assert.equal(to('owner').length, 1, 'once');
     // The fix (15:15–15:26): every kubelet on 1.33.6, the rates back to normal. Two clean rounds close it.
@@ -125,13 +127,15 @@ test('(1) kubelet 1.34 vs apiserver 1.33: the six nodes flood the apiserver; ר�
   } finally { await env.cleanup(); }
 });
 
-test('(1) a flood with steal over the threshold on the master: the steal is its symptom, and it reaches the owner at 10 minutes', async () => {
+test('(1) a flood with steal over the threshold on the master: the steal is not a failure of the service, so the hour holds', async () => {
   const { env, w, to } = await rootEnv();
   try {
     const c = new OldCluster();
-    for (let i = 0; i < 4; i++) w.observe('c', snap(c.next(true, 30)));
+    for (let i = 0; i < 12; i++) w.observe('c', snap(c.next(true, 30))); // 14:00–14:55
+    assert.equal(to('owner').length, 0, 'steal is a root of its own, not what the service suffers');
+    w.observe('c', snap(c.next(true, 30))); // 15:00
     assert.equal(to('owner').length, 1);
-    assert.match(to('owner')[0]!.body, /מה הוא גורם:\n- steal ב-srv1000002 \(203\.0\.113\.13\): 30% מה-CPU/);
+    assert.match(to('owner')[0]!.body, /אף בדיקת שירות לא נכשלת, אבל זה שורש של הקלאסטר עצמו/);
   } finally { await env.cleanup(); }
 });
 
@@ -227,7 +231,7 @@ test('(1) the same loop with an http probe failing beside it reaches the owner a
     assert.equal(o[0]!.kind, 'probe_anomaly');
     assert.equal(o[0]!.urgency, 'urgent');
     assert.match(o[0]!.body, /תקלה בשירות, בקלאסטר c, כבר 10 דקות:\nversion skew: 6 kubelets/);
-    assert.match(o[0]!.body, /מה הוא גורם:\n- בדיקת זמינות נכשלה: tiki-bot-go\/entry-health/);
+    assert.match(o[0]!.body, /מה נפגע בשירות:\n- בדיקת השירות נכשלת: tiki-bot-go\/entry-health/);
     assert.equal(env.hq.inbox.open().filter((i) => i.kind === 'incident').length, 1);
     w.observe('c', snap(c.next(true))); // 14:15: the flood lasted too
     assert.equal(to('owner').length, 2);
@@ -278,8 +282,8 @@ function lumoDb(at: string | number, o: { depth: number; oldest?: string; due?: 
   ] } } });
 }
 
-test('(2) autoanalyze then a Due running a minute is a root, the stalled queue its symptom: רותם at 15:40, the owner at 15:45, closed after the ANALYZE', async () => {
-  const { env, w, to, open } = await rootEnv();
+test('(2) autoanalyze then a Due running a minute is a root, the stalled queue beside it for רותם: רותם at 15:40, the owner only once e2e fails, closed after the ANALYZE', async () => {
+  const { env, w, to, open, fail } = await rootEnv();
   try {
     // A normal hour before: the queue near 0, the oldest ~2 seconds (tamar: "ביום רגיל התור קרוב ל-0", 2s from creation).
     for (let i = 0; i <= 12; i++) w.observe('lumo/cluster', snap(lumoDb(T('14:30:00') + i * 5 * MIN, { depth: 3 })));
@@ -295,11 +299,15 @@ test('(2) autoanalyze then a Due running a minute is a root, the stalled queue i
     assert.match(r.body, /ממש לפני: analyze על botgw\.deliveries ב-15:32:40 UTC, 7 דקות לפני; vacuum על botgw\.deliveries ב-15:32:33 UTC, 7 דקות לפני\. כנראה התוכנית של השאילתה התחלפה/);
     w.observe('lumo/cluster', snap(lumoDb('15:45:00', { depth: 12700, oldest: '15:33:01', due: 58 })));
     assert.ok(open().includes(`queue/lumo-prod/lumo-db/tinode/${Q}`));
-    const o = to('owner');
-    assert.equal(o.length, 1, 'root three rounds, 10 minutes, a symptom beside it');
-    assert.match(o[0]!.body, /תקלה בשירות, בקלאסטר lumo\/cluster, כבר 10 דקות/);
-    assert.match(o[0]!.body, /מה הוא גורם:\n- התור botgw\.deliveries \(delivered_at IS NULL\) ב-lumo-prod\/lumo-db\/tinode עומד: 12,700 ממתינים, הישן ביותר מ-15:33:01 UTC \(12 דקות\)\. בדרך כלל הישן ביותר בן 2 שניות/);
+    assert.equal(to('owner').length, 0, 'root three rounds, 10 minutes, but a stalled queue in the cluster is not a failure of the service');
+    // 15:47 the messages are late enough for the end-to-end probe to fail (it was caught at 15:47 that day).
+    fail(['lumo/e2e']);
     w.observe('lumo/cluster', snap(lumoDb('15:50:00', { depth: 18094, oldest: '15:33:01', due: 55 })));
+    const o = to('owner');
+    assert.equal(o.length, 1, 'the root, with the service failing beside it');
+    assert.match(o[0]!.body, /תקלה בשירות, בקלאסטר lumo\/cluster, כבר 15 דקות:\nשאילתה ב-lumo-prod\/lumo-db\/tinode רצה 55 שניות/);
+    assert.match(o[0]!.body, /מה נפגע בשירות:\n- בדיקת השירות נכשלת: lumo\/e2e/);
+    assert.doesNotMatch(o[0]!.body, /התור botgw\.deliveries/, 'the queue is רותם\'s evidence, not what he is told failed');
     w.observe('lumo/cluster', snap(lumoDb('15:55:00', { depth: 25100, oldest: '15:33:01', due: 49 })));
     assert.equal(to('owner').length, 1);
     // 15:55:59 ANALYZE (GO): 15:59:26 the queue is 0, no long Due (tamar).
@@ -383,8 +391,8 @@ const NOISE = [
   'default\tlegacy-restarter-74d5cc5956-258tp\tvmi1000002\tReplicaSet\t2026-10-19T12:32:47Z\tRunning\tcontainer-0,2005,CrashLoopBackOff,Error,2026-10-26T15:59:52Z;\tcontainer-0=;',
 ];
 
-test('(3) wabridge OOMKilled in a loop on 256Mi: a root with its CrashLoop beside it; רותם at 15:50, the owner at 15:55; the chronic loops and tinode stay quiet', async () => {
-  const { env, w, to, open } = await rootEnv();
+test('(3) wabridge OOMKilled in a loop on 256Mi: a root with its CrashLoop beside it; רותם at 15:50, the owner once a critical alert fires; the chronic loops and tinode stay quiet', async () => {
+  const { env, w, to, open, fail } = await rootEnv();
   try {
     const at = (hms: string, rows: string[]) => w.observe('lumo/cluster', snap(out({ ts: T(hms), pods: [TINODE, ...NOISE, ...rows] })));
     at('15:40:00', [wabridge(0, '')]);
@@ -397,10 +405,14 @@ test('(3) wabridge OOMKilled in a loop on 256Mi: a root with its CrashLoop besid
     assert.match(r.body, /lumo-prod\/wabridge-dc5bfb87c-wgpgm \(container wabridge, על vmi1000003\) נהרג על זיכרון בלולאה: OOMKilled, 6 restarts, 6 מהם ב-30 הדקות האחרונות, המגבלה 256Mi, ההריגה האחרונה ב-15:48:12 UTC/);
     assert.match(r.body, /סימפטום \(crashloop\)/);
     at('15:55:00', [wabridge(7, '15:51:07')]);
+    assert.equal(to('owner').length, 0, 'its own CrashLoop is not a failure of the service');
+    // The cluster's Alertmanager has a critical alert open in production (messages not delivered): the service fails.
+    fail(['lumo/alertmanager: MessageNotDelivered']);
+    at('15:57:00', [wabridge(7, '15:51:07')]);
     const o = to('owner');
     assert.equal(o.length, 1);
-    assert.match(o[0]!.body, /כבר 10 דקות:\nlumo-prod\/wabridge-dc5bfb87c-wgpgm[\s\S]*המגבלה 256Mi, ההריגה האחרונה ב-15:51:07 UTC/);
-    assert.match(o[0]!.body, /מה הוא גורם:\n- lumo-prod\/wabridge-dc5bfb87c-wgpgm \(container wabridge, על vmi1000003\) ב-CrashLoopBackOff: 7 restarts, הסיבה האחרונה OOMKilled/);
+    assert.match(o[0]!.body, /כבר 12 דקות:\nlumo-prod\/wabridge-dc5bfb87c-wgpgm[\s\S]*המגבלה 256Mi, ההריגה האחרונה ב-15:51:07 UTC/);
+    assert.match(o[0]!.body, /מה נפגע בשירות:\n- בדיקת השירות נכשלת: lumo\/alertmanager: MessageNotDelivered/);
     assert.doesNotMatch(o[0]!.body, /whatsapp-ai|legacy|tinode/);
     // 15:53:39 the new pod with 1Gi (GO): a new pod name, the same workload, no restarts.
     const fixed = 'lumo-prod\twabridge-9bb5dbf7d-jq7j2\tvmi1000003\tReplicaSet\t2026-10-26T15:53:39Z\tRunning\twabridge,0,,,;\twabridge=1Gi;';
@@ -619,4 +631,135 @@ cat >/dev/null
     assert.deepEqual(users('f', 'ok'), ['postgres', 'postgres', 'postgres'], 'no pg_monitor (or no role): never tries ops_ro, so no failed login');
     assert.deepEqual(users('t', 'no'), ['postgres', 'ops_ro', 'postgres', 'postgres'], 'the socket refuses ops_ro (no pg_ident line): postgres');
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---------- 24/11/2026: a root beside something that is not the service failing ----------
+// lumo-db/tinode from 11:36Z: the mean of `DELETE FROM push_audit …` (cleaning a diagnostics table) jumped, and after three rounds
+// hq brought it to the owner as an incident (inbox 1929) with a "symptom": a report waiting since 18/11 on public.reports, past its
+// own two days. The same DB, unrelated to the query, and e2e answered 200 (dana-14:mwun93tw-01c43f34ad). lumo-d02: production is
+// messages getting through.
+
+const PUSH_AUDIT = `DELETE FROM push_audit WHERE created_at < now() - interval '7 days'`;
+const REPORTS = 'public.reports (handledat IS NULL)';
+const REPORTS_RULE = { 'public.reports': { minAgeS: 172_800, why: 'דיווח מחכה למפעיל אנושי' } };
+/** lumo-db/tinode a round every 5 minutes from 10:40Z on 24/11: the cleanup at ~4ms a call, ~900ms from 11:36 (`from`), the report waiting since 18/11. */
+class LumoDb {
+  private m = 0;
+  private calls = 1000;
+  private total = 4000;
+  private query: string;
+  private from: number;
+  constructor(query = PUSH_AUDIT, from = Date.parse('2026-11-24T11:36:00Z')) { this.query = query; this.from = from; }
+  next(): Snapshot {
+    const ts = Date.parse('2026-11-24T10:40:00Z') + this.m * 5 * MIN;
+    this.m++;
+    this.calls += 100;
+    this.total += 100 * (ts >= this.from ? 900 : 4);
+    return snap(out({ ts, pg: { 'lumo/lumo-db': { tinode: [
+      `stmt\t-77\t${this.calls}\t${this.total}\t${this.query}`,
+      `queue\t${REPORTS}\t1\t${Math.round((ts - Date.parse('2026-11-18T09:12:00Z')) / 1000)}`] } } }));
+  }
+}
+
+test('24/11: pg-stmt on push_audit, a report past its two days in the same DB, e2e fine: רותם hears of both, the owner of nothing', async () => {
+  const { env, w, to, open } = await rootEnv();
+  try {
+    const db = new LumoDb();
+    for (let i = 0; i < 20; i++) w.observe('lumo/cluster', db.next(), [], REPORTS_RULE); // 10:40–12:15
+    assert.deepEqual(open(), ['pg-stmt/lumo/lumo-db/tinode/-77', `queue/lumo/lumo-db/tinode/${REPORTS}`], 'both open, both seen');
+    assert.ok(to('rotem').some((m) => /שורש \(pg-stmt\)[\s\S]*DELETE FROM push_audit/.test(m.body)));
+    assert.ok(to('rotem').some((m) => /סימפטום \(queue-stall\)[\s\S]*public\.reports/.test(m.body)));
+    assert.equal(to('owner').length, 0, 'a stalled queue in the same DB is not a failure of the service');
+    assert.equal(env.hq.inbox.open().filter((i) => i.kind === 'incident').length, 0);
+  } finally { await env.cleanup(); }
+});
+
+test('side_tables: a query only on tables off the service path stays with רותם, not urgent, even with e2e failing; a query on the path does not', async () => {
+  const side = { 'public.push_audit': 'ניקוי של טבלת diagnostics, לא במסלול ההודעה' };
+  {
+    const { env, w, to, open } = await rootEnv(['lumo/e2e']);
+    try {
+      const db = new LumoDb();
+      for (let i = 0; i < 20; i++) w.observe('lumo/cluster', db.next(), [], REPORTS_RULE, side);
+      assert.ok(open().includes('pg-stmt/lumo/lumo-db/tinode/-77'));
+      const r = to('rotem').find((m) => /push_audit/.test(m.body))!;
+      assert.match(r.body, /שורש מחוץ למסלול השירות \(pg-stmt\)/);
+      assert.match(r.body, /מחוץ למסלול השירות לפי האמנה \(public\.push_audit: ניקוי של טבלת diagnostics, לא במסלול ההודעה\)/);
+      assert.equal(r.priority, 'next', 'a root that goes no further is not urgent');
+      assert.equal(to('owner').length, 0);
+      assert.equal(env.hq.inbox.open().filter((i) => i.kind === 'incident').length, 0);
+    } finally { await env.cleanup(); }
+  }
+  {
+    // The same jump on the message path itself, while e2e fails: the owner, with what fails.
+    const { env, w, to } = await rootEnv(['lumo/e2e']);
+    try {
+      const db = new LumoDb('UPDATE messages SET seq = $1 WHERE topic = $2');
+      for (let i = 0; i < 20; i++) w.observe('lumo/cluster', db.next(), [], REPORTS_RULE, side);
+      const o = to('owner');
+      assert.equal(o.length, 1);
+      assert.match(o[0]!.body, /תקלה בשירות, בקלאסטר lumo\/cluster[\s\S]*UPDATE messages SET seq[\s\S]*מה נפגע בשירות:\n- בדיקת השירות נכשלת: lumo\/e2e/);
+      assert.doesNotMatch(o[0]!.body, /public\.reports/, 'the report is not what failed');
+    } finally { await env.cleanup(); }
+  }
+  // A query with one table on the list and one off it is on the path; bare and qualified names match each other.
+  const none: History = { stats: () => ({ median: 4, n: 288 }), sum: () => 0 };
+  const st = (ts: number, calls: number, total: number, q: string) => snap(out({ ts, pg: { 'p/db': { app: [`stmt\t1\t${calls}\t${total}\t${q}`] } } }));
+  const f = (q: string, s: Record<string, string>) => evaluate(st(T('15:35:00'), 1000, 4000, q), st(T('15:40:00'), 1100, 4000 + 100 * 900, q), none, [], new Set(), {}, s).findings[0]!;
+  assert.equal(f(PUSH_AUDIT, side).side, true);
+  assert.equal(f('DELETE FROM public.push_audit WHERE id = $1', { push_audit: 'x' }).side, true);
+  assert.equal(f('DELETE FROM push_audit USING messages m JOIN topics t ON true', side).side, undefined);
+  assert.equal(f('DELETE FROM push_audit a USING messages m WHERE a.id = m.id', side).side, undefined, 'a table after USING');
+  assert.equal(f('SELECT count(*) FROM push_audit a, messages m WHERE a.topic = m.topic', side).side, undefined, 'a table in a comma list');
+  assert.equal(f(`DELETE FROM push_audit WHERE id IN (${'1, '.repeat(70)}1)`.slice(0, 200), side).side, undefined, 'cut by the collector: a table may be after the cut');
+  assert.equal(f('DELETE FROM other.push_audit WHERE id = $1', side).side, undefined, 'another schema');
+  // A prefix: the day partitions and the acks, not a table that only shares the start of a word elsewhere.
+  const prefix = { 'public.push_audit*': 'x' };
+  assert.equal(f('DELETE FROM push_audit_p20261124 WHERE id = $1', prefix).side, true);
+  assert.equal(f('DELETE FROM public.push_audit_ack WHERE id = $1', prefix).side, true);
+  assert.equal(f('DELETE FROM push_audits_log USING messages m', prefix).side, undefined);
+});
+
+test('failingService: the service probes of the cluster\'s own project, e2e and a critical alert included; not `prod: false`, not another project', async () => {
+  const charter = (name: string, probes: string) => `# ${name}\n\n\`\`\`yaml\nprobes:\n${probes}\`\`\`\n`;
+  const env = await makeEnv({ projects: {
+    lumo: charter('lumo', [
+      '  - {id: e2e, http: https://e2e.example.test/healthz, fail_after: 10}',
+      '  - {id: site, http: https://example.test/healthz, prod: false}',
+      '  - {id: alertmanager, alertmanager: root@203.0.113.15, namespaces: [lumo, {name: lumo-dev, prod: false}], service_alerts: [MessageNotDelivered]}',
+      '  - {id: cluster, cluster: root@203.0.113.15, side_tables: {public.push_audit: "ניקוי"}}', ''].join('\n')),
+    other: charter('other', '  - {id: api, http: https://other.example.test/}\n') } });
+  try {
+    const { hq } = env;
+    assert.deepEqual(hq.probes.probes.find((p) => p.key === 'lumo/cluster')!.cluster!.side, { 'public.push_audit': 'ניקוי' });
+    const set = (key: string, fails: number, anomaly = 0) => hq.store.db.prepare('INSERT OR REPLACE INTO probe_state (probe_id, project, consecutive_failures, anomaly_open) VALUES (?, ?, ?, ?)')
+      .run(key, key.split('/')[0], fails, anomaly);
+    const failing = () => hq.probes.roots.failingService('lumo/cluster');
+    set('other/api', 9, 1);
+    set('lumo/site', 9, 1);
+    set('lumo/e2e', 3);
+    set('lumo/alertmanager', 9, 1);
+    const am = (open: Record<string, { ns: string; alertname: string; warning?: true; goneSince?: number }>) =>
+      hq.store.setMeta('probes.alertmanager.lumo/alertmanager', JSON.stringify({ open, blind: {} }));
+    // A critical alert that is not the service failing (a certificate expiring in days), one in a namespace that isn't production,
+    // and MessageNotDelivered on its way out: none of them.
+    am({ a: { ns: 'lumo', alertname: 'CertExpiring' }, b: { ns: 'lumo-dev', alertname: 'MessageNotDelivered' }, c: { ns: 'lumo', alertname: 'MessageNotDelivered', goneSince: 1 } });
+    assert.deepEqual(failing(), [], 'another project, prod: false, e2e under its fail_after, no service alert open');
+    set('lumo/e2e', 10);
+    assert.deepEqual(failing(), ['lumo/e2e']);
+    am({ a: { ns: 'lumo', alertname: 'CertExpiring' }, d: { ns: 'lumo', alertname: 'MessageNotDelivered' } });
+    assert.deepEqual(failing(), ['lumo/e2e', 'lumo/alertmanager: MessageNotDelivered'], 'named, so the owner reads which alert');
+  } finally { await env.cleanup(); }
+});
+
+test('charter: `side_tables` on a cluster probe needs a table name and a written why for each, or the probe is unsupported', () => {
+  const md = (v: string) => `# lumo\n\n\`\`\`yaml\nprobes:\n  - {id: cluster, cluster: root@203.0.113.15, side_tables: ${v}}\n\`\`\`\n`;
+  for (const bad of ['{public.push_audit: " "}', '{public.push_audit: {why: x}}', '[public.push_audit]', '{"a b": x}']) {
+    const [p] = parseCharterProbes('lumo', md(bad));
+    assert.equal(p!.kind, 'unsupported', bad);
+    assert.match(p!.reason!, /^side_tables: /, bad);
+  }
+  assert.equal(parseCharterProbes('lumo', md('{}'))[0]!.cluster!.side, undefined);  const am = (v: string) => parseCharterProbes('lumo', `# lumo\n\n\`\`\`yaml\nprobes:\n  - {id: am, alertmanager: root@203.0.113.15, namespaces: [lumo], service_alerts: ${v}}\n\`\`\`\n`)[0]!;
+  assert.deepEqual(am('[MessageNotDelivered]').alertmanager!.serviceAlerts, ['MessageNotDelivered']);
+  for (const bad of ['MessageNotDelivered', '[" "]', '[{a: 1}]']) assert.equal(am(bad).kind, 'unsupported', bad);
 });
