@@ -8,6 +8,7 @@ import { LANGUAGE_NAME, loadNames, OWNER } from '@company/shared';
 import type { CompanyNames } from '@company/shared';
 import { isStandingWorker } from './org.ts';
 import type { IdentityRow } from './org.ts';
+import { readTimeZone } from './timezone.ts';
 import { readCharter } from './workspace.ts';
 
 const read = (p: string): string | null => (existsSync(p) ? readFileSync(p, 'utf8').trim() : null);
@@ -39,7 +40,7 @@ export function languageRules(n: CompanyNames): string {
  * like Claude Code, and hq stores the turn's final text as one message to him. `tell` to him is only for things
  * he did not just write about. With everyone else, `tell`.
  */
-function howWeTalk(i: IdentityRow, managerId: string, n: CompanyNames): string {
+function howWeTalk(i: IdentityRow, managerId: string, n: CompanyNames, tz: string): string {
   const boss = i.reports_to ?? OWNER;
   const o = n.owner;
   const P = pronouns(o);
@@ -47,6 +48,7 @@ function howWeTalk(i: IdentityRow, managerId: string, n: CompanyNames): string {
     '## How we talk in the company',
     `- ${languageRules(n)}`,
     `- **That covers every text in a turn, not only the answer:** a sentence between tools, a waiting line at the end of a turn, and harness reminders asking you to "say in a few words what you're doing" (answer them in ${LANGUAGE_NAME[n.language]}). When you are waiting and nothing is new, write nothing, or one short line.`,
+    `- **Every hour or day you write to ${o.name}** (an hour, "tonight", "tomorrow morning") **is on ${P.his} clock, \`${tz}\`** (\`timezone\` in org.yaml), not the server's.`,
     `- Messages reach you as a user message that starts with \`[Message from <name> (<identity>) · urgency: … · <msg_id>]\`. That is your mailbox, not a terminal. ${o.name}'s identity is \`${OWNER}\`.`,
     '',
     `### When ${o.name} wrote to you (\`owner\`)`,
@@ -176,7 +178,7 @@ export function buildSystemPrompt(companyDir: string, i: IdentityRow, managerId:
   } else {
     parts.push(`# Your identity\n\nYou are ${i.name}${i.title ? `, ${i.title}` : ''} (identity: \`${i.id}\`) in ${names.owner.name}'s agent company.`);
   }
-  parts.push(howWeTalk(i, managerId, names));
+  parts.push(howWeTalk(i, managerId, names, readTimeZone(companyDir)));
   const company = read(join(companyDir, 'company.md'));
   if (company) parts.push(company);
   const directives = read(join(companyDir, 'directives.md'));
