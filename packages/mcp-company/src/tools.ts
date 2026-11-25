@@ -225,7 +225,8 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       + 'or unavailable (there will be no room, or the class is not defined; with an alternative). An urgent task (p0) is not overtaken, and hq does not stop an existing reservation for it. '
       + 'Say how long it will take in minutes (default: the class\'s timeout, 30 minutes for the company\'s classes), up to the class\'s upper ceiling (max_minutes in the heavy block of the charter; a class that sets none: 60 minutes); more than that is unavailable, with the reason. '
       + 'Whoever waits sees who holds and the minutes asked. While company-run runs and beats, the reservation is renewed past the minutes asked, up to the upper ceiling, and you hear so once. '
-      + 'A reservation is released by itself at the end of the command, at the upper ceiling, when nobody runs under it, and when the shift closes. Long work runs under a reservation too: do not run it without one.', {
+      + 'A reservation is released by itself at the end of the command, at the upper ceiling, when nobody runs under it, and when the shift closes. Long work runs under a reservation too: do not run it without one. '
+      + 'A container the command starts (`docker run -d`, `docker compose up -d`) gets the reservation\'s labels and keeps running after it is released: remove it when done (`docker rm -f`, `compose down`), or run what still needs it under a new reservation; hq tells you about one left running without a reservation.', {
       class: s('The class: build | test-full | docker | smoke, or a class the project charter defines in its heavy block'),
       machine: s('The machine (default: your shift\'s), local or a node name'),
       note: s('What you run, one line in the owner\'s language: shown to whoever waits'),

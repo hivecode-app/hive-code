@@ -30,7 +30,13 @@ export type Part = 'disk' | 'memory' | 'cgroups' | 'docker' | 'docker-df' | 'thr
 /** cmd: a scope's first command lines, " ;; " between them (an outer .scope only); matched by `cmd:` keys of resources.map. */
 /** weight: its cpu.weight, absent when its parent does not share CPU by weight; cwd: the working directories of those commands. */
 export interface RawCgroup { path: string; memBytes: number; cpuUsec: number | null; cmd?: string; weight?: number; cwd?: string }
-export interface RawContainer { id: string; name: string; memBytes: number; cpuPct: number; compose: string | null }
+/** Task 2588, from `docker ps`: the labels company-run's docker puts (lease, task, worker), and for one without them the traces of a
+ *  task: all of its labels as one text (compose's working dir, a project's own such as `lumo.tree=<worktree>`) and the sources
+ *  of its mounts (a worktree in either says whose). */
+export interface RawContainer {
+  id: string; name: string; memBytes: number; cpuPct: number; compose: string | null;
+  lease?: number; task?: number; identity?: string; labels?: string; mounts?: string;
+}
 export interface Raw {
   mem?: { totalMb: number; availMb: number; load1: number; cpus: number };
   disk?: { pct: number; freeMb: number };
@@ -97,7 +103,7 @@ run threads 10 bash -c threads
 const DF_EVERY_MS = 5 * 60_000;
 const dockerScript = (withDf: boolean) => String.raw`
 run() { n=$1; t=$2; shift 2; printf '##%s\n' "$n"; timeout "$t" "$@"; printf '##rc %s %s\n' "$n" "$?"; }
-run docker-ps 8 docker ps --format '{{.ID}}\t{{.Label "com.docker.compose.project"}}'
+run docker-ps 8 docker ps --no-trunc --format '{{.ID}}\t{{.Label "com.docker.compose.project"}}\t{{.Label "company.lease"}}\t{{.Label "company.task"}}\t{{.Label "company.identity"}}\t{{.Labels}}\t{{.Mounts}}'
 run docker 15 docker stats --no-stream --format '{{.ID}}\t{{.Name}}\t{{.MemUsage}}\t{{.CPUPerc}}'
 ` + (withDf ? String.raw`run docker-df 20 docker system df --format '{{.Type}}\t{{.Size}}\t{{.Reclaimable}}'
 ` : '');
@@ -161,13 +167,18 @@ export function parseRaw(fast: string | null, docker: string | null): Raw {
     const ps = s.get('docker-ps'), st = s.get('docker'), df = s.get('docker-df');
     if (ps?.rc !== NOT_INSTALLED && st?.rc !== NOT_INSTALLED) {
       if (ps?.rc === 0 && st?.rc === 0) {
-        const compose = new Map(ps.body.split('\n').map((l) => l.split('\t')).filter((p) => p[0]).map((p) => [p[0]!, p[1] || null] as const));
+        // `--no-trunc` for the whole mount sources; `docker stats` names a container by the first 12 of its id.
+        const info = new Map(ps.body.split('\n').map((l) => l.split('\t')).filter((p) => p[0]).map(([id, compose, lease, task, identity, labels, mounts]) => [id!.slice(0, 12), {
+          compose: compose || null,
+          ...(/^lease-\d+$/.test(lease ?? '') ? { lease: Number(lease!.slice(6)) } : {}), ...(/^\d+$/.test(task ?? '') ? { task: Number(task) } : {}),
+          ...(identity ? { identity } : {}), ...(labels ? { labels } : {}), ...(mounts ? { mounts } : {}),
+        }] as const));
         raw.containers = st.body.split('\n').flatMap((l) => {
           const [id, name, mem, cpu] = l.split('\t');
           if (!id || !name) return [];
           // "0B / 0B" is a real zero (a stopped-looking container); text that is not a size at all is a failed read, not a zero.
           if (!/^[\d.]+\s*[kKMGT]?i?B\b/.test(mem ?? '') || Number.isNaN(parseFloat(cpu ?? ''))) { bad('docker'); return []; }
-          return [{ id, name, memBytes: parseBytes(mem!), cpuPct: parseFloat(cpu!), compose: compose.get(id) ?? null }];
+          return [{ id, name, memBytes: parseBytes(mem!), cpuPct: parseFloat(cpu!), compose: null, ...info.get(id.slice(0, 12)) }];
         });
       } else bad('docker');
       if (df?.rc === 0) {
@@ -351,7 +362,7 @@ export class Resources {
   private dfAt = new Map<string, number>();
   private label: string;
   /** Task 2479: each machine's newest reading as read, with what is not stored (the unit, its threads); the unreserved watch's. */
-  private latest = new Map<string, { at: number; cpus: number | null; rows: Usage[]; paths: Set<string> }>();
+  private latest = new Map<string, { at: number; cpus: number | null; rows: Usage[]; paths: Set<string>; containers: RawContainer[] | null }>();
 
   constructor(hq: Hq, machines?: () => Machine[]) {
     this.hq = hq;
@@ -405,13 +416,16 @@ export class Resources {
     for (const k of this.prev.keys()) if (k.startsWith(`${m.name}\0`) && !live.has(k)) this.prev.delete(k);
     if (!withDf && !raw.dockerDf) raw.dockerDf = this.lastDf(m.name); // not asked this time: the last answer stays
     this.store(m.name, raw, rows, error);
-    if (!error && raw.cgroups) this.latest.set(m.name, { at, cpus: raw.mem?.cpus ?? null, rows, paths: new Set(raw.cgroups.map((c) => c.path)) });
-    else this.latest.delete(m.name);
+    if (!error && raw.cgroups) {
+      // docker not installed is no containers; docker that did not answer is not known (null)
+      const containers = raw.unmeasured.includes('docker') ? null : raw.containers ?? [];
+      this.latest.set(m.name, { at, cpus: raw.mem?.cpus ?? null, rows, paths: new Set(raw.cgroups.map((c) => c.path)), containers });
+    } else this.latest.delete(m.name);
   }
 
   /** The newest reading of a machine's units, if it was read whole (cgroups) in the last 3 samples; null = not known now.
-   *  paths: every cgroup that exists, also those too small or quiet for a row. */
-  units(machine: string): { at: number; cpus: number | null; rows: Usage[]; paths: Set<string> } | null {
+   *  paths: every cgroup that exists, also those too small or quiet for a row; containers: the running ones (null = docker not read). */
+  units(machine: string): { at: number; cpus: number | null; rows: Usage[]; paths: Set<string>; containers: RawContainer[] | null } | null {
     const r = this.latest.get(machine);
     return r && this.hq.store.now() - r.at <= 3 * SAMPLE_EVERY_MS ? r : null;
   }

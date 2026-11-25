@@ -10,9 +10,14 @@
 // session-N.scope): a worktree in where its commands stand, or a project in resources.map, says whose; else the monitoring
 // lead. A shift with a lease on that machine, company-run's own scope, CI and docker are not watched. The thresholds, and
 // what was measured to set them, are in docs/invariants/resources.md. The automation is `unreserved-watch` in org.yaml.
+// Task 2588: a container outlives the command that started it (`docker run -d`, `compose up -d` under company-run), and its
+// lease is released when the command returns. A running container whose lease ended, or that has no lease label and was
+// started from a task's worktree, LEFTOVER_MS in a row with no lease of that task on the machine: whoever started it hears,
+// once per container. Never a stop: a container may hold data the worker still needs.
 import { createHash } from 'node:crypto';
 import type { Hq } from './hq.ts';
-import { BROWSER, OWNER_SESSIONS, type Usage } from './resources.ts';
+import { BROWSER, OWNER_SESSIONS, type RawContainer, type Usage } from './resources.ts';
+import { leaseName } from './leases.ts';
 import { projectLead } from './org.ts';
 import { q } from './nodes.ts';
 
@@ -30,6 +35,10 @@ export const LOW_WEIGHT = 10;
 /** A unit already at this weight or below, that hq did not lower, gives way already (hq's backup child: 20). */
 const YIELDS = 20;
 const PREFIX = 'unreserved_watch.';
+/** Task 2588: a container with no lease of its task on the machine this long is left over (company-run stopping, a `docker rm` right after, are not). */
+export const LEFTOVER_MS = 5 * 60_000;
+const CTR = 'unreserved_ctr.';
+interface Leftover { since: number; to: string | null; told?: number }
 
 interface State {
   since: number; reasons: string[]; to: string | null; label: string;
@@ -50,9 +59,16 @@ export function overLimits(u: Pick<Usage, 'cpuPct' | 'running' | 'memMb'>, cpus:
   return { cpu, text };
 }
 
-/** A task's number from a worktree path in a scope's commands or where they stand: `.worktrees/company-t2444`, `.worktrees/t2468-apk`. */
+/** A task's number from a worktree path in a scope's commands or where they stand: `.worktrees/company-t2444`, `.worktrees/t2468-apk`;
+ *  also in a container's labels and mounts, which docker joins with commas. */
 export function taskOfPath(text: string | undefined): number | null {
-  const m = text ? /\.worktrees\/(?:[a-z-]*-)?t(\d+)(?=[-/ ]|$)/.exec(text) : null;
+  const m = text ? /\.worktrees\/(?:[a-z-]*-)?t(\d+)(?=[-/ ,]|$)/.exec(text) : null;
+  return m ? Number(m[1]) : null;
+}
+
+/** A task's number in a container's name (`t2220-redroid`, `lumo-company-t2256-postgres-1`): compose names it by the worktree. */
+export function taskOfName(name: string): number | null {
+  const m = /(?:^|[-_])t(\d{3,})(?=[-_.]|$)/.exec(name);
   return m ? Number(m[1]) : null;
 }
 
@@ -91,6 +107,7 @@ export class UnreservedWatch {
     // Off: what hq lowered goes back, and no clocks are kept, so turning it on never warns on a run that began before.
     if (!this.enabled()) {
       for (const [key, st] of states) if (await this.restore(key, st)) this.drop(key);
+      this.hq.store.db.prepare(`DELETE FROM meta WHERE key LIKE ?`).run(`${CTR}%`);
       return;
     }
     const machines = new Set([...states.keys()].map((k) => k.split('\0')[0]!));
@@ -123,6 +140,7 @@ export class UnreservedWatch {
         }
         this.save(key, st);
       }
+      this.containers(machine, r.at, r.containers);
       // Not a row any more: a scope that went quiet and small is still there, and calms (its weight comes back); one that is
       // gone from a reading that was read whole ended, and what was lowered went with it.
       for (const [key, st] of states) {
@@ -154,15 +172,93 @@ export class UnreservedWatch {
     const scope = unitName(u.unit!);
     const task = taskOfPath(u.cwd) ?? taskOfPath(u.cmd);
     if (task) {
-      const t = db.prepare(`SELECT t.identity AS identity, t.project AS project, (SELECT s.identity FROM shifts s WHERE s.task_id = t.id AND s.state IN ('starting','live')
-        ORDER BY s.started_at DESC LIMIT 1) AS live FROM tasks t WHERE t.id = ?`).get(task) as { identity: string | null; project: string | null; live: string | null } | undefined;
-      const id = t?.live ?? t?.identity ?? (t?.project ? projectLead(this.hq.store, t.project) ?? null : null);
+      const id = this.taskOwner(task, false);
       if (id) return { to: id, label: `${scope}, שרץ בתיקייה של משימה ${task}`, leased: leased(id, null) };
     }
     const uid = /user-(\d+)\.slice/.exec(u.unit!)?.[1];
     const lead = u.project ? projectLead(this.hq.store, u.project) : undefined;
     if (lead) return { to: lead, label: `${scope} של ${this.hq.projectName(u.project!)}`, leased: false };
     return { to: this.hq.cfg.monitoringLeadId, label: `${scope}${uid ? ` (uid ${uid})` : ''}, שאף פרויקט לא רשום עליו`, leased: false };
+  }
+
+  /**
+   * Who works on a task: its live shift, else its identity, else its project's lead. closedToLead: a task that ended has no
+   * one at its identity to act, so its project's lead hears (a container lives on after the task; a scope does not).
+   */
+  private taskOwner(task: number, closedToLead: boolean): string | null {
+    const t = this.hq.store.db.prepare(`SELECT t.identity AS identity, t.project AS project, t.state AS state, (SELECT s.identity FROM shifts s WHERE s.task_id = t.id AND s.state IN ('starting','live')
+      ORDER BY s.started_at DESC LIMIT 1) AS live FROM tasks t WHERE t.id = ?`).get(task) as { identity: string | null; project: string | null; state: string; live: string | null } | undefined;
+    if (!t) return null;
+    const lead = t.project ? projectLead(this.hq.store, t.project) ?? null : null;
+    if (t.live) return t.live;
+    if (closedToLead && ['done', 'closed', 'cancelled'].includes(t.state)) return lead ?? t.identity;
+    return t.identity ?? lead;
+  }
+
+  /**
+   * Task 2588: whose a running container is, and why it is left over; null = under a lease now, or nobody's we can tell.
+   * A lease label: that lease, or another its task or worker holds on this machine now, covers it. No label: a worktree in
+   * one of its labels (compose's working dir, `lumo.tree`), in a mount, or a task in its name says whose, and a lease of that
+   * task or its worker here covers it.
+   */
+  private containerOwner(machine: string, k: RawContainer, at: number): { to: string | null; why: string } | null {
+    const { db } = this.hq.store;
+    const held = (task: number | null, identity: string | null) => !!db.prepare(
+      `SELECT 1 FROM leases WHERE state = 'granted' AND machine = ? AND ((task IS NOT NULL AND task = ?) OR identity = ?) LIMIT 1`).get(machine, task, identity);
+    if (k.lease != null) {
+      const l = db.prepare(`SELECT state, identity, task, released_at, release_reason FROM leases WHERE id = ?`).get(k.lease) as
+        { state: string; identity: string; task: number | null; released_at: number | null; release_reason: string | null } | undefined;
+      if (l && l.state !== 'released') return null;
+      const task = l?.task ?? k.task ?? null, identity = l?.identity ?? k.identity ?? null;
+      if (held(task, identity)) return null;
+      const to = (task != null ? this.taskOwner(task, true) : null) ?? identity ?? this.hq.cfg.monitoringLeadId;
+      const ago = l?.released_at != null ? Math.max(1, Math.round((at - l.released_at) / 60_000)) : null;
+      return { to, why: l ? `ההזמנה ${leaseName(k.lease)} הסתיימה${ago ? ` לפני ${ago} דקות` : ''}${task != null ? ` (משימה ${task})` : ''}` : `${leaseName(k.lease)}, ש-hq לא מכיר` };
+    }
+    const fromPath = taskOfPath(k.labels) ?? taskOfPath(k.mounts);
+    const task = fromPath ?? taskOfName(k.name);
+    if (task == null) return null;
+    const to = this.taskOwner(task, true);
+    if (!to) return null;
+    const t = db.prepare(`SELECT identity FROM tasks WHERE id = ?`).get(task) as { identity: string | null } | undefined;
+    if (held(task, t?.identity ?? to)) return null;
+    return { to, why: `בלי הזמנה, ${fromPath != null ? 'מהתיקייה' : 'בשם'} של משימה ${task}` };
+  }
+
+  /** The running containers of a machine's reading: a clock for each that is left over, and one message per worker when it is due. */
+  private containers(machine: string, at: number, list: RawContainer[] | null): void {
+    if (!list) return; // docker not read: nothing is known, no clock moves and nothing is dropped
+    const states = new Map<string, Leftover>();
+    for (const r of this.hq.store.db.prepare(`SELECT key, value FROM meta WHERE key LIKE ?`).all(`${CTR}${machine}\0%`) as { key: string; value: string }[]) {
+      try { states.set(r.key.slice(CTR.length), JSON.parse(r.value) as Leftover); } catch { /* rewritten below or dropped */ }
+    }
+    const here = new Set<string>();
+    const due = new Map<string, string[]>();
+    for (const k of list) {
+      const key = `${machine}\0${k.id.slice(0, 12)}`;
+      const v = this.containerOwner(machine, k, at);
+      if (!v) continue;
+      here.add(key);
+      const st = states.get(key) ?? { since: at, to: v.to };
+      st.to = v.to;
+      if (!st.told && at - st.since >= LEFTOVER_MS) {
+        st.told = at;
+        const use = `${Math.round(k.memBytes / 1024 ** 2)}MB זיכרון${k.cpuPct >= 1 ? `, ${Math.round(k.cpuPct)}% מעבד` : ''}`;
+        if (st.to) due.set(st.to, [...(due.get(st.to) ?? []), `- \`${k.name}\` (${k.id.slice(0, 12)}): ${v.why}. ${use}.`]);
+        this.hq.store.emit('unreserved.container', st.to, { machine, container: k.id.slice(0, 12), name: k.name, lease: k.lease ?? null, why: v.why });
+      }
+      this.hq.store.setMeta(`${CTR}${key}`, JSON.stringify(st));
+    }
+    // Gone, or under a lease again: the incident is over (a new one starts its own clock).
+    for (const key of states.keys()) if (!here.has(key)) this.hq.store.db.prepare(`DELETE FROM meta WHERE key = ?`).run(`${CTR}${key}`);
+    const where = this.hq.resources.labelOf(machine);
+    for (const [to, lines] of due) {
+      const id = createHash('sha1').update(`${machine}\0${to}\0${at}`).digest('hex').slice(0, 10);
+      this.hq.mailbox.tell({ msg_id: `unreserved-${id}-containers`, from: 'hq', to, kind: 'system', priority: 'next', body:
+        `${lines.length === 1 ? 'קונטיינר רץ' : `${lines.length} קונטיינרים רצים`} ב-${where} בלי הזמנה פעילה, כבר ${LEFTOVER_MS / 60_000} דקות לפחות:
+${lines.join('\n')}
+\`company-run\` משחרר את ההזמנה כשהפקודה חוזרת, וקונטיינר שהיא הרימה (\`docker run -d\`, \`docker compose up -d\`) ממשיך לרוץ ולתפוס מקום שאף אחד לא רואה. אם הוא כבר לא נחוץ: \`docker rm -f <שם>\` או \`docker compose down\`${machine === 'local' ? '' : ` (ב-${where})`}. אם עוד צריך אותו: \`reserve\`${machine === 'local' ? '' : ` עם \`machine: "${machine}"\``} מחדש, ולהריץ את מה שמשתמש בו תחת \`company-run\`. hq לא עוצר קונטיינרים.` });
+    }
   }
 
   private warn(machine: string, u: Usage, st: State, at: number, label: string, cpu: boolean): void {

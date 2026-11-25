@@ -86,6 +86,8 @@ export interface LeaseView {
 /** What company-run takes when it attaches: the ceiling of the scope and the environment of the command. */
 export interface RunPlan {
   lease: string; class: string; memoryMax: string; cpuWeight: number; cpuQuota: string; env: Record<string, string>; remainingMs: number;
+  /** task 2588: the containers the command starts carry it as a label (company-run's docker) */
+  task: number | null;
 }
 
 export const leaseName = (id: number) => `lease-${id}`;
@@ -605,7 +607,7 @@ export class Leases {
     this.db.prepare('UPDATE leases SET attached_at = COALESCE(attached_at, ?), beat_at = ? WHERE id = ?').run(now, now, r.id);
     const { cls } = this.classOf(r.project, r.class);
     const props = scopeProps({ memMb: r.mem_mb, cpu: r.cpu });
-    return { lease: leaseName(r.id), class: r.class, memoryMax: props.memoryMax, cpuWeight: props.cpuWeight, cpuQuota: props.cpuQuota, env: cls?.env ?? {}, remainingMs: Math.max(0, this.hardMs({ ...r, attached_at: now }) - (now - (r.granted_at ?? now))) };
+    return { lease: leaseName(r.id), class: r.class, memoryMax: props.memoryMax, cpuWeight: props.cpuWeight, cpuQuota: props.cpuQuota, env: cls?.env ?? {}, remainingMs: Math.max(0, this.hardMs({ ...r, attached_at: now }) - (now - (r.granted_at ?? now))), task: r.task };
   }
 
   /** A sign of life from company-run, answered with whether the lease still stands. */
