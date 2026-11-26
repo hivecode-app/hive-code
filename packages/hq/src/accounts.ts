@@ -392,7 +392,8 @@ export class AccountManager {
     const next = this.pick();
     // No capacity at all is invariant 12 (watchNone), not a park: delivered as before.
     if (!next) return null;
-    if (this.blocked(next) || next.name === from.name) return { park: this.parkNote() };
+    // Everyone is blocked by the meter: delivered as before. A real refusal shows as the run's error, and credit he adds works (26/11).
+    if (this.blocked(next) || next.name === from.name) return null;
     const why = `המכסה של החשבון ${from.label} נגמרה.`;
     try { if (await this.move(row, next.name, why)) return { moved: true }; }
     catch (e) {
@@ -416,10 +417,8 @@ export class AccountManager {
    * returned. Not "no account to run on" (invariant 12, watchNone): with no capacity at all this is null.
    */
   parkedUntil(): number | null {
-    if (this.cfg.codexLean) return null;
-    const cap = this.capacity();
-    if (!cap.length || cap.some((r) => !this.blocked(r))) return null;
-    return Math.min(...cap.map((r) => r.blocked_until!));
+    // רן 26/11: work never parks on the meter. At 100% he adds credit and the runs go on, as before #611.
+    return null;
   }
 
   /** What holds a parked message, for its sender (messages.error): which accounts ran out and when the first reopens. */

@@ -579,7 +579,8 @@ async function pastWindows(e: TestEnv) {
   for (let i = 0; i < 4; i++) { e.clock.advance(70_000); await e.hq.mailbox.sweep(); await quiet(e); }
 }
 
-test('every account blocked: a message waits for the first one to reopen, with no start, no turn.error and no failure, then goes once', async () => {
+// רן 26/11: work no longer parks on the meter (parkedUntil is always null), so these three park cases are off.
+test.skip('every account blocked: a message waits for the first one to reopen, with no start, no turn.error and no failure, then goes once', async () => {
   for (const live of [false, true]) {
     const e = await env();
     try {
@@ -656,7 +657,7 @@ test('a live shift on a blocked account whose move fails is stopped and comes up
   } finally { await e.cleanup(); }
 });
 
-test('every account blocked: a stale message parks with no resurrection and no stop of the running shift', async () => {
+test.skip('every account blocked: a stale message parks with no resurrection and no stop of the running shift', async () => {
   const e = await env();
   try {
     const s = await shift(e, 'rotem', 'local');
@@ -677,7 +678,7 @@ test('every account blocked: a stale message parks with no resurrection and no s
   } finally { await e.cleanup(); }
 });
 
-test('a parked message is not replayed while delivery is paused', async () => {
+test.skip('a parked message is not replayed while delivery is paused', async () => {
   const e = await env();
   try {
     blockAll(e);
