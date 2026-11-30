@@ -59,6 +59,11 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
 mkdir -p "$DSTATE"
 chmod 700 "$DSTATE"
+# Task 2714: the deploy runs in a scope of its own, so stopping the shift (or the command) that started it does not
+# SIGKILL it halfway. Here only follows its log and exits with its code. Before the lock: the detached run takes it.
+# shellcheck source=lib/deploy-detach.sh
+source "$repo/scripts/lib/deploy-detach.sh"
+deploy_detach "$repo/scripts/deploy.sh" "${orig_args[@]}"
 # A re-exec (deploy_move_or_reexec) inherits fd 9 with the lock held. Reopening it would drop the lock, so it only
 # locks again, which on the same open file is a no-op.
 if [[ "${DEPLOY_REEXEC:-}" == 1 ]]; then
