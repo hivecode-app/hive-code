@@ -129,6 +129,25 @@ test('reserve: a worker on a node names this server by its host name, and runs h
   } finally { await env.cleanup(); }
 });
 
+test('reserve: a lease on another machine than the worker\'s runs there, through ssh and company-run (agent-company#650)', async () => {
+  const env = await makeEnv({
+    noStart: true, projects: { 'agent-company': CHARTER('') },
+    cfg: {
+      nodes: [{ name: 'laptop', ssh: 'x@laptop.invalid', identityFile: '/tmp/none/laptop_ed25519', projects: [], maxSlots: 1, maxLoad: 1 }],
+      heavy: { classes: DEFAULT_HEAVY, budgetPct: 65, machines: { local: { memMb: 10_000 }, laptop: { memMb: 10_000 } }, liveSharePct: 50 },
+    },
+  });
+  try {
+    await env.hq.start({ listen: false, timers: false });
+    env.hq.store.db.prepare(`INSERT INTO shifts (id, identity, shift_no, state, started_at) VALUES ('a-1', 'ac-ceo', 1, 'live', ?)`).run(env.clock.now());
+    const r = await env.hq.leases.request({ identity: 'ac-ceo', shift: 'a-1', wait: 0, class: 'smoke', machine: 'laptop', note: 'אמולטור' }) as any;
+    assert.equal(r.status, 'granted', r.message);
+    // `company-run -- ssh laptop emulator` would make the scope here, and the emulator there would have no lease
+    assert.equal(r.run, `ssh -i /tmp/none/laptop_ed25519 x@laptop.invalid '~/projects/agent-company/scripts/company-run --lease ${r.lease} -- <הפקודה>'`);
+    assert.ok(r.message.includes(r.run));
+  } finally { await env.cleanup(); }
+});
+
 test('reserve: no place → queued with the holder, the place in the queue and an estimate; the next call goes on from the same place', async () => {
   const { env, a, b } = await setup();
   try {

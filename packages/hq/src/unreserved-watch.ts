@@ -8,7 +8,8 @@
 //   3. CALM_MS under every limit: the weight goes back to what it was, and the incident is over.
 // A unit is a shift (company-shift@<id>.service: its identity hears) or a scope nobody owns as a unit (an ssh session,
 // session-N.scope): a worktree in where its commands stand, or a project in resources.map, says whose; else the monitoring
-// lead. A shift with a lease on that machine, company-run's own scope, CI and docker are not watched. The thresholds, and
+// lead. A shift with a lease on that machine, company-run's own scope, CI and docker are not watched; nor a worker's ssh
+// session on a machine where a shift elsewhere holds a lease (agent-company#650: the lease's work, reached over ssh). The thresholds, and
 // what was measured to set them, are in docs/invariants/resources.md. The automation is `unreserved-watch` in org.yaml.
 // Task 2588: a container outlives the command that started it (`docker run -d`, `compose up -d` under company-run), and its
 // lease is released when the command returns. A running container whose lease ended, or that has no lease label and was
@@ -170,15 +171,28 @@ export class UnreservedWatch {
       return { to: s?.identity ?? this.hq.cfg.monitoringLeadId, label: s ? `המשמרת שלך (${u.shift})` : `המשמרת ${u.shift}`, leased: leased(s?.identity ?? null, u.shift) };
     }
     const scope = unitName(u.unit!);
+    const remote = this.remoteLeased(machine, u);
     const task = taskOfPath(u.cwd) ?? taskOfPath(u.cmd);
     if (task) {
       const id = this.taskOwner(task, false);
-      if (id) return { to: id, label: `${scope}, שרץ בתיקייה של משימה ${task}`, leased: leased(id, null) };
+      if (id) return { to: id, label: `${scope}, שרץ בתיקייה של משימה ${task}`, leased: remote || leased(id, null) };
     }
     const uid = /user-(\d+)\.slice/.exec(u.unit!)?.[1];
     const lead = u.project ? projectLead(this.hq.store, u.project) : undefined;
-    if (lead) return { to: lead, label: `${scope} של ${this.hq.projectName(u.project!)}`, leased: false };
-    return { to: this.hq.cfg.monitoringLeadId, label: `${scope}${uid ? ` (uid ${uid})` : ''}, שאף פרויקט לא רשום עליו`, leased: false };
+    if (lead) return { to: lead, label: `${scope} של ${this.hq.projectName(u.project!)}`, leased: remote };
+    return { to: this.hq.cfg.monitoringLeadId, label: `${scope}${uid ? ` (uid ${uid})` : ''}, שאף פרויקט לא רשום עליו`, leased: remote };
+  }
+
+  /**
+   * agent-company#650: a worker's ssh session here (`sshd: …@notty`) while a shift on another machine holds a lease here. The
+   * work of such a lease reaches this machine only over ssh, and an ssh carries neither company-run's scope nor its
+   * variables, so the session is that lease's work: `reserve` with `machine: "laptop"`, then `ssh laptop emulator …` from
+   * hq-host, is not "no lease" on the laptop. A shift on this machine has its own lease and its own unit; not this rule.
+   */
+  private remoteLeased(machine: string, u: Usage): boolean {
+    if (!/sshd(?:-session)?: \S+@notty/.test(u.cmd ?? '')) return false;
+    return !!this.hq.store.db.prepare(`SELECT 1 FROM leases l JOIN shifts s ON s.id = l.shift
+      WHERE l.state = 'granted' AND l.machine = ? AND COALESCE(s.machine, 'local') <> l.machine LIMIT 1`).get(machine);
   }
 
   /**

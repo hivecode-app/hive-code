@@ -210,6 +210,42 @@ test('a scope from ssh: the task of the worktree it stands in hears; a scope nob
   await c.env.cleanup();
 });
 
+test('a worker\'s ssh on a machine where a shift elsewhere holds a lease is that lease\'s work: no message', async () => {
+  // agent-company#650: `reserve` with machine laptop from hq-host, then `ssh laptop emulator …`. The ssh carries neither
+  // company-run's scope nor its variables, so on the laptop the emulator stands in an ssh session.
+  const LEASE = `INSERT INTO leases (identity, shift, task, project, class, machine, note, priority, mem_mb, cpu, exclusive, timeout_ms, state, created_at, polled_at, granted_at)
+    VALUES ('eli', 'eli-1', NULL, NULL, 'smoke', ?, NULL, 2, 2048, 2, NULL, 900000, 'granted', ?, ?, ?)`;
+  const { env, hq, tick, told, execs } = await setup(() => [{ path: SESSION, cores: 5, memMb: 3000, cmd: 'sshd: ran@notty ;; bash -c emulator -avd pixel ;; ' }], ORG, undefined, 'laptop');
+  try {
+  hq.store.db.prepare(LEASE).run('laptop', env.clock.t, env.clock.t, env.clock.t);
+  await readFor(tick, SUSTAIN_MS + ESCALATE_MS + 60_000);
+  assert.deepEqual(told('rotem'), []);
+  assert.deepEqual(execs, []);
+  // The lease ended and the emulator goes on: no lease, as before.
+  hq.store.db.prepare(`UPDATE leases SET state = 'released'`).run();
+  await readFor(tick, SUSTAIN_MS + 30_000);
+  assert.equal(told('rotem').length, 1);
+  assert.match(told('rotem')[0]!, /session-77\.scope.*בלי הזמנה/s);
+  } finally { await env.cleanup(); }
+
+  // A lease held by a shift on that machine itself covers its own unit, not a stranger's ssh there.
+  const b = await setup(() => [{ path: SESSION, cores: 5, cmd: 'sshd: ran@notty ;; make -j8 ;; ' }], ORG, undefined, 'laptop');
+  try {
+  b.hq.store.db.prepare(`UPDATE shifts SET machine = 'laptop'`).run();
+  b.hq.store.db.prepare(LEASE).run('laptop', b.env.clock.t, b.env.clock.t, b.env.clock.t);
+  await readFor(b.tick, SUSTAIN_MS + 30_000);
+  assert.equal(b.told('rotem').length, 1);
+  } finally { await b.env.cleanup(); }
+
+  // A lease on another machine than this one does not cover it.
+  const c = await setup(() => [{ path: SESSION, cores: 5, cmd: 'sshd: ran@notty ;; make -j8 ;; ' }], ORG, undefined, 'laptop');
+  try {
+  c.hq.store.db.prepare(LEASE).run('ci-host', c.env.clock.t, c.env.clock.t, c.env.clock.t);
+  await readFor(c.tick, SUSTAIN_MS + 30_000);
+  assert.equal(c.told('rotem').length, 1);
+  } finally { await c.env.cleanup(); }
+});
+
 test('a reading that is missing moves no clock; a spike shorter than a minute is nothing', async () => {
   let cores = 4;
   const { env, hq, tick, told } = await setup(() => [{ path: SHIFT, cores }]);

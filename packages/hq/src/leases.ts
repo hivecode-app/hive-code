@@ -192,16 +192,19 @@ export class Leases {
   }
 
   /**
-   * The line to run under the lease. A worker on a node that holds a lease here runs it over ssh, and then the scope is
-   * made here: without company-run on this side the build's daemons stay in the ssh session's scope, which no project
-   * owns, after the build ended (task 2477: a Gradle and a Kotlin daemon held 2.4GB for an hour). A non-interactive ssh
-   * reads no profile, so the path is the full one.
+   * The line to run under the lease. A worker on another machine than the lease's runs it over ssh, and then the scope is
+   * made on the lease's machine: without company-run on that side the build's daemons stay in the ssh session's scope, which
+   * no project owns, after the build ended (task 2477: a Gradle and a Kotlin daemon held 2.4GB for an hour), and the
+   * command there is not the lease's (agent-company#650: `company-run -- ssh laptop emulator` from here made the scope here,
+   * and the emulator on the laptop was told it had no lease). A non-interactive ssh reads no profile, so the path is the full one.
    */
   private runOf(r: LeaseRow): string {
     const run = `company-run --lease ${leaseName(r.id)} -- <הפקודה>`;
-    if (r.machine !== LOCAL || !r.shift) return run;
-    const at = (this.db.prepare('SELECT machine FROM shifts WHERE id = ?').get(r.shift) as { machine: string | null } | undefined)?.machine ?? LOCAL;
-    return at === LOCAL ? run : `ssh ${this.host} '${RUN_PATH} --lease ${leaseName(r.id)} -- <הפקודה>'`;
+    const at = r.shift ? (this.db.prepare('SELECT machine FROM shifts WHERE id = ?').get(r.shift) as { machine: string | null } | undefined)?.machine ?? LOCAL : r.machine;
+    if (at === r.machine) return run;
+    const node = this.hq.nodes.get(r.machine)?.def;
+    const ssh = r.machine === LOCAL ? this.host : node ? `${node.identityFile ? `-i ${node.identityFile} ` : ''}${node.ssh}` : r.machine;
+    return `ssh ${ssh} '${RUN_PATH} --lease ${leaseName(r.id)} -- <הפקודה>'`;
   }
 
   /** The memory the leases of a machine may hold together; null = the machine is not known or does not answer. */

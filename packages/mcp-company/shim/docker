@@ -1,3 +1,4 @@
 #!/usr/bin/env bash
 # company-run puts this dir first on the PATH of its command (task 2588): the labels of the lease, then the real docker.
-exec node "$(dirname "$(readlink -f "$0")")/../src/docker-shim.ts" docker "$@"
+# From the build, like company-run (scripts/lib/mcp-entry.sh, agent-company#650).
+exec "$(dirname "$(readlink -f "$0")")/../../../scripts/lib/mcp-entry.sh" docker-shim docker "$@"

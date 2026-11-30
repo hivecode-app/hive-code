@@ -2,12 +2,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtempSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mergeEnv, parseRunArgs, systemdRunArgs, unitOf } from '../src/run-args.ts';
 
 const RUN = new URL('../src/run.ts', import.meta.url).pathname;
+const ENGINE = new URL('../../../', import.meta.url).pathname;
 
 test('company-run args: --lease and the command after --', () => {
   assert.deepEqual(parseRunArgs(['--lease', 'lease-7', '--', './gradlew', 'assembleDebug', '--lease', 'x']), { lease: 'lease-7', cmd: ['./gradlew', 'assembleDebug', '--lease', 'x'] });
@@ -121,4 +122,57 @@ test('company-run: when hq says the lease ended, the command is stopped and hq i
     assert.ok(fin, 'hq was told it ended');
     assert.equal(fin.body.identity, 'lumo-t9');
   } finally { hq.close(); }
+});
+
+/** A node as on the laptop (agent-company#650): a .ts file is ERR_UNKNOWN_FILE_EXTENSION, and it cannot be told to strip types. */
+function oldNode(): string {
+  const home = mkdtempSync(join(tmpdir(), 'run-home-'));
+  const bin = join(home, '.local/share/agent-company/bin');
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, 'node'), `#!/bin/sh
+for a in "$@"; do case "$a" in --experimental-strip-types) echo "bad option: $a" >&2; exit 9;; *.ts) echo 'TypeError [ERR_UNKNOWN_FILE_EXTENSION]: Unknown file extension ".ts"' >&2; exit 1;; esac; done
+exec ${JSON.stringify(process.execPath)} --no-experimental-strip-types "$@"
+`);
+  chmodSync(join(bin, 'node'), 0o755);
+  return home;
+}
+
+test('company-run runs from the build on a node that does not run TypeScript, and says what to do when there is none', async () => {
+  await new Promise<void>((res, rej) => execFile(process.execPath, [join(ENGINE, 'node_modules/typescript/bin/tsc'), '-b', 'packages/shared/tsconfig.json', 'packages/mcp-company/tsconfig.json'],
+    { cwd: ENGINE }, (e, out) => (e ? rej(new Error(`${e.message}\n${out}`)) : res())));
+  const home = oldNode();
+  const hq = await fakeHq((b) => b.op === 'attach'
+    ? { status: 200, body: { lease: b.lease, class: 'build', memoryMax: '2048M', cpuWeight: 50, env: {}, remainingMs: 60_000 } }
+    : { status: 200, body: { ok: true } });
+  const dist = join(ENGINE, 'packages/mcp-company/dist/run.js');
+  const aside = `${dist}.aside`;
+  const bin = (args: string[]) => new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+    execFile(join(ENGINE, 'scripts/company-run'), args, { env: { PATH: process.env.PATH ?? '', HOME: home, COMPANY_HQ_URL: hq.url, COMPANY_STATE_DIR: mkdtempSync(join(tmpdir(), 'run-')) }, timeout: HANG_MS },
+      (err, stdout, stderr) => resolve({ code: err ? (err as { code?: number }).code ?? 1 : 0, stdout, stderr }));
+  });
+  try {
+    const r = await bin(['--lease', 'lease-3', '--', 'sh', '-c', 'echo ran; exit 4']);
+    assert.equal(r.code, 4, r.stderr);
+    assert.match(r.stdout, /ran/);
+    assert.deepEqual(hq.seen.map((s) => s.body.op), ['attach', 'finish']);
+    // no build, and this node cannot run the source: it says so, and what to run
+    renameSync(dist, aside);
+    const none = await bin(['--lease', 'lease-3', '--', 'true']);
+    assert.equal(none.code, 127);
+    assert.match(none.stderr, /לא מריץ TypeScript.*tsc -b packages\/shared/);
+  } finally { if (existsSync(aside)) renameSync(aside, dist); hq.close(); }
+});
+
+test('what company-run loads from the build uses nothing node 18 lacks (import.meta.dirname / filename)', () => {
+  // agent-company#650: the laptop's node is 18, and runs company-run from the build. `import.meta.dirname` in company-home.ts
+  // was undefined there, and the build died on load. The fake old node above is node 24, so this reads the source instead.
+  const bad: string[] = [];
+  for (const pkg of ['shared', 'mcp-company']) {
+    const dir = join(ENGINE, 'packages', pkg, 'src');
+    for (const f of readdirSync(dir, { recursive: true }) as string[]) {
+      const code = f.endsWith('.ts') ? readFileSync(join(dir, f), 'utf8').split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n') : '';
+      if (/import\.meta\.(dirname|filename)/.test(code)) bad.push(`${pkg}/src/${f}`);
+    }
+  }
+  assert.deepEqual(bad, []);
 });

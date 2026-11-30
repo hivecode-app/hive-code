@@ -71,6 +71,12 @@ update_engine() {
   on "set -e; cd $ENGINE; git fetch --quiet origin; before=\$(git rev-parse HEAD); git checkout --quiet --detach $sha
       if [ ! -d node_modules ] || ! git diff --quiet \$before $sha -- package-lock.json; then npm ci --no-audit --no-fund >/dev/null; fi"
   # `company-run` (reserve, resources-design.md): on the PATH of a shift here, which is /usr/local/bin and not ~/.local/bin.
+  # A node there that does not run TypeScript runs it from the build (scripts/lib/mcp-entry.sh, agent-company#650), built
+  # here after every checkout; tsc -b is incremental. A failed build is said, not fatal: a node that runs TypeScript needs none,
+  # and the build of before goes, so no node runs an old company-run against a new engine (it says what to run instead).
+  on "cd $ENGINE && node node_modules/typescript/bin/tsc -b packages/shared/tsconfig.json packages/mcp-company/tsconfig.json" </dev/null \
+    || { on "rm -rf $ENGINE/packages/mcp-company/dist $ENGINE/packages/mcp-company/tsconfig.tsbuildinfo" </dev/null || true
+         say "ה-build של company-run נכשל שם: הוא ירוץ רק אם ה-node שם מריץ TypeScript, ואחרת יגיד מה לבנות"; }
   on "install -d $BIN; if [ \"\$(id -u)\" = 0 ]; then ln -sfn $ENGINE/scripts/company-run /usr/local/bin/company-run; else ln -sfn $ENGINE/scripts/company-run $BIN/company-run; fi"
   # The pinned Claude Code, same version as here.
   on "set -e; [ -x $H/.local/share/agent-company/claude/$current/claude ] || bash $ENGINE/scripts/install-claude.sh $current >/dev/null
