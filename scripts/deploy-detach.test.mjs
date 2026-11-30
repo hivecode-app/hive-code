@@ -2,6 +2,7 @@
 // stopped by hq, Claude Code ending a command) does not SIGKILL it halfway. systemd-run and systemctl are fakes on PATH:
 // the scope is a process of its own, and "active" is whether it still lives. The real thing, a unit like a shift
 // (KillMode=mixed) stopped in the middle, is reproduced in the PR (on ci-host, under systemd --user).
+import './lib/deploy-test-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';

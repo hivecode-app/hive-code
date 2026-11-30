@@ -1,5 +1,6 @@
 // scripts/lib/deploy-lease.mjs and deploy-checks.sh (task 2497): deploy.sh's checks run under a lease, wait their turn
 // in the queue and say so, and run without one, in words, when hq does not answer or the deploy is not inside a shift.
+import './lib/deploy-test-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -96,8 +97,8 @@ test('--release gives back the lease the deploy will not run under', async () =>
 test('deploy-checks.sh: the failing step is written for deploy.sh, and the app checks run only for app and all', () => {
   const t = mkdtempSync(join(tmpdir(), 'deploy-checks-'));
   const npm = join(t, 'npm');
-  // A fake npm: logs its args, and fails on typecheck when FAIL_TYPECHECK is set.
-  writeFileSync(npm, `#!/usr/bin/env bash\necho "$*" >>"${t}/calls"\n[[ "$*" == *typecheck* && -n "\${FAIL_TYPECHECK:-}" ]] && exit 1\nexit 0\n`);
+  // A fake npm: logs its args, and fails on typecheck when FAIL_TYPECHECK is set, on test:deploy (with a line of output) when FAIL_DEPLOY is.
+  writeFileSync(npm, `#!/usr/bin/env bash\necho "$*" >>"${t}/calls"\n[[ "$*" == *typecheck* && -n "\${FAIL_TYPECHECK:-}" ]] && exit 1\n[[ "$*" == *test:deploy* && -n "\${FAIL_DEPLOY:-}" ]] && { echo "not ok 3 - the fixture"; exit 1; }\nexit 0\n`);
   chmodSync(npm, 0o755);
   const go = (target, extra = {}) => spawnSync('bash', [CHECKS, target], {
     cwd: t, encoding: 'utf8',
@@ -107,6 +108,10 @@ test('deploy-checks.sh: the failing step is written for deploy.sh, and the app c
   assert.deepEqual(readFileSync(join(t, 'calls'), 'utf8').trim().split('\n'), ['ci --no-audit --no-fund', 'run -s check:contract', 'run -s test:contract', 'run -s test:deploy', 'run -s typecheck', 'test']);
   assert.equal(go('hq', { FAIL_TYPECHECK: '1' }).status, 1);
   assert.equal(readFileSync(join(t, 'failed'), 'utf8').trim(), 'typecheck');
+  // What failed is kept (task 2717): the output of test:deploy is in a log in DSTATE, and the failure points to it.
+  assert.equal(go('hq', { FAIL_DEPLOY: '1' }).status, 1);
+  assert.equal(readFileSync(join(t, 'failed'), 'utf8').trim(), `test:deploy (הלוג: ${join(t, 'last-test-deploy.log')})`);
+  assert.match(readFileSync(join(t, 'last-test-deploy.log'), 'utf8'), /not ok 3 - the fixture/);
   assert.equal(go('app').status, 1);
   assert.equal(readFileSync(join(t, 'failed'), 'utf8').trim(), 'flutter analyze');
 });

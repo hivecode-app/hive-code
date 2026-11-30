@@ -1,5 +1,6 @@
 // scripts/lib/deploy-sha.sh: which commit scripts/deploy.sh puts live. A real origin with five commits on main, a
 // production clone behind it, and deploy_sha_move called the way deploy.sh calls it (set -Eeuo pipefail, ERR trap).
+import './lib/deploy-test-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
