@@ -186,8 +186,9 @@ export class Hq {
     this.nodes = new Nodes(cfg.nodes, cfg.stateDir, deps.ssh);
     // A node's switch, on by default: off, nothing new starts there (what runs there finishes there).
     for (const n of cfg.nodes) this.store.ensureToggle(nodeToggle(n.name), true, `משימות רצות גם על ${n.name}`);
-    // A launcher given by the caller (tests) launches on every machine itself.
-    const launcher = deps.launcher ?? (cfg.nodes.length ? new RoutingLauncher(lazyTemplateLauncher(cfg), this.nodes, cfg.stateDir) : lazyTemplateLauncher(cfg));
+    // A launcher given by the caller (tests) launches on every machine itself. Routed with no nodes too: a run on a node
+    // since removed (the last one included) is NodeGone, never stopped here as if it were local (#562).
+    const launcher = deps.launcher ?? new RoutingLauncher(lazyTemplateLauncher(cfg), this.nodes, cfg.stateDir);
     this.shifts = new ShiftManager(this.store, cfg, launcher, deps.connect);
     this.shifts.nodes = this.nodes;
     this.uploads = new Uploads(this.store, cfg.stateDir, cfg.dictate);

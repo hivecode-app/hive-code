@@ -464,12 +464,18 @@ export class Scheduler {
    * #224: briefs of a task its worker never took (claude died or never came up) and launches that failed, in a row.
    * Each one after the first doubles the task's backoff (taskRetryMs, ×2, ×4… up to ×16); the BRIEF_FAILS-th tells the monitoring lead once. A brief taken resets it.
    */
-  private briefFails = new Map<number, { n: number; since: number }>();
+  private briefFails = new Map<number, { n: number; since: number; why: string; same: number }>();
 
   /** A task that just started (and crashed or failed to launch) waits taskRetryMs before the next try, longer after failures in a row. */
   inBackoff(id: number): boolean {
     const wait = this.cfg.timers.taskRetryMs * Math.min(16, 2 ** Math.max(0, (this.briefFails.get(id)?.n ?? 0) - 1));
     return this.store.now() - (this.lastStartAt.get(id) ?? -Infinity) < wait;
+  }
+
+  /** The error a task's start keeps failing with (BRIEF_FAILS in a row, the same one), else null (#562). */
+  failingWith(id: number): string | null {
+    const f = this.briefFails.get(id);
+    return f && f.same >= BRIEF_FAILS ? f.why.slice(0, 200) : null;
   }
 
   /** A task worker between failed starts (#224): its start brings it up, nothing else wakes it (mailbox). */
@@ -493,7 +499,7 @@ export class Scheduler {
     if (!t || t.state === 'done') return;
     const now = this.store.now();
     const prev = this.briefFails.get(taskId);
-    const f = { n: (prev?.n ?? 0) + 1, since: prev?.since ?? now };
+    const f = { n: (prev?.n ?? 0) + 1, since: prev?.since ?? now, why, same: prev?.why === why ? prev.same + 1 : 1 };
     this.briefFails.set(taskId, f);
     this.lastStartAt.set(taskId, now);
     this.store.emit('task.start_not_taken', t.identity, { id: taskId, n: f.n, why });
@@ -657,6 +663,9 @@ export class Scheduler {
     if (t.identity && this.standing(t.identity) && this.workerBusy(t.identity, t.id) && !p0NotStarted(t)) {
       return `מחכה ${pre('ש', getIdentity(this.store, t.identity)?.name ?? t.identity)} יתפנה`;
     }
+    // #562: the same failure BRIEF_FAILS times in a row is not "a moment": it is the reason, until a start takes.
+    const failing = this.failingWith(t.id);
+    if (failing) return `ההפעלה נכשלת שוב ושוב: ${failing}`;
     if (this.inBackoff(t.id)) return 'ניסיון חוזר בעוד רגע';
     const node = this.nodeCandidate(t);
     const there = node ? this.nodeSlots().find((n) => n.name === node.def.name) : undefined;

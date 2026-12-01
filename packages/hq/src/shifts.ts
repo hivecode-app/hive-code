@@ -131,6 +131,16 @@ export class TokenDrift extends Error {
   constructor(account: string, machine: string, msg: string) { super(msg); this.account = account; this.machine = machine; }
 }
 
+/**
+ * A run's machine is no longer a node of hq.config.json (#562): not one that does not answer now (nodes.ts NodeUnreachable,
+ * which is waited for), one that is gone. Nothing there can be stopped or reached again, so its run counts as dead.
+ */
+export class NodeGone extends Error {
+  override name = 'NodeGone';
+  readonly machine: string;
+  constructor(machine: string) { super(`no node ${machine} in hq.config.json`); this.machine = machine; }
+}
+
 const NEW_SHIFT_REASONS = new Set(['rotation', 'task_done', 'role_change', 'machine_move', 'resume_rejected', 'stuck']);
 
 /** `systemctl --user` needs the user bus; a shell started outside the session may lack XDG_RUNTIME_DIR. */
@@ -395,7 +405,8 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     try {
       // The previous run's host may still be up (it lingers 10 min after claude exits, and answers `stop`
       // before it is gone). Stop it and wait, so two hosts never serve one shift.
-      if (last?.unit) await this.launcher.kill(last.id, last.unit, last.machine);
+      // A run on a node gone from the config is dead (#562): nothing there to stop, and the launch goes on.
+      if (last?.unit) await this.launcher.kill(last.id, last.unit, last.machine).catch((e: Error) => { if (e instanceof NodeGone) this.releaseGone(last, e); else throw e; });
       stage = 'launch_failed';
       // A new shift (not a resume) won't see what the old CLI still held in its own queue: send it again. One only taken
       // as held (2: its exit was never reported, mailbox.ts settle) and read without its echo is over: `seen`, never sent
@@ -1050,7 +1061,11 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
         await this.locked(r.identity, async () => {
           const now = this.get(r.id);
           if (!now || (now.state !== 'ended' && now.state !== 'dead') || now.started_at !== r.started_at) return;
-          await this.launcher.kill(r.id, r.unit, r.machine);
+          try { await this.launcher.kill(r.id, r.unit, r.machine); } catch (e) {
+            if (!(e instanceof NodeGone)) throw e;
+            this.releaseGone(now, e);
+            return;
+          }
           this.patch(r.id, { unit_released_at: this.store.now() });
         });
       } catch (e) {
@@ -1059,6 +1074,19 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
         if ((e as Error).name !== 'NodeUnreachable') this.store.emit('shift.release_failed', r.identity, { shift: r.id, error: (e as Error).message });
       }
     }
+  }
+
+  /**
+   * #562: a run whose node left hq.config.json. Its unit is released here (releaseEnded does not try it every sweep, and
+   * the next launch does not wait on it), once, with an event that says what it means: what was not pushed there is lost.
+   */
+  private releaseGone(r: ShiftRow, e: NodeGone): void {
+    if (r.unit_released_at != null) return;
+    const now = this.get(r.id);
+    // The same run still (not a relaunch of the same shift id over it): only then is its row released.
+    if (now && now.started_at === r.started_at) this.patch(r.id, { unit_released_at: this.store.now() });
+    this.store.emit('shift.node_gone', r.identity, { shift: r.id, machine: e.machine, state: r.state, task: r.task_id,
+      lost: `the node ${e.machine} is no longer in hq.config.json: whatever this run did not commit and push there is lost` });
   }
 
   setFields(id: string, fields: Partial<ShiftRow>): void {

@@ -17,7 +17,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { BaseFetchFailed, FETCH_FAILED, type Charter, type Checkout, type CloseResult, type Worktree } from './workspace.ts';
 import type { Launcher, LaunchSpec } from './shifts.ts';
-import { hostArgs, shiftUnit, TokenDrift } from './shifts.ts';
+import { hostArgs, NodeGone, shiftUnit, TokenDrift } from './shifts.ts';
 import { CpuMeter, parseCpuStat } from './proc.ts';
 
 /** A machine in hq.config.json `nodes`. */
@@ -311,7 +311,7 @@ export class Nodes {
   /** ShiftManager's NodeLinks: a shift's socket there, forwarded here. */
   async forward(machine: string, sock: string): Promise<void> {
     const n = this.get(machine);
-    if (!n) throw new Error(`no node ${machine} in hq.config.json`);
+    if (!n) throw new NodeGone(machine);
     await n.forward(sock);
   }
   close(): void { for (const n of this.list) n.close(); }
@@ -412,11 +412,12 @@ export class RoutingLauncher implements Launcher {
   private of(machine: string | null | undefined): Launcher | RemoteLauncher {
     if (!machine || machine === LOCAL) return this.local;
     const r = this.remote.get(machine);
-    if (!r) throw new Error(`no node ${machine} in hq.config.json`);
+    if (!r) throw new NodeGone(machine);
     return r;
   }
-  launch(spec: LaunchSpec): Promise<{ unit?: string }> { return this.of(spec.machine).launch(spec); }
-  kill(shiftId: string, unit: string | null, machine?: string | null): Promise<void> { return this.of(machine).kill(shiftId, unit); }
+  // async: a node gone from the config (NodeGone) is a rejection, like every other failure here, never a throw.
+  async launch(spec: LaunchSpec): Promise<{ unit?: string }> { return this.of(spec.machine).launch(spec); }
+  async kill(shiftId: string, unit: string | null, machine?: string | null): Promise<void> { return this.of(machine).kill(shiftId, unit); }
 }
 
 /**
