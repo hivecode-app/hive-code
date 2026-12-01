@@ -83,7 +83,8 @@ export interface HqConfig {
   engine: {
     model: string | null;
     effort: string | null;
-    /** org.yaml team id → effort, over `effort` (the personal team answers him in conversation, not in tasks). */
+    /** org.yaml team id → effort, over `effort`. It covers the team's task workers too (org.ts teamOf): by their
+     *  project's team, and an errand without a project by its opener's, so personal's helpers run at its effort. */
     effortByTeam: Record<string, string>;
   };
   /** mailbox.ts heldUntil: a worker's message that can wait is gathered with the others, one wake for all of them. */

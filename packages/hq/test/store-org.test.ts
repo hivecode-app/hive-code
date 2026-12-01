@@ -367,6 +367,18 @@ test('27/10 eli: every Claude shift starts with --model (a resume never keeps a 
     const { hq, launcher, cfg } = env;
     assert.deepEqual(hq.shifts.engineFor('eli'), { model: 'claude-opus-5-5', effort: 'medium' }, 'personal team');
     assert.deepEqual(hq.shifts.engineFor('yoav'), { model: 'claude-opus-5-5' }, 'no effort: the CLI default');
+    // A task worker's `team` is its own id: it takes its project's team, an errand its opener's (my-company#490).
+    const { ensureRuntimeIdentity } = await import('../src/org.ts');
+    (cfg.engine.effortByTeam as Record<string, string>)['agent-company'] = 'high';
+    ensureRuntimeIdentity(hq.store, { id: 'agent-company-t9', name: 'w', title: 'מפתח', project: 'agent-company', reports_to: 'ac-ceo' });
+    ensureRuntimeIdentity(hq.store, { id: 'personal-t10', name: 'e', title: 'עוזר', project: null, reports_to: 'eli' });
+    ensureRuntimeIdentity(hq.store, { id: 'personal-t11', name: 'h', title: 'עוזר', project: null, reports_to: 'agent-company-t9' });
+    ensureRuntimeIdentity(hq.store, { id: 'mgmt-t12', name: 'm', title: 'עוזר', project: null, reports_to: 'yoav' });
+    assert.deepEqual(hq.shifts.engineFor('agent-company-t9'), { model: 'claude-opus-5-5', effort: 'high' }, 'its project\'s team');
+    assert.deepEqual(hq.shifts.engineFor('personal-t10'), { model: 'claude-opus-5-5', effort: 'medium' }, 'an errand: its opener\'s team');
+    assert.deepEqual(hq.shifts.engineFor('personal-t11'), { model: 'claude-opus-5-5', effort: 'high' }, 'a helper of a task worker');
+    assert.deepEqual(hq.shifts.engineFor('mgmt-t12'), { model: 'claude-opus-5-5' }, 'a team without one: the default');
+    assert.deepEqual(hq.shifts.engineFor('eli'), { model: 'claude-opus-5-5', effort: 'medium' }, 'the lead is unchanged');
     await hq.shifts.request('eli', { reason: 'message' });
     await until(() => launcher.launches.length === 1, 'launched');
     const args = hostArgs(launcher.launches[0]!, cfg.stateDir);

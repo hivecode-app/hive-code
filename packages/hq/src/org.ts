@@ -192,6 +192,22 @@ export function ensureRuntimeIdentity(store: Store, p: { id: string; name: strin
 }
 
 /**
+ * The org.yaml team a worker works for. A task worker's `team` is its own id, so it belongs to the team of its
+ * task's project (the team whose org.yaml identities carry that project), and an errand without a project to the
+ * team of whoever it reports to. Everyone else: its own team.
+ */
+export function teamOf(store: Store, i: IdentityRow, depth = 0): string | null {
+  if (i.team_kind !== 'task') return i.team;
+  if (i.project) {
+    const r = store.db.prepare(`SELECT team FROM identities WHERE project = ? AND source = 'org' AND team_kind != 'task' AND team IS NOT NULL
+        ORDER BY active DESC LIMIT 1`).get(i.project) as { team: string } | undefined;
+    return r?.team ?? i.project;
+  }
+  const boss = i.reports_to && depth < 3 ? getIdentity(store, i.reports_to) : undefined; // a helper opened by a task worker
+  return boss ? teamOf(store, boss, depth + 1) : null;
+}
+
+/**
  * A standing worker: a permanent identity from org.yaml that is not a lead, not resident and not the manager
  * (e.g. lumo's ido). A task assigned to one (open_team `assignee`) runs in its own worktree and a fresh session,
  * one task at a time; between tasks it rests like a lead.

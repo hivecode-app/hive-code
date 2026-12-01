@@ -11,7 +11,7 @@ import { HostClient, type HostConnection } from './host-client.ts';
 import { procStart, sessionIdFor } from './proc.ts';
 import type { Store } from './store.ts';
 import type { HqConfig } from './config.ts';
-import { getIdentity, isStandingWorker, type IdentityRow } from './org.ts';
+import { getIdentity, isStandingWorker, teamOf, type IdentityRow } from './org.ts';
 import { buildSystemPrompt, writeSystemPrompt } from './system-prompt.ts';
 import { createdPrFrom, createsPr, recordTaskPr } from './task-prs.ts';
 import { prMergedFrom, recordPrMerged } from './merged.ts';
@@ -931,10 +931,12 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     } catch { /* a merge we cannot read must not hold up the spool */ }
   }
 
-  /** --model and --effort of a Claude shift of [identity]: config `engine`, the team's effort over the default. */
+  /** --model and --effort of a Claude shift of [identity]: config `engine`, the team's effort over the default. A task
+   *  worker takes its project's team (teamOf), not its own id. */
   engineFor(identity: string): { model?: string; effort?: string } {
     const e = this.cfg.engine;
-    const team = getIdentity(this.store, identity)?.team;
+    const row = getIdentity(this.store, identity);
+    const team = row ? teamOf(this.store, row) : null;
     const effort = (team ? e.effortByTeam[team] : undefined) ?? e.effort;
     return { ...(e.model ? { model: e.model } : {}), ...(effort ? { effort } : {}) };
   }
