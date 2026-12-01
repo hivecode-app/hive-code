@@ -362,6 +362,7 @@ deploy_hq() {
 # deploy_hq, so hq does not wait on the build queue with the checkout already moved. No place: it waits, and says so.
 build_app() {
   step "build של האפליקציה"
+  app_build_started="$(date +%s)"
   # No hq address goes into the APK: one app for every server, which it learns from a pairing link or
   # its sign-in screen (packages/app/lib/data/backend_select.dart). One APK per ABI keeps the download small; the owner's phone (OnePlus 13) is arm64.
   # The build number is the commit count of main, so every deploy has a higher versionCode than the
@@ -430,6 +431,14 @@ deploy_app() {
   chmod -R a+rX "$rel.tmp"
   mv "$rel.tmp" "$rel"
   rm -rf packages/app/build/web packages/app/build/app/intermediates packages/app/build/app/tmp
+  # Every build gets its own .dart_tool/flutter_build/<hash> (the build number is part of it), and nothing removed the
+  # ones before: 59 of them, 4.9GB, on 01/12 (task 2738). What this build did not write goes.
+  local fb
+  for fb in packages/app/.dart_tool/flutter_build/*/; do
+    [[ -d "$fb" ]] || continue
+    # A cache: one that will not go is said, not a failed deploy.
+    [[ -n "$(find "$fb" -newermt "@$app_build_started" -print -quit)" ]] || rm -rf "$fb" || say "לא נמחק $fb (מטמון של flutter, ממשיכים)"
+  done
 
   # Only a real earlier release counts (first deploy: none, so the rollback removes current).
   prev_release="$(readlink -e "$WWW/current" 2>/dev/null || true)"

@@ -7,7 +7,7 @@
 //   node scripts/disk-clean.mjs [--dry-run] [--json] [--closed-tasks 3,7,12]
 //
 // It prunes docker build cache (6h) and unused images (24h), cuts to 0 a running container's log over 1GB, verifies the npm cache, trims the user journal to 300MB,
-// removes entries of the user's Go build cache unused for 24 hours,
+// removes entries of the user's Go build cache unused for 24 hours and of the Dart analyzer's cache unused for 7 days,
 // and removes /tmp entries of tasks (a task id in the name, directories and files, never a symlink) that closed more than 24 hours ago (2 above 85%), plus audit-*
 // directories nobody touched for 24 hours. It never touches docker volumes, and never a /tmp of a task that is open.
 //
@@ -52,6 +52,12 @@
 // module sources, read-only and all or nothing (`go clean -modcache`); ~/.gradle (6.6GB) trims itself after 30 days;
 // ~/.cache/uv (0.5GB) holds the packages installed tools are linked to; ~/.cache/ms-playwright (0.7GB) is browsers whose
 // files are never touched while they are in use, so age says nothing about them.
+//
+// Task 2738: on 01/12 hq-host sat at 81-86% for days, and ~/.dartServer/.analysis-driver held 5.1GB, 3.9GB of it unread
+// for over a week. It is the byte store of the Dart analyzer (`dart analyze`, `flutter analyze` and the language server
+// of every worktree), content-addressed, and nothing trims it. An entry is a file in a two-hex directory, plus the
+// `<hash>.<kind>-temp-<pid>` files a killed analyzer leaves at the top; one nobody read or wrote for 7 days goes (atime:
+// relatime still moves it once a day on a read), and the analyzer computes again what is missing.
 import { execFile } from 'node:child_process';
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, statfsSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -67,6 +73,7 @@ export const PRESSED_AT = 85;
 export const TMP_AGE_PRESSED_MS = 2 * 3600_000;
 export const DOCKER_LOG_MAX = 1024 ** 3;
 export const GOCACHE_AGE_MS = 24 * 3600_000;
+export const DART_CACHE_AGE_MS = 7 * 24 * 3600_000;
 
 /**
  * `/tmp` names a task leaves behind, with its id anywhere in them: t121, task-121, rev49, asaf-t1622, t1517rev,
@@ -330,6 +337,33 @@ function trimGoCache(dir, since, uid, dry) {
   return { name, freed: dry ? 0 : freed, note: `${count} קבצים ב-${dir} שלא השתמשו בהם 24 שעות${dry ? ` (היו משחררים ${human(freed)})` : ''}${failed ? `, ${failed} לא נמחקו (${firstErr})` : ''}` };
 }
 
+const DART_SUBDIR = /^[0-9a-f]{2}$/;
+const DART_TEMP = /^[0-9a-f]{32}\.[a-z0-9.]+-temp-\d+$/;
+
+/** Removes the entries of the Dart analyzer's byte store `dir` nobody read or wrote since `since` (task 2738). */
+function trimDartCache(dir, since, uid, dry) {
+  const name = 'Dart analyzer cache';
+  let top;
+  try { top = readdirSync(dir); } catch (e) { return { name, freed: 0, note: e.code === 'ENOENT' ? `אין ${dir}` : `לא נקרא: ${e.code ?? e}` }; }
+  const subs = top.filter((n) => DART_SUBDIR.test(n));
+  if (!subs.length) return { name, freed: 0, note: `${dir} לא נראה כמו cache של Dart, לא נגעתי` };
+  const paths = top.filter((n) => DART_TEMP.test(n)).map((n) => join(dir, n));
+  for (const sub of subs) { try { for (const n of readdirSync(join(dir, sub))) paths.push(join(dir, sub, n)); } catch { /* gone meanwhile */ } }
+  let freed = 0;
+  let count = 0;
+  let failed = 0;
+  let firstErr = '';
+  for (const p of paths) {
+    let st;
+    try { st = lstatSync(p); } catch { continue; }
+    if (!st.isFile() || st.uid !== uid || Math.max(st.atimeMs, st.mtimeMs) > since) continue;
+    if (!dry) { try { rmSync(p, { force: true }); } catch (e) { failed++; firstErr ||= e.code ?? String(e); continue; } }
+    if (st.nlink === 1) freed += st.blocks * 512;
+    count++;
+  }
+  return { name, freed: dry ? 0 : freed, note: `${count} קבצים ב-${dir} שלא קראו מהם 7 ימים${dry ? ` (היו משחררים ${human(freed)})` : ''}${failed ? `, ${failed} לא נמחקו (${firstErr})` : ''}` };
+}
+
 const used = (path) => { const s = statfsSync(path); return (s.blocks - s.bfree) * s.bsize; };
 
 /** One run. Returns { steps: [{ name, freed, note }], freed, skipped } and logs it. `opts` is for tests. */
@@ -379,6 +413,7 @@ export async function clean(opts = {}) {
     const g = await goCacheDir(opts.goBin ?? 'go', home);
     steps.push(g.dir ? trimGoCache(g.dir, now - GOCACHE_AGE_MS, uid, dry) : { name: 'Go build cache', freed: 0, note: g.why });
   }
+  if (system || opts.dartDir) steps.push(trimDartCache(opts.dartDir ?? join(home, '.dartServer', '.analysis-driver'), now - DART_CACHE_AGE_MS, uid, dry));
   const rootUid = opts.rootUid ?? 0; // tests stand in for root with a uid of their own
   const proc = opts.proc ?? '/proc';
   let why = '';

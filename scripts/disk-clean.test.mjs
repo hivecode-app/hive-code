@@ -425,3 +425,34 @@ test('Go build cache: קובץ של משתמש אחר נשאר; קובץ עם ע
   assert.equal(existsSync(f), false);
   assert.equal(step.freed, 0, 'עוד link מחזיק את הבלוקים');
 });
+
+test('Dart analyzer cache: entry ו-temp שלא קראו מהם 7 ימים נמחקים; נקרא לאחרונה, קובץ זר וסימלינק נשארים', async () => {
+  const home = mkdtemp(join(tmpdir(), 'dch-'));
+  const dir = join(home, '.dartServer', '.analysis-driver');
+  const old = new Date(Date.now() - 8 * 86400_000);
+  const h = 'a'.repeat(32);
+  mkdirSync(join(dir, '0f'), { recursive: true });
+  const entry = join(dir, '0f', `${h}.resolved2`);
+  const temp = join(dir, `${h}.linked-temp-123`);
+  const read = join(dir, '0f', `${h}.linked`);
+  const notes = join(dir, 'notes.txt');
+  for (const f of [entry, temp, read, notes]) { writeFileSync(f, 'x'.repeat(8192)); utimesSync(f, old, old); }
+  utimesSync(read, new Date(), old); // read yesterday, written long ago
+  symlinkSync(notes, join(dir, '0f', `${h}.unlinked`));
+  const base = { tmp: mkdtemp(join(tmpdir(), 'dc-')), home, stateDir: join(home, 's'), closedTasks: [], tmpOnly: true, proc: null, dartDir: dir };
+  const dry = (await clean({ ...base, dryRun: true })).steps.find((s) => s.name === 'Dart analyzer cache');
+  assert.match(dry.note, /^2 קבצים .*היו משחררים/);
+  assert.equal(existsSync(entry), true);
+  await clean({ ...base, uid: process.getuid() + 1 });
+  assert.equal(existsSync(entry), true, 'לא שלנו');
+  const step = (await clean(base)).steps.find((s) => s.name === 'Dart analyzer cache');
+  assert.equal(existsSync(entry), false);
+  assert.equal(existsSync(temp), false);
+  assert.equal(existsSync(read), true, 'קראו ממנו לאחרונה');
+  assert.equal(existsSync(notes), true, 'לא entry של Dart');
+  assert.ok(existsSync(join(dir, '0f', `${h}.unlinked`)), 'סימלינק');
+  assert.ok(step.freed >= 2 * 8192, `${step.freed}`);
+  const other = join(home, 'other'); mkdirSync(join(other, 'src'), { recursive: true });
+  assert.match((await clean({ ...base, dartDir: other })).steps.find((s) => s.name === 'Dart analyzer cache').note, /לא נראה כמו cache של Dart/);
+  assert.match((await clean({ ...base, dartDir: join(home, 'none') })).steps.find((s) => s.name === 'Dart analyzer cache').note, /^אין /);
+});
