@@ -537,7 +537,7 @@ export class Hq {
       this.every(60_000, 'unidentified-watch', () => this.unidentifiedWatch.sweep());
       // task-1192: Codemagic's macOS minutes this month, once a day; past 400, 800 and 1,500 → one message to him.
       this.every(10 * 60_000, 'codemagic-minutes', () => this.codemagicWatch.sweep());
-      // task-382: the disk at 85% → scripts/disk-clean.mjs now; at 92% after it → one urgent item with the biggest consumers.
+      // task-382: the disk at 80% → scripts/disk-clean.mjs now; at 92% after it → one urgent item with the biggest consumers.
       this.every(5 * 60_000, 'disk-watch', () => this.diskWatch.sweep());
       // task-1662: ci-host or ci-host2 loaded for half an hour, or a CI job waiting 15 minutes for a runner → one message to its owner.
       // task-1531: worktrees no task holds (workers open their own), a task's close that keeps failing, copies of hq.db.

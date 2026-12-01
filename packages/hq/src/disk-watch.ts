@@ -1,13 +1,13 @@
 // A disk that fills up under the company (task 382). On 22/10 at 18:40 the disk of hq-host hit 100% with 273MB left,
 // which killed the worktree of task 347: docker had piled up 55GB of images and 43GB of build cache, and /tmp another 7GB.
 // Now, every 5 minutes, hq reads how full the disk is, here and on each node:
-//   85% → scripts/disk-clean.mjs runs at once (at most once in 30 minutes per machine; the daily timer runs the same script);
+//   80% (PRESSED_AT of disk-clean.mjs) → scripts/disk-clean.mjs runs at once (at most once in 30 minutes per machine; the daily timer runs the same script);
 //   92% (after that cleaning) → one urgent item for him, with the five biggest consumers.
 // Task 1531: on 07/11 the 92% item sat in his inbox for 13 hours while the disk went to 100%, and the cleaning freed 0:
 // what had grown (worktrees workers opened in lumo, hourly backups of a 2.6GB hq.db, copies of hq.db in /tmp) was
 // outside it, and the consumers list did not even show the lumo worktrees (~/new-lumo-application is not under
 // ~/projects). The monitoring probe at 80% had told רותם once, on 01/11, and stayed open since. Now, here (not on a
-// node): at 85% the leftovers of tasks go too (leftovers-gc.ts) and the backups are pruned to their policy; the
+// node): at that threshold the leftovers of tasks go too (leftovers-gc.ts) and the backups are pruned to their policy; the
 // consumers list has every charter's worktree_dir, the backups and hq.db; and at 92%, and again at 97%, the
 // automation's owner gets a `now` message too, so a worker acts and not only an inbox item waits for him.
 // The automation is `disk-watch` in org.yaml; off, nothing is read and nothing is deleted.
@@ -20,9 +20,11 @@ import type { Hq } from './hq.ts';
 import { q } from './nodes.ts';
 import { pruneBackups } from './backup.ts';
 import { readCharter } from './workspace.ts';
+import { PRESSED_AT } from '../../../scripts/disk-clean.mjs';
 
 export const AUTOMATION = 'disk-watch';
-export const CLEAN_AT = 85;
+/** The script's own threshold (task 2741): one number for both, the same 80% the monitoring probe warns at. */
+export const CLEAN_AT = PRESSED_AT;
 export const ALERT_AT = 92;
 /** A second, separate alert the same day: 92% that kept growing. */
 export const CRITICAL_AT = 97;

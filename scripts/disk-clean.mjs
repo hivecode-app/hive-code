@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 // Disk cleaning for a machine that runs tasks (task 382). On 22/10 the disk of hq-host hit 100% (273MB left) because docker
 // had piled up 55GB of images and 43GB of build cache from smoke tests and task builds, and /tmp held another 7GB of
-// finished tasks. Run daily by deploy/agent-company-disk-clean.timer, and by hq (disk-watch.ts) when the disk passes 85%,
+// finished tasks. Run daily by deploy/agent-company-disk-clean.timer, and by hq (disk-watch.ts) when the disk passes PRESSED_AT (80%),
 // here and, over ssh, on the nodes.
 //
 //   node scripts/disk-clean.mjs [--dry-run] [--json] [--closed-tasks 3,7,12]
 //
 // It prunes docker build cache (6h) and unused images (24h), cuts to 0 a running container's log over 1GB, verifies the npm cache, trims the user journal to 300MB,
 // removes entries of the user's Go build cache unused for 24 hours and of the Dart analyzer's cache unused for 7 days,
-// and removes /tmp entries of tasks (a task id in the name, directories and files, never a symlink) that closed more than 24 hours ago (2 above 85%), plus audit-*
+// and removes /tmp entries of tasks (a task id in the name, directories and files, never a symlink) that closed more than 24 hours ago (2 from 80%), plus audit-*
 // directories nobody touched for 24 hours. It never touches docker volumes, and never a /tmp of a task that is open.
 //
 // Task 263: the docker steps used to report `freed: 0` while 28GB of cache and 23GB of images sat there. Measured on hq-host
@@ -68,8 +68,10 @@ export const DOCKER_BUILD_CACHE_AGE = '6h';
 export const DOCKER_IMAGE_AGE = '24h';
 export const JOURNAL_SIZE = '300M';
 export const TMP_AGE_MS = 24 * 3600_000;
-/** The disk this full (percent) → a closed task's /tmp goes 2 hours after close, not 24 (disk-watch.ts cleans from 85%). */
-export const PRESSED_AT = 85;
+/** The disk this full (percent) → a closed task's /tmp goes 2 hours after close, not 24. The one source of the threshold:
+ *  disk-watch.ts cleans from it too. Task 2741: it was 85% while the monitoring probe (`max_percent` in the charter) warns
+ *  at 80%, and on 29/11-01/12 the warning stood for two days at 81-84% with no cleaning. */
+export const PRESSED_AT = 80;
 export const TMP_AGE_PRESSED_MS = 2 * 3600_000;
 export const DOCKER_LOG_MAX = 1024 ** 3;
 export const GOCACHE_AGE_MS = 24 * 3600_000;

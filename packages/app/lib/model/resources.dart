@@ -132,11 +132,11 @@ class MachineRes {
     return f >= 1 ?  Reading(UiCopy.copy.veryBusy, warn: true) : f >= 0.5 ?  Reading(UiCopy.copy.busy) :  Reading(UiCopy.copy.quiet);
   }
 
-  /// Disk: hq cleans at 85% and writes to him at 92%.
+  /// Disk: hq cleans from 80% (PRESSED_AT in scripts/disk-clean.mjs, the monitoring probe's threshold too) and writes to him at 92%.
   Reading? get disk {
     final p = diskPct;
     if (p == null) return null;
-    return p >= 92 ?  Reading(UiCopy.copy.almostFull, warn: true) : p >= 85 ?  Reading(UiCopy.copy.fillingUp, warn: true) :  Reading(UiCopy.copy.normal);
+    return p >= 92 ?  Reading(UiCopy.copy.almostFull, warn: true) : p >= 80 ?  Reading(UiCopy.copy.fillingUp, warn: true) :  Reading(UiCopy.copy.normal);
   }
 
   /// Why there is no reading, in a sentence: hq's own Hebrew when it has one, else that the machine did not answer.

@@ -266,7 +266,7 @@ async function hqDb(stateDir, rows) {
   db.close();
 }
 
-test('clean: הדיסק מעל 85% → /tmp של משימה שנסגרה לפני 3 שעות נמחק; בלי לחץ נשאר יממה', async () => {
+test('clean: הדיסק מ-80% → /tmp של משימה שנסגרה לפני 3 שעות נמחק; בלי לחץ נשאר יממה', async () => {
   const now = Date.now();
   const make = () => {
     const tmp = mkdtemp(join(tmpdir(), 'dc-'));
@@ -286,7 +286,7 @@ test('clean: הדיסק מעל 85% → /tmp של משימה שנסגרה לפנ�
   assert.equal(existsSync(join(tmp, 'asaf-t1622')), false);
   assert.equal(existsSync(join(tmp, 't1700-apk.x')), false);
   assert.equal(existsSync(join(tmp, 't1701')), true, 'משימה פתוחה');
-  assert.match(r.steps.find((s) => s.name === '/tmp של משימות').note, /^2 פריטים של משימות שנסגרו לפני שעתיים \(הדיסק מעל 85%\)/);
+  assert.match(r.steps.find((s) => s.name === '/tmp של משימות').note, /^2 פריטים של משימות שנסגרו לפני שעתיים \(הדיסק מעל 80%\)/);
 });
 
 test('clean: /tmp של משימה סגורה שתהליך עוד עובד בו נשאר', { skip: !existsSync('/proc/self/fd') }, async () => {
