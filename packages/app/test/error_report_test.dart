@@ -246,6 +246,7 @@ void main() {
       await tester.pump(const Duration(seconds: 14));
       expect(find.text('נשלח לטיפול'), findsNothing);
       await tester.pump(const Duration(seconds: 2));
+      await tester.pump(); // the verdict waits for the frame after the 15 seconds
       expect(find.text('נשלח לטיפול'), findsOneWidget);
       await _settle(tester);
       expect(took.single['kind'], 'stuck');
@@ -265,6 +266,71 @@ void main() {
       await tester.pumpWidget(const MaterialApp(home: Text('מוכן')));
       await tester.pump(const Duration(seconds: 20));
       await _settle(tester);
+      expect(took, isEmpty);
+    });
+
+    testWidgets('only time on screen counts: a load that hangs in the background is not stuck (task 2861)', (tester) async {
+      final store = await pumpApp(tester, home: const SizedBox());
+      final took = <Map<String, dynamic>>[];
+      r.attach((b) async {
+        took.add(b);
+        return 200;
+      });
+      await tester.pumpWidget(CompanyApp(store: legacyStore(store), home: const Scaffold(body: Center(child: LoadingWatch(screen: 'קבצים', child: Text('מתעדכן'))))));
+      await tester.pump(const Duration(seconds: 10));
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump(const Duration(minutes: 5));
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump(const Duration(seconds: 14));
+      await _settle(tester);
+      expect(took, isEmpty);
+      await tester.pump(const Duration(seconds: 2));
+      await _settle(tester);
+      expect(took.single['kind'], 'stuck');
+    });
+
+    testWidgets('inactive is still on screen (split screen, a dialog over the app): the count goes on (task 2861)', (tester) async {
+      final store = await pumpApp(tester, home: const SizedBox());
+      final took = <Map<String, dynamic>>[];
+      r.attach((b) async {
+        took.add(b);
+        return 200;
+      });
+      await tester.pumpWidget(CompanyApp(store: legacyStore(store), home: const Scaffold(body: Center(child: LoadingWatch(screen: 'קבצים', child: Text('מתעדכן'))))));
+      await tester.pump(const Duration(seconds: 10));
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pump();
+      await _settle(tester);
+      expect(took.single['kind'], 'stuck');
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    });
+
+    testWidgets('a load that ends in the same moment as the watch is not stuck: the frame removes the watch first (task 2861)', (tester) async {
+      await pumpApp(tester, home: const SizedBox());
+      final took = <Map<String, dynamic>>[];
+      r.attach((b) async {
+        took.add(b);
+        return 200;
+      });
+      // Both timers due in the same moment, as when a busy event loop frees up: the load ended, the frame has not run yet.
+      final load = Future<void>.delayed(const Duration(seconds: 30));
+      await tester.pumpWidget(MaterialApp(
+        home: FutureBuilder<void>(
+          future: load,
+          builder: (_, snap) => snap.connectionState == ConnectionState.done
+              ? const Text('מוכן')
+              : const LoadingWatch(screen: 'קבצים', after: Duration(seconds: 30), child: Text('מתעדכן')),
+        ),
+      ));
+      await tester.pump(const Duration(seconds: 31));
+      await tester.pump();
+      await _settle(tester);
+      expect(find.text('מוכן'), findsOneWidget);
       expect(took, isEmpty);
     });
 
