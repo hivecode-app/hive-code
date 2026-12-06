@@ -1,11 +1,11 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { linkSync, mkdtempSync, mkdirSync, writeFileSync, utimesSync, existsSync, symlinkSync, readFileSync, rmSync, openSync, closeSync, chmodSync } from 'node:fs';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pickTmp, byName, heldUnder, parseBytes, clean, taskOf, rootCache } from './disk-clean.mjs';
+import { pickTmp, byName, heldUnder, parseBytes, clean, taskOf, taskIn, rootCache } from './disk-clean.mjs';
 
 const made = [];
 const mkdtemp = (prefix) => { const d = mkdtempSync(prefix); made.push(d); return d; };
@@ -455,4 +455,134 @@ test('Dart analyzer cache: entry ו-temp שלא קראו מהם 7 ימים נמ�
   const other = join(home, 'other'); mkdirSync(join(other, 'src'), { recursive: true });
   assert.match((await clean({ ...base, dartDir: other })).steps.find((s) => s.name === 'Dart analyzer cache').note, /לא נראה כמו cache של Dart/);
   assert.match((await clean({ ...base, dartDir: join(home, 'none') })).steps.find((s) => s.name === 'Dart analyzer cache').note, /^אין /);
+});
+
+test('taskIn: rv<N> הוא משימה; מספר אחרי כל משימה שנסגרה (PR) אינו משימה והולך לפי גיל (משימה 2921)', () => {
+  const closed = new Set([2890, 2897]);
+  assert.equal(taskIn('rv2897', closed), 2897);
+  assert.equal(taskIn('rv2890-diff.md', closed), 2890);
+  assert.equal(taskIn('rv5477', closed), null, 'סקירה של PR 5477, לא משימה');
+  assert.equal(taskIn('rv5477', new Set()), 5477, 'בלי רשימה כל מספר נחשב משימה');
+  assert.equal(taskIn('rv-eESG', closed), null);
+  assert.deepEqual(pickTmp([e('rv2897'), e('rv5477'), e('t2950')], closed), ['rv2897']);
+  assert.equal(byName('rv5477', 1001, closed), true);
+  assert.equal(byName('rv2897', 1001, closed), false);
+  assert.equal(byName('t2950', 1001, closed), false, 'משימה פתוחה קרובה נשארת של משימה');
+});
+
+/** A docker stand-in: answers info, ps (the containers in `state`, one id per line) and the two inspects, and logs every call. */
+function fakeDocker(containers) {
+  const dir = mkdtemp(join(tmpdir(), 'dcd-'));
+  writeFileSync(join(dir, 'state'), containers.map((c) => c.id).join('\n') + '\n');
+  for (const c of containers) {
+    writeFileSync(join(dir, `${c.id}.full`), `${c.id}\t/${c.name}\t${c.restart ?? 'no'}\t${c.mounts.map((m) => `bind=${m}\t`).join('')}\n`);
+    writeFileSync(join(dir, `${c.id}.mounts`), c.mounts.map((m) => `/${c.name}\t${m}\n`).join(''));
+  }
+  const bin = join(dir, 'docker');
+  writeFileSync(bin, `#!/bin/sh
+d=$(dirname "$0"); echo "$*" >> "$d/calls"
+case "$1" in
+  info) echo 29.8.2;;
+  ps) cat "$d/state";;
+  inspect) shift 2; f=$1; shift; for id; do grep -qx "$id" "$d/state" || continue; case "$f" in *RestartPolicy*) cat "$d/$id.full";; *LogPath*) ;; *) cat "$d/$id.mounts";; esac; done;;
+  rm) grep -vx "$3" "$d/state" > "$d/s2"; mv "$d/s2" "$d/state";;
+esac
+`, { mode: 0o755 });
+  return { bin, calls: () => (existsSync(join(dir, 'calls')) ? readFileSync(join(dir, 'calls'), 'utf8') : '') };
+}
+
+test('clean: קונטיינר שמשימה סגורה השאירה על ה-/tmp שלה מוסר, וה-/tmp אחריו; שירות, משימה פתוחה ומה שמחוץ ל-/tmp נשארים ונרשמים (משימה 2921)', { skip: !existsSync('/proc/self/fd') }, async () => {
+  const tmp = mkdtemp(join(tmpdir(), 'dc-'));
+  const home = mkdtemp(join(tmpdir(), 'dch-'));
+  const old = new Date(Date.now() - 3 * 86400_000);
+  for (const n of ['t2670', 't2671', 't2691', 't2672']) { mkdirSync(join(tmp, n)); writeFileSync(join(tmp, n, 'f'), 'x'); utimesSync(join(tmp, n, 'f'), old, old); utimesSync(join(tmp, n), old, old); }
+  const d = fakeDocker([
+    { id: 'c1', name: 't2670-lab', mounts: [join(tmp, 't2670')] },
+    { id: 'c2', name: 't2671-svc', restart: 'unless-stopped', mounts: [join(tmp, 't2671', 'f')] },
+    { id: 'c3', name: 't2691-lab', mounts: [join(tmp, 't2691'), join(tmp, 't2672')] },
+    { id: 'c4', name: 'mixed', mounts: [join(tmp, 't2672'), '/srv/data'] },
+    { id: 'c5', name: 'musing_heyrovsky', mounts: [join(tmp, 't2672', 'f')] },
+  ]);
+  const r = await clean({ tmp, home, stateDir: join(home, 's'), closedTasks: [2670, 2671, 2672], tmpOnly: true, dockerBin: d.bin, usedFn: () => 0 });
+  assert.match(d.calls(), /^rm -f c1$/m);
+  assert.doesNotMatch(d.calls(), /^rm -f c[2345]$/m);
+  assert.equal(existsSync(join(tmp, 't2670')), false, 'הקונטיינר הוסר, ה-/tmp אחריו');
+  for (const n of ['t2671', 't2672', 't2691']) assert.equal(existsSync(join(tmp, n)), true, n);
+  const c = r.steps.find((s) => s.name === 'קונטיינרים של משימות סגורות').note;
+  assert.match(c, /^הוסרו: t2670-lab · נשארו: /);
+  assert.match(c, /t2671-svc \(restart unless-stopped\)/);
+  assert.match(c, /t2691-lab \(מרכיב גם \/tmp שאינו של משימה סגורה\)/);
+  assert.match(c, /mixed \(מרכיב גם מחוץ ל-\/tmp\)/);
+  assert.match(c, /musing_heyrovsky \(אין בשם מספר של משימה סגורה\)/, 'קונטיינר בשם אקראי לא מוסר: אולי הוא של משימה פתוחה');
+  const t = r.steps.find((s) => s.name === '/tmp של משימות').note;
+  assert.match(t, /נשארו: .*t2671 \(קונטיינר t2671-svc\)/, 'מה שנשאר מוחזק נרשם עם מי מחזיק');
+  assert.match(t, /t2672 \(קונטיינר (t2691-lab|mixed|musing_heyrovsky)\)/);
+});
+
+test('clean: בלי sudo, מה שצריך root עובר דרך קונטיינר של docker שרואה רק את התיקייה (משימה 2921)', { skip: process.getuid() === 0 || !existsSync('/proc/self/fd') }, async () => {
+  const tmp = mkdtemp(join(tmpdir(), 'dc-'));
+  const home = mkdtemp(join(tmpdir(), 'dch-'));
+  const old = new Date(Date.now() - 3 * 86400_000);
+  mkdirSync(join(tmp, 't2221', 'ro'), { recursive: true }); writeFileSync(join(tmp, 't2221', 'ro', 'f'), 'x');
+  utimesSync(join(tmp, 't2221', 'ro', 'f'), old, old); utimesSync(join(tmp, 't2221', 'ro'), old, old);
+  chmodSync(join(tmp, 't2221', 'ro'), 0o500); utimesSync(join(tmp, 't2221'), old, old);
+  const d = fakeDocker([]);
+  // `docker run … <image> <cmd…>`: "root" here makes the tree writable, then runs the command on the host paths
+  writeFileSync(d.bin, readFileSync(d.bin, 'utf8').replace('case "$1" in', 'case "$1" in\n  run) while [ "$1" != debian:stable-slim ]; do shift; done; shift; for a; do last=$a; done; [ "$1" = rm ] && chmod -R u+rwx "$last"; exec "$@";;'));
+  const bin = mkdtemp(join(tmpdir(), 'dcs-'));
+  writeFileSync(join(bin, 'nosudo'), '#!/bin/sh\necho "sudo: a password is required" >&2\nexit 1\n', { mode: 0o755 });
+  try {
+    const r = await clean({ tmp, home, stateDir: join(home, 's'), closedTasks: [2221], tmpOnly: true, dockerBin: d.bin, usedFn: () => 0, sudoBin: join(bin, 'nosudo') });
+    assert.equal(existsSync(join(tmp, 't2221')), false);
+    assert.match(r.steps.find((s) => s.name === '/tmp של משימות').note, /^1 פריטים.*t2221$/);
+    const run = d.calls().split('\n').find((l) => l.startsWith('run '));
+    assert.equal(run, `run --rm --network none --user 0 --mount type=bind,src=${tmp},dst=${tmp},bind-recursive=disabled debian:stable-slim rm -rf --one-file-system -- ${join(tmp, 't2221')}`);
+  } finally { if (existsSync(join(tmp, 't2221', 'ro'))) chmodSync(join(tmp, 't2221', 'ro'), 0o700); }
+});
+
+test('clean: פריט של משתמש אחר ב-/tmp נמחק כ-root אחרי 3 ימים שקטים; חדש, עם fifo, מוסתר, שירות חי ומוחזק נשארים (משימה 2921)', { skip: !existsSync('/proc/self/fd') }, async () => {
+  const tmp = mkdtemp(join(tmpdir(), 'dc-'));
+  const home = mkdtemp(join(tmpdir(), 'dch-'));
+  const now = Date.now() + 4 * 86400_000; // ctime cannot be set back: three quiet days from a clock ahead
+  const dir = (n) => { mkdirSync(join(tmp, n)); writeFileSync(join(tmp, n, 'f'), 'x'.repeat(8192)); };
+  for (const n of ['go-build412905299', 'ladder_costJUKEJF', 'sockdir', '.hidden', 'systemd-private-x', 'mounted', 'fresh']) dir(n);
+  writeFileSync(join(tmp, 'push-wake-1.db'), 'x');
+  const future = new Date(now); utimesSync(join(tmp, 'fresh', 'f'), future, future); utimesSync(join(tmp, 'fresh'), new Date(now - 5 * 86400_000), new Date(now - 5 * 86400_000));
+  execFileSync('mkfifo', [join(tmp, 'sockdir', 'p')]); // a fifo (or a socket) inside: something live uses it, kept
+  const d = fakeDocker([{ id: 'c1', name: 'svc', restart: 'always', mounts: [join(tmp, 'mounted')] }]);
+  const bin = mkdtemp(join(tmpdir(), 'dcs-'));
+  writeFileSync(join(bin, 'sudo'), '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n', { mode: 0o755 });
+  // "we" are another uid, and so is "root": the test's own files are another user's
+  const as = { uid: 99999, rootUid: 99998, tmp, home, stateDir: join(home, 's'), closedTasks: [], tmpOnly: true, now, dockerBin: d.bin, usedFn: () => 0, sudoBin: join(bin, 'sudo') };
+  const dry = await clean({ ...as, dryRun: true });
+  assert.equal(existsSync(join(tmp, 'ladder_costJUKEJF')), true, 'dry-run');
+  assert.match(dry.steps.find((s) => s.name === '/tmp של משתמשים אחרים').note, /^3 פריטים/);
+  const r = await clean(as);
+  for (const gone of ['go-build412905299', 'ladder_costJUKEJF', 'push-wake-1.db']) assert.equal(existsSync(join(tmp, gone)), false, gone);
+  for (const kept of ['sockdir', '.hidden', 'systemd-private-x', 'mounted', 'fresh']) assert.equal(existsSync(join(tmp, kept)), true, kept);
+  const s = r.steps.find((x) => x.name === '/tmp של משתמשים אחרים');
+  assert.match(s.note, /^3 פריטים שלא השתנו 3 ימים: /);
+  assert.ok(s.freed >= 2 * 8192);
+});
+
+test('clean: בלי sudo ובלי docker, פריטים של משתמשים אחרים נרשמים כמה לא נבדקו (משימה 2921)', { skip: !existsSync('/proc/self/fd') }, async () => {
+  const tmp = mkdtemp(join(tmpdir(), 'dc-'));
+  const home = mkdtemp(join(tmpdir(), 'dch-'));
+  mkdirSync(join(tmp, 'ladder_costX'));
+  const bin = mkdtemp(join(tmpdir(), 'dcs-'));
+  writeFileSync(join(bin, 'nosudo'), '#!/bin/sh\necho "sudo: a password is required" >&2\nexit 1\n', { mode: 0o755 });
+  const r = await clean({ uid: 99999, rootUid: 99998, tmp, home, stateDir: join(home, 's'), closedTasks: [], tmpOnly: true, now: Date.now() + 4 * 86400_000, sudoBin: join(bin, 'nosudo') });
+  assert.equal(existsSync(join(tmp, 'ladder_costX')), true);
+  assert.match(r.steps.find((s) => s.name === '/tmp של משתמשים אחרים').note, /^0 פריטים.*נקטע, עד 1 מתוך 1 לא נבדקו: sudo: a password is required/);
+});
+
+test('clean: קריאת root שנקטעת באמצע אצווה נרשמת, גם כשהספיקה להדפיס (משימה 2921)', { skip: !existsSync('/proc/self/fd') }, async () => {
+  const tmp = mkdtemp(join(tmpdir(), 'dc-'));
+  const home = mkdtemp(join(tmpdir(), 'dch-'));
+  for (const n of ['a1', 'a2']) mkdirSync(join(tmp, n));
+  const bin = mkdtemp(join(tmpdir(), 'dcs-'));
+  // root that handles the first entry, then dies: "killed" by a timeout in the middle of the batch
+  writeFileSync(join(bin, 'sudo'), `#!/bin/sh\nfor a; do case "$a" in ${tmp}/*) echo "ok 4 $a"; exit 137;; esac; done\n`, { mode: 0o755 });
+  const r = await clean({ uid: 99999, rootUid: 99998, tmp, home, stateDir: join(home, 's'), closedTasks: [], tmpOnly: true, now: Date.now() + 4 * 86400_000, sudoBin: join(bin, 'sudo'), dryRun: true });
+  assert.match(r.steps.find((s) => s.name === '/tmp של משתמשים אחרים').note, /^1 פריטים.*נקטע, עד 2 מתוך 2 לא נבדקו/);
 });

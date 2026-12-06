@@ -58,10 +58,24 @@
 // of every worktree), content-addressed, and nothing trims it. An entry is a file in a two-hex directory, plus the
 // `<hash>.<kind>-temp-<pid>` files a killed analyzer leaves at the top; one nobody read or wrote for 7 days goes (atime:
 // relatime still moves it once a day on a read), and the analyzer computes again what is missing.
+//
+// Task 2921: on 06/12 ci-host hit 96%. /tmp/t2670 (8GB) had stayed 7 days after its task closed: a container the task started
+// as root (`t2670-lab`, `sleep infinity`, its /tmp mounted) ran on, so the entry was held, and a held entry was passed by
+// without a word. Another task mounted a file from it too. Now a running container whose bind mounts are all closed tasks'
+// /tmp entries, with no restart policy (a service someone meant to keep has one) and a closed task's number in its name, is removed
+// (`docker rm -f`; its volumes stay), and a closed task's entry that stays (held, or changed lately) is named with why.
+// ci-host has no `sudo -n` for ran, so root's files inside a task's entry stayed for weeks (t2221 since 18/11). What needs
+// root now goes through `sudo -n`, and where that asks for a password, through a throwaway container of docker: ran is
+// in the docker group on every node, which is root on the machine already, so a sudoers rule would add a step to install
+// and no real limit (a wildcard `rm -rf /tmp/*` matches `/tmp/../etc` too). The container sees only the path it works on,
+// without what is mounted under it. Review directories (rv2890) carry the task's number too; a number past every task hq
+// has (rv5477, a review of a PR) is not a task and goes by age. And the leftovers of other users directly in /tmp (the
+// runners' test files, Go's work dirs of killed builds: 67 of ci-user's and 26 of another's, some from October) go as root
+// when nothing in them changed for 3 days, nothing we can see holds them, and they hold no socket or fifo.
 import { execFile } from 'node:child_process';
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, statfsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const DOCKER_BUILD_CACHE_AGE = '6h';
@@ -76,6 +90,12 @@ export const TMP_AGE_PRESSED_MS = 2 * 3600_000;
 export const DOCKER_LOG_MAX = 1024 ** 3;
 export const GOCACHE_AGE_MS = 24 * 3600_000;
 export const DART_CACHE_AGE_MS = 7 * 24 * 3600_000;
+/** Another user's entry directly in /tmp goes after this long with nothing in it changed (task 2921). */
+export const OTHERS_AGE_MS = 3 * 24 * 3600_000;
+/** A number this far past the newest closed task is no task of hq's: a PR number (rv5477). */
+export const TASK_ID_MARGIN = 500;
+/** The image the root steps run in where `sudo -n` asks for a password: GNU find, du and rm, as on the host. */
+export const ROOT_IMAGE = 'debian:stable-slim';
 
 /**
  * `/tmp` names a task leaves behind, with its id anywhere in them: t121, task-121, rev49, asaf-t1622, t1517rev,
@@ -84,10 +104,21 @@ export const DART_CACHE_AGE_MS = 7 * 24 * 3600_000;
  * and f1-t1gnsT are random letters after a dash, not tasks 5, 9 and 1 (seen on ci-host, 09/11). Nor tsx-1000 or v2t3.
  * audit-* carries no number.
  */
-const NUMBERED = /(?:^|[-_])(?:t|task-|rev)(\d{2,})(?:[a-z]*(?:$|[-_.]))/;
+const NUMBERED = /(?:^|[-_])(?:t|task-|rev|rv)(\d{2,})(?:[a-z]*(?:$|[-_.]))/;
 const UNNUMBERED = /^audit-/;
 /** The task id in a /tmp name, or null. */
 export const taskOf = (name) => { const m = NUMBERED.exec(name); return m ? Number(m[1]) : null; };
+/**
+ * The task id in a /tmp name, given the closed tasks: null too when the number is past every task hq has (TASK_ID_MARGIN
+ * after the newest closed one), a PR's number (rv5477) and not a task's. Without a list every number counts as a task.
+ */
+export function taskIn(name, closed) {
+  const n = taskOf(name);
+  if (n === null || !closed?.size) return n;
+  let last = 0;
+  for (const c of closed) if (c > last) last = c;
+  return n > last + TASK_ID_MARGIN ? null : n;
+}
 /** Go's build caches, which a build in a container leaves in /tmp as root. Quiet and unheld, they go through `sudo -n`. */
 const ROOT_CACHE = /^go-build|gocache/;
 /** A root-owned Go cache directly in /tmp that is no task's (a task's goes with its task). */
@@ -101,7 +132,7 @@ export function pickTmp(entries, closed) {
   const out = [];
   for (const e of entries) {
     if (e.recent) continue;
-    const n = taskOf(e.name);
+    const n = taskIn(e.name, closed);
     if (n !== null) { if (closed.has(n)) out.push(e.name); continue; }
     if (UNNUMBERED.test(e.name)) out.push(e.name);
   }
@@ -118,8 +149,8 @@ export const cacheDirs = (uid) => [`claude-${uid}`, `tsx-${uid}`, 'node-compile-
  * May an entry directly in /tmp go by age at all (task 798), by its name. Task directories (t<N>, task-<N>, rev<N>, audit-*)
  * and the caches themselves are decided elsewhere; what a live service or the system keeps stays.
  */
-export function byName(name, uid) {
-  return !name.startsWith('.') && !LIVE.test(name) && !cacheDirs(uid).includes(name) && !NUMBERED.test(name) && !UNNUMBERED.test(name);
+export function byName(name, uid, closed) {
+  return !name.startsWith('.') && !LIVE.test(name) && !cacheDirs(uid).includes(name) && taskIn(name, closed) === null && !UNNUMBERED.test(name);
 }
 
 /**
@@ -155,15 +186,51 @@ async function dockerHeld(root, docker) {
   if (!ps.ok) return null;
   const ids = ps.out.split('\n').filter(Boolean);
   if (!ids.length) return [];
-  // a container that exited meanwhile fails inspect; the others still print
-  const r = await run(docker, ['inspect', '--format', '{{range .Mounts}}{{.Source}}\n{{end}}', ...ids], 30_000);
+  // a container that exited meanwhile fails inspect; the others still print. One line per mount: "<container>\t<source>".
+  const r = await run(docker, ['inspect', '--format', '{{$n := .Name}}{{range .Mounts}}{{$n}}\t{{.Source}}\n{{end}}', ...ids], 30_000);
   if (!r.ok && !r.out.trim()) return null;
-  const sources = r.out.split('\n').filter(Boolean);
-  if (sources.some((p) => p === root || p === '/' || root.startsWith(`${p}/`))) return null; // all of root, or above it
-  return sources.filter((p) => p.startsWith(`${root}/`));
+  const mounts = r.out.split('\n').filter(Boolean).map((l) => { const i = l.indexOf('\t'); return i < 0 ? { name: '', src: l } : { name: l.slice(0, i).replace(/^\//, ''), src: l.slice(i + 1) }; });
+  if (mounts.some(({ src: p }) => p === root || p === '/' || root.startsWith(`${p}/`))) return null; // all of root, or above it
+  return mounts.filter(({ src }) => src.startsWith(`${root}/`));
 }
 
-const isHeld = (path, held) => { for (const h of held) if (h === path || h.startsWith(`${path}/`)) return true; return false; };
+/** Who holds `path` or something inside it: the label `held` (path → who) has for it, or null. */
+const holderOf = (path, held) => { for (const [h, who] of held) if (h === path || h.startsWith(`${path}/`)) return who; return null; };
+const isHeld = (path, held) => holderOf(path, held) !== null;
+
+/**
+ * Running containers that hold only closed tasks' /tmp entries (task 2921): every bind mount is under `root` and of a
+ * closed task, the name carries a closed task's number (t2670-lab: a container started by hand or by another task may mount
+ * a file from there too), and there is no restart policy. { gone, kept } with names, or null when
+ * docker cannot say.
+ */
+async function closedContainers(root, docker, closed, dry) {
+  const ps = await run(docker, ['ps', '-q'], 30_000);
+  if (!ps.ok) return null;
+  const ids = ps.out.split('\n').filter(Boolean);
+  if (!ids.length) return { gone: [], kept: [] };
+  const r = await run(docker, ['inspect', '--format', '{{.ID}}\t{{.Name}}\t{{.HostConfig.RestartPolicy.Name}}\t{{range .Mounts}}{{.Type}}={{.Source}}\t{{end}}', ...ids], 30_000);
+  if (!r.ok && !r.out.trim()) return null;
+  const gone = [];
+  const kept = [];
+  for (const line of r.out.split('\n').filter(Boolean)) {
+    const [id, rawName, restart, ...mounts] = line.split('\t');
+    const name = (rawName ?? '').replace(/^\//, '');
+    const binds = mounts.filter(Boolean);
+    const ours = binds.map((m) => m.slice(m.indexOf('=') + 1)).filter((src) => src.startsWith(`${root}/`)).map((src) => src.slice(root.length + 1).split('/')[0]);
+    const tasks = ours.map((n) => taskIn(n, closed));
+    if (!ours.length || !tasks.some((n) => n !== null && closed.has(n))) continue; // nothing of a closed task: not this step's
+    const own = taskIn(name, closed);
+    const why = binds.length !== ours.length ? 'מרכיב גם מחוץ ל-/tmp'
+      : tasks.some((n) => n === null || !closed.has(n)) ? 'מרכיב גם /tmp שאינו של משימה סגורה'
+      : own === null || !closed.has(own) ? 'אין בשם מספר של משימה סגורה'
+      : restart && restart !== 'no' ? `restart ${restart}` : '';
+    if (why) { kept.push(`${name} (${why})`); continue; }
+    if (!dry) { const rm = await run(docker, ['rm', '-f', id], 60_000); if (!rm.ok) { kept.push(`${name} (${rm.err})`); continue; } }
+    gone.push(name);
+  }
+  return { gone, kept };
+}
 
 /**
  * Walks `path`: null (keep) if it or anything inside changed after `since` (mtime or ctime), sits on another filesystem
@@ -221,34 +288,48 @@ async function closedFromDb(stateDir, now, age) {
 }
 
 /**
- * Did anything in `path` (or the entry itself) change after `since`? Not ours: read as root through `sudo -n`.
+ * Did anything in `path` (or the entry itself) change after `since`? Not ours: read as root (asRoot).
  * Unreadable → changed (kept); `err` says why when even sudo could not read it, so the note can say what stayed.
  */
-async function changedSince(path, since, own, sudo) {
+async function changedSince(path, since, own, root) {
   const args = [path, '-xdev', '-newermt', `@${Math.floor(since / 1000)}`, '-print', '-quit'];
-  const r = own ? await run('find', args, 60_000) : await run(sudo, ['-n', 'find', ...args], 60_000);
+  const r = own ? await run('find', args, 60_000) : await asRoot(root, ['find', ...args], [path], 60_000);
   return { changed: !r.ok || r.out.trim() !== '', err: !own && !r.ok && !r.out.trim() ? (r.err || 'sudo נכשל') : '' };
 }
 
+/**
+ * Runs `args` as root (`root` = { sudo, docker }): through `sudo -n`, and where sudo itself refuses (a password, no sudo)
+ * and docker is there, in a throwaway container (ROOT_IMAGE) that sees each of `paths` at its own path, without what is
+ * mounted under it (task 2921).
+ */
+async function asRoot(root, args, paths, timeout) {
+  const r = await run(root.sudo, ['-n', ...args], timeout);
+  if (r.ok || !root.docker || !(r.missing || /^sudo:/.test(r.err))) return r;
+  if (paths.some((p) => p.includes(',') || !p.startsWith('/'))) return { ...r, err: `${r.err}; נתיב ש-docker לא מרכיב` };
+  const mounts = paths.flatMap((p) => ['--mount', `type=bind,src=${p},dst=${p},bind-recursive=disabled`]);
+  const d = await run(root.docker, ['run', '--rm', '--network', 'none', '--user', '0', ...mounts, ROOT_IMAGE, ...args], timeout);
+  return d.ok ? d : { ...d, err: `${r.err}; docker: ${d.err}` };
+}
+
 /** Task entries in /tmp (directories, and files: t1553-build.log), ours or root's (a container's cache, #527); another user's are theirs. */
-async function tmpEntries(dir, uid, rootUid, since, sudo) {
+async function tmpEntries(dir, uid, rootUid, since, root, closed) {
   const out = [];
   for (const name of readdirSync(dir)) {
-    if (taskOf(name) === null && !UNNUMBERED.test(name)) continue;
+    if (taskIn(name, closed) === null && !UNNUMBERED.test(name)) continue;
     const p = join(dir, name);
     let st;
     try { st = lstatSync(p); } catch { continue; }
     if ((st.uid !== uid && st.uid !== rootUid) || !(st.isDirectory() || st.isFile())) continue; // both false for a symlink
     const own = st.uid === uid;
-    const c = await changedSince(p, since, own, sudo);
+    const c = await changedSince(p, since, own, root);
     out.push({ name, path: p, own, recent: c.changed, unread: c.err });
   }
   return out;
 }
 
-async function duBytes(path, own = true, sudo = 'sudo') {
+async function duBytes(path, own = true, root = null) {
   const args = ['-sk', '--one-file-system', path];
-  const r = own ? await run('du', args, 120_000) : await run(sudo, ['-n', 'du', ...args], 120_000);
+  const r = own || !root ? await run('du', args, 120_000) : await asRoot(root, ['du', ...args], [path], 120_000);
   return Number(r.out.split('\t')[0]) * 1024 || 0;
 }
 
@@ -256,14 +337,42 @@ async function duBytes(path, own = true, sudo = 'sudo') {
  * Removes a tree: ours with rm, and what will not go that way (root's files inside, a container's cache) as root through
  * `sudo -n`. '' when it is gone, else why not.
  */
-async function removeTree(path, own, sudo) {
-  if (own) { try { rmSync(path, { recursive: true, force: true }); return ''; } catch (e) { if (!sudo) return `${e.code ?? e}, ולא ידוע מי מחזיק בו: בלי sudo`; } }
-  const r = await run(sudo, ['-n', 'rm', '-rf', '--one-file-system', '--', path], 10 * 60_000);
+async function removeTree(path, own, root) {
+  if (own) { try { rmSync(path, { recursive: true, force: true }); return ''; } catch (e) { if (!root) return `${e.code ?? e}, ולא ידוע מי מחזיק בו: בלי sudo`; } }
+  const r = await asRoot(root, ['rm', '-rf', '--one-file-system', '--', path], [dirname(path)], 10 * 60_000);
   return r.ok && !existsSync(path) ? '' : (r.err || 'לא נמחק');
 }
 
+/**
+ * Removes, as root, the entries directly in `tmp` of `paths` in which nothing changed since `since` (mtime or ctime) and
+ * that hold no socket or fifo (task 2921). One root call per batch: a container per entry would take hours for 14,000.
+ * { out: [{ path, ok, bytes }] } for those it judged quiet, and with { err, from } when a batch failed: from its first entry on, unknown.
+ */
+const OTHERS_SCRIPT = `s=$1; d=$2; shift 2
+for p; do
+  [ -e "$p" ] || continue
+  c=$(find "$p" -xdev \\( -newermt "@$s" -o -newerct "@$s" -o -type s -o -type p \\) -print -quit 2>&1)
+  [ -n "$c" ] && continue
+  k=$(du -sk --one-file-system "$p" | cut -f1)
+  if [ "$d" = 1 ]; then echo "ok $k $p"; continue; fi
+  if rm -rf --one-file-system -- "$p" 2>/dev/null && [ ! -e "$p" ]; then echo "ok $k $p"; else echo "fail $k $p"; fi
+done`;
+async function removeQuietAsRoot(root, tmp, paths, since, dry) {
+  const out = [];
+  for (let i = 0; i < paths.length; i += 1000) {
+    const r = await asRoot(root, ['sh', '-c', OTHERS_SCRIPT, 'sh', String(Math.floor(since / 1000)), dry ? '1' : '0', ...paths.slice(i, i + 1000)], [tmp], 10 * 60_000);
+    for (const line of r.out.split('\n')) {
+      const m = /^(ok|fail) (\d+) (.+)$/.exec(line);
+      if (m) out.push({ path: m[3], ok: m[1] === 'ok', bytes: Number(m[2]) * 1024 });
+    }
+    // a batch cut in the middle (a timeout, docker gone) printed only part: what it did not reach is named, not passed by
+    if (!r.ok) return { err: r.err || 'נכשל', out, from: i };
+  }
+  return { out };
+}
+
 /** Cuts to 0 the json-file log of every running container whose log passed DOCKER_LOG_MAX (task 943). */
-async function capLogs(docker, sudo) {
+async function capLogs(docker, root) {
   const name = 'docker logs';
   const ps = await run(docker, ['ps', '-q'], 30_000);
   if (!ps.ok) return { name, freed: 0, note: `docker ps נכשל: ${ps.err}` };
@@ -278,12 +387,12 @@ async function capLogs(docker, sudo) {
   for (const line of r.out.split('\n').filter(Boolean)) {
     const [cname, path] = line.split('\t');
     if (!path) continue; // a log driver other than json-file has no file here
-    const st = await run(sudo, ['-n', 'stat', '-c', '%s', path], 30_000);
+    const st = await asRoot(root, ['stat', '-c', '%s', path], [dirname(path)], 30_000);
     const out = st.out.trim();
     if (!st.ok || !/^\d+$/.test(out)) { unread.push(`${cname} (${st.err || 'אין גודל'})`); continue; }
     const size = Number(out);
     if (size <= DOCKER_LOG_MAX) continue;
-    const t = await run(sudo, ['-n', 'truncate', '-s', '0', path], 30_000);
+    const t = await asRoot(root, ['truncate', '-s', '0', path], [dirname(path)], 30_000);
     if (!t.ok) { uncut.push(`${cname} ${human(size)} (${t.err})`); continue; }
     freed += size;
     cut.push(`${cname} ${human(size)}`);
@@ -366,6 +475,13 @@ function trimDartCache(dir, since, uid, dry) {
   return { name, freed: dry ? 0 : freed, note: `${count} קבצים ב-${dir} שלא קראו מהם 7 ימים${dry ? ` (היו משחררים ${human(freed)})` : ''}${failed ? `, ${failed} לא נמחקו (${firstErr})` : ''}` };
 }
 
+/** uid → user name, from /etc/passwd; empty when it cannot be read. */
+function userNames() {
+  const out = new Map();
+  try { for (const l of readFileSync('/etc/passwd', 'utf8').split('\n')) { const f = l.split(':'); if (f[2]) out.set(Number(f[2]), f[0]); } } catch { /* numbers then */ }
+  return out;
+}
+
 const used = (path) => { const s = statfsSync(path); return (s.blocks - s.bfree) * s.bsize; };
 
 /** One run. Returns { steps: [{ name, freed, note }], freed, skipped } and logs it. `opts` is for tests. */
@@ -377,7 +493,8 @@ export async function clean(opts = {}) {
   const tmp = opts.tmp ?? '/tmp';
   const steps = [];
   const before = used(tmp);
-  const sudo = opts.sudoBin ?? 'sudo';
+  /** How to act as root (asRoot): `sudo -n`, and docker once it is known to answer. */
+  const root = { sudo: opts.sudoBin ?? 'sudo', docker: null };
   // Measured before anything is cleaned: a disk this full gets the short wait after close.
   const pressed = opts.pressed ?? (() => { const s = statfsSync(tmp); return (s.blocks - s.bavail) / s.blocks * 100 >= PRESSED_AT; })();
   const taskAge = pressed ? TMP_AGE_PRESSED_MS : TMP_AGE_MS;
@@ -388,6 +505,7 @@ export async function clean(opts = {}) {
   const hasDocker = info && !info.missing; // no docker on this machine at all: nothing to clean, not a failure
   if (hasDocker && !info.ok) steps.push({ name: 'docker', freed: 0, note: `הדמון לא נגיש, לא ניקיתי: ${info.err}` });
   else if (hasDocker) {
+    root.docker = docker;
     const usedFn = opts.usedFn ?? (() => used(existsSync(DOCKER_ROOT) ? DOCKER_ROOT : tmp));
     for (const [name, args] of [
       ['docker build cache', ['builder', 'prune', '-af', '--filter', `until=${DOCKER_BUILD_CACHE_AGE}`]],
@@ -400,7 +518,7 @@ export async function clean(opts = {}) {
       const actual = Math.max(0, b - usedFn());
       steps.push({ name, freed: actual, note: r.ok ? `docker דיווח ${reported === null ? 'כלום' : human(reported)}, הדיסק כולו (לא רק docker) השתנה ב-${human(actual)}` : `נכשל: ${r.err}` });
     }
-    steps.push(dry ? { name: 'docker logs', freed: 0, note: 'dry-run' } : await capLogs(docker, sudo));
+    steps.push(dry ? { name: 'docker logs', freed: 0, note: 'dry-run' } : await capLogs(docker, root));
   }
   if (!system) { /* no npm, no journal */ }
   else if (dry) steps.push({ name: 'npm cache', freed: 0, note: 'dry-run' });
@@ -418,27 +536,47 @@ export async function clean(opts = {}) {
   if (system || opts.dartDir) steps.push(trimDartCache(opts.dartDir ?? join(home, '.dartServer', '.analysis-driver'), now - DART_CACHE_AGE_MS, uid, dry));
   const rootUid = opts.rootUid ?? 0; // tests stand in for root with a uid of their own
   const proc = opts.proc ?? '/proc';
+  const closed = opts.closedTasks ? new Set(opts.closedTasks) : await closedFromDb(stateDir, now, taskAge);
+  const list = (a) => `${a.slice(0, 4).join(', ')}${a.length > 4 ? ` ועוד ${a.length - 4}` : ''}`;
+
+  // Containers a closed task left running on its /tmp (task 2921): first, so what they held is free for the steps below.
+  if (closed && hasDocker && info.ok) {
+    const c = await closedContainers(tmp, docker, closed, dry);
+    if (!c) steps.push({ name: 'קונטיינרים של משימות סגורות', freed: 0, note: 'docker לא ענה, לא נבדק' });
+    else if (c.gone.length || c.kept.length) {
+      steps.push({ name: 'קונטיינרים של משימות סגורות', freed: 0, note: [
+        c.gone.length ? `${dry ? 'היו מוסרים' : 'הוסרו'}: ${list(c.gone)}` : '',
+        c.kept.length ? `נשארו: ${list(c.kept)}` : '',
+      ].filter(Boolean).join(' · ') });
+    }
+  }
+
   let why = '';
+  /** path → who holds it: a process or a mount we can see, or a running container that mounts it. */
   const holders = async () => {
     const h = opts.proc === null ? null : heldUnder(tmp, proc);
     if (!h) { why = 'אין /proc של המכונה, לא ידוע מי מחזיק קבצים, מדלג'; return null; }
-    if (!hasDocker || !info.ok) return h;
+    const out = new Map([...h].map((p) => [p, 'תהליך או mount']));
+    if (!hasDocker || !info.ok) return out;
     const d = await dockerHeld(tmp, docker);
     if (!d) { why = 'לא ידוע מה קונטיינרים של docker מחזיקים ב-/tmp, מדלג'; return null; }
-    for (const p of d) h.add(p);
-    return h;
+    for (const m of d) out.set(m.src, `קונטיינר ${m.name}`);
+    return out;
   };
   let held = await holders();
 
-  const closed = opts.closedTasks ? new Set(opts.closedTasks) : await closedFromDb(stateDir, now, taskAge);
   if (!closed) steps.push({ name: '/tmp של משימות', freed: 0, note: 'לא ידוע אילו משימות פתוחות, מדלג' });
   else {
-    // A closed task's entry that something still holds (a process left running, a container's mount) stays. When who
-    // holds what is unknown, nothing goes as root: ours go as before (rm, never sudo), root's stay and are named.
-    const all = await tmpEntries(tmp, uid, rootUid, now - taskAge, sudo);
-    const closedOf = (e) => closed.has(taskOf(e.name));
+    // A closed task's entry that something still holds (a process left running, a container's mount) stays, and is named
+    // with who holds it. When who holds what is unknown, nothing goes as root: ours go as before (rm, never sudo), root's
+    // stay and are named.
+    const all = await tmpEntries(tmp, uid, rootUid, now - taskAge, root, closed);
+    const closedOf = (e) => closed.has(taskIn(e.name, closed));
     const failed = all.filter((e) => e.unread && closedOf(e)).map((e) => `${e.name} (${e.unread})`);
     if (!held) failed.push(...all.filter((e) => !e.own && !e.recent && closedOf(e)).map((e) => `${e.name} (של root, ${why})`));
+    const kept = held ? all.filter((e) => closedOf(e) && !e.unread && isHeld(e.path, held)).map((e) => `${e.name} (${holderOf(e.path, held)})`) : [];
+    const changed = all.filter((e) => closedOf(e) && !e.unread && e.recent && !(held && isHeld(e.path, held))).map((e) => e.name);
+    if (changed.length) kept.push(`${list(changed)} (השתנו אחרי הסגירה)`);
     const entries = all.filter((e) => (held ? !isHeld(e.path, held) : e.own));
     const doomed = pickTmp(entries, closed);
     const own = new Map(entries.map((e) => [e.name, e.own]));
@@ -446,16 +584,16 @@ export async function clean(opts = {}) {
     const removed = [];
     for (const name of doomed) {
       const p = join(tmp, name);
-      const size = await duBytes(p, own.get(name), sudo);
-      if (!dry) { const err = await removeTree(p, own.get(name), held ? sudo : null); if (err) { failed.push(`${name} (${err})`); continue; } }
+      const size = await duBytes(p, own.get(name), root);
+      if (!dry) { const err = await removeTree(p, own.get(name), held ? root : null); if (err) { failed.push(`${name} (${err})`); continue; } }
       freed += size;
       removed.push(name);
     }
-    steps.push({ name: '/tmp של משימות', freed: dry ? 0 : freed, note: `${removed.length} פריטים של משימות שנסגרו לפני ${pressed ? 'שעתיים (הדיסק מעל ' + PRESSED_AT + '%)' : 'יממה'}${dry ? ` (היו משחררים ${human(freed)})` : ''}: ${removed.slice(0, 8).join(' ')}${failed.length ? ` · לא נמחקו: ${failed.slice(0, 4).join(', ')}` : ''}` });
+    steps.push({ name: '/tmp של משימות', freed: dry ? 0 : freed, note: `${removed.length} פריטים של משימות שנסגרו לפני ${pressed ? 'שעתיים (הדיסק מעל ' + PRESSED_AT + '%)' : 'יממה'}${dry ? ` (היו משחררים ${human(freed)})` : ''}: ${removed.slice(0, 8).join(' ')}${failed.length ? ` · לא נמחקו: ${list(failed)}` : ''}${kept.length ? ` · נשארו: ${list(kept)}` : ''}` });
   }
 
   // Go's build caches a container left as root (#527): quiet for 24 hours and held by nothing we can see (a running
-  // container's mounts included), they go as root. Without sudo they stay, and the note says so.
+  // container's mounts included), they go as root. Without root they stay, and the note says so.
   const rootCaches = held ? readdirSync(tmp).filter((n) => rootCache(n) && (() => {
     try { const st = lstatSync(join(tmp, n)); return st.uid === rootUid && uid !== rootUid && st.isDirectory() && !isHeld(join(tmp, n), held); } catch { return false; }
   })()) : [];
@@ -465,15 +603,48 @@ export async function clean(opts = {}) {
     const failed = [];
     for (const n of rootCaches) {
       const p = join(tmp, n);
-      const c = await changedSince(p, now - TMP_AGE_MS, false, sudo);
+      const c = await changedSince(p, now - TMP_AGE_MS, false, root);
       if (c.err) { failed.push(`${n} (${c.err})`); continue; }
       if (c.changed) continue;
-      const size = await duBytes(p, false, sudo);
-      if (!dry) { const err = await removeTree(p, false, sudo); if (err) { failed.push(`${n} (${err})`); continue; } }
+      const size = await duBytes(p, false, root);
+      if (!dry) { const err = await removeTree(p, false, root); if (err) { failed.push(`${n} (${err})`); continue; } }
       freedR += size;
       removed.push(n);
     }
-    steps.push({ name: '/tmp מטמון של root', freed: dry ? 0 : freedR, note: `${removed.length} מטמונים של Go${dry ? ` (היו משחררים ${human(freedR)})` : ''}: ${removed.slice(0, 8).join(' ')}${failed.length ? ` · לא נמחקו: ${failed.slice(0, 4).join(', ')}` : ''}` });
+    steps.push({ name: '/tmp מטמון של root', freed: dry ? 0 : freedR, note: `${removed.length} מטמונים של Go${dry ? ` (היו משחררים ${human(freedR)})` : ''}: ${removed.slice(0, 8).join(' ')}${failed.length ? ` · לא נמחקו: ${list(failed)}` : ''}` });
+  }
+
+  // Other users' entries directly in /tmp (task 2921): the CI runners' test files and Go's work dirs of killed builds.
+  // Their processes are hidden from us in /proc, so the bar is 3 quiet days with no socket or fifo inside, and nothing we
+  // can see holding them (a mount, a running container's mount). Only when who holds what is known.
+  if (held && uid !== rootUid) {
+    const since = now - OTHERS_AGE_MS;
+    const owners = new Map();
+    const cand = [];
+    for (const n of readdirSync(tmp)) {
+      if (n.startsWith('.') || LIVE.test(n)) continue;
+      const p = join(tmp, n);
+      let st;
+      try { st = lstatSync(p); } catch { continue; }
+      if (st.uid === uid || st.uid === rootUid || !(st.isDirectory() || st.isFile()) || Math.max(st.mtimeMs, st.ctimeMs) > since || isHeld(p, held)) continue;
+      cand.push(p);
+      owners.set(p, st.uid);
+    }
+    if (cand.length) {
+      const r = await removeQuietAsRoot(root, tmp, cand, since, dry);
+      const names = userNames();
+      const by = new Map();
+      let freedO = 0;
+      let failedO = 0;
+      for (const x of r.out) {
+        if (!x.ok) { failedO++; continue; }
+        freedO += x.bytes;
+        const u = names.get(owners.get(x.path)) ?? String(owners.get(x.path));
+        by.set(u, (by.get(u) ?? 0) + x.bytes);
+      }
+      const who = [...by].sort((a, b) => b[1] - a[1]).map(([u, b]) => `${u} ${human(b)}`).join(', ');
+      steps.push({ name: '/tmp של משתמשים אחרים', freed: dry ? 0 : freedO, note: `${r.out.length - failedO} פריטים שלא השתנו 3 ימים${dry ? ` (היו משחררים ${human(freedO)})` : ''}${who ? `: ${who}` : ''}${failedO ? ` · ${failedO} לא נמחקו עד הסוף` : ''}${r.err ? ` · נקטע, עד ${cand.length - r.from} מתוך ${cand.length} לא נבדקו: ${r.err}` : ''}` });
+    }
   }
 
   if (!held) steps.push({ name: '/tmp ישן', freed: 0, note: why });
@@ -499,7 +670,7 @@ export async function clean(opts = {}) {
       }
       return out;
     };
-    const doomed = look(tmp, '', (n) => byName(n, uid));
+    const doomed = look(tmp, '', (n) => byName(n, uid, closed));
     for (const c of cacheDirs(uid)) {
       const st = (() => { try { return lstatSync(join(tmp, c)); } catch { return null; } })();
       if (!st?.isDirectory() || st.uid !== uid) continue;
