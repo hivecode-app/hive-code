@@ -1304,3 +1304,13 @@ test('a local probe module that fails to load: the unknown kind\'s reason carrie
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a local kind\'s parse may say why an entry is malformed: the unsupported probe carries it', async () => {
+  const { registerProbeKinds } = await import('../src/probes.ts');
+  registerProbeKinds([{ kind: 'reason_kind', parse: (r) => r.limit === 2 ? { fields: { limit: 2 } } : r.limit === 0 ? null : { reason: 'limit צריך להיות 2' },
+    run: async () => ({ ok: true, status: null, latencyMs: null, error: null }) }]);
+  const ps = parseCharterProbes('shop', '---\nmonitoring:\n  - {id: a, reason_kind: x, limit: 2}\n  - {id: b, reason_kind: x, limit: 3}\n  - {id: c, reason_kind: x, limit: 0}\n---\n');
+  assert.deepEqual(ps.map((p) => [p.id, p.kind, p.reason]), [['a', 'reason_kind', undefined],
+    ['b', 'unsupported', 'הרשומה של reason_kind לא תקינה: limit צריך להיות 2'], ['c', 'unsupported', 'הרשומה של reason_kind לא תקינה (יעד, סף או שדה)']]);
+  assert.equal((ps[0] as unknown as { limit: number }).limit, 2);
+});

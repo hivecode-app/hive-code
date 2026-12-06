@@ -105,8 +105,9 @@ export interface ProbeContext {
 export interface ProbeKind {
   /** The charter field that declares it (`<kind>: <target>`), and the probe's `kind`. */
   kind: string;
-  /** The fields this kind adds to the ProbeSpec, and its defaults for `every` and `timeout`. null: the entry is malformed (unsupported). */
-  parse(r: Record<string, unknown>, h: { identityFile: string | null }): { fields: Record<string, unknown>; everyMs?: number; timeoutMs?: number } | null;
+  /** The fields this kind adds to the ProbeSpec, and its defaults for `every` and `timeout`. null: the entry is malformed (unsupported);
+   *  `reason`: malformed, and what is wrong in it, in the owner's language (the unsupported probe's reason, told to the monitoring lead). */
+  parse(r: Record<string, unknown>, h: { identityFile: string | null }): { fields: Record<string, unknown>; everyMs?: number; timeoutMs?: number } | { reason: string } | null;
   /** Read once: only the outcome, never a change. No answer is `unknown`. */
   run(p: ProbeSpec, ctx: ProbeContext): Promise<ProbeOutcome>;
   /** Not run by the tick: its `tick` starts its own reads (a long one doesn't hold the other probes) and records them (ctx.record). */
@@ -300,7 +301,8 @@ export function parseCharterProbes(project: string, md: string): ProbeSpec[] {
     const fields = Object.keys(r).filter((k) => r[k] != null);
     const ownKind = fields.filter((k) => kinds.has(k));
     const clash = ownKind.length > 0 && fields.filter((k) => kinds.has(k) || BUILTIN_FIELDS.includes(k)).length > 1;
-    const own = ownKind.length === 1 && !clash ? kinds.get(ownKind[0]!)!.parse(r, { identityFile }) : null;
+    const parsed = ownKind.length === 1 && !clash ? kinds.get(ownKind[0]!)!.parse(r, { identityFile }) : null;
+    const own = parsed && 'fields' in parsed ? parsed : null;
     const builtin = typeof r.http === 'string' ? 'http' : disk ? 'disk' : latency ? 'latency' : kubelet ? 'kubelet' : cluster ? 'cluster' : alertmanager ? 'alertmanager' : null;
     const kind = badFailFor || badProd || clash ? 'unsupported' : ownKind.length ? (own ? ownKind[0]! : 'unsupported') : builtin ?? 'unsupported';
     const named = fields.filter((k) => kinds.has(k) || BUILTIN_FIELDS.includes(k));
@@ -310,6 +312,7 @@ export function parseCharterProbes(project: string, md: string): ProbeSpec[] {
       : clash ? `כמה סוגים ברשומה אחת: ${named.join(', ')}`
       : !queues ? 'queues: לכל תור צריך min_age (משך של שנייה לפחות) ו-why (הסיבה, כתובה)'
       : !side ? 'side_tables: לכל טבלה (schema.table) צריך סיבה כתובה'
+      : parsed && 'reason' in parsed ? `הרשומה של ${named[0]} לא תקינה: ${parsed.reason}`
       : named.length ? `הרשומה של ${named[0]} לא תקינה (יעד, סף או שדה)`
       : `אין ב-hq הזה סוג probe לאף שדה ברשומה (${fields.filter((k) => k !== 'id').join(', ') || 'ריקה'}): ${loadErrors.length
         ? `מודול מקומי לא נטען (${loadErrors.map((e) => `${e.file}: ${e.error}`).join('; ')})`
