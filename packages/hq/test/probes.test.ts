@@ -5,7 +5,11 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse } from 'yaml';
 import { HANG_MS, makeEnv, until } from './helpers.ts';
-import { ProbeRunner, loadProbes, parseCharterProbes, parseDuration, runHttpProbe, runDiskProbe, runLatencyProbe, parsePing, pingBreaches, sshWitness, sshPingWitness, jitterDigest, backfillLatencyRows, parsePingEvidence, runKubeletProbe, parseKubeletVersions } from '../src/probes.ts';
+import { ProbeRunner, loadProbes, parseCharterProbes, parseDuration, runHttpProbe, runDiskProbe, runLatencyProbe, parsePing, pingBreaches, sshWitness, sshPingWitness, jitterDigest, backfillLatencyRows, parsePingEvidence, runKubeletProbe, parseKubeletVersions, runRunnersProbe } from '../src/probes.ts';
+import { parseRunners, runnersCommand, runnersRound, durationText } from '../src/runners.ts';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, chmodSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 
 // The example company (fixtures/README.md): its charters declare probes the way a real company's do.
 const COMPANY = join(import.meta.dirname, '..', '..', '..', 'fixtures', 'company-home', 'company');
@@ -1182,6 +1186,144 @@ test('kubelet probe: one anomaly per node until it matches the master again, one
     assert.equal(open(), 1);
     await step();
     assert.match(msgs('system').at(-1)!.body, /a חזר לגרסה של המאסטר/);
+    assert.equal(open(), 0);
+    assert.equal(msgs('probe_anomaly').length, 2);
+  } finally { await env.cleanup(); }
+});
+
+const RUNNERS = '```yaml\nprobes:\n  - {id: ci9-runners, runners: root@203.0.113.9, machine: ci9, identity: ~/.ssh/ci9}\n  - {id: short, runners: root@203.0.113.9, max_inactive: 10m, every: 1m}\n  - {id: bad, runners: "-oProxyCommand=x"}\n  - {id: bad2, runners: root@203.0.113.9, max_inactive: soon}\n  - {id: bad3, runners: root@203.0.113.9, machine: ""}\n```\n';
+const H = 3_600_000;
+/** systemctl show output for runner units, by the machine's clock (seconds). */
+const runnersOut = (now: number, units: { id: string; state?: string; sub?: string; file?: string; exit?: number | null }[], boot = now - 30 * 86_400) =>
+  `@@runners ${now} ${boot}\n` + units.map((u) => [`Id=${u.id}`, `ActiveState=${u.state ?? 'active'}`, `SubState=${u.sub ?? (u.state && u.state !== 'active' ? 'dead' : 'running')}`,
+    `UnitFileState=${u.file ?? 'enabled'}`, `ActiveExitTimestamp=${u.exit == null ? '' : `@${u.exit}`}`].join('\n')).join('\n\n') + '\n';
+
+test('runners probe: parsing, an enabled unit down past max_inactive; disabled, under the threshold or active is fine; ssh error or garbage = unknown', async () => {
+  const [p, short, bad, bad2, bad3] = parseCharterProbes('company', RUNNERS);
+  assert.deepEqual([p, short, bad, bad2, bad3].map((x) => x!.kind), ['runners', 'runners', 'unsupported', 'unsupported', 'unsupported']);
+  assert.equal(p!.runners!.target, 'root@203.0.113.9');
+  assert.equal(p!.runners!.machine, 'ci9');
+  assert.match(p!.runners!.identityFile!, /\/\.ssh\/ci9$/);
+  assert.equal(p!.runners!.maxInactiveMs, H, 'an hour by default');
+  assert.equal(p!.everyMs, 5 * 60_000);
+  assert.equal(short!.runners!.machine, '203.0.113.9', 'no machine: the host');
+  assert.equal(short!.runners!.maxInactiveMs, 10 * 60_000);
+  assert.deepEqual([60_000, 40 * 60_000, H, 2 * H + 59 * 60_000, 32 * H].map(durationText), ['דקה', '40 דקות', 'שעה', 'שעתיים', '32 שעות']);
+  assert.equal(parseRunners('garbage'), null);
+  assert.deepEqual(parseRunners('@@runners 100 50\n')!.units, [], 'a machine without runners is an answer');
+  const calls: string[][] = [];
+  const mk = (out: string | Error) => async (args: string[]) => { calls.push(args); if (out instanceof Error) throw out; return out; };
+  const now = 1_796_700_000;
+  const ok = await runRunnersProbe(p!, mk(runnersOut(now, [
+    { id: 'gha-runner-ci9@a.service', exit: now - 600 },
+    { id: 'gha-runner-ci9-old.service', state: 'inactive', file: 'disabled', exit: now - 10 * 3600 },  // retired on purpose
+    { id: 'actions-runner-x.service', state: 'inactive', exit: now - 1800 },                          // down, under the hour
+    { id: 'actions.runner.o-r.n.service', state: 'activating', sub: 'auto-restart', exit: now - 20 },  // an ephemeral one between jobs
+  ])));
+  assert.equal(ok.ok, true, ok.error ?? '');
+  assert.equal(ok.runners!.units.length, 4);
+  assert.deepEqual(calls[0]!.slice(-4, -2), ['-i', p!.runners!.identityFile], 'the charter identity');
+  assert.equal(calls[0]!.at(-2), 'root@203.0.113.9');
+  assert.equal(calls[0]!.at(-1), runnersCommand());
+  const down = await runRunnersProbe(p!, mk(runnersOut(now, [
+    { id: 'gha-runner-ci9@a.service', state: 'inactive', exit: now - 32 * 3600 },
+    { id: 'gha-runner-ci9-quick@1.service', state: 'failed', sub: 'failed', exit: null },  // never active since boot: counted from the boot
+  ], now - 2 * 3600)));
+  assert.equal(down.ok, false);
+  assert.equal(down.unknown, undefined);
+  assert.match(down.error!, /2 יחידות ראנר ב-ci9 כבויות מעל הסף: gha-runner-ci9@a\.service \(inactive\/dead\), gha-runner-ci9-quick@1\.service \(failed\/failed\)/);
+  for (const o of [new Error('ssh exit 255'), '', 'Failed to connect to bus']) assert.equal((await runRunnersProbe(p!, mk(o))).unknown, true, String(o));
+});
+
+test('runners probe: the remote command fails when systemctl does (unknown), and no match is an empty answer, not a failure', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'runners-'));
+  /** A fake systemctl: `units` and `files` are what list-units and list-unit-files print and their exit codes; show prints a block per unit. */
+  const run = (units: [string, number], files: [string, number]) => {
+    writeFileSync(join(dir, 'systemctl'), `#!/bin/bash
+case "$1" in
+  list-units) printf '%b' ${JSON.stringify(units[0])}; exit ${units[1]};;
+  list-unit-files) printf '%b' ${JSON.stringify(files[0])}; exit ${files[1]};;
+  show) shift; for a in "$@"; do case "$a" in -*|Id,*|--) ;; *) printf 'Id=%s\\nActiveState=active\\nSubState=running\\nUnitFileState=enabled\\nActiveExitTimestamp=\\n\\n' "$a";; esac; done;;
+esac
+`);
+    chmodSync(join(dir, 'systemctl'), 0o755);
+    try { return { code: 0, out: execFileSync('bash', ['-c', runnersCommand()], { env: { ...process.env, PATH: `${dir}:${process.env.PATH}` }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }) }; }
+    catch (e) { return { code: (e as { status: number }).status, out: String((e as { stdout: string }).stdout) }; }
+  };
+  const ok = run(['gha-runner-x@a.service loaded active running r\nactions.runner.o.n.service loaded active running r\n', 0],
+    ['gha-runner-x@.service indirect enabled\nactions-runner-y.service enabled enabled\nactions.runner.o.n.service enabled enabled\n', 0]);
+  assert.equal(ok.code, 0);
+  assert.deepEqual(parseRunners(ok.out)!.units.map((u) => u.unit), ['actions-runner-y.service', 'actions.runner.o.n.service', 'gha-runner-x@a.service'], 'instances and enabled units once each, not the template');
+  const none = run(['', 0], ['', 1]);
+  assert.equal(none.code, 0, 'list-unit-files exits 1 when nothing matches: a machine without runners');
+  assert.deepEqual(parseRunners(none.out)!.units, []);
+  assert.notEqual(run(['', 1], ['', 1]).code, 0, 'list-units failed (no bus): not an empty list');
+  assert.notEqual(run(['gha-runner-x@a.service loaded active running r\n', 0], ['Failed to list unit files', 1]).code, 0);
+});
+
+test('runners probe: a unit that was back and is down again between two readings closes its stretch and is timed anew', () => {
+  const spec = { target: 'root@h', identityFile: null, machine: 'ci9', maxInactiveMs: H };
+  const u = (since: number) => ({ now: since + 2 * H, boot: 0, units: [{ unit: 'gha-runner-ci9@a.service', active: 'inactive', sub: 'dead', enabled: true, since }] });
+  const t = Date.parse('2026-12-06T19:39:00Z');
+  const fresh = runnersRound('c/r', spec, { 'gha-runner-ci9@a.service': t }, { ...u(t + 3 * H), now: t + 3 * H + 600_000 }, 1);
+  assert.deepEqual(fresh.state, {}, 'down again 10 minutes: not open yet');
+  assert.match(fresh.messages[0]!.body, /gha-runner-ci9@a\.service: חזרה להיות active ונכבתה שוב \(כבויה מ-06\/12 21:39/);
+  const crossed = runnersRound('c/r', spec, { 'gha-runner-ci9@a.service': t }, u(t + 3 * H), 1);
+  assert.deepEqual(crossed.state, { 'gha-runner-ci9@a.service': t + 3 * H });
+  assert.deepEqual(crossed.messages.map((m) => m.anomaly), [true, false]);
+  assert.equal(runnersRound('c/r', spec, crossed.state, u(t + 3 * H), 2).messages.length, 0);
+  const reboot = runnersRound('c/r', spec, { 'gha-runner-ci9@a.service': t }, { now: t + 5 * H, boot: t + 4 * H, units: [{ unit: 'gha-runner-ci9@a.service', active: 'inactive', sub: 'dead', enabled: true, since: null }] }, 3);
+  assert.deepEqual([reboot.state, reboot.messages.length], [{ 'gha-runner-ci9@a.service': t }, 0], 'down through a reboot: still the same stretch, no note');
+});
+
+test('runners probe: one message per unit with the machine and since when, held until it is active again; a note then; unknown changes nothing', async () => {
+  const env = await makeEnv({ projects: { company: RUNNERS.replace(/\n  - \{id: (short|bad\d?),.*\}/g, '') } });
+  try {
+    const { hq, clock } = env;
+    const t0 = Math.floor(Date.parse('2026-12-06T19:39:00Z') / 1000);
+    const A = 'gha-runner-ci9@a.service', Q1 = 'gha-runner-ci9-quick@1.service', Q2 = 'gha-runner-ci9-quick@2.service';
+    const seq: Array<(now: number) => string | Error> = [
+      (n) => runnersOut(n, [{ id: A, state: 'inactive', exit: t0 }, { id: Q1, state: 'inactive', exit: t0 }, { id: Q2, exit: t0 - 60 }]),  // 30 minutes: under the hour
+      (n) => runnersOut(n, [{ id: A, state: 'inactive', exit: t0 }, { id: Q1, state: 'inactive', exit: t0 }, { id: Q2, exit: t0 - 60 }]),  // 65 minutes: both, one message
+      (n) => runnersOut(n, [{ id: A, state: 'inactive', exit: t0 }, { id: Q1, state: 'inactive', exit: t0 }, { id: Q2, exit: t0 - 60 }]),  // same: nothing
+      () => new Error('ssh exit 255'),
+      (n) => runnersOut(n, [{ id: A, state: 'inactive', exit: t0 }, { id: Q1, exit: n - 10 }, { id: Q2, state: 'inactive', exit: n - 2 * 3600 }]),  // Q1 back, Q2 down 2h
+      (n) => runnersOut(n, [{ id: A, state: 'inactive', file: 'disabled', exit: t0 }, { id: Q1, exit: n - 10 }, { id: Q2, exit: n - 10 }]),
+    ];
+    const start = (t0 + 30 * 60) * 1000;
+    clock.t = start;
+    const minutes = [0, 35, 40, 45, 50, 55];
+    let i = 0;
+    hq.probes.run = (p) => { const f = seq[i]!; const now = Math.floor(clock.now() / 1000); return runRunnersProbe(p, async () => { const o = f(now); if (o instanceof Error) throw o; return o; }); };
+    const msgs = (kind: string) => (hq.store.db.prepare(`SELECT body, urgency FROM messages WHERE to_identity = 'rotem' AND kind = ? ORDER BY created_at, rowid`).all(kind) as { body: string; urgency: string }[]);
+    const open = () => (hq.store.db.prepare(`SELECT anomaly_open n FROM probe_state WHERE probe_id = 'company/ci9-runners'`).get() as { n: number }).n;
+    const step = async () => { clock.t = start + minutes[i]! * 60_000; await hq.probes.tick(); i++; };
+    await step();
+    assert.equal(msgs('probe_anomaly').length, 0, 'down 30 minutes: not yet');
+    assert.equal(open(), 0);
+    await step();
+    assert.equal(msgs('probe_anomaly').length, 1, 'units down together share one message');
+    const body = msgs('probe_anomaly')[0]!.body;
+    assert.match(body, /2 יחידות ראנר של GitHub Actions ב-ci9 כבויות יותר משעה/);
+    assert.match(body, /היחידות enabled, ולכן הן אמורות לרוץ/);
+    assert.match(body, /- gha-runner-ci9@a\.service \(inactive\/dead\) ב-ci9, כבויה מ-06\/12 21:39 שעון ישראל \(19:39Z\), כבר שעה/);
+    assert.match(body, /gha-runner-ci9-quick@1\.service/);
+    assert.doesNotMatch(body, /quick@2/);
+    assert.match(body, /בלי הפעלה אוטומטית/);
+    assert.equal(msgs('probe_anomaly')[0]!.urgency, 'normal');
+    assert.equal(open(), 1);
+    await step(); await step();
+    assert.equal(msgs('probe_anomaly').length, 1, 'no flood: the same units and an unknown send nothing');
+    assert.equal(msgs('system').length, 0);
+    await step();
+    assert.equal(msgs('probe_anomaly').length, 2, 'a unit that crossed later gets its own message');
+    assert.match(msgs('probe_anomaly')[1]!.body, /^יחידת ראנר של GitHub Actions ב-ci9 כבויה יותר משעה:\n- gha-runner-ci9-quick@2\.service .*כבר שעתיים/);
+    assert.match(msgs('system').at(-1)!.body, /- gha-runner-ci9-quick@1\.service: חזרה להיות active \(כבויה מ-06\/12 21:39/);
+    assert.equal(open(), 1);
+    await step();
+    const last = msgs('system').at(-1)!.body;
+    assert.match(last, /gha-runner-ci9@a\.service: כבר לא enabled, ויצאה מהמעקב/);
+    assert.match(last, /gha-runner-ci9-quick@2\.service: חזרה להיות active/);
     assert.equal(open(), 0);
     assert.equal(msgs('probe_anomaly').length, 2);
   } finally { await env.cleanup(); }

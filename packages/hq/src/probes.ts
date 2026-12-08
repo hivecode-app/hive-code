@@ -29,6 +29,8 @@
 // No PSI or load threshold decides it: a loaded measurer must not hide a real outage, so only the second point does.
 // `prod: false` (http only, 03/11): its anomaly arrives at `later`, low urgency, and its failure is no impact for jitter,
 // a shared event or a root signal.
+// `runners` reads the GitHub Actions runner units of a machine over ssh (runners.ts): one message per enabled unit that is not active for
+// longer than `max_inactive`, held until it is active again (task 2983).
 // `alertmanager` reads the cluster's own critical alerts over ssh (alertmanager.ts): one message per fingerprint, held until it is gone.
 // `cluster` reads the layer under the services of a whole k3s cluster over one ssh (root-signals.ts): its findings and messages are its own.
 // Other kinds come from outside the engine (ProbeKind, registered by probe-kit.ts from the company's local directory): a probe of
@@ -50,13 +52,14 @@ import type { Inbox } from './inbox.ts';
 import { RootWatch, isSshTarget, type ClusterSpec, type QueueRule } from './root-signals.ts';
 import { amRound, isNamespace, readAlertmanager, NS_TIMEOUT_S, RESOLVE_AFTER_MS, type AlertmanagerSpec, type AmReading, type AmState, type LabelSelector } from './alertmanager.ts';
 import { createHash } from 'node:crypto';
+import { RUNNER_MAX_INACTIVE_MS, parseRunners, runnersCommand, runnersRound, downUnits, type RunnersReading, type RunnersSpec, type RunnersState } from './runners.ts';
 
 export interface ProbeSpec {
   key: string;              // <project>/<id>
   project: string;
   id: string;
   /** A kind of the engine, one registered (ProbeKind), or 'unsupported' (then `reason` says why). */
-  kind: 'http' | 'disk' | 'latency' | 'kubelet' | 'cluster' | 'alertmanager' | 'unsupported' | (string & {});
+  kind: 'http' | 'disk' | 'latency' | 'kubelet' | 'runners' | 'cluster' | 'alertmanager' | 'unsupported' | (string & {});
   reason?: string;
   /** Unsupported because no field of it is a kind this hq has (a company's kind whose module isn't loaded): told to the lead. */
   unknownKind?: true;
@@ -64,6 +67,7 @@ export interface ProbeSpec {
   disk?: { target: string; host: string | null; path: string; identityFile: string | null; maxPercent: number };  // host null = local
   latency?: { host: string; maxAvgMs: number; maxMdevMs: number; maxLossPercent: number };
   kubelet?: { target: string; identityFile: string | null };  // ssh target of a machine with kubectl for the cluster (its master)
+  runners?: RunnersSpec;     // the machine whose GitHub Actions runner units are read, over ssh
   alertmanager?: AlertmanagerSpec;  // the cluster's Alertmanager in each namespace listed, read over ssh to its master
   cluster?: ClusterSpec;     // root signals (root-signals.ts): the k3s master to read the cluster from, over ssh
   prod?: false;              // `prod: false` in the charter (http only): not production. Its anomaly arrives at `later`, low urgency, and its failure is no impact of jitter or a shared event
@@ -135,7 +139,7 @@ export interface ProbeKind {
 
 const kinds = new Map<string, ProbeKind>();
 /** The kinds the engine has itself, by their charter field. */
-const BUILTIN_FIELDS = ['http', 'disk', 'latency', 'kubelet', 'cluster', 'alertmanager'];
+const BUILTIN_FIELDS = ['http', 'disk', 'latency', 'kubelet', 'runners', 'cluster', 'alertmanager'];
 
 /** Registers kinds (a kind of the same name replaces the one before). One of the engine's own names is refused. */
 export function registerProbeKinds(ks: ProbeKind[]): void {
@@ -261,6 +265,11 @@ export function parseCharterProbes(project: string, md: string): ProbeSpec[] {
     // `root@host`: never something ssh could read as an option.
     const kubelet = typeof r.kubelet === 'string' && /^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9.:-]*$/.test(r.kubelet.trim())
       ? { target: r.kubelet.trim(), identityFile } : undefined;
+    // `runners: root@host`, the same ssh target as kubelet; `machine` names it in the message (default: the host); `max_inactive` a duration.
+    const maxInactiveMs = r.max_inactive == null ? RUNNER_MAX_INACTIVE_MS : parseDuration(r.max_inactive, NaN);
+    const rt = typeof r.runners === 'string' && /^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9.:-]*$/.test(r.runners.trim()) ? r.runners.trim() : null;
+    const runners: RunnersSpec | undefined = rt && maxInactiveMs > 0 && (r.machine == null || (typeof r.machine === 'string' && r.machine.trim() !== ''))
+      ? { target: rt, identityFile, machine: typeof r.machine === 'string' ? r.machine.trim() : rt.replace(/^.*@/, ''), maxInactiveMs } : undefined;
     // `queues: {schema.table: {min_age: 2d, why: …}}`: a queue's own age threshold (root-signals.ts QueueRule). A duration and a
     // written reason, every one: otherwise the probe is unsupported, not a queue silently left on the median.
     const queues = r.queues == null ? {} : clusterQueues(r.queues);
@@ -305,7 +314,7 @@ export function parseCharterProbes(project: string, md: string): ProbeSpec[] {
     const clash = ownKind.length > 0 && fields.filter((k) => kinds.has(k) || BUILTIN_FIELDS.includes(k)).length > 1;
     const parsed = ownKind.length === 1 && !clash ? kinds.get(ownKind[0]!)!.parse(r, { identityFile }) : null;
     const own = parsed && 'fields' in parsed ? parsed : null;
-    const builtin = typeof r.http === 'string' ? 'http' : disk ? 'disk' : latency ? 'latency' : kubelet ? 'kubelet' : cluster ? 'cluster' : alertmanager ? 'alertmanager' : null;
+    const builtin = typeof r.http === 'string' ? 'http' : disk ? 'disk' : latency ? 'latency' : kubelet ? 'kubelet' : runners ? 'runners' : cluster ? 'cluster' : alertmanager ? 'alertmanager' : null;
     const kind = badFailFor || badProd || clash ? 'unsupported' : ownKind.length ? (own ? ownKind[0]! : 'unsupported') : builtin ?? 'unsupported';
     const named = fields.filter((k) => kinds.has(k) || BUILTIN_FIELDS.includes(k));
     const reason = kind !== 'unsupported' ? undefined
@@ -322,15 +331,15 @@ export function parseCharterProbes(project: string, md: string): ProbeSpec[] {
     out.push({
       key: `${project}/${id}`, project, id, kind, ...(reason ? { reason } : {}), ...(kind === 'unsupported' && !named.length ? { unknownKind: true as const } : {}),
       url: typeof r.http === 'string' ? r.http : undefined,
-      disk, latency, kubelet, cluster, alertmanager,
+      disk, latency, kubelet, runners, cluster, alertmanager,
       ...(own && kind !== 'unsupported' ? own.fields : {}),
       // Observe-only: a probe may only read. Anything but GET/HEAD in a charter is ignored.
       method: typeof r.method === 'string' && r.method.toUpperCase() === 'HEAD' ? 'HEAD' : 'GET',
       expect: (Array.isArray(exp) ? exp : [exp]).map(Number),
       maxLatencyMs: r.max_latency_ms != null ? Number(r.max_latency_ms) : (r.max_latency != null ? parseDuration(r.max_latency, 0) : null),
-      everyMs: parseDuration(r.every, own?.everyMs ?? (cluster ? 300_000 : 60_000)),
+      everyMs: parseDuration(r.every, own?.everyMs ?? (cluster || runners ? 300_000 : 60_000)),
       // 20 pings at 0.2s with -W 2 end within ~6s; the default leaves room so a dead host ends in ping's summary, not a kill.
-      timeoutMs: parseDuration(r.timeout, own?.timeoutMs ?? (cluster ? 180_000 : latency ? 20_000 : alertmanager ? Math.max(60_000, (alertmanager.namespaces.length * NS_TIMEOUT_S + 20) * 1000) : kubelet ? 30_000 : 10_000)),
+      timeoutMs: parseDuration(r.timeout, own?.timeoutMs ?? (cluster ? 180_000 : latency ? 20_000 : alertmanager ? Math.max(60_000, (alertmanager.namespaces.length * NS_TIMEOUT_S + 20) * 1000) : kubelet || runners ? 30_000 : 10_000)),
       failAfter: Number(r.fail_after ?? 3),
       failForMs: badFailFor ? null : failForMs,
       ...(r.prod === false && !badProd ? { prod: false as const } : {}),
@@ -350,7 +359,7 @@ export function loadProbes(companyDir: string): ProbeSpec[] {
 /** `unknown`: no answer came back. Not a failure (ok is meaningless then); the runner doesn't count it.
  *  `noAnswer` (http): a DNS that didn't answer (EAI_AGAIN). A failure for fail_after as always, but it doesn't move fail_for's clock.
  *  A timeout is not noAnswer: it starts and crosses fail_for like a status. A registered kind adds its own reading fields (ProbeKind.readings). */
-export interface ProbeOutcome { ok: boolean; status: number | null; latencyMs: number | null; error: string | null; unknown?: boolean; noAnswer?: boolean; alerts?: AmReading; percent?: number; ping?: PingStats; versions?: KubeletVersions }
+export interface ProbeOutcome { ok: boolean; status: number | null; latencyMs: number | null; error: string | null; unknown?: boolean; noAnswer?: boolean; alerts?: AmReading; percent?: number; ping?: PingStats; versions?: KubeletVersions; runners?: RunnersReading }
 
 /** The apiserver's version and each node's kubelet version, as `kubectl` reported them ('' = the node has none yet, still registering). */
 export interface KubeletVersions { master: string; nodes: Record<string, string> }
@@ -457,6 +466,23 @@ export async function runKubeletProbe(p: ProbeSpec, run: SshRun = runSsh): Promi
   const off = Object.entries(v.nodes).filter(([, ver]) => ver && ver !== v.master);
   return { ok: !off.length, versions: v, status: null, latencyMs: lat(),
     error: off.length ? `${off.length} נודים בגרסת kubelet שונה מהמאסטר (${v.master}): ${off.map(([n, ver]) => `${n} ${ver}`).join(', ')}` : null };
+}
+
+/** Read-only: the runner units of the machine named in the charter (runners.ts). ok when none is enabled and down past max_inactive. */
+export async function runRunnersProbe(p: ProbeSpec, run: SshRun = runSsh): Promise<ProbeOutcome> {
+  const s = p.runners!;
+  const t0 = performance.now();
+  const lat = () => Math.round(performance.now() - t0);
+  let out: string;
+  try {
+    out = await run(['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10',
+      ...(s.identityFile ? ['-i', s.identityFile] : []), s.target, runnersCommand()], undefined, p.timeoutMs);
+  } catch (e) { return { ok: false, unknown: true, status: null, latencyMs: lat(), error: (e as Error).message }; }
+  const r = parseRunners(out);
+  if (!r) return { ok: false, unknown: true, status: null, latencyMs: lat(), error: `פלט systemctl לא מובן: ${out.trim().slice(0, 80) || '(ריק)'}` };
+  const over = downUnits(r).filter((d) => r.now - d.since >= s.maxInactiveMs);
+  return { ok: !over.length, runners: r, status: null, latencyMs: lat(),
+    error: over.length ? `${over.length} יחידות ראנר ב-${s.machine} כבויות מעל הסף: ${over.map((d) => `${d.unit} (${d.state})`).join(', ')}` : null };
 }
 
 /** Read-only: this probe's alerts of each namespace's Alertmanager. Unknown only when no namespace answered; one that didn't
@@ -745,7 +771,7 @@ interface FailFor { since: number; answered: number; gap: boolean; last: number;
 export class ProbeRunner {
   probes: ProbeSpec[] = [];
   run: (p: ProbeSpec) => Promise<ProbeOutcome> = (p) => p.kind === 'disk' ? runDiskProbe(p) : p.kind === 'latency' ? runLatencyProbe(p)
-    : p.kind === 'kubelet' ? runKubeletProbe(p) : p.kind === 'alertmanager' ? runAlertmanagerProbe(p)
+    : p.kind === 'kubelet' ? runKubeletProbe(p) : p.kind === 'runners' ? runRunnersProbe(p) : p.kind === 'alertmanager' ? runAlertmanagerProbe(p)
     : kinds.has(p.kind) ? kinds.get(p.kind)!.run(p, this.ctx) : runHttpProbe(p);
   /** Second vantage point, asked before an anomaly wakes the monitoring lead. null = none configured. */
   witness: Witness | null;
@@ -1188,11 +1214,12 @@ export class ProbeRunner {
       .run({ k: p.key, project: p.project, fails, now: retry ? (prev?.last_run_at ?? now) : now, ok_at: o.ok ? now : null, status: o.status, lat: o.latencyMs, err: o.error });
     // The verdict, not the readings (alerts, pods, versions…): their rounds below take them from `o`, and nobody reads them
     // back from the log. One kind's result was 216KB a minute: probe.result was 1.8GB of the 2.9GB hq.db (task 1547).
-    const { alerts: _a, versions: _v, ...verdict } = o as ProbeOutcome & Record<string, unknown>;
+    const { alerts: _a, versions: _v, runners: _r, ...verdict } = o as ProbeOutcome & Record<string, unknown>;
     const k = kinds.get(p.kind);
     for (const f of k?.readings ?? []) delete verdict[f];
     this.store.emit('probe.result', this.cfg.monitoringLeadId, { probe: p.key, ...verdict, error: verdict.error?.slice(0, 2000) ?? null });
     if (p.kind === 'kubelet') { if (o.versions) this.kubeletSkew(p, o.versions, now); return undefined; }
+    if (p.kind === 'runners') { if (o.runners) this.runnersDown(p, o.runners, now); return undefined; }
     if (p.kind === 'alertmanager') { if (o.alerts) this.alertmanagerRound(p, o.alerts, now); return undefined; }
     k?.round?.(p, o, this.ctx, now);
     if (k?.ownMessages) return undefined;
@@ -1253,6 +1280,22 @@ export class ProbeRunner {
     }
     this.store.setMeta(key, JSON.stringify(off));
     this.store.db.prepare('UPDATE probe_state SET anomaly_open = ? WHERE probe_id = ?').run(Object.keys(off).length ? 1 : 0, p.key);
+  }
+
+  /** Runner units down past max_inactive against what was told (runners.ts): one message per unit, held until it is active again.
+   *  Not fail_after: the threshold is the unit's own time down. The state is in meta, so a restart doesn't tell it again. */
+  private runnersDown(p: ProbeSpec, r: RunnersReading, now: number): void {
+    const key = `probes.runners.${p.key}`;
+    let prev: RunnersState = {};
+    try { prev = (JSON.parse(this.store.getMeta(key) || '{}') ?? {}) as RunnersState; } catch { /* unreadable: none open */ }
+    const { state, messages } = runnersRound(p.key, p.runners!, prev, r, now);
+    const lead = this.cfg.monitoringLeadId;
+    for (const m of messages) {
+      this.mailbox.tell({ msg_id: m.id, from: 'hq', to: lead, kind: m.anomaly ? 'probe_anomaly' : 'system', priority: 'next', body: m.body });
+      this.store.emit(m.event, lead, { probe: p.key, units: m.anomaly ? Object.keys(state).filter((u) => !(u in prev)) : Object.keys(prev).filter((u) => !(u in state)) });
+    }
+    this.store.setMeta(key, JSON.stringify(state));
+    this.store.db.prepare('UPDATE probe_state SET anomaly_open = ? WHERE probe_id = ?').run(Object.keys(state).length ? 1 : 0, p.key);
   }
 
   /** The cluster's critical alerts against what was told (alertmanager.ts). Not fail_after: Alertmanager's rules already have their `for:`.
@@ -1373,7 +1416,7 @@ export class ProbeRunner {
   summary() {
     return this.probes.map((p) => ({ key: p.key, kind: p.kind, url: p.url ?? null, ...(p.disk ? { disk: p.disk.target } : {}), ...(p.latency ? { latency: p.latency.host } : {}),
       ...(p.reason ? { reason: p.reason } : {}),
-      ...(p.kubelet ? { kubelet: p.kubelet.target } : {}), ...(p.cluster ? { cluster: p.cluster.ssh } : {}),
+      ...(p.kubelet ? { kubelet: p.kubelet.target } : {}), ...(p.runners ? { runners: p.runners.target, machine: p.runners.machine, max_inactive_ms: p.runners.maxInactiveMs } : {}), ...(p.cluster ? { cluster: p.cluster.ssh } : {}),
       ...(kinds.get(p.kind)?.summary?.(p, this.ctx) ?? {}),
       ...(p.alertmanager ? { alertmanager: p.alertmanager.target, namespaces: p.alertmanager.namespaces, non_prod: p.alertmanager.nonProd ?? [], resolve_after_ms: p.alertmanager.resolveAfterMs ?? RESOLVE_AFTER_MS,
         ...(p.alertmanager.match ? { match: p.alertmanager.match } : {}), ...(p.alertmanager.exclude ? { exclude: p.alertmanager.exclude } : {}),
