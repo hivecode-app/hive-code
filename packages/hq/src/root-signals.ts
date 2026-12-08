@@ -44,7 +44,17 @@ const ageText = (s: number): string => s >= 2 * 86_400 ? `${round1(s / 86_400)} 
 /** `root@host` or `host`: never something ssh could read as an option. */
 export const isSshTarget = (s: string): boolean => /^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9.:-]*$/.test(s);
 
-/** The collector. Everything in it only reads; `-dev` namespaces are skipped (not production). Sections start with `@@ <name>`. */
+/** Who psql connects as, in $U: ops_ro where it is there with pg_monitor and the socket lets it in, postgres elsewhere. */
+const PG_USER = String.raw`U=postgres
+if [ "$(psql -XAtq -U postgres -d postgres -c "select exists(select 1 from pg_roles where rolname = 'ops_ro' and pg_has_role(oid, 'pg_monitor', 'member'))" 2>/dev/null)" = t ]; then
+  psql -XAtq -U ops_ro -d postgres -c 'select 1' >/dev/null 2>&1 && U=ops_ro
+fi`;
+const PG_OPTIONS = '-c default_transaction_read_only=on -c statement_timeout=5000 -c lock_timeout=1000 -c max_parallel_workers_per_gather=0';
+
+/** The collector. Everything in it only reads; `-dev` namespaces are skipped (not production). Sections start with `@@ <name>`.
+ *  pg_stat_statements is one view for the whole cluster: it is read once a round, from `postgres`, without its text
+ *  (`pg_stat_statements(false)`), the top 100 of every database. Reading the text reads the whole query file (27MB on lumo-db,
+ *  08/12: 1.7s a round on tinode alone), so it is read only for a statement whose mean jumped (stmtTextScript). */
 export const CLUSTER_SCRIPT = String.raw`set +e
 K=kubectl; command -v kubectl >/dev/null 2>&1 || K="k3s kubectl"
 out() { printf '\n@@ %s\n%s\n' "$1" "$2"; }
@@ -74,22 +84,25 @@ wait
 for f in "$T"/*; do [ -f "$f" ] && out "node $(basename "$f")" "$(cat "$f")"; done
 rm -rf "$T"
 PG=$(cat <<'PGEOF'
-U=postgres
-if [ "$(psql -XAtq -U postgres -d postgres -c "select exists(select 1 from pg_roles where rolname = 'ops_ro' and pg_has_role(oid, 'pg_monitor', 'member'))" 2>/dev/null)" = t ]; then
-  psql -XAtq -U ops_ro -d postgres -c 'select 1' >/dev/null 2>&1 && U=ops_ro
-fi
+${PG_USER}
+PGOPTIONS='${PG_OPTIONS}' psql -XAtq -v ON_ERROR_STOP=1 -F "$(printf '\t')" -U "$U" -d postgres 2>/dev/null <<'SQL'
+select exists(select 1 from pg_extension where extname = 'pg_stat_statements') as has_pss \gset
+\if :has_pss
+select 'stmt', d.datname, s.queryid, s.calls, round(s.total_exec_time)::bigint from (select dbid, queryid, calls, total_exec_time,
+    row_number() over (partition by dbid order by total_exec_time desc) n from pg_stat_statements(false) where calls > 0) s
+  join pg_database d on d.oid = s.dbid where s.n <= 100 order by d.datname, s.n;
+select 'stmtdone';
+\else
+select 'nopss';
+\endif
+SQL
 for db in $(psql -XAtq -U "$U" -d postgres -c "select datname from pg_database where not datistemplate and datallowconn and datname <> 'postgres'"); do
 printf '@@@ %s\n' "$db"
-PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=5000 -c lock_timeout=1000 -c max_parallel_workers_per_gather=0' psql -XAtq -F "$(printf '\t')" -U "$U" -d "$db" 2>/dev/null <<'SQL'
+PGOPTIONS='${PG_OPTIONS}' psql -XAtq -F "$(printf '\t')" -U "$U" -d "$db" 2>/dev/null <<'SQL'
 select 'act', md5(left(regexp_replace(query, '\s+', ' ', 'g'), 200)), extract(epoch from now() - query_start)::int, left(regexp_replace(query, '\s+', ' ', 'g'), 200)
   from pg_stat_activity where datname = current_database() and backend_type = 'client backend' and state = 'active' and pid <> pg_backend_pid() and now() - query_start > interval '5 seconds';
 select 'maint', schemaname || '.' || relname, coalesce(extract(epoch from greatest(last_autoanalyze, last_analyze))::bigint, 0), coalesce(extract(epoch from greatest(last_autovacuum, last_vacuum))::bigint, 0)
   from pg_stat_user_tables where greatest(last_autoanalyze, last_analyze, last_autovacuum, last_vacuum) > now() - interval '2 hours';
-select exists(select 1 from pg_extension where extname = 'pg_stat_statements') as has_pss \gset
-\if :has_pss
-select 'stmt', queryid, calls, round(total_exec_time)::bigint, left(regexp_replace(query, '\s+', ' ', 'g'), 200) from pg_stat_statements
-  where dbid = (select oid from pg_database where datname = current_database()) and calls > 0 order by total_exec_time desc limit 100;
-\endif
 select distinct on (n.nspname, t.relname, pg_get_expr(x.indpred, x.indrelid))
   format('select %L, %L, count(*), coalesce(extract(epoch from now() - min(c)), 0)::bigint from (select %I as c from %I.%I where %s limit 100001) q',
     'queue', n.nspname || '.' || t.relname || ' (' || done.attname || ' IS NULL)', col.attname, n.nspname, t.relname, pg_get_expr(x.indpred, x.indrelid))
@@ -114,13 +127,39 @@ $K get clusters.postgresql.cnpg.io -A -o jsonpath='{range .items[*]}{.metadata.n
 done
 `;
 
+/** The text of the statements a round found jumping, in one CNPG cluster (`ns/name`): `text\t<db>\t<queryid>\t<query>` lines,
+ *  then `textdone` (without it the read failed). One read of the query file, only in a round that has such a statement. null when a name could not be passed safely. */
+export function stmtTextScript(cluster: string, want: { db: string; id: string }[]): string | null {
+  const [ns, name, ...rest] = cluster.split('/');
+  const k8s = (x: string | undefined) => !!x && /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/.test(x);
+  if (rest.length || !k8s(ns) || !k8s(name) || !want.length || want.some((w) => !/^-?\d+$/.test(w.id))) return null;
+  const lit = (x: string) => `'${x.replace(/'/g, "''")}'`;
+  const pairs = want.map((w) => `(${lit(w.db)}, ${w.id}::bigint)`).join(', ');
+  return String.raw`set +e
+K=kubectl; command -v kubectl >/dev/null 2>&1 || K="k3s kubectl"
+P=$($K -n ${ns} get clusters.postgresql.cnpg.io ${name} -o jsonpath='{.status.currentPrimary}' 2>/dev/null)
+[ -n "$P" ] || exit 3
+PG=$(cat <<'PGEOF'
+${PG_USER}
+PGOPTIONS='${PG_OPTIONS}' psql -XAtq -v ON_ERROR_STOP=1 -F "$(printf '\t')" -U "$U" -d postgres 2>/dev/null <<'SQL'
+select distinct on (d.datname, s.queryid) 'text', d.datname, s.queryid, left(regexp_replace(s.query, '\s+', ' ', 'g'), 200)
+  from pg_stat_statements s join pg_database d on d.oid = s.dbid where (d.datname, s.queryid) in (${pairs});
+select 'textdone';
+SQL
+PGEOF
+)
+$K -n ${ns} exec "$P" -c postgres --request-timeout=60s -- bash -c "$PG"
+`;
+}
+
 // ---------- the snapshot ----------
 
 /** `ready`: the node's Ready condition (null = not in the output, as from a collector before it read it). `controlPlane`: labeled
  *  `node-role.kubernetes.io/control-plane` or `master`. */
 export interface NodeSample { name: string; kubelet: string; ip: string; ready?: boolean | null; controlPlane?: boolean; requests: number | null; cpu: number[] | null; benchS: number | null }
 export interface ContainerRow { ns: string; pod: string; node: string; owner: string; startedAt: number | null; container: string; restarts: number; waiting: string; lastReason: string; lastFinishedAt: number | null; memLimit: string }
-export interface PgDb { cluster: string; db: string; active: { hash: string; secs: number; query: string }[]; maint: { table: string; analyzeAt: number; vacuumAt: number }[]; stmts: { id: string; calls: number; totalMs: number; query: string }[] | null; queues: { name: string; depth: number; ageS: number }[] }
+export interface PgDb { cluster: string; db: string; active: { hash: string; secs: number; query: string }[]; maint: { table: string; analyzeAt: number; vacuumAt: number }[]; /** `query`: '' until read (RootWatch reads it only for a statement that jumped). */
+  stmts: { id: string; calls: number; totalMs: number; query: string }[] | null; queues: { name: string; depth: number; ageS: number }[] }
 /** `unknown`: keys of findings this snapshot could not see (a command that failed), or prefixes when they end in `/`. They are neither seen nor missing:
  *  a round in which `kubectl exec` to the primary timed out must not close the slow query that made it time out. */
 export interface Snapshot { ts: number; apiserver: string | null; nodes: NodeSample[]; containers: ContainerRow[]; apiTotal: number | null; pg: PgDb[]; unknown: string[] }
@@ -169,13 +208,23 @@ export function parseSnapshot(text: string, fallbackTs: number): Snapshot | null
     const c = name.slice(3);
     if (!body.includes('@@@ ')) { unknown.push(`pg-slow/${c}/`, `pg-stmt/${c}/`, `queue/${c}/`, `queue-depth/${c}/`); continue; }
     const dbs = body.split(/^@@@ (.+)$/m);
+    // pg_stat_statements, read once for the cluster before the databases: `stmt\t<db>\t<queryid>\t<calls>\t<total ms>`, no text.
+    // `stmtdone` after the rows, `nopss` without the extension; neither: the read failed, and pg-stmt is unknown in the whole cluster.
+    const stmts = new Map<string, NonNullable<PgDb['stmts']>>();
+    const head = (dbs[0] ?? '').split('\n');
+    if (!head.includes('stmtdone') && !head.includes('nopss')) unknown.push(`pg-stmt/${c}/`);
+    for (const l of head) {
+      const f = l.split('\t');
+      if (f[0] !== 'stmt' || f.length < 5) continue;
+      if (!stmts.has(f[1]!)) stmts.set(f[1]!, []);
+      stmts.get(f[1]!)!.push({ id: f[2]!, calls: Number(f[3]) || 0, totalMs: Number(f[4]) || 0, query: '' });
+    }
     for (let i = 1; i < dbs.length; i += 2) {
-      const d: PgDb = { cluster: name.slice(3), db: dbs[i]!.trim(), active: [], maint: [], stmts: null, queues: [] };
+      const d: PgDb = { cluster: name.slice(3), db: dbs[i]!.trim(), active: [], maint: [], stmts: stmts.get(dbs[i]!.trim()) ?? null, queues: [] };
       for (const l of (dbs[i + 1] ?? '').split('\n')) {
         const f = l.split('\t');
         if (f[0] === 'act' && f.length >= 4) d.active.push({ hash: f[1]!, secs: Number(f[2]) || 0, query: f.slice(3).join('\t') });
         else if (f[0] === 'maint' && f.length >= 4) d.maint.push({ table: f[1]!, analyzeAt: Number(f[2]) * 1000, vacuumAt: Number(f[3]) * 1000 });
-        else if (f[0] === 'stmt' && f.length >= 5) (d.stmts ??= []).push({ id: f[1]!, calls: Number(f[2]) || 0, totalMs: Number(f[3]) || 0, query: f.slice(4).join('\t') });
         else if (f[0] === 'queue' && f.length >= 4) d.queues.push({ name: f[1]!, depth: Number(f[2]) || 0, ageS: Number(f[3]) || 0 });
       }
       pg.push(d);
@@ -266,8 +315,9 @@ export const CLEAR_ROUNDS = 2;
 /** Rounds in a row with no answer from a cluster before רותם hears its signals are blind (15 minutes at `every: 5m`). */
 export const UNKNOWN_ROUNDS = 3;
 
-/** `alone`: reaches the owner after ROOT_ALONE_MS without a symptom. `side`: a query on the charter's `side_tables` only, for רותם only. */
-export interface Finding { key: string; signal: Signal; subject: string; text: string; alone?: boolean; side?: boolean }
+/** `alone`: reaches the owner after ROOT_ALONE_MS without a symptom. `side`: a query on the charter's `side_tables` only, for רותם only.
+ *  `textless`: a statement whose text was not read, so nobody knows if it is off the service path: for רותם only until it is. */
+export interface Finding { key: string; signal: Signal; subject: string; text: string; alone?: boolean; side?: boolean; textless?: boolean }
 export interface Sample { key: string; value: number }
 
 /** What the past says, from root_samples. `to` is exclusive: the round being evaluated is not in it yet. */
@@ -296,6 +346,22 @@ export const queryTables = (q: string): string[] => {
 /** The collector cuts a query at this many characters (CLUSTER_SCRIPT). */
 const QUERY_CUT = 200;
 const ignored = (ignore: string[], ns: string, pod: string): boolean => ignore.some((i) => i === ns || i === `${ns}/${workload(pod)}`);
+
+/** pg_stat_statements in one database this round: the mean of every statement called PG_STMT_MIN_CALLS times since the round
+ *  before, and whether it `jumped` (PG_STMT_FACTOR × its 24h median, at least PG_STMT_MIN_MS). evaluate() reports the jumps;
+ *  RootWatch reads the text of just those before it does. */
+export function stmtRound(p: PgDb | undefined, d: PgDb, h: History, now: number): { s: NonNullable<PgDb['stmts']>[number]; mean: number; calls: number; b: { median: number; n: number }; jumped: boolean }[] {
+  if (!d.stmts || !p?.stmts) return [];
+  const at = `${d.cluster}/${d.db}`;
+  const old = new Map(p.stmts.map((s) => [s.id, s]));
+  return d.stmts.flatMap((s) => {
+    const o = old.get(s.id);
+    if (!o || s.calls - o.calls < PG_STMT_MIN_CALLS || s.totalMs < o.totalMs) return [];
+    const mean = (s.totalMs - o.totalMs) / (s.calls - o.calls);
+    const b = h.stats(`stmt:${at}/${s.id}`, now - DAY, now);
+    return [{ s, mean, calls: s.calls - o.calls, b, jumped: b.n >= BASELINE_MIN / 2 && mean >= PG_STMT_MIN_MS && mean > PG_STMT_FACTOR * b.median }];
+  });
+}
 
 /** One round: what is wrong now, and the samples that future rounds compare to. Pure: the history in, findings out. */
 /** `open`: the findings open now. A loop that is open stays a loop when its restarts pass CHRONIC_RESTARTS: only what was
@@ -427,22 +493,17 @@ export function evaluate(prev: Snapshot | null, cur: Snapshot, h: History, ignor
         text: [`שאילתה ב-${at} רצה ${a.secs} שניות (הסף ${PG_SLOW_S}): ${a.query.slice(0, 160)}${a.query.length > 160 ? '…' : ''}`,
           m.length ? `ממש לפני: ${m.join('; ')}. כנראה התוכנית של השאילתה התחלפה.` : 'לא היה analyze או vacuum על הטבלאות שלה בחצי השעה שלפני.', ...(off ? [off] : [])].join('\n') });
     }
-    const p = prevDb.get(at);
-    if (d.stmts && p?.stmts) {
-      const old = new Map(p.stmts.map((s) => [s.id, s]));
-      for (const s of d.stmts) {
-        const o = old.get(s.id);
-        if (!o || s.calls - o.calls < PG_STMT_MIN_CALLS || s.totalMs < o.totalMs) continue;
-        const mean = (s.totalMs - o.totalMs) / (s.calls - o.calls);
-        const b = h.stats(`stmt:${at}/${s.id}`, dayAgo, now);
-        samples.push({ key: `stmt:${at}/${s.id}`, value: mean });
-        if (b.n < BASELINE_MIN / 2 || mean < PG_STMT_MIN_MS || mean <= PG_STMT_FACTOR * b.median) continue;
-        const m = before(queryTables(s.query));
-        const off = offPath(s.query);
-        findings.push({ key: `pg-stmt/${at}/${s.id}`, signal: 'pg-stmt', subject: at, ...(off ? { side: true } : {}),
-          text: [`הזמן הממוצע של שאילתה ב-${at} קפץ ל-${Math.round(mean)}ms מול ${round1(b.median)}ms ביום האחרון (${s.calls - o.calls} קריאות בסבב): ${s.query.slice(0, 160)}`,
-            m.length ? `ממש לפני: ${m.join('; ')}. כנראה התוכנית של השאילתה התחלפה.` : 'לא היה analyze או vacuum על הטבלאות שלה בחצי השעה שלפני.', ...(off ? [off] : [])].join('\n') });
-      }
+    for (const j of stmtRound(prevDb.get(at), d, h, now)) {
+      samples.push({ key: `stmt:${at}/${j.s.id}`, value: j.mean });
+      if (!j.jumped) continue;
+      const { s, mean, b, calls } = j;
+      // The text was not read (the second read failed): the finding stands, by its id, with no table to look up.
+      const q = s.query || `(הטקסט לא נקרא, queryid ${s.id})`;
+      const m = s.query ? before(queryTables(s.query)) : [];
+      const off = s.query ? offPath(s.query) : null;
+      findings.push({ key: `pg-stmt/${at}/${s.id}`, signal: 'pg-stmt', subject: at, ...(off ? { side: true } : {}), ...(s.query ? {} : { textless: true }),
+        text: [`הזמן הממוצע של שאילתה ב-${at} קפץ ל-${Math.round(mean)}ms מול ${round1(b.median)}ms ביום האחרון (${calls} קריאות בסבב): ${q.slice(0, 160)}`,
+          m.length ? `ממש לפני: ${m.join('; ')}. כנראה התוכנית של השאילתה התחלפה.` : s.query ? 'לא היה analyze או vacuum על הטבלאות שלה בחצי השעה שלפני.' : 'בלי הטקסט אין טבלאות לבדוק בהן analyze או vacuum.', ...(off ? [off] : [])].join('\n') });
     }
     for (const q of d.queues) {
       const key = `queue-age:${at}/${q.name}`;
@@ -476,8 +537,9 @@ export function evaluate(prev: Snapshot | null, cur: Snapshot, h: History, ignor
 
 // ---------- the watch ----------
 
-export const collectCluster = (c: ClusterSpec, timeoutMs: number, run: SshRun = runSsh): Promise<string> =>
-  run(['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10', ...(c.identityFile ? ['-i', c.identityFile] : []), c.ssh, 'bash -s'], CLUSTER_SCRIPT, timeoutMs);
+const sshScript = (c: ClusterSpec, script: string, timeoutMs: number, run: SshRun = runSsh): Promise<string> =>
+  run(['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10', ...(c.identityFile ? ['-i', c.identityFile] : []), c.ssh, 'bash -s'], script, timeoutMs);
+export const collectCluster = (c: ClusterSpec, timeoutMs: number, run: SshRun = runSsh): Promise<string> => sshScript(c, CLUSTER_SCRIPT, timeoutMs, run);
 
 interface FindingRow { cluster: string; key: string; signal: Signal; subject: string; text: string; first_seen: number; last_seen: number; rounds: number; misses: number; alone: number; lead_at: number | null; owner_at: number | null }
 
@@ -493,6 +555,10 @@ export class RootWatch {
   /** The last snapshot of each cluster, for the deltas (counters, restarts). In memory: after a restart the first round has no deltas. */
   private last = new Map<string, Snapshot>();
   collect: (c: ClusterSpec, timeoutMs: number) => Promise<string> = (c, t) => collectCluster(c, t);
+  /** The second read of a round: the text of the statements that jumped, in one CNPG cluster (stmtTextScript). */
+  collectText: (c: ClusterSpec, script: string, timeoutMs: number) => Promise<string> = (c, script, t) => sshScript(c, script, t);
+  /** Statement texts already read, by `<probe cluster>\t<ns/name>/<db>/<queryid>`: a jump that lasts reads its text once. */
+  private texts = new Map<string, string>();
   failingService: FailingService = () => [];
 
   constructor(store: Store, mailbox: Mailbox, inbox: Inbox | null, lead: string) {
@@ -532,8 +598,49 @@ export class RootWatch {
     if (streak >= UNKNOWN_ROUNDS) this.mailbox.tell({ msg_id: `roots-${cluster}-sees-${this.store.now()}`, from: 'hq', to: this.lead, kind: 'system', priority: 'next',
       body: `אותות השורש של ${cluster} חזרו לראות, אחרי ${streak} סבבים בלי תשובה.` });
     if (streak) this.store.setMeta(key, '0');
+    await this.stmtTexts(cluster, spec, snap, timeoutMs);
     this.observe(cluster, snap, spec.ignore, spec.queues, spec.side);
     return 'ok';
+  }
+
+  /** Fills the text of the statements that jumped this round: from what was read before, the rest in one more read per CNPG
+   *  cluster. Most rounds have none, and read no text at all. A failed read leaves the text empty and is tried again next round:
+   *  the finding still opens, for רותם only (`textless`). */
+  private async stmtTexts(cluster: string, spec: ClusterSpec, snap: Snapshot, timeoutMs: number): Promise<void> {
+    const prev = this.last.get(cluster);
+    const prevDb = new Map(prev?.pg.map((d) => [`${d.cluster}/${d.db}`, d]) ?? []);
+    const h = this.history(cluster);
+    const k = (d: PgDb, id: string) => `${cluster}\t${d.cluster}/${d.db}/${id}`;
+    const want = new Map<string, { db: string; id: string }[]>();
+    for (const d of snap.pg) for (const j of stmtRound(prevDb.get(`${d.cluster}/${d.db}`), d, h, snap.ts)) {
+      if (!j.jumped) continue;
+      const t = this.texts.get(k(d, j.s.id));
+      if (t != null) { j.s.query = t; continue; }
+      if (!want.has(d.cluster)) want.set(d.cluster, []);
+      want.get(d.cluster)!.push({ db: d.db, id: j.s.id });
+    }
+    for (const [c, ws] of want) {
+      const script = stmtTextScript(c, ws);
+      if (!script) continue;
+      let text = '';
+      try { text = await this.collectText(spec, script, timeoutMs); } catch (e) { this.store.emit('roots.stmt_text_failed', this.lead, { cluster, pg: c, error: (e as Error).message.slice(0, 300) }); continue; }
+      if (!text.split('\n').includes('textdone')) { this.store.emit('roots.stmt_text_failed', this.lead, { cluster, pg: c, error: `no textdone: ${text.trim().slice(0, 200)}` }); continue; }
+      const got = new Map<string, string>();
+      for (const l of text.split('\n')) {
+        const f = l.split('\t');
+        if (f[0] === 'text' && f.length >= 4) got.set(`${f[1]}/${f[2]}`, f.slice(3).join('\t'));
+      }
+      // A statement the read did not return (gone from the view since) is remembered without text, not read again every round.
+      for (const w of ws) {
+        const d = snap.pg.find((x) => x.cluster === c && x.db === w.db)!;
+        const s = d.stmts!.find((x) => x.id === w.id)!;
+        s.query = got.get(`${w.db}/${w.id}`) ?? '';
+        this.texts.set(k(d, s.id), s.query);
+      }
+    }
+    // Only what is still in the top 100: the cache does not grow past the statements the cluster has.
+    const live = new Set(snap.pg.flatMap((d) => (d.stmts ?? []).map((s) => k(d, s.id))));
+    for (const key of this.texts.keys()) if (key.startsWith(`${cluster}\t`) && !live.has(key)) this.texts.delete(key);
   }
 
   /** Evaluate a snapshot and move the findings along: open, last, tell, close. */
@@ -544,6 +651,8 @@ export class RootWatch {
     const { findings, samples, unknown } = evaluate(prev, snap, this.history(cluster), ignore, new Set(rows.keys()), queues, side);
     // Off the service path this round (side_tables): what is told goes only by rows seen this round, so this round's findings say it.
     const offPath = new Set(findings.filter((f) => f.side).map((f) => f.key));
+    // …and a statement whose text was not read this round may be off it: it waits for its text before it goes to the owner.
+    const held = new Set([...offPath, ...findings.filter((f) => f.textless).map((f) => f.key)]);
     this.last.set(cluster, snap);
     const now = snap.ts;
     const ins = db.prepare('INSERT INTO root_samples (cluster, key, ts, value) VALUES (?, ?, ?, ?)');
@@ -564,7 +673,7 @@ export class RootWatch {
       }
     })();
     this.tellLead(cluster, now, offPath);
-    this.tellOwner(cluster, now, offPath);
+    this.tellOwner(cluster, now, held);
     this.recovered(cluster, closed, now);
     this.store.emit('roots.round', this.lead, { cluster, findings: findings.map((f) => f.key) });
     return findings;
@@ -596,9 +705,9 @@ export class RootWatch {
    *  to the owner. Nothing in the cluster is that: a stalled queue, a crash loop or another root in the same DB may be anything
    *  (24/11: a report nobody handled beside a cleanup of push_audit, while e2e answered 200). A root off the service path (side_tables)
    *  never. An `alone` root (the cluster's own: skew, an apiserver flood) also without a failure, once it lasted ROOT_ALONE_MS. */
-  private tellOwner(cluster: string, now: number, offPath: Set<string>): void {
+  private tellOwner(cluster: string, now: number, held: Set<string>): void {
     const open = this.open(cluster).filter((r) => r.misses === 0);
-    const lasted = open.filter((r) => ROLE[r.signal] === 'root' && !offPath.has(r.key) && !r.owner_at && r.rounds >= OWNER_ROUNDS && now - r.first_seen >= ROOT_OWNER_MS);
+    const lasted = open.filter((r) => ROLE[r.signal] === 'root' && !held.has(r.key) && !r.owner_at && r.rounds >= OWNER_ROUNDS && now - r.first_seen >= ROOT_OWNER_MS);
     if (!lasted.length) return;
     const failing = this.failingService(cluster);
     const alone = lasted.filter((r) => r.alone === 1);

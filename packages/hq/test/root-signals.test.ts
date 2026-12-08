@@ -32,10 +32,25 @@ function out(o: { ts: number; api?: string; nodes?: { name: string; v: string; i
   s.push(`@@ pods\n${(o.pods ?? []).join('\n')}`);
   if (o.apiTotal != null) s.push(`@@ apiserver\n${o.apiTotal}`);
   for (const n of o.nodes ?? []) s.push(`@@ node ${n.name}\nrequests ${n.req ?? ''}\n${n.cpu ? `cpu  ${n.cpu.join(' ')}\n` : ''}${n.bench != null ? `bench 1000.00 ${(1000 + n.bench).toFixed(2)}` : ''}`);
-  for (const [c, dbs] of Object.entries(o.pg ?? {})) s.push(`@@ pg ${c}\n${Object.entries(dbs).map(([db, l]) => `@@@ ${db}\n${l.join('\n')}`).join('\n')}`);
+  // A case writes a statement as `stmt\t<id>\t<calls>\t<total>\t<query>` in its database; the collector prints it once for the
+  // cluster, before the databases and without its text. The text is what RootWatch reads for a jump (TEXTS, filled by snap).
+  for (const [c, dbs] of Object.entries(o.pg ?? {})) {
+    const stmts = Object.entries(dbs).flatMap(([db, l]) => l.filter((x) => x.startsWith('stmt\t')).map((x) => {
+      const [, id, calls, total, ...q] = x.split('\t');
+      TEXTS.set(`${c}/${db}/${id}`, q.join('\t'));
+      return `stmt\t${db}\t${id}\t${calls}\t${total}`;
+    }));
+    s.push(`@@ pg ${c}\n${[...stmts, stmts.length ? 'stmtdone' : 'nopss', ...Object.entries(dbs).map(([db, l]) => `@@@ ${db}\n${l.filter((x) => !x.startsWith('stmt\t')).join('\n')}`)].join('\n')}`);
+  }
   return `\n${s.join('\n')}\n`;
 }
-const snap = (text: string) => parseSnapshot(text, 0)!;
+const TEXTS = new Map<string, string>();
+/** The snapshot, with the text of its statements as RootWatch would have read it. */
+const snap = (text: string) => {
+  const r = parseSnapshot(text, 0)!;
+  for (const d of r.pg) for (const x of d.stmts ?? []) x.query = TEXTS.get(`${d.cluster}/${d.db}/${x.id}`) ?? '';
+  return r;
+};
 
 async function rootEnv(failing: string[] = []) {
   const env = await makeEnv();
@@ -627,10 +642,135 @@ cat >/dev/null
       execFileSync('bash', ['-c', pg], { env: { PATH: `${dir}:${process.env.PATH}`, LOG: log, MON: mon, PEER: peer } });
       return readFileSync(log, 'utf8').trim().split('\n');
     };
-    assert.deepEqual(users('t', 'ok'), ['postgres', 'ops_ro', 'ops_ro', 'ops_ro'], 'asked as postgres, tried, then every query as ops_ro');
-    assert.deepEqual(users('f', 'ok'), ['postgres', 'postgres', 'postgres'], 'no pg_monitor (or no role): never tries ops_ro, so no failed login');
-    assert.deepEqual(users('t', 'no'), ['postgres', 'ops_ro', 'postgres', 'postgres'], 'the socket refuses ops_ro (no pg_ident line): postgres');
+    // postgres asks, ops_ro is tried, then pg_stat_statements once from postgres, the list of databases, and db1.
+    assert.deepEqual(users('t', 'ok'), ['postgres', 'ops_ro', 'ops_ro', 'ops_ro', 'ops_ro'], 'asked as postgres, tried, then every query as ops_ro');
+    assert.deepEqual(users('f', 'ok'), ['postgres', 'postgres', 'postgres', 'postgres'], 'no pg_monitor (or no role): never tries ops_ro, so no failed login');
+    assert.deepEqual(users('t', 'no'), ['postgres', 'ops_ro', 'postgres', 'postgres', 'postgres'], 'the socket refuses ops_ro (no pg_ident line): postgres');
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('CLUSTER_SCRIPT: pg_stat_statements is read once a round, from postgres and without its text, however many databases (08/12: 1.7s a round on tinode)', () => {
+  const pg = CLUSTER_SCRIPT.slice(CLUSTER_SCRIPT.indexOf("PG=$(cat <<'PGEOF'\n") + 18, CLUSTER_SCRIPT.indexOf('\nPGEOF\n'));
+  const dir = mkdtempSync(join(tmpdir(), 'pg-pss-'));
+  try {
+    // A psql with three databases that logs the database of every statement it is given that reads pg_stat_statements.
+    writeFileSync(join(dir, 'psql'), `#!/bin/sh
+d=; prev=; for a in "$@"; do [ "$prev" = -d ] && d=$a; prev=$a; done
+case "$*" in *pg_has_role*) echo f ;; *datname*) printf 'app\\nwaverify\\ntinode\\n' ;; esac
+in=$(cat)
+case "$in" in *pg_stat_statements*) echo "$d" >> "$LOG"; printf '%s\\n' "$in" >> "$LOG.sql" ;; esac
+`);
+    chmodSync(join(dir, 'psql'), 0o755);
+    const log = join(dir, 'log');
+    execFileSync('bash', ['-c', pg], { env: { PATH: `${dir}:${process.env.PATH}`, LOG: log } });
+    assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n'), ['postgres'], 'one read for the cluster, none per database');
+    const sql = readFileSync(`${log}.sql`, 'utf8');
+    assert.match(sql, /from pg_stat_statements\(false\)/);
+    assert.match(sql, /partition by dbid order by total_exec_time desc\) n[\s\S]*s\.n <= 100/, 'the top 100 of every database');
+    assert.doesNotMatch(sql, /\bquery\b/, 'no text');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a round reads statement text only for a jump, once while it lasts; a failed read still opens the finding', async () => {
+  const { env, w, open, to } = await rootEnv();
+  try {
+    const spec = { ssh: 'root@203.0.113.15', identityFile: null, ignore: [] };
+    const reads: string[] = [];
+    w.collectText = async (_c, script) => {
+      reads.push(script);
+      return `text\ttinode\t-77\t${PUSH_AUDIT}\ntext\ttinode\t999\tnot asked for\ntextdone\n`;
+    };
+    let calls = 1000, total = 4000, m = 0;
+    const round = async (ms: number) => {
+      calls += 100; total += 100 * ms;
+      const ts = Date.parse('2026-11-24T10:40:00Z') + m++ * 5 * MIN;
+      w.collect = async () => out({ ts, pg: { 'lumo-prod/lumo-db': { app: [`stmt\t5\t${calls}\t${4 * calls}\tSELECT 1`], tinode: [`stmt\t-77\t${calls}\t${total}\t${PUSH_AUDIT}`] } } });
+      assert.equal(await w.round('lumo/cluster', spec, 1000), 'ok');
+    };
+    for (let i = 0; i < 12; i++) await round(4);
+    assert.equal(reads.length, 0, 'no jump, no text read');
+    for (let i = 0; i < 4; i++) await round(900);
+    assert.equal(reads.length, 1, 'read once, then from what was read');
+    assert.match(reads[0]!, /-n lumo-prod get clusters\.postgresql\.cnpg\.io lumo-db /);
+    assert.match(reads[0]!, /in \(\('tinode', -77::bigint\)\)/, 'only the statement that jumped');
+    assert.doesNotMatch(reads[0]!, /'app'/);
+    assert.deepEqual(open(), ['pg-stmt/lumo-prod/lumo-db/tinode/-77']);
+    assert.ok(to('rotem').some((m) => /שורש \(pg-stmt\)[\s\S]*DELETE FROM push_audit/.test(m.body)));
+  } finally { await env.cleanup(); }
+  {
+    const { env, w, open } = await rootEnv();
+    try {
+      w.collectText = async () => { throw new Error('ssh exit 255'); };
+      let calls = 1000, total = 4000;
+      for (let i = 0; i < 16; i++) {
+        calls += 100; total += 100 * (i < 12 ? 4 : 900);
+        const ts = Date.parse('2026-11-24T10:40:00Z') + i * 5 * MIN;
+        w.collect = async () => out({ ts, pg: { 'lumo-prod/lumo-db': { tinode: [`stmt\t-77\t${calls}\t${total}\tx`] } } });
+        await w.round('lumo/cluster', { ssh: 'root@203.0.113.15', identityFile: null, ignore: [] }, 1000);
+      }
+      assert.deepEqual(open(), ['pg-stmt/lumo-prod/lumo-db/tinode/-77']);
+      const text = (env.hq.store.db.prepare('SELECT text FROM root_findings').get() as { text: string }).text;
+      assert.match(text, /\(הטקסט לא נקרא, queryid -77\)/);
+    } finally { await env.cleanup(); }
+  }
+});
+
+test('a jump whose text was not read stays with רותם, even beside a failing service: it may be on side_tables; once read, it goes by its text', async () => {
+  const side = { 'public.push_audit': 'ניקוי של טבלת diagnostics' };
+  const spec = { ssh: 'root@203.0.113.15', identityFile: null, ignore: [], side };
+  /** 20 rounds, the mean 4ms then 900ms from the 13th; `read(n)` answers the n-th text read. */
+  const run = async (query: string, read: (n: number) => string) => {
+    const r = await rootEnv(['lumo/e2e']);
+    let n = 0, calls = 1000, total = 4000;
+    r.w.collectText = async () => read(n++);
+    for (let i = 0; i < 20; i++) {
+      calls += 100; total += 100 * (i < 12 ? 4 : 900);
+      const ts = Date.parse('2026-11-24T10:40:00Z') + i * 5 * MIN;
+      r.w.collect = async () => out({ ts, pg: { 'lumo-prod/lumo-db': { tinode: [`stmt\t-77\t${calls}\t${total}\tx`] } } });
+      await r.w.round('lumo/cluster', spec, 1000);
+    }
+    const failed = (r.env.hq.store.db.prepare(`SELECT count(*) n FROM events WHERE type = 'roots.stmt_text_failed'`).get() as { n: number }).n;
+    return { ...r, reads: n, failed, query };
+  };
+  // psql failed on the server (statement_timeout under load, exit 0 without ON_ERROR_STOP before): no `textdone`, nothing cached.
+  {
+    const { env, to, open, reads, failed } = await run(PUSH_AUDIT, () => '');
+    try {
+      assert.deepEqual(open(), ['pg-stmt/lumo-prod/lumo-db/tinode/-77']);
+      assert.equal(to('owner').length, 0, 'without its text nobody knows it is off the service path');
+      assert.equal(reads, 8, 'tried again every round');
+      assert.equal(failed, 8);
+    } finally { await env.cleanup(); }
+  }
+  // Read on the third try: on side_tables, still nothing to the owner; on the message path, the owner, with its text.
+  {
+    const { env, to, reads } = await run(PUSH_AUDIT, (n) => n < 2 ? '' : `text\ttinode\t-77\t${PUSH_AUDIT}\ntextdone\n`);
+    try {
+      assert.equal(reads, 3);
+      assert.equal(to('owner').length, 0);
+      // רותם heard of it while it had no text yet (two rounds); the finding now says where it is.
+      assert.ok(to('rotem').some((m) => /\(pg-stmt\)[\s\S]*הטקסט לא נקרא, queryid -77/.test(m.body)));
+      assert.match((env.hq.store.db.prepare('SELECT text FROM root_findings').get() as { text: string }).text, /DELETE FROM push_audit[\s\S]*מחוץ למסלול השירות לפי האמנה/);
+    } finally { await env.cleanup(); }
+  }
+  {
+    const q = 'UPDATE messages SET seq = $1 WHERE topic = $2';
+    const { env, to } = await run(q, (n) => n < 2 ? '' : `text\ttinode\t-77\t${q}\ntextdone\n`);
+    try {
+      const o = to('owner');
+      assert.equal(o.length, 1);
+      assert.match(o[0]!.body, /UPDATE messages SET seq/);
+    } finally { await env.cleanup(); }
+  }
+});
+
+test('pg_stat_statements read failed (no stmtdone, no nopss): pg-stmt is unknown in the cluster, an open jump is not closed', () => {
+  const body = (head: string) => `\n@@ now\n1\n@@ nodes\nn1\tv1.33.6\t10.0.0.1\n@@ pg lumo-prod/lumo-db\n${head}@@@ app\n@@@ tinode\n`;
+  assert.ok(parseSnapshot(body(''), 0)!.unknown.includes('pg-stmt/lumo-prod/lumo-db/'));
+  assert.ok(!parseSnapshot(body('nopss\n'), 0)!.unknown.includes('pg-stmt/lumo-prod/lumo-db/'));
+  const ok = parseSnapshot(body('stmt\ttinode\t-77\t10\t40\nstmtdone\n'), 0)!;
+  assert.ok(!ok.unknown.includes('pg-stmt/lumo-prod/lumo-db/'));
+  assert.deepEqual(ok.pg.map((d) => d.stmts?.length ?? null), [null, 1]);
 });
 
 // ---------- 24/11/2026: a root beside something that is not the service failing ----------
