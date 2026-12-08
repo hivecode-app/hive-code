@@ -805,6 +805,8 @@ const MIGRATIONS: string[] = [
   // disk, more under load). On 24/11 hq froze 46 seconds on its first /api/tasks and was restarted. Partial, with the
   // task in it: the list reads the 2,537 calls from the index alone (11 ms cold).
   `CREATE INDEX IF NOT EXISTS ops_open_team ON ops(json_extract(ack, '$.result.task'), id) WHERE op = 'open_team';`,
+  // Task 3002: how much of an http probe's latency was hq's own DNS lookup (probes.ts runHttpProbe; 0 from its cache, null for other kinds).
+  `ALTER TABLE probe_results ADD COLUMN dns_ms INTEGER;`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */

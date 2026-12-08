@@ -186,6 +186,7 @@ test('migration: what was there before counts as read', () => {
     s.db.exec('ALTER TABLE messages DROP COLUMN first_word_at'); // v35
     s.db.exec('ALTER TABLE inbox DROP COLUMN returned_at'); // v36
     dropProductSchema(s);
+    s.db.exec('ALTER TABLE probe_results DROP COLUMN dns_ms'); // v57
     s.db.pragma('user_version = 10');
     s.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, created_at) VALUES ('a', 'eli', 'owner', 'ישן', 100), ('b', 'eli', 'owner', 'ישן יותר', 50)`).run();
     (s as unknown as { migrate(): void }).migrate();

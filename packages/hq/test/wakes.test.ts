@@ -217,6 +217,7 @@ test('v50 backfill: a task resting at deploy gets its rest wake, an open estimat
     db.prepare('DELETE FROM wakes').run();
     db.exec('ALTER TABLE inbox DROP COLUMN tasks'); // v51
     for (const c of ['asked_ms', 'max_ms', 'renewed_at']) db.exec(`ALTER TABLE leases DROP COLUMN ${c}`); // v55
+    db.exec('ALTER TABLE probe_results DROP COLUMN dns_ms'); // v57
     db.pragma('user_version = 49');
     (hq.store as unknown as { migrate(): void }).migrate();
     const rows = db.prepare('SELECT source, ref, at FROM wakes ORDER BY source').all() as { source: string; ref: string; at: number }[];

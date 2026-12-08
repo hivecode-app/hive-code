@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse } from 'yaml';
 import { HANG_MS, makeEnv, until } from './helpers.ts';
-import { ProbeRunner, loadProbes, parseCharterProbes, parseDuration, runHttpProbe, runDiskProbe, runLatencyProbe, parsePing, pingBreaches, sshWitness, sshPingWitness, jitterDigest, backfillLatencyRows, parsePingEvidence, runKubeletProbe, parseKubeletVersions, runRunnersProbe } from '../src/probes.ts';
+import { ProbeRunner, loadProbes, parseCharterProbes, parseDuration, runHttpProbe, cachedLookup, DNS_SLOW_MS, DNS_TTL_MS, DNS_STALE_MS, runDiskProbe, runLatencyProbe, parsePing, pingBreaches, sshWitness, sshPingWitness, jitterDigest, backfillLatencyRows, parsePingEvidence, runKubeletProbe, parseKubeletVersions, runRunnersProbe } from '../src/probes.ts';
 import { parseRunners, runnersCommand, runnersRound, durationText } from '../src/runners.ts';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, chmodSync } from 'node:fs';
@@ -1642,4 +1642,119 @@ test('a local kind\'s parse may say why an entry is malformed: the unsupported p
   assert.deepEqual(ps.map((p) => [p.id, p.kind, p.reason]), [['a', 'reason_kind', undefined],
     ['b', 'unsupported', 'הרשומה של reason_kind לא תקינה: limit צריך להיות 2'], ['c', 'unsupported', 'הרשומה של reason_kind לא תקינה (יעד, סף או שדה)']]);
   assert.equal((ps[0] as unknown as { limit: number }).limit, 2);
+});
+
+// Task 3002: on hq-host lookups through systemd-resolved stalled ~5s, and every probe that resolved then failed on latency.
+test('http probe: DNS is timed apart from HTTP; a slow DNS of ours is unknown, a slow server still fails', async () => {
+  const srv = createServer((req, res) => {
+    if (req.url === '/slow') setTimeout(() => { res.writeHead(200); res.end('ok'); }, 1100);
+    else { res.writeHead(200); res.end('ok'); }
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+  const port = (srv.address() as { port: number }).port;
+  const mk = (path: string) => parseCharterProbes('x', `\`\`\`yaml\nprobes:\n  - {id: h, http: 'http://svc.test:${port}${path}', max_latency_ms: 1000, timeout: ${HANG_MS}ms}\n\`\`\`\n`)[0]!;
+  const at = (ms: number) => async () => { await new Promise((r) => setTimeout(r, ms)); return [{ address: '127.0.0.1', family: 4 }]; };
+  try {
+    const dnsSlow = await runHttpProbe(mk('/h'), cachedLookup(at(1200)));
+    assert.equal(dnsSlow.unknown, true, 'our DNS, not the service');
+    assert.equal(dnsSlow.status, 200);
+    assert.ok(dnsSlow.dnsMs! >= 1000, `dnsMs ${dnsSlow.dnsMs}`);
+    assert.match(dnsSlow.error!, /DNS של המודד איטי/);
+    const srvSlow = await runHttpProbe(mk('/slow'), cachedLookup(at(0)));
+    assert.equal(srvSlow.ok, false);
+    assert.equal(srvSlow.unknown, undefined, 'a slow server is a failure');
+    assert.equal(srvSlow.slow, true);
+    assert.ok(srvSlow.dnsMs! < DNS_SLOW_MS);
+    assert.match(srvSlow.error!, /^latency \d+ms > 1000ms/);
+    // Our lookup of a name we never resolved ate the whole timeout: as EAI_AGAIN, a failure for fail_after, so a dead resolver isn't silent.
+    const stuck = await runHttpProbe({ ...mk('/h'), timeoutMs: 200 }, cachedLookup(at(2000)));
+    assert.equal(stuck.unknown, undefined);
+    assert.equal(stuck.noAnswer, true);
+    assert.match(stuck.error!, /DNS של המודד לא ענה/);
+  } finally { srv.closeAllConnections(); srv.close(); }
+});
+
+test('DNS cache: a fresh answer without a query; a stuck or slow resolver falls back to the last answer; NXDOMAIN is not cached', async () => {
+  let t = 0;
+  const A = [{ address: '10.0.0.1', family: 4 }];
+  let next: () => Promise<{ address: string; family: number }[]> = async () => A;
+  let queries = 0;
+  const look = cachedLookup(() => { queries++; return next(); }, () => t);
+  assert.deepEqual((await look('a.test')).addresses, A);
+  t += DNS_TTL_MS - 1;
+  assert.equal((await look('a.test')).ms, 0);
+  assert.equal(queries, 1, 'fresh: from the cache');
+  t += 2;
+  next = async () => { throw Object.assign(new Error('getaddrinfo EAI_AGAIN a.test'), { code: 'EAI_AGAIN' }); };
+  assert.deepEqual((await look('a.test')).addresses, A, 'stale, the resolver did not answer');
+  // A resolver that stalls (08/12: ~5s): the last answer after DNS_SLOW_MS, and the late answer fills the cache.
+  const B = [{ address: '10.0.0.2', family: 4 }];
+  let release!: () => void;
+  next = () => new Promise((r) => { release = () => r(B); });
+  const t0 = performance.now();
+  const slow = await look('a.test');
+  assert.deepEqual(slow.addresses, A);
+  assert.ok(performance.now() - t0 < DNS_SLOW_MS + 500, 'waited about DNS_SLOW_MS, not the stall');
+  release();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual((await look('a.test')).addresses, B, 'the late answer is fresh now');
+  t += DNS_TTL_MS;
+  next = async () => { throw Object.assign(new Error('getaddrinfo ENOTFOUND a.test'), { code: 'ENOTFOUND' }); };
+  await assert.rejects(look('a.test'), /ENOTFOUND/, 'the DNS answered: no such name, not hidden by the cache');
+  next = async () => { throw Object.assign(new Error('getaddrinfo EAI_AGAIN a.test'), { code: 'EAI_AGAIN' }); };
+  await assert.rejects(look('a.test'), /EAI_AGAIN/, 'the name was dropped: nothing to fall back to');
+  t += DNS_STALE_MS;
+  next = async () => B;
+  await look('b.test');
+  t += DNS_STALE_MS;
+  next = async () => { throw Object.assign(new Error('getaddrinfo EAI_AGAIN b.test'), { code: 'EAI_AGAIN' }); };
+  await assert.rejects(look('b.test'), /EAI_AGAIN/, 'older than DNS_STALE_MS: not served');
+});
+
+const THREE = (project: string) => `# ${project}\n\n\`\`\`yaml\nprobes:\n  - {id: api, http: https://${project}.test/h, every: 1m, max_latency_ms: 3000, fail_after: 1}\n  - {id: site, http: https://${project}.test/s, every: 1m, max_latency_ms: 3000, fail_after: 1}\n\`\`\`\n`;
+
+test('http latency failing in 3 projects in one tick, fine from the witness, is the measurer: counted to none, one event; 2 projects, slow from the witness, or no witness still count', async () => {
+  const env = await makeEnv({ projects: { lumo: THREE('lumo'), nws: THREE('nws'), shop: THREE('shop') } });
+  try {
+    const { hq, clock } = env;
+    let slow = new Set(['lumo', 'nws', 'shop']);
+    hq.probes.run = async (p) => p.key === 'nws/site' ? { ok: false, status: 502, latencyMs: 40, error: 'status 502, expected 200' }
+      : slow.has(p.project) ? { ok: false, slow: true, status: 200, latencyMs: 5120, dnsMs: 0, error: 'latency 5120ms > 3000ms' }
+      : { ok: true, status: 200, latencyMs: 40, error: null };
+    let witnessSlow = false;
+    const asked: string[] = [];
+    hq.probes.witness = async (p) => { asked.push(p.key); return witnessSlow ? { ok: false, status: 200, latencyMs: 5000, error: 'latency 5000ms > 3000ms' } : { ok: true, status: 200, latencyMs: 40, error: null }; };
+    await hq.probes.tick();
+    assert.deepEqual(asked.filter((k) => k.endsWith('/api')).sort(), ['lumo/api', 'nws/api', 'shop/api'], 'one per project, from the witness');
+    const fails = () => Object.fromEntries((hq.store.db.prepare('SELECT probe_id, consecutive_failures n FROM probe_state').all() as { probe_id: string; n: number }[]).map((r) => [r.probe_id, r.n]));
+    assert.equal(fails()['lumo/api'] ?? 0, 0, 'not counted');
+    assert.equal(fails()['nws/api'] ?? 0, 0);
+    assert.equal(fails()['nws/site'], 1, 'a status failure in the same tick still counts');
+    const ev = hq.store.db.prepare(`SELECT data FROM events WHERE type = 'probe.measurer_fault' AND json_extract(data, '$.kind') = 'http_latency'`).all() as { data: string }[];
+    assert.equal(ev.length, 1);
+    assert.deepEqual(JSON.parse(ev[0]!.data).projects.sort(), ['lumo', 'nws', 'shop']);
+    clock.advance(61_000);
+    slow = new Set(['lumo', 'nws']);
+    hq.probes.run = async (p) => slow.has(p.project)
+      ? { ok: false, slow: true, status: 200, latencyMs: 5120, dnsMs: 0, error: 'latency 5120ms > 3000ms' }
+      : p.key === 'shop/site' ? { ok: false, status: 502, latencyMs: 40, error: 'status 502, expected 200' }
+      : { ok: true, status: 200, latencyMs: 40, error: null };
+    await hq.probes.tick();
+    assert.equal(fails()['lumo/api'], 1, 'two projects: each its own');
+    assert.equal(fails()['shop/site'], 1, 'a status failure is never the measurer');
+    assert.equal((hq.store.db.prepare(`SELECT COUNT(*) n FROM events WHERE type = 'probe.measurer_fault' AND json_extract(data, '$.kind') = 'http_latency'`).get() as { n: number }).n, 1);
+    // Three projects again, but slow from the witness too: a real slowness, counted to each.
+    clock.advance(61_000);
+    slow = new Set(['lumo', 'nws', 'shop']);
+    witnessSlow = true;
+    await hq.probes.tick();
+    assert.equal(fails()['lumo/api'], 2);
+    assert.equal(fails()['shop/api'], 1);
+    // No witness: nothing proves it is the measurer, so they count.
+    clock.advance(61_000);
+    hq.probes.witness = null;
+    await hq.probes.tick();
+    assert.equal(fails()['lumo/api'], 3);
+    assert.equal((hq.store.db.prepare(`SELECT COUNT(*) n FROM events WHERE type = 'probe.measurer_fault' AND json_extract(data, '$.kind') = 'http_latency'`).get() as { n: number }).n, 1);
+  } finally { await env.cleanup(); }
 });

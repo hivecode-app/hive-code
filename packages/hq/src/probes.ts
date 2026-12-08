@@ -15,6 +15,8 @@
 // status (the witness filters out a fault on our side). A timed-out run holds its tick for timeoutMs, so a stuck server is crossed
 // at about fail_for + 2×timeout + the witness: fail_for should be well above timeout; a DNS that didn't answer (EAI_AGAIN) or unknown doesn't start or move that
 // clock, and fail_after still covers it as before.
+// http resolves through hq's own DNS cache (cachedLookup) and times the lookup apart (dnsMs, task 3002): over max_latency only because
+// our lookup took DNS_SLOW_MS or more is unknown, and http over its budget in SHARED_SLOW_PROJECTS projects in one tick, fine from the witness, is the measurer's (sharedSlow).
 // Latency (memory/company/monitoring/probe-alerts-spec.md, 26/10): over avg/mdev with the loss under its threshold is jitter,
 // recorded and counted in a daily digest by node; it wakes the monitoring lead only when it lasts JITTER_SUSTAIN_ROUNDS samples in a row and it has
 // an impact (jitterImpact, 28/10): a service probe of its project failing, or the node not Ready, in that window. Without one it
@@ -54,6 +56,10 @@ import type { Inbox } from './inbox.ts';
 import { RootWatch, isSshTarget, type ClusterSpec, type QueueRule } from './root-signals.ts';
 import { amRound, isNamespace, readAlertmanager, NS_TIMEOUT_S, RESOLVE_AFTER_MS, type AlertmanagerSpec, type AmReading, type AmState, type LabelSelector } from './alertmanager.ts';
 import { createHash } from 'node:crypto';
+import { lookup as dnsLookup } from 'node:dns/promises';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { isIP } from 'node:net';
 import { RUNNER_MAX_INACTIVE_MS, parseRunners, runnersCommand, runnersRound, downUnits, type RunnersReading, type RunnersSpec, type RunnersState } from './runners.ts';
 
 export interface ProbeSpec {
@@ -363,8 +369,9 @@ export function loadProbes(companyDir: string): ProbeSpec[] {
 
 /** `unknown`: no answer came back. Not a failure (ok is meaningless then); the runner doesn't count it.
  *  `noAnswer` (http): a DNS that didn't answer (EAI_AGAIN). A failure for fail_after as always, but it doesn't move fail_for's clock.
- *  A timeout is not noAnswer: it starts and crosses fail_for like a status. A registered kind adds its own reading fields (ProbeKind.readings). */
-export interface ProbeOutcome { ok: boolean; status: number | null; latencyMs: number | null; error: string | null; unknown?: boolean; noAnswer?: boolean; alerts?: AmReading; percent?: number; ping?: PingStats; versions?: KubeletVersions; runners?: RunnersReading }
+ *  A timeout is not noAnswer: it starts and crosses fail_for like a status. A registered kind adds its own reading fields (ProbeKind.readings).
+ *  `dnsMs` (http): how much of latencyMs was our own lookup. `slow` (http): the status was right, only the latency budget failed. */
+export interface ProbeOutcome { ok: boolean; status: number | null; latencyMs: number | null; error: string | null; unknown?: boolean; noAnswer?: boolean; dnsMs?: number; slow?: true; alerts?: AmReading; percent?: number; ping?: PingStats; versions?: KubeletVersions; runners?: RunnersReading }
 
 /** The apiserver's version and each node's kubelet version, as `kubectl` reported them ('' = the node has none yet, still registering). */
 export interface KubeletVersions { master: string; nodes: Record<string, string> }
@@ -506,24 +513,107 @@ export async function runAlertmanagerProbe(p: ProbeSpec, run: SshRun = runSsh): 
   return { ok: known.every(([ns, a]) => nonProd.has(ns) || !a.some((x) => x.severity === 'critical')), alerts, status: null, latencyMs, error: error || null };
 }
 
-export async function runHttpProbe(p: ProbeSpec): Promise<ProbeOutcome> {
+/** A name resolved for an http probe: every address the DNS gave (so the connection can fall back from IPv6 to IPv4, as fetch did).
+ *  `ms`: how long this probe waited for it (0 from the cache). */
+export interface Resolved { addresses: { address: string; family: number }[]; ms: number }
+export type ProbeLookup = (host: string) => Promise<Resolved>;
+type RawLookup = (host: string) => Promise<{ address: string; family: number }[]>;
+
+/** An answer from the DNS is reused this long, so a round of probes doesn't put a query per name through the resolver. */
+export const DNS_TTL_MS = 5 * 60_000;
+/** A resolver that didn't answer, or is slow to, falls back to the last answer up to this old: the address didn't change because our resolver is stuck. */
+export const DNS_STALE_MS = 60 * 60_000;
+/** A lookup this slow is the measurer's DNS: a probe over its budget only because of it is unknown, not a failure of the service.
+ *  A name we already know waits no longer than this for a new answer: the last one serves, and the query fills the cache when it comes. */
+export const DNS_SLOW_MS = 1000;
+
+/** hq's own DNS cache for the http probes (task 3002). On hq-host lookups through systemd-resolved stalled ~5s now and then
+ *  (on 08/12 11:12 fourteen probes of five projects failed together at 5.1–5.3s), and each such stall read as a slow service.
+ *  A fresh answer is served without a query. An expired one is asked again; a stuck or slow resolver (EAI_AGAIN, or no answer
+ *  within DNS_SLOW_MS) gets the last answer while it is under DNS_STALE_MS old. A name the DNS says doesn't exist (ENOTFOUND) is
+ *  dropped and fails, as before; so does a name we never resolved, whatever the resolver does. */
+export function cachedLookup(raw: RawLookup, now: () => number = Date.now): ProbeLookup {
+  const cache = new Map<string, { addresses: { address: string; family: number }[]; at: number }>();
+  return async (host) => {
+    const c = cache.get(host);
+    if (c && now() - c.at < DNS_TTL_MS) return { addresses: c.addresses, ms: 0 };
+    const t0 = performance.now();
+    const ms = () => Math.round(performance.now() - t0);
+    const query = raw(host).then((addresses) => {
+      if (addresses.length) cache.set(host, { addresses, at: now() });
+      return addresses;
+    }, (e: unknown) => {
+      if ((e as { code?: string }).code === 'ENOTFOUND') cache.delete(host);
+      throw e;
+    });
+    const stale = c && now() - c.at < DNS_STALE_MS ? c : null;
+    if (!stale) return { addresses: await query, ms: ms() };
+    query.catch(() => { /* answered below, or only refreshes the cache */ });
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<null>((r) => { timer = setTimeout(() => r(null), DNS_SLOW_MS); });
+    try {
+      const got = await Promise.race([query, late]);
+      return { addresses: got ?? stale.addresses, ms: ms() };
+    } catch (e) {
+      if ((e as { code?: string }).code === 'EAI_AGAIN') return { addresses: stale.addresses, ms: ms() };
+      throw e;
+    } finally { clearTimeout(timer); }
+  };
+}
+
+const defaultLookup = cachedLookup((host) => dnsLookup(host, { all: true }));
+
+/** One request, on the address `lookup` gave: the DNS is timed apart from the HTTP (dnsMs), and the HTTP never resolves again. */
+export async function runHttpProbe(p: ProbeSpec, lookup: ProbeLookup = defaultLookup): Promise<ProbeOutcome> {
   const t0 = performance.now();
+  const signal = AbortSignal.timeout(p.timeoutMs);
+  const url = new URL(p.url!);
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  let dnsMs = 0;
   try {
-    const res = await fetch(p.url!, { method: p.method, signal: AbortSignal.timeout(p.timeoutMs), redirect: 'manual' });
-    await res.body?.cancel();
+    let addr: Resolved | null = null;
+    if (!isIP(host)) {
+      addr = await new Promise<Resolved | null>((resolve, reject) => {
+        const off = () => resolve(null);
+        signal.addEventListener('abort', off, { once: true });
+        lookup(host).then(resolve, reject).finally(() => signal.removeEventListener('abort', off));
+      });
+      if (!addr) {
+        // The whole budget went on our own lookup of a name we had no answer for: the service wasn't asked at all. As a DNS
+        // that didn't answer (EAI_AGAIN): a failure for fail_after, so a dead resolver doesn't go silent, but not fail_for's clock.
+        const dnsMs = Math.round(performance.now() - t0);
+        return { ok: false, noAnswer: true, status: null, latencyMs: dnsMs, dnsMs, error: `DNS של המודד לא ענה תוך ${p.timeoutMs}ms (${host})` };
+      }
+      dnsMs = addr.ms;
+    }
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = (url.protocol === 'https:' ? httpsRequest : httpRequest)(url, {
+        method: p.method, signal, agent: false,
+        ...(addr ? { lookup: ((_h: string, o: { all?: boolean }, cb: (...a: unknown[]) => void) =>
+          o.all ? cb(null, addr.addresses) : cb(null, addr.addresses[0]!.address, addr.addresses[0]!.family)) as never } : {}),
+      }, (res) => { resolve(res.statusCode ?? 0); res.destroy(); });
+      req.on('error', reject);
+      req.end();
+    });
     const latencyMs = Math.round(performance.now() - t0);
-    const statusOk = p.expect.includes(res.status);
+    const statusOk = p.expect.includes(status);
     const slow = p.maxLatencyMs != null && latencyMs > p.maxLatencyMs;
-    return { ok: statusOk && !slow, status: res.status, latencyMs,
-      error: !statusOk ? `status ${res.status}, expected ${p.expect.join('|')}` : slow ? `latency ${latencyMs}ms > ${p.maxLatencyMs}ms` : null };
+    // Over the budget only because our DNS was slow: the service answered in time, the measurer didn't ask in time.
+    if (statusOk && slow && dnsMs >= DNS_SLOW_MS && latencyMs - dnsMs <= p.maxLatencyMs!) {
+      return { ok: false, unknown: true, status, latencyMs, dnsMs, error: `DNS של המודד איטי: ${dnsMs}ms מתוך ${latencyMs}ms (ה-HTTP עצמו ${latencyMs - dnsMs}ms, התקציב ${p.maxLatencyMs}ms)` };
+    }
+    return { ok: statusOk && !slow, status, latencyMs, dnsMs, ...(statusOk && slow ? { slow: true as const } : {}),
+      error: !statusOk ? `status ${status}, expected ${p.expect.join('|')}` : slow ? `latency ${latencyMs}ms > ${p.maxLatencyMs}ms${dnsMs ? ` (DNS ${dnsMs}ms)` : ''}` : null };
   } catch (e) {
-    const err = e as Error & { cause?: { code?: string } };
+    const err = e as Error & { code?: string; cause?: { code?: string } };
     // ENOTFOUND is the DNS's answer (no such name: a real fault); EAI_AGAIN is a DNS that didn't answer.
     // A timeout (of the request or the connection) is a failure like a status: a server stuck altogether is caught by fail_for,
     // and the witness is what tells a fault on our side apart (27/10).
-    const noAnswer = err.cause?.code === 'EAI_AGAIN';
-    return { ok: false, status: null, latencyMs: Math.round(performance.now() - t0), error: err.cause?.code ? `${err.message} (${err.cause.code})` : err.message,
-      ...(noAnswer ? { noAnswer: true } : {}) };
+    const code = err.code ?? err.cause?.code;
+    const timeout = signal.aborted;
+    const message = timeout ? `timeout after ${p.timeoutMs}ms` : err.message;
+    return { ok: false, status: null, latencyMs: Math.round(performance.now() - t0), dnsMs, error: code && !timeout ? `${message} (${code})` : message,
+      ...(code === 'EAI_AGAIN' ? { noAnswer: true } : {}) };
   }
 }
 
@@ -583,6 +673,8 @@ export function sshPingWitness(w: { ssh: string; identityFile: string | null; na
   };
 }
 
+/** http probes of this many projects or more over their latency budget in one tick, fine from the witness, is the measurer's event (sharedSlow), counted to none of them. */
+export const SHARED_SLOW_PROJECTS = 3;
 /** More than this many latency probes losing pings in one round is one network event, not an alert per node. */
 export const SHARED_MIN_NODES = 3;
 /** A shared event reaches the owner only once it outlasted this: at `every: 5m`, into the next round. */
@@ -949,17 +1041,20 @@ export class ProbeRunner {
     const round: { p: ProbeSpec; o: ProbeOutcome }[] = [];
     const dueLatency = due.filter((p) => p.kind === 'latency');
     const control = dueLatency.length && this.controlPing ? this.controlRound(dueLatency, now, this.controlPing) : Promise.resolve();
-    await Promise.all([...due.map((p) => ({ p, retry: false })), ...retries.map((p) => ({ p, retry: true }))].map(async ({ p, retry }) => {
+    const ran = await Promise.all([...due.map((p) => ({ p, retry: false })), ...retries.map((p) => ({ p, retry: true }))].map(async ({ p, retry }) => {
       this.inflight.add(p.key);
       try {
         const k = kinds.get(p.kind);
-        const o = await this.run(k?.prepare ? k.prepare(p, this.ctx) : p);
-        if (p.kind === 'latency') round.push({ p, o });
-        const r = this.record(p, o, true, now, retry);
-        if (r === 'crossed') crossed.push(p);
-        else if (r === 'sustained') sustained.push(p);
+        return { p, retry, o: await this.run(k?.prepare ? k.prepare(p, this.ctx) : p) };
       } finally { this.inflight.delete(p.key); }
     }));
+    // Recorded once the whole tick is in, so a slowness shared by several projects is seen as one before any of them counts it.
+    for (const { p, retry, o } of await this.sharedSlow(ran)) {
+      if (p.kind === 'latency') round.push({ p, o });
+      const r = this.record(p, o, true, now, retry);
+      if (r === 'crossed') crossed.push(p);
+      else if (r === 'sustained') sustained.push(p);
+    }
     await control;
     if (round.length) await this.sharedRound(round, now);
     // After the round: a node that this round put inside a shared event has no anomaly of its own, as with loss.
@@ -971,6 +1066,30 @@ export class ProbeRunner {
     // The measurer episode is about http (the witness): a disk or a jittery node failing for days must not keep it muted.
     else if (!crossed.length && !this.probes.some((p) => p.kind === 'http' && p.prod !== false && (this.state(p.key)?.consecutive_failures ?? 0) > 0)) this.measurerEpisode = false;
     this.digest(now);
+  }
+
+  /** http probes of SHARED_SLOW_PROJECTS or more projects over their latency budget in one tick, with the right status, look like
+   *  the measurer stalling (its DNS, its CPU), not those services, which live on different servers (08/12 11:12: fourteen probes of
+   *  five projects at 5.1–5.3s). Only the second point decides it, as with loss: the witness is asked for one of them per project,
+   *  and only when every one is fine from there do they all become unknown, counted to no project, one event. Slow there too,
+   *  no witness, or it couldn't be asked: they count as before, so a real slowness across projects still wakes someone.
+   *  A status failure in the same tick is never part of it. */
+  private async sharedSlow<T extends { p: ProbeSpec; o: ProbeOutcome }>(ran: T[]): Promise<T[]> {
+    const slow = ran.filter(({ p, o }) => p.kind === 'http' && o.slow);
+    const projects = [...new Set(slow.map(({ p }) => p.project))];
+    if (projects.length < SHARED_SLOW_PROJECTS || !this.witness) return ran;
+    const witness = this.witness;
+    const asked = await Promise.all(projects.map(async (project) => {
+      const p = slow.find((x) => x.p.project === project)!.p;
+      return { p, w: await witness(p).catch((e: Error) => ({ unavailable: e.message })) };
+    }));
+    if (!asked.every(({ w }) => !('unavailable' in w) && w.ok)) return ran;
+    const host = this.host();
+    this.store.emit('probe.measurer_fault', this.cfg.monitoringLeadId, { kind: 'http_latency', machine: this.machine, projects,
+      probes: slow.map(({ p, o }) => ({ probe: p.key, latency_ms: o.latencyMs, dns_ms: o.dnsMs ?? null })),
+      witness: asked.map(({ p, w }) => ({ probe: p.key, latency_ms: (w as ProbeOutcome).latencyMs })), ...host });
+    return ran.map((x) => !slow.includes(x) ? x : { ...x, o: { ...x.o, ok: false, unknown: true, slow: undefined,
+      error: `${x.o.error}; איטיות משותפת ל-${projects.length} פרויקטים באותו סבב, ותקינים מ-${this.witnessName}: אירוע של המודד, לא של השירות` } });
   }
 
   /** The control of a latency round: the same ping to each control host its probes name (CONTROL_HOST by default), from here,
@@ -1293,7 +1412,7 @@ export class ProbeRunner {
       // No answer is not a failure: the streak and any open anomaly stay as they were; only the attempt is noted.
       this.store.db.prepare(`INSERT INTO probe_state (probe_id, project, last_run_at, last_error) VALUES (?, ?, ?, ?)
         ON CONFLICT(probe_id) DO UPDATE SET last_run_at = excluded.last_run_at, last_error = excluded.last_error`).run(p.key, p.project, retry ? (prev?.last_run_at ?? now) : now, o.error);
-      this.store.emit('probe.unknown', this.cfg.monitoringLeadId, { probe: p.key, error: o.error });
+      this.store.emit('probe.unknown', this.cfg.monitoringLeadId, { probe: p.key, error: o.error, ...(o.dnsMs != null ? { dns_ms: o.dnsMs } : {}) });
       if (p.kind === 'alertmanager' && o.alerts) this.alertmanagerRound(p, o.alerts, now);  // its blindness is counted from unknowns
       kinds.get(p.kind)?.round?.(p, o, this.ctx, now);  // so is a registered kind's, when it has its own
       return undefined;
@@ -1320,8 +1439,8 @@ export class ProbeRunner {
         lasted = now - ff.since >= p.failForMs && (!retry || !ff.asked);
       }
     }
-    this.store.db.prepare(`INSERT INTO probe_results (probe_id, ok, status, latency_ms, error, ts, jitter, loss_percent, avg_ms, mdev_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(p.key, o.ok ? 1 : 0, o.status, o.latencyMs, o.error, now, jitter ? 1 : 0, o.ping?.lossPercent ?? null, o.ping?.avg ?? null, o.ping?.mdev ?? null);
+    this.store.db.prepare(`INSERT INTO probe_results (probe_id, ok, status, latency_ms, error, ts, jitter, loss_percent, avg_ms, mdev_ms, dns_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(p.key, o.ok ? 1 : 0, o.status, o.latencyMs, o.error, now, jitter ? 1 : 0, o.ping?.lossPercent ?? null, o.ping?.avg ?? null, o.ping?.mdev ?? null, o.dnsMs ?? null);
     this.store.db.prepare(`INSERT INTO probe_state (probe_id, project, consecutive_failures, last_run_at, last_ok_at, last_status, last_latency_ms, last_error)
         VALUES (@k, @project, @fails, @now, @ok_at, @status, @lat, @err)
       ON CONFLICT(probe_id) DO UPDATE SET consecutive_failures = @fails, last_run_at = @now,
