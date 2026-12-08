@@ -396,9 +396,14 @@ test('the loop summary: its worst, its percentiles and the share past 200ms', as
 // Task 2331: after 2287, GET /api/org/tree still froze hq 0.9 to 2.1 s, /api/board 1 s and /api/tasks 0.9 s on 19/11:
 // a scan of every task for every worker and of every worker for every node of the tree (1,658 x 2,334), and the
 // body of 500 tasks read and serialized on every refresh. A company of production's size (19/11), every route under
-// 100 ms of the main thread's CPU: what the loop is busy with, not how long a loaded machine (CI's too) kept it waiting for
-// a core, nor GC's own threads; the best of five, so one slow run does not fail it, and a path that grows with the history does.
-test('/api/org/tree, /api/board and /api/tasks answer under 100 ms on a company of production size', async () => {
+// twice the CPU of a plain read of every task with its body, serialized: about 100 ms on hq-host. Counted in the main
+// thread's CPU, what the loop is busy with, not how long a loaded machine kept it waiting for a core, nor GC's own threads.
+// Not in ms (task 2989): on ci-host, loaded (load 8 to 14 on 8 cores, with swap) and with the same CPU model, the same work
+// costs twice the CPU and more (/api/board 75 to 450 ms of user time, against 45 on hq-host), while its ratio to the read
+// measured beside it stays about the same on both (/api/board 0.8 to 1.35). The read is of the columns the company here fills, so a
+// new column in tasks does not loosen the bar; a Node upgrade that speeds JSON.stringify of strings and not the building of
+// objects moves the ratio. The best of five of each, so one slow run does not fail it, and a path that grows with the history does.
+test('/api/org/tree, /api/board and /api/tasks answer in under twice a plain read of the tasks, on a company of production size', async () => {
   const env = await makeEnv();
   try {
     const { hq } = env;
@@ -428,17 +433,18 @@ test('/api/org/tree, /api/board and /api/tasks answer under 100 ms on a company 
       return h({ url: new URL(`http://hq${path}`), caller: { kind: 'device', id: 'd' }, body: async () => ({}), params: [] } as never);
     };
     const cpu: (prev?: NodeJS.CpuUsage) => NodeJS.CpuUsage = (process as { threadCpuUsage?: typeof process.cpuUsage }).threadCpuUsage?.bind(process) ?? process.cpuUsage.bind(process);
+    const used = async (run: () => unknown) => { const t0 = cpu(); await run(); const u = cpu(t0); return (u.user + u.system) / 1000; };
+    const plainRead = () => JSON.stringify(db.prepare('SELECT id, title, body, state, identity, labels, created_at, updated_at FROM tasks').all());
+    plainRead(); plainRead(); // prepared and compiled, like the routes
     for (const path of ['/api/org/tree', '/api/board', '/api/tasks']) {
       JSON.stringify(await call(path)); // its statements prepared and its code compiled, as in a running hq
-      let best = Infinity;
+      let best = Infinity, base = Infinity;
       for (let i = 0; i < 5; i++) {
         hq.store.emit('test.tick', null, {}); // what changed since the last read: no cached list answers it
-        const t0 = cpu();
-        JSON.stringify(await call(path));
-        const used = cpu(t0);
-        best = Math.min(best, (used.user + used.system) / 1000);
+        base = Math.min(base, await used(plainRead)); // beside each call: the machine as it is at that moment
+        best = Math.min(best, await used(async () => JSON.stringify(await call(path))));
       }
-      assert.ok(best < 100, `${path}: ${best.toFixed(0)} ms of CPU at best of 5`);
+      assert.ok(best < 2 * base, `${path}: ${best.toFixed(0)} ms of CPU at best of 5, a plain read of the tasks ${base.toFixed(0)} ms`);
     }
     // The tree still has every worker, with its tasks, under whom it reports.
     const tree = await call('/api/org/tree') as { people: { id: string; tasks: unknown[] }[]; tree: { id: string; children: { id: string }[] }[] };
