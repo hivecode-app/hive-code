@@ -12,7 +12,7 @@
 //
 // What stays: a PR not merged, a part whose command failed or printed nothing (unknown is not live), a PR that needs
 // a part that doesn't run it yet (a canary, a component not redeployed), a PR whose files match no part (hq can't tell
-// what would deploy it), a task with no PR or with a PR whose repo isn't known, and a project with no `live:`.
+// what would deploy it, and no `sha: none` part says nothing does), a task with no PR or with a PR whose repo isn't known, and a project with no `live:`.
 //
 // A part no command can read (a store release) is `sha: report`: it runs what the last deploy report with `target` =
 // its name said (POST /api/deploys), so a PR that also changes the app waits for the release, not only for the server.
@@ -21,6 +21,12 @@
 // itself) is never in the image that runs, so a PR of only such files waited for ever. `paths` takes `!` entries for
 // them (`'!user-flow-worker/release-*.json'`, quoted: a bare `!` is a YAML tag): the part sets that file aside (partFile). A PR whose every file is set
 // aside has nothing to deploy and is live once merged; a PR that also changes code still waits for the part.
+//
+// Task 3020: a `!` entry only sets aside a file some part's paths already reach, so a charter could not say "these
+// paths are tooling, nothing deploys them" (lumo's scripts/, docs/, .github/), and a PR of only such files stayed
+// `no-part` for ever (lumo-app #5889). A part with `sha: none` names them: it runs nothing and is never read, and a
+// file it takes counts as set aside (asideFor). So a PR of only such files (or of those and `!` files) is live once
+// merged, a PR that also changes a part's code waits for that part, and a file in no part and no `none` stays `no-part`.
 import { execFile } from './spawner.ts';
 import { homedir } from 'node:os';
 import type { AwaitingBoard } from './awaiting.ts';
@@ -73,17 +79,21 @@ export function partFile(p: LivePart, file: string): 'take' | 'aside' | 'none' {
   return neg.some((x) => pathMatches(x, file)) ? 'aside' : 'take';
 }
 
-/** The parts of `repo` a PR with these files needs: each part that takes one of its files (partFile). */
+/** The parts of `repo` a PR with these files needs: each part that runs something (not `sha: none`) and takes one of its files (partFile). */
 export function partsFor(parts: LivePart[], repo: string, files: string[]): LivePart[] {
-  return parts.filter((p) => p.repo.toLowerCase() === repo.toLowerCase() && files.some((f) => partFile(p, f) === 'take'));
+  return parts.filter((p) => !p.none && p.repo.toLowerCase() === repo.toLowerCase() && files.some((f) => partFile(p, f) === 'take'));
 }
 
+/** Does this part say the file is never deployed: a `!` entry of a part, or a file a `sha: none` part takes. A `!`
+ * inside a `sha: none` part takes that file back out of the tooling: unless another part takes it, it stays `no-part`. */
+const asideIn = (p: LivePart, file: string): boolean => partFile(p, file) === (p.none ? 'take' : 'aside');
+
 /** The parts that set aside every file of a PR no part takes (none of its files is any part's to deploy): the PR has nothing to deploy, so it is live once merged.
- * Empty when some file is no part's at all (docs/): that PR stays, as before, since hq can't tell what deploys it. */
+ * Empty when some file is no part's at all (docs/ in a charter with no `sha: none` part for it): that PR stays, as before, since hq can't tell what deploys it. */
 export function asideFor(parts: LivePart[], repo: string, files: string[]): LivePart[] {
   const mine = parts.filter((p) => p.repo.toLowerCase() === repo.toLowerCase());
-  if (!files.length || partsFor(mine, repo, files).length || !files.every((f) => mine.some((p) => partFile(p, f) === 'aside'))) return [];
-  return mine.filter((p) => files.some((f) => partFile(p, f) === 'aside'));
+  if (!files.length || partsFor(mine, repo, files).length || !files.every((f) => mine.some((p) => asideIn(p, f)))) return [];
+  return mine.filter((p) => files.some((f) => asideIn(p, f)));
 }
 
 const run = (cmd: string, args: string[], timeout: number, env?: NodeJS.ProcessEnv): Promise<string> => new Promise((resolve, reject) =>
@@ -237,6 +247,7 @@ export class LiveWatch {
   /** Runs each part's command (or takes its last deploy report) and keeps what it printed (or why it is unknown). */
   async read(project: string, parts: LivePart[]): Promise<void> {
     for (const p of parts) {
+      if (p.none) continue; // runs nothing: no command, no row
       let shas: string[] = [], error: string | null = null;
       if (p.sha == null) {
         const r = this.store.db.prepare('SELECT sha FROM deploys WHERE project = ? AND target = ? ORDER BY id DESC LIMIT 1').get(project, p.part) as { sha: string } | undefined;

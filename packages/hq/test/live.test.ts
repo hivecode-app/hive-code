@@ -410,6 +410,39 @@ test('a file written after the build: a release-only PR is live once merged; rel
   assert.deepEqual(asideFor([worker], 'o/other', ['user-flow-worker/release-1.json']), [], 'only in the part\'s own repo');
 });
 
+test('tooling nothing deploys (sha: none, lumo-app #5889): a tooling-only PR is live once merged; tooling + code waits; a file in neither stays no-part', async () => {
+  const srv = part({ part: 'srv', repo: 'o/app', paths: ['srv/', '!srv/release-*.json'] });
+  const tooling: LivePart = { part: 'tooling', repo: 'o/app', paths: ['scripts/', '.github/', 'deploy/deploy.sh'], sha: null, none: true };
+  const s = setup({ app: [srv, tooling] }, { 'sha-of srv': 'c000001\n' },
+    { 'o/app': { history: { c000001: null }, prs: {
+      '5889': { sha: 'c000009', files: ['.github/workflows/server-suite.yml', 'scripts/a.sh', 'scripts/b.mjs'] },
+      '2': { sha: 'c000008', files: ['scripts/a.sh', 'srv/main.go'] },
+      '3': { sha: 'c000007', files: ['scripts/a.sh', 'app/lib/x.dart'] },
+      '4': { sha: 'c000006', files: ['deploy/deploy.sh', 'srv/release-2.json'] } } } },
+    { app: 'o/app' });
+  const [tools, mixed, stray, both] = ['5889', '2', '3', '4'].map((pr) => s.task('app', { pr }));
+  assert.deepEqual((await s.live.tick()).sort(), [tools, both]);
+  const by = (id: number) => s.store.db.prepare(`SELECT data FROM events WHERE type = 'task.awaiting' AND json_extract(data, '$.id') = ?`).all(id).map((r: any) => JSON.parse(r.data).by).at(-1);
+  assert.equal(by(tools), 'live:aside:tooling');
+  assert.equal(by(both), 'live:aside:srv,tooling', 'a ! file and a tooling file together: nothing to deploy');
+  assert.deepEqual(s.live.verdicts.get(mixed), { id: mixed, live: false, why: 'behind', parts: ['srv'] }, 'the code still waits for its part');
+  assert.equal((s.live.verdicts.get(stray) as any).why, 'no-part', 'a file in no part and no tooling still keeps it');
+  assert.deepEqual(s.ran, ['sha-of srv'], 'a sha: none part runs nothing');
+  assert.equal((s.store.db.prepare(`SELECT COUNT(*) AS n FROM live_parts WHERE part = 'tooling'`).get() as { n: number }).n, 0);
+  assert.deepEqual(partsFor([srv, tooling], 'o/app', ['scripts/a.sh']), [], 'tooling is never a part a PR needs');
+  assert.deepEqual(asideFor([srv, tooling, part({ part: 'all', repo: 'o/app' })], 'o/app', ['scripts/a.sh']), [], 'a part that takes the file still wins');
+});
+
+test('liveParts: sha: none needs a path that is not a ! entry; it is never read', () => {
+  assert.deepEqual(liveParts([{ part: 't', sha: 'none', paths: ['scripts/', '!scripts/x'] }, { part: 'u', sha: 'none' }, { part: 'v', sha: 'none', paths: ['!docs/'] }], 'o/main'), [
+    { part: 't', repo: 'o/main', paths: ['scripts/', '!scripts/x'], sha: null, none: true },
+  ]);
+  // A ! inside a sha: none part takes that file back out of the tooling: it is no one's, so a PR of it stays no-part.
+  const t: LivePart = { part: 't', repo: 'o/main', paths: ['scripts/', '!scripts/deploy-hook.sh'], sha: null, none: true };
+  assert.deepEqual(asideFor([t], 'o/main', ['scripts/a.sh']).map((p) => p.part), ['t']);
+  assert.deepEqual(asideFor([t], 'o/main', ['scripts/deploy-hook.sh']), []);
+});
+
 test('a file set aside in an each part and in a part read by ancestry (and patch-id): a release-only PR asks neither', async () => {
   const s = setup({ app: [part({ part: 'pins', repo: 'o/app', paths: ['dev/', '!dev/lock-*.json'], each: true }), part({ part: 'srv', repo: 'o/app', paths: ['srv/', '!srv/release-*.json'] })] },
     { 'sha-of pins': 'c000001\n', 'sha-of srv': 'c000001\n' },

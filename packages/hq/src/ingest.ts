@@ -368,7 +368,7 @@ export class Ingest {
         }
         if (!t) reject(404, `close_team: no team ${team}`, `הצוות "${team}" לא נסגר: אין משימה כזו. אפשר לסגור לפי מזהה (t22), לפי ה-identity של העובד (lumo-t22) או לפי השם שלו.`);
         if (!this.hq.scheduler.canCloseTeam(t!, e.identity)) {
-          reject(403, `close_team: ${e.identity} may not close task ${t!.id}`, `הצוות "${team}" (t${t!.id}) לא נסגר: רק העובד שהמשימה שלו, מי שפתח אותו, המנהל שלו, המנהל של העובד (או ראש הפרויקט, כשאין מי שפתח) או ${this.hq.cfg.managerId} יכולים לסגור.`);
+          reject(403, `close_team: ${e.identity} may not close task ${t!.id}`, `הצוות "${team}" (t${t!.id}) לא נסגר: רק העובד שהמשימה שלו, מי שפתח אותו, המנהל שלו, המנהל של העובד (או ראש הפרויקט, כשאין מי שפתח או כשהמשימה כבר סגורה) או ${this.hq.cfg.managerId} יכולים לסגור.`);
         }
         // task-1676: its own worker closing the task it is on closes it like `status` done: after its turn, and not while
         // he waits for its answer or its GO (finishByWorker tells it why, with no force). One that never started is not

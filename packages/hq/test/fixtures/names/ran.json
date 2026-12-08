@@ -509,7 +509,7 @@
     },
     {
       "name": "close_team",
-      "description": "Close a task team: the task closes, its shift stops and the work is preserved. Only whoever opened it, their manager, the worker's manager or יואב. awaiting and awaiting_note override what the worker marked, and can be set on a task that is already closed.",
+      "description": "Close a task team: the task closes, its shift stops and the work is preserved. Only its worker, whoever opened it, their manager, the project's lead when no one opened it, the worker's manager or יואב. awaiting and awaiting_note override what the worker marked, and can be set on a task that is already closed: that is how a stuck \"waiting for deploy\" is cleared (awaiting: none), by the same people or the project's lead, since `status` only reaches your own open task.",
       "inputSchema": {
         "type": "object",
         "properties": {

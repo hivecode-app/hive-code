@@ -1735,7 +1735,9 @@ export class Scheduler {
 
   /**
    * Who may close a task team: the worker it is assigned to (task-1676: yael's own done task was refused), whoever
-   * opened it, that opener's manager, the worker's manager, or the company manager.
+   * opened it, that opener's manager, the worker's manager, or the company manager. The project's lead too when no one
+   * opened it, and on a task already done (task 3020): closing it again only sets what it waits for (awaiting, summary),
+   * and a lead cleaning "מחכה לפריסה" on a task another worker opened was refused.
    */
   canCloseTeam(t: TaskRow, by: string): boolean {
     if (by === this.cfg.managerId || (!!t.identity && by === t.identity)) return true;
@@ -1744,7 +1746,7 @@ export class Scheduler {
     if (openedBy) { allowed.add(openedBy); const m = getIdentity(this.store, openedBy)?.reports_to; if (m) allowed.add(m); }
     const workerMgr = t.identity ? getIdentity(this.store, t.identity)?.reports_to : undefined;
     if (workerMgr) allowed.add(workerMgr);
-    if (!openedBy && t.project) { const lead = projectLead(this.store, t.project); if (lead) allowed.add(lead); }
+    if ((!openedBy || t.state === 'done') && t.project) { const lead = projectLead(this.store, t.project); if (lead) allowed.add(lead); }
     return allowed.has(by);
   }
 

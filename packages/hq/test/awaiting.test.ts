@@ -256,6 +256,7 @@ test('task 986: the opener hears about a stuck deploy once, however many sweeps'
     const sent = env.hq.store.db.prepare(`SELECT to_identity, body FROM messages WHERE id LIKE ?`).all(`task-${t.id}-deploy-stuck-%`) as { to_identity: string; body: string }[];
     assert.equal(sent.length, 1);
     assert.match(sent[0]!.body, /בקשת GO אחת/);
+    assert.match(sent[0]!.body, new RegExp(`close_team\` עם \`team: "t${t.id}"\` ו-\`awaiting: "none"`), 'a done task is cleared by close_team: status reaches only your own open task (task 3020)');
   } finally { await env.cleanup(); }
 });
 

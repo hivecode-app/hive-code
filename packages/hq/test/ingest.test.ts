@@ -487,6 +487,13 @@ test('#108: status done marks what the task still waits for; close_team override
     await post(sock, '/v1/ops', entry('close_team', { team: `t${id}`, awaiting: 'none' }, 'eli-1:63'));
     assert.equal(hq.scheduler.task(id)!.awaiting, null);
     assert.equal(hq.awaiting.list().length, 0);
+
+    // Task 3020: the project's lead clears it on a done task eli opened (lumo 2987: dana, on a task tamar ran).
+    await post(sock, '/v1/ops', entry('close_team', { team: `t${id}`, awaiting: 'deploy' }, 'eli-1:64'));
+    const lead = await post(sock, '/v1/ops', entry('close_team', { team: `t${id}`, awaiting: 'none' }, 'ac-ceo-1:01', 'ac-ceo'));
+    assert.equal(lead.status, 200, JSON.stringify(lead.json));
+    assert.equal(hq.scheduler.task(id)!.awaiting, null, 'the lead cleared it');
+    assert.equal((await post(sock, '/v1/ops', entry('close_team', { team: `t${id}`, awaiting: 'check' }, 'rotem-1:02', 'rotem'))).status, 403, 'not anyone');
   } finally { await env.cleanup(); }
 });
 

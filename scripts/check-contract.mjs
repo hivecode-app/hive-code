@@ -425,6 +425,10 @@ export function main() {
           if (seen.has(name)) err(`${rel(charter)}: live part "${name}" appears twice`);
           seen.add(name);
           if (!(typeof p.sha === 'string' && p.sha.trim())) err(`${rel(charter)}: live part "${name}" needs "sha", a command that prints the commit it runs`);
+          // sha: none = tooling nothing deploys (live.ts asideFor). With no paths it would set aside every file of the repo.
+          else if (p.sha.trim() === 'none' && !(Array.isArray(p.paths) && p.paths.some((v) => typeof v === 'string' && v && !v.startsWith('!'))))
+            err(`${rel(charter)}: live part "${name}" has "sha: none" (paths nothing deploys) and needs "paths", the paths it names`);
+          else if (p.sha.trim() === 'none' && p.each === true) err(`${rel(charter)}: live part "${name}" has "sha: none": "each" means nothing there`);
           if (p.repo != null ? !(typeof p.repo === 'string' && /^[\w.-]+\/[\w.-]+$/.test(p.repo)) : !(typeof fm.repo === 'string' && fm.repo))
             err(`${rel(charter)}: live part "${name}" needs "repo" (owner/name), or the charter's repo`);
           if (p.paths != null && !(Array.isArray(p.paths) && p.paths.length && p.paths.every((v) => typeof v === 'string' && v)))

@@ -48,6 +48,17 @@ test('charter YAML that hq reads passes: a flow list over two lines, a flow mapp
   }
 });
 
+test('a live part with sha: none and paths passes (tooling nothing deploys, task 3020)', () => {
+  const dir = copy();
+  try {
+    edit(dir, 'company/projects/engine.md', 'merge: worker-squash', 'live:\n  - part: hq\n    sha: cat a\n    paths: [src/]\n  - part: tooling\n    sha: none\n    paths: [scripts/, docs/, .github/]\nmerge: worker-squash');
+    const r = run(dir);
+    assert.equal(r.code, 0, r.out);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
 test('a team tone from the eight passes, though "blue" is a colour word', () => {
   const dir = copy();
   try {
@@ -89,6 +100,9 @@ const cases = [
   ['live part bad repo', 'needs "repo" (owner/name)', (d) => edit(d, 'company/projects/engine.md', 'merge: worker-squash', 'live:\n  - part: hq\n    repo: nope\n    sha: cat a\nmerge: worker-squash')],
   ['live paths ! with no path', '"!" needs a path after it', (d) => edit(d, 'company/projects/engine.md', 'merge: worker-squash', 'live:\n  - part: hq\n    sha: cat a\n    paths: [src/, "!"]\nmerge: worker-squash')],
   ['live paths unquoted !', 'needs quotes', (d) => edit(d, 'company/projects/engine.md', 'merge: worker-squash', 'live:\n  - part: hq\n    sha: cat a\n    paths: [src/, !src/release-*.json]\nmerge: worker-squash')],
+  ['live sha: none without paths', 'has "sha: none"', (d) => edit(d, 'company/projects/engine.md', 'merge: worker-squash', 'live:\n  - part: tooling\n    sha: none\nmerge: worker-squash')],
+  ['live sha: none with only ! paths', 'has "sha: none"', (d) => edit(d, 'company/projects/engine.md', 'merge: worker-squash', 'live:\n  - part: tooling\n    sha: none\n    paths: ["!docs/"]\nmerge: worker-squash')],
+  ['live sha: none with each', '"each" means nothing there', (d) => edit(d, 'company/projects/engine.md', 'merge: worker-squash', 'live:\n  - part: tooling\n    sha: none\n    each: true\n    paths: [docs/]\nmerge: worker-squash')],
   ['paused not a reason', '"paused" must be true or the reason', (d) => edit(d, 'company/projects/engine.md', 'merge: worker-squash', 'paused: 3\nmerge: worker-squash')],
   ['colour in skill frontmatter', 'colour fields', (d) => edit(d, 'company/skills/verify/SKILL.md', 'name: verify\n', 'name: verify\ncolor: x\n')],
   ['malformed percent escape', 'not valid URL encoding', (d) => appendFileSync(join(d, 'memory/company/machines.md'), '\n[x](a%zz.md)\n')],

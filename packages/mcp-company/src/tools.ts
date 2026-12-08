@@ -153,8 +153,9 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
         + 'and for code work with a clear check (tests, typecheck). Not for production, a browser or a conversation. When the Codex quota is used up, hq rejects with the reason and does not fall back to Claude' },
       model: s('With engine codex only: the Codex model, e.g. gpt-6-astra. Default: the charter\'s'),
     }, ['name', 'purpose']),
-    tool('close_team', 'Close a task team: the task closes, its shift stops and the work is preserved. Only whoever opened it, their manager, the worker\'s manager or ' + n.manager.name + '. '
-      + 'awaiting and awaiting_note override what the worker marked, and can be set on a task that is already closed.', {
+    tool('close_team', 'Close a task team: the task closes, its shift stops and the work is preserved. Only its worker, whoever opened it, their manager, the project\'s lead when no one opened it, the worker\'s manager or ' + n.manager.name + '. '
+      + 'awaiting and awaiting_note override what the worker marked, and can be set on a task that is already closed: that is how a stuck "waiting for deploy" is cleared (awaiting: none), '
+      + 'by the same people or the project\'s lead, since `status` only reaches your own open task.', {
       team: s('The task id (t22), the worker\'s identity (lumo-t22) or its name'),
       reason: s('Reason, sent to the worker before the stop'),
       summary: s('One line in ' + his + ' words on what changed for ' + him + ', no PR or task numbers,' + NO_TERMS + 'e.g. "Michal is on the Lumo Bot team". '

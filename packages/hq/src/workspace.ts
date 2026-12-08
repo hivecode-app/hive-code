@@ -42,11 +42,13 @@ export interface CodexCharter { tasks: 'off' | 'on-request'; model: string | nul
  * (live.ts partFile). hq clears "מחכה לפריסה" by itself once every part a PR needs runs it.
  * `sha: report` (sha null here): no command can tell (a store release); the part runs what the last deploy report with
  * `target` = its name said, and is unknown until one comes.
+ * `sha: none` (none: true, sha null): its paths are tooling nothing deploys (scripts/, docs/, .github/): never read, and
+ * a PR of only such files is live once merged (live.ts asideFor). Needs paths: with none it would take every file.
  */
 /** each: the command prints every commit production carries (not the newest it runs), and a PR is live when its merge
  * commit is one of them: for a part whose commits each carry their own change, so the newest one carried says nothing
  * about the ones before it (lumo's dev pins, when prod runs a hotfix that took one pin's change and not another's). */
-export interface LivePart { part: string; repo: string; paths: string[] | null; sha: string | null; each?: boolean }
+export interface LivePart { part: string; repo: string; paths: string[] | null; sha: string | null; each?: boolean; none?: true }
 
 export interface AccessGrant { resource: string; verbs: ('read' | 'write' | 'exec')[]; quote: string; date: string }
 
@@ -154,6 +156,7 @@ export function liveParts(v: unknown, repo: string | null): LivePart[] {
     const part = s(o.part), sha = s(o.sha), r = s(o.repo) ?? repo;
     if (!part || !sha || !r) return [];
     const paths = (Array.isArray(o.paths) ? o.paths : []).map(s).filter((p): p is string => !!p);
+    if (sha === 'none') return paths.some((p) => !p.startsWith('!')) ? [{ part, repo: r, paths, sha: null, none: true }] : [];
     return [{ part, repo: r, paths: paths.length ? paths : null, sha: sha === 'report' ? null : sha, ...(o.each === true ? { each: true } : {}) }];
   });
 }
