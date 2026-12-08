@@ -351,6 +351,8 @@ export async function makeEnv(opts: { cfg?: Partial<HqConfig>; deps?: HqDeps; pr
   hq.scheduler.loadInfo = () => ({ load1: 0.5, cpus: 8 });
   // Task 2278: the CPU gate of reserve reads /proc/stat; a test gives it a machine whose CPU it does not know, unless it sets one.
   hq.leases.cpuNow = () => null;
+  // No real ping to the latency control (probes.ts controlRound) from a test: one that checks it gives its own.
+  hq.probes.controlPing = null;
   // A test's client (fetch, http's global agent) keeps an idle socket for its next call, and drops it on a timer of its own
   // (4 s) a loaded machine runs late, after the server already closed it (keepAliveTimeout, 5 s): the next call got
   // ECONNRESET (task 2292). Here hq's servers never close an idle socket on a clock; stop() closes them all.

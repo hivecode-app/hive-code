@@ -364,8 +364,11 @@ probes:
 test('latency probe: parsing, defaults, evidence; no reply at all fails; ping error / garbage = unknown', async () => {
   const [j, c, bad, badT] = parseCharterProbes('tiki-bot-go', LATENCY);
   assert.deepEqual([j!.kind, c!.kind, bad!.kind, badT!.kind], ['latency', 'latency', 'unsupported', 'unsupported']);
-  assert.deepEqual(j!.latency, { host: '203.0.113.31', maxAvgMs: 10, maxMdevMs: 20, maxLossPercent: 5 });
-  assert.deepEqual(c!.latency, { host: '203.0.113.37', maxAvgMs: 0.2, maxMdevMs: 5, maxLossPercent: 0 });
+  assert.deepEqual(j!.latency, { host: '203.0.113.31', maxAvgMs: 10, maxMdevMs: 20, maxLossPercent: 5, control: '1.1.1.1' });
+  assert.deepEqual(c!.latency, { host: '203.0.113.37', maxAvgMs: 0.2, maxMdevMs: 5, maxLossPercent: 0, control: '1.1.1.1' });
+  const [own, badCtl] = parseCharterProbes('x', "```yaml\nprobes:\n  - {id: a, latency: 1.2.3.4, control: 9.9.9.9}\n  - {id: b, latency: 1.2.3.4, control: '-f 1.1.1.1'}\n```\n");
+  assert.equal(own!.latency!.control, '9.9.9.9', 'the charter names its control');
+  assert.equal(badCtl!.kind, 'unsupported', 'a control ping could read as an option is no probe');
   assert.equal(j!.timeoutMs, 20_000, 'latency default timeout outlasts ping itself');
   const hosts: string[] = [];
   const mk = (out: string | Error) => async (h: string) => { hosts.push(h); if (out instanceof Error) throw out; return out; };
@@ -701,6 +704,7 @@ test('one node seen clean from ci-host: a restart doesn\'t tell it again', async
     hq.probes.pingWitness = async (hosts) => new Map(hosts.map((h) => [h, parsePing(PING_OK)]));
     for (let i = 0; i < 4; i++) await step();
     const fresh = new ProbeRunner(hq.store, env.cfg, hq.mailbox, hq.inbox);
+    fresh.controlPing = null;
     fresh.probes = hq.probes.probes; fresh.run = hq.probes.run; fresh.host = hq.probes.host;
     fresh.pingWitness = hq.probes.pingWitness; fresh.witnessName = 'ci-host'; fresh.machine = 'hq-host';
     await fresh.tick();
@@ -879,6 +883,7 @@ test('shared event: a restart continues it, and the owner\'s item still closes w
     assert.equal(hq.inbox.open().filter((i) => i.kind === 'incident').length, 1);
     // hq restarts: a new runner over the same store.
     const fresh = new ProbeRunner(hq.store, env.cfg, hq.mailbox, hq.inbox);
+    fresh.controlPing = null;
     fresh.probes = hq.probes.probes;
     fresh.run = hq.probes.run;
     fresh.host = hq.probes.host;
@@ -1091,7 +1096,127 @@ test('08/12 digest: jitter in shared rounds is no node\'s, and a failure in them
     assert.equal((body.match(/^Subject: /gm) ?? []).length, 1);
     assert.match(body, /vmi1018 \(10\.0\.0\.19\), 3 ימים ברצף\. השפעה בזמן ה-jitter: tiki-bot-go\/api נכשל פעם אחת\./, 'the failures in the shared rounds are the event\'s');
     assert.match(body, /- 24h to \d\d\/\d\d: 4 samples/);
-    assert.match(body, /4 סבבים משותפים ב-24 השעות האחרונות \(12 סבבים משותפים ב-7 הימים\), שבהם יותר מ-3 נודים היו ב-jitter יחד\..*ההשערה: בצד המודד או בנתיב משותף/);
+    assert.match(body, /סבבים משותפים: יותר מ-3 נודים ב-jitter באותו סבב\. ה-jitter בהם לא נספר לנודים/);
+    assert.match(body, /- 4 סבבים משותפים ב-24 השעות האחרונות \(12 סבבים משותפים ב-7 הימים\) בלי מדידת ביקורת/);
+  } finally { await env.cleanup(); }
+});
+
+// 08/12: from hq-host 1.1.1.1 was clean (3.3ms, mdev 0.6) while the provider's nodes jumped together. The control tells the two apart.
+const PING_CTL_OK = `--- 1.1.1.1 ping statistics ---
+20 packets transmitted, 20 received, 0% packet loss, time 3810ms
+rtt min/avg/max/mdev = 2.801/3.312/4.950/0.611 ms
+`;
+
+test('08/12 control, clean: every round pings the control too; shared rounds with it clean are the provider\'s, and 3 days of them over half the rounds draft one contact for the whole DC', async () => {
+  const env = await makeEnv({ projects: { 'tiki-bot-go': NODES(18) } });
+  try {
+    const { hq, clock } = env;
+    const pinged: string[] = [];
+    hq.probes.controlPing = async (h) => { pinged.push(h); return PING_CTL_OK; };
+    hq.probes.run = (p) => p.kind === 'http' ? Promise.resolve({ ok: true, status: 200, latencyMs: 40, error: null }) : runLatencyProbe(p, async () => PING_JITTER);
+    for (let i = 0; i < 2; i++) { await hq.probes.tick(); clock.advance(ROUND); }
+    assert.deepEqual(pinged, ['1.1.1.1', '1.1.1.1'], 'one control ping a round, not one per node');
+    const ctl = hq.store.db.prepare(`SELECT ok, avg_ms, ts FROM probe_results WHERE probe_id = 'control:1.1.1.1'`).all() as { ok: number; avg_ms: number; ts: number }[];
+    assert.deepEqual(ctl.map((r) => [r.ok, r.avg_ms]), [[1, 3.312], [1, 3.312]]);
+    const nodeTs = (hq.store.db.prepare(`SELECT DISTINCT ts FROM probe_results WHERE probe_id LIKE 'tiki-bot-go/net-%'`).all() as { ts: number }[]).map((r) => r.ts);
+    assert.deepEqual(ctl.map((r) => r.ts), nodeTs, 'the control has the round\'s ts');
+    assert.equal(hq.probes.state('control:1.1.1.1'), undefined, 'the control is no probe: no state, no anomaly');
+    // Three days back: 10 rounds a day, 6 of them shared with the control clean (more than half).
+    const now = clock.now();
+    const ins = hq.store.db.prepare(`INSERT INTO probe_results (probe_id, ok, status, latency_ms, error, ts, jitter, loss_percent, avg_ms, mdev_ms) VALUES (?, ?, NULL, ?, NULL, ?, ?, 0, ?, ?)`);
+    for (let d = 0; d < 3; d++) for (let k = 0; k < 10; k++) {
+      const t = now - d * 86_400_000 - (k + 1) * 3_600_000;
+      const shared = k < 6;
+      for (let i = 0; i < 18; i++) ins.run(`tiki-bot-go/net-vmi${1000 + i}`, shared ? 0 : 1, shared ? 60 + i + k : 0.4, t, shared ? 1 : 0, shared ? 60 + i + k : 0.4, shared ? 30 : 0.1);
+      ins.run('control:1.1.1.1', 1, 3, t, 0, 3.3, 0.6);
+    }
+    const body = jitterDigest(hq.store.db, hq.probes.probes, now)!;
+    assert.match(body, /- 8 סבבים משותפים ב-24 השעות האחרונות \(20 סבבים משותפים ב-7 הימים\) עם ביקורת נקייה: jitter בכל צמתי הספק, המודד תקין\./);
+    assert.doesNotMatch(body, /המודד או הנתיב/);
+    assert.match(body, /המלצה: פנייה אחת לספק על כל ה-DC, לא טיקט לכל נוד\. 3 ימים ברצף/);
+    assert.match(body, /עוברת לרן ב-ask, ונשלחת רק אחרי שאישר/);
+    assert.equal((body.match(/^Subject: /gm) ?? []).length, 1, 'one contact, not 18 tickets');
+    assert.match(body, /Subject: Recurring network jitter across 18 of our VPS at the same time/);
+    assert.match(body, /- 24h to \d\d\/\d\d: 8 of 12 rounds/, 'today: the 6 inserted and the 2 ticked, of 12');
+    assert.match(body, /- 24h to \d\d\/\d\d: 6 of 10 rounds/);
+    const worst = body.match(/^- .* UTC, vmi\d+: avg .*$/gm)!;
+    assert.equal(worst.length, 5);
+    assert.match(worst[0]!, /vmi\d+: avg 82\.263ms, mdev 64\.863ms; control: avg 3\.312ms/, 'the worst first, with the control at the same moment');
+  } finally { await env.cleanup(); }
+});
+
+test('08/12 control, dirty: a shared round with the control jittering too is the measurer or the path, and drafts no contact', async () => {
+  const env = await makeEnv({ projects: { 'tiki-bot-go': NODES(18) } });
+  try {
+    const { hq, clock } = env;
+    hq.probes.controlPing = async () => PING_JITTER;
+    hq.probes.run = (p) => p.kind === 'http' ? Promise.resolve({ ok: true, status: 200, latencyMs: 40, error: null }) : runLatencyProbe(p, async () => PING_JITTER);
+    for (let i = 0; i < 3; i++) { await hq.probes.tick(); clock.advance(ROUND); }
+    assert.equal((hq.store.db.prepare(`SELECT COUNT(*) n FROM probe_results WHERE probe_id = 'control:1.1.1.1' AND ok = 0`).get() as { n: number }).n, 3);
+    const body = jitterDigest(hq.store.db, hq.probes.probes, clock.now())!;
+    assert.match(body, /- 3 סבבים משותפים ב-24 השעות האחרונות \(3 סבבים משותפים ב-7 הימים\) שגם הביקורת בהם ב-jitter: המודד או הנתיב\./);
+    assert.doesNotMatch(body, /ביקורת נקייה|המלצה: פנייה/);
+    assert.equal((hq.store.db.prepare(`SELECT COUNT(*) n FROM messages WHERE kind = 'probe_anomaly'`).get() as { n: number }).n, 0);
+  } finally { await env.cleanup(); }
+});
+
+test('08/12 control, no reading: a control with not one reply is no measurement, not a dirty one; with two controls one unread leaves the round unread', async () => {
+  const env = await makeEnv({ projects: { 'tiki-bot-go': NODES(18) + '```yaml\nprobes:\n  - {id: net-other, latency: 10.0.1.1, every: 5m, control: 9.9.9.9}\n```\n' } });
+  try {
+    const { hq, clock } = env;
+    hq.probes.controlPing = async (h) => h === '9.9.9.9' ? PING_NONE : PING_CTL_OK;
+    hq.probes.run = (p) => p.kind === 'http' ? Promise.resolve({ ok: true, status: 200, latencyMs: 40, error: null }) : runLatencyProbe(p, async () => PING_JITTER);
+    await hq.probes.tick(); clock.advance(ROUND);
+    hq.probes.controlPing = async () => PING_NONE;  // ICMP to the controls blocked on the way out
+    await hq.probes.tick(); clock.advance(ROUND);
+    hq.probes.controlPing = async () => { throw new Error('spawn ping ENOENT'); };
+    await hq.probes.tick(); clock.advance(ROUND);
+    assert.equal((hq.store.db.prepare(`SELECT COUNT(*) n FROM probe_results WHERE probe_id LIKE 'control:%'`).get() as { n: number }).n, 0, 'not 1.1.1.1 alone either');
+    assert.equal((hq.store.db.prepare(`SELECT COUNT(*) n FROM events WHERE type = 'probe.control_unknown'`).get() as { n: number }).n, 5, 'one per control host without a reading');
+    const body = jitterDigest(hq.store.db, hq.probes.probes, clock.now())!;
+    assert.match(body, /- 3 סבבים משותפים ב-24 השעות האחרונות \(3 סבבים משותפים ב-7 הימים\) בלי מדידת ביקורת/);
+    assert.match(body, /ביקורת: ping ל-1\.1\.1\.1, 9\.9\.9\.9 באותו סבב/);
+    assert.doesNotMatch(body, /המודד או הנתיב|ביקורת נקייה/);
+  } finally { await env.cleanup(); }
+});
+
+test('08/12 control, the bar: exactly half the rounds shared with a clean control, or two days of more, draft no contact', async () => {
+  const env = await makeEnv({ projects: { 'tiki-bot-go': NODES(18) } });
+  try {
+    const { hq, clock } = env;
+    const now = clock.now();
+    const ins = hq.store.db.prepare(`INSERT INTO probe_results (probe_id, ok, status, latency_ms, error, ts, jitter, loss_percent, avg_ms, mdev_ms) VALUES (?, ?, NULL, 1, NULL, ?, ?, 0, ?, 1)`);
+    // `shared(d)`: how many of day d's 10 rounds are shared with a clean control.
+    const fill = (shared: (d: number) => number) => {
+      hq.store.db.prepare('DELETE FROM probe_results').run();
+      for (let d = 0; d < 4; d++) for (let k = 0; k < 10; k++) {
+        const t = now - d * 86_400_000 - (k + 1) * 3_600_000;
+        const j = k < shared(d);
+        for (let i = 0; i < 18; i++) ins.run(`tiki-bot-go/net-vmi${1000 + i}`, j ? 0 : 1, t, j ? 1 : 0, j ? 60 : 0.4);
+        ins.run('control:1.1.1.1', 1, t, 0, 3);
+      }
+    };
+    fill(() => 5);
+    assert.doesNotMatch(jitterDigest(hq.store.db, hq.probes.probes, now)!, /המלצה: פנייה/, '5 of 10 is half, not more than half');
+    fill((d) => d === 2 ? 5 : 6);
+    assert.doesNotMatch(jitterDigest(hq.store.db, hq.probes.probes, now)!, /המלצה: פנייה/, 'two days in a row');
+    fill(() => 6);
+    assert.match(jitterDigest(hq.store.db, hq.probes.probes, now)!, /המלצה: פנייה אחת לספק על כל ה-DC, לא טיקט לכל נוד\. 4 ימים ברצף/);
+  } finally { await env.cleanup(); }
+});
+
+test('08/12 control, one node: a node jittering alone with the control clean is not a shared round; it is counted to the node', async () => {
+  const env = await makeEnv({ projects: { 'tiki-bot-go': NODES(18) } });
+  try {
+    const { hq, clock } = env;
+    hq.probes.controlPing = async () => PING_CTL_OK;
+    hq.probes.run = (p) => p.kind === 'http' ? Promise.resolve({ ok: true, status: 200, latencyMs: 40, error: null })
+      : runLatencyProbe(p, async (h) => h === '10.0.0.1' ? PING_JITTER : PING_OK);
+    for (let i = 0; i < 3; i++) { await hq.probes.tick(); clock.advance(ROUND); }
+    const body = jitterDigest(hq.store.db, hq.probes.probes, clock.now())!;
+    assert.match(body, /tiki-bot-go\/net-vmi1000 \(10\.0\.0\.1\): jitter 3,/);
+    assert.doesNotMatch(body, /סבבים משותפים|סבב משותף/, 'no shared round, so no line on them');
+    assert.equal((hq.store.db.prepare(`SELECT COUNT(*) n FROM probe_results WHERE probe_id = 'control:1.1.1.1' AND ok = 1`).get() as { n: number }).n, 3);
   } finally { await env.cleanup(); }
 });
 

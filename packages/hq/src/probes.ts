@@ -19,8 +19,10 @@
 // recorded and counted in a daily digest by node; it wakes the monitoring lead only when it lasts JITTER_SUSTAIN_ROUNDS samples in a row and it has
 // an impact (jitterImpact, 28/10): a service probe of its project failing, or the node not Ready, in that window. Without one it
 // is noted quietly (probe.jitter_quiet) and counted in the digest, which drafts a provider ticket only for a node that had an impact. More than SHARED_MIN_NODES nodes jittering in one round is
-// a shared jitter round (sharedJitterRounds, 08/12): the measurer or a shared path, so that jitter and a failure during it count to no node,
-// only as one line in the digest. More than SHARED_MIN_NODES nodes losing pings in one round
+// a shared jitter round (sharedJitterRounds, 08/12): no one node's, so that jitter and a failure during it count to no node. Every
+// latency round also pings a control outside the provider (`control:`, CONTROL_HOST by default; controlRound): a shared round with
+// the control clean is the provider's nodes, with it jittering too the measurer or its path (sharedJitterKinds), a digest line each.
+// Most rounds shared with a clean control CHRONIC_DAYS days in a row draft one contact to the provider for the whole DC, for an `ask`. More than SHARED_MIN_NODES nodes losing pings in one round
 // is one event; it reaches the owner only when it lasts past SHARED_PERSIST_MS and http fails too or there is no witness.
 // Before loss wakes the monitoring lead (a shared event, or one node past fail_after), the witness pings the same nodes at once
 // (task 2508: on 23/11 15 of 18 nodes "lost" pings from hq-host while ci-host saw 0%). The witness sees every one of them clean
@@ -65,7 +67,8 @@ export interface ProbeSpec {
   unknownKind?: true;
   url?: string;
   disk?: { target: string; host: string | null; path: string; identityFile: string | null; maxPercent: number };  // host null = local
-  latency?: { host: string; maxAvgMs: number; maxMdevMs: number; maxLossPercent: number };
+  /** control: the external host pinged once a round beside the nodes (CONTROL_HOST unless the charter names one), to tell the measurer from the nodes. */
+  latency?: { host: string; maxAvgMs: number; maxMdevMs: number; maxLossPercent: number; control: string };
   kubelet?: { target: string; identityFile: string | null };  // ssh target of a machine with kubectl for the cluster (its master)
   runners?: RunnersSpec;     // the machine whose GitHub Actions runner units are read, over ssh
   alertmanager?: AlertmanagerSpec;  // the cluster's Alertmanager in each namespace listed, read over ssh to its master
@@ -258,8 +261,10 @@ export function parseCharterProbes(project: string, md: string): ProbeSpec[] {
       ? { target: String(r.disk), host: dt.host, path: dt.path, maxPercent: maxPct,
           identityFile }
       : undefined;
-    const lt = typeof r.latency === 'string' && isPingHost(r.latency.trim())
-      ? { host: r.latency.trim(), maxAvgMs: posNum(r.max_avg_ms, 10), maxMdevMs: posNum(r.max_mdev_ms, 20), maxLossPercent: posNum(r.max_loss_percent, 5) }
+    // `control:` a host outside the provider (a name or an address, as latency's): not one ping could read as an option, or the probe is unsupported.
+    const control = r.control == null ? CONTROL_HOST : typeof r.control === 'string' && isPingHost(r.control.trim()) ? r.control.trim() : null;
+    const lt = typeof r.latency === 'string' && isPingHost(r.latency.trim()) && control
+      ? { host: r.latency.trim(), maxAvgMs: posNum(r.max_avg_ms, 10), maxMdevMs: posNum(r.max_mdev_ms, 20), maxLossPercent: posNum(r.max_loss_percent, 5), control }
       : undefined;
     const latency = lt && [lt.maxAvgMs, lt.maxMdevMs, lt.maxLossPercent].every(Number.isFinite) ? lt : undefined;
     // `root@host`: never something ssh could read as an option.
@@ -595,6 +600,15 @@ export const CHRONIC_DAYS = 3;
 const DAY_MS = 86_400_000;
 /** At most this many shared jitter rounds are skipped back in one sustained run (2 hours at `every: 5m`). */
 const SHARED_SKIP_MAX = 3 * JITTER_SUSTAIN_ROUNDS;
+/** The control of a latency round when the charter names none: a host outside the provider, pinged from here beside the nodes.
+ *  08/12: from hq-host 1.1.1.1 was 3.3ms avg, 0.6 mdev, while the provider's nodes in the same DC jumped to 65ms. */
+export const CONTROL_HOST = '1.1.1.1';
+/** The control's rows in probe_results: `control:<host>`, never a probe's key (those are `<project>/<id>`). */
+const CONTROL_PREFIX = 'control:';
+/** The control's own bar, not its nodes': a node's tight threshold (a LAN node at 0.2ms) would make every control dirty. The latency defaults. */
+const CONTROL_LIMITS = { maxAvgMs: 10, maxMdevMs: 20, maxLossPercent: 5 };
+/** A provider contact over the whole DC: on a day more than half the rounds were shared with a clean control, CHRONIC_DAYS days in a row. */
+const PROVIDER_WORST = 5;
 
 /** Over avg or mdev only, the loss under its threshold: jitter. Recorded, counted in the digest, wakes no one. */
 export const jitterOnly = (p: ProbeSpec, o: ProbeOutcome): boolean =>
@@ -618,6 +632,18 @@ export function sharedJitterRounds(db: Store['db'], probes: ProbeSpec[], from: n
   if (keys.length <= SHARED_MIN_NODES) return [];
   return (db.prepare(`SELECT ts FROM probe_results WHERE jitter = 1 AND ts > ? AND ts <= ? AND probe_id IN (${keys.map(() => '?').join(', ')})
     GROUP BY ts HAVING COUNT(*) > ? ORDER BY ts`).all(from, to, ...keys, SHARED_MIN_NODES) as { ts: number }[]).map((r) => r.ts);
+}
+
+/** The shared jitter rounds in (from, to] with what the control saw in each: true clean (the provider's nodes, the measurer is fine),
+ *  false dirty (the measurer or its path), null no reading (before the control existed, or its ping didn't answer). A round's
+ *  controls share its ts; with more than one host (charters that name different ones) it is clean only when every one was.
+ *  By the (probe_id, ts) index: a range of `control:` ids, not LIKE. */
+export function sharedJitterKinds(db: Store['db'], probes: ProbeSpec[], from: number, to: number): { ts: number; control: boolean | null }[] {
+  const rounds = sharedJitterRounds(db, probes, from, to);
+  if (!rounds.length) return [];
+  const ctl = new Map((db.prepare(`SELECT ts, MIN(ok) ok FROM probe_results WHERE probe_id >= ? AND probe_id < ? AND ts > ? AND ts <= ? GROUP BY ts`)
+    .all(CONTROL_PREFIX, CONTROL_PREFIX.slice(0, -1) + ';', from, to) as { ts: number; ok: number }[]).map((r) => [r.ts, r.ok === 1]));
+  return rounds.map((ts) => ({ ts, control: ctl.get(ts) ?? null }));
 }
 
 /** `t` belongs to a round of `rounds`: from a little before it up to a little before the next one (a failure in the next tick is that tick's). */
@@ -744,10 +770,67 @@ export function jitterDigest(db: Store['db'], probes: ProbeSpec[], now: number):
   if (tickets.length) lines.push('', `jitter קבוע (יותר מ-${CHRONIC_PER_DAY} ביום, ${CHRONIC_DAYS} ימים ברצף ויותר) עם השפעה: המלצה לטיקט ב-the provider, נוסח מוכן להדבקה.`, ...tickets);
   if (watch.length) lines.push('', 'למעקב: jitter קבוע בלי השפעה. אין המלצה לטיקט.', ...watch);
   if (!tickets.length && !watch.length) lines.push('', 'אין נוד עם jitter קבוע.');
-  const sharedDay = [...shared].filter((t) => t > now - DAY_MS).length;
-  const rounds = (n: number) => n === 1 ? 'סבב משותף אחד' : `${n} סבבים משותפים`;
-  if (shared.size) lines.push('', `${rounds(sharedDay)} ב-24 השעות האחרונות (${rounds(shared.size)} ב-7 הימים), שבהם יותר מ-${SHARED_MIN_NODES} נודים היו ב-jitter יחד. ה-jitter בהם לא נספר לנודים, וכשל שירות בזמנם לא נזקף להם. ההשערה: בצד המודד או בנתיב משותף, לא בנוד.`);
+  if (shared.size) lines.push('', ...sharedLines(db, probes, now));
   return lines.join('\n');
+}
+
+/** The digest's part on shared jitter rounds: a line per what the control saw (clean, dirty, no reading), for 24 hours and 7 days,
+ *  and one contact to the provider over the whole DC when the clean ones were most of the rounds CHRONIC_DAYS days in a row.
+ *  The contact is a draft: it goes to רן by `ask` and is never sent from here (dir-0053). */
+function sharedLines(db: Store['db'], probes: ProbeSpec[], now: number): string[] {
+  const kinds = sharedJitterKinds(db, probes, now - 7 * DAY_MS, now);
+  const rounds = (n: number) => n === 1 ? 'סבב משותף אחד' : `${n} סבבים משותפים`;
+  const count = (c: boolean | null) => {
+    const xs = kinds.filter((k) => k.control === c);
+    return { day: xs.filter((k) => k.ts > now - DAY_MS).length, week: xs.length };
+  };
+  const controls = [...new Set(probes.filter((p) => p.kind === 'latency').map((p) => p.latency!.control))].join(', ');
+  const out = [`סבבים משותפים: יותר מ-${SHARED_MIN_NODES} נודים ב-jitter באותו סבב. ה-jitter בהם לא נספר לנודים, וכשל שירות בזמנם לא נזקף להם. ביקורת: ping ל-${controls} באותו סבב.`];
+  const line = (c: boolean | null, what: string) => {
+    const n = count(c);
+    if (n.week) out.push(`- ${rounds(n.day)} ב-24 השעות האחרונות (${rounds(n.week)} ב-7 הימים) ${what}`);
+  };
+  line(true, 'עם ביקורת נקייה: jitter בכל צמתי הספק, המודד תקין.');
+  line(false, 'שגם הביקורת בהם ב-jitter: המודד או הנתיב.');
+  line(null, 'בלי מדידת ביקורת: אי אפשר להבדיל בין המודד לבין הספק.');
+  // Days counted back from now, 24 hours each, as the nodes' streak: a day is over the bar when the shared rounds with a clean
+  // control were more than half of its latency rounds.
+  const keys = probes.filter((p) => p.kind === 'latency').map((p) => p.key);
+  const all = (db.prepare(`SELECT DISTINCT ts FROM probe_results WHERE ts > ? AND ts <= ? AND probe_id IN (${keys.map(() => '?').join(', ')})`)
+    .all(now - 7 * DAY_MS, now, ...keys) as { ts: number }[]).map((r) => r.ts);
+  const clean = kinds.filter((k) => k.control === true).map((k) => k.ts);
+  const inDay = (ts: number[], i: number) => ts.filter((t) => t > now - (i + 1) * DAY_MS && t <= now - i * DAY_MS).length;
+  const perDay = Array.from({ length: 7 }, (_, i) => ({ clean: inDay(clean, i), total: inDay(all, i) }));
+  let streak = 0;
+  while (streak < perDay.length && perDay[streak]!.clean * 2 > perDay[streak]!.total) streak++;
+  if (streak < CHRONIC_DAYS) return out;
+  const from = now - streak * DAY_MS;
+  const cleanSet = new Set(clean.filter((t) => t > from));
+  const rows = (db.prepare(`SELECT probe_id, ts, avg_ms, latency_ms, mdev_ms FROM probe_results WHERE jitter = 1 AND ts > ? AND ts <= ? AND probe_id IN (${keys.map(() => '?').join(', ')})`)
+    .all(from, now, ...keys) as { probe_id: string; ts: number; avg_ms: number | null; latency_ms: number | null; mdev_ms: number | null }[]).filter((r) => cleanSet.has(r.ts));
+  const ctl = new Map((db.prepare(`SELECT ts, MAX(avg_ms) avg, MAX(mdev_ms) mdev FROM probe_results WHERE probe_id >= ? AND probe_id < ? AND ts > ? AND ts <= ? GROUP BY ts`)
+    .all(CONTROL_PREFIX, CONTROL_PREFIX.slice(0, -1) + ';', from, now) as { ts: number; avg: number | null; mdev: number | null }[]).map((r) => [r.ts, r]));
+  const byKey = new Map(probes.filter((p) => p.kind === 'latency').map((p) => [p.key, p]));
+  const nodes = [...new Set(rows.map((r) => r.probe_id))].map((k) => byKey.get(k)!).filter(Boolean);
+  const worst = [...rows].sort((a, b) => (b.avg_ms ?? b.latency_ms ?? 0) - (a.avg_ms ?? a.latency_ms ?? 0)).slice(0, PROVIDER_WORST);
+  const end = (i: number) => israel(now - (streak - 1 - i) * DAY_MS).day;
+  const days = perDay.slice(0, streak).reverse();
+  out.push('', `המלצה: פנייה אחת לספק על כל ה-DC, לא טיקט לכל נוד. ${streak} ימים ברצף שבהם יותר ממחצית הסבבים היו משותפים עם ביקורת נקייה. הפנייה עוברת לרן ב-ask, ונשלחת רק אחרי שאישר (dir-0053). נוסח מוכן:`,
+    '```',
+    `Subject: Recurring network jitter across ${nodes.length} of our VPS at the same time`,
+    '',
+    `We measure latency to each of our VPS every few minutes with 20 pings (ping -c 20 -i 0.2), and in the same round to ${controls} outside your network as a control.`,
+    `For the last ${streak} days in a row, in most rounds the round-trip time jumped far above normal on many of our VPS at the same moment, while the control from the same machine stayed clean:`,
+    ...days.map((d, i) => `- 24h to ${end(i)}: ${d.clean} of ${d.total} rounds`),
+    `The VPS affected: ${nodes.map((p) => `${vpsName(p)} (${p.latency!.host})`).join(', ')}.`,
+    `The worst ${worst.length} samples:`,
+    ...worst.map((r) => {
+      const c = ctl.get(r.ts);
+      return `- ${new Date(r.ts).toISOString().slice(0, 16).replace('T', ' ')} UTC, ${vpsName(byKey.get(r.probe_id)!)}: avg ${r.avg_ms ?? r.latency_ms ?? '?'}ms, mdev ${r.mdev_ms ?? '?'}ms; control: avg ${c?.avg ?? '?'}ms, mdev ${c?.mdev ?? '?'}ms`;
+    }),
+    'Since many of our VPS jitter at the same moment while the control is clean, it looks like a shared part of your network or the host nodes, not the VPS themselves. Please check them.',
+    '```');
+  return out;
 }
 
 /** One network event: more than SHARED_MIN_NODES latency probes lost pings in one round. Kept in meta, so a restart
@@ -777,6 +860,8 @@ export class ProbeRunner {
   witness: Witness | null;
   /** The same second vantage point for latency: ping from the witness machine. null = none configured (then a shared event has no witness). */
   pingWitness: PingWitness | null;
+  /** The control's ping from here (controlRound). null = no control (a test that doesn't ask for one). */
+  controlPing: PingRun | null = localPing;
   /** How the messages name the witness machine and this one. */
   witnessName: string;
   machine: string = hostname();
@@ -862,6 +947,8 @@ export class ProbeRunner {
     const crossed: ProbeSpec[] = [];
     const sustained: ProbeSpec[] = [];
     const round: { p: ProbeSpec; o: ProbeOutcome }[] = [];
+    const dueLatency = due.filter((p) => p.kind === 'latency');
+    const control = dueLatency.length && this.controlPing ? this.controlRound(dueLatency, now, this.controlPing) : Promise.resolve();
     await Promise.all([...due.map((p) => ({ p, retry: false })), ...retries.map((p) => ({ p, retry: true }))].map(async ({ p, retry }) => {
       this.inflight.add(p.key);
       try {
@@ -873,6 +960,7 @@ export class ProbeRunner {
         else if (r === 'sustained') sustained.push(p);
       } finally { this.inflight.delete(p.key); }
     }));
+    await control;
     if (round.length) await this.sharedRound(round, now);
     // After the round: a node that this round put inside a shared event has no anomaly of its own, as with loss.
     // Counted again: an event that ended this round no longer lends its loss to the run.
@@ -883,6 +971,33 @@ export class ProbeRunner {
     // The measurer episode is about http (the witness): a disk or a jittery node failing for days must not keep it muted.
     else if (!crossed.length && !this.probes.some((p) => p.kind === 'http' && p.prod !== false && (this.state(p.key)?.consecutive_failures ?? 0) > 0)) this.measurerEpisode = false;
     this.digest(now);
+  }
+
+  /** The control of a latency round: the same ping to each control host its probes name (CONTROL_HOST by default), from here,
+   *  judged by CONTROL_LIMITS. Recorded in probe_results as `control:<host>` with the round's ts, ok = clean (no avg, mdev or loss
+   *  over the bar), jitter as a node's (jitterOnly), and no probe_state: it is no probe, wakes no one, and only the digest reads it.
+   *  A control with no reading (no summary, or not one reply: ICMP blocked on the way out reads as 100% loss) is no measurement, not a
+   *  dirty one; and a round is recorded only when every control host of it has a reading, so a clean one never stands for one unread.
+   *  Never throws: a failing control must not stop the nodes' round. */
+  private async controlRound(latency: ProbeSpec[], now: number, ping: PingRun): Promise<void> {
+    try {
+      const hosts = new Map<string, number>();
+      for (const p of latency) hosts.set(p.latency!.control, Math.max(hosts.get(p.latency!.control) ?? 0, p.timeoutMs));
+      const read = await Promise.all([...hosts].map(async ([host, timeoutMs]) => {
+        const spec: ProbeSpec = { key: `${CONTROL_PREFIX}${host}`, project: '', id: host, kind: 'latency', method: 'GET', expect: [], maxLatencyMs: null,
+          latency: { host, control: host, ...CONTROL_LIMITS }, everyMs: latency[0]!.everyMs, timeoutMs, failAfter: 0, failForMs: null, raw: {} };
+        return { spec, o: await runLatencyProbe(spec, ping) };
+      }));
+      const unread = read.filter(({ o }) => o.unknown || !o.ping || o.ping.received === 0);
+      if (unread.length) {
+        for (const { spec, o } of unread) this.store.emit('probe.control_unknown', this.cfg.monitoringLeadId, { host: spec.latency!.host, error: o.error });
+        return;
+      }
+      const ins = this.store.db.prepare(`INSERT INTO probe_results (probe_id, ok, status, latency_ms, error, ts, jitter, loss_percent, avg_ms, mdev_ms) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`);
+      for (const { spec, o } of read) ins.run(spec.key, o.ok ? 1 : 0, o.latencyMs, o.error, now, jitterOnly(spec, o) ? 1 : 0, o.ping!.lossPercent, o.ping!.avg, o.ping!.mdev);
+    } catch (e) {
+      this.store.emit('probe.control_unknown', this.cfg.monitoringLeadId, { error: (e as Error).message });
+    }
   }
 
   /** One round of root signals on a cluster. Its time is noted in probe_state (when it is due); its findings live in root_findings. */
