@@ -1014,8 +1014,9 @@ test('spec 7: jitter that a shared event joins opens no anomaly per node, and th
     const { hq, clock } = env;
     let round = 0;
     // The service fails once, in the round of the sixth sample after the event: the jitter's impact (and under fail_after).
+    // Three nodes jitter (not more than SHARED_MIN_NODES: their own jitter), all six lose in rounds 5 and 6.
     hq.probes.run = (p) => p.kind === 'http' ? Promise.resolve(round === 12 ? { ok: false, status: 503, latencyMs: 40, error: 'status 503, expected 200' } : { ok: true, status: 200, latencyMs: 40, error: null })
-      : runLatencyProbe(p, async () => round === 5 || round === 6 ? lossOut(20) : PING_JITTER);
+      : runLatencyProbe(p, async (h) => round === 5 || round === 6 ? lossOut(20) : Number(h.split('.')[3]) <= 3 ? PING_JITTER : PING_OK);
     hq.probes.host = () => ({ load1: 0.5, cpus: 8, freeMb: 9000 });
     const step = async () => { await hq.probes.tick(); round++; clock.advance(ROUND); };
     const sustained = () => (hq.store.db.prepare(`SELECT body FROM messages WHERE kind = 'probe_anomaly' AND body LIKE '%jitter מתמשך%'`).all()).length;
@@ -1025,7 +1026,68 @@ test('spec 7: jitter that a shared event joins opens no anomaly per node, and th
     for (let i = 0; i < 5; i++) await step(); // jitter after the event ended: five samples of its own
     assert.equal(sustained(), 0, 'the event\'s loss is not jitter that lasted');
     await step(); // the sixth after the event
-    assert.equal(sustained(), 6);
+    assert.equal(sustained(), 3);
+  } finally { await env.cleanup(); }
+});
+
+test('08/12: 18 nodes jittering in the same rounds are one shared event: no sustained anomaly, no quiet note, even with a service failing', async () => {
+  const env = await makeEnv({ projects: { 'tiki-bot-go': NODES(18) } });
+  try {
+    const { hq, clock } = env;
+    let round = 0;
+    hq.probes.run = (p) => p.kind === 'http' ? Promise.resolve(round === 3 ? { ok: false, status: 503, latencyMs: 40, error: 'status 503, expected 200' } : { ok: true, status: 200, latencyMs: 40, error: null })
+      : runLatencyProbe(p, async () => PING_JITTER);
+    hq.probes.host = () => ({ load1: 0.5, cpus: 8, freeMb: 9000 });
+    for (let i = 0; i < 9; i++) { await hq.probes.tick(); round++; clock.advance(ROUND); }
+    assert.equal((hq.store.db.prepare(`SELECT COUNT(*) n FROM messages WHERE kind = 'probe_anomaly'`).get() as { n: number }).n, 0);
+    assert.equal((hq.store.db.prepare(`SELECT COUNT(*) n FROM events WHERE type = 'probe.jitter_quiet'`).get() as { n: number }).n, 0);
+  } finally { await env.cleanup(); }
+});
+
+test('08/12: a node jittering every round, with shared rounds in between, still reaches a sustained run; its impact in its own round counts', async () => {
+  const env = await makeEnv({ projects: { 'tiki-bot-go': NODES(18) } });
+  try {
+    const { hq, clock } = env;
+    let round = 0;
+    // vmi1000 jitters every round; the other 17 join it on even rounds (shared). The service fails once, in round 9 (odd, vmi1000's own).
+    hq.probes.run = (p) => p.kind === 'http' ? Promise.resolve(round === 9 ? { ok: false, status: 503, latencyMs: 40, error: 'status 503, expected 200' } : { ok: true, status: 200, latencyMs: 40, error: null })
+      : runLatencyProbe(p, async (h) => h === '10.0.0.1' || round % 2 === 0 ? PING_JITTER : PING_OK);
+    hq.probes.host = () => ({ load1: 0.5, cpus: 8, freeMb: 9000 });
+    const anomalies = () => hq.store.db.prepare(`SELECT body FROM messages WHERE kind = 'probe_anomaly' AND body LIKE '%jitter מתמשך%'`).all() as { body: string }[];
+    for (let i = 0; i < 11; i++) { await hq.probes.tick(); round++; clock.advance(ROUND); }
+    assert.equal(anomalies().length, 0, 'five of its own so far (rounds 1, 3, 5, 7, 9)');
+    await hq.probes.tick(); round++; clock.advance(ROUND); // round 11: the sixth of its own
+    assert.equal(anomalies().length, 1, 'the shared rounds in between neither continue nor break its run');
+    assert.match(anomalies()[0]!.body, /tiki-bot-go\/net-vmi1000/);
+    assert.match(anomalies()[0]!.body, /השפעה בזמן ה-jitter: tiki-bot-go\/api נכשל פעם אחת\./);
+    assert.equal((hq.store.db.prepare(`SELECT COUNT(*) n FROM events WHERE type = 'probe.jitter_quiet'`).get() as { n: number }).n, 0, 'the other 17 jittered only in shared rounds');
+  } finally { await env.cleanup(); }
+});
+
+test('08/12 digest: jitter in shared rounds is no node\'s, and a failure in them no node\'s impact; one node jittering alone with an impact still gets a ticket', async () => {
+  const env = await makeEnv({ projects: { 'tiki-bot-go': NODES(19) } });
+  try {
+    const { hq, clock } = env;
+    const now = clock.now();
+    const ins = hq.store.db.prepare(`INSERT INTO probe_results (probe_id, ok, status, latency_ms, error, ts, jitter, loss_percent, avg_ms, mdev_ms) VALUES (?, 0, NULL, 60, NULL, ?, 1, 0, 60, 30)`);
+    const fail = hq.store.db.prepare(`INSERT INTO probe_results (probe_id, ok, status, latency_ms, error, ts) VALUES ('tiki-bot-go/api', 0, 503, 40, 'status 503', ?)`);
+    // All 19 nodes jitter together, 4 rounds a day for 3 days, and the service fails a minute after each of those rounds.
+    for (let d = 0; d < 3; d++) for (let k = 0; k < 4; k++) {
+      const t = now - d * 86_400_000 - (k + 1) * 3_600_000;
+      for (let i = 0; i < 19; i++) ins.run(`tiki-bot-go/net-vmi${1000 + i}`, t);
+      fail.run(t + 60_000);
+    }
+    // vmi1018 also jitters alone, 4 times a day for 3 days, and the service fails once a minute after one of those.
+    for (let d = 0; d < 3; d++) for (let k = 0; k < 4; k++) ins.run('tiki-bot-go/net-vmi1018', now - d * 86_400_000 - (k + 1) * 3_600_000 - 30 * 60_000);
+    fail.run(now - 86_400_000 - 3_600_000 - 30 * 60_000 + 60_000);
+    const body = jitterDigest(hq.store.db, hq.probes.probes, now)!;
+    assert.match(body, /tiki-bot-go\/net-vmi1000 \(10\.0\.0\.1\): jitter 0,/, 'the shared rounds are not counted to the node');
+    assert.match(body, /tiki-bot-go\/net-vmi1018 \(10\.0\.0\.19\): jitter 4,/);
+    assert.doesNotMatch(body, /vmi10(0\d|1[0-7]) \(10\.0\.0\.\d+\), \d ימים ברצף/, 'no ticket and no watch for the 18');
+    assert.equal((body.match(/^Subject: /gm) ?? []).length, 1);
+    assert.match(body, /vmi1018 \(10\.0\.0\.19\), 3 ימים ברצף\. השפעה בזמן ה-jitter: tiki-bot-go\/api נכשל פעם אחת\./, 'the failures in the shared rounds are the event\'s');
+    assert.match(body, /- 24h to \d\d\/\d\d: 4 samples/);
+    assert.match(body, /4 סבבים משותפים ב-24 השעות האחרונות \(12 סבבים משותפים ב-7 הימים\), שבהם יותר מ-3 נודים היו ב-jitter יחד\..*ההשערה: בצד המודד או בנתיב משותף/);
   } finally { await env.cleanup(); }
 });
 

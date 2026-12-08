@@ -18,7 +18,9 @@
 // Latency (memory/company/monitoring/probe-alerts-spec.md, 26/10): over avg/mdev with the loss under its threshold is jitter,
 // recorded and counted in a daily digest by node; it wakes the monitoring lead only when it lasts JITTER_SUSTAIN_ROUNDS samples in a row and it has
 // an impact (jitterImpact, 28/10): a service probe of its project failing, or the node not Ready, in that window. Without one it
-// is noted quietly (probe.jitter_quiet) and counted in the digest, which drafts a provider ticket only for a node that had an impact. More than SHARED_MIN_NODES nodes losing pings in one round
+// is noted quietly (probe.jitter_quiet) and counted in the digest, which drafts a provider ticket only for a node that had an impact. More than SHARED_MIN_NODES nodes jittering in one round is
+// a shared jitter round (sharedJitterRounds, 08/12): the measurer or a shared path, so that jitter and a failure during it count to no node,
+// only as one line in the digest. More than SHARED_MIN_NODES nodes losing pings in one round
 // is one event; it reaches the owner only when it lasts past SHARED_PERSIST_MS and http fails too or there is no witness.
 // Before loss wakes the monitoring lead (a shared event, or one node past fail_after), the witness pings the same nodes at once
 // (task 2508: on 23/11 15 of 18 nodes "lost" pings from hq-host while ci-host saw 0%). The witness sees every one of them clean
@@ -565,6 +567,8 @@ export const DIGEST_HOUR = 6;
 export const CHRONIC_PER_DAY = 3;
 export const CHRONIC_DAYS = 3;
 const DAY_MS = 86_400_000;
+/** At most this many shared jitter rounds are skipped back in one sustained run (2 hours at `every: 5m`). */
+const SHARED_SKIP_MAX = 3 * JITTER_SUSTAIN_ROUNDS;
 
 /** Over avg or mdev only, the loss under its threshold: jitter. Recorded, counted in the digest, wakes no one. */
 export const jitterOnly = (p: ProbeSpec, o: ProbeOutcome): boolean =>
@@ -579,9 +583,29 @@ export const lossFailed = (p: ProbeSpec, o: ProbeOutcome): boolean => p.kind ===
 const SERVICE_KINDS = new Set<ProbeSpec['kind']>(['http', 'alertmanager']);
 const isService = (kind: string): boolean => SERVICE_KINDS.has(kind) || !!kinds.get(kind)?.service;
 
+/** Rounds in (from, to] where more than SHARED_MIN_NODES latency probes jittered together: a shared event, the measurer or a
+ *  shared path, not any one node (08/12: all 18 nodes of a cluster jittered in the same rounds, and each got a ticket draft).
+ *  Their jitter isn't counted to the nodes: not in the digest, not in a sustained run, and a failure in them is no node's impact.
+ *  A round is one tick, so its samples share a ts. */
+export function sharedJitterRounds(db: Store['db'], probes: ProbeSpec[], from: number, to: number): number[] {
+  const keys = probes.filter((x) => x.kind === 'latency').map((x) => x.key);
+  if (keys.length <= SHARED_MIN_NODES) return [];
+  return (db.prepare(`SELECT ts FROM probe_results WHERE jitter = 1 AND ts > ? AND ts <= ? AND probe_id IN (${keys.map(() => '?').join(', ')})
+    GROUP BY ts HAVING COUNT(*) > ? ORDER BY ts`).all(from, to, ...keys, SHARED_MIN_NODES) as { ts: number }[]).map((r) => r.ts);
+}
+
+/** `t` belongs to a round of `rounds`: from a little before it up to a little before the next one (a failure in the next tick is that tick's). */
+const inRound = (rounds: number[], t: number, everyMs: number): boolean => rounds.some((r) => t >= r - ROUND_SLACK_MS && t < r + everyMs - ROUND_SLACK_MS);
+
 /** What jitter on `p` could have done in (from, to]: a failure of a service probe in its project (not one with `prod: false`), or its node not Ready in a
- *  `cluster:` probe's rounds (root-signals.ts, `ready:<node>`; the node by the vmi name in the probe's id). Oldest first. */
+ *  `cluster:` probe's rounds (root-signals.ts, `ready:<node>`; the node by the vmi name in the probe's id). Oldest first.
+ *  Not what happened in a shared jitter round (sharedJitterRounds): that is the event's, not the node's. */
 export function jitterImpact(db: Store['db'], probes: ProbeSpec[], p: ProbeSpec, from: number, to: number): { ts: number; what: string }[] {
+  const shared = sharedJitterRounds(db, probes, from - p.everyMs - ROUND_SLACK_MS, to + ROUND_SLACK_MS);
+  return ownImpact(db, probes, p, from, to).filter((x) => !inRound(shared, x.ts, p.everyMs));
+}
+
+function ownImpact(db: Store['db'], probes: ProbeSpec[], p: ProbeSpec, from: number, to: number): { ts: number; what: string }[] {
   const out: { ts: number; what: string }[] = [];
   const services = probes.filter((x) => x.project === p.project && isService(x.kind) && x.prod !== false).map((x) => x.key);
   if (services.length) {
@@ -653,9 +677,11 @@ export function jitterDigest(db: Store['db'], probes: ProbeSpec[], now: number):
   const lines: string[] = ['סיכום jitter יומי, 24 השעות האחרונות לפי נוד:'];
   const tickets: string[] = [];
   const watch: string[] = [];
+  // A round where many nodes jittered together is one shared event: its samples are not counted to any node.
+  const shared = new Set(sharedJitterRounds(db, probes, now - 7 * DAY_MS, now));
   for (const p of latency) {
-    const rows = db.prepare('SELECT ok, jitter, loss_percent, avg_ms, mdev_ms, latency_ms, ts FROM probe_results WHERE probe_id = ? AND ts > ? AND ts <= ?')
-      .all(p.key, now - 7 * DAY_MS, now) as unknown as DigestRow[];
+    const rows = (db.prepare('SELECT ok, jitter, loss_percent, avg_ms, mdev_ms, latency_ms, ts FROM probe_results WHERE probe_id = ? AND ts > ? AND ts <= ?')
+      .all(p.key, now - 7 * DAY_MS, now) as unknown as DigestRow[]).filter((r) => !(r.jitter === 1 && shared.has(r.ts)));
     const avg = (r: DigestRow) => r.avg_ms ?? r.latency_ms;
     const day = rows.filter((r) => r.ts > now - DAY_MS);
     const jit = day.filter((r) => r.jitter === 1).length;
@@ -692,6 +718,9 @@ export function jitterDigest(db: Store['db'], probes: ProbeSpec[], now: number):
   if (tickets.length) lines.push('', `jitter קבוע (יותר מ-${CHRONIC_PER_DAY} ביום, ${CHRONIC_DAYS} ימים ברצף ויותר) עם השפעה: המלצה לטיקט ב-the provider, נוסח מוכן להדבקה.`, ...tickets);
   if (watch.length) lines.push('', 'למעקב: jitter קבוע בלי השפעה. אין המלצה לטיקט.', ...watch);
   if (!tickets.length && !watch.length) lines.push('', 'אין נוד עם jitter קבוע.');
+  const sharedDay = [...shared].filter((t) => t > now - DAY_MS).length;
+  const rounds = (n: number) => n === 1 ? 'סבב משותף אחד' : `${n} סבבים משותפים`;
+  if (shared.size) lines.push('', `${rounds(sharedDay)} ב-24 השעות האחרונות (${rounds(shared.size)} ב-7 הימים), שבהם יותר מ-${SHARED_MIN_NODES} נודים היו ב-jitter יחד. ה-jitter בהם לא נספר לנודים, וכשל שירות בזמנם לא נזקף להם. ההשערה: בצד המודד או בנתיב משותף, לא בנוד.`);
   return lines.join('\n');
 }
 
@@ -1259,23 +1288,35 @@ export class ProbeRunner {
 
   /** Samples in a row, newest back, with no clean one (jitter or loss), up to JITTER_SUSTAIN_ROUNDS. Unknowns are not recorded here.
    *  Only samples from the last JITTER_SUSTAIN_ROUNDS intervals (a gap, like hq down, starts over), and for a node that was in the
-   *  last shared event only samples after it ended: its loss there was the event's. */
+   *  last shared event only samples after it ended: its loss there was the event's. Jitter in a shared jitter round is skipped. */
   private badRun(p: ProbeSpec, now: number): number { return this.badRows(p, now).length; }
 
   /** The time of the oldest sample of the run badRun counts (now when there is none). */
   private runStart(p: ProbeSpec, now: number): number { return this.badRows(p, now).at(-1)?.ts ?? now; }
 
   private badRows(p: ProbeSpec, now: number): { ok: number; ts: number }[] {
-    let from = now - JITTER_SUSTAIN_ROUNDS * p.everyMs - ROUND_SLACK_MS;
+    // A shared jitter round is the event's: its sample is skipped, neither continuing the run nor breaking it, so the window
+    // reaches one round further back for each sample skipped (up to SHARED_SKIP_MAX of them).
+    const base = now - JITTER_SUSTAIN_ROUNDS * p.everyMs - ROUND_SLACK_MS;
+    let floor = base - SHARED_SKIP_MAX * p.everyMs;
     try {
       const last = JSON.parse(this.store.getMeta(OUTAGE_LAST_META) || 'null') as { end: number; members: string[] } | null;
-      if (last?.members.includes(p.key)) from = Math.max(from, last.end - 1);
+      if (last?.members.includes(p.key)) floor = Math.max(floor, last.end - 1);
     } catch { /* unreadable: no event */ }
-    const rows = this.store.db.prepare('SELECT ok, ts FROM probe_results WHERE probe_id = ? AND ts > ? ORDER BY id DESC LIMIT ?')
-      .all(p.key, from, JITTER_SUSTAIN_ROUNDS) as { ok: number; ts: number }[];
-    const i = rows.findIndex((r) => r.ok === 1);
-    return i < 0 ? rows : rows.slice(0, i);
+    const shared = new Set(sharedJitterRounds(this.store.db, this.probes, floor, now));
+    const rows = this.store.db.prepare('SELECT ok, jitter, ts FROM probe_results WHERE probe_id = ? AND ts > ? ORDER BY id DESC')
+      .all(p.key, floor) as { ok: number; jitter: number; ts: number }[];
+    const run: { ok: number; ts: number }[] = [];
+    let skipped = 0;
+    for (const r of rows) {
+      if (r.ts <= base - skipped * p.everyMs || run.length === JITTER_SUSTAIN_ROUNDS) break;
+      if (r.jitter === 1 && shared.has(r.ts)) { skipped++; continue; }
+      if (r.ok === 1) break;
+      run.push(r);
+    }
+    return run;
   }
+
 
   /** Jitter that lasted JITTER_SUSTAIN_ROUNDS: urgent only with an impact in its window (jitterImpact). Without one it is noted
    *  once per run (probe.jitter_quiet, cleared by a clean sample) and wakes no one; nothing opens, so no "recovered" follows either.
