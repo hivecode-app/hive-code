@@ -9,13 +9,13 @@ import 'package:agent_company/l10n/ui_copy.dart';
 
 // Every chat item kind (chat.md §2), one widget each, matching the mockup's chat classes:
 // .b (bubbles), .tool, .card (diff, tests, terminal, PR, ask, GO), .svc (service lines).
-import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../data/error_report.dart';
 import '../../data/engine_model.dart' show hebrewOrEmpty, toolHasDetail, toolHasAgentDescription, toolLabel;
+import '../../data/foreground.dart';
 import '../../data/store.dart';
 import '../../model/models.dart';
 import '../../native/open_url.dart';
@@ -221,12 +221,12 @@ class WaitLine extends StatefulWidget {
 }
 
 class _WaitLineState extends State<WaitLine> {
-  Timer? _tick;
+  ForegroundTimer? _tick;
 
   @override
   void initState() {
     super.initState();
-    _tick = Timer.periodic(const Duration(seconds: 20), (_) => setState(() {}));
+    _tick = ForegroundTimer(const Duration(seconds: 20), () => setState(() {}));
   }
 
   @override

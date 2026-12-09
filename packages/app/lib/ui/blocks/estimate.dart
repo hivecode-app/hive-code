@@ -8,11 +8,11 @@ import 'package:agent_company/l10n/ui_copy.dart';
 //   done        `check_circle`        "הסתיים ב-18 דק' מתוך 20"
 //   cancelled   nothing
 // Minutes up to 59, then "1 שע' 20 דק'"; no seconds; it moves once a minute, without animation.
-import 'dart:async';
 
 import 'package:flutter/material.dart';
 
 import '../../data/backend.dart';
+import '../../data/foreground.dart';
 import '../../model/models.dart';
 import '../chat/chat_screen.dart';
 import '../common.dart';
@@ -126,7 +126,7 @@ class EstimateLine extends StatefulWidget {
 }
 
 class _EstimateLineState extends State<EstimateLine> {
-  Timer? _timer;
+  ForegroundTimer? _timer;
 
   bool get _ticks => widget.estimate != null && widget.estimate!.closedAt == null;
 
@@ -144,7 +144,7 @@ class _EstimateLineState extends State<EstimateLine> {
 
   void _sync() {
     if (_ticks && _timer == null) {
-      _timer = Timer.periodic(const Duration(minutes: 1), (_) {
+      _timer = ForegroundTimer(const Duration(minutes: 1), () {
         if (mounted) setState(() {});
       });
     } else if (!_ticks) {

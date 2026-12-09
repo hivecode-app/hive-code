@@ -7,6 +7,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 
+import '../../data/foreground.dart';
 import '../../data/store.dart';
 import '../../model/map_day.dart';
 import '../../theme/motion.dart';
@@ -70,7 +71,7 @@ class _CompanyMapScreenState extends State<CompanyMapScreen> with SingleTickerPr
   bool failed = false;
   final now = ValueNotifier<int>(0);
   late final Ticker _ticker = createTicker(_tick);
-  Timer? _refresh;
+  ForegroundTimer? _refresh;
   Duration _last = Duration.zero;
   bool playing = false;
   MapMsg? selected;
@@ -88,7 +89,7 @@ class _CompanyMapScreenState extends State<CompanyMapScreen> with SingleTickerPr
   void initState() {
     super.initState();
     unawaited(_open(date, first: true));
-    if (widget.refresh != null) _refresh = Timer.periodic(widget.refresh!, (_) => unawaited(_reload()));
+    if (widget.refresh != null) _refresh = ForegroundTimer(widget.refresh!, () => unawaited(_reload()));
   }
 
   @override
