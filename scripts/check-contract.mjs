@@ -453,6 +453,23 @@ export function main() {
           else if (h.timeout != null && !/^\s*\d+(\.\d+)?\s*[smh]?\s*$/i.test(String(h.timeout))) err(`${rel(charter)}: heavy "${h.class}" "timeout" must be a duration (30m, 90s, 2h)`);
         }
       }
+      // services: containers the project keeps running on purpose (packages/hq/src/services.ts). hq drops an entry it cannot read,
+      // and then warns on it as left over: a typo is caught here.
+      if (fm.services != null) {
+        if (!Array.isArray(fm.services)) err(`${rel(charter)}: "services" must be a list of containers`);
+        else {
+          const seen = new Set();
+          for (const [i, s] of fm.services.entries()) {
+            if (!isObj(s) || typeof s.name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(s.name.trim())) { err(`${rel(charter)}: services[${i}] needs "name", the container's name`); continue; }
+            const key = `${s.machine ?? ''}\0${s.name.trim()}`;
+            if (seen.has(key)) err(`${rel(charter)}: service "${s.name}" appears twice`);
+            seen.add(key);
+            if (s.machine != null && !(typeof s.machine === 'string' && s.machine.trim())) err(`${rel(charter)}: service "${s.name}" "machine" must be a machine name`);
+            if (s.port != null && !(Number.isInteger(s.port) && s.port > 0 && s.port < 65536)) err(`${rel(charter)}: service "${s.name}" "port" must be a port number`);
+            if (!(typeof s.what === 'string' && s.what.trim())) err(`${rel(charter)}: service "${s.name}" needs "what", one line on what it is`);
+          }
+        }
+      }
       // paused: he put the project on hold. hq does not wake it when it stands with work open (stall-watch).
       if (fm.paused != null && fm.paused !== true && !(typeof fm.paused === 'string' && fm.paused.trim())) err(`${rel(charter)}: "paused" must be true or the reason (a string)`);
       checkCharterPaths(charter, companyDir);

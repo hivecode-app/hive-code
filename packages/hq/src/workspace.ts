@@ -11,6 +11,7 @@ import { parse } from 'yaml';
 import { parseOwnerReviews, type OwnerReview } from '@company/shared';
 import { parsedFile } from './file-cache.ts';
 import { parseHeavy, type HeavyClass } from './heavy.ts';
+import { parseServices, type ServiceDecl } from './services.ts';
 
 export interface Checkout {
   name: string;
@@ -71,6 +72,8 @@ export interface Charter {
   codex: CodexCharter;
   /** `live:` — what runs in production and how to read it (LivePart). Empty: hq can't tell, only a deploy report clears. */
   live: LivePart[];
+  /** `services:` — containers the project keeps running on purpose (services.ts): not left over, and its own in the resources picture. */
+  services: ServiceDecl[];
   paused: string | null;  // paused: he put the project on hold (the reason, or "מושהה"). Workers still run; hq doesn't wake it (stall-watch.ts)
   error?: string;         // status "invalid": why the charter could not be read
 }
@@ -113,7 +116,7 @@ export function readCharter(companyDir: string, project: string): Charter | null
     if (!parsed) return null;
     fm = parsed;
   } catch (e) {
-    return { project, status: 'invalid', machine: null, checkouts: [], worktreeDir: '.worktrees', commands: {}, ciCheck: null, mergeInstructions: null, designReview: null, ownerReviews: [], access: [], heavy: [], codex: { tasks: 'off', model: null }, live: [], paused: null, error: (e as Error).message };
+    return { project, status: 'invalid', machine: null, checkouts: [], worktreeDir: '.worktrees', commands: {}, ciCheck: null, mergeInstructions: null, designReview: null, ownerReviews: [], access: [], heavy: [], codex: { tasks: 'off', model: null }, live: [], services: [], paused: null, error: (e as Error).message };
   }
   const s = (v: unknown) => (typeof v === 'string' && v ? v : null);
   const checkouts: Checkout[] = [];
@@ -130,7 +133,7 @@ export function readCharter(companyDir: string, project: string): Charter | null
     project, status: s(fm.status) ?? 'active', machine: s(fm.machine), checkouts,
     worktreeDir: s(fm.worktree_dir) ?? '.worktrees', commands, ciCheck: s(fm.ci_check),
     mergeInstructions: steps(fm.merge_instructions), designReview: designReview(fm.design_review), ownerReviews: parseOwnerReviews(fm.owner_reviews), access: accessGrants(fm.access), heavy: parseHeavy(fm.heavy),
-    codex: codexCharter(fm.codex), live: liveParts(fm.live, checkouts[0]?.repo ?? s(fm.repo)),
+    codex: codexCharter(fm.codex), live: liveParts(fm.live, checkouts[0]?.repo ?? s(fm.repo)), services: parseServices(fm.services),
     paused: fm.paused === true ? 'מושהה' : s(fm.paused),
   };
 }

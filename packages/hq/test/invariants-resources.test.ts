@@ -3,6 +3,9 @@
 // The readings here are the reading script's own output; the machine is a fake that answers it and records the priority changes.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { hostname } from 'node:os';
+import { join } from 'node:path';
 import { makeEnv, type TestEnv } from './helpers.ts';
 import type { Machine } from '../src/resources.ts';
 import { CALM_MS, ESCALATE_MS, LEFTOVER_MS, LOW_WEIGHT, SUSTAIN_MS } from '../src/unreserved-watch.ts';
@@ -405,6 +408,35 @@ test('a container with no label from a task (its compose dir or another label, a
   assert.match(told('eli')[0]!, /`t2220-redroid`.*בשם של משימה 2220/);
   assert.match(told('eli')[0]!, /`chaos-k3s-a`.*בלי הזמנה, מהתיקייה של משימה 2587/);
   assert.ok(![...told('dana'), ...told('eli'), ...told('rotem')].some((b) => /puzzle|gone-t9999/.test(b)), 'no trace of a task, or a task hq does not know: nobody\'s');
+  await env.cleanup();
+});
+
+test('a standing service of a charter is not left over, counts as its project\'s, and the picture says whether it runs', async () => {
+  let ctrs: Ctr[] | null = [];
+  const org = `${ORG}projects:\n  - {id: demo, name: הדמו}\n`;
+  const { env, hq, tick, told } = await setup(() => [], org, undefined, 'local', () => ctrs);
+  // named by the machine's host name, as a charter writes it (`machine: hq-host`), and by default the charter's machine
+  writeFileSync(join(hq.cfg.companyDir, 'projects', 'demo.md'), `---\nproject: demo\nstatus: active\nmachine: ${hostname()}\nservices:\n`
+    + `  - {name: sim, port: 5820, what: הסימולטור}\n  - {name: down, what: שירות שלא רץ}\n  - {name: elsewhere, machine: ci-host, what: במכונה אחרת}\n---\n`);
+  const n = lease(hq, env.clock.t);
+  ctrs = [{ id: 'dddddddddddd', name: 'sim', lease: `lease-${n}`, memMb: 300 }, { id: 'eeeeeeeeeeee', name: 'elsewhere', lease: `lease-${n}` },
+    { id: 'ffffffffffff', name: 'left', lease: `lease-${n}` }];
+  await readFor(tick, LEFTOVER_MS + 30_000);
+  assert.equal(told('eli').length, 1);
+  assert.match(told('eli')[0]!, /`elsewhere`/, 'a service of another machine is not this one\'s');
+  assert.match(told('eli')[0]!, /`left`/);
+  assert.match(told('eli')[0]!, /`services:` באמנה/, 'the alert says how to declare one kept on purpose');
+  assert.doesNotMatch(told('eli')[0]!, /`sim`/, 'the standing service is not left over, though its lease ended');
+  const m = hq.resources.view().machines.find((x) => x.name === 'local')!;
+  assert.deepEqual(m.services.map((x) => [x.name, x.running, x.mem_mb]), [['sim', true, 300], ['down', false, null]]);
+  assert.ok(m.holders.some((h) => h.project === 'demo' && h.mem_mb === 300), 'its memory is its project\'s');
+  assert.ok(!m.unidentified.some((u) => u.name === 'sim'));
+  assert.match(hq.resources.text(), /שירות קבוע · sim של הדמו, פורט 5820 \(הסימולטור\): רץ, 0\.3GB/);
+  assert.match(hq.resources.text(), /שירות קבוע · down של הדמו \(שירות שלא רץ\): לא רץ/);
+  ctrs = null; // docker did not answer: whether it runs is not known, never "down"
+  await tick(30_000);
+  assert.deepEqual(hq.resources.view().machines.find((x) => x.name === 'local')!.services.map((x) => x.running), [null, null]);
+  assert.match(hq.resources.text(), /sim של הדמו.*: לא נמדד/);
   await env.cleanup();
 });
 

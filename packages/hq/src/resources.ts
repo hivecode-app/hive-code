@@ -5,7 +5,7 @@
 // each with a short timeout, and attributes what it finds to a project:
 //   company-shift@<id>.service → the shift's task → its project;
 //   ci-<project>.slice         → the project;
-//   a docker container         → its compose project, or the `resources.map` table of hq.config.json;
+//   a docker container         → a standing service of a charter (services.ts), its compose project, or the `resources.map` table of hq.config.json;
 //   anything else              → "לא מזוהה", always shown, with the cgroup's name.
 // Memory is anon + shmem from `memory.stat` (not `memory.current`, which includes cache) so the holders add up to what "used" says.
 // A part that failed to read is "לא נמדד" (`unmeasured`), never "fine" (principle 5). Samples are kept for a few hours.
@@ -16,6 +16,8 @@ import { q } from './nodes.ts';
 import { parseBytes } from './disk-watch.ts';
 import { BUSY_REASON } from './scheduler.ts';
 import type { LeaseView } from './leases.ts';
+import { readCharter } from './workspace.ts';
+import type { Service } from './services.ts';
 
 export const SAMPLE_EVERY_MS = 30_000;
 export const KEEP_MS = 6 * 3600_000;
@@ -208,6 +210,8 @@ export interface AttrCtx {
   dockerRead: boolean;
   /** lease number → its task and project: company-run's scope (`company-run-lease-N.scope`) is the work of that task */
   lease?: (id: number) => { task: number | null; project: string | null; title?: string | null; class: string } | null;
+  /** Task 3074: a container's name → the project whose standing service it is on this machine (a charter's `services:`); null = none */
+  service?: (name: string) => string | null;
 }
 
 /** Pseudo-project for what is not a project of org.yaml but is known: the owner's own Claude sessions. */
@@ -301,8 +305,10 @@ export function attribute(raw: Raw, ctx: AttrCtx, prev: Map<string, { usec: numb
     }
   }
   for (const k of raw.containers ?? []) {
-    const project = mapped([k.name, k.compose]) ?? (k.compose && ctx.projects.has(k.compose) ? k.compose : null);
-    out.push({ kind: 'docker', project, task: null, name: k.compose ? `${k.name} (${k.compose})` : k.name, memMb: Math.round((k.memBytes / MB) * 10) / 10, cpuPct: k.cpuPct });
+    // A standing service is its project's, by its charter, and its row is named by the container alone (view() finds it so).
+    const svc = ctx.service?.(k.name) ?? null;
+    const project = svc ?? mapped([k.name, k.compose]) ?? (k.compose && ctx.projects.has(k.compose) ? k.compose : null);
+    out.push({ kind: 'docker', project, task: null, name: k.compose && !svc ? `${k.name} (${k.compose})` : k.name, memMb: Math.round((k.memBytes / MB) * 10) / 10, cpuPct: k.cpuPct });
   }
   return out;
 }
@@ -348,6 +354,8 @@ export interface MachineView {
   holders: { project: string | null; name: string; mem_mb: number; cpu_pct: number | null; count: number; kinds: Kind[] }[];
   /** the unidentified, one row each, with their cgroup / container name */
   unidentified: { kind: Kind; name: string; mem_mb: number }[];
+  /** Task 3074: the standing services of the charters on this machine; running null = docker not read now, so not known */
+  services: { name: string; project: string; port: number | null; what: string | null; running: boolean | null; mem_mb: number | null }[];
 }
 
 /** A task held back for the machine: for whom it waits (a sentence) and in how many minutes it is expected to start; null = not known. */
@@ -379,7 +387,23 @@ export class Resources {
     });
   }
 
-  private ctx(dockerRead: boolean): AttrCtx {
+  /** Task 3074: every standing service in the charters (`services:`), its machine resolved: its own, else the charter's, else here. */
+  services(): Service[] {
+    const out: Service[] = [];
+    for (const p of this.hq.projects()) {
+      const ch = readCharter(this.hq.cfg.companyDir, p.id);
+      for (const d of ch?.services ?? []) out.push({ ...d, project: p.id, machine: d.machine ?? ch!.machine ?? 'local' });
+    }
+    return out;
+  }
+
+  /** The standing services on a machine: named in the charter by hq's name for it (`local`, a node), or for hq's own server
+   *  also by its host name (`hq-host`, as charters write `machine:`). all: services() already read, for a loop over machines. */
+  servicesOn(machine: string, all: Service[] = this.services()): Service[] {
+    return all.filter((s) => s.machine === machine || s.machine === this.labelOf(machine));
+  }
+
+  private ctx(dockerRead: boolean, machine: string): AttrCtx {
     const { db } = this.hq.store;
     const q1 = db.prepare(`SELECT s.task_id AS task, COALESCE(t.project, i.project) AS project, t.title AS title FROM shifts s
       LEFT JOIN tasks t ON t.id = s.task_id LEFT JOIN identities i ON i.id = s.identity WHERE s.id = ?`);
@@ -391,6 +415,7 @@ export class Resources {
       map: this.hq.cfg.resources.map,
       dockerRead,
       lease: (id) => (q2.get(id) as { task: number | null; project: string | null; title: string | null; class: string } | undefined) ?? null,
+      service: (() => { const on = this.servicesOn(machine); return (name: string) => on.find((s) => s.name === name)?.project ?? null; })(),
     };
   }
 
@@ -410,7 +435,7 @@ export class Resources {
     if (err(docker) && !err(fast)) raw.unmeasured = [...new Set([...raw.unmeasured, 'docker' as Part])];
     const error = err(fast) ? err(fast)!.message.slice(0, 300) : null;
     const at = this.hq.store.now();
-    const rows = attribute(raw, this.ctx(!!raw.containers), this.prev, m.name, at);
+    const rows = attribute(raw, this.ctx(!!raw.containers, m.name), this.prev, m.name, at);
     // Units that are gone (a shift that ended) leave the CPU baseline too.
     const live = new Set((raw.cgroups ?? []).map((c) => `${m.name}\0${c.path}`));
     for (const k of this.prev.keys()) if (k.startsWith(`${m.name}\0`) && !live.has(k)) this.prev.delete(k);
@@ -464,12 +489,18 @@ export class Resources {
     const { db } = this.hq.store;
     const now = this.hq.store.now();
     const names = [...new Set([...this.machines().map((m) => m.name), ...(db.prepare(`SELECT DISTINCT machine FROM resource_machine`).all() as { machine: string }[]).map((r) => r.machine)])];
+    const allServices = this.services();
     const machines: MachineView[] = names.map((name) => {
       const label = name === 'local' ? this.label : name;
       const r = db.prepare(`SELECT * FROM resource_machine WHERE machine = ? ORDER BY at DESC LIMIT 1`).get(name) as
         { at: number; error: string | null; mem_total_mb: number | null; mem_avail_mb: number | null; load1: number | null; cpus: number | null;
           disk_pct: number | null; disk_free_mb: number | null; unmeasured: string; docker_df: string | null } | undefined;
-      if (!r) return { name, label, measured: false, at: null, error: 'עוד לא נקרא (אין קריאה אחת שנשמרה)', unmeasured: ['memory', 'disk', 'cgroups', 'docker'], mem: null, load1: null, cpus: null, cpu_free: null, disk: null, docker_df: null, holders: [], unidentified: [] };
+      const declared = this.servicesOn(name, allServices);
+      const services = (known: boolean, rows: { kind: Kind; name: string; mem_mb: number }[]) => declared.map((s) => {
+        const row = rows.find((u) => u.kind === 'docker' && u.name === s.name);
+        return { name: s.name, project: s.project, port: s.port, what: s.what, running: known ? !!row : null, mem_mb: row?.mem_mb ?? null };
+      });
+      if (!r) return { name, label, measured: false, at: null, error: 'עוד לא נקרא (אין קריאה אחת שנשמרה)', unmeasured: ['memory', 'disk', 'cgroups', 'docker'], mem: null, load1: null, cpus: null, cpu_free: null, disk: null, docker_df: null, holders: [], unidentified: [], services: services(false, []) };
       const unmeasured = JSON.parse(r.unmeasured) as Part[];
       const stale = now - r.at > 3 * SAMPLE_EVERY_MS;
       const rows = db.prepare(`SELECT kind, project, name, mem_mb, cpu_pct FROM resource_usage WHERE machine = ? AND at = ?`).all(name, r.at) as
@@ -491,6 +522,8 @@ export class Resources {
         docker_df: r.docker_df ? (JSON.parse(r.docker_df) as { type: string; sizeMb: number; reclaimableMb: number }[]).map((d) => ({ type: d.type, size_mb: d.sizeMb, reclaimable_mb: d.reclaimableMb })) : null,
         holders: [...by.values()].sort((a, b) => b.mem_mb - a.mem_mb),
         unidentified: rows.filter((u) => !u.project).sort((a, b) => b.mem_mb - a.mem_mb).map((u) => ({ kind: u.kind, name: u.name, mem_mb: u.mem_mb })),
+        // docker not read, or an old reading: whether it runs is not known (principle 5), not "down"
+        services: services(!stale && !r.error && !unmeasured.includes('docker'), rows),
       };
     });
     const { scheduler } = this.hq;
@@ -568,6 +601,10 @@ export class Resources {
         lines.push(`  ${h.project ? h.name : 'לא מזוהה'}: ${gb(h.mem_mb)}GB${h.cpu_pct != null ? `, מעבד ${h.cpu_pct}%` : ''} (${h.count} ${h.kinds.join('/')})${tabs}`);
       }
       for (const u of m.unidentified.slice(0, 4)) lines.push(`  לא מזוהה · ${u.name} · ${gb(u.mem_mb)}GB`);
+      for (const s of m.services) {
+        const state = s.running == null ? 'לא נמדד' : s.running ? (s.mem_mb != null ? `רץ, ${gb(s.mem_mb)}GB` : 'רץ') : 'לא רץ';
+        lines.push(`  שירות קבוע · ${s.name} של ${this.hq.projectName(s.project)}${s.port ? `, פורט ${s.port}` : ''}${s.what ? ` (${s.what})` : ''}: ${state}`);
+      }
       if (m.docker_df?.length) lines.push(`  docker בדיסק: ${m.docker_df.map((d) => `${d.type} ${gb(d.size_mb)}GB`).join(', ')}`);
     }
     if (v.waiting.length) lines.push(`מחכים למקום: ${v.waiting.map((w) => `${w.ref ?? `#${w.task}`} ${w.title} (${w.waiting_min} דקות)`).join(' · ')}`);

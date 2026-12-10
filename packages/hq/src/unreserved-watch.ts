@@ -15,6 +15,7 @@
 // lease is released when the command returns. A running container whose lease ended, or that has no lease label and was
 // started from a task's worktree, LEFTOVER_MS in a row with no lease of that task on the machine: whoever started it hears,
 // once per container. Never a stop: a container may hold data the worker still needs.
+// Task 3074: a standing service of a charter (`services:`, services.ts) on that machine is not left over, whoever started it.
 import { createHash } from 'node:crypto';
 import type { Hq } from './hq.ts';
 import { BROWSER, OWNER_SESSIONS, type RawContainer, type Usage } from './resources.ts';
@@ -215,8 +216,9 @@ export class UnreservedWatch {
    * one of its labels (compose's working dir, `lumo.tree`), in a mount, or a task in its name says whose, and a lease of that
    * task or its worker here covers it.
    */
-  private containerOwner(machine: string, k: RawContainer, at: number): { to: string | null; why: string } | null {
+  private containerOwner(machine: string, k: RawContainer, at: number, standing: ReadonlySet<string>): { to: string | null; why: string } | null {
     const { db } = this.hq.store;
+    if (standing.has(k.name)) return null;
     const held = (task: number | null, identity: string | null) => !!db.prepare(
       `SELECT 1 FROM leases WHERE state = 'granted' AND machine = ? AND ((task IS NOT NULL AND task = ?) OR identity = ?) LIMIT 1`).get(machine, task, identity);
     if (k.lease != null) {
@@ -248,9 +250,10 @@ export class UnreservedWatch {
     }
     const here = new Set<string>();
     const due = new Map<string, string[]>();
+    const standing = new Set(this.hq.resources.servicesOn(machine).map((s) => s.name));
     for (const k of list) {
       const key = `${machine}\0${k.id.slice(0, 12)}`;
-      const v = this.containerOwner(machine, k, at);
+      const v = this.containerOwner(machine, k, at, standing);
       if (!v) continue;
       here.add(key);
       const st = states.get(key) ?? { since: at, to: v.to };
@@ -271,7 +274,7 @@ export class UnreservedWatch {
       this.hq.mailbox.tell({ msg_id: `unreserved-${id}-containers`, from: 'hq', to, kind: 'system', priority: 'next', body:
         `${lines.length === 1 ? 'קונטיינר רץ' : `${lines.length} קונטיינרים רצים`} ב-${where} בלי הזמנה פעילה, כבר ${LEFTOVER_MS / 60_000} דקות לפחות:
 ${lines.join('\n')}
-\`company-run\` משחרר את ההזמנה כשהפקודה חוזרת, וקונטיינר שהיא הרימה (\`docker run -d\`, \`docker compose up -d\`) ממשיך לרוץ ולתפוס מקום שאף אחד לא רואה. אם הוא כבר לא נחוץ: \`docker rm -f <שם>\` או \`docker compose down\`${machine === 'local' ? '' : ` (ב-${where})`}. אם עוד צריך אותו: \`reserve\`${machine === 'local' ? '' : ` עם \`machine: "${machine}"\``} מחדש, ולהריץ את מה שמשתמש בו תחת \`company-run\`. hq לא עוצר קונטיינרים.` });
+\`company-run\` משחרר את ההזמנה כשהפקודה חוזרת, וקונטיינר שהיא הרימה (\`docker run -d\`, \`docker compose up -d\`) ממשיך לרוץ ולתפוס מקום שאף אחד לא רואה. אם הוא אמור לרוץ קבוע (סימולטור, תצוגה שנכנסים אליה בקישור): לרשום אותו ב-\`services:\` באמנה של הפרויקט, ואז hq לא מתריע עליו. אם הוא כבר לא נחוץ: \`docker rm -f <שם>\` או \`docker compose down\`${machine === 'local' ? '' : ` (ב-${where})`}. אם עוד צריך אותו: \`reserve\`${machine === 'local' ? '' : ` עם \`machine: "${machine}"\``} מחדש, ולהריץ את מה שמשתמש בו תחת \`company-run\`. hq לא עוצר קונטיינרים.` });
     }
   }
 
