@@ -282,7 +282,9 @@ export const PG_MAINT_WINDOW_MS = 30 * 60_000;
 /** pg_stat_statements: a statement's mean over a round above this × its 24h median, and at least PG_STMT_MIN_MS, over PG_STMT_MIN_CALLS calls. */
 export const PG_STMT_FACTOR = 5;
 export const PG_STMT_MIN_MS = 200;
-export const PG_STMT_MIN_CALLS = 5;
+/** 30, not 5 (task 3108): on 11/12 13 calls of a rare statement, some reading cold pages from disk, jumped its mean. A round's
+ *  p50 is not in pg_stat_statements, so the floor on calls is what keeps a few cold reads from being a mean. */
+export const PG_STMT_MIN_CALLS = 30;
 /** A queue's oldest pending row older than QUEUE_FACTOR × its 24h median age, and at least QUEUE_MIN_AGE_S. */
 export const QUEUE_FACTOR = 5;
 export const QUEUE_MIN_AGE_S = 600;
@@ -502,7 +504,9 @@ export function evaluate(prev: Snapshot | null, cur: Snapshot, h: History, ignor
       const m = s.query ? before(queryTables(s.query)) : [];
       const off = s.query ? offPath(s.query) : null;
       findings.push({ key: `pg-stmt/${at}/${s.id}`, signal: 'pg-stmt', subject: at, ...(off ? { side: true } : {}), ...(s.query ? {} : { textless: true }),
+        // The queryid and the round's window: two versions of a statement can share their first 160 characters (11/12, tinode's messages).
         text: [`הזמן הממוצע של שאילתה ב-${at} קפץ ל-${Math.round(mean)}ms מול ${round1(b.median)}ms ביום האחרון (${calls} קריאות בסבב): ${q.slice(0, 160)}`,
+          `queryid ${s.id}. נמדד ממוצע הסבב, Δtotal_exec_time/Δcalls ב-pg_stat_statements על ה-primary, מ-${new Date(prev!.ts).toISOString().slice(0, 10)} ${hhmm(prev!.ts)} עד ${hhmm(now)} UTC.`,
           m.length ? `ממש לפני: ${m.join('; ')}. כנראה התוכנית של השאילתה התחלפה.` : s.query ? 'לא היה analyze או vacuum על הטבלאות שלה בחצי השעה שלפני.' : 'בלי הטקסט אין טבלאות לבדוק בהן analyze או vacuum.', ...(off ? [off] : [])].join('\n') });
     }
     for (const q of d.queues) {

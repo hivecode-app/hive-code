@@ -392,7 +392,12 @@ test('pg: a query that is slow every day (a report) is not a root; pg_stat_state
   assert.equal(jump.findings[0]!.signal, 'pg-stmt');
   assert.match(jump.findings[0]!.text, /קפץ ל-900ms מול 4ms ביום האחרון \(100 קריאות בסבב\)/);
   assert.match(jump.findings[0]!.text, /analyze על botgw\.deliveries ב-15:32:40 UTC, 7 דקות לפני/);
+  // Which statement and over what: two versions of a statement can share the first 160 characters (11/12, tinode's messages).
+  assert.match(jump.findings[0]!.text, /queryid -412\. נמדד ממוצע הסבב, Δtotal_exec_time\/Δcalls ב-pg_stat_statements על ה-primary, מ-\d{4}-\d{2}-\d{2} 15:35:00 עד 15:40:00 UTC\./);
   assert.equal(evaluate(st(T('15:35:00'), 1000, 4000), st(T('15:40:00'), 1100, 4000 + 100 * 6), base).findings.length, 0);
+  // 11/12: 13 calls of a rare statement, some reading cold pages, are not a mean to wake anyone on (PG_STMT_MIN_CALLS 30).
+  assert.equal(evaluate(st(T('15:35:00'), 1000, 4000), st(T('15:40:00'), 1013, 4000 + 13 * 900), base).findings.length, 0);
+  assert.equal(evaluate(st(T('15:35:00'), 1000, 4000), st(T('15:40:00'), 1030, 4000 + 30 * 900), base).findings[0]!.signal, 'pg-stmt');
 });
 
 // ---------- (3) wabridge killed on memory in a loop ----------
