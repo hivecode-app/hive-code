@@ -4,15 +4,16 @@
 // `**החלטה: שינויים**`, and the merge gate did not see it).
 //
 //   ## Independent review · <name>        (or `## Narrow review · <name>`; one heading line, or one per language)
-//   reviewed: <headRefOid>
+//   reviewed: <headRefOid>                (blank lines around the headings count for nothing, as in Markdown: task 3143)
 //
-//   **Decision: approve**                 (or changes; `**החלטה: …**`, and אישור / שינויים, count the same)
+//   **Decision: approve**                 (or changes; `**החלטה: …**`, אישור / שינויים and request-changes count the same)
 
 export type ReviewDecision = 'approve' | 'changes';
 
 // A whole line only: a sentence that quotes the marker must not count. `**Decision: approve**` or `**Decision:** approve`.
-const DECISION = /^\*\*(?:החלטה|decision):(?:[ \t]*(approve|changes|אישור|שינויים)\*\*|\*\*[ \t]*(approve|changes|אישור|שינויים))[ \t]*$/im;
-const WORD: Record<string, ReviewDecision> = { approve: 'approve', changes: 'changes', 'אישור': 'approve', 'שינויים': 'changes' };
+// `request-changes` is GitHub's word, and reviewers write it (task 3143: my-company #587).
+const DECISION = /^\*\*(?:החלטה|decision):(?:[ \t]*(approve|changes|request[- ]changes|אישור|שינויים)\*\*|\*\*[ \t]*(approve|changes|request[- ]changes|אישור|שינויים))[ \t]*$/im;
+const WORD: Record<string, ReviewDecision> = { approve: 'approve', changes: 'changes', 'request-changes': 'changes', 'request changes': 'changes', 'אישור': 'approve', 'שינויים': 'changes' };
 
 /** `text` with its fenced code blocks (``` or ~~~) blanked: a template or an example pasted in one is not a marker.
  * An unclosed fence runs to the end, as in Markdown: what follows it counts for nothing. */
@@ -35,22 +36,26 @@ export function reviewDecision(text: string | null | undefined): ReviewDecision 
 const NARROW_HEADING = /^##(?!#)[ \t]*(?:סקירה מצומצמת(?![\u0590-\u05ff])|narrow review\b)/i;
 
 /** A narrow review in the skill's shape: the comment opens with its heading lines (`##`, one of them the narrow
- * heading), and the line right after them is `reviewed: <sha>`. A quoted template or a mention inside text is not one. */
+ * heading), and the next line that is not blank is `reviewed: <sha>`. A quoted template or a mention inside text is not
+ * one. Blank lines between the headings and after them are skipped (task 3143: a blank line after the heading, as
+ * Markdown is written, hid the narrow review of my-company #587 and blocked its `fixed-after-narrow`). */
 export function isNarrowReview(body: string | null | undefined): boolean {
   const lines = (body ?? '').replace(/\r/g, '').trimStart().split('\n');
-  let i = 0; let narrow = false;
-  while (i < lines.length && /^##(?!#)/.test(lines[i]!)) { if (NARROW_HEADING.test(lines[i]!)) narrow = true; i++; }
-  return narrow && /^reviewed:[ \t]*[0-9a-f]{7,40}[ \t]*$/i.test(lines[i] ?? '');
+  const hs = headings(body);
+  let i = 0; let seen = 0;
+  while (i < lines.length && seen < hs.length) { if (lines[i]!.trim()) seen++; i++; }
+  while (i < lines.length && !lines[i]!.trim()) i++;
+  return hs.some((h) => NARROW_HEADING.test(h)) && REVIEWED_LINE.test(lines[i] ?? ''); // in backticks or indented too, as reviewedSha reads it
 }
 
 const OTHER_HEADING = /^##(?!#)[ \t]*(?:owner review\b|סקירת בעלים(?![֐-׿])|design review\b|סקירת עיצוב(?![֐-׿]))/i;
 const OWNER_HEADING = /^##(?!#)[ \t]*(?:owner review\b|סקירת בעלים(?![֐-׿]))/i;
 
-/** The heading lines a comment opens with (`##`, one per language at most). */
+/** The heading lines a comment opens with (`##`, one per language at most); blank lines between them are skipped. */
 function headings(body: string | null | undefined): string[] {
   const lines = (body ?? '').replace(/\r/g, '').trimStart().split('\n');
   const out: string[] = [];
-  for (const l of lines) { if (!/^##(?!#)/.test(l)) break; out.push(l); }
+  for (const l of lines) { if (!l.trim()) continue; if (!/^##(?!#)/.test(l)) break; out.push(l); }
   return out;
 }
 
@@ -118,7 +123,15 @@ export function reviewVerdict(view: { headRefOid?: string; comments?: ReviewItem
     const body = it.body.replace(/\r/g, '').trimStart();
     // A fix after a narrow review that asked for changes; before one it counts for nothing.
     if (narrow) for (const m of body.matchAll(FIXED)) if (oid.startsWith(m[1]!.toLowerCase())) out = { verdict: 'approve', item: it };
-    if (isNarrowReview(body) && reviewDecision(body) === 'changes') narrow = true;
+    // A narrow review without an approve line asked for changes, as a full review without one does.
+    if (isNarrowReview(body) && reviewDecision(body) !== 'approve') narrow = true;
   }
   return out;
+}
+
+/** A `fixed-after-narrow: <head>` line on the PR, counted or not: the merge gate says why it did not count when no
+ * narrow review that asked for changes was read before it. */
+export function hasFixedAfterNarrow(view: { headRefOid?: string; comments?: ReviewItem[]; reviews?: ReviewItem[] }): boolean {
+  const oid = (view.headRefOid ?? '').toLowerCase();
+  return !!oid && reviewItems(view).some((it) => [...it.body.matchAll(FIXED)].some((m) => oid.startsWith(m[1]!.toLowerCase())));
 }

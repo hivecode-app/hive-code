@@ -375,3 +375,10 @@ test('past the first 100 files of a PR the list is read in full; a compare of 30
   const wide = Array.from({ length: 300 }, (_, i) => `g${i}.ts`);
   assert.match((await merge(pr([{ body: ownerOk('Tamar', OLD), createdAt: '1' }, narrowOk], wide)))!, /300\+ files changed since it/);
 });
+
+test('a fixed-after-narrow with no narrow review read before it says why it did not count', async () => {
+  const fixed = { body: `fixed-after-narrow: ${SHA}`, createdAt: '2026-01-01T11:00' };
+  const narrowApprove = { body: `## Narrow review · x\n\nreviewed: ${OLD}\n\n**Decision: approve**\n`, createdAt: '2026-01-01T10:00' };
+  assert.match((await checkMerge('gh pr merge 5', W, gh(view([narrowApprove, fixed]))))!, /no narrow review that asked for changes was read/);
+  assert.match((await checkMerge('gh pr merge 5', W, gh(view([narrowApprove]))))!, /No comment or review was found/);
+});

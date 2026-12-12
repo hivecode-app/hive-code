@@ -6,7 +6,7 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
-import { inArea, inPaths, isOwnerReview, reviewDecision, reviewItems, reviewOwner, reviewedSha, reviewVerdict, type OwnerReview } from '@company/shared';
+import { hasFixedAfterNarrow, inArea, inPaths, isOwnerReview, reviewDecision, reviewItems, reviewOwner, reviewedSha, reviewVerdict, type OwnerReview } from '@company/shared';
 import { lex, type Tok } from './guard.ts';
 
 export interface MergeTarget {
@@ -227,7 +227,10 @@ export async function checkMerge(command: string, cwd: string, run: GhRun = defa
     }
     const sha = (view.headRefOid ?? '?').slice(0, 7);
     return `Merge of ${what} blocked: there is no recorded approve on the latest commit (\`${sha}\`). `
-      + (v === 'changes' ? 'The latest review on this commit is `changes`. Fix, push, then a narrow review of the fixes (or, if that was already the narrow one, a `fixed-after-narrow` comment). ' : 'No comment or review was found with a `reviewed: <sha>` that matches this commit. ')
+      + (v === 'changes' ? 'The latest review on this commit is `changes`. Fix, push, then a narrow review of the fixes (or, if that was already the narrow one, a `fixed-after-narrow` comment). '
+        : hasFixedAfterNarrow(view) ? 'There is a `fixed-after-narrow` line for this commit, but no narrow review that asked for changes was read before it: '
+          + 'the narrow review opens with `## Narrow review · <name>`, then `reviewed: <sha>` as its next line that is not blank, and has no `**Decision: approve**` line. '
+        : 'No comment or review was found with a `reviewed: <sha>` that matches this commit. ')
       + HOW;
   }
   return null;
