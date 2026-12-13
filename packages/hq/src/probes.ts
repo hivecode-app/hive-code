@@ -296,10 +296,16 @@ export function parseCharterProbes(project: string, md: string): ProbeSpec[] {
     // prod is a boolean, and `false` is for http only (the other kinds' messages are their own): otherwise unsupported, not ignored.
     const badProd = r.prod != null && (typeof r.prod !== 'boolean' || (r.prod === false && typeof r.http !== 'string'));
     // An explicit list of namespaces, every one a namespace name: a probe that can't say where to look is unsupported.
-    // An entry is a name, or `{name, prod: false}` for a namespace that isn't production (its alerts arrive at `later`, low urgency).
-    const nsEntries = Array.isArray(r.namespaces) ? r.namespaces.map((n) => n && typeof n === 'object'
-      ? { name: String((n as { name?: unknown }).name ?? ''), prod: (n as { prod?: unknown }).prod !== false } : { name: String(n), prod: true }) : [];
+    // An entry is a name, or `{name, prod: false}` for a namespace that isn't production (its alerts arrive at `later`, low urgency),
+    // with `quiet: [alertname, ..]` for the alerts there that tell no one. `quiet` on a production namespace, or not a list of names: unsupported.
+    const nsEntries = Array.isArray(r.namespaces) ? r.namespaces.map((n) => {
+      if (!n || typeof n !== 'object') return { name: String(n), prod: true, quiet: [] as string[] | null };
+      const e = n as { name?: unknown; prod?: unknown; quiet?: unknown };
+      const prod = e.prod !== false;
+      return { name: String(e.name ?? ''), prod, quiet: e.quiet == null ? [] : prod ? null : stringList(e.quiet) };
+    }) : [];
     const nss = nsEntries.map((n) => n.name);
+    const amQuiet = Object.fromEntries(nsEntries.filter((n) => n.quiet?.length).map((n) => [n.name, [...new Set(n.quiet!)]]));
     const resolveAfterMs = r.resolve_after == null ? RESOLVE_AFTER_MS : parseDuration(r.resolve_after, NaN);
     // Which alerts are this probe's (alertmanager.ts): `match` a selector, `exclude` one or a list, `critical`/`warning` alertnames,
     // `notify` an identity and `cc` a list of them. Any of these there but malformed makes the probe unsupported.
@@ -311,14 +317,14 @@ export function parseCharterProbes(project: string, md: string): ProbeSpec[] {
     const amCc = r.cc == null ? [] : stringList(typeof r.cc === 'string' ? [r.cc] : r.cc);
     const amService = r.service_alerts == null ? [] : stringList(r.service_alerts);
     const amOk = amMatch !== null && amExclude.every((x) => x !== null) && amCritical && amWarning && amNotify !== null && amCc && amCc.every(isIdentityId) && amService
-      && !amCritical.some((n) => amWarning.includes(n));
+      && !amCritical.some((n) => amWarning.includes(n)) && nsEntries.every((n) => n.quiet);
     const alertmanager: AlertmanagerSpec | undefined = typeof r.alertmanager === 'string' && isSshTarget(r.alertmanager.trim()) && nss.length && nss.every(isNamespace)
       && resolveAfterMs >= 0 && amOk
       ? { target: r.alertmanager.trim(), identityFile, namespaces: [...new Set(nss)], nonProd: [...new Set(nsEntries.filter((n) => !n.prod).map((n) => n.name))], resolveAfterMs,
           ...(amMatch ? { match: amMatch } : {}), ...(amExclude.length ? { exclude: amExclude as LabelSelector[] } : {}),
           ...(amCritical!.length ? { critical: amCritical! } : {}), ...(amWarning!.length ? { warning: amWarning! } : {}),
           ...(amNotify ? { notify: amNotify } : {}), ...(amCc!.length ? { cc: [...new Set(amCc!)].filter((c) => c !== amNotify) } : {}),
-          ...(amService!.length ? { serviceAlerts: [...new Set(amService!)] } : {}) } : undefined;
+          ...(amService!.length ? { serviceAlerts: [...new Set(amService!)] } : {}), ...(Object.keys(amQuiet).length ? { quiet: amQuiet } : {}) } : undefined;
     // A registered kind is the entry's only kind: beside another one it is unsupported, not swallowed by it.
     const fields = Object.keys(r).filter((k) => r[k] != null);
     const ownKind = fields.filter((k) => kinds.has(k));
@@ -1539,7 +1545,7 @@ export class ProbeRunner {
     let prev: AmState = { open: {}, blind: {} };
     try { prev = { ...prev, ...(JSON.parse(this.store.getMeta(key) || '{}') as Partial<AmState>) }; } catch { /* unreadable: nothing open */ }
     const am = p.alertmanager!;
-    const { state, messages } = amRound(p.key, am.target, prev, reading, now, { toOwner: pre('ל', this.mailbox.names.owner.name), nonProd: am.nonProd, resolveAfterMs: am.resolveAfterMs });
+    const { state, messages } = amRound(p.key, am.target, prev, reading, now, { toOwner: pre('ל', this.mailbox.names.owner.name), nonProd: am.nonProd, resolveAfterMs: am.resolveAfterMs, quiet: am.quiet });
     // `notify` in the charter, else רותם. An identity that isn't in org.yaml (a typo) would wake a worker that doesn't exist and no one
     // would know: its messages go to רותם, with a line that says why. Each of `cc` gets a copy (its own msg_id, so it is delivered once),
     // as a system message at `next` or `later`, never urgent: the one notified handles it, the copy doesn't send a second ask.
