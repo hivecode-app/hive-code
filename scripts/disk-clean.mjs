@@ -72,6 +72,11 @@
 // has (rv5477, a review of a PR) is not a task and goes by age. And the leftovers of other users directly in /tmp (the
 // runners' test files, Go's work dirs of killed builds: 67 of ci-user's and 26 of another's, some from October) go as root
 // when nothing in them changed for 3 days, nothing we can see holds them, and they hold no socket or fifo.
+//
+// Task 3209: on 15/12 hq-host went from 72% to 81% in 13 hours, 16GB of it /tmp/t<N> of tasks already closed (t3200 8.2GB,
+// t3206 4.5GB, t3195 2.3GB), waiting out the hours after close. Now hq removes a task's own /tmp/t<N> as it closes its
+// worktree (cleanTaskTmp, scheduler.ts closeTaskTmp, on a node through scripts/task-tmp-clean.mjs). This script stays the
+// net: what was held at close, and the other names a task leaves in /tmp.
 import { execFile } from 'node:child_process';
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, statfsSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -483,6 +488,45 @@ function userNames() {
 }
 
 const used = (path) => { const s = statfsSync(path); return (s.blocks - s.bfree) * s.bsize; };
+
+/**
+ * The /tmp of one task that just closed (task 3209): exactly `<tmp>/t<task>`, the TMPDIR its shifts had (shift-host
+ * tmp-dir.ts), removed at once, as hq closes the task's worktree, on the machine it ran on. On 15/12 hq-host went from 72%
+ * to 81% in 13 hours, 16GB of it /tmp/t<N> of tasks already closed that waited for the daily run. The same bar as clean():
+ * ours or root's, a directory and never a symlink, and nothing holding it (a process or a mount we can see, a running
+ * container's mount). Held, or who holds what unknown: it stays, named with why, and clean() is the net for it later.
+ * → { path, removed, freed, missing?, held?, error? }
+ */
+export async function cleanTaskTmp(task, opts = {}) {
+  const tmp = opts.tmp ?? '/tmp';
+  const path = join(tmp, `t${Number(task)}`);
+  const out = { path, removed: false, freed: 0 };
+  if (!Number.isInteger(Number(task)) || Number(task) <= 0) return { ...out, error: 'אין מספר משימה' };
+  let st;
+  try { st = lstatSync(path); } catch { return { ...out, missing: true }; }
+  const uid = opts.uid ?? process.getuid?.() ?? 0;
+  const rootUid = opts.rootUid ?? 0;
+  if (!st.isDirectory()) return { ...out, error: 'לא תיקייה' }; // a symlink too: lstat
+  if (st.uid !== uid && st.uid !== rootUid) return { ...out, error: `של משתמש אחר (${st.uid})` };
+  const docker = opts.dockerBin ?? 'docker';
+  const info = await run(docker, ['info', '--format', '{{.ServerVersion}}'], 30_000);
+  if (!info.missing && !info.ok) return { ...out, held: `לא ידוע מה קונטיינרים של docker מחזיקים: ${info.err}` };
+  const h = opts.proc === null ? null : heldUnder(tmp, opts.proc ?? '/proc');
+  if (!h) return { ...out, held: 'אין /proc של המכונה, לא ידוע מי מחזיק' };
+  const held = new Map([...h].map((p) => [p, 'תהליך או mount']));
+  if (info.ok) {
+    const d = await dockerHeld(tmp, docker);
+    if (!d) return { ...out, held: 'לא ידוע מה קונטיינרים של docker מחזיקים ב-/tmp' };
+    for (const m of d) held.set(m.src, `קונטיינר ${m.name}`);
+  }
+  const who = holderOf(path, held);
+  if (who) return { ...out, held: who };
+  const own = st.uid === uid;
+  const root = { sudo: opts.sudoBin ?? 'sudo', docker: info.ok ? docker : null };
+  const freed = await duBytes(path, own, root);
+  const err = await removeTree(path, own, root);
+  return err ? { ...out, error: err } : { ...out, removed: true, freed };
+}
 
 /** One run. Returns { steps: [{ name, freed, note }], freed, skipped } and logs it. `opts` is for tests. */
 export async function clean(opts = {}) {

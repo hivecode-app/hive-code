@@ -5,7 +5,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pickTmp, byName, heldUnder, parseBytes, clean, taskOf, taskIn, rootCache } from './disk-clean.mjs';
+import { pickTmp, byName, heldUnder, parseBytes, clean, cleanTaskTmp, taskOf, taskIn, rootCache } from './disk-clean.mjs';
 
 const made = [];
 const mkdtemp = (prefix) => { const d = mkdtempSync(prefix); made.push(d); return d; };
@@ -585,4 +585,29 @@ test('clean: קריאת root שנקטעת באמצע אצווה נרשמת, גם
   writeFileSync(join(bin, 'sudo'), `#!/bin/sh\nfor a; do case "$a" in ${tmp}/*) echo "ok 4 $a"; exit 137;; esac; done\n`, { mode: 0o755 });
   const r = await clean({ uid: 99999, rootUid: 99998, tmp, home, stateDir: join(home, 's'), closedTasks: [], tmpOnly: true, now: Date.now() + 4 * 86400_000, sudoBin: join(bin, 'sudo'), dryRun: true });
   assert.match(r.steps.find((s) => s.name === '/tmp של משתמשים אחרים').note, /^1 פריטים.*נקטע, עד 2 מתוך 2 לא נבדקו/);
+});
+
+test('cleanTaskTmp: רק t<N> של המשימה, לא סימלינק, ומוחזקת נשארת עם המחזיק', { skip: !existsSync('/proc/self/fd') }, async () => {
+  const tmp = mkdtemp(join(tmpdir(), 'dc-'));
+  const opts = { tmp, dockerBin: join(tmp, 'no-docker') };
+  for (const n of ['t121', 't1210', 't121-x', 'keep']) { mkdirSync(join(tmp, n)); writeFileSync(join(tmp, n, 'f'), 'x'.repeat(5000)); }
+  const r = await cleanTaskTmp(121, opts);
+  assert.equal(r.removed, true);
+  assert.ok(r.freed > 0);
+  assert.deepEqual(['t1210', 't121-x', 'keep'].filter((n) => existsSync(join(tmp, n))), ['t1210', 't121-x', 'keep']);
+  assert.equal((await cleanTaskTmp(121, opts)).missing, true);
+
+  symlinkSync(join(tmp, 'keep'), join(tmp, 't7'));
+  assert.equal((await cleanTaskTmp(7, opts)).removed, false);
+  assert.equal(existsSync(join(tmp, 'keep', 'f')), true, 'לא עוקב אחרי סימלינק');
+
+  mkdirSync(join(tmp, 't8'));
+  const p = spawn('sleep', ['30'], { cwd: join(tmp, 't8'), stdio: 'ignore' });
+  try {
+    const h = await cleanTaskTmp(8, opts);
+    assert.equal(h.removed, false);
+    assert.match(h.held, /תהליך/);
+    assert.equal(existsSync(join(tmp, 't8')), true);
+  } finally { p.kill(); }
+  assert.equal((await cleanTaskTmp(8, { ...opts, proc: null })).removed, false, 'לא ידוע מי מחזיק: נשארת');
 });

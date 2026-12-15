@@ -16,6 +16,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:f
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { BaseFetchFailed, FETCH_FAILED, type Charter, type Checkout, type CloseResult, type Worktree } from './workspace.ts';
+import type { TaskTmpResult } from '../../../scripts/disk-clean.mjs';
 import type { Launcher, LaunchSpec } from './shifts.ts';
 import { hostArgs, NodeGone, shiftUnit, TokenDrift } from './shifts.ts';
 import { CpuMeter, parseCpuStat } from './proc.ts';
@@ -155,6 +156,8 @@ export const runSsh: SshRun = (args, input, timeoutMs = 60_000) => new Promise((
   });
 });
 
+/** The /tmp/t<N> of a closed task (task 3209): a du and an rm of one directory, here or on a node. */
+export const TASK_TMP_TIMEOUT_MS = 10 * 60_000;
 /** One argument for the remote shell. */
 export const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
@@ -524,5 +527,12 @@ export class RemoteWorkspaces {
     delete r.branch;
     delete r.repo;
     return r;
+  }
+
+  /** The task's /tmp/t<N> there (task 3209): scripts/task-tmp-clean.mjs, at the same path on the node as here. */
+  async removeTaskTmp(task: number): Promise<TaskTmpResult> {
+    const out = await this.node.exec(`cd ${q(this.engine)} && node scripts/task-tmp-clean.mjs ${Number(task)}`, undefined, TASK_TMP_TIMEOUT_MS);
+    const line = out.trim().split('\n').pop() ?? '';
+    try { return JSON.parse(line) as TaskTmpResult; } catch { throw new Error(`${this.node.def.name}: task-tmp-clean: ${out.slice(-400)}`); }
   }
 }

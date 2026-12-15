@@ -3,8 +3,8 @@
 // (its worktree had been removed by hand), and three closed tasks looped 856 times on "not a linked worktree".
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { charter, git, makeEnv, repo, until, type TestEnv } from './helpers.ts';
 import { quiet } from './quiet.ts';
@@ -226,7 +226,7 @@ test('a close that keeps failing is tried CLOSE_TRIES times with a growing wait,
 
 // ── The same rules on a node (ci-host), through RemoteWorkspaces, and the races between wakes, starts and the hourly look. ──
 
-type Remote = { checkout: () => unknown; create: () => Promise<unknown>; ensure: () => Promise<boolean | 'restored'>; close: () => Promise<Record<string, unknown>> };
+type Remote = { checkout: () => unknown; create: () => Promise<unknown>; ensure: () => Promise<boolean | 'restored'>; close: () => Promise<Record<string, unknown>>; removeTaskTmp?: (n: number) => Promise<Record<string, unknown>> };
 /** A node's workspaces, as an older or newer workspace-cli there answers them. */
 function onNode(env: TestEnv, w: Partial<Remote>): void {
   const fake: Remote = { checkout: () => null, create: async () => { throw new Error('no'); }, ensure: async () => true,
@@ -421,4 +421,67 @@ test('leftovers reports a directory only when it is a worktree of no repository,
     const later = await hq.leftovers.sweep();
     assert.deepEqual(later!.problems.map((p) => [p.kind, p.path]).sort(), [['not_worktree', closing], ['not_worktree', fake]].sort());
   } finally { await env.cleanup(); r.cleanup(); lib.cleanup(); }
+});
+
+test('a closed task\'s /tmp/t<N> goes with its worktree, on its machine; one a process holds stays and is named with its holder', async () => {
+  const r = repo();
+  const env = await makeEnv({ projects: { proj: charter(r.checkout) } });
+  const tmp = env.cfg.taskTmp!.dir;
+  try {
+    const { hq } = env;
+    // An open task's TMPDIR is never touched, whoever asks for a close.
+    const open = await restingTask(env, r.checkout);
+    mkdirSync(join(tmp, `t${open.id}`));
+    await (hq.scheduler as unknown as { closeWorktree: (id: number) => Promise<void> }).closeWorktree(open.id);
+    assert.equal(existsSync(join(tmp, `t${open.id}`)), true);
+
+    // Closed: its TMPDIR goes with the worktree, and only that one (t<N>0 is another task's).
+    writeFileSync(join(tmp, `t${open.id}`, 'build.log'), 'x'.repeat(10_000));
+    mkdirSync(join(tmp, `t${open.id}0`));
+    await hq.scheduler.completeTask(open.id);
+    await until(() => !existsSync(open.wt), 'worktree removed');
+    await quiet(env);
+    assert.equal(existsSync(join(tmp, `t${open.id}`)), false);
+    assert.equal(existsSync(join(tmp, `t${open.id}0`)), true);
+    assert.equal(events(env, 'task.tmp_removed', open.id).length, 1);
+
+    // A process left running in it (a dev server, a container's shell): the directory stays, and the event says who.
+    const held = await restingTask(env, r.checkout);
+    mkdirSync(join(tmp, `t${held.id}`));
+    const p = spawn('sleep', ['30'], { cwd: join(tmp, `t${held.id}`), stdio: 'ignore' });
+    try {
+      await hq.scheduler.completeTask(held.id);
+      await until(() => !existsSync(held.wt), 'worktree removed');
+      await quiet(env);
+      assert.equal(existsSync(join(tmp, `t${held.id}`)), true);
+      const kept = events(env, 'task.tmp_kept', held.id);
+      assert.equal(kept.length, 1);
+      assert.match((kept[0]!.data as { held: string }).held, /תהליך/);
+    } finally { p.kill(); }
+
+    // Here too through scripts/task-tmp-clean.mjs, in a child process (never on hq's loop): the docker it asks is called
+    // by that process, not by this one, and it gets the dir and the docker of the config.
+    const gone = await restingTask(env, r.checkout);
+    mkdirSync(join(tmp, `t${gone.id}`));
+    const ppid = join(env.dir, 'docker-ppid');
+    const docker = join(env.dir, 'fake-docker');
+    writeFileSync(docker, `#!/bin/sh\necho $PPID >> ${ppid}\n`, { mode: 0o755 });
+    env.cfg.taskTmp = { dir: tmp, dockerBin: docker };
+    await hq.scheduler.completeTask(gone.id);
+    await until(() => !existsSync(gone.wt), 'worktree removed');
+    await quiet(env);
+    assert.equal(existsSync(join(tmp, `t${gone.id}`)), false);
+    const callers = readFileSync(ppid, 'utf8').trim().split('\n').map(Number);
+    assert.ok(callers.length > 0 && !callers.includes(process.pid), `docker was called from hq's own process: ${callers}`);
+
+    // On a node: the same, run there.
+    const asked: number[] = [];
+    onNode(env, { removeTaskTmp: async (n: number) => { asked.push(n); return { path: `/tmp/t${n}`, removed: true, freed: 5 }; } });
+    const away = hq.scheduler.addTask({ title: 'בשרת השני', project: 'proj', worktree: join(r.checkout, '.worktrees', 'company-t812'), state: 'done' });
+    hq.store.db.prepare(`UPDATE tasks SET machine = 'ci-host' WHERE id = ?`).run(away.id);
+    await hq.scheduler.retryCloses();
+    await quiet(env);
+    assert.deepEqual(asked, [812]);
+    assert.equal((events(env, 'task.tmp_removed', away.id)[0]!.data as { machine: string }).machine, 'ci-host');
+  } finally { await env.cleanup(); r.cleanup(); }
 });

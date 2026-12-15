@@ -321,7 +321,10 @@ export async function makeEnv(opts: { cfg?: Partial<HqConfig>; deps?: HqDeps; pr
   writeFileSync(join(company, 'org.yaml'), opts.org ?? ORG_YAML);
   for (const [p, md] of Object.entries(opts.projects ?? {})) writeFileSync(join(company, 'projects', `${p}.md`), md);
   // claudeHome: never the real ~/.claude (its token would go to /api/oauth/profile from a test).
+  // A task's /tmp/t<N> goes when it closes (task 3209): never the machine's /tmp from a test, whose task ids are small.
+  mkdirSync(join(dir, 'tmp'));
   const cfg = loadConfig({ stateDir: join(dir, 'state'), companyDir: company, port: 0, claudeHome: join(dir, 'claude-home'), appReleaseDir: join(dir, 'app-release'), probeWitness: null,
+    taskTmp: { dir: join(dir, 'tmp'), dockerBin: join(dir, 'no-docker') },
     // Gathering (mailbox.ts heldUntil) is its own test: elsewhere a worker's message goes in at once, as the tests expect.
     batching: { enabled: false, gatherMs: 10 * 60_000 }, ...opts.cfg });
   // The phone listener stays off unless a test asks for it (it would collide on 7422 across test files).

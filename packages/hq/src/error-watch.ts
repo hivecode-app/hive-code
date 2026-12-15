@@ -43,7 +43,7 @@ const EXAMPLES = 3;
 const SHOWN = new Set(['turn.error', 'message.undelivered', 'api.5xx', 'client.error']);
 /** hq's own failures: only from INTERNAL_MIN in a window. */
 const INTERNAL = new Set(['loop.error', 'shift.launch_failed', 'shift.restore_failed', 'scheduler.start_failed',
-  'watchdog.resurrect_failed', 'task.worktree_close_failed', 'task.worktree_missing', 'push.failed']);
+  'watchdog.resurrect_failed', 'task.worktree_close_failed', 'task.worktree_missing', 'task.tmp_remove_failed', 'push.failed']);
 export const WATCHED = [...SHOWN, ...INTERNAL];
 
 /** Known and not a bug of ours: counted, never asked. */
@@ -79,7 +79,7 @@ export function area(c: Pick<Caught, 'type' | 'message'>): Area {
   }
   if (ACCOUNTS_RE.test(c.message)) return 'accounts';
   if (SERVERS_RE.test(c.message)) return 'servers';
-  if (c.type === 'task.worktree_close_failed' || /worktree/i.test(c.message)) return 'worktrees';
+  if (c.type === 'task.worktree_close_failed' || c.type === 'task.tmp_remove_failed' || /worktree/i.test(c.message)) return 'worktrees';
   return c.type === 'loop.error' ? 'hq' : 'shifts';
 }
 

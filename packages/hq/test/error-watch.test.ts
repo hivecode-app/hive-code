@@ -324,6 +324,7 @@ test('the same problem in five workers is one signature with a count per worker;
   assert.equal(area({ type: 'message.undelivered', message: 'לא נמסרה בזמן' }), 'messages');
   assert.equal(area({ type: 'message.undelivered', message: 'worktree_missing: the worktree /x is gone' }), 'worktrees');
   assert.equal(area({ type: 'task.worktree_missing', message: 'worktree_missing: the worktree /x is gone' }), 'worktrees');
+  assert.equal(area({ type: 'task.tmp_remove_failed', message: 'Cannot find module scripts/task-tmp-clean.mjs' }), 'worktrees');
   assert.equal(area({ type: 'shift.launch_failed', message: 'laptop: ssh: connect to host 1.2.3.4 port 22: Connection timed out' }), 'servers');
   assert.equal(area({ type: 'task.worktree_close_failed', message: 'not a linked worktree: refusing to reset, clean or remove it' }), 'worktrees');
   assert.equal(area({ type: 'client.error', message: 'x' }), 'app');

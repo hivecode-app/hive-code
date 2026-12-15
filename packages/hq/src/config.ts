@@ -26,6 +26,8 @@ export interface HqConfig {
   codexTaskMaxPercent?: number;
   /** codemagic-watch.ts: the token of the daily Codemagic minutes read. Absent = the automation reads nothing. */
   codemagic?: CodemagicConfig;
+  /** Where a task's shifts had their TMPDIR (/tmp/t<N>), removed as the task closes (task 3209). Default /tmp; tests: their own, with no docker. */
+  taskTmp?: { dir: string; dockerBin?: string };
   stateDir: string;
   dbPath: string;
   /** COMPANY_HOME: the company's checkout, company/ and memory/ at its root (shared company-home.ts). */
