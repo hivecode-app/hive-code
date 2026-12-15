@@ -783,8 +783,23 @@ test('nothing in the engine runs the claude CLI by name, so every run is on an a
     /\b(spawn|spawnSync|execFile|execFileSync|exec|execSync)\(\s*['"`]claude['"`]/,
     /(^|[\s;&|(`'"=/])claude\b[^\n]*\s(-p|--print)\b/,
   ];
+  // The pinned binary by its path, written whole or joined, current or a version, skips bin/claude even in a shift, and
+  // signs in with ~/.claude (15/12: the small-apps bench on ci-host, and scripts/memory-keywords.mjs).
+  const byPath = [
+    /claude\/(current|\d+\.\d+\.\d+)\/claude\b/,
+    /['"`](current|\d+\.\d+\.\d+)['"`]\s*,\s*['"`]claude['"`]/,
+    /PINNED_VERSION\s*,\s*['"`]claude['"`]/,
+  ];
+  const pathAllowed: Record<string, string> = {
+    // resolveClaudeBin: the launcher, login and the canary reach the binary only through it, with a token (or the canary's exception).
+    'packages/adapter/src/binary.ts': 'the resolver',
+    // `--version` only, for the doctor's report: no model call, no account.
+    'scripts/company-doctor.mjs': '--version',
+  };
   const hits = files.flatMap((f) => readFileSync(join(ROOT, f), 'utf8').split('\n')
     .map((line, i) => ({ line, at: `${f}:${i + 1}` }))
-    .filter(({ line }) => !/^\s*(\/\/|\/\*|\*|#)/.test(line) && byName.some((r) => r.test(line))).map(({ at }) => at));
+    .filter(({ line }) => !/^\s*(\/\/|\/\*|\*|#)/.test(line)
+      && (byName.some((r) => r.test(line)) || (!(f in pathAllowed) && byPath.some((r) => r.test(line)))))
+    .map(({ at }) => at));
   assert.deepEqual(hits, [], 'runs claude by name, outside an account');
 });
