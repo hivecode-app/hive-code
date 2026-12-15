@@ -47,7 +47,7 @@ import { LeftoversGc } from './leftovers-gc.ts';
 import { Resources, SAMPLE_EVERY_MS } from './resources.ts';
 import { StallWatch, type OpenFilesReader } from './stall-watch.ts';
 import { ErrorWatch } from './error-watch.ts';
-import { startApi, loadOrCreateToken, health, type ApiServer } from './api.ts';
+import { startApi, loadOrCreateToken, health, ACCOUNTS_KEY_FILE, type ApiServer } from './api.ts';
 import { Auth } from './auth.ts';
 import { Ingest, startIngestSocket, type Ticketer } from './ingest.ts';
 import { AccountManager, type AccountDeps } from './accounts.ts';
@@ -567,7 +567,8 @@ export class Hq {
       await this.scheduler.sweep();
     }
     if (opts.listen !== false) {
-      this.api = await startApi(this, loadOrCreateToken(this.cfg.stateDir), this.cfg.host, this.cfg.port);
+      this.api = await startApi(this, loadOrCreateToken(this.cfg.stateDir), this.cfg.host, this.cfg.port,
+        loadOrCreateToken(this.cfg.stateDir, ACCOUNTS_KEY_FILE));
       if (this.cfg.healthListen) this.healthServer = await this.startHealthListener(this.cfg.healthListen);
       if (this.cfg.tab.listen) {
         const i = this.cfg.tab.listen.lastIndexOf(':');

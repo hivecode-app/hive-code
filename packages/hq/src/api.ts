@@ -33,9 +33,9 @@ import { recordPrMerged } from './merged.ts';
 import { isCancelled, type TaskRow } from './scheduler.ts';
 import { replyTimes, replyTimesByWorker } from './reply-times.ts';
 
-export function loadOrCreateToken(stateDir: string): string {
-  if (process.env.HQ_TOKEN) return process.env.HQ_TOKEN;
-  const file = join(stateDir, 'api-token');
+export function loadOrCreateToken(stateDir: string, name = 'api-token'): string {
+  if (name === 'api-token' && process.env.HQ_TOKEN) return process.env.HQ_TOKEN;
+  const file = join(stateDir, name);
   if (existsSync(file)) return readFileSync(file, 'utf8').trim();
   mkdirSync(stateDir, { recursive: true });
   const t = randomBytes(32).toString('base64url');
@@ -52,6 +52,15 @@ class HttpError extends Error {
 }
 
 type Handler = (ctx: { req: IncomingMessage; url: URL; params: string[]; body: () => Promise<Record<string, unknown>>; caller: Caller }) => unknown | Promise<unknown>;
+
+/**
+ * The key a run outside a shift holds instead of api-token (`state/accounts-key`, `hq accounts-key`): these two routes and
+ * nothing else (invariant 19). It keeps the rest of hq from what the service holds, not from code that runs as hq's own
+ * user: that reads api-token and hq.sock anyway.
+ */
+export const ACCOUNTS_KEY_FILE = 'accounts-key';
+const ACCOUNTS_KEY_ROUTES = [/^\/api\/accounts\/choose$/, /^\/api\/accounts\/[^/]+\/refused$/];
+export const accountsKeyAllows = (method: string | undefined, path: string) => method === 'POST' && ACCOUNTS_KEY_ROUTES.some((re) => re.test(path));
 
 function tokenOk(given: string | null | undefined, expected: string): boolean {
   if (!given) return false;
@@ -573,6 +582,17 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     if (!c?.tokenFile) throw new HttpError(503, 'no account with a token to run on');
     return { name: c.name, token_file: c.tokenFile };
   });
+  // A run outside a shift that Claude refused (rate_limit, or 401 on the token): the account it got from choose is marked
+  // as a shift's rejection would mark it, so the next choose skips it (invariant 20).
+  route('POST', '/api/accounts/:name/refused', async ({ params, body }) => {
+    const name = decodeURIComponent(params[0]!);
+    if (!hq.accounts.get(name)) throw new HttpError(404, 'no such account');
+    const b = await body();
+    if (b.why !== 'rate_limit' && b.why !== 'auth') throw new HttpError(400, 'why: rate_limit | auth');
+    const until = b.until == null ? undefined : Number(b.until);
+    if (until != null && !Number.isFinite(until)) throw new HttpError(400, 'until: a time (s or ms since epoch)');
+    return hq.accounts.refused(name, b.why, until);
+  });
   route('POST', '/api/accounts/refresh', async () => { await hq.accounts.refresh(); return hq.accounts.view(); });
   // #398: the token an account's shifts run on, on every machine (`company account-token`). Never echoed back.
   route('PUT', '/api/accounts/:name/token', async ({ params, body }) => {
@@ -625,7 +645,7 @@ export function buildAuthRoutes(hq: Hq): [string, RegExp, Handler][] {
 
 export interface ApiServer { server: Server; wss: WebSocketServer; port: number; close(): Promise<void> }
 
-export async function startApi(hq: Hq, token: string, host: string, port: number): Promise<ApiServer> {
+export async function startApi(hq: Hq, token: string, host: string, port: number, accountsKey?: string): Promise<ApiServer> {
   const entryLimiter = new EntryLimiter(hq.store.now);
   const routes = buildRoutes(hq);
   const authRoutes = buildAuthRoutes(hq);
@@ -634,7 +654,7 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
     res.end(JSON.stringify(v));
   };
   const who = (given: string | null | undefined): Caller | null =>
-    tokenOk(given, token) ? { kind: 'admin' } : hq.auth.deviceFor(given);
+    tokenOk(given, token) ? { kind: 'admin' } : accountsKey && tokenOk(given, accountsKey) ? { kind: 'accounts' } : hq.auth.deviceFor(given);
   // Bearer header for HTTP. `?token=` only on the WS upgrade (browsers can't set headers there), so the
   // token doesn't end up in proxy logs for ordinary requests.
   const caller = (req: IncomingMessage, url: URL, allowQuery = false): Caller | null => {
@@ -695,6 +715,7 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
       }
       const c = caller(req, url);
       if (!c) return json(res, 401, { error: 'unauthorized' });
+      if (c.kind === 'accounts' && !accountsKeyAllows(req.method, url.pathname)) return json(res, 403, { error: 'the accounts key opens choose and refused only' });
       const artifactThumb = req.method === 'GET' ? /^\/api\/artifacts\/([^/]+)\/thumb$/.exec(url.pathname) : null;
       if (artifactThumb) {
         const path = hq.artifacts.get(artifactThumb[1]!)?.thumb;
@@ -836,6 +857,7 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
     const protoToken = String(req.headers['sec-websocket-protocol'] ?? '').split(',').map((s) => s.trim()).find((p) => p.startsWith('token.'))?.slice(6);
     const c = url.pathname === '/ws' ? (caller(req, url, true) ?? who(protoToken)) : null;
     if (!c) return rejectUpgrade(socket, 401, 'Unauthorized');
+    if (c.kind === 'accounts') return rejectUpgrade(socket, 403, 'Forbidden');
     wss.handleUpgrade(req, socket, head, (ws) => {
       try {
         if (c.kind === 'device') {

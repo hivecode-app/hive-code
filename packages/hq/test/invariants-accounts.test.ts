@@ -803,3 +803,109 @@ test('nothing in the engine runs the claude CLI by name, so every run is on an a
     .map(({ at }) => at));
   assert.deepEqual(hits, [], 'runs claude by name, outside an account');
 });
+
+test('the accounts key opens choose and refused only, and every other route turns it away', async () => {
+  const e = await env({ listen: true });
+  try {
+    const key = readFileSync(join(e.cfg.stateDir, 'accounts-key'), 'utf8').trim();
+    assert.notEqual(key, readFileSync(join(e.cfg.stateDir, 'api-token'), 'utf8').trim(), 'its own key, not api-token');
+    const call = (method: string, path: string, body?: unknown) => fetch(`http://127.0.0.1:${e.hq.port}${path}`, {
+      method, headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+    const chose = await call('POST', '/api/accounts/choose');
+    assert.equal(chose.status, 200);
+    const { name } = await chose.json() as { name: string };
+    assert.equal((await call('POST', `/api/accounts/${name}/refused`, { why: 'rate_limit' })).status, 200);
+    // One of every kind: the accounts themselves, a token in, the owner's home and conversations, messages, tasks, devices,
+    // uploads and artifacts (raw routes, before the JSON table), dictation, onboarding.
+    for (const [m, p] of [['GET', '/api/accounts'], ['PUT', `/api/accounts/${name}/token`], ['PUT', '/api/accounts/pinned'],
+      ['POST', `/api/accounts/${name}/verify`], ['POST', `/api/accounts/${name}/login`], ['POST', '/api/accounts/refresh'],
+      ['GET', `/api/accounts/choose`], ['GET', '/api/home'], ['GET', '/api/conversations'], ['POST', '/api/messages'], ['GET', '/api/tasks'],
+      ['GET', '/api/devices'], ['POST', '/api/devices/pair'], ['POST', '/api/uploads'], ['GET', '/api/artifacts/a-1/thumb'],
+      ['POST', '/api/dictate/transcribe'], ['GET', '/api/nothing-here']] as const) {
+      assert.equal((await call(m, p, m === 'GET' ? undefined : {})).status, 403, `${m} ${p}`);
+    }
+    // The live stream too: an upgrade with the key is refused.
+    const ws = await new Promise<string>((res) => {
+      const s = createConnection(e.hq.port!, '127.0.0.1', () => s.write(`GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n`
+        + `Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAuthorization: Bearer ${key}\r\n\r\n`));
+      let got = ''; s.on('data', (d) => { got += String(d); s.end(); }); s.on('close', () => res(got)); s.on('error', () => res(got));
+    });
+    assert.match(ws, /^HTTP\/1\.1 403/);
+    // A service holds only this key (COMPANY_HQ_KEY_FILE), no api-token: the wrapper chooses and reports with it.
+    type Svc = NodeJS.ProcessEnv;
+    const { chooseAccount, reportRefused } = await import(join(ROOT, 'packages/adapter/bin/account-token-file.mjs')) as {
+      chooseAccount(env: Svc): Promise<{ name: string; token_file: string }>;
+      reportRefused(name: string, why: string, until: number | undefined, env: Svc): Promise<{ account: string }>;
+    };
+    const st = mkdtempSync(join(tmpdir(), 'svc-state-'));
+    writeFileSync(join(st, 'hq.config.json'), JSON.stringify({ port: e.hq.port }));
+    const keyFile = join(st, 'svc-key');
+    writeFileSync(keyFile, key + '\n');
+    const svc = { COMPANY_STATE_DIR: st, COMPANY_HQ_KEY_FILE: keyFile };
+    const c = await chooseAccount(svc);
+    assert.equal(c.token_file, e.acct.get(c.name)!.token_path);
+    assert.equal((await reportRefused(c.name, 'rate_limit', undefined, svc)).account, c.name);
+    await assert.rejects(chooseAccount({ COMPANY_STATE_DIR: st }), /no hq on this machine/, 'no key, no api-token: an error');
+  } finally { await e.cleanup(); }
+});
+
+test('a run outside a shift that Claude refused makes the next choose skip its account', async () => {
+  const e = await env({ listen: true });
+  try {
+    (e.hq.mailbox as unknown as { deliver: () => Promise<void> }).deliver = async () => {};
+    const key = readFileSync(join(e.cfg.stateDir, 'accounts-key'), 'utf8').trim();
+    const call = async (path: string, body?: unknown) => {
+      const r = await fetch(`http://127.0.0.1:${e.hq.port}${path}`, { method: 'POST',
+        headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+      return { status: r.status, b: await r.json() as Record<string, unknown> };
+    };
+    const first = (await call('/api/accounts/choose')).b.name as string;
+    const other = first === 'owner-account' ? 'hive-owner' : 'owner-account';
+    const tok = (n: string) => readFileSync(e.acct.get(n)!.token_path!, 'utf8').trim();
+    const runs = (n: string, p: TokenProbe) => e.probes.set(tok(n), p);
+    const next = () => e.clock.advance(5 * MIN);
+    const week = 7 * 24 * 3600_000;
+    // rate_limit, and a run on the token is rejected too: blocked until the reset it names, as a shift's rejection.
+    runs(first, { sevenDayResetsAt: e.clock.now() + 3 * 24 * 3600_000, error: null, status: 'rejected' });
+    const reset = e.clock.now() + 2 * 3600_000;
+    const r = await call(`/api/accounts/${first}/refused`, { why: 'rate_limit', until: Math.floor(reset / 1000) });
+    assert.equal(r.status, 200);
+    assert.equal(r.b.blocked_until, reset);
+    assert.ok(e.hq.store.db.prepare(`SELECT 1 FROM events WHERE type = 'account.exhausted'`).get(), 'account.exhausted');
+    assert.equal((await call('/api/accounts/choose')).b.name, other);
+    // An `until` in the past is no reset: an hour, not the probe's weekly reset (a five-hour window refused). A year: a week.
+    next(); e.hq.store.db.prepare(`UPDATE accounts SET blocked_until = NULL`).run();
+    assert.equal((await call(`/api/accounts/${first}/refused`, { why: 'rate_limit', until: 1 })).b.blocked_until, e.clock.now() + 3600_000);
+    next(); e.hq.store.db.prepare(`UPDATE accounts SET blocked_until = NULL`).run();
+    await call(`/api/accounts/${first}/refused`, { why: 'rate_limit', until: e.clock.now() + 365 * 24 * 3600_000 });
+    assert.equal(e.acct.get(first)!.blocked_until, e.clock.now() + week);
+    e.hq.store.db.prepare(`UPDATE accounts SET blocked_until = NULL`).run();
+    // A report the token's run does not confirm changes nothing: a rate_limit the run passes, a 401 on a token that runs,
+    // and failures that are not its login (an overloaded API, a quota text with a 401 in its numbers, no answer).
+    for (const [why, p] of [['rate_limit', { sevenDayResetsAt: e.clock.now() + 3600_000, error: null, status: 'allowed' }],
+      ['auth', { sevenDayResetsAt: e.clock.now() + 3600_000, error: null }],
+      ['auth', { sevenDayResetsAt: null, error: 'API Error: 529 {"type":"error","error":{"type":"overloaded_error"},"request_id":"req_0114014019"}' }],
+      ['auth', { sevenDayResetsAt: null, error: 'Claude AI usage limit reached|1765401600' }],
+      ['auth', { sevenDayResetsAt: null, error: 'אין תשובה' }]] as const) {
+      next();
+      runs(first, p);
+      const b = (await call(`/api/accounts/${first}/refused`, { why })).b;
+      assert.equal(b.checked, true, `${why} ${p.error}: checked`);
+      assert.equal(b.health, 'ok', `${why} ${p.error}: unchanged`);
+      assert.equal((await call('/api/accounts/choose')).b.name, first, `${why} ${p.error}: still chosen`);
+    }
+    // A loop of reports is one run on the token per account per five minutes.
+    assert.equal((await call(`/api/accounts/${first}/refused`, { why: 'auth' })).b.checked, false);
+    // auth, and the run fails on its login too: needs_token without its sha, the next choose skips it, and its owner hears.
+    next();
+    runs(first, { sevenDayResetsAt: null, error: 'Failed to authenticate. API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"OAuth token has expired."}}' });
+    assert.equal((await call(`/api/accounts/${first}/refused`, { why: 'auth' })).b.health, 'needs_token');
+    assert.equal(e.acct.get(first)!.token_sha, null);
+    assert.equal((await call('/api/accounts/choose')).b.name, other);
+    // The owner of accounts (tamar in the charter; this test's company has none, so its manager).
+    assert.ok(e.hq.store.db.prepare(`SELECT 1 FROM messages WHERE to_identity = ? AND id LIKE 'account-token-refused-${first}-%'`).get(e.cfg.managerId), 'its owner hears');
+    // Bad input: no such account, no such reason.
+    assert.equal((await call('/api/accounts/nobody/refused', { why: 'auth' })).status, 404);
+    assert.equal((await call(`/api/accounts/${other}/refused`, { why: 'tired' })).status, 400);
+  } finally { await e.cleanup(); }
+});

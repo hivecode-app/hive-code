@@ -86,6 +86,10 @@ const TOKEN_MISSING = /^(אין טוקן|הטוקן פג)|צריך להכניס 
 export const SUBSCRIPTION_DISABLED = /organization has disabled Claude subscription access/i;
 const sha256 = (s: string | Buffer) => createHash('sha256').update(s).digest('hex');
 const ms = (iso?: string): number | null => { const t = iso ? Date.parse(iso) : NaN; return Number.isFinite(t) ? t : null; };
+/** What a run on a token answers when its login itself is refused (a 401), never a quota, overload or network error. */
+export const AUTH_FAILED = /\bauthentication_error\b|\bfailed to authenticate\b|\boauth token (?:has )?(?:expired|been revoked|revoked)\b|\binvalid (?:bearer token|oauth token|api key)\b|\bplease run \/login\b/i;
+/** A report of a refused run checks the account's token at most this often (invariant 20): a loop of reports is one run. */
+export const REFUSED_CHECK_MS = 5 * 60_000;
 const toMs = (sec?: number): number | null => (typeof sec === 'number' ? sec * (sec < 1e12 ? 1000 : 1) : null);
 
 export function matchesExpect(email: string, expect: string): boolean {
@@ -346,6 +350,53 @@ export class AccountManager {
     this.watchFull();
     if (this.store.toggle('yoav/accounts')) this.store.bg(this.switchAway(row), 'accounts.switch');
   }
+
+  /**
+   * A run outside a shift (bin/claude in a service, through choose) that Claude refused (invariant 20). A report comes
+   * from a key a service holds, and may be the service's own mistake, so it is only a reason to check: one run on the
+   * account's token (probe), at most one per account per REFUSED_CHECK_MS, and only what that run shows counts.
+   * rate_limit: the run is rejected too → blocked as a shift's rejection blocks it (onFrame), until the reset the report
+   * names, else an hour, never more than a week. auth: the run fails on its login too → needs_token
+   * without its sha (as drift), and the owner of accounts hears.
+   */
+  async refused(name: string, why: 'rate_limit' | 'auth', until?: number): Promise<{ account: string; blocked_until: number | null; health: string; checked: boolean }> {
+    const r = this.get(name);
+    if (!r) throw new Error(`אין חשבון ${name}`);
+    const now = this.store.now();
+    const last = this.checkedAt.get(name) ?? -Infinity;
+    let checked = false;
+    if (!this.checking.has(name) && now - last >= REFUSED_CHECK_MS && r.token_path && this.hasToken(r)) {
+      this.checking.add(name);
+      this.checkedAt.set(name, now);
+      checked = true;
+      try {
+        let token: string | null = null;
+        try { token = readFileSync(r.token_path, 'utf8').trim(); } catch { /* gone: choose finds the drift */ }
+        let p: TokenProbe | null = null;
+        if (token) { try { p = await this.deps.probe(token); } catch { /* no answer: nothing is confirmed */ } }
+        const confirmed = !!p && (why === 'rate_limit' ? p.status === 'rejected' : !!p.error && AUTH_FAILED.test(p.error));
+        this.store.emit('account.refused', null, { account: name, why, confirmed });
+        if (confirmed && why === 'rate_limit') {
+          // Not the probe's reset: it names the weekly window whichever window refused, and a five-hour one would hold days.
+          const named = toMs(until);
+          const at = Math.min(named != null && named > now ? named : now + 3600_000, now + 7 * 24 * 3600_000);
+          if (at > (this.get(name)!.blocked_until ?? 0)) this.set(name, { blocked_until: at });
+          this.store.emit('account.exhausted', null, { account: name, until: at, shift: null, outside: true });
+          this.watchFull();
+        } else if (confirmed && this.get(name)!.health !== 'needs_token') {
+          // As drift: without its sha it is no token (hasToken), so the main account, which has no config dir, stops too.
+          this.set(name, { token_sha: null, health: 'needs_token', note: `הטוקן נדחה (${p!.error!.slice(0, 120)})` });
+          this.mailbox.tell({ msg_id: `account-token-refused-${name}-${now}`, from: 'hq', to: this.owner, priority: 'now',
+            body: `הטוקן של החשבון ${r.label} נדחה בריצה מחוץ למשמרת, ובדיקה על הטוקן אישרה: "${p!.error!.slice(0, 200)}". החשבון לא מקבל משמרות עד טוקן חדש (\`company account-token ${name} <קובץ>\`).` });
+          this.watchNone();
+        }
+      } finally { this.checking.delete(name); }
+    }
+    const a = this.get(name)!;
+    return { account: name, blocked_until: this.blocked(a) ? a.blocked_until : null, health: this.shownHealth(a), checked };
+  }
+  private checking = new Set<string>();
+  private checkedAt = new Map<string, number>();
 
   /**
    * "Your organization has disabled Claude subscription access" (07/11): the subscription is off for a payment. The account
