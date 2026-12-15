@@ -237,9 +237,13 @@ export class AccountManager {
   /**
    * The account a run goes to. Never a blocked one while another is open (invariant 16), whatever the automation, the
    * pin or `want`: the automation off means a live shift is not moved, not that a run goes where it can only fail (21/11).
+   * `skip`: accounts a run outside a shift was just refused on, before hq confirmed it (invariant 21). Left out of this
+   * pick only, while another open account remains; with none, they stay in, since a try that fails beats a sure failure.
    */
-  pick(want?: string): AccountRow | null {
-    const all = this.capacity();
+  pick(want?: string, skip: readonly string[] = []): AccountRow | null {
+    const cap = this.capacity();
+    const rest = skip.length ? cap.filter((r) => !skip.includes(r.name)) : cap;
+    const all = rest.some((r) => !this.blocked(r)) ? rest : cap;
     const open = all.filter((r) => !this.blocked(r));
     if (want) { const w = open.find((r) => r.name === want); if (w) return w; }
     if (!autoAccounts(this.store)) {
@@ -257,9 +261,9 @@ export class AccountManager {
    * The account a run goes to, with its token (#398). The file must still be what hq wrote (its sha): anything else is
    * drift, the owner of accounts hears it, and the next account is tried.
    */
-  choose(want?: string): AccountChoice | null {
+  choose(want?: string, skip?: readonly string[]): AccountChoice | null {
     for (let i = 0; i <= this.cfg.accounts.length; i++) {
-      const r = this.pick(want);
+      const r = this.pick(want, skip);
       if (!r) { this.watchNone(); return null; }
       let sha: string | null = null;
       try { sha = sha256(readFileSync(r.token_path!)); } catch { /* gone: drift too */ }

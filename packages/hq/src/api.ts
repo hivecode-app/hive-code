@@ -577,8 +577,11 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
   });
   // Task 2470: a `claude` outside a shift (a systemd unit, a script by hand) runs on an account as a shift does
   // (packages/adapter/bin/claude), never on ~/.claude. The token's path only, never the token.
-  route('POST', '/api/accounts/choose', () => {
-    const c = hq.accounts.choose();
+  // `{ skip: [names] }`: accounts this run was just refused on, left out of this choice only (invariant 21).
+  route('POST', '/api/accounts/choose', async ({ body }) => {
+    const b = await body();
+    if (b.skip != null && !(Array.isArray(b.skip) && b.skip.every((n: unknown) => typeof n === 'string'))) throw new HttpError(400, 'skip: a list of account names');
+    const c = hq.accounts.choose(undefined, (b.skip as string[] | undefined) ?? []);
     if (!c?.tokenFile) throw new HttpError(503, 'no account with a token to run on');
     return { name: c.name, token_file: c.tokenFile };
   });

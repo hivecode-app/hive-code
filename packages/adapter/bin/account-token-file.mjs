@@ -37,9 +37,12 @@ async function hqPost(env, path, body, timeoutMs = 10_000) {
   return { r, b: await r.json().catch(() => ({})) };
 }
 
-/** The account hq chooses for a run outside a shift, as for a new shift: { name, token_file }. */
-export async function chooseAccount(env = process.env) {
-  const { r, b } = await hqPost(env, '/api/accounts/choose');
+/**
+ * The account hq chooses for a run outside a shift, as for a new shift: { name, token_file }. skip: accounts this run was
+ * just refused on; hq leaves them out of this choice while another is open, and gives one of them back when none is (invariant 21).
+ */
+export async function chooseAccount(env = process.env, { skip } = {}) {
+  const { r, b } = await hqPost(env, '/api/accounts/choose', skip?.length ? { skip } : undefined);
   if (!r.ok || !b.token_file) throw new Error(`hq chose no account: ${b.error ?? r.status}`);
   return b;
 }

@@ -909,3 +909,52 @@ test('a run outside a shift that Claude refused makes the next choose skip its a
     assert.equal((await call(`/api/accounts/${other}/refused`, { why: 'tired' })).status, 400);
   } finally { await e.cleanup(); }
 });
+
+test('a run outside a shift skips the accounts it was just refused on, in that choice only, and gets one back when none other is open', async () => {
+  const e = await env({ listen: true });
+  try {
+    const key = readFileSync(join(e.cfg.stateDir, 'accounts-key'), 'utf8').trim();
+    const choose = async (body?: unknown) => {
+      const r = await fetch(`http://127.0.0.1:${e.hq.port}/api/accounts/choose`, { method: 'POST',
+        headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+      return { status: r.status, name: (await r.json() as { name?: string }).name };
+    };
+    const first = (await choose()).name!;
+    const other = first === 'owner-account' ? 'hive-owner' : 'owner-account';
+    const state = () => e.hq.store.db.prepare(`SELECT name, health, blocked_until, token_sha FROM accounts ORDER BY name`).all();
+    const before = state();
+    // Skipped: the other account, and nothing about the skipped one changes; the next choice without skip gets it again.
+    assert.deepEqual(await choose({ skip: [first] }), { status: 200, name: other });
+    assert.deepEqual(state(), before, 'a skip changes no account');
+    assert.equal((await choose()).name, first);
+    // A pin does not bring the skipped account back, with the automation off too.
+    e.acct.setPinned(first);
+    assert.equal((await choose({ skip: [first] })).name, other);
+    e.hq.store.setMeta('work.settings', JSON.stringify({ parallel: e.cfg.capacity.maxSlots, autoAccounts: false }));
+    assert.equal((await choose({ skip: [first] })).name, other, 'the automation off');
+    e.acct.setPinned(null);
+    // No other open account (the other blocked, or skipped too): the skipped one comes back, not a 503.
+    e.hq.store.db.prepare(`UPDATE accounts SET blocked_until = ? WHERE name = ?`).run(e.clock.now() + 3600_000, other);
+    assert.deepEqual(await choose({ skip: [first] }), { status: 200, name: first });
+    e.hq.store.db.prepare(`UPDATE accounts SET blocked_until = NULL`).run();
+    const both = await choose({ skip: [first, other] });
+    assert.equal(both.status, 200);
+    assert.ok([first, other].includes(both.name!), 'every open account skipped: one of them');
+    assert.equal((await choose({ skip: ['nobody'] })).status, 200, 'a name hq does not know is ignored');
+    assert.equal((await choose({ skip: first })).status, 400, 'skip is a list');
+    // The one left drifts as choose reads it: the skipped account, not a 503.
+    writeFileSync(e.acct.get(other)!.token_path!, 'sk-ant-oat01-not-what-hq-wrote');
+    assert.deepEqual(await choose({ skip: [first] }), { status: 200, name: first }, 'drift on the other: the skipped one');
+    // The wrapper passes it.
+    const { chooseAccount } = await import(join(ROOT, 'packages/adapter/bin/account-token-file.mjs')) as {
+      chooseAccount(env: NodeJS.ProcessEnv, o?: { skip?: string[] }): Promise<{ name: string }> };
+    const st = mkdtempSync(join(tmpdir(), 'svc-state-'));
+    writeFileSync(join(st, 'hq.config.json'), JSON.stringify({ port: e.hq.port }));
+    writeFileSync(join(st, 'svc-key'), key + '\n');
+    const svc = { COMPANY_STATE_DIR: st, COMPANY_HQ_KEY_FILE: join(st, 'svc-key') };
+    assert.equal((await chooseAccount(svc, { skip: [first] })).name, first, 'the other is gone: the skipped one');
+    e.probes.set('sk-ant-oat01-other-back', { sevenDayResetsAt: e.clock.now() + 2 * 24 * 3600_000, error: null });
+    await e.acct.setToken(other, 'sk-ant-oat01-other-back');
+    assert.equal((await chooseAccount(svc, { skip: [first] })).name, other);
+  } finally { await e.cleanup(); }
+});
