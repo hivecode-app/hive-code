@@ -3,7 +3,7 @@
 // code breaks today; its reason names the issue or the report (task 1716, accounts annex).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -765,6 +765,32 @@ test('a claude outside a shift runs on the account hq chooses, never on ~/.claud
     assert.notEqual(empty.status, 0);
     assert.match(empty.stderr, /hq chose no account/);
   } finally { await e.cleanup(); }
+});
+
+test('the wrapper runs the CLI in COMPANY_CLAUDE_BIN before a claude on the PATH, and fails when it cannot run (task 3218)', () => {
+  // hq-host: /usr/bin/claude (the owner's npm-global) is on the PATH, and a process that set COMPANY_CLAUDE_BIN (small-apps
+  // computer_friend) ran on it. The machine's PATH claude here stands for that one.
+  const m = machine();
+  const pinned = join(m.dir, 'pinned-claude');
+  writeFileSync(pinned, '#!/bin/sh\necho "pinned-on:$CLAUDE_CODE_OAUTH_TOKEN"\n');
+  chmodSync(pinned, 0o755);
+  const wrapper = join(ROOT, 'packages/adapter/bin/claude');
+  const run = (over: NodeJS.ProcessEnv) => spawnSync(wrapper, ['-p', 'hi'],
+    { env: { ...m.env, CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-given', ...over }, encoding: 'utf8' });
+  const set = run({ COMPANY_CLAUDE_BIN: pinned });
+  assert.equal(set.status, 0, set.stderr);
+  assert.equal(set.stdout.trim(), 'pinned-on:sk-ant-oat01-given');
+  // Not set: the next claude on the PATH, as before.
+  assert.equal(run({}).stdout.trim(), 'ran-on:sk-ant-oat01-given');
+  // Set to what cannot run (missing, a directory, not executable, this wrapper): an error, not the PATH's claude.
+  const plain = join(m.dir, 'plain');
+  writeFileSync(plain, '#!/bin/sh\necho no\n');
+  for (const bad of [join(m.dir, 'missing'), m.dir, plain, wrapper]) {
+    const r = run({ COMPANY_CLAUDE_BIN: bad });
+    assert.equal(r.status, 127, `${bad}: ${r.stdout}`);
+    assert.doesNotMatch(r.stdout, /ran-on/);
+    assert.match(r.stderr, /COMPANY_CLAUDE_BIN/);
+  }
 });
 
 test('nothing in the engine runs the claude CLI by name, so every run is on an account (bin/claude, or a token passed)', () => {
