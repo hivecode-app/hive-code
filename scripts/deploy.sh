@@ -78,7 +78,7 @@ say() { summary+=("$1"); echo "• $1"; }
 step() { echo; echo "── $1"; }
 
 # What this run changed, for the rollback.
-prev_sha=""; sha=""; range_log=""; lease=""; moved_checkout=0; company_prev=""; moved_company=0; lock_changed=1; hq_restarted=0; app_swapped=0; prev_release=""; caddy_changed=0; config_changed=0
+prev_sha=""; sha=""; caddy_stage=""; range_log=""; lease=""; moved_checkout=0; company_prev=""; moved_company=0; lock_changed=1; hq_restarted=0; app_swapped=0; prev_release=""; caddy_changed=0; config_changed=0
 
 finish() {
   local rc=$1
@@ -159,6 +159,8 @@ fail() {
   set +e
   say "נכשל: $1"
   release_lease
+  # The Caddy stage holds copies of other projects' sites, secrets included (scripts/lib/caddy-stage.sh).
+  [[ -z "$caddy_stage" ]] || rm -rf "$caddy_stage"
   rollback
   finish 1
   exit 1
@@ -184,6 +186,8 @@ fi
 source "$repo/scripts/lib/hq-restart.sh"
 # shellcheck source=lib/deploy-sha.sh
 source "$repo/scripts/lib/deploy-sha.sh"
+# shellcheck source=lib/caddy-stage.sh
+source "$repo/scripts/lib/caddy-stage.sh"
 
 # ── preflight: only the production checkout, clean main, at origin/main (or the sha asked for) ──
 step "בדיקה מקדימה"
@@ -462,12 +466,11 @@ deploy_caddy() {
   [[ -e "$WWW/current" ]] || fail "אין $WWW/current: קודם scripts/deploy.sh app"
   local stage
   stage="$(mktemp -d)"
+  caddy_stage="$stage"
   mkdir -p "$stage/sites"
   node scripts/caddy-main.mjs </etc/caddy/Caddyfile >"$stage/Caddyfile"
-  # Sites of other projects in /etc/caddy/sites stay as they are; validate sees all of them.
-  for f in /etc/caddy/sites/*.caddy; do
-    if [[ -e "$f" && "$(basename "$f")" != agent-company.caddy ]]; then cp "$f" "$stage/sites/"; fi
-  done
+  # Sites of other projects in /etc/caddy/sites stay as they are; validate sees all of them. Read as root: some are 640.
+  caddy_stage_sites /etc/caddy/sites "$stage/sites"
   # The engine's file with this company's domain in place of the placeholder (scripts/caddy-main.mjs --site).
   node scripts/caddy-main.mjs --site >"$stage/sites/agent-company.caddy" || fail "אין דומיין לאתרי Caddy (HQ_DOMAIN או apiUrl ב-hq.config.json)"
   sudo -n caddy validate --adapter caddyfile --config "$stage/Caddyfile" >"$DSTATE/caddy-validate.log" 2>&1 \
@@ -475,7 +478,7 @@ deploy_caddy() {
   if cmp -s "$stage/Caddyfile" /etc/caddy/Caddyfile && cmp -s "$stage/sites/agent-company.caddy" /etc/caddy/sites/agent-company.caddy; then
     say "Caddy ללא שינוי"
     rm -f "$STATE/app-path"
-    rm -rf "$stage"
+    rm -rf "$stage"; caddy_stage=""
     return
   fi
   # One previous copy for the rollback, in our state dir (not another Caddyfile.bak-* in /etc/caddy).
@@ -488,7 +491,7 @@ deploy_caddy() {
   sudo -n install -d -m755 /etc/caddy/sites
   sudo -n install -m644 "$stage/sites/agent-company.caddy" /etc/caddy/sites/agent-company.caddy
   sudo -n install -m644 "$stage/Caddyfile" /etc/caddy/Caddyfile
-  rm -rf "$stage"
+  rm -rf "$stage"; caddy_stage=""
   sudo -n systemctl reload caddy || fail "systemctl reload caddy נכשל"
   sleep 2
   [[ "$(curl -s -o /dev/null -w '%{http_code}' "$API_URL/health")" == 200 ]] || fail "$API_URL לא עונה אחרי reload"
