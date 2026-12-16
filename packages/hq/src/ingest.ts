@@ -36,6 +36,7 @@ import { AccessError } from './access.ts';
 import { LeaseError } from './leases.ts';
 import type { ShowArgs, ShowResult } from './artifacts.ts';
 import { UploadError } from './uploads.ts';
+import type { Pulled } from './remote-files.ts';
 import { CODEX_LABEL, CODEX_MODEL_LABEL } from './codex-quota.ts';
 import { needsToLabels } from './nodes.ts';
 
@@ -75,6 +76,8 @@ export class Ingest {
 
   /** Validate, store, apply. A replayed id returns the stored ack without applying again. */
   private preparedFiles = new Map<string,string[]>();
+  /** show of a path on a node: the copy here (receiveShow) that apply() stages instead of the path. */
+  private preparedShow = new Map<string,{path:string;staged:string|null}>();
   private receiving = new Map<string,Promise<OpAck>>();
   private checked(raw: unknown): { entry: WalEntry; args: Record<string, unknown>; previous?: OpAck } {
     const e = raw as Partial<WalEntry>;
@@ -104,23 +107,51 @@ export class Ingest {
     const {entry,args,previous}=this.checked(raw);
     if(previous)return previous;
     const existing=this.receiving.get(entry.id);if(existing)return existing;
+    if(entry.op==='show'&&typeof args.path==='string'&&this.remoteShow(entry))return this.receiveShow(raw,entry,args);
     if(entry.op!=='tell'||args.files==null)return this.op(raw);
     const to=s(args.to);if(!to||!s(args.body)||(to!==OWNER&&to!=='hq'&&!this.hq.identityExists(to)))return this.op(raw);
     const transfer=(async()=>{
       let files:string[]=[],applying=false;
+      let pulled:Pulled={paths:[],dir:null};
       try {
         if(!Array.isArray(args.files)||args.files.some(f=>typeof f!=='string'))throw new IngestError(400,'files must be paths','files חייב להיות רשימת נתיבים');
-        files=await this.hq.uploads.importFiles(entry.identity,args.files as string[],s(args.ref));
+        if(args.files.length>20)throw new IngestError(400,'at most 20 files per message','עד 20 קבצים בהודעה');
+        // A worker on a node: its paths are there (remote-files.ts).
+        pulled=await this.hq.remoteFiles.pull(entry.identity,entry.shift,args.files as string[],'files',s(args.ref));
+        files=await this.hq.uploads.importFiles(entry.identity,pulled.paths,s(args.ref),pulled.dir??undefined);
         this.preparedFiles.set(entry.id,files);applying=true;return this.op(raw);
       }catch(err){
         await this.hq.uploads.discard(files);
         if(applying)throw err;
-        const client=['ENOENT','EACCES','EISDIR','ELOOP'].includes((err as {code?:string}).code??'');
-        const error=err instanceof IngestError?err:new IngestError((err as {status?:number}).status??(client?400:500),(err as Error).message,`הקובץ לא צורף: ${(err as Error).message}`);
-        if(error.status<500)this.rejected(entry,error);throw error;
-      }finally{this.preparedFiles.delete(entry.id);}
+        throw this.fileError(entry,err,'הקובץ לא צורף');
+      }finally{this.preparedFiles.delete(entry.id);this.hq.remoteFiles.done(pulled);}
     })().finally(()=>this.receiving.delete(entry.id));
     this.receiving.set(entry.id,transfer);return transfer;
+  }
+
+  /** The op's shift runs on a node; a node hq no longer has is refused in receiveShow, with the reason. */
+  private remoteShow(entry: WalEntry): boolean {
+    try { return this.hq.remoteFiles.nodeOf(entry.identity, entry.shift) != null; } catch { return true; }
+  }
+
+  /** show of a path on a node: pulled here first (remote-files.ts), then staged from the copy as from a local path. */
+  private receiveShow(raw: unknown, entry: WalEntry, args: Record<string, unknown>): Promise<OpAck> {
+    const transfer=(async()=>{
+      let pulled:Pulled={paths:[],dir:null};
+      try { pulled=await this.hq.remoteFiles.pull(entry.identity,entry.shift,[args.path as string],'tree'); }
+      catch(err){ throw this.fileError(entry,err,'לא ניתן להציג'); }
+      try { this.preparedShow.set(entry.id,{path:pulled.paths[0]!,staged:pulled.dir}); return this.op(raw); }
+      finally { this.preparedShow.delete(entry.id); this.hq.remoteFiles.done(pulled); }
+    })().finally(()=>this.receiving.delete(entry.id));
+    this.receiving.set(entry.id,transfer);return transfer;
+  }
+
+  /** A file that could not be taken: the worker hears why (4xx); 5xx is sent again by its WAL. */
+  private fileError(entry: WalEntry, err: unknown, he: string): IngestError {
+    const client=['ENOENT','EACCES','EISDIR','ELOOP'].includes((err as {code?:string}).code??'');
+    const error=err instanceof IngestError?err:new IngestError((err as {status?:number}).status??(client?400:500),(err as Error).message,`${he}: ${(err as Error).message}`);
+    if(error.status<500)this.rejected(entry,error);
+    return error;
   }
 
   op(raw: unknown): OpAck {
@@ -157,7 +188,8 @@ export class Ingest {
     switch (e.op) {
       case 'show': {
         try {
-          const result = this.hq.artifacts.stage(e.identity, a as unknown as ShowArgs, e.id);
+          const pulled = this.preparedShow.get(e.id);
+          const result = this.hq.artifacts.stage(e.identity, (pulled ? { ...a, path: pulled.path } : a) as unknown as ShowArgs, e.id, pulled?.staged ?? undefined);
           return { ok: true, id: e.id, ref: result.id, result };
         } catch (err) {
           if (err instanceof UploadError) throw new IngestError(err.status, err.message, `לא ניתן להציג: ${err.message}`);

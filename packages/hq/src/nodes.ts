@@ -158,6 +158,8 @@ export const runSsh: SshRun = (args, input, timeoutMs = 60_000) => new Promise((
 
 /** The /tmp/t<N> of a closed task (task 3209): a du and an rm of one directory, here or on a node. */
 export const TASK_TMP_TIMEOUT_MS = 10 * 60_000;
+/** A worker's files from a node (remote-files.ts): 20 files of up to 200MB over the master. */
+export const PULL_TIMEOUT_MS = 10 * 60_000;
 /** One argument for the remote shell. */
 export const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
@@ -289,6 +291,20 @@ export class RemoteNode {
     }
     return this.status;
   }
+
+  /**
+   * A directory there → `local` here (not existing yet: scp creates it), over the master (remote-files.ts: what a
+   * worker there attaches). Tests substitute it.
+   */
+  copyFrom = async (remote: string, local: string, timeoutMs = PULL_TIMEOUT_MS): Promise<void> => {
+    await this.ensure();
+    await new Promise<void>((res, rej) => execFile('scp', ['-r', '-q', '-o', `ControlPath=${this.ctlPath}`, '-o', 'ControlMaster=no', ...this.base(),
+      `${this.def.ssh}:${remote}`, local], { timeout: timeoutMs, killSignal: 'SIGKILL' }, (e, _out, stderr) => {
+      if (!e) return res();
+      const err = new Error(`${this.def.name}: scp ${remote}: ${(stderr || e.message).trim().slice(0, 300)}`);
+      rej(e.code === SSH_FAILED ? new NodeUnreachable(err.message) : err);
+    }));
+  };
 
   /** git fetch from this node over the master (the preserved ref of a task closed there). */
   gitSsh(): string {

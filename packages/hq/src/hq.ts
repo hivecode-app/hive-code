@@ -24,6 +24,7 @@ import { Leases } from './leases.ts';
 import { ShiftManager, TemplateLauncher, type Launcher, type ConnectionFactory } from './shifts.ts';
 import { Mailbox, noForeignInjector, type ForeignInjector } from './mailbox.ts';
 import { Uploads } from './uploads.ts';
+import { RemoteFiles } from './remote-files.ts';
 import { AppReleases } from './app-release.ts';
 import { Scheduler } from './scheduler.ts';
 import { Night, type IssueSource } from './night.ts';
@@ -134,6 +135,8 @@ export class Hq {
   readonly mailbox: Mailbox;
   readonly artifacts: Artifacts;
   readonly uploads: Uploads;
+  /** What a worker on a node attaches is pulled from there (tell files, show). */
+  readonly remoteFiles: RemoteFiles;
   readonly appReleases: AppReleases;
   readonly scheduler: Scheduler;
   readonly night: Night;
@@ -192,6 +195,7 @@ export class Hq {
     this.shifts = new ShiftManager(this.store, cfg, launcher, deps.connect);
     this.shifts.nodes = this.nodes;
     this.uploads = new Uploads(this.store, cfg.stateDir, cfg.dictate);
+    this.remoteFiles = new RemoteFiles(this.store, cfg.stateDir, this.nodes);
     this.appReleases = new AppReleases(cfg.appReleaseDir);
     this.mailbox = new Mailbox(this.store, cfg, this.shifts, this.inbox, deps.foreign ?? noForeignInjector, this.uploads);
     this.artifacts = new Artifacts(this.store, cfg.stateDir, this.mailbox, cfg.auth.appUrl);

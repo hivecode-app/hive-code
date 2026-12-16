@@ -180,12 +180,13 @@ export class Uploads {
     rmSync(join(this.dir,id),{recursive:true,force:true});await this.prepare(uid);return toDTO(this.get(uid)!);
   }
 
-  importFiles(identity: string, files: string[], ref?: string): Promise<string[]> {
-    const job=this.copyFiles(identity,files,ref).finally(()=>this.imports.delete(job));this.imports.add(job);return job;
+  /** `staged`: what remote-files.ts pulled from the worker's node, already checked there. */
+  importFiles(identity: string, files: string[], ref?: string, staged?: string): Promise<string[]> {
+    const job=this.copyFiles(identity,files,ref,staged).finally(()=>this.imports.delete(job));this.imports.add(job);return job;
   }
-  private async copyFiles(identity: string, files: string[], ref?: string): Promise<string[]> {
+  private async copyFiles(identity: string, files: string[], ref?: string, staged?: string): Promise<string[]> {
     if(files.length>20)throw new UploadError(400,'at most 20 files per message');
-    const paths=files.map(p=>workerPath(this.store,join(this.dir,'..'),identity,p,ref));
+    const paths=files.map(p=>workerPath(this.store,join(this.dir,'..'),identity,p,ref,staged));
     for(const p of paths)if(!statSync(p).isFile()||statSync(p).size>UPLOAD_MAX_BYTES)throw new UploadError(400,'file must be regular and at most 200MB');
     mkdirSync(this.dir,{recursive:true,mode:0o700});const ids:string[]=[];
     try {
@@ -194,7 +195,7 @@ export class Uploads {
         try {
           const input=await openFile(source,constants.O_RDONLY|constants.O_NOFOLLOW);
           try {
-            workerPath(this.store,join(this.dir,'..'),identity,`/proc/self/fd/${input.fd}`,ref);
+            workerPath(this.store,join(this.dir,'..'),identity,`/proc/self/fd/${input.fd}`,ref,staged);
             await pipeline(input.createReadStream({autoClose:false}),new Transform({transform(chunk:Buffer,_encoding,done){bytes+=chunk.length;if(!first.length)first=chunk.subarray(0,8192);done(bytes>UPLOAD_MAX_BYTES?new UploadError(413,'file too large'):null,chunk);}}),createWriteStream(tmp,{flags:'wx',mode:0o600})); } finally { await input.close(); }
           const kind=sniffFile(first,basename(source));path=join(this.dir,`${id}.${kind.ext}`);await rename(tmp,path);this.record(id,path,basename(source),kind.mime,bytes);ids.push(id);
         }catch(err){rmSync(tmp,{force:true});if(path)rmSync(path,{force:true});throw err;}
