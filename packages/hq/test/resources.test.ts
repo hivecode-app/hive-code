@@ -90,6 +90,61 @@ test('ייחוס: משמרת→משימה→פרויקט, ci-slice, docker, וכ
   assert.deepEqual(unread.filter((r) => /docker-0123/.test(r.name)).map((r) => r.project), [null]);
 });
 
+test('slices של CI: שם מקוצר לפי מילים של id אחד, slice מקונן לפי הפנימי שיש לו בעלים, ולא ידוע נשאר לא מזוהה (משימה 3273)', () => {
+  const MBc = 1024 ** 2;
+  const raw = { unmeasured: [], cgroups: [
+    { path: 'ci.slice/ci-small.slice', memBytes: 5700 * MBc, cpuUsec: null },
+    { path: 'ci.slice/ci-small.slice/gha-runner-ci-host2-small.service', memBytes: 5700 * MBc, cpuUsec: null },
+    { path: 'ci.slice/ci-company.slice', memBytes: 800 * MBc, cpuUsec: null },
+    { path: 'ci.slice/ci-lumo.slice', memBytes: 3050 * MBc, cpuUsec: null },
+    { path: 'ci.slice/ci-lumo.slice/gha-runner-ci-host@a.service', memBytes: 1000 * MBc, cpuUsec: null },
+    { path: 'ci.slice/ci-lumo.slice/ci-lumo-bot.slice', memBytes: 2000 * MBc, cpuUsec: null },
+    { path: 'ci.slice/ci-lumo.slice/ci-lumo-bot.slice/actions.runner.x.service', memBytes: 2000 * MBc, cpuUsec: null },
+    { path: 'ci.slice/ci-voice.slice', memBytes: 1500 * MBc, cpuUsec: null },
+    { path: 'ci.slice/ci-voice.slice/ci-voice-bot.slice', memBytes: 1500 * MBc, cpuUsec: null },
+    { path: 'ci.slice/ci-bot.slice', memBytes: 300 * MBc, cpuUsec: null }, // a word of two projects: not guessed
+    { path: 'ci.slice/ci-mystery.slice', memBytes: 400 * MBc, cpuUsec: null },
+    { path: 'ci.slice/ci-mystery.slice/ci-mystery-x.slice', memBytes: 100 * MBc, cpuUsec: null },
+    { path: 'ci.slice/ci-lumo.slice/ci-lumo-x.slice', memBytes: 50 * MBc, cpuUsec: null }, // no owner inside lumo's: lumo's
+  ] };
+  const projects = new Set(['agent-company', 'small-apps', 'lumo', 'lumo-bot', 'voice-bot', 'tiki-bot-go']);
+  const rows = attribute(raw, ctx({ projects }), new Map(), 'ci-host', 1);
+  assert.deepEqual(rows.map((r) => [r.kind, r.project, r.memMb]).sort(), [
+    ['ci', 'agent-company', 800], ['ci', 'small-apps', 5700], ['ci', 'lumo', 1050], ['ci', 'lumo-bot', 2000], ['ci', 'voice-bot', 1500],
+    ['ci', null, 300], ['ci', null, 400],
+  ].sort());
+  assert.ok(rows.some((r) => r.project === null && r.name === 'ci.slice/ci-mystery.slice'));
+  // nothing counted twice: the rows add up to what the outer slices hold
+  assert.equal(rows.reduce((n, r) => n + r.memMb, 0), 5700 + 800 + 3050 + 1500 + 300 + 400);
+});
+
+test('slice מקונן: המעבד של ה-slice הפנימי לא נספר שוב על החיצוני, והחיצוני נשאר כשהוא עמוס במעבד על מעט זיכרון (משימה 3273)', () => {
+  const MBc = 1024 ** 2;
+  const at = (outer: number, inner: number) => ({ unmeasured: [], cgroups: [
+    { path: 'ci.slice/ci-lumo.slice', memBytes: 2010 * MBc, cpuUsec: outer },
+    { path: 'ci.slice/ci-lumo.slice/ci-lumo-bot.slice', memBytes: 2000 * MBc, cpuUsec: inner },
+  ] });
+  const projects = new Set(['lumo', 'lumo-bot']);
+  const prev = new Map();
+  attribute(at(0, 0), ctx({ projects }), prev, 'ci-host', 1000);
+  // in one second: lumo-bot used 1 core, lumo's own runner 2 cores (the outer slice counts 3)
+  const rows = attribute(at(3_000_000, 1_000_000), ctx({ projects }), prev, 'ci-host', 2000);
+  assert.deepEqual(rows.map((r) => [r.project, r.memMb, r.cpuPct]).sort(), [['lumo', 10, 200], ['lumo-bot', 2000, 100]]);
+  // the inner slice is gone, or started again: what it used stays in the outer's counter, and that is not the outer's CPU
+  const big = (outer: number, inner: number | null) => ({ unmeasured: [], cgroups: [
+    { path: 'ci.slice/ci-lumo.slice', memBytes: 2100 * MBc, cpuUsec: outer },
+    ...(inner == null ? [] : [{ path: 'ci.slice/ci-lumo.slice/ci-lumo-bot.slice', memBytes: 2000 * MBc, cpuUsec: inner }]),
+  ] });
+  const p2 = new Map();
+  attribute(big(3_000_000, 1_000_000), ctx({ projects }), p2, 'ci-host', 1000);
+  const gone = attribute(big(3_100_000, null), ctx({ projects }), p2, 'ci-host', 2000);
+  assert.equal(gone.find((r) => r.project === 'lumo')!.cpuPct, null); // not 110%
+  const p3 = new Map();
+  attribute(big(3_000_000, 1_000_000), ctx({ projects }), p3, 'ci-host', 1000);
+  const again = attribute(big(3_150_000, 50_000), ctx({ projects }), p3, 'ci-host', 2000);
+  assert.equal(again.find((r) => r.project === 'lumo')!.cpuPct, null); // not 110%
+});
+
 test('משמרות כיחידות user: user@1000.service נספר רק על מה שנשאר בו, לא כפול', () => {
   const MBc = 1024 ** 2;
   const raw = { unmeasured: [], cgroups: [

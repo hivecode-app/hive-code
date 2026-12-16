@@ -4,7 +4,7 @@
 // memory and load, `memory.current` / `cpu.stat` of each systemd unit in /sys/fs/cgroup, and `docker stats` / `docker system df`,
 // each with a short timeout, and attributes what it finds to a project:
 //   company-shift@<id>.service → the shift's task → its project;
-//   ci-<project>.slice         → the project;
+//   ci-<project>.slice         → the project (or a run of its id's words: ci-small); the innermost such slice;
 //   a docker container         → a standing service of a charter (services.ts), its compose project, or the `resources.map` table of hq.config.json;
 //   anything else              → "לא מזוהה", always shown, with the cgroup's name.
 // Memory is anon + shmem from `memory.stat` (not `memory.current`, which includes cache) so the holders add up to what "used" says.
@@ -228,9 +228,10 @@ const defaultOf = (last: string): string | null => DEFAULT_PATTERNS.find(([re]) 
 const COMPANY = 'agent-company';
 
 const UNIT = /\.(service|scope)$/;
+const CI_SLICE = /^ci-.+\.slice$/;
 
 /** Raw cgroups and containers → rows. The cgroup tree is nested: only the outermost unit of a kind is counted, never a unit and its children. */
-export function attribute(raw: Raw, ctx: AttrCtx, prev: Map<string, { usec: number; at: number }>, machine: string, now: number): Usage[] {
+export function attribute(raw: Raw, ctx: AttrCtx, prev: Map<string, { usec: number; at: number; sig?: string }>, machine: string, now: number): Usage[] {
   const out: Usage[] = [];
   const byName = (n: string) => ctx.map[`${machine}:${n}`] ?? ctx.map[n];
   const byCmd = (cmd: string | undefined) => {
@@ -251,12 +252,13 @@ export function attribute(raw: Raw, ctx: AttrCtx, prev: Map<string, { usec: numb
     for (const n of names) { const d = n && defaultOf(n.split('/').pop()!); if (d) return d; }
     return null;
   };
-  const cpuOf = (path: string, usec: number | null): number | null => {
+  /** sig: what was taken out of usec (the inner CI slices); when it changes, the last reading is not comparable. */
+  const cpuOf = (path: string, usec: number | null, sig?: string): number | null => {
     if (usec == null) return null;
     const key = `${machine}\0${path}`;
     const was = prev.get(key);
-    prev.set(key, { usec, at: now });
-    return was && now > was.at && usec >= was.usec ? Math.round(((usec - was.usec) / 1000 / (now - was.at)) * 1000) / 10 : null;
+    prev.set(key, { usec, at: now, ...(sig ? { sig } : {}) });
+    return was && was.sig === sig && now > was.at && usec >= was.usec ? Math.round(((usec - was.usec) / 1000 / (now - was.at)) * 1000) / 10 : null;
   };
   // A unit that holds shifts or CI slices (hq runs shifts as user units: user@1000.service/app.slice/company-shift@X.service) already
   // contains their memory: only its remainder is its own, never the whole again.
@@ -267,6 +269,19 @@ export function attribute(raw: Raw, ctx: AttrCtx, prev: Map<string, { usec: numb
   const running = (path: string, inside: RawCgroup[] = []): number | null => (raw.threads ? raw.threads.reduce((n, t) =>
     n + ((t.path === path || t.path.startsWith(`${path}/`)) && !inside.some((x) => t.path === x.path || t.path.startsWith(`${x.path}/`)) ? t.n : 0), 0) : null);
   const act = (c: RawCgroup, inside?: RawCgroup[]) => ({ unit: c.path, running: running(c.path, inside), weight: c.weight ?? null, ...(c.cwd ? { cwd: c.cwd } : {}), ...(c.cmd ? { cmd: c.cmd } : {}) });
+  // Task 3273: a CI slice's project. Its name, `ci-<slug>.slice`: resources.map, then a project id, then a run of whole words of
+  // exactly one project id (ci-small → small-apps, ci-company → agent-company). Two projects with that run: not guessed. A slice
+  // is named by whoever set up the runner for a project, so a word of one project's id is that project's (ci-he → voice-bot too).
+  // Not from the runners inside: on ci-host their folders are another user's, and some have none (gha-runner-ci-host@a).
+  const ciOwner = (last: string): string | null => {
+    const slug = last.slice(3, -'.slice'.length);
+    const hit = mapped([last, slug]) ?? (ctx.projects.has(slug) ? slug : null);
+    if (hit) return hit;
+    const words = (id: string) => `-${id}-`.includes(`-${slug}-`);
+    const some = [...ctx.projects].filter(words);
+    return some.length === 1 ? some[0]! : null;
+  };
+  const ciSlices = (raw.cgroups ?? []).filter((c) => CI_SLICE.test(c.path.split('/').pop()!)).map((c) => ({ c, path: c.path, project: ciOwner(c.path.split('/').pop()!) }));
   for (const c of raw.cgroups ?? []) {
     const seg = c.path.split('/');
     const last = seg[seg.length - 1]!;
@@ -286,10 +301,24 @@ export function attribute(raw: Raw, ctx: AttrCtx, prev: Map<string, { usec: numb
       const hit = ctx.shift(id);
       out.push({ kind: 'shift', project: hit ? (hit.project ?? COMPANY) : null, task: hit?.task ?? null, name: hit ? (hit.title ? `עבודה על ${hit.title}` : 'עבודה') : c.path, memMb, cpuPct: cpuOf(c.path, c.cpuUsec), ...act(c), shift: id });
     } else if (ciAt >= 0) {
-      if (ciAt !== seg.length - 1) continue;
-      const slug = last.slice(3, -'.slice'.length);
-      const project = mapped([last, slug]) ?? (ctx.projects.has(slug) ? slug : null);
-      out.push({ kind: 'ci', project, task: null, name: project ? `בדיקות של ${project}` : c.path, memMb, cpuPct: cpuOf(c.path, c.cpuUsec), ...act(c) });
+      if (!CI_SLICE.test(last)) continue; // a unit inside a slice is the slice's
+      // Task 3273: systemd nests a slice by the dashes in its name (ci-lumo-bot.slice sits in ci-lumo.slice), so the innermost
+      // slice with an owner holds its memory, and an outer one counts only what is left. A slice with no owner under another
+      // slice is the outer one's.
+      const project = ciOwner(last);
+      if (!project && seg.slice(0, -1).some((s) => CI_SLICE.test(s))) continue;
+      const owned = ciSlices.filter((x) => x.path.startsWith(`${c.path}/`) && x.project);
+      const inner = owned.filter((x) => !owned.some((y) => y !== x && x.path.startsWith(`${y.path}/`))).map((x) => x.c);
+      const own = Math.max(0, memMb - Math.round((inner.reduce((n, x) => n + x.memBytes, 0) / MB) * 10) / 10);
+      // the CPU of the inner slices is theirs too: their rows read it
+      const usec = c.cpuUsec == null || inner.some((x) => x.cpuUsec == null) ? null : c.cpuUsec - inner.reduce((n, x) => n + x.cpuUsec!, 0);
+      // an inner slice that started again (its counter went down) left what it used in the outer's: not comparable either
+      const reset = inner.some((x) => x.cpuUsec != null && x.cpuUsec < (prev.get(`${machine}\0${x.path}`)?.usec ?? 0));
+      const cpuPct = cpuOf(c.path, usec, inner.length ? inner.map((x) => x.path).join('\n') + (reset ? '\n!' : '') : undefined);
+      const a = act(c, inner);
+      // only the parent of owned slices (ci-voice.slice), with nothing of its own running: they are the rows
+      if (inner.length && own < MIN_OTHER_MB && (cpuPct ?? 0) < 1 && !a.running) continue;
+      out.push({ kind: 'ci', project, task: null, name: project ? `בדיקות של ${project}` : c.path, memMb: own, cpuPct, ...a });
     } else if (dockerAt >= 0) {
       if (ctx.dockerRead) continue;
       if (dockerAt === seg.length - 1) out.push({ kind: 'docker', project: null, task: null, name: c.path, memMb, cpuPct: cpuOf(c.path, c.cpuUsec) });
@@ -366,7 +395,7 @@ export class Resources {
   private hq: Hq;
   /** Replaced in tests. */
   machines: () => Machine[];
-  private prev = new Map<string, { usec: number; at: number }>();
+  private prev = new Map<string, { usec: number; at: number; sig?: string }>();
   private dfAt = new Map<string, number>();
   private label: string;
   /** Task 2479: each machine's newest reading as read, with what is not stored (the unit, its threads); the unreserved watch's. */
