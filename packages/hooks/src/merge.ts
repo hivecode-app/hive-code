@@ -2,11 +2,13 @@
 // or, after the one narrow review found a regression in the fixes, when the author's comment names the commit that fixed it.
 // And every area owner the PR needs (owner_reviews in its charter) approved a version after which no commit touched the
 // area: their `reviewed:` is the head, or the commits since it leave their paths and regions alone (task 2308).
+// In the company's own repo, check:contract on the head must pass too (contract.ts, task 3282).
 // `detectMerges` is pure and synchronous (every Bash call pays for it); only a command that merges pays for `gh`.
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { hasFixedAfterNarrow, inArea, inPaths, isOwnerReview, reviewDecision, reviewItems, reviewOwner, reviewedSha, reviewVerdict, type OwnerReview } from '@company/shared';
+import type { ContractCheck } from './contract.ts';
 import { lex, type Tok } from './guard.ts';
 
 export interface MergeTarget {
@@ -187,9 +189,9 @@ export const defaultGh: GhRun = (args, cwd, env) => new Promise((res, rej) => {
 });
 
 /** The deny reason when the command merges a PR without an approve on its head commit; null otherwise.
- *  A failed check blocks too (no fail-open). */
+ *  A failed check blocks too (no fail-open). `contract`: in the company's repo, check:contract on the head (contract.ts). */
 export async function checkMerge(command: string, cwd: string, run: GhRun = defaultGh, exists: (p: string) => boolean = existsSync,
-  owners?: OwnersFor): Promise<string | null> {
+  owners?: OwnersFor, contract?: ContractCheck): Promise<string | null> {
   const targets = detectMerges(command, cwd);
   for (const t of targets) {
     if (t.unverifiable === 'graphql') return 'Merge through `gh api graphql` blocked: it cannot be tied to a PR to check its review. Merge with `gh pr merge <n>`.';
@@ -221,7 +223,8 @@ export async function checkMerge(command: string, cwd: string, run: GhRun = defa
     if (v === 'approve') {
       const repo = PR_URL.exec(view.url ?? '')?.[1];
       const gate = repo && owners ? owners(repo) : null;
-      const why = gate?.rules.length ? await ownersProblem(view, gate, run, runCwd, t.env ? { GH_REPO: t.env } : undefined) : null;
+      const why = (gate?.rules.length ? await ownersProblem(view, gate, run, runCwd, t.env ? { GH_REPO: t.env } : undefined) : null)
+        ?? (repo && contract && view.headRefOid ? await contract(repo, view.headRefOid) : null);
       if (!why) continue;
       return `Merge of ${what} blocked: ${why}`;
     }

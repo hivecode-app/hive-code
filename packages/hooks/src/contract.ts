@@ -1,0 +1,90 @@
+// The company's contract (company/, memory/) is checked before a PR in its repo merges, not only at the deploy
+// (task 3282). On 16/12 a charter with a broken YAML quote passed review in the company's repo, which has no CI of its
+// own, and only the deploy's check:contract caught it, by failing and rolling back. The merge gate already runs on every
+// merge a worker makes, so it runs the same checker on the PR's head: the tree from `gh api …/tarball/<sha>`, read
+// without touching any checkout, and `scripts/check-contract.mjs` of this engine on it.
+import { execFile } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ENGINE_ROOT } from '@company/shared';
+
+/** Writes the tree of `repo` at `sha` into `dest` (its files at the root of `dest`); stops when `signal` aborts. */
+export type Tarball = (repo: string, sha: string, dest: string, signal?: AbortSignal) => Promise<void>;
+/** Why the contract fails on a PR's head, or null when it passes or the repo is not the company's. */
+export type ContractCheck = (repo: string, sha: string) => Promise<string | null>;
+
+export const CHECKER = join(ENGINE_ROOT, 'scripts', 'check-contract.mjs');
+/** How many of the checker's errors the deny reason quotes. */
+const SHOWN = 5;
+
+const run = (cmd: string, args: string[], opts: { timeout?: number; encoding?: 'buffer'; signal?: AbortSignal } = {}) =>
+  new Promise<{ stdout: string | Buffer; stderr: string }>((res, rej) => {
+    execFile(cmd, args, { timeout: opts.timeout ?? 6000, maxBuffer: 128 * 1024 * 1024, encoding: opts.encoding ?? 'utf8', signal: opts.signal },
+      (err, stdout, stderr) => (err ? rej(Object.assign(err, { stdout, stderr: String(stderr) })) : res({ stdout, stderr: String(stderr) })));
+  });
+
+export const ghTarball: Tarball = async (repo, sha, dest, signal) => {
+  const { stdout } = await run('gh', ['api', `repos/${repo}/tarball/${sha}`], { encoding: 'buffer', signal });
+  const file = join(dest, '..', 'tree.tgz');
+  writeFileSync(file, stdout as Buffer);
+  // GitHub's tarball wraps the tree in one folder (`<owner>-<repo>-<sha>/`).
+  await run('tar', ['-xzf', file, '--strip-components=1', '-C', dest], { signal });
+};
+
+/** owner/name of a GitHub remote URL (https or ssh, with or without `.git`), or null. */
+export function repoOfRemote(url: string): string | null {
+  const m = /github\.com[:/]([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/.exec(url.trim());
+  return m ? m[1]! : null;
+}
+
+/** The company's repo: the `origin` of COMPANY_HOME's checkout. null when it is not a git checkout of GitHub. */
+export async function companyRepo(home: string): Promise<string | null> {
+  try { return repoOfRemote(String((await run('git', ['-C', home, 'remote', 'get-url', 'origin'], { timeout: 2000 })).stdout)); }
+  catch { return null; }
+}
+
+/** Runs the checker on the tree of `repo` at `sha`. A check that could not run blocks too: there is no merge without it.
+ *  `signal`: the merge gate's deadline. Every step stops on it, so the hook never outlives its own timeout (a hook
+ *  Claude Code kills for time does not block, and the merge would go through). */
+export async function contractProblem(repo: string, sha: string, tarball: Tarball = ghTarball, checker = CHECKER, signal?: AbortSignal): Promise<string | null> {
+  const dir = mkdtempSync(join(tmpdir(), 'merge-contract-'));
+  const tree = join(dir, 'tree');
+  try {
+    try {
+      mkdirSync(tree);
+      signal?.throwIfAborted();
+      await tarball(repo, sha, tree, signal);
+    } catch (e) {
+      return `the contract check did not run: the tree of \`${sha.slice(0, 7)}\` could not be read (${firstLine(e)}). Try again.`;
+    }
+    try {
+      signal?.throwIfAborted();
+      await run(process.execPath, [checker, tree], { signal });
+      return null;
+    } catch (e) {
+      const errors = String((e as { stderr?: string }).stderr ?? '').split('\n').filter((l) => l.startsWith('error ')).map((l) => l.slice(6));
+      if (!errors.length) return `the contract check did not run (${firstLine(e)}). Try again.`;
+      return `\`check:contract\` fails on the head (\`${sha.slice(0, 7)}\`), and the next deploy would fail and roll back on it: `
+        + errors.slice(0, SHOWN).join('; ') + (errors.length > SHOWN ? `; and ${errors.length - SHOWN} more` : '')
+        + '. Fix it and push; to see all of it: `node <agent-company>/scripts/check-contract.mjs <the worktree>`.';
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** The check for the merge gate: the contract only for a PR in the company's repo (`company`, read once), every other
+ *  repo passes. */
+export function contractGate(company: () => Promise<string | null>, tarball?: Tarball, signal?: AbortSignal): ContractCheck {
+  let mine: Promise<string | null> | undefined;
+  return async (repo, sha) => {
+    const repoOfCompany = await (mine ??= company());
+    if (!repoOfCompany || repoOfCompany.toLowerCase() !== repo.toLowerCase()) return null;
+    return contractProblem(repo, sha, tarball, CHECKER, signal);
+  };
+}
+
+function firstLine(e: unknown): string {
+  return (e instanceof Error ? e.message : String(e)).split('\n')[0]!;
+}

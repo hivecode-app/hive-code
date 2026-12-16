@@ -8,6 +8,7 @@ import { writeCompactHandoff } from './compact.ts';
 import { checkToolUse, companySetupPending } from './guard.ts';
 import { checkAuthority } from './authority.ts';
 import { HEAVY_EVENT, heavyReminder } from './heavy.ts';
+import { companyRepo, contractGate } from './contract.ts';
 import { checkMerge, detectMerges, type OwnersFor } from './merge.ts';
 import { appendSpool, mkdirp, UNKNOWN_SHIFT } from './spool.ts';
 import { wakeFromTool } from './wake.ts';
@@ -52,8 +53,16 @@ async function mergeGate(payload: unknown): Promise<string | null> {
     if (!detectMerges(command, cwd).length) return null;
     clearTimeout(guardTimer);
     let timer: NodeJS.Timeout | undefined;
+    // One deadline for the whole gate, inside the hook's own 10s: on it the contract check's processes stop too.
+    const deadline = new AbortController();
     const late = new Promise<string>((res) => {
-      timer = setTimeout(() => res('Merge blocked: the review check did not run (the `gh` call did not finish in time), and there is no merge without it passing. Try again.'), 8000);
+      timer = setTimeout(() => {
+        deadline.abort();
+        // A `gh` call already running (pr view, compare) is not tied to the deadline: the deny is written by then, so
+        // the hook ends a second later rather than wait for it past its own timeout.
+        setTimeout(() => process.exit(), 1000).unref();
+        res('Merge blocked: the review check did not finish in time (`gh`, or the contract check), and there is no merge without it passing. Try again.');
+      }, 8000);
     });
     // The area owners' approvals (owner_reviews) are read from the company's charters, by the PR's repo:
     // COMPANY_HOME, else hq.config.json's companyHome, as shift-host gives it.
@@ -61,7 +70,9 @@ async function mergeGate(payload: unknown): Promise<string | null> {
     const owners: OwnersFor | undefined = home
       ? (repo) => ({ ...ownerReviewsOfRepo(companyDirOf(home), repo), self: process.env[ENV.identity] || undefined })
       : undefined;
-    try { return await Promise.race([checkMerge(command, cwd, undefined, undefined, owners), late]); } finally { clearTimeout(timer); }
+    // A PR in the company's own repo (COMPANY_HOME's origin): check:contract on its head too (task 3282).
+    const contract = home ? contractGate(() => companyRepo(home), undefined, deadline.signal) : undefined;
+    try { return await Promise.race([checkMerge(command, cwd, undefined, undefined, owners, contract), late]); } finally { clearTimeout(timer); }
   } catch (e) {
     logError('merge-gate', e);
     return 'Merge blocked: the review check did not run (an internal error in the hook), and there is no merge without it passing.';
