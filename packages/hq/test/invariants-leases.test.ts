@@ -218,3 +218,129 @@ test('a class that sets no max_minutes stops at an hour; only one that sets it r
     assert.equal(env.hq.leases.row(idOf(b.lease))!.release_reason, 'timeout', 'at the hour it stops');
   } finally { await env.cleanup(); }
 });
+
+// Task 3367: a p0 task waited ~10 minutes for hq-host's load
+// while p2 browser rounds held it. A lower-priority reserve now waits behind it, and the holders of the running ones hear it.
+async function urgentSetup() {
+  const s = await setup();
+  s.env.hq.leases.cpuNow = () => null;
+  s.env.hq.scheduler.memInfo = () => ({ totalMb: 64_000, availableMb: 40_000 });
+  const busy = () => { s.env.hq.scheduler.loadInfo = () => ({ load1: 100, cpus: 8 }); };
+  const calm = () => { s.env.hq.scheduler.loadInfo = () => ({ load1: 1, cpus: 8 }); };
+  const p0 = () => { busy(); return s.env.hq.scheduler.addTask({ title: 'תיקון דחוף בפרוד', priority: 0 }); };
+  return { ...s, busy, calm, p0 };
+}
+
+test('while a p0 task waits for the machine\'s load, a lower-priority reserve waits behind it; a p0 lease does not', async () => {
+  const { env, db, a, b, calm, p0 } = await urgentSetup();
+  try {
+    const urgent = p0();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(env.hq.scheduler.task(urgent.id)!.state, 'queued', 'the p0 waits for the load');
+    assert.equal(env.hq.leases.urgentFor('local')?.id, urgent.id);
+    const low = await a({ class: 'smoke', note: 'סבב שיחות מדומות' });
+    assert.equal(low.status, 'queued', 'a p2 smoke does not take the machine from a waiting p0');
+    assert.match(low.message, /משימה דחופה \(p0\) מחכה להתחיל ב-local כי השרת עמוס/);
+    assert.match(low.message, /תיקון דחוף בפרוד/);
+    assert.equal(low.eta_min, undefined, 'no estimate: it depends on when the p0 starts');
+    assert.match(env.hq.leases.active().find((l) => l.id === low.lease)!.waiting_for!, /משימה דחופה/);
+    // The p0's own work (a p0 caller) is not held by it.
+    db.prepare(`UPDATE tasks SET priority = 0 WHERE identity = 'amit'`).run();
+    assert.equal((await b({ class: 'smoke' })).status, 'granted');
+    // The p0 starts (the load went down): whoever waited is served.
+    calm();
+    db.prepare(`UPDATE tasks SET state = 'running' WHERE id = ?`).run(urgent.id);
+    env.hq.leases.sweep();
+    assert.equal(env.hq.leases.row(Number(low.lease.slice(6)))!.state, 'granted');
+  } finally { await env.cleanup(); }
+});
+
+test('a lower-priority lease running while a p0 waits: its worker hears it once, hq stops nothing, and 5 minutes later the manager hears it', async () => {
+  const { env, a, run, idOf, p0 } = await urgentSetup();
+  try {
+    const held = await a({ class: 'smoke', minutes: 15, note: 'בדיקות דפדפן' });
+    assert.equal(held.status, 'granted');
+    await run(held.lease).attach();
+    const urgent = p0();
+    await new Promise((r) => setImmediate(r));
+    env.hq.leases.sweep();
+    const told = env.hq.mailbox.get(`${held.lease}-urgent-t${urgent.id}-${env.hq.scheduler.task(urgent.id)!.updated_at}`);
+    assert.ok(told, 'the holder hears that a p0 waits');
+    assert.equal(told!.to_identity, 'ac-ceo');
+    assert.match(told!.body, /משימה דחופה \(p0\) מחכה/);
+    assert.match(told!.body, /release/);
+    const mgr = env.hq.cfg.managerId;
+    const toMgr = () => (env.hq.store.db.prepare(`SELECT COUNT(*) n FROM messages WHERE to_identity = ? AND id LIKE 'lease-urgent-%'`).get(mgr) as { n: number }).n;
+    const toHolder = () => (env.hq.store.db.prepare(`SELECT COUNT(*) n FROM messages WHERE to_identity = 'ac-ceo' AND id LIKE '%-urgent-%'`).get() as { n: number }).n;
+    for (let t = 0; t < 4; t += 1) {
+      env.clock.advance(60_000);
+      await run(held.lease).beat();
+      env.hq.leases.sweep();
+    }
+    assert.equal(toHolder(), 1, 'once, not every sweep');
+    assert.equal(toMgr(), 0, 'not before 5 minutes');
+    env.clock.advance(61_000);
+    await run(held.lease).beat();
+    env.hq.leases.sweep();
+    env.hq.leases.sweep();
+    assert.equal(toMgr(), 1, 'the manager hears it, once');
+    assert.equal(env.hq.leases.row(idOf(held.lease))!.state, 'granted', 'hq stops nothing itself');
+  } finally { await env.cleanup(); }
+});
+
+test('a lower-priority lease released while a p0 waits does not hand the room to the next one: the p0 starts first', async () => {
+  const { env, db, a, b, run, calm, p0 } = await urgentSetup();
+  try {
+    const held = await a({ class: 'smoke', note: 'בדיקות דפדפן' });
+    await run(held.lease).attach();
+    const urgent = p0();
+    await new Promise((r) => setImmediate(r));
+    const next = await b({ class: 'smoke', note: 'עוד סבב' });
+    assert.equal(next.status, 'queued');
+    let fills = 0;
+    env.hq.scheduler.fill = async () => { fills += 1; return []; };
+    // The holder obeys: it releases, and the machine calms down. The p0 has room now and has not started yet.
+    calm();
+    await a({ op: 'release', lease: held.lease });
+    env.hq.leases.sweep();
+    assert.equal(env.hq.leases.urgentFor('local')?.ready, true);
+    assert.equal(env.hq.leases.row(Number(next.lease.slice(6)))!.state, 'queued', 'the room waits for the p0, not for the next p2');
+    assert.match(env.hq.leases.active().find((l) => l.id === next.lease)!.waiting_for!, /עולה עכשיו/);
+    assert.ok(fills > 0, 'hq starts the p0 now, not at the scheduler\'s next minute');
+    db.prepare(`UPDATE tasks SET state = 'running' WHERE id = ?`).run(urgent.id);
+    env.hq.leases.sweep();
+    assert.equal(env.hq.leases.row(Number(next.lease.slice(6)))!.state, 'granted', 'once it started, the queue goes on');
+  } finally { await env.cleanup(); }
+});
+
+test('a lower-priority lease that waits while a p0 waits holds no memory for itself: the p0 is not held by it', async () => {
+  const { env, db, a, p0 } = await urgentSetup();
+  try {
+    // 404MB over the reserve: no room for a shift, and a smoke (1GB of its 2GB ceiling) waits for memory.
+    env.hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 4_500 });
+    const urgent = p0();
+    env.hq.scheduler.loadInfo = () => ({ load1: 1, cpus: 8 });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(env.hq.scheduler.waitReason(env.hq.scheduler.task(urgent.id)!, env.hq.scheduler.slots()), 'השרת עמוס');
+    const low = await a({ class: 'smoke' });
+    assert.equal(low.status, 'queued');
+    assert.equal(env.hq.leases.waitingMb('local'), 0, 'its memory is the p0\'s');
+    // No p0: the same lease waits for memory, and the scheduler counts its share as held (task 1547).
+    db.prepare(`UPDATE tasks SET state = 'running' WHERE id = ?`).run(urgent.id);
+    assert.equal(env.hq.leases.waitingMb('local'), 1024);
+  } finally { await env.cleanup(); }
+});
+
+test('with no p0 waiting, or a p0 waiting for something other than the machine, leases run as before', async () => {
+  const { env, a, p0 } = await urgentSetup();
+  try {
+    assert.equal((await a({ class: 'smoke' })).status, 'granted', 'no p0: as before');
+    const urgent = p0();
+    await new Promise((r) => setImmediate(r));
+    // The machine is loaded, and the p0 waits for something else: the queue is stopped. The gate does not hold.
+    env.hq.store.setToggle('scheduler', false);
+    assert.equal(env.hq.scheduler.waitReason(env.hq.scheduler.task(urgent.id)!, env.hq.scheduler.slots()), 'התור עצור');
+    assert.equal(env.hq.leases.urgentFor('local'), null);
+    assert.equal((await a({ class: 'docker' })).status, 'granted');
+  } finally { await env.cleanup(); }
+});

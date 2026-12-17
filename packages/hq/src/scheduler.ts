@@ -686,6 +686,26 @@ export class Scheduler {
     return slots.pressure ? BUSY_REASON : 'מחכה למשבצת';
   }
 
+  /**
+   * Task 3367: the machine a queued task waits for (leases.ts gates on it for a p0), and whether it is ready to start there:
+   *  - held: its load or memory holds it back (waitReason: BUSY_REASON here, `<node> עמוס` on the node it is placed on);
+   *  - ready: there is room and its start is under way or due in the next fill ("מתחילה עכשיו"). The room must still wait
+   *    for it: a lease granted in between takes it back, and the task is held again.
+   * Null when something else holds it (its worker, a retry, the queue stopped), or it waits for a slot, not the machine.
+   */
+  waitsForMachine(t: TaskRow, slots: { free: number; pressure?: 'load' | 'memory' | null }): { machine: string; ready: boolean } | null {
+    const why = this.waitReason(t, slots);
+    if (why === BUSY_REASON) return { machine: LOCAL, ready: false };
+    if (t.machine && t.machine !== LOCAL && why === `${t.machine} עמוס`) return { machine: t.machine, ready: false };
+    if (why !== 'מתחילה עכשיו') return null;
+    const at = this.starting.get(t.id);
+    if (at) return { machine: at, ready: true };
+    if (t.machine) return { machine: t.machine, ready: true };
+    const node = this.nodeCandidate(t);
+    const there = node ? this.nodeSlots().find((n) => n.name === node.def.name) : undefined;
+    return { machine: there && there.free > 0 ? there.name : LOCAL, ready: true };
+  }
+
   /** Who opened a task (`opened-by:`), and the lead it escalates to: its project's lead, else the standing worker's, else the manager. */
   private openerAndLead(t: TaskRow, worker?: string | null): { opener: string | undefined; lead: string } {
     const opener = (JSON.parse(t.labels || '[]') as string[]).find((l) => l.startsWith('opened-by:'))?.slice('opened-by:'.length);
