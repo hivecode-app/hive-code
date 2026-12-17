@@ -16,6 +16,7 @@ import { homedir } from 'node:os';
 import { parseDocument } from 'yaml';
 import { resolveCompanyHome } from '../packages/shared/src/company-home.ts';
 import { TONES } from '../packages/shared/src/index.ts';
+import { PRESSED_AT } from './disk-clean.mjs';
 
 const engineRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -358,6 +359,11 @@ export function main() {
       if (fm.project !== pr.id) err(`${rel(charter)}: frontmatter project "${fm.project}" does not match "${pr.id}"`);
       if (fm.status !== pr.status) err(`${rel(charter)}: status "${fm.status}" differs from org.yaml "${pr.status}"`);
       for (const f of ['deviations', 'monitoring', 'grants']) if (!Array.isArray(fm[f])) err(`${rel(charter)}: "${f}" must be a list`);
+      // Task 3356: hq cleans its own disk from PRESSED_AT (disk-watch.ts), so a probe on that disk warns only above it, when the
+      // cleaning did not hold. At the same number it warned every time the cleaning started (80/81% back and forth on 16-17/12).
+      for (const m of Array.isArray(fm.monitoring) ? fm.monitoring : []) {
+        if (typeof m?.disk === 'string' && m.disk.startsWith('local:') && Number(m.max_percent) <= PRESSED_AT) err(`${rel(charter)}: monitoring "${m.id}" warns at ${m.max_percent}%, where hq's own disk cleaning starts (${PRESSED_AT}%, PRESSED_AT in scripts/disk-clean.mjs). Set max_percent above it`);
+      }
       for (const g of Array.isArray(fm.grants) ? fm.grants : []) for (const f of ['team', 'action', 'quote', 'date']) if (!g?.[f]) err(`${rel(charter)}: grant is missing "${f}"`);
       // request_access (hq access.ts): a standing approval for a resource names the verbs, and carries his quote and a date, like every grant (A.7).
       if (fm.access != null) {

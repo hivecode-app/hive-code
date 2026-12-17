@@ -88,8 +88,10 @@ export const DOCKER_IMAGE_AGE = '24h';
 export const JOURNAL_SIZE = '300M';
 export const TMP_AGE_MS = 24 * 3600_000;
 /** The disk this full (percent) → a closed task's /tmp goes 2 hours after close, not 24. The one source of the threshold:
- *  disk-watch.ts cleans from it too. Task 2741: it was 85% while the monitoring probe (`max_percent` in the charter) warns
- *  at 80%, and on 29/11-01/12 the warning stood for two days at 81-84% with no cleaning. */
+ *  disk-watch.ts cleans from it too. Task 2741: it was 85% while the monitoring probe (`max_percent` in the charter) warned
+ *  at 80%, and on 29/11-01/12 the warning stood for two days at 81-84% with no cleaning. Task 3356: the probe of hq's own
+ *  disk warns above this (85%), when the cleaning did not hold; at the same number it warned each time the cleaning
+ *  started. check-contract.mjs fails a `local:` disk probe at or under it. */
 export const PRESSED_AT = 80;
 export const TMP_AGE_PRESSED_MS = 2 * 3600_000;
 export const DOCKER_LOG_MAX = 1024 ** 3;

@@ -23,7 +23,7 @@ import { readCharter } from './workspace.ts';
 import { PRESSED_AT } from '../../../scripts/disk-clean.mjs';
 
 export const AUTOMATION = 'disk-watch';
-/** The script's own threshold (task 2741): one number for both, the same 80% the monitoring probe warns at. */
+/** The script's own threshold (task 2741): one number for both. The monitoring probe warns above it (85%, task 3356). */
 export const CLEAN_AT = PRESSED_AT;
 export const ALERT_AT = 92;
 /** A second, separate alert the same day: 92% that kept growing. */

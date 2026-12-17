@@ -132,7 +132,7 @@ class MachineRes {
     return f >= 1 ?  Reading(UiCopy.copy.veryBusy, warn: true) : f >= 0.5 ?  Reading(UiCopy.copy.busy) :  Reading(UiCopy.copy.quiet);
   }
 
-  /// Disk: hq cleans from 80% (PRESSED_AT in scripts/disk-clean.mjs, the monitoring probe's threshold too) and writes to him at 92%.
+  /// Disk: hq cleans from 80% (PRESSED_AT in scripts/disk-clean.mjs; the monitoring probe warns at 85%) and writes to him at 92%.
   Reading? get disk {
     final p = diskPct;
     if (p == null) return null;
