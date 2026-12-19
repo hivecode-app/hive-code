@@ -234,6 +234,21 @@ export class AccountManager {
   /** Every account the company can run on is full: nothing starts until one resets. */
   allFull(): boolean { const c = this.capacity(); return c.length > 0 && c.every((r) => this.full(r)); }
 
+  /** The account a run goes to now, if Claude has not refused it (blocked_until): null while every one is refused. */
+  openAccount(): AccountRow | null { const r = this.pick(); return r && !this.blocked(r) ? r : null; }
+
+  /** When the first refused account takes work again (its blocked_until); null when none is refused, or none is capacity. */
+  firstReopen(): number | null {
+    const t = this.capacity().filter((r) => this.blocked(r)).map((r) => r.blocked_until!);
+    return t.length ? Math.min(...t) : null;
+  }
+
+  /** A move of this identity's shift to another account is under way (move). */
+  isMoving(identity: string): boolean { return this.moving.has(identity); }
+
+  /** What stopped on quota mid-work, one line each, for the owner's "all full" item (quota-stops.ts, task 3396). */
+  stuckNote: () => string[] = () => [];
+
   /**
    * The account a run goes to. Never a blocked one while another is open (invariant 16), whatever the automation, the
    * pin or `want`: the automation off means a live shift is not moved, not that a run goes where it can only fail (21/11).
@@ -662,6 +677,7 @@ export class AccountManager {
         ...cap.map((r) => { const at = this.reopensAt(r); return `- ${r.label}: 5 שעות ${pct(r.five_hour_pct)}, שבועי ${pct(r.seven_day_pct)}. ${at ? `נפתח ${whenLocal(at, now, tz)}` : 'שעת האיפוס לא ידועה'}.`; }),
         // An account that is not capacity (waiting for a login) is named too: the title speaks of all of them.
         ...this.rows().filter((r) => !cap.some((c) => c.name === r.name) && !this.duplicateOf(r)).map((r) => `- ${r.label}: לא מחובר.`),
+        ...((stuck) => (stuck.length ? ['', 'נעצרו באמצע עבודה, וממשיכים לבד כשחשבון נפתח:', ...stuck] : []))(this.stuckNote()),
         '',
         'שום משימה לא מתחילה עד שחשבון נפתח. כשזה קורה הפריט נסגר לבד ותגיע הודעה.',
       ].join('\n');

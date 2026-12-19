@@ -12,6 +12,8 @@
 //   rest     · a task whose worker rested is woken once restWakeMs later, at most REST_WAKES times (was
 //              scheduler.wakeResting). Not while the worker has a wake of its own pending: it said when it wants up.
 // The pending-mail check (#555) is not asked of a worker's wake: a message held for a resume does not stand in for it.
+// A worker's wake whose message went into a turn Claude refused for quota (task 3396, quota-stops.ts) was not taken:
+// `requeue` fires it again, on an open account now or when the first one reopens, and whoever it escalates to hears it, once.
 import { getIdentity, projectLead } from './org.ts';
 import { READ_WITHOUT_ECHO } from './delivery-read.ts';
 import { hasPendingMail, type Mailbox } from './mailbox.ts';
@@ -24,7 +26,7 @@ export type WakeOutcome = 'taken' | 'escalated' | 'fired' | 'replaced' | 'cancel
 export interface WakeRow {
   id: number; identity: string; task: number | null; at: number; reason: string; source: WakeSource; ref: string | null;
   created_at: number; fired_at: number | null; msg_id: string | null; escalated_to: string | null;
-  closed_at: number | null; outcome: WakeOutcome | null;
+  closed_at: number | null; outcome: WakeOutcome | null; tries: number;
 }
 
 /** No turn took the wake this long after it was sent: whoever opened the task hears it. */
@@ -203,7 +205,7 @@ export class Wakes {
         'If the task is finished, close it with `status`. If you are waiting for someone, write to them with `tell` or `ask`. If you are waiting for a time, set it with `status` and `wake_at`, and hq wakes you then.'].join('\n'), 'next', now, 'fired');
     }
     const tz = this.d.tz();
-    return this.send(w, `wake-${w.id}`, [`הגיעה השעה שקבעת, ${hhmm(w.at, tz)}: ${w.reason}.`,
+    return this.send(w, w.tries ? `wake-${w.id}-${w.tries}` : `wake-${w.id}`, [`הגיעה השעה שקבעת, ${hhmm(w.at, tz)}: ${w.reason}.`,
       'ההשכמה נשמרה ב-hq ולא בסשן, ולכן היא מגיעה גם אחרי מנוחה או החלפת משמרת. עבודה שהרצת ברקע לפני כן כבר לא רצה: לבדוק את התוצאה בעצמך, או להריץ שוב.',
       `אם אף turn לא ייקח את ההודעה הזו תוך ${Math.round(ESCALATE_MS / 60_000)} דקות, מי שפתח את המשימה ישמע על זה.`].join('\n'), 'now', now, null);
   }
@@ -215,6 +217,38 @@ export class Wakes {
     if (outcome) this.close(w.id, outcome, now);
     this.d.store.emit(w.source === 'rest' ? 'scheduler.rest_wake' : 'wake.fired', w.identity, { id: w.id, task: w.task, msg: msgId, source: w.source });
     return true;
+  }
+
+  /**
+   * Task 3396: the worker's wake went into a turn Claude refused for quota, so no turn took it. It is pending again, at `at`
+   * (now: an account is open and the shift moves to it; else when the first one reopens), under a new message id, and whoever
+   * it escalates to hears that it was not taken and when it goes again. A wake already closed (`taken` by a sweep that ran
+   * before the refusal came in, `escalated`) opens again; a cancelled or replaced one stays closed.
+   */
+  requeue(msgId: string, at: number, why: string): WakeRow | null {
+    const w = this.db.prepare(`SELECT * FROM wakes WHERE msg_id = ? AND source = 'worker' AND fired_at IS NOT NULL
+      AND (closed_at IS NULL OR outcome IN ('taken','escalated'))`).get(msgId) as WakeRow | undefined;
+    if (!w) return null;
+    const now = this.d.store.now();
+    this.db.prepare('UPDATE wakes SET at = ?, fired_at = NULL, msg_id = NULL, closed_at = NULL, outcome = NULL, tries = tries + 1 WHERE id = ?').run(at, w.id);
+    this.d.store.emit('wake.requeued', w.identity, { id: w.id, at, why });
+    // Who it escalates to hears once, on the first refusal: when no reopening is known it goes every hour, and is no news.
+    const to = w.tries ? null : this.escalationTarget(w);
+    if (to) {
+      const tz = this.d.tz();
+      this.d.mailbox.tell({ msg_id: `wake-${w.id}-quota-${w.tries + 1}`, from: 'hq', to, kind: 'system', priority: 'next',
+        body: `ההשכמה ש${this.d.mailbox.label(w.identity)} קבע ל-${hhmm(w.at, tz)} ("${w.reason}") הגיעה אליו ב-${hhmm(w.fired_at!, tz)}, ו-Claude סירב ל-turn שלה: ${why}. היא לא נלקחה. `
+          + (at <= now ? 'היא נשלחת שוב עכשיו, על חשבון שיש בו מכסה.' : `היא נשלחת שוב ב-${hhmm(at, tz)}, כשהחשבון הראשון נפתח.`) });
+    }
+    return this.get(w.id)!;
+  }
+
+  /** A turn of `identity` worked (credit he added, an account reopened): its wakes that waited for an account go now. */
+  hasten(identity: string): void {
+    const now = this.d.store.now();
+    const r = this.db.prepare(`UPDATE wakes SET at = ? WHERE identity = ? AND source = 'worker' AND tries > 0
+      AND fired_at IS NULL AND closed_at IS NULL AND at > ?`).run(now, identity, now);
+    if (r.changes) this.d.store.emit('wake.hastened', identity, { n: r.changes });
   }
 
   /** Who hears that a wake was not taken: whoever opened its task, else the worker's manager, else the project's lead. Never the owner. */

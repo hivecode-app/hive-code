@@ -14,6 +14,7 @@ import { quiet } from './quiet.ts';
 import type { Profile, TokenProbe } from '../src/accounts.ts';
 import { RemoteLauncher, RemoteNode, type SshRun } from '../src/nodes.ts';
 import { hostArgs, type LaunchSpec, type ShiftRow } from '../src/shifts.ts';
+import { HOLD_MS } from '../src/quota-stops.ts';
 import { usage } from '../src/usage.ts';
 
 const MIN = 60_000;
@@ -618,6 +619,184 @@ test('a live shift on a blocked account whose move fails is stopped and comes up
     assert.equal(sentTo(e, 'move-fails'), 1, 'once');
     assert.equal(turnErrors(e), errs, 'no turn.error');
     assert.equal(failures(e), 0, 'no failure item');
+  } finally { await e.cleanup(); }
+});
+
+/** Claude's answer to a turn it refused for quota (18/12: "You've hit your weekly limit · resets Dec 20, 1pm (Europe/Berlin)").
+ *  It comes after the rejected rate_limit; the stop opens from that frame, not from these words. */
+const refuse = (e: TestEnv, row: ShiftRow) => e.launcher.hosts.get(row.id)!.event({ kind: 'result', subtype: 'success', isError: true,
+  text: "You've hit your weekly limit · resets Dec 20, 1pm (Europe/Berlin)", numTurns: 1, durationMs: 1000 } as EngineEvent);
+const told = (e: TestEnv, like: string) => e.hq.store.db.prepare(`SELECT to_identity, urgency, body FROM messages WHERE id LIKE ? ORDER BY to_identity`)
+  .all(like) as { to_identity: string; urgency: string; body: string }[];
+
+test('a shift Claude refuses for quota mid-work: who depends on it hears, its wake goes again, and it goes on on an open account', async () => {
+  for (const open of [false, true]) {
+    const e = await env();
+    try {
+      const now = e.clock.now();
+      // rotem, on a task eli opened in agent-company (lead ac-ceo), after a GO, with a wake of its own: 18/12 as it was.
+      const task = Number(e.hq.store.db.prepare(`INSERT INTO tasks (title, project, state, identity, labels, created_at, updated_at, started_at)
+        VALUES ('שינוי בפרוד', 'agent-company', 'running', 'rotem', '["opened-by:eli"]', ?, ?, ?)`).run(now, now, now).lastInsertRowid);
+      e.acct.setPinned('owner-account');
+      const s0 = await e.hq.shifts.request('rotem', { reason: 'manual', kind: 'work', taskId: task });
+      await until(() => e.hq.shifts.get(s0.id)?.state === 'live', 'live');
+      e.acct.setPinned(null);
+      e.hq.store.db.prepare(`INSERT INTO inbox (kind, title, from_identity, state, created_at, resolved_at) VALUES ('go', 'להוציא שרת הודעות', 'rotem', 'resolved', ?, ?)`).run(now, now);
+      const wake = e.hq.wakes.set('rotem', now, 'לשחרר את 0.3.363');
+      // The other account: refused a while ago until tomorrow (all full), or open.
+      const reopen = now + 18 * 3600_000;
+      if (!open) e.hq.store.db.prepare(`UPDATE accounts SET blocked_until = ? WHERE name = 'hive-owner'`).run(reopen);
+      e.hq.wakes.sweep();
+      await until(() => ['delivered', 'seen', 'handled'].includes(e.hq.mailbox.get(`wake-${wake.id}`)?.state ?? ''), `open ${open}: the wake reached it`);
+      // Two words from the lead in the same turn: it answered one before Claude refused it (18/12: dana's, handled at 11:27:35).
+      for (const id of ['lead-answered', 'lead-waiting']) e.hq.mailbox.tell({ msg_id: id, from: 'ac-ceo', to: 'rotem', priority: 'now', body: `שאלה ${id}` });
+      await until(() => ['lead-answered', 'lead-waiting'].every((id) => e.hq.mailbox.get(id)?.delivered_at), `open ${open}: delivered`);
+      e.hq.store.db.prepare(`UPDATE messages SET state = 'handled', handled_at = ? WHERE id = 'lead-answered'`).run(e.clock.now());
+      const s = e.hq.shifts.get(s0.id)!;
+      // Claude refuses the turn the wake started: the account's week ran out. Only the rejected rate_limit, no words and no
+      // result: the run is stopped (a move) or hangs, and the rejection counts once HOLD_MS passed with nothing after it.
+      reject(e, s, Math.floor(now / 1000) + 3 * 24 * 3600);
+      await quiet(e);
+      if (!e.hq.quotaStops.get('rotem')) {
+        assert.equal(told(e, 'quota-stop-rotem-%').length, 0, `open ${open}: nobody hears before the turn did not go on`);
+        e.clock.advance(HOLD_MS);
+        e.hq.quotaStops.sweep();
+      }
+      await until(() => told(e, 'quota-stop-rotem-%').length >= 3, `open ${open}: who depends on it heard`);
+      await quiet(e);
+      const alerts = told(e, 'quota-stop-rotem-%');
+      assert.deepEqual(alerts.map((m) => m.to_identity), ['ac-ceo', 'eli', 'yoav'], 'the opener, the lead, and the manager: there is a GO');
+      for (const a of alerts) {
+        assert.equal(a.urgency, 'urgent', 'a GO and a wake are at stake');
+        assert.match(a.body, /אחרי GO/);
+        assert.match(a.body, open ? /עוברת אליו/ : /אין חשבון פנוי/);
+      }
+      const w = e.hq.wakes.get(wake.id)!;
+      if (open) {
+        // The move to the open account stopped the run and carried what it had not handled into the resumed one: the wake
+        // goes into a turn there, so it is not put back (it would come twice).
+        await until(() => e.hq.shifts.current('rotem')?.account === 'hive-owner', 'moved');
+        await until(() => ['delivered', 'seen', 'handled'].includes(e.hq.mailbox.get(`wake-${wake.id}`)?.state ?? ''), 'the wake went into the moved run');
+        assert.equal(w.tries, 0, 'not put back');
+      } else {
+        // The wake was not taken: it goes again when the first account reopens, and the opener hears when.
+        assert.equal(w.tries, 1, 'put back');
+        assert.equal(w.fired_at, null, 'pending again');
+        assert.equal(w.at, reopen, 'when the first account reopens');
+        assert.equal(told(e, `wake-${wake.id}-quota-%`).map((m) => m.to_identity).join(), 'eli');
+      }
+      if (!open) {
+        assert.match(e.hq.store.db.prepare(`SELECT body FROM inbox WHERE ref = 'accounts-all-full' AND state = 'open'`).pluck().get() as string,
+          /נעצרו באמצע עבודה[\s\S]*רותם/, 'the owner\'s item names what stopped');
+        // Nothing goes on until an account opens: a sweep sends nothing.
+        e.hq.quotaStops.sweep();
+        e.hq.wakes.sweep();
+        assert.equal(e.hq.mailbox.get(`quota-stop-rotem-${e.hq.quotaStops.get('rotem')!.at}-resume`), undefined);
+        e.clock.advance(reopen - e.clock.now() + 1000);
+      }
+      const at = e.hq.quotaStops.get('rotem')!.at;
+      e.hq.quotaStops.sweep();
+      e.hq.wakes.sweep();
+      // It goes on, on the same session, on the open account, with the wake again.
+      await until(() => e.hq.shifts.current('rotem')?.account === 'hive-owner' && e.hq.shifts.current('rotem')?.state === 'live', `open ${open}: on hive-owner`);
+      if (!open) await until(() => sentTo(e, `wake-${wake.id}-1`) === 1, 'the wake again');
+      const last = e.launcher.launches.at(-1)!;
+      assert.equal(last.account, 'hive-owner');
+      assert.equal(last.resume, true, 'same session');
+      // Also when it moved by itself (open): the move does not say it stopped mid-work, or what to check before it goes on.
+      await until(() => !e.hq.quotaStops.get('rotem'), `open ${open}: the stop is over`);
+      const resume = e.hq.mailbox.get(`quota-stop-rotem-${at}-resume`);
+      assert.ok(resume, `open ${open}: one message that it stopped mid-work`);
+      assert.match(resume!.body, /לבדוק את המצב בפועל/, 'and what to check before it goes on');
+      if (!open) {
+        assert.match(resume!.body, new RegExp(`wake-${wake.id}`), 'the wake it did not handle is named');
+        assert.match(resume!.body, /lead-waiting/, 'and the word it did not answer');
+        assert.doesNotMatch(resume!.body, /lead-answered/, 'not the one it answered before the refusal');
+      }
+      assert.deepEqual(told(e, `quota-stop-rotem-${at}-back-%`).map((m) => m.to_identity), ['ac-ceo', 'eli', 'yoav'], 'who heard of the stop hears it goes on');
+    } finally { await e.cleanup(); }
+  }
+});
+
+test('the manager stopped on quota, or a message of the owner\'s went into a refused turn: the owner hears it at once (task 2603)', async () => {
+  const e = await env();
+  try {
+    e.hq.store.db.prepare(`UPDATE accounts SET blocked_until = ? WHERE name = 'hive-owner'`).run(e.clock.now() + 6 * 3600_000);
+    e.acct.setPinned('owner-account');
+    const y = await shift(e, 'yoav', 'local');
+    e.hq.mailbox.tell({ msg_id: 'his-word', to: 'yoav', priority: 'next', body: 'מה המצב עם השרת?' });
+    await until(() => ['delivered', 'seen', 'handled'].includes(e.hq.mailbox.get('his-word')?.state ?? ''), 'delivered');
+    reject(e, y, Math.floor(e.clock.now() / 1000) + 3 * 24 * 3600);
+    // A background subagent of an earlier turn finishes meanwhile: that is not this turn going on.
+    e.launcher.hosts.get(y.id)!.event({ kind: 'tool_result', toolUseId: 'tu-0', isError: false, preview: 'done' } as EngineEvent);
+    e.launcher.hosts.get(y.id)!.event({ kind: 'tool_use', toolUseId: 'tu-1', name: 'Read', input: {}, parentToolUseId: 'tu-0' } as EngineEvent);
+    refuse(e, y);
+    await until(() => told(e, 'quota-stop-yoav-%-owner').length === 1, 'the owner heard');
+    const [m] = told(e, 'quota-stop-yoav-%-owner');
+    assert.equal(m!.to_identity, 'owner');
+    assert.equal(m!.urgency, 'urgent');
+    assert.match(m!.body, /לא הגיע להודעה שלך/);
+    assert.match(m!.body, /ממשיך לבד ב-/, 'with when it goes on');
+    assert.deepEqual(told(e, 'quota-stop-yoav-%').map((x) => x.to_identity), ['owner'], 'nobody else: the manager has no manager, and his owner is not a mailbox');
+  } finally { await e.cleanup(); }
+});
+
+test('a turn works while its wake waits for an account (credit the owner added): the stop is over and the wake goes now', async () => {
+  const e = await env();
+  try {
+    const reopen = e.clock.now() + 18 * 3600_000;
+    e.hq.store.db.prepare(`UPDATE accounts SET blocked_until = ? WHERE name = 'hive-owner'`).run(reopen);
+    e.acct.setPinned('owner-account');
+    const s = await shift(e, 'rotem', 'local');
+    const wake = e.hq.wakes.set('rotem', e.clock.now(), 'לבדוק את הפריסה');
+    e.hq.wakes.sweep();
+    await until(() => !!e.hq.mailbox.get(`wake-${wake.id}`)?.delivered_at, 'the wake reached it');
+    reject(e, s, Math.floor(e.clock.now() / 1000) + 3 * 24 * 3600);
+    refuse(e, s);
+    await until(() => e.hq.wakes.get(wake.id)?.tries === 1, 'requeued');
+    assert.equal(e.hq.wakes.get(wake.id)!.at, reopen, 'it waits for the first account to reopen');
+    assert.equal(e.hq.store.db.prepare(`SELECT COUNT(*) FROM quota_stops`).pluck().get(), 1, 'one stop: the words after the frame open nothing more');
+    e.clock.advance(60_000);
+    // The owner added credit: the next turn works on the same account.
+    e.launcher.hosts.get(s.id)!.event({ kind: 'result', subtype: 'success', isError: false, text: 'בוצע', numTurns: 1, durationMs: 1000 } as EngineEvent);
+    await until(() => !e.hq.quotaStops.get('rotem'), 'the stop is over');
+    assert.equal(e.hq.wakes.get(wake.id)!.at, e.clock.now(), 'the wake goes now, not at the reopening');
+  } finally { await e.cleanup(); }
+});
+
+test('turns Claude rejected that go on on overage credit are nothing, also a long one: no stop, no alert, no wake again', async () => {
+  const e = await env();
+  try {
+    e.hq.store.db.prepare(`UPDATE accounts SET blocked_until = ? WHERE name = 'hive-owner'`).run(e.clock.now() + 18 * 3600_000);
+    e.acct.setPinned('owner-account');
+    const s = await shift(e, 'rotem', 'local');
+    const now = e.clock.now();
+    const task = Number(e.hq.store.db.prepare(`INSERT INTO tasks (title, project, state, identity, labels, created_at, updated_at, started_at)
+      VALUES ('שינוי בפרוד', 'agent-company', 'running', 'rotem', '["opened-by:eli"]', ?, ?, ?)`).run(now, now, now).lastInsertRowid);
+    e.hq.store.db.prepare('UPDATE shifts SET task_id = ? WHERE id = ?').run(task, s.id);
+    for (const reason of ['לבדוק את הפריסה', 'לשחרר את 0.3.363']) {
+      const w = e.hq.wakes.set('rotem', e.clock.now(), reason);
+      e.hq.wakes.sweep();
+      await until(() => !!e.hq.mailbox.get(`wake-${w.id}`)?.delivered_at, `${reason}: reached it`);
+      // Rejected twice in the turn, and the turn goes on and ends well.
+      reject(e, s, Math.floor(e.clock.now() / 1000) + 3 * 24 * 3600);
+      reject(e, s, Math.floor(e.clock.now() / 1000) + 3 * 24 * 3600);
+      e.launcher.hosts.get(s.id)!.event({ kind: 'result', subtype: 'success', isError: false, text: 'בוצע', numTurns: 1, durationMs: 1000 } as EngineEvent);
+      await quiet(e);
+      assert.equal(e.hq.wakes.get(w.id)!.tries, 0, `${reason}: taken, not put back`);
+      e.clock.advance(HOLD_MS + 60_000);
+      e.hq.quotaStops.sweep();
+    }
+    // A long turn on credit (a build, a rollout): it runs a tool after the rejection, and its result is far off.
+    reject(e, s, Math.floor(e.clock.now() / 1000) + 3 * 24 * 3600);
+    e.launcher.hosts.get(s.id)!.event({ kind: 'tool_use', toolUseId: 'tu-1', name: 'Bash', input: { command: 'npm run build' } } as EngineEvent);
+    await quiet(e);
+    e.clock.advance(HOLD_MS * 5);
+    e.hq.quotaStops.sweep();
+    await quiet(e);
+    assert.equal(e.hq.quotaStops.get('rotem'), undefined, 'no stop');
+    assert.deepEqual(told(e, 'quota-stop-%'), [], 'nobody alerted');
+    assert.deepEqual(told(e, 'wake-%-quota-%'), [], 'nobody told a wake was not taken');
   } finally { await e.cleanup(); }
 });
 

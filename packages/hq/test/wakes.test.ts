@@ -139,6 +139,35 @@ test('a wake that a turn took closes without escalation; a wake on a task that c
   } finally { await env.cleanup(); }
 });
 
+test('a wake whose turn Claude refused for quota was not taken: it goes again under a new id, and the opener hears when (task 3396)', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, clock } = env;
+    const { who } = await onTask(env);
+    op(env, who, { state: 'working', wake_at: iso(clock.now() + 10 * MIN), wake_reason: 'לשחרר את 0.3.363' });
+    clock.advance(11 * MIN);
+    await hq.scheduler.sweep();
+    const [w] = wakeMsgs(env, who);
+    const id = Number(w!.id.slice('wake-'.length));
+    // The turn "took" it (an echo, so seen) and the sweep closed it, before the refusal came in.
+    hq.store.db.prepare(`UPDATE messages SET state = 'seen' WHERE id = ?`).run(w!.id);
+    await hq.scheduler.sweep();
+    assert.equal(hq.wakes.get(id)!.outcome, 'taken');
+    const reopen = clock.now() + 8 * 60 * MIN;
+    hq.wakes.requeue(w!.id, reopen, '"You\'ve hit your weekly limit"');
+    const again = hq.wakes.get(id)!;
+    assert.deepEqual([again.fired_at, again.closed_at, again.outcome, again.at, again.tries], [null, null, null, reopen, 1]);
+    const heard = hq.mailbox.get(`wake-${id}-quota-1`);
+    assert.equal(heard?.to_identity, 'ac-ceo', 'whoever opened the task');
+    assert.match(heard!.body, new RegExp(`נשלחת שוב ב-${hhmm(reopen, hq.timeZone())}`));
+    assert.equal(hq.wakes.requeue(w!.id, reopen, 'x'), null, 'its old message no longer names it');
+    clock.advance(8 * 60 * MIN);
+    await hq.scheduler.sweep();
+    assert.ok(hq.mailbox.get(`wake-${id}-1`), 'sent again under a new id');
+    assert.match(hq.mailbox.get(`wake-${id}-1`)!.body, /לשחרר את 0.3.363/);
+  } finally { await env.cleanup(); }
+});
+
 test('a bad wake_at is answered in the mailbox; wake_cancel drops the worker\'s wakes; the hook\'s spool turns into a wake once', async () => {
   const env = await makeEnv();
   try {
@@ -218,6 +247,7 @@ test('v50 backfill: a task resting at deploy gets its rest wake, an open estimat
     db.exec('ALTER TABLE inbox DROP COLUMN tasks'); // v51
     for (const c of ['asked_ms', 'max_ms', 'renewed_at']) db.exec(`ALTER TABLE leases DROP COLUMN ${c}`); // v55
     db.exec('ALTER TABLE probe_results DROP COLUMN dns_ms'); // v57
+    db.exec('DROP TABLE quota_stops; ALTER TABLE wakes DROP COLUMN tries'); // v58
     db.pragma('user_version = 49');
     (hq.store as unknown as { migrate(): void }).migrate();
     const rows = db.prepare('SELECT source, ref, at FROM wakes ORDER BY source').all() as { source: string; ref: string; at: number }[];

@@ -19,6 +19,7 @@ import { LIVE_EVERY_MS, LiveWatch, type LiveGit, type LiveRun } from './live.ts'
 import { recordedTaskPrs } from './task-prs.ts';
 import { Estimates } from './estimates.ts';
 import { Wakes } from './wakes.ts';
+import { QuotaStops } from './quota-stops.ts';
 import { Access, type JobRunner } from './access.ts';
 import { Leases } from './leases.ts';
 import { ShiftManager, TemplateLauncher, type Launcher, type ConnectionFactory } from './shifts.ts';
@@ -129,6 +130,7 @@ export class Hq {
   readonly live: LiveWatch;
   readonly estimates: Estimates;
   readonly wakes: Wakes;
+  readonly quotaStops: QuotaStops;
   readonly access: Access;
   readonly leases: Leases;
   readonly shifts: ShiftManager;
@@ -322,7 +324,14 @@ export class Hq {
     this.shifts.on('wakeHook', (row, payload) => { this.wakes.fromHook(row.identity, payload); });
     // First in every sweep, apart from the rest of it: a step that throws there does not hold back a worker's wake.
     // A worker's wake is its commitment, not an automation of hq's: it is sent with the scheduler off too, and at night.
-    this.scheduler.onWakes = () => { this.wakes.sweep({ hq: this.store.toggle('scheduler') }); };
+    // A shift Claude refused for quota mid-work (task 3396): who depends on it hears, its wakes go again, and it goes on
+    // once an account is open. Before the wakes: what it did not handle reaches it in the same minute as a wake that goes again.
+    this.quotaStops = new QuotaStops({ store: this.store, accounts: this.accounts, shifts: this.shifts, mailbox: this.mailbox, wakes: this.wakes,
+      managerId: this.cfg.managerId, tz: () => this.timeZone() });
+    this.scheduler.onWakes = () => {
+      try { this.quotaStops.sweep(); } catch (e) { this.store.emit('quota.sweep_failed', null, { error: (e as Error).message }); }
+      this.wakes.sweep({ hq: this.store.toggle('scheduler') });
+    };
     this.scheduler.onSweep = () => {
       if (!this.store.toggle('scheduler')) return;
       this.estimates.remind((to, msg_id, body) => { this.mailbox.tell({ msg_id, from: 'hq', to, kind: 'system', priority: 'next', body }); }, this.timeZone(),

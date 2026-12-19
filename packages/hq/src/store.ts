@@ -807,6 +807,24 @@ const MIGRATIONS: string[] = [
   `CREATE INDEX IF NOT EXISTS ops_open_team ON ops(json_extract(ack, '$.result.task'), id) WHERE op = 'open_team';`,
   // Task 3002: how much of an http probe's latency was hq's own DNS lookup (probes.ts runHttpProbe; 0 from its cache, null for other kinds).
   `ALTER TABLE probe_results ADD COLUMN dns_ms INTEGER;`,
+  // Task 3396: a shift Claude refused for quota mid-work (quota-stops.ts). On 18/12 asaf's turn was refused a second after a
+  // change in production with a GO, every account was full, and nothing said so: the turn "ended", its messages and the
+  // wakes that came after counted as taken, and no one woke it when an account opened. One row per identity while it stands:
+  // the messages that went into refused turns (msgs, JSON [{id, from, body}]), who heard (told), and what was at stake.
+  // A wake whose message went into such a turn fires again (wakes.tries names its new message: wake-<id>-<tries>).
+  `CREATE TABLE IF NOT EXISTS quota_stops (
+     identity TEXT PRIMARY KEY,
+     shift_id TEXT NOT NULL,
+     account TEXT,
+     task INTEGER,
+     at INTEGER NOT NULL,                    -- the first refused turn
+     last_at INTEGER NOT NULL,               -- the latest one
+     text TEXT NOT NULL,                     -- the window that ran out, in words (rate_limit's rateLimitType)
+     msgs TEXT NOT NULL DEFAULT '[]',
+     stakes TEXT NOT NULL DEFAULT '',
+     told TEXT NOT NULL DEFAULT '[]'
+   );
+   ALTER TABLE wakes ADD COLUMN tries INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */
