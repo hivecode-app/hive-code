@@ -32,15 +32,18 @@ function out(o: { ts: number; api?: string; nodes?: { name: string; v: string; i
   s.push(`@@ pods\n${(o.pods ?? []).join('\n')}`);
   if (o.apiTotal != null) s.push(`@@ apiserver\n${o.apiTotal}`);
   for (const n of o.nodes ?? []) s.push(`@@ node ${n.name}\nrequests ${n.req ?? ''}\n${n.cpu ? `cpu  ${n.cpu.join(' ')}\n` : ''}${n.bench != null ? `bench 1000.00 ${(1000 + n.bench).toFixed(2)}` : ''}`);
-  // A case writes a statement as `stmt\t<id>\t<calls>\t<total>\t<query>` in its database; the collector prints it once for the
-  // cluster, before the databases and without its text. The text is what RootWatch reads for a jump (TEXTS, filled by snap).
+  // A case writes a statement as `stmt\t<id>\t<calls>\t<total>\t<query>` in its database, or `stmtr\t<id>\t<calls>\t<total>\t<rows>\t<query>`
+  // with its rows (a `stmt` is as from a collector before it read them); the collector prints it once for the cluster, before the
+  // databases and without its text. The text is what RootWatch reads for a jump (TEXTS, filled by snap).
+  const isStmt = (x: string) => x.startsWith('stmt\t') || x.startsWith('stmtr\t');
   for (const [c, dbs] of Object.entries(o.pg ?? {})) {
-    const stmts = Object.entries(dbs).flatMap(([db, l]) => l.filter((x) => x.startsWith('stmt\t')).map((x) => {
-      const [, id, calls, total, ...q] = x.split('\t');
-      TEXTS.set(`${c}/${db}/${id}`, q.join('\t'));
-      return `stmt\t${db}\t${id}\t${calls}\t${total}`;
+    const stmts = Object.entries(dbs).flatMap(([db, l]) => l.filter(isStmt).map((x) => {
+      const [kind, id, calls, total, ...rest] = x.split('\t');
+      const rows = kind === 'stmtr' ? `\t${rest.shift()}` : '';
+      TEXTS.set(`${c}/${db}/${id}`, rest.join('\t'));
+      return `stmt\t${db}\t${id}\t${calls}\t${total}${rows}`;
     }));
-    s.push(`@@ pg ${c}\n${[...stmts, stmts.length ? 'stmtdone' : 'nopss', ...Object.entries(dbs).map(([db, l]) => `@@@ ${db}\n${l.filter((x) => !x.startsWith('stmt\t')).join('\n')}`)].join('\n')}`);
+    s.push(`@@ pg ${c}\n${[...stmts, stmts.length ? 'stmtdone' : 'nopss', ...Object.entries(dbs).map(([db, l]) => `@@@ ${db}\n${l.filter((x) => !isStmt(x)).join('\n')}`)].join('\n')}`);
   }
   return `\n${s.join('\n')}\n`;
 }
@@ -398,6 +401,44 @@ test('pg: a query that is slow every day (a report) is not a root; pg_stat_state
   // 11/12: 13 calls of a rare statement, some reading cold pages, are not a mean to wake anyone on (PG_STMT_MIN_CALLS 30).
   assert.equal(evaluate(st(T('15:35:00'), 1000, 4000), st(T('15:40:00'), 1013, 4000 + 13 * 900), base).findings.length, 0);
   assert.equal(evaluate(st(T('15:35:00'), 1000, 4000), st(T('15:40:00'), 1030, 4000 + 30 * 900), base).findings[0]!.signal, 'pg-stmt');
+});
+
+test('19/12: pg-stmt by the time a row: dellog serving more rows a call is not a jump, the same rows 10× slower a row is (task 3404)', () => {
+  // tinode's dellog, 23:20–23:30Z: sync pages to phones catching up after a quiet day. 237 calls at 217ms against 20.4ms the day
+  // before, at the same ~0.25ms a row (task 3402): ~868 rows a call this round, ~82 a call on a normal day.
+  const DELLOG = 'SELECT topic, deletedfor, delid, low, hi FROM dellog WHERE topic = $1 AND delid > $2 ORDER BY delid LIMIT $3';
+  const st = (ts: number, calls: number, total: number, rows: number) => snap(out({ ts, pg: { 'lumo-prod/lumo-db': { tinode: [
+    `stmtr\t-332459158390232745\t${calls}\t${total}\t${rows}\t${DELLOG}`] } } }));
+  const day: History = { stats: (k) => k.startsWith('stmt-row:') ? { median: 0.25, n: 288 } : { median: 20.4, n: 288 }, sum: () => 0 };
+  const from = st(T('23:20:00'), 50_000, 1_000_000, 4_000_000);
+  const rows = Math.round(237 * 217 / 0.25);
+  const sync = evaluate(from, st(T('23:30:00'), 50_237, 1_000_000 + 237 * 217, 4_000_000 + rows), day);
+  assert.equal(sync.findings.length, 0, '217ms a call, 0.25ms a row: more rows, not slower');
+  assert.ok(sync.samples.some((x) => x.key === 'stmt-row:lumo-prod/lumo-db/tinode/-332459158390232745' && Math.abs(x.value - 0.25) < 0.001));
+  assert.ok(sync.samples.some((x) => x.key === 'stmt:lumo-prod/lumo-db/tinode/-332459158390232745' && Math.round(x.value) === 217));
+  // The same rows, 10× slower a row: a slower plan. Both measures are in the message.
+  const slow = evaluate(from, st(T('23:30:00'), 50_237, 1_000_000 + rows * 2.5, 4_000_000 + rows), day);
+  assert.equal(slow.findings[0]!.signal, 'pg-stmt');
+  assert.match(slow.findings[0]!.text, /קפץ ל-2170ms מול 20\.4ms ביום האחרון \(237 קריאות בסבב\)/);
+  assert.match(slow.findings[0]!.text, new RegExp(`לשורה: 2\\.5ms מול 0\\.25ms ביום האחרון \\(${rows} שורות בסבב, 868 לקריאה\\)`));
+  assert.match(slow.findings[0]!.text, /Δtotal_exec_time\/Δcalls ו-Δtotal_exec_time\/Δrows ב-pg_stat_statements/);
+  // A normal day's rows a call, 10× slower a row: 204ms a call, over the floor of 200, and a jump both ways.
+  assert.equal(evaluate(from, st(T('23:30:00'), 50_237, 1_000_000 + 237 * 204, 4_000_000 + 237 * 81.6), day).findings[0]!.signal, 'pg-stmt');
+  // Fewer rows at the same time a call: a row costs more, a call does not; not a jump.
+  assert.equal(evaluate(from, st(T('23:30:00'), 50_237, 1_000_000 + 237 * 20, 4_000_000 + 237), day).findings.length, 0);
+  // No rows this round (a DELETE that matched nothing, a lock): judged a call alone, as before.
+  const none = evaluate(from, st(T('23:30:00'), 50_237, 1_000_000 + 237 * 217, 4_000_000), day);
+  assert.equal(none.findings[0]!.signal, 'pg-stmt');
+  assert.match(none.findings[0]!.text, /בלי שורות בסבב \(או שלא נקראו\): נמדד לפי קריאה בלבד/);
+  assert.ok(!none.samples.some((x) => x.key.startsWith('stmt-row:')));
+  // No day of `stmt-row:` yet (right after the deploy, or a DELETE that rarely matches rows): judged a call alone, as before.
+  const fresh: History = { stats: (k) => k.startsWith('stmt-row:') ? { median: 0, n: 2 } : { median: 20.4, n: 288 }, sum: () => 0 };
+  const thin = evaluate(from, st(T('23:30:00'), 50_237, 1_000_000 + rows * 2.5, 4_000_000 + rows), fresh);
+  assert.equal(thin.findings[0]!.signal, 'pg-stmt');
+  assert.match(thin.findings[0]!.text, /לשורה: 2\.5ms מול אין עדיין בסיס יומי לשורה/);
+  // The collector's line carries the rows; without them (an older collector) a round is judged a call alone.
+  const parsed = parseSnapshot('\n@@ nodes\nn1\tv1\t10.0.0.1\n@@ pg lumo-prod/lumo-db\nstmt\ttinode\t-1\t10\t40\t900\nstmt\ttinode\t-2\t10\t40\nstmtdone\n@@@ tinode\n', 0)!;
+  assert.deepEqual(parsed.pg[0]!.stmts!.map((x) => x.rows), [900, null]);
 });
 
 // ---------- (3) wabridge killed on memory in a loop ----------

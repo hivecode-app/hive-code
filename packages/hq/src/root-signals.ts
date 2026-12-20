@@ -88,7 +88,7 @@ ${PG_USER}
 PGOPTIONS='${PG_OPTIONS}' psql -XAtq -v ON_ERROR_STOP=1 -F "$(printf '\t')" -U "$U" -d postgres 2>/dev/null <<'SQL'
 select exists(select 1 from pg_extension where extname = 'pg_stat_statements') as has_pss \gset
 \if :has_pss
-select 'stmt', d.datname, s.queryid, s.calls, round(s.total_exec_time)::bigint from (select dbid, queryid, calls, total_exec_time,
+select 'stmt', d.datname, s.queryid, s.calls, round(s.total_exec_time)::bigint, s.rows from (select dbid, queryid, calls, total_exec_time, rows,
     row_number() over (partition by dbid order by total_exec_time desc) n from pg_stat_statements(false) where calls > 0) s
   join pg_database d on d.oid = s.dbid where s.n <= 100 order by d.datname, s.n;
 select 'stmtdone';
@@ -159,7 +159,8 @@ $K -n ${ns} exec "$P" -c postgres --request-timeout=60s -- bash -c "$PG"
 export interface NodeSample { name: string; kubelet: string; ip: string; ready?: boolean | null; controlPlane?: boolean; requests: number | null; cpu: number[] | null; benchS: number | null }
 export interface ContainerRow { ns: string; pod: string; node: string; owner: string; startedAt: number | null; container: string; restarts: number; waiting: string; lastReason: string; lastFinishedAt: number | null; memLimit: string }
 export interface PgDb { cluster: string; db: string; active: { hash: string; secs: number; query: string }[]; maint: { table: string; analyzeAt: number; vacuumAt: number }[]; /** `query`: '' until read (RootWatch reads it only for a statement that jumped). */
-  stmts: { id: string; calls: number; totalMs: number; query: string }[] | null; queues: { name: string; depth: number; ageS: number }[] }
+  /** `rows`: pg_stat_statements' rows, returned or affected; null from a collector before it read them. */
+  stmts: { id: string; calls: number; totalMs: number; rows: number | null; query: string }[] | null; queues: { name: string; depth: number; ageS: number }[] }
 /** `unknown`: keys of findings this snapshot could not see (a command that failed), or prefixes when they end in `/`. They are neither seen nor missing:
  *  a round in which `kubectl exec` to the primary timed out must not close the slow query that made it time out. */
 export interface Snapshot { ts: number; apiserver: string | null; nodes: NodeSample[]; containers: ContainerRow[]; apiTotal: number | null; pg: PgDb[]; unknown: string[] }
@@ -208,7 +209,7 @@ export function parseSnapshot(text: string, fallbackTs: number): Snapshot | null
     const c = name.slice(3);
     if (!body.includes('@@@ ')) { unknown.push(`pg-slow/${c}/`, `pg-stmt/${c}/`, `queue/${c}/`, `queue-depth/${c}/`); continue; }
     const dbs = body.split(/^@@@ (.+)$/m);
-    // pg_stat_statements, read once for the cluster before the databases: `stmt\t<db>\t<queryid>\t<calls>\t<total ms>`, no text.
+    // pg_stat_statements, read once for the cluster before the databases: `stmt\t<db>\t<queryid>\t<calls>\t<total ms>\t<rows>`, no text.
     // `stmtdone` after the rows, `nopss` without the extension; neither: the read failed, and pg-stmt is unknown in the whole cluster.
     const stmts = new Map<string, NonNullable<PgDb['stmts']>>();
     const head = (dbs[0] ?? '').split('\n');
@@ -217,7 +218,7 @@ export function parseSnapshot(text: string, fallbackTs: number): Snapshot | null
       const f = l.split('\t');
       if (f[0] !== 'stmt' || f.length < 5) continue;
       if (!stmts.has(f[1]!)) stmts.set(f[1]!, []);
-      stmts.get(f[1]!)!.push({ id: f[2]!, calls: Number(f[3]) || 0, totalMs: Number(f[4]) || 0, query: '' });
+      stmts.get(f[1]!)!.push({ id: f[2]!, calls: Number(f[3]) || 0, totalMs: Number(f[4]) || 0, rows: num(f[5]), query: '' });
     }
     for (let i = 1; i < dbs.length; i += 2) {
       const d: PgDb = { cluster: name.slice(3), db: dbs[i]!.trim(), active: [], maint: [], stmts: stmts.get(dbs[i]!.trim()) ?? null, queues: [] };
@@ -279,7 +280,8 @@ export const PG_SLOW_S = 10;
 export const PG_CHRONIC_ROUNDS = 6;
 /** An analyze/vacuum on a table the query reads, this long before it, is named as the likely trigger. */
 export const PG_MAINT_WINDOW_MS = 30 * 60_000;
-/** pg_stat_statements: a statement's mean over a round above this × its 24h median, and at least PG_STMT_MIN_MS, over PG_STMT_MIN_CALLS calls. */
+/** pg_stat_statements: a statement's mean over a round above this × its 24h median, and at least PG_STMT_MIN_MS a call, over
+ *  PG_STMT_MIN_CALLS calls. A round that returned rows is judged by its time a row too (stmtRound). */
 export const PG_STMT_FACTOR = 5;
 export const PG_STMT_MIN_MS = 200;
 /** 30, not 5 (task 3108): on 11/12 13 calls of a rare statement, some reading cold pages from disk, jumped its mean. A round's
@@ -332,6 +334,8 @@ const minor = (v: string | null): number | null => { const m = /^v?1\.(\d+)/.exe
 const median = (xs: number[]): number => { if (!xs.length) return 0; const s = [...xs].sort((a, b) => a - b); const m = s.length >> 1; return s.length % 2 ? s[m]! : (s[m - 1]! + s[m]!) / 2; };
 const hhmm = (ts: number): string => new Date(ts).toISOString().slice(11, 19);
 const round1 = (n: number): number => Math.round(n * 10) / 10;
+/** A time that may be under a millisecond (a row's): two significant digits under 10ms, whole above. */
+const ms = (n: number): number => n >= 10 ? Math.round(n) : Number(n.toPrecision(2));
 /** The workload a pod belongs to, stable when the pod is recreated: `wabridge-dc5bfb87c-wgpgm` → `wabridge`. Kubernetes' random
  *  suffixes have no vowels (`node-exporter-qxjps` → `node-exporter`, not `node`). */
 export const workload = (pod: string): string => pod.replace(/-[bcdfghjklmnpqrstvwxz2-9]{6,10}-[bcdfghjklmnpqrstvwxz2-9]{5}$/, '').replace(/-[bcdfghjklmnpqrstvwxz2-9]{5}$/, '');
@@ -350,18 +354,31 @@ const QUERY_CUT = 200;
 const ignored = (ignore: string[], ns: string, pod: string): boolean => ignore.some((i) => i === ns || i === `${ns}/${workload(pod)}`);
 
 /** pg_stat_statements in one database this round: the mean of every statement called PG_STMT_MIN_CALLS times since the round
- *  before, and whether it `jumped` (PG_STMT_FACTOR × its 24h median, at least PG_STMT_MIN_MS). evaluate() reports the jumps;
- *  RootWatch reads the text of just those before it does. */
-export function stmtRound(p: PgDb | undefined, d: PgDb, h: History, now: number): { s: NonNullable<PgDb['stmts']>[number]; mean: number; calls: number; b: { median: number; n: number }; jumped: boolean }[] {
+ *  before, and whether it `jumped`. evaluate() reports the jumps; RootWatch reads the text of just those before it does.
+ *  A call's time follows the rows it returns: on 19/12 tinode's dellog served sync pages to phones catching up after a quiet day,
+ *  217ms a call against 20.4ms, at the same ~0.25ms a row (task 3402). So a round that returned rows jumps only when its time a
+ *  row (Δtotal_exec_time/Δrows) jumped too, against the 24h median of that (`stmt-row:`), as well as its time a call (`stmt:`).
+ *  A slower plan is slower a row; more rows is not. A round with no rows is judged a call alone; so is a round with no `rows` from
+ *  the collector (one before it read them), and one whose statement has no day of time a row yet (right after the deploy, or a
+ *  DELETE that rarely matches): judged as before, not blind. Fewer rows at the same time a call jumps a row but not a call, and is not a jump. */
+export function stmtRound(p: PgDb | undefined, d: PgDb, h: History, now: number): {
+  s: NonNullable<PgDb['stmts']>[number]; mean: number; calls: number; b: { median: number; n: number };
+  /** null: no rows this round (or not read), judged by the call alone. */
+  row: { mean: number; rows: number; b: { median: number; n: number } } | null; jumped: boolean }[] {
   if (!d.stmts || !p?.stmts) return [];
   const at = `${d.cluster}/${d.db}`;
   const old = new Map(p.stmts.map((s) => [s.id, s]));
   return d.stmts.flatMap((s) => {
     const o = old.get(s.id);
     if (!o || s.calls - o.calls < PG_STMT_MIN_CALLS || s.totalMs < o.totalMs) return [];
-    const mean = (s.totalMs - o.totalMs) / (s.calls - o.calls);
+    const calls = s.calls - o.calls;
+    const mean = (s.totalMs - o.totalMs) / calls;
     const b = h.stats(`stmt:${at}/${s.id}`, now - DAY, now);
-    return [{ s, mean, calls: s.calls - o.calls, b, jumped: b.n >= BASELINE_MIN / 2 && mean >= PG_STMT_MIN_MS && mean > PG_STMT_FACTOR * b.median }];
+    const rows = s.rows != null && o.rows != null && s.rows > o.rows ? s.rows - o.rows : 0;
+    const row = rows ? { mean: (s.totalMs - o.totalMs) / rows, rows, b: h.stats(`stmt-row:${at}/${s.id}`, now - DAY, now) } : null;
+    const jumped = b.n >= BASELINE_MIN / 2 && mean >= PG_STMT_MIN_MS && mean > PG_STMT_FACTOR * b.median
+      && (!row || row.b.n < BASELINE_MIN / 2 || row.mean > PG_STMT_FACTOR * row.b.median);
+    return [{ s, mean, calls, b, row, jumped }];
   });
 }
 
@@ -497,8 +514,9 @@ export function evaluate(prev: Snapshot | null, cur: Snapshot, h: History, ignor
     }
     for (const j of stmtRound(prevDb.get(at), d, h, now)) {
       samples.push({ key: `stmt:${at}/${j.s.id}`, value: j.mean });
+      if (j.row) samples.push({ key: `stmt-row:${at}/${j.s.id}`, value: j.row.mean });
       if (!j.jumped) continue;
-      const { s, mean, b, calls } = j;
+      const { s, mean, b, calls, row } = j;
       // The text was not read (the second read failed): the finding stands, by its id, with no table to look up.
       const q = s.query || `(הטקסט לא נקרא, queryid ${s.id})`;
       const m = s.query ? before(queryTables(s.query)) : [];
@@ -506,7 +524,8 @@ export function evaluate(prev: Snapshot | null, cur: Snapshot, h: History, ignor
       findings.push({ key: `pg-stmt/${at}/${s.id}`, signal: 'pg-stmt', subject: at, ...(off ? { side: true } : {}), ...(s.query ? {} : { textless: true }),
         // The queryid and the round's window: two versions of a statement can share their first 160 characters (11/12, tinode's messages).
         text: [`הזמן הממוצע של שאילתה ב-${at} קפץ ל-${Math.round(mean)}ms מול ${round1(b.median)}ms ביום האחרון (${calls} קריאות בסבב): ${q.slice(0, 160)}`,
-          `queryid ${s.id}. נמדד ממוצע הסבב, Δtotal_exec_time/Δcalls ב-pg_stat_statements על ה-primary, מ-${new Date(prev!.ts).toISOString().slice(0, 10)} ${hhmm(prev!.ts)} עד ${hhmm(now)} UTC.`,
+          row ? `לשורה: ${ms(row.mean)}ms מול ${row.b.n >= BASELINE_MIN / 2 ? `${ms(row.b.median)}ms ביום האחרון` : 'אין עדיין בסיס יומי לשורה'} (${row.rows} שורות בסבב, ${round1(row.rows / calls)} לקריאה).` : 'בלי שורות בסבב (או שלא נקראו): נמדד לפי קריאה בלבד.',
+          `queryid ${s.id}. נמדד ממוצע הסבב, Δtotal_exec_time/Δcalls${row ? ' ו-Δtotal_exec_time/Δrows' : ''} ב-pg_stat_statements על ה-primary, מ-${new Date(prev!.ts).toISOString().slice(0, 10)} ${hhmm(prev!.ts)} עד ${hhmm(now)} UTC.`,
           m.length ? `ממש לפני: ${m.join('; ')}. כנראה התוכנית של השאילתה התחלפה.` : s.query ? 'לא היה analyze או vacuum על הטבלאות שלה בחצי השעה שלפני.' : 'בלי הטקסט אין טבלאות לבדוק בהן analyze או vacuum.', ...(off ? [off] : [])].join('\n') });
     }
     for (const q of d.queues) {
