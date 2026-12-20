@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { makeEnv, until } from './helpers.ts';
 import { parseCharterProbes } from '../src/probes.ts';
-import { parseSnapshot, evaluate, workload, queryTables, isSshTarget, CLUSTER_SCRIPT, type History, type Snapshot } from '../src/root-signals.ts';
+import { parseSnapshot, evaluate, workload, queryTables, isSshTarget, clusterScript, CLUSTER_SCRIPT, type History, type Snapshot } from '../src/root-signals.ts';
 
 // The three roots of 26/10/2026 that no alert caught (m-1793030059228-29), replayed from what was measured that day:
 // (1) six kubelets 1.34 against apiserver 1.33 on the shared cluster: task-697's per-node PATCH/min and the apiserver's
@@ -948,4 +948,182 @@ test('charter: `side_tables` on a cluster probe needs a table name and a written
   assert.equal(parseCharterProbes('lumo', md('{}'))[0]!.cluster!.side, undefined);  const am = (v: string) => parseCharterProbes('lumo', `# lumo\n\n\`\`\`yaml\nprobes:\n  - {id: am, alertmanager: root@203.0.113.15, namespaces: [lumo], service_alerts: ${v}}\n\`\`\`\n`)[0]!;
   assert.deepEqual(am('[MessageNotDelivered]').alertmanager!.serviceAlerts, ['MessageNotDelivered']);
   for (const bad of ['MessageNotDelivered', '[" "]', '[{a: 1}]']) assert.equal(am(bad).kind, 'unsupported', bad);
+});
+
+// ---------- watch: a namespace read pod by pod (the bots' Mongo, task 3430) ----------
+
+// mongo-main on vmi1000003 (new-lumo-bot infra/cluster-a services/mongo-main.statefulset.yaml): mongod and the guard, data on a hostPath.
+const MONGO = (o: { phase?: string; ready?: string; restarts?: number; reason?: string; at?: string; waiting?: string } = {}) =>
+  `mongo-main\tmongo-main-0\tvmi1000003\tStatefulSet\t2026-12-21T09:00:00Z\t${o.phase ?? 'Running'}\tmongod,${o.restarts ?? 0},${o.waiting ?? ''},${o.reason ?? ''},${o.at ? `2026-12-21T${o.at}Z` : ''},${o.ready ?? 'true'};guard,0,,,,true;\tmongod=12Gi;guard=64Mi;`;
+const DF = (pct: number) => `Filesystem     1024-blocks      Used Available Capacity Mounted on
+overlay          405200000  47290000 357910000      12% /
+tmpfs                65536         0     65536       0% /dev
+/dev/sda3        405200000 ${Math.round(4052000 * pct)} ${Math.round(4052000 * (100 - pct))}      ${pct}% /data/db
+tmpfs              1048576         4   1048572       1% /key
+/dev/sda3        405200000 ${Math.round(4052000 * pct)} ${Math.round(4052000 * (100 - pct))}      ${pct}% /etc/hosts
+shm                  65536         0     65536       0% /dev/shm`;
+const WATCH = { 'mongo-main': { why: 'ה-Mongo של כל הבוטים', diskPercent: 80 } };
+const watched = (ts: number, pods: string[], df: string | null = DF(12)) =>
+  snap(`${out({ ts, pods })}${df == null ? '' : `@@ df mongo-main/mongo-main-0\n${df}\n`}`);
+
+test('watch: a pod not Ready, none at all, a restart and a disk over its threshold, in the watched namespace only', () => {
+  const none: History = { stats: () => ({ median: 0, n: 0 }), sum: (k) => k === 'watch-pods:mongo-main' ? 1 : 0 };
+  const keys = (s: Snapshot, w: Record<string, { why: string; diskPercent: number }> = WATCH) => evaluate(null, s, none, [], new Set(), {}, {}, w).findings.map((f) => f.key);
+  const ts = Date.parse('2026-12-21T10:00:00Z');
+  assert.deepEqual(keys(watched(ts, [MONGO()])), [], 'Ready, no restart, the disk at 12%');
+  const d = watched(ts, [MONGO()]).disks!;
+  assert.deepEqual(d.map((x) => ({ fs: x.fs, mounts: x.mounts, percent: x.percent })), [{ fs: '/dev/sda3', mounts: ['/data/db'], percent: 12 }], 'the data disk; not tmpfs, the overlay or the files in /etc');
+  const unready = evaluate(null, watched(ts, [MONGO({ ready: 'false' })]), none, [], new Set(), {}, {}, WATCH).findings;
+  assert.deepEqual(unready.map((f) => [f.key, f.signal]), [['unready/mongo-main/mongo-main-0', 'pod-unready']]);
+  assert.match(unready[0]!.text, /mongo-main\/mongo-main-0 \(על vmi1000003\) לא Ready: Running, 1 מתוך 2 קונטיינרים מוכנים, לא מוכנים: mongod\. במעקב לפי האמנה \(ה-Mongo של כל הבוטים\)/);
+  // Pending, before any container status: its spec's two containers, none ready.
+  const pending = 'mongo-main\tmongo-main-0\t\tStatefulSet\t\tPending\t\tmongod=12Gi;guard=64Mi;';
+  assert.match(evaluate(null, watched(ts, [pending], null), none, [], new Set(), {}, {}, WATCH).findings[0]!.text, /\(על שום נוד\) לא Ready: Pending, 0 מתוך 2/);
+  assert.deepEqual(keys(watched(ts, [TINODE], null)), ['unready/mongo-main'], 'the StatefulSet gone: no pod at all (a pod elsewhere: the list was read)');
+  // One restart on OOMKilled 20 minutes ago: told (one is not an oom-loop); 40 minutes ago it is over.
+  const oom = evaluate(null, watched(ts, [MONGO({ restarts: 1, reason: 'OOMKilled', at: '09:40:00' })]), none, [], new Set(), {}, {}, WATCH).findings;
+  assert.deepEqual(oom.map((f) => f.key), ['restart/mongo-main/mongo-main-0/mongod/1']);
+  assert.match(oom[0]!.text, /עלה מחדש ב-09:40:00 UTC: הסיבה OOMKilled, המגבלה 12Gi, 1 restarts/);
+  assert.deepEqual(keys(watched(ts, [MONGO({ restarts: 1, reason: 'Error', at: '09:20:00' })])), []);
+  const full = evaluate(null, watched(ts, [MONGO()], DF(85)), none, [], new Set(), {}, {}, WATCH).findings;
+  assert.deepEqual(full.map((f) => [f.key, f.signal]), [['disk/mongo-main/mongo-main-0//data/db', 'disk-full']]);
+  assert.match(full[0]!.text, /הדיסק של mongo-main\/mongo-main-0 ב-\/data\/db \(\/dev\/sda3, על vmi1000003\) מלא ב-85% \(הסף 80%\), נשארו 58GB/);
+  assert.deepEqual(keys(watched(ts, [MONGO()], DF(85)), { 'mongo-main': { why: 'x', diskPercent: 90 } }), [], 'its own threshold');
+  assert.deepEqual(keys(watched(ts, [MONGO({ ready: 'false', restarts: 1, reason: 'OOMKilled', at: '09:40:00' })], DF(85)), {}), [], 'not watched: one OOM is no loop, as before');
+  // A collector before the ready column: a Running pod is not judged by it.
+  assert.deepEqual(keys(watched(ts, [MONGO().replace(/,true;/g, ';')])), []);
+});
+
+test('watch: a df that failed leaves the disk unknown, so an open disk-full is not closed; the pod list failing leaves all three unknown', async () => {
+  const { env, w, to, open } = await rootEnv();
+  try {
+    const at = (min: number, pods: string[], df: string | null) => w.observe('bots/cluster', watched(Date.parse('2026-12-21T10:00:00Z') + min * MIN, pods, df), [], {}, {}, WATCH);
+    at(0, [MONGO()], DF(90));
+    assert.equal(to('rotem').length, 0, 'not after one round');
+    at(5, [MONGO()], DF(90));
+    const r = to('rotem').at(-1)!;
+    assert.equal(r.priority, 'now', 'a disk filling under the bots is a root');
+    assert.match(r.body, /שורש \(disk-full\)[\s\S]*מלא ב-90%/);
+    at(10, [MONGO()], '!failed');
+    at(15, [MONGO()], '!failed');
+    assert.deepEqual(open(), ['disk/mongo-main/mongo-main-0//data/db'], 'unknown: not closed');
+    at(20, [MONGO()], DF(70));
+    at(25, [MONGO()], DF(70));
+    assert.deepEqual(open(), []);
+    assert.match(to('rotem').at(-1)!.body, /נסגרו[\s\S]*disk-full: mongo-main\/mongo-main/);
+    // A restart is told the round it is seen.
+    at(30, [MONGO({ restarts: 1, reason: 'OOMKilled', at: '10:29:00' })], DF(12));
+    assert.match(to('rotem').at(-1)!.body, /סימפטום \(pod-restart\)[\s\S]*הסיבה OOMKilled/);
+  } finally { await env.cleanup(); }
+  const s = parseSnapshot(out({ ts: 0, pods: ['!failed'] }), 0)!;
+  assert.ok(['unready/', 'restart/', 'disk/'].every((u) => s.unknown.includes(u)));
+});
+
+test('charter: `watch` on a cluster probe needs a namespace name and a written why for each; disk_percent 1–100, 80 by default; the collector gets them in $WATCH', () => {
+  const md = (v: string) => `# tiki\n\n\`\`\`yaml\nprobes:\n  - {id: cluster, cluster: root@203.0.113.15, watch: ${v}}\n\`\`\`\n`;
+  const [p] = parseCharterProbes('tiki', md('{mongo-main: {why: "ה-Mongo של הבוטים"}, other: {why: x, disk_percent: 90}}'));
+  assert.equal(p!.kind, 'cluster');
+  assert.deepEqual(p!.cluster!.watch, { 'mongo-main': { why: 'ה-Mongo של הבוטים', diskPercent: 80 }, other: { why: 'x', diskPercent: 90 } });
+  for (const bad of ['{mongo-main: {}}', '{mongo-main: {why: " "}}', '{Mongo_Bots: {why: x}}', '{mongo-main: {why: x, disk_percent: 0}}', '{mongo-main: {why: x, disk_percent: "90"}}', '[mongo-main]', '{mongo-main: x}']) {
+    const [b] = parseCharterProbes('tiki', md(bad));
+    assert.equal(b!.kind, 'unsupported', bad);
+    assert.match(b!.reason!, /^watch: /, bad);
+  }
+  assert.equal(clusterScript(p!.cluster!).split('\n')[0], "WATCH='mongo-main other'");
+  assert.equal(clusterScript({ ssh: 'root@x', identityFile: null, ignore: [] }).split('\n')[0], "WATCH=''");
+});
+
+test('CLUSTER_SCRIPT: df runs only in the Running pods of the watched namespaces, and a failed one says !failed', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'watch-df-'));
+  try {
+    // A kubectl with two watched pods (one Running, one Pending) and one elsewhere; exec into mongo-main-1 fails.
+    writeFileSync(join(dir, 'kubectl'), `#!/bin/sh
+case "$*" in
+  *"get nodes"*) printf 'vmi1\\tv1.33.6+k3s1\\t10.0.0.1\\tTrue\\t{}\\n' ;;
+  *"get pods -A"*) printf 'mongo-main\\tmongo-main-0\\tvmi1\\tStatefulSet\\tx\\tRunning\\t\\t\\nmongo-main\\tmongo-main-1\\tvmi1\\tStatefulSet\\tx\\tRunning\\t\\t\\nmongo-main\\tmongo-main-2\\t\\tStatefulSet\\tx\\tPending\\t\\t\\ndefault\\tweb-0\\tvmi1\\tStatefulSet\\tx\\tRunning\\t\\t\\n' ;;
+  *"exec mongo-main-0"*) echo "$*" >> "$LOG"; printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/sda3 100 12 88 12%% /data/db\\n' ;;
+  *exec*) echo "$*" >> "$LOG"; exit 1 ;;
+esac
+`);
+    chmodSync(join(dir, 'kubectl'), 0o755);
+    const log = join(dir, 'log');
+    const o = execFileSync('bash', ['-c', clusterScript({ ssh: 'x', identityFile: null, ignore: [], watch: { 'mongo-main': { why: 'x', diskPercent: 80 } } })],
+      { env: { PATH: `${dir}:${process.env.PATH}`, LOG: log } }).toString();
+    assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n').filter((l) => / df -P$/.test(l)),
+      ['-n mongo-main exec mongo-main-0 --request-timeout=15s -- df -P', '-n mongo-main exec mongo-main-1 --request-timeout=15s -- df -P']);
+    const s = parseSnapshot(o, 0)!;
+    assert.deepEqual(s.disks!.map((d) => [d.pod, d.mounts, d.percent]), [['mongo-main-0', ['/data/db'], 12]]);
+    assert.ok(s.unknown.includes('disk/mongo-main/mongo-main-1/'));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('watch, the review of #705: a failed pod list is no "no pod"; each restart is told; a pod not Running keeps its disk unknown; an evicted pod is not the service', async () => {
+  const none: History = { stats: () => ({ median: 0, n: 0 }), sum: (k) => k === 'watch-pods:mongo-main' ? 1 : 0 };
+  const ev = (s: Snapshot) => evaluate(null, s, none, [], new Set(), {}, {}, WATCH);
+  const ts = Date.parse('2026-12-21T10:00:00Z');
+  const failed = parseSnapshot(out({ ts, pods: ['!failed'] }), 0)!;
+  assert.equal(failed.pods, undefined);
+  assert.deepEqual(ev(failed).findings, [], 'the pod list failed: unknown, not an empty namespace');
+  const evicted = 'mongo-main\tmongo-main-0\tvmi1000003\tStatefulSet\t2026-12-21T09:00:00Z\tFailed\tmongod,0,,,,false;\tmongod=12Gi;';
+  assert.deepEqual(ev(watched(ts, [evicted], null)).findings.map((f) => f.key), ['unready/mongo-main'], 'only an evicted pod: no live pod');
+  const { env, w, to, open } = await rootEnv();
+  try {
+    const at = (min: number, pods: string[], df: string | null) => w.observe('bots/cluster', watched(ts + min * MIN, pods, df), [], {}, {}, WATCH);
+    at(0, [MONGO({ restarts: 1, reason: 'Error', at: '09:59:00' })], DF(12));
+    at(5, [MONGO({ restarts: 2, reason: 'Error', at: '10:04:00' })], DF(12));
+    assert.equal(to('rotem').filter((m) => /pod-restart/.test(m.body)).length, 2, 'the second restart is told too');
+    at(10, [MONGO()], DF(90));
+    at(15, [MONGO()], DF(90));
+    assert.ok(open().includes('disk/mongo-main/mongo-main-0//data/db'));
+    // The pod leaves Running: no df, the disk stays open, not "recovered".
+    at(20, [MONGO({ phase: 'Pending', ready: 'false' })], null);
+    at(25, [MONGO({ phase: 'Pending', ready: 'false' })], null);
+    assert.ok(open().includes('disk/mongo-main/mongo-main-0//data/db'));
+    assert.ok(!to('rotem').some((m) => /נסגרו[\s\S]*disk-full/.test(m.body)));
+  } finally { await env.cleanup(); }
+});
+
+test('watch: before the service is applied the namespace has never had a pod, and that is no finding; once it had one, its absence is', async () => {
+  const { env, w, to, open } = await rootEnv();
+  try {
+    const ts = Date.parse('2026-12-21T08:00:00Z');
+    const at = (min: number, pods: string[], df: string | null) => w.observe('bots/cluster', watched(ts + min * MIN, pods, df), [], {}, {}, WATCH);
+    at(0, [TINODE], null);
+    at(5, [TINODE], null);
+    assert.deepEqual(open(), [], 'merged before `cluster.sh apply mongo-main`: nothing');
+    at(10, [TINODE, MONGO()], DF(12));
+    at(15, [TINODE], null);
+    at(20, [TINODE], null);
+    assert.deepEqual(open(), ['unready/mongo-main']);
+    assert.match(to('rotem').at(-1)!.body, /אין אף פוד פעיל ב-namespace mongo-main/);
+  } finally { await env.cleanup(); }
+});
+
+test('watch, the narrow review of #705: a crash loop is told once, not a restart a round; a restart closes with no "נסגרו"; "no pod" stays open past a week; an evicted pod of a Deployment does not blind the live one\'s disk', async () => {
+  const { env, w, to, open } = await rootEnv();
+  try {
+    const ts = Date.parse('2026-12-21T10:00:00Z');
+    const at = (min: number, pods: string[], df: string | null) => w.observe('bots/cluster', watched(ts + min * MIN, pods, df), [], {}, {}, WATCH);
+    for (let i = 0; i < 8; i++) {
+      const hhmm = new Date(ts + (i * 5 - 1) * MIN).toISOString().slice(11, 19);
+      at(i * 5, [MONGO({ restarts: i + 1, reason: 'Error', at: hhmm, waiting: 'CrashLoopBackOff', ready: 'false' })], null);
+    }
+    const msgs = to('rotem');
+    assert.ok(msgs.length <= 2, `a crash loop of 40 minutes: ${msgs.length} messages`);
+    assert.ok(!msgs.some((m) => /pod-restart/.test(m.body)));
+    // One restart, then quiet: told once, its window ends with no message.
+    at(60, [MONGO({ restarts: 9, reason: 'OOMKilled', at: '10:59:00' })], DF(12));
+    const n = to('rotem').length;
+    for (let i = 13; i < 22; i++) at(i * 5, [MONGO({ restarts: 9, reason: 'OOMKilled', at: '10:59:00' })], DF(12));
+    assert.ok(!to('rotem').slice(n).some((m) => /pod-restart/.test(m.body)), 'no "נסגרו" for a restart');
+  } finally { await env.cleanup(); }
+  const none: History = { stats: () => ({ median: 0, n: 0 }), sum: () => 0 };
+  const ts = Date.parse('2026-12-21T10:00:00Z');
+  const empty = watched(ts, [TINODE], null);
+  assert.deepEqual(evaluate(null, empty, none, [], new Set(['unready/mongo-main']), {}, {}, WATCH).findings.map((f) => f.key), ['unready/mongo-main'], 'open stays open with no sample left');
+  const dep = { web: { why: 'x', diskPercent: 80 } };
+  const live = 'web\tweb-5c4577cd5-4z96d\tvmi1000003\tReplicaSet\t2026-12-21T09:00:00Z\tRunning\tweb,0,,,,true;\tweb=1Gi;';
+  const evicted = 'web\tweb-5c4577cd5-7xk2p\tvmi1000003\tReplicaSet\t2026-12-20T09:00:00Z\tFailed\tweb,0,,,,false;\tweb=1Gi;';
+  const s = snap(`${out({ ts, pods: [live, evicted] })}@@ df web/web-5c4577cd5-4z96d\n${DF(12)}\n`);
+  assert.ok(!evaluate(null, s, none, [], new Set(), {}, {}, dep).unknown.some((u) => u.startsWith('disk/web/')), 'the evicted pod does not make the live disk unknown');
 });

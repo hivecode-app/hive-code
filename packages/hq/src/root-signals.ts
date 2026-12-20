@@ -13,8 +13,11 @@
 // or a crash loop in the cluster is not that: it may be anything in the same DB (24/11: a stale report beside a cleanup of push_audit).
 // A query on the charter's `side_tables` (off the service path) stays with רותם whatever fails beside it.
 // The cluster's own roots (version skew, a flood of over half the apiserver's requests) reach him after ROOT_ALONE_MS even with none.
+// A namespace on the charter's `watch` (a single stateful service the others depend on, like the bots' Mongo) is also read pod by
+// pod: a pod not Ready, any restart, and the disks mounted in it (df inside its first container, a PVC or a hostPath alike).
 import { OWNER, pre } from '@company/shared';
 import { runSsh, type SshRun } from './nodes.ts';
+import { isNamespace } from './alertmanager.ts';
 import type { Store } from './store.ts';
 import type { Mailbox } from './mailbox.ts';
 import type { Inbox } from './inbox.ts';
@@ -24,7 +27,10 @@ import type { Inbox } from './inbox.ts';
 export interface QueueRule { minAgeS: number; why: string }
 /** `queues`: by table (`schema.table`, as the collector names it before ` (… IS NULL)`) or by the full queue name.
  *  `side`: the charter's `side_tables`, tables off the service path, each with why (a cleanup of a diagnostics table). */
-export interface ClusterSpec { ssh: string; identityFile: string | null; ignore: string[]; queues?: Record<string, QueueRule>; side?: Record<string, string> }
+/** A namespace watched pod by pod (`watch: {<ns>: {why, disk_percent}}`): `diskPercent`, a disk mounted in its pods fuller than this. */
+export interface WatchRule { why: string; diskPercent: number }
+export interface ClusterSpec { ssh: string; identityFile: string | null; ignore: string[]; queues?: Record<string, QueueRule>; side?: Record<string, string>;
+  watch?: Record<string, WatchRule> }
 
 /** The rule for a queue named `schema.table (col IS NULL)`: by its full name, or by its table. */
 export const queueRule = (rules: Record<string, QueueRule>, name: string): QueueRule | undefined =>
@@ -62,9 +68,17 @@ out now "$(date +%s)"
 out version "$($K version -o json 2>/dev/null | tr -d '\n ')"
 NODES=$($K get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.nodeInfo.kubeletVersion}{"\t"}{.status.addresses[?(@.type=="InternalIP")].address}{"\t"}{.status.conditions[?(@.type=="Ready")].status}{"\t"}{.metadata.labels}{"\n"}{end}' 2>/dev/null)
 out nodes "$NODES"
-PODS=$($K get pods -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.spec.nodeName}{"\t"}{.metadata.ownerReferences[0].kind}{"\t"}{.status.startTime}{"\t"}{.status.phase}{"\t"}{range .status.containerStatuses[*]}{.name}{","}{.restartCount}{","}{.state.waiting.reason}{","}{.lastState.terminated.reason}{","}{.lastState.terminated.finishedAt}{";"}{end}{"\t"}{range .spec.containers[*]}{.name}{"="}{.resources.limits.memory}{";"}{end}{"\n"}{end}' 2>/dev/null)
+PODS=$($K get pods -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.spec.nodeName}{"\t"}{.metadata.ownerReferences[0].kind}{"\t"}{.status.startTime}{"\t"}{.status.phase}{"\t"}{range .status.containerStatuses[*]}{.name}{","}{.restartCount}{","}{.state.waiting.reason}{","}{.lastState.terminated.reason}{","}{.lastState.terminated.finishedAt}{","}{.ready}{";"}{end}{"\t"}{range .spec.containers[*]}{.name}{"="}{.resources.limits.memory}{";"}{end}{"\n"}{end}' 2>/dev/null)
 [ -n "$PODS" ] || PODS='!failed'
 out pods "$PODS"
+# $WATCH: the charter's watched namespaces (clusterScript). df in the first container of each Running pod there: its mounts, a PVC
+# or a hostPath alike. A pod whose df failed prints !failed, and its disks are unknown that round.
+for ns in $WATCH; do
+  for pod in $(printf '%s\n' "$PODS" | awk -F'\t' -v ns="$ns" '$1==ns && $6=="Running" {print $2}'); do
+    d=$($K -n "$ns" exec "$pod" --request-timeout=15s -- df -P 2>/dev/null) || d='!failed'
+    out "df $ns/$pod" "$d"
+  done
+done
 out apiserver "$($K get --raw /metrics 2>/dev/null | grep '^apiserver_request_total{' | grep -v 'verb="WATCH"' | grep -v 'verb="CONNECT"' | awk '{s+=$NF} END {if (NR) printf "%.0f", s}')"
 T=$(mktemp -d)
 for n in $(printf '%s\n' "$NODES" | cut -f1); do
@@ -157,13 +171,20 @@ $K -n ${ns} exec "$P" -c postgres --request-timeout=60s -- bash -c "$PG"
 /** `ready`: the node's Ready condition (null = not in the output, as from a collector before it read it). `controlPlane`: labeled
  *  `node-role.kubernetes.io/control-plane` or `master`. */
 export interface NodeSample { name: string; kubelet: string; ip: string; ready?: boolean | null; controlPlane?: boolean; requests: number | null; cpu: number[] | null; benchS: number | null }
-export interface ContainerRow { ns: string; pod: string; node: string; owner: string; startedAt: number | null; container: string; restarts: number; waiting: string; lastReason: string; lastFinishedAt: number | null; memLimit: string }
+/** `ready`: the container's ready flag (null from a collector before it read it). */
+export interface ContainerRow { ns: string; pod: string; node: string; owner: string; startedAt: number | null; container: string; restarts: number; waiting: string; lastReason: string; lastFinishedAt: number | null; memLimit: string; ready?: boolean | null }
+/** A pod as listed, also one with no container statuses yet (Pending): `containers`, how many its spec has. */
+export interface PodRow { ns: string; pod: string; node: string; phase: string; containers: number }
+/** A disk mounted in a watched pod (df -P inside it), one row a filesystem: its mounts, its use in percent, what is left in KiB. */
+export interface DiskRow { ns: string; pod: string; fs: string; mounts: string[]; percent: number; availKb: number }
 export interface PgDb { cluster: string; db: string; active: { hash: string; secs: number; query: string }[]; maint: { table: string; analyzeAt: number; vacuumAt: number }[]; /** `query`: '' until read (RootWatch reads it only for a statement that jumped). */
   /** `rows`: pg_stat_statements' rows, returned or affected; null from a collector before it read them. */
   stmts: { id: string; calls: number; totalMs: number; rows: number | null; query: string }[] | null; queues: { name: string; depth: number; ageS: number }[] }
 /** `unknown`: keys of findings this snapshot could not see (a command that failed), or prefixes when they end in `/`. They are neither seen nor missing:
  *  a round in which `kubectl exec` to the primary timed out must not close the slow query that made it time out. */
-export interface Snapshot { ts: number; apiserver: string | null; nodes: NodeSample[]; containers: ContainerRow[]; apiTotal: number | null; pg: PgDb[]; unknown: string[] }
+export interface Snapshot { ts: number; apiserver: string | null; nodes: NodeSample[]; containers: ContainerRow[]; apiTotal: number | null; pg: PgDb[]; unknown: string[];
+  /** Every pod, and the disks of the watched ones (`df <ns>/<pod>` sections). Absent from a snapshot built without them. */
+  pods?: PodRow[]; disks?: DiskRow[] }
 
 const num = (s: string | undefined): number | null => { if (s == null || s.trim() === '') return null; const n = Number(s); return Number.isFinite(n) ? n : null; };
 const time = (s: string | undefined): number | null => { if (!s) return null; const t = Date.parse(s); return Number.isFinite(t) ? t : null; };
@@ -193,15 +214,36 @@ export function parseSnapshot(text: string, fallbackTs: number): Snapshot | null
   }
   const containers: ContainerRow[] = [];
   const pods = sec.get('pods') ?? '';
-  if (!pods.trim() || pods.trim() === '!failed') unknown.push('oom/', 'crash/');
+  const podRows: PodRow[] = [];
+  if (!pods.trim() || pods.trim() === '!failed') unknown.push('oom/', 'crash/', 'unready/', 'restart/', 'disk/');
   for (const line of (pods.trim() === '!failed' ? '' : pods).split('\n').filter(Boolean)) {
-    const [ns = '', pod = '', node = '', owner = '', start = '', , statuses = '', limits = ''] = line.split('\t');
+    const [ns = '', pod = '', node = '', owner = '', start = '', phase = '', statuses = '', limits = ''] = line.split('\t');
     const mem = new Map(limits.split(';').filter(Boolean).map((x) => { const i = x.indexOf('='); return [x.slice(0, i), x.slice(i + 1)] as const; }));
+    podRows.push({ ns, pod, node, phase, containers: mem.size });
     for (const c of statuses.split(';').filter(Boolean)) {
-      const [container = '', restarts = '0', waiting = '', lastReason = '', lastFinished = ''] = c.split(',');
+      const [container = '', restarts = '0', waiting = '', lastReason = '', lastFinished = '', ready = ''] = c.split(',');
       containers.push({ ns, pod, node, owner, startedAt: time(start), container, restarts: Number(restarts) || 0, waiting, lastReason,
-        lastFinishedAt: time(lastFinished), memLimit: mem.get(container) ?? '' });
+        lastFinishedAt: time(lastFinished), memLimit: mem.get(container) ?? '', ready: ready === 'true' ? true : ready === 'false' ? false : null });
     }
+  }
+  // df -P in a watched pod: a row a filesystem with a mount of its own (not the files the kubelet mounts in /etc and /dev, which
+  // sit on the node's disk wherever the data is), never tmpfs or the container's overlay. Its mounts together, its fullest use.
+  const disks: DiskRow[] = [];
+  for (const [name, body] of sec) {
+    if (!name.startsWith('df ')) continue;
+    const [ns = '', pod = ''] = name.slice(3).split('/');
+    if (body.trim() === '!failed' || !/^Filesystem\s/m.test(body)) { unknown.push(`disk/${ns}/${workload(pod)}/`); continue; }
+    const byFs = new Map<string, DiskRow>();
+    for (const l of body.split('\n')) {
+      const m = /^(\S+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)%\s+(\/.*)$/.exec(l.trim());
+      if (!m || /^(tmpfs|shm|overlay|devtmpfs|none|udev)$/.test(m[1]!) || /^\/(etc|dev|proc|sys)(\/|$)/.test(m[6]!)) continue;
+      const r = byFs.get(m[1]!) ?? { ns, pod, fs: m[1]!, mounts: [], percent: 0, availKb: Number(m[4]) };
+      r.mounts.push(m[6]!);
+      r.percent = Math.max(r.percent, Number(m[5]));
+      r.availKb = Math.min(r.availKb, Number(m[4]));
+      byFs.set(m[1]!, r);
+    }
+    disks.push(...byFs.values());
   }
   const pg: PgDb[] = [];
   for (const [name, body] of sec) {
@@ -238,7 +280,9 @@ export function parseSnapshot(text: string, fallbackTs: number): Snapshot | null
     if (!n.cpu) unknown.push(`steal/${n.name}`);
     if (n.benchS == null) unknown.push(`cpu/${n.name}`);
   }
-  return { ts: nowS != null ? nowS * 1000 : fallbackTs, apiserver, nodes, containers, apiTotal, pg, unknown };
+  // The pod list failed: no `pods` at all, so a watched namespace is not read as empty (unknown, not "no pod").
+  const podsRead = !!pods.trim() && pods.trim() !== '!failed';
+  return { ts: nowS != null ? nowS * 1000 : fallbackTs, apiserver, nodes, containers, apiTotal, pg, unknown, ...(podsRead ? { pods: podRows } : {}), disks };
 }
 
 // ---------- the signals ----------
@@ -292,19 +336,28 @@ export const QUEUE_FACTOR = 5;
 export const QUEUE_MIN_AGE_S = 600;
 /** …or its depth above QUEUE_FACTOR × its 24h median and at least this (tamar, 26/10: over 2,000 is not a normal day; normally ~0). */
 export const QUEUE_MIN_DEPTH = 2000;
+/** A watched namespace (`watch`): a restart counts while its last termination is this recent, so one restart lasts rounds enough to be told. */
+export const RESTART_WINDOW_MS = 30 * 60_000;
+/** A watched namespace's disks: fuller than this unless the charter says (`disk_percent`). */
+export const WATCH_DISK_PERCENT = 80;
 const DAY = 86_400_000;
 
-export type Signal = 'kubelet-skew' | 'api-source' | 'cpu-steal' | 'cpu-received' | 'oom-loop' | 'crashloop' | 'pg-slow' | 'pg-stmt' | 'queue-stall';
+export type Signal = 'kubelet-skew' | 'api-source' | 'cpu-steal' | 'cpu-received' | 'oom-loop' | 'crashloop' | 'pg-slow' | 'pg-stmt' | 'queue-stall'
+  | 'pod-unready' | 'pod-restart' | 'disk-full';
 /** root: a cause, may reach the owner beside a failing service probe. symptom: what a cause does in the cluster, for רותם: never
  *  what brings a root to the owner (failingService is). note: a state for רותם only. */
 export type Role = 'root' | 'symptom' | 'note';
 export const ROLE: Record<Signal, Role> = {
   'kubelet-skew': 'root', 'api-source': 'root', 'cpu-steal': 'root', 'cpu-received': 'root', 'oom-loop': 'root',
   'crashloop': 'symptom', 'pg-slow': 'root', 'pg-stmt': 'root', 'queue-stall': 'symptom',
+  // A watched service (the bots' Mongo) down or its disk full is what the services on it fail by: a root. A restart is an event.
+  'pod-unready': 'root', 'pod-restart': 'symptom', 'disk-full': 'root',
 };
 /** Rounds in a row (a single missing round doesn't break it) before רותם hears of it. */
 export const SUSTAIN: Record<Signal, number> = {
   'kubelet-skew': 2, 'api-source': 2, 'cpu-steal': 3, 'cpu-received': 3, 'oom-loop': 2, 'crashloop': 2, 'pg-slow': 2, 'pg-stmt': 2, 'queue-stall': 2,
+  // A restart is told the round it is seen: it already happened, and RESTART_WINDOW_MS keeps it open after.
+  'pod-unready': 2, 'pod-restart': 1, 'disk-full': 2,
 };
 /** A root reaches the owner after this many rounds and ROOT_OWNER_MS, and only with a service probe of its project failing beside it. */
 export const OWNER_ROUNDS = 3;
@@ -386,9 +439,9 @@ export function stmtRound(p: PgDb | undefined, d: PgDb, h: History, now: number)
 /** `open`: the findings open now. A loop that is open stays a loop when its restarts pass CHRONIC_RESTARTS: only what was
  *  already looping when we first saw it is chronic. */
 /** `unknown`: more key prefixes this round could not see, beyond the snapshot's own (no steal without the round before). */
-/** `queues`: the charter's own age thresholds per queue (QueueRule). `side`: its `side_tables` (ClusterSpec). */
+/** `queues`: the charter's own age thresholds per queue (QueueRule). `side`: its `side_tables` (ClusterSpec). `watch`: its watched namespaces. */
 export function evaluate(prev: Snapshot | null, cur: Snapshot, h: History, ignore: string[] = [], open: Set<string> = new Set(), queues: Record<string, QueueRule> = {},
-  side: Record<string, string> = {}): { findings: Finding[]; samples: Sample[]; unknown: string[] } {
+  side: Record<string, string> = {}, watch: Record<string, WatchRule> = {}): { findings: Finding[]; samples: Sample[]; unknown: string[] } {
   const findings: Finding[] = [];
   const samples: Sample[] = [];
   const now = cur.ts;
@@ -484,6 +537,47 @@ export function evaluate(prev: Snapshot | null, cur: Snapshot, h: History, ignor
       text: `${where} ב-CrashLoopBackOff: ${c.restarts} restarts, הסיבה האחרונה ${c.lastReason || 'לא ידועה'}.` });
   }
 
+  // The watched namespaces, pod by pod: not Ready (none at all too), any restart, a disk mounted in a pod over its threshold.
+  // Not without the pod list (unknown), and not from a snapshot built without it.
+  if (cur.pods) for (const [ns, rule] of Object.entries(watch)) {
+    // A pod that ended (Succeeded, or Failed: evicted) is not the service; its replacement is. Its disk had no df this round,
+    // and neither had a pod not Running: unknown, so an open disk-full is not closed without a reading.
+    const pods = cur.pods.filter((p) => p.ns === ns && p.phase !== 'Succeeded' && p.phase !== 'Failed');
+    // "No pod" only once the namespace had one in the last week (root_samples are kept a week): a watch merged before the
+    // service is applied (mongo-main before `cluster.sh apply mongo-main`) waits for it, and a service gone is told when it goes.
+    if (pods.length) samples.push({ key: `watch-pods:${ns}`, value: pods.length });
+    if (!pods.length) {
+      unknown.push(`disk/${ns}/`);
+      if (h.sum(`watch-pods:${ns}`, now - 7 * DAY, now) > 0 || open.has(`unready/${ns}`)) findings.push({ key: `unready/${ns}`, signal: 'pod-unready', subject: ns,
+        text: `אין אף פוד פעיל ב-namespace ${ns}, שבמעקב לפי האמנה (${rule.why}).` });
+    }
+    for (const p of pods.filter((x) => x.phase !== 'Running')) unknown.push(`disk/${ns}/${workload(p.pod)}/`);
+    for (const p of pods) {
+      const cs = cur.containers.filter((c) => c.ns === ns && c.pod === p.pod);
+      const ready = cs.filter((c) => c.ready === true).length;
+      // A collector before the ready column: a Running pod is not judged by it.
+      if (p.phase === 'Running' && cs.length && cs.every((c) => c.ready == null)) continue;
+      if (p.phase === 'Running' && ready >= p.containers) continue;
+      const waiting = cs.filter((c) => c.ready !== true).map((c) => `${c.container}${c.waiting ? ` (${c.waiting})` : ''}`);
+      findings.push({ key: `unready/${ns}/${workload(p.pod)}`, signal: 'pod-unready', subject: `${ns}/${workload(p.pod)}`,
+        text: `${ns}/${p.pod} (על ${p.node || 'שום נוד'}) לא Ready: ${p.phase || 'בלי phase'}, ${ready} מתוך ${p.containers} קונטיינרים מוכנים${waiting.length ? `, לא מוכנים: ${waiting.join(', ')}` : ''}. במעקב לפי האמנה (${rule.why}).` });
+    }
+    for (const c of cur.containers) {
+      if (c.ns !== ns || !c.restarts || c.lastFinishedAt == null || now - c.lastFinishedAt > RESTART_WINDOW_MS) continue;
+      // A crash loop is the crashloop finding (and oom-loop), told once: not a restart every round.
+      if (c.waiting === 'CrashLoopBackOff') continue;
+      // A key a restart: one more within the window is a new finding, told again, not hidden in the one already told.
+      findings.push({ key: `restart/${ns}/${workload(c.pod)}/${c.container}/${c.restarts}`, signal: 'pod-restart', subject: `${ns}/${workload(c.pod)}`,
+        text: `${ns}/${c.pod} (container ${c.container}, על ${c.node || '?'}) עלה מחדש ב-${hhmm(c.lastFinishedAt)} UTC: הסיבה ${c.lastReason || 'לא ידועה'}${c.lastReason === 'OOMKilled' ? `, המגבלה ${c.memLimit || 'לא מוגדרת'}` : ''}, ${c.restarts} restarts מאז שהפוד עלה. במעקב לפי האמנה (${rule.why}).` });
+    }
+    for (const d of cur.disks ?? []) {
+      if (d.ns !== ns || d.percent <= rule.diskPercent) continue;
+      const node = cur.pods.find((p) => p.ns === ns && p.pod === d.pod)?.node;
+      findings.push({ key: `disk/${ns}/${workload(d.pod)}/${d.mounts[0]}`, signal: 'disk-full', subject: `${ns}/${workload(d.pod)}`,
+        text: `הדיסק של ${ns}/${d.pod} ב-${d.mounts.join(', ')} (${d.fs}${node ? `, על ${node}` : ''}) מלא ב-${d.percent}% (הסף ${rule.diskPercent}%), נשארו ${round1(d.availKb / 1024 ** 2)}GB. במעקב לפי האמנה (${rule.why}).` });
+    }
+  }
+
   // Postgres, every database of every CNPG primary. A query whose every table is on `side_tables` is off the service path: רותם's only.
   // A query the collector cut may name a table after the cut: never off the path.
   const offPath = (q: string): string | null => {
@@ -562,7 +656,9 @@ export function evaluate(prev: Snapshot | null, cur: Snapshot, h: History, ignor
 
 const sshScript = (c: ClusterSpec, script: string, timeoutMs: number, run: SshRun = runSsh): Promise<string> =>
   run(['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10', ...(c.identityFile ? ['-i', c.identityFile] : []), c.ssh, 'bash -s'], script, timeoutMs);
-export const collectCluster = (c: ClusterSpec, timeoutMs: number, run: SshRun = runSsh): Promise<string> => sshScript(c, CLUSTER_SCRIPT, timeoutMs, run);
+/** CLUSTER_SCRIPT with the charter's watched namespaces in $WATCH (names checked when the charter is read, isNamespace). */
+export const clusterScript = (c: ClusterSpec): string => `WATCH='${Object.keys(c.watch ?? {}).filter(isNamespace).join(' ')}'\n${CLUSTER_SCRIPT}`;
+export const collectCluster = (c: ClusterSpec, timeoutMs: number, run: SshRun = runSsh): Promise<string> => sshScript(c, clusterScript(c), timeoutMs, run);
 
 interface FindingRow { cluster: string; key: string; signal: Signal; subject: string; text: string; first_seen: number; last_seen: number; rounds: number; misses: number; alone: number; lead_at: number | null; owner_at: number | null }
 
@@ -622,7 +718,7 @@ export class RootWatch {
       body: `אותות השורש של ${cluster} חזרו לראות, אחרי ${streak} סבבים בלי תשובה.` });
     if (streak) this.store.setMeta(key, '0');
     await this.stmtTexts(cluster, spec, snap, timeoutMs);
-    this.observe(cluster, snap, spec.ignore, spec.queues, spec.side);
+    this.observe(cluster, snap, spec.ignore, spec.queues, spec.side, spec.watch);
     return 'ok';
   }
 
@@ -667,11 +763,11 @@ export class RootWatch {
   }
 
   /** Evaluate a snapshot and move the findings along: open, last, tell, close. */
-  observe(cluster: string, snap: Snapshot, ignore: string[] = [], queues: Record<string, QueueRule> = {}, side: Record<string, string> = {}): Finding[] {
+  observe(cluster: string, snap: Snapshot, ignore: string[] = [], queues: Record<string, QueueRule> = {}, side: Record<string, string> = {}, watch: Record<string, WatchRule> = {}): Finding[] {
     const prev = this.last.get(cluster) ?? null;
     const db = this.store.db;
     const rows = new Map((db.prepare('SELECT * FROM root_findings WHERE cluster = ?').all(cluster) as FindingRow[]).map((r) => [r.key, r]));
-    const { findings, samples, unknown } = evaluate(prev, snap, this.history(cluster), ignore, new Set(rows.keys()), queues, side);
+    const { findings, samples, unknown } = evaluate(prev, snap, this.history(cluster), ignore, new Set(rows.keys()), queues, side, watch);
     // Off the service path this round (side_tables): what is told goes only by rows seen this round, so this round's findings say it.
     const offPath = new Set(findings.filter((f) => f.side).map((f) => f.key));
     // …and a statement whose text was not read this round may be off it: it waits for its text before it goes to the owner.
@@ -759,7 +855,8 @@ export class RootWatch {
   }
 
   private recovered(cluster: string, closed: FindingRow[], now: number): void {
-    const told = closed.filter((r) => r.lead_at);
+    // A restart is an event that was told; its window ending is not a recovery.
+    const told = closed.filter((r) => r.lead_at && r.signal !== 'pod-restart');
     if (told.length) this.mailbox.tell({ msg_id: `roots-${cluster}-recovered-${now}`, from: 'hq', to: this.lead, kind: 'system', priority: 'next',
       body: [`נסגרו בקלאסטר ${cluster} (${CLEAR_ROUNDS} סבבים בלי האות):`, ...told.map((r) => `- ${r.signal}: ${r.subject}, מ-${hhmm(r.first_seen)} עד ${hhmm(r.last_seen)} UTC`)].join('\n') });
     // His incident closes when the last root he was told of is over, with a line for each that closed on the way.

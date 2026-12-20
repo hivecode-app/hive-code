@@ -53,7 +53,7 @@ import type { HqConfig } from './config.ts';
 import type { Store } from './store.ts';
 import type { Mailbox } from './mailbox.ts';
 import type { Inbox } from './inbox.ts';
-import { RootWatch, isSshTarget, type ClusterSpec, type QueueRule } from './root-signals.ts';
+import { RootWatch, WATCH_DISK_PERCENT, isSshTarget, type ClusterSpec, type QueueRule, type WatchRule } from './root-signals.ts';
 import { amRound, isNamespace, readAlertmanager, NS_TIMEOUT_S, RESOLVE_AFTER_MS, type AlertmanagerSpec, type AmReading, type AmState, type LabelSelector } from './alertmanager.ts';
 import { createHash } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
@@ -198,6 +198,21 @@ export function clusterSide(v: unknown): Record<string, string> | null {
   return out;
 }
 
+/** A cluster probe's `watch`: namespaces read pod by pod (root-signals.ts), each with a written why and an optional `disk_percent`
+ *  (1–100, WATCH_DISK_PERCENT when absent). null when any is not. */
+export function clusterWatch(v: unknown): Record<string, WatchRule> | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const out: Record<string, WatchRule> = {};
+  for (const [ns, x] of Object.entries(v as Record<string, unknown>)) {
+    const o = x && typeof x === 'object' && !Array.isArray(x) ? x as { why?: unknown; disk_percent?: unknown } : null;
+    const why = o && typeof o.why === 'string' ? o.why.trim() : '';
+    const pct = o?.disk_percent == null ? WATCH_DISK_PERCENT : typeof o.disk_percent === 'number' ? o.disk_percent : NaN;
+    if (!isNamespace(ns) || !why || !(pct >= 1 && pct <= 100)) return null;
+    out[ns] = { why, diskPercent: pct };
+  }
+  return out;
+}
+
 /** `root@host:/path` or `local:/path`. null when it isn't one. */
 export function parseDiskTarget(s: string): { host: string | null; path: string } | null {
   const i = s.indexOf(':');
@@ -286,9 +301,11 @@ export function parseCharterProbes(project: string, md: string): ProbeSpec[] {
     const queues = r.queues == null ? {} : clusterQueues(r.queues);
     // `side_tables: {schema.table: why}`: queries only on these are off the service path, and stay with רותם (root-signals.ts).
     const side = r.side_tables == null ? {} : clusterSide(r.side_tables);
-    const cluster: ClusterSpec | undefined = typeof r.cluster === 'string' && isSshTarget(r.cluster.trim()) && queues && side
+    // `watch: {<ns>: {why: …, disk_percent: 80}}`: a namespace read pod by pod, not Ready, restarts and its disks (root-signals.ts).
+    const watch = r.watch == null ? {} : clusterWatch(r.watch);
+    const cluster: ClusterSpec | undefined = typeof r.cluster === 'string' && isSshTarget(r.cluster.trim()) && queues && side && watch
       ? { ssh: r.cluster.trim(), identityFile, ignore: Array.isArray(r.ignore) ? r.ignore.map(String) : [], ...(Object.keys(queues).length ? { queues } : {}),
-          ...(Object.keys(side).length ? { side } : {}) }
+          ...(Object.keys(side).length ? { side } : {}), ...(Object.keys(watch).length ? { watch } : {}) }
       : undefined;
     // fail_for is for http; anywhere else, or not a duration, the probe is unsupported (listed, not silently dropped).
     const failForMs = r.fail_for == null ? null : parseDuration(r.fail_for, NaN);
@@ -340,6 +357,7 @@ export function parseCharterProbes(project: string, md: string): ProbeSpec[] {
       : clash ? `כמה סוגים ברשומה אחת: ${named.join(', ')}`
       : !queues ? 'queues: לכל תור צריך min_age (משך של שנייה לפחות) ו-why (הסיבה, כתובה)'
       : !side ? 'side_tables: לכל טבלה (schema.table) צריך סיבה כתובה'
+      : !watch ? 'watch: לכל namespace צריך why (הסיבה, כתובה), ו-disk_percent אם יש, בין 1 ל-100'
       : parsed && 'reason' in parsed ? `הרשומה של ${named[0]} לא תקינה: ${parsed.reason}`
       : named.length ? `הרשומה של ${named[0]} לא תקינה (יעד, סף או שדה)`
       : `אין ב-hq הזה סוג probe לאף שדה ברשומה (${fields.filter((k) => k !== 'id').join(', ') || 'ריקה'}): ${loadErrors.length
