@@ -3,7 +3,7 @@
 #   scripts/node-install.sh <node>            full setup, idempotent: tools, checkouts, claude, gh, the shift unit
 #   scripts/node-install.sh <node> --update   the engine there to this checkout's commit (scripts/deploy.sh hq runs it)
 #   scripts/node-install.sh <node> --projects  only the toolchains and the projects' checkouts (after adding a project)
-#   scripts/node-install.sh <node> --keys      what a task needs beyond code: ssh to the clusters, the registry login, the projects' keys (below)
+#   scripts/node-install.sh <node> --keys      what a task needs beyond code: ssh to the clusters and to this machine, the registry login, the projects' keys (below)
 # <node> is a name in hq.config.json `nodes`. The node mirrors this machine's paths: $HOME is this machine's $HOME there too (a
 # directory, not a user: the shifts run as the node's existing user, root when there is no other), so worktrees,
 # sockets and shift dirs are the same paths on both sides. Nothing there is touched beyond those paths, /usr/local
@@ -89,8 +89,9 @@ if [[ "$mode" == "--update" ]]; then update_engine; exit 0; fi
 # ── --keys: a task on the node runs end to end (build, push an image, deploy to dev, read the clusters) like here
 #    (task 1596, 08/11/2026: 70% of the tasks were kept on the main server, most for a key the node did not have).
 #    The node gets ssh keys of its own, made there and authorized on the hosts (revoke: the line `node-<name>-*` in
-#    the host's authorized_keys); everything else is a copy of the file here, at the same path. Run again after
-#    a file here changes. Production stays as it is (dir-0006): a node is as trusted as the main server. ──
+#    the host's authorized_keys), this machine included (`nodeKeys.main`, below); everything else is a copy of the
+#    file here, at the same path. Run again after a file here changes. Production stays as it is (dir-0006): a node
+#    is as trusted as the main server. ──
 if [[ "$mode" == "--keys" ]]; then
   # What to give comes from the company config (hq.config.json `nodeKeys`), not from here: the hosts the projects'
   # scripts reach as root with ~/.ssh/<key> (the key name is theirs: deploy.sh, node-logs.sh, remote-build.sh), and the
@@ -99,7 +100,10 @@ if [[ "$mode" == "--keys" ]]; then
     const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).nodeKeys;
     if (!c) { console.error(`no nodeKeys in ${process.argv[1]}`); process.exit(1); }
     for (const [k, hs] of Object.entries(c.hosts || {})) console.log(`host ${k} ${hs.join(" ")}`);
-    for (const f of c.files || []) console.log(`file ${f}`);' "$CONFIG")"
+    for (const f of c.files || []) console.log(`file ${f}`);
+    if (c.main && !(c.main.alias && c.main.address)) { console.error(`nodeKeys.main in ${process.argv[1]}: alias and address`); process.exit(1); }
+    if (c.main) console.log(`main ${c.main.alias} ${c.main.address}`);' "$CONFIG")"
+  main_alias="" main_addr=""; read -r _ main_alias main_addr < <(grep '^main ' <<<"$keys_json") || true
   failed=0
   while read -r kind key hosts; do
     [[ "$kind" == host ]] || continue
@@ -117,6 +121,24 @@ if [[ "$mode" == "--keys" ]]; then
     done
     say "$key: ${ok[*]:-אף שרת}"
   done <<<"$keys_json"
+  # This machine (the main server) too, as this user (dir-0020: the same access from every server): the node's own key
+  # ~/.ssh/<alias>_ed25519, authorized here, and `Host <alias>` there (`ssh <alias>`). `nodeKeys.main` is the alias and
+  # the address a node reaches this machine at. Revoke: the line `node-<name>-<alias>_ed25519` in ~/.ssh/authorized_keys here.
+  if [[ -n "$main_alias" ]]; then
+    key="${main_alias}_ed25519" me="$(id -un)"
+    pub="$(on "set -e; install -d -m700 $H/.ssh; [ -f $H/.ssh/$key ] || ssh-keygen -q -t ed25519 -N '' -C node-$name-$key -f $H/.ssh/$key; cat $H/.ssh/$key.pub" </dev/null)"
+    f="$HOME/.ssh/authorized_keys"
+    install -d -m700 "$HOME/.ssh"; touch "$f"; chmod 600 "$f"
+    grep -qxF "$pub" "$f" || { [[ ! -s "$f" || -z "$(tail -c1 "$f")" ]] || echo >>"$f"; echo "$pub" >>"$f"; }
+    # Its host keys, under the address the node uses: no prompt on the first connect.
+    for hk in /etc/ssh/ssh_host_*_key.pub; do [[ ! -r "$hk" ]] || awk -v a="$main_addr" '{print a" "$1" "$2}' "$hk"; done \
+      | on "touch $H/.ssh/known_hosts; while read -r l; do grep -qxF \"\$l\" $H/.ssh/known_hosts || echo \"\$l\" >> $H/.ssh/known_hosts; done"
+    on "grep -qx 'Host $main_alias' $H/.ssh/config 2>/dev/null || printf '\\nHost %s\\n  HostName %s\\n  User %s\\n  IdentityFile ~/.ssh/%s\\n  IdentitiesOnly yes\\n' $main_alias $main_addr $me $key >> $H/.ssh/config; chmod 600 $H/.ssh/config" </dev/null
+    if on "ssh -n -o BatchMode=yes -o ConnectTimeout=15 $main_alias true" </dev/null; then say "ssh $main_alias ($me@$main_addr)"
+    else say "ssh $main_alias משם לא עובד אחרי ההוספה"; failed=1; fi
+  else
+    say "אין nodeKeys.main ב-$CONFIG: ssh מ-$name לשרת הראשי לא הוגדר"; failed=1
+  fi
   have=(); missing=()
   while read -r kind f _; do [[ "$kind" == file ]] || continue; if [[ -e "$HOME/$f" ]]; then have+=("$f"); else missing+=("$f"); fi; done <<<"$keys_json"
   ((${#missing[@]} == 0)) || { say "אין כאן, ולכן לא הועתקו: ${missing[*]}"; failed=1; }

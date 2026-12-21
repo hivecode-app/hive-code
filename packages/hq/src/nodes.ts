@@ -53,7 +53,7 @@ export interface NodeDef {
    */
   has?: Capability[];
   /**
-   * `scripts/node-install.sh <node> --keys` ran there: ssh to the clusters, the registry login and the projects' keys
+   * `scripts/node-install.sh <node> --keys` ran there: ssh to the clusters and to the main server, the registry login and the projects' keys
    * (hq.config.json `nodeKeys`), at the same paths as here. Without it a node has the checkouts and the toolchains only:
    * its workers hear so (nodeNote), and the scheduler prefers a node with keys (placeFor).
    */
