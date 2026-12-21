@@ -1,3 +1,4 @@
+import type { CookieParam } from './tab/sessions.ts';
 import { onboardingRoutes } from './onboarding.ts';
 import { TaskCatalog, orgTree } from './task-product.ts';
 import { search } from './search.ts';
@@ -226,6 +227,20 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     if (hq.inbox.get(Number(params[0]))?.kind === 'awaiting') return awaitingOutcome(Number(params[0]), 'done');
     try { return hq.mailbox.complete(Number(params[0]), { note: str(b.note, 'note', false), by: closer(caller, b) }); }
     catch (e) { throw new HttpError(404, (e as Error).message); }
+  });
+  // Sign-ins copied from the owner's own Chrome go into the shared one. hq's own token
+  // only: the copy runs on this server. Each site is checked by opening it once; `landed` says where that ended.
+  route('POST', '/api/browser/cookies', async ({ body, caller }) => {
+    if (caller.kind !== 'admin') throw new HttpError(403, 'hq\'s own token only');
+    const b = await body();
+    if (!Array.isArray(b.cookies) || !b.cookies.length || b.cookies.length > 2000) throw new HttpError(400, 'cookies: 1-2000 CDP cookies');
+    const cookies = (b.cookies as unknown[]).map((c, i) => {
+      const o = (c ?? {}) as Record<string, unknown>;
+      if (typeof o.name !== 'string' || typeof o.value !== 'string' || (typeof o.domain !== 'string' && typeof o.url !== 'string'))
+        throw new HttpError(400, `cookies[${i}]: name, value and domain or url`);
+      return o as unknown as CookieParam;
+    });
+    return { sites: await hq.browserSessions.importCookies(cookies) };
   });
   // His own words on an open question or GO, typed in the conversation: the item closes with them.
   route('POST', '/api/inbox/:id/answer', async ({ params, body }) => {

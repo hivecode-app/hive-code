@@ -59,6 +59,7 @@ import { CdpTabBrowser, type TabBrowser } from './tab/browser.ts';
 import { startTabServer, type TabServer } from './tab/server.ts';
 import { PasskeyVault } from './tab/passkeys.ts';
 import { BrowserTabs, AUTOMATION as BROWSER_TABS, type TabsCdp } from './tab/tabs.ts';
+import { BrowserSessions, AUTOMATION as BROWSER_SESSIONS, type SessionsCdp } from './tab/sessions.ts';
 import { Cdp } from './tab/cdp.ts';
 import { clockOf, hhmm, readTimeZone } from './timezone.ts';
 import { LoopWatch } from './loop-watch.ts';
@@ -88,6 +89,7 @@ export interface HqDeps {
   tabBrowser?: TabBrowser;
   /** The connection the tab keeper watches Chrome on (tab/tabs.ts); tests inject a fake. */
   tabsCdp?: TabsCdp;
+  sessionsCdp?: SessionsCdp;
   /** git/gh runner for the rolling memory PR (memory-files.ts). */
   memoryRun?: Run;
   /** The open-*.md of a project, for stall-watch.ts (default: the company repo). */
@@ -154,6 +156,7 @@ export class Hq {
   readonly tab: TabHandoffs;
   /** Who owns each tab of the shared Chrome, and closing what nobody needs (task 2223). */
   readonly browserTabs: BrowserTabs;
+  readonly browserSessions: BrowserSessions;
   passkeys?: PasskeyVault;
   readonly home: Home;
   /** The usage card's events, kept in memory (usage.ts, task 1505): GET /api/home never reads the log. */
@@ -238,6 +241,18 @@ export class Hq {
       enabled: () => this.automationOn(BROWSER_TABS),
       shiftLive: (id) => { const r = this.store.db.prepare('SELECT state FROM shifts WHERE id = ?').get(id) as { state: string } | undefined; return !r || r.state === 'starting' || r.state === 'live'; },
       held: () => new Set((this.store.db.prepare(`SELECT target_id FROM tab_handoffs WHERE state = 'live'`).all() as { target_id: string }[]).map((r) => r.target_id)),
+      log: tabLog,
+    });
+    // task 3533: signed-in sites renewed once a day, a lost one told to the automation's owner. Its own connection, opened on the first pass.
+    this.browserSessions = new BrowserSessions({
+      store: this.store,
+      cdp: deps.sessionsCdp ?? new Cdp(cfg.tab.cdpUrl),
+      enabled: () => this.automationOn(BROWSER_SESSIONS),
+      sites: cfg.browserSessions?.sites ?? [],
+      tell: (body, id) => {
+        const r = this.store.db.prepare(`SELECT key FROM toggles WHERE key LIKE ? ORDER BY key LIMIT 1`).get(`%/${BROWSER_SESSIONS}`) as { key: string } | undefined;
+        if (r) this.mailbox.tell({ msg_id: id, from: 'hq', to: r.key.slice(0, -(BROWSER_SESSIONS.length + 1)), priority: 'next', body });
+      },
       log: tabLog,
     });
     this.ingest = new Ingest(this, deps.ticketer);
@@ -525,6 +540,13 @@ export class Hq {
       this.store.bg(this.tab.clearStale(), 'tab.clearStale');
       // task 2223: the shared Chrome's tabs, by owner. Off (org.yaml) = recorded, nothing closed.
       if (this.cfg.tab.cdpUrl) this.every(60_000, 'browser-tabs', () => this.browserTabs.sweep());
+      if (this.cfg.tab.cdpUrl) {
+        this.every(3600_000, 'browser-sessions', () => this.browserSessions.tick());
+        // The first pass soon after a start, not an hour later: an hq restarted more often than hourly would never refresh.
+        const first = setTimeout(() => void this.browserSessions.tick(), 120_000);
+        first.unref();
+        this.timers.push(first);
+      }
       // Passkeys the server answers itself (tab/passkeys.ts). The timer also covers a Chrome that was down at start.
       if (this.cfg.tab.passkeys) {
         this.passkeys = new PasskeyVault(join(this.cfg.stateDir, 'passkeys.json'), this.cfg.tab.cdpUrl, tabLog);
@@ -724,6 +746,7 @@ export class Hq {
     this.tab.browser.close?.();
     this.passkeys?.close();
     this.browserTabs.close();
+    this.browserSessions.close();
     await new Promise<void>((r) => (this.healthServer ? this.healthServer.close(() => r()) : r()));
     if (this.ingestServer) { this.ingestServer.closeAllConnections(); await new Promise<void>((r) => this.ingestServer!.close(() => r())); }
     // Shift-hosts are separate units and keep running across hq restarts (B.5): only drop our sockets.

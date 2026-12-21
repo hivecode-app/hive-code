@@ -10,6 +10,7 @@ import { parse } from 'yaml';
 import { parsedFile } from './file-cache.ts';
 import { COMPANY_HOME_ENV, ENGINE_ROOT, companyDirOf, expandHome } from '@company/shared';
 import type { TabConfig } from './tab/handoffs.ts';
+import type { SiteSession } from './tab/sessions.ts';
 import type { DictateConfig } from './dictate.ts';
 import type { NodeDef } from './nodes.ts';
 import { DEFAULT_HEAVY } from './heavy.ts';
@@ -147,6 +148,9 @@ export interface HqConfig {
   claudeHome: string;
   /** B.9 tab handoff: the phone page listener (tab.hq behind Caddy) and the shared Chrome's CDP. */
   tab: TabConfig;
+  /** The sites the shared Chrome is kept signed in to (tab/sessions.ts), each with the cookie that is there only while signed
+   *  in and a page behind the login. The company's own list: none here. */
+  browserSessions?: { sites?: SiteSession[] };
   /** The live app release dir (scripts/deploy.sh app): its app-release.json and APK feed the in-app update. null = none. */
   appReleaseDir: string | null;
   /** Other machines that take task shifts over ssh (nodes.ts). None = everything runs here. */
