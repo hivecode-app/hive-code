@@ -34,6 +34,9 @@ export interface SiteSession {
   names?: string[];
   /** false: kept signed in here, but never copied from the owner's Chrome (a session bound to the device it was made on). */
   copy?: boolean;
+  /** The value `cookie` must hold for the copy from the owner's Chrome to be taken (facebook's `c_user`, the account id):
+   *  a foreign or stale session on the laptop is not copied in as the owner's. */
+  account?: string;
 }
 
 /** Where a site sends a session it does not take: a checkpoint, a challenge or its login page. */
