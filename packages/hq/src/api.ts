@@ -18,7 +18,7 @@ import { createReadStream, statSync, existsSync, readFileSync, writeFileSync, mk
 import { join, resolve, sep, basename } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { Hq } from './hq.ts';
-import { taskIds, type AwaitingOutcome } from './awaiting.ts';
+import { deployReportOf, DeployReportError, taskIds, type AwaitingOutcome } from './awaiting.ts';
 import { AuthError, type Caller } from './auth.ts';
 import { proxyDictate } from './dictate.ts';
 import { MUTE_FOR } from './conversations.ts';
@@ -498,15 +498,11 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
   // A deploy reports what it put in production (scripts/deploy.sh; any project's deploy may call it): the
   // tasks it includes leave "מה לבדוק" if they waited for a deploy. By task id, or by PR number in the project.
   route('POST', '/api/deploys', async ({ body }) => {
-    const b = await body();
-    const tasks = b.tasks == null ? [] : b.tasks;
-    if (!Array.isArray(tasks) || tasks.some((t) => !Number.isInteger(t))) throw new HttpError(400, 'tasks must be an array of task ids');
-    const prs = b.prs == null ? [] : b.prs;
-    if (!Array.isArray(prs) || prs.some((p) => typeof p !== 'string' && !Number.isInteger(p))) throw new HttpError(400, 'prs must be an array of PR numbers');
-    const deploy = hq.awaiting.deployed({ project: str(b.project, 'project')!, sha: str(b.sha, 'sha')!, target: str(b.target, 'target', false),
-      repo: str(b.repo, 'repo', false), tasks: tasks as number[], prs: (prs as (string | number)[]).map(String) });
+    let report;
+    try { report = deployReportOf(await body()); } catch (e) { throw e instanceof DeployReportError ? new HttpError(400, e.message) : e; }
+    const deploy = hq.awaiting.deployed(report);
     // A `sha: report` part (a store release) is what this report says: what waits on it may clear now.
-    hq.store.bg(hq.live.refresh(str(b.project, 'project')!), 'live.refresh');
+    hq.store.bg(hq.live.refresh(report.project), 'live.refresh');
     return { deploy };
   });
 

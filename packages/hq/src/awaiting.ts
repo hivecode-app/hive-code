@@ -55,6 +55,27 @@ export interface DeployReport {
   prs?: string[];
 }
 
+/** A deploy report hq can't read: 400 on both doors. */
+export class DeployReportError extends Error { status = 400; }
+
+/**
+ * The body of a deploy report, checked: POST /api/deploys (the token) and POST /v1/deploys on hq.sock, which a
+ * shift on another node reaches through its ssh forward (task 3515: a deploy from ci-host had no token to send).
+ */
+export function deployReportOf(b: Record<string, unknown>): DeployReport {
+  const str = (v: unknown, name: string, required = true): string | undefined => {
+    if (v == null || v === '') { if (required) throw new DeployReportError(`${name} is required`); return undefined; }
+    if (typeof v !== 'string') throw new DeployReportError(`${name} must be a string`);
+    return v;
+  };
+  const tasks = b.tasks == null ? [] : b.tasks;
+  if (!Array.isArray(tasks) || tasks.some((t) => !Number.isInteger(t))) throw new DeployReportError('tasks must be an array of task ids');
+  const prs = b.prs == null ? [] : b.prs;
+  if (!Array.isArray(prs) || prs.some((p) => typeof p !== 'string' && !Number.isInteger(p))) throw new DeployReportError('prs must be an array of PR numbers');
+  return { project: str(b.project, 'project')!, sha: str(b.sha, 'sha')!, target: str(b.target, 'target', false),
+    repo: str(b.repo, 'repo', false), tasks: tasks as number[], prs: (prs as (string | number)[]).map(String) };
+}
+
 /** One line, cut: what he reads. */
 const line = (v: unknown, max = 200): string | null => {
   if (typeof v !== 'string') return null;

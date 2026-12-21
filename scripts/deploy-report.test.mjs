@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { deployedPrs, partOf, prOf, tasksOf } from './deploy-report.mjs';
+import { createServer } from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { deployedPrs, hqTarget, partOf, prOf, send, tasksOf } from './deploy-report.mjs';
 
 test('partOf: app, caddy, nothing for docs, hq for the rest', () => {
   assert.equal(partOf('packages/app/lib/main.dart'), 'app');
@@ -35,4 +39,40 @@ test('deployedPrs: a PR is live only when every part it touches is', () => {
 test('tasksOf: company-t<id> branches of the deployed PRs', () => {
   const merged = [{ number: 108, headRefName: 'company-t64' }, { number: 99, headRefName: 'fix-x' }, { number: 7, headRefName: 'company-t3' }];
   assert.deepEqual(tasksOf(['108', '99'], merged), [64]);
+});
+
+test('hqTarget: the token API when there is a token, else hq.sock (a node: ci-host), else nothing (task 3515)', () => {
+  const none = () => null;
+  assert.deepEqual(hqTarget({ HQ_TOKEN: 't' }, '/s', () => true, none), { url: 'http://127.0.0.1:7420', token: 't' });
+  assert.deepEqual(hqTarget({ HQ_TOKEN: 't', HQ_URL: 'http://h:1' }, '/s', () => true, none), { url: 'http://h:1', token: 't' });
+  assert.deepEqual(hqTarget({}, '/s', () => true, (f) => (f === '/s/api-token' ? 'file' : null)),
+    { url: 'http://127.0.0.1:7420', token: 'file' }, "hq's own server: the token file, as before");
+  assert.deepEqual(hqTarget({}, '/s', (f) => f === '/s/hq.sock', none), { socket: '/s/hq.sock' });
+  assert.equal(hqTarget({}, '/s', () => false, none), null);
+});
+
+test('send: over hq.sock, POST /v1/deploys with the report and no token', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'deploy-report-'));
+  const socket = join(dir, 'hq.sock');
+  let got;
+  const srv = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      got = { method: req.method, url: req.url, auth: req.headers.authorization, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) };
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ deploy: { id: 1, cleared: [7] } }));
+    });
+  });
+  await new Promise((r) => srv.listen(socket, r));
+  try {
+    const report = { project: 'agent-company', sha: 'abc', target: 'hq', prs: ['12'], tasks: [7] };
+    const res = await send({ socket }, report);
+    assert.equal(res.status, 200);
+    assert.deepEqual(JSON.parse(res.text).deploy.cleared, [7]);
+    assert.deepEqual(got, { method: 'POST', url: '/v1/deploys', auth: undefined, body: report });
+  } finally {
+    await new Promise((r) => srv.close(r));
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -672,3 +672,30 @@ test('owner alert hints: FYI delivers normally, ETA is silent, completion and no
     }
   } finally { await env.cleanup(); }
 });
+
+test('POST /v1/deploys on hq.sock: a deploy on a node reports with no token, as /api/deploys does (task 3515)', async () => {
+  const env = await ingestEnv();
+  try {
+    const { hq, sock } = env;
+    const mk = (project: string) => {
+      const t = hq.scheduler.addTask({ title: 'x', project });
+      hq.scheduler.setTaskState(t.id, 'done');
+      return t.id;
+    };
+    const a = mk('agent-company'), b = mk('agent-company'), c = mk('agent-company');
+    hq.awaiting.mark(a, { awaiting: 'deploy' }, 'w');
+    hq.awaiting.mark(b, { awaiting: 'deploy', pr: '#41' }, 'w');
+    hq.awaiting.mark(c, { awaiting: 'check', pr: '42' }, 'w');
+
+    assert.equal((await post(sock, '/v1/deploys', { sha: 'abc' })).status, 400, 'project is required');
+    assert.equal((await post(sock, '/v1/deploys', { project: 'agent-company', sha: 'abc', tasks: ['x'] })).status, 400);
+    assert.equal((await post(sock, '/v1/deploys', [])).status, 400);
+    const r = await post(sock, '/v1/deploys', { project: 'agent-company', sha: 'abc123', target: 'hq', tasks: [a], prs: [41, '42'] });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.json.deploy.cleared.sort(), [a, b].sort(), 'by id and by PR; check stays');
+    const row = hq.store.db.prepare('SELECT * FROM deploys WHERE id = ?').get(r.json.deploy.id) as any;
+    assert.equal(row.sha, 'abc123');
+    assert.equal(row.target, 'hq');
+    assert.deepEqual(JSON.parse(row.prs), ['41', '42']);
+  } finally { await env.cleanup(); }
+});

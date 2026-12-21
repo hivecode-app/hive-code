@@ -8,6 +8,8 @@
 //   POST /v1/handoffs              {identity, target?, url?, what?, need?, ttl_min?} → {handoff, link, inbox_id} | 409 {busy}
 //   GET  /v1/handoffs/<id>?wait=ms  long-poll until it ends (browser_ask_user's wake-up, B.9)
 //   POST /v1/handoffs/<id>/end     {state: done|cancelled, final_url?}  (the worker's page watcher saw it done)
+//   POST /v1/deploys  {project, sha, target?, repo?, tasks?, prs?} → {deploy}: what POST /api/deploys does, without the
+//                     token. scripts/deploy-report.mjs on a node (ci-host) reaches it through the ssh -R of hq.sock (nodes.ts)
 //   POST /v1/browser  {op: begin|end|bye, session, pid, identity?, shift?, target?} → {ok, lost?}: the browser gateway around each
 //                     call, so every tab of the shared Chrome has an owner (tab/tabs.ts). `lost`: hq closed this session's tab
 // Served on the unix socket <state>/hq.sock (0600, no token: filesystem permissions are the auth) and
@@ -23,7 +25,7 @@ import {
 import type { Hq } from './hq.ts';
 import { noWorkers, readCharter } from './workspace.ts';
 import { getIdentity, isStandingWorker } from './org.ts';
-import { prNumber, taskIds } from './awaiting.ts';
+import { deployReportOf, DeployReportError, prNumber, taskIds } from './awaiting.ts';
 import { HandoffError } from './tab/handoffs.ts';
 import { HomeError } from './home.ts';
 import { GoCloseError, isBareAck, waitingLine } from './mailbox.ts';
@@ -761,13 +763,23 @@ export class Ingest {
     return complete;
   }
 
+  /** A deploy report from hq.sock: the same record and clearing as POST /api/deploys. */
+  private deploys(body: unknown): { deploy: { id: number; cleared: number[] } } {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new IngestError(400, 'body must be an object');
+    let report;
+    try { report = deployReportOf(body as Record<string, unknown>); } catch (e) { throw e instanceof DeployReportError ? new IngestError(400, e.message) : e; }
+    const deploy = this.hq.awaiting.deployed(report);
+    this.hq.store.bg(this.hq.live.refresh(report.project), 'live.refresh');
+    return { deploy };
+  }
+
   /** Route a request; returns false if the path is not ours. */
   async handle(req: IncomingMessage, res: ServerResponse, readBody: () => Promise<unknown>): Promise<boolean> {
     const url = requestUrl(req);
     if (!url) return false;
     const path = url.pathname;
     const handoff = /^\/v1\/handoffs(?:\/(h-[0-9a-f]+)(\/end)?)?$/.exec(path);
-    if (!handoff && (req.method !== 'POST' || (path !== '/v1/ops' && path !== '/v1/recall' && path !== '/v1/access' && path !== '/v1/resources' && path !== '/v1/lease' && path !== '/v1/reach' && path !== '/v1/browser'))) return false;
+    if (!handoff && (req.method !== 'POST' || (path !== '/v1/ops' && path !== '/v1/recall' && path !== '/v1/access' && path !== '/v1/resources' && path !== '/v1/lease' && path !== '/v1/reach' && path !== '/v1/browser' && path !== '/v1/deploys'))) return false;
     let status = 200, out: unknown;
     try {
       if (handoff) {
@@ -778,7 +790,7 @@ export class Ingest {
       }
       else {
         const body = await readBody();
-        out = path === '/v1/ops' ? await this.receive(body) : path === '/v1/browser' ? this.browser(body) : path === '/v1/reach' ? this.reach(body) : path === '/v1/resources' ? { text: this.hq.resources.text() } : path === '/v1/access' ? await this.hq.access.request(body) : path === '/v1/lease' ? await this.hq.leases.request(body) : await this.recallWithFiles(body);
+        out = path === '/v1/ops' ? await this.receive(body) : path === '/v1/deploys' ? this.deploys(body) : path === '/v1/browser' ? this.browser(body) : path === '/v1/reach' ? this.reach(body) : path === '/v1/resources' ? { text: this.hq.resources.text() } : path === '/v1/access' ? await this.hq.access.request(body) : path === '/v1/lease' ? await this.hq.leases.request(body) : await this.recallWithFiles(body);
       }
     } catch (e) {
       status = e instanceof IngestError || e instanceof HandoffError || e instanceof AccessError || e instanceof LeaseError ? e.status : (e as { status?: number }).status ?? 500;
