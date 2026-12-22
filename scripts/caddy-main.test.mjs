@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { blocks, companyHosts, rewrite, check, IMPORT_LINE } from './caddy-main.mjs';
@@ -73,4 +75,18 @@ test('a block shared with another host is refused, not half-removed', () => {
 
 test('unbalanced braces are refused, never guessed', () => {
   assert.throws(() => rewrite('a.example.com {\n\trespond hi\n', hosts), /unbalanced/);
+});
+
+test('--site: the domain of what was deployed, not of a checkout hq moved ahead of it (contract-reload.ts)', () => {
+  const t = mkdtempSync(join(tmpdir(), 'caddy-main-'));
+  try {
+    const put = (dir, api) => { mkdirSync(join(t, dir), { recursive: true }); writeFileSync(join(t, dir, 'hq.config.json'), JSON.stringify({ apiUrl: api })); };
+    put('home/company', 'https://api.next.example');
+    put('state', 'https://api.now.example');
+    const site = () => execFileSync(process.execPath, [join(import.meta.dirname, 'caddy-main.mjs'), '--site'],
+      { encoding: 'utf8', env: { ...process.env, HQ_DOMAIN: '', AGENT_COMPANY_STATE: join(t, 'state'), COMPANY_HOME: join(t, 'home') } });
+    assert.match(site(), /api\.next\.example/);
+    put('state/deploy/company-installed/company', 'https://api.now.example');
+    assert.match(site(), /api\.now\.example/);
+  } finally { rmSync(t, { recursive: true, force: true }); }
 });

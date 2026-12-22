@@ -104,7 +104,9 @@ const plan = verifyPlan({ fromFile: liveCfgText ? liveCfg : null, cfg, companyHo
 
 // ── hq.config.json: this company's values, exactly as in git ─────────────────
 await when('configInGit', 'hq.config.json מה-git של החברה', () => {
-  const src = join(companyHome, 'company/hq.config.json');
+  // The copy the deploy installed: after it, hq moves the checkout to a merged contract by itself (contract-reload.ts).
+  const installed = join(state, 'deploy/company-installed');
+  const src = join(existsSync(installed) ? installed : companyHome, 'company/hq.config.json');
   const want = existsSync(src) ? readFileSync(src, 'utf8') : null;
   expect(want != null && liveCfgText === want, `hq.config.json של hq זהה ל-${src}`,
     !want ? `אין ${src}` : liveCfgText == null ? `אין ${join(state, 'hq.config.json')}: hq רץ עם ברירות מחדל גנריות` : `hq.config.json של hq שונה מ-${src}`);

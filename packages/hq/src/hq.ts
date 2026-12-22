@@ -5,7 +5,7 @@ import { applyWorkSettings, setupCommand, type SetupCommand } from './onboarding
 import { g, loadNames, OWNER, pre } from '@company/shared';
 import { createServer, type Server } from 'node:http';
 import { join } from 'node:path';
-import type { HqConfig } from './config.ts';
+import { followOrg, orgDefaults, type HqConfig, type OrgDefaults } from './config.ts';
 import { Store } from './store.ts';
 import { readCharter, repoOfWorktree } from './workspace.ts';
 import { onSpawnerDown } from './spawner.ts';
@@ -41,6 +41,7 @@ import { backupOnce } from './backup.ts';
 import { board } from './board.ts';
 import { openedBy, openTasks } from './open-tasks.ts';
 import { Home } from './home.ts';
+import { ContractReload, EVERY_MS as CONTRACT_EVERY_MS, probeKindsDir } from './contract-reload.ts';
 import { MemoryFiles, type Run } from './memory-files.ts';
 import { PressureWatch } from './pressure-watch.ts';
 import { UnidentifiedWatch } from './unidentified-watch.ts';
@@ -163,6 +164,7 @@ export class Hq {
   /** The usage card's events, kept in memory (usage.ts, task 1505): GET /api/home never reads the log. */
   readonly usageFeed: UsageFeed;
   readonly memoryFiles: MemoryFiles;
+  readonly contractReload: ContractReload;
   readonly stallWatch: StallWatch;
   readonly errorWatch: ErrorWatch;
   readonly pressureWatch: PressureWatch;
@@ -188,6 +190,7 @@ export class Hq {
   constructor(cfg: HqConfig, deps: HqDeps = {}) {
     this.setupCommand = deps.setupCommand ?? setupCommand;
     this.cfg = cfg;
+    this.orgWas = orgDefaults(cfg.companyDir);
     this.store = new Store(cfg.dbPath, { now: deps.now, managerName: loadNames(cfg.companyDir, cfg.managerId).manager.name });
     this.store.ensureToggle('codex/lean', cfg.codexLean ?? false, 'Codex זמני: רק פניות שלך, עובד פעיל אחד בכל רגע');
     cfg.codexLean = this.store.toggle('codex/lean');
@@ -263,6 +266,7 @@ export class Hq {
     this.store.onBg = (what) => this.loopWatch.begin(`bg ${what}`);
     this.home = new Home(this);
     this.memoryFiles = new MemoryFiles(this, deps.memoryRun);
+    this.contractReload = new ContractReload(this);
     this.stallWatch = new StallWatch(this, deps.openFiles);
     this.errorWatch = new ErrorWatch(this);
     this.pressureWatch = new PressureWatch(this);
@@ -335,7 +339,7 @@ export class Hq {
     this.scheduler.onTaskDone = (id) => { this.estimates.cancelForTask(id); this.awaiting.followUpDone(id); this.store.db.prepare('UPDATE tasks SET owner_done_at = COALESCE(owner_done_at, ?) WHERE id = ? AND for_owner = 1').run(this.store.now(), id); };
     this.scheduler.onTaskFrozen = (id, by) => this.estimates.freezeForTask(id, by);
     this.wakes = new Wakes({ store: this.store, mailbox: this.mailbox, tz: () => this.timeZone(), restWakeMs: this.cfg.timers.restWakeMs,
-      managerId: this.cfg.managerId, estimateReminder: (id) => this.estimates.reminder(id, this.timeZone(), this.mailbox.names.owner.name) });
+      get managerId() { return cfg.managerId; }, estimateReminder: (id) => this.estimates.reminder(id, this.timeZone(), this.mailbox.names.owner.name) });
     this.scheduler.onTaskRested = (id) => { this.wakes.onRest(id); };
     // A CronCreate or ScheduleWakeup the worker called, turned by the hook into a wake here (packages/hooks/src/wake.ts).
     this.shifts.on('wakeHook', (row, payload) => { this.wakes.fromHook(row.identity, payload); });
@@ -344,7 +348,7 @@ export class Hq {
     // A shift Claude refused for quota mid-work (task 3396): who depends on it hears, its wakes go again, and it goes on
     // once an account is open. Before the wakes: what it did not handle reaches it in the same minute as a wake that goes again.
     this.quotaStops = new QuotaStops({ store: this.store, accounts: this.accounts, shifts: this.shifts, mailbox: this.mailbox, wakes: this.wakes,
-      managerId: this.cfg.managerId, tz: () => this.timeZone() });
+      get managerId() { return cfg.managerId; }, tz: () => this.timeZone() });
     this.scheduler.onWakes = () => {
       try { this.quotaStops.sweep(); } catch (e) { this.store.emit('quota.sweep_failed', null, { error: (e as Error).message }); }
       this.wakes.sweep({ hq: this.store.toggle('scheduler') });
@@ -461,11 +465,16 @@ export class Hq {
 
   identityExists(id: string): boolean { return !!getIdentity(this.store, id); }
 
-  reloadContract(): void {
+  private orgWas: OrgDefaults;
+  /** org.yaml and the charters' probes as they are on the disk now. `live`: hq is running (contract-reload.ts), not starting. */
+  reloadContract(opts: { live?: boolean } = {}): void {
+    this.orgWas = followOrg(this.cfg, this.orgWas);
     syncOrg(this.store, this.cfg.companyDir, this.cfg.capacity.residents, this.cfg.managerId);
     this.toneCache = null;
+    this.projectNames = null;
     renameTaskWorkers(this.store);
-    this.probes.reload();
+    this.probes.reload(opts);
+    if (opts.live) this.scheduler.wakeNewLeads();
   }
 
   private every(ms: number, name: string, fn: () => unknown): void {
@@ -486,10 +495,11 @@ export class Hq {
     this.store.setMeta('codex.lean_active', this.cfg.codexLean ? '1' : '0');
     // The company's own probe kinds (probe-kit.ts), before the charters are read: a probe of a kind not loaded is unsupported, and told.
     registerProbeKinds([backupKind, tlsExpiryKind]);  // the engine's own kinds on the same hooks (backup-probe.ts, tls-expiry.ts)
-    const pk = await loadProbeKinds(this.cfg.probeKindsDir ?? join(this.cfg.companyDir, 'local', 'hq-probes'));
+    const pk = await loadProbeKinds(this.cfg.probeKindsDir ?? probeKindsDir(this.cfg.stateDir, this.cfg.companyDir));
     if (pk.kinds.length || pk.errors.length) this.store.emit('probes.kinds', this.cfg.monitoringLeadId, pk);
     for (const e of pk.errors) console.warn(`[hq] probe kinds: ${e.file}: ${e.error}`);
     this.reloadContract();
+    await this.contractReload.started();
     applyWorkSettings(this.store, this.cfg);
     this.accounts.sync();
     // The identity check runs once at start for every account (no inference; profile + cached oauthAccount).
@@ -566,6 +576,8 @@ export class Hq {
       this.store.bg(this.codexQuota.refresh(), 'codex-quota.refresh');
       // #115: `remember` with `file` → the rolling memory PR (memory-files.ts), when enough waits or long enough.
       this.every(10 * 60_000, 'memory-files', () => this.memoryFiles.sweep());
+      // task 3645: a merged contract loads without a deploy, after check:contract.
+      this.every(CONTRACT_EVERY_MS, 'contract-reload', () => this.contractReload.sweep());
       // #153: a project standing still with work open wakes its lead, and then the manager.
       this.every(60_000, 'stall-watch', () => this.stallWatch.sweep());
       // error-catcher: the errors he sees, one item each for him to approve (error-watch.ts).

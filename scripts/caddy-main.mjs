@@ -37,7 +37,8 @@ async function companyDomain() {
   if (process.env.HQ_DOMAIN?.trim()) return process.env.HQ_DOMAIN.trim();
   const state = process.env.AGENT_COMPANY_STATE || join(homedir(), '.local', 'state', 'agent-company');
   const { resolveCompanyHome } = await import('../packages/shared/src/company-home.ts');
-  for (const f of [join(resolveCompanyHome({ stateRoot: state }), 'company', 'hq.config.json'), join(state, 'hq.config.json')]) {
+  // First the copy the deploy installed: hq moves the checkout to a merged contract without a deploy (contract-reload.ts).
+  for (const f of [join(state, 'deploy', 'company-installed', 'company', 'hq.config.json'), join(resolveCompanyHome({ stateRoot: state }), 'company', 'hq.config.json'), join(state, 'hq.config.json')]) {
     if (!existsSync(f)) continue;
     const d = domainOf(JSON.parse(readFileSync(f, 'utf8')));
     if (d) return d;

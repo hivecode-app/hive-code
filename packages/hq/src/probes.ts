@@ -967,6 +967,9 @@ const PATH_TOLD_META = 'probes.latency_path_told';
  *  In memory: a restart starts the clock over, which costs at most fail_for. */
 interface FailFor { since: number; answered: number; gap: boolean; last: number; asked: boolean }
 
+/** The entries of probes that run on the one before (reload), by key: a restart before the deploy keeps them running too. */
+const KEPT_META = 'probes.kept';
+
 export class ProbeRunner {
   probes: ProbeSpec[] = [];
   run: (p: ProbeSpec) => Promise<ProbeOutcome> = (p) => p.kind === 'disk' ? runDiskProbe(p) : p.kind === 'latency' ? runLatencyProbe(p)
@@ -1005,7 +1008,7 @@ export class ProbeRunner {
     this.witnessName = cfg.probeWitness?.name ?? cfg.probeWitness?.ssh.replace(/^.*@/, '') ?? 'נקודה שנייה';
     const runner = this;  // eslint-disable-line @typescript-eslint/no-this-alias
     this.ctx = {
-      store, mailbox, lead: cfg.monitoringLeadId, inflight: this.inflight,
+      store, mailbox, get lead() { return cfg.monitoringLeadId; }, inflight: this.inflight,
       get probes() { return runner.probes; },
       state: (key) => this.state(key),
       run: (p) => this.run(p),
@@ -1018,20 +1021,38 @@ export class ProbeRunner {
 
   get toggleKey(): string { return `${this.cfg.monitoringLeadId}/prod-probes`; }
 
-  reload(): ProbeSpec[] {
-    this.probes = loadProbes(this.cfg.companyDir);
+  /** The charters' probes as they are now. What a probe has gathered (probe_state, an open anomaly, its fail_for clock) is by its
+   *  key and stays. `live` (contract-reload.ts): hq is running, and its probe kinds are those of the last deploy. A probe that runs
+   *  and whose new entry this hq can't read keeps running on the entry it had, instead of going quiet until the deploy, also over a
+   *  restart in between (KEPT_META); its new entry, and a new probe hq can't read, are told once. */
+  reload(opts: { live?: boolean } = {}): ProbeSpec[] {
+    this.roots.lead = this.cfg.monitoringLeadId;
+    const was = new Map(this.probes.map((p) => [p.key, p]));
+    const keptWas = JSON.parse(this.store.getMeta(KEPT_META) || '{}') as Record<string, ProbeSpec['raw']>;
+    const kept: typeof keptWas = {};
+    this.probes = loadProbes(this.cfg.companyDir).map((p) => {
+      if (p.kind !== 'unsupported') return p;
+      const raw = (opts.live && was.get(p.key)?.kind !== 'unsupported' ? was.get(p.key)?.raw : undefined) ?? keptWas[p.key];
+      const old = raw && parseCharterProbes(p.project, `---\n${JSON.stringify({ monitoring: [raw] })}\n---\n`).find((x) => x.key === p.key && x.kind !== 'unsupported');
+      if (old) kept[p.key] = old.raw;
+      const h = createHash('sha1').update(p.reason ?? '').digest('hex').slice(0, 8);
+      if (old || (opts.live && !p.unknownKind && !was.has(p.key))) this.mailbox.tell({ msg_id: `probe-${p.key}-waits-${h}`, from: 'hq', to: this.cfg.monitoringLeadId, kind: 'system', priority: 'next',
+        body: `${p.key} באמנה של ${p.project} ${old ? 'השתנה, ובינתיים רץ כמו קודם' : 'נוסף, ועוד לא רץ'}: ${p.reason}. אם זה תלוי בשינוי ב-company/local או במנוע, הוא מחכה לפריסה של hq. אחרת צריך לתקן את הרשומה.` });
+      return old ?? p;
+    });
+    this.store.setMeta(KEPT_META, JSON.stringify(kept));
     // A clock of a probe that no longer has fail_for (or is gone) would keep its retries going.
     for (const k of this.failFor.keys()) if (!this.probes.some((p) => p.key === k && p.failForMs != null)) this.failFor.delete(k);
-    const backfilled = backfillLatencyRows(this.store.db, this.probes);
+    const backfilled = opts.live ? 0 : backfillLatencyRows(this.store.db, this.probes);
     if (backfilled) this.store.emit('probes.backfilled', this.cfg.monitoringLeadId, { rows: backfilled });
     const bad = this.probes.filter((p) => p.kind === 'unsupported');
-    this.store.emit('probes.loaded', this.cfg.monitoringLeadId, { count: this.probes.length, unsupported: bad.map((p) => p.key) });
+    this.store.emit('probes.loaded', this.cfg.monitoringLeadId, { count: this.probes.length, unsupported: bad.map((p) => p.key), ...(Object.keys(kept).length ? { kept: Object.keys(kept) } : {}) });
     // Not silent: a probe of a kind this hq doesn't have (its module not loaded) is told once to the monitoring lead (the msg_id keeps
     // it to one per reason). A malformed entry of a known kind is in the event and the summary, with its reason.
     for (const p of bad.filter((x) => x.unknownKind)) {
       const h = createHash('sha1').update(p.reason ?? '').digest('hex').slice(0, 8);
       this.mailbox.tell({ msg_id: `probe-${p.key}-unsupported-${h}`, from: 'hq', to: this.cfg.monitoringLeadId, kind: 'system', priority: 'next',
-        body: `${p.key} באמנה של ${p.project} לא רץ: ${p.reason}. לטעון את הסוג (probeKindsDir, probe-kit.ts), או לתקן את הרשומה באמנה.` });
+        body: `${p.key} באמנה של ${p.project} לא רץ: ${p.reason}. אם הסוג נוסף ב-company/local/hq-probes או במנוע, הוא נטען בפריסה הבאה של hq. אחרת, לתקן את הרשומה באמנה.` });
     }
     return this.probes;
   }

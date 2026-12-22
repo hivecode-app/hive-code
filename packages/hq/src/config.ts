@@ -157,7 +157,7 @@ export interface HqConfig {
   nodes: NodeDef[];
   /** A second vantage point for probes (probes.ts): ssh target that runs curl; `name` is how resources.ts shows it. null = no second check. */
   probeWitness: { ssh: string; identityFile: string | null; name?: string } | null;
-  /** Probe kinds of the company's own (probe-kit.ts): the modules in it that export `kinds`. Default <companyDir>/local/hq-probes. */
+  /** Probe kinds of the company's own (probe-kit.ts): the modules in it that export `kinds`. Default: the copy the last deploy installed (contract-reload.ts probeKindsDir), else <companyDir>/local/hq-probes. */
   probeKindsDir?: string;
   /** night.ts: how the owner says a project's name ("לילה, רק <name>"), spoken name → project id. Ids and their case need none. */
   projectAliases: Record<string, string>;
@@ -175,7 +175,7 @@ export interface AccountDef {
   managed: boolean;
 }
 
-interface OrgDefaults { manager?: string; monitoringLead?: string; residents: string[] }
+export interface OrgDefaults { manager?: string; monitoringLead?: string; residents: string[] }
 
 /** What hq takes from company/org.yaml as defaults. A missing or broken file gives none. */
 export function orgDefaults(companyDir: string): OrgDefaults {
@@ -189,6 +189,18 @@ export function orgDefaults(companyDir: string): OrgDefaults {
       residents: people.filter((p) => p?.resident === true && typeof p.id === 'string').map((p) => p.id as string),
     };
   } catch { return { residents: [] }; }
+}
+
+/** The same defaults from org.yaml as it is now, into a running hq's config (contract-reload.ts). A field that did not follow
+ *  org.yaml (`was`) was set in hq.config.json, and stays. Returns what it read, the `was` of the next time. */
+export function followOrg(cfg: HqConfig, was: OrgDefaults): OrgDefaults {
+  const now = orgDefaults(cfg.companyDir);
+  const residents = (o: OrgDefaults, manager: string) => (o.residents.length ? o.residents : [manager]);
+  const { managerId } = cfg;
+  if (cfg.monitoringLeadId === (was.monitoringLead ?? managerId)) cfg.monitoringLeadId = now.monitoringLead ?? now.manager ?? managerId;
+  if (now.manager && was.manager === managerId) cfg.managerId = now.manager;
+  if (cfg.capacity.residents.join() === residents(was, managerId).join()) cfg.capacity.residents = residents(now, cfg.managerId);
+  return now;
 }
 
 /** Where the company is, from one source (COMPANY_HOME, shared company-home.ts), first match wins: overrides

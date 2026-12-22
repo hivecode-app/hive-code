@@ -670,7 +670,8 @@ export class RootWatch {
   private store: Store;
   private mailbox: Mailbox;
   private inbox: Inbox | null;
-  private lead: string;
+  /** Whoever leads the monitoring now: set again when org.yaml loads (probes.ts reload). */
+  lead: string;
   /** The last snapshot of each cluster, for the deltas (counters, restarts). In memory: after a restart the first round has no deltas. */
   private last = new Map<string, Snapshot>();
   collect: (c: ClusterSpec, timeoutMs: number) => Promise<string> = (c, t) => collectCluster(c, t);

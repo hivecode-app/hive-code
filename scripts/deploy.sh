@@ -70,7 +70,8 @@ if [[ "${DEPLOY_REEXEC:-}" == 1 ]]; then
   flock -n 9 2>/dev/null || { echo "DEPLOY_REEXEC=1 בלי הנעילה שעוברת בירושה (fd 9): ריצה חוזרת באה רק מ-deploy_move_or_reexec." >&2; exit 1; }
 else
   exec 9>"$DSTATE/lock"
-  flock -n 9 || { echo "פריסה אחרת כבר רצה (נעילה ב-$DSTATE/lock)." >&2; exit 1; }
+  # A short wait: hq holds it for a moment when it moves the company to a merged contract (contract-reload.ts).
+  flock -w 10 9 || { echo "פריסה אחרת כבר רצה (נעילה ב-$DSTATE/lock)." >&2; exit 1; }
 fi
 
 summary=()
@@ -78,7 +79,7 @@ say() { summary+=("$1"); echo "• $1"; }
 step() { echo; echo "── $1"; }
 
 # What this run changed, for the rollback.
-prev_sha=""; sha=""; caddy_stage=""; range_log=""; lease=""; moved_checkout=0; company_prev=""; moved_company=0; lock_changed=1; hq_restarted=0; app_swapped=0; prev_release=""; caddy_changed=0; config_changed=0
+prev_sha=""; sha=""; caddy_stage=""; range_log=""; lease=""; moved_checkout=0; company_prev=""; moved_company=0; lock_changed=1; hq_restarted=0; app_swapped=0; prev_release=""; caddy_changed=0; config_changed=0; company_installed=0
 
 finish() {
   local rc=$1
@@ -121,6 +122,9 @@ rollback() {
       say "hq.config.json הוסר (לא היה לפני הפריסה)"
     fi
   fi
+  if ((company_installed)); then
+    if company_uninstall "$DSTATE"; then say "העותק המותקן של company/local חזר לקודם"; else say "העותק המותקן של company/local לא חזר לקודם, צריך לבדוק ידנית ($DSTATE/company-installed)"; fi
+  fi
   if ((moved_company)); then
     git -C "$CHOME" update-index -q --refresh || true
     if git -C "$CHOME" reset -q --keep "$company_prev"; then
@@ -144,6 +148,8 @@ rollback() {
     fi
   fi
   if ((hq_restarted)); then
+    # Written by the hq that goes now; one from before contract-reload.ts would leave it saying a commit that was put back.
+    rm -f "$STATE/company-loaded.sha"
     systemctl --user restart agent-company-hq
     if wait_health; then say "hq הופעל מחדש על ${prev_sha:0:7}"; else say "hq לא חזר אחרי החזרה. journalctl --user -u agent-company-hq"; fi
   fi
@@ -186,6 +192,8 @@ fi
 source "$repo/scripts/lib/hq-restart.sh"
 # shellcheck source=lib/deploy-sha.sh
 source "$repo/scripts/lib/deploy-sha.sh"
+# shellcheck source=lib/company-installed.sh
+source "$repo/scripts/lib/company-installed.sh"
 # shellcheck source=lib/caddy-stage.sh
 source "$repo/scripts/lib/caddy-stage.sh"
 
@@ -341,6 +349,13 @@ deploy_hq() {
   if [[ -f "$hook" ]]; then
     out="$(UNITS="$UNITS" ENGINE="$repo" bash "$hook")" || fail "$hook נכשל"
     say "השלבים המקומיים של החברה ($hook): $(tail -1 <<<"$out")"
+  fi
+
+  # What hq loads its probe kinds from, now that the steps above (their tests) passed: contract-reload.ts moves the checkout
+  # after this, never this copy. Not when the engine is its own company: nothing moves it between deploys.
+  if [[ "$CHOME" != "$repo" ]]; then
+    company_install "$CHOME" "$DSTATE" || fail "העתקת company/local ל-$DSTATE/company-installed נכשלה"
+    company_installed=1
   fi
 
   # Nodes (hq.config.json `nodes`, packages/hq/src/nodes.ts): the engine there to this commit, so the shifts there run
@@ -517,7 +532,10 @@ else
 fi
 trap - ERR
 # What runs now, for drift-check: written only after the end-to-end check passed.
-if [[ "$target" == hq || "$target" == all ]]; then echo "$sha" >"$DSTATE/hq.sha"; fi
+if [[ "$target" == hq || "$target" == all ]]; then
+  echo "$sha" >"$DSTATE/hq.sha"
+  if ((company_installed)); then git -C "$CHOME" rev-parse HEAD >"$DSTATE/company.sha"; fi
+fi
 if [[ "$target" == caddy || "$target" == all ]]; then echo "$sha" >"$DSTATE/caddy.sha"; fi
 # "מה לבדוק" (#108): hq hears which merged PRs are now live. Production is already verified: a failure here is said, not fatal.
 if out="$(node scripts/deploy-report.mjs "$target" "$sha" 2>&1)"; then say "$out"; else say "$out (הפריסה עצמה הצליחה. לשלוח שוב: node scripts/deploy-report.mjs $target $sha)"; fi

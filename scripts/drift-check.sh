@@ -84,12 +84,16 @@ else
   [[ -z "$("${cgit[@]}" status --porcelain 2>/dev/null)" ]] || d "החברה ב-$chome לא נקייה" "קבצי החברה בשרת שונו ביד"
 fi
 # This machine's own checks, next to its own deploy steps (company/local/deploy-hq.sh): one line per difference.
-if [[ -f "$chome/company/local/drift-check.sh" ]]; then
-  local_out="$(UNITS="$UNITS" bash "$chome/company/local/drift-check.sh")" || d "$chome/company/local/drift-check.sh נכשל (קוד $?)" "בדיקת הסטייה של המכונה נכשלה"
+# hq moves the checkout to a merged contract without a deploy (contract-reload.ts), so what was deployed is the installed copy.
+installed="$DSTATE/company-installed"
+if [[ -d "$installed" ]]; then local_dir="$installed/company/local"; else local_dir="$chome/company/local"; fi
+if [[ -f "$local_dir/drift-check.sh" ]]; then
+  local_out="$(UNITS="$UNITS" bash "$local_dir/drift-check.sh")" || d "$local_dir/drift-check.sh נכשל (קוד $?)" "בדיקת הסטייה של המכונה נכשלה"
   while IFS= read -r l; do [[ -n "$l" ]] && d "$l" "הגדרות של המכונה בשרת שונות ממה שנפרס"; done <<<"$local_out"
 fi
-# The live config against the company as deployed (its checkout), not against a main that is waiting for a GO.
-"${cgit[@]}" show "HEAD:company/hq.config.json" 2>/dev/null | cmp -s - "$STATE/hq.config.json" \
+# The live config against the company as deployed, not against a main that is waiting for a GO.
+config_deployed() { if [[ -d "$installed" ]]; then cat "$installed/company/hq.config.json"; else "${cgit[@]}" show "HEAD:company/hq.config.json"; fi; }
+config_deployed 2>/dev/null | cmp -s - "$STATE/hq.config.json" \
   || d "$STATE/hq.config.json שונה מ-company/hq.config.json בחברה שנפרסה ($chome) (או חסר: אז hq רץ עם ברירות מחדל גנריות)" "ההגדרות החיות של hq שונות ממה שאושר"
 envf="$HOME/.config/agent-company/hq.env"
 if [[ ! -f "$envf" ]]; then

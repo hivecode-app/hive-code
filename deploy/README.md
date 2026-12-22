@@ -66,3 +66,12 @@ scripts/deploy.sh hq --sha <sha>   # רק עד commit מסוים ב-main (או D
 - **`drift-check.sh`:** אם הוא קיים, `scripts/drift-check.sh` מריץ אותו. כל שורה שהוא מדפיס היא סטייה.
 
 למשל: כלי אישי שרץ על אותה מכונה עם timer משלו, או בדיקה ממכונה אחרת. מה שבתיקייה הזאת עובר עם החברה (גם אחרי הפיצול), לא עם המנוע.
+
+## מה נטען בלי פריסה, ומה מחכה לה
+
+אחרי מיזוג ל-`main` של החברה, hq טוען אותו לבד תוך כמה דקות, בלי restart (`packages/hq/src/contract-reload.ts`, האוטומציה `contract-reload` ב-org.yaml):
+
+- **נטען לבד:** `org.yaml`, האמנות (גם `monitoring`), התיקים, ה-skills והזיכרון. קודם `check:contract` רץ על ה-commit החדש בעותק זמני. אם הוא נכשל, ה-checkout לא זז, hq ממשיך עם הגרסה הקודמת, ובעל האוטומציה מקבל הודעה אחת. הבדיקה היא של המנוע שרץ, ולכן אמנה שצריכה בדיקה חדשה יותר נטענת רק אחרי פריסה של hq. ה-checkout מתקדם רק ב-fast-forward, רק כשהוא נקי ועל `main`, ולא בזמן פריסה (אותה נעילה).
+- **מחכה לפריסה של hq:** `company/local/` (סוגי ה-probes וצעדי המכונה) ו-`company/hq.config.json`. הקבצים מגיעים ל-checkout עם השאר, אבל מה שרץ הוא העותק שהפריסה התקינה ב-`~/.local/state/agent-company/deploy/company-installed/` (`scripts/lib/company-installed.sh`). ממנו hq טוען את סוגי ה-probes, ומולו `drift-check`, ‏`verify-prod` ו-`caddy-main.mjs` עובדים. probe שהרשומה החדשה שלו תלויה בסוג שעוד לא נפרס ממשיך לרוץ כמו קודם, גם אחרי restart, וראש הניטור מקבל הודעה.
+- **איזה commit בתוקף:** `~/.local/state/agent-company/company-loaded.sha` (מה ש-hq טען) ו-`deploy/company.sha` (מה שהפריסה התקינה). עליהם נשענים חלקי החברה ב-`live:` של האמנה.
+- **כיבוי:** המתג `<בעלים>/contract-reload` בלוח. בלי האוטומציה, או לפני הפריסה הראשונה שיוצרת את העותק המותקן, החברה מתקדמת רק בפריסה.
