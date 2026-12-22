@@ -34,6 +34,7 @@ import { Rotator } from './rotation.ts';
 import { ProbeRunner, registerProbeKinds } from './probes.ts';
 import { loadProbeKinds } from './probe-kit.ts';
 import { backupKind } from './backup-probe.ts';
+import { tlsExpiryKind } from './tls-expiry.ts';
 import { Pusher, loadOrCreateVapid, telegramVia, type TelegramSend, type WebPushSend } from './push.ts';
 import { fcmFromFile, type FcmSend } from './fcm.ts';
 import { backupOnce } from './backup.ts';
@@ -484,7 +485,7 @@ export class Hq {
     if (this.cfg.codexLean && this.store.getMeta('codex.lean_active') !== '1') this.store.setMeta('codex.lean_since', String(this.store.now()));
     this.store.setMeta('codex.lean_active', this.cfg.codexLean ? '1' : '0');
     // The company's own probe kinds (probe-kit.ts), before the charters are read: a probe of a kind not loaded is unsupported, and told.
-    registerProbeKinds([backupKind]);  // the engine's own kind on the same hooks (backup-probe.ts)
+    registerProbeKinds([backupKind, tlsExpiryKind]);  // the engine's own kinds on the same hooks (backup-probe.ts, tls-expiry.ts)
     const pk = await loadProbeKinds(this.cfg.probeKindsDir ?? join(this.cfg.companyDir, 'local', 'hq-probes'));
     if (pk.kinds.length || pk.errors.length) this.store.emit('probes.kinds', this.cfg.monitoringLeadId, pk);
     for (const e of pk.errors) console.warn(`[hq] probe kinds: ${e.file}: ${e.error}`);
