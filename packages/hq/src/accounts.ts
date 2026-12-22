@@ -47,7 +47,18 @@ export interface AccountDeps {
   profile?: (configDir: string | null) => Promise<Profile>;
   login?: (configDir: string, email?: string) => LoginProcess | Promise<LoginProcess>;
   probe?: (token: string) => Promise<TokenProbe>;
+  /** The state of a login (readLogin), from its file, never a token. configDir null = the owner's ~/.claude (read-only). */
+  loginState?: (configDir: string | null) => LoginState;
 }
+
+/**
+ * A `claude auth login` as its .credentials.json says. alive: it reads. empty: the CLI emptied it (its refresh was refused,
+ * invalid_grant). none: there is no login there. unknown: the file did not read now. expiresAt: the refresh token's end
+ * (about 30 days from the login, fixed), kept also when it is empty. changedAt: when the file last changed.
+ */
+export interface LoginState { state: 'alive' | 'empty' | 'none' | 'unknown'; expiresAt: number | null; changedAt: number | null }
+/** What hq already said about a login, in meta (a restart sends nothing again). seen: it was alive here once. */
+interface LoginTold { seen?: boolean; warned?: number; down?: number }
 
 export interface AccountRow {
   name: string; label: string; expect: string; config_dir: string | null; email: string | null; org: string | null;
@@ -73,6 +84,13 @@ const ALL_FULL_META = 'accounts.all_full_since';
 const QUOTA_FAILED = 'קריאת מכסה נכשלה:';
 const YEAR_MS = 365 * 24 * 3600_000;
 const WEEK_MS = 7 * 24 * 3600_000;
+const FIVE_HOURS_MS = 5 * 3600_000;
+/** The reminder before a login (claude auth login) expires: it lives about 30 days. */
+export const LOGIN_WARN_MS = 5 * 24 * 3600_000;
+const LOGIN_META = 'accounts.login.';
+/** A window's percentage, while it is still that window: until its reset, or its length after the read when that is not known. */
+const inWindow = (pct: number | null, reset: number | null, readAt: number | null, length: number, now: number): number | null =>
+  ((reset ?? (readAt == null ? Infinity : readAt + length)) > now ? pct : null);
 /** A weekly reset that passed, as the same hour in the nearest week still ahead: each account resets at its own fixed time. */
 export const resetAhead = (x: number | null, now: number): number | null =>
   (x == null || x > now ? x : x + Math.ceil((now - x + 1) / WEEK_MS) * WEEK_MS);
@@ -126,6 +144,7 @@ export class AccountManager {
         const { resolveClaudeBin } = (await import('@company/adapter' as string)) as { resolveClaudeBin: () => string };
         return probeToken(token, resolveClaudeBin());
       }),
+      loginState: deps.loginState ?? ((dir) => readLogin(dir ?? cfg.claudeHome)),
     };
     shifts.chooseAccount = (_identity, want) => this.choose(want);
     shifts.quotaParked = () => (this.parkedUntil() == null ? null : this.parkNote());
@@ -171,13 +190,21 @@ export class AccountManager {
   }
 
   get(name: string): AccountRow | undefined {
-    return this.store.db.prepare('SELECT * FROM accounts WHERE name = ?').get(name) as AccountRow | undefined;
+    const r = this.store.db.prepare('SELECT * FROM accounts WHERE name = ?').get(name) as AccountRow | undefined;
+    return r && this.current(r);
+  }
+
+  /** The percentages of windows that passed are not known any more (invariant 24): with no login to read by, they would stay forever. */
+  private current(r: AccountRow): AccountRow {
+    const now = this.store.now();
+    return { ...r, five_hour_pct: inWindow(r.five_hour_pct, r.five_hour_resets_at, r.snapshot_at, FIVE_HOURS_MS, now),
+      seven_day_pct: inWindow(r.seven_day_pct, r.seven_day_resets_at, r.snapshot_at, WEEK_MS, now) };
   }
 
   rows(): AccountRow[] {
     const names = this.cfg.accounts.map((a) => a.name);
     return (this.store.db.prepare('SELECT * FROM accounts').all() as AccountRow[])
-      .filter((r) => names.includes(r.name)).sort((a, b) => names.indexOf(a.name) - names.indexOf(b.name));
+      .filter((r) => names.includes(r.name)).map((r) => this.current(r)).sort((a, b) => names.indexOf(a.name) - names.indexOf(b.name));
   }
 
   private set(name: string, f: Partial<AccountRow>): void {
@@ -188,11 +215,14 @@ export class AccountManager {
   }
 
   // ── placement ────────────────────────────────────────────────────────────
-  /** The CLI's own login is always usable (it is what every shift ran on before); a managed one only once verified.
+  /** The CLI's own login is always usable (it is what every shift ran on before); a managed one only once verified, and
+   *  then also with its login gone (invariant 24): shifts run on the token, the login only reads the profile and the quota.
    *  Never a duplicate: the same Claude account twice is one account's quota, not two. */
   usable(r: AccountRow, rows?: AccountRow[]): boolean {
-    return this.hasToken(r) && r.health !== 'disabled' && (r.config_dir == null || r.health === 'ok') && !this.duplicateOf(r, rows);
+    return this.hasToken(r) && r.health !== 'disabled' && (r.config_dir == null || r.health === 'ok' || this.loginLost(r)) && !this.duplicateOf(r, rows);
   }
+  /** A managed account whose login does not read now, and the last one that did was the account he asked for. */
+  private loginLost(r: AccountRow): boolean { return r.health === 'needs_login' && !!r.email && matchesExpect(r.email, r.expect); }
   /** A token in hq's hands that has not expired (an expired one stopped the work 14 days after he was told). */
   hasToken(r: AccountRow): boolean { return !!r.token_path && !!r.token_sha && (r.expires_at == null || r.expires_at > this.store.now()); }
   /** What the app shows: an account blocked until a future time is not ok (invariant 7), whatever its login is. */
@@ -351,13 +381,24 @@ export class AccountManager {
       return;
     }
     if (f.t !== 'event' || f.ev.kind !== 'rate_limit') return;
-    const ev = f.ev as { status?: string; resetsAt?: number; fiveHour?: number; sevenDay?: number };
+    const ev = f.ev as { status?: string; resetsAt?: number; rateLimitType?: string; fiveHour?: number; sevenDay?: number };
     const name = row.account ?? this.primary;
-    if (!this.get(name)) return;
+    const r = this.get(name);
+    if (!r) return;
+    const now = this.store.now();
     const pct = (v?: number) => (typeof v === 'number' ? Math.round(v * 1000) / 10 : undefined);
-    const fields: Partial<AccountRow> = { snapshot_at: this.store.now() };
-    if (pct(ev.fiveHour) != null) fields.five_hour_pct = pct(ev.fiveHour)!;
-    if (pct(ev.sevenDay) != null) fields.seven_day_pct = pct(ev.sevenDay)!;
+    // Each percentage with the reset of its own window: with no login, these frames are all that is read. One this frame
+    // does not give, with no reset known, is not carried on: snapshot_at moves with every frame, so it would never pass.
+    const fields: Partial<AccountRow> = { snapshot_at: now };
+    const resetOf = (type: string) => (ev.rateLimitType === type ? toMs(ev.resetsAt) : null);
+    if (pct(ev.fiveHour) != null) {
+      fields.five_hour_pct = pct(ev.fiveHour)!;
+      fields.five_hour_resets_at = resetOf('five_hour') ?? ((r.five_hour_resets_at ?? 0) > now ? r.five_hour_resets_at : null);
+    } else if (r.five_hour_pct != null && r.five_hour_resets_at == null) fields.five_hour_pct = null;
+    if (pct(ev.sevenDay) != null) {
+      fields.seven_day_pct = pct(ev.sevenDay)!;
+      fields.seven_day_resets_at = resetOf('seven_day') ?? resetAhead(r.seven_day_resets_at, now);
+    } else if (r.seven_day_pct != null && r.seven_day_resets_at == null) fields.seven_day_pct = null;
     if (ev.status !== 'rejected') { if (live) this.set(name, fields); return; }
     const until = toMs(ev.resetsAt) ?? this.store.now() + 3600_000;
     // A replayed rejection (reconnect after an hq restart) still counts while its window is open; the next
@@ -548,8 +589,15 @@ export class AccountManager {
 
   /** get_usage of one account, from its config dir here (a setup token reads no quota). */
   private async readUsage(r: AccountRow): Promise<void> {
+    // Nothing to read by (watchLogins told its owner): what the shifts' own frames say stays.
+    if (this.deps.loginState(r.config_dir).state === 'empty') return;
     try {
       const u = await this.deps.usage({ name: r.name, configDir: r.config_dir });
+      // get_usage with no login answers with no numbers, not with an error: not a read, and it erases nothing.
+      if (u.fiveHour == null && u.sevenDay == null) {
+        if (!r.note) this.set(r.name, { note: `${QUOTA_FAILED} אין מספרים בתשובה` });
+        return;
+      }
       const five = ms(u.resetsAt.fiveHour), seven = ms(u.resetsAt.sevenDay);
       const full = (u.fiveHour ?? 0) >= 100 ? five : (u.sevenDay ?? 0) >= 100 ? seven : null;
       this.set(r.name, { five_hour_pct: u.fiveHour, seven_day_pct: u.sevenDay, five_hour_resets_at: five, seven_day_resets_at: seven ?? resetAhead(r.seven_day_resets_at, this.store.now()),
@@ -572,7 +620,7 @@ export class AccountManager {
       const v = await this.verify(r.name);
       this.store.emit('account.enabled', null, { account: r.name });
       this.mailbox.tell({ msg_id: `account-enabled-${r.name}-${this.store.now()}`, from: 'hq', to: this.cfg.managerId, priority: 'next',
-        body: `חשבון ${r.label} פתוח שוב: המנוי חזר${v.health === 'ok' ? ', והוא מקבל משמרות.' : `, אבל ${v.note ?? 'הוא עוד לא תקין'}.`}` });
+        body: `חשבון ${r.label} פתוח שוב: המנוי חזר${this.usable(v) ? ', והוא מקבל משמרות.' : `, אבל ${v.note ?? 'הוא עוד לא תקין'}.`}` });
     }
   }
 
@@ -627,6 +675,8 @@ export class AccountManager {
     renameSync(`${file}.tmp`, file);
     this.set(name, { token_path: file, token_sha: sha256(readFileSync(file)), expires_at: opts.expiresAt ?? now + YEAR_MS,
       expires_estimated: opts.estimated ? 1 : 0, expiry_told_at: null, seven_day_resets_at: p.sevenDayResetsAt,
+      // The percentage as it is now (current): one of a week that passed does not become the new week's.
+      seven_day_pct: this.get(name)!.seven_day_pct,
       // A run on it just worked: a rejection from before is not true any more.
       ...(p.status?.startsWith('allowed') ? { blocked_until: null } : {}),
       // What said there is no token is not true any more, with or without a config dir to verify by.
@@ -656,6 +706,7 @@ export class AccountManager {
    */
   watchFull(): void {
     this.expireTokens();
+    this.watchLogins();
     this.watchNone();
     // An account open again: what waited on quota goes now (invariant 17), whatever the automation.
     if (this.parkedUntil() == null) this.store.bg(this.mailbox.retryParked(), 'mailbox.retryParked');
@@ -721,6 +772,51 @@ export class AccountManager {
   }
 
   /**
+   * The logins hq reads the profile and the quota by (invariant 23): ~/.claude here and each managed config dir. The owner
+   * of accounts hears once LOGIN_WARN_MS before one expires, and at once, once per fall, when it expired or the CLI emptied
+   * it. Only on this machine: ~/.claude on a node is empty on purpose. Reads the file, never writes it (dir-0016).
+   */
+  private watchLogins(): void {
+    const now = this.store.now();
+    const tz = readTimeZone(this.cfg.companyDir);
+    const dirs = new Set<string | null>();
+    for (const r of this.rows()) {
+      if (dirs.has(r.config_dir)) continue;
+      dirs.add(r.config_dir);
+      const l = this.deps.loginState(r.config_dir);
+      if (l.state === 'unknown') continue;
+      const key = `${LOGIN_META}${r.name}`;
+      const was = JSON.parse(this.store.getMeta(key) || '{}') as LoginTold;
+      const save = (t: LoginTold) => this.store.setMeta(key, JSON.stringify(t));
+      const expired = l.expiresAt != null && l.expiresAt <= now;
+      const where = r.config_dir ?? '~/.claude בשרת הראשי';
+      const fix = r.config_dir ? `התחברות חדשה: \`POST /api/accounts/${r.name}/login\`` : `התחברות חדשה: \`claude auth login\` בשרת הראשי, כ-${r.expect}`;
+      if (l.state === 'alive' && !expired) {
+        // Back (or connected by hand): the profile is read again now, which clears the note and `needs_login`.
+        if (was.down != null || (r.health === 'needs_login' && !this.pending.has(r.name))) this.store.bg(this.verify(r.name), 'accounts.verify');
+        const soon = l.expiresAt != null && l.expiresAt - now <= LOGIN_WARN_MS
+          // The same login's expiry may move a little between refreshes; a new login's is weeks later.
+          && (was.warned == null || l.expiresAt - was.warned > 24 * 3600_000);
+        if (!was.seen || was.down != null || soon) save({ seen: true, warned: soon ? l.expiresAt! : was.warned });
+        if (soon) {
+          this.mailbox.tell({ msg_id: `account-login-expiry-${r.name}-${l.expiresAt}`, from: 'hq', to: this.owner, priority: 'next',
+            body: `ההתחברות של החשבון ${r.label} (${where}) פגה ${whenLocal(l.expiresAt!, now, tz)}. אחרי זה המכסה והפרופיל שלו לא נקראים. ${fix}.` });
+        }
+        continue;
+      }
+      // `none` with nothing seen here before was never a login: a fresh install, or a managed account not connected yet.
+      if (was.down != null || (l.state === 'none' && !was.seen)) continue;
+      const at = expired ? l.expiresAt! : l.changedAt ?? now;
+      save({ ...was, down: now });
+      this.store.emit('account.login_down', null, { name: r.name, at, state: expired ? 'expired' : l.state });
+      const runs = this.usable(r) ? 'המשמרות ממשיכות לרוץ עליו, על הטוקן' : `הוא גם לא מקבל משמרות${r.note ? ` (${r.note})` : ''}`;
+      this.mailbox.tell({ msg_id: `account-login-down-${r.name}-${now}`, from: 'hq', to: this.owner, priority: 'now',
+        body: `ההתחברות של החשבון ${r.label} (${where}) ${expired ? 'פגה' : l.state === 'none' ? 'נמחקה' : 'התרוקנה'} ${whenLocal(at, now, tz)}. `
+          + `מה נפגע: המכסה והפרופיל שלו לא נקראים, והאחוזים מתעדכנים רק ממשמרות שרצות עליו${r.config_dir ? '' : '. גם `claude` שמישהו מריץ בשרת על ~/.claude לא מחובר'}. ${runs}. ${fix}.` });
+    }
+  }
+
+  /**
    * Not one account to run on (#547): capacity is empty, so allFull() is false and nothing above tells him, while every
    * Claude launch fails (shifts.ts). One urgent item, whatever the `accounts` automation says (launches fail either way),
    * with each account's state; it closes by itself once one account is usable again.
@@ -771,6 +867,8 @@ export class AccountManager {
     try { p = await this.deps.profile(r.config_dir); }
     catch (e) {
       // The main account runs on its token, not on ~/.claude: a profile not read there is said as such, never as "no token".
+      // One that is the wrong account, off for payment or without a token stays so: a login gone does not make it right.
+      if (r.config_dir && ['wrong_account', 'disabled', 'needs_token'].includes(r.health)) return r;
       this.set(name, r.config_dir ? { health: 'needs_login', note: `אין התחברות תקפה (${(e as Error).message.slice(0, 120)})` } : { note: `קריאת הפרופיל מ-~/.claude נכשלה (${(e as Error).message.slice(0, 140)})` });
       return this.get(name)!;
     }
@@ -893,6 +991,20 @@ function defaultUsage(cfg: HqConfig): (a: UsageTarget) => Promise<UsageReply> {
     }
     return engine!.usage({ name: a.name, configDir: a.configDir ?? undefined });
   };
+}
+
+/** The state of the login in `dir`, from its .credentials.json (read only): see LoginState. */
+export function readLogin(dir: string): LoginState {
+  const file = join(dir, '.credentials.json');
+  let text: string, changedAt: number;
+  try { text = readFileSync(file, 'utf8'); changedAt = statSync(file).mtimeMs; }
+  catch (e) { return { state: (e as NodeJS.ErrnoException).code === 'ENOENT' ? 'none' : 'unknown', expiresAt: null, changedAt: null }; }
+  let o: { accessToken?: string; refreshToken?: string; refreshTokenExpiresAt?: number } | undefined;
+  try { o = (JSON.parse(text) as { claudeAiOauth?: typeof o } | null)?.claudeAiOauth; }
+  catch { return { state: 'unknown', expiresAt: null, changedAt }; }
+  if (!o) return { state: 'none', expiresAt: null, changedAt };
+  return { state: o.accessToken || o.refreshToken ? 'alive' : 'empty',
+    expiresAt: typeof o.refreshTokenExpiresAt === 'number' ? o.refreshTokenExpiresAt : null, changedAt };
 }
 
 /** GET /api/oauth/profile with the account's own access token (read-only); falls back to the CLI's cached oauthAccount. */

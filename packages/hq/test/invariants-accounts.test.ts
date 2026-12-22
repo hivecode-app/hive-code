@@ -33,8 +33,13 @@ async function env(o: { listen?: boolean } = {}) {
   const usage = new Map<string, Partial<UsageReply>>();
   // What one tiny run on a token answers (accounts.ts probeToken), by token.
   const probes = new Map<string, TokenProbe>();
+  // The accounts whose login does not read (readProfile throws on an emptied one).
+  const noLogin = new Set<string>();
   const deps = {
-    profile: async (dir: string | null) => (dir == null ? PRIMARY : SECOND),
+    profile: async (dir: string | null) => {
+      if (noLogin.has(dir == null ? 'owner-account' : 'hive-owner')) throw new Error('אין accessToken ב-.credentials.json');
+      return dir == null ? PRIMARY : SECOND;
+    },
     usage: async (a: { name: string }) => ({ fiveHour: 10, sevenDay: 20, resetsAt: {}, raw: null, ...usage.get(a.name) }),
     login: () => { throw new Error('no login in these tests'); },
     probe: async (t: string) => probes.get(t) ?? { sevenDayResetsAt: null, error: 'Failed to authenticate: OAuth token revoked.' },
@@ -47,7 +52,7 @@ async function env(o: { listen?: boolean } = {}) {
   await e.hq.accounts.refresh();
   // The fake launcher runs a node's host here too: its socket needs no ssh forward.
   e.hq.shifts.nodes = { forward: async () => {} };
-  return { ...e, usage, probes, acct: e.hq.accounts };
+  return { ...e, usage, probes, noLogin, claudeHome, acct: e.hq.accounts };
 }
 
 /** A live shift: here, or on the node (its task is placed there, as the scheduler does). */
@@ -1161,5 +1166,150 @@ test('a run outside a shift skips the accounts it was just refused on, in that c
     e.probes.set('sk-ant-oat01-other-back', { sevenDayResetsAt: e.clock.now() + 2 * 24 * 3600_000, error: null });
     await e.acct.setToken(other, 'sk-ant-oat01-other-back');
     assert.equal((await chooseAccount(svc, { skip: [first] })).name, other);
+  } finally { await e.cleanup(); }
+});
+
+/** A login as `claude auth login` leaves it, and as the CLI leaves it once its refresh is refused (invalid_grant). */
+function writeLogin(dir: string, expiresAt: number, state: 'alive' | 'empty' = 'alive') {
+  const t = state === 'alive' ? 'sk-ant-test-login' : '';
+  writeFileSync(join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: t, refreshToken: t,
+    expiresAt: state === 'alive' ? expiresAt : 0, refreshTokenExpiresAt: expiresAt } }));
+}
+
+test('a login that is about to expire is told once ahead, and one that fell is told at once, once per fall', async () => {
+  const DAY = 24 * 3600_000;
+  for (const name of ['owner-account', 'hive-owner']) {
+    const e = await env();
+    try {
+      (e.hq.mailbox as unknown as { deliver: () => Promise<void> }).deliver = async () => {};
+      const dir = name === 'owner-account' ? e.claudeHome : e.acct.get('hive-owner')!.config_dir!;
+      const label = e.acct.get(name)!.label;
+      // The owner of accounts (tamar in the charter; this test's company has none, so its manager).
+      const said = (what: string) => e.hq.store.db.prepare(`SELECT body FROM messages WHERE to_identity = ? AND id LIKE ?`)
+        .all(e.cfg.managerId, `account-login-${what}-${name}-%`) as { body: string }[];
+      const sweep = async () => { await e.acct.refresh(); await e.hq.store.idle(); };
+      const restart = () => e.acct.sync();
+      await sweep();
+      assert.equal(said('down').length, 0, `${name}: no login there yet is not a fall`);
+
+      const end = e.clock.now() + 30 * DAY;
+      writeLogin(dir, end);
+      await sweep();
+      assert.equal(said('expiry').length, 0, `${name}: a month ahead, nothing`);
+      e.clock.advance(26 * DAY);
+      for (let i = 0; i < 3; i++) { await sweep(); restart(); }
+      // The CLI refreshed it: the same login, its expiry a second off.
+      writeLogin(dir, end + 1000);
+      await sweep();
+      assert.equal(said('expiry').length, 1, `${name}: one reminder`);
+      assert.match(said('expiry')[0]!.body, new RegExp(label));
+
+      // It expires, and the CLI empties it only an hour later: one fall. The automation off too.
+      e.hq.store.setToggle('yoav/accounts', false);
+      e.clock.advance(4 * DAY + MIN);
+      e.acct.watchFull();
+      assert.equal(said('down').length, 1, `${name}: told as it expires`);
+      e.noLogin.add(name);
+      writeLogin(dir, end + 1000, 'empty');
+      e.hq.store.setToggle('yoav/accounts', true);
+      for (let i = 0; i < 3; i++) { e.clock.advance(SWEEP_MS); await sweep(); restart(); }
+      assert.equal(said('down').length, 1, `${name}: once per fall`);
+      assert.match(said('down')[0]!.body, new RegExp(`${label}.*פגה.*מה נפגע`));
+
+      // A new login: the account's note is gone, and its own reminder and fall are told again.
+      e.noLogin.delete(name);
+      const next = e.clock.now() + 30 * DAY;
+      writeLogin(dir, next);
+      await sweep();
+      assert.equal(e.acct.get(name)!.health, 'ok');
+      assert.equal(e.acct.get(name)!.note, null);
+      e.clock.advance(26 * DAY);
+      await sweep();
+      assert.equal(said('expiry').length, 2, `${name}: the new login's own reminder`);
+      // Emptied before its end (revoked).
+      writeLogin(dir, next, 'empty');
+      await sweep();
+      await sweep();
+      assert.equal(said('down').length, 2, `${name}: the second fall`);
+      assert.match(said('down')[1]!.body, /התרוקנה/);
+      assert.ok(!said('down').concat(said('expiry')).some((m) => m.body.includes('sk-ant')), 'no token in a message');
+    } finally { await e.cleanup(); }
+  }
+});
+
+test('a managed account whose login is gone keeps taking shifts on its token, and an old percentage never holds it', async () => {
+  const e = await env();
+  try {
+    const DAY = 24 * 3600_000;
+    const hive = () => e.acct.get('hive-owner')!;
+    await e.acct.verify('hive-owner');
+    // Its week ran out by the last read there was (18/12), and then its login fell.
+    fullWeek(e, 'hive-owner');
+    e.usage.set('owner-account', { fiveHour: 10, sevenDay: 86 });
+    await e.acct.refresh();
+    e.noLogin.add('hive-owner');
+    writeLogin(hive().config_dir!, e.clock.now(), 'empty');
+    // get_usage on an emptied login answers with no numbers.
+    e.usage.set('hive-owner', { fiveHour: null, sevenDay: null });
+    await e.acct.verify('hive-owner');
+    await e.acct.refresh();
+    assert.equal(hive().health, 'needs_login');
+    assert.ok(e.acct.usable(hive()), 'its token runs');
+    assert.ok(e.acct.full(hive()), 'still full until its reset');
+    assert.equal(e.acct.pick()!.name, 'owner-account');
+    // Its week resets, with nobody to read it: the 100% is not known any more, and it is the one with room.
+    e.clock.advance(3 * DAY + MIN);
+    await e.acct.refresh();
+    assert.equal(hive().seven_day_pct, null);
+    assert.ok(!e.acct.full(hive()));
+    assert.equal(e.acct.pick()!.name, 'hive-owner');
+    // A new token names the new week's reset: last week's 100% does not come back with it.
+    const newWeek = e.clock.now() - MIN + 7 * DAY;
+    e.probes.set('sk-ant-oat01-hive-new-week', { sevenDayResetsAt: newWeek, error: null, status: 'allowed' });
+    await e.acct.setToken('hive-owner', 'sk-ant-oat01-hive-new-week');
+    assert.equal(hive().seven_day_resets_at, newWeek);
+    assert.equal(hive().seven_day_pct, null);
+    assert.equal(e.acct.pick()!.name, 'hive-owner');
+    const s = await shift(e, 'rotem', 'local');
+    assert.equal(s.account, 'hive-owner');
+
+    // The shift's own frames are its numbers now, and a sweep that reads nothing leaves them.
+    const host = e.launcher.hosts.get(s.id)!;
+    const reset = Math.floor((e.clock.now() + 2 * DAY) / 1000);
+    host.event({ kind: 'rate_limit', status: 'allowed_warning', rateLimitType: 'seven_day', resetsAt: reset, sevenDay: 0.8 } as EngineEvent);
+    await until(() => hive().seven_day_pct === 80, 'the frame counts');
+    assert.equal(hive().seven_day_resets_at, reset * 1000);
+    await e.acct.refresh();
+    assert.equal(hive().seven_day_pct, 80);
+    // A five-hour percentage with no reset known does not live on frames that do not give it.
+    e.hq.store.db.prepare(`UPDATE accounts SET five_hour_pct = 100, five_hour_resets_at = NULL WHERE name = 'hive-owner'`).run();
+    host.event({ kind: 'rate_limit', status: 'allowed_warning', rateLimitType: 'seven_day', resetsAt: reset, sevenDay: 0.81 } as EngineEvent);
+    await until(() => hive().seven_day_pct === 81, 'the next frame');
+    assert.equal(hive().five_hour_pct, null);
+
+    // A real rejection still blocks it, until its reset only.
+    e.hq.store.setToggle('yoav/accounts', false);
+    reject(e, e.hq.shifts.get(s.id)!, reset);
+    await until(() => e.acct.blocked(hive()), 'blocked');
+    await e.acct.refresh();
+    assert.ok(e.acct.blocked(hive()), 'a sweep with nothing read does not open it');
+    assert.equal(e.acct.pick()!.name, 'owner-account');
+    e.clock.advance(2 * DAY + MIN);
+    assert.ok(!e.acct.full(hive()));
+
+    // What blocks as before, the login gone or not: another account's login, a payment, no token, never connected.
+    const as = async (sql: string) => {
+      e.hq.store.db.prepare(`UPDATE accounts SET ${sql} WHERE name = 'hive-owner'`).run();
+      await e.acct.verify('hive-owner');
+      return e.acct.usable(hive());
+    };
+    for (const h of ['wrong_account', 'disabled', 'needs_token']) {
+      assert.equal(await as(`health = '${h}'`), false, h);
+      assert.equal(hive().health, h, `${h} stays`);
+    }
+    assert.equal(await as(`health = 'needs_login', email = 'someone-else@example.com'`), false, 'the last login read was another account');
+    assert.equal(await as(`health = 'needs_login', email = NULL`), false, 'never verified');
+    assert.equal(await as(`email = 'hive-owner@example.com'`), true);
+    assert.equal(await as(`token_sha = NULL`), false, 'no token');
   } finally { await e.cleanup(); }
 });
