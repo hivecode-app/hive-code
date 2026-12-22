@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeEnv, until } from './helpers.ts';
-import { BUSY_REASON } from '../src/scheduler.ts';
+import { BUSY_REASON, TURN_REASON } from '../src/scheduler.ts';
 import { openTasks } from '../src/open-tasks.ts';
 
 test('#224: over the load or short of memory here, nothing starts and the queue says why; it starts when that passes', async () => {
@@ -32,6 +32,116 @@ test('#224: over the load or short of memory here, nothing starts and the queue 
     await hq.scheduler.fill();
     await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running once it passed');
     assert.equal(hq.scheduler.slots().pressure, null);
+  } finally { await env.cleanup(); }
+});
+
+const OVER = () => ({ load1: 30, cpus: 8 }); // 3.75 per CPU, over 1.5
+/** Its state, and why it waits. */
+const at = (hq: Awaited<ReturnType<typeof makeEnv>>['hq'], id: number) => {
+  const t = hq.scheduler.task(id)!;
+  return t.state === 'running' ? 'running' : hq.scheduler.waitReason(t, hq.scheduler.slots());
+};
+
+test('task 3602: over the load a p0 starts and a p1 waits', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    hq.scheduler.loadInfo = OVER;
+    const p1 = hq.scheduler.addTask({ title: 'p1', project: 'agent-company', priority: 1 });
+    const p0 = hq.scheduler.addTask({ title: 'p0', project: 'agent-company', priority: 0 });
+    await until(() => at(hq, p0.id) === 'running', 'the p0 runs');
+    env.clock.advance(5 * 60_000);
+    await hq.scheduler.fill();
+    assert.equal(at(hq, p1.id), BUSY_REASON);
+  } finally { await env.cleanup(); }
+});
+
+test('task 3602: over the load two p0s start one at a time, the second once the first is 2 minutes in', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, clock } = env;
+    hq.store.setToggle('scheduler', false);
+    const add = (title: string) => hq.scheduler.addTask({ title, project: 'agent-company', priority: 0 });
+    const [a, b] = [add('א'), add('ב')];
+    hq.scheduler.loadInfo = OVER;
+    hq.store.setToggle('scheduler', true);
+    await hq.scheduler.fill();
+    await until(() => at(hq, a.id) === 'running', 'the first runs');
+    assert.equal(at(hq, b.id), TURN_REASON);
+    clock.advance(60_000);
+    await hq.scheduler.fill();
+    assert.equal(at(hq, b.id), TURN_REASON);
+    clock.advance(61_000);
+    await hq.scheduler.fill();
+    await until(() => at(hq, b.id) === 'running', 'the second runs');
+  } finally { await env.cleanup(); }
+});
+
+test('task 3602: over the load p0s whose launch fails go one every 2 minutes too', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher, clock } = env;
+    launcher.fail = true;
+    hq.scheduler.loadInfo = OVER;
+    const ids = ['א', 'ב', 'ג'].map((title) => hq.scheduler.addTask({ title, project: 'agent-company', priority: 0 }).id);
+    const tries = () => launcher.launches.filter((l) => ids.some((id) => l.identity === `agent-company-t${id}`)).length;
+    await until(() => tries() === 1, 'the first try');
+    await hq.scheduler.fill();
+    await hq.scheduler.fill();
+    assert.equal(tries(), 1);
+    clock.advance(2 * 60_000 + 1000);
+    await hq.scheduler.fill();
+    await until(() => tries() === 2, 'the next one');
+    await hq.scheduler.fill();
+    assert.equal(tries(), 2);
+    // A failing one does not take every turn: the third, which never tried, is next, and it starts.
+    launcher.fail = false;
+    clock.advance(2 * 60_000 + 1000);
+    await hq.scheduler.fill();
+    await until(() => hq.scheduler.task(ids[2]!)!.state === 'running', 'the third runs');
+    assert.deepEqual(ids.map((id) => launcher.launches.filter((l) => l.identity === `agent-company-t${id}`).length), [1, 1, 1]);
+  } finally { await env.cleanup(); }
+});
+
+test('task 3602: a lone p0 whose start failed over the load does not say it waits for another p0', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher, clock } = env;
+    launcher.fail = true;
+    hq.scheduler.loadInfo = OVER;
+    const t = hq.scheduler.addTask({ title: 'לבד', project: 'agent-company', priority: 0 });
+    await until(() => hq.scheduler.inBackoff(t.id) && !hq.scheduler.isStarting(t.id), 'its start failed');
+    clock.advance(61_000);
+    assert.equal(hq.scheduler.inBackoff(t.id), false);
+    assert.equal(at(hq, t.id), 'ניסיון חוזר בעוד רגע');
+  } finally { await env.cleanup(); }
+});
+
+test('task 3602: over the load a p0 still waits for memory, a memory stall and maxSlots, and the reason is that one', async () => {
+  const env = await makeEnv({ cfg: { capacity: { maxSlots: 1 } as never } });
+  try {
+    const { hq } = env;
+    hq.scheduler.loadInfo = OVER;
+    hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 4096 + 1000 });
+    const t = hq.scheduler.addTask({ title: 'p0', project: 'agent-company', priority: 0 });
+    await hq.scheduler.fill();
+    assert.equal(at(hq, t.id), BUSY_REASON);
+    const why: string[] = [];
+    openTasks(hq.store, hq.scheduler, hq.board(), (w) => { why.push(w); return { reason: w, waiting_for: null, eta_min: null }; });
+    assert.deepEqual(why, ['memory'], 'not "waiting for the load to go down"');
+
+    hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 19_000, psiSome10: 31 });
+    await hq.scheduler.fill();
+    assert.equal(at(hq, t.id), BUSY_REASON);
+    assert.equal(hq.scheduler.heldFor(hq.scheduler.task(t.id)!, hq.scheduler.slots()), 'memory');
+
+    hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 19_000 });
+    await hq.scheduler.fill();
+    await until(() => at(hq, t.id) === 'running', 'running once memory is back, the load as high');
+    env.clock.advance(5 * 60_000);
+    const next = hq.scheduler.addTask({ title: 'p0 נוספת', project: 'agent-company', priority: 0 });
+    await hq.scheduler.fill();
+    assert.equal(at(hq, next.id), 'מחכה למשבצת', 'the one slot is taken');
   } finally { await env.cleanup(); }
 });
 

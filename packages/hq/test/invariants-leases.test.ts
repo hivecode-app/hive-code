@@ -3,7 +3,7 @@
 // so it ran with no lease at all. A worker now asks how long, and a lease that still runs is renewed up to an upper ceiling.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { makeEnv } from './helpers.ts';
+import { makeEnv, until } from './helpers.ts';
 import { DEFAULT_HEAVY } from '../src/heavy.ts';
 
 const CHARTER = `---
@@ -225,18 +225,19 @@ async function urgentSetup() {
   const s = await setup();
   s.env.hq.leases.cpuNow = () => null;
   s.env.hq.scheduler.memInfo = () => ({ totalMb: 64_000, availableMb: 40_000 });
-  const busy = () => { s.env.hq.scheduler.loadInfo = () => ({ load1: 100, cpus: 8 }); };
-  const calm = () => { s.env.hq.scheduler.loadInfo = () => ({ load1: 1, cpus: 8 }); };
+  // Memory: 1104MB over the reserve, no room for a shift and enough for a smoke. The load alone no longer holds a p0 (task 3602).
+  const busy = () => { s.env.hq.scheduler.memInfo = () => ({ totalMb: 64_000, availableMb: 5_200 }); };
+  const calm = () => { s.env.hq.scheduler.memInfo = () => ({ totalMb: 64_000, availableMb: 40_000 }); };
   const p0 = () => { busy(); return s.env.hq.scheduler.addTask({ title: 'תיקון דחוף בפרוד', priority: 0 }); };
   return { ...s, busy, calm, p0 };
 }
 
-test('while a p0 task waits for the machine\'s load, a lower-priority reserve waits behind it; a p0 lease does not', async () => {
+test('while a p0 task waits for the machine, a lower-priority reserve waits behind it; a p0 lease does not', async () => {
   const { env, db, a, b, calm, p0 } = await urgentSetup();
   try {
     const urgent = p0();
     await new Promise((r) => setImmediate(r));
-    assert.equal(env.hq.scheduler.task(urgent.id)!.state, 'queued', 'the p0 waits for the load');
+    assert.equal(env.hq.scheduler.task(urgent.id)!.state, 'queued', 'the p0 waits for the memory');
     assert.equal(env.hq.leases.urgentFor('local')?.id, urgent.id);
     const low = await a({ class: 'smoke', note: 'סבב שיחות מדומות' });
     assert.equal(low.status, 'queued', 'a p2 smoke does not take the machine from a waiting p0');
@@ -247,7 +248,7 @@ test('while a p0 task waits for the machine\'s load, a lower-priority reserve wa
     // The p0's own work (a p0 caller) is not held by it.
     db.prepare(`UPDATE tasks SET priority = 0 WHERE identity = 'amit'`).run();
     assert.equal((await b({ class: 'smoke' })).status, 'granted');
-    // The p0 starts (the load went down): whoever waited is served.
+    // The p0 starts (memory freed): whoever waited is served.
     calm();
     db.prepare(`UPDATE tasks SET state = 'running' WHERE id = ?`).run(urgent.id);
     env.hq.leases.sweep();
@@ -317,9 +318,8 @@ test('a lower-priority lease that waits while a p0 waits holds no memory for its
   const { env, db, a, p0 } = await urgentSetup();
   try {
     // 404MB over the reserve: no room for a shift, and a smoke (1GB of its 2GB ceiling) waits for memory.
-    env.hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 4_500 });
     const urgent = p0();
-    env.hq.scheduler.loadInfo = () => ({ load1: 1, cpus: 8 });
+    env.hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 4_500 });
     await new Promise((r) => setImmediate(r));
     assert.equal(env.hq.scheduler.waitReason(env.hq.scheduler.task(urgent.id)!, env.hq.scheduler.slots()), 'השרת עמוס');
     const low = await a({ class: 'smoke' });
@@ -332,7 +332,7 @@ test('a lower-priority lease that waits while a p0 waits holds no memory for its
 });
 
 test('with no p0 waiting, or a p0 waiting for something other than the machine, leases run as before', async () => {
-  const { env, a, p0 } = await urgentSetup();
+  const { env, a, calm, p0 } = await urgentSetup();
   try {
     assert.equal((await a({ class: 'smoke' })).status, 'granted', 'no p0: as before');
     const urgent = p0();
@@ -341,6 +341,40 @@ test('with no p0 waiting, or a p0 waiting for something other than the machine, 
     env.hq.store.setToggle('scheduler', false);
     assert.equal(env.hq.scheduler.waitReason(env.hq.scheduler.task(urgent.id)!, env.hq.scheduler.slots()), 'התור עצור');
     assert.equal(env.hq.leases.urgentFor('local'), null);
+    calm();
+    env.hq.scheduler.loadInfo = () => ({ load1: 100, cpus: 8 });
     assert.equal((await a({ class: 'docker' })).status, 'granted');
+  } finally { await env.cleanup(); }
+});
+
+test('over the load a p0 starts, and a second one holds the lease gate until its turn', async () => {
+  const { env, a, b, run, calm, p0 } = await urgentSetup();
+  try {
+    const held = await b({ class: 'smoke' });
+    await run(held.lease).attach();
+    const first = p0();
+    const second = p0();
+    calm();
+    env.hq.scheduler.loadInfo = () => ({ load1: 100, cpus: 8 });
+    await env.hq.scheduler.fill();
+    await until(() => env.hq.scheduler.task(first.id)!.state === 'running', 'the first runs');
+    assert.equal(env.hq.scheduler.task(second.id)!.state, 'queued');
+    assert.deepEqual([env.hq.leases.urgentFor('local')?.id, env.hq.leases.urgentFor('local')?.ready], [second.id, false]);
+    const low = await a({ class: 'docker' });
+    assert.equal(low.status, 'queued');
+    assert.match(low.message, /מחכה להתחיל ב-local כי השרת עמוס/);
+    env.hq.leases.sweep();
+    assert.equal(env.hq.mailbox.list('amit').filter((m) => m.id.includes('-urgent-')).length, 0, 'its turn does not depend on the running lease: nobody is told to stop');
+    // An interrupted p0 behind it does wait for the load: the gate is its, not the turn's.
+    const stopped = env.hq.scheduler.addTask({ title: 'נעצרה באמצע', project: 'agent-company', priority: 0 });
+    env.hq.store.db.prepare(`UPDATE tasks SET started_at = 1 WHERE id = ?`).run(stopped.id);
+    assert.deepEqual([env.hq.leases.urgentFor('local')?.id, env.hq.leases.urgentFor('local')?.turn], [stopped.id, undefined]);
+    env.hq.store.db.prepare(`UPDATE tasks SET state = 'done' WHERE id = ?`).run(stopped.id);
+    assert.equal(env.hq.resources.view().waiting.find((w) => w.task === second.id)?.waiting_for, 'משימה דחופה אחרת עולה עכשיו', 'not whoever holds the CPU');
+    env.clock.advance(2 * 60_000 + 1000);
+    assert.equal(env.hq.leases.urgentFor('local')?.ready, true);
+    await env.hq.scheduler.fill();
+    await until(() => env.hq.scheduler.task(second.id)!.state === 'running', 'the second runs');
+    assert.equal(env.hq.leases.urgentFor('local'), null);
   } finally { await env.cleanup(); }
 });

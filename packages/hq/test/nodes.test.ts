@@ -155,6 +155,63 @@ test('nodes: a node that does not answer gets no task, and its load caps it', as
   } finally { await env.cleanup(); r.cleanup(); }
 });
 
+test('task 3602: a p0 placed on a node over its load starts there; a p1 waits, and on battery the p0 waits too', async () => {
+  const r = repo();
+  const calls: string[][] = [];
+  const health: Parameters<typeof fakeSsh>[1] = { totalMb: 32_000, availableMb: 30_000, load1: 20, cpus: 8, ac: '0' };
+  const env = await makeEnv({ projects: { proj: charter(r.checkout) }, cfg: { nodes: [{ ...NODE, portable: true }] }, deps: { ssh: fakeSsh(calls, health) }, noStart: true });
+  try {
+    const { hq } = env;
+    git(env.dir, 'init', '--quiet', '--initial-branch=main');
+    git(env.dir, 'add', 'company');
+    git(env.dir, 'commit', '--quiet', '-m', 'company');
+    hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    await hq.start({ listen: false, timers: false });
+    hq.store.setToggle('scheduler', false);
+    const add = (priority: number) => {
+      const t = hq.scheduler.addTask({ title: `p${priority}`, project: 'proj', priority });
+      hq.store.db.prepare(`UPDATE tasks SET machine = 'n2' WHERE id = ?`).run(t.id);
+      return t.id;
+    };
+    const [p1, p0, next] = [add(1), add(0), add(0)];
+    hq.store.setToggle('scheduler', true);
+    const why = (id: number) => hq.scheduler.waitReason(hq.scheduler.task(id)!, hq.scheduler.slots());
+    await hq.scheduler.fill();
+    assert.equal(why(p0), 'n2 עמוס', 'on battery');
+    health.ac = '1';
+    await hq.pollNodes();
+    await hq.scheduler.fill();
+    await until(() => hq.scheduler.task(p0)!.state === 'running', 'the p0 runs there');
+    assert.equal(hq.scheduler.task(p0)!.machine, 'n2');
+    assert.equal(why(p1), 'n2 עמוס');
+    assert.equal(why(next), 'n2 עמוס, ומשימה דחופה אחרת עולה שם עכשיו', 'one at a time there too, and the reason names the node');
+    assert.deepEqual(hq.resources.view().waiting, [], 'the list is of the main server');
+  } finally { await env.cleanup(); r.cleanup(); }
+});
+
+test('task 3602: a p0 with no memory here goes to a node that is only over its load; with room here it stays', async () => {
+  const r = repo();
+  const calls: string[][] = [];
+  const health = { totalMb: 32_000, availableMb: 30_000, load1: 20, cpus: 8 };
+  const env = await makeEnv({ projects: { proj: charter(r.checkout) }, cfg: { nodes: [NODE] }, deps: { ssh: fakeSsh(calls, health) }, noStart: true });
+  try {
+    const { hq } = env;
+    git(env.dir, 'init', '--quiet', '--initial-branch=main');
+    git(env.dir, 'add', 'company');
+    git(env.dir, 'commit', '--quiet', '-m', 'company');
+    hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    await hq.start({ listen: false, timers: false });
+    hq.scheduler.loadInfo = () => ({ load1: 30, cpus: 8 });
+    const here = hq.scheduler.addTask({ title: 'כאן', project: 'proj', priority: 0 });
+    await until(() => hq.scheduler.task(here.id)!.state === 'running', 'running here, past the load');
+    assert.equal(hq.scheduler.task(here.id)!.machine, null);
+    hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 4_500 });
+    const there = hq.scheduler.addTask({ title: 'שם', project: 'proj', priority: 0 });
+    await until(() => hq.scheduler.task(there.id)!.state === 'running', 'running there');
+    assert.equal(hq.scheduler.task(there.id)!.machine, 'n2');
+  } finally { await env.cleanup(); r.cleanup(); }
+});
+
 test('RemoteLauncher: the shift\'s files go to the same paths there, then its unit starts', async () => {
   const calls: { args: string[]; input?: string }[] = [];
   const run: SshRun = async (args, input) => { calls.push({ args, input }); return ''; };
@@ -544,7 +601,7 @@ test('task 1596: the main server full, a p0 and a task that needs what the node 
     git(env.dir, 'commit', '--quiet', '-m', 'company');
     hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
     await hq.start({ listen: false, timers: false });
-    hq.scheduler.loadInfo = () => ({ load1: 16, cpus: 8 });
+    hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 4_500 }); // memory: the load alone does not hold a p0 (task 3602)
     const browser = hq.scheduler.addTask({ title: 'צריכה דפדפן', project: 'proj', priority: 0, labels: ['needs-browser'] });
     const p0 = hq.scheduler.addTask({ title: 'p0 רגילה', project: 'proj', priority: 0 });
     const emu = hq.scheduler.addTask({ title: 'צריכה אמולטור', project: 'proj', labels: ['needs-emulator'] });

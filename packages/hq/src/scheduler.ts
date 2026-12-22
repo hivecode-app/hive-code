@@ -153,6 +153,19 @@ const UNPIN_CLOSE_MS = 90_000;
 /** #408: a p0 that never started: nothing of it is its standing worker's yet, so it does not wait for that worker. */
 const p0NotStarted = (t: Pick<TaskRow, 'priority' | 'started_at' | 'worktree'>): boolean => t.priority === 0 && t.started_at == null && !t.worktree;
 
+/**
+ * Task 3602: a p0 that never started does not wait for a machine's load (on 22/12 task 3600 waited 32 minutes at load 17–34
+ * on 8 cpus with memory free): a new shift is mostly waiting for the network. Memory, maxSlots and the rest still hold it, and
+ * over the load they start one at a time (urgentRoom). Unlike p0NotStarted, one whose launch failed after its worktree was made counts.
+ */
+const p0PastLoad = (t: Pick<TaskRow, 'priority' | 'started_at'>): boolean => t.priority === 0 && t.started_at == null;
+
+/** A machine over its load: the room for a p0 that has not started, 1 or 0, and what holds it at 0 (`turn`: another p0 has just started there). */
+export interface UrgentRoom { urgentFree: number; urgentHeld: 'memory' | 'slots' | 'turn' | null }
+
+/** A task's own view of slots(): what waitReason needs of it. */
+type SlotsView = { free: number; pressure?: 'load' | 'memory' | null } & Partial<UrgentRoom>;
+
 /** A task's worktree is gone and its branch too (prepareWorktree). */
 class WorktreeGone extends Error { override name = 'WorktreeGone'; }
 
@@ -197,6 +210,10 @@ const STOP_WORDS: Record<string, string> = {
 
 /** What the board and the queue say when the machine is too loaded to start a shift (#224). */
 export const BUSY_REASON = 'השרת עמוס';
+
+/** Over the load the p0s start one at a time (task 3602): this one waits for the one before it. */
+export const TURN_REASON = 'השרת עמוס, ומשימה דחופה אחרת עולה עכשיו';
+const turnReason = (machine: string): string => machine === LOCAL ? TURN_REASON : `${machine} עמוס, ומשימה דחופה אחרת עולה שם עכשיו`;
 
 export class Scheduler {
   /** Memory the company-run leases hold on this machine (hq sets it from the leases). */
@@ -355,18 +372,38 @@ export class Scheduler {
     const mp = memPressure(this.cfg.capacity, mem);
     const shortMem = c.free === 0 && tasks + active < this.cfg.capacity.maxSlots && (mp.stalled || mem.availableMb - held - mp.reserveMb < this.cfg.capacity.rssWorkMb);
     const pressure: 'load' | 'memory' | null = overLoad ? 'load' : shortMem ? 'memory' : null;
-    // Why memory is short, for the queue's words (pressure-watch): stalling, swap gone, or just not enough free.
-    const memWhy: 'stalled' | 'swap' | null = pressure !== 'memory' ? null : mp.stalled ? 'stalled' : mp.swapLow ? 'swap' : null;
+    // Why memory is short, for the queue's words (pressure-watch): stalling, swap gone, or just not enough free. Over the load too: a p0 waits for it.
+    const memWhy: 'stalled' | 'swap' | null = !shortMem ? null : mp.stalled ? 'stalled' : mp.swapLow ? 'swap' : null;
     return { ...c, free: overLoad ? 0 : c.free, pressure, load, availableMb: Math.round(mem.availableMb), tasks, leads: { active, idle, resting },
+      ...(overLoad ? this.urgentRoom(LOCAL, c.free, shortMem) : {}),
       ...(memWhy ? { memWhy, psi: mem.psiSome10 ?? null, swapFreeMb: mem.swapFreeMb != null ? Math.round(mem.swapFreeMb) : null } : {}) };
+  }
+
+  /**
+   * Task 3602: the room a machine over its load has for a p0 that has not started (p0PastLoad). `free` is its slots by memory
+   * and maxSlots. One at a time: none while a p0 starts there, or tried to or began in the last RAMP_MS, so the load of one shows before the next.
+   */
+  private urgentRoom(machine: string, free: number, shortMem: boolean): UrgentRoom {
+    if (free <= 0) return { urgentFree: 0, urgentHeld: shortMem ? 'memory' : 'slots' };
+    const since = this.store.now() - RAMP_MS;
+    const young = (this.p0Tried.get(machine)?.at ?? 0) > since || [...this.starting].some(([id, m]) => m === machine && this.task(id)?.priority === 0)
+      || !!this.store.db.prepare(`SELECT 1 FROM shifts s JOIN tasks t ON t.id = s.task_id WHERE s.state IN ('starting','live')
+        AND s.machine = ? AND t.priority = 0 AND t.started_at > ? LIMIT 1`).get(machine, since);
+    return { urgentFree: young ? 0 : 1, urgentHeld: young ? 'turn' : null };
+  }
+
+  /** What holds back a task that waits for the main server: its memory, or its load. Over the load a p0 that has not started waits only for memory. */
+  heldFor(t: TaskRow, slots: SlotsView): 'load' | 'memory' {
+    return slots.pressure === 'load' && !(p0PastLoad(t) && slots.urgentHeld === 'memory') ? 'load' : 'memory';
   }
 
   /**
    * Task slots on each node (nodes.ts): the same memory formula as here (B.5, no residents there), capped by the
    * node's maxSlots, and none while its load per CPU is over maxLoad or it is down. The switch (`enabled`) stops new
    * tasks going there (placeFor); a task already there keeps its slots, its worktree and session are there.
+   * Over maxLoad a p0 that has not started has room as here (urgentRoom), but not on battery or with the load unknown.
    */
-  nodeSlots(): { name: string; enabled: boolean; up: boolean; error: string | null; load: number | null; total: number; running: number; free: number; busy: boolean }[] {
+  nodeSlots(): ({ name: string; enabled: boolean; up: boolean; error: string | null; load: number | null; total: number; running: number; free: number; busy: boolean } & Partial<UrgentRoom>)[] {
     return (this.nodes?.list ?? []).map((n) => {
       const name = n.def.name;
       const running = (this.store.db.prepare(`SELECT COUNT(*) n FROM shifts WHERE state IN ('starting','live') AND machine = ?`).get(name) as { n: number }).n
@@ -378,10 +415,13 @@ export class Scheduler {
       const reserveMb = n.def.reserveMb ?? this.cfg.capacity.reserveMb;
       const c = capacity({ ...this.cfg, capacity: { ...this.cfg.capacity, maxSlots: n.def.maxSlots, reserveMb } }, st, running);
       // A laptop on battery is about to close its lid: what runs there goes on, nothing new starts.
-      const overLoad = load == null || load > n.def.maxLoad || (!!n.def.portable && st.onBattery === true);
+      const closed = load == null || (!!n.def.portable && st.onBattery === true);
+      const overLoad = closed || load > n.def.maxLoad;
       const free = overLoad ? 0 : c.free;
-      const busy = overLoad || (running < n.def.maxSlots && st.availableMb - reserveMb < this.cfg.capacity.rssWorkMb);
-      return { name, enabled, up: true, error: null, load, total: c.total, running, free, busy };
+      const shortMem = running < n.def.maxSlots && st.availableMb - reserveMb < this.cfg.capacity.rssWorkMb;
+      const busy = overLoad || shortMem;
+      return { name, enabled, up: true, error: null, load, total: c.total, running, free, busy,
+        ...(overLoad && !closed ? this.urgentRoom(name, c.free, shortMem) : {}) };
     });
   }
 
@@ -435,9 +475,9 @@ export class Scheduler {
     const slots = this.slots();
     const { free, total } = slots;
     // At the maxSlots cap a rested lead frees no slot: it would only wake slower. Over the load, resting one frees no
-    // CPU; short of memory it does.
-    if (free > 0 || total >= this.cfg.capacity.maxSlots || slots.pressure === 'load') return [];
-    if (!this.queue().some((t) => ['מחכה למשבצת', BUSY_REASON].includes(this.waitReason(t, slots)))) return [];
+    // CPU; short of memory it does (heldFor: over the load, only a p0 waits for memory).
+    if (free > 0 || total >= this.cfg.capacity.maxSlots) return [];
+    if (!this.queue().some((t) => this.heldFor(t, slots) === 'memory' && ['מחכה למשבצת', BUSY_REASON].includes(this.waitReason(t, slots)))) return [];
     const cutoff = this.store.now() - this.cfg.timers.restOnPressureMs;
     const rows = this.store.db.prepare(`SELECT s.id, s.identity, s.started_at FROM shifts s JOIN identities i ON i.id = s.identity
       WHERE s.state = 'live' AND s.kind = 'work' AND s.task_id IS NULL AND s.in_turn = 0 AND ${STANDING_SHIFT}
@@ -546,6 +586,8 @@ export class Scheduler {
   private starting = new Map<number, string>(); // task → the machine it starts on
   /** Starts still making (or looking at) the task's worktree, before the launch: the task does not move machines now (task 2218). */
   private preparing = new Set<number>();
+  /** The p0 that last went to start on a machine and when, also one whose start failed (urgentRoom). */
+  private p0Tried = new Map<string, { id: number; at: number }>();
   /** A task placed on a portable node: since when that node has had no room for it (fill). */
   private noRoomSince = new Map<number, number>();
 
@@ -571,11 +613,21 @@ export class Scheduler {
       this.refreshNodes();
       do {
         this.refill = false;
-        let free = this.slots().free;
-        const nodeFree = new Map(this.nodeSlots().map((n) => [n.name, n.free]));
+        const here = this.slots();
+        const nodes = this.nodeSlots();
+        let free = here.free;
+        const nodeFree = new Map(nodes.map((n) => [n.name, n.free]));
+        // Task 3602: a machine over its load, for a p0 that has not started: 1 or 0 (urgentRoom).
+        const urgentFree = new Map([[LOCAL, here.urgentFree ?? 0], ...nodes.map((n): [string, number] => [n.name, n.urgentFree ?? 0])]);
+        const room = (t: TaskRow, m: string) => Math.max(m === LOCAL ? free : nodeFree.get(m) ?? 0, p0PastLoad(t) ? urgentFree.get(m) ?? 0 : 0);
         // A standing worker takes one task at a time: one starting in this fill holds it too.
         const busy = new Set([...this.starting.keys()].map((id) => this.task(id)?.identity).filter((x): x is string => !!x));
-        const queue = this.queue();
+        let queue = this.queue();
+        // One turn at a time over the load: a p0 that has not tried goes before one whose start failed, which would take every turn.
+        if ([...urgentFree.values()].some((n) => n > 0)) {
+          const tried = (t: TaskRow) => (p0PastLoad(t) ? this.lastStartAt.get(t.id) ?? 0 : 0);
+          queue = [...queue.filter((t) => t.priority === 0).sort((a, b) => tried(a) - tried(b)), ...queue.filter((t) => t.priority !== 0)];
+        }
         // A wait that is not in the queue now (closed, started, out of it) is over: back in it, it waits from the start.
         const queued = new Set(queue.map((t) => t.id));
         for (const id of this.noRoomSince.keys()) if (!queued.has(id)) this.noRoomSince.delete(id);
@@ -589,7 +641,7 @@ export class Scheduler {
           // A laptop with no room for it (asleep, away, on battery, its memory his, or every slot taken by our other shifts)
           // past PORTABLE_AWAY_MS: it runs elsewhere, with its work fetched back from there (unpin) when the laptop answers.
           const portable = t.machine && t.machine !== LOCAL && this.nodes?.get(t.machine)?.def.portable;
-          if (portable && (nodeFree.get(t.machine!) ?? 0) <= 0 && !(t.identity && this.shifts.current(t.identity))) {
+          if (portable && room(t, t.machine!) <= 0 && !(t.identity && this.shifts.current(t.identity))) {
             const since = this.noRoomSince.get(t.id) ?? this.store.now();
             this.noRoomSince.set(t.id, since);
             if (this.store.now() - since >= PORTABLE_AWAY_MS) {
@@ -600,9 +652,12 @@ export class Scheduler {
           }
           this.noRoomSince.delete(t.id);
           if (this.reading.size && [...this.reading.keys()].some((n) => this.couldGoTo(t, n))) continue;
-          if (free <= 0 && ![...nodeFree.values()].some((n) => n > 0)) break;
-          const machine = this.placeFor(t, nodeFree);
-          if ((machine === LOCAL ? free : nodeFree.get(machine) ?? 0) <= 0) continue;
+          // The queue is in the order of priority: past the p0s, the room over the load is nobody's.
+          if (free <= 0 && ![...nodeFree.values()].some((n) => n > 0) && !(t.priority === 0 && [...urgentFree.values()].some((n) => n > 0))) break;
+          let machine = this.placeFor(t, nodeFree);
+          // No room here even past the load (memory, slots): a node that is only over its load takes it.
+          if (machine === LOCAL && p0PastLoad(t) && room(t, LOCAL) <= 0) machine = this.placeFor(t, urgentFree);
+          if (room(t, machine) <= 0) continue;
           try {
             // Its next task waits in its own queue; the slot goes on to the next task in line.
             const standing = !!t.identity && this.standing(t.identity);
@@ -626,9 +681,12 @@ export class Scheduler {
           }
           this.lastStartAt.set(t.id, this.store.now());
           this.starting.set(t.id, machine);
-          if (machine === LOCAL) free--; else nodeFree.set(machine, nodeFree.get(machine)! - 1);
+          if (t.priority === 0) this.p0Tried.set(machine, { id: t.id, at: this.store.now() });
+          if ((machine === LOCAL ? free : nodeFree.get(machine) ?? 0) <= 0) urgentFree.set(machine, 0);
+          else if (machine === LOCAL) free--; else nodeFree.set(machine, nodeFree.get(machine)! - 1);
           starts.push(this.start(t, machine).then((ok) => {
             if (ok) started.push(t.id); else failed = true; // closed during setup: its slot is free again
+            if (!ok && this.p0Tried.get(machine)?.id === t.id) this.p0Tried.delete(machine); // nothing launched: the turn too
             this.lastStartError = null;
           }, (e: Error) => {
             failed = true;
@@ -658,8 +716,11 @@ export class Scheduler {
    * Why a task in the queue has not started, in his words (#128): what fill() would skip it for, else that every
    * slot is taken, or that the machine is too loaded (#224). `slots` is slots(), read once by the caller for the whole list.
    */
-  waitReason(t: TaskRow, slots: { free: number; pressure?: 'load' | 'memory' | null }): string {
+  waitReason(t: TaskRow, slots: SlotsView): string {
     const { free } = slots;
+    const p0 = p0PastLoad(t);
+    // The turn over the load is taken by its own failed start: it waits for no other p0.
+    const turn = (m: string) => (this.p0Tried.get(m)?.id === t.id ? 'ניסיון חוזר בעוד רגע' : turnReason(m));
     if (!this.store.toggle('scheduler')) return 'התור עצור';
     if (this.starting.has(t.id)) return 'מתחילה עכשיו';
     if (this.fallingBack.has(t.id) && t.machine && t.machine !== LOCAL) return `חוזרת מ-${t.machine}`;
@@ -679,23 +740,27 @@ export class Scheduler {
         return t.identity && this.shifts.current(t.identity) ? `${t.machine} כבוי` : 'מתחילה עכשיו';
       }
       if (!there?.up) return `מחכה ל-${t.machine}, שלא עונה`;
-      if (there.free > 0) return 'מתחילה עכשיו';
-      return there.busy ? `${t.machine} עמוס` : `מחכה למשבצת ב-${t.machine}`;
+      if (there.free > 0 || (p0 && there.urgentFree)) return 'מתחילה עכשיו';
+      if (p0 && there.urgentHeld === 'turn') return turn(t.machine);
+      return there.busy && !(p0 && there.urgentHeld === 'slots') ? `${t.machine} עמוס` : `מחכה למשבצת ב-${t.machine}`;
     }
-    if (free > 0 || (there?.free ?? 0) > 0) return 'מתחילה עכשיו';
-    return slots.pressure ? BUSY_REASON : 'מחכה למשבצת';
+    if (free > 0 || (there?.free ?? 0) > 0 || (p0 && (slots.urgentFree || there?.urgentFree))) return 'מתחילה עכשיו';
+    if (p0 && slots.urgentHeld === 'turn') return turn(LOCAL);
+    return slots.pressure && !(p0 && slots.urgentHeld === 'slots') ? BUSY_REASON : 'מחכה למשבצת';
   }
 
   /**
    * Task 3367: the machine a queued task waits for (leases.ts gates on it for a p0), and whether it is ready to start there:
-   *  - held: its load or memory holds it back (waitReason: BUSY_REASON here, `<node> עמוס` on the node it is placed on);
+   *  - held: its load or memory holds it back (waitReason: BUSY_REASON here, `<node> עמוס` on the node it is placed on), or it
+   *    is over its load and another p0 starts there first (`turn`: it needs nobody's room);
    *  - ready: there is room and its start is under way or due in the next fill ("מתחילה עכשיו"). The room must still wait
    *    for it: a lease granted in between takes it back, and the task is held again.
    * Null when something else holds it (its worker, a retry, the queue stopped), or it waits for a slot, not the machine.
    */
-  waitsForMachine(t: TaskRow, slots: { free: number; pressure?: 'load' | 'memory' | null }): { machine: string; ready: boolean } | null {
+  waitsForMachine(t: TaskRow, slots: SlotsView): { machine: string; ready: boolean; turn?: boolean } | null {
     const why = this.waitReason(t, slots);
     if (why === BUSY_REASON) return { machine: LOCAL, ready: false };
+    if (why === turnReason(t.machine ?? LOCAL)) return { machine: t.machine ?? LOCAL, ready: false, turn: true };
     if (t.machine && t.machine !== LOCAL && why === `${t.machine} עמוס`) return { machine: t.machine, ready: false };
     if (why !== 'מתחילה עכשיו') return null;
     const at = this.starting.get(t.id);
@@ -703,7 +768,9 @@ export class Scheduler {
     if (t.machine) return { machine: t.machine, ready: true };
     const node = this.nodeCandidate(t);
     const there = node ? this.nodeSlots().find((n) => n.name === node.def.name) : undefined;
-    return { machine: there && there.free > 0 ? there.name : LOCAL, ready: true };
+    // In fill()'s order: a node with room, here, here past the load, a node past its load.
+    const onNode = there && (there.free > 0 || (slots.free <= 0 && !slots.urgentFree && !!there.urgentFree));
+    return { machine: onNode ? there.name : LOCAL, ready: true };
   }
 
   /** Who opened a task (`opened-by:`), and the lead it escalates to: its project's lead, else the standing worker's, else the manager. */

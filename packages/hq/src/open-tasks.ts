@@ -47,7 +47,7 @@ export function openedBy(t: Pick<TaskRow, 'labels'>): string | null {
 }
 
 /** Running first (oldest start first), then what waits for him, then the queue in its order, then the blocked. */
-export function openTasks(store: Store, scheduler: Scheduler, board: BoardEntry[], busy?: () => { reason: 'memory' | 'load'; waiting_for: string | null; eta_min: number | null }, tz = 'UTC'): OpenTask[] {
+export function openTasks(store: Store, scheduler: Scheduler, board: BoardEntry[], busy?: (why: 'memory' | 'load') => { reason: 'memory' | 'load'; waiting_for: string | null; eta_min: number | null }, tz = 'UTC'): OpenTask[] {
   const tasks = store.db.prepare(`SELECT * FROM tasks WHERE state NOT IN ('done','closed','proposal') ORDER BY created_at, id`).all() as TaskRow[];
   if (!tasks.length) return [];
   const queue = scheduler.queue().map((t) => t.id);
@@ -55,7 +55,7 @@ export function openTasks(store: Store, scheduler: Scheduler, board: BoardEntry[
   const byId = new Map(board.map((b) => [b.id, b]));
   const askSince = store.db.prepare(`SELECT MIN(created_at) t FROM asks WHERE from_identity = ? AND state IN ('open','escalated')`);
   const nextWake = store.db.prepare(`SELECT MIN(at) at FROM wakes WHERE identity = ? AND source = 'worker' AND fired_at IS NULL AND closed_at IS NULL`);
-  let busyNow: { reason: 'memory' | 'load'; waiting_for: string | null; eta_min: number | null } | undefined;
+  const busyNow: Partial<Record<'memory' | 'load', { reason: 'memory' | 'load'; waiting_for: string | null; eta_min: number | null }>> = {};
   const leads = new Map<string, string | null>();
   const lead = (p: string) => { if (!leads.has(p)) leads.set(p, projectLead(store, p) ?? null); return leads.get(p)!; };
   const out = tasks.map((t): OpenTask => {
@@ -86,7 +86,7 @@ export function openTasks(store: Store, scheduler: Scheduler, board: BoardEntry[
       reason = scheduler.waitReason(t, slots);
       // "השרת עמוס" says nothing: who holds the machine, and when it is expected to free (resources-design.md §2).
       if (reason === BUSY_REASON && busy) {
-        const b = (busyNow ??= busy());
+        const b = (busyNow[scheduler.heldFor(t, slots)] ??= busy(scheduler.heldFor(t, slots)));
         reason = `${b.reason === 'load' ? 'מחכה שהעומס יירד' : 'מחכה לזיכרון'}${b.waiting_for ? `: ${b.waiting_for}` : ''}${b.eta_min != null ? ` · כ-${b.eta_min} דקות` : ''}`;
       }
     } else {

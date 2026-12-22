@@ -13,6 +13,7 @@
 // each. So while a p0 task waits for a machine's load or memory, and until it has started once there is room, no lease of a
 // lower priority is granted there (`urgent`), and the holders of the ones already running hear it from hq: finish or stop,
 // and release. hq kills nothing; a lease still held URGENT_ESCALATE_MS after the notice goes to the manager.
+// Task 3602: a p0 that has not started no longer waits for the load, only for memory, or behind another p0 on a loaded machine.
 // A lease ends by itself: the command ends (company-run says so), company-run stops answering, its upper ceiling
 // passes, a place nobody takes or asks for goes back, and a closed shift gives up all of its leases.
 // Task 2482: a worker asks how long (`minutes`, up to the class's max_minutes; else the class's timeout), and the queue and
@@ -53,6 +54,8 @@ export interface UrgentWait {
   id: number; title: string; ref: string | null;
   /** There is room for it now and its start is due: the next fill takes it. */
   ready: boolean;
+  /** It waits only for another p0 to start there first, for nobody's room (task 3602). */
+  turn?: boolean;
   /** The task row's updated_at: a new wait (it was interrupted and waits again) is a new notice. */
   since: number;
 }
@@ -147,12 +150,16 @@ export class Leases {
     if (!this.p0Waiting()) return null;
     const s = this.hq.scheduler;
     const slots = s.slots();
+    let turn: UrgentWait | null = null; // one that needs the room itself comes before it
     for (const t of s.queue()) {
       if (t.priority !== 0) continue;
       const w = s.waitsForMachine(t, slots);
-      if (w?.machine === machine) return { id: t.id, title: t.title, ref: t.ref, ready: w.ready, since: t.updated_at };
+      if (w?.machine !== machine) continue;
+      const wait: UrgentWait = { id: t.id, title: t.title, ref: t.ref, ready: w.ready, since: t.updated_at };
+      if (!w.turn) return wait;
+      turn ??= { ...wait, turn: true };
     }
-    return null;
+    return turn;
   };
 
   /** A p0 task that has not started (or stopped and waits again). One SQL, with nothing of the scheduler's. */
@@ -718,6 +725,8 @@ export class Leases {
       if (!u) continue;
       // There is room for it now: start it, not in the scheduler's next minute. Until it starts the gate keeps the room.
       if (u.ready) { this.hq.store.bg(this.hq.scheduler.fill(), 'leases.urgent'); continue; }
+      // It waits only for the p0 before it (task 3602): a lease that ends now would not start it sooner. New ones still wait behind it.
+      if (u.turn) continue;
       const lower = this.granted(m).filter((r) => r.priority > 0);
       const task = u.ref ?? `משימה ${u.id}`;
       const late: LeaseRow[] = [];

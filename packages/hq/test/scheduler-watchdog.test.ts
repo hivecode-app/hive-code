@@ -349,7 +349,14 @@ test('#128: idle leads hold no work slot; with a task waiting they rest after 5 
     hq.mailbox.markHandled('l-w');
     hq.shifts.setFields('eli-1', { in_turn: 0 });
     for (const id of ['eli-1', 'ac-ceo-1']) hq.shifts.setFields(id, { last_event_at: hq.store.now() - 6 * 60_000 });
+    // Over the load resting frees no CPU: only for a p0, which waits there for memory alone (task 3602).
+    const load = hq.scheduler.loadInfo;
+    hq.scheduler.loadInfo = () => ({ load1: 30, cpus: 8 });
+    assert.deepEqual(await hq.scheduler.restOnPressure(), []);
+    hq.store.db.prepare('UPDATE tasks SET priority = 0 WHERE id = ?').run(t3.id);
     assert.deepEqual((await hq.scheduler.restOnPressure()).sort(), ['ac-ceo-1', 'eli-1']);
+    hq.scheduler.loadInfo = load;
+    hq.store.db.prepare('UPDATE tasks SET priority = 2 WHERE id = ?').run(t3.id);
     assert.equal(hq.shifts.get('eli-1')!.end_reason, 'rest');
     assert.equal(hq.shifts.get('yoav-1')!.state, 'live', 'the resident never rests');
     assert.equal(hq.board().find((b) => b.id === 'eli')!.status, 'resting');

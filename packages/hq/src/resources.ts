@@ -14,7 +14,7 @@ import { hostname } from 'node:os';
 import type { Hq } from './hq.ts';
 import { q } from './nodes.ts';
 import { parseBytes } from './disk-watch.ts';
-import { BUSY_REASON } from './scheduler.ts';
+import { BUSY_REASON, TURN_REASON } from './scheduler.ts';
 import type { LeaseView } from './leases.ts';
 import { readCharter } from './workspace.ts';
 import type { Service } from './services.ts';
@@ -557,9 +557,12 @@ export class Resources {
     });
     const { scheduler } = this.hq;
     const slots = scheduler.slots();
-    const busy = this.busy(machines.find((m) => m.name === 'local'));
-    const waiting = scheduler.queue().filter((t) => scheduler.waitReason(t, slots) === BUSY_REASON)
-      .map((t): WaitingTask => ({ task: t.id, ref: t.ref ?? null, title: t.title, project: t.project ?? null, waiting_min: Math.max(0, Math.round((now - (t.created_at ?? now)) / 60_000)), waiting_for: busy.waiting_for, eta_min: busy.eta_min }));
+    const local = machines.find((m) => m.name === 'local');
+    const turn = { waiting_for: 'משימה דחופה אחרת עולה עכשיו', eta_min: null };
+    const busyFor = { load: this.busy(local, 'load'), memory: this.busy(local, 'memory') };
+    const waiting = scheduler.queue().map((t) => ({ t, why: scheduler.waitReason(t, slots) })).filter(({ why }) => why === BUSY_REASON || why === TURN_REASON)
+      .map(({ t, why }) => ({ t, busy: why === TURN_REASON ? turn : busyFor[scheduler.heldFor(t, slots)] }))
+      .map(({ t, busy }): WaitingTask => ({ task: t.id, ref: t.ref ?? null, title: t.title, project: t.project ?? null, waiting_min: Math.max(0, Math.round((now - (t.created_at ?? now)) / 60_000)), waiting_for: busy.waiting_for, eta_min: busy.eta_min }));
     return { at: now, machines, waiting, leases: this.hq.leases.active() };
   }
 
@@ -573,11 +576,10 @@ export class Resources {
    * estimate. An estimate only when the holder is a project that holds a lease on the machine: the lease's expected end is then
    * that holder's; for an unidentified one, or any other, hq has no honest estimate and says none.
    */
-  busy(local: MachineView | undefined = this.view().machines.find((m) => m.name === 'local')): { reason: 'memory' | 'load'; waiting_for: string | null; eta_min: number | null } {
+  busy(local: MachineView | undefined = this.view().machines.find((m) => m.name === 'local'), why: 'memory' | 'load' = this.hq.scheduler.slots().pressure === 'load' ? 'load' : 'memory'): { reason: 'memory' | 'load'; waiting_for: string | null; eta_min: number | null } {
     const gb = (mb: number) => `${(mb / 1024).toFixed(1)}GB`;
-    const load = this.hq.scheduler.slots().pressure === 'load';
     const holders = local?.measured ? local.holders : [];
-    if (load) {
+    if (why === 'load') {
       const top = [...holders].filter((h) => h.cpu_pct != null).sort((a, b) => b.cpu_pct! - a.cpu_pct!)[0];
       return { reason: 'load', waiting_for: top ? `${top.project ? top.name : 'צרכן לא מזוהה'} משתמש ב-${Math.round(top.cpu_pct!)}% מעבד` : null, eta_min: null };
     }

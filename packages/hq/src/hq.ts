@@ -419,7 +419,7 @@ export class Hq {
 
   /** "בעבודה ובתור" (#128): every task not done, with who opened it, who is on it and why it waits. */
   openTasks(b?: ReturnType<Hq['board']>) {
-    const make = () => openTasks(this.store, this.scheduler, b ?? this.board(), () => this.resources.busy(), this.timeZone());
+    const make = () => openTasks(this.store, this.scheduler, b ?? this.board(), (why) => this.resources.busy(undefined, why), this.timeZone());
     return b ? make() : this.memo('openTasks', make);
   }
 
