@@ -126,6 +126,31 @@ test('focused runs of the same runners pass', () => {
   assert.equal(what('git commit -m "npm test passes"'), null);
 });
 
+// Task 3608: what ran on 22/12 with no reminder while the main server stood at a load of 34 on 8 cores.
+test('tsx and ts-node with --test are node --test; three test files or more are a full run, two or a test name are not', () => {
+  assert.equal(what("tsx --test 'src/**/*.test.ts'"), 'tsx --test');
+  assert.equal(scan('npx tsx --test --test-timeout=60000 test/*.test.ts 2>&1 | tail -3')?.class, 'test-full');
+  assert.equal(what("npx tsx --import ./test/setup-env.ts --test 'test/**/*.test.ts'"), 'tsx --test', 'the --import file is not a test file');
+  assert.equal(what('npx ts-node --test test/'), 'ts-node --test');
+  assert.equal(what('timeout 150 npx tsx --test test/subscriptions.test.ts > /tmp/subs.out 2>&1'), null);
+  assert.equal(what('npx tsx --test --test-name-pattern=dispute test/*.test.ts'), null);
+  assert.equal(what('npx tsx scripts/seed.ts'), null, 'no --test: a script');
+  assert.equal(what('node --test --test-concurrency=3 test/start-guard.test.ts test/nodes.test.ts test/leases.test.ts test/resources.test.ts'), 'node --test');
+  assert.equal(what('node --test test/a.test.ts test/b.test.ts'), null, 'two files');
+  assert.equal(what('node --test test/a.test.ts test/b.test.ts test/c.test.ts --test-name-pattern x'), null, 'a test name narrows it, wherever it stands');
+  assert.equal(what('npx jest src/a.test.ts src/b.test.ts src/c.test.ts'), 'jest');
+  assert.equal(what('npm test -- a.test.ts b.test.ts c.test.ts'), 'npm test');
+  assert.equal(what('pytest tests/a.py tests/b.py tests/c.py'), 'pytest');
+  assert.equal(what('tsx --test test/{a,b,c}.test.ts'), 'tsx --test', 'the shell makes three of it');
+  assert.equal(what('tsx --test test/{a,b}.test.ts'), null);
+  assert.equal(what('pytest tests/a.py tests/b.py --ignore tests/c.py'), null, 'the --ignore file is not run');
+  assert.equal(what('pytest tests/a.py::x tests/b.py::y tests/c.py::z'), null, 'single tests');
+  assert.equal(what('npx playwright test e2e/a.spec.ts:1 e2e/b.spec.ts:2 e2e/c.spec.ts:3'), null, 'single tests by line');
+  assert.equal(what('flutter test test/a_test.dart test/b_test.dart test/c_test.dart'), 'flutter test');
+  assert.equal(what('flutter test test/a_test.dart test/b_test.dart'), null);
+  assert.equal(what('flutter test test/a_test.dart test/b_test.dart test/c_test.dart --name sends'), null);
+});
+
 // The review of task 2269: a flag the lists do not know, and the package managers' own forms.
 test('a value after an unknown flag does not make a full run focused; package managers and go flags in their other forms', () => {
   assert.equal(what('npx playwright test --retries 2'), 'playwright test');

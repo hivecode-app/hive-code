@@ -399,7 +399,7 @@ export class Resources {
   private dfAt = new Map<string, number>();
   private label: string;
   /** Task 2479: each machine's newest reading as read, with what is not stored (the unit, its threads); the unreserved watch's. */
-  private latest = new Map<string, { at: number; cpus: number | null; rows: Usage[]; paths: Set<string>; containers: RawContainer[] | null }>();
+  private latest = new Map<string, { at: number; load1: number | null; cpus: number | null; rows: Usage[]; paths: Set<string>; containers: RawContainer[] | null }>();
 
   constructor(hq: Hq, machines?: () => Machine[]) {
     this.hq = hq;
@@ -473,13 +473,13 @@ export class Resources {
     if (!error && raw.cgroups) {
       // docker not installed is no containers; docker that did not answer is not known (null)
       const containers = raw.unmeasured.includes('docker') ? null : raw.containers ?? [];
-      this.latest.set(m.name, { at, cpus: raw.mem?.cpus ?? null, rows, paths: new Set(raw.cgroups.map((c) => c.path)), containers });
+      this.latest.set(m.name, { at, load1: raw.mem?.load1 ?? null, cpus: raw.mem?.cpus ?? null, rows, paths: new Set(raw.cgroups.map((c) => c.path)), containers });
     } else this.latest.delete(m.name);
   }
 
   /** The newest reading of a machine's units, if it was read whole (cgroups) in the last 3 samples; null = not known now.
    *  paths: every cgroup that exists, also those too small or quiet for a row; containers: the running ones (null = docker not read). */
-  units(machine: string): { at: number; cpus: number | null; rows: Usage[]; paths: Set<string>; containers: RawContainer[] | null } | null {
+  units(machine: string): { at: number; load1: number | null; cpus: number | null; rows: Usage[]; paths: Set<string>; containers: RawContainer[] | null } | null {
     const r = this.latest.get(machine);
     return r && this.hq.store.now() - r.at <= 3 * SAMPLE_EVERY_MS ? r : null;
   }

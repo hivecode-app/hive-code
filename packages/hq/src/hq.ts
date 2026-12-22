@@ -582,7 +582,7 @@ export class Hq {
       this.every(60 * 60_000, 'leftovers-gc', () => this.leftovers.sweep());
       // resources stage 1: disk, memory, cgroups and docker of each machine, by project (reads a node only while its poll says it is up).
       this.every(SAMPLE_EVERY_MS, 'resources', () => this.resources.sample());
-      // task-2479: a shift or a scope with no lease over 3 cores, 16 running threads or 4GB for a minute → it hears; 2 minutes
+      // task-2479: a shift or a scope with no lease over 3 cores (1.5 on a machine over its maxLoad), 16 running threads or 4GB for a minute → it hears; 2 minutes
       // more on CPU → its CPU weight goes down; 5 calm minutes → back. Twice a reading, so none is missed (unreserved-watch.ts).
       this.every(SAMPLE_EVERY_MS / 2, 'unreserved-watch', () => this.unreservedWatch.sweep());
       this.every(T.backupMs, 'backup', async () => {

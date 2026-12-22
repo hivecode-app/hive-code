@@ -42,6 +42,8 @@ const SESSION = 'user.slice/user-1001.slice/session-77.scope';
 interface Unit { path: string; memMb?: number; cores?: number; threads?: number; weight?: number; cmd?: string; cwd?: string }
 /** Task 2588: a running container as `docker ps` / `docker stats` show it; labels as company-run's docker puts them. */
 interface Ctr { id: string; name: string; lease?: string; task?: number; identity?: string; labels?: string; mounts?: string; memMb?: number }
+/** The machine's load1 in a reading, on 8 cpus. */
+let loadNow = 5;
 let dockerNow: (() => Ctr[] | null) | null = null;
 
 /** The docker part of a reading: null = docker did not answer; no containers callback = docker not installed. */
@@ -73,7 +75,7 @@ function fakeMachine(env: TestEnv, units: () => Unit[], name = 'local', fails: (
         return [u.path, (u.memMb ?? 300) * 1024 ** 2, v, u.cmd ?? '', u.weight ?? '', u.cwd ?? ''].join('\t');
       });
       const th = us.filter((u) => u.threads).map((u) => `${u.path}\t${u.threads}`);
-      return `##memory\nMemTotal: 24000000 kB\nMemAvailable: 12000000 kB\n5.0\n8\n##rc memory 0\n##disk\nFilesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 100 50 50 50% /\n##rc disk 0\n`
+      return `##memory\nMemTotal: 24000000 kB\nMemAvailable: 12000000 kB\n${loadNow.toFixed(1)}\n8\n##rc memory 0\n##disk\nFilesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 100 50 50 50% /\n##rc disk 0\n`
         + `##cgroups\n${cg.join('\n')}\n##rc cgroups 0\n##threads\n${th.join('\n')}\n##rc threads 0\n`;
     },
   };
@@ -82,6 +84,7 @@ function fakeMachine(env: TestEnv, units: () => Unit[], name = 'local', fails: (
 
 async function setup(units: () => Unit[], org = ORG, fails?: (script: string) => boolean, machine = 'local', containers?: () => Ctr[] | null) {
   dockerNow = containers ?? null;
+  loadNow = 5;
   const env = await makeEnv({ org, noStart: false });
   const { hq } = env;
   hq.store.db.prepare(`INSERT INTO shifts (id, identity, shift_no, state, started_at) VALUES ('eli-1', 'eli', 1, 'live', ?)`).run(env.clock.t);
@@ -164,6 +167,64 @@ test('many threads running on little CPU (the load test of 22/11) count as over'
   await readFor(tick, SUSTAIN_MS + 30_000);
   assert.equal(told('eli').length, 1);
   assert.match(told('eli')[0]!, /300 תהליכונים שרצים בבת אחת \(על 8 ליבות\)/);
+  await env.cleanup();
+});
+
+// Task 3608: 22/12, a load of 34 on 8 cpus from several runs together, none of them over 3 cores.
+test('on a machine over its maxLoad, units over 1.5 cores each hear and give way; the same units on a free machine do not', async () => {
+  const OTHERS = [SHIFT, `${SHIFTS}/company-shift@dana-1.service`, `${SHIFTS}/company-shift@tom-1.service`];
+  const cores = [1.6, 2, 2.6];
+  const run = async (load: number) => {
+    const s = await setup(() => [...OTHERS.map((path, i) => ({ path, cores: cores[i]! })), { path: `${SHIFTS}/company-shift@small-1.service`, cores: 1.2 }]);
+    for (const id of ['dana', 'tom', 'small']) {
+      s.hq.store.db.prepare(`INSERT INTO identities (id, name, title, team, lifecycle, reports_to, updated_at) SELECT ?, ?, title, team, lifecycle, reports_to, updated_at FROM identities WHERE id = 'eli'`).run(id, id);
+      s.hq.store.db.prepare(`INSERT INTO shifts (id, identity, shift_no, state, started_at) VALUES (?, ?, 1, 'live', ?)`).run(`${id}-1`, id, s.env.clock.t);
+    }
+    loadNow = load;
+    await readFor(s.tick, SUSTAIN_MS + ESCALATE_MS + 60_000);
+    return s;
+  };
+  const free = await run(12);
+  for (const id of ['eli', 'dana', 'tom', 'small']) assert.deepEqual(free.told(id), [], `${id}: 12 on 8 cpus is maxLoad (1.5) itself, not over it`);
+  assert.deepEqual(free.execs, []);
+  await free.env.cleanup();
+
+  const busy = await run(34);
+  for (const id of ['eli', 'dana', 'tom']) {
+    assert.equal(busy.told(id).length, 2, `${id}: a warning, and then the lower priority`);
+    assert.match(busy.told(id)[0]!, /השרת עמוס עכשיו \(עומס 34\.0 על 8 ליבות\), ולכן הסף ירד מ-3 ליבות ל-1\.5/);
+  }
+  assert.deepEqual(busy.told('small'), [], '1.2 cores are under the lower limit too');
+  assert.equal(busy.execs.length, 3);
+  // The load is gone: under 3 cores is under the limit again, and the priority comes back.
+  loadNow = 4;
+  await readFor(busy.tick, CALM_MS + 30_000);
+  assert.equal(busy.execs.length, 6);
+  assert.equal(busy.execs.filter((e) => /CPUWeight=$/.test(e)).length, 3);
+  await busy.env.cleanup();
+});
+
+test('a node is loaded by its own maxLoad; a unit over 3 cores hears no word of a lower limit', async () => {
+  let cores = 2;
+  const { env, hq, tick, told } = await setup(() => [{ path: SHIFT, cores }], ORG, undefined, 'ci-host');
+  hq.store.db.prepare(`UPDATE shifts SET machine = 'ci-host'`).run();
+  loadNow = 9;
+  await readFor(tick, SUSTAIN_MS + 30_000);
+  assert.deepEqual(told('eli'), [], '9 on 8 cpus is under 1.5');
+  hq.nodes.list.push({ def: { name: 'ci-host', maxLoad: 1 }, status: null } as unknown as (typeof hq.nodes.list)[number]);
+  loadNow = NaN;
+  await readFor(tick, SUSTAIN_MS + 30_000);
+  assert.deepEqual(told('eli'), [], 'a load that was not read is not a loaded machine');
+  loadNow = 9;
+  await readFor(tick, SUSTAIN_MS + 30_000);
+  assert.equal(told('eli').length, 1, 'and over 1.0');
+  cores = 0;
+  await readFor(tick, CALM_MS + 30_000);
+  cores = 4;
+  await readFor(tick, SUSTAIN_MS + 30_000);
+  assert.equal(told('eli').length, 2);
+  assert.doesNotMatch(told('eli')[1]!, /הסף ירד/);
+  hq.nodes.list.pop();
   await env.cleanup();
 });
 

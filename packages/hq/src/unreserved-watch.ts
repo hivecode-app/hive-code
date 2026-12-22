@@ -11,6 +11,8 @@
 // lead. A shift with a lease on that machine, company-run's own scope, CI and docker are not watched; nor a worker's ssh
 // session on a machine where a shift elsewhere holds a lease (agent-company#650: the lease's work, reached over ssh). The thresholds, and
 // what was measured to set them, are in docs/invariants/resources.md. The automation is `unreserved-watch` in org.yaml.
+// Task 3608: on a machine over its maxLoad (the scheduler's gate) the CPU limit is LOADED_CPU_PCT. On 22/12 hq-host stood at a
+// load of 34 on 8 cpus from many runs together, each under CPU_PCT, and nobody heard. The steps are the same; only the limit is.
 // Task 2588: a container outlives the command that started it (`docker run -d`, `compose up -d` under company-run), and its
 // lease is released when the command returns. A running container whose lease ended, or that has no lease label and was
 // started from a task's worktree, LEFTOVER_MS in a row with no lease of that task on the machine: whoever started it hears,
@@ -26,6 +28,9 @@ import { q } from './nodes.ts';
 export const AUTOMATION = 'unreserved-watch';
 /** 3 cores. In 6 hours of readings on hq-host (22/11) a shift went over this for more than 30 s 4 times, each an unreserved run. */
 export const CPU_PCT = 300;
+/** 1.5 cores, while the machine is over its maxLoad. Replayed on 46.6 hours of stored readings of the 3 servers (16–22/12): 20
+ *  warnings instead of 7. Of the 13 it adds 7 were heavy runs; at 1.25 cores it adds 13 more, most of them focused work. */
+export const LOADED_CPU_PCT = 150;
 /** Threads running or in D at once: the load a unit adds. A shift at rest has 0–2; the floor is 2 per cpu, at least this. */
 export const RUNNING_MIN = 16;
 /** Memory (anon + shmem). The biggest shift on hq-host in those 6 hours held 3.2GB, the load test itself. */
@@ -45,17 +50,19 @@ interface Leftover { since: number; to: string | null; told?: number }
 interface State {
   since: number; reasons: string[]; to: string | null; label: string;
   warned?: number; lowered?: number; orig?: string; lowerError?: string; calm?: number;
+  /** what was over is over only by the limit of a loaded machine: the machine's load, in words */
+  loaded?: string;
   /** restores that failed in a row (the machine down, systemctl refused); at RESTORE_TRIES hq gives up and says so */
   restoreTries?: number;
 }
 const RESTORE_TRIES = 3;
 
-/** What is over its limit in a reading, in words; empty = nothing. */
-export function overLimits(u: Pick<Usage, 'cpuPct' | 'running' | 'memMb'>, cpus: number | null): { cpu: boolean; text: string[] } {
+/** What is over its limit in a reading, in words; empty = nothing. cpuLimit: LOADED_CPU_PCT on a machine over its maxLoad. */
+export function overLimits(u: Pick<Usage, 'cpuPct' | 'running' | 'memMb'>, cpus: number | null, cpuLimit = CPU_PCT): { cpu: boolean; text: string[] } {
   const text: string[] = [];
   const runMin = Math.max(RUNNING_MIN, 2 * (cpus ?? 0));
-  const cpu = (u.cpuPct ?? 0) >= CPU_PCT || (u.running ?? 0) >= runMin;
-  if ((u.cpuPct ?? 0) >= CPU_PCT) text.push(`${(u.cpuPct! / 100).toFixed(1)} ליבות מעבד`);
+  const cpu = (u.cpuPct ?? 0) >= cpuLimit || (u.running ?? 0) >= runMin;
+  if ((u.cpuPct ?? 0) >= cpuLimit) text.push(`${(u.cpuPct! / 100).toFixed(1)} ליבות מעבד`);
   if ((u.running ?? 0) >= runMin) text.push(`${u.running} תהליכונים שרצים בבת אחת${cpus ? ` (על ${cpus} ליבות)` : ''}`);
   if (u.memMb >= MEM_MB) text.push(`${(u.memMb / 1024).toFixed(1)}GB זיכרון`);
   return { cpu, text };
@@ -120,6 +127,7 @@ export class UnreservedWatch {
       if (!r || this.seen.get(machine) === r.at) continue;
       this.seen.set(machine, r.at);
       const here = new Set<string>();
+      const loaded = this.loaded(machine, r);
       for (const u of r.rows) {
         if (!u.unit || !this.watched(u)) continue;
         const key = `${machine}\0${u.unit}`;
@@ -128,12 +136,13 @@ export class UnreservedWatch {
         here.add(key);
         // Under a lease now (it reserved after all): what hq lowered goes back at once, and the incident is over.
         if (who.leased) { if (st && await this.restore(key, st)) this.drop(key); continue; }
-        const over = overLimits(u, r.cpus);
+        const over = overLimits(u, r.cpus, loaded ? LOADED_CPU_PCT : CPU_PCT);
         // Already given way by someone (a weight at YIELDS or below that hq did not set) counts as under the limits.
         const yields = u.weight != null && u.weight <= YIELDS && !st?.lowered;
         if (!over.text.length || yields) { if (st) await this.calm(key, st, r.at); continue; }
         if (!st) { this.save(key, { since: r.at, reasons: over.text, to: who.to, label: who.label }); continue; }
         st.reasons = over.text;
+        if (loaded && !overLimits(u, r.cpus).cpu && over.cpu) st.loaded = loaded; else delete st.loaded;
         delete st.calm;
         if (!st.warned) {
           if (r.at - st.since >= SUSTAIN_MS) this.warn(machine, u, st, r.at, who.label, over.cpu);
@@ -151,6 +160,12 @@ export class UnreservedWatch {
         else this.drop(key);
       }
     }
+  }
+
+  /** The load of a machine that is over its maxLoad (a node's own, else the capacity's), in words; null = under it, or not read. */
+  private loaded(machine: string, r: { load1: number | null; cpus: number | null }): string | null {
+    const max = this.hq.nodes.list.find((n) => n.def.name === machine)?.def.maxLoad ?? this.hq.cfg.capacity.maxLoad;
+    return r.load1 != null && r.cpus && r.load1 / r.cpus > max ? `${r.load1.toFixed(1)} על ${r.cpus} ליבות` : null;
   }
 
   /** A shift, or a scope that is no unit's part; not company-run's scope, CI, docker, the owner's sessions or the browser. */
@@ -284,7 +299,7 @@ ${lines.join('\n')}
     const where = this.hq.resources.labelOf(machine);
     const secs = Math.round((at - st.since) / 1000);
     const cmd = u.cmd ? `\nהפקודות שם: ${u.cmd.slice(0, 300)}` : '';
-    this.tell(st, `${st.label} ב-${where}: ${st.reasons.join(', ')} כבר ${secs} שניות, בלי הזמנה (\`reserve\`). השרת משותף לכל המשמרות, ועומס כזה תוקע את כולן ואת hq.
+    this.tell(st, `${st.label} ב-${where}: ${st.reasons.join(', ')} כבר ${secs} שניות, בלי הזמנה (\`reserve\`). השרת משותף לכל המשמרות, ועומס כזה תוקע את כולן ואת hq.${st.loaded ? ` השרת עמוס עכשיו (עומס ${st.loaded}), ולכן הסף ירד מ-${CPU_PCT / 100} ליבות ל-${LOADED_CPU_PCT / 100}. אם זו ריצה ממוקדת שמסתיימת בדקה הקרובה, אפשר להמשיך. אחרת:` : ''}
 לעצור את הפקודה ולהריץ אותה דרך \`reserve\` ואז \`company-run --lease <lease> -- <command>\`${machine === 'local' ? '' : ` (ב-${where}: \`reserve\` עם \`machine: "${machine}"\`)`}.
 ${cpu ? `אם זה נמשך עוד ${ESCALATE_MS / 60_000} דקות, hq מוריד ל-\`${unitName(u.unit!)}\` עדיפות מעבד (\`CPUWeight=${LOW_WEIGHT}\`). שום דבר לא נהרג.` : 'שום דבר לא נהרג ולא מואט: הזיכרון הוא של כל המשמרות, ומה שמחזיק אותו צריך לעבור להזמנה.'}${cmd}`, 'warn');
     this.hq.store.emit('unreserved.warn', st.to, { machine, unit: u.unit, shift: u.shift ?? null, reasons: st.reasons, since: st.since });

@@ -43,8 +43,12 @@ const WRAPPER_VALUE_FLAGS: Record<string, string[]> = { nice: ['-n'], ionice: ['
 /** `flutter test` flags that narrow a run to a few tests. */
 const NARROW_FLAGS = /^(--name|--plain-name|-n|-N|--tags|-t|--exclude-tags|-x)(=|$)/;
 
-/** A positional word of `flutter test` that names a file or a directory: a focused run. */
+/** Task 3608: this many test files in one run, with no test name, are a full run (as three packages of `go`): on 22/12 lists of files loaded the servers with no reminder. */
+const MANY_FILES = 3;
+
+/** A positional word of `flutter test` that names a file or a directory: a focused run, up to two files. */
 function focusedFlutterTest(rest: string[]): boolean {
+  if (!rest.some((a) => NARROW_FLAGS.test(a)) && rest.filter((a) => !a.startsWith('-') && a.endsWith('.dart')).length >= MANY_FILES) return false;
   return rest.some((a) => (!a.startsWith('-') && (a.endsWith('.dart') || a.includes('/') || a === 'test' || a === 'integration_test')) || NARROW_FLAGS.test(a));
 }
 
@@ -52,14 +56,17 @@ function focusedFlutterTest(rest: string[]): boolean {
  * Task 2269: a full run of a JS or Python test runner (jest, vitest, playwright, node --test, pytest), and of a package
  * script that runs one (`npm test`, `npm run test:unit`), loaded hq-host to 52 on 19/11 next to an unreserved go build.
  * A run is focused when a word names a test file (`a.test.ts`, `e2e/x.spec.ts:24`, `t.py::case`) or a test name
- * (`-t`, `-g`, `-k`, `--test-name-pattern`); a directory, a glob or a list built at run time (`$(ls …)`) is the full run.
+ * (`-t`, `-g`, `-k`, `--test-name-pattern`); a directory, a glob, a list built at run time (`$(ls …)`) or MANY_FILES files
+ * is the full run.
  */
 const TEST_FILE = /\.([cm]?[jt]sx?|py)(:\d+)?$|::/;
+/** One test inside a file (`e2e/x.spec.ts:24`, `t.py::case`): a test name, however many of them. */
+const ONE_TEST = /:\d+$|::/;
 /** Flags that narrow a run to a test name, or that only list the tests and run none. */
 const NAME_FILTER = /^(-t|-g|-k|--grep|--testNamePattern|--testPathPattern|--test-name-pattern|--findRelatedTests|--list|--listTests|--co|--collect-only|--help|-h|--version)(=|$)/;
 /** Flags whose next word is a value, not a test file (`--config jest.config.ts`). */
 const VALUE_FLAGS = new Set(['--testTimeout', '--timeout', '--retries', '-j', '--pool', '--environment', '--testEnvironment', '-c', '--config', '--rootDir', '--root', '--dir', '--reporter', '--project', '--projects', '--selectProjects', '--outputFile', '--shard',
-  '-w', '--maxWorkers', '--workers', '-r', '--require', '--import', '--loader', '--test-reporter', '--test-reporter-destination', '--test-concurrency', '-p']);
+  '-w', '--maxWorkers', '--workers', '-r', '--require', '--import', '--loader', '--test-reporter', '--test-reporter-destination', '--test-concurrency', '-p', '--ignore', '--deselect']);
 
 /** Flags known to take no value, so the word after them is still a filter (`npx jest --silent admin10`). */
 const BOOL_FLAGS = new Set(['--silent', '--ci', '--runInBand', '-i', '--verbose', '--coverage', '--detectOpenHandles', '--forceExit', '--passWithNoTests',
@@ -76,7 +83,7 @@ const TREE = /(^|\/)(\.|src|lib|app|tests?|__tests__|specs?|e2e|unit|integration
  * names a test file, so an unknown flag makes a reminder too many, never one too few.
  */
 function focusedRun(args: string[], filters = false): boolean {
-  let afterFlag = false;
+  let afterFlag = false; let files = 0; let one = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     const after = afterFlag; afterFlag = false;
@@ -84,10 +91,10 @@ function focusedRun(args: string[], filters = false): boolean {
     if (NAME_FILTER.test(a)) return true;
     if (a.startsWith('-')) { afterFlag = !a.includes('=') && !BOOL_FLAGS.has(a); continue; }
     if (a.includes('*') || a.includes('$(') || a.includes('`')) continue;
-    if (TEST_FILE.test(a)) return true;
-    if (!after && (a.startsWith('$') || (filters && !TREE.test(a)))) return true;
+    if (TEST_FILE.test(a)) { if (ONE_TEST.test(a)) one = true; else files += /\{([^{}]*,[^{}]*)\}/.exec(a)?.[1]!.split(',').length ?? 1; continue; }
+    if (!after && (a.startsWith('$') || (filters && !TREE.test(a)))) files++;
   }
-  return false;
+  return files < MANY_FILES && (one || files > 0);
 }
 
 /** A package script that runs the tests: `test`, `test:unit`, `test-all`, `e2e`. */
@@ -123,7 +130,7 @@ function packageScript(name: string, args: string[]): HeavyHit | null {
   return { class: /e2e|playwright|smoke/.test(script) ? 'smoke' : 'test-full', what: `${name} ${script === 'test' ? 'test' : `run ${script}`}` };
 }
 
-/** jest, vitest, playwright, node --test, pytest: the full run, or null. */
+/** jest, vitest, playwright, node --test (also through tsx or ts-node), pytest: the full run, or null. */
 function testRunner(name: string, args: string[]): HeavyHit | null {
   if (name === 'jest' || name === 'vitest') {
     const rest = name === 'vitest' && ['run', 'watch', 'dev'].includes(args[0] ?? '') ? args.slice(1) : args;
@@ -134,7 +141,7 @@ function testRunner(name: string, args: string[]): HeavyHit | null {
     if (args[0] !== 'test') return null;
     return focusedRun(args.slice(1), true) ? null : { class: 'smoke', what: 'playwright test' };
   }
-  if (name === 'node' && args.includes('--test')) return focusedRun(args) ? null : { class: 'test-full', what: 'node --test' };
+  if (['node', 'tsx', 'ts-node'].includes(name) && args.includes('--test')) return focusedRun(args) ? null : { class: 'test-full', what: `${name} --test` };
   if (name === 'pytest' || name === 'py.test') return focusedRun(args) ? null : { class: 'test-full', what: 'pytest' };
   if (/^python[0-9.]*$/.test(name) && args[0] === '-m' && args[1] === 'pytest') return focusedRun(args.slice(2)) ? null : { class: 'test-full', what: 'pytest' };
   return null;
