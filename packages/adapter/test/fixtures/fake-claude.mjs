@@ -45,6 +45,8 @@ const queue = [];
 let busy = false;
 let inited = false;
 let current = null;
+let model = 'fake-haiku';
+const usage = () => ({ 'fake-haiku': { contextWindow: 200000 }, ...(model === 'fake-haiku' ? {} : { [model]: { contextWindow: 1000000 } }) });
 
 function runNext() {
   if (busy || !queue.length) return;
@@ -53,7 +55,7 @@ function runNext() {
   current = m;
   if (!inited) {
     inited = true;
-    out({ type: 'system', subtype: 'init', cwd: process.cwd(), model: 'fake-haiku', tools: ['Bash'],
+    out({ type: 'system', subtype: 'init', cwd: process.cwd(), model, tools: ['Bash'],
       permissionMode: 'bypassPermissions', claude_code_version: '0.0.0-fake', messaging_socket_path: '/tmp/cc-socks/0.sock' });
   }
   out({ type: 'command_lifecycle', command_uuid: m.uuid, state: 'started', uuid: randomUUID() });
@@ -103,6 +105,24 @@ function runNext() {
     });
     return;
   }
+  // `REFUSE session|local|none`: safeguards stop the request (task 3708). The events are as hq.db keeps them from 2.1.303:
+  // the turn goes on on the fallback model (the session's from here, or only a subagent's), or ends with an error.
+  if (content.startsWith('REFUSE ')) {
+    const scope = content.slice(7), id = randomUUID();
+    const common = { type: 'system', original_model: model, request_id: 'req_fake', api_refusal_category: 'cyber', refused_user_message_uuid: m.uuid, uuid: id };
+    m.timer = after(turnMs, () => {
+      if (scope === 'none') {
+        out({ ...common, subtype: 'model_refusal_no_fallback', api_refusal_explanation: 'WHAT-WAS-STOPPED', content: '' });
+        out({ type: 'result', subtype: 'success', is_error: true, result: '', num_turns: 1, modelUsage: usage() });
+        busy = false; current = null;
+        return runNext();
+      }
+      out({ ...common, subtype: 'model_refusal_fallback', trigger: 'refusal', direction: 'retry', scope, fallback_model: 'fake-lower', retracted_message_uuids: [] });
+      if (scope === 'session') model = 'fake-lower';
+      endTurn(m, text);
+    });
+    return;
+  }
   if (content.startsWith('THINK ')) {
     m.thinking = true;
     m.timer = after(content.slice(6), () => endTurn(m, text));
@@ -111,7 +131,7 @@ function runNext() {
   m.timer = after(turnMs, () => {
     out({ type: 'assistant', message: { id: 'msg_' + m.uuid.slice(0, 8), role: 'assistant', content: [{ type: 'text', text }] } });
     out({ type: 'result', subtype: 'success', is_error: false, result: text, num_turns: 1, total_cost_usd: 0,
-      modelUsage: { 'fake-haiku': { contextWindow: 200000 } } });
+      modelUsage: usage() });
     out({ type: 'command_lifecycle', command_uuid: m.uuid, state: 'completed', uuid: randomUUID() });
     busy = false; current = null;
     runNext();
@@ -121,7 +141,7 @@ function runNext() {
 function endTurn(m, text) {
   if (text) out({ type: 'assistant', message: { id: 'msg_' + m.uuid.slice(0, 8), role: 'assistant', content: [{ type: 'text', text }] } });
   out({ type: 'result', subtype: 'success', is_error: false, result: text, num_turns: 2, total_cost_usd: 0,
-    modelUsage: { 'fake-haiku': { contextWindow: 200000 } } });
+    modelUsage: usage() });
   out({ type: 'command_lifecycle', command_uuid: m.uuid, state: 'completed', uuid: randomUUID() });
   busy = false; current = null;
   runNext();

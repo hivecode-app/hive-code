@@ -36,6 +36,12 @@ test('buildArgs/buildSettings follow B.5', () => {
   assert.equal(a[a.indexOf('--setting-sources') + 1], 'project,local');
   assert.equal(a[a.indexOf('--disallowedTools') + 1], 'AskUserQuestion');
   assert.ok(buildArgs({ ...spec, resume: true }).includes('--resume'));
+  // The reviewer runs on the configured model by name: a subagent inherits the conversation's, maybe a lower one (task 3708).
+  const reviewer = (x: typeof spec | Omit<typeof spec, 'model'>) => { const b = buildArgs(x); return JSON.parse(b[b.indexOf('--agents') + 1]!).reviewer; };
+  assert.equal(reviewer(spec).model, 'opus');
+  assert.deepEqual(reviewer(spec).disallowedTools, ['Edit', 'Write', 'NotebookEdit']);
+  const { model: _, ...noModel } = spec;
+  assert.equal('model' in reviewer(noModel), false, 'no model set: the conversation\'s');
   const s = buildSettings({ hookCommand: 'node /h/cli.ts hook', permissionRequestCommands: ['node /pa.mjs'] }) as any;
   assert.equal(s.crossSessionInbound, 'accept');
   assert.equal(s.autoMemoryEnabled, false);
@@ -165,6 +171,27 @@ test('ClaudeProcess over a fake CLI: echo, lifecycle, control, stop', async () =
   // stop() escalates on timers of its own (TERM, KILL); the process is gone once its exit is seen, however loaded.
   await until(() => p.exited, 'claude exited after stop');
   await assert.rejects(p.usage(), /stdin closed|exited/);
+});
+
+test('a safeguards stop: the result is the model the turn went on on, a subagent\'s changes nothing (task 3708)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cp-'));
+  const p = new ClaudeProcess({ identity: 't', shift: 't-1', sessionId: 'S1', resume: false, cwd: dir, settingsFile: '', stateRoot: dir, claudeBin: FAKE }, {});
+  const events = p.events()[Symbol.asyncIterator]();
+  const turn = async (text: string) => {
+    p.sendUser(text);
+    let stop: any, result: any;
+    while (!result) { const ev = (await events.next()).value as any; if (ev.kind === 'other') stop = ev; if (ev.kind === 'result') result = ev; }
+    return { stop, result };
+  };
+  const local = await turn('REFUSE local');
+  assert.deepEqual([local.stop.subtype, local.stop.raw.fallback_model], ['model_refusal_fallback', 'fake-lower']);
+  assert.deepEqual([local.result.model, local.result.contextWindow], ['fake-haiku', 200000]);
+  const none = await turn('REFUSE none');
+  assert.deepEqual([none.stop.subtype, none.result.isError, none.result.model], ['model_refusal_no_fallback', true, 'fake-haiku']);
+  const session = await turn('REFUSE session');
+  assert.deepEqual([session.result.model, session.result.contextWindow], ['fake-lower', 1000000], 'from here the conversation is on it');
+  assert.equal((await turn('ping')).result.model, 'fake-lower', 'and stays');
+  await p.stop(2000);
 });
 
 test('injectForeign writes auth-less envelope line to the socket', async () => {

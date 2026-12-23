@@ -825,6 +825,8 @@ const MIGRATIONS: string[] = [
      told TEXT NOT NULL DEFAULT '[]'
    );
    ALTER TABLE wakes ADD COLUMN tries INTEGER NOT NULL DEFAULT 0;`,
+  // Task 3708: the model a run fell to after a safeguards' stop (model-switch.ts); null = the one hq started it with.
+  `ALTER TABLE shifts ADD COLUMN lower_model TEXT;`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */

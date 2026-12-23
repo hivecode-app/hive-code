@@ -95,10 +95,10 @@ try {
     const u = await p.usage();
     const f = u?.rate_limits?.five_hour?.utilization, s = u?.rate_limits?.seven_day?.utilization;
     // five_hour is null while no 5-hour window is open (an account that has not been used in 5 hours).
-    // A setup token (the account's, below hq) reads no quota numbers: the answer is the check.
-    const none = f == null && s == null;
-    mark('get_usage', (oauthToken && none) || ((typeof f === 'number' || f == null) && typeof s === 'number'),
-      oauthToken && none ? 'answered; a setup token reads no quota' : `5h=${f ?? '-'}% 7d=${s}%`);
+    // A setup token (the account's, below hq) reads no quota numbers, and the answer says so.
+    const none = !!oauthToken && u?.rate_limits_available === false && u.rate_limits === null;
+    mark('get_usage', none || ((typeof f === 'number' || f == null) && typeof s === 'number'),
+      none ? 'answered; a setup token reads no quota' : `5h=${f ?? '-'}% 7d=${s}% keys=${Object.keys(u ?? {})}`);
   } catch (e) { mark('get_usage', false, e.message); }
 
   // turn 1: hook context + Bash tool + streaming + echo + lifecycle

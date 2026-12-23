@@ -39,7 +39,7 @@ const textOf = (content: unknown): string =>
  * Per-process stream state. Deltas carry no message id on the wire; the id arrives once in `message_start`.
  * Stamping it on every delta lets a client grow the bubble that the final `text` (same messageId) replaces,
  * instead of a second bubble (chat.md §2.3א: one reply, one bubble).
- * model: the main conversation's, from `init`.
+ * model: the main conversation's, from `init`, or the one it fell to since.
  */
 export interface StreamState { messageId?: string; model?: string }
 
@@ -66,6 +66,8 @@ export function normalize(o: J, st: StreamState = {}): Normalized {
       } else if (sub === 'peer_message_hold') {
         ev.push({ kind: 'peer_hold', state: o.state, cause: o.cause, lane: o.lane });
       } else {
+        // Safeguards stopped the turn and it goes on on another model: the conversation's from here, unless only a subagent's.
+        if (sub === 'model_refusal_fallback' && o.scope !== 'local' && typeof o.fallback_model === 'string') st.model = o.fallback_model;
         ev.push({ kind: 'other', type, subtype: sub, raw: o });
       }
       return { events: ev };

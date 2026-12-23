@@ -21,6 +21,8 @@ export class Watchdog {
   procCheck: (pid: number) => string | null = procStart;
   /** rotation.ts (set by hq): asks a big lead for its handoff before the rest, and compacts it in a quiet moment. */
   rotator: { beforeRest(s: ShiftRow): boolean; compactIfDue(s: ShiftRow): boolean } | null = null;
+  /** model-switch.ts (set by hq): a run below the configured model goes back to it in a quiet moment. */
+  modelSwitch: { due(s: ShiftRow): boolean; back(s: ShiftRow): Promise<void> } | null = null;
   /** hq: a node's state, polled now (one poll per node at a time); null = no such node. */
   nodeStatus: ((machine: string) => Promise<NodeStatus | null>) | null = null;
   private nodesNow = new Map<string, Promise<NodeStatus | null>>();
@@ -123,7 +125,12 @@ export class Watchdog {
     const bg = s.bg_tasks !== '[]' && quiet < this.cfg.timers.restBgMaxMs;
     // A quiet moment with a big context: it compacts now, while the cache is warm (rotation.ts), and rests later if idle.
     if (!s.in_turn && !bg && this.rotator?.compactIfDue(s)) return 'alive';
-    if (!s.in_turn && !bg && s.kind !== 'resident' && quiet >= this.cfg.timers.restAfterMs && !this.hasPending(s.identity)) {
+    const lower = quiet >= this.cfg.timers.restOnPressureMs && this.modelSwitch?.due(s) === true;
+    if (!s.in_turn && !bg && s.kind === 'resident' && lower && !this.hasPending(s.identity)) {
+      await this.modelSwitch!.back(s);
+      return 'alive';
+    }
+    if (!s.in_turn && !bg && s.kind !== 'resident' && (lower || quiet >= this.cfg.timers.restAfterMs) && !this.hasPending(s.identity)) {
       // A big context writes its handoff first, and rests after that turn (rotation.ts).
       if (this.rotator?.beforeRest(s)) return 'alive';
       await this.shifts.stop(s.id, 'rest', s.started_at);

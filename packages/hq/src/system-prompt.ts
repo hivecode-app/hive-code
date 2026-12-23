@@ -90,7 +90,7 @@ export function taskSteps(project: string | null, companyDir: string, o: { stand
   const review = ch?.mergeInstructions
     ? ch.mergeInstructions.map((m, n) => `${n === 0 ? "Review and merge by the project's charter, not by the company skills. " : ''}${m}`)
     : [
-      `An independent review in a clean context, by ${skill('reviewer')} (a subagent without edit tools). Fix what came up, then one narrow review of the diff of the fixes only, and that's it (the "Rounds" section there).`,
+      `An independent review in a clean context, by ${skill('reviewer')} (a subagent without edit tools: \`subagent_type: "reviewer"\`). Fix what came up, then one narrow review of the diff of the fixes only, and that's it (the "Rounds" section there).`,
       `Merge yourself: \`gh pr merge --squash --delete-branch\`, only when the review approved and ${ci} is green. By ${skill('ship')}.`,
     ];
   const dr = ch?.designReview;

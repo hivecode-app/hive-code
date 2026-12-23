@@ -52,6 +52,7 @@ import { LeftoversGc } from './leftovers-gc.ts';
 import { Resources, SAMPLE_EVERY_MS } from './resources.ts';
 import { StallWatch, type OpenFilesReader } from './stall-watch.ts';
 import { ErrorWatch } from './error-watch.ts';
+import { ModelSwitch } from './model-switch.ts';
 import { startApi, loadOrCreateToken, health, ACCOUNTS_KEY_FILE, type ApiServer } from './api.ts';
 import { Auth } from './auth.ts';
 import { Ingest, startIngestSocket, type Ticketer } from './ingest.ts';
@@ -167,6 +168,7 @@ export class Hq {
   readonly contractReload: ContractReload;
   readonly stallWatch: StallWatch;
   readonly errorWatch: ErrorWatch;
+  readonly modelSwitch: ModelSwitch;
   readonly pressureWatch: PressureWatch;
   readonly unidentifiedWatch: UnidentifiedWatch;
   readonly unreservedWatch: UnreservedWatch;
@@ -269,6 +271,8 @@ export class Hq {
     this.contractReload = new ContractReload(this);
     this.stallWatch = new StallWatch(this, deps.openFiles);
     this.errorWatch = new ErrorWatch(this);
+    this.modelSwitch = new ModelSwitch(this);
+    this.watchdog.modelSwitch = this.modelSwitch;
     this.pressureWatch = new PressureWatch(this);
     this.unidentifiedWatch = new UnidentifiedWatch(this);
     this.unreservedWatch = new UnreservedWatch(this);

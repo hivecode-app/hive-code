@@ -112,6 +112,7 @@ test('API: org/board with derived status, tell, asks/answer, toggles, tasks, inb
     assert.equal(hq.scheduler.task(tid)!.priority, 1);
     assert.deepEqual(JSON.parse((await call('PATCH', `/api/tasks/${tid}`, { remove_labels: ['remote-ok'] })).json.task.labels), ['opened-by:adi']);
     assert.equal((await call('PATCH', `/api/tasks/${tid}`, { remove_labels: ['opened-by:adi'] })).status, 400);
+    assert.equal((await call('PATCH', `/api/tasks/${tid}`, { remove_labels: ['lower-model:claude-old-1'] })).status, 400);
     assert.equal((await call('PATCH', `/api/tasks/${tid}`, { labels: ['repo:x'] })).status, 400);
     assert.deepEqual(JSON.parse((await call('PATCH', `/api/tasks/${tid}`, { labels: ['company:night'] })).json.task.labels), ['opened-by:adi', 'company:night']);
     await call('PATCH', `/api/tasks/${tid}`, { remove_labels: ['company:night'] });

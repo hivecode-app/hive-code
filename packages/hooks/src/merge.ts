@@ -180,7 +180,7 @@ export async function ownersProblem(view: PrView, gate: OwnerGate, run: GhRun, c
   return null;
 }
 
-const HOW = 'Launch an independent reviewer per `skills/reviewer` (a subagent with no edit tools); it writes a comment on the PR with the line '
+const HOW = 'Launch an independent reviewer per `skills/reviewer` (a subagent with no edit tools: `subagent_type: "reviewer"`); it writes a comment on the PR with the line '
   + '`reviewed: <headRefOid>` followed by `**Decision: approve**`. After fixes: one narrow review of the fixes\' diff, with a new `reviewed:`. '
   + 'After the narrow review there is no further round: fix a regression with a test, wait for CI, and write a comment on the PR with `fixed-after-narrow: <headRefOid>`.';
 

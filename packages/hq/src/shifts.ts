@@ -17,6 +17,7 @@ import { createdPrFrom, createsPr, recordTaskPr } from './task-prs.ts';
 import { prMergedFrom, recordPrMerged } from './merged.ts';
 import { noWorkers, readCharter, Workspaces, WorktreeMissing } from './workspace.ts';
 import { contextTokens, restRotationDue } from './rotation.ts';
+import { lowerModel } from './model-switch.ts';
 import { codexOf } from './codex-quota.ts';
 import { READ_WITHOUT_ECHO } from './delivery-read.ts';
 
@@ -41,6 +42,8 @@ export interface ShiftRow {
   context_tokens: number | null;
   /** This run rested after writing the handoff hq asked for (rotation.ts): a late wake starts clean from it. */
   rest_handoff_at: number | null;
+  /** The model this run fell to after a safeguards' stop (model-switch.ts); null = on the one hq started it with. */
+  lower_model: string | null;
 }
 
 export interface LaunchSpec {
@@ -388,7 +391,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
         end_reason=NULL, last_event_at=excluded.last_event_at, in_turn=0, long_tool=0, stuck_since=NULL, nudged_at=NULL,
         interrupted_at=NULL, dead_signals=0, pid=NULL, host_pid=NULL, proc_start=NULL, last_ping_ok_at=NULL,
         unit_released_at=NULL, run_start_seq=NULL, bg_tasks='[]', task_id=excluded.task_id, cwd=excluded.cwd, machine=excluded.machine,
-        context_tokens=CASE WHEN ? THEN shifts.context_tokens END, rest_handoff_at=NULL`)
+        context_tokens=CASE WHEN ? THEN shifts.context_tokens END, rest_handoff_at=NULL, lower_model=NULL`)
       .run(shiftId, identity, shiftNo, sessionId, kind, socketPath, taskId, now, now, cwd, machine, resume ? 1 : 0);
     const row = this.get(shiftId)!;
     if (restRotate) {
@@ -695,6 +698,10 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
         const bg = bgTasks(JSON.parse(row.bg_tasks || '[]') as string[], ev.subtype, ev.raw as Record<string, unknown>);
         if (bg) fields.bg_tasks = JSON.stringify(bg);
       }
+      if (row.run_start_seq == null || f.seq >= row.run_start_seq) {
+        const lower = lowerModel(row.lower_model, ev);
+        if (lower !== undefined) fields.lower_model = lower;
+      }
       // Deltas are live-only (never persisted by hq); everything else is a fact in the event log.
       if (ev.kind === 'text_delta' || ev.kind === 'thinking_delta') this.emit('delta', row, ev);
       else this.store.emit(`engine.${ev.kind}`, row.identity, { shift: id, seq: f.seq, ev });
@@ -706,8 +713,9 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       const ours = runSeq == null || f.seq >= runSeq;
       if (ours && f.state === 'busy') fields.in_turn = 1;
       if (ours && f.state === 'idle') fields.in_turn = 0;
-      // A new run (resume, restart) or an exit: the old process's background work died with it.
+      // A new run (resume, restart) or an exit: the old process's background work died with it. A new one is on hq's model.
       if (fields.run_start_seq != null || (ours && f.state === 'exited')) fields.bg_tasks = '[]';
+      if (fields.run_start_seq != null) fields.lower_model = null;
       this.patch(id, fields);
       // Held in the CLI's own queue: a --resume delivers them, so they are never re-sent (bet 2).
       if (f.heldByCli?.length) {

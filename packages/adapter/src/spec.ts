@@ -99,6 +99,20 @@ export function buildSettings(inp: SettingsInput): Record<string, unknown> {
   return out;
 }
 
+/**
+ * The reviewer of a PR (company skills/reviewer): it can't edit, and it runs on the shift's configured model by name. A
+ * subagent inherits the conversation's model, and that one may be lower since a safeguards' stop (hq model-switch.ts).
+ */
+export function reviewerAgent(model?: string): Record<string, unknown> {
+  return { reviewer: {
+    description: 'The independent reviewer of a PR, in a clean context and with no edit tools. Use it for every independent, narrow or owner review of a PR.',
+    prompt: 'You are an independent reviewer: you did not write this code. Follow the review instructions you are given (the reviewer skill and the charter). '
+      + 'You do not edit files: you check, run what the instructions allow, and report the findings and the decision.',
+    disallowedTools: ['Edit', 'Write', 'NotebookEdit'],
+    ...(model ? { model } : {}),
+  } };
+}
+
 /** argv for one shift (B.5). */
 export function buildArgs(spec: ShiftSpec): string[] {
   const a = [
@@ -110,6 +124,7 @@ export function buildArgs(spec: ShiftSpec): string[] {
     '--permission-mode', 'bypassPermissions',
     '--disallowedTools', 'AskUserQuestion',
     '--strict-mcp-config',
+    '--agents', JSON.stringify(reviewerAgent(spec.model)),
   ];
   if (spec.mcpConfigFile) a.push('--mcp-config', spec.mcpConfigFile);
   if (spec.appendSystemPromptFile) a.push('--append-system-prompt-file', spec.appendSystemPromptFile);

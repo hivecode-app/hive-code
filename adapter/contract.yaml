@@ -55,11 +55,11 @@ rows:
     internal: "control_request get_usage"
     use: per-account quota before dispatch (B.7)
     stability: medium
-    canary: "rate_limits.five_hour.utilization and seven_day.utilization numeric (percent); on a setup token: an answer"
+    canary: "rate_limits.five_hour.utilization and seven_day.utilization numeric (percent); on a setup token: rate_limits_available=false and rate_limits=null"
     check: [get_usage]
     fast: true
     disables: account placement by quota
-    evidence: "research/05 exp.2; probe 2.1.303 (codename keys still present - read only five_hour/seven_day/limits[]); a setup token answers with no numbers, so on one the answer is the check"
+    evidence: "research/05 exp.2; probe 2.1.303 (codename keys still present - read only five_hour/seven_day/limits[]); a setup token answers rate_limits_available=false, rate_limits=null, the same on 2.1.303 and 2.1.357 (23/12). The numbers are only on a login, and the canary does not see them there: before `current` moves, read them once on one (docs/RUNBOOK.md). 2.1.357 on a login: percent and reset time read (23/12, task 3708)"
 
   - id: rate_limit_event
     internal: "rate_limit_event.rate_limit_info.unifiedWindows"
@@ -291,7 +291,7 @@ rows:
     check: "-"
     fast: false
     disables: crash dedup (falls back to fail + hq resend -> possible duplicate)
-    evidence: "bet 2 run 1/2 (w4 on ci-host: 2 queued messages answered after resume); 23/12, task 3708: NOT seen again. kill -9 with 2 queued messages, then --resume: the enqueue is in the transcript, neither message was answered, the same on 2.1.303 and 2.1.357"
+    evidence: "bet 2 run 1/2 (w4 on ci-host: 2 queued messages answered after resume); 23/12, task 3708: NOT seen again. kill -9 with 2 queued messages, then --resume: the enqueue is in the transcript, neither message was answered, the same on 2.1.303 and 2.1.357. What hq does with such a message: task 3719"
 
   - id: queued_command_attachment
     internal: 'mid-turn messages are recorded as attachment{type:"queued_command", prompt}, not as user lines'
@@ -451,7 +451,17 @@ rows:
     check: "-"
     fast: false
     disables: none (the turn ends with an error, as before)
-    evidence: "hq.db: 2.1.303 fell back from claude-opus-5-5 to claude-opus-4-8 (21/12, cyber), and had no fallback from claude-opus-5-6 (23/12, cyber): the docs ask for >=2.1.354 for that model. NOT seen on 2.1.357 in a real run yet"
+    evidence: "scope session (or none, on 2.1.303) = the conversation is on the fallback model from here, also in its next turns, until a new start with --model (hq.db 21/12; a rest and a resume came back on the configured one); local = only a subagent or a side question. What hq does: packages/hq/src/model-switch.ts. hq.db: 2.1.303 fell back from claude-opus-5-5 to claude-opus-4-8 (21/12, cyber), and had no fallback from claude-opus-5-6 (23/12, cyber): the docs ask for >=2.1.354 for that model. NOT seen on 2.1.357 in a real run yet"
+
+  - id: agents_flag
+    internal: '--agents \'{"reviewer": {description, prompt, disallowedTools, model}}\''
+    use: the reviewer of a PR has no edit tools and runs on the shift's configured model by name, also when the conversation fell to a lower one (task 3708)
+    stability: medium
+    canary: "Agent with subagent_type reviewer answers with the configured model and has no Edit tool"
+    check: "-"
+    fast: false
+    disables: none (Agent says there is no such type, and the worker takes another subagent, on the conversation's model)
+    evidence: "real runs on 2.1.303 and 2.1.357 (23/12): with the conversation moved to haiku by set_model, the reviewer's transcript is on the model of its definition, and it has no Edit"
 
   - id: account_switch_resume
     internal: "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 (buildEnv, bin/claude)"

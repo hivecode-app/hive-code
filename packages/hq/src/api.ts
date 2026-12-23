@@ -31,6 +31,7 @@ import { EntryLimiter, guarded, guardedUpgrade, rejectUpgrade, requestUrl } from
 import { normalizePath } from './error-watch.ts';
 import { companyDay, dateOf, isDate, messageBody } from './company-day.ts';
 import { recordPrMerged } from './merged.ts';
+import { LABEL as LOWER_MODEL } from './model-switch.ts';
 import { isCancelled, type TaskRow } from './scheduler.ts';
 import { replyTimes, replyTimesByWorker } from './reply-times.ts';
 
@@ -458,7 +459,7 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     catch (e) { throw new HttpError(400, (e as Error).message); }
   });
 
-  const HQ_LABELS = ['opened-by:', 'repo:', 'closing-at:'];
+  const HQ_LABELS = ['opened-by:', 'repo:', 'closing-at:', LOWER_MODEL];
   // Priority (p0..p3, B.16 queue order) and labels (e.g. `needs-local`, task-235) without editing hq.db by hand.
   // `labels` are added and `remove_labels` removed; the rest of the task's labels stay as they are.
   route('PATCH', '/api/tasks/:id', async ({ params, body }) => {
@@ -467,7 +468,7 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     const list = (v: unknown, name: string): string[] | undefined => {
       if (v === undefined) return undefined;
       if (!Array.isArray(v) || v.length === 0 || !v.every((l) => typeof l === 'string' && l.trim() !== '')) throw new HttpError(400, `${name} must be a non-empty array of non-empty strings`);
-      // hq writes these itself (who opened it, which checkout, when it closes). `needs-local` (fallbackLocal) is hq's too,
+      // hq writes these itself (who opened it, which checkout, when it closes, a lower model). `needs-local` (fallbackLocal) is hq's too,
       // but taking it off is a lead's call: the task may go back to the node. `company:night` is a lead's to set.
       const own = v.find((l: string) => HQ_LABELS.some((p) => l.trim().startsWith(p)));
       if (own) throw new HttpError(400, `${name}: ${own} is hq's own`);
