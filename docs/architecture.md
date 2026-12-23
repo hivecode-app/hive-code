@@ -40,7 +40,7 @@ flowchart TB
 | `packages/shift-host` | A small process per worker session. It owns the `claude` process's stdin and stdout, writes every event to a durable log, and outlives restarts of `hq`. |
 | `packages/adapter` | The only module that knows how Claude Code is started and how its output looks. When Claude Code changes, this is the one place that changes. `adapter/contract.yaml` lists every Claude Code behaviour we rely on, each with a canary check. |
 | `packages/mcp-company` | The `company` MCP server that every worker gets. It is how a worker talks to you and to other workers (`tell`, `ask`), saves knowledge (`remember`, `recall`), reports progress (`status`) and asks for approval (`request_go`). |
-| `packages/hooks` | Claude Code hooks. They keep workers out of the checkouts `hq` runs from, stop a merge that has no approving review, and write tool events to a spool that `hq` reads. |
+| `packages/hooks` | Claude Code hooks. They keep workers out of the checkouts `hq` runs from, stop a merge that has no approving review or whose CI is not green, and write tool events to a spool that `hq` reads. |
 | `packages/app` | The app, in Flutter, for Android and the web. |
 | `packages/shared` | Types and helpers shared by the TypeScript packages. |
 | `starter/` | The files a new company starts from: the contract (`company/`) and the memory (`memory/`). |
@@ -65,7 +65,7 @@ Workers change these files through pull requests, like code. The only exception 
 2. `hq` creates a branch and a git worktree for the task in the project's checkout, and starts a shift: a `shift-host` with a `claude` process inside it.
 3. The worker works in its worktree, runs the project's tests and opens a pull request.
 4. A reviewer session with no edit tools and a clean context reviews the pull request. One full review, fixes, and one narrow review of the fixes.
-5. With an approving review and a green CI check, the worker merges. A hook refuses the merge otherwise.
+5. With an approving review and a green CI check, the worker merges. A hook refuses the merge otherwise: when no approving review names the pull request's latest commit, or when any CI check on that commit failed, is still running or was cancelled. Only the latest run of each check counts, so a check that was run again and passed does not block. The refusal tells the worker what to do next (wait, read the failure, or run the check again). A repository with no CI at all merges on the review alone. The hook looks at every check on the commit; making sure the charter's own `ci_check` ran at all is the worker's job (`skills/ship`).
 6. Deploying to production waits for your GO.
 7. The worker writes a handoff, reports the result, and the shift ends. `hq` keeps any uncommitted work and removes the worktree.
 
