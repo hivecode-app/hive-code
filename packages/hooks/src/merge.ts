@@ -99,7 +99,7 @@ interface Dated { body?: string; createdAt?: string; submittedAt?: string }
 /** One entry of `statusCheckRollup`: a CheckRun (`name`, `status`, `conclusion`) or a StatusContext (`context`, `state`). */
 export interface Check {
   __typename?: string; name?: string; workflowName?: string; status?: string; conclusion?: string | null;
-  context?: string; state?: string; startedAt?: string; completedAt?: string;
+  context?: string; state?: string; startedAt?: string; completedAt?: string; detailsUrl?: string;
 }
 interface PrView { headRefOid?: string; comments?: Dated[]; reviews?: Dated[]; statusCheckRollup?: Check[] | null }
 
@@ -109,30 +109,39 @@ const CI_PASS = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
 const CI_FAIL = new Set(['FAILURE', 'ERROR', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'STALE']);
 const CI_RUNNING = new Set(['QUEUED', 'IN_PROGRESS', 'WAITING', 'PENDING', 'REQUESTED', 'EXPECTED']);
 
-/** The CI state of the head commit, from `statusCheckRollup`. Only the latest run of each check counts (a rerun leaves the old
- *  run in the list). A state we do not know goes to `unknown`, which blocks: no fail-open. An empty list is a repo with no CI. */
-export function ciState(rollup: Check[] | null | undefined): CiState {
-  const latest = new Map<string, { c: Check; t: string; n: number }>();
-  (rollup ?? []).forEach((c, n) => {
+/** Check names come from the repo's workflows and outside services, and go into the text a worker reads. */
+const clean = (x: string): string => {
+  const t = x.replace(/[^\p{L}\p{N} ._/():,#@+-]/gu, '?');
+  return t.length > 80 ? `${t.slice(0, 79)}…` : t;
+};
+
+/** The CI state of the head commit, from `statusCheckRollup`. Within one workflow run only the latest attempt of a check counts.
+ *  Two runs (push and pull_request) are two checks, or a pass would hide a failure; only a cancelled run gives way to a newer
+ *  one. A state we do not know goes to `unknown`, which blocks: no fail-open. An empty list is a repo with no CI. */
+export function ciState(rollup: Check[]): CiState {
+  const latest = new Map<string, { c: Check; t: string; base: string }>();
+  for (const c of rollup) {
     const isStatus = c.__typename === 'StatusContext' || (c.name === undefined && c.context !== undefined);
-    const key = isStatus ? `status:${c.context ?? ''}` : `check:${c.workflowName ?? ''}/${c.name ?? ''}`;
+    const base = isStatus ? `status:${c.context ?? ''}` : `check:${c.workflowName ?? ''}/${c.name ?? ''}`;
+    const key = `${base}#${/\/actions\/runs\/(\d+)/.exec(c.detailsUrl ?? '')?.[1] ?? ''}`;
     // A run that has not finished always counts: one still in the queue has no start time and would lose to the old run.
     const t = !isStatus && (c.status ?? '').toUpperCase() !== 'COMPLETED' ? '~' : c.startedAt ?? c.completedAt ?? '';
     const prev = latest.get(key);
-    if (!prev || prev.t <= t) latest.set(key, { c, t, n });
-  });
+    if (!prev || prev.t <= t) latest.set(key, { c, t, base });
+  }
   const out: CiState = { failing: [], running: [], cancelled: [], unknown: [] };
-  for (const { c } of latest.values()) {
+  const runs = [...latest.values()];
+  for (const { c, t, base } of runs) {
     const isStatus = c.__typename === 'StatusContext' || (c.name === undefined && c.context !== undefined);
-    const label = isStatus ? (c.context ?? '?') : c.workflowName ? `${c.workflowName} / ${c.name ?? '?'}` : (c.name ?? '?');
+    const label = clean(isStatus ? (c.context ?? '?') : c.workflowName ? `${c.workflowName} / ${c.name ?? '?'}` : (c.name ?? '?'));
     const status = (c.status ?? '').toUpperCase();
     const v = isStatus ? (c.state ?? '').toUpperCase()
       : status !== 'COMPLETED' ? status : (c.conclusion ?? '').toUpperCase();
     if (CI_PASS.has(v)) continue;
     if (CI_FAIL.has(v)) out.failing.push(label);
     else if (CI_RUNNING.has(v)) out.running.push(label);
-    else if (v === 'CANCELLED') out.cancelled.push(label);
-    else out.unknown.push(`${label} (${v || 'no state'})`);
+    else if (v === 'CANCELLED') { if (!runs.some((r) => r.base === base && r.t > t)) out.cancelled.push(label); }
+    else out.unknown.push(`${label} (${clean(v) || 'no state'})`);
   }
   return out;
 }
@@ -140,7 +149,7 @@ export function ciState(rollup: Check[] | null | undefined): CiState {
 /** The CI part of a deny reason, with what to do next; null when CI does not block. */
 export function ciReason(ci: CiState, ref: string | undefined): string | null {
   const pr = ref ? ` ${ref}` : '';
-  const list = (xs: string[]) => xs.map((x) => `\`${x}\``).join(', ');
+  const list = (xs: string[]) => xs.slice(0, 5).map((x) => `\`${x}\``).join(', ') + (xs.length > 5 ? ` and ${xs.length - 5} more` : '');
   const parts: string[] = [];
   if (ci.failing.length) {
     parts.push(`CI failed on the latest commit: ${list(ci.failing)}. Read the failure (\`gh pr checks${pr}\`, then \`gh run view <run-id> --log-failed\`), `
@@ -235,7 +244,8 @@ export async function checkMerge(command: string, cwd: string, run: GhRun = defa
         + 'Check that `gh` is logged in and the network is up, and try again.';
     }
     const v = verdictFor(view);
-    const ci = ciReason(ciState(view.statusCheckRollup), t.ref);
+    const ci = Array.isArray(view.statusCheckRollup) ? ciReason(ciState(view.statusCheckRollup), t.ref)
+      : '`gh` did not return the CI checks of the latest commit, and there is no merge without them. Update `gh` and try again.';
     if (v === 'approve' && !ci) continue;
     if (v === 'approve') return `Merge of ${what} blocked: ${ci}`;
     const sha = (view.headRefOid ?? '?').slice(0, 7);
