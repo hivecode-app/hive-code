@@ -4,6 +4,8 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import { isMap, isScalar, parse, parseDocument } from 'yaml';
 import { LANGUAGE_NAME, loadNames, OWNER } from '@company/shared';
 import type { CompanyNames } from '@company/shared';
 import { isStandingWorker } from './org.ts';
@@ -166,6 +168,44 @@ function helperWorker(i: IdentityRow, n: CompanyNames): string {
 /** The team whose runtime helpers get the errand prompt instead of the code-task rules. */
 export const HELPER_TEAM = 'personal';
 
+/** Charter settings only hq reads. In the longest charter they were 24k of the prompt's 60k tokens (task 3691). */
+const HQ_ONLY = ['monitoring', 'live'];
+
+/**
+ * The charter as a worker gets it: its frontmatter without HQ_ONLY, and one line where they were that says where to read
+ * them. The rest is byte for byte the file's. A frontmatter that can't be parsed or cut goes in whole: a long prompt, not a
+ * shift that doesn't start.
+ */
+export function charterForPrompt(text: string, file: string): string {
+  const m = text.match(/^(---\r?\n)([\s\S]*?\r?\n)---\r?(?:\n|$)/);
+  if (!m) return text;
+  const fm = m[2]!;
+  try {
+    const doc = parseDocument(fm);
+    if (doc.errors.length || !isMap(doc.contents)) return text;
+    const keys = doc.contents.items.map((p) => (isScalar(p.key) && p.key.range ? { name: String(p.key.value), at: p.key.range[0] } : null));
+    if (keys.some((k) => !k)) return text;
+    const omitted = keys.map((k) => k!.name).filter((k) => HQ_ONLY.includes(k));
+    if (!omitted.length) return text;
+    const note = `# Left out of your instructions: ${omitted.map((k) => `\`${k}\``).join(', ')} (settings hq reads). You must read them in ${file}, `
+      + 'with their comments, before you change a probe or `live`, and when you handle an alert.\n';
+    let out = fm.slice(0, keys[0]?.at ?? 0);
+    let noted = false;
+    keys.forEach((k, n) => {
+      const block = fm.slice(k!.at, keys[n + 1]?.at ?? fm.length);
+      if (!HQ_ONLY.includes(k!.name)) { out += block; return; }
+      if (!noted) out += note;
+      noted = true;
+      // The comments right above the next key are the next key's.
+      out += block.match(/(?<![^\n])(?:(?:#[^\r\n]*)?\r?\n)*$/)![0];
+    });
+    // Rare YAML (`? key`, an anchor used by another key) does not cut at the key: then the charter goes in whole too.
+    const rest = Object.fromEntries(Object.entries(doc.toJS() as Record<string, unknown>).filter(([k]) => !HQ_ONLY.includes(k)));
+    if (!isDeepStrictEqual(parse(out) ?? {}, rest)) return text;
+    return m[1]! + out + text.slice(m[1]!.length + fm.length);
+  } catch { return text; }
+}
+
 /** Compose L0 (identity) + L1 (company.md, directives.md, project charter). `opener` = the identity `i` reports to. */
 export function buildSystemPrompt(companyDir: string, i: IdentityRow, managerId: string, opener?: IdentityRow): string {
   const parts: string[] = [];
@@ -184,8 +224,9 @@ export function buildSystemPrompt(companyDir: string, i: IdentityRow, managerId:
   const directives = read(join(companyDir, 'directives.md'));
   if (directives) parts.push(directives);
   if (i.project) {
-    const charter = read(join(companyDir, 'projects', `${i.project}.md`));
-    if (charter) parts.push(charter);
+    const file = join(companyDir, 'projects', `${i.project}.md`);
+    const charter = read(file);
+    if (charter) parts.push(charterForPrompt(charter, file));
   }
   return parts.join('\n\n---\n\n') + '\n';
 }
