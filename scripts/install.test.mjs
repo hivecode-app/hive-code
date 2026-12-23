@@ -98,3 +98,20 @@ test('dry run prints exactly the app acknowledgement in both languages and write
     assert.deepEqual(readdirSync(home), []);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test('the units it writes hold the shifts back like the engine\'s own: hq first when memory or CPU runs out', () => {
+  const systemd = join(dirname(script), '..', 'packages/shift-host/systemd');
+  const text = readFileSync(script, 'utf8');
+  const written = (unit) => {
+    const from = text.indexOf(`write_unit ${unit} "$MARK`);
+    assert.notEqual(from, -1, `${unit} is written`);
+    return text.slice(from, text.indexOf('\nWantedBy=default.target"', from));
+  };
+  const limits = (unit) => unit.split('\n').filter((l) => /^(CPUWeight|Nice|OOMScoreAdjust|Slice|MemoryHigh|MemoryMax)=/.test(l)).sort();
+  const hq = limits(readFileSync(join(dirname(script), '..', 'deploy/agent-company-hq.service'), 'utf8'));
+  const shift = limits(readFileSync(join(systemd, 'company-shift@.service'), 'utf8'));
+  assert.ok(hq.length && shift.length);
+  assert.deepEqual(limits(written('agent-company-hq.service')), hq);
+  assert.deepEqual(limits(written('company-shift@.service')), shift);
+  assert.match(text, /write_unit app-shifts\.slice "\$MARK\n\$\(cat "\$ENGINE\/packages\/shift-host\/systemd\/app-shifts\.slice"\)"/);
+});
