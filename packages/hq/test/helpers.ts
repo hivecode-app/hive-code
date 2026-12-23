@@ -23,15 +23,15 @@ export class Clock {
 
 export type HostMode = 'echo' | 'mute';
 
-type DeliveryRec = { uuid: string; state: 'written' | 'delivered' | 'started' | 'completed' | 'failed' };
+type DeliveryRec = { uuid: string; state: 'written' | 'delivered' | 'started' | 'completed' | 'failed'; unread?: boolean };
 
 /** What survives a host restart for one shift id: the durable log and the delivery map (like the real host). */
 export class ShiftDisk {
   log: LoggedFrame[] = [];
   logId = randomUUID();
   delivered = new Map<string, DeliveryRec>();
-  /** What claude's transcript still queues (null: not modeled). A resume re-injects those; the rest it took in it fails. */
-  cliQueue: string[] | null = null;
+  /** What claude accepted and never read, by its transcript. No resume delivers it: the next host fails it as `unread`. */
+  cliQueue: string[] = [];
 }
 
 /**
@@ -64,12 +64,16 @@ export class FakeHost {
     this.now = now;
     this.server = createServer((s) => this.onClient(s));
     this.push({ t: 'lifecycle', ts: this.iso(), state: 'starting', sessionId: spec.sessionId, resume: spec.resume } as Omit<LoggedFrame, 'seq'>);
-    // Restart of a host on the same log: whatever claude never accepted is failed (real host: "host restarted").
-    for (const [msgId, d] of disk.delivered) {
-      if (d.state === 'written' || (spec.resume && d.state === 'delivered' && disk.cliQueue && !disk.cliQueue.includes(msgId))) {
-        d.state = 'failed';
-        this.push({ t: 'delivery', ts: this.iso(), msgId, uuid: d.uuid, state: 'failed', error: 'host restarted' } as Omit<LoggedFrame, 'seq'>);
-      }
+    // Restart of a host on the same log: whatever the run before did not finish is failed (real host: "host restarted").
+    this.failUnfinished('host restarted');
+  }
+
+  private failUnfinished(error: string, keep: string[] = []) {
+    for (const [msgId, d] of this.disk.delivered) {
+      if (d.state === 'completed' || d.state === 'failed' || keep.includes(msgId)) continue;
+      const unread = d.state === 'delivered' && this.disk.cliQueue.includes(msgId);
+      this.disk.delivered.set(msgId, { ...d, state: 'failed', ...(unread ? { unread } : {}) });
+      this.push({ t: 'delivery', ts: this.iso(), msgId, uuid: d.uuid, state: 'failed', error, ...(unread ? { unread } : {}) } as Omit<LoggedFrame, 'seq'>);
     }
   }
 
@@ -126,9 +130,10 @@ export class FakeHost {
             write({ t: 'reply', re: f.id, ok: true, data: { ...known } });
             break;
           }
-          const uuid = randomUUID();
+          const uuid = known?.unread ? known.uuid : randomUUID();
           this.sent.push({ msgId: f.msgId, text: f.text, priority: f.priority, retry: f.retry === true, stopIfSafe: f.stopIfSafe === true });
           this.disk.delivered.set(f.msgId, { uuid, state: 'written' });
+          this.disk.cliQueue = this.disk.cliQueue.filter((id) => id !== f.msgId);
           this.push({ t: 'delivery', ts: this.iso(), msgId: f.msgId, uuid, state: 'written' } as Omit<LoggedFrame, 'seq'>);
           write({ t: 'reply', re: f.id, ok: true, data: { uuid, state: 'written', ...(f.stopIfSafe && this.waitingOn ? { waitingOn: this.waitingOn } : {}) } });
           if (this.mode === 'echo') {
@@ -154,15 +159,7 @@ export class FakeHost {
           setTimeout(() => {
             // Already killed (systemd stop waits until the process is gone): a dead host writes nothing more.
             if (this.closed || this.silentExit) return;
-            // Like finishExit: what claude took in and did not hold in its queue is failed, so a resend writes it again.
-            for (const [msgId, d] of this.disk.delivered) {
-              if (d.state !== 'delivered' || this.heldOnExit.includes(msgId)) continue;
-              this.disk.delivered.set(msgId, { ...d, state: 'failed' });
-              this.push({ t: 'delivery', ts: this.iso(), msgId, uuid: d.uuid, state: 'failed', error: 'claude exited while queued' } as Omit<LoggedFrame, 'seq'>);
-            }
-            this.disk.cliQueue = [...this.heldOnExit];
-            this.push({ t: 'lifecycle', ts: this.iso(), state: 'exited', exitCode: 0, note: f.reason,
-              ...(this.heldOnExit.length ? { heldByCli: this.heldOnExit } : {}) } as Omit<LoggedFrame, 'seq'>);
+            this.exitFrames(0, f.reason);
             void this.close();
           }, 20);
           break;
@@ -173,8 +170,16 @@ export class FakeHost {
     s.on('error', () => {});
   }
 
-  /** What its claude still holds in its own queue when it exits on a stop (the real host reads it from the transcript). */
-  heldOnExit: string[] = [];
+  /** Like finishExit: what claude took in is failed, and what it never read (disk.cliQueue) is in heldByCli. */
+  exitFrames(exitCode: number, note?: string) {
+    const held = [...this.disk.delivered].filter(([id, d]) => d.state === 'delivered' && this.disk.cliQueue.includes(id)).map(([id]) => id);
+    if (!this.unreadable) this.failUnfinished('claude exited while queued', this.oldCode ? held : []);
+    this.push({ t: 'lifecycle', ts: this.iso(), state: 'exited', exitCode, note, ...(this.unreadable ? { queueUnknown: true } : held.length ? { heldByCli: held } : {}) } as unknown as Omit<LoggedFrame, 'seq'>);
+  }
+  /** A host from before task 3719: what it lists in heldByCli stays `delivered` in its log, waiting for a resume. */
+  oldCode = false;
+  /** Its claude's transcript cannot be read at the exit. */
+  unreadable = false;
   /** It answers a stop and never reports its exit (killed hard, the machine gone): what claude held is not known. */
   silentExit = false;
   closed = false;
@@ -219,7 +224,7 @@ export class FakeLauncher implements Launcher {
     this.kills.push(shiftId);
     const h = this.hosts.get(shiftId);
     // Like the real host under `disable --now`: it logs its own `exited` before going away.
-    if (h && !h.closed) h.push({ t: 'lifecycle', ts: h.iso(), state: 'exited', exitCode: 0, note: 'stopped' } as Omit<LoggedFrame, 'seq'>);
+    if (h && !h.closed) h.exitFrames(0, 'stopped');
     await h?.close().catch(() => {});
   }
 
@@ -227,7 +232,7 @@ export class FakeLauncher implements Launcher {
   async restartBySystemd(shiftId: string, opts: { listen?: boolean } = {}): Promise<FakeHost> {
     const old = this.hosts.get(shiftId)!;
     if (!old.closed) {
-      old.push({ t: 'lifecycle', ts: old.iso(), state: 'exited', exitCode: null, signal: 'SIGTERM', note: 'systemd stop' } as Omit<LoggedFrame, 'seq'>);
+      old.exitFrames(143, 'systemd stop');
       await old.close();
     }
     rmSync(old.spec.socketPath, { force: true });

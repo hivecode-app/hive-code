@@ -284,14 +284,14 @@ rows:
     evidence: "probe 2.1.303; bet 2: queued p95 0.11s over 100 messages (max 1.19s), delivered = queued"
 
   - id: queue_reinject_on_resume
-    internal: "CLI persists its input queue (queue-operation enqueue/dequeue with content) and re-injects unconsumed items on --resume as ONE user line with a NEW uuid"
-    use: no lost and no duplicated messages after a crash (shift-host keeps them delivered/heldByCli and matches the echo by content)
+    internal: "the CLI writes its input queue to the transcript (queue-operation enqueue with content) and never reads it back: --resume delivers NOTHING of it. A user line whose uuid it already took as a turn is skipped (echo + completed only)"
+    use: "no lost and no duplicated messages after a stop or a crash: what the transcript shows as never read is failed/unread at the shift-host (heldByCli) and hq sends it again, under the same uuid"
     stability: low
-    canary: "kill -9 with 2 queued messages; --resume -> both answered exactly once; transcript enqueue content matches"
-    check: "-"
-    fast: false
-    disables: crash dedup (falls back to fail + hq resend -> possible duplicate)
-    evidence: "bet 2 run 1/2 (w4 on ci-host: 2 queued messages answered after resume); 23/12, task 3708: NOT seen again. kill -9 with 2 queued messages, then --resume: the enqueue is in the transcript, neither message was answered, the same on 2.1.303 and 2.1.357. What hq does with such a message: task 3719"
+    canary: "kill -9 with a queued message, --resume and a new message -> the enqueue is in the transcript, and nothing consumed it"
+    check: [queue_stays_on_resume]
+    fast: true
+    disables: "the resend after a resume: a CLI that delivers its queue by itself makes the worker read the message twice"
+    evidence: "23/12, tasks 3708 and 3719: 14 runs on 2.1.303 and 2.1.357 (SIGKILL, SIGTERM, a stop; with and without a new message), 0 of 28 queued messages delivered. The two answered after a resume in bet 2 came from CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1 (resume_interrupted_turn), which ran again a turn that had already begun on them; with it too, what still waited was not delivered. The uuid is skipped only when it opened a turn of its own: one folded into an open turn, or merged with other lines, is answered again (10 runs), so the transcript decides and the uuid is a second guard"
 
   - id: queued_command_attachment
     internal: 'mid-turn messages are recorded as attachment{type:"queued_command", prompt}, not as user lines'

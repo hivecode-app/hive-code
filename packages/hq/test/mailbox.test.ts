@@ -233,27 +233,6 @@ test('a replayed `exited` from an earlier run of the same shift id does not end 
   } finally { await env.cleanup(); }
 });
 
-test('heldByCli messages are never re-sent on resume, and are re-sent to a new shift', async () => {
-  const env = await makeEnv();
-  try {
-    const { hq, launcher, clock } = env;
-    hq.mailbox.tell({ msg_id: 'h-1', to: 'eli', body: 'בתור של ה-CLI' });
-    await until(() => hq.mailbox.get('h-1')!.state === 'delivered');
-    const host = launcher.hosts.get('eli-1')!;
-    clock.advance(1000);
-    host.push({ t: 'lifecycle', ts: new Date(clock.t).toISOString(), state: 'exited', exitCode: 1, error: 'crashed', heldByCli: ['h-1'] } as never);
-    await until(() => hq.shifts.get('eli-1')!.state === 'ended', 'ended');
-    assert.equal(hq.store.db.prepare(`SELECT held_by_cli FROM messages WHERE id = 'h-1'`).pluck().get(), 1);
-    await hq.shifts.request('eli', { reason: 'resurrect' });
-    await until(() => hq.shifts.get('eli-1')!.state === 'live', 'resumed');
-    await quiet(env);
-    assert.equal(launcher.hosts.get('eli-1')!.sent.length, 0, 'resume: the CLI delivers it itself');
-    await hq.shifts.request('eli', { reason: 'rotation', forceNew: true });
-    await until(() => (launcher.hosts.get('eli-2')?.sent.length ?? 0) === 1, 'new shift gets it');
-    assert.equal(launcher.hosts.get('eli-2')!.sent[0]!.msgId, 'h-1');
-  } finally { await env.cleanup(); }
-});
-
 test('only his stop request asks the host to stop the worker if safe; what it waits for reaches the app; every other `now` goes in as `next`', async () => {
   const env = await makeEnv();
   try {

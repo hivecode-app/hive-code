@@ -49,7 +49,7 @@ export interface Archive {
   /** Prompts of attachment.type=="queued_command" (mid-turn messages appear so, not as user). */
   queuedCommands: string[];
   /** In file order: enqueues and consumptions (user text / queued_command), for pendingQueued. */
-  queueTimeline: Array<{ kind: 'enqueue' | 'consume'; text: string }>;
+  queueTimeline: Array<{ kind: 'enqueue' | 'consume'; text: string; at?: string }>;
 }
 
 /** `text` occurs in `line` as whole lines (start/end or newline-bounded), not as a substring of a word. */
@@ -66,15 +66,15 @@ export function containsAsLines(line: string, text: string): boolean {
 }
 
 /**
- * Messages the CLI enqueued but never consumed; on --resume it re-injects them
- * itself (merged into one user line with a NEW uuid). Matched by content, since
- * uuids do not survive (bet 2): an enqueue is consumed when a later user message
- * or queued_command contains its content.
+ * Messages the CLI enqueued but never consumed. The CLI only writes its queue here and never reads it back: a --resume
+ * does not deliver them (task 3719, contract.yaml queue_reinject_on_resume), and they stay in the file for good.
+ * Matched by content (the records carry no uuid): an enqueue is consumed when a later user message or queued_command
+ * contains its content.
  */
-export function pendingQueued(a: Archive): string[] {
+export function pendingQueued(a: Pick<Archive, 'queueTimeline'>): string[] {
   // Walk in file order. Each consumption (a user line or queued_command) takes
   // the EARLIEST pending enqueues it carries: exact text, or whole-line segments
-  // of a merged re-injected line. Each enqueue is consumed at most once, so two
+  // of a merged line. Each enqueue is consumed at most once, so two
   // identical "continue" messages stay two.
   const pending: string[] = [];
   for (const ev of a.queueTimeline) {
@@ -86,11 +86,37 @@ export function pendingQueued(a: Archive): string[] {
   return pending;
 }
 
+/** A line written to the CLI's stdin, and the run it was written in: how many of `starts` came before it. */
+export interface SentLine { text: string; run: number }
+
+/**
+ * Which of the lines the CLI accepted were never read: still in its queue at the end of the run they were written in, or
+ * not in the transcript at all (accepted, and killed before it wrote the queue). `starts`: when each run of the session
+ * began (ISO, ascending). Each run is read alone, since what an earlier run left in its queue stays in the file, and a
+ * line sent again would be taken for it. Every line is enqueued before it is consumed, also one that starts a turn
+ * (measured on 2.1.303 and 2.1.357).
+ */
+export function unreadLines(a: Pick<Archive, 'queueTimeline'>, lines: readonly SentLine[], starts: readonly string[]): boolean[] {
+  const runs = new Map<number, Archive['queueTimeline']>();
+  let run = 0;
+  for (const ev of a.queueTimeline) {
+    while (ev.at && run < starts.length && starts[run]! <= ev.at) run++;
+    if (!runs.has(run)) runs.set(run, []);
+    runs.get(run)!.push(ev);
+  }
+  const left = new Map([...runs].map(([k, evs]) => [k, pendingQueued({ queueTimeline: evs })]));
+  return lines.map((l) => {
+    const i = left.get(l.run)?.indexOf(l.text) ?? -1;
+    if (i >= 0) { left.get(l.run)!.splice(i, 1); return true; }
+    return !(runs.get(l.run) ?? []).some((ev) => containsAsLines(ev.text, l.text));
+  });
+}
+
 /**
  * Which of `candidates` (in order) a merged line carries: each candidate must
  * occur as whole lines, after the previous match, and each occurrence is used
- * once. Returns candidate indices, ascending. Used for the CLI's merged
- * re-injection on --resume (bet 2).
+ * once. Returns candidate indices, ascending. The CLI folds lines that waited
+ * together into one user line.
  */
 export function consumeSegments(line: string, candidates: readonly string[]): number[] {
   const out: number[] = [];
@@ -169,7 +195,7 @@ export function ingestLine(a: Archive, line: string): void {
     case 'user':
     case 'assistant': {
       const c = r.message?.content;
-      if (r.type === 'user') { const t = textOf(c); if (t) a.queueTimeline.push({ kind: 'consume', text: t }); }
+      if (r.type === 'user') { const t = textOf(c); if (t) a.queueTimeline.push({ kind: 'consume', text: t, at: r.timestamp }); }
       a.messages.push({
         uuid: r.uuid, parentUuid: r.parentUuid ?? null, role: r.type, text: textOf(c), timestamp: r.timestamp,
         isSidechain: r.isSidechain === true, isCompactSummary: r.isCompactSummary === true, isMeta: r.isMeta === true,
@@ -185,7 +211,7 @@ export function ingestLine(a: Archive, line: string): void {
       break;
     case 'queue-operation':
       a.queueOps.push({ op: String(r.operation ?? ''), content: typeof r.content === 'string' ? r.content : undefined, timestamp: r.timestamp });
-      if (r.operation === 'enqueue' && typeof r.content === 'string' && r.content) a.queueTimeline.push({ kind: 'enqueue', text: r.content });
+      if (r.operation === 'enqueue' && typeof r.content === 'string' && r.content) a.queueTimeline.push({ kind: 'enqueue', text: r.content, at: r.timestamp });
       break;
     case 'last-prompt':
       a.leafUuid = r.leafUuid ?? a.leafUuid;
@@ -197,7 +223,7 @@ export function ingestLine(a: Archive, line: string): void {
       if (t === 'queued_command') {
         const pr = r.attachment.prompt ?? r.attachment.content;
         const txt = typeof pr === 'string' ? pr : Array.isArray(pr) ? pr.map((b: any) => b?.text ?? '').join('') : '';
-        if (txt) { a.queuedCommands.push(txt); a.queueTimeline.push({ kind: 'consume', text: txt }); }
+        if (txt) { a.queuedCommands.push(txt); a.queueTimeline.push({ kind: 'consume', text: txt, at: r.timestamp }); }
       }
       if (t === 'instructions' && Array.isArray(r.attachment.files)) {
         for (const f of r.attachment.files) if (f?.path && !a.instructionFiles.includes(f.path)) a.instructionFiles.push(f.path);

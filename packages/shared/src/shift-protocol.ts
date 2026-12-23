@@ -35,15 +35,16 @@
 //   So: queued => `delivered`, started or echo => `started`, completed =>
 //   `completed`. If lifecycle frames disappear (canary), echo alone still
 //   yields `started`.
-// - After a crash + --resume the CLI re-injects its own unconsumed queue as ONE
-//   user line with a NEW uuid (bet 2). The host keeps those deliveries as
-//   `delivered` (reinjected:true) instead of failing them, and matches the new
-//   echo by content; hq must not resend them.
+// - The CLI never delivers its own queue on --resume (task 3719, contract.yaml
+//   queue_reinject_on_resume). What it accepted and never read when it exited
+//   (the transcript says so) is `failed` with `unread`, and hq sends it again. The
+//   resend keeps the first uuid: the CLI skips a uuid it already took as a turn.
 // - Command replies (ping/status/usage/context) are never logged: full
 //   get_context_usage pings bloated the bet 4 log.
 // - `send` is idempotent on msgId within a log: a repeat replies with the
 //   current `{state, uuid}` and writes nothing. `retry:true` forces a new
-//   stdin line with a fresh uuid (B.4 "no delivered within 60s -> retry").
+//   stdin line with a fresh uuid (B.4 "no delivered within 60s -> retry"),
+//   except an `unread` one (above).
 
 import type { IdentityId, ShiftId } from './index.ts';
 
@@ -159,6 +160,8 @@ export interface WaitingOn {
 export interface SendReply {
   uuid: string;
   state: DeliveryState;
+  /** With `failed`: the CLI accepted it and never read it (its transcript says so). A host that predates it: never set. */
+  unread?: boolean;
   /** Set when the send asked to stop the worker and a running tool was not safe to stop. */
   waitingOn?: WaitingOn;
 }
@@ -204,11 +207,11 @@ export type HostToHq =
   | { t: 'event'; seq: number; ts: string; ev: EngineEvent }
   | { t: 'delivery'; seq: number; ts: string; msgId: string; uuid: string;
       state: DeliveryState; error?: string;
-      /** Only on `written`: the exact text, so a restarted host can match the
-       *  CLI's own re-injected queue by content (bet 2). */
+      /** Only on `written`: the exact text, so a restarted host can find it in
+       *  the CLI's transcript, whose queue has no uuids. */
       text?: string;
-      /** true when the CLI re-injected it on --resume under a new uuid. */
-      reinjected?: boolean }
+      /** With `failed`: the CLI accepted it and never read it. */
+      unread?: boolean }
   | { t: 'lifecycle'; seq: number; ts: string; state: HostState;
       exitCode?: number | null; signal?: string | null; note?: string;
       /** On `starting`: the session this claude runs (auto-resume only matches its own). */
@@ -219,9 +222,12 @@ export type HostToHq =
        *  (CLAUDE_CODE_RESUME_INTERRUPTED_TURN, bet 3): side-effect tools need an
        *  idempotency check in the Resume Delta. */
       interruptedTools?: Array<{ name: string; preview: string; sideEffect: boolean }>;
-      /** msgIds still `delivered`: held in the CLI's own transcript queue; a
-       *  --resume of this session delivers them, a new shift must resend. */
-      heldByCli?: string[] }
+      /** msgIds the CLI accepted and never read: left in its own queue, which no
+       *  --resume delivers. hq sends them again. */
+      heldByCli?: string[];
+      /** The transcript could not be read at the exit: what was left in the CLI's
+       *  queue is not known, and those deliveries stay `delivered` until it is read. */
+      queueUnknown?: boolean }
   /** End of replay; everything after is live. */
   | { t: 'live'; lastSeq: number }
   /** Streaming deltas, live only (not logged, not replayed). */

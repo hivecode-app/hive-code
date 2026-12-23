@@ -307,7 +307,7 @@ test('/api/messages: newest first across what it sent and got, each side by its 
 const SKIPPED_SQL: string[] = [
   'files.ts: SELECT m.id AS message, m.from_identity AS sender, m.created',
   'mailbox.ts: UPDATE messages SET 1 WHERE id = @id',
-  'mailbox.ts: SELECT m.id, m.from_identity, 1 AS read FROM messages m WHER',
+  'mailbox.ts: SELECT m.id, m.from_identity, 1 AS answered, 1 AS read FROM ',
   'task-product.ts: SELECT 1 FROM messages WHERE ((from_identity = ? AND to_iden',
 ];
 

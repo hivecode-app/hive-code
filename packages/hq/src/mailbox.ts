@@ -18,7 +18,7 @@ import { toDTO, type AttachmentDTO, type Uploads } from './uploads.ts';
 import { WorktreeMissing } from './workspace.ts';
 
 /**
- * SQL over messages m: its worker had not taken it by @at. Waiting; still held by its CLI; or delivered after the last
+ * SQL over messages m: its worker had not taken it by @at. Waiting; or delivered after the last
  * message its shift began on by @at, and not begun on by then (`delivered`, or `seen` only after @at). Claude echoes each
  * message as it takes it, so one delivered after that echo sits in its queue behind the turn (task 2527: his GO,
  * delivered mid-turn, began only as the turn ended). With no echo by then (Codex never sends one), only what was
@@ -29,7 +29,7 @@ const AFTER_LAST_TAKEN = `COALESCE(m.delivered_at, m.created_at) > COALESCE((SEL
   WHERE e.identity = m.to_identity AND e.type = 'engine.user_echo' AND e.ts <= @at AND json_extract(e.data, '$.shift') = m.shift_id), @at)`;
 const UNTAKEN_SINCE = `NOT m.id GLOB 'task-*' AND (m.state = 'queued'
   OR (m.state = 'seen' AND m.seen_at > @at AND ${AFTER_LAST_TAKEN})
-  OR (m.state = 'delivered' AND (m.held_by_cli > 0 OR ${AFTER_LAST_TAKEN})))`;
+  OR (m.state = 'delivered' AND ${AFTER_LAST_TAKEN}))`;
 
 /** messages.error of a message parked on quota (park): what holds it, for its sender. */
 export const QUOTA_PARKED = 'חונה על מכסה';
@@ -73,7 +73,8 @@ export interface MessageRow {
   waiting_on: WaitingOn | null;
   /** 1 = for the record only: never wakes the recipient, goes in with its next turn or shift (heldFyi). */
   fyi: number;
-  /** In the CLI's own queue at its exit: a resume delivers it (shifts.ts, releaseHeld). 1: its exit said so; 2: taken as held, the exit never reported. */
+  /** 1, on a `queued` one: its run never reported its exit, and worked after taking it in. It may have been read, or left in
+   *  the CLI's queue behind that work: the next run's host says which, by the transcript (deliverOne). */
   held_by_cli: number;
   /** His message: the worker's first streamed word after reading it (reply-times.ts). */
   first_word_at: number | null;
@@ -138,17 +139,12 @@ export function tokenless(ev: { text?: string; usage?: unknown }): boolean {
  * - `delivered`: only to its current live shift, and only while that shift has not moved on since it took it in. A shift
  *   that ends puts back what it never started (requeueUndelivered), so one it went past is not lost: if it rests, the
  *   message waits again (#260: an idle worker whose ack was lost no longer stays up for good).
- * - `delivered` and held by the CLI for a resume (`held_by_cli`): it waits for the next run of its shift, while that
- *   shift is down. Once it is up again the CLI has it back, and the rule of the live shift above holds (an echo lost on
- *   the resume keeps no one up for good either).
  * `to` is a SQL expression for the identity (a column such as `s.identity`, or `?`). `exceptRotate` leaves out hq's own
  * ask for a handoff (rotation.ts), which must not hold off the rotation it asks for.
  */
 export function pendingFor(to: string, opts: { exceptRotate?: boolean } = {}): string {
   return `EXISTS (SELECT 1 FROM messages m WHERE m.to_identity = ${to} AND ((m.state = 'queued' AND m.fyi = 0
       AND (m.error IS NULL OR m.error NOT LIKE '${QUOTA_PARKED}%'))
-    OR (m.state = 'delivered' AND m.held_by_cli != 0
-      AND NOT EXISTS (SELECT 1 FROM shifts hs WHERE hs.id = m.shift_id AND hs.state IN ('starting','live')))
     OR (m.state = 'delivered' AND EXISTS (SELECT 1 FROM shifts ps WHERE ps.id = m.shift_id AND ps.identity = m.to_identity
       AND ps.state IN ('starting','live') AND m.delivered_at >= COALESCE(ps.last_event_at, ps.started_at))))${
     opts.exceptRotate ? `\n    AND NOT (m.from_identity = 'hq' AND m.id LIKE 'rotate-%')` : ''})`;
@@ -230,6 +226,10 @@ export class Mailbox {
       }
       this.raiseHeld(row.id); this.requeueUndelivered(row);
     });
+    // Its host started claude again under a shift that hq still saw up (systemd, a boot), or the log is replayed: what the
+    // run before that took in is sorted here, since no end of a shift will.
+    shifts.on('newRun', (row) => this.settle(row));
+    shifts.on('newSession', (identity) => this.closeRead(identity));
   }
 
   /** A new turn began: the held error was the CLI's own retry, nothing to raise. */
@@ -524,9 +524,17 @@ export class Mailbox {
         const stop = m.from_identity === OWNER && m.kind === 'tell' && isStopRequest(m.body) ? { stopIfSafe: true } : undefined;
         const wire: Priority = stop ? 'now' : m.priority === 'now' ? 'next' : m.priority;
         // Idempotent on msgId in the host: a resend after an hq crash returns the current state instead.
-        let r = await conn.send(id, this.envelope(m), wire, retry, stop);
-        // The host remembers this msgId as never accepted (e.g. its claude restarted): write it again.
-        if (r?.state === 'failed' && !retry && !this.cfg.codexLean) r = await conn.send(id, this.envelope(m), wire, true);
+        const ask = !retry || m.held_by_cli === 1;
+        let r = await conn.send(id, this.envelope(m), wire, !ask, stop);
+        if (r?.state === 'failed' && ask && !this.cfg.codexLean) {
+          // Its last run worked after it, and the transcript does not show it left in the CLI's queue: it was read.
+          if (m.held_by_cli && !r.unread) { this.setState(id, 'seen', { held_by_cli: 0, error: null }); return; }
+          // Not read, so the question is closed before it goes again: this run may end before its CLI takes it, and the
+          // next host then says `failed` with no `unread` about a message nobody read.
+          this.store.db.prepare('UPDATE messages SET held_by_cli = 0 WHERE id = ?').run(id);
+          // The host remembers this msgId as never read (e.g. its claude restarted): write it again.
+          r = await conn.send(id, this.envelope(m), wire, true);
+        }
         if (r?.waitingOn) this.setWaiting(id, r.waitingOn);
         if (r) this.onDelivery(shift, id, r.state);
         // A turn this message starts (or joins) carries what waited for the record: the CLI folds it into the same turn.
@@ -650,7 +658,6 @@ export class Mailbox {
     if (!m) return;
     if (state === 'failed') {
       this.noteError(msgId, error ?? 'host reported failure');
-      if (m.held_by_cli) this.releaseHeld(row, msgId);
       if (this.cfg.codexLean && this.leanMessage?.id === msgId && m.state === 'failed') this.leanMessage = null;
       // Already failed (a restarted host's late frame): its reason and its card stay as they are, in lean mode too.
       if (m.state === 'failed') return;
@@ -664,7 +671,7 @@ export class Mailbox {
     // It failed here, and the worker took it after all (a late ack): failed stays final (a brief failed on purpose must
     // not come back next to the new one), but it did arrive, and his "לא נמסרה" card closes.
     if (m.state === 'failed') { this.lateAck(m, row.id); return; }
-    if (m.state === 'queued') this.setState(msgId, 'delivered', { shift_id: row.id, error: null });
+    if (m.state === 'queued') this.setState(msgId, 'delivered', { shift_id: row.id, error: null, held_by_cli: 0 });
     if ((state === 'started' || state === 'completed') && this.get(msgId)!.state === 'delivered') {
       this.setState(msgId, 'seen');
       if (m.from_identity === OWNER && m.kind === 'tell') this.awaitingWord.set(m.to_identity, true);
@@ -854,48 +861,33 @@ export class Mailbox {
   }
 
   /**
-   * What a run that ended took in (`delivered`) and never echoed as begun:
-   * - read without its echo (an answer to it, or the shift worked after it: READ_WITHOUT_ECHO) is `seen`, never sent again;
+   * What a run that ended took in (`delivered`) and never echoed as begun. No resume delivers what the CLI left in its own
+   * queue (task 3719), so nothing stays `delivered`:
+   * - read without its echo (an answer to it, or the shift worked after it: READ_WITHOUT_ECHO) is `seen`, never sent again.
+   *   Not one the exit found in the CLI's queue (`heldByCli`): it was never read, whatever that run did after it;
    * - hq's note about that very shift (a nudge, a handoff ask) is over with it: closed quietly;
-   * - what the CLI holds in its own queue (`held_by_cli`) stays: a resume delivers it, a new shift sends it at its start
-   *   (shifts.ts). When the host never reported its exit (killed, lost, too slow), what Claude's CLI holds is not known:
-   *   only an answer counts as read (engine work may be the turn the message was queued behind), and anything else is
-   *   taken as held (`held_by_cli = 2`), so a resume never gets it twice. Codex has no queue of its own to hold it in (the host reads
-   *   `heldByCli` from Claude's transcript only), so there it goes back to `queued` as with a known exit;
    * - the rest goes back to `queued`, from scratch: the next sweep delivers it, waking the worker if no shift is up.
-   * `held_by_cli` has an end: one marked held earlier (a previous exit, or an unknown one) that this run's reported exit
-   * does not hold is sorted here like the rest, and a resume's host that finds it not in the CLI's queue says so at its
-   * start (releaseHeld).
+   * When the host never reported its exit (killed, lost, too slow), work after a message may be the turn it was queued
+   * behind: it goes back to `queued` with `held_by_cli`, and is sent again only if the next run's host finds it was left
+   * in the CLI's queue (deliverOne). Codex has no queue of its own, so there the work alone decides.
    */
-  private settle(row: Pick<ShiftRow, 'id' | 'started_at' | 'account'>, filter: string, arg: string): void {
+  private settle(row: Pick<ShiftRow, 'id' | 'started_at' | 'account'>, filter = '', ...args: string[]): void {
     const held = row.account === 'codex' ? [] : this.shifts.heldAtExit(row);
-    const known = held !== null;
-    const left = (this.store.db.prepare(`SELECT m.id, m.from_identity, ${known ? READ_WITHOUT_ECHO : ANSWERED} AS read FROM messages m WHERE m.shift_id = ?
-      AND m.state = 'delivered' AND (m.held_by_cli = 0 OR ?) AND m.to_identity != ? ${filter}`).all(row.id, known ? 1 : 0, OWNER, arg) as { id: string; from_identity: string; read: number }[])
-      .filter((m) => !held?.includes(m.id));
+    const left = this.store.db.prepare(`SELECT m.id, m.from_identity, ${ANSWERED} AS answered, ${READ_WITHOUT_ECHO} AS read FROM messages m WHERE m.shift_id = ?
+      AND m.state = 'delivered' AND m.to_identity != ? ${filter}`).all(row.id, OWNER, ...args) as { id: string; from_identity: string; answered: number; read: number }[];
     const own = (id: string) => ['nudge', 'rotate'].some((k) => id.startsWith(`${k}-${row.id}-`));
     for (const m of left) {
-      if (m.read) this.setState(m.id, 'seen', { held_by_cli: 0 });
-      else if (m.from_identity === 'hq' && own(m.id)) this.setState(m.id, 'failed', { error: 'the shift it was about ended', held_by_cli: 0 });
-      else if (!known) this.store.db.prepare('UPDATE messages SET held_by_cli = 2 WHERE id = ?').run(m.id);
-      else this.requeue(m.id);
+      if (m.answered || (m.read && held && !held.includes(m.id))) this.setState(m.id, 'seen', { error: null });
+      else if (m.from_identity === 'hq' && own(m.id)) this.setState(m.id, 'failed', { error: 'the shift it was about ended' });
+      else this.setState(m.id, 'queued', { shift_id: null, delivered_at: null, last_attempt_at: null, resurrected: 0, error: null, held_by_cli: held || !m.read ? 0 : 1 });
     }
   }
 
-  private requeue(id: string): void {
-    this.setState(id, 'queued', { shift_id: null, delivered_at: null, last_attempt_at: null, resurrected: 0, held_by_cli: 0, error: null });
-  }
-
-  /**
-   * A resume's host found a message marked held not in the CLI's queue ("host restarted", shift-host host.ts): the CLI
-   * does not hold it, and no resume ever delivers it. Read without its echo: `seen`; otherwise it goes again.
-   */
-  private releaseHeld(row: Pick<ShiftRow, 'id'>, id: string): void {
-    const m = this.store.db.prepare(`SELECT m.id, ${READ_WITHOUT_ECHO} AS read FROM messages m WHERE m.id = ? AND m.shift_id = ?
-      AND m.state = 'delivered' AND m.held_by_cli != 0`).get(id, row.id) as { id: string; read: number } | undefined;
-    if (!m) return;
-    if (m.read) this.setState(m.id, 'seen', { held_by_cli: 0, error: null });
-    else this.requeue(m.id);
+  /** A new session of [identity] (not a resume): no transcript will say whether what its last run worked after was read.
+   *  It counts as read (invariant 6), before the new session's prime is written, which lists it as not handled yet. */
+  private closeRead(identity: string): void {
+    const ids = this.store.db.prepare(`SELECT id FROM messages WHERE to_identity = ? AND state = 'queued' AND held_by_cli = 1`).pluck().all(identity) as string[];
+    for (const id of ids) this.setState(id, 'seen', { held_by_cli: 0, error: null });
   }
 
   /**
@@ -1030,10 +1022,9 @@ export class Mailbox {
     return r?.state === 'queued' && r.started_at == null;
   }
 
-  /** The brief of a task's run that ended before its worker began on it: the next run sends its own. Not one the CLI
-   *  holds for a resume of this same run. */
+  /** The brief of a task's run that ended before its worker began on it: the next run sends its own. */
   dropBrief(id: string, why: string): void {
-    if (this.store.db.prepare(`SELECT 1 FROM messages WHERE id = ? AND state = 'delivered' AND held_by_cli = 0`).get(id)) this.setState(id, 'failed', { error: why });
+    if (this.get(id)?.state === 'delivered') this.setState(id, 'failed', { error: why });
   }
 
   /** A task's prompts to its worker that it never took (on a node, fallbackLocal): failed quietly, its next start sends one. */
@@ -1127,7 +1118,7 @@ export class Mailbox {
 
   /**
    * A task closed, and [identity] will never act on what it had not taken by the time the close began ([since]): what
-   * waits, what its CLI still holds for a resume that will not come, and what it began on only as its shift was stopping.
+   * waits, and what it began on only as its shift was stopping.
    * Each goes on as to a closed worker: his words to whoever is responsible, a worker's back to its sender. Never
    * swallowed as `seen` on a shift that is gone (24/11, task 2527).
    */

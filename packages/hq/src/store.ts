@@ -4,7 +4,7 @@ import Database from 'better-sqlite3';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DEFAULT_NAMES, pre, type HqEvent, type IdentityId } from '@company/shared';
-import { READ_WITHOUT_ECHO } from './delivery-read.ts';
+import { ANSWERED, READ_WITHOUT_ECHO } from './delivery-read.ts';
 import { guardScans } from './scan-guard.ts';
 
 export type DB = Database.Database;
@@ -78,7 +78,7 @@ const MIGRATIONS: string[] = [
     state TEXT NOT NULL DEFAULT 'queued',   -- queued | delivered | seen | handled | failed
     attempts INTEGER NOT NULL DEFAULT 0,
     resurrected INTEGER NOT NULL DEFAULT 0,
-    held_by_cli INTEGER NOT NULL DEFAULT 0, -- in the CLI's own queue at exit: a resume delivers it, never re-send (2: taken as held, exit unknown)
+    held_by_cli INTEGER NOT NULL DEFAULT 0, -- 1 on a queued one: its run ended unreported after working past it; the next host says if it was read (v60; before it: held for a resume)
     shift_id TEXT,
     error TEXT,
     created_at INTEGER NOT NULL,
@@ -827,6 +827,28 @@ const MIGRATIONS: string[] = [
    ALTER TABLE wakes ADD COLUMN tries INTEGER NOT NULL DEFAULT 0;`,
   // Task 3708: the model a run fell to after a safeguards' stop (model-switch.ts); null = the one hq started it with.
   `ALTER TABLE shifts ADD COLUMN lower_model TEXT;`,
+  // Task 3719: what the CLI left in its queue waited `delivered` for a resume that never delivers it (held_by_cli 1: its exit
+  // said so, 2: assumed). 49 on 23/12, all of ended shifts, 40 of them the close notes of closed tasks. By v49's rule:
+  // answered, or assumed held and worked after: `seen`. To a worker whose task closed, or older than a day: closed quietly,
+  // never sent late. His words are never closed quietly: they wait again, and reach the worker or whoever is responsible.
+  // One whose shift is still up is sorted as that shift ends.
+  `CREATE TEMP TABLE was_held AS SELECT m.id, m.from_identity = 'owner' AS his, (${ANSWERED} OR (m.held_by_cli = 2 AND ${READ_WITHOUT_ECHO})) AS read,
+     COALESCE((SELECT t.state = 'done' FROM tasks t JOIN identities i ON i.id = t.identity
+       WHERE t.identity = m.to_identity AND i.team_kind = 'task' ORDER BY t.id DESC LIMIT 1), 0) AS closed,
+     m.created_at < CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 86400000 AS old
+   FROM messages m WHERE m.state = 'delivered' AND m.held_by_cli != 0
+     AND NOT EXISTS (SELECT 1 FROM shifts s WHERE s.id = m.shift_id AND s.state IN ('starting','live'));
+   UPDATE messages SET held_by_cli = 0 WHERE held_by_cli != 0;
+   UPDATE messages SET state = 'seen', seen_at = COALESCE(seen_at, delivered_at, created_at)
+     WHERE id IN (SELECT id FROM was_held WHERE read);
+   UPDATE messages SET state = 'failed', failed_at = COALESCE(failed_at, delivered_at, created_at), error = 'המשימה כבר נסגרה'
+     WHERE id IN (SELECT id FROM was_held WHERE NOT read AND NOT his AND closed);
+   UPDATE messages SET state = 'failed', failed_at = COALESCE(failed_at, delivered_at, created_at),
+       error = 'נמסרה למשמרת שנגמרה בלי שנקראה, וישנה מכדי לשלוח אותה עכשיו'
+     WHERE id IN (SELECT id FROM was_held WHERE NOT read AND NOT his AND NOT closed AND old);
+   UPDATE messages SET state = 'queued', shift_id = NULL, delivered_at = NULL, last_attempt_at = NULL, resurrected = 0, error = NULL
+     WHERE id IN (SELECT id FROM was_held WHERE NOT read AND (his OR (NOT closed AND NOT old)));
+   DROP TABLE was_held;`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */

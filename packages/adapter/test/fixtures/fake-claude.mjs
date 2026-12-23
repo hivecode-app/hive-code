@@ -9,12 +9,13 @@
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 const args = process.argv.slice(2);
-const sid = args[args.indexOf('--session-id') + 1] || args[args.indexOf('--resume') + 1] || randomUUID();
+const flag = (n) => (args.includes(n) ? args[args.indexOf(n) + 1] : undefined);
+const sid = flag('--session-id') || flag('--resume') || randomUUID();
 const turnMs = process.env.FAKE_CLAUDE_TURN_MS ?? 20;
 /** Runs fn after `spec`: ms, or once the file at that path exists. The handle clears with clearTimeout either way. */
 function after(spec, fn, dflt = 1000) {
@@ -41,6 +42,14 @@ if (process.env.FAKE_CLAUDE_IN_USE) {
 }
 const dieMidTurn = !!process.env.FAKE_CLAUDE_DIE_MIDTURN;
 const out = (o) => process.stdout.write(JSON.stringify({ ...o, session_id: sid }) + '\n');
+// `FAKE_CLAUDE_TRANSCRIPT`: writes its queue and its user lines to the transcript as the real CLI does, and skips a uuid it
+// already took as a turn (only its echo and `completed`). As measured on 2.1.303 and 2.1.357, it never reads the queue
+// back: a --resume delivers nothing of it (task 3719).
+const file = process.env.FAKE_CLAUDE_TRANSCRIPT
+  ? join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'), 'projects', process.cwd().replace(/[^a-zA-Z0-9]/g, '-'), `${sid}.jsonl`) : null;
+if (file) mkdirSync(join(file, '..'), { recursive: true });
+const write = (r) => { if (file) appendFileSync(file, JSON.stringify({ ...r, timestamp: new Date().toISOString() }) + '\n'); };
+const taken = new Set(file && existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((r) => r.type === 'user').map((r) => r.uuid) : []);
 const queue = [];
 let busy = false;
 let inited = false;
@@ -58,6 +67,8 @@ function runNext() {
     out({ type: 'system', subtype: 'init', cwd: process.cwd(), model, tools: ['Bash'],
       permissionMode: 'bypassPermissions', claude_code_version: '0.0.0-fake', messaging_socket_path: '/tmp/cc-socks/0.sock' });
   }
+  taken.add(m.uuid);
+  write({ type: 'user', uuid: m.uuid, message: m.message });
   out({ type: 'command_lifecycle', command_uuid: m.uuid, state: 'started', uuid: randomUUID() });
   out({ type: 'user', message: m.message, parent_tool_use_id: null, uuid: m.uuid, isReplay: true });
   const text = 'ECHO:' + (typeof m.message.content === 'string' ? m.message.content : '');
@@ -152,6 +163,12 @@ rl.on('line', (line) => {
   let o;
   try { o = JSON.parse(line); } catch { return; }
   if (o.type === 'user') {
+    if (file && taken.has(o.uuid)) {
+      out({ type: 'user', message: o.message, parent_tool_use_id: null, uuid: o.uuid, isReplay: true });
+      out({ type: 'command_lifecycle', command_uuid: o.uuid, state: 'completed', uuid: randomUUID() });
+      return;
+    }
+    write({ type: 'queue-operation', operation: 'enqueue', content: o.message.content });
     out({ type: 'command_lifecycle', command_uuid: o.uuid, state: 'queued', uuid: randomUUID() });
     if (o.priority === 'now') queue.unshift(o); else queue.push(o);
     if (o.priority === 'now' && current?.writing) {

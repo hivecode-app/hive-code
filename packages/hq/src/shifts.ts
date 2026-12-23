@@ -19,7 +19,6 @@ import { noWorkers, readCharter, Workspaces, WorktreeMissing } from './workspace
 import { contextTokens, restRotationDue } from './rotation.ts';
 import { lowerModel } from './model-switch.ts';
 import { codexOf } from './codex-quota.ts';
-import { READ_WITHOUT_ECHO } from './delivery-read.ts';
 
 export type ShiftKind = 'work' | 'resident' | 'foreign';
 
@@ -241,6 +240,8 @@ export interface ShiftEvents {
   frame: [ShiftRow, LoggedFrame, boolean]; // live=false: replayed after a reconnect
   ended: [ShiftRow, string, string]; // the row, why, the state it ended from (`starting`: it never came up)
   launchFailed: [string, string, Error]; // identity, shiftId, error
+  newRun: [ShiftRow]; // its claude started, the first time or again: what the run before it took in is over with that run
+  newSession: [string]; // an identity starts a new shift, not a resume: before its prime is written
   tokenDrift: [ShiftRow, TokenDrift];
   codexLimit: [ShiftRow, string]; // a Codex task worker's turn hit the usage limit: the error text
   wakeHook: [ShiftRow, Record<string, unknown>]; // a CronCreate/ScheduleWakeup the hook turned into a wake (WAKE_HOOK_EVENT)
@@ -411,19 +412,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       // A run on a node gone from the config is dead (#562): nothing there to stop, and the launch goes on.
       if (last?.unit) await this.launcher.kill(last.id, last.unit, last.machine).catch((e: Error) => { if (e instanceof NodeGone) this.releaseGone(last, e); else throw e; });
       stage = 'launch_failed';
-      // A new shift (not a resume) won't see what the old CLI still held in its own queue: send it again. One only taken
-      // as held (2: its exit was never reported, mailbox.ts settle) and read without its echo is over: `seen`, never sent
-      // again (invariant 6). What the CLI reported holding (1) it never began on, whatever else that run did.
-      if (!resume) {
-        const read = this.store.db.prepare(`SELECT m.id, m.from_identity FROM messages m WHERE m.to_identity = ? AND m.state = 'delivered'
-          AND m.held_by_cli = 2 AND ${READ_WITHOUT_ECHO}`).all(identity) as { id: string; from_identity: string }[];
-        for (const m of read) {
-          this.store.db.prepare(`UPDATE messages SET state = 'seen', held_by_cli = 0, seen_at = COALESCE(seen_at, ?) WHERE id = ?`).run(this.store.now(), m.id);
-          this.store.emit('message.state', identity, { id: m.id, state: 'seen', from: m.from_identity, to: identity });
-        }
-        this.store.db.prepare(`UPDATE messages SET state = 'queued', held_by_cli = 0, shift_id = NULL, resurrected = 0, delivered_at = NULL
-          WHERE to_identity = ? AND state = 'delivered' AND held_by_cli != 0`).run(identity);
-      }
+      if (!resume) this.emit('newSession', identity); // before the prime, which lists what is `seen`
       this.writePrime(shiftId, identity);
       if (this.cfg.codexLean) this.writeContinuity(shiftId, identity, taskMachine);
       const systemPromptFile = this.writeSystem(shiftId, identity);
@@ -606,7 +595,9 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       this.heldExits.delete(id);
       for (const f of held) {
         const r = this.get(id);
-        if (r && (r.run_start_seq == null || f.seq > r.run_start_seq)) this.markEnded(id, 'ended', this.stopping.get(id) ?? exitReason(f), r.started_at);
+        if (!r || (r.run_start_seq != null && f.seq <= r.run_start_seq)) continue;
+        this.exits.set(id, { startedAt: r.started_at, held: heldOf(f) });
+        this.markEnded(id, 'ended', this.stopping.get(id) ?? exitReason(f), r.started_at);
       }
       const row = this.get(id);
       if (!row || (row.state !== 'starting' && row.state !== 'live')) return;
@@ -709,6 +700,8 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       // A shift keeps one log across runs (resume, systemd restart, boot). The latest `starting` is the
       // current run; frames before it belong to older runs. Clock-independent.
       if (f.state === 'starting' && (row.run_start_seq == null || f.seq > row.run_start_seq)) fields.run_start_seq = f.seq;
+      // Again from the same run when the whole log is replayed: what follows it in the log puts its own deliveries back.
+      const newRun = f.state === 'starting' && (row.run_start_seq == null || f.seq >= row.run_start_seq);
       const runSeq = fields.run_start_seq ?? row.run_start_seq;
       const ours = runSeq == null || f.seq >= runSeq;
       if (ours && f.state === 'busy') fields.in_turn = 1;
@@ -717,15 +710,11 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       if (fields.run_start_seq != null || (ours && f.state === 'exited')) fields.bg_tasks = '[]';
       if (fields.run_start_seq != null) fields.lower_model = null;
       this.patch(id, fields);
-      // Held in the CLI's own queue: a --resume delivers them, so they are never re-sent (bet 2).
-      if (f.heldByCli?.length) {
-        const mark = this.store.db.prepare(`UPDATE messages SET held_by_cli = 1 WHERE id = ?`);
-        for (const m of f.heldByCli) mark.run(m);
-      }
+      if (newRun) this.emit('newRun', this.get(id)!);
       if (f.state === 'exited' && ours) {
-        // From here what the CLI holds is known: the end of the run sorts the rest of its mail by it (mailbox.ts). Not
-        // from a replay (an older run's exit can come back with the log before its run marker is in).
-        if (live) this.exits.set(id, { startedAt: row.started_at, held: f.heldByCli ?? [] });
+        // From here what the CLI never read is known: the end of the run sorts its mail by it (mailbox.ts). In a replay,
+        // only at `live`: an older run's exit can come back with the log before its run marker is in.
+        if (live) this.exits.set(id, { startedAt: row.started_at, held: heldOf(f) });
         if (live) this.markEnded(id, 'ended', this.stopping.get(id) ?? exitReason(f), row.started_at);
         else this.heldExits.set(id, [...(this.heldExits.get(id) ?? []), f]); // decided at `live`
         this.exitWaiters.get(id)?.();
@@ -809,7 +798,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     if (c) {
       // The host's `exited` frame ends the shift with the reason we are stopping for, whether it lands before c.stop
       // resolves or after. The host answers the stop at once and exits after claude does: wait for that frame, which
-      // says what the CLI still holds (heldByCli), so the end of the run never sends that again (invariant 3).
+      // says what the CLI never read (heldByCli), so the end of the run sends exactly that again (invariant 3).
       this.stopping.set(id, reason);
       try {
         await c.stop(reason); stopped = true;
@@ -824,16 +813,16 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
 
   /** Shifts being stopped on purpose (id → reason), so an exit frame racing the stop keeps the stop's reason. */
   private stopping = new Map<string, string>();
-  /** Runs whose host reported their exit (id → started_at, and what its CLI held): what their CLI holds is known. */
-  private exits = new Map<string, { startedAt: number; held: string[] }>();
+  /** Runs whose host reported their exit (id → started_at, and what its CLI never read; null when it could not tell). */
+  private exits = new Map<string, { startedAt: number; held: string[] | null }>();
   private exitWaiters = new Map<string, () => void>();
 
-  /** The host of this run reported its exit, with what its CLI still held. False after a kill, a lost host or a timeout. */
+  /** The host of this run reported its exit, with what its CLI never read. False after a kill, a lost host or a timeout. */
   exitReported(row: Pick<ShiftRow, 'id' | 'started_at'>): boolean {
     return this.exits.get(row.id)?.startedAt === row.started_at;
   }
 
-  /** What the CLI of this run still held at its reported exit (heldByCli); null when the exit is not known. */
+  /** What the CLI of this run accepted and never read, by its reported exit (heldByCli); null when that is not known. */
   heldAtExit(row: Pick<ShiftRow, 'id' | 'started_at'>): string[] | null {
     const e = this.exits.get(row.id);
     return e?.startedAt === row.started_at ? e.held : null;
@@ -1027,8 +1016,8 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     const handoffRow = this.store.db.prepare(`SELECT args FROM ops WHERE identity = ? AND op = 'handoff' ORDER BY received_at DESC LIMIT 1`)
       .get(identity) as { args: string } | undefined;
     // Everything open for it picks the memory to load. The prime lists only what it read and has not handled yet
-    // (`seen`): what waits (`queued`) the flush on `live` sends on stdin, and a resume re-injects what the CLI held
-    // (`delivered`). Each is shown once (invariant 6). An image sent alone has no text: the summary still says so.
+    // (`seen`): what waits (`queued`) the flush on `live` sends on stdin.
+    // Each is shown once (invariant 6). An image sent alone has no text: the summary still says so.
     const msgs = (states: string) => this.store.db.prepare(`SELECT id, from_identity,
       CASE WHEN body = '' AND attachments IS NOT NULL THEN '(attached image)' ELSE body END AS body FROM messages WHERE to_identity = ?
       AND state IN (${states}) ORDER BY created_at LIMIT 20`).all(identity) as { id: string; from_identity: string; body: string }[];
@@ -1126,6 +1115,9 @@ function handoffYaml(a: Record<string, unknown>): string {
   return Object.entries(a).filter(([, v]) => v != null && v !== '' && !(Array.isArray(v) && !v.length))
     .map(([k, v]) => Array.isArray(v) ? `${k}:\n${v.map((x) => `  - ${String(x)}`).join('\n')}` : `${k}: ${String(v)}`).join('\n');
 }
+
+/** What the CLI of this exit accepted and never read; null when its host could not read the transcript. */
+const heldOf = (f: Extract<LoggedFrame, { t: 'lifecycle' }>): string[] | null => (f.queueUnknown ? null : f.heldByCli ?? []);
 
 function exitReason(f: Extract<LoggedFrame, { t: 'lifecycle' }>): string {
   // A resume of a session that never had a turn (claude wrote no transcript): every resume fails the same way, so the

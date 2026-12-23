@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Fast canary subset of adapter/contract.yaml (B.6): one haiku shift, ~30-60s.
+// Fast canary subset of adapter/contract.yaml (B.6): one haiku shift and a killed one, ~30-60s.
 // usage: node scripts/canary.mjs [--bin <claude>] [--model haiku] [--json] [--keep]
 // Exit code 0 = all fast checks passed. Never touches the owner's sessions or
 // settings: runs in ~/.local/state/agent-company/lab/canary with
@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { execFile, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
-  ClaudeProcess, buildSettings, injectForeign, readTranscript, readLiveSession, resolveClaudeBin, PINNED_VERSION,
+  ClaudeProcess, buildSettings, injectForeign, pendingQueued, readTranscript, readLiveSession, resolveClaudeBin, PINNED_VERSION,
 } from '../packages/adapter/src/index.ts';
 import { accountTokenIfAny } from '../packages/adapter/bin/account-token-file.mjs';
 
@@ -179,6 +179,39 @@ try {
   mark('session_id_collision', inUse && out.code !== 0, inUse ? `exit ${out.code}, "already in use"` : `exit ${out.code}: ${(out.stderr || out.stdout).slice(0, 80)}`);
 } catch (e) { mark('session_id_collision', false, e.message); }
 mark('sessions_registry_gone', !existsSync(join(homedir(), '.claude/sessions', `${p.pid}.json`)), 'removed on exit');
+
+// What the CLI still queues at a kill -9 is not delivered by --resume (task 3719): hq sends it again. A CLI that starts to
+// deliver it by itself would make the worker read it twice, so that is a failure here. The new message's turn is the wait.
+try {
+  const sid = randomUUID(), word = `QUEUED-${sid.slice(0, 6)}`;
+  const open = (resume) => {
+    const heard = [];
+    const q = new ClaudeProcess({ identity: 'canary', shift, sessionId: sid, resume, cwd, settingsFile, stateRoot, claudeBin: bin, model: opt.model, oauthToken },
+      { onEvent: (e) => heard.push(e), onLifecycle: (l) => heard.push({ kind: `lifecycle_${l.state}`, uuid: l.commandUuid }) });
+    const until = async (pred, limit, what) => {
+      for (const end = Date.now() + limit; !heard.some(pred); await new Promise((r) => setTimeout(r, 50))) if (Date.now() > end) throw new Error(`${what} timeout ${limit}ms`);
+    };
+    return { q, until };
+  };
+  const a = open(false);
+  let b = null;
+  try {
+    a.q.sendUser("Run this exact bash command in the foreground and wait for it: python3 -c 'import time; time.sleep(60)' ; then reply DONE.");
+    await a.until((e) => e.kind === 'tool_use', 45_000, 'tool_use');
+    const uq = a.q.sendUser(`Reply with exactly: ${word}`, 'next');
+    await a.until((e) => e.kind === 'lifecycle_queued' && e.uuid === uq, 10_000, 'queued');
+    await new Promise((r) => setTimeout(r, 1000));
+    a.q.killGroup('SIGKILL');
+    await withTimeout(a.q.waitExit(), 10_000, 'exit');
+    b = open(true);
+    b.q.sendUser('Reply with exactly: NEXT');
+    await b.until((e) => e.kind === 'result', 60_000, 'resumed turn');
+  } finally { a.q.killGroup('SIGKILL'); await b?.q.stop(5000); }
+  const tr = await readTranscript(sid, { cwd });
+  const queued = tr.queueOps.some((o) => o.op === 'enqueue' && o.content?.includes(word));
+  const left = pendingQueued(tr).some((t) => t.includes(word));
+  mark('queue_stays_on_resume', queued && left, !queued ? 'no enqueue in the transcript' : left ? 'left in the queue, as expected' : 'the CLI delivered it by itself: hq sends it too, so it is read twice');
+} catch (e) { mark('queue_stays_on_resume', false, e.message); }
 
 // ---- report
 const contract = readFileSync(join(repo, 'adapter/contract.yaml'), 'utf8');

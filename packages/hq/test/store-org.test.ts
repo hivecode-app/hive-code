@@ -19,11 +19,11 @@ test('store: WAL, migrations idempotent across reopen, toggles seeded once', () 
     const path = join(dir, 'hq.db');
     const s1 = new Store(path);
     assert.equal(s1.db.pragma('journal_mode', { simple: true }), 'wal');
-    assert.equal(s1.schemaVersion, 59);
+    assert.equal(s1.schemaVersion, 60);
     s1.setToggle('probes', false);
     s1.close();
     const s2 = new Store(path);
-    assert.equal(s2.schemaVersion, 59);
+    assert.equal(s2.schemaVersion, 60);
 
     assert.equal(s2.toggle('probes'), false, 'manual off survives restart');
     assert.equal(s2.toggle('scheduler'), true);
@@ -325,7 +325,7 @@ test('v24: an inbox with rows from before `links` upgrades, and they have none',
     s.db.pragma('user_version = 23');
     s.db.prepare(`INSERT INTO inbox (kind, title, body, urgency, blocking, created_at) VALUES ('go', 'GO: ישן', '', 'normal', 1, 100)`).run();
     (s as unknown as { migrate(): void }).migrate();
-    assert.equal(s.schemaVersion, 59);
+    assert.equal(s.schemaVersion, 60);
 
     const row = s.db.prepare('SELECT title, links FROM inbox').get() as { title: string; links: string | null };
     assert.deepEqual(row, { title: 'GO: ישן', links: null });
@@ -355,7 +355,7 @@ test('v25 (#331): an ask the manager "answered" with a plain tell goes back to i
     item.run('ask', 'dana', 'ask-explicit', 'resolved', 3);
     item.run('escalation_note', 'yoav', 'ask-explicit', 'open', null);
     (s as unknown as { migrate(): void }).migrate();
-    assert.equal(s.schemaVersion, 59);
+    assert.equal(s.schemaVersion, 60);
 
     const open = s.db.prepare(`SELECT kind, from_identity, ref FROM inbox WHERE state = 'open' ORDER BY ref, kind`).all();
     assert.deepEqual(open, [{ kind: 'escalation_note', from_identity: 'yoav', ref: 'ask-explicit' }, { kind: 'ask', from_identity: 'dana', ref: 'ask-plain' }]);
@@ -431,13 +431,51 @@ test('v49 (#261): a message left delivered by a shift no longer up is read, clos
     msg.run('closed', 'w', 'w-1', now - 4000, 0, now - 4000);
     s.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, delivered_at, created_at) VALUES ('his', 'eli', 'owner', 'z', 'delivered', 1, 0)`).run();
     (s as unknown as { migrate(): void }).migrate();
-    assert.equal(s.schemaVersion, 59);
+    assert.equal(s.schemaVersion, 60);
     const rows = Object.fromEntries((s.db.prepare(`SELECT id, state, shift_id, error FROM messages`).all() as { id: string; state: string; shift_id: string | null; error: string | null }[])
       .map((r) => [r.id, `${r.state}${r.shift_id ? `@${r.shift_id}` : ''}${r.error ? `: ${r.error}` : ''}`]));
     assert.deepEqual(rows, {
       'went-on': 'seen@eli-1', answered: 'seen@eli-1', ans: 'handled', unread: 'queued',
       'unread-old': 'failed@eli-1: נמסרה למשמרת שנגמרה בלי שנקראה, וישנה מכדי לשלוח אותה עכשיו',
-      held: 'delivered@eli-1', live: 'delivered@eli-2', closed: 'failed@w-1: המשימה כבר נסגרה', his: 'delivered',
+      held: 'queued', /* v60 */ live: 'delivered@eli-2', closed: 'failed@w-1: המשימה כבר נסגרה', his: 'delivered',
     });
+  } finally { s.close(); }
+});
+
+test('v60: what waited for a resume that never delivers it is read, closed quietly, or waits again; his is never closed', () => {
+  const s = new Store(':memory:');
+  try {
+    s.db.pragma('user_version = 59');
+    const now = Date.now(), day = 86_400_000;
+    const ident = s.db.prepare(`INSERT INTO identities (id, name, team_kind, lifecycle, source, updated_at) VALUES (?, ?, ?, 'standing', 'runtime', 0)`);
+    for (const [id, kind] of [['eli', 'project'], ['w', 'task'], ['r', 'task']]) ident.run(id, id, kind);
+    const shift = s.db.prepare(`INSERT INTO shifts (id, identity, shift_no, state, kind, started_at, last_event_at) VALUES (?, ?, ?, ?, 'work', ?, ?)`);
+    for (const [id, who, state] of [['eli-1', 'eli', 'ended'], ['eli-2', 'eli', 'live'], ['w-1', 'w', 'ended'], ['r-1', 'r', 'ended']]) shift.run(id, who, Number(id.at(-1)), state, now - 9000, now - 1000);
+    const task = s.db.prepare(`INSERT INTO tasks (title, state, identity, created_at, updated_at) VALUES ('משימה', ?, ?, 0, 0)`);
+    task.run('done', 'w'); task.run('resting', 'r');
+    s.db.prepare(`INSERT INTO events (ts, type, identity, data) VALUES (?, 'engine.text', 'eli', ?)`).run(now - 5000, JSON.stringify({ shift: 'eli-1' }));
+    const msg = s.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, shift_id, delivered_at, held_by_cli, created_at)
+      VALUES (?, ?, ?, 'x', ?, ?, ?, ?, ?)`);
+    msg.run('reported', 'yoav', 'eli', 'delivered', 'eli-1', now - 6000, 1, now - 6000); // its exit said it was not read, whatever was worked on after it
+    msg.run('assumed-read', 'yoav', 'eli', 'delivered', 'eli-1', now - 6000, 2, now - 6000);
+    msg.run('assumed', 'yoav', 'eli', 'delivered', 'eli-1', now - 4000, 2, now - 4000);
+    msg.run('answered', 'yoav', 'eli', 'delivered', 'eli-1', now - 6000, 1, now - 6000);
+    s.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, ref, created_at) VALUES ('ans', 'eli', 'yoav', 'y', 'handled', 'answered', ?)`).run(now - 3000);
+    msg.run('old', 'yoav', 'eli', 'delivered', 'eli-1', now - 4000, 1, now - 2 * day);
+    msg.run('his-old', 'owner', 'eli', 'delivered', 'eli-1', now - 4000, 1, now - 2 * day);
+    msg.run('close', 'hq', 'w', 'delivered', 'w-1', now - 4000, 1, now - 4000);
+    msg.run('his-closed', 'owner', 'w', 'delivered', 'w-1', now - 4000, 1, now - 4000);
+    msg.run('resting', 'yoav', 'r', 'delivered', 'r-1', now - 4000, 1, now - 4000);
+    msg.run('up', 'yoav', 'eli', 'delivered', 'eli-2', now - 500, 1, now - 500); // that shift's end sorts it
+    msg.run('seen-flagged', 'yoav', 'eli', 'seen', 'eli-1', now - 4000, 1, now - 4000);
+    (s as unknown as { migrate(): void }).migrate();
+    const rows = Object.fromEntries((s.db.prepare(`SELECT id, state, error FROM messages`).all() as { id: string; state: string; error: string | null }[])
+      .map((r) => [r.id, `${r.state}${r.error ? `: ${r.error}` : ''}`]));
+    assert.deepEqual(rows, {
+      reported: 'queued', 'assumed-read': 'seen', assumed: 'queued', answered: 'seen', ans: 'handled',
+      old: 'failed: נמסרה למשמרת שנגמרה בלי שנקראה, וישנה מכדי לשלוח אותה עכשיו', 'his-old': 'queued',
+      close: 'failed: המשימה כבר נסגרה', 'his-closed': 'queued', resting: 'queued', up: 'delivered', 'seen-flagged': 'seen',
+    });
+    assert.equal(s.db.prepare(`SELECT COUNT(*) FROM messages WHERE held_by_cli != 0 OR (state = 'queued' AND (shift_id IS NOT NULL OR delivered_at IS NOT NULL))`).pluck().get(), 0);
   } finally { s.close(); }
 });

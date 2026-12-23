@@ -11,7 +11,7 @@
 //   estimate · an open estimate's reminder, at due − lead (estimates.ts remindLead). Its own escalation is the estimate's.
 //   rest     · a task whose worker rested is woken once restWakeMs later, at most REST_WAKES times (was
 //              scheduler.wakeResting). Not while the worker has a wake of its own pending: it said when it wants up.
-// The pending-mail check (#555) is not asked of a worker's wake: a message held for a resume does not stand in for it.
+// The pending-mail check (#555) is not asked of a worker's wake: other mail that waits does not stand in for it.
 // A worker's wake whose message went into a turn Claude refused for quota (task 3396, quota-stops.ts) was not taken:
 // `requeue` fires it again, on an open account now or when the first one reopens, and whoever it escalates to hears it, once.
 import { getIdentity, projectLead } from './org.ts';
