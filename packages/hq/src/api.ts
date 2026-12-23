@@ -874,6 +874,8 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
     if (!c) return rejectUpgrade(socket, 401, 'Unauthorized');
     if (c.kind === 'accounts') return rejectUpgrade(socket, 403, 'Forbidden');
     wss.handleUpgrade(req, socket, head, (ws) => {
+      // A malformed frame: ws closes the socket, and 'close' cleans up.
+      ws.on('error', (e) => console.error(`api: ws ${url.pathname} socket error: ${String(e)}`));
       try {
         if (c.kind === 'device') {
           const set = deviceSockets.get(c.id) ?? new Set<WebSocket>();

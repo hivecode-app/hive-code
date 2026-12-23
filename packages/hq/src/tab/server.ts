@@ -59,6 +59,9 @@ export function startTabServer(tab: TabHandoffs, host: string, port: number, log
     const row = found && !found.gone ? found.row : undefined;
     if (!row || !tab.isBoundTo(row, cookieOf(req, row.id))) { sock.destroy(); return; }
     wss.handleUpgrade(req, sock, head, async (ws) => {
+      // First, before anything waits: `ws` emits 'error' on a malformed frame, and without a listener that ends hq (#728).
+      // The socket closes by itself after it, and `close` does the cleanup.
+      ws.on('error', (e) => log('phone socket error', { id: row.id, error: String(e) }));
       const clamp = (v: string | null, lo: number, hi: number, d: number) => Math.min(hi, Math.max(lo, Number(v) || d));
       const size = {
         w: Math.round(clamp(url.searchParams.get('w'), 280, 600, 390)),

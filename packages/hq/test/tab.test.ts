@@ -174,6 +174,30 @@ test('handoff: preview bots never claim the link; the first phone owns it; "סי
   } finally { await env.cleanup(); }
 });
 
+test('handoff: a malformed frame from the phone closes its socket, and hq keeps serving (#728)', async () => {
+  const env = await tabEnv();
+  try {
+    const r = await env.call('POST', '/v1/handoffs', { identity: 'amit', target: 'agent-tab', url: 'https://github.com/login', what: 'x' });
+    const path = env.phonePath(r.json.link);
+    const cookie = (await get(env.pub + path, { headers: phoneUa })).headers.get('set-cookie')!.split(';')[0]!;
+    const open = async () => {
+      const ws = new WebSocket(`ws://127.0.0.1:${env.hq.tabPort}${path.replace('/h/', '/ws/')}`, { headers: { cookie } });
+      ws.on('error', () => {});
+      await new Promise((res) => ws.on('open', res));
+      return ws;
+    };
+    const bad = await open();
+    const closed = new Promise<number>((res) => bad.on('close', res));
+    // Reserved bits and an unknown opcode, past the client library, which would never send it.
+    (bad as unknown as { _socket: import('node:net').Socket })._socket.write(Buffer.from([0xff, 0xff, 0xff, 0xff]));
+    assert.equal(await closed, 1002, 'closed as a protocol error');
+    const again = await open();
+    await until(() => env.tabBrowser.phones.length === 2, 'the phone reconnects');
+    again.close();
+    assert.equal((await get(env.pub + path, { headers: { ...phoneUa, cookie } })).status, 200, 'still serving');
+  } finally { await env.cleanup(); }
+});
+
 test('handoff: "סיימתי" in the app with nothing waiting wakes the worker by mail (now)', async () => {
   const env = await tabEnv();
   try {

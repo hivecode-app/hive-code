@@ -6,12 +6,17 @@ import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import type { Upload } from './uploads.ts';
 import type { DictateConfig } from './dictate.ts';
+import { transcribeFile } from './transcribe.ts';
 
 export interface UploadMeta {
   detected_mime?: string;
   width?: number; height?: number; pages?: number; duration?: number; sheets?: number; slides?: number; files?: number;
   waveform?: number[];
   transcript?: boolean;
+  /** Why there is no transcript, or what is missing from it. The worker reads it (Uploads.description). */
+  transcript_error?: string;
+  /** No sound track, or no words in it: nothing failed, there is nothing to read. */
+  no_speech?: boolean;
   sheet_rows?: { name: string; rows: number }[];
   thumb?: string; readable?: string[]; error?: string;
 }
@@ -51,20 +56,20 @@ export async function prepareMedia(u: Upload, dictate?: DictateConfig): Promise<
         const frames = readdirSync(dir).filter((f) => f.startsWith('frame-')).sort().map((f) => join(dir, f));
         preview = frames[0]; meta.readable = frames;
       }
-      if (dictate?.url && dictate.token) {
-        const audio = join(dir, 'audio.mp3');
-        await run('ffmpeg', ['-nostdin', '-y', '-protocol_whitelist', 'file', '-i', u.path, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '32k', audio]);
-        const data = readFileSync(audio);
-        if (data.length > 25 * 1024 * 1024) throw new Error('audio exceeds transcription limit');
-        const response = await fetch(new URL('/transcribe', dictate.url), { method: 'POST', headers: { authorization: `Bearer ${dictate.token}`, 'content-type': 'audio/mpeg' }, body: data, signal: AbortSignal.timeout(60_000) });
-        if (!response.ok) throw new Error(`transcription failed (${response.status})`);
-        const result = await response.json() as { text?: string; transcript?: string };
-        const text = result.text ?? result.transcript;
-        if (!text) throw new Error('transcription returned no text');
-        meta.transcript = true;
-        const transcript = join(dir, 'transcript.txt'); writeFileSync(transcript, text, { mode: 0o400 });
-        meta.readable = [...(meta.readable ?? []), transcript];
-      } else errors.push('transcription is not configured');
+      if (!probe.streams?.length) meta.transcript_error = 'לא ניתן לקרוא את הקובץ';
+      else if (!probe.streams.some((s) => s.codec_type === 'audio')) meta.no_speech = true;
+      else if (!dictate?.url || !dictate.token) meta.transcript_error = 'שירות התמלול לא מוגדר בשרת';
+      else {
+        try {
+          const { text, error } = await transcribeFile(u.path, dir, { url: dictate.url, token: dictate.token });
+          if (error) meta.transcript_error = error;
+          if (text) {
+            const transcript = join(dir, 'transcript.txt'); writeFileSync(transcript, text, { mode: 0o400 });
+            meta.transcript = true;
+            meta.readable = [...(meta.readable ?? []), transcript];
+          } else if (!error) meta.no_speech = true;
+        } catch (err) { meta.transcript_error = (err as Error).message.slice(0, 200); }
+      }
     } else if (/zip|tar|gzip|officedocument|opendocument|package-archive|text\/csv/.test(u.mime)) {
       Object.assign(meta, JSON.parse(await run('python3', ['-I', fileURLToPath(new URL('./upload-extract.py', import.meta.url)), u.path, dir, u.mime])));
       const mime = meta.detected_mime ?? u.mime;
