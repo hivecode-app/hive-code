@@ -148,6 +148,99 @@ test('reserve: a lease on another machine than the worker\'s runs there, through
   } finally { await env.cleanup(); }
 });
 
+/** Two nodes, and a worker on n3. `ssh`: what `ssh <name> 'id -un'` says on n3 (its output, with `rc=`); 'down' = n3 does not answer hq. */
+async function onNode(ssh: string) {
+  const env = await makeEnv({
+    noStart: true, projects: { 'agent-company': CHARTER('') },
+    cfg: {
+      nodes: ['n2', 'n3'].map((name) => ({ name, ssh: `dev@${name}.invalid`, identityFile: `/tmp/none/${name}_ed25519`, projects: [], maxSlots: 1, maxLoad: 1 })),
+      heavy: { classes: DEFAULT_HEAVY, budgetPct: 65, machines: { local: { memMb: 10_000 }, n2: { memMb: 10_000 }, n3: { memMb: 10_000 } }, liveSharePct: 50 },
+    },
+  });
+  await env.hq.start({ listen: false, timers: false });
+  const asked: string[] = [];
+  env.hq.nodes.get('n2')!.exec = async (cmd) => { assert.equal(cmd, 'id -un'); return 'dev\n'; };
+  env.hq.nodes.get('n3')!.exec = async (cmd) => {
+    asked.push(cmd);
+    if (ssh === 'down') throw new Error('n3: Connection refused');
+    return ssh;
+  };
+  env.hq.store.db.prepare(`INSERT INTO shifts (id, identity, shift_no, state, machine, started_at) VALUES ('b-1', 'amit', 1, 'live', 'n3', ?)`).run(env.clock.now());
+  const reserve = (machine?: string, wait = 0) => env.hq.leases.request({ identity: 'amit', shift: 'b-1', wait, class: 'smoke', ...(machine ? { machine } : {}) }) as Promise<any>;
+  return { env, asked, reserve };
+}
+
+test('reserve: from a node to another node the line has the name there, not the key and address of this server (task 3704)', async () => {
+  const { env, asked, reserve } = await onNode('dev\nrc=0\n');
+  try {
+    const r = await reserve('n2');
+    assert.equal(r.status, 'granted', r.message);
+    assert.equal(r.run, `ssh n2 '~/projects/agent-company/scripts/company-run --lease ${r.lease} -- <הפקודה>'`);
+    assert.ok(r.message.includes(r.run));
+    assert.equal(asked.length, 1);
+    assert.match(asked[0]!, / n2 'id -un'/, 'tried from the node of the worker, with the same name');
+    // The same lease again, and one on its own machine: nothing to try.
+    assert.equal((await reserve('n2')).lease, r.lease);
+    assert.equal((await reserve()).run, 'company-run --lease lease-2 -- <הפקודה>');
+    assert.equal(asked.length, 1);
+  } finally { await env.cleanup(); }
+});
+
+test('reserve: no way from the worker\'s node to the machine → unavailable with the reason, and no lease (task 3704)', async () => {
+  for (const [ssh, why] of [
+    ['dev@n2.invalid: Permission denied (publickey).\nrc=255\n', /Permission denied \(publickey\)/],
+    ['root\nrc=0\n', /כ-root ולא כ-dev/], // it gets in, as the wrong user: its files there break whoever comes next
+    ['rc=124\n', /אין תשובה בזמן/],
+  ] as const) {
+    const { env, reserve } = await onNode(ssh);
+    try {
+      const r = await reserve('n2');
+      assert.equal(r.status, 'unavailable');
+      assert.match(r.message, why);
+      assert.match(r.message, /node-peers\.sh n3/);
+      assert.match(r.alternative, /n3/);
+      assert.equal(r.run, undefined);
+      assert.equal(env.hq.leases.list().length, 0);
+    } finally { await env.cleanup(); }
+  }
+  // To this server too, by its host name.
+  const { env, asked, reserve } = await onNode('ssh: Could not resolve hostname hq-host\nrc=255\n');
+  try {
+    env.hq.leases.host = 'hq-host';
+    assert.equal((await reserve('hq-host')).status, 'unavailable');
+    assert.match(asked[0]!, / hq-host 'id -un'/);
+  } finally { await env.cleanup(); }
+});
+
+test('reserve: a target hq does not reach goes by what the worker\'s node says (task 3704)', async () => {
+  for (const [ssh, status] of [['ssh: connect to host n2: Connection timed out\nrc=255\n', 'unavailable'], ['dev\nrc=0\n', 'granted']] as const) {
+    const { env, reserve } = await onNode(ssh);
+    env.hq.nodes.get('n2')!.exec = async () => { throw new Error('n2: Connection timed out'); };
+    try { assert.equal((await reserve('n2')).status, status); } finally { await env.cleanup(); }
+  }
+});
+
+test('reserve: the time the way took is part of the wait (task 3704)', async () => {
+  const { env, reserve } = await onNode('dev\nrc=0\n');
+  try {
+    env.hq.store.db.prepare(`INSERT INTO shifts (id, identity, shift_no, state, started_at) VALUES ('a-1', 'ac-ceo', 1, 'live', ?)`).run(env.clock.now());
+    const held = await env.hq.leases.request({ identity: 'ac-ceo', shift: 'a-1', wait: 0, class: 'smoke', machine: 'n2' }) as any;
+    assert.equal(held.status, 'granted');
+    env.hq.store.db.prepare('UPDATE leases SET mem_mb = 10000 WHERE id = 1').run();
+    let t = 0;
+    env.hq.leases.wall = { now: () => t, sleep: async (ms: number) => { t += ms; } };
+    const n3 = env.hq.nodes.get('n3')!, exec = n3.exec;
+    n3.exec = async (cmd) => { t += 15_000; return exec(cmd); };
+    assert.equal((await reserve('n2', 20)).status, 'queued');
+    assert.equal(t, 20_000);
+  } finally { await env.cleanup(); }
+});
+
+test('reserve: when hq cannot ask the worker\'s node, the lease is given as before (task 3704)', async () => {
+  const { env, reserve } = await onNode('down');
+  try { assert.equal((await reserve('n2')).status, 'granted'); } finally { await env.cleanup(); }
+});
+
 test('reserve: no place → queued with the holder, the place in the queue and an estimate; the next call goes on from the same place', async () => {
   const { env, a, b } = await setup();
   try {

@@ -24,7 +24,7 @@ import { getIdentity } from './org.ts';
 import { readCharter } from './workspace.ts';
 import { classesFor, scopeProps, type HeavyClass } from './heavy.ts';
 import { LOCAL } from './nodes.ts';
-import { hostname, totalmem } from 'node:os';
+import { hostname, totalmem, userInfo } from 'node:os';
 import { memPressure } from './scheduler.ts';
 import { CpuMeter, readCpuTimes, type MemInfo } from './proc.ts';
 
@@ -248,8 +248,40 @@ export class Leases {
     const at = r.shift ? (this.db.prepare('SELECT machine FROM shifts WHERE id = ?').get(r.shift) as { machine: string | null } | undefined)?.machine ?? LOCAL : r.machine;
     if (at === r.machine) return run;
     const node = this.hq.nodes.get(r.machine)?.def;
-    const ssh = r.machine === LOCAL ? this.host : node ? `${node.identityFile ? `-i ${node.identityFile} ` : ''}${node.ssh}` : r.machine;
+    // The key and the address of a node are hq's, of this machine: only a shift here has them. On a node, the name.
+    const ssh = at === LOCAL && node ? `${node.identityFile ? `-i ${node.identityFile} ` : ''}${node.ssh}` : this.sshName(r.machine);
     return `ssh ${ssh} '${RUN_PATH} --lease ${leaseName(r.id)} -- <הפקודה>'`;
+  }
+
+  /** What a shift on a node calls another machine in ssh: scripts/node-peers.sh writes the name there, with a key of that node. */
+  private sshName(machine: string): string { return machine === LOCAL ? this.host : machine; }
+
+  /**
+   * Task 3704: a lease on a machine the worker's node cannot ssh to, as the user of the shifts there, is a line that fails
+   * (a worker on ci-host2 got this machine's key and address for ci-host, and went in as root instead: files of root in the checkouts
+   * there break whoever comes next). So it is tried from the node itself before a lease is made. Null = there is a way, or
+   * hq could not ask the node (then it answers as before). A target that only hq does not reach still counts by what the
+   * node says; who its user is, is then not known. A shift here needs no check: hq reaches the node with the same line.
+   */
+  private async noWay(from: string, to: string): Promise<LeaseReply | null> {
+    const src = this.hq.nodes.get(from);
+    if (from === to || !src) return null;
+    const name = this.sshName(to);
+    const [out, user] = await Promise.all([
+      src.exec(`timeout 15 ssh -n -o BatchMode=yes -o ConnectTimeout=8 ${name} 'id -un' 2>&1; echo "rc=$?"`, undefined, 20_000).catch(() => null),
+      to === LOCAL ? userInfo().username : this.hq.nodes.get(to)!.exec('id -un', undefined, 20_000).then((u) => u.trim(), () => null),
+    ]);
+    if (out === null) return null;
+    const lines = out.trim().split('\n');
+    const rc = lines.pop();
+    if (rc === 'rc=0' && (user === null || lines.includes(user))) return null;
+    const last = lines.at(-1)?.trim();
+    const why = rc === 'rc=0' ? `נכנסים שם כ-${last} ולא כ-${user}, וקבצים שלו בתיקיות של ${user} שוברים את מי שבא אחריו` : last || 'אין תשובה בזמן';
+    return {
+      status: 'unavailable', machine: to,
+      message: `אין דרך מ-${from} להריץ ב-${to}: \`ssh ${name}\` משם לא עובד (${why}). לא נוצרה הזמנה. מסדרים את זה מהשרת הראשי: \`~/projects/agent-company/scripts/node-peers.sh ${from}\`.`,
+      alternative: `להזמין ב-${from} (בלי \`machine\`), או לפתוח ב-${to} משימה שתריץ את זה שם (\`open_team\`).`,
+    };
   }
 
   /** The memory the leases of a machine may hold together; null = the machine is not known or does not answer. */
@@ -469,6 +501,7 @@ export class Leases {
     }
     const askedMs = typeof b.minutes === 'number' ? Math.round(b.minutes * 60_000) : null;
 
+    const t0 = this.wall.now();
     let row: LeaseRow;
     if (asS(b.lease)) {
       const cur = this.row(this.idOf(b.lease));
@@ -481,28 +514,33 @@ export class Leases {
       if (!name) throw new LeaseError(400, 'reserve: pass class, or lease to go on with one');
       const machine = this.machineOf(asS(b.machine)) ?? who.machine;
       // A retry (the reply was lost) is the same lease: one that waits, or was granted and nobody ran under yet.
-      const open = this.db.prepare(`SELECT * FROM leases WHERE shift = ? AND class = ? AND machine = ? AND (state = 'queued' OR (state = 'granted' AND attached_at IS NULL)) ORDER BY id LIMIT 1`)
-        .get(shift, name, machine) as LeaseRow | undefined;
+      const same = this.db.prepare(`SELECT * FROM leases WHERE shift = ? AND class = ? AND machine = ? AND (state = 'queued' OR (state = 'granted' AND attached_at IS NULL)) ORDER BY id LIMIT 1`);
+      const find = () => same.get(shift, name, machine) as LeaseRow | undefined;
+      let open = find();
+      if (!open) {
+        const no = this.refused(who.project, name, machine, askedMs) ?? (b.byHq === true ? null : await this.noWay(who.machine, machine));
+        if (no) return no;
+        open = find(); // the retry may have come while the way was tried
+      }
       if (open) {
         const changed = this.askAgain(open, askedMs);
         if (changed) return changed;
         row = this.row(open.id)!;
       } else {
-        const made = this.create(identity, shift, who, name, machine, asS(b.note) ?? null, askedMs);
-        if ('message' in made) return made;
-        row = made;
+        row = this.create(identity, shift, who, name, machine, asS(b.note) ?? null, askedMs);
       }
     }
-    return this.advance(row, waitS);
+    // The try of the way is part of `wait`: the worker's call has a limit of its own.
+    return this.advance(row, Math.max(0, waitS - (this.wall.now() - t0) / 1000));
   }
 
-  /** A new queued lease, or the `unavailable` answer. */
-  private create(identity: string, shift: string, who: { task: number | null; project: string | null; priority: number }, name: string, machine: string, note: string | null, askedMs: number | null): LeaseRow | LeaseReply {
-    const { cls, known } = this.classOf(who.project, name);
+  /** The `unavailable` answer of a class that cannot run on this machine at all, or null. */
+  private refused(project: string | null, name: string, machine: string, askedMs: number | null): LeaseReply | null {
+    const { cls, known } = this.classOf(project, name);
     if (!cls) {
       return { status: 'unavailable', message: `המחלקה "${name}" לא מוגדרת. המחלקות הקיימות: ${known.join(', ') || 'אין'}. מחלקה חדשה מוסיפים בבלוק \`heavy:\` באמנת הפרויקט (class, mem, cpu, timeout), או ב-\`heavy.classes\` של hq.config.json לכל החברה. עד שתוגדר אפשר להמשיך כמו היום, בלי הזמנה.` };
     }
-    const over = this.overMax(who.project, name, askedMs, machine);
+    const over = this.overMax(project, name, askedMs, machine);
     if (over) return over;
     if (!this.machines().includes(machine)) {
       return { status: 'unavailable', message: `אין מכונה בשם "${machine}". המכונות: ${this.machines().join(', ')}.` };
@@ -514,6 +552,12 @@ export class Leases {
     if (cls.memMb > budget) {
       return { status: 'unavailable', machine, message: `${name} צריך ${cls.memMb}MB, ובתקציב של ${machine} יש ${budget}MB. לא יהיה בה מקום גם כשהכול פנוי.`, alternative: this.alternative(cls, machine) };
     }
+    return null;
+  }
+
+  /** A new queued lease, of a class that is not `refused`. */
+  private create(identity: string, shift: string, who: { task: number | null; project: string | null; priority: number }, name: string, machine: string, note: string | null, askedMs: number | null): LeaseRow {
+    const cls = this.classOf(who.project, name).cls!;
     const now = this.now();
     const id = Number(this.db.prepare(`INSERT INTO leases (identity, shift, task, project, class, machine, note, priority, mem_mb, cpu, exclusive, timeout_ms, asked_ms, max_ms, state, created_at, polled_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`).run(identity, shift, who.task, who.project, name, machine, note, who.priority, cls.memMb, cls.cpu, cls.exclusive, askedMs ?? cls.timeoutMs, askedMs, cls.maxMs, now, now).lastInsertRowid);

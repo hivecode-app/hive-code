@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { makeEnv, ORG_YAML, until, type TestEnv } from './helpers.ts';
 import { DEFAULT_HEAVY } from '../src/heavy.ts';
 import { writeCatalog, type JobRunner, type JobSpec } from '../src/access.ts';
+import type { NodeDef } from '../src/nodes.ts';
 
 /** A runner that "runs" at once: the output is a canned text per command, written the way the real script writes it. */
 class FakeRunner implements JobRunner {
@@ -43,10 +44,10 @@ const CATALOG = {
   },
 };
 
-async function setup(access = '', listen = false) {
+async function setup(access = '', listen = false, nodes: NodeDef[] = []) {
   const runner = new FakeRunner();
   const env = await makeEnv({ noStart: true, deps: { accessRunner: runner }, projects: { 'agent-company': CHARTER(access) },
-    cfg: { heavy: { classes: DEFAULT_HEAVY, budgetPct: 65, machines: { local: { memMb: 10_000 } }, liveSharePct: 50 } } });
+    cfg: { nodes, heavy: { classes: DEFAULT_HEAVY, budgetPct: 65, machines: { local: { memMb: 10_000 } }, liveSharePct: 50 } } });
   await env.hq.start({ listen, timers: false });
   writeCatalog(env.cfg.stateDir, CATALOG);
   const t = env.hq.scheduler.addTask({ title: 'משימה', project: 'agent-company' });
@@ -356,6 +357,20 @@ test('access: a build asks for a docker place, runs under company-run in the wor
     assert.equal(j.timeoutSec, 1500);
     const lease = env.hq.store.db.prepare('SELECT class, machine, shift FROM leases WHERE id = 1').get() as any;
     assert.deepEqual(lease, { class: 'docker', machine: 'local', shift: 'ac-ceo-1' });
+  } finally { await env.cleanup(); }
+});
+
+test('access: a build of a worker on a node runs here by hq: no ssh from the node is asked for (task 3704)', async () => {
+  const { env, runner, ask } = await setup('', false, [{ name: 'n2', ssh: 'dev@n2.invalid', projects: [], maxSlots: 1, maxLoad: 1 }]);
+  try {
+    const node = env.hq.nodes.get('n2');
+    const asked: string[] = [];
+    node!.exec = async (cmd) => { asked.push(cmd); return 'Permission denied (publickey).\nrc=255\n'; };
+    env.hq.store.db.prepare(`UPDATE shifts SET machine = ? WHERE id = 'ac-ceo-1'`).run('n2');
+    const r = await ask({ resource: 'build:hq-host', argv: BUILD }) as any;
+    assert.equal(r.status, 'done', r.output ?? r.message);
+    assert.equal(runner.started.length, 1);
+    assert.deepEqual(asked, []);
   } finally { await env.cleanup(); }
 });
 

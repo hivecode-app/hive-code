@@ -324,7 +324,8 @@ export class Access {
   /** The place for a heavy request on this machine: granted → the command wrapped in company-run; queued → pending (the request waits with its place); not possible → failed with the reason. */
   private async lease(r: AccessRow, want: { class: string; note: string }, waitS: number, by: string | undefined):
     Promise<{ reply: AccessReply } | { run: (p: Extract<Plan, { kind: 'process' }>) => { cmd: string; args: string[] } }> {
-    const rep = await this.hq.leases.request({ op: 'reserve', identity: r.identity, shift: r.shift, class: want.class, machine: 'local', note: want.note, wait: Math.max(0, waitS) }) as LeaseReply;
+    // byHq: the command runs here, by hq, so the worker's machine needs no ssh to this one (task 3704).
+    const rep = await this.hq.leases.request({ op: 'reserve', byHq: true, identity: r.identity, shift: r.shift, class: want.class, machine: 'local', note: want.note, wait: Math.max(0, waitS) }) as LeaseReply;
     if (rep.status === 'granted') {
       const name = rep.lease!;
       return { run: (p) => ({ cmd: 'env', args: [`${ENV.identity}=${r.identity}`, `${ENV.stateDir}=${this.hq.cfg.stateDir}`, join(SCRIPTS, 'company-run'), '--lease', name, '--', p.cmd, ...p.args] }) };
