@@ -138,6 +138,8 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       project: s('The project, e.g. agent-company (default: yours)'),
       ref: s('Ticket, e.g. hivecode-app/hive-code#11'),
       repo: s('The checkout from the charter (name), if the project has more than one. Default: the first'),
+      domain: s('The part of the project the task is in, e.g. notifications: the worker starts with that domain\'s page, memory/projects/<project>/domains/<domain>.md. '
+        + 'Only a domain that has a page (a wrong one is rejected with the list). Several tasks can share a domain at once, when they do not touch the same files. Without: no page'),
       assignee: s('The standing worker of the project whose domain it is, e.g. ido. Without: a temporary worker'),
       members: strs('Identities of the team members'),
       needs: { type: 'array', items: { type: 'string', enum: ['emulator', 'browser', 'main-server'] }, description: 'Only what the second server lacks: emulator (an Android emulator: it has no KVM), browser (the shared browser), main-server (the main server itself: an hq deploy, its state dir, a service that runs there). '

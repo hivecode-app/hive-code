@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { dirname, join, normalize } from 'node:path';
 import type { Hq } from './hq.ts';
+import { domainFile } from './domains.ts';
 import { MemoryRegistry } from './memory-registry.ts';
 
 export const AUTOMATION = 'memory-files';
@@ -149,6 +150,15 @@ export class MemoryFiles {
     let text: string | null = await git('show', `${ref}:${file}`).catch(() => null);
     for (const o of this.pending()) if (o.file === file) text = applyUpdate(text, o.text, o.mode);
     return text;
+  }
+
+  /** A domain's page with every update still waiting. A company with no remote (GitHub is optional) has it only on disk. */
+  async domainPage(project: string, domain: string): Promise<string | null> {
+    const file = domainFile(project, domain);
+    const path = join(this.repoDir, file);
+    const onMain = await this.run('git', ['cat-file', '-e', `origin/main:${file}`], this.repoDir).then(() => true, () => false);
+    if (onMain || !existsSync(path)) return this.current(file);
+    return this.pending().filter((o) => o.file === file).reduce((text, o) => applyUpdate(text, o.text, o.mode), readFileSync(path, 'utf8'));
   }
 
   /**

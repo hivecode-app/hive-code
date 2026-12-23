@@ -448,6 +448,10 @@
             "type": "string",
             "description": "The checkout from the charter (name), if the project has more than one. Default: the first"
           },
+          "domain": {
+            "type": "string",
+            "description": "The part of the project the task is in, e.g. notifications: the worker starts with that domain's page, memory/projects/<project>/domains/<domain>.md. Only a domain that has a page (a wrong one is rejected with the list). Several tasks can share a domain at once, when they do not touch the same files. Without: no page"
+          },
           "assignee": {
             "type": "string",
             "description": "The standing worker of the project whose domain it is, e.g. ido. Without: a temporary worker"

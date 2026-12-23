@@ -4,6 +4,18 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Added
+- Domain pages: a task opened with `domain` starts with what earlier workers in that part of the project learned.
+- New companies start with the automations that watch the disk, memory, freezes, stalled projects and account quotas.
+
+### Changed
+- `install.sh` gives the services the engine's CPU and memory limits. Run it again to get them on an existing server.
+- On servers set up with `install.sh`, `disk-watch` cleans only the company's own files (`diskClean`).
+
+### Security
+- Only a paired device can answer or write as the owner. The server's `api-token` cannot.
+- `ws` and `semver` updated to versions without known vulnerabilities.
+
 ## [0.3.0] - 2026-11-08
 
 ### Added

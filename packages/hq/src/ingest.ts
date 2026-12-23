@@ -19,6 +19,7 @@ import {
 } from '@company/shared';
 import type { Hq } from './hq.ts';
 import { noWorkers, readCharter } from './workspace.ts';
+import { DOMAIN_LABEL, domainFile, domainsOf, isDomain } from './domains.ts';
 import { getIdentity, isStandingWorker } from './org.ts';
 import { prNumber } from './awaiting.ts';
 import { HandoffError } from './tab/handoffs.ts';
@@ -289,6 +290,17 @@ export class Ingest {
           throw new IngestError(400, `open_team: project ${project} is dormant or its charter is invalid; it gets workers only after it moves to the company`,
             `הפרויקט \`${project}\` רדום או שהאמנה שלו לא תקינה. הוא מקבל עובדים רק אחרי שהוא עובר לחברה (\`status: active\` באמנה)`);
         }
+        const domain = s(a.domain)?.trim() || undefined;
+        if (domain) {
+          const files = this.hq.memoryFiles;
+          const have = project != null ? domainsOf(files.repoDir, project) : [];
+          const known = project != null && isDomain(domain)
+            && (have.includes(domain) || files.pending().some((o) => o.file === domainFile(project, domain)));
+          if (!known) {
+            throw new IngestError(400, `open_team: no page for domain "${domain}" in project ${project ?? '(none)'}. `
+              + `Pages there: ${have.join(', ') || 'none'}. Open the task without domain, or first write the page with remember (file: memory/projects/<project>/domains/<domain>.md)`);
+          }
+        }
         // engine: "codex" (task 836): this task's worker runs on Codex, only when the opener asks and the project's charter
         // allows it (`codex.tasks: on-request`). Claude stays the default; nothing moves to Codex by itself, and a Codex task
         // that can't run is refused here with the reason, never sent to Claude instead.
@@ -330,6 +342,7 @@ export class Ingest {
             // What a node lacks (nodes.ts NEED_LABELS): only a node that has it, or here. Default: wherever there is room.
             // `remote` (before 22/10) is ignored, and `local: true` (before 08/11) is read as main-server.
             ...needs,
+            ...(domain ? [`${DOMAIN_LABEL}${domain}`] : []),
             ...(engine === 'codex' ? [CODEX_LABEL, ...(codexModel ? [`${CODEX_MODEL_LABEL}${codexModel}`] : [])] : [])],
           identity: worker?.id, for_owner: a.for_owner === true,
           // A proposal waits for him: it starts only when he presses "התחלה" in the tasks tab (POST /api/tasks/:id/start).

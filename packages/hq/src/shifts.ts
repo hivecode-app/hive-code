@@ -12,7 +12,8 @@ import { procStart, sessionIdFor } from './proc.ts';
 import type { Store } from './store.ts';
 import type { HqConfig } from './config.ts';
 import { getIdentity, isStandingWorker, type IdentityRow } from './org.ts';
-import { buildSystemPrompt, writeSystemPrompt } from './system-prompt.ts';
+import { domainOf } from './domains.ts';
+import { buildSystemPrompt, writeSystemPrompt, type TaskDomain } from './system-prompt.ts';
 import { createdPrFrom, createsPr, recordTaskPr } from './task-prs.ts';
 import { prMergedFrom, recordPrMerged } from './merged.ts';
 import { noWorkers, readCharter, Workspaces } from './workspace.ts';
@@ -350,9 +351,10 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
         this.store.db.prepare(`UPDATE messages SET state = 'queued', held_by_cli = 0, shift_id = NULL, resurrected = 0
           WHERE to_identity = ? AND state = 'delivered' AND held_by_cli = 1`).run(identity);
       }
-      this.writePrime(shiftId, identity);
+      const domain = await this.taskDomain(taskId, identity);
+      this.writePrime(shiftId, identity, !!domain);
       if (this.cfg.codexLean) this.writeContinuity(shiftId, identity, taskMachine);
-      const systemPromptFile = this.writeSystem(shiftId, identity);
+      const systemPromptFile = this.writeSystem(shiftId, identity, domain);
       // A node runs on its own login (nodes.ts): not one of the accounts here, and never moved between them.
       const acct = onCodex ? { name: 'codex', configDir: null }
         : machine === LOCAL ? this.chooseAccount?.(identity, opts.account) ?? null : { name: nodeAccount(machine), configDir: null };
@@ -418,6 +420,20 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
           WHERE t.identity = ? AND i.team_kind = 'task' ORDER BY t.updated_at DESC LIMIT 1`).get(identity)
     ) as { labels: string } | undefined;
     return codexOf(r?.labels);
+  }
+
+  /** The domain of a shift's task and its page, found like codexTask. A page that cannot be read never holds up the launch. */
+  private async taskDomain(taskId: number | null, identity: string): Promise<TaskDomain | null> {
+    const r = (taskId != null
+      ? this.store.db.prepare('SELECT labels, project FROM tasks WHERE id = ?').get(taskId)
+      : this.store.db.prepare(`SELECT t.labels, t.project FROM tasks t JOIN identities i ON i.id = t.identity
+          WHERE t.identity = ? AND i.team_kind = 'task' ORDER BY t.updated_at DESC LIMIT 1`).get(identity)
+    ) as { labels: string; project: string | null } | undefined;
+    const domain = domainOf(r?.labels);
+    if (!domain || !r?.project || !this.domainPage) return null;
+    const page = await this.domainPage(r.project, domain).catch(() => null);
+    if (page == null) this.store.emit('task.domain_page_missing', identity, { project: r.project, domain });
+    return page == null ? null : { project: r.project, domain, page };
   }
 
   /** The machine a task's shifts run on: the task's (nodes.ts), else here. Found like taskCwd. */
@@ -838,14 +854,14 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
   }
 
   /** L0 + L1 from the contract, rewritten on every (re)start so a merged contract change applies at the next run. */
-  writeSystem(shiftId: string, identity: string): string {
+  writeSystem(shiftId: string, identity: string, domain: TaskDomain | null = null): string {
     const row = getIdentity(this.store, identity);
     if (!row) {
       // Never launch bare: an unknown identity still learns how to reply, and the board shows why.
       this.store.emit('shift.no_identity', identity, { shift: shiftId });
     }
     return writeSystemPrompt(shiftDir(this.paths, shiftId), buildSystemPrompt(this.cfg.companyDir, row ?? unknownIdentity(identity), this.cfg.managerId,
-      row?.reports_to ? getIdentity(this.store, row.reports_to) : undefined));
+      row?.reports_to ? getIdentity(this.store, row.reports_to) : undefined, domain));
   }
 
   /** Bounded, read-only handover. Original sessions and the full mailbox remain intact. */
@@ -865,15 +881,18 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
   /** B.7: which account a run goes to (set by hq's AccountManager); null = the CLI's own login. */
   chooseAccount: ((identity: string, want?: string) => AccountChoice | null) | null = null;
 
+  /** A domain's page (set by hq: memory-files.ts). */
+  domainPage: ((project: string, domain: string) => Promise<string | null>) | null = null;
+
   /** Memory lookup for prime.json (set by hq: ingest recall over memory/). */
   primeRecall: ((identity: string, query: string) => { top?: { ref: string; body: string }; others: string[] }) | null = null;
 
   /**
    * B.3.3: the SessionStart hook reads shiftDir/prime.json; hq writes it before every (re)start.
    * Sections and budgets per company-api.ts PRIME_BUDGETS (sum 10,000). topRecord = body of the single
-   * most relevant L3 record (bet 9).
+   * most relevant L3 record (bet 9); left out when the task's domain page is in the prompt.
    */
-  writePrime(shiftId: string, identity: string): void {
+  writePrime(shiftId: string, identity: string, hasDomain = false): void {
     const dir = shiftDir(this.paths, shiftId);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const handoffRow = this.store.db.prepare(`SELECT args FROM ops WHERE identity = ? AND op = 'handoff' ORDER BY received_at DESC LIMIT 1`)
@@ -892,7 +911,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     const prime: PrimeFile = {
       v: 1, shift: shiftId, identity, updatedAt: new Date(this.store.now()).toISOString(),
       ...(handoffArgs ? { handoff: cut(handoffYaml(handoffArgs), PRIME_BUDGETS.handoff) } : {}),
-      ...(mem.top ? { topRecord: cut(`[${mem.top.ref}]\n${mem.top.body}`, PRIME_BUDGETS.topRecord) } : {}),
+      ...(mem.top && !hasDomain ? { topRecord: cut(`[${mem.top.ref}]\n${mem.top.body}`, PRIME_BUDGETS.topRecord) } : {}),
       ...(mem.others.length ? { memoryIndex: cut(mem.others.map((r) => `- ${r}`).join('\n'), PRIME_BUDGETS.memoryIndex) } : {}),
       ...(pending.length ? { inbox: cut(pending.map((m) => `- ${m.id} from ${m.from_identity}: ${m.body.replace(/\s+/g, ' ').slice(0, 200)}`).join('\n'), PRIME_BUDGETS.inbox) } : {}),
       ...(mem.others.length ? { pointers: cut(`Details: ${mem.others.slice(0, 3).map((r) => `recall ${r}`).join(' · ')}`, PRIME_BUDGETS.pointers) } : {}),

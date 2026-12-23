@@ -62,6 +62,10 @@ identities:
         what: Closes worktrees that no task holds and nothing changed for 24 hours. Uncommitted work is kept in git, but files git ignores (.env, a local database) are deleted
         when: every hour
         enabled: false
+      - id: memory-files
+        what: Writes what workers added to the memory files (the domain pages too) into the company's repo, in one PR the manager reviews and merges. Needs a GitHub repo for the company
+        when: when 5 updates wait, or after an hour
+        enabled: false
       - id: pressure-watch
         what: Tells the owner when an urgent task cannot start because the machine is short of memory
         when: after 10 minutes of waiting

@@ -204,7 +204,8 @@ async function finishSetup(dir) {
     cpSync(join(dir, 'examples', f), join(dir, 'company', f));
   }
   mkdirSync(join(dir, 'memory/projects/example-app'));
-  writeFileSync(join(dir, 'memory/projects/example-app/INDEX.md'), '# האפליקציה (L3)\n');
+  cpSync(join(dir, 'examples/memory/domains'), join(dir, 'memory/projects/example-app/domains'), { recursive: true });
+  writeFileSync(join(dir, 'memory/projects/example-app/INDEX.md'), '# The app (L3)\n\n- [Domains](domains/INDEX.md)\n');
   appendFileSync(join(dir, 'memory/projects/INDEX.md'), '| [example-app](example-app/INDEX.md) | האפליקציה |\n');
 }
 
