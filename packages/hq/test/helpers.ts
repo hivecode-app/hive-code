@@ -1,4 +1,5 @@
 // Test doubles: a protocol-speaking fake shift-host on a real unix socket, and a launcher that starts it.
+import '../../../scripts/lib/test-tmp.mjs'; // tmpdir() with a package.json of its own, also when one file runs by itself
 import { createServer, type Server as NetServer, type Socket } from 'node:net';
 import type { Server } from 'node:http';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
