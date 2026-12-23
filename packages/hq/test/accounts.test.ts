@@ -421,3 +421,15 @@ test('whenLocal: today, tomorrow, or the weekday and date, in the company zone',
   assert.equal(whenLocal(Date.parse('2026-10-24T21:30:00Z'), now, 'Asia/Jerusalem'), 'מחר ב-00:30');
   assert.equal(whenLocal(Date.parse('2026-10-31T04:00:00Z'), now, 'Asia/Jerusalem'), 'יום שבת 31/10 ב-06:00');
 });
+
+test('the accounts automation belongs to whoever holds it in org.yaml, not to one identity name', async () => {
+  const e = await env();
+  try {
+    e.hq.store.db.prepare(`DELETE FROM toggles WHERE key LIKE '%/accounts'`).run();
+    e.hq.store.setToggle('amit/accounts', true);
+    e.f.usage.set('owner-account', { fiveHour: 100, sevenDay: 100 });
+    e.f.usage.set('hive-owner', { fiveHour: 100, sevenDay: 100 });
+    await e.acct.refresh();
+    assert.equal(e.hq.inbox.open().filter((i) => i.kind === 'incident' && i.ref === 'accounts-all-full').length, 1);
+  } finally { await e.cleanup(); }
+});

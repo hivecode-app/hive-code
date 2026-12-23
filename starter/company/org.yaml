@@ -45,6 +45,30 @@ identities:
     may_open: [permanent, project, task]
     memory_domain: company
     grants: []
-    automations: []
+    automations:             # these keep the server healthy. Each one can be turned off here or in the app
+      - id: accounts
+        what: Reads the quota of the Claude accounts and says when all of them are full. Moves workers between accounts only if that is on in the work settings
+        when: every 10 minutes
+        enabled: true
+      - id: disk-watch
+        what: Cleans up when the disk reaches 85%, and tells the owner at 92%
+        when: every 5 minutes
+        enabled: true
+      - id: freeze-watch
+        what: Restarts the server process if it freezes, and tells the owner
+        when: when it is silent for 45 seconds
+        enabled: true
+      - id: leftovers-gc
+        what: Closes worktrees that no task holds and nothing changed for 24 hours. Uncommitted work is kept in git
+        when: every hour
+        enabled: true
+      - id: pressure-watch
+        what: Tells the owner when an urgent task cannot start because the machine is short of memory
+        when: after 10 minutes of waiting
+        enabled: true
+      - id: stall-watch
+        what: Reminds the team lead when a project stands still with work open
+        when: every minute
+        enabled: true
 
 projects: []

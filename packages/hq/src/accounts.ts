@@ -257,7 +257,7 @@ export class AccountManager {
     this.set(name, fields);
     this.store.emit('account.exhausted', row.identity, { account: name, until, shift: row.id });
     this.watchFull();
-    if (this.store.toggle('yoav/accounts')) this.store.bg(this.switchAway(row), 'accounts.switch');
+    if (this.store.automationOn('accounts')) this.store.bg(this.switchAway(row), 'accounts.switch');
   }
 
   /** The shift's account ran out: resume the same session on the account with the most room, if there is one. */
@@ -313,7 +313,7 @@ export class AccountManager {
     }
     this.watchFull();
     this.store.emit('accounts.quota', null, { full: this.allFull() });
-    if (this.store.toggle('yoav/accounts')) await this.rebalance();
+    if (this.store.automationOn('accounts')) await this.rebalance();
   }
 
   /** Each account as the home shows it (home.ts): both windows, when they reset, and whether it is full now. */
@@ -336,7 +336,7 @@ export class AccountManager {
     const now = this.store.now();
     const since = Number(this.store.getMeta(ALL_FULL_META) || 0);
     // Turned off: nothing is read any more, so an open item would only grow stale. It closes without a "חזרנו".
-    if (!this.store.toggle('yoav/accounts')) {
+    if (!this.store.automationOn('accounts')) {
       if (since) { this.store.setMeta(ALL_FULL_META, ''); this.inbox.resolveByRef('incident', ALL_FULL_REF, 'dismissed'); }
       return;
     }
