@@ -41,7 +41,7 @@ function readStdin(): Promise<string> {
   });
 }
 
-/** Merge gate (dir-0011): only a Bash command that merges a PR pays for `gh`. A check that does not finish in time blocks. */
+/** Merge gate (dir-0011: an approving review and CI that is not red, running or cancelled): only a Bash command that merges a PR pays for `gh`. A check that does not finish in time blocks. */
 async function mergeGate(payload: unknown): Promise<string | null> {
   const p = (payload ?? {}) as { tool_name?: unknown; tool_input?: { command?: unknown }; cwd?: unknown };
   const command = p.tool_input?.command;
@@ -52,12 +52,12 @@ async function mergeGate(payload: unknown): Promise<string | null> {
     clearTimeout(guardTimer);
     let timer: NodeJS.Timeout | undefined;
     const late = new Promise<string>((res) => {
-      timer = setTimeout(() => res('Merge blocked: the review check did not run (the `gh` call did not finish in time), and there is no merge without it passing. Try again.'), 8000);
+      timer = setTimeout(() => res('Merge blocked: the review and CI check did not run (the `gh` call did not finish in time), and there is no merge without it passing. Try again.'), 8000);
     });
     try { return await Promise.race([checkMerge(command, cwd), late]); } finally { clearTimeout(timer); }
   } catch (e) {
     logError('merge-gate', e);
-    return 'Merge blocked: the review check did not run (an internal error in the hook), and there is no merge without it passing.';
+    return 'Merge blocked: the review and CI check did not run (an internal error in the hook), and there is no merge without it passing.';
   }
 }
 

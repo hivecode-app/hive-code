@@ -1,5 +1,7 @@
 // PreToolUse merge gate (dir-0011): a PR merges only when a review comment on its LAST commit says approve,
-// or, after the one narrow review found a regression in the fixes, when the author's comment names the commit that fixed it.
+// or, after the one narrow review found a regression in the fixes, when the author's comment names the commit that fixed it;
+// and only when no CI check on that commit is failing, still running or cancelled. A commit with no checks at all
+// (a repo without CI) passes on the review alone.
 // `detectMerges` is pure and synchronous (every Bash call pays for it); only a command that merges pays for `gh`.
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -94,7 +96,69 @@ export function detectMerges(command: string, cwd0: string): MergeTarget[] {
 }
 
 interface Dated { body?: string; createdAt?: string; submittedAt?: string }
-interface PrView { headRefOid?: string; comments?: Dated[]; reviews?: Dated[] }
+/** One entry of `statusCheckRollup`: a CheckRun (`name`, `status`, `conclusion`) or a StatusContext (`context`, `state`). */
+export interface Check {
+  __typename?: string; name?: string; workflowName?: string; status?: string; conclusion?: string | null;
+  context?: string; state?: string; startedAt?: string; completedAt?: string;
+}
+interface PrView { headRefOid?: string; comments?: Dated[]; reviews?: Dated[]; statusCheckRollup?: Check[] | null }
+
+export interface CiState { failing: string[]; running: string[]; cancelled: string[]; unknown: string[] }
+
+const CI_PASS = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
+const CI_FAIL = new Set(['FAILURE', 'ERROR', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'STALE']);
+const CI_RUNNING = new Set(['QUEUED', 'IN_PROGRESS', 'WAITING', 'PENDING', 'REQUESTED', 'EXPECTED']);
+
+/** The CI state of the head commit, from `statusCheckRollup`. Only the latest run of each check counts (a rerun leaves the old
+ *  run in the list). A state we do not know goes to `unknown`, which blocks: no fail-open. An empty list is a repo with no CI. */
+export function ciState(rollup: Check[] | null | undefined): CiState {
+  const latest = new Map<string, { c: Check; t: string; n: number }>();
+  (rollup ?? []).forEach((c, n) => {
+    const isStatus = c.__typename === 'StatusContext' || (c.name === undefined && c.context !== undefined);
+    const key = isStatus ? `status:${c.context ?? ''}` : `check:${c.workflowName ?? ''}/${c.name ?? ''}`;
+    // A run that has not finished always counts: one still in the queue has no start time and would lose to the old run.
+    const t = !isStatus && (c.status ?? '').toUpperCase() !== 'COMPLETED' ? '~' : c.startedAt ?? c.completedAt ?? '';
+    const prev = latest.get(key);
+    if (!prev || prev.t <= t) latest.set(key, { c, t, n });
+  });
+  const out: CiState = { failing: [], running: [], cancelled: [], unknown: [] };
+  for (const { c } of latest.values()) {
+    const isStatus = c.__typename === 'StatusContext' || (c.name === undefined && c.context !== undefined);
+    const label = isStatus ? (c.context ?? '?') : c.workflowName ? `${c.workflowName} / ${c.name ?? '?'}` : (c.name ?? '?');
+    const status = (c.status ?? '').toUpperCase();
+    const v = isStatus ? (c.state ?? '').toUpperCase()
+      : status !== 'COMPLETED' ? status : (c.conclusion ?? '').toUpperCase();
+    if (CI_PASS.has(v)) continue;
+    if (CI_FAIL.has(v)) out.failing.push(label);
+    else if (CI_RUNNING.has(v)) out.running.push(label);
+    else if (v === 'CANCELLED') out.cancelled.push(label);
+    else out.unknown.push(`${label} (${v || 'no state'})`);
+  }
+  return out;
+}
+
+/** The CI part of a deny reason, with what to do next; null when CI does not block. */
+export function ciReason(ci: CiState, ref: string | undefined): string | null {
+  const pr = ref ? ` ${ref}` : '';
+  const list = (xs: string[]) => xs.map((x) => `\`${x}\``).join(', ');
+  const parts: string[] = [];
+  if (ci.failing.length) {
+    parts.push(`CI failed on the latest commit: ${list(ci.failing)}. Read the failure (\`gh pr checks${pr}\`, then \`gh run view <run-id> --log-failed\`), `
+      + 'fix it and push. The new commit needs green CI, and a review of the fix, before it can merge.');
+  }
+  if (ci.cancelled.length) {
+    parts.push(`CI was cancelled on the latest commit: ${list(ci.cancelled)}. Run it again (\`gh run rerun <run-id>\`, the id is in \`gh pr checks${pr}\`), `
+      + 'wait for it to pass, then merge again.');
+  }
+  if (ci.running.length) {
+    parts.push(`CI is still running on the latest commit: ${list(ci.running)}. Wait for it (\`gh pr checks${pr} --watch\`) and merge again once it is green.`);
+  }
+  if (ci.unknown.length) {
+    parts.push(`CI on the latest commit is in a state the merge gate does not know: ${list(ci.unknown)}. `
+      + `Look at \`gh pr checks${pr}\`, and merge only once every check passed.`);
+  }
+  return parts.length ? parts.join(' ') : null;
+}
 
 const MARKER = /(?<![\w-])reviewed:[ \t]*([0-9a-f]{7,40})\b|ship-step-4:[ \t]*reviewed[ \t]+([0-9a-f]{7,40})\b/gi;
 // The one narrow review (on the fixes of the full one), as the reviewer skill writes it. After it there is no further round:
@@ -141,8 +205,8 @@ export const defaultGh: GhRun = (args, cwd, env) => new Promise((res, rej) => {
   execFile('gh', args, { cwd, env: { ...process.env, ...env }, timeout: 6000, maxBuffer: 16 * 1024 * 1024 }, (err, stdout) => (err ? rej(err) : res(stdout)));
 });
 
-/** The deny reason when the command merges a PR without an approve on its head commit; null otherwise.
- *  A failed check blocks too (no fail-open). */
+/** The deny reason when the command merges a PR without an approve on its head commit, or while CI on that commit
+ *  failed, is still running or was cancelled; null otherwise. A check that did not run blocks too (no fail-open). */
 export async function checkMerge(command: string, cwd: string, run: GhRun = defaultGh, exists: (p: string) => boolean = existsSync): Promise<string | null> {
   const targets = detectMerges(command, cwd);
   for (const t of targets) {
@@ -159,23 +223,25 @@ export async function checkMerge(command: string, cwd: string, run: GhRun = defa
     }
     let view: PrView;
     try {
-      const args = ['pr', 'view', ...(t.ref ? [t.ref] : []), ...(t.repo ? ['--repo', t.repo] : []), '--json', 'headRefOid,comments,reviews'];
+      const args = ['pr', 'view', ...(t.ref ? [t.ref] : []), ...(t.repo ? ['--repo', t.repo] : []), '--json', 'headRefOid,comments,reviews,statusCheckRollup'];
       view = JSON.parse(await run(args, runCwd, t.env ? { GH_REPO: t.env } : undefined)) as PrView;
     } catch (e) {
       if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') {
         return !exists(runCwd)
-          ? `Merge of ${what} blocked: the directory ${runCwd} does not exist, so the review check did not run (this is not a fault in \`gh\`). Add \`-R owner/repo\` and run from a directory that exists.`
-          : `Merge of ${what} blocked: \`gh\` is not on PATH, so the review check did not run. Install it or add it to PATH.`;
+          ? `Merge of ${what} blocked: the directory ${runCwd} does not exist, so the review and CI check did not run (this is not a fault in \`gh\`). Add \`-R owner/repo\` and run from a directory that exists.`
+          : `Merge of ${what} blocked: \`gh\` is not on PATH, so the review and CI check did not run. Install it or add it to PATH.`;
       }
-      return `Merge of ${what} blocked: the review check did not run (${e instanceof Error ? e.message.split('\n')[0] : String(e)}), and there is no merge without it passing. `
+      return `Merge of ${what} blocked: the review and CI check did not run (${e instanceof Error ? e.message.split('\n')[0] : String(e)}), and there is no merge without it passing. `
         + 'Check that `gh` is logged in and the network is up, and try again.';
     }
     const v = verdictFor(view);
-    if (v === 'approve') continue;
+    const ci = ciReason(ciState(view.statusCheckRollup), t.ref);
+    if (v === 'approve' && !ci) continue;
+    if (v === 'approve') return `Merge of ${what} blocked: ${ci}`;
     const sha = (view.headRefOid ?? '?').slice(0, 7);
     return `Merge of ${what} blocked: there is no recorded approve on the latest commit (\`${sha}\`). `
       + (v === 'changes' ? 'The latest review on this commit is `changes`. Fix, push, then a narrow review of the fixes (or, if that was already the narrow one, a `fixed-after-narrow` comment). ' : 'No comment or review was found with a `reviewed: <sha>` that matches this commit. ')
-      + HOW;
+      + HOW + (ci ? ` Also: ${ci}` : '');
   }
   return null;
 }

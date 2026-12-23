@@ -9,6 +9,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - New companies start with the automations that watch the disk, memory, freezes, stalled projects and account quotas.
 
 ### Changed
+- The merge gate also checks CI: a pull request cannot merge while a check on its latest commit is failing, still running or was cancelled. A repository with no CI still merges on the review alone.
 - `install.sh` gives the services the engine's CPU and memory limits. Run it again to get them on an existing server.
 - On servers set up with `install.sh`, `disk-watch` cleans only the company's own files (`diskClean`).
 
