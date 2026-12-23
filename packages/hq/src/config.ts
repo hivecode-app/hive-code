@@ -108,6 +108,8 @@ export interface HqConfig {
     swapLowExtraMb: number;
     swapPsiPct: number;          // …only while memory PSI `some avg10` is at least this too (swap full of cold pages alone is not pressure)
   };
+  /** What disk-watch may clean at 85%: the whole machine (docker, /tmp, npm), or only the company's own files. */
+  diskClean: 'machine' | 'company';
   /** B.11: hq.db backups kept (backup.ts): the newest `hourly`, and the newest of each of the last `daily` days. */
   backups: { hourly: number; daily: number };
   /** resources-design.md §1, `reserve`: the classes of heavy work (heavy.ts parseHeavy: class, mem, cpu, disk, timeout, exclusive, env), and
@@ -259,6 +261,7 @@ export function loadConfig(overrides: Partial<HqConfig> = {}): HqConfig {
       psiMaxPct: 10, swapLowMb: 512, swapLowExtraMb: 2048, swapPsiPct: 1 },
     // Task 1531: 24 hourly + 7 daily of a 2.6GB hq.db (360MB each in zstd) were 29 files, 9.8GB of the server's disk. Five hours
     // back is enough to undo a bad hour; past that, one a day for a week.
+    diskClean: 'machine',
     backups: { hourly: 5, daily: 7 },
     heavy: { classes: DEFAULT_HEAVY, budgetPct: 65, machines: {}, liveSharePct: 50 },
     auth: {

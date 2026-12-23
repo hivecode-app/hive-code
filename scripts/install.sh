@@ -748,6 +748,8 @@ c.apiUrl = `${origin}/hq`;
 c.appReleaseDir = appReleaseDir;
 c.shiftTemplate = shiftTemplate;
 c.defaultCwd ??= home;
+// At 85% disk, clean only the company's own files, like the daily timer: never the machine's docker or /tmp.
+c.diskClean ??= 'company';
 c.auth = { ...(c.auth ?? {}) };
 // A new address means a new rpId: passkeys made for the old one stop working there (pairing still does).
 c.auth.rpId = host;

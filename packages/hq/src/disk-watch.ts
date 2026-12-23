@@ -86,7 +86,16 @@ export const consumersCmd = (paths: string[] = []) => paths.length
   ? CONSUMERS_CMD.replace('"$HOME/.cache"', `"$HOME/.cache" ${paths.map(q).join(' ')}`)
   : CONSUMERS_CMD;
 
-export function localMachine(path: string, extra: () => string[] = () => []): Machine {
+export type CleanScope = 'machine' | 'company';
+export const cleanArgs = (closed: number[], scope: CleanScope): string[] =>
+  ['--json', '--closed-tasks', closed.join(','), ...(scope === 'company' ? ['--company-only'] : [])];
+/** The last line the script prints; --company-only answers with the names it removed and no sizes. */
+export function cleanResult(out: string): CleanResult {
+  const r = JSON.parse(out.trim().split('\n').pop()!) as CleanResult & { removed?: string[] };
+  return r.removed ? { freed: 0, steps: [{ name: 'company', freed: 0, note: r.removed.join(' ') }] } : r;
+}
+
+export function localMachine(path: string, extra: () => string[] = () => [], scope: CleanScope = 'machine'): Machine {
   return {
     name: 'local',
     async usage() {
@@ -94,7 +103,7 @@ export function localMachine(path: string, extra: () => string[] = () => []): Ma
       return { pct: Math.round(((s.blocks - s.bavail) / s.blocks) * 100), freeMb: Math.round((s.bavail * s.bsize) / 1024 ** 2) };
     },
     async clean(closed) {
-      return JSON.parse((await sh(process.execPath, [SCRIPT, '--json', '--closed-tasks', closed.join(',')], 35 * 60_000)).trim().split('\n').pop()!);
+      return cleanResult(await sh(process.execPath, [SCRIPT, ...cleanArgs(closed, scope)], 35 * 60_000));
     },
     async consumers() {
       // du of a path inside another one counts it twice: the list is "who is big", not a sum.
@@ -106,7 +115,7 @@ export function localMachine(path: string, extra: () => string[] = () => []): Ma
 
 type Exec = (cmd: string, input?: string, timeoutMs?: number) => Promise<string>;
 /** A node mirrors this machine's $HOME and checkouts (nodes.ts), so the same script is at the same path there. */
-export function remoteMachine(name: string, exec: Exec): Machine {
+export function remoteMachine(name: string, exec: Exec, scope: CleanScope = 'machine'): Machine {
   return {
     name,
     async usage() {
@@ -114,8 +123,8 @@ export function remoteMachine(name: string, exec: Exec): Machine {
       return { pct: parseInt(pct ?? '0', 10), freeMb: parseInt(avail ?? '0', 10) };
     },
     async clean(closed) {
-      const out = await exec(`node ${q(SCRIPT)} --json --closed-tasks ${q(closed.join(','))}`, undefined, 35 * 60_000);
-      return JSON.parse(out.trim().split('\n').pop()!);
+      const args = cleanArgs(closed, scope).map((a) => (a.startsWith('--') ? a : q(a))).join(' ');
+      return cleanResult(await exec(`node ${q(SCRIPT)} ${args}`, undefined, 35 * 60_000));
     },
     async consumers() { return parseConsumers(await exec(CONSUMERS_CMD, undefined, 3 * 60_000).catch(() => '')); },
   };
@@ -128,8 +137,8 @@ export class DiskWatch {
   constructor(hq: Hq, machines?: () => Machine[]) {
     this.hq = hq;
     this.machines = machines ?? (() => [
-      localMachine(hq.cfg.stateDir, () => localPaths(hq.cfg.companyDir, hq.cfg.stateDir)),
-      ...hq.nodes.list.map((n) => remoteMachine(n.def.name, (c, i, t) => n.exec(c, i, t))),
+      localMachine(hq.cfg.stateDir, () => localPaths(hq.cfg.companyDir, hq.cfg.stateDir), hq.cfg.diskClean),
+      ...hq.nodes.list.map((n) => remoteMachine(n.def.name, (c, i, t) => n.exec(c, i, t), hq.cfg.diskClean)),
     ]);
   }
 
