@@ -319,9 +319,9 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     }) };
   });
   route('POST', '/api/asks/:id/answer', async ({ params, body, caller }) => {
+    ownerOnly(caller);
     const b = await body();
     const by = oneOf(b.by, ['owner', 'manager'] as const, 'by') ?? 'owner';
-    if (by === 'owner') ownerOnly(caller);
     try {
       return { ask: hq.mailbox.answer(decodeURIComponent(params[0]!), str(b.answer, 'answer', !hasFiles(b)) ?? '', by, str(b.why, 'why', false),
         strings(b.attachments, 'attachments')) };

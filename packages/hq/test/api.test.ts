@@ -360,6 +360,7 @@ test('API: the api-token cannot answer or speak as the owner; a paired device ca
     assert.equal(hq.inbox.get(go.id)!.state, 'open', 'a worker cannot approve its own GO');
     assert.equal((await call('POST', '/api/asks/ask-owner-only/answer', { answer: 'GO' })).status, 403);
     assert.equal((await call('POST', '/api/asks/ask-owner-only/answer', { answer: 'GO', by: 'owner' })).status, 403);
+    assert.equal((await call('POST', '/api/asks/ask-owner-only/answer', { answer: 'GO', by: 'manager' })).status, 403, 'nor as the manager: that role is only a word in the body');
     for (const from of [undefined, 'owner']) {
       assert.equal((await call('POST', '/api/messages/tell', { from, to: 'eli', body: 'GO', ref: 'ask-owner-only' })).status, 403);
     }
