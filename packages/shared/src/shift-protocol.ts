@@ -78,6 +78,10 @@ export function shiftDir(p: StatePaths, shift: ShiftId): string {
 
 export type Priority = 'now' | 'next' | 'later';
 
+/** Tokens: a Claude shift compacts on its own as its context nears this (CLAUDE_CODE_AUTO_COMPACT_WINDOW, 100k-1M). The CLI
+ *  cuts it to the window it believes the model has, so hq checks that window against it (error-watch.ts, task 3691). */
+export const AUTO_COMPACT_WINDOW = 300_000;
+
 export type EngineDelta =
   | { kind: 'text_delta'; text: string; messageId?: string }
   | { kind: 'thinking_delta'; text: string; messageId?: string };
@@ -92,9 +96,10 @@ export type EngineEvent =
   | { kind: 'tool_result'; toolUseId: string; isError: boolean; preview: string }
   /** --replay-user-messages echo of a user line; basis of `delivered`. */
   | { kind: 'user_echo'; uuid: string; text: string }
-  /** interrupted: the host cut this turn on purpose (interrupt, stop, a `now` line): not a failure. */
+  /** interrupted: the host cut this turn on purpose (interrupt, stop, a `now` line): not a failure.
+   *  model: the one contextWindow is of. Absent: a host from before task 3691, whose contextWindow may be another model's. */
   | { kind: 'result'; subtype: string; isError: boolean; interrupted?: boolean; text?: string; numTurns?: number;
-      costUsd?: number; durationMs?: number; usage?: unknown; contextWindow?: number;
+      costUsd?: number; durationMs?: number; usage?: unknown; model?: string; contextWindow?: number;
       permissionDenials?: unknown[] }
   | { kind: 'rate_limit'; status: string; rateLimitType?: string; resetsAt?: number;
       fiveHour?: number; sevenDay?: number }   // utilization 0..1

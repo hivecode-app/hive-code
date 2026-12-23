@@ -98,6 +98,12 @@ test('normalize: wire shapes observed on 2.1.303', () => {
   assert.equal(normalize({ type: 'brand_new_thing' }).events[0]!.kind, 'other');
   const res = normalize({ type: 'result', subtype: 'success', is_error: false, result: 'OK', modelUsage: { m: { contextWindow: 1000000 } } }).events[0] as any;
   assert.equal(res.contextWindow, 1000000);
+  // A resumed session reports the models it ran on before too, and a subagent's: the window is the main conversation's (task 3691).
+  const main = {};
+  normalize({ type: 'system', subtype: 'init', session_id: 's', model: 'claude-b[1m]', cwd: '/' }, main);
+  const windows = (modelUsage: object) => { const r = normalize({ type: 'result', subtype: 'success', modelUsage }, main).events[0] as any; return [r.model, r.contextWindow]; };
+  assert.deepEqual(windows({ 'claude-a': { contextWindow: 200000 }, 'claude-b': { contextWindow: 200000 }, 'claude-b[1m]': { contextWindow: 1000000 } }), ['claude-b[1m]', 1000000]);
+  assert.deepEqual(windows({ 'claude-a': { contextWindow: 200000 } }), ['claude-b[1m]', undefined], 'not reported: unknown, never another model\'s');
   assert.equal(toUsageReply({ rate_limits: { five_hour: { utilization: 18 }, seven_day: { utilization: 50 } } }).sevenDay, 50);
 });
 
@@ -217,7 +223,8 @@ test('every shift gets the owner\'s global MCP servers (browser), and company st
 });
 
 test('buildEnv: the CLI compacts on its own near AUTO_COMPACT_WINDOW, not near a 1M window; spec.env overrides it', async () => {
-  const { buildEnv, AUTO_COMPACT_WINDOW } = await import('../src/spec.ts');
+  const { buildEnv } = await import('../src/spec.ts');
+  const { AUTO_COMPACT_WINDOW } = await import('@company/shared');
   const base = { identity: 'eli', shift: 'eli-1', sessionId: 's', cwd: '/tmp', stateRoot: '/tmp' } as Parameters<typeof buildEnv>[0];
   assert.equal(buildEnv(base, { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '900000' }).CLAUDE_CODE_AUTO_COMPACT_WINDOW, String(AUTO_COMPACT_WINDOW));
   assert.equal(buildEnv({ ...base, env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '400000' } }, {}).CLAUDE_CODE_AUTO_COMPACT_WINDOW, '400000');

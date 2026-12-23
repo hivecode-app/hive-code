@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import type { IdentityId, ShiftId } from '@company/shared';
+import { AUTO_COMPACT_WINDOW, type IdentityId, type ShiftId } from '@company/shared';
 
 export interface ShiftSpec {
   identity: IdentityId;
@@ -115,9 +115,6 @@ export function buildArgs(spec: ShiftSpec): string[] {
   if (spec.extraArgs) a.push(...spec.extraArgs);
   return a;
 }
-
-/** Tokens: the CLI compacts on its own as the context nears this (CLAUDE_CODE_AUTO_COMPACT_WINDOW, 100k-1M). */
-export const AUTO_COMPACT_WINDOW = 300_000;
 
 /** bin/claude: first on a shift's PATH, it runs a `claude` from the shift's Bash on the shift's account (task 2470). */
 export const SHIFT_CLAUDE_DIR = join(import.meta.dirname, '..', 'bin');

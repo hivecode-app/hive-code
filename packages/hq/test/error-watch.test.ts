@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { AUTO_COMPACT_WINDOW } from '@company/shared';
 import { makeEnv, type TestEnv } from './helpers.ts';
 import { CLIENT_ERRORS_MAX } from '../src/api.ts';
 import { wantsHandling, FIRST_WAIT_MS, HANDLE, MUTE_MS, MUTE_WAKE, NOT_NOW, STORM, WINDOW_MS, area, normalize, normalizePath, signature, known, type SigRow } from '../src/error-watch.ts';
@@ -566,5 +567,47 @@ test('a storm\'s mute is not a round: what nobody heard of does not come back as
     assert.equal(s.rounds, 1, 'the first time anyone hears of it');
     assert.doesNotMatch(items(e)[0]!.body, /זו הפעם/);
     assert.equal(toManager(e, 'error-recur-%').length, 0);
+  } finally { await e.cleanup(); }
+});
+
+test('a model the CLI gives a smaller window than hq sets: one message to the owner per model and CLI version (task 3691)', async () => {
+  const e = await env();
+  try {
+    const set = 'claude-new-1[1m]';
+    e.hq.cfg.engine.model = set;
+    const turn = async (who: string, ev: { model?: string; contextWindow?: number }, version = '2.1.303') => {
+      e.hq.store.emit('engine.init', who, { shift: `${who}-1`, seq: 1, ev: { kind: 'init', model: ev.model, version } });
+      e.hq.store.emit('engine.result', who, { shift: `${who}-1`, seq: 2, ev: { kind: 'result', subtype: 'success', isError: false, ...ev } });
+      await new Promise((r) => setImmediate(r));
+    };
+    const told = () => e.hq.store.db.prepare(`SELECT to_identity, body FROM messages WHERE id LIKE 'error-small-window-%' ORDER BY rowid`).all() as { to_identity: string; body: string }[];
+
+    await turn('ran', { model: set, contextWindow: AUTO_COMPACT_WINDOW });
+    await turn('ran', { model: 'claude-old-1', contextWindow: 200_000 }); // from before the switch
+    await turn('ran', { model: 'gpt-6-codex', contextWindow: 272_000 });
+    await turn('ran', { contextWindow: 200_000 }); // an older host: whose window it is, is unknown
+    await turn('ran', { model: set });
+    assert.deepEqual(told(), []);
+
+    e.hq.store.setToggle('adi/error-catcher', false, false);
+    await turn('ran', { model: set, contextWindow: 200_000 });
+    assert.deepEqual(told(), [], 'off: nothing is sent');
+    e.hq.store.setToggle('adi/error-catcher', true, false);
+
+    await turn('ran', { model: set, contextWindow: 200_000 });
+    await turn('ran', { model: set, contextWindow: 200_000 });
+    await turn('dana', { model: set, contextWindow: 200_000 });
+    const [m, ...more] = told();
+    assert.equal(more.length, 0, 'one, not one per turn or per shift');
+    assert.equal(m!.to_identity, 'adi');
+    for (const part of [set, '2.1.303', '200,000', '300,000', 'ran-1']) assert.ok(m!.body.includes(part), part);
+    assert.match(m!.body, /השם כבר עם `\[1m\]`/, 'not advised to add what is there');
+
+    // The same millisecond: the clock does not move between them.
+    await turn('ran', { model: set, contextWindow: 200_000 }, '2.1.357');
+    assert.equal(told().length, 2, 'another CLI version is another answer');
+    e.hq.cfg.engine.model = 'claude-new-1';
+    await turn('ran', { model: 'claude-new-1', contextWindow: 200_000 });
+    assert.match(told()[2]!.body, /להוסיף `\[1m\]` לשם/);
   } finally { await e.cleanup(); }
 });

@@ -15,8 +15,11 @@
 // before it is asked, so a series arrives as one. More than STORM new signatures in a WINDOW_MS is one thing, not
 // twenty: one message to the monitoring lead, nothing asked. The automation is `error-catcher` in org.yaml; off, the
 // counting goes on and nothing is asked.
+// Apart from the signatures, a model whose window the CLI takes for smaller than AUTO_COMPACT_WINDOW (task 3691): on
+// 22/12/2026 the shifts moved to a model the CLI did not know, it assumed 200k, and every long conversation compacted early
+// for a day until one turn failed. One message to the automation's owner per model and CLI version, not a shift.
 import { createHash } from 'node:crypto';
-import { OWNER, type HqEvent, type TellRequest } from '@company/shared';
+import { AUTO_COMPACT_WINDOW, OWNER, type EngineEvent, type HqEvent, type TellRequest } from '@company/shared';
 import type { Hq } from './hq.ts';
 import { readCharter } from './workspace.ts';
 import { hhmm } from './timezone.ts';
@@ -167,6 +170,7 @@ export interface Round { at: number; count: number; end: string; by: string | nu
 const CURSOR = 'error_watch.seq';
 const REGROUPED = 'error_watch.regrouped';
 const STORM_AT = 'error_watch.storm_at';
+const SMALL_WINDOW = (model: string, version: string) => `error_watch.small_window.${model}|${version}`;
 
 export class ErrorWatch {
   private hq: Hq;
@@ -177,6 +181,7 @@ export class ErrorWatch {
     // His answer acts at once, not on the next sweep.
     hq.store.onEvent((e) => {
       // After the write that told it (closing a card resolves the item before it cancels the ask).
+      if (e.type === 'engine.result') queueMicrotask(() => hq.store.bg(this.window(e), 'error-watch.window'));
       if ((e.type === 'ask.answered' || e.type === 'inbox.resolved') && this.ours(e)) queueMicrotask(() => hq.store.bg(this.answers(), 'error-watch.answers'));
     });
   }
@@ -199,6 +204,33 @@ export class ErrorWatch {
   enabled(): boolean {
     const o = this.owner();
     return !!o && this.hq.store.toggle(`${o}/${AUTOMATION}`);
+  }
+
+  /** A turn ended: the window the CLI has for the shift's model, against the one hq sets. */
+  async window(e: HqEvent): Promise<void> {
+    const { shift, ev } = e.data as { shift: string; ev: EngineEvent & { kind: 'result' } };
+    // Without a model the window may be another's (a host from before task 3691). Codex has windows of its own.
+    if (!e.identity || !ev.model?.startsWith('claude-') || ev.contextWindow == null || ev.contextWindow >= AUTO_COMPACT_WINDOW) return;
+    // Still on the model from before a switch: it goes at its next start. (An alias in the config is not comparable.)
+    const set = this.hq.shifts.engineFor(e.identity).model;
+    if (set?.startsWith('claude-') && set !== ev.model) return;
+    const to = this.owner();
+    if (!to || !this.enabled()) return;
+    const init = this.db.prepare(`SELECT json_extract(data, '$.ev.version') v FROM events WHERE identity = ? AND type = 'engine.init' ORDER BY seq DESC LIMIT 1`)
+      .get(e.identity) as { v: string | null } | undefined;
+    const version = init?.v ?? '?';
+    const key = SMALL_WINDOW(ev.model, version);
+    if (this.hq.store.getMeta(key)) return;
+    const n = (x: number) => x.toLocaleString('en-US');
+    const fix = ev.model.endsWith('[1m]') ? 'השם כבר עם `[1m]`, אז לבדוק אם החשבון מקבל חלון כזה, או'
+      : 'להוסיף `[1m]` לשם ב-`engine.model` (`hq.config.json`), או';
+    this.hq.mailbox.tell({ msg_id: `error-small-window-${ev.model}-${version}`.replace(/[^\w.-]/g, '-'), from: 'hq', to, kind: 'system', priority: 'next',
+      body: `חלון קטן מהצפוי: ה-CLI ‏${version} מריץ את \`${ev.model}\` עם חלון של ${n(ev.contextWindow)} טוקנים, מתחת ל-${n(AUTO_COMPACT_WINDOW)} שהגדרנו (\`AUTO_COMPACT_WINDOW\`). `
+        + `שיחות ארוכות נדחסות מוקדם מדי, ותור ארוך יכול להיעצר עם "Autocompact is thrashing". `
+        + `כנראה ה-CLI לא מכיר את המודל: ${fix} לשדרג את ה-CLI. `
+        + `נמצא במשמרת \`${shift}\`. זו ההודעה היחידה על המודל והגרסה האלה.` });
+    this.hq.store.setMeta(key, String(this.now));
+    this.hq.store.emit('error.small_window', e.identity, { shift, model: ev.model, version, window: ev.contextWindow, to });
   }
 
   get(sig: string): SigRow | undefined {
