@@ -457,6 +457,52 @@ test('Dart analyzer cache: entry ו-temp שלא קראו מהם 7 ימים נמ�
   assert.match((await clean({ ...base, dartDir: join(home, 'none') })).steps.find((s) => s.name === 'Dart analyzer cache').note, /^אין /);
 });
 
+test('Flutter build: תיקיות ביניים שלא השתנו 3 ימים נמחקות, גם ב-worktree; outputs, חדש, מוחזק, לא ב-gitignore וסימלינק נשארים (משימה 3730)', { skip: !existsSync('/proc/self/fd') }, async () => {
+  const home = mkdtemp(join(tmpdir(), 'dch-'));
+  const repo = (path, ignore = 'build/\n.dart_tool/\n') => {
+    mkdirSync(path, { recursive: true });
+    execFileSync('git', ['init', '-q', path]);
+    writeFileSync(join(path, '.gitignore'), ignore);
+  };
+  const put = (pkg, rel) => {
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(join(pkg, 'pubspec.yaml'), 'name: x');
+    mkdirSync(join(pkg, rel), { recursive: true });
+    writeFileSync(join(pkg, rel, 'f'), 'x'.repeat(8192));
+    return join(pkg, rel);
+  };
+  const app = join(home, 'projects', 'a'); repo(app);
+  const gone = [
+    put(join(app, 'packages', 'app'), 'build/app/intermediates'),
+    put(join(app, '.worktrees', 'company-t7', 'packages', 'app'), '.dart_tool/flutter_build'),
+  ];
+  const direct = join(home, 'direct'); repo(direct);
+  gone.push(put(join(direct, 'app'), 'build/test_cache'));
+  const outputs = put(join(app, 'packages', 'app'), 'build/app/outputs');
+  const web = put(join(app, 'packages', 'app'), 'build/web');
+  const tracked = join(home, 'projects', 'tracked'); repo(tracked, '');
+  const notIgnored = put(tracked, 'build/test_cache');
+  const held = put(join(app, 'held'), 'build/test_cache');
+  const target = join(home, 'elsewhere'); mkdirSync(target); writeFileSync(join(target, 'f'), 'x');
+  const linkPkg = join(app, 'link'); put(linkPkg, 'build/web'); symlinkSync(target, join(linkPkg, 'build', 'test_cache'));
+  const notRepo = put(join(home, 'loose'), 'build/test_cache'); // directly in the home and not a git checkout: not looked at
+  const fd = openSync(join(held, 'f'), 'r');
+  const base = { tmp: mkdtemp(join(tmpdir(), 'dc-')), home, stateDir: join(home, 's'), closedTasks: [], tmpOnly: true, flutter: true };
+  const step = async (o) => (await clean({ ...base, ...o })).steps.find((s) => s.name === 'Flutter build');
+  try {
+    assert.match((await step({})).note, /^0 תיקיות/, 'השתנו עכשיו');
+    const later = Date.now() + 4 * 86400_000; // ctime cannot be set back, so the clock goes forward
+    assert.match((await step({ now: later, proc: null })).note, /מדלג/);
+    assert.match((await step({ now: later, uid: process.getuid() + 1 })).note, /^0 תיקיות/, 'לא שלנו');
+    assert.match((await step({ now: later, dryRun: true })).note, /^3 תיקיות .*היו משחררות/);
+    for (const p of gone) assert.equal(existsSync(p), true, p);
+    const r = await step({ now: later });
+    for (const p of gone) assert.equal(existsSync(p), false, p);
+    for (const p of [outputs, web, notIgnored, held, join(target, 'f'), join(linkPkg, 'build', 'test_cache'), notRepo]) assert.equal(existsSync(p), true, p);
+    assert.ok(r.freed >= 3 * 8192, `${r.freed}`);
+  } finally { closeSync(fd); }
+});
+
 test('taskIn: rv<N> הוא משימה; מספר אחרי כל משימה שנסגרה (PR) אינו משימה והולך לפי גיל (משימה 2921)', () => {
   const closed = new Set([2890, 2897]);
   assert.equal(taskIn('rv2897', closed), 2897);

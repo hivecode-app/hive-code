@@ -8,6 +8,7 @@
 //
 // It prunes docker build cache (6h) and unused images (24h), cuts to 0 a running container's log over 1GB, verifies the npm cache, trims the user journal to 300MB,
 // removes entries of the user's Go build cache unused for 24 hours and of the Dart analyzer's cache unused for 7 days,
+// removes the intermediate files of Flutter builds nobody wrote to for 3 days,
 // and removes /tmp entries of tasks (a task id in the name, directories and files, never a symlink) that closed more than 24 hours ago (2 from 80%), plus audit-*
 // directories nobody touched for 24 hours. It never touches docker volumes, and never a /tmp of a task that is open.
 //
@@ -77,6 +78,13 @@
 // t3206 4.5GB, t3195 2.3GB), waiting out the hours after close. Now hq removes a task's own /tmp/t<N> as it closes its
 // worktree (cleanTaskTmp, scheduler.ts closeTaskTmp, on a node through scripts/task-tmp-clean.mjs). This script stays the
 // net: what was held at close, and the other names a task leaves in /tmp.
+//
+// Task 3730: on 23/12 hq-host sat at 86-88% and a run freed 0.7GB. 4.7GB of it was the intermediate files of one Flutter
+// build in Lumo's main checkout, from 07/10, and 2.2GB more lay in the worktree of a resting task. Lumo's own hourly
+// cleaner covers only Lumo's worktrees, and hq removes a worktree only when its task closes. So in every Flutter package
+// under ~/projects and the git checkouts directly in the home (their worktrees too), the directories of FLUTTER_BUILD go
+// when nothing in them changed for 3 days, git ignores them and no process we can see holds them; the next build writes
+// them again. build/app/outputs (the APK, the AAB and the mapping.txt of a release) and anything else in build/ stay.
 import { execFile } from 'node:child_process';
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, statfsSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -97,6 +105,9 @@ export const TMP_AGE_PRESSED_MS = 2 * 3600_000;
 export const DOCKER_LOG_MAX = 1024 ** 3;
 export const GOCACHE_AGE_MS = 24 * 3600_000;
 export const DART_CACHE_AGE_MS = 7 * 24 * 3600_000;
+export const FLUTTER_AGE_MS = 3 * 24 * 3600_000;
+/** What a Flutter build writes on the way, inside a package: never what comes out of it (build/app/outputs, build/web). */
+export const FLUTTER_BUILD = ['build/app/intermediates', 'build/app/generated', 'build/test_cache', '.dart_tool/flutter_build', '.dart_tool/hooks_runner'];
 /** Another user's entry directly in /tmp goes after this long with nothing in it changed (task 2921). */
 export const OTHERS_AGE_MS = 3 * 24 * 3600_000;
 /** A number this far past the newest closed task is no task of hq's: a PR number (rv5477). */
@@ -482,6 +493,53 @@ function trimDartCache(dir, since, uid, dry) {
   return { name, freed: dry ? 0 : freed, note: `${count} קבצים ב-${dir} שלא קראו מהם 7 ימים${dry ? ` (היו משחררים ${human(freed)})` : ''}${failed ? `, ${failed} לא נמחקו (${firstErr})` : ''}` };
 }
 
+const FLUTTER_PRUNE = new Set(['node_modules', '.git', 'build', '.dart_tool', '.venv', 'venv']);
+/** From ~/projects: <repo>/.worktrees/<task>/packages/app is 5 down; a few more for a package deeper in a monorepo. */
+const FLUTTER_DEPTH = 8;
+
+/** The directories with a pubspec.yaml under ~/projects and the git checkouts directly in `home`; no symlink is followed. */
+function flutterPackages(home) {
+  const out = [];
+  const walk = (dir, depth) => {
+    let list;
+    try { list = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    if (list.some((d) => d.name === 'pubspec.yaml' && d.isFile())) out.push(dir);
+    if (depth >= FLUTTER_DEPTH) return;
+    for (const d of list) if (d.isDirectory() && !FLUTTER_PRUNE.has(d.name)) walk(join(dir, d.name), depth + 1);
+  };
+  walk(join(home, 'projects'), 0);
+  let names = [];
+  try { names = readdirSync(home, { withFileTypes: true }); } catch { /* no home: nothing found */ }
+  for (const d of names) if (d.isDirectory() && d.name !== 'projects' && existsSync(join(home, d.name, '.git'))) walk(join(home, d.name), 1);
+  return out;
+}
+
+/** Removes the intermediate files of Flutter builds nobody wrote to since `since` (task 3730). */
+async function trimFlutterBuilds(home, since, uid, dry, proc) {
+  const name = 'Flutter build';
+  const held = proc === null ? null : heldUnder(home, proc);
+  if (!held) return { name, freed: 0, note: 'אין /proc של המכונה, לא ידוע מי מחזיק קבצים, מדלג' };
+  let freed = 0;
+  const removed = [];
+  const failed = [];
+  for (const pkg of flutterPackages(home)) {
+    for (const rel of FLUTTER_BUILD) {
+      const p = join(pkg, rel);
+      let st;
+      try { st = lstatSync(p); } catch { continue; }
+      if (!st.isDirectory() || st.uid !== uid || [...held].some((h) => h === p || h.startsWith(`${p}/`))) continue;
+      const size = quietSize(p, since, st.dev);
+      if (size === null || !(await run('git', ['-C', pkg, 'check-ignore', '-q', rel], 30_000)).ok) continue;
+      const label = p.slice(home.length + 1);
+      if (!dry) { try { rmSync(p, { recursive: true, force: true }); } catch (e) { failed.push(`${label} (${e.code ?? e})`); continue; } }
+      freed += size;
+      removed.push([size, label]);
+    }
+  }
+  removed.sort((a, b) => b[0] - a[0]);
+  return { name, freed: dry ? 0 : freed, note: `${removed.length} תיקיות ביניים שלא השתנו 3 ימים${dry ? ` (היו משחררות ${human(freed)})` : ''}${removed.length ? `: ${removed.slice(0, 4).map(([b, l]) => `${l} ${human(b)}`).join(', ')}` : ''}${failed.length ? ` · לא נמחקו: ${failed.slice(0, 4).join(', ')}` : ''}` };
+}
+
 /** uid → user name, from /etc/passwd; empty when it cannot be read. */
 function userNames() {
   const out = new Map();
@@ -580,6 +638,7 @@ export async function clean(opts = {}) {
     steps.push(g.dir ? trimGoCache(g.dir, now - GOCACHE_AGE_MS, uid, dry) : { name: 'Go build cache', freed: 0, note: g.why });
   }
   if (system || opts.dartDir) steps.push(trimDartCache(opts.dartDir ?? join(home, '.dartServer', '.analysis-driver'), now - DART_CACHE_AGE_MS, uid, dry));
+  if (system || opts.flutter) steps.push(await trimFlutterBuilds(home, now - FLUTTER_AGE_MS, uid, dry, opts.proc === null ? null : opts.proc ?? '/proc'));
   const rootUid = opts.rootUid ?? 0; // tests stand in for root with a uid of their own
   const proc = opts.proc ?? '/proc';
   const closed = opts.closedTasks ? new Set(opts.closedTasks) : await closedFromDb(stateDir, now, taskAge);
