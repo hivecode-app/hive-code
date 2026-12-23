@@ -11,7 +11,7 @@ import sharp from 'sharp';
 import { UPLOAD_PART_BYTES, Uploads } from '../src/uploads.ts';
 import { ensureRuntimeIdentity } from '../src/org.ts';
 import { workerPath } from '../src/file-access.ts';
-import { makeEnv, until } from './helpers.ts';
+import { makeEnv, pairDevice, until } from './helpers.ts';
 
 const ffmpeg = process.env.MEDIA_FFMPEG ?? 'ffmpeg';
 async function digest(path: string) { const hash = createHash('sha256'); for await (const b of createReadStream(path)) hash.update(b); return hash.digest('hex'); }
@@ -19,7 +19,7 @@ function fixtures(dir: string, large = false) { execFileSync('python3', [new URL
 
 async function apiEnv() {
   const env = await makeEnv({ noStart: true }); await env.hq.start({ listen: true, timers: false });
-  const auth = { authorization: `Bearer ${readFileSync(join(env.cfg.stateDir,'api-token'),'utf8').trim()}` };
+  const auth = { authorization: `Bearer ${pairDevice(env.hq)}` };
   const call = (path: string, init: RequestInit = {}) => fetch(`http://127.0.0.1:${env.hq.port}${path}`, { ...init, headers: { ...auth, ...init.headers } });
   return { ...env, call };
 }

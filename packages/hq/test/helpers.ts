@@ -400,3 +400,6 @@ export function memForSlots(hq: { store: { db: { prepare(sql: string): { get(): 
     return { totalMb: 23_000, availableMb: 4096 + n * 1300 + 100 - 1300 * running };
   };
 }
+
+/** A paired device's token: the owner, where the api-token is only a worker or a script. */
+export const pairDevice = (hq: Hq): string => hq.auth.pair(hq.auth.createPairCode({ kind: 'admin' }).code, 'test phone', 'test').token;
