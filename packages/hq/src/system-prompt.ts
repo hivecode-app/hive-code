@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { LANGUAGE_NAME, loadNames, OWNER } from '@company/shared';
 import type { CompanyNames } from '@company/shared';
 import type { IdentityRow } from './org.ts';
+import { domainSection } from './domains.ts';
 import { readCharter } from './workspace.ts';
 
 const read = (p: string): string | null => (existsSync(p) ? readFileSync(p, 'utf8').trim() : null);
@@ -146,8 +147,11 @@ function helperWorker(i: IdentityRow, n: CompanyNames): string {
 /** The team whose runtime helpers get the errand prompt instead of the code-task rules. */
 export const HELPER_TEAM = 'personal';
 
-/** Compose L0 (identity) + L1 (company.md, directives.md, project charter). `opener` = the identity `i` reports to. */
-export function buildSystemPrompt(companyDir: string, i: IdentityRow, managerId: string, opener?: IdentityRow): string {
+export interface TaskDomain { project: string; domain: string; page: string }
+
+/** Compose L0 (identity) + L1 (company.md, directives.md, project charter). `opener` = the identity `i` reports to.
+ *  `domain`: the page of its task's domain, last, so what the project's workers share stays one cached prefix. */
+export function buildSystemPrompt(companyDir: string, i: IdentityRow, managerId: string, opener?: IdentityRow, domain?: TaskDomain | null): string {
   const parts: string[] = [];
   const names = loadNames(companyDir, managerId);
   const dossier = read(join(companyDir, 'identities', `${i.id}.md`));
@@ -167,6 +171,7 @@ export function buildSystemPrompt(companyDir: string, i: IdentityRow, managerId:
     const charter = read(join(companyDir, 'projects', `${i.project}.md`));
     if (charter) parts.push(charter);
   }
+  if (domain) parts.push(domainSection(domain.project, domain.domain, domain.page));
   return parts.join('\n\n---\n\n') + '\n';
 }
 

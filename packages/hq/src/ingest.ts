@@ -19,6 +19,7 @@ import {
 } from '@company/shared';
 import type { Hq } from './hq.ts';
 import { noWorkers, readCharter } from './workspace.ts';
+import { DOMAIN_LABEL, domainFile, domainFileProject, domainsOf, isDomain } from './domains.ts';
 import { getIdentity, isStandingWorker } from './org.ts';
 import { prNumber } from './awaiting.ts';
 import { HandoffError } from './tab/handoffs.ts';
@@ -145,6 +146,12 @@ export class Ingest {
       .get(identity) as { project: string | null; worktree: string | null } | undefined;
     const project = t?.project ?? getIdentity(this.hq.store, identity)?.project;
     return project ? this.hq.awaiting.repoOf(project, t?.worktree ?? null) : null;
+  }
+
+  /** The company manager, someone of the project, or a worker with an open task in it. */
+  private worksIn(identity: string, project: string): boolean {
+    return identity === this.hq.cfg.managerId || getIdentity(this.hq.store, identity)?.project === project
+      || !!this.hq.store.db.prepare(`SELECT 1 FROM tasks WHERE identity = ? AND project = ? AND started_at IS NOT NULL AND state != 'done'`).get(identity, project);
   }
 
   private apply(e: WalEntry, a: Record<string, unknown>): OpAck {
@@ -289,6 +296,17 @@ export class Ingest {
           throw new IngestError(400, `open_team: project ${project} is dormant or its charter is invalid; it gets workers only after it moves to the company`,
             `הפרויקט \`${project}\` רדום או שהאמנה שלו לא תקינה. הוא מקבל עובדים רק אחרי שהוא עובר לחברה (\`status: active\` באמנה)`);
         }
+        const domain = s(a.domain)?.trim() || undefined;
+        if (domain) {
+          const files = this.hq.memoryFiles;
+          const have = project != null ? domainsOf(files.repoDir, project) : [];
+          const known = project != null && isDomain(domain)
+            && (have.includes(domain) || files.pending().some((o) => o.file === domainFile(project, domain)));
+          if (!known) {
+            throw new IngestError(400, `open_team: no page for domain "${domain}" in project ${project ?? '(none)'}. `
+              + `Pages there: ${have.join(', ') || 'none'}. Open the task without domain, or first write the page with remember (file: memory/projects/<project>/domains/<domain>.md)`);
+          }
+        }
         // engine: "codex" (task 836): this task's worker runs on Codex, only when the opener asks and the project's charter
         // allows it (`codex.tasks: on-request`). Claude stays the default; nothing moves to Codex by itself, and a Codex task
         // that can't run is refused here with the reason, never sent to Claude instead.
@@ -330,6 +348,7 @@ export class Ingest {
             // What a node lacks (nodes.ts NEED_LABELS): only a node that has it, or here. Default: wherever there is room.
             // `remote` (before 22/10) is ignored, and `local: true` (before 08/11) is read as main-server.
             ...needs,
+            ...(domain ? [`${DOMAIN_LABEL}${domain}`] : []),
             ...(engine === 'codex' ? [CODEX_LABEL, ...(codexModel ? [`${CODEX_MODEL_LABEL}${codexModel}`] : [])] : [])],
           identity: worker?.id, for_owner: a.for_owner === true,
           // A proposal waits for him: it starts only when he presses "התחלה" in the tasks tab (POST /api/tasks/:id/start).
@@ -436,6 +455,11 @@ export class Ingest {
             `בטקסט יש משהו שנראה כמו סוד (${secret}). סודות לא נכנסים לקבצי זיכרון: כותבים איפה הסוד שמור, לא את הסוד עצמו`);
         }
         a.file = file;
+        // A domain page goes into other workers' prompts before review, so only those who work in its project write to it.
+        const pageOf = domainFileProject(file);
+        if (pageOf && !this.worksIn(e.identity, pageOf)) {
+          throw new IngestError(403, `remember: ${file} is a domain page of project ${pageOf}, and ${e.identity} does not work there. Send it with tell to that project's lead`);
+        }
         const registry = this.hq.memoryFiles.registry;
         if (registry.isRegistry(file)) {
           const why = registry.refuse(e.identity, file);

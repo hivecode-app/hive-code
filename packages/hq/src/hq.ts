@@ -216,6 +216,7 @@ export class Hq {
     this.leftovers = new LeftoversGc(this);
     this.resources = new Resources(this);
     this.shifts.primeRecall = (identity, query) => this.ingest.primeRecall(identity, query);
+    this.shifts.domainPage = (project, domain) => this.memoryFiles.domainPage(project, domain);
     this.inbox.setNotifier((item) => this.store.bg(this.pusher.notify(item), 'push.notify'));
     // task 986: a fault of the system (an incident, a failed delivery or shift) is the manager's, the moment it comes in.
     // He hears from the manager only what is blocked on him. A fault the error-catcher caught goes there as an ask (mailbox.ask).
