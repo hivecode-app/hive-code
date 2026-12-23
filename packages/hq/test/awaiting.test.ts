@@ -1,8 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { makeEnv } from './helpers.ts';
+import { makeEnv, pairDevice } from './helpers.ts';
 import { prNumber } from '../src/awaiting.ts';
 
 test('prNumber: number, #n and a PR url are the same; anything else is none', () => {
@@ -17,7 +15,7 @@ test('API #108: the board shows what waits; a deploy clears "deploy" by task id 
   const env = await makeEnv({ noStart: true });
   try {
     await env.hq.start({ listen: true, timers: false });
-    const token = readFileSync(join(env.cfg.stateDir, 'api-token'), 'utf8').trim();
+    const token = pairDevice(env.hq);
     const call = async (method: string, path: string, body?: unknown) => {
       const res = await fetch(`http://127.0.0.1:${env.hq.port}${path}`, {
         method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined,
@@ -77,7 +75,7 @@ test('#219: check and verify wait in "מחכה לך" at once, with "בוצע" an
   const env = await makeEnv({ noStart: true });
   try {
     await env.hq.start({ listen: true, timers: false });
-    const token = readFileSync(join(env.cfg.stateDir, 'api-token'), 'utf8').trim();
+    const token = pairDevice(env.hq);
     const call = async (method: string, path: string, body?: unknown) => {
       const res = await fetch(`http://127.0.0.1:${env.hq.port}${path}`, {
         method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined,
@@ -241,7 +239,7 @@ test('#297: "לא רלוונטי" takes the card off without "נכשל"; the ope
   const env = await makeEnv({ noStart: true });
   try {
     await env.hq.start({ listen: true, timers: false });
-    const token = readFileSync(join(env.cfg.stateDir, 'api-token'), 'utf8').trim();
+    const token = pairDevice(env.hq);
     const call = async (method: string, path: string) => {
       const res = await fetch(`http://127.0.0.1:${env.hq.port}${path}`, { method, headers: { authorization: `Bearer ${token}` } });
       return { status: res.status, json: (await res.json()) as Record<string, any> };

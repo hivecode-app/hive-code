@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import WebSocket from 'ws';
-import { ORG_YAML, makeEnv, until } from './helpers.ts';
+import { ORG_YAML, makeEnv, until, pairDevice } from './helpers.ts';
 import { wsPing } from '../src/api.ts';
 
 async function apiEnv() {
@@ -11,9 +11,9 @@ async function apiEnv() {
   await env.hq.start({ listen: true, timers: false });
   const token = readFileSync(join(env.cfg.stateDir, 'api-token'), 'utf8').trim();
   const base = `http://127.0.0.1:${env.hq.port}`;
-  const call = async (method: string, path: string, body?: unknown, auth = true) => {
+  const call = async (method: string, path: string, body?: unknown, auth: boolean | string = true) => {
     const res = await fetch(base + path, {
-      method, headers: { ...(auth ? { authorization: `Bearer ${token}` } : {}), ...(body ? { 'content-type': 'application/json' } : {}) },
+      method, headers: { ...(auth ? { authorization: `Bearer ${auth === true ? token : auth}` } : {}), ...(body ? { 'content-type': 'application/json' } : {}) },
       body: body ? JSON.stringify(body) : undefined,
     });
     return { status: res.status, json: (await res.json()) as Record<string, any> };
@@ -44,18 +44,19 @@ test('API: org/board with derived status, tell, asks/answer, toggles, tasks, inb
   const env = await apiEnv();
   try {
     const { call, hq } = env;
+    const device = pairDevice(hq);
     const org = await call('GET', '/api/org');
     assert.equal(org.status, 200);
     const ids = org.json.identities.map((i: { id: string }) => i.id);
     assert.deepEqual(ids.sort(), ['ac-ceo', 'amit', 'eli', 'rotem', 'yoav']);
     assert.equal(org.json.identities.find((i: { id: string }) => i.id === 'eli').status, 'resting');
 
-    const t = await call('POST', '/api/messages/tell', { msg_id: 'api-1', to: 'eli', body: 'שלום' });
+    const t = await call('POST', '/api/messages/tell', { msg_id: 'api-1', to: 'eli', body: 'שלום' }, device);
     assert.equal(t.status, 200);
     await until(() => hq.mailbox.get('api-1')!.state === 'delivered');
-    assert.equal((await call('POST', '/api/messages/tell', { msg_id: 'api-1', to: 'eli', body: 'שלום' })).json.message.state, 'delivered', 'idempotent');
-    assert.equal((await call('POST', '/api/messages/tell', { to: 'eli' })).status, 400);
-    assert.equal((await call('POST', '/api/messages/tell', { to: 'eli', body: 'x', urgency: 'nope' })).status, 400);
+    assert.equal((await call('POST', '/api/messages/tell', { msg_id: 'api-1', to: 'eli', body: 'שלום' }, device)).json.message.state, 'delivered', 'idempotent');
+    assert.equal((await call('POST', '/api/messages/tell', { to: 'eli' }, device)).status, 400);
+    assert.equal((await call('POST', '/api/messages/tell', { to: 'eli', body: 'x', urgency: 'nope' }, device)).status, 400);
     const msgs = await call('GET', '/api/messages?identity=eli');
     assert.equal(msgs.json.messages[0].id, 'api-1');
 
@@ -65,21 +66,21 @@ test('API: org/board with derived status, tell, asks/answer, toggles, tasks, inb
     assert.equal(board.json.identities.find((i: { id: string }) => i.id === 'eli').status, 'waiting_for_you');
     assert.equal(board.json.identities.find((i: { id: string }) => i.id === 'eli').status_symbol, 'front_hand');
     assert.equal(board.json.manager, 'yoav', 'the app pins the manager from hq (org.yaml `manager`), not a name in its code');
-    const ans = await call('POST', '/api/asks/ask-api/answer', { answer: 'כן' });
+    const ans = await call('POST', '/api/asks/ask-api/answer', { answer: 'כן' }, device);
     assert.equal(ans.json.ask.state, 'answered');
-    assert.equal((await call('POST', '/api/asks/nope/answer', { answer: 'x' })).status, 404);
+    assert.equal((await call('POST', '/api/asks/nope/answer', { answer: 'x' }, device)).status, 404);
 
     // Words typed on an open GO in the conversation: the item closes with them, the worker gets them.
     const go = await call('POST', '/api/inbox', { kind: 'go', from: 'eli', title: 'GO: פריסה', headline: 'עדכון לאפליקציה', body: 'פריסה' });
     assert.equal(go.json.item.headline, 'עדכון לאפליקציה');
-    const wrote = await call('POST', `/api/inbox/${go.json.item.id}/answer`, { answer: 'לא, בלי הבוטים' });
+    const wrote = await call('POST', `/api/inbox/${go.json.item.id}/answer`, { answer: 'לא, בלי הבוטים' }, device);
     assert.equal(wrote.status, 200);
     assert.equal(wrote.json.item.state, 'resolved');
     assert.equal(wrote.json.message.to_identity, 'eli');
     assert.match(wrote.json.message.body, /לא, בלי הבוטים/);
-    assert.equal((await call('POST', `/api/inbox/${go.json.item.id}/answer`, { answer: 'שוב' })).status, 409, 'already handled');
-    assert.equal((await call('POST', '/api/inbox/99999/answer', { answer: 'x' })).status, 404);
-    assert.equal((await call('POST', `/api/inbox/${go.json.item.id}/answer`, {})).status, 400);
+    assert.equal((await call('POST', `/api/inbox/${go.json.item.id}/answer`, { answer: 'שוב' }, device)).status, 409, 'already handled');
+    assert.equal((await call('POST', '/api/inbox/99999/answer', { answer: 'x' }, device)).status, 404);
+    assert.equal((await call('POST', `/api/inbox/${go.json.item.id}/answer`, {}, device)).status, 400);
 
     const login = await call('POST', '/api/inbox', { kind: 'login', from: 'eli', title: 'כניסה ל-Cloudflare', ref: 'tab-1', msg_id: 'tab-1' });
     const again = await call('POST', '/api/inbox', { kind: 'login', from: 'eli', title: 'כניסה ל-Cloudflare', ref: 'tab-1', msg_id: 'tab-1' });
@@ -344,5 +345,29 @@ test('API: a busy conversation\'s history ends at now (tail=1): its latest text 
     assert.deepEqual(texts(head), ['t0', 't1', 't2', 't3', 't4'], 'without tail: paging forward, as the WS replay does');
     const tail = await env.call('GET', '/api/events?identity=busy&after=0&limit=5&tail=1');
     assert.deepEqual(texts(tail), ['t25', 't26', 't27', 't28', 't29'], 'the newest, oldest first');
+  } finally { await env.cleanup(); }
+});
+
+test('API: the api-token cannot answer or speak as the owner; a paired device can', async () => {
+  const env = await apiEnv();
+  try {
+    const { call, hq } = env;
+    const device = pairDevice(hq);
+    const go = (await call('POST', '/api/inbox', { kind: 'go', from: 'eli', title: 'GO: deploy', body: 'deploy' })).json.item;
+    hq.mailbox.ask({ msg_id: 'ask-owner-only', from: 'eli', question: 'Deploy?', blocking: true });
+
+    assert.equal((await call('POST', `/api/inbox/${go.id}/answer`, { answer: 'GO' })).status, 403);
+    assert.equal(hq.inbox.get(go.id)!.state, 'open', 'a worker cannot approve its own GO');
+    assert.equal((await call('POST', '/api/asks/ask-owner-only/answer', { answer: 'GO' })).status, 403);
+    assert.equal((await call('POST', '/api/asks/ask-owner-only/answer', { answer: 'GO', by: 'owner' })).status, 403);
+    assert.equal((await call('POST', '/api/asks/ask-owner-only/answer', { answer: 'GO', by: 'manager' })).status, 403, 'nor as the manager: that role is only a word in the body');
+    for (const from of [undefined, 'owner']) {
+      assert.equal((await call('POST', '/api/messages/tell', { from, to: 'eli', body: 'GO', ref: 'ask-owner-only' })).status, 403);
+    }
+    assert.equal(hq.mailbox.getAsk('ask-owner-only')!.state, 'open');
+
+    assert.equal((await call('POST', '/api/messages/tell', { from: 'amit', to: 'eli', body: 'done' })).status, 200, 'a script still speaks in its own name');
+    assert.equal((await call('POST', `/api/inbox/${go.id}/answer`, { answer: 'GO' }, device)).status, 200);
+    assert.equal((await call('POST', '/api/asks/ask-owner-only/answer', { answer: 'GO' }, device)).status, 200);
   } finally { await env.cleanup(); }
 });

@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { join } from 'node:path';
-import { makeEnv, until } from './helpers.ts';
+import { makeEnv, pairDevice, until } from './helpers.ts';
 import { sniffImage } from '../src/uploads.ts';
 
 // A 1x1 PNG: the smallest real image.
@@ -11,7 +11,7 @@ const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR
 async function apiEnv() {
   const env = await makeEnv({ noStart: true });
   await env.hq.start({ listen: true, timers: false });
-  const token = readFileSync(join(env.cfg.stateDir, 'api-token'), 'utf8').trim();
+  const token = pairDevice(env.hq);
   const base = `http://127.0.0.1:${env.hq.port}`;
   const auth = { authorization: `Bearer ${token}` };
   const upload = async (data: Buffer, headers: Record<string, string> = {}) => {

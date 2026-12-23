@@ -217,8 +217,13 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     try { return hq.mailbox.complete(Number(params[0]), { note: str(b.note, 'note', false), by: closer(caller, b) }); }
     catch (e) { throw new HttpError(404, (e as Error).message); }
   });
+  // The api-token is readable by every worker on this machine, so it never speaks as the owner: a worker could approve its own GO.
+  const ownerOnly = (caller: Caller): void => {
+    if (caller.kind !== 'device') throw new HttpError(403, 'only a paired device can answer or write as the owner');
+  };
   // His own words on an open question or GO, typed in the conversation: the item closes with them.
-  route('POST', '/api/inbox/:id/answer', async ({ params, body }) => {
+  route('POST', '/api/inbox/:id/answer', async ({ params, body, caller }) => {
+    ownerOnly(caller);
     const b = await body();
     if (hq.inbox.get(Number(params[0]))?.kind === 'awaiting') throw new HttpError(409, 'a task card closes with done or failed');
     const answer = str(b.answer, 'answer', !hasFiles(b)) ?? '';
@@ -261,8 +266,9 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     const ids = new Set([m.id, ...rows.map((r) => r.id)]);
     return { identity, target: id, messages: [...ids].map((i) => { const m = hq.mailbox.get(i)!; return { id: m.id, from_identity: m.from_identity, to_identity: m.to_identity, kind: m.kind, body: m.body, state: m.state, priority: m.priority, ref: m.ref, text_ref: m.text_ref, attachments: m.attachments, created_at: m.created_at }; }) };
   });
-  route('POST', '/api/messages/tell', async ({ body }) => {
+  route('POST', '/api/messages/tell', async ({ body, caller }) => {
     const b = await body();
+    if ((str(b.from, 'from', false) ?? OWNER) === OWNER) ownerOnly(caller);
     return { message: hq.mailbox.tell({
       msg_id: str(b.msg_id, 'msg_id', false), from: str(b.from, 'from', false), to: str(b.to, 'to')!, body: str(b.body, 'body', !hasFiles(b)) ?? '',
       urgency: oneOf(b.urgency, URGENCIES, 'urgency'), priority: oneOf(b.priority, PRIORITIES, 'priority'), ref: str(b.ref, 'ref', false),
@@ -312,7 +318,8 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
       urgency: oneOf(b.urgency, URGENCIES, 'urgency'),
     }) };
   });
-  route('POST', '/api/asks/:id/answer', async ({ params, body }) => {
+  route('POST', '/api/asks/:id/answer', async ({ params, body, caller }) => {
+    ownerOnly(caller);
     const b = await body();
     const by = oneOf(b.by, ['owner', 'manager'] as const, 'by') ?? 'owner';
     try {
