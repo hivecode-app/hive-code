@@ -310,7 +310,7 @@ deploy_hq() {
 
   # User units: symlinks to this checkout, so there is one copy and nothing to drift.
   mkdir -p "$UNITS"
-  for u in agent-company-hq.service agent-company-drift.service agent-company-drift.timer agent-company-disk-clean.service agent-company-disk-clean.timer; do
+  for u in agent-company-hq.service agent-company-drift.service agent-company-drift.timer agent-company-disk-clean.service agent-company-disk-clean.timer agent-company-offsite-backup.service agent-company-offsite-backup.timer; do
     [[ "$(readlink "$UNITS/$u" || true)" == "$repo/deploy/$u" ]] || { ln -sfn "$repo/deploy/$u" "$UNITS/$u"; say "יחידה $u מקושרת ל-repo"; }
   done
   # The shifts' slice (task 1547): its ceiling keeps hq alive when the shifts take the machine. Its own name, so a link.
@@ -343,6 +343,12 @@ deploy_hq() {
   systemctl --user enable -q agent-company-hq
   systemctl --user enable -q --now agent-company-drift.timer
   systemctl --user enable -q --now agent-company-disk-clean.timer
+  # To another machine only when the company says where (`offsite` in hq.config.json, scripts/offsite-backup.mjs).
+  if node -e 'process.exit(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).offsite ? 0 : 1)' "$STATE/hq.config.json"; then
+    systemctl --user enable -q --now agent-company-offsite-backup.timer
+  else
+    systemctl --user disable -q --now agent-company-offsite-backup.timer 2>/dev/null || true
+  fi
   # This machine's own steps (not the engine's): <COMPANY_HOME>/company/local/deploy-hq.sh, when the company has one.
   # ENGINE: the checkout being deployed, for what the company's own code runs against it (its probe kinds' tests).
   local hook="$CHOME/company/local/deploy-hq.sh" out

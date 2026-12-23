@@ -69,11 +69,14 @@ if grep -q '/[0-9a-f]\{32\}/hq/\*' /etc/caddy/sites/agent-company.caddy 2>/dev/n
 fi
 
 # ── units, hq.env, leftovers ─────────────────────────────────────────────────
-for u in agent-company-hq.service agent-company-drift.service agent-company-drift.timer agent-company-disk-clean.service agent-company-disk-clean.timer; do
+for u in agent-company-hq.service agent-company-drift.service agent-company-drift.timer agent-company-disk-clean.service agent-company-disk-clean.timer agent-company-offsite-backup.service agent-company-offsite-backup.timer; do
   [[ "$(readlink "$UNITS/$u")" == "$PROD/deploy/$u" ]] || d "היחידה $u לא מקושרת ל-$PROD/deploy/$u" "שירות של החברה בשרת לא מחובר למה שנפרס"
 done
 systemctl --user is-enabled -q agent-company-drift.timer || d "agent-company-drift.timer לא מופעל" "בדיקת הסטייה הלילית כבויה"
 systemctl --user is-enabled -q agent-company-disk-clean.timer || d "agent-company-disk-clean.timer לא מופעל" "הניקוי היומי של הדיסק כבוי"
+if node -e 'process.exit(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).offsite ? 0 : 1)' "$STATE/hq.config.json" 2>/dev/null; then
+  systemctl --user is-enabled -q agent-company-offsite-backup.timer || d "agent-company-offsite-backup.timer לא מופעל" "הגיבוי הלילי לשרת הנוסף כבוי"
+fi
 # The company (COMPANY_HOME, scripts/company-home.mjs): this checkout, or its own checkout after the split.
 chome="$(node scripts/company-home.mjs "$STATE")"
 if [[ "$chome" == "$(pwd -P)" ]]; then

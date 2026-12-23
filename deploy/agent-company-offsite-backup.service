@@ -1,0 +1,14 @@
+# The nightly copy of hq.db's backup and the uploads to another machine (task 3696, docs/RUNBOOK.md "גיבוי בשרת נוסף"). Its own unit, last in line for CPU and disk and with a memory ceiling: a failure or a slow network never touches hq.
+[Unit]
+Description=agent-company offsite backup (hq.db and uploads, over ssh)
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/projects/agent-company
+ExecStart=/usr/bin/node %h/projects/agent-company/scripts/offsite-backup.mjs
+Nice=15
+IOSchedulingClass=idle
+MemoryHigh=512M
+MemoryMax=1G
+OOMScoreAdjust=800
+TimeoutStartSec=4h
