@@ -101,3 +101,31 @@ test('a page that grew too long is cut, and says so', async () => {
     assert.ok(prompt.length < 60_000);
   } finally { await e.cleanup(); }
 });
+
+test('a label from outside (a GitHub issue) cannot point the page at another file', async () => {
+  for (const bad of ['../../../../company/org', 'a/b', '..', 'INDEX', '']) {
+    assert.equal(domainOf(JSON.stringify([`domain:${bad}`])), null, bad);
+  }
+  const e = await env();
+  try {
+    await assert.rejects(e.hq.memoryFiles.domainPage('agent-company', '../lessons'), /domain/);
+    await assert.rejects(e.hq.memoryFiles.domainPage('../projects/agent-company', 'notifications'), /domain/);
+  } finally { await e.cleanup(); }
+});
+
+test('a domain page is written only from its own project, or by the manager: it goes into other workers\' prompts', async () => {
+  const e = await env();
+  try {
+    const file = domainFile('agent-company', 'notifications');
+    const write = (identity: string, id: string) =>
+      e.hq.ingest.op({ ...op('remember', { scope: 'project', kind: 'fact', file, text: `- from ${identity}` }, id), identity });
+    assert.throws(() => write('eli', 'w:1'), (err: any) => err.status === 403 && /agent-company/.test(err.message));
+    write('yoav', 'w:2');
+    const { prompt } = await e.launched(e.open({ domain: 'notifications' }, 'd:1'));
+    const worker = e.launcher.launches.at(-1)!.identity;
+    write(worker, 'w:3');
+    const page = await e.hq.memoryFiles.domainPage('agent-company', 'notifications');
+    assert.ok(page!.includes('- from yoav') && page!.includes(`- from ${worker}`));
+    assert.ok(!page!.includes('- from eli') && !prompt.includes('- from eli'));
+  } finally { await e.cleanup(); }
+});

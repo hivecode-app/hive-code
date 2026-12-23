@@ -9,8 +9,17 @@ export const DOMAIN_PAGE_MAX = 6000;
 const SLUG = /^[a-z0-9][a-z0-9-]{0,40}$/;
 
 export const isDomain = (d: string): boolean => SLUG.test(d);
-const domainsDir = (project: string): string => `memory/projects/${project}/domains`;
-export const domainFile = (project: string, domain: string): string => `${domainsDir(project)}/${domain}.md`;
+const PROJECT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const domainsDir = (project: string): string => {
+  if (!PROJECT.test(project)) throw new Error(`not a project name: ${project} (domain pages)`);
+  return `memory/projects/${project}/domains`;
+};
+export const domainFile = (project: string, domain: string): string => {
+  if (!isDomain(domain)) throw new Error(`not a domain name: ${domain}`);
+  return `${domainsDir(project)}/${domain}.md`;
+};
+/** The project whose domain page (or their index) a memory path is, else null. */
+export const domainFileProject = (file: string): string | null => /^memory\/projects\/([^/]+)\/domains\//.exec(file)?.[1] ?? null;
 
 /** The domains of a project that have a page in the checkout. */
 export function domainsOf(repoDir: string, project: string): string[] {
@@ -19,10 +28,11 @@ export function domainsOf(repoDir: string, project: string): string[] {
   return readdirSync(dir).filter((f) => f.endsWith('.md')).map((f) => f.slice(0, -3)).filter(isDomain).sort();
 }
 
-/** A task's labels (the JSON column) → its domain. */
+/** A task's labels (the JSON column) → its domain. Labels also come from GitHub issues (night.ts), so the name is checked here too. */
 export function domainOf(labels: string | null | undefined): string | null {
   let l: string[]; try { l = JSON.parse(labels || '[]'); } catch { return null; }
-  return l.find((x) => x.startsWith(DOMAIN_LABEL))?.slice(DOMAIN_LABEL.length) || null;
+  const d = l.find((x) => x.startsWith(DOMAIN_LABEL))?.slice(DOMAIN_LABEL.length);
+  return d && isDomain(d) ? d : null;
 }
 
 /** The page as the last part of the worker's prompt. */

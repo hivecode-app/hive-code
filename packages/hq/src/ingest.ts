@@ -19,7 +19,7 @@ import {
 } from '@company/shared';
 import type { Hq } from './hq.ts';
 import { noWorkers, readCharter } from './workspace.ts';
-import { DOMAIN_LABEL, domainFile, domainsOf, isDomain } from './domains.ts';
+import { DOMAIN_LABEL, domainFile, domainFileProject, domainsOf, isDomain } from './domains.ts';
 import { getIdentity, isStandingWorker } from './org.ts';
 import { prNumber } from './awaiting.ts';
 import { HandoffError } from './tab/handoffs.ts';
@@ -146,6 +146,12 @@ export class Ingest {
       .get(identity) as { project: string | null; worktree: string | null } | undefined;
     const project = t?.project ?? getIdentity(this.hq.store, identity)?.project;
     return project ? this.hq.awaiting.repoOf(project, t?.worktree ?? null) : null;
+  }
+
+  /** The company manager, someone of the project, or a worker with an open task in it. */
+  private worksIn(identity: string, project: string): boolean {
+    return identity === this.hq.cfg.managerId || getIdentity(this.hq.store, identity)?.project === project
+      || !!this.hq.store.db.prepare(`SELECT 1 FROM tasks WHERE identity = ? AND project = ? AND started_at IS NOT NULL AND state != 'done'`).get(identity, project);
   }
 
   private apply(e: WalEntry, a: Record<string, unknown>): OpAck {
@@ -449,6 +455,11 @@ export class Ingest {
             `בטקסט יש משהו שנראה כמו סוד (${secret}). סודות לא נכנסים לקבצי זיכרון: כותבים איפה הסוד שמור, לא את הסוד עצמו`);
         }
         a.file = file;
+        // A domain page goes into other workers' prompts before review, so only those who work in its project write to it.
+        const pageOf = domainFileProject(file);
+        if (pageOf && !this.worksIn(e.identity, pageOf)) {
+          throw new IngestError(403, `remember: ${file} is a domain page of project ${pageOf}, and ${e.identity} does not work there. Send it with tell to that project's lead`);
+        }
         const registry = this.hq.memoryFiles.registry;
         if (registry.isRegistry(file)) {
           const why = registry.refuse(e.identity, file);

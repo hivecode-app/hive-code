@@ -22,7 +22,7 @@ A task opened with `domain` (`open_team`) starts with that domain's page in its 
 
 - **Short.** It is there on every turn. Over 6,000 characters it is cut.
 - **Only what the code does not say.** No description of the files, no summary of the README.
-- **The worker updates it** with `remember` and `file`, one line at a time. The next worker sees the line at once. It is written into the file by the `memory-files` automation, in a PR.
+- **The worker updates it** with `remember` and `file`, one line at a time. Only the project's own workers and the manager can write to it, and the next worker sees the line at once. It is written into the file by the `memory-files` automation, in a PR.
 - **The team lead** owns the pages: opens one when a second task in the same area repeats a question, and removes what stopped being true.
 
 ## Rules
