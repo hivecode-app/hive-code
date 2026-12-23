@@ -21,7 +21,7 @@ export interface HeavyHit {
 const SSH_VALUE_FLAGS = new Set('BbcDEeFIiJLlmOoPpQRSWw'.split('').map((c) => `-${c}`));
 
 /** `ssh [flags] host <command…>` → the host and the command it runs there, or null for an interactive ssh. */
-function sshCommand(args: string[]): { host: string; command: string } | null {
+export function sshCommand(args: string[]): { host: string; command: string } | null {
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (a === '--') continue;

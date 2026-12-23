@@ -253,11 +253,13 @@ export class Ingest {
         // The body is shown as is (the chat card, Telegram): the PR goes in links, the risk in his words.
         const links = requestGoLinks(a, this.repoOfWorker(e.identity));
         const risk = s(a.risk) ? `סיכון: ${RISK_HE[String(a.risk)] ?? String(a.risk)}` : '';
+        const past = this.hq.past([headline, what], e.identity, e.id);
         const item = inbox.add({ kind: 'go', from_identity: e.identity, title: headline.slice(0, 200), blocking: true,
           urgency: a.risk === 'high' ? 'urgent' : 'normal', ref: e.id, dedupe_key: `op:${e.id}`, headline,
           links, tasks: taskIds(a.tasks),
-          body: [what, s(a.pr) && !links.some((l) => l.kind === 'pr') ? `שינוי בקוד: ${String(a.pr)}` : '', risk].filter(Boolean).join('\n') });
-        return { ok: true, id: e.id, ref: `inbox-${item.id}` };
+          // The past goes first: the card folds a long text, and this is what he decides by.
+          body: [past ? `${past}\n` : '', what, s(a.pr) && !links.some((l) => l.kind === 'pr') ? `שינוי בקוד: ${String(a.pr)}` : '', risk].filter(Boolean).join('\n') });
+        return { ok: true, id: e.id, ref: `inbox-${item.id}`, ...(past ? { result: { past } } : {}) };
       }
       case 'open_ticket':
         need('repo'); need('title');

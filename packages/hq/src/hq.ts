@@ -2,7 +2,7 @@ import { applyWorkSettings, setupCommand, type SetupCommand } from './onboarding
 // `company hq` composition root: one process (B.1) wiring store, mailboxes, inbox, scheduler,
 // watchdog, probe-runner, push, backups and the API. Timers are plain intervals; every loop is
 // independently guarded so one failing loop never stops the others.
-import { g, loadNames, OWNER, pre } from '@company/shared';
+import { g, loadNames, OWNER, pastText, pre, readServersData } from '@company/shared';
 import { createServer, type Server } from 'node:http';
 import { join } from 'node:path';
 import { followOrg, orgDefaults, type HqConfig, type OrgDefaults } from './config.ts';
@@ -187,6 +187,21 @@ export class Hq {
   private timers: NodeJS.Timeout[] = [];
   private api: ApiServer | null = null;
   private healthServer: Server | null = null;
+
+  /**
+   * «מה קרה כאן בעבר» for an approval request that names a server, component and action of the company's fault list
+   *, or null. Information on the card and to the worker who asks: whatever goes wrong here, the request goes on.
+   */
+  past(texts: string[], identity: string, ref: string): string | null {
+    try {
+      const r = pastText(texts.join('\n'), readServersData(this.cfg.companyHome));
+      if (r) this.store.emit('go.past', identity, { ref, faults: r.faults });
+      return r?.text ?? null;
+    } catch (e) {
+      try { this.store.emit('go.past_failed', identity, { ref, error: (e as Error).message }); } catch { /* the request goes on */ }
+      return null;
+    }
+  }
 
   readonly cfg: HqConfig;
   constructor(cfg: HqConfig, deps: HqDeps = {}) {

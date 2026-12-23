@@ -611,7 +611,7 @@
     },
     {
       "name": "request_go",
-      "description": "Request a go-ahead before acting. He sees it as a message in his chat with you with an \"Approve\" button: the headline first, and the details (what) folded. A clear yes or no in the chat (or the button) closes the request; anything else he types reaches you as an ordinary message and the request stays open. If the decision was already made in the chat and he did not tap the card, close it with withdraw_go. Do not close the task while it is open.",
+      "description": "Request a go-ahead before acting. He sees it as a message in his chat with you with an \"Approve\" button: the headline first, and the details (what) folded. A clear yes or no in the chat (or the button) closes the request; anything else he types reaches you as an ordinary message and the request stays open. If the decision was already made in the chat and he did not tap the card, close it with withdraw_go. Do not close the task while it is open. When the company's fault list has something about the same server, component or action, hq adds it to the request and returns it here in `result.past`: read it, and if it changes what you ask, withdraw_go and ask again.",
       "inputSchema": {
         "type": "object",
         "properties": {

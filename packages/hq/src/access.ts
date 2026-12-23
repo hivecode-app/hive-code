@@ -57,6 +57,8 @@ export interface AccessReply {
   exit_code?: number;
   truncated?: boolean;
   hint?: string;
+  /** what already happened with the same server, component or action; also on his card */
+  past?: string;
 }
 
 export interface JobSpec { id: number; cmd: string; args: string[]; logPath: string; exitPath: string; timeoutSec: number }
@@ -221,15 +223,17 @@ export class Access {
       this.hq.store.emit('access.granted', identity, { request: id, by, ...(by === 'auto:grant' ? { quote: grant!.quote } : {}) });
       return this.start(this.row(id)!, plan, waitS);
     }
+    const past = this.hq.past([resource, plan.shown, why], identity, `acc-${id}`);
     const item = this.hq.inbox.add({
       kind: 'go', from_identity: identity, blocking: true, urgency: prod ? 'urgent' : 'normal', ref: `acc-${id}`, dedupe_key: `access:${id}`,
       title: `להחליט אם לאשר ל${this.hq.mailbox.label(identity)} להריץ ב-${resource}`.slice(0, 200),
       headline: `להחליט אם לאשר ל${this.hq.mailbox.label(identity)} להריץ ב-${resource}`,
-      body: [`הפקודה המדויקת:\n${plan.shown}`, `משאב: ${resource}${prod ? ' (השירות החי)' : ''}`, `סוג: ${CLASS_HE[plan.class]}`, why ? `למה: ${why}` : '',
+      body: [past ? `${past}\n` : '', `הפקודה המדויקת:\n${plan.shown}`, `משאב: ${resource}${prod ? ' (השירות החי)' : ''}`, `סוג: ${CLASS_HE[plan.class]}`, why ? `למה: ${why}` : '',
         prod && plan.class !== 'read' ? 'סיכון: גבוה. כל כתיבה לשירות החי נשאלת מחדש' : '', 'אישור מריץ את הפקודה הזו פעם אחת, ולא יותר.'].filter(Boolean).join('\n'),
     });
     this.setState(id, 'pending', { inbox_id: item.id });
-    return this.advance({ ...row, inbox_id: item.id }, Math.min(waitS, 30), plan);
+    const reply = await this.advance({ ...row, inbox_id: item.id }, Math.min(waitS, 30), plan);
+    return past ? { ...reply, past } : reply;
   }
 
   /** The state of a request after the worker came back for it: wait for the decision, wait for the job, or tell how it ended. The row is read again at every step: another call may have moved it. */

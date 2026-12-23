@@ -177,7 +177,8 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       note: s('Why, one line in the owner\'s language'),
     }, ['ref', 'outcome']),
     tool('request_go', 'Request a go-ahead before acting. ' + He + ' sees it as a message in ' + his + ' chat with you with an "Approve" button: the headline first, and the details (what) folded. '
-      + 'A clear yes or no in the chat (or the button) closes the request; anything else ' + he + ' types reaches you as an ordinary message and the request stays open. If the decision was already made in the chat and ' + he + ' did not tap the card, close it with withdraw_go. Do not close the task while it is open.', {
+      + 'A clear yes or no in the chat (or the button) closes the request; anything else ' + he + ' types reaches you as an ordinary message and the request stays open. If the decision was already made in the chat and ' + he + ' did not tap the card, close it with withdraw_go. Do not close the task while it is open. '
+      + 'When the company\'s fault list has something about the same server, component or action, hq adds it to the request and returns it here in `result.past`: read it, and if it changes what you ask, withdraw_go and ask again.', {
       action: oneOf(['release', 'deploy', 'publish', 'run'], 'What you ask to do; sets the title when there is no headline'),
       headline: s('A short first line that says what is asked of ' + him + ': it starts with "Decide whether…" (in the owner\'s language). It is also the notification title.' + WORDS
         + 'e.g. "Decide whether to release the app update: photos in the chat"'),

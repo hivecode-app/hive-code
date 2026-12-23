@@ -15,7 +15,7 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { parseDocument } from 'yaml';
 import { resolveCompanyHome } from '../packages/shared/src/company-home.ts';
-import { TONES } from '../packages/shared/src/index.ts';
+import { readServersData, serversDirOf, TONES } from '../packages/shared/src/index.ts';
 import { PRESSED_AT } from './disk-clean.mjs';
 
 const engineRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -566,6 +566,15 @@ export function main() {
   else {
     if (!existsSync(join(memoryDir, 'README.md'))) err('memory/README.md is missing');
     walkMemory(memoryDir);
+  }
+
+  // The server and fault lists are information: a broken row is skipped by whoever reads it, so it is
+  // a warning here and never stops the contract from loading.
+  if (existsSync(serversDirOf(root))) {
+    const d = readServersData(root);
+    for (const p of d.problems) warn(`memory/company/servers: ${p}`);
+    const names = new Set(d.servers.map((s) => s.name));
+    for (const f of d.faults) for (const s of f.servers) if (!names.has(s)) warn(`memory/company/servers: faults.yaml: ${f.id}: server "${s}" is not in servers.yaml`);
   }
 
   // Links in every markdown file of the contract and the memory.

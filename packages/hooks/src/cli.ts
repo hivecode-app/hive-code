@@ -3,11 +3,12 @@
 // the prime context. Always exits 0, never touches the network (B.3.3, B.5).
 import { appendFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { companyDirOf, ENV, ownerReviewsOfRepo, shiftCompanyHome, shiftDir, statePaths, WAKE_HOOK_EVENT } from '@company/shared';
+import { companyDirOf, ENV, ownerReviewsOfRepo, readServersData, serversDirOf, shiftCompanyHome, shiftDir, statePaths, WAKE_HOOK_EVENT } from '@company/shared';
 import { writeCompactHandoff } from './compact.ts';
 import { checkToolUse, companySetupPending } from './guard.ts';
 import { checkAuthority } from './authority.ts';
 import { HEAVY_EVENT, heavyReminder } from './heavy.ts';
+import { CARD_EVENT, forgetCards, serverCard } from './server-card.ts';
 import { companyRepo, contractGate } from './contract.ts';
 import { checkMerge, detectMerges, type OwnersFor } from './merge.ts';
 import { appendSpool, mkdirp, UNKNOWN_SHIFT } from './spool.ts';
@@ -114,16 +115,30 @@ async function main(): Promise<void> {
     }
     if (!reason) reason = await mergeGate(payload);
     if (!reason) {
+      const notes: string[] = [];
       // Stage 4 of resource management: a reminder, never a block. The event is how the false-positive rate is measured.
       try {
         const bp = (payload ?? {}) as { tool_name?: unknown; tool_input?: { command?: unknown } };
         const command = bp.tool_input?.command;
         const reminder = bp.tool_name === 'Bash' && typeof command === 'string' ? heavyReminder(command) : null;
         if (reminder) {
+          notes.push(reminder.text);
           appendSpool(stateRoot, shift, { ts: new Date().toISOString(), event: HEAVY_EVENT, pid: process.pid, payload: { class: reminder.hit.class, what: reminder.hit.what, command } });
-          process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: reminder.text } }));
         }
       } catch (e) { logError('heavy-reminder', e); }
+      // what already happened on the server the call names. Any error is silence, the call goes on.
+      if (shift !== UNKNOWN_SHIFT) try {
+        const card = serverCard((payload ?? {}) as object, () => {
+          const home = shiftCompanyHome(undefined, process.env, stateRoot);
+          return home ? { data: readServersData(home), file: `${serversDirOf(home)}/faults.yaml` } : null;
+        }, shiftDir(statePaths('', stateRoot), shift));
+        if (card) {
+          notes.push(card.text);
+          appendSpool(stateRoot, shift, { ts: new Date().toISOString(), event: CARD_EVENT, pid: process.pid,
+            payload: { tool: (payload as { tool_name?: unknown }).tool_name, servers: card.servers, faults: card.faults, notes: card.notes } });
+        }
+      } catch (e) { logError('server-card', e); }
+      if (notes.length) process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: notes.join('\n\n') } }));
       return;
     }
     try { appendSpool(stateRoot, shift, { ts: new Date().toISOString(), event: 'PreToolUse.denied', pid: process.pid, payload }); }
@@ -139,6 +154,7 @@ async function main(): Promise<void> {
   } catch (e) { logError('spool', e); }
 
   if (event === 'PostCompact') {
+    try { forgetCards(shiftDir(statePaths('', stateRoot), shift), (payload as { agent_id?: unknown } | null)?.agent_id); } catch (e) { logError('server-card', e); }
     const cs = (payload as { compact_summary?: unknown } | null)?.compact_summary;
     if (typeof cs === 'string' && cs.trim()) {
       try { writeCompactHandoff(shiftDir(statePaths('', stateRoot), shift), cs); } catch (e) { logError('compact', e); }

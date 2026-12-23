@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { request } from 'node:http';
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { uiTermHits, type WalEntry } from '@company/shared';
 import { makeEnv, until } from './helpers.ts';
@@ -697,5 +697,37 @@ test('POST /v1/deploys on hq.sock: a deploy on a node reports with no token, as 
     assert.equal(row.sha, 'abc123');
     assert.equal(row.target, 'hq');
     assert.deepEqual(JSON.parse(row.prs), ['41', '42']);
+  } finally { await env.cleanup(); }
+});
+
+test('request_go: what already happened goes first on the card and back to the worker; no match, no list and a broken list change nothing (task 3770)', async () => {
+  const env = await ingestEnv();
+  try {
+    const { hq, sock } = env;
+    const dir = join(env.cfg.companyHome, 'memory', 'company', 'servers');
+    const go = async (id: string, what: string) => (await post(sock, '/v1/ops', entry('request_go', { headline: 'להחליט אם להעביר', what }, id))).json;
+    const body = (ref: string) => hq.inbox.open().find((i) => `inbox-${i.id}` === ref)!.body;
+    const move = 'להעביר את web-1 מ-box-1 ל-box-2';
+    const plain = await go('eli-1:g1', move);
+    assert.equal(plain.ok, true);
+    assert.equal(plain.result, undefined);
+    assert.equal(body(plain.ref), move);
+
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'servers.yaml'), 'servers: [{name: box-1}, {name: box-2}]');
+    writeFileSync(join(dir, 'faults.yaml'), 'faults: [{id: a, date: 2026-12-04, what: "ניסינו ב-04/12, הוחזר באותו יום", enforced: code, servers: [box-2], components: [web-1], actions: [העביר]}]');
+    const hit = await go('eli-1:g2', move);
+    assert.equal(hit.result.past, '**מה קרה כאן בעבר**\n- 04/12/2026: ניסינו ב-04/12, הוחזר באותו יום.');
+    assert.equal(body(hit.ref), `${hit.result.past}\n\n${move}`);
+    assert.deepEqual((await go('eli-1:g2', move)), hit, 'replay → same ack');
+    const miss = await go('eli-1:g3', 'לשחרר גרסה ל-box-1');
+    assert.equal(miss.result, undefined);
+    assert.equal(body(miss.ref), 'לשחרר גרסה ל-box-1', 'nothing is said when nothing matches');
+
+    writeFileSync(join(dir, 'faults.yaml'), 'faults: [');
+    assert.equal((await go('eli-1:g4', move)).ok, true);
+    rmSync(dir, { recursive: true });
+    const gone = await go('eli-1:g5', move);
+    assert.equal(body(gone.ref), move);
   } finally { await env.cleanup(); }
 });

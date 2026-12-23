@@ -48,7 +48,7 @@ test('buildArgs/buildSettings follow B.5', () => {
   assert.equal(s.switchModelsOnFlag, true, 'a stopped request goes on on the official fallback model');
   assert.equal(s.hooks.SessionStart[0].hooks[0].command, 'node /h/cli.ts hook SessionStart');
   assert.equal(s.hooks.PostToolUse[0].matcher, 'SendMessage|Bash');
-  assert.equal(s.hooks.PreToolUse[0].matcher, 'Write|Edit|NotebookEdit|Bash|CronCreate|ScheduleWakeup');
+  assert.equal(s.hooks.PreToolUse[0].matcher, 'Write|Edit|NotebookEdit|Bash|CronCreate|ScheduleWakeup|mcp__company__tell|mcp__company__ask|mcp__company__open_team|mcp__company__request_access');
   assert.equal(s.hooks.PreToolUse[0].hooks[0].command, 'node /h/cli.ts hook PreToolUse');
   assert.equal(s.hooks.PermissionRequest[0].hooks[0].command, 'node /pa.mjs');
   for (const ev of Object.keys(s.hooks)) for (const h of s.hooks[ev]) for (const x of h.hooks) assert.equal(x.type, 'command');

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { request } from 'node:http';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeEnv, ORG_YAML, until, type TestEnv } from './helpers.ts';
 import { DEFAULT_HEAVY } from '../src/heavy.ts';
@@ -418,5 +418,21 @@ test('access: an ssh resource in prod: its read patterns run at once with no gra
     assert.equal(((await ask({ resource: 'ssh:prod-box', argv: ['docker', 'exec', 'app', 'ls'], wait: 0 })) as any).status, 'pending');
     assert.equal(runner.started.length, 2);
     assert.equal(env.hq.inbox.open().filter((i) => i.kind === 'go').length, 2);
+  } finally { await env.cleanup(); }
+});
+
+test('access: a write in prod says what already happened there, on the card and in the answer; a read says nothing (task 3770)', async () => {
+  const { env, ask, events } = await setup('');
+  try {
+    const dir = join(env.cfg.companyHome, 'memory', 'company', 'servers');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'servers.yaml'), 'servers: []');
+    writeFileSync(join(dir, 'faults.yaml'), 'faults: [{id: a, date: 2026-12-04, what: הוחזר באותו יום, enforced: "no", components: [api], actions: [restart]}]');
+    const w = await ask({ resource: 'kube:lumo-prod', argv: ['rollout', 'restart', 'deploy/api'], wait: 0 }) as any;
+    assert.equal(w.status, 'pending');
+    assert.match(w.past, /04\/12\/2026: הוחזר באותו יום/);
+    assert.ok(env.hq.inbox.open().find((i) => i.ref === w.request)!.body.startsWith(w.past));
+    assert.deepEqual(events('go.past'), [{ ref: w.request, faults: ['a'] }]);
+    assert.equal((await ask({ resource: 'kube:lumo-prod', argv: ['get', 'pods'] }) as any).past, undefined);
   } finally { await env.cleanup(); }
 });

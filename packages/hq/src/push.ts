@@ -13,6 +13,7 @@ import { dirname, join } from 'node:path';
 import { execFile } from './spawner.ts';
 import webpush from 'web-push';
 import type { InboxItemDTO } from '@company/shared';
+import { withoutPast } from '@company/shared';
 import type { Store } from './store.ts';
 import type { HqConfig } from './config.ts';
 import type { Auth } from './auth.ts';
@@ -163,7 +164,7 @@ export class Pusher {
     this.notifying.add(item.id);
     try {
       const title = notificationTitle(item, productPreferences(this.cfg.companyDir).owner_language);
-      const payload = JSON.stringify({ id: item.id, kind: item.kind, title, body: item.body.slice(0, 300), url: `/?inbox=${item.id}` });
+      const payload = JSON.stringify({ id: item.id, kind: item.kind, title, body: withoutPast(item.body).slice(0, 300), url: `/?inbox=${item.id}` });
       const { subs, delivered, errors } = this.merge(await this.sendAll(payload),
         await this.sendFcm({ data: { type: 'inbox', id: String(item.id), kind: item.kind }, priority: 'high' }));
       this.inbox.markPushed(item.id, subs && !delivered ? errors.join('; ') : null);
