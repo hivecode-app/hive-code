@@ -9,7 +9,7 @@
 // this does nothing. `dir` is absolute, or under the user's home there. In it:
 //   db/hq-<stamp>.db.zst   the `keepDbs` newest
 //   uploads/               what is new or changed is added. Nothing is ever deleted there
-//   last-success           touched last, only when all of it worked and the db is under a day old
+//   db/last-success        touched last, only when all of it worked and the db is under a day old
 // rsync writes every file under a temporary dotted name and renames it when it is whole.
 import { spawnSync } from 'node:child_process';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
@@ -61,7 +61,7 @@ export function run(s, state, now = Date.now()) {
   console.log(`הועתקו ל-${s.ssh}: ${db} (${(statSync(file).size / GB).toFixed(2)}GB), ו-${(bytes / GB).toFixed(2)}GB חדשים מ-uploads`);
 
   if (Date.parse(db.replace(DB, '$1T$2:$3:$4Z')) < now - 86400_000) throw new Error(`הגיבוי האחרון של hq.db הוא ${db}, ישן מיממה: hq לא מגבה`);
-  there(`touch ${s.dir}/last-success`);
+  there(`touch ${s.dir}/db/last-success`);
 }
 
 /** The board's switch. An hq that does not answer is no reason to skip a backup. */
