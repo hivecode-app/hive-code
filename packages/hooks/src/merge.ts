@@ -106,6 +106,8 @@ interface PrView { headRefOid?: string; comments?: Dated[]; reviews?: Dated[]; s
 export interface CiState { failing: string[]; running: string[]; cancelled: string[]; unknown: string[] }
 
 const CI_PASS = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
+/** A newer run that ended like this did not check the commit, so it does not replace a cancelled one. */
+const NO_VERDICT = new Set(['SKIPPED', 'NEUTRAL', 'CANCELLED']);
 const CI_FAIL = new Set(['FAILURE', 'ERROR', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'STALE']);
 const CI_RUNNING = new Set(['QUEUED', 'IN_PROGRESS', 'WAITING', 'PENDING', 'REQUESTED', 'EXPECTED']);
 
@@ -140,7 +142,7 @@ export function ciState(rollup: Check[]): CiState {
     if (CI_PASS.has(v)) continue;
     if (CI_FAIL.has(v)) out.failing.push(label);
     else if (CI_RUNNING.has(v)) out.running.push(label);
-    else if (v === 'CANCELLED') { if (!runs.some((r) => r.base === base && r.t > t)) out.cancelled.push(label); }
+    else if (v === 'CANCELLED') { if (!runs.some((r) => r.base === base && r.t > t && !NO_VERDICT.has((r.c.conclusion ?? '').toUpperCase()))) out.cancelled.push(label); }
     else out.unknown.push(`${label} (${clean(v) || 'no state'})`);
   }
   return out;

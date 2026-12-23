@@ -268,6 +268,7 @@ test('CI: a run cancelled because a newer one replaced it does not block; the ne
   const run = (c: string) => checkMerge('gh pr merge 5', W, gh({ ...view(okReview), statusCheckRollup: [old, ciRun(2, c, '2026-12-24T01:00:09Z')] }));
   assert.equal(await run('SUCCESS'), null);
   assert.match(await run('FAILURE') ?? '', /CI failed/);
+  for (const c of ['SKIPPED', 'NEUTRAL', 'CANCELLED']) assert.match(await run(c) ?? '', /CI was cancelled/, c);
 });
 
 test('CI: an answer without the list of checks blocks; it is not a repo with no CI', async () => {
