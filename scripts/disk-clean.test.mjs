@@ -107,6 +107,60 @@ test('docker: prune שנכשל נרשם עם השגיאה', async () => {
   assert.match(r.steps.find((s) => s.name === 'docker images').note, /נכשל: boom/);
 });
 
+/** A docker with volumes: `ls` honours the two filters, and `rm` refuses one that is in use. Each: { name, anon, used, at }. */
+function fakeVolumes(volumes) {
+  const dir = mkdtemp(join(tmpdir(), 'dcv-'));
+  for (const v of volumes) writeFileSync(join(dir, `${v.name}.at`), `${v.name}\t${v.at}\n`);
+  const listed = volumes.filter((v) => v.anon && !v.used).map((v) => v.name).join('\n');
+  writeFileSync(join(dir, 'listed'), listed ? `${listed}\n` : '');
+  writeFileSync(join(dir, 'all'), `${volumes.filter((v) => !v.used).map((v) => v.name).join('\n')}\n`);
+  const bin = join(dir, 'docker');
+  writeFileSync(bin, `#!/bin/sh
+d=$(dirname "$0"); echo "$*" >> "$d/calls"
+case "$1 $2" in
+  "info "*) echo 29.8.0;;
+  "volume ls") case "$*" in *dangling=true*label=com.docker.volume.anonymous*) cat "$d/listed";; *) cat "$d/all";; esac;;
+  "volume inspect") shift 4; for v; do cat "$d/$v.at"; done;;
+  "volume rm") shift 2; rc=0; for v; do if [ -e "$d/$v.busy" ]; then echo "Error response from daemon: remove $v: volume is in use" >&2; rc=1; else rm "$d/$v.at"; echo "$v"; fi; done; exit $rc;;
+esac
+`, { mode: 0o755 });
+  return { bin, dir, left: () => volumes.map((v) => v.name).filter((n) => existsSync(join(dir, `${n}.at`))), calls: () => readFileSync(join(dir, 'calls'), 'utf8') };
+}
+
+test('docker volumes: אנונימי שלא בשימוש מעל 24 שעות נמחק; בעל שם, בשימוש, חדש ובלי תאריך נשארים (משימה 3730)', async () => {
+  const now = Date.parse('2026-12-23T12:00:00Z');
+  const home = mkdtemp(join(tmpdir(), 'dch-'));
+  const d = fakeVolumes([
+    { name: 'old1', anon: true, at: '2026-12-22T12:59:00+01:00' }, // 24 hours and a minute: the zone counts
+    { name: 'old2', anon: true, at: '2026-11-11T11:07:14+01:00' },
+    { name: 'fresh', anon: true, at: '2026-12-22T13:01:00+01:00' },
+    { name: 'used', anon: true, used: true, at: '2026-11-11T11:07:14+01:00' },
+    { name: 'pgdata', at: '2026-11-11T11:07:14+01:00' },
+    { name: 'nodate', anon: true, at: '' },
+  ]);
+  const opts = { tmp: mkdtemp(join(tmpdir(), 'dc-')), home, stateDir: join(home, 's'), closedTasks: [], dockerBin: d.bin, usedFn: () => 0, tmpOnly: true, now, volumes: true };
+  const step = async (o) => (await clean({ ...opts, ...o })).steps.find((s) => s.name === 'docker volumes');
+  assert.equal(await step({ volumes: undefined }), undefined, 'בלי volumes השלב לא רץ');
+  assert.match((await step({ dryRun: true })).note, /^2 היו נמחקים/);
+  assert.equal(d.left().length, 6, 'dry-run לא מוחק');
+  let u = 5 * 1024 ** 3;
+  const s = await step({ usedFn: () => (u -= 1024 ** 3) });
+  assert.deepEqual(d.left(), ['fresh', 'used', 'pgdata', 'nodate']);
+  assert.match(s.note, /^2 נמחקו/);
+  assert.equal(s.freed, 1024 ** 3);
+  assert.doesNotMatch(d.calls(), /volume prune|volume rm.* (-f|--force)/);
+});
+
+test('docker volumes: volume שנכנס לשימוש אחרי הרשימה מסורב ונרשם, והשאר נמחקים (משימה 3730)', async () => {
+  const home = mkdtemp(join(tmpdir(), 'dch-'));
+  const at = '2026-11-11T11:07:14+01:00';
+  const d = fakeVolumes([{ name: 'taken', anon: true, at }, { name: 'free', anon: true, at }]);
+  writeFileSync(join(d.dir, 'taken.busy'), '');
+  const r = await clean({ tmp: mkdtemp(join(tmpdir(), 'dc-')), home, stateDir: join(home, 's'), closedTasks: [], dockerBin: d.bin, usedFn: () => 0, tmpOnly: true, volumes: true });
+  assert.deepEqual(d.left(), ['taken']);
+  assert.match(r.steps.find((s) => s.name === 'docker volumes').note, /^1 נמחקו.*1 לא נמחקו \(.*in use/);
+});
+
 test('docker logs: לוג של קונטיינר רץ מעל 1GB נחתך ל-0, קטן נשאר, כשלים נרשמים', async () => {
   const dir = mkdtemp(join(tmpdir(), 'dcd-'));
   const bin = join(dir, 'docker');

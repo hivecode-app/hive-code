@@ -4,13 +4,14 @@
 // finished tasks. Run daily by deploy/agent-company-disk-clean.timer, and by hq (disk-watch.ts) when the disk passes PRESSED_AT (80%),
 // here and, over ssh, on the nodes.
 //
-//   node scripts/disk-clean.mjs [--dry-run] [--json] [--closed-tasks 3,7,12]
+//   node scripts/disk-clean.mjs [--dry-run] [--json] [--volumes] [--closed-tasks 3,7,12]
 //
 // It prunes docker build cache (6h) and unused images (24h), cuts to 0 a running container's log over 1GB, verifies the npm cache, trims the user journal to 300MB,
 // removes entries of the user's Go build cache unused for 24 hours and of the Dart analyzer's cache unused for 7 days,
 // removes the intermediate files of Flutter builds nobody wrote to for 3 days,
 // and removes /tmp entries of tasks (a task id in the name, directories and files, never a symlink) that closed more than 24 hours ago (2 from 80%), plus audit-*
-// directories nobody touched for 24 hours. It never touches docker volumes, and never a /tmp of a task that is open.
+// directories nobody touched for 24 hours. Of docker volumes, and only with --volumes, anonymous ones go, unused and created over
+// 24 hours ago (task 3730, below), never a named one. And never a /tmp of a task that is open.
 //
 // Task 263: the docker steps used to report `freed: 0` while 28GB of cache and 23GB of images sat there. Measured on hq-host
 // (22/10): `builder prune -f --filter until=6h` without `-a` freed 0B with 15.6GB reclaimable, and with `-a` it freed 2.2GB
@@ -64,7 +65,7 @@
 // as root (`t2670-lab`, `sleep infinity`, its /tmp mounted) ran on, so the entry was held, and a held entry was passed by
 // without a word. Another task mounted a file from it too. Now a running container whose bind mounts are all closed tasks'
 // /tmp entries, with no restart policy (a service someone meant to keep has one) and a closed task's number in its name, is removed
-// (`docker rm -f`; its volumes stay), and a closed task's entry that stays (held, or changed lately) is named with why.
+// (`docker rm -f`, no `-v`), and a closed task's entry that stays (held, or changed lately) is named with why.
 // ci-host has no `sudo -n` for ran, so root's files inside a task's entry stayed for weeks (t2221 since 18/11). What needs
 // root now goes through `sudo -n`, and where that asks for a password, through a throwaway container of docker: ran is
 // in the docker group on every node, which is root on the machine already, so a sudoers rule would add a step to install
@@ -85,6 +86,14 @@
 // under ~/projects and the git checkouts directly in the home (their worktrees too), the directories of FLUTTER_BUILD go
 // when nothing in them changed for 3 days, git ignores them and no process we can see holds them; the next build writes
 // them again. build/app/outputs (the APK, the AAB and the mapping.txt of a release) and anything else in build/ stay.
+//
+// The same day ci-host2 sat at 88% with 389 volumes no container used, 97GB, 167 of them from the last two days: the Postgres,
+// k3s and Mongo data of test containers that went without `-v`. Now an anonymous volume (docker's own label on it,
+// VOLUME_LABEL) that no container uses, a stopped one included, and that was created over 24 hours ago goes, by name with
+// `docker volume rm` and no `-f`, so one taken into use meanwhile is refused. Not `docker volume prune`: it has no age, and
+// takes the volume of a test that is between two containers. Only with --volumes: the timer's unit gives it, and hq for
+// this machine and the nodes that are servers. A `portable` node (the owner's laptop) runs this script too, and what is in
+// a volume there may be the owner's own; a caller that says nothing removes none.
 import { execFile } from 'node:child_process';
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, statfsSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -93,6 +102,9 @@ import { pathToFileURL } from 'node:url';
 
 export const DOCKER_BUILD_CACHE_AGE = '6h';
 export const DOCKER_IMAGE_AGE = '24h';
+export const VOLUME_AGE_MS = 24 * 3600_000;
+/** docker puts it on a volume it named itself (`VOLUME` in an image, `-v /path`), never on one a person or compose named. */
+export const VOLUME_LABEL = 'com.docker.volume.anonymous';
 export const JOURNAL_SIZE = '300M';
 export const TMP_AGE_MS = 24 * 3600_000;
 /** The disk this full (percent) → a closed task's /tmp goes 2 hours after close, not 24. The one source of the threshold:
@@ -389,6 +401,35 @@ async function removeQuietAsRoot(root, tmp, paths, since, dry) {
   return { out };
 }
 
+/** Removes the anonymous volumes no container uses that were created before `since` (task 3730). `usedFn`: bytes used on docker's disk. */
+async function trimVolumes(docker, since, dry, usedFn) {
+  const name = 'docker volumes';
+  const ls = await run(docker, ['volume', 'ls', '-q', '--filter', 'dangling=true', '--filter', `label=${VOLUME_LABEL}`], 60_000);
+  if (!ls.ok) return { name, freed: 0, note: `docker volume ls נכשל: ${ls.err}` };
+  const all = ls.out.split('\n').filter(Boolean);
+  const old = [];
+  let err = '';
+  for (let i = 0; i < all.length; i += 50) {
+    // One that went since the list makes inspect fail, and the rest are still printed.
+    const r = await run(docker, ['volume', 'inspect', '--format', '{{.Name}}\t{{.CreatedAt}}', ...all.slice(i, i + 50)], 60_000);
+    if (!r.ok) err ||= r.err;
+    for (const line of r.out.split('\n')) {
+      const [v, at] = line.split('\t');
+      if (v && Date.parse(at) < since) old.push(v); // a date that does not parse is NaN: stays
+    }
+  }
+  const b = usedFn();
+  let removed = 0;
+  if (!dry) {
+    for (let i = 0; i < old.length; i += 50) {
+      const r = await run(docker, ['volume', 'rm', ...old.slice(i, i + 50)], 5 * 60_000);
+      if (!r.ok) err ||= r.err;
+      removed += r.out.split('\n').filter(Boolean).length;
+    }
+  }
+  return { name, freed: dry ? 0 : Math.max(0, b - usedFn()), note: `${dry ? `${old.length} היו נמחקים` : `${removed} נמחקו`}, אנונימיים שלא בשימוש מעל 24 שעות${!dry && removed < old.length ? `, ${old.length - removed} לא נמחקו` : ''}${err ? ` (${err})` : ''}` };
+}
+
 /** Cuts to 0 the json-file log of every running container whose log passed DOCKER_LOG_MAX (task 943). */
 async function capLogs(docker, root) {
   const name = 'docker logs';
@@ -622,6 +663,7 @@ export async function clean(opts = {}) {
       const actual = Math.max(0, b - usedFn());
       steps.push({ name, freed: actual, note: r.ok ? `docker דיווח ${reported === null ? 'כלום' : human(reported)}, הדיסק כולו (לא רק docker) השתנה ב-${human(actual)}` : `נכשל: ${r.err}` });
     }
+    if (opts.volumes) steps.push(await trimVolumes(docker, now - VOLUME_AGE_MS, dry, usedFn));
     steps.push(dry ? { name: 'docker logs', freed: 0, note: 'dry-run' } : await capLogs(docker, root));
   }
   if (!system) { /* no npm, no journal */ }
@@ -834,7 +876,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     console.log(JSON.stringify(cleanCompany(process.env.AGENT_COMPANY_STATE || join(homedir(), '.local/state/agent-company'))));
     process.exit(0);
   }
-  const r = await clean({ dryRun: argv.includes('--dry-run'), closedTasks });
+  const r = await clean({ dryRun: argv.includes('--dry-run'), volumes: argv.includes('--volumes'), closedTasks });
   if (argv.includes('--json')) console.log(JSON.stringify(r));
   else {
     console.log(`ניקוי דיסק${r.dry ? ' (ניסיון, לא נמחק כלום)' : ''}: שוחררו ${human(r.freed)}`);

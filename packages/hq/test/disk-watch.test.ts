@@ -163,6 +163,16 @@ test('remoteMachine: df, והניקוי עם רשימה ב-quoting', async () =>
   assert.match(cmds[1]!, /--closed-tasks '3,7'/);
 });
 
+test('docker volumes נמחקים בשרת, ולא בלפטופ (node שהוא portable) (משימה 3730)', async () => {
+  const { DiskWatch } = await import('../src/disk-watch.ts');
+  const cmds: Record<string, string> = {};
+  const node = (name: string, portable?: boolean) => ({ def: { name, portable }, exec: async (c: string) => { cmds[name] = c; return '{"freed":0,"steps":[]}'; } });
+  const hq = { cfg: { stateDir: '/tmp', companyDir: '/tmp' }, nodes: { list: [node('ci-host2'), node('laptop', true)] } } as unknown as ConstructorParameters<typeof DiskWatch>[0];
+  for (const m of new DiskWatch(hq).machines().filter((x) => x.name !== 'local')) await m.clean([3]);
+  assert.match(cmds['ci-host2']!, / --volumes /);
+  assert.doesNotMatch(cmds.laptop!, /--volumes/);
+});
+
 test('80%: /tmp של משימה שנסגרה לפני יותר משעתיים נשלח לניקוי, שנסגרה עכשיו לא (#527)', async () => {
   const { hq, clock } = await makeEnv({ org: ORG(true), noStart: false });
   const add = (state: string, at: number) => Number(hq.store.db.prepare(`INSERT INTO tasks (title, state, created_at, updated_at) VALUES ('x', ?, 0, ?)`).run(state, at).lastInsertRowid);

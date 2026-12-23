@@ -1,4 +1,4 @@
-# Disk cleaning (task 382): docker build cache and images, npm cache, journal, /tmp of closed tasks (a task id anywhere in the name, task 1668), and (task 798) any /tmp entry quiet for 24h that no process holds. Installed by
+# Disk cleaning (task 382): docker build cache, images and unused anonymous volumes, npm cache, journal, /tmp of closed tasks (a task id anywhere in the name, task 1668), and (task 798) any /tmp entry quiet for 24h that no process holds. Installed by
 # `scripts/deploy.sh hq`; the timer runs it daily, and hq runs the same script when the disk reaches 80% (disk-watch.ts, PRESSED_AT in the script).
 [Unit]
 Description=agent-company disk clean (docker, caches, /tmp of closed tasks)
@@ -6,7 +6,7 @@ Description=agent-company disk clean (docker, caches, /tmp of closed tasks)
 [Service]
 Type=oneshot
 WorkingDirectory=%h/projects/agent-company
-ExecStart=/usr/bin/node %h/projects/agent-company/scripts/disk-clean.mjs
+ExecStart=/usr/bin/node %h/projects/agent-company/scripts/disk-clean.mjs --volumes
 Nice=15
 IOSchedulingClass=idle
 TimeoutStartSec=30min

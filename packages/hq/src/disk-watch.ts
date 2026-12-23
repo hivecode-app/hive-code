@@ -56,7 +56,7 @@ export function parseBytes(text: string): number {
   return Math.round(Number(m[1]) * 1024 ** pow[m[2]!]!);
 }
 
-/** The output of CONSUMERS_CMD → biggest first. Docker volumes are listed (they are space) but the cleaning never touches them. */
+/** The output of CONSUMERS_CMD → biggest first. Docker volumes are listed whole; the cleaning takes only anonymous ones, unused and over 24 hours old, and none on a portable node. */
 export function parseConsumers(out: string): Consumer[] {
   const rows: Consumer[] = [];
   for (const line of out.split('\n')) {
@@ -97,7 +97,7 @@ export function localMachine(path: string, extra: () => string[] = () => []): Ma
       return { pct: Math.round(((s.blocks - s.bavail) / s.blocks) * 100), freeMb: Math.round((s.bavail * s.bsize) / 1024 ** 2) };
     },
     async clean(closed) {
-      return JSON.parse((await sh(process.execPath, [SCRIPT, '--json', '--closed-tasks', closed.join(',')], 35 * 60_000)).trim().split('\n').pop()!);
+      return JSON.parse((await sh(process.execPath, [SCRIPT, '--json', '--volumes', '--closed-tasks', closed.join(',')], 35 * 60_000)).trim().split('\n').pop()!);
     },
     async consumers() {
       // du of a path inside another one counts it twice: the list is "who is big", not a sum.
@@ -108,8 +108,11 @@ export function localMachine(path: string, extra: () => string[] = () => []): Ma
 }
 
 type Exec = (cmd: string, input?: string, timeoutMs?: number) => Promise<string>;
-/** A node mirrors this machine's $HOME and checkouts (nodes.ts), so the same script is at the same path there. */
-export function remoteMachine(name: string, exec: Exec): Machine {
+/**
+ * A node mirrors this machine's $HOME and checkouts (nodes.ts), so the same script is at the same path there.
+ * `volumes`: may the cleaning remove unused anonymous docker volumes there. Not on the owner's laptop (task 3730).
+ */
+export function remoteMachine(name: string, exec: Exec, volumes = false): Machine {
   return {
     name,
     async usage() {
@@ -117,7 +120,7 @@ export function remoteMachine(name: string, exec: Exec): Machine {
       return { pct: parseInt(pct ?? '0', 10), freeMb: parseInt(avail ?? '0', 10) };
     },
     async clean(closed) {
-      const out = await exec(`node ${q(SCRIPT)} --json --closed-tasks ${q(closed.join(','))}`, undefined, 35 * 60_000);
+      const out = await exec(`node ${q(SCRIPT)} --json${volumes ? ' --volumes' : ''} --closed-tasks ${q(closed.join(','))}`, undefined, 35 * 60_000);
       return JSON.parse(out.trim().split('\n').pop()!);
     },
     async consumers() { return parseConsumers(await exec(CONSUMERS_CMD, undefined, 3 * 60_000).catch(() => '')); },
@@ -132,7 +135,7 @@ export class DiskWatch {
     this.hq = hq;
     this.machines = machines ?? (() => [
       localMachine(hq.cfg.stateDir, () => localPaths(hq.cfg.companyDir, hq.cfg.stateDir)),
-      ...hq.nodes.list.map((n) => remoteMachine(n.def.name, (c, i, t) => n.exec(c, i, t))),
+      ...hq.nodes.list.map((n) => remoteMachine(n.def.name, (c, i, t) => n.exec(c, i, t), !n.def.portable)),
     ]);
   }
 
