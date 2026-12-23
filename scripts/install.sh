@@ -207,7 +207,7 @@ mem_kb="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
 # A 16GB machine reports a little less (the kernel keeps some): 93% is enough.
 [ "$mem_kb" -ge $((min_gb * 1024 * 1024 * 93 / 100)) ] || missing+=("זיכרון: $((mem_kb / 1024 / 1024))GB, צריך ${min_gb}GB לפחות (כ-5GB לכל עובד פעיל)")
 # A server set up by hand (hq-host) has these units, as symlinks or without the mark: stop before writing anything.
-for u in agent-company-hq.service agent-company-web.service agent-company-tunnel.service company-shift@.service agent-company-backup.service agent-company-backup.timer agent-company-disk-clean.service agent-company-disk-clean.timer agent-company-chrome.service agent-company-playwright.service; do
+for u in agent-company-hq.service agent-company-web.service agent-company-tunnel.service app-shifts.slice company-shift@.service agent-company-backup.service agent-company-backup.timer agent-company-disk-clean.service agent-company-disk-clean.timer agent-company-chrome.service agent-company-playwright.service; do
   f="$UNITS/$u"
   if [ -L "$f" ] || { [ -e "$f" ] && ! grep -qxF "$MARK" "$f"; }; then
     missing+=("‏$f קיים ולא נוצר על ידי ההתקנה: המכונה כבר מוגדרת ביד, וההתקנה לא נוגעת בה")
@@ -703,11 +703,18 @@ EnvironmentFile=-$CONF/hq.env
 UMask=0077
 Restart=always
 RestartSec=2
+# hq first when the machine runs out: the reasons are in deploy/agent-company-hq.service.
+CPUWeight=1000
+OOMScoreAdjust=100
 TimeoutStopSec=20
 KillMode=mixed
 
 [Install]
 WantedBy=default.target"
+
+# All the shifts together get a memory ceiling, so they never take the machine from hq.
+write_unit app-shifts.slice "$MARK
+$(cat "$ENGINE/packages/shift-host/systemd/app-shifts.slice")"
 
 write_unit company-shift@.service "$MARK
 # One shift = one instance: company-shift@<shift>.service. hq writes host-args.json, then enable --now.
@@ -725,6 +732,10 @@ ExecStart=$node_bin $ENGINE/packages/shift-host/src/cli.ts --args-file %h/.local
 Restart=on-failure
 RestartSec=1
 RestartPreventExitStatus=75 76 2
+Nice=5
+OOMScoreAdjust=500
+Slice=app-shifts.slice
+MemoryHigh=4G
 KillMode=mixed
 TimeoutStopSec=20
 
