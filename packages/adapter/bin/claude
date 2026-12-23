@@ -42,4 +42,6 @@ else
   [ -n "$bin" ] || bin=$HOME/.local/share/agent-company/claude/current/claude
   [ -x "$bin" ] || { echo "claude (company): no claude CLI on the PATH and none at $bin" >&2; exit 127; }
 fi
-CLAUDE_CODE_OAUTH_TOKEN=$token exec "$bin" "$@"
+# The account may differ from the one that started the session this call resumes (hq moved the shift, or chose another):
+# without this `claude -p --resume` may stop there. buildEnv sets it for the shift, and the CLI drops it from its Bash.
+CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 CLAUDE_CODE_OAUTH_TOKEN=$token exec "$bin" "$@"

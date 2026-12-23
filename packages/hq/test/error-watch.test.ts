@@ -606,8 +606,12 @@ test('a model the CLI gives a smaller window than hq sets: one message to the ow
     // The same millisecond: the clock does not move between them.
     await turn('ran', { model: set, contextWindow: 200_000 }, '2.1.357');
     assert.equal(told().length, 2, 'another CLI version is another answer');
+    // 2.1.357 reports the model without its `[1m]`: still the shift's model, and `[1m]` is still there.
+    await turn('ran', { model: 'claude-new-1', contextWindow: 200_000 }, '2.1.357');
+    assert.equal(told().length, 3, 'the suffix alone is not another model');
+    assert.match(told()[2]!.body, /השם כבר עם `\[1m\]`/);
     e.hq.cfg.engine.model = 'claude-new-1';
     await turn('ran', { model: 'claude-new-1', contextWindow: 200_000 });
-    assert.match(told()[2]!.body, /להוסיף `\[1m\]` לשם/);
+    assert.match(told()[3]!.body, /להוסיף `\[1m\]` לשם/);
   } finally { await e.cleanup(); }
 });

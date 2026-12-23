@@ -12,6 +12,8 @@ export const KNOWN_RECORD_TYPES = new Set([
   'frame-link', 'history-suppression', 'file-history-delta', 'summary', 'custom-title', 'tag',
   // seen on 2.1.303 (per-request system prompt/tools records, 2.1.300+)
   'api-request', 'api-request-shape', 'api-request-blob',
+  // seen on 2.1.357
+  'api-request-route', 'data-flow-records', 'tools-used', 'call-started',
 ]);
 
 export interface ArchiveMessage {

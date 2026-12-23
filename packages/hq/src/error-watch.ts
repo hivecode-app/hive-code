@@ -213,7 +213,9 @@ export class ErrorWatch {
     if (!e.identity || !ev.model?.startsWith('claude-') || ev.contextWindow == null || ev.contextWindow >= AUTO_COMPACT_WINDOW) return;
     // Still on the model from before a switch: it goes at its next start. (An alias in the config is not comparable.)
     const set = this.hq.shifts.engineFor(e.identity).model;
-    if (set?.startsWith('claude-') && set !== ev.model) return;
+    // Since 2.1.357 the CLI reports a model without the `[1m]` it was started with.
+    const bare = (m: string) => m.replace(/\[1m\]$/, '');
+    if (set?.startsWith('claude-') && bare(set) !== bare(ev.model)) return;
     const to = this.owner();
     if (!to || !this.enabled()) return;
     const init = this.db.prepare(`SELECT json_extract(data, '$.ev.version') v FROM events WHERE identity = ? AND type = 'engine.init' ORDER BY seq DESC LIMIT 1`)
@@ -222,7 +224,7 @@ export class ErrorWatch {
     const key = SMALL_WINDOW(ev.model, version);
     if (this.hq.store.getMeta(key)) return;
     const n = (x: number) => x.toLocaleString('en-US');
-    const fix = ev.model.endsWith('[1m]') ? 'השם כבר עם `[1m]`, אז לבדוק אם החשבון מקבל חלון כזה, או'
+    const fix = (set?.startsWith('claude-') ? set : ev.model).endsWith('[1m]') ? 'השם כבר עם `[1m]`, אז לבדוק אם החשבון מקבל חלון כזה, או'
       : 'להוסיף `[1m]` לשם ב-`engine.model` (`hq.config.json`), או';
     this.hq.mailbox.tell({ msg_id: `error-small-window-${ev.model}-${version}`.replace(/[^\w.-]/g, '-'), from: 'hq', to, kind: 'system', priority: 'next',
       body: `חלון קטן מהצפוי: ה-CLI ‏${version} מריץ את \`${ev.model}\` עם חלון של ${n(ev.contextWindow)} טוקנים, מתחת ל-${n(AUTO_COMPACT_WINDOW)} שהגדרנו (\`AUTO_COMPACT_WINDOW\`). `

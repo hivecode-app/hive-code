@@ -10,6 +10,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { LineSplitter, encodeFrame, decodeHostFrame } from '../packages/shared/src/index.ts';
+import { accountTokenFile } from '../packages/adapter/bin/account-token-file.mjs';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const lab = join(homedir(), '.local/state/agent-company/lab/smoke');
@@ -21,7 +22,8 @@ const shift = `smoke-${Date.now() % 100000}`;
 const sock = join(stateDir, 'shifts', `${shift}.sock`);
 
 const host = spawn(process.execPath, [join(repo, 'packages/shift-host/src/cli.ts'), '--identity', 'smoke', '--shift', shift,
-  '--session-id', crypto.randomUUID(), '--cwd', cwd, '--state-dir', stateDir, '--model', 'haiku', '--linger-ms', '2000'],
+  '--session-id', crypto.randomUUID(), '--cwd', cwd, '--state-dir', stateDir, '--model', 'haiku', '--linger-ms', '2000',
+  '--oauth-token-file', await accountTokenFile()], // a company account, as a shift: a node has no login of its own
 { stdio: ['ignore', 'inherit', 'inherit'] });
 
 const t0 = Date.now();
@@ -68,7 +70,8 @@ const sp = await new Promise((r) => { a.send({ t: 'spool_read', id: 'sp', cursor
 check('spool via socket', sp.entries.length > 0, sp.entries.map((e) => e.event).join(','));
 a.send({ t: 'usage', id: 'u' });
 const u = await a.wait((f) => f.t === 'reply' && f.re === 'u');
-check('usage via host', u.ok && typeof u.data.fiveHour === 'number', `5h=${u.data?.fiveHour}%`);
+// a setup token reads no quota numbers: the answer itself is the check
+check('usage via host', u.ok, `5h=${u.data?.fiveHour ?? 'no quota on a setup token'}`);
 
 // hq "restart": drop connection, reconnect with since
 const lastSeq = Math.max(...a.frames.filter((f) => 'seq' in f).map((f) => f.seq));

@@ -81,6 +81,9 @@ export function buildSettings(inp: SettingsInput): Record<string, unknown> {
   const out: Record<string, unknown> = {
     crossSessionInbound: 'accept',
     autoMemoryEnabled: false,
+    // A model whose safeguards stop a request: the CLI goes on with it on the fallback model Claude Code has for that
+    // kind of stop, instead of ending the turn. Its default today; written so that an update cannot turn it off quietly.
+    switchModelsOnFlag: true,
     claudeMdExcludes: inp.claudeMdExcludes ?? [join(homedir(), '.claude', 'CLAUDE.md')],
     env: { DISABLE_AUTOUPDATER: '1' },
     hooks,
@@ -130,6 +133,9 @@ export function buildEnv(spec: ShiftSpec, base: NodeJS.ProcessEnv = process.env)
   env.PATH = [SHIFT_CLAUDE_DIR, ...(env.PATH ?? '').split(delimiter).filter((d) => d && d !== SHIFT_CLAUDE_DIR)].join(delimiter);
   Object.assign(env, {
     DISABLE_AUTOUPDATER: '1',
+    // hq moves a shift to another account on the same session: since 2.1.341 `claude -p`
+    // may stop before it continues another account's session. Its prompts are for an interactive user, not for a shift.
+    CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: '1',
     // The CLI's own compaction: on a 1M-context model it would wait for ~1M, so a turn that never pauses (a task worker
     // between CI runs and reviews) grew to 625k (27/10). hq compacts a quiet shift at 250k with its own instructions
     // (rotation.ts); this catches the rest a little above it. spec.env can override it.

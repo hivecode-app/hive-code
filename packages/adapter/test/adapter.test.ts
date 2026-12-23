@@ -39,6 +39,7 @@ test('buildArgs/buildSettings follow B.5', () => {
   const s = buildSettings({ hookCommand: 'node /h/cli.ts hook', permissionRequestCommands: ['node /pa.mjs'] }) as any;
   assert.equal(s.crossSessionInbound, 'accept');
   assert.equal(s.autoMemoryEnabled, false);
+  assert.equal(s.switchModelsOnFlag, true, 'a stopped request goes on on the official fallback model');
   assert.equal(s.hooks.SessionStart[0].hooks[0].command, 'node /h/cli.ts hook SessionStart');
   assert.equal(s.hooks.PostToolUse[0].matcher, 'SendMessage|Bash');
   assert.equal(s.hooks.PreToolUse[0].matcher, 'Write|Edit|NotebookEdit|Bash|CronCreate|ScheduleWakeup');
@@ -57,6 +58,8 @@ test('buildEnv strips parent session identity and sets COMPANY_*', () => {
   assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, 'tok');
   assert.equal(env.COMPANY_SHIFT, 'a-1');
   assert.equal(env.DISABLE_AUTOUPDATER, '1');
+  // A parent's CLAUDE_CODE_* is dropped, this one is set after it: hq resumes a session on another account.
+  assert.equal(env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG, '1');
 });
 
 test('buildEnv: the shift\'s Bash gets its account\'s token file and bin/claude first on the PATH (task 2470)', async () => {

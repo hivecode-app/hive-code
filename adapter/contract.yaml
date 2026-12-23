@@ -1,5 +1,5 @@
 # Claude Code internals the company depends on (B.6), one row per internal.
-# Source: research/05 §8 (adopted as is) + B.6 extensions + findings on 2.1.303.
+# Source: research/05 §8 (adopted as is) + B.6 extensions + findings on 2.1.303 and 2.1.357 (task 3708).
 #
 # Fields
 #   id          stable key; scripts/canary.mjs reports by it
@@ -13,11 +13,12 @@
 #   evidence    where it was last observed
 #
 # Run: node scripts/canary.mjs [--bin <claude>] [--model haiku] [--json]
-# Pinned binary: ~/.local/share/agent-company/claude/<ver>/claude (current -> 2.1.303).
+# Pinned binary: ~/.local/share/agent-company/claude/<ver>/claude (what shifts run is `current`; docs/RUNBOOK.md).
 
 version: 1
-pinned: "2.1.303"
-verified_on: ["2.1.303"]
+pinned: "2.1.357"
+# 2.1.357: every row marked fast (canary.mjs, on haiku and on the engine's model), and by hand the rows whose evidence names it.
+verified_on: ["2.1.303", "2.1.357"]
 
 rows:
   - id: stream_json
@@ -38,7 +39,7 @@ rows:
     check: "-"
     fast: false
     disables: priority delivery
-    evidence: research/05 exp.2
+    evidence: "research/05 exp.2; 2.1.357 (both tokens in one result, num_turns 2)"
 
   - id: interrupt
     internal: "control_request interrupt"
@@ -54,11 +55,11 @@ rows:
     internal: "control_request get_usage"
     use: per-account quota before dispatch (B.7)
     stability: medium
-    canary: "rate_limits.five_hour.utilization and seven_day.utilization numeric (percent)"
+    canary: "rate_limits.five_hour.utilization and seven_day.utilization numeric (percent); on a setup token: an answer"
     check: [get_usage]
     fast: true
     disables: account placement by quota
-    evidence: research/05 exp.2; probe 2.1.303 (codename keys still present - read only five_hour/seven_day/limits[])
+    evidence: "research/05 exp.2; probe 2.1.303 (codename keys still present - read only five_hour/seven_day/limits[]); a setup token answers with no numbers, so on one the answer is the check"
 
   - id: rate_limit_event
     internal: "rate_limit_event.rate_limit_info.unifiedWindows"
@@ -98,7 +99,7 @@ rows:
     check: [session_start_context]
     fast: true
     disables: handoff injection (shift starts cold)
-    evidence: research/05 exp.1
+    evidence: "research/05 exp.1; 2.1.357 (compact too)"
 
   - id: pre_post_compact
     internal: "PreCompact / PostCompact (compact_summary)"
@@ -108,7 +109,7 @@ rows:
     check: "-"
     fast: false
     disables: compact journal
-    evidence: research/05 exp.1
+    evidence: "research/05 exp.1; 2.1.357"
 
   - id: async_rewake
     internal: "asyncRewake hooks"
@@ -118,7 +119,7 @@ rows:
     check: "-"
     fast: false
     disables: event wake (stdin wake remains)
-    evidence: research/05 §2.2
+    evidence: "research/05 §2.2; 2.1.357"
 
   - id: session_id_resume_fork
     internal: "--session-id, --resume, --fork-session"
@@ -128,7 +129,7 @@ rows:
     check: "-"
     fast: false
     disables: resume (new shift + handoff instead)
-    evidence: research/05 exp.3
+    evidence: "research/05 exp.3; 2.1.357: a conversation of 2.1.303 goes on on it, and back on 2.1.303 after it (task 3708)"
 
   - id: session_id_collision
     internal: '--session-id <uuid> of an existing transcript -> "Session ID ... is already in use", exit != 0'
@@ -158,7 +159,7 @@ rows:
     check: "-"
     fast: false
     disables: role edits on resume (forces new shift)
-    evidence: research/05 §3.2
+    evidence: "research/05 §3.2; 2.1.357: the old one stays, as on 2.1.303"
 
   - id: transcript_jsonl
     internal: "transcript JSONL (compact_boundary, parentUuid/logicalParentUuid, last-prompt.leafUuid, isCompactSummary, subagents/)"
@@ -168,7 +169,7 @@ rows:
     check: [transcript_reader]
     fast: true
     disables: archive/recall over transcripts
-    evidence: research/05 §1.2
+    evidence: "research/05 §1.2; 2.1.357 adds api-request-route, data-flow-records, tools-used, call-started"
 
   - id: sessions_registry
     internal: "~/.claude/sessions/<pid>.json (sessionId, status, messagingSocketPath, procStart)"
@@ -198,7 +199,7 @@ rows:
     check: "-"
     fast: false
     disables: native SendMessage (company tell remains)
-    evidence: research/05 §3.5
+    evidence: "research/05 §3.5; 2.1.357"
 
   - id: remote_control
     internal: "claude remote-control + bridge-spawn/ + --sdk-url"
@@ -218,7 +219,7 @@ rows:
     check: "-"
     fast: false
     disables: config-dir accounts
-    evidence: research/05 §4 (failed: same account in both dirs)
+    evidence: "research/05 §4 (failed: same account in both dirs)"
 
   - id: credentials_expiry
     internal: ".credentials.json expiresAt / refreshTokenExpiresAt"
@@ -290,7 +291,7 @@ rows:
     check: "-"
     fast: false
     disables: crash dedup (falls back to fail + hq resend -> possible duplicate)
-    evidence: "bet 2 run 1/2 (w4 on ci-host: 2 queued messages answered after resume)"
+    evidence: "bet 2 run 1/2 (w4 on ci-host: 2 queued messages answered after resume); 23/12, task 3708: NOT seen again. kill -9 with 2 queued messages, then --resume: the enqueue is in the transcript, neither message was answered, the same on 2.1.303 and 2.1.357"
 
   - id: queued_command_attachment
     internal: 'mid-turn messages are recorded as attachment{type:"queued_command", prompt}, not as user lines'
@@ -300,17 +301,17 @@ rows:
     check: "-"
     fast: false
     disables: transcript-based dedup
-    evidence: bet 2
+    evidence: "bet 2; 2.1.357"
 
   - id: resume_interrupted_turn
     internal: "CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1"
-    use: NOT set by the company (buildEnv). If enabled, the interrupted tool RE-RUNS: side-effect tools (push, deploy, pay) need idempotency; the host reports interruptedTools{sideEffect} for the Resume Delta
+    use: "NOT set by the company (buildEnv). If enabled, the interrupted tool RE-RUNS: side-effect tools (push, deploy, pay) need idempotency; the host reports interruptedTools{sideEffect} for the Resume Delta"
     stability: medium
     canary: "kill -9 mid sleep tool; resume with the env -> task_started again"
     check: "-"
     fast: false
     disables: none
-    evidence: bet 3
+    evidence: "bet 3; 2.1.357: with it the tool runs again, without it nothing"
 
   - id: transient_units_reboot
     internal: "systemd --user units"
@@ -350,7 +351,7 @@ rows:
     check: "-"
     fast: false
     disables: none (pollution alert)
-    evidence: research/05 §2.1
+    evidence: "research/05 §2.1; 2.1.357"
 
   - id: l1_authority
     internal: "L1 Authority section in append-system-prompt"
@@ -420,7 +421,7 @@ rows:
     check: "-"
     fast: false
     disables: reviewer isolation guarantee
-    evidence: B.6
+    evidence: "B.6; 2.1.357: a subagent runs and the result names the session's model"
 
   - id: hook_concurrency_cap
     internal: "12 concurrent hooks cap (2.1.302)"
@@ -430,7 +431,7 @@ rows:
     check: "-"
     fast: false
     disables: none (alert)
-    evidence: B.6
+    evidence: "B.6; 2.1.357: 20 parallel tools, 20 spooled"
 
   - id: hooks_fail_closed
     internal: "hooks fail-closed (2.1.288, 2.1.295 onFailure)"
@@ -441,3 +442,33 @@ rows:
     fast: true
     disables: shifts (would block on hq)
     evidence: B.5
+
+  - id: refusal_fallback
+    internal: "switchModelsOnFlag:true via --settings; system/model_refusal_fallback {original_model, fallback_model, scope, api_refusal_category} and system/model_refusal_no_fallback"
+    use: a request the model's safeguards stop goes on on the fallback model Claude Code has for that kind of stop. The choice is the CLI's, never ours
+    stability: medium
+    canary: "none: there is no official way to raise a stop on purpose, and we do not write a prompt for it. Read the events in hq.db (engine.other)"
+    check: "-"
+    fast: false
+    disables: none (the turn ends with an error, as before)
+    evidence: "hq.db: 2.1.303 fell back from claude-opus-5-5 to claude-opus-4-8 (21/12, cyber), and had no fallback from claude-opus-5-6 (23/12, cyber): the docs ask for >=2.1.354 for that model. NOT seen on 2.1.357 in a real run yet"
+
+  - id: account_switch_resume
+    internal: "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 (buildEnv, bin/claude)"
+    use: "hq moves a shift to another account on the same session; since 2.1.341 `claude -p` may stop before it continues another account's session (rolling out)"
+    stability: medium
+    canary: "a session started on one account, --resume on another: no stop"
+    check: "-"
+    fast: false
+    disables: moving a shift between accounts (new shift + handoff instead)
+    evidence: "23/12, task 3708, 2.1.303 -> 2.1.357 and 2.1.357 -> 2.1.357, both directions: no stop, with the variable and without it. One direction reached a full account, so only its refusal was seen, not an answer"
+
+  - id: model_window
+    internal: "result.modelUsage[<model>].contextWindow, and init.model"
+    use: small-window alert (error-watch.ts), CLAUDE_CODE_AUTO_COMPACT_WINDOW
+    stability: medium
+    canary: "engine model with and without `[1m]`: contextWindow >= AUTO_COMPACT_WINDOW"
+    check: "-"
+    fast: false
+    disables: small-window alert
+    evidence: "2.1.357: 1000000 for claude-opus-5-6 with and without `[1m]`, and for claude-opus-5-5, claude-opus-5, claude-opus-4-8. init.model and the modelUsage key come without the `[1m]` (2.1.303 keeps it)"

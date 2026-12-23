@@ -16,6 +16,7 @@ import { RemoteLauncher, RemoteNode, type SshRun } from '../src/nodes.ts';
 import { hostArgs, type LaunchSpec, type ShiftRow } from '../src/shifts.ts';
 import { HOLD_MS } from '../src/quota-stops.ts';
 import { usage } from '../src/usage.ts';
+import { buildEnv } from '@company/adapter';
 
 const MIN = 60_000;
 const SWEEP_MS = 10 * MIN;
@@ -974,6 +975,33 @@ test('the wrapper runs the CLI in COMPANY_CLAUDE_BIN before a claude on the PATH
     assert.equal(r.status, 127, `${bad}: ${r.stdout}`);
     assert.doesNotMatch(r.stdout, /ran-on/);
     assert.match(r.stderr, /COMPANY_CLAUDE_BIN/);
+  }
+});
+
+test('a session that goes on on another account is not stopped by the CLI\'s account check, in a shift and through the wrapper (task 3708)', async () => {
+  // Since 2.1.341 `claude -p --resume` may stop when the session is another account's. hq moves a shift between accounts on
+  // the same session (rule 4), and the CLI drops CLAUDE_CODE_* from its Bash, so both places set the variable themselves.
+  const m = machine();
+  const cli = join(m.dir, 'cli');
+  writeFileSync(cli, `#!/bin/sh
+case " $* " in *" --resume "*) [ "\${CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG:-}" = 1 ] || { echo "This session belongs to another account" >&2; exit 1; };; esac
+echo "ran-on:$CLAUDE_CODE_OAUTH_TOKEN"
+`);
+  chmodSync(cli, 0o755);
+  const args = ['-p', '--resume', 's-1', 'hi'];
+  const spec = { identity: 'eli', shift: 'eli-1', sessionId: 's-1', resume: true, cwd: m.dir, settingsFile: '', stateRoot: m.dir, oauthToken: 'sk-ant-oat01-second' };
+  // The shift's own CLI. A parent's value is dropped with the rest of its CLAUDE_CODE_*, and ours is set after it.
+  const own = spawnSync(cli, args, { env: buildEnv(spec, { ...m.env, CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: '0' }), encoding: 'utf8' });
+  assert.equal(own.status, 0, own.stderr);
+  assert.equal(own.stdout.trim(), 'ran-on:sk-ant-oat01-second');
+  // A `claude -p --resume` from its Bash: the environment has no CLAUDE_CODE_*, the wrapper sets it. The same with a token given.
+  const tok = join(m.dir, 'tok');
+  writeFileSync(tok, 'sk-ant-oat01-file\n');
+  const wrapper = join(ROOT, 'packages/adapter/bin/claude');
+  for (const [over, want] of [[{ COMPANY_OAUTH_TOKEN_FILE: tok }, 'sk-ant-oat01-file'], [{ CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-given' }, 'sk-ant-oat01-given']] as const) {
+    const r = spawnSync(wrapper, args, { env: { ...m.env, COMPANY_CLAUDE_BIN: cli, ...over }, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), `ran-on:${want}`);
   }
 });
 
