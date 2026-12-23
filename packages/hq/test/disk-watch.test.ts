@@ -162,3 +162,20 @@ test('remoteMachine: df, והניקוי עם רשימה ב-quoting', async () =>
   await r.clean([3, 7]);
   assert.match(cmds[1]!, /--closed-tasks '3,7'/);
 });
+
+test('disk_clean "company": the cleaning is told to stay inside the company, and frees nothing it cannot name', async () => {
+  const { cleanArgs, cleanResult, remoteMachine } = await import('../src/disk-watch.ts');
+  assert.ok(cleanArgs([3], 'company').includes('--company-only'));
+  assert.ok(!cleanArgs([3], 'machine').includes('--company-only'));
+  assert.deepEqual(cleanResult('{"removed":["a"]}\n'), { freed: 0, steps: [{ name: 'company', freed: 0, note: 'a' }] });
+  const cmds: string[] = [];
+  await remoteMachine('n2', async (c) => { cmds.push(c); return '{"removed":[]}\n'; }, 'company').clean([3]);
+  assert.match(cmds[0]!, /--company-only/);
+});
+
+test('a machine set up by hand keeps the full cleaning; the installer asks for the company one', async () => {
+  const { readFileSync } = await import('node:fs');
+  const e = await makeEnv({ noStart: true });
+  assert.equal(e.hq.cfg.diskClean, 'machine');
+  assert.match(readFileSync(new URL('../../../scripts/install.sh', import.meta.url), 'utf8'), /^c\.diskClean \?\?= 'company';$/m);
+});

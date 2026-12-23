@@ -26,7 +26,7 @@ The personality affects style only. The owner's language, truth and accurate rep
 
 ## Automations
 
-None. Whatever is added is written in [org.yaml](../org.yaml) with a switch.
+The ones that keep the server healthy: `accounts`, `disk-watch`, `freeze-watch`, `leftovers-gc`, `pressure-watch` and `stall-watch`. `leftovers-gc` starts off, because it deletes files that git ignores. Each is described in [org.yaml](../org.yaml) with a switch, and so is whatever is added.
 
 ## Escalation
 

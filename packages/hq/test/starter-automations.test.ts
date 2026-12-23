@@ -1,0 +1,23 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { resolve } from 'node:path';
+import { AUTOMATION as DISK } from '../src/disk-watch.ts';
+import { AUTOMATION as FREEZE } from '../src/freeze-watch.ts';
+import { AUTOMATION as LEFTOVERS } from '../src/leftovers-gc.ts';
+import { AUTOMATION as PRESSURE } from '../src/pressure-watch.ts';
+import { AUTOMATION as STALL } from '../src/stall-watch.ts';
+import { syncOrg } from '../src/org.ts';
+import { makeEnv } from './helpers.ts';
+
+const STARTER = resolve(import.meta.dirname, '../../../starter/company');
+
+test('a new company starts with the safety automations on, held by its manager', async () => {
+  const env = await makeEnv({ noStart: true });
+  try {
+    syncOrg(env.hq.store, STARTER, ['manager'], 'manager');
+    for (const id of [DISK, FREEZE, PRESSURE, STALL, 'accounts']) {
+      assert.equal(env.hq.store.toggle(`manager/${id}`), true, id);
+    }
+    assert.equal(env.hq.store.toggle(`manager/${LEFTOVERS}`), false, 'it deletes git-ignored files, so the owner turns it on');
+  } finally { await env.cleanup(); }
+});

@@ -797,6 +797,12 @@ export class Store {
     return r ? r.enabled === 1 : false;
   }
 
+  /** The switch of an automation, whichever identity holds it in org.yaml (`<identity>/<id>`); false when none does. */
+  automationOn(id: string): boolean {
+    const r = this.db.prepare('SELECT enabled FROM toggles WHERE key LIKE ? ORDER BY key LIMIT 1').get(`%/${id}`) as { enabled: number } | undefined;
+    return r?.enabled === 1;
+  }
+
   setToggle(key: string, enabled: boolean, manual = true): void {
     this.db.prepare(`INSERT INTO toggles (key, enabled, manual, updated_at) VALUES (?, ?, ?, ?)
       ON CONFLICT(key) DO UPDATE SET enabled = excluded.enabled, manual = excluded.manual, updated_at = excluded.updated_at`)

@@ -454,7 +454,7 @@ export class Hq {
       // B.7: quota per account every 10 minutes (get_usage, no inference) + the identity check again.
       this.every(T.accountsMs, 'accounts', async () => {
         // Off: an "all full" item left open closes quietly (accounts.watchFull), nothing else runs.
-        if (!this.store.toggle('yoav/accounts')) { this.accounts.watchFull(); return; }
+        if (!this.store.automationOn('accounts')) { this.accounts.watchFull(); return; }
         for (const a of this.accounts.rows()) if (a.config_dir && a.health !== 'needs_login') await this.accounts.verify(a.name);
         await this.accounts.refresh();
       });
@@ -488,7 +488,7 @@ export class Hq {
         this.store.pruneEvents();
       });
       // First quota read right away, so placement doesn't wait 10 minutes for numbers.
-      if (this.store.toggle('yoav/accounts')) this.store.bg(this.accounts.refresh(), 'accounts.refresh');
+      if (this.store.automationOn('accounts')) this.store.bg(this.accounts.refresh(), 'accounts.refresh');
       // A lead that was added to org.yaml and never ran wakes now, not on the first message it happens to get (#68).
       this.scheduler.wakeNewLeads();
       await this.scheduler.sweep();
