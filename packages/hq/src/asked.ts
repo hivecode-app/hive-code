@@ -4,6 +4,7 @@
 // answer. An ask or a GO that answered it marks it handled and is already in "מחכה לך". Derived from the store,
 // nothing kept: the board's `asked`, and the home block `asked {messages[]}`.
 import { OWNER } from '@company/shared';
+import { OWN_WORDS } from './inbox.ts';
 import type { Store } from './store.ts';
 
 export const ASKED_AFTER_MS = 2 * 60_000;
@@ -35,7 +36,7 @@ export function askedList(store: Store): AskedItem[] {
   // A reply is the worker's first message to him at or after his: read once per worker (25 on 19/11), not once for each
   // of his messages (880), and walked in order, since his come oldest first (task 2331: the board read it on every refresh).
   const replyStmt = db.prepare(`SELECT id, body, created_at FROM messages WHERE from_identity = ? AND to_identity = ? AND kind NOT IN ('system','note')
-    AND created_at >= ? ORDER BY created_at, rowid`);
+    AND ${OWN_WORDS('id')} AND created_at >= ? ORDER BY created_at, rowid`);
   const readStmt = db.prepare('SELECT read_at FROM conversations WHERE identity = ?');
   const workers = new Map<string, { replies: Reply[]; next: number; readAt: number }>();
   const worker = (identity: string, from: number) => {

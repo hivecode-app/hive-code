@@ -1,4 +1,5 @@
 import { OWNER } from '@company/shared';
+import { OWN_WORDS } from './inbox.ts';
 import type { Store } from './store.ts';
 import type { Mailbox } from './mailbox.ts';
 import type { TaskRow } from './scheduler.ts';
@@ -16,7 +17,7 @@ export function ownerCompletions(store: Store, mailbox: Mailbox): void {
   if (!settled) reportedBy.set(store, settled = new Map());
   const byId = store.db.prepare('SELECT * FROM tasks WHERE id = ?');
   const byRef = store.db.prepare(`SELECT 1 FROM messages WHERE ref = ? AND to_identity = ? AND kind = 'tell' LIMIT 1`);
-  const byOpener = store.db.prepare(`SELECT 1 FROM messages WHERE from_identity = ? AND to_identity = ? AND created_at >= ? AND created_at <= ? AND kind = 'tell' LIMIT 1`);
+  const byOpener = store.db.prepare(`SELECT 1 FROM messages WHERE from_identity = ? AND to_identity = ? AND created_at >= ? AND created_at <= ? AND kind = 'tell' AND ${OWN_WORDS('id')} LIMIT 1`);
   for (const d of done) {
     if (settled.get(d.id) === d.owner_done_at) continue;
     const task = byId.get(d.id) as TaskRow;

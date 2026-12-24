@@ -18,10 +18,12 @@
 // - When it is back (or its run ended), the manager gets what was written on LOW_MODEL: the messages, the questions, and the
 //   tasks opened and closed, by id and title from hq's tables, never the text (task 3798, 24/12: a conclusion written there
 //   reached the owner and its task closed). Nothing written: nothing sent.
+// - Or a new conversation instead of the same one, when he or the worker's manager asks for it: fresh-conversation.ts.
 // The automation is `model-switch` in org.yaml; off, the labels stay and nothing is told or brought back early.
 import { pre, type EngineEvent, type HqEvent } from '@company/shared';
 import type { Hq } from './hq.ts';
-import { LOW_ASK } from './inbox.ts';
+import { FRESH_OPTION } from './fresh-conversation.ts';
+import { LOW_ASK, OWN_WORDS } from './inbox.ts';
 import type { ShiftRow } from './shifts.ts';
 import { getIdentity } from './org.ts';
 import { hhmm } from './timezone.ts';
@@ -30,7 +32,8 @@ export const AUTOMATION = 'model-switch';
 export const REPEAT_MS = 6 * 3_600_000;
 export const RETURN_MS = 3_600_000;
 export const LABEL = 'lower-model:';
-const LOW_OPTIONS = ['המשך בלי מה שנעצר', 'עצירת העבודה'];
+/** And a third, FRESH_OPTION with the worker's own model: once for a stop (fresh-conversation.ts). */
+export const LOW_OPTIONS = ['המשך בלי מה שנעצר', 'עצירת העבודה'];
 export const LOW_MODEL = 'claude-opus-4-8';
 const SPAN = 'model_switch.span.'; // + shift: since when its conversation is on LOW_MODEL
 const SETTLE_MS = 60_000; // a run that just ended: its task closes, and what it wrote last is read in, after it
@@ -96,10 +99,20 @@ export class ModelSwitch {
 
   enabled(): boolean { return this.hq.automationOn(AUTOMATION); }
 
+  /** A stop of the conversation itself (not only of a subagent) was told on in this shift. */
+  stopped(shift: string): boolean { return this.stoppedAt(shift) != null; }
+
+  /** When the first of them was told; null: none. */
+  stoppedAt(shift: string): number | null {
+    const at = ['switch', 'stop', 'low'].map((k) => this.hq.store.getMeta(`model_switch.${k}.${shift}`)).filter((v) => v != null).map(Number);
+    return at.length ? Math.min(...at) : null;
+  }
+
   async onEvent(e: HqEvent): Promise<void> {
     const { shift, ev, text } = e.data as { shift: string; ev?: EngineEvent; text?: string };
     const s = ev ? modelStop(ev) : errorStop(text);
     if (!s || !e.identity) return;
+    if (!s.local) this.hq.freshConversation.onStop(e.identity, shift);
     const { store, scheduler, mailbox, cfg } = this.hq;
     const row = this.hq.shifts.get(shift), taskId = row?.task_id ?? null;
     const task = taskId == null ? undefined : scheduler.task(taskId);
@@ -128,6 +141,7 @@ export class ModelSwitch {
         `${why}, והעבודה נמשכת על המודל ש-Claude Code קבע לעצירה כזאת.`,
         s.local ? 'השיחה עצמה נשארה על המודל שלה.' : 'השיחה חוזרת למודל הרגיל כשהיא שקטה (לכל היותר פעם בשעה), ובכל הפעלה חדשה.',
         ...(task ? [`המשימה סומנה \`${LABEL}${s.to}\`. את ה-PR שלה סוקרים עם הסוכן \`reviewer\`, שרץ על המודל הרגיל.`] : [])];
+    if (!s.local && !this.hq.freshConversation.isFresh(shift)) body.push(`אפשר גם להתחיל שיחה חדשה על ${this.hq.freshConversation.modelOf(e.identity)}, שממשיכה מ-\`handoff\` בלי מה שנעצר: \`tell\` ל-\`${e.identity}\` עם \`new_conversation: true\`.`);
     mailbox.tell({ msg_id: `model-${what}-${shift}-${now}`, from: 'hq', to, kind: 'system', priority: 'next', body: body.join('\n') });
   }
 
@@ -142,13 +156,15 @@ export class ModelSwitch {
     store.setMeta(`model_switch.low.${shift}`, String(now));
     const boss = who?.reports_to ?? sender;
     const work = task ? `מה התבקש: «${task}».` : who?.title ? `התפקיד: ${who.title}.` : '';
+    const fresh = this.hq.freshConversation.isFresh(shift) ? [] : [FRESH_OPTION + this.hq.freshConversation.modelOf(identity)];
     const headline = `ירידת מודל אצל ${mailbox.label(identity)}. איך להמשיך?`;
     // One card at a time: the one he has not answered yet says the same.
     if (!mailbox.openAsks().some((a) => a.from_identity === identity && a.id.startsWith(LOW_ASK))) {
-      mailbox.ask({ msg_id: `${LOW_ASK}${shift}-${now}-owner`, from: identity, blocking: false, title: headline, headline, options: LOW_OPTIONS, question: [
+      mailbox.ask({ msg_id: `${LOW_ASK}${shift}-${now}-owner`, from: identity, blocking: false, title: headline, headline, options: [...LOW_OPTIONS, ...fresh], question: [
         `המודל ירד מ-${modelName(s.from)} ל-${modelName(s.to!)}, מודל חלש יותר, כי מנגנון הבטיחות עצר בקשה באמצע העבודה.`,
         ...(work ? [work] : []),
         'מתבצע בירור מה בהנחיה גרם לעצירה.',
+        ...(fresh.length ? ['שיחה חדשה: סיכום של העבודה הפתוחה עובר לשיחה נקייה, בלי מה שנעצר. אפשר פעם אחת לכל עצירה.'] : []),
         'בלי תשובה: אחרי הצעד שרץ עכשיו, העבודה תימשך רק בחלקים שלא קשורים למה שנעצר.'].join('\n') });
     }
     mailbox.tell({ msg_id: `${LOW_ASK}${shift}-${now}`, from: 'hq', to: identity, kind: 'system', priority: 'later', body: [
@@ -185,7 +201,7 @@ export class ModelSwitch {
     if (!to || to === s.identity || !this.enabled()) return;
     const tz = this.hq.timeZone(), at = (ts: number) => hhmm(ts, tz);
     const sent = (store.db.prepare(`SELECT id, to_identity, created_at FROM messages WHERE from_identity = ? AND created_at > 0 AND created_at >= ? AND created_at < ?
-      AND kind != 'note' ORDER BY created_at`).all(s.identity, from, until) as { id: string; to_identity: string; created_at: number }[])
+      AND kind != 'note' AND ${OWN_WORDS('id')} ORDER BY created_at`).all(s.identity, from, until) as { id: string; to_identity: string; created_at: number }[])
       .map((m) => `ל${/^[֐-׿]/.test(mailbox.label(m.to_identity)) ? '' : '-'}${mailbox.label(m.to_identity)}, ${at(m.created_at)} (\`${m.id}\`)`);
     // Without the question hq asked in its name (low() above).
     const asked = (store.db.prepare(`SELECT id, title FROM inbox WHERE from_identity = ? AND kind IN ('ask','go') AND created_at >= ? AND created_at < ?
@@ -238,7 +254,7 @@ export class ModelSwitch {
 
   /** The watchdog's: this run is below the model hq sets, or on an old Claude Code, and may start again in a quiet moment. */
   due(s: ShiftRow): boolean {
-    return (!!s.lower_model || this.refresh(s)) && this.enabled() && this.hq.store.now() - Number(this.hq.store.getMeta(`model_switch.back.${s.identity}`) ?? -RETURN_MS) >= RETURN_MS;
+    return (!!s.lower_model || this.refresh(s)) && this.enabled() && !this.hq.freshConversation.pending(s.identity) && this.hq.store.now() - Number(this.hq.store.getMeta(`model_switch.back.${s.identity}`) ?? -RETURN_MS) >= RETURN_MS;
   }
 
   /** A resident, quiet: the same conversation again, on the configured model and the current Claude Code. Failed: ensureResidents brings it up. */

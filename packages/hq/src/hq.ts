@@ -54,6 +54,7 @@ import { Resources, SAMPLE_EVERY_MS } from './resources.ts';
 import { StallWatch, type OpenFilesReader } from './stall-watch.ts';
 import { ErrorWatch } from './error-watch.ts';
 import { ModelSwitch } from './model-switch.ts';
+import { FreshConversation } from './fresh-conversation.ts';
 import { startApi, loadOrCreateToken, health, ACCOUNTS_KEY_FILE, type ApiServer } from './api.ts';
 import { Auth } from './auth.ts';
 import { Ingest, startIngestSocket, type Ticketer } from './ingest.ts';
@@ -176,6 +177,7 @@ export class Hq {
   readonly stallWatch: StallWatch;
   readonly errorWatch: ErrorWatch;
   readonly modelSwitch: ModelSwitch;
+  readonly freshConversation: FreshConversation;
   readonly pressureWatch: PressureWatch;
   readonly unidentifiedWatch: UnidentifiedWatch;
   readonly unreservedWatch: UnreservedWatch;
@@ -296,6 +298,7 @@ export class Hq {
     this.errorWatch = new ErrorWatch(this);
     this.modelSwitch = new ModelSwitch(this, deps.claudeVersion);
     this.watchdog.modelSwitch = this.modelSwitch;
+    this.freshConversation = new FreshConversation(this);
     this.pressureWatch = new PressureWatch(this);
     this.unidentifiedWatch = new UnidentifiedWatch(this);
     this.unreservedWatch = new UnreservedWatch(this);
@@ -563,7 +566,7 @@ export class Hq {
       this.every(5_000, 'mailbox', () => this.mailbox.sweep());
       if (this.nodes.list.length) this.every(30_000, 'nodes', () => this.pollNodes());
       this.every(5_000, 'spool', () => this.shifts.collectSpools());
-      this.every(T.watchdogMs, 'watchdog', async () => { await this.watchdog.sweep(); await this.shifts.releaseEnded(); this.modelSwitch.written(); });
+      this.every(T.watchdogMs, 'watchdog', async () => { await this.watchdog.sweep(); await this.shifts.releaseEnded(); this.modelSwitch.written(); await this.freshConversation.sweep(); });
       this.every(T.livenessMs, 'liveness', () => this.shifts.pingAll());
       this.every(T.schedulerMs, 'scheduler', async () => {
         await this.scheduler.sweep();

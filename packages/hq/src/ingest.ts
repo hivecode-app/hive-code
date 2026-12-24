@@ -220,8 +220,14 @@ export class Ingest {
           attachments = this.preparedFiles.get(e.id) ?? [];
           if (!this.preparedFiles.has(e.id)) throw new IngestError(400,'files require asynchronous ingest','קבצים נשלחים דרך מסלול ההודעות הרגיל');
         }
+        const fresh = a.new_conversation === true;
+        if (fresh) {
+          const why = to === OWNER || to === 'hq' ? 'אפשר להתחיל שיחה חדשה רק אצל עובד.' : this.hq.freshConversation.refusal(to, e.identity);
+          if (why) throw new IngestError(409, `tell: no new conversation for ${to}`, `${why} ההודעה עצמה לא נשלחה.`);
+        }
         const m = mailbox.tell({ msg_id: e.id, from: e.identity, to, body, attachments, priority: pr, urgency, ref: s(a.ref), fyi: a.fyi === true || isBareAck(body),
           alert_hint: pr === 'now' ? null : a.fyi === true ? 'fyi' : (a.eta_min != null || a.eta_at != null) && a.eta_done !== true ? 'eta' : null });
+        if (fresh) this.hq.freshConversation.start(to, e.identity);
         const estimate = this.estimate(e, a, s(a.body)?.split('\n').map((x) => x.trim()).find(Boolean)?.slice(0, 200) ?? null, false);
         return { ok: true, id: e.id, ref: m.id, ...(estimate ? { result: { estimate } } : {}) };
       }
@@ -517,8 +523,11 @@ export class Ingest {
         }
         return { ok: true, id: e.id, result: { stored: true, file, pr: 'pending' } };
       }
+      case 'handoff':
+        if (a.new_conversation === true) this.hq.freshConversation.onHandoff(e.identity);
+        return { ok: true, id: e.id, result: { stored: true } };
       default:
-        // remember / handoff / status: stored durably now (ops table),
+        // remember / status: stored durably now (ops table),
         // consumed by memory consolidation, prime.json (handoff) and the board.
         return { ok: true, id: e.id, result: { stored: true } };
     }

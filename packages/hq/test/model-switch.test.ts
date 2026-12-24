@@ -267,7 +267,7 @@ test('a conversation that fell to the lowest model: the owner is asked in his wo
     await says(e, shift, toLow(`${LOW_MODEL}[1m]`));
     assert.deepEqual(low().map((m) => m.to), [who], 'also after the manager heard of the fall to the higher one');
     const [ask] = lowAsks(e), [worker] = low();
-    assert.deepEqual([ask!.from_identity, ask!.blocking, ask!.options.length], [who, false, 2]);
+    assert.deepEqual([ask!.from_identity, ask!.blocking, ask!.options.length], [who, false, 3]);
     assert.ok(ask!.headline!.includes(hq.mailbox.label(who)));
     for (const part of ['לתקן את הטופס', 'Opus 5.6', 'Opus 4.8', 'בלי תשובה', 'רק בחלקים שלא קשורים']) assert.ok(ask!.question.includes(part), part);
     assert.doesNotMatch(ask!.question, /claude-|cyber|`|WHAT-WAS/, 'his words');

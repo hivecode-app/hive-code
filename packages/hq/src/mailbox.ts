@@ -11,7 +11,7 @@ import { hostname } from 'node:os';
 import { g, loadNames, OWNER, englishLines, hebrewLines, ownerLanguageReminder, type OwnerLanguage, type CompanyNames, type AskDTO, type InboxItemDTO, type AskRequest, type DeliveryState, type MessageKind, type MessageState, type Priority, type TellRequest, type Urgency, type WaitingOn } from '@company/shared';
 import type { Store } from './store.ts';
 import type { HqConfig } from './config.ts';
-import { ASKER_WAITS, type Inbox } from './inbox.ts';
+import { ASKER_WAITS, LOW_ASK, OWN_WORDS, type Inbox } from './inbox.ts';
 import { QuotaParked, type ShiftManager, type ShiftRow } from './shifts.ts';
 import { getIdentity, isStandingWorker, projectLead } from './org.ts';
 import { toDTO, type AttachmentDTO, type Uploads } from './uploads.ts';
@@ -31,6 +31,9 @@ const AFTER_LAST_TAKEN = `COALESCE(m.delivered_at, m.created_at) > COALESCE((SEL
 const UNTAKEN_SINCE = `NOT m.id GLOB 'task-*' AND (m.state = 'queued'
   OR (m.state = 'seen' AND m.seen_at > @at AND ${AFTER_LAST_TAKEN})
   OR (m.state = 'delivered' AND ${AFTER_LAST_TAKEN}))`;
+
+/** Event: a message taken as read with no echo of it (settle). */
+const SETTLED = 'message.settled';
 
 /** messages.error of a message parked on quota (park): what holds it, for its sender. */
 export const QUOTA_PARKED = 'חונה על מכסה';
@@ -466,6 +469,26 @@ export class Mailbox {
     return true;
   }
 
+  /**
+   * A new conversation replaces [shift] after a safeguards' stop, and goes on from the handoff of [handoffAt] (fresh-conversation.ts).
+   * What hq itself told the worker about that shift is over. What it read after the handoff and left open is in neither: it
+   * goes back to `queued`, and the new conversation gets it whole. So does one that came after the handoff and may not have
+   * been read (`held_by_cli`). The rest it read stays `seen`. When it was read is not known without an echo (SETTLED):
+   * then one delivered before the handoff counts as read before it.
+   */
+  carryOver(identity: string, shift: string, handoffAt: number): void {
+    const rows = this.store.db.prepare(`SELECT id, state, seen_at, delivered_at, created_at, held_by_cli FROM messages WHERE to_identity = ? AND state IN ('queued','seen')`).all(identity) as Pick<MessageRow, 'id' | 'state' | 'seen_at' | 'delivered_at' | 'created_at' | 'held_by_cli'>[];
+    const noEcho = new Set(this.store.db.prepare(`SELECT json_extract(data, '$.id') FROM events WHERE identity = ? AND type = ? AND ts >= ?`).pluck().all(identity, SETTLED, handoffAt) as string[]);
+    const after = (m: (typeof rows)[number]) => (m.state === 'queued' ? !!m.held_by_cli && m.created_at > handoffAt
+      : ((noEcho.has(m.id) ? m.delivered_at : m.seen_at) ?? 0) > handoffAt);
+    for (const m of rows) {
+      if (m.id.startsWith(`${LOW_ASK}${shift}-`) || m.id.startsWith(`rotate-${shift}-`)) this.markHandled(m.id);
+      else if (after(m)) {
+        this.setState(m.id, 'queued', { shift_id: null, delivered_at: null, seen_at: null, last_attempt_at: null, resurrected: 0, error: null, held_by_cli: 0 });
+      }
+    }
+  }
+
   /** One delivery attempt over the best channel available right now. */
   /**
    * `retry` asks the host to write a fresh stdin line for a message it never got accepted (written/failed).
@@ -794,7 +817,7 @@ export class Mailbox {
     if (before.length) this.saveNote(row, cur.seq, before, reaching.some((e) => e.seq < firstTriggerSeq), start?.ts ?? 0);
     // The last moment something reached him: a tool call to him, or a message stored to him (any path: MCP, the API from Bash).
     let lastReachSeq = reaching.at(-1)?.seq ?? 0;
-    const lastStoredAt = (db.prepare(`SELECT MAX(created_at) FROM messages WHERE from_identity = ? AND to_identity = ? AND kind != 'note'
+    const lastStoredAt = (db.prepare(`SELECT MAX(created_at) FROM messages WHERE from_identity = ? AND to_identity = ? AND kind != 'note' AND ${OWN_WORDS('id')}
       AND id NOT IN (${triggers.map(() => '?').join(',')}) AND created_at >= ?`).pluck()
       .get(row.identity, OWNER, ...triggers.map((t) => `${t.id}-reply`), Math.min(...triggers.map((t) => t.seen_at ?? t.created_at))) as number | null) ?? 0;
     if (!ev.isError) {
@@ -834,7 +857,7 @@ export class Mailbox {
     reached: boolean, sinceTs: number): void {
     if (reached) return;
     const stored = this.store.db.prepare(`SELECT 1 FROM messages WHERE from_identity = ? AND to_identity = ? AND kind != 'note'
-      AND id NOT LIKE '%-reply' AND created_at >= ? LIMIT 1`).get(row.identity, OWNER, sinceTs);
+      AND id NOT LIKE '%-reply' AND ${OWN_WORDS('id')} AND created_at >= ? LIMIT 1`).get(row.identity, OWNER, sinceTs);
     if (stored) return;
     const mine = window.filter((e) => e.data.shift === row.id);
     const lastTool = mine.filter((e) => e.type === 'engine.tool_use' && !e.data.ev?.parentToolUseId).at(-1)?.seq ?? 0;
@@ -869,7 +892,7 @@ export class Mailbox {
   unanswered(identity: string, since = 0): MessageRow[] {
     return (this.store.db.prepare(`SELECT * FROM messages m WHERE m.from_identity = @owner AND m.to_identity = @identity AND m.kind = 'tell'
       AND m.created_at >= @since AND m.state != 'handled' AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.from_identity = m.to_identity
-        AND r.to_identity = @owner AND r.kind NOT IN ('system','note') AND r.created_at >= m.created_at
+        AND r.to_identity = @owner AND r.kind NOT IN ('system','note') AND ${OWN_WORDS('r.id')} AND r.created_at >= m.created_at
         AND NOT (r.id LIKE '%-reply' AND r.ref IS NOT m.id AND (SELECT q.rowid FROM messages q WHERE q.id = r.ref) < m.rowid))
       ORDER BY m.created_at, m.rowid`).all({ owner: OWNER, identity, since }) as StoredRow[]).map(r=>this.currentAttachments(hydrate(r)));
   }
@@ -885,7 +908,7 @@ export class Mailbox {
   }
 
   /** The brief of a run that ended and goes on in the same session (a rest, an account switch): sorted like the rest. */
-  settleBrief(row: Pick<ShiftRow, 'id' | 'started_at' | 'account'>, id: string): void {
+  settleBrief(row: Pick<ShiftRow, 'id' | 'identity' | 'started_at' | 'account'>, id: string): void {
     this.settle(row, 'AND m.id = ?', id);
   }
 
@@ -900,13 +923,16 @@ export class Mailbox {
    * behind: it goes back to `queued` with `held_by_cli`, and is sent again only if the next run's host finds it was left
    * in the CLI's queue (deliverOne). Codex has no queue of its own, so there the work alone decides.
    */
-  private settle(row: Pick<ShiftRow, 'id' | 'started_at' | 'account'>, filter = '', ...args: string[]): void {
+  private settle(row: Pick<ShiftRow, 'id' | 'identity' | 'started_at' | 'account'>, filter = '', ...args: string[]): void {
     const held = row.account === 'codex' ? [] : this.shifts.heldAtExit(row);
     const left = this.store.db.prepare(`SELECT m.id, m.from_identity, ${ANSWERED} AS answered, ${READ_WITHOUT_ECHO} AS read FROM messages m WHERE m.shift_id = ?
       AND m.state = 'delivered' AND m.to_identity != ? ${filter}`).all(row.id, OWNER, ...args) as { id: string; from_identity: string; answered: number; read: number }[];
     const own = (id: string) => ['nudge', 'rotate'].some((k) => id.startsWith(`${k}-${row.id}-`));
     for (const m of left) {
-      if (m.answered || (m.read && held && !held.includes(m.id))) this.setState(m.id, 'seen', { error: null });
+      if (m.answered || (m.read && held && !held.includes(m.id))) {
+        this.setState(m.id, 'seen', { error: null });
+        this.store.emit(SETTLED, row.identity, { id: m.id }); // seen_at is now, not when it was read (carryOver)
+      }
       else if (m.from_identity === 'hq' && own(m.id)) this.setState(m.id, 'failed', { error: 'the shift it was about ended' });
       else this.setState(m.id, 'queued', { shift_id: null, delivered_at: null, last_attempt_at: null, resurrected: 0, error: null, held_by_cli: held || !m.read ? 0 : 1 });
     }

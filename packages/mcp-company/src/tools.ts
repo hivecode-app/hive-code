@@ -68,6 +68,8 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       fyi: { type: 'boolean', description: 'To ' + O + ': a badge only, no sound and no notification. Between workers: does not wake, delivered with the next turn. For an update that asks nothing of the recipient and nobody waits on ("waiting on X", "passed it to Dana"). It does not wake the recipient, '
         + 'and is delivered with its next turn. Not for a question, a request, a "merged" or anything someone waits on' },
       ref: s('Id of the message being answered, e.g. m-8812'),
+      new_conversation: { type: 'boolean', description: 'Only for a worker whose request the safeguards stopped, by its manager or the company manager: after a new handoff and the end of its turn, it goes on in a new conversation on its own model. '
+        + 'Once for a stop; you get one line with the model it runs on. Do not write in body what was stopped, also not in other words' },
       ...etaArgs,
     }, ['to', 'body']),
     tool('ask', 'Ask ' + O + ' or the manager a question. ' + He + ' sees it as a message in ' + his + ' chat with you: the headline first, buttons from options under it, '
@@ -112,6 +114,8 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       confidence: oneOf(['low', 'medium', 'high'], 'Confidence'),
       reason: s('Why handing off, e.g. context, end_of_day'),
       task: s('Task id'),
+      new_conversation: { type: 'boolean', description: 'Only when ' + O + ' asked you to go back to your model after the safeguards stopped a request here: when this turn ends, a new conversation starts from this handoff, on the model set for you. '
+        + 'Only what is in the handoff goes over: all the open work, who asked for it and how to close it. What was stopped: one general line with the decision about it, not quoted and not in other words' },
     }, ['state']),
     tool('status', 'Update your working status. With state "done" the task closes; always give summary: it is the line ' + O + ' sees under "Since you were here" and "What finished". '
       + 'Without summary ' + he + ' sees only the task title. '

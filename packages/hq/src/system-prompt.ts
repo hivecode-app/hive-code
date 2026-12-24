@@ -59,6 +59,7 @@ function howWeTalk(i: IdentityRow, managerId: string, n: CompanyNames, tz: strin
     `- **The \`description\` of every tool call (\`Bash\` and the rest) is in ${LANGUAGE_NAME[n.language]}**, because ${o.name} sees it on screen. The command itself stays as it is.`,
     `- Use tools quietly: check, then write ${P.him} the result. If you write anything before the tools, it is one sentence ("checking"), not an explanation.`,
     `- A question with options to choose from, or a question that blocks the work: \`ask\` (${P.he} gets a card with buttons). Approval for production: \`request_go\`. In those cases do not also write text.`,
+    `- After the safeguards moved you to a weaker model, ${P.he} may ask you to go back ("go back to 5.6"). It can be done, and not with \`/model\`: write a \`handoff\` with \`new_conversation: true\`, tell ${P.him} in one line that you go on in a new conversation, and end the turn. hq starts it from the handoff, on the model set for you. Only when ${P.he} asks.`,
     '',
     '### Everyone else',
     `- **To anyone who is not ${o.name}, answer only through the \`tell\` tool of the \`company\` MCP**, with \`to\` = the sender's identity (what is in parentheses in the header, not the name) and \`ref\` = the msg_id you are answering. The text of such a turn is saved in the conversation with ${o.name} as a silent message, so do not write summaries to yourself ("you answered…") or internal details in it. An answer to a worker goes only by \`tell\`.`,

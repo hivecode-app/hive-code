@@ -146,7 +146,17 @@ export class NodeGone extends Error {
   constructor(machine: string) { super(`no node ${machine} in hq.config.json`); this.machine = machine; }
 }
 
-const NEW_SHIFT_REASONS = new Set(['rotation', 'task_done', 'role_change', 'machine_move', 'resume_rejected', 'stuck']);
+/** A conversation that was stopped by the safeguards ends, and a new one goes on from its handoff (fresh-conversation.ts). */
+export const MODEL_FRESH = 'model_fresh';
+
+const NEW_SHIFT_REASONS = new Set([MODEL_FRESH, 'rotation', 'task_done', 'role_change', 'machine_move', 'resume_rejected', 'stuck']);
+
+/**
+ * SQL on `messages`: read in a conversation that ended for MODEL_FRESH, or before it. It may be what the safeguards stopped, so
+ * its text does not go into the prime of a later conversation. Not one that a later conversation took in.
+ */
+const STOPPED_BEFORE = `(state = 'seen' AND EXISTS (SELECT 1 FROM shifts f WHERE f.identity = messages.to_identity AND f.end_reason = '${MODEL_FRESH}'
+  AND messages.created_at <= f.ended_at AND NOT EXISTS (SELECT 1 FROM shifts l WHERE l.id = messages.shift_id AND l.shift_no > f.shift_no)))`;
 
 /** `systemctl --user` needs the user bus; a shell started outside the session may lack XDG_RUNTIME_DIR. */
 function userBusEnv(): NodeJS.ProcessEnv {
@@ -366,7 +376,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     // A shift number whose session never ran (launch/stop failed before any frame) is reused as new.
     const neverRan = !!last && last.host_seq === 0 && last.run_start_seq == null;
     // A lead that rested past its prompt cache with a big context: a resume would write all of it to the cache again (rotation.ts).
-    const restRotate = !!last && !opts.forceNew && !neverRan && !cur && restRotationDue(this.cfg, this.store, last, this.store.now());
+    const restRotate = !!last && !opts.forceNew && !neverRan && !cur && !this.keepConversation?.(identity) && restRotationDue(this.cfg, this.store, last, this.store.now());
     const wouldResume = !!last && (last.account === 'codex') === onCodex && !neverRan && !opts.forceNew && !NEW_SHIFT_REASONS.has(last.end_reason ?? '')
       && !restRotate && !this.pastTask(identity, last.task_id) && (!ownTask || last.task_id === ownTask.id);
     let cwd = opts.cwd ?? this.taskCwd(opts.taskId ?? ownTask?.id ?? (wouldResume ? last!.task_id : null), identity) ?? this.projectCwd(identity) ?? this.cfg.defaultCwd;
@@ -446,6 +456,11 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     if (!isStandingWorker(getIdentity(this.store, identity), this.cfg.managerId)) return undefined;
     return this.store.db.prepare(`SELECT id FROM tasks WHERE identity = ? AND (state IN ('running','resting')
       OR (state IN ('open','interrupted') AND started_at IS NOT NULL)) ORDER BY updated_at DESC LIMIT 1`).get(identity) as { id: number } | undefined;
+  }
+
+  /** Its worker read it in a conversation the safeguards stopped (STOPPED_BEFORE): hq does not quote it to the one after. */
+  closedByStop(msgId: string): boolean {
+    return this.store.db.prepare(`SELECT 1 FROM messages WHERE id = ? AND ${STOPPED_BEFORE}`).get(msgId) != null;
   }
 
   /** In a turn or still starting (a message just woke it): stopping it now would cut an answer. */
@@ -756,7 +771,8 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       // the look past relaunchWaitMs: it throws here, and the running shift stays (the next sweep's rebalance tries again).
       const pre = opts.cwd ? undefined : cur.cwd ?? this.taskCwd(opts.taskId ?? null, row.identity);
       if (pre) await this.checkTaskCwd(pre, true);
-      if (this.get(id)?.started_at !== startedAt || this.get(id)?.state !== 'live') return null;
+      const now = this.get(id);
+      if (now?.started_at !== startedAt || now.state !== 'live' || (opts.spareTurn && this.midTurn(now))) return null;
       await this.stopUnlocked(id, reason, startedAt);
       return this.requestUnlocked(row.identity, opts);
     });
@@ -1008,6 +1024,9 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
   /** Why no Claude run can start now (every account blocked), or null (accounts.ts). */
   quotaParked: (() => string | null) | null = null;
 
+  /** It is about to write the handoff of a clean conversation (fresh-conversation.ts): hq does not replace its conversation on its own meanwhile. */
+  keepConversation: ((identity: string) => boolean) | null = null;
+
   /** Memory lookup for prime.json (set by hq: ingest recall over memory/). */
   primeRecall: ((identity: string, query: string) => Promise<PrimeMemory>) | null = null;
 
@@ -1025,8 +1044,8 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     // (`seen`): what waits (`queued`) the flush on `live` sends on stdin.
     // Each is shown once (invariant 6). An image sent alone has no text: the summary still says so.
     const msgs = (states: string) => this.store.db.prepare(`SELECT id, from_identity,
-      CASE WHEN body = '' AND attachments IS NOT NULL THEN '(attached image)' ELSE body END AS body FROM messages WHERE to_identity = ?
-      AND state IN (${states}) ORDER BY created_at LIMIT 20`).all(identity) as { id: string; from_identity: string; body: string }[];
+      CASE WHEN ${STOPPED_BEFORE} THEN '' WHEN body = '' AND attachments IS NOT NULL THEN '(attached image)' ELSE body END AS body, ${STOPPED_BEFORE} AS closed FROM messages WHERE to_identity = ?
+      AND state IN (${states}) ORDER BY created_at LIMIT 20`).all(identity) as { id: string; from_identity: string; body: string; closed: number }[];
     const open = msgs(`'queued','delivered','seen'`);
     const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
     const handoffArgs = handoffRow ? (JSON.parse(handoffRow.args) as Record<string, unknown>) : null;
@@ -1044,7 +1063,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       ...(handoffArgs ? { handoff: cut(handoffYaml(handoffArgs), PRIME_BUDGETS.handoff) } : {}),
       ...(mem.top ? { topRecord: cut(`[${mem.top.ref}]\n${mem.top.body}`, PRIME_BUDGETS.topRecord) } : {}),
       ...(mem.others.length ? { memoryIndex: cut(mem.others.map((r) => `- ${r}`).join('\n'), PRIME_BUDGETS.memoryIndex) } : {}),
-      ...(pending.length ? { inbox: cut(pending.map((m) => `- ${m.id} from ${m.from_identity}: ${m.body.replace(/\s+/g, ' ').slice(0, 200)}`).join('\n'), PRIME_BUDGETS.inbox) } : {}),
+      ...(pending.length ? { inbox: cut(pending.map((m) => `- ${m.id} from ${m.from_identity}: ${m.closed ? '(read in the previous conversation, which the safeguards stopped: its text is not repeated here, go by the handoff)' : m.body.replace(/\s+/g, ' ').slice(0, 200)}`).join('\n'), PRIME_BUDGETS.inbox) } : {}),
       ...(mem.others.length ? { pointers: cut(`Details: ${mem.others.slice(0, 3).map((r) => `recall ${r}`).join(' · ')}`, PRIME_BUDGETS.pointers) } : {}),
     };
     const file = `${dir}/prime.json`;
@@ -1118,7 +1137,8 @@ function unknownIdentity(id: string): IdentityRow {
 }
 
 function handoffYaml(a: Record<string, unknown>): string {
-  return Object.entries(a).filter(([, v]) => v != null && v !== '' && !(Array.isArray(v) && !v.length))
+  // `new_conversation` started this very conversation: not an instruction to it.
+  return Object.entries(a).filter(([k, v]) => k !== 'new_conversation' && v != null && v !== '' && !(Array.isArray(v) && !v.length))
     .map(([k, v]) => Array.isArray(v) ? `${k}:\n${v.map((x) => `  - ${String(x)}`).join('\n')}` : `${k}: ${String(v)}`).join('\n');
 }
 
