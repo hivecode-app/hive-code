@@ -29,7 +29,7 @@ import { getIdentity, isStandingWorker } from './org.ts';
 import { deployReportOf, DeployReportError, prNumber, taskIds } from './awaiting.ts';
 import { HandoffError } from './tab/handoffs.ts';
 import { HomeError } from './home.ts';
-import { GoCloseError, isBareAck, waitingLine } from './mailbox.ts';
+import { CardCloseError, isBareAck, waitingLine } from './mailbox.ts';
 import { FILE_MODES, memoryFilePath } from './memory-files.ts';
 import { blobSha, MAX_TEXT_BYTES, secretIn } from './memory-registry.ts';
 import { guarded, requestUrl } from './http-guard.ts';
@@ -231,10 +231,13 @@ export class Ingest {
         return { ok: true, id: e.id, ref: ask.id };
       }
       case 'withdraw_ask': {
-        const id = need('ask');
-        const ask = mailbox.getAsk(id);
-        if (!ask || ask.from_identity !== e.identity) throw new IngestError(404, `withdraw_ask: no ask ${id} of ${e.identity}`, `אין שאלה פתוחה שלך עם המזהה ${id}`);
-        return { ok: true, id: e.id, ref: id, result: { withdrawn: mailbox.withdraw(id, s(a.note)) } };
+        try {
+          const r = mailbox.withdrawAsk(need('ask'), e.identity, s(a.note));
+          return { ok: true, id: e.id, ref: r.id, result: { withdrawn: r.withdrawn } };
+        } catch (err) {
+          if (err instanceof CardCloseError) throw new IngestError(err.status, err.message, err.he);
+          throw err;
+        }
       }
       case 'withdraw_go': {
         const outcome = need('outcome');
@@ -245,7 +248,7 @@ export class Ingest {
           const r = mailbox.closeGo(need('ref'), outcome, e.identity, s(a.message), s(a.note));
           return { ok: true, id: e.id, ref: `inbox-${r.item.id}`, result: { closed: !r.already, state: r.item.state, ...(r.quote ? { quote: r.quote } : {}) } };
         } catch (err) {
-          if (err instanceof GoCloseError) throw new IngestError(err.status, err.message, err.he);
+          if (err instanceof CardCloseError) throw new IngestError(err.status, err.message, err.he);
           throw err;
         }
       }
@@ -723,9 +726,9 @@ export class Ingest {
 
   /** Before a worker's tell is written (mcp-company): would it only bounce? {refused, reason} for the tool to return now. */
   reach(raw: unknown): { refused: boolean; reason?: string } {
-    const b = (raw ?? {}) as { identity?: unknown; to?: unknown };
+    const b = (raw ?? {}) as { identity?: unknown; to?: unknown; ref?: unknown };
     if (typeof b.identity !== 'string' || typeof b.to !== 'string') throw new IngestError(400, 'reach: identity and to are required');
-    const reason = this.hq.mailbox.refusal(b.identity, b.to);
+    const reason = this.hq.mailbox.refusal(b.identity, b.to, s(b.ref));
     return reason ? { refused: true, reason } : { refused: false };
   }
 

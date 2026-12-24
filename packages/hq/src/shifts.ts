@@ -318,13 +318,13 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     return this.locked(identity, () => this.requestUnlocked(identity, opts));
   }
 
-  /** A task worker (team_kind task) whose task is done: no shift starts for it again except by hand. */
+  /** A task worker (team_kind task) whose task ended (as in mailbox.ts taskClosed): no shift starts for it again except by hand. */
   private taskClosed(identity: string, taskId?: number | null): boolean {
     const r = (taskId != null
       ? this.store.db.prepare('SELECT state FROM tasks WHERE id = ?').get(taskId)
       : this.store.db.prepare(`SELECT t.state FROM tasks t JOIN identities i ON i.id = t.identity
           WHERE t.identity = ? AND i.team_kind = 'task' ORDER BY t.id DESC LIMIT 1`).get(identity)) as { state: string } | undefined;
-    return r?.state === 'done';
+    return r?.state === 'done' || r?.state === 'closed';
   }
 
   private async requestUnlocked(identity: string, opts: RequestOpts): Promise<ShiftRow> {

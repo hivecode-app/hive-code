@@ -39,7 +39,7 @@ export interface ServerDeps {
    * tell: asks hq whether the recipient is a closed task's worker before the op is written, so the refusal comes back in
    * this call and not as a bounce that wakes the sender for another turn. Null (hq slow or away): the tell goes on as usual.
    */
-  reach?: (to: string) => Promise<{ refused: boolean; reason?: string } | null>;
+  reach?: (to: string, ref?: string) => Promise<{ refused: boolean; reason?: string } | null>;
   /** reserve / release: hq answers in the same call (reserve may wait for a place, up to ~100s). */
   lease?: (req: Record<string, unknown>) => Promise<unknown>;
   now?: () => Date;
@@ -118,7 +118,7 @@ export function createServer(deps: ServerDeps) {
     }
 
     if (def.name === 'tell' && deps.reach && typeof args.to === 'string' && args.to !== OWNER && args.to !== 'hq') {
-      const r = await deps.reach(args.to).catch(() => null);
+      const r = await deps.reach(args.to, typeof args.ref === 'string' ? args.ref : undefined).catch(() => null);
       if (r?.refused) return text(r.reason ?? 'ההודעה לא נשלחה: המשימה הזו כבר נסגרה. אם צריך להמשיך, פותחים צוות חדש (`open_team`).', true);
     }
 

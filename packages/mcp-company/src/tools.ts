@@ -163,8 +163,10 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       force: { type: 'boolean', description: 'Close even when ' + O + ' is still waiting for an answer from the worker (without it hq warns and does not close)' },
       ...awaitingArgs,
     }, ['team']),
-    tool('withdraw_ask', 'Close an ask of yours that was decided another way, so it does not stay in ' + O + '\'s "Needs you" list. The card is removed; no answer is sent.', {
-      ask: s('The ask id (the ref ask returned)'),
+    tool('withdraw_ask', 'Close an ask of yours that was decided another way, so it does not stay in ' + O + '\'s "Needs you" list. The card is removed; no answer is sent. '
+      + 'Before you close your task, close the asks you no longer need: one left open passes to whoever is responsible for the task. '
+      + 'Only whoever asked, their manager, whoever is responsible for their closed task or ' + n.manager.name + '.', {
+      ask: s('The ask id (the ref ask returned, or inbox-<n>)'),
       note: s('Why it closed, one line in the owner\'s language'),
     }, ['ask']),
     tool('withdraw_go', 'Close a GO request of yours that was already decided, so it does not stay in ' + O + '\'s "Needs you" list. '

@@ -1090,3 +1090,206 @@ test('a message sent twice changes nothing after the first time, also across a r
     assert.equal(hq.mailbox.getAsk('q-last')!.state, 'answered');
   } finally { await again?.stop(); await env.cleanup(); }
 });
+
+/** A task worker on its open task, opened by eli and reporting to [boss]. */
+function openWorker(env: TestEnv, title: string, boss = 'eli', state = 'running'): { id: number; worker: string } {
+  const { hq } = env;
+  const t = hq.scheduler.addTask({ title, project: 'agent-company', labels: ['opened-by:eli'] });
+  const worker = `agent-company-t${t.id}`;
+  hq.store.db.prepare(`INSERT INTO identities (id, name, team_kind, project, reports_to, lifecycle, source, updated_at)
+    VALUES (?, 'אביב', 'task', 'agent-company', ?, 'ephemeral', 'runtime', 0)`).run(worker, boss);
+  hq.store.db.prepare('UPDATE tasks SET identity = ?, state = ?, started_at = 1 WHERE id = ?').run(worker, state, t.id);
+  return { id: t.id, worker };
+}
+
+test('a question open when its task ends passes to the one responsible, however the task ended', async () => {
+  type Env = Awaited<ReturnType<typeof makeEnv>>;
+  const live = async (env: Env, worker: string) => {
+    env.hq.mailbox.tell({ msg_id: `warm-${worker}`, from: 'hq', to: worker, kind: 'system', body: 'שלום' });
+    await until(() => env.hq.shifts.current(worker)?.state === 'live', 'live');
+    env.hq.store.db.prepare('UPDATE shifts SET task_id = (SELECT id FROM tasks WHERE identity = shifts.identity) WHERE identity = ?').run(worker);
+  };
+  const op = (name: string, args: Record<string, unknown>, id: string, identity: string) =>
+    ({ v: 1, id, ts: new Date().toISOString(), identity, shift: `${identity}-1`, sessionId: null, op: name, args });
+  const ways: { name: string; close: (env: Env, id: number, worker: string) => Promise<unknown> | unknown; state?: string; go?: boolean }[] = [
+    { name: 'closed with no shift', close: (env, id) => env.hq.scheduler.completeTask(id) },
+    { name: 'close_team', close: (env, id) => env.hq.ingest.receive(op('close_team', { team: `t${id}`, reason: 'בוטל' }, 'eli-1:c', 'eli')) },
+    { name: 'status done, after the merge', close: async (env, id, worker) => { await live(env, worker); await env.hq.scheduler.finishByWorker(id, worker, 'done-op'); } },
+    { name: 'its shift ended as done', close: async (env, _id, worker) => { await live(env, worker); await env.hq.shifts.stop(env.hq.shifts.current(worker)!.id, 'task_done'); } },
+    { name: 'its issue closed while it waited in the queue', state: 'queued', go: true, close: (env, id) => env.hq.scheduler.setTaskState(id, 'closed') },
+  ];
+  for (const way of ways) {
+    const env = await makeEnv();
+    try {
+      const { hq } = env;
+      hq.store.setToggle('scheduler', false);
+      const { id, worker } = openWorker(env, 'צבע הכפתור', 'eli', way.state);
+      hq.mailbox.ask({ msg_id: 'q-color', from: worker, headline: 'איזה צבע לכפתור?', question: 'הכפתור במסך הבית', options: ['כחול', 'ירוק'] });
+      hq.mailbox.ask({ msg_id: `model-low-${worker}`, from: worker, question: 'ירידת מודל. איך להמשיך?' });
+      hq.mailbox.ask({ msg_id: 'q-other', from: 'amit', question: 'של עובד אחר' });
+      if (way.go) hq.inbox.add({ kind: 'go', from_identity: worker, title: 'GO: פריסה', blocking: true, ref: 'go-1' });
+      await way.close(env, id, worker);
+      await until(() => ['done', 'closed'].includes(hq.scheduler.task(id)!.state) && !!hq.mailbox.get('q-color-handover-eli'), `${way.name}: handed over`);
+
+      if (way.go) assert.equal(hq.mailbox.get(`task-${id}-go-handover`)?.to_identity, 'eli', `${way.name}: an open GO too`);
+      const h = hq.mailbox.get('q-color-handover-eli')!;
+      assert.equal(h.to_identity, 'eli', way.name);
+      for (const part of [worker, 'איזה צבע לכפתור?', 'הכפתור במסך הבית', 'כחול / ירוק', 'צבע הכפתור', 'withdraw_ask(ask="q-color")']) assert.ok(h.body.includes(part), `${way.name}: the handover says ${part}`);
+      assert.equal(hq.mailbox.getAsk('q-color')!.state, 'open', `${way.name}: still his to answer`);
+      assert.ok(hq.inbox.mine().some((i) => i.ref === 'q-color'));
+      assert.equal(hq.mailbox.get(`model-low-${worker}-handover-eli`)!.to_identity, 'eli', `${way.name}: the one hq asked in its name too`);
+      assert.equal(hq.mailbox.get('q-other-handover-amit'), undefined, 'a standing worker keeps its question');
+
+      // His answer in the closed worker's conversation, in his words.
+      hq.mailbox.tell({ msg_id: 'o-1', from: 'owner', to: worker, body: 'ירוק', chat: true });
+      const a = hq.mailbox.get('q-color-answer')!;
+      assert.equal(a.to_identity, 'eli', way.name);
+      for (const part of ['ירוק', 'אביב', 'איזה צבע לכפתור?', 'הכפתור במסך הבית', 'צבע הכפתור']) assert.ok(a.body.includes(part), `${way.name}: the answer says ${part}`);
+      assert.equal(hq.mailbox.getAsk('q-color')!.state, 'answered');
+      assert.equal(undeliveredEvents(env, 'q-color-answer').length, 0);
+    } finally { await env.cleanup(); }
+  }
+});
+
+test('a question open when its task ends: a shift that died mid-task keeps it, one read after the close passes on', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher } = env;
+    hq.store.setToggle('scheduler', false);
+    const { id, worker } = openWorker(env, 'משימה');
+    hq.mailbox.ask({ msg_id: 'q-1', from: worker, question: 'ראשונה?' });
+    hq.mailbox.tell({ msg_id: 'warm', from: 'hq', to: worker, kind: 'system', body: 'שלום' });
+    await until(() => hq.shifts.current(worker)?.state === 'live', 'live');
+    await launcher.kill(hq.shifts.current(worker)!.id);
+    await until(() => !hq.shifts.current(worker), 'dead');
+    assert.equal(hq.mailbox.get('q-1-handover-eli'), undefined, 'the task goes on, and the worker with it');
+    hq.mailbox.answer('q-1', 'כן');
+    assert.equal(hq.mailbox.get('q-1-answer')!.to_identity, worker);
+
+    await hq.scheduler.completeTask(id);
+    hq.mailbox.ask({ msg_id: 'q-late', from: worker, question: 'נכתבה לפני הסגירה ונקראה אחריה?' });
+    assert.equal(hq.mailbox.get('q-late-handover-eli')!.to_identity, 'eli');
+  } finally { await env.cleanup(); }
+});
+
+test('a question passed to a task worker that closes too goes on to the next one responsible', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    hq.store.setToggle('scheduler', false);
+    const mid = openWorker(env, 'אמצע');
+    const asker = openWorker(env, 'צבע הכפתור', mid.worker);
+    hq.store.db.prepare('UPDATE tasks SET labels = ? WHERE id = ?').run(JSON.stringify([`opened-by:${mid.worker}`]), asker.id);
+    hq.mailbox.ask({ msg_id: 'q-1', from: asker.worker, question: 'איזה צבע לכפתור?' });
+    const heard = () => (hq.store.db.prepare(`SELECT to_identity t FROM messages WHERE id LIKE 'q-1-handover-%' ORDER BY rowid`).all() as { t: string }[]).map((r) => r.t);
+    await hq.scheduler.completeTask(asker.id);
+    assert.deepEqual(heard(), [mid.worker]);
+    await hq.scheduler.completeTask(mid.id);
+    const next = hq.mailbox.responsibleFor(asker.worker)!;
+    assert.ok(next && next !== mid.worker);
+    assert.deepEqual(heard(), [mid.worker, next]);
+    assert.match(hq.mailbox.get(`q-1-handover-${next}`)!.body, /איזה צבע לכפתור\?/);
+    // Any other task that ends says nothing again.
+    await hq.scheduler.completeTask(openWorker(env, 'אחרת').id);
+    assert.deepEqual(heard(), [mid.worker, next]);
+    hq.mailbox.answer('q-1', 'ירוק');
+    assert.equal(hq.mailbox.get('q-1-answer')!.to_identity, next);
+  } finally { await env.cleanup(); }
+});
+
+test('an answer its asker never took before the close reaches the one responsible with the question it answers', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher } = env;
+    hq.store.setToggle('scheduler', false);
+    launcher.fail = true;
+    const { id, worker } = openWorker(env, 'משימה');
+    hq.mailbox.ask({ msg_id: 'q-1', from: worker, question: 'איזה צבע לכפתור?' });
+    hq.mailbox.answer('q-1', 'ירוק');
+    hq.store.db.prepare(`UPDATE messages SET state = 'queued', error = NULL WHERE id = 'q-1-answer'`).run();
+    await hq.scheduler.completeTask(id);
+    const fwd = hq.mailbox.get('q-1-answer-fwd')!;
+    assert.equal(fwd.to_identity, 'eli');
+    assert.match(fwd.body, /ירוק/);
+    assert.match(fwd.body, /איזה צבע לכפתור\?/);
+
+    // The manager's decision in his place, the same.
+    const b = openWorker(env, 'עוד משימה');
+    hq.mailbox.ask({ msg_id: 'q-2', from: b.worker, question: 'לפרוס?', blocking: true });
+    hq.mailbox.escalate(hq.mailbox.getAsk('q-2')!, 'בדיקה');
+    hq.mailbox.tell({ msg_id: 'y-1', from: 'yoav', to: b.worker, ref: 'q-2', body: 'החלטתי במקומך: כן, כי קטן' });
+    hq.store.db.prepare(`UPDATE messages SET state = 'queued', error = NULL WHERE id = 'q-2-answer'`).run();
+    await hq.scheduler.completeTask(b.id);
+    const decided = hq.mailbox.get('q-2-answer-fwd')!;
+    assert.deepEqual([decided.from_identity, decided.to_identity], ['yoav', 'eli']);
+    assert.match(decided.body, /כי קטן[\s\S]*לפרוס\?/);
+    assert.equal(hq.mailbox.get('q-2-answer-failed'), undefined, 'not a bounce to the manager');
+  } finally { await env.cleanup(); }
+});
+
+test('a question is closed only by its asker, their manager, whoever is responsible for its closed task, or the company manager', async () => {
+  for (const closed of [true, false]) {
+    const env = await makeEnv();
+    try {
+      const { hq } = env;
+      hq.store.setToggle('scheduler', false);
+      const { id, worker } = openWorker(env, 'משימה', 'ac-ceo');
+      const peer = openWorker(env, 'אחרת').worker;
+      const names = ['ac-ceo', 'yoav', 'eli', worker];
+      for (const who of names) hq.mailbox.ask({ msg_id: `q-${who}`, from: worker, question: `שאלה ${who}?` });
+      if (closed) await hq.scheduler.completeTask(id);
+      let n = 0;
+      const withdraw = (ask: string, by: string) => hq.ingest.receive({ v: 1, id: `${by}-1:w${n++}`, ts: new Date().toISOString(), identity: by, shift: `${by}-1`, sessionId: null, op: 'withdraw_ask', args: { ask, note: 'הוחלט אחרת' } });
+      for (const by of ['amit', peer, ...(closed ? [] : ['eli'])]) {
+        await assert.rejects(() => withdraw('q-yoav', by), (e: { status?: number }) => e.status === 403, `${by} may not`);
+      }
+      assert.equal(hq.mailbox.getAsk('q-yoav')!.state, 'open');
+      await assert.rejects(() => withdraw('nope', 'yoav'), (e: { status?: number }) => e.status === 404);
+      for (const by of names) {
+        if (by === 'eli' && !closed) continue; // it opened the task, but the worker is there and does not report to it
+        const card = hq.inbox.open().find((i) => i.ref === `q-${by}`)!;
+        assert.deepEqual((await withdraw(by === 'yoav' ? `inbox-${card.id}` : `q-${by}`, by)).result, { withdrawn: true }, by);
+        assert.equal(hq.mailbox.getAsk(`q-${by}`)!.state, 'cancelled');
+        assert.equal(hq.inbox.get(card.id)!.state, 'dismissed');
+        // Whoever would have got the answer hears that none is coming, unless it closed the question itself.
+        const target = closed ? 'eli' : worker;
+        assert.equal(hq.mailbox.get(`q-${by}-withdrawn`)?.to_identity, by === target ? undefined : target, `${by}, closed=${closed}`);
+      }
+      assert.deepEqual((await withdraw('q-yoav', 'yoav')).result, { withdrawn: false }, 'a second time changes nothing');
+      hq.mailbox.ask({ msg_id: 'hq-login', from: 'hq', question: 'קוד?' });
+      await assert.rejects(() => withdraw('hq-login', 'yoav'), (e: { status?: number }) => e.status === 404, 'hq\'s own question');
+    } finally { await env.cleanup(); }
+  }
+});
+
+test('the manager decides an escalated question of a closed worker, and the one responsible hears the decision', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    hq.store.setToggle('scheduler', false);
+    const { id, worker } = openWorker(env, 'משימה');
+    hq.mailbox.ask({ msg_id: 'q-1', from: worker, question: 'לפרוס?', blocking: true });
+    await hq.scheduler.completeTask(id);
+    assert.equal(hq.ingest.reach({ identity: 'yoav', to: worker, ref: 'q-1' }).refused, true, 'not his to decide yet');
+    hq.mailbox.escalate(hq.mailbox.getAsk('q-1')!, 'בדיקה');
+    assert.equal(hq.ingest.reach({ identity: 'yoav', to: worker, ref: 'q-1' }).refused, false);
+    assert.equal(hq.ingest.reach({ identity: 'yoav', to: worker }).refused, true, 'only on the question');
+    assert.equal(hq.ingest.reach({ identity: 'amit', to: worker, ref: 'q-1' }).refused, true, 'only the manager');
+    hq.mailbox.tell({ msg_id: 'y-1', from: 'yoav', to: worker, ref: 'q-1', body: 'החלטתי במקומך: כן, כי קטן' });
+    assert.equal(hq.mailbox.getAsk('q-1')!.answered_by, 'manager');
+    assert.equal(hq.mailbox.get('q-1-answer')!.to_identity, 'eli');
+    assert.match(hq.mailbox.get('q-1-answer')!.body, /כי קטן/);
+
+    // The manager is the one responsible itself: its decision wakes no one, itself included.
+    const own = openWorker(env, 'של המנהל');
+    hq.store.db.prepare(`UPDATE tasks SET labels = '["opened-by:yoav"]' WHERE id = ?`).run(own.id);
+    hq.mailbox.ask({ msg_id: 'q-2', from: own.worker, question: 'לפרוס?', blocking: true });
+    await hq.scheduler.completeTask(own.id);
+    assert.equal(hq.mailbox.get('q-2-handover-yoav')!.to_identity, 'yoav');
+    hq.mailbox.escalate(hq.mailbox.getAsk('q-2')!, 'בדיקה');
+    hq.mailbox.tell({ msg_id: 'y-2', from: 'yoav', to: own.worker, ref: 'q-2', body: 'החלטתי במקומך: לא, כי גדול' });
+    assert.equal(hq.mailbox.getAsk('q-2')!.state, 'answered');
+    assert.equal(hq.mailbox.get('q-2-answer')!.to_identity, 'hq');
+    assert.equal(hq.mailbox.get('y-2'), undefined);
+  } finally { await env.cleanup(); }
+});

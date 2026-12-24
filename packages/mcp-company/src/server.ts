@@ -57,9 +57,9 @@ const server = createServer({
     const b = (r.body ?? {}) as { error?: unknown };
     throw new Error(typeof b.error === 'string' ? b.error : `HTTP ${r.status}`);
   },
-  reach: async (to) => {
+  reach: async (to, ref) => {
     // Short: a slow hq never holds a tell back, it only loses the early refusal (the bounce still comes).
-    const r = await postJson(target, '/v1/reach', { identity, to }, REACH_TIMEOUT_MS);
+    const r = await postJson(target, '/v1/reach', { identity, to, ref }, REACH_TIMEOUT_MS);
     return r.status >= 200 && r.status < 300 ? r.body as { refused: boolean; reason?: string } : null;
   },
   append: (e) => wal.append(e),

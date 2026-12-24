@@ -324,8 +324,15 @@ export class Scheduler {
   setTaskState(id: number, state: string, by = 'hq'): void {
     this.store.db.prepare('UPDATE tasks SET state = ?, updated_at = ? WHERE id = ?').run(state, this.store.now(), id);
     this.store.emit('task.state', null, { id, state });
-    if (state === 'done' || state === 'closed') this.onTaskDone?.(id);
+    if (state === 'done' || state === 'closed') this.taskEnded(id);
     if (state === 'parked' || state === 'needs_decision') this.onTaskFrozen?.(id, by);
+  }
+
+  /** Every way a task ends comes here (close_team, status done, its shift's end, its issue closed): a new one must too. */
+  private taskEnded(id: number): void {
+    this.handOverOpenGos(this.task(id)!);
+    this.mailbox.handOverAsks();
+    this.onTaskDone?.(id);
   }
 
   queue(): (TaskRow & { bucket: number })[] {
@@ -1477,7 +1484,7 @@ export class Scheduler {
     if (next === 'resting') this.onTaskRested?.(taskId);
     // Stopped mid-way (the watchdog, a crash): it goes back to the head of the queue, and stoppedTasks() tells if it does not come back.
     if (next === 'interrupted' || next === 'queued') this.store.setMeta(STOPPED_META(taskId), JSON.stringify({ at: this.store.now(), reason }));
-    if (next === 'done') { this.closeWorktree(taskId); this.handOverOpenGos(t); this.onTaskDone?.(taskId); }
+    if (next === 'done') { this.closeWorktree(taskId); this.taskEnded(taskId); }
   }
 
   /** No message to the task's worker since the task was opened was accepted by its CLI: it never started on the task (a standing worker has older messages from before). */
@@ -1799,8 +1806,6 @@ export class Scheduler {
       this.setTaskState(id, 'done');
       this.closeWorktree(id);
     }
-    // Also when the end of its shift already marked it done (task_done): both are once only.
-    this.handOverOpenGos(t);
     // What reached it while its shift was stopping, or what its CLI still held: the worker never acts on it now.
     if (t.identity) this.mailbox.passOnUntaken(t.identity, since);
     // A standing worker's next task may be waiting for this one.

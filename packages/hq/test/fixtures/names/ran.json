@@ -556,13 +556,13 @@
     },
     {
       "name": "withdraw_ask",
-      "description": "Close an ask of yours that was decided another way, so it does not stay in רן's \"Needs you\" list. The card is removed; no answer is sent.",
+      "description": "Close an ask of yours that was decided another way, so it does not stay in רן's \"Needs you\" list. The card is removed; no answer is sent. Before you close your task, close the asks you no longer need: one left open passes to whoever is responsible for the task. Only whoever asked, their manager, whoever is responsible for their closed task or יואב.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "ask": {
             "type": "string",
-            "description": "The ask id (the ref ask returned)"
+            "description": "The ask id (the ref ask returned, or inbox-<n>)"
           },
           "note": {
             "type": "string",

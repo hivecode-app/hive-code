@@ -1064,20 +1064,23 @@ export class Mailbox {
     this.store.db.prepare(`UPDATE messages SET resurrected = 0 WHERE to_identity = ? AND state = 'queued'`).run(identity);
   }
 
-  /** The identity is a task worker and its task is done: nothing should start a shift for it. */
+  /** The identity is a task worker and its task ended (`done`, or `closed`: its issue closed while it waited in the queue): nothing should start a shift for it. */
   taskClosed(identity: string): boolean {
     const r = this.store.db.prepare(`SELECT t.state FROM tasks t JOIN identities i ON i.id = t.identity
       WHERE t.identity = ? AND i.team_kind = 'task' ORDER BY t.id DESC LIMIT 1`).get(identity) as { state: string } | undefined;
-    return r?.state === 'done';
+    return r?.state === 'done' || r?.state === 'closed';
   }
 
   /**
    * A worker's tell to [to] that would only bounce: its task is closed, and the worker is not brought back. The reason
    * for the tool to return in the same turn (the MCP asks before it writes the op), with whoever is responsible for the
    * task. Null: it goes through. His messages and hq's are never refused here: his are forwarded (failClosed).
+   * Nor the manager's on the worker's question that escalated to it (`ref`): that decides the question, or is a note on it.
    */
-  refusal(from: string, to: string): string | null {
+  refusal(from: string, to: string, ref?: string): string | null {
     if (from === OWNER || from === 'hq' || to === OWNER || to === 'hq' || !this.taskClosed(to)) return null;
+    const ask = ref && from === this.cfg.managerId ? this.getAsk(ref) : undefined;
+    if (ask?.from_identity === to && ask.state === 'escalated') return null;
     const who = this.responsibleFor(to);
     // The sender itself is often the one responsible (it opened the task): no "write to yourself".
     const resp = who && who !== to && who !== from ? ` האחראי על המשימה: ${this.label(who)} (\`${who}\`), ואליו כותבים אם זה נוגע לה.` : '';
@@ -1200,20 +1203,24 @@ export class Mailbox {
         ref: m.id, dedupe_key: `delivery_failure:${m.id}` });
       return;
     }
+    // An answer on what the closed worker asked (the manager's "החלטתי במקומך") goes on as his does: acting on it is the one responsible's.
+    const to = m.kind === 'answer' ? this.forwardToResponsible(m, why) : null;
+    if (to) { this.store.emit('message.forwarded', m.to_identity, { ...ev, forwarded_to: to, forward_id: `${m.id}-fwd` }); return; }
     // A worker's message goes back to its sender with the reason: it reached someone, so `message.bounced`.
     this.store.emit('message.bounced', m.to_identity, ev);
     this.tell({ msg_id: `${m.id}-failed`, from: 'hq', to: m.from_identity, kind: 'system', ref: m.id, priority: 'next',
       body: `Your message ${m.id} to ${this.label(m.to_identity)} was not delivered: the task is already closed, and the worker is not brought back. If the work needs to continue, open a new team (open_team).` });
   }
 
-  /** His message to a worker whose task closed, passed on to the one responsible for it. Who got it; null: nobody to pass it to. */
+  /** A message (his, or an answer) to a worker whose task closed, passed on to the one responsible for it. Who got it; null: nobody to pass it to, or it is the sender. */
   private forwardToResponsible(m: MessageRow, why: string): string | null {
     const to = this.responsibleFor(m.to_identity);
-    if (!to || to === m.to_identity) return null;
+    if (!to || to === m.to_identity || to === m.from_identity) return null;
+    const sender = m.from_identity === OWNER ? this.names.owner.name : this.label(m.from_identity);
     const item = /^inbox-(\d+)-/.exec(m.id)?.[1];
-    this.tell({ msg_id: `${m.id}-fwd`, from: OWNER, to, kind: m.kind === 'answer' ? 'answer' : 'tell', priority: item ? 'now' : 'next', urgency: m.urgency,
+    this.tell({ msg_id: `${m.id}-fwd`, from: m.from_identity, to, kind: m.kind === 'answer' ? 'answer' : 'tell', priority: item ? 'now' : 'next', urgency: m.urgency,
       attachments: m.attachments?.map((a) => a.id), ref: m.ref ?? undefined,
-      body: `${this.names.owner.name} כתב ל-${this.label(m.to_identity)}, שכבר נסגר (${why}), ולכן זה מגיע אליך:\n${m.body}${this.closedContext(m.to_identity, item ? Number(item) : null)}` });
+      body: `${sender} כתב ל-${this.label(m.to_identity)}, שכבר נסגר (${why}), ולכן זה מגיע אליך:\n${m.body}${this.closedContext(m.to_identity, item ? Number(item) : this.askCard(m.ref))}` });
     return to;
   }
 
@@ -1227,11 +1234,38 @@ export class Mailbox {
     const lines = t ? [`המשימה: ${t.ref ?? `#${t.id}`} (${t.title})`] : [];
     const item = itemId != null ? this.inbox.get(itemId) : null;
     if (item) {
-      lines.push(`${item.kind === 'go' ? 'בקשת ה-GO' : 'הבקשה'}: ${item.headline ?? item.title}`);
-      if (item.body) lines.push(item.body.slice(0, 600));
+      lines.push(`${item.kind === 'go' ? 'בקשת ה-GO' : item.kind === 'ask' ? 'השאלה' : 'הבקשה'}: ${item.headline ?? item.title}`);
+      if (item.body) lines.push(item.body.slice(0, item.kind === 'ask' ? 1500 : 600));
+      const options = item.kind === 'ask' && item.ref ? this.getAsk(item.ref)?.options ?? [] : [];
+      if (options.length) lines.push(`אפשרויות: ${options.join(' / ')}`);
       for (const l of item.links ?? []) if (l.url && !item.body?.includes(l.url)) lines.push(l.url);
     }
     return lines.length ? `\n\n${lines.join('\n')}` : '';
+  }
+
+  /** The card of the question [ref] names, if it names one. */
+  private askCard(ref: string | null | undefined): number | null {
+    const r = ref ? this.store.db.prepare(`SELECT id FROM inbox WHERE kind = 'ask' AND ref = ? ORDER BY id DESC LIMIT 1`).get(ref) as { id: number } | undefined : undefined;
+    return r?.id ?? null;
+  }
+
+  /**
+   * A task ended (any way: scheduler.ts), or a question was read after its asker's task ended: every open question whose
+   * asker is closed goes to whoever is responsible for that task now, with what was asked and by whom. All of them, not
+   * only those of the worker that closed: it may have been the one responsible for another closed worker's question, which
+   * goes on to the next. Each recipient hears it once (the message's id). The question itself stays as it is:
+   * responsibleFor says who its answer reaches and who may close it, as with a GO. None closes by itself: only the one
+   * responsible knows whether the answer is still needed.
+   */
+  handOverAsks(): void {
+    for (const { id, from_identity: identity } of this.openAsks()) {
+      const to = this.taskClosed(identity) ? this.responsibleFor(identity) : null;
+      if (!to) continue; // With nobody responsible his answer ends as a delivery failure he sees (failClosed), not in silence.
+      this.tell({ msg_id: `${id}-handover-${to}`, from: 'hq', to, kind: 'system', ref: id, priority: 'next',
+        body: `${this.label(identity)} (\`${identity}\`) was closed while its question to ${this.names.owner.name} is still open. `
+          + `${g(this.names.owner, 'His', 'Her')} answer on it will reach you, and acting on it is yours. If no answer is needed any more, close it: withdraw_ask(ask="${id}").`
+          + this.closedContext(identity, this.askCard(id)) });
+    }
   }
 
   /**
@@ -1403,6 +1437,8 @@ export class Mailbox {
       urgency: req.urgency ?? 'normal', blocking: !!req.blocking, ref: id, headline, dedupe_key: `ask:${id}` });
     // task 986: a fault the error-catcher caught is the manager's to decide, not his. It goes there at once.
     if (req.from === 'hq' && id.startsWith('err-')) this.toManager(this.getAsk(id)!);
+    // Written by the worker before its shift ended, and read here only after its task closed.
+    this.handOverAsks();
     const a = this.getAsk(id)!;
     this.store.emit('ask.new', req.from, a);
     return a;
@@ -1461,7 +1497,7 @@ export class Mailbox {
     return (this.store.db.prepare(`SELECT * FROM asks WHERE state IN ('open','escalated') ORDER BY blocking DESC, created_at`).all() as AskRow[]).map(askDTO);
   }
 
-  /** Owner (from the app) or manager (after escalation) answers; the answer goes back to the asker's mailbox. */
+  /** Owner (from the app) or manager (after escalation) answers; the answer goes back to the asker's mailbox, or to whoever is responsible for its task once that is closed. */
   answer(id: string, answer: string, by: 'owner' | 'manager' = 'owner', why?: string, attachments: string[] = []): AskDTO {
     const a = this.getAsk(id);
     if (!a) throw new Error(`no ask ${id}`);
@@ -1480,8 +1516,12 @@ export class Mailbox {
     this.inbox.resolveByRef('ask', id);
     if (fromHq) this.onHqAnswer?.(id, answer);
     const from = by === 'owner' ? OWNER : this.cfg.managerId;
-    if (!fromHq) this.tell({ msg_id: this.freshAnswerId(id), from, to: a.from_identity, kind: 'answer', ref: id, urgency: a.urgency, priority: 'now',
-      body: by === 'owner' ? `תשובה לשאלה ${id}: ${answer}` : `${this.names.manager.name} ${g(this.names.manager, 'החליט', 'החליטה')} במקום ${this.names.owner.name} (${id}): ${answer}${why ? `, כי ${why}` : ''}`, attachments });
+    const target = this.responsibleFor(a.from_identity) ?? a.from_identity;
+    const moved = target !== a.from_identity;
+    // The manager deciding a question that is its own to act on by now has no one to tell: kept as said to hq, which starts no turn.
+    if (!fromHq) this.tell({ msg_id: this.freshAnswerId(id), from, to: target === from ? 'hq' : target, kind: 'answer', ref: id, urgency: a.urgency, priority: 'now',
+      body: (moved ? `${this.closedNote(a.from_identity)}\n` : '') + (by === 'owner' ? `תשובה לשאלה ${id}: ${answer}` : `${this.names.manager.name} ${g(this.names.manager, 'החליט', 'החליטה')} במקום ${this.names.owner.name} (${id}): ${answer}${why ? `, כי ${why}` : ''}`)
+        + (moved ? this.closedContext(a.from_identity, this.askCard(id)) : ''), attachments });
     // "החלטתי במקומך: X, כי Y" — informational, never pushed, and never beside an open card of the same ask.
     if (by === 'manager' && !this.store.db.prepare(`SELECT 1 FROM inbox WHERE ref = ? AND kind = 'ask' AND state = 'open'`).get(id)) {
       this.inbox.add({ kind: 'escalation_note', title: `${this.label(this.cfg.managerId)} ${g(this.names.manager, 'החליט', 'החליטה')} במקומך`, from_identity: this.cfg.managerId,
@@ -1508,7 +1548,35 @@ export class Mailbox {
     return r ? this.get(r.id) : undefined;
   }
 
-  /** A worker closes its own ask (decided another way): the card goes, nothing is sent. False = nothing was open. */
+  /** Who may close a card of [requester]'s without his decision on it: itself, its manager, the company manager, and whoever is responsible for its closed task. */
+  private mayClose(requester: string | null): Set<string> {
+    return new Set([requester, this.cfg.managerId, requester ? getIdentity(this.store, requester)?.reports_to : null,
+      requester ? this.responsibleFor(requester) : null].filter((x): x is string => !!x && x !== OWNER && x !== 'hq'));
+  }
+
+  /**
+   * withdraw_ask: [by] closes a question (its id, or `inbox-<n>`), under the same rule as a GO (mayClose). Whoever would
+   * have got the answer hears it when someone else closed it: it may be waiting. False = it was not open.
+   */
+  withdrawAsk(ref: string, by: string, note?: string): { id: string; withdrawn: boolean } {
+    const n = /^inbox-(\d+)$/.exec(ref)?.[1];
+    const item = n ? this.inbox.get(Number(n)) : undefined;
+    const a = this.getAsk(item?.kind === 'ask' && item.ref ? item.ref : ref);
+    // hq's own questions (a fault, an account sign-in) close where they are handled.
+    if (!a || a.from_identity === 'hq') throw new CardCloseError(404, `withdraw_ask: no ask ${ref}`, `There is no question of a worker with the id ${ref} (the ref ask returned, or inbox-<number>)`);
+    if (!this.mayClose(a.from_identity).has(by)) {
+      throw new CardCloseError(403, `withdraw_ask: ${by} may not close ask ${a.id}`, 'Only whoever asked the question, their manager, whoever is responsible for their closed task or the company manager can close it');
+    }
+    const withdrawn = this.withdraw(a.id, note);
+    const target = this.responsibleFor(a.from_identity);
+    if (withdrawn && target && target !== by) {
+      this.tell({ msg_id: `${a.id}-withdrawn`, from: 'hq', to: target, kind: 'tell', ref: a.id, priority: 'next',
+        body: `${this.label(by)} closed the question${target === a.from_identity ? '' : ` of ${this.label(a.from_identity)}`} "${a.headline ?? a.question.slice(0, 200)}" (${a.id}): no answer from ${this.names.owner.name} is coming.${note ? ` ${note}` : ''}` });
+    }
+    return { id: a.id, withdrawn };
+  }
+
+  /** The question closes (decided another way): the card goes, no answer is sent. False = nothing was open. */
   withdraw(id: string, note?: string): boolean {
     const a = this.getAsk(id);
     if (!a || (a.state !== 'open' && a.state !== 'escalated')) return false;
@@ -1524,7 +1592,7 @@ export class Mailbox {
    * Never ran by his own close, so a card of request_access (whose yes runs a command) cannot be closed here.
    */
   closeGo(ref: string, outcome: 'approved_in_chat' | 'withdrawn', by: string, messageId?: string, note?: string): { item: NonNullable<ReturnType<Inbox['get']>>; already: boolean; quote: string | null } {
-    const fail = (status: number, why: string, he: string): never => { throw new GoCloseError(status, why, he); };
+    const fail = (status: number, why: string, he: string): never => { throw new CardCloseError(status, why, he); };
     const num = /^inbox-(\d+)$/.exec(ref)?.[1] ?? (/^\d+$/.test(ref) ? ref : undefined);
     const row = (num
       ? this.store.db.prepare(`SELECT id FROM inbox WHERE kind = 'go' AND id = ?`).get(Number(num))
@@ -1535,9 +1603,7 @@ export class Mailbox {
       return fail(409, `withdraw_go: ${ref} is an access request`, `This is an access request (request_access): it closes only by ${g(this.names.owner, 'his', 'her')} decision on the card, not through withdraw_go`);
     }
     const requester = item.from_identity;
-    const allowed = new Set([requester, this.cfg.managerId, requester ? getIdentity(this.store, requester)?.reports_to : null,
-      requester ? this.responsibleFor(requester) : null].filter((x): x is string => !!x && x !== OWNER && x !== 'hq'));
-    if (!allowed.has(by)) {
+    if (!this.mayClose(requester).has(by)) {
       return fail(403, `withdraw_go: ${by} may not close GO ${ref}`, 'Only whoever opened the GO request, their manager or the company manager can close it');
     }
     if (item.state !== 'open') return { item, already: true, quote: null };
@@ -1597,8 +1663,8 @@ export class Mailbox {
   }
 }
 
-/** A rejected `withdraw_go`: a 4xx with the reason the worker reads (ingest.ts turns it into the IngestError the worker hears). */
-export class GoCloseError extends Error {
+/** A rejected `withdraw_go` or `withdraw_ask`: a 4xx with the reason the worker reads (ingest.ts turns it into the IngestError the worker hears). */
+export class CardCloseError extends Error {
   status: number;
   he: string;
   constructor(status: number, why: string, he: string) { super(why); this.status = status; this.he = he; }
