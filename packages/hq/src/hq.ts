@@ -558,7 +558,7 @@ export class Hq {
       this.every(5_000, 'mailbox', () => this.mailbox.sweep());
       if (this.nodes.list.length) this.every(30_000, 'nodes', () => this.pollNodes());
       this.every(5_000, 'spool', () => this.shifts.collectSpools());
-      this.every(T.watchdogMs, 'watchdog', async () => { await this.watchdog.sweep(); await this.shifts.releaseEnded(); });
+      this.every(T.watchdogMs, 'watchdog', async () => { await this.watchdog.sweep(); await this.shifts.releaseEnded(); this.modelSwitch.written(); });
       this.every(T.livenessMs, 'liveness', () => this.shifts.pingAll());
       this.every(T.schedulerMs, 'scheduler', async () => {
         await this.scheduler.sweep();

@@ -341,6 +341,55 @@ test('the question about the fall does not count as the answer to what he asked 
   } finally { await e.cleanup(); }
 });
 
+test('what was written on the lowest model reaches the manager once, when the conversation is off it: ids and titles, no text; nothing written, nothing sent (3798)', async () => {
+  const e = await env();
+  try {
+    const { hq } = e;
+    const reports = () => told(e).filter((m) => m.id.startsWith('model-written-'));
+    const written = () => { hq.modelSwitch.written(); return reports(); };
+    const { id, who, shift } = await onTask(e);
+    hq.mailbox.tell({ msg_id: 'w-before', from: who, to: 'ac-ceo', body: 'BEFORE' });
+    e.clock.advance(MIN);
+    await says(e, shift, toLow());
+    e.clock.advance(MIN);
+    hq.mailbox.tell({ msg_id: 'w-1', from: who, to: 'owner', body: 'THE-CONCLUSION' });
+    hq.scheduler.addTask({ title: 'המשך הבדיקה', project: 'agent-company', state: 'proposal', labels: [`opened-by:${who}`] });
+    hq.scheduler.addTask({ title: 'של מישהו אחר', project: 'agent-company', state: 'proposal', labels: ['opened-by:eli'] });
+    assert.deepEqual(written(), [], 'still on it');
+    await hq.shifts.stop(shift, 'task_done', hq.shifts.get(shift)!.started_at);
+    hq.scheduler.setTaskState(id, 'done');
+    assert.deepEqual(written(), [], 'just ended: it settles first');
+    e.clock.advance(2 * MIN);
+    assert.equal(written().length, 1);
+    assert.equal(written().length, 1, 'once');
+    const r = reports()[0]!;
+    assert.equal(r.to, 'yoav');
+    for (const part of [who, '`w-1`', 'הודעות (1)', 'משימות שנפתחו (1)', 'המשך הבדיקה', `משימות שנסגרו (1): ${id} «לתקן את הטופס»`]) assert.ok(r.body.includes(part), `${part}\n${r.body}`);
+    assert.doesNotMatch(r.body, /THE-CONCLUSION|w-before|של מישהו אחר|model-low|שאלות/);
+
+    // A resident that wrote nothing, and one that went back by starting again.
+    const yoav = await up(e, 'yoav');
+    const settle = () => { for (const m of told(e)) if (m.to === 'yoav') hq.mailbox.markHandled(m.id); }; // nothing waits, so it may start again
+    await says(e, yoav, toLow());
+    settle();
+    await sweepAfter(e, 6 * MIN);
+    await until(() => hq.shifts.get(yoav)!.state === 'live' && !lower(e, yoav), 'back on its model');
+    assert.equal(written().length, 1, 'nothing written');
+    e.clock.advance(RETURN_MS);
+    await says(e, yoav, toLow());
+    settle();
+    e.clock.advance(MIN);
+    hq.mailbox.tell({ msg_id: 'w-2', from: 'yoav', to: 'eli', body: 'x' });
+    await sweepAfter(e, 6 * MIN);
+    await until(() => hq.shifts.get(yoav)!.state === 'live' && !lower(e, yoav), 'back on its model');
+    hq.mailbox.tell({ msg_id: 'w-after', from: 'yoav', to: 'eli', body: 'x' });
+    const own = written()[1]!;
+    assert.equal(own.to, 'rotem', 'the manager\'s own: to the automation\'s owner');
+    assert.match(own.body, /`w-2`/);
+    assert.doesNotMatch(own.body, /w-after/);
+  } finally { await e.cleanup(); }
+});
+
 test('a resident on an old Claude Code starts again on the same conversation, once for a version; hq says who is on which', async () => {
   let current = '2.1.303';
   const e = await env({ claudeVersion: () => current });
@@ -370,5 +419,59 @@ test('a resident on an old Claude Code starts again on the same conversation, on
     assert.equal(starts(), 2);
     await says(e, yoav, on('2.1.357'));
     assert.deepEqual(hq.modelSwitch.cli().old, []);
+  } finally { await e.cleanup(); }
+});
+
+test('what was written on the lowest model: a run that died, questions and a closed team, and nothing of the shift after it', async () => {
+  const e = await env();
+  try {
+    const { hq } = e;
+    const reports = () => told(e).filter((m) => m.id.startsWith('model-written-'));
+    const { id, who, shift } = await onTask(e);
+    const other = hq.scheduler.addTask({ title: 'צוות שנסגר', project: 'agent-company', state: 'proposal' });
+    await says(e, shift, toLow());
+    e.clock.advance(MIN);
+    hq.mailbox.ask({ msg_id: 'ask-1', from: who, question: 'THE-QUESTION', title: 'לאשר את הנוסח' });
+    hq.scheduler.setTaskState(other.id, 'done');
+    hq.store.emit('op.close_team', who, { args: { team: `t${other.id}` } });
+    e.clock.advance(MIN);
+    hq.shifts.markEnded(shift, 'dead', 'host_gone');
+    hq.scheduler.setTaskState(id, 'done');
+    // The next shift of the same identity, on its own model.
+    e.clock.advance(MIN);
+    hq.store.db.prepare(`INSERT INTO shifts (id, identity, shift_no, kind, state, account, session_id, started_at) SELECT ?, identity, 2, kind, 'live', account, 'next', ? FROM shifts WHERE id = ?`)
+      .run(`${who}-2`, e.clock.now(), shift);
+    hq.mailbox.tell({ msg_id: 'w-next', from: who, to: 'ac-ceo', body: 'x' });
+    e.clock.advance(2 * MIN);
+    hq.modelSwitch.written();
+    hq.modelSwitch.written();
+    assert.equal(reports().length, 1);
+    const { body } = reports()[0]!;
+    for (const part of ['שאלות ובקשות אישור (1): «לאשר את הנוסח»', `${other.id} «צוות שנסגר»`, `${id} «לתקן את הטופס»`]) assert.ok(body.includes(part), `${part}\n${body}`);
+    assert.doesNotMatch(body, /w-next|THE-QUESTION/);
+  } finally { await e.cleanup(); }
+});
+
+test('what was written on the lowest model: started again, fell again and ended before the sweep: both stretches are told; one that failed is told by the next sweep', async () => {
+  const e = await env();
+  try {
+    const { hq } = e;
+    const reports = () => told(e).filter((m) => m.id.startsWith('model-written-'));
+    const eli = await up(e, 'eli');
+    await says(e, eli, toLow());
+    e.clock.advance(MIN);
+    hq.mailbox.tell({ msg_id: 'w-1', from: 'eli', to: 'ac-ceo', body: 'x' });
+    e.clock.advance(MIN);
+    hq.store.db.prepare('UPDATE shifts SET started_at = ? WHERE id = ?').run(e.clock.now(), eli); // on LOW_MODEL again since
+    e.clock.advance(MIN);
+    hq.mailbox.tell({ msg_id: 'w-2', from: 'eli', to: 'ac-ceo', body: 'x' });
+    hq.shifts.markEnded(eli, 'ended', 'rest');
+    e.clock.advance(2 * MIN);
+    const tell = hq.mailbox.tell;
+    hq.mailbox.tell = () => { throw new Error('locked'); };
+    assert.throws(() => hq.modelSwitch.written());
+    hq.mailbox.tell = tell;
+    for (let i = 0; i < 3; i++) hq.modelSwitch.written();
+    assert.deepEqual(reports().map((r) => [r.body.includes('`w-1`'), r.body.includes('`w-2`')]), [[true, false], [false, true]]);
   } finally { await e.cleanup(); }
 });

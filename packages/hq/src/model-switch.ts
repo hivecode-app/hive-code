@@ -15,12 +15,16 @@
 // - A conversation that fell as far as LOW_MODEL does not just go on (his decision, 24/12): the owner of the company is asked
 //   how to go on, and the worker is asked what in its brief may have caused the stop, for its manager to settle. It goes in
 //   behind the running turn (`later`), which ends on the lower model as it would have.
+// - When it is back (or its run ended), the manager gets what was written on LOW_MODEL: the messages, the questions, and the
+//   tasks opened and closed, by id and title from hq's tables, never the text (task 3798, 24/12: a conclusion written there
+//   reached the owner and its task closed). Nothing written: nothing sent.
 // The automation is `model-switch` in org.yaml; off, the labels stay and nothing is told or brought back early.
 import { pre, type EngineEvent, type HqEvent } from '@company/shared';
 import type { Hq } from './hq.ts';
 import { LOW_ASK } from './inbox.ts';
 import type { ShiftRow } from './shifts.ts';
 import { getIdentity } from './org.ts';
+import { hhmm } from './timezone.ts';
 
 export const AUTOMATION = 'model-switch';
 export const REPEAT_MS = 6 * 3_600_000;
@@ -28,6 +32,9 @@ export const RETURN_MS = 3_600_000;
 export const LABEL = 'lower-model:';
 const LOW_OPTIONS = ['המשך בלי מה שנעצר', 'עצירת העבודה'];
 export const LOW_MODEL = 'claude-opus-4-8';
+const SPAN = 'model_switch.span.'; // + shift: since when its conversation is on LOW_MODEL
+const SETTLE_MS = 60_000; // a run that just ended: its task closes, and what it wrote last is read in, after it
+const LIST_MAX = 20;
 
 export interface ModelStop {
   /** switch: the work went on on `to`. stop: Claude Code has no fallback for this kind. */
@@ -104,6 +111,7 @@ export class ModelSwitch {
     const what = s.local ? 'local' : s.kind, now = store.now();
     const told = (k: string) => now - Number(store.getMeta(`model_switch.${k}.${shift}`) ?? -REPEAT_MS) < REPEAT_MS;
     if (!to || to === e.identity || !this.enabled()) return;
+    if (s.to && !s.local && bare(s.to) === LOW_MODEL && !store.getMeta(SPAN + shift)) store.setMeta(SPAN + shift, String(store.now()));
     // Before the manager's own: a fall to a model above LOW_MODEL in the same shift does not hide this one.
     if (s.to && !s.local && bare(s.to) === LOW_MODEL && !told('low')) this.low(e.identity, shift, s, task?.title ?? null, to);
     if (told(what) || (s.local && told('switch'))) return;
@@ -149,6 +157,60 @@ export class ModelSwitch {
       `2. לכתוב ${pre('ל', mailbox.label(boss))} (\`${boss}\`) ב-\`tell\` מה בה כנראה גרם לעצירה, בלי לצטט את התוכן שנעצר.`,
       `3. ${owner} כבר נשאל בשמך איך להמשיך, והתשובה תגיע אליך. לא לשאול שוב. עד אז להמשיך רק בחלקים שלא קשורים למה שנעצר.`,
       'לא מנסחים מחדש את מה שנעצר ולא שולחים אותו שוב, גם לא דרך תת-סוכן או עובד אחר, וגם לא אחרי תשובה.'].join('\n') });
+  }
+
+  /** Every watchdog sweep: a conversation that was on LOW_MODEL and is not any more. From the store, so an hq restart loses none. */
+  written(): void {
+    const { store, shifts } = this.hq;
+    for (const { key, value } of store.db.prepare(`SELECT key, value FROM meta WHERE key GLOB ?`).all(`${SPAN}*`) as { key: string; value: string }[]) {
+      const s = shifts.get(key.slice(SPAN.length)), from = Number(value), now = store.now();
+      const restarted = !!s && s.started_at > from, on = !!s?.lower_model && bare(s.lower_model) === LOW_MODEL;
+      // A dead run may never come up again (its task was closed): it is over as one that ended is.
+      const over = s?.state === 'ended' || s?.state === 'dead';
+      if (s && !restarted && (over ? now - (s.ended_at ?? s.last_event_at ?? 0) < SETTLE_MS : on)) continue;
+      if (s) {
+        // The identity's next shift is on its own model.
+        const next = over ? (store.db.prepare('SELECT MIN(started_at) t FROM shifts WHERE identity = ? AND started_at > ?').get(s.identity, s.started_at) as { t: number | null }).t : null;
+        this.report(s, from, restarted ? s.started_at : next ?? now);
+      }
+      // Only after the report: its id is fixed, so an hq that fell in between sends it once.
+      if (s && restarted && on) store.setMeta(key, String(s.started_at)); // it fell again since
+      else store.db.prepare('DELETE FROM meta WHERE key = ?').run(key);
+    }
+  }
+
+  private report(s: ShiftRow, from: number, until: number): void {
+    const { store, scheduler, mailbox, cfg } = this.hq;
+    const to = s.identity === cfg.managerId ? this.owner() : cfg.managerId;
+    if (!to || to === s.identity || !this.enabled()) return;
+    const tz = this.hq.timeZone(), at = (ts: number) => hhmm(ts, tz);
+    const sent = (store.db.prepare(`SELECT id, to_identity, created_at FROM messages WHERE from_identity = ? AND created_at > 0 AND created_at >= ? AND created_at < ?
+      AND kind != 'note' ORDER BY created_at`).all(s.identity, from, until) as { id: string; to_identity: string; created_at: number }[])
+      .map((m) => `ל${/^[֐-׿]/.test(mailbox.label(m.to_identity)) ? '' : '-'}${mailbox.label(m.to_identity)}, ${at(m.created_at)} (\`${m.id}\`)`);
+    // Without the question hq asked in its name (low() above).
+    const asked = (store.db.prepare(`SELECT id, title FROM inbox WHERE from_identity = ? AND kind IN ('ask','go') AND created_at >= ? AND created_at < ?
+      AND COALESCE(ref, '') NOT LIKE '${LOW_ASK}%' ORDER BY id`).all(s.identity, from, until) as { id: number; title: string }[]).map((i) => `«${i.title}» (inbox-${i.id})`);
+    const opened: string[] = [];
+    // Newest first, and only as far back as the window: a walk over all of them reads every body from disk.
+    for (const t of store.db.prepare(`SELECT id, title, labels, created_at FROM tasks ORDER BY id DESC`).iterate() as Iterable<{ id: number; title: string; labels: string; created_at: number }>) {
+      if (t.created_at < from) break;
+      if (t.created_at < until && (JSON.parse(t.labels || '[]') as string[]).includes(`opened-by:${s.identity}`)) opened.unshift(`${t.id} «${t.title}»`);
+    }
+    const done = new Map<number, string>();
+    const close = (t: { id: number; title: string; state: string; updated_at: number } | null | undefined) => {
+      if (t && (t.state === 'done' || t.state === 'closed') && t.updated_at >= from) done.set(t.id, `${t.id} «${t.title}»`);
+    };
+    if (s.task_id != null) close(scheduler.task(s.task_id));
+    for (const e of store.db.prepare(`SELECT data FROM events WHERE identity = ? AND type = 'op.close_team' AND ts >= ? AND ts < ? ORDER BY seq`).all(s.identity, from, until) as { data: string }[]) {
+      const team = (JSON.parse(e.data) as { args?: { team?: unknown } }).args?.team;
+      if (typeof team === 'string') close(scheduler.findTeam(team).task);
+    }
+    const parts = ([['הודעות', sent], ['שאלות ובקשות אישור', asked], ['משימות שנפתחו', opened], ['משימות שנסגרו', [...done.values()]]] as [string, string[]][]).filter(([, l]) => l.length);
+    if (!parts.length) return;
+    mailbox.tell({ msg_id: `model-written-${s.id}-${from}`, from: 'hq', to, kind: 'system', priority: 'next', body: [
+      `מה נכתב על \`${LOW_MODEL}\`: ${mailbox.label(s.identity)} (\`${s.identity}\`), ${at(from)} עד ${at(until)}. השיחה כבר לא על המודל הזה.`,
+      ...parts.map(([name, l]) => `${name} (${l.length}): ${l.slice(0, LIST_MAX).join(' · ')}${l.length > LIST_MAX ? ` · ועוד ${l.length - LIST_MAX}` : ''}`),
+      'כדאי לבדוק מסקנות והחלטות שיצאו משם.'].join('\n') });
   }
 
   /** A run on another Claude Code than the one a shift starts with now. Codex has versions of its own. */
