@@ -12,15 +12,22 @@
 //   24/12 yoav, up since before the update, was on 2.1.303 with Opus 5.6: his turn stopped, where 2.1.357 goes on. So a run
 //   on another version than the one shifts start with now goes the same way back, once for each version.
 // - A stop is told also when only the turn's error says it (turn.error, with no model_refusal_* event).
+// - A conversation that fell as far as LOW_MODEL does not just go on (his decision, 24/12): the owner of the company is asked
+//   how to go on, and the worker is asked what in its brief may have caused the stop, for its manager to settle. It goes in
+//   behind the running turn (`later`), which ends on the lower model as it would have.
 // The automation is `model-switch` in org.yaml; off, the labels stay and nothing is told or brought back early.
 import { pre, type EngineEvent, type HqEvent } from '@company/shared';
 import type { Hq } from './hq.ts';
+import { LOW_ASK } from './inbox.ts';
 import type { ShiftRow } from './shifts.ts';
+import { getIdentity } from './org.ts';
 
 export const AUTOMATION = 'model-switch';
 export const REPEAT_MS = 6 * 3_600_000;
 export const RETURN_MS = 3_600_000;
 export const LABEL = 'lower-model:';
+const LOW_OPTIONS = ['המשך בלי מה שנעצר', 'עצירת העבודה'];
+export const LOW_MODEL = 'claude-opus-4-8';
 
 export interface ModelStop {
   /** switch: the work went on on `to`. stop: Claude Code has no fallback for this kind. */
@@ -32,6 +39,12 @@ export interface ModelStop {
 
 /** Since 2.1.357 the CLI reports a model without the `[1m]` it was started with. */
 const bare = (m: string): string => m.replace(/\[1m\]$/, '');
+
+/** `claude-opus-4-8[1m]` -> `Opus 4.8`, as the app writes it; a name of another shape as it is. */
+export function modelName(id: string): string {
+  const m = /^claude-([a-z]+)-(\d+)-(\d{1,2})$/.exec(bare(id));
+  return m ? `${m[1]![0]!.toUpperCase()}${m[1]!.slice(1)} ${m[2]}.${m[3]}` : id;
+}
 
 export function modelStop(ev: EngineEvent): ModelStop | null {
   if (ev.kind !== 'other' || ev.type !== 'system' || !ev.subtype?.startsWith('model_refusal_')) return null;
@@ -90,7 +103,10 @@ export class ModelSwitch {
     const to = e.identity === cfg.managerId ? this.owner() : cfg.managerId;
     const what = s.local ? 'local' : s.kind, now = store.now();
     const told = (k: string) => now - Number(store.getMeta(`model_switch.${k}.${shift}`) ?? -REPEAT_MS) < REPEAT_MS;
-    if (!to || to === e.identity || !this.enabled() || told(what) || (s.local && told('switch'))) return;
+    if (!to || to === e.identity || !this.enabled()) return;
+    // Before the manager's own: a fall to a model above LOW_MODEL in the same shift does not hide this one.
+    if (s.to && !s.local && bare(s.to) === LOW_MODEL && !told('low')) this.low(e.identity, shift, s, task?.title ?? null, to);
+    if (told(what) || (s.local && told('switch'))) return;
     store.setMeta(`model_switch.${what}.${shift}`, String(now));
     const who = `${mailbox.label(e.identity)} (\`${e.identity}\`)${task ? `, משימה ${task.id} «${task.title}»` : ''}`;
     const why = `מנגנון הבטיחות של \`${s.from}\` עצר בקשה${s.category ? ` (סוג העצירה: \`${s.category}\`)` : ''}`;
@@ -105,6 +121,34 @@ export class ModelSwitch {
         s.local ? 'השיחה עצמה נשארה על המודל שלה.' : 'השיחה חוזרת למודל הרגיל כשהיא שקטה (לכל היותר פעם בשעה), ובכל הפעלה חדשה.',
         ...(task ? [`המשימה סומנה \`${LABEL}${s.to}\`. את ה-PR שלה סוקרים עם הסוכן \`reviewer\`, שרץ על המודל הרגיל.`] : [])];
     mailbox.tell({ msg_id: `model-${what}-${shift}-${now}`, from: 'hq', to, kind: 'system', priority: 'next', body: body.join('\n') });
+  }
+
+  /**
+   * He is asked how to go on, by the stopped worker itself, so his answer reaches it (or whoever answers for its task once
+   * that is closed: mailbox.ts failClosed). An ask and not a `tell`: a message of the worker's own to him in the middle of a
+   * turn would count as the answer to what he asked (mailbox.ts onTurnEnd). Not blocking: with no answer the rest goes on.
+   */
+  private low(identity: string, shift: string, s: ModelStop, task: string | null, sender: string): void {
+    const { store, mailbox } = this.hq;
+    const now = store.now(), who = getIdentity(store, identity), owner = mailbox.names.owner.name;
+    store.setMeta(`model_switch.low.${shift}`, String(now));
+    const boss = who?.reports_to ?? sender;
+    const work = task ? `מה התבקש: «${task}».` : who?.title ? `התפקיד: ${who.title}.` : '';
+    const headline = `ירידת מודל אצל ${mailbox.label(identity)}. איך להמשיך?`;
+    // One card at a time: the one he has not answered yet says the same.
+    if (!mailbox.openAsks().some((a) => a.from_identity === identity && a.id.startsWith(LOW_ASK))) {
+      mailbox.ask({ msg_id: `${LOW_ASK}${shift}-${now}-owner`, from: identity, blocking: false, title: headline, headline, options: LOW_OPTIONS, question: [
+        `המודל ירד מ-${modelName(s.from)} ל-${modelName(s.to!)}, מודל חלש יותר, כי מנגנון הבטיחות עצר בקשה באמצע העבודה.`,
+        ...(work ? [work] : []),
+        'מתבצע בירור מה בהנחיה גרם לעצירה.',
+        'בלי תשובה: אחרי הצעד שרץ עכשיו, העבודה תימשך רק בחלקים שלא קשורים למה שנעצר.'].join('\n') });
+    }
+    mailbox.tell({ msg_id: `${LOW_ASK}${shift}-${now}`, from: 'hq', to: identity, kind: 'system', priority: 'later', body: [
+      `השיחה שלך ירדה ל-\`${s.to}\`: מנגנון הבטיחות של \`${s.from}\` עצר בקשה${s.category ? ` (סוג העצירה: \`${s.category}\`)` : ''}. לא ממשיכים כאילו לא קרה כלום:`,
+      task ? '1. לקרוא שוב את ההנחיה של המשימה.' : '1. לקרוא שוב את הבקשה האחרונה שעליה עבדת.',
+      `2. לכתוב ${pre('ל', mailbox.label(boss))} (\`${boss}\`) ב-\`tell\` מה בה כנראה גרם לעצירה, בלי לצטט את התוכן שנעצר.`,
+      `3. ${owner} כבר נשאל בשמך איך להמשיך, והתשובה תגיע אליך. לא לשאול שוב. עד אז להמשיך רק בחלקים שלא קשורים למה שנעצר.`,
+      'לא מנסחים מחדש את מה שנעצר ולא שולחים אותו שוב, גם לא דרך תת-סוכן או עובד אחר, וגם לא אחרי תשובה.'].join('\n') });
   }
 
   /** A run on another Claude Code than the one a shift starts with now. Codex has versions of its own. */

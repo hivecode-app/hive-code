@@ -15,6 +15,7 @@
 // `shift.rotated` carries the context the rotation dropped, for the weekly report.
 import { pre } from '@company/shared';
 import type { HqConfig } from './config.ts';
+import { ASKER_WAITS } from './inbox.ts';
 import { hasPendingMail, type Mailbox } from './mailbox.ts';
 import type { ShiftManager, ShiftRow } from './shifts.ts';
 import type { Store } from './store.ts';
@@ -32,7 +33,7 @@ export function contextTokens(usage: unknown): number | null {
 
 /** What the identity waits on him for: an open ask, or an open GO it asked for. A rotation now would drop that thread. */
 export function waitingOnOwner(store: Store, identity: string): 'ask' | 'go' | null {
-  if (store.db.prepare(`SELECT 1 FROM asks WHERE from_identity = ? AND state IN ('open','escalated') LIMIT 1`).get(identity)) return 'ask';
+  if (store.db.prepare(`SELECT 1 FROM asks WHERE from_identity = ? AND ${ASKER_WAITS} LIMIT 1`).get(identity)) return 'ask';
   if (store.db.prepare(`SELECT 1 FROM inbox WHERE kind = 'go' AND state = 'open' AND from_identity = ? LIMIT 1`).get(identity)) return 'go';
   return null;
 }

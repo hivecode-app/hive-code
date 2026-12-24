@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeEnv, until } from './helpers.ts';
-import { pushWorthy } from '../src/inbox.ts';
+import { LOW_ASK, pushWorthy } from '../src/inbox.ts';
+import { waitingOnOwner } from '../src/rotation.ts';
 import { buildRoutes } from '../src/api.ts';
 
 test('blocking ask: owner first, pushed, escalated to יואב after 10 min, manager decision is a note', async () => {
@@ -386,6 +387,27 @@ test('#297: his yes in the chat closes the worker\'s one open GO; with a ref it 
     m = hq.mailbox.tell({ msg_id: 'c-7', from: 'owner', to: 'eli', body: 'כן', chat: true });
     assert.equal(m.id, 'c-7');
     assert.equal(hq.inbox.get(acc.id)!.state, 'open');
+  } finally { await env.cleanup(); }
+});
+
+test('with the question about a fallen model open, his words in the chat still go where they would; with a ref they answer it', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    const low = hq.mailbox.ask({ msg_id: `${LOW_ASK}eli-1-1-owner`, from: 'eli', question: 'איך להמשיך?', blocking: false });
+    const state = () => hq.mailbox.getAsk(low.id)!.state;
+    const chat = (id: string, body: string, ref?: string) => hq.mailbox.tell({ msg_id: id, from: 'owner', to: 'eli', body, chat: true, ref });
+    assert.equal(chat('c-1', 'מה עם הדוח?').id, 'c-1', 'an ordinary message');
+    const go = hq.inbox.add({ kind: 'go', from_identity: 'eli', title: 'GO: א', blocking: true, ref: 'eli-1:go' });
+    chat('c-2', 'כן');
+    assert.equal(hq.inbox.get(go.id)!.state, 'resolved', 'the GO');
+    const q = hq.mailbox.ask({ msg_id: 'ask-q', from: 'eli', question: 'לשלם?', blocking: true });
+    chat('c-3', 'לשלם מחר');
+    assert.equal(hq.mailbox.getAsk(q.id)!.state, 'answered', 'its own question');
+    assert.equal(waitingOnOwner(hq.store, 'eli'), null, 'it holds no rotation');
+    assert.equal(state(), 'open');
+    chat('c-4', 'להמשיך', low.id);
+    assert.equal(state(), 'answered');
   } finally { await env.cleanup(); }
 });
 

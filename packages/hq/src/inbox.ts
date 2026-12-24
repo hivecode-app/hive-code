@@ -34,6 +34,11 @@ export const URGENCY_RANK: Record<Urgency, number> = { urgent: 0, normal: 1, low
 /** He left it this long: it goes back to the manager, who decides it or words it again (task 986). */
 export const RETURN_AFTER_MS = 48 * 3600_000;
 
+/** The id of the question about a worker that fell to the lowest model (model-switch.ts): pushed, though the work goes on without his answer. */
+export const LOW_ASK = 'model-low-';
+/** SQL on `asks`: a question its asker waits on. The one about a fallen model is not: hq asked it, and the work goes on. */
+export const ASKER_WAITS = `state IN ('open','escalated') AND id NOT LIKE '${LOW_ASK}%'`;
+
 /** A fault the error-catcher caught (error-watch.ts): the system's, so the manager's, not his. */
 type Who = Pick<InboxItemDTO, 'kind'> & Partial<Pick<InboxItemDTO, 'from_identity' | 'ref'>>;
 
@@ -64,7 +69,7 @@ export function forOwner(item: Who, manager?: string | null): boolean {
 export function pushWorthy(item: Who & Pick<InboxItemDTO, 'blocking' | 'urgency'>, focus: boolean, manager?: string | null, night = false): boolean {
   if (!forOwner(item, manager)) return false;
   if ((focus || night) && !managerDown(item, manager) && !(['incident','shift_failure','delivery_failure'].includes(item.kind) && item.urgency === 'urgent')) return false;
-  if (item.kind === 'ask') return item.blocking;
+  if (item.kind === 'ask') return item.blocking || !!item.ref?.startsWith(LOW_ASK);
   return true;
 }
 

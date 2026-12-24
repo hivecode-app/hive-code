@@ -11,7 +11,7 @@ import { hostname } from 'node:os';
 import { g, loadNames, OWNER, englishLines, hebrewLines, ownerLanguageReminder, type OwnerLanguage, type CompanyNames, type AskDTO, type InboxItemDTO, type AskRequest, type DeliveryState, type MessageKind, type MessageState, type Priority, type TellRequest, type Urgency, type WaitingOn } from '@company/shared';
 import type { Store } from './store.ts';
 import type { HqConfig } from './config.ts';
-import type { Inbox } from './inbox.ts';
+import { ASKER_WAITS, type Inbox } from './inbox.ts';
 import { QuotaParked, type ShiftManager, type ShiftRow } from './shifts.ts';
 import { getIdentity, isStandingWorker, projectLead } from './org.ts';
 import { toDTO, type AttachmentDTO, type Uploads } from './uploads.ts';
@@ -385,7 +385,8 @@ export class Mailbox {
     }
     if (req.chat && from === OWNER && (req.kind ?? 'tell') === 'tell') {
       const target = req.ref ? this.getAsk(req.ref) : undefined;
-      const open = target ? [target] : (this.store.db.prepare(`SELECT * FROM asks WHERE from_identity = ? AND state IN ('open','escalated')`).all(req.to) as AskRow[]).map(askDTO);
+      // The question about a fallen model is answered on its card (a ref): hq asked it, so words here are about something else.
+      const open = target ? [target] : (this.store.db.prepare(`SELECT * FROM asks WHERE from_identity = ? AND ${ASKER_WAITS}`).all(req.to) as AskRow[]).map(askDTO);
       if (open.length === 1 && open[0]!.from_identity === req.to && (open[0]!.state === 'open' || open[0]!.state === 'escalated')) {
         this.answer(open[0]!.id, req.body ?? '', 'owner', undefined, req.attachments);
         return this.lastAnswer(open[0]!.id)!;

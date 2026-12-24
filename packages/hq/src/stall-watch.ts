@@ -12,6 +12,7 @@ import { OWNER, loadNames } from '@company/shared';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Hq } from './hq.ts';
+import { ASKER_WAITS } from './inbox.ts';
 import { hasPendingMail } from './mailbox.ts';
 import { projectLead } from './org.ts';
 import { hhmm } from './timezone.ts';
@@ -140,7 +141,7 @@ export class StallWatch {
   /** An ask or a GO of the project still waits for him: it waits, and he knows on what. */
   private waitsForOwner(ids: string[]): boolean {
     const inIds = `(${ids.map(() => '?').join(',')})`;
-    return !!this.db.prepare(`SELECT 1 FROM asks WHERE from_identity IN ${inIds} AND state IN ('open','escalated') LIMIT 1`).get(...ids)
+    return !!this.db.prepare(`SELECT 1 FROM asks WHERE from_identity IN ${inIds} AND ${ASKER_WAITS} LIMIT 1`).get(...ids)
       || !!this.db.prepare(`SELECT 1 FROM inbox WHERE kind = 'go' AND state = 'open' AND from_identity IN ${inIds} LIMIT 1`).get(...ids);
   }
 

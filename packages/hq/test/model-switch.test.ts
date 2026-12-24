@@ -5,7 +5,9 @@ import assert from 'node:assert/strict';
 import type { EngineEvent } from '@company/shared';
 import type { HqDeps } from '../src/hq.ts';
 import { makeEnv, until, type TestEnv } from './helpers.ts';
-import { REPEAT_MS, RETURN_MS, errorStop, lowerModel, modelStop } from '../src/model-switch.ts';
+import { LOW_ASK } from '../src/inbox.ts';
+import { getIdentity } from '../src/org.ts';
+import { LOW_MODEL, REPEAT_MS, RETURN_MS, errorStop, lowerModel, modelName, modelStop } from '../src/model-switch.ts';
 
 const TOP = 'claude-new-1', LOWER = 'claude-old-1', MIN = 60_000;
 const other = (subtype: string, raw: object): EngineEvent => ({ kind: 'other', type: 'system', subtype, raw: { type: 'system', subtype, original_model: TOP,
@@ -238,6 +240,104 @@ test('a worker on an old Claude Code rests early once for a version, also when i
     assert.match(told(e).at(-1)!.body, /2\.1\.303[^]*כבר ניסה/);
     await sweepAfter(e, 6 * MIN);
     assert.equal(e.hq.shifts.get(eli)!.state, 'live', 'the ordinary rest, after 20 minutes');
+  } finally { await e.cleanup(); }
+});
+
+const toLow = (model = LOW_MODEL, scope = 'session') => other('model_refusal_fallback', { original_model: 'claude-opus-5-6', fallback_model: model, scope, api_refusal_explanation: 'WHAT-WAS-STOPPED' });
+const lowAsks = (e: TestEnv) => e.hq.mailbox.openAsks().filter((a) => a.id.startsWith(LOW_ASK));
+async function onTask(e: TestEnv): Promise<{ id: number; who: string; shift: string }> {
+  const t = e.hq.scheduler.addTask({ title: 'לתקן את הטופס', project: 'agent-company' });
+  await until(() => e.hq.scheduler.task(t.id)!.state === 'running', 'the task runs');
+  const who = e.hq.scheduler.task(t.id)!.identity!, shift = `${who}-1`;
+  await until(() => e.hq.shifts.get(shift)?.state === 'live', 'live');
+  return { id: t.id, who, shift };
+}
+
+test('a conversation that fell to the lowest model: the owner is asked in his words, the worker is asked why, once in REPEAT_MS; no other fall does', async () => {
+  const e = await env();
+  try {
+    const low = () => told(e).filter((m) => m.id.startsWith(LOW_ASK));
+    const { hq } = e;
+    hq.pusher.subscribe({ endpoint: 'https://push.example/1', keys: { p256dh: 'p', auth: 'a' } });
+    const { who, shift } = await onTask(e);
+    await says(e, shift, toLow('claude-opus-5-5'), toLow(LOW_MODEL, 'local'));
+    assert.deepEqual([low(), lowAsks(e)], [[], []], 'a higher model, or only a subagent');
+
+    e.clock.advance(MIN);
+    await says(e, shift, toLow(`${LOW_MODEL}[1m]`));
+    assert.deepEqual(low().map((m) => m.to), [who], 'also after the manager heard of the fall to the higher one');
+    const [ask] = lowAsks(e), [worker] = low();
+    assert.deepEqual([ask!.from_identity, ask!.blocking, ask!.options.length], [who, false, 2]);
+    assert.ok(ask!.headline!.includes(hq.mailbox.label(who)));
+    for (const part of ['לתקן את הטופס', 'Opus 5.6', 'Opus 4.8', 'בלי תשובה', 'רק בחלקים שלא קשורים']) assert.ok(ask!.question.includes(part), part);
+    assert.doesNotMatch(ask!.question, /claude-|cyber|`|WHAT-WAS/, 'his words');
+    assert.ok(hq.inbox.mine().some((i) => i.ref === ask!.id), 'in his "Needs you"');
+    await until(() => e.webPushes.length === 1, 'pushed, though it blocks nothing');
+    e.clock.advance(11 * MIN);
+    hq.scheduler.escalateAsks();
+    assert.equal(hq.mailbox.getAsk(ask!.id)!.state, 'open', 'his to decide, not the manager\'s');
+    assert.match(worker!.body, /ההנחיה של המשימה[^]*שירה \(`ac-ceo`\)[^]*לא מנסחים מחדש[^]*ולא שולחים אותו שוב/);
+    assert.doesNotMatch(worker!.body, /WHAT-WAS/);
+    assert.equal(hq.mailbox.get(worker!.id)!.priority, 'later', 'behind the turn that runs');
+
+    await says(e, shift, toLow());
+    assert.equal(low().length, 1, 'not again');
+    e.clock.advance(REPEAT_MS);
+    await says(e, shift, toLow());
+    assert.deepEqual([low().length, lowAsks(e).length], [2, 1], 'one card, while it is open');
+
+    // The manager's own: he is asked by him, and its account of it goes to the automation's owner. No task: its role.
+    await says(e, await up(e, 'yoav'), toLow());
+    const own = low().at(-1)!, his = lowAsks(e).find((a) => a.from_identity === 'yoav')!;
+    assert.ok(his.question.includes(`התפקיד: ${getIdentity(hq.store, 'yoav')!.title}.`));
+    assert.equal(own.to, 'yoav');
+    assert.match(own.body, /הבקשה האחרונה שעליה עבדת[^]*\(`rotem`\)/);
+    hq.store.setToggle('rotem/model-switch', false, false);
+    await says(e, await up(e, 'eli'), toLow());
+    assert.deepEqual([low().length, lowAsks(e).length], [3, 2], 'off');
+    assert.deepEqual([modelName('claude-opus-4-8[1m]'), modelName('claude-new')], ['Opus 4.8', 'claude-new']);
+  } finally { await e.cleanup(); }
+});
+
+test('his answer about the fall reaches the stopped worker, and once its task is closed whoever answers for it', async () => {
+  for (const closed of [false, true]) {
+    const e = await env();
+    try {
+      const { hq } = e;
+      const { id, who, shift } = await onTask(e);
+      await says(e, shift, toLow());
+      const ask = lowAsks(e)[0]!, item = hq.inbox.mine().find((i) => i.ref === ask.id)!;
+      if (closed) await hq.scheduler.completeTask(id);
+      hq.mailbox.complete(item.id, { note: ask.options[0]! });
+      assert.equal(hq.mailbox.getAsk(ask.id)!.state, 'answered');
+      const got = () => (hq.store.db.prepare(`SELECT to_identity AS "to" FROM messages WHERE body LIKE ? ORDER BY rowid`).all(`%${ask.options[0]}%`) as { to: string }[]).map((m) => m.to);
+      if (closed) await until(() => got().some((to) => to !== who), 'passed on');
+      else assert.deepEqual(got(), [who]);
+    } finally { await e.cleanup(); }
+  }
+});
+
+test('the question about the fall does not count as the answer to what he asked the worker, or the manager', async () => {
+  const e = await env();
+  try {
+    const { hq } = e;
+    const eli = await up(e, 'eli'), yoav = await up(e, 'yoav');
+    for (const who of ['eli', 'yoav']) {
+      hq.mailbox.tell({ msg_id: `q-${who}`, from: 'owner', to: who, body: 'מה המצב?' });
+      await until(() => hq.mailbox.get(`q-${who}`)!.state === 'delivered', 'delivered');
+      e.launcher.hosts.get(`${who}-1`)!.deliveryState(`q-${who}`, 'started');
+      await until(() => hq.mailbox.get(`q-${who}`)!.state === 'seen', 'read');
+    }
+    e.clock.advance(MIN);
+    e.launcher.hosts.get(eli)!.event(toLow());
+    await until(() => lowAsks(e).length === 1, 'asked');
+    e.clock.advance(MIN);
+    for (const shift of [eli, yoav]) {
+      const last = e.launcher.hosts.get(shift)!.event({ kind: 'result', subtype: 'error_during_execution', isError: true } as EngineEvent);
+      await until(() => hq.shifts.get(shift)!.host_seq >= last.seq, 'folded');
+    }
+    await hq.store.idle();
+    for (const who of ['eli', 'yoav']) assert.ok(hq.mailbox.unanswered(who).some((m) => m.id === `q-${who}`), who);
   } finally { await e.cleanup(); }
 });
 

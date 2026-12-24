@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { WalEntry } from '@company/shared';
+import { LOW_ASK } from '../src/inbox.ts';
 import { makeEnv, until, type TestEnv } from './helpers.ts';
 import { hhmm } from '../src/timezone.ts';
 
@@ -200,6 +201,21 @@ test('a task that rested with no wake of its own still gets the rest wake, and o
     await hq.scheduler.sweep();
     assert.equal(restWakes(env, who), 1);
   } finally { await env.cleanup(); }
+});
+
+test('the rest wake waits for his answer to a question, but not for the one about a fallen model', async () => {
+  for (const [id, wakes] of [['ask-1', 0], [`${LOW_ASK}x-1-owner`, 1]] as const) {
+    const env = await makeEnv();
+    try {
+      const { hq, clock } = env;
+      const { t, who } = await onTask(env);
+      hq.mailbox.ask({ msg_id: id, from: who, question: 'איך להמשיך?', blocking: false });
+      await rest(env, t.id);
+      clock.advance(hq.cfg.timers.restWakeMs);
+      await hq.scheduler.sweep();
+      assert.equal(restWakes(env, who), wakes, id);
+    } finally { await env.cleanup(); }
+  }
 });
 
 test('a wake read without its echo (Codex never sends one) is taken, not escalated; one that failed reaches the opener at once', async () => {

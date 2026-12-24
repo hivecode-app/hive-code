@@ -14,6 +14,7 @@
 // The pending-mail check (#555) is not asked of a worker's wake: other mail that waits does not stand in for it.
 // A worker's wake whose message went into a turn Claude refused for quota (task 3396, quota-stops.ts) was not taken:
 // `requeue` fires it again, on an open account now or when the first one reopens, and whoever it escalates to hears it, once.
+import { ASKER_WAITS } from './inbox.ts';
 import { getIdentity, projectLead } from './org.ts';
 import { READ_WITHOUT_ECHO } from './delivery-read.ts';
 import { hasPendingMail, type Mailbox } from './mailbox.ts';
@@ -198,7 +199,8 @@ export class Wakes {
       // A worker waiting for his answer, a live shift, or mail on the way is woken by that: try again next minute.
       if (db.prepare(`SELECT 1 FROM shifts s WHERE s.identity = ? AND s.state IN ('starting','live')`).get(w.identity)) return false;
       if (hasPendingMail(db, w.identity)) return false;
-      if (db.prepare(`SELECT 1 FROM asks a WHERE a.from_identity = ? AND a.state IN ('open','escalated')`).get(w.identity)) return false;
+      // The question about a fallen model does not hold it: the rest of the work goes on without his answer (model-switch.ts).
+      if (db.prepare(`SELECT 1 FROM asks WHERE from_identity = ? AND ${ASKER_WAITS}`).get(w.identity)) return false;
       const mins = Math.round(this.d.restWakeMs / 60_000);
       return this.send(w, w.ref!, [`You rested in the middle of the task for ${mins} minutes, and no one worked on it. Check what you were waiting for and carry on.`,
         'Work you ran in the background before you rested is no longer running, and the notice that it finished will not come: check the result yourself (for example `gh pr checks`), or run it again.',
