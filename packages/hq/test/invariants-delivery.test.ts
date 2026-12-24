@@ -9,6 +9,7 @@ import { makeEnv as makeEnvAny, ORG_YAML, until, type TestEnv } from './helpers.
 import { quiet } from './quiet.ts';
 import { WATCHED } from '../src/error-watch.ts';
 import { insertWake } from '../src/wakes.ts';
+import { Hq } from '../src/hq.ts';
 
 const makeEnv = () => makeEnvAny({ org: `${ORG_YAML}owner_language: he\n` });
 type Db = TestEnv['hq']['store']['db'];
@@ -1019,4 +1020,73 @@ test('quoting the question or the GO itself answers it, also when others are ope
     tell('o-10', 'כן');
     assert.equal(state(c), 'resolved');
   } finally { await env.cleanup(); }
+});
+
+test('a message sent twice changes nothing after the first time, also across a restart of hq (#749)', async () => {
+  const env = await makeEnv();
+  let again: Hq | undefined;
+  try {
+    let hq = env.hq;
+    // All that a message can change by being decided: the questions, the cards, and what is stored or announced for it.
+    const snapshot = () => ({
+      asks: hq.store.db.prepare('SELECT id, state, answer FROM asks ORDER BY id').all(),
+      inbox: hq.store.db.prepare('SELECT id, state, body FROM inbox ORDER BY id').all(),
+      messages: hq.store.db.prepare(`SELECT id, body FROM messages WHERE from_identity IN ('owner', 'yoav') OR kind = 'answer' ORDER BY id`).all(),
+      events: hq.store.db.prepare(`SELECT COUNT(*) AS n FROM events WHERE type IN ('ask.answered', 'ask.cancelled', 'inbox.completed')`).get(),
+    });
+    type Sent = { at: string; req: Parameters<Hq['mailbox']['tell']>[0]; got: string };
+    const sent: Sent[] = [];
+    const resend = (s: Sent, when: string) => {
+      const before = snapshot();
+      assert.equal(hq.mailbox.tell(s.req).id, s.got, `${s.at}, ${when}: the same message comes back`);
+      assert.deepEqual(snapshot(), before, `${s.at}, ${when}`);
+    };
+    hq.mailbox.tell({ msg_id: 'w-1', from: 'eli', to: 'owner', body: 'סיימתי עם הדוח' });
+    let i = 0;
+    let answers = 0;
+    for (const word of ['כן', 'לא', 'למה?']) for (const asks of [0, 1, 2]) for (const gos of [0, 1, 2]) for (const about of ['nothing', 'a message', 'the question', 'the GO', 'the GO by ref']) {
+      if ((about === 'the question' && !asks) || (about.startsWith('the GO') && !gos)) continue;
+      const n = ++i;
+      const open = Array.from({ length: asks }, (_, k) => hq.mailbox.ask({ msg_id: `q-${n}-${k}`, from: 'eli', question: `שאלה ${k}?`, blocking: true }).id);
+      const cards = Array.from({ length: gos }, (_, k) => hq.inbox.add({ kind: 'go', from_identity: 'eli', title: `GO ${n}-${k}`, blocking: true, ref: `eli-1:go${n}-${k}` }).id);
+      const quote = { nothing: undefined, 'a message': 'w-1', 'the question': open[0], 'the GO': `inbox-${cards[0]}`, 'the GO by ref': undefined }[about];
+      const req = { msg_id: `o-${n}`, from: 'owner', to: 'eli', chat: true, quote, body: quote ? `> ציטוט\n\n${word}` : word,
+        ref: about === 'the GO by ref' ? `eli-1:go${n}-0` : undefined };
+      const s = { at: `«${word}» on ${about}, ${asks} asks, ${gos} GOs`, req, got: hq.mailbox.tell(req).id };
+      if (s.got !== req.msg_id) answers++;
+      sent.push(s);
+      resend(s, 'at once');
+      for (const a of open) hq.mailbox.withdraw(a);
+      for (const c of cards) hq.inbox.resolve(c);
+    }
+    assert.ok(answers > 20, `the cases reach the answers (${answers})`);
+
+    // hq's own question has no message to give back: sent again, its answer is not stored as one (it may be a login code).
+    hq.mailbox.ask({ msg_id: 'hq-code', from: 'hq', question: 'קוד?' });
+    const code = { msg_id: 'o-code', from: 'owner', to: 'hq', chat: true, quote: 'hq-code', body: '> קוד?\n\n123456' };
+    for (let k = 0; k < 2; k++) assert.equal(hq.mailbox.tell(code), undefined);
+    assert.equal(hq.store.db.prepare(`SELECT 1 FROM messages WHERE body LIKE '%123456%'`).get(), undefined);
+
+    // The manager's decision in his place is an answer too.
+    hq.mailbox.ask({ msg_id: 'q-esc', from: 'eli', question: 'לפרוס?', blocking: true });
+    hq.store.db.prepare(`UPDATE asks SET state = 'escalated' WHERE id = 'q-esc'`).run();
+    const decided = { msg_id: 'y-1', from: 'yoav', to: 'eli', ref: 'q-esc', body: 'החלטתי במקומך: כן, כי קטן' };
+    sent.push({ at: 'a decision of the manager', req: decided, got: hq.mailbox.tell(decided).id });
+    assert.notEqual(sent.at(-1)!.got, 'y-1');
+    resend(sent.at(-1)!, 'at once');
+
+    // Days later, on a new hq: one open GO, then one open question. Whatever was sent before touches neither.
+    await env.hq.stop();
+    hq = again = new Hq(env.hq.cfg, { launcher: env.launcher, now: env.clock.now, telegram: async () => {}, webPush: async () => {} });
+    const go = hq.inbox.add({ kind: 'go', from_identity: 'eli', title: 'GO: פריסה', blocking: true, ref: 'eli-1:last' });
+    for (const s of sent) resend(s, 'after a restart, a GO open');
+    assert.equal(hq.inbox.get(go.id)!.state, 'open');
+    hq.inbox.resolve(go.id);
+    hq.mailbox.ask({ msg_id: 'q-last', from: 'eli', question: 'לשלם?', blocking: true });
+    for (const s of sent) resend(s, 'after a restart, a question open');
+    assert.equal(hq.mailbox.getAsk('q-last')!.state, 'open');
+    // A new message is still the answer.
+    hq.mailbox.tell({ msg_id: 'o-new', from: 'owner', to: 'eli', body: 'כן', chat: true });
+    assert.equal(hq.mailbox.getAsk('q-last')!.state, 'answered');
+  } finally { await again?.stop(); await env.cleanup(); }
 });

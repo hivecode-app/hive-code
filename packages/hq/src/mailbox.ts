@@ -360,11 +360,27 @@ export class Mailbox {
     this.store.emit('message.state', m.to_identity, { id, state: m.state, from: m.from_identity, to: m.to_identity, waiting_on: w });
   }
 
-  /** Store then deliver. Idempotent by msg_id: a retried request returns the existing message. */
+  /**
+   * Runs what turns the message [id] into an answer, and keeps that it did (with the message the worker got), in one
+   * transaction: the answer is stored under an id of its own, so without this a resend of [id] would be decided again, on
+   * whatever is open by then (#749: a "כן" that answered a question approved a GO when the app sent it twice).
+   */
+  private answerOnce(id: string, act: () => MessageRow | null | undefined): MessageRow | undefined {
+    return this.store.db.transaction(() => {
+      const m = act() ?? undefined;
+      // hq's own ask has no message (its answer goes to onHqAnswer): kept as null, so a resend is not stored as one.
+      this.store.db.prepare('INSERT INTO answered_by_message (msg_id, message_id, at) VALUES (?, ?, ?)').run(id, m?.id ?? null, this.store.now());
+      return m;
+    })();
+  }
+
+  /** Store then deliver. Idempotent by msg_id: a retried request returns the existing message, or the answer it became. */
   tell(req: TellRequest & { kind?: MessageKind; text_ref?: string; attachments?: string[]; chat?: boolean; quote?: string; fyi?: boolean; alert_hint?: 'fyi' | 'eta' | null }): MessageRow {
     const id = req.msg_id ?? `m-${randomUUID()}`;
     const existing = this.get(id);
     if (existing) return existing;
+    const took = this.store.db.prepare('SELECT message_id FROM answered_by_message WHERE msg_id = ?').get(id) as { message_id: string | null } | undefined;
+    if (took) return this.get(took.message_id ?? '')!;
     const files = this.attachmentsFor(req.attachments ?? []);
     if (!req.to || (!req.body && !files.length)) throw new Error('to and body are required');
     const from = req.from ?? OWNER;
@@ -377,9 +393,8 @@ export class Mailbox {
         if (MANAGER_DECISION.test(req.body ?? '')) {
           // hq's own ask (a fault the error-catcher caught) reads the decision itself, without the line around it.
           const words = a.from_identity === 'hq' ? (req.body ?? '').replace(MANAGER_DECISION, '') : req.body ?? '';
-          this.answer(a.id, words, 'manager', undefined, req.attachments);
+          const m = this.answerOnce(id, () => { this.answer(a.id, words, 'manager', undefined, req.attachments); return this.lastAnswer(a.id); });
           // hq has no mailbox to answer to: the manager's words are kept as a message to it, below.
-          const m = this.lastAnswer(a.id);
           if (m) return m;
         }
         this.store.db.prepare('UPDATE asks SET manager_note = ? WHERE id = ?').run(req.body ?? '', a.id);
@@ -398,8 +413,8 @@ export class Mailbox {
       // Words that point at something else (a quote) are about that, and never the answer to what happens to be open (24/12, task 3810).
       const open = target ? [target] : about ? [] : (this.store.db.prepare(`SELECT * FROM asks WHERE from_identity = ? AND ${ASKER_WAITS}`).all(req.to) as AskRow[]).map(askDTO);
       if (open.length === 1 && open[0]!.from_identity === req.to && (open[0]!.state === 'open' || open[0]!.state === 'escalated')) {
-        this.answer(open[0]!.id, words, 'owner', undefined, req.attachments);
-        return this.lastAnswer(open[0]!.id)!;
+        const ask = open[0]!.id;
+        return this.answerOnce(id, () => { this.answer(ask, words, 'owner', undefined, req.attachments); return this.lastAnswer(ask); })!;
       }
       // #297 (25/10: "יאללה תריץ" in the chat, and the GO card stayed open): his words on an open GO of this worker's close
       // it as on the card. With a ref to the card, or quoting it, they are his answer on it (only a clear yes or no closes it, as reply);
@@ -408,9 +423,9 @@ export class Mailbox {
       const go = about ? (about.id ? this.chatGo(req.to, about.id) : null) : req.ref ? null : this.chatGo(req.to);
       if (go && (go.byRef || (goVerdict(words) === 'yes' && !open.some((a) => a.from_identity === req.to)))) {
         // No one to answer for it (the worker is gone): his words go on as an ordinary message.
-        let r: ReturnType<Mailbox['reply']> | null = null;
-        try { r = this.reply(go.id, words, req.attachments ?? []); } catch { /* falls through */ }
-        if (r?.message) return r.message;
+        let m: MessageRow | undefined;
+        try { m = this.answerOnce(id, () => this.reply(go.id, words, req.attachments ?? []).message); } catch { /* falls through */ }
+        if (m) return m;
       }
     }
     const now = this.store.now();

@@ -852,6 +852,9 @@ const MIGRATIONS: string[] = [
   // Task 3791: the Claude Code a run is on. A live run keeps the one it started with, so an update of it is over only when
   // no live shift is on an older one (model-switch.ts). Filled from the host's hello and each turn's init.
   `ALTER TABLE shifts ADD COLUMN cli_version TEXT;`,
+  // #749: a message of his that became an answer is stored under the answer's id. Its own id is kept here with the message
+  // it became (null: hq's own ask, which has none), so the app sending it again gets the same answer and decides nothing.
+  `CREATE TABLE answered_by_message (msg_id TEXT PRIMARY KEY, message_id TEXT, at INTEGER NOT NULL) WITHOUT ROWID;`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */

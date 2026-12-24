@@ -19,11 +19,11 @@ test('store: WAL, migrations idempotent across reopen, toggles seeded once', () 
     const path = join(dir, 'hq.db');
     const s1 = new Store(path);
     assert.equal(s1.db.pragma('journal_mode', { simple: true }), 'wal');
-    assert.equal(s1.schemaVersion, 61);
+    assert.equal(s1.schemaVersion, 62);
     s1.setToggle('probes', false);
     s1.close();
     const s2 = new Store(path);
-    assert.equal(s2.schemaVersion, 61);
+    assert.equal(s2.schemaVersion, 62);
 
     assert.equal(s2.toggle('probes'), false, 'manual off survives restart');
     assert.equal(s2.toggle('scheduler'), true);
@@ -323,10 +323,11 @@ test('v24: an inbox with rows from before `links` upgrades, and they have none',
     s.db.exec('DROP TABLE quota_stops; ALTER TABLE wakes DROP COLUMN tries'); // v58
     s.db.exec('ALTER TABLE shifts DROP COLUMN lower_model'); // v59
     s.db.exec('ALTER TABLE shifts DROP COLUMN cli_version'); // v61
+    s.db.exec('DROP TABLE answered_by_message'); // v62
     s.db.pragma('user_version = 23');
     s.db.prepare(`INSERT INTO inbox (kind, title, body, urgency, blocking, created_at) VALUES ('go', 'GO: ישן', '', 'normal', 1, 100)`).run();
     (s as unknown as { migrate(): void }).migrate();
-    assert.equal(s.schemaVersion, 61);
+    assert.equal(s.schemaVersion, 62);
 
     const row = s.db.prepare('SELECT title, links FROM inbox').get() as { title: string; links: string | null };
     assert.deepEqual(row, { title: 'GO: ישן', links: null });
@@ -347,6 +348,7 @@ test('v25 (#331): an ask the manager "answered" with a plain tell goes back to i
     s.db.exec('DROP TABLE quota_stops; ALTER TABLE wakes DROP COLUMN tries'); // v58
     s.db.exec('ALTER TABLE shifts DROP COLUMN lower_model'); // v59
     s.db.exec('ALTER TABLE shifts DROP COLUMN cli_version'); // v61
+    s.db.exec('DROP TABLE answered_by_message'); // v62
     s.db.pragma('user_version = 24');
     const ask = s.db.prepare(`INSERT INTO asks (id, from_identity, question, options, blocking, state, answer, answered_by, created_at, escalated_at, answered_at) VALUES (?, 'dana', 'איזה?', '["א","ב","ג"]', 1, 'answered', ?, 'manager', 1, 2, 3)`);
     const item = s.db.prepare(`INSERT INTO inbox (kind, title, body, from_identity, urgency, blocking, ref, state, resolved_at, created_at) VALUES (?, 't', '', ?, 'low', 0, ?, ?, ?, 1)`);
@@ -357,7 +359,7 @@ test('v25 (#331): an ask the manager "answered" with a plain tell goes back to i
     item.run('ask', 'dana', 'ask-explicit', 'resolved', 3);
     item.run('escalation_note', 'yoav', 'ask-explicit', 'open', null);
     (s as unknown as { migrate(): void }).migrate();
-    assert.equal(s.schemaVersion, 61);
+    assert.equal(s.schemaVersion, 62);
 
     const open = s.db.prepare(`SELECT kind, from_identity, ref FROM inbox WHERE state = 'open' ORDER BY ref, kind`).all();
     assert.deepEqual(open, [{ kind: 'escalation_note', from_identity: 'yoav', ref: 'ask-explicit' }, { kind: 'ask', from_identity: 'dana', ref: 'ask-plain' }]);
@@ -436,6 +438,7 @@ test('v49 (#261): a message left delivered by a shift no longer up is read, clos
     s.db.exec('DROP TABLE quota_stops; ALTER TABLE wakes DROP COLUMN tries'); // v58
     s.db.exec('ALTER TABLE shifts DROP COLUMN lower_model'); // v59
     s.db.exec('ALTER TABLE shifts DROP COLUMN cli_version'); // v61
+    s.db.exec('DROP TABLE answered_by_message'); // v62
     s.db.pragma('user_version = 48');
     const now = Date.now();
     const ident = s.db.prepare(`INSERT INTO identities (id, name, team_kind, lifecycle, source, updated_at) VALUES (?, ?, ?, ?, 'runtime', 0)`);
@@ -462,7 +465,7 @@ test('v49 (#261): a message left delivered by a shift no longer up is read, clos
     msg.run('closed', 'w', 'w-1', now - 4000, 0, now - 4000);
     s.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, delivered_at, created_at) VALUES ('his', 'eli', 'owner', 'z', 'delivered', 1, 0)`).run();
     (s as unknown as { migrate(): void }).migrate();
-    assert.equal(s.schemaVersion, 61);
+    assert.equal(s.schemaVersion, 62);
     const rows = Object.fromEntries((s.db.prepare(`SELECT id, state, shift_id, error FROM messages`).all() as { id: string; state: string; shift_id: string | null; error: string | null }[])
       .map((r) => [r.id, `${r.state}${r.shift_id ? `@${r.shift_id}` : ''}${r.error ? `: ${r.error}` : ''}`]));
     assert.deepEqual(rows, {
@@ -477,6 +480,7 @@ test('v60: what waited for a resume that never delivers it is read, closed quiet
   const s = new Store(':memory:');
   try {
     s.db.exec('ALTER TABLE shifts DROP COLUMN cli_version'); // v61
+    s.db.exec('DROP TABLE answered_by_message'); // v62
     s.db.pragma('user_version = 59');
     const now = Date.now(), day = 86_400_000;
     const ident = s.db.prepare(`INSERT INTO identities (id, name, team_kind, lifecycle, source, updated_at) VALUES (?, ?, ?, 'standing', 'runtime', 0)`);
