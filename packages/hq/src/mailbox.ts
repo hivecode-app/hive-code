@@ -285,7 +285,10 @@ export class Mailbox {
     const files = (m.attachments ?? []).map((a) => this.uploads?.description(a.id) ?? '[attached file: the file is not on the server]');
     // His messages end with a line in his language: the turn that answers him stays in it (ownerLanguageReminder).
     const names = m.from_identity === OWNER ? this.names : null;
-    const body = [m.body, ...files, names && `\n${ownerLanguageReminder(names.language, names.owner.name)}`].filter(Boolean).join('\n');
+    // Answered from the notification of an item: the words alone do not say which one.
+    const n = names && m.kind === 'tell' && !isQuoting(m.body) ? /^inbox-(\d+)$/.exec(m.ref ?? '')?.[1] : undefined;
+    const item = n ? this.inbox.get(Number(n)) : undefined;
+    const body = [item && `> ${item.headline ?? item.title}\n`, m.body, ...files, names && `\n${ownerLanguageReminder(names.language, names.owner.name)}`].filter(Boolean).join('\n');
     return `[Message from ${this.label(m.from_identity)} (${m.from_identity}) · urgency: ${URGENCY_WORD[m.urgency]} · ${m.id}${ref}]\n${body}`;
   }
 
@@ -358,7 +361,7 @@ export class Mailbox {
   }
 
   /** Store then deliver. Idempotent by msg_id: a retried request returns the existing message. */
-  tell(req: TellRequest & { kind?: MessageKind; text_ref?: string; attachments?: string[]; chat?: boolean; fyi?: boolean; alert_hint?: 'fyi' | 'eta' | null }): MessageRow {
+  tell(req: TellRequest & { kind?: MessageKind; text_ref?: string; attachments?: string[]; chat?: boolean; quote?: string; fyi?: boolean; alert_hint?: 'fyi' | 'eta' | null }): MessageRow {
     const id = req.msg_id ?? `m-${randomUUID()}`;
     const existing = this.get(id);
     if (existing) return existing;
@@ -383,23 +386,30 @@ export class Mailbox {
         this.store.emit('ask.noted', a.from_identity, this.getAsk(a.id)!);
       }
     }
+    // What he quoted, when it is something hq knows: the worker sees its id in the header (`ref`).
+    let quoted: string | null = null;
     if (req.chat && from === OWNER && (req.kind ?? 'tell') === 'tell') {
-      const target = req.ref ? this.getAsk(req.ref) : undefined;
+      const about = this.pointsAt(req);
+      if (req.quote) quoted = about?.id ?? null;
+      const target = about?.id ? this.getAsk(about.id) : undefined;
+      // On the question or the GO he quoted, his answer is what he wrote under the quote.
+      const words = about?.id ? unquoted(req.body ?? '') : req.body ?? '';
       // The question about a fallen model is answered on its card (a ref): hq asked it, so words here are about something else.
-      const open = target ? [target] : (this.store.db.prepare(`SELECT * FROM asks WHERE from_identity = ? AND ${ASKER_WAITS}`).all(req.to) as AskRow[]).map(askDTO);
+      // Words that point at something else (a quote) are about that, and never the answer to what happens to be open (24/12, task 3810).
+      const open = target ? [target] : about ? [] : (this.store.db.prepare(`SELECT * FROM asks WHERE from_identity = ? AND ${ASKER_WAITS}`).all(req.to) as AskRow[]).map(askDTO);
       if (open.length === 1 && open[0]!.from_identity === req.to && (open[0]!.state === 'open' || open[0]!.state === 'escalated')) {
-        this.answer(open[0]!.id, req.body ?? '', 'owner', undefined, req.attachments);
+        this.answer(open[0]!.id, words, 'owner', undefined, req.attachments);
         return this.lastAnswer(open[0]!.id)!;
       }
       // #297 (25/10: "יאללה תריץ" in the chat, and the GO card stayed open): his words on an open GO of this worker's close
-      // it as on the card. With a ref to the card they are his answer on it (only a clear yes or no closes it, as reply);
+      // it as on the card. With a ref to the card, or quoting it, they are his answer on it (only a clear yes or no closes it, as reply);
       // without one, only a clear yes, only when it is the worker's one open GO and no question of its is open (that "כן" may be
       // the answer to one of them). A no without a ref may be about anything.
-      const go = this.chatGo(req.to, req.ref);
-      if (go && (go.byRef || (goVerdict(req.body ?? '') === 'yes' && !open.some((a) => a.from_identity === req.to)))) {
+      const go = about ? (about.id ? this.chatGo(req.to, about.id) : null) : req.ref ? null : this.chatGo(req.to);
+      if (go && (go.byRef || (goVerdict(words) === 'yes' && !open.some((a) => a.from_identity === req.to)))) {
         // No one to answer for it (the worker is gone): his words go on as an ordinary message.
         let r: ReturnType<Mailbox['reply']> | null = null;
-        try { r = this.reply(go.id, req.body ?? '', req.attachments ?? []); } catch { /* falls through */ }
+        try { r = this.reply(go.id, words, req.attachments ?? []); } catch { /* falls through */ }
         if (r?.message) return r.message;
       }
     }
@@ -411,7 +421,7 @@ export class Mailbox {
       && (req.kind ?? 'tell') === 'tell' && priority !== 'now' && !(req.ref && this.get(req.ref)?.from_identity === req.to);
     this.store.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, kind, body, urgency, priority, ref, text_ref, attachments, created_at, fyi, alert_hint)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, from, req.to, req.kind ?? 'tell', req.to === OWNER && req.kind === 'system' ? ownerSystemCopy(req.body ?? '', (id) => this.label(id), this.machineNames()) : req.body ?? '', req.urgency ?? 'normal',
-      priority, req.ref ?? null, req.text_ref ?? null, files.length ? JSON.stringify(files) : null, now, fyi ? 1 : 0, req.to === OWNER && priority !== 'now' ? (req.alert_hint ?? (req.fyi ? 'fyi' : null)) : null);
+      priority, req.ref ?? quoted, req.text_ref ?? null, files.length ? JSON.stringify(files) : null, now, fyi ? 1 : 0, req.to === OWNER && priority !== 'now' ? (req.alert_hint ?? (req.fyi ? 'fyi' : null)) : null);
     const m = this.get(id)!;
     this.store.emit('message.new', req.to, m);
     // A reply that references a message marks that message handled (B.4 `handled`).
@@ -1076,6 +1086,27 @@ export class Mailbox {
   }
 
   /**
+   * What his message in the chat points at: null = nothing (plain words, or a `ref` to the task whose page he wrote from).
+   * `id` is the ask, `inbox-<n>` or message; null inside = he quoted something hq cannot name (an app that sends only the
+   * quoted text, `> …`, or a text that is not a stored message), or answered some notification of an app that does not say which. The one place that decides it, for `tell` and `closeGo`.
+   */
+  private pointsAt(m: { id?: string; msg_id?: string; to?: string; to_identity?: string; body?: string | null; ref?: string | null; quote?: string | null }): { id: string | null } | null {
+    const ref = m.ref && !/^task-\d+$/.test(m.ref) ? m.ref : null;
+    const q = m.quote || ref;
+    if (!q) return isQuoting(m.body ?? '') || NOTIFICATION_REPLY.test(m.id ?? m.msg_id ?? '') ? { id: null } : null;
+    if (this.getAsk(q)) return { id: q };
+    const n = /^inbox-(\d+)$/.exec(q)?.[1];
+    const item = n ? this.inbox.get(Number(n)) : undefined;
+    if (item) return { id: item.kind === 'ask' && item.ref ? item.ref : q };
+    if (this.get(q)) return { id: q };
+    // A worker's answer in the chat is known to the app by its engine text (`text_ref`), not by the stored message.
+    const said = this.store.db.prepare('SELECT id FROM messages WHERE from_identity = ? AND to_identity = ? AND created_at > 0 AND text_ref = ? ORDER BY created_at DESC LIMIT 1')
+      .get(m.to ?? m.to_identity, OWNER, q) as { id: string } | undefined;
+    // Nothing hq knows: a quote names nothing, and a `ref` (a GO's own ref, for one) stays as it was given.
+    return { id: said?.id ?? ref };
+  }
+
+  /**
    * The open GO card of [identity] his chat message is about: the one its ref names (the card's ref or `inbox-<id>`), else
    * its only open GO. Never a request_access card: its yes runs a command, and only his tap on it decides.
    */
@@ -1509,7 +1540,12 @@ export class Mailbox {
       if (m.created_at < item.created_at) {
         return fail(400, `withdraw_go: ${messageId} was written before the card opened`, `The message was written before the card opened, so it is not ${g(this.names.owner, 'his', 'her')} approval of it`);
       }
-      quote = ownerWords(m.body);
+      // His words under a quote are about what he quoted: a yes there approves this card only when it is the card he quoted.
+      const about = this.pointsAt(m);
+      if (about && about.id !== `inbox-${item.id}` && about.id !== item.ref) {
+        return fail(409, `withdraw_go: ${messageId} quotes another message`, `The message quotes something other than this GO request, so it is not ${g(this.names.owner, 'his', 'her')} approval of it. The card stays open: ${this.names.owner.name} can press GO`);
+      }
+      quote = ownerWords(about ? unquoted(m.body) : m.body);
       if (!quote) return fail(400, `withdraw_go: ${messageId} has no text`, 'The message has no text that can be quoted as evidence');
       // The same bar as his own words on the card (reply): only a bare yes closes it, anything else stays open.
       if (goVerdict(quote) !== 'yes') {
@@ -1557,6 +1593,22 @@ export class GoCloseError extends Error {
 export function ownerWords(body: string): string {
   const wrapped = /^[\s\S]*\(עדיין פתוחה, לא אושרה ולא נדחתה\): ([\s\S]*)$/.exec(body);
   return (wrapped ? wrapped[1]! : body).trim();
+}
+
+/**
+ * The id the Android app gives a reply typed in an item's notification (PendingSends.kt), and nothing else: the chat sends
+ * `m-…`. Such a reply is about that item, also from an app that does not send which (before task 3810).
+ */
+const NOTIFICATION_REPLY = /^app-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+/** His message opens with a quote (`> …`): the app writes the quoted line above his words, also one that does not send its id. */
+export function isQuoting(body: string): boolean {
+  return /^\s*>/.test(body);
+}
+
+/** His own words, without the quoted line the app wrote above them (`> <line>\n\n<words>`). */
+export function unquoted(body: string): string {
+  return isQuoting(body) ? body.replace(/^\s*>[^\n]*(?:\n+|$)/, '').trim() : body;
 }
 
 function shiftOf(data: string): string | undefined {

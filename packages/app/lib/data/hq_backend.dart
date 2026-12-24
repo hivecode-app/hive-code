@@ -1587,6 +1587,7 @@ class HqBackend extends Backend {
       'body': msg.replyTo == null ? msg.text : '> ${msg.replyTo!.text}\n\n${msg.text}',
       'priority': msg.priority.name,
       if (msg.ref != null) 'ref': msg.ref,
+      'quote': ?quotedId(msg.replyTo?.itemId),
       if (up.isNotEmpty) 'attachments': [for (final a in up) a.id],
     });
     if (!r.ok) {
@@ -2372,6 +2373,18 @@ List<AskCard> historyCards(List<Map<String, dynamic>> events, String identityId)
     }
   }
   return out;
+}
+
+/// The id hq knows a quoted item by: the item's own id without the prefix this app gives it. A streamed text keeps
+/// its engine id, and hq finds the stored message by it (`text_ref`).
+String? quotedId(String? itemId) {
+  if (itemId == null) return null;
+  final i = itemId.indexOf(':');
+  return switch (i < 0 ? '' : itemId.substring(0, i)) {
+    'msg' || 'ask' || 't' => itemId.substring(i + 1),
+    'go' || 'check' => 'inbox-${itemId.substring(i + 1)}',
+    _ => itemId,
+  };
 }
 
 /// The card his answer message points at (its ref), if it is in this conversation.

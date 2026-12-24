@@ -919,3 +919,104 @@ test('what reaches a task worker as it closes is acted on or passed on, never lo
     } finally { await env.cleanup(); }
   }
 });
+
+test('words he wrote under a quote answer only what he quoted (24/12, task 3810)', async () => {
+  // The two ways a quote arrives: with the id of what he quoted, and as text only (an app from before task 3810).
+  const said = '> סיימתי עם הדוח\n\n';
+  const quotes: { name: string; quote?: string; ref: string | null }[] = [
+    { name: 'id', quote: 'w-1', ref: 'w-1' },
+    { name: 'the engine id of a streamed answer', quote: 'msg_stream', ref: 'w-2' },
+    { name: 'an id hq does not know', quote: 'toolu_1', ref: null },
+    { name: 'text only', ref: null },
+  ];
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    hq.mailbox.tell({ msg_id: 'w-1', from: 'eli', to: 'owner', body: 'סיימתי עם הדוח' });
+    hq.mailbox.tell({ msg_id: 'w-2', from: 'eli', to: 'owner', body: 'סיימתי עם הדוח', text_ref: 'msg_stream' });
+    let i = 0;
+    for (const word of ['כן', 'לא', 'מאשר, תפרוס', 'לשלם מחר']) for (const q of quotes) for (const asks of [0, 1, 2]) for (const gos of [0, 1, 2]) {
+      const at = `«${word}», ${q.name}, ${asks} asks, ${gos} GOs`;
+      const id = `o-${++i}`;
+      const open = Array.from({ length: asks }, (_, n) => hq.mailbox.ask({ msg_id: `q-${i}-${n}`, from: 'eli', question: `שאלה ${n}?`, blocking: true }).id);
+      const cards = Array.from({ length: gos }, (_, n) => hq.inbox.add({ kind: 'go', from_identity: 'eli', title: `GO ${i}-${n}`, blocking: true, ref: `eli-1:go${i}-${n}` }).id);
+      const m = hq.mailbox.tell({ msg_id: id, from: 'owner', to: 'eli', body: said + word, chat: true, quote: q.quote });
+      assert.deepEqual([m.id, m.kind, m.body, m.ref], [id, 'tell', said + word, q.ref], at);
+      for (const a of open) assert.equal(hq.mailbox.getAsk(a)!.state, 'open', at);
+      for (const c of cards) {
+        assert.equal(hq.inbox.get(c)!.state, 'open', at);
+        // Nor may the worker close the card on the strength of it.
+        assert.throws(() => hq.mailbox.closeGo(`inbox-${c}`, 'approved_in_chat', 'eli', id), /quotes another message/, at);
+      }
+      const header = hq.mailbox.envelope(m);
+      assert.ok(header.includes('> סיימתי עם הדוח') && header.includes(' · ref: ') === !!q.ref, at);
+      for (const a of open) hq.mailbox.withdraw(a);
+      for (const c of cards) hq.inbox.resolve(c);
+    }
+  } finally { await env.cleanup(); }
+});
+
+test('a reply typed in a notification, from an app that does not say which, answers nothing else', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    const id = (n: number) => `app-0f8fad5b-d9cb-469f-a165-70867728950${n}`;
+    const go = hq.inbox.add({ kind: 'go', from_identity: 'eli', title: 'GO: פריסה', blocking: true, ref: 'eli-1:go' });
+    for (const [n, body] of ['כן', 'לא'].entries()) {
+      assert.equal(hq.mailbox.tell({ msg_id: id(n), from: 'owner', to: 'eli', body, chat: true }).id, id(n));
+      assert.equal(hq.inbox.get(go.id)!.state, 'open');
+      assert.throws(() => hq.mailbox.closeGo('eli-1:go', 'approved_in_chat', 'eli', id(n)), /quotes another message/);
+    }
+    hq.mailbox.ask({ msg_id: 'q-1', from: 'eli', question: 'לשלם?', blocking: true });
+    assert.equal(hq.mailbox.tell({ msg_id: id(3), from: 'owner', to: 'eli', body: 'כן', chat: true }).id, id(3));
+    assert.equal(hq.mailbox.getAsk('q-1')!.state, 'open');
+    // One that says which: on the question's own notification it is the answer.
+    const item = hq.inbox.open().find((i) => i.ref === 'q-1')!;
+    hq.mailbox.tell({ msg_id: id(4), from: 'owner', to: 'eli', body: 'כן', chat: true, quote: `inbox-${item.id}` });
+    assert.equal(hq.mailbox.getAsk('q-1')!.state, 'answered');
+    assert.equal(hq.inbox.get(go.id)!.state, 'open');
+  } finally { await env.cleanup(); }
+});
+
+test('quoting the question or the GO itself answers it, also when others are open', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    const tell = (id: string, body: string, o: { quote?: string; ref?: string } = {}) => hq.mailbox.tell({ msg_id: id, from: 'owner', to: 'eli', body, chat: true, ...o });
+    for (const id of ['q-1', 'q-2']) hq.mailbox.ask({ msg_id: id, from: 'eli', question: `${id}?`, blocking: true });
+    const go = (n: string) => hq.inbox.add({ kind: 'go', from_identity: 'eli', title: `GO ${n}`, blocking: true, ref: `eli-1:${n}` });
+    const [a, b, c] = [go('a'), go('b'), go('c')];
+    const state = (x: { id: number }) => hq.inbox.get(x.id)!.state;
+
+    tell('o-1', '> q-1?\n\nכן', { quote: 'q-1' });
+    assert.deepEqual([hq.mailbox.getAsk('q-1')!.state, hq.mailbox.getAsk('q-1')!.answer], ['answered', 'כן'], 'his words, without the quoted line');
+    assert.equal(hq.mailbox.getAsk('q-2')!.state, 'open');
+    // One question is open: a GO he points at is still the GO, not that question.
+    tell('o-2', '> GO a\n\nכן', { quote: `inbox-${a.id}` });
+    tell('o-3', 'לא', { ref: 'eli-1:b' });
+    tell('o-4', '> GO c\n\nלמה?', { quote: `inbox-${c.id}` });
+    assert.deepEqual([a, b, c].map(state), ['resolved', 'resolved', 'open']);
+    assert.equal(hq.mailbox.getAsk('q-2')!.state, 'open');
+    const declined = hq.store.eventsAfter(0, 1000).filter((e) => e.type === 'inbox.completed').map((e) => (e.data as { declined: boolean }).declined);
+    assert.deepEqual(declined, [false, true]);
+
+    // A card that is closed already: his words are a message, and not the answer to the ones still open.
+    assert.equal(tell('o-5', '> q-1?\n\nבעצם לא', { quote: 'q-1' }).id, 'o-5');
+    assert.equal(tell('o-6', '> GO a\n\nכן', { quote: `inbox-${a.id}` }).id, 'o-6');
+    assert.deepEqual([hq.mailbox.getAsk('q-2')!.state, state(c)], ['open', 'open']);
+
+    // From the notification of another item: about that item, which the worker sees named.
+    const inc = hq.inbox.add({ kind: 'incident', from_identity: 'eli', title: 'השרת נפל', body: 'x' });
+    const m = tell('o-7', 'כן', { quote: `inbox-${inc.id}` });
+    assert.deepEqual([m.id, m.ref, hq.mailbox.getAsk('q-2')!.state, state(c)], ['o-7', `inbox-${inc.id}`, 'open', 'open']);
+    assert.match(hq.mailbox.envelope(m), /\n> השרת נפל\n\nכן/);
+
+    // Plain words, and words from the task page (ref task-N), go where they did.
+    tell('o-8', 'לשלם', { ref: 'task-9' });
+    assert.equal(hq.mailbox.getAsk('q-2')!.state, 'answered');
+    tell('o-9', 'כן', { ref: 'task-9' });
+    assert.equal(state(c), 'open', 'a yes from a task page approves nothing');
+    tell('o-10', 'כן');
+    assert.equal(state(c), 'resolved');
+  } finally { await env.cleanup(); }
+});

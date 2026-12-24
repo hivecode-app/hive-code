@@ -48,12 +48,16 @@ class HqClient(private val baseUrl: String, private val token: String) {
         post("/api/inbox/$itemId/ack", JSONObject())
     }
 
-    /** [msgId] makes a retry after a timeout idempotent on the hq side; pass the same one again. */
-    fun tell(to: String, body: String, priority: String = "next", msgId: String? = null) {
+    /**
+     * [msgId] makes a retry after a timeout idempotent on the hq side; pass the same one again.
+     * [quote]: what he answered (`inbox-<id>`), so hq never takes his words for the answer to another open question.
+     */
+    fun tell(to: String, body: String, priority: String = "next", msgId: String? = null, quote: String? = null) {
         post(
             "/api/messages/tell",
             JSONObject().put("to", to).put("body", body).put("priority", priority).put("from", "owner")
-                .put("msg_id", msgId ?: "app-${UUID.randomUUID()}"),
+                .put("msg_id", msgId ?: "app-${UUID.randomUUID()}")
+                .apply { if (quote != null) put("quote", quote) },
         )
     }
 

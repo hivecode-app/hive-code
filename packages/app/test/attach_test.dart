@@ -99,6 +99,26 @@ void main() {
     expect(reqs.length, 3);
   });
 
+  test('HqBackend: a quote goes with the id hq knows it by, beside the quoted line', () async {
+    final sent = <Map>[];
+    final hq = HqBackend(
+      baseUrl: 'http://hq',
+      token: 't',
+      client: MockClient((req) async {
+        if (req.url.path == '/api/messages/tell') sent.add(jsonDecode(req.body) as Map);
+        return http.Response('{}', 200);
+      }),
+    );
+    const ids = {'msg:dana-1:x': 'dana-1:x', 't:msg_01': 'msg_01', 'ask:dana-1:q': 'dana-1:q', 'go:7': 'inbox-7', 'check:8': 'inbox-8', 'inbox-9': 'inbox-9', 'm-5-0': 'm-5-0', null: null};
+    for (final id in ids.keys) {
+      await hq.send('yoav', UserMsg(id: 'm-$id', ts: DateTime(2026, 12, 24), text: 'כן', replyTo: Quote(author: 'דנה', text: 'הדוח מוכן', itemId: id)));
+    }
+    await hq.send('yoav', UserMsg(id: 'm-plain', ts: DateTime(2026, 12, 24), text: 'כן'));
+    expect([for (final t in sent) t['quote']], [...ids.values, null]);
+    expect(sent.first['body'], '> הדוח מוכן\n\nכן');
+    expect(sent.last.containsKey('quote'), isFalse);
+  });
+
   test('HqBackend: an upload that fails fails the message, and a retry skips what is already up', () async {
     final paths = <String>[];
     var fail = true;
