@@ -20,6 +20,7 @@ import { recordedTaskPrs } from './task-prs.ts';
 import { Estimates } from './estimates.ts';
 import { Wakes } from './wakes.ts';
 import { QuotaStops } from './quota-stops.ts';
+import { OwnerWhenFullWatch } from './owner-when-full.ts';
 import { Access, type JobRunner } from './access.ts';
 import { Leases } from './leases.ts';
 import { ShiftManager, TemplateLauncher, type Launcher, type ConnectionFactory } from './shifts.ts';
@@ -139,6 +140,7 @@ export class Hq {
   readonly estimates: Estimates;
   readonly wakes: Wakes;
   readonly quotaStops: QuotaStops;
+  readonly ownerWhenFull: OwnerWhenFullWatch;
   readonly access: Access;
   readonly leases: Leases;
   readonly shifts: ShiftManager;
@@ -370,6 +372,8 @@ export class Hq {
     // once an account is open. Before the wakes: what it did not handle reaches it in the same minute as a wake that goes again.
     this.quotaStops = new QuotaStops({ store: this.store, accounts: this.accounts, shifts: this.shifts, mailbox: this.mailbox, wakes: this.wakes,
       get managerId() { return cfg.managerId; }, tz: () => this.timeZone() });
+    this.ownerWhenFull = new OwnerWhenFullWatch({ store: this.store, cfg, accounts: this.accounts, mailbox: this.mailbox, inbox: this.inbox,
+      probes: this.probes, tz: () => this.timeZone() });
     this.scheduler.onWakes = () => {
       try { this.quotaStops.sweep(); } catch (e) { this.store.emit('quota.sweep_failed', null, { error: (e as Error).message }); }
       this.wakes.sweep({ hq: this.store.toggle('scheduler') });
@@ -517,9 +521,11 @@ export class Hq {
     // The company's own probe kinds (probe-kit.ts), before the charters are read: a probe of a kind not loaded is unsupported, and told.
     registerProbeKinds([backupKind, tlsExpiryKind]);  // the engine's own kinds on the same hooks (backup-probe.ts, tls-expiry.ts)
     const pk = await loadProbeKinds(this.cfg.probeKindsDir ?? probeKindsDir(this.cfg.stateDir, this.cfg.companyDir));
-    if (pk.kinds.length || pk.errors.length) this.store.emit('probes.kinds', this.cfg.monitoringLeadId, pk);
+    if (pk.kinds.length || pk.ownerWhenFull.length || pk.errors.length) this.store.emit('probes.kinds', this.cfg.monitoringLeadId, { ...pk, ownerWhenFull: pk.ownerWhenFull.map((r) => r.probe) });
+    this.ownerWhenFull.rules = pk.ownerWhenFull;
     for (const e of pk.errors) console.warn(`[hq] probe kinds: ${e.file}: ${e.error}`);
     this.reloadContract();
+    for (const e of pk.errors) this.ownerWhenFull.broken(`load-${e.file}`, `${e.file} בתיקיית הבדיקות של החברה לא נטען: ${e.error}. בדיקות או כללים שמוגדרים בו לא פועלים עד שיתוקן וייפרס${pk.ownerWhenFull.length ? '' : `, ותקלות לא יגיעו ${pre('ל', this.mailbox.label('owner'))} כשהמכסה נגמרת`}.`);
     await this.contractReload.started();
     applyWorkSettings(this.store, this.cfg);
     this.accounts.sync();
@@ -561,6 +567,8 @@ export class Hq {
         this.inbox.returnStale((i) => this.mailbox.returnToManager(i));
       });
       this.every(5_000, 'probes', () => this.probes.tick());
+      // On its own timer: a probe's round that hangs doesn't hold it back.
+      this.every(15_000, 'owner-when-full', () => this.ownerWhenFull.sweep());
       // task 1476: "מחכה לפריסה" clears by what production runs (the charters' `live:`), now and every 30 minutes.
       this.store.bg(this.live.tick(), 'live.tick');
       this.every(LIVE_EVERY_MS, 'live', () => this.live.tick());

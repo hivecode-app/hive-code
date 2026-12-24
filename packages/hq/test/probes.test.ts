@@ -1624,7 +1624,7 @@ test('a local probe module that fails to load: the unknown kind\'s reason carrie
   try {
     writeFileSync(join(dir, 'broken.mjs'), 'throw new Error("no kit here")\n');
     const pk = await loadProbeKinds(dir);
-    assert.deepEqual(pk, { kinds: [], errors: [{ file: 'broken.mjs', error: 'no kit here' }] });
+    assert.deepEqual(pk, { kinds: [], ownerWhenFull: [], errors: [{ file: 'broken.mjs', error: 'no kit here' }] });
     const [p] = parseCharterProbes('shop', '---\nmonitoring:\n  - {id: q, queue_depth: orders}\n---\n# shop\n');
     assert.equal(p!.kind, 'unsupported');
     assert.match(p!.reason!, /מודול מקומי לא נטען \(broken\.mjs: no kit here\)/);

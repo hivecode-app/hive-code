@@ -1893,6 +1893,9 @@ List<Map<String, dynamic>> inboxOf(dynamic r) => [
   if (r is Map && r['checks'] is List) ...(r['checks'] as List).cast<Map<String, dynamic>>(),
 ];
 
+/// A fault in production that came to him because no account takes work (hq's inbox.ts WHEN_FULL_REF).
+bool isWhenFull(String? ref) => ref?.startsWith('owner-when-full:') ?? false;
+
 /// Blocked on him and only on him (hq's inbox.ts forOwner): a question, a GO, a sign-in, not a fault the system caught;
 /// and a fault the manager can't take ([manager]'s own fall, every account full), which would otherwise reach nobody.
 bool isHis(WaitItem w, {String manager = ''}) => switch (w.kind) {
@@ -1901,6 +1904,7 @@ bool isHis(WaitItem w, {String manager = ''}) => switch (w.kind) {
   // A failed delivery or shift (by its kicker, kickerFor below); "the manager decided" (escalation_note) is not one.
   WaitKind.urgentProd || WaitKind.failure =>
     w.ref == 'accounts-all-full' ||
+        isWhenFull(w.ref) ||
         (manager.isNotEmpty &&
             w.from == manager &&
             (const {'delivery_failure', 'shift_failure'}.contains(w.sourceKind) || (w.sourceKind == null && const {InputCopy.v20, InputCopy.v21}.contains(w.kicker)))),
@@ -2061,8 +2065,8 @@ CompanyData mapSnapshot({
   for (final i in inbox) {
     if (i['state'] != 'open') continue;
     final kind = switch (i['kind'] as String) {
-      // "All the accounts are full" is not a fault in prod to approve a fix for: no GO on it, only what it says.
-      'incident' when i['ref'] == 'accounts-all-full' => WaitKind.failure,
+      // Every account full, or a fault nobody can work on until then: no fix to approve, so no GO on it, only what it says.
+      'incident' when i['ref'] == 'accounts-all-full' || isWhenFull(i['ref'] as String?) => WaitKind.failure,
       'incident' => i['urgency'] == 'urgent' ? WaitKind.urgentProd : WaitKind.failure,
       'go' => WaitKind.go,
       'login' => WaitKind.login,

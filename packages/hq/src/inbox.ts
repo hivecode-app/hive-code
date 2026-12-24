@@ -40,13 +40,17 @@ type Who = Pick<InboxItemDTO, 'kind'> & Partial<Pick<InboxItemDTO, 'from_identit
 export const isCaughtFault = (item: Who): boolean =>
   item.kind === 'ask' && item.from_identity === 'hq' && !!item.ref?.startsWith('err-');
 
+/** The ref of a fault that came to him because no account takes work (owner-when-full.ts), before the probe's key. The app
+ *  mirrors it: hq_backend.dart isHis, and ActionPlanner.kt. */
+export const WHEN_FULL_REF = 'owner-when-full:';
+
 /**
  * A fault the manager can't take, so it is his: the manager's own shift fell, a message to the manager failed, or every
- * account is full (nobody can work, the manager neither). Sent to the manager it would only fail again, and nobody would
+ * account is full (nobody can work, the manager neither), and then a fault in production users feel. Sent to the manager it would only fail again, and nobody would
  * hear of it (lessons: "manager died").
  */
 export function managerDown(item: Who, manager: string | null | undefined): boolean {
-  if (item.kind === 'incident') return item.ref === 'accounts-all-full';
+  if (item.kind === 'incident') return item.ref === 'accounts-all-full' || !!item.ref?.startsWith(WHEN_FULL_REF);
   return (item.kind === 'delivery_failure' || item.kind === 'shift_failure') && !!manager && item.from_identity === manager;
 }
 

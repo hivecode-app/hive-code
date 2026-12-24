@@ -100,6 +100,7 @@ test('inbox quiet modes preserve emergencies and keep ordinary GO silent', () =>
   for (const [focus, night] of [[true, false], [false, true], [true, true], [false, false]]) {
     assert.equal(pushWorthy({ kind: 'go', blocking: true, urgency: 'urgent' }, focus!, 'yoav', night), !focus && !night);
     assert.equal(pushWorthy({ kind: 'incident', ref: 'accounts-all-full', blocking: true, urgency: 'urgent' }, focus!, 'yoav', night), true);
+    assert.equal(pushWorthy({ kind: 'incident', ref: 'owner-when-full:shop/api', blocking: false, urgency: 'urgent' }, focus!, 'yoav', night), true);
     assert.equal(pushWorthy({ kind: 'shift_failure', from_identity: 'yoav', blocking: true, urgency: 'urgent' }, focus!, 'yoav', night), true);
   }
 });
