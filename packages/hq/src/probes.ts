@@ -20,11 +20,11 @@
 // Latency (memory/company/monitoring/probe-alerts-spec.md, 26/10): over avg/mdev with the loss under its threshold is jitter,
 // recorded and counted in a daily digest by node; it wakes the monitoring lead only when it lasts JITTER_SUSTAIN_ROUNDS samples in a row and it has
 // an impact (jitterImpact, 28/10): a service probe of its project failing, or the node not Ready, in that window. Without one it
-// is noted quietly (probe.jitter_quiet) and counted in the digest, which drafts a provider ticket only for a node that had an impact. More than SHARED_MIN_NODES nodes jittering in one round is
+// is noted quietly (probe.jitter_quiet) and counted in the digest. More than SHARED_MIN_NODES nodes jittering in one round is
 // a shared jitter round (sharedJitterRounds, 08/12): no one node's, so that jitter and a failure during it count to no node. Every
 // latency round also pings a control outside the provider (`control:`, CONTROL_HOST by default; controlRound): a shared round with
 // the control clean is the provider's nodes, with it jittering too the measurer or its path (sharedJitterKinds), a digest line each.
-// Most rounds shared with a clean control CHRONIC_DAYS days in a row draft one contact to the provider for the whole DC, for an `ask`. More than SHARED_MIN_NODES nodes losing pings in one round
+// Most rounds shared with a clean control CHRONIC_DAYS days in a row are listed with their nodes and worst samples. More than SHARED_MIN_NODES nodes losing pings in one round
 // is one event; it reaches the owner only when it lasts past SHARED_PERSIST_MS and http fails too or there is no witness.
 // Before loss wakes the monitoring lead (a shared event, or one node past fail_after), the witness pings the same nodes at once
 // (task 2508: on 23/11 15 of 18 nodes "lost" pings from hq-host while ci-host saw 0%). The witness sees every one of them clean
@@ -710,7 +710,7 @@ const ROUND_SLACK_MS = 60_000;
 export const JITTER_SUSTAIN_ROUNDS = 6;
 /** The daily jitter digest goes out from this hour, Israel time. */
 export const DIGEST_HOUR = 6;
-/** Chronic jitter: more than CHRONIC_PER_DAY jitter samples a day, CHRONIC_DAYS days in a row → a ticket draft for the provider. */
+/** Chronic jitter: more than CHRONIC_PER_DAY jitter samples a day, CHRONIC_DAYS days in a row. */
 export const CHRONIC_PER_DAY = 3;
 export const CHRONIC_DAYS = 3;
 const DAY_MS = 86_400_000;
@@ -723,7 +723,7 @@ export const CONTROL_HOST = '1.1.1.1';
 const CONTROL_PREFIX = 'control:';
 /** The control's own bar, not its nodes': a node's tight threshold (a LAN node at 0.2ms) would make every control dirty. The latency defaults. */
 const CONTROL_LIMITS = { maxAvgMs: 10, maxMdevMs: 20, maxLossPercent: 5 };
-/** A provider contact over the whole DC: on a day more than half the rounds were shared with a clean control, CHRONIC_DAYS days in a row. */
+/** How many of the worst samples the digest lists when on CHRONIC_DAYS days in a row more than half the rounds were shared with a clean control. */
 const PROVIDER_WORST = 5;
 
 /** Over avg or mdev only, the loss under its threshold: jitter. Recorded, counted in the digest, wakes no one. */
@@ -740,7 +740,7 @@ const SERVICE_KINDS = new Set<ProbeSpec['kind']>(['http', 'alertmanager']);
 const isService = (kind: string): boolean => SERVICE_KINDS.has(kind) || !!kinds.get(kind)?.service;
 
 /** Rounds in (from, to] where more than SHARED_MIN_NODES latency probes jittered together: a shared event, the measurer or a
- *  shared path, not any one node (08/12: all 18 nodes of a cluster jittered in the same rounds, and each got a ticket draft).
+ *  shared path, not any one node (08/12: all 18 nodes of a cluster jittered in the same rounds, and each was listed as chronic).
  *  Their jitter isn't counted to the nodes: not in the digest, not in a sustained run, and a failure in them is no node's impact.
  *  A round is one tick, so its samples share a ts. */
 export function sharedJitterRounds(db: Store['db'], probes: ProbeSpec[], from: number, to: number): number[] {
@@ -833,17 +833,18 @@ export function israel(ts: number): { date: string; day: string; hour: number } 
   return { date: `${f.year}-${f.month}-${f.day}`, day: `${f.day}/${f.month}`, hour: Number(f.hour) };
 }
 
+const utc = (ts: number): string => `${new Date(ts).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 const vpsName = (p: ProbeSpec): string => /vmi\d+/.exec(p.id)?.[0] ?? p.id;
 
 interface DigestRow { ok: number; jitter: number; loss_percent: number | null; avg_ms: number | null; mdev_ms: number | null; latency_ms: number | null; ts: number }
 
-/** The daily digest (spec §4): the last 24 hours by node; a node with chronic jitter is "למעקב", and gets a recommendation for a
- *  the provider ticket with a ready draft only when its jitter had an impact (jitterImpact) in the days counted. null = no latency probes. */
+/** The daily digest (spec §4): the last 24 hours by node; a node with chronic jitter is "למעקב", or listed with its
+ *  impact when the jitter had one (jitterImpact) in the days counted. Measurement only: it recommends no contact with the provider. null = no latency probes. */
 export function jitterDigest(db: Store['db'], probes: ProbeSpec[], now: number): string | null {
   const latency = probes.filter((p) => p.kind === 'latency');
   if (!latency.length) return null;
   const lines: string[] = ['סיכום jitter יומי, 24 השעות האחרונות לפי נוד:'];
-  const tickets: string[] = [];
+  const hit: string[] = [];
   const watch: string[] = [];
   // A round where many nodes jittered together is one shared event: its samples are not counted to any node.
   const shared = new Set(sharedJitterRounds(db, probes, now - 7 * DAY_MS, now));
@@ -869,30 +870,18 @@ export function jitterDigest(db: Store['db'], probes: ProbeSpec[], now: number):
     if (!impact.length) { watch.push(`- ${vpsName(p)} (${p.latency!.host}), ${streak} ימים ברצף, בלי כשל שירות ובלי נוד לא Ready בזמן ה-jitter.`); continue; }
     const worst = days.flat().sort((a, b) => (avg(b) ?? 0) - (avg(a) ?? 0)).slice(0, 3);
     const end = (i: number) => israel(now - (streak - 1 - i) * DAY_MS).day;
-    tickets.push([
-      `${vpsName(p)} (${p.latency!.host}), ${streak} ימים ברצף. השפעה בזמן ה-jitter: ${impactText(impact)}.`,
-      '```',
-      `Subject: Recurring network jitter on ${vpsName(p)} (${p.latency!.host})`,
-      '',
-      `We measure latency to ${vpsName(p)} (${p.latency!.host}) every few minutes with 20 pings (ping -c 20 -i 0.2).`,
-      `For the last ${streak} days in a row the round-trip time has repeatedly jumped far above normal, without packet loss:`,
-      ...days.map((d, i) => `- 24h to ${end(i)}: ${d.length} samples over our threshold (avg > ${p.latency!.maxAvgMs}ms or mdev > ${p.latency!.maxMdevMs}ms)`),
-      'The worst samples:',
-      ...worst.map((r) => `- ${new Date(r.ts).toISOString().slice(0, 16).replace('T', ' ')} UTC: avg ${avg(r) ?? '?'}ms, mdev ${r.mdev_ms ?? '?'}ms`),
-      'Please check the host node and the network path of this VPS.',
-      '```',
-    ].join('\n'));
+    hit.push(`- ${vpsName(p)} (${p.latency!.host}), ${streak} ימים ברצף. השפעה בזמן ה-jitter: ${impactText(impact)}.`,
+      `  דגימות מעל הסף ב-24 שעות עד: ${days.map((d, i) => `${end(i)}: ${d.length}`).join(', ')}. הגרועות: ${worst.map((r) => `${utc(r.ts)} avg ${avg(r) ?? '?'}ms, mdev ${r.mdev_ms ?? '?'}ms`).join('; ')}.`);
   }
-  if (tickets.length) lines.push('', `jitter קבוע (יותר מ-${CHRONIC_PER_DAY} ביום, ${CHRONIC_DAYS} ימים ברצף ויותר) עם השפעה: המלצה לטיקט ב-the provider, נוסח מוכן להדבקה.`, ...tickets);
-  if (watch.length) lines.push('', 'למעקב: jitter קבוע בלי השפעה. אין המלצה לטיקט.', ...watch);
-  if (!tickets.length && !watch.length) lines.push('', 'אין נוד עם jitter קבוע.');
+  if (hit.length) lines.push('', `jitter קבוע (יותר מ-${CHRONIC_PER_DAY} ביום, ${CHRONIC_DAYS} ימים ברצף ויותר) עם השפעה:`, ...hit);
+  if (watch.length) lines.push('', 'למעקב: jitter קבוע בלי השפעה.', ...watch);
+  if (!hit.length && !watch.length) lines.push('', 'אין נוד עם jitter קבוע.');
   if (shared.size) lines.push('', ...sharedLines(db, probes, now));
   return lines.join('\n');
 }
 
 /** The digest's part on shared jitter rounds: a line per what the control saw (clean, dirty, no reading), for 24 hours and 7 days,
- *  and one contact to the provider over the whole DC when the clean ones were most of the rounds CHRONIC_DAYS days in a row.
- *  The contact is a draft: it goes to רן by `ask` and is never sent from here (dir-0053). */
+ *  and the days, nodes and worst samples when the clean ones were most of the rounds CHRONIC_DAYS days in a row. */
 function sharedLines(db: Store['db'], probes: ProbeSpec[], now: number): string[] {
   const kinds = sharedJitterKinds(db, probes, now - 7 * DAY_MS, now);
   const rounds = (n: number) => n === 1 ? 'סבב משותף אחד' : `${n} סבבים משותפים`;
@@ -931,21 +920,13 @@ function sharedLines(db: Store['db'], probes: ProbeSpec[], now: number): string[
   const worst = [...rows].sort((a, b) => (b.avg_ms ?? b.latency_ms ?? 0) - (a.avg_ms ?? a.latency_ms ?? 0)).slice(0, PROVIDER_WORST);
   const end = (i: number) => israel(now - (streak - 1 - i) * DAY_MS).day;
   const days = perDay.slice(0, streak).reverse();
-  out.push('', `המלצה: פנייה אחת לספק על כל ה-DC, לא טיקט לכל נוד. ${streak} ימים ברצף שבהם יותר ממחצית הסבבים היו משותפים עם ביקורת נקייה. הפנייה עוברת לרן ב-ask, ונשלחת רק אחרי שאישר (dir-0053). נוסח מוכן:`,
-    '```',
-    `Subject: Recurring network jitter across ${nodes.length} of our VPS at the same time`,
-    '',
-    `We measure latency to each of our VPS every few minutes with 20 pings (ping -c 20 -i 0.2), and in the same round to ${controls} outside your network as a control.`,
-    `For the last ${streak} days in a row, in most rounds the round-trip time jumped far above normal on many of our VPS at the same moment, while the control from the same machine stayed clean:`,
-    ...days.map((d, i) => `- 24h to ${end(i)}: ${d.clean} of ${d.total} rounds`),
-    `The VPS affected: ${nodes.map((p) => `${vpsName(p)} (${p.latency!.host})`).join(', ')}.`,
-    `The worst ${worst.length} samples:`,
+  out.push('', `${streak} ימים ברצף שבהם יותר ממחצית הסבבים היו משותפים עם ביקורת נקייה (24 שעות עד: ${days.map((d, i) => `${end(i)}: ${d.clean} מתוך ${d.total}`).join(', ')}).`,
+    `- הנודים (${nodes.length}): ${nodes.map((p) => `${vpsName(p)} (${p.latency!.host})`).join(', ')}.`,
+    `- ${worst.length} הדגימות הגרועות:`,
     ...worst.map((r) => {
       const c = ctl.get(r.ts);
-      return `- ${new Date(r.ts).toISOString().slice(0, 16).replace('T', ' ')} UTC, ${vpsName(byKey.get(r.probe_id)!)}: avg ${r.avg_ms ?? r.latency_ms ?? '?'}ms, mdev ${r.mdev_ms ?? '?'}ms; control: avg ${c?.avg ?? '?'}ms, mdev ${c?.mdev ?? '?'}ms`;
-    }),
-    'Since many of our VPS jitter at the same moment while the control is clean, it looks like a shared part of your network or the host nodes, not the VPS themselves. Please check them.',
-    '```');
+      return `  - ${utc(r.ts)}, ${vpsName(byKey.get(r.probe_id)!)}: avg ${r.avg_ms ?? r.latency_ms ?? '?'}ms, mdev ${r.mdev_ms ?? '?'}ms; ביקורת: avg ${c?.avg ?? '?'}ms, mdev ${c?.mdev ?? '?'}ms`;
+    }));
   return out;
 }
 

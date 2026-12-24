@@ -8,7 +8,7 @@ import { writeCompactHandoff } from './compact.ts';
 import { checkToolUse, companySetupPending } from './guard.ts';
 import { checkAuthority } from './authority.ts';
 import { HEAVY_EVENT, heavyReminder } from './heavy.ts';
-import { CARD_EVENT, forgetCards, serverCard } from './server-card.ts';
+import { CARD_EVENT, forgetCards, serverCard, SETTLED_EVENT, settledAsk } from './server-card.ts';
 import { companyRepo, contractGate } from './contract.ts';
 import { checkMerge, detectMerges, type OwnersFor } from './merge.ts';
 import { appendSpool, mkdirp, UNKNOWN_SHIFT } from './spool.ts';
@@ -114,6 +114,20 @@ async function main(): Promise<void> {
       } catch (e) { logError('wake', e); }
     }
     if (!reason) reason = await mergeGate(payload);
+    const serversData = () => {
+      const home = shiftCompanyHome(undefined, process.env, stateRoot);
+      return home ? { data: readServersData(home), file: `${serversDirOf(home)}/faults.yaml` } : null;
+    };
+    const cardDir = shiftDir(statePaths('', stateRoot), shift);
+    // a question the owner already answered comes back once. Any error lets it through.
+    if (!reason && shift !== UNKNOWN_SHIFT) try {
+      const settled = settledAsk((payload ?? {}) as object, serversData, cardDir);
+      if (settled) {
+        process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: settled.reason } }));
+        appendSpool(stateRoot, shift, { ts: new Date().toISOString(), event: SETTLED_EVENT, pid: process.pid, payload: { faults: settled.faults } });
+        return;
+      }
+    } catch (e) { logError('settled-ask', e); return; }
     if (!reason) {
       const notes: string[] = [];
       // Stage 4 of resource management: a reminder, never a block. The event is how the false-positive rate is measured.
@@ -128,10 +142,7 @@ async function main(): Promise<void> {
       } catch (e) { logError('heavy-reminder', e); }
       // what already happened on the server the call names. Any error is silence, the call goes on.
       if (shift !== UNKNOWN_SHIFT) try {
-        const card = serverCard((payload ?? {}) as object, () => {
-          const home = shiftCompanyHome(undefined, process.env, stateRoot);
-          return home ? { data: readServersData(home), file: `${serversDirOf(home)}/faults.yaml` } : null;
-        }, shiftDir(statePaths('', stateRoot), shift));
+        const card = serverCard((payload ?? {}) as object, serversData, cardDir);
         if (card) {
           notes.push(card.text);
           appendSpool(stateRoot, shift, { ts: new Date().toISOString(), event: CARD_EVENT, pid: process.pid,

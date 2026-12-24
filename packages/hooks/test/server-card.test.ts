@@ -150,3 +150,51 @@ test('with no list, a broken list or a state that cannot be written, the call go
   const both = (await hook(company(), bash('ssh box-1 "docker build -t x ."'))).card!;
   assert.match(both, /reserve/); assert.match(both, /the web server/);
 });
+
+const SETTLED = `
+actions: {move: [העבר, העביר]}
+faults:
+  - {id: s, date: 2026-12-05, what: פנינו לספק ולא עזר, rule: לא פונים לספק, enforced: alert, components: [ExampleHost, אקזמפל], actions: [פנייה, פניה, טיקט, ticket], settled: "הבעלים, 05/12/2026: «לא פונים»"}
+  - {id: a, date: 2026-12-04, what: ניסינו, enforced: "no", servers: [box-1], components: [web-1], actions: [move]}
+`;
+const ask = (question: string, o: object = {}) => ({ tool_name: 'mcp__company__ask', tool_input: { question, headline: 'שאלה', options: ['כן', 'לא'] }, cwd: '/tmp', ...o });
+const verdict = (out: string) => (out ? (JSON.parse(out) as { hookSpecificOutput: { permissionDecision?: string; permissionDecisionReason?: string } }).hookSpecificOutput : {});
+
+test('an ask the owner already decided comes back once with the rule and his words, and the second one goes out', async () => {
+  const c = company();
+  writeFileSync(join(serversDirOf(c.home), 'faults.yaml'), SETTLED);
+  const q = ask('לשלוח ל-ExampleHost פנייה על שרת שמאבד חבילות?');
+  const first = verdict((await hook(c, q)).out);
+  assert.equal(first.permissionDecision, 'deny');
+  assert.match(first.permissionDecisionReason!, /לא פונים לספק \| הבעלים, 05\/12\/2026: «לא פונים»/);
+  assert.match(first.permissionDecisionReason!, /send the same ask again and it goes out/);
+  assert.equal(verdict((await hook(c, q)).out).permissionDecision, undefined, 'the second goes out');
+  // A card in between keeps it.
+  await hook(c, tell('box-1 למטה'));
+  assert.equal(verdict((await hook(c, q)).out).permissionDecision, undefined);
+  assert.equal(verdict((await hook(c, ask('טיקט ב-ExampleHost?', { agent_id: 'sub-1' }))).out).permissionDecision, 'deny', 'a subagent has its own conversation');
+  await hook(c, { hook_event_name: 'PostCompact', compact_summary: 'x' }, 'PostCompact');
+  assert.equal(verdict((await hook(c, q)).out).permissionDecision, 'deny', 'after a compaction it is not in the conversation');
+  const spool = join(c.state, 'shifts', 'eli-1', 'spool');
+  const events = readdirSync(spool).flatMap((f) => readFileSync(join(spool, f), 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { event: string; payload: { faults?: string[] } }));
+  assert.deepEqual(events.filter((e) => e.event === 'PreToolUse.settled-ask').map((e) => e.payload), [{ faults: ['s'] }, { faults: ['s'] }, { faults: ['s'] }]);
+  assert.equal(events.filter((e) => e.event === 'PreToolUse.denied').length, 0);
+});
+
+test('only an ask on a settled row comes back, and a fault in the check lets the question out', async () => {
+  const c = company();
+  writeFileSync(join(serversDirOf(c.home), 'faults.yaml'), SETTLED);
+  const passes = async (p: object, shift: string, on = c) => assert.equal(verdict((await hook(on, p, 'PreToolUse', shift)).out).permissionDecision, undefined);
+  await passes(ask('להוסיף זיכרון לשרת ב-ExampleHost?'), 'p-1');
+  await passes(ask('לפתוח טיקט ב-GitHub?'), 'p-2');
+  await passes(ask('להעביר את web-1 מ-box-1?'), 'p-3'); // a row that is not settled is a card
+  await passes(tell('פנייה ל-ExampleHost'), 'p-4');
+  const q = ask('פנייה ל-ExampleHost?');
+  const d = company();
+  writeFileSync(join(serversDirOf(d.home), 'faults.yaml'), SETTLED);
+  mkdirSync(d.state, { recursive: true });
+  writeFileSync(join(d.state, 'shifts'), 'a file where the directory should be');
+  await passes(q, 'p-5', d);
+  writeFileSync(join(serversDirOf(c.home), 'faults.yaml'), 'faults: [');
+  await passes(q, 'p-6');
+});

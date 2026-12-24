@@ -755,7 +755,10 @@ test('latency rounds stay in step: a node a few seconds off joins the round of t
   } finally { await env.cleanup(); }
 });
 
-test('spec 5: 4 jitter samples a day for 3 days with an impact → a provider ticket draft; for 2 days → none', async () => {
+/** The digest measures: it recommends no contact with the provider and has no text to send one. */
+const NO_CONTACT = /טיקט|פנייה|המלצה|the provider|Subject|```/;
+
+test('spec 5: 4 jitter samples a day for 3 days with an impact → listed with the impact, the days and the worst samples; for 2 days → not', async () => {
   const env = await makeEnv({ projects: { 'tiki-bot-go': NODES(2) } });
   try {
     const { hq, clock } = env;
@@ -769,11 +772,11 @@ test('spec 5: 4 jitter samples a day for 3 days with an impact → a provider ti
     assert.match(body, /tiki-bot-go\/net-vmi1000 \(10\.0\.0\.1\): jitter 4, אובדן 0, avg מקסימלי 53ms/);
     assert.match(body, /tiki-bot-go\/net-vmi1001 \(10\.0\.0\.2\): jitter 4/);
     assert.match(body, /vmi1000 \(10\.0\.0\.1\), 3 ימים ברצף\. השפעה בזמן ה-jitter: tiki-bot-go\/api נכשל פעם אחת\./);
-    assert.match(body, /עם השפעה: המלצה לטיקט ב-the provider/);
+    assert.match(body, /ימים ברצף ויותר\) עם השפעה:\n- vmi1000/);
+    assert.doesNotMatch(body, NO_CONTACT);
     assert.doesNotMatch(body, /למעקב/);
-    assert.match(body, /Subject: Recurring network jitter on vmi1000 \(10\.0\.0\.1\)/);
-    assert.match(body, /- 24h to 20\/10: 4 samples/);
-    assert.match(body, /The worst samples:\n- 2026-10-18 05:00 UTC: avg 73ms, mdev 33ms\n- 2026-10-18 06:00 UTC: avg 72ms/, 'the worst samples, with time in UTC');
+    assert.match(body, /דגימות מעל הסף ב-24 שעות עד: 18\/10: 4, 19\/10: 4, 20\/10: 4\./);
+    assert.match(body, /הגרועות: 2026-10-18 05:00 UTC avg 73ms, mdev 33ms; 2026-10-18 06:00 UTC avg 72ms/, 'the worst samples, with time in UTC');
     assert.doesNotMatch(body, /vmi1001 \(10\.0\.0\.2\), \d ימים ברצף/, 'two days is not chronic');
     // Through the runner: once a day, from 06:00 Israel time, to רותם, `later`.
     hq.probes.run = async (p) => p.kind === 'http' ? { ok: true, status: 200, latencyMs: 1, error: null } : runLatencyProbe(p, async () => PING_OK);
@@ -786,7 +789,7 @@ test('spec 5: 4 jitter samples a day for 3 days with an impact → a provider ti
   } finally { await env.cleanup(); }
 });
 
-test('spec 5: chronic jitter without an impact is "למעקב", with no ticket and no draft; a node not Ready at the time is an impact', async () => {
+test('spec 5: chronic jitter without an impact is "למעקב"; a node not Ready at the time is an impact', async () => {
   const charter = NODES(2).replace('\n```\n', '\n  - {id: cluster, cluster: root@10.0.0.100, every: 5m}\n```\n');
   const env = await makeEnv({ projects: { 'tiki-bot-go': charter } });
   try {
@@ -800,10 +803,9 @@ test('spec 5: chronic jitter without an impact is "למעקב", with no ticket a
     rs.run('ready:vmi1000', now - 3_600_000, 1);
     rs.run('ready:vmi1001', now - 2 * 3_600_000 + 60_000, 0);
     const body = jitterDigest(hq.store.db, hq.probes.probes, now)!;
-    assert.match(body, /למעקב: jitter קבוע בלי השפעה\. אין המלצה לטיקט\.\n- vmi1000 \(10\.0\.0\.1\), 3 ימים ברצף, בלי כשל שירות ובלי נוד לא Ready/);
-    assert.doesNotMatch(body, /Recurring network jitter on vmi1000/, 'no draft for a node without an impact');
+    assert.match(body, /למעקב: jitter קבוע בלי השפעה\.\n- vmi1000 \(10\.0\.0\.1\), 3 ימים ברצף, בלי כשל שירות ובלי נוד לא Ready/);
     assert.match(body, /vmi1001 \(10\.0\.0\.2\), 3 ימים ברצף\. השפעה בזמן ה-jitter: הנוד vmi1001 לא Ready \(tiki-bot-go\/cluster\) פעם אחת\./);
-    assert.match(body, /Subject: Recurring network jitter on vmi1001/);
+    assert.doesNotMatch(body, NO_CONTACT);
   } finally { await env.cleanup(); }
 });
 
@@ -1073,7 +1075,7 @@ test('08/12: a node jittering every round, with shared rounds in between, still 
   } finally { await env.cleanup(); }
 });
 
-test('08/12 digest: jitter in shared rounds is no node\'s, and a failure in them no node\'s impact; one node jittering alone with an impact still gets a ticket', async () => {
+test('08/12 digest: jitter in shared rounds is no node\'s, and a failure in them no node\'s impact; one node jittering alone with an impact is still listed', async () => {
   const env = await makeEnv({ projects: { 'tiki-bot-go': NODES(19) } });
   try {
     const { hq, clock } = env;
@@ -1093,9 +1095,9 @@ test('08/12 digest: jitter in shared rounds is no node\'s, and a failure in them
     assert.match(body, /tiki-bot-go\/net-vmi1000 \(10\.0\.0\.1\): jitter 0,/, 'the shared rounds are not counted to the node');
     assert.match(body, /tiki-bot-go\/net-vmi1018 \(10\.0\.0\.19\): jitter 4,/);
     assert.doesNotMatch(body, /vmi10(0\d|1[0-7]) \(10\.0\.0\.\d+\), \d ימים ברצף/, 'no ticket and no watch for the 18');
-    assert.equal((body.match(/^Subject: /gm) ?? []).length, 1);
     assert.match(body, /vmi1018 \(10\.0\.0\.19\), 3 ימים ברצף\. השפעה בזמן ה-jitter: tiki-bot-go\/api נכשל פעם אחת\./, 'the failures in the shared rounds are the event\'s');
-    assert.match(body, /- 24h to \d\d\/\d\d: 4 samples/);
+    assert.match(body, /דגימות מעל הסף ב-24 שעות עד: (\d\d\/\d\d: 4(, )?){3}\./);
+    assert.doesNotMatch(body, NO_CONTACT);
     assert.match(body, /סבבים משותפים: יותר מ-3 נודים ב-jitter באותו סבב\. ה-jitter בהם לא נספר לנודים/);
     assert.match(body, /- 4 סבבים משותפים ב-24 השעות האחרונות \(12 סבבים משותפים ב-7 הימים\) בלי מדידת ביקורת/);
   } finally { await env.cleanup(); }
@@ -1107,7 +1109,7 @@ const PING_CTL_OK = `--- 1.1.1.1 ping statistics ---
 rtt min/avg/max/mdev = 2.801/3.312/4.950/0.611 ms
 `;
 
-test('08/12 control, clean: every round pings the control too; shared rounds with it clean are the provider\'s, and 3 days of them over half the rounds draft one contact for the whole DC', async () => {
+test('08/12 control, clean: every round pings the control too; shared rounds with it clean are the provider\'s, and 3 days of them over half the rounds are listed with the nodes and the worst samples', async () => {
   const env = await makeEnv({ projects: { 'tiki-bot-go': NODES(18) } });
   try {
     const { hq, clock } = env;
@@ -1133,19 +1135,17 @@ test('08/12 control, clean: every round pings the control too; shared rounds wit
     const body = jitterDigest(hq.store.db, hq.probes.probes, now)!;
     assert.match(body, /- 8 סבבים משותפים ב-24 השעות האחרונות \(20 סבבים משותפים ב-7 הימים\) עם ביקורת נקייה: jitter בכל צמתי הספק, המודד תקין\./);
     assert.doesNotMatch(body, /המודד או הנתיב/);
-    assert.match(body, /המלצה: פנייה אחת לספק על כל ה-DC, לא טיקט לכל נוד\. 3 ימים ברצף/);
-    assert.match(body, /עוברת לרן ב-ask, ונשלחת רק אחרי שאישר/);
-    assert.equal((body.match(/^Subject: /gm) ?? []).length, 1, 'one contact, not 18 tickets');
-    assert.match(body, /Subject: Recurring network jitter across 18 of our VPS at the same time/);
-    assert.match(body, /- 24h to \d\d\/\d\d: 8 of 12 rounds/, 'today: the 6 inserted and the 2 ticked, of 12');
-    assert.match(body, /- 24h to \d\d\/\d\d: 6 of 10 rounds/);
-    const worst = body.match(/^- .* UTC, vmi\d+: avg .*$/gm)!;
+    assert.match(body, /3 ימים ברצף שבהם יותר ממחצית הסבבים היו משותפים עם ביקורת נקייה/);
+    assert.doesNotMatch(body, NO_CONTACT);
+    assert.match(body, /- הנודים \(18\): vmi1000 \(10\.0\.0\.1\), /);
+    assert.match(body, /6 מתוך 10, \d\d\/\d\d: 8 מתוך 12\)/, 'today last: the 6 inserted and the 2 ticked, of 12');
+    const worst = body.match(/^  - .* UTC, vmi\d+: avg .*$/gm)!;
     assert.equal(worst.length, 5);
-    assert.match(worst[0]!, /vmi\d+: avg 82\.263ms, mdev 64\.863ms; control: avg 3\.312ms/, 'the worst first, with the control at the same moment');
+    assert.match(worst[0]!, /vmi\d+: avg 82\.263ms, mdev 64\.863ms; ביקורת: avg 3\.312ms/, 'the worst first, with the control at the same moment');
   } finally { await env.cleanup(); }
 });
 
-test('08/12 control, dirty: a shared round with the control jittering too is the measurer or the path, and drafts no contact', async () => {
+test('08/12 control, dirty: a shared round with the control jittering too is the measurer or the path', async () => {
   const env = await makeEnv({ projects: { 'tiki-bot-go': NODES(18) } });
   try {
     const { hq, clock } = env;
@@ -1155,7 +1155,7 @@ test('08/12 control, dirty: a shared round with the control jittering too is the
     assert.equal((hq.store.db.prepare(`SELECT COUNT(*) n FROM probe_results WHERE probe_id = 'control:1.1.1.1' AND ok = 0`).get() as { n: number }).n, 3);
     const body = jitterDigest(hq.store.db, hq.probes.probes, clock.now())!;
     assert.match(body, /- 3 סבבים משותפים ב-24 השעות האחרונות \(3 סבבים משותפים ב-7 הימים\) שגם הביקורת בהם ב-jitter: המודד או הנתיב\./);
-    assert.doesNotMatch(body, /ביקורת נקייה|המלצה: פנייה/);
+    assert.doesNotMatch(body, /ביקורת נקייה/);
     assert.equal((hq.store.db.prepare(`SELECT COUNT(*) n FROM messages WHERE kind = 'probe_anomaly'`).get() as { n: number }).n, 0);
   } finally { await env.cleanup(); }
 });
@@ -1180,7 +1180,7 @@ test('08/12 control, no reading: a control with not one reply is no measurement,
   } finally { await env.cleanup(); }
 });
 
-test('08/12 control, the bar: exactly half the rounds shared with a clean control, or two days of more, draft no contact', async () => {
+test('08/12 control, the bar: exactly half the rounds shared with a clean control, or two days of more, is not a run of days', async () => {
   const env = await makeEnv({ projects: { 'tiki-bot-go': NODES(18) } });
   try {
     const { hq, clock } = env;
@@ -1197,11 +1197,11 @@ test('08/12 control, the bar: exactly half the rounds shared with a clean contro
       }
     };
     fill(() => 5);
-    assert.doesNotMatch(jitterDigest(hq.store.db, hq.probes.probes, now)!, /המלצה: פנייה/, '5 of 10 is half, not more than half');
+    assert.doesNotMatch(jitterDigest(hq.store.db, hq.probes.probes, now)!, /ימים ברצף שבהם/, '5 of 10 is half, not more than half');
     fill((d) => d === 2 ? 5 : 6);
-    assert.doesNotMatch(jitterDigest(hq.store.db, hq.probes.probes, now)!, /המלצה: פנייה/, 'two days in a row');
+    assert.doesNotMatch(jitterDigest(hq.store.db, hq.probes.probes, now)!, /ימים ברצף שבהם/, 'two days in a row');
     fill(() => 6);
-    assert.match(jitterDigest(hq.store.db, hq.probes.probes, now)!, /המלצה: פנייה אחת לספק על כל ה-DC, לא טיקט לכל נוד\. 4 ימים ברצף/);
+    assert.match(jitterDigest(hq.store.db, hq.probes.probes, now)!, /4 ימים ברצף שבהם יותר ממחצית/);
   } finally { await env.cleanup(); }
 });
 

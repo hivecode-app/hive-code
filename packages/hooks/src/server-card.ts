@@ -1,6 +1,8 @@
 // PreToolUse card: a command or a message that names one of the company's servers gets a few lines
 // about it: what it is, notes in force and the faults that already happened there. Information only: it adds text to the
 // tool call like heavy.ts, and has no way to refuse one. Reads local files only, never the network.
+// One call does come back: an `ask` about what the owner already decided (a row with `settled`), once, before his card goes out
+// (settledAsk). Sending it again passes.
 import { createHash } from 'node:crypto';
 import { closeSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -11,6 +13,8 @@ import { sshCommand } from './heavy.ts';
 import { mkdirp } from './spool.ts';
 
 export const CARD_EVENT = 'PreToolUse.server-card';
+/** An `ask` that came back because the owner already decided it: how often, and on which row. */
+export const SETTLED_EVENT = 'PreToolUse.settled-ask';
 /** Tools whose text may name a server. request_go is not here: hq answers it with the same faults (ingest.ts). */
 export const CARD_TOOLS = ['mcp__company__tell', 'mcp__company__ask', 'mcp__company__open_team', 'mcp__company__request_access'] as const;
 
@@ -151,7 +155,7 @@ const digest = (v: unknown): string => createHash('sha256').update(JSON.stringif
 const faultKey = (f: Fault): string => `${f.id}:${digest(f)}`;
 
 /** What this shift (or one subagent of it) was already shown. */
-interface Seen { servers: Record<string, string>; faults: string[] }
+interface Seen { servers: Record<string, string>; faults: string[]; asks?: string[] }
 type SeenFile = Record<string, Seen>;
 const seenPath = (shiftDir: string): string => join(shiftDir, 'server-cards.json');
 const seenKey = (agent: unknown): string => (typeof agent === 'string' && agent ? agent : 'main');
@@ -219,8 +223,34 @@ export function serverCard(p: CardInput, read: () => { data: ServersData; file: 
   if (!src || (!src.data.servers.length && !src.data.faults.length)) return null;
   const all = readSeen(shiftDir);
   const key = seenKey(p.agent_id);
-  const seen: Seen = { servers: { ...all[key]?.servers }, faults: [...(all[key]?.faults ?? [])] };
+  const seen: Seen = { ...all[key], servers: { ...all[key]?.servers }, faults: [...(all[key]?.faults ?? [])] };
   const card = buildCard(text, src.data, seen, now.toISOString().slice(0, 10), src.file);
   if (card) writeSeen(shiftDir, { ...all, [key]: seen });
   return card;
+}
+
+export interface SettledAsk { reason: string; faults: string[] }
+
+/**
+ * An `ask` that matches a settled row, the first time in this conversation: what goes back to the worker instead of a card
+ * to the owner. It is kept as returned before it is returned, so when that cannot be written the question goes through.
+ */
+export function settledAsk(p: CardInput, read: () => { data: ServersData; file: string } | null, shiftDir: string): SettledAsk | null {
+  if (p.tool_name !== 'mcp__company__ask') return null;
+  const text = cardText(p);
+  const src = text ? read() : null;
+  if (!text || !src) return null;
+  const all = readSeen(shiftDir);
+  const key = seenKey(p.agent_id);
+  const seen = all[key];
+  const hits = specificFaults(text, src.data).filter((f) => f.settled && !seen?.asks?.includes(faultKey(f)));
+  if (!hits.length) return null;
+  const keys = hits.map(faultKey);
+  writeSeen(shiftDir, { ...all, [key]: { servers: seen?.servers ?? {}, faults: [...new Set([...(seen?.faults ?? []), ...keys])], asks: [...(seen?.asks ?? []), ...keys] } });
+  return { faults: hits.map((f) => f.id), reason: [
+    'Your question was not sent yet: the owner already decided this.',
+    ...hits.map((f) => `- ${f.rule ?? f.what} | ${f.settled}${f.link ? ` | ${f.link}` : ''}`),
+    `(${src.file})`,
+    'Act by that decision and do not ask again. If your question is about something else, send the same ask again and it goes out: this is a reminder, returned once.',
+  ].join('\n') };
 }

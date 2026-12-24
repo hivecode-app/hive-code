@@ -28,6 +28,8 @@ export interface Fault {
   actions: string[];
   /** words that are enough alone, with no server and no component (a label, an alert's name) */
   signals: string[];
+  /** who decided, when and in what words: the owner already answered this, so an `ask` about it goes back to the worker once */
+  settled: string | null;
   link: string | null;
 }
 export interface ServersData { servers: Server[]; faults: Fault[]; problems: string[] }
@@ -80,7 +82,7 @@ export function parseFaults(text: string): { faults: Fault[]; problems: string[]
     if (!enforced || !ENFORCED.includes(enforced)) problems.push(`faults.yaml: ${id}: enforced is one of ${ENFORCED.join(', ')}`);
     return [{ id, date, what, root: str(o.root), rule: str(o.rule), enforced: enforced && ENFORCED.includes(enforced) ? enforced : 'unverified', enforcedBy: str(o.enforced_by),
       servers: list(o.servers), cluster: str(o.cluster), components: list(o.components),
-      actions: list(o.actions).flatMap((a) => (a in words ? list(words[a]) : [a])), signals: list(o.signals), link: str(o.link) }];
+      actions: list(o.actions).flatMap((a) => (a in words ? list(words[a]) : [a])), signals: list(o.signals), settled: str(o.settled), link: str(o.link) }];
   });
   return { faults, problems };
 }
