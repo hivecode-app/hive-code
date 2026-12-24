@@ -43,7 +43,7 @@ These appear under *Needs you* in the chat list and on the *Tasks* tab. Everythi
 
 ## 5. Every day after that
 
-- Workers keep a memory: when a session ends, the worker writes a handoff and continues from it in the next one. Decisions you make once are saved and apply to every worker, including new ones.
+- Workers keep a memory: when a session ends, the worker writes a handoff and continues from it in the next one. Decisions saved to memory can be looked up by every worker. A rule is loaded into every worker, including new ones, once it is written in the company's `directives.md`.
 - The *Team* tab shows who is working, who is resting and who is stuck.
 - Run `company update` on the server to install a new release, and `company doctor` when something looks wrong.
 

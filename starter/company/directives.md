@@ -2,7 +2,7 @@
 
 Everything the owner said once that holds for the whole company. This file is loaded into every worker, and no worker should need to hear a directive from here twice.
 
-- **A new directive** holds immediately, the moment it is recorded with `remember(kind=directive)` and a quote. The nightly consolidation adds it here in a PR.
+- **A new directive** is recorded with `remember(kind=directive)` and a quote. That only stores it, where workers can find it with `recall`. Nothing adds it here automatically: write it here too, in a PR. From then on, every shift that starts loads it.
 - **A conflict** between directives is not settled quietly. It becomes a question to the owner.
 - **Every directive has:** an id (`dir-0001`, `dir-0002`…), a quote, a date, a scope and a source. A quote inside «» is the owner's own words. A quote marked "(paraphrase)" is a rewording.
 - **The first directives** are written in the setup conversation ([skills/setup](skills/setup/SKILL.md)): what is forbidden, and what needs a question beyond the default.
