@@ -43,6 +43,8 @@ export interface ShiftRow {
   rest_handoff_at: number | null;
   /** The model this run fell to after a safeguards' stop (model-switch.ts); null = on the one hq started it with. */
   lower_model: string | null;
+  /** The Claude Code this run is on (its host's hello, then every init); null = not known yet. */
+  cli_version: string | null;
 }
 
 export interface LaunchSpec {
@@ -392,7 +394,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
         end_reason=NULL, last_event_at=excluded.last_event_at, in_turn=0, long_tool=0, stuck_since=NULL, nudged_at=NULL,
         interrupted_at=NULL, dead_signals=0, pid=NULL, host_pid=NULL, proc_start=NULL, last_ping_ok_at=NULL,
         unit_released_at=NULL, run_start_seq=NULL, bg_tasks='[]', task_id=excluded.task_id, cwd=excluded.cwd, machine=excluded.machine,
-        context_tokens=CASE WHEN ? THEN shifts.context_tokens END, rest_handoff_at=NULL, lower_model=NULL`)
+        context_tokens=CASE WHEN ? THEN shifts.context_tokens END, rest_handoff_at=NULL, lower_model=NULL, cli_version=NULL`)
       .run(shiftId, identity, shiftNo, sessionId, kind, socketPath, taskId, now, now, cwd, machine, resume ? 1 : 0);
     const row = this.get(shiftId)!;
     if (restRotate) {
@@ -568,6 +570,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
         host_pid: info.hostPid, pid: info.claudePid, host_log_id: info.logId,
         proc_start: info.claudeProcStart ?? (info.claudePid ? procStart(info.claudePid) : null),
         in_turn: info.state === 'busy' ? 1 : 0, long_tool: info.activeTools?.length ? 1 : 0,
+        ...(info.claudeVersion ? { cli_version: info.claudeVersion } : {}),
       };
       // A different durable log (new host process) or one shorter than ours: the host replays from 0,
       // and we dedupe by (logId, seq) from scratch.
@@ -692,6 +695,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       if (row.run_start_seq == null || f.seq >= row.run_start_seq) {
         const lower = lowerModel(row.lower_model, ev);
         if (lower !== undefined) fields.lower_model = lower;
+        if (ev.kind === 'init' && ev.version) fields.cli_version = ev.version;
       }
       // Deltas are live-only (never persisted by hq); everything else is a fact in the event log.
       if (ev.kind === 'text_delta' || ev.kind === 'thinking_delta') this.emit('delta', row, ev);
@@ -708,7 +712,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       if (ours && f.state === 'idle') fields.in_turn = 0;
       // A new run (resume, restart) or an exit: the old process's background work died with it. A new one is on hq's model.
       if (fields.run_start_seq != null || (ours && f.state === 'exited')) fields.bg_tasks = '[]';
-      if (fields.run_start_seq != null) fields.lower_model = null;
+      if (fields.run_start_seq != null) { fields.lower_model = null; fields.cli_version = null; }
       this.patch(id, fields);
       if (newRun) this.emit('newRun', this.get(id)!);
       if (f.state === 'exited' && ours) {

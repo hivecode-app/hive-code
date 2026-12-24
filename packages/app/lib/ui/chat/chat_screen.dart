@@ -678,7 +678,7 @@ class _ChatScreenState extends State<ChatScreen> {
         // Unique even when items arrive out of order and a day shows up twice.
         out.add(_Entry('\u0000day:${dd.millisecondsSinceEpoch}:${it.id}', day: dd));
       }
-      if (it is ShiftMarker || it is EventLine && !it.strong) {
+      if (it is ShiftMarker || it is EventLine && !it.strong && !it.keep) {
         final run = out.lastOrNull;
         if (run?.system != null) { run!.system!.add(it); continue; }
         out.add(_Entry('\u0000system:${it.id}', system: [it]));

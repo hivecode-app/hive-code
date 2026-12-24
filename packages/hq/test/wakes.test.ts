@@ -249,6 +249,7 @@ test('v50 backfill: a task resting at deploy gets its rest wake, an open estimat
     db.exec('ALTER TABLE probe_results DROP COLUMN dns_ms'); // v57
     db.exec('DROP TABLE quota_stops; ALTER TABLE wakes DROP COLUMN tries'); // v58
     db.exec('ALTER TABLE shifts DROP COLUMN lower_model'); // v59
+    db.exec('ALTER TABLE shifts DROP COLUMN cli_version'); // v61
     db.pragma('user_version = 49');
     (hq.store as unknown as { migrate(): void }).migrate();
     const rows = db.prepare('SELECT source, ref, at FROM wakes ORDER BY source').all() as { source: string; ref: string; at: number }[];

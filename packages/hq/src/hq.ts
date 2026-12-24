@@ -99,6 +99,8 @@ export interface HqDeps {
   openFiles?: OpenFilesReader;
   /** ssh for the nodes (nodes.ts). */
   ssh?: SshRun;
+  /** The Claude Code a shift that starts now gets (model-switch.ts); default: not known, and no shift counts as old. */
+  claudeVersion?: () => string | null;
   /** Starts the jobs of request_access (access.ts). */
   accessRunner?: JobRunner;
   /** Reads Codex's rate limits (codex-quota.ts; default: a short-lived `codex app-server`). */
@@ -286,7 +288,7 @@ export class Hq {
     this.contractReload = new ContractReload(this);
     this.stallWatch = new StallWatch(this, deps.openFiles);
     this.errorWatch = new ErrorWatch(this);
-    this.modelSwitch = new ModelSwitch(this);
+    this.modelSwitch = new ModelSwitch(this, deps.claudeVersion);
     this.watchdog.modelSwitch = this.modelSwitch;
     this.pressureWatch = new PressureWatch(this);
     this.unidentifiedWatch = new UnidentifiedWatch(this);

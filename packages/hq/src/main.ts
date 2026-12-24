@@ -72,7 +72,8 @@ if (args[0] === 'restore') {
   process.exit(0);
 }
 
-const hq = new Hq(cfg, { foreign: await loadForeignInjector() });
+const { currentPinned } = (await import('@company/adapter' as string)) as { currentPinned: () => string | null };
+const hq = new Hq(cfg, { foreign: await loadForeignInjector(), claudeVersion: () => (process.env.COMPANY_CLAUDE_BIN ? null : currentPinned()) });
 
 if (args[0] === 'backup') {
   console.log(await backupOnce(hq.store, join(cfg.stateDir, 'backups'), cfg.backups));

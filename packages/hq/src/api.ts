@@ -347,7 +347,7 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     } catch (e) { throw new HttpError(/no ask/.test((e as Error).message) ? 404 : /must be/.test((e as Error).message) ? 400 : 409, (e as Error).message); }
   });
 
-  route('GET', '/api/shifts', () => ({ shifts: hq.shifts.active() }));
+  route('GET', '/api/shifts', () => ({ shifts: hq.shifts.active(), cli: hq.modelSwitch.cli() }));
   route('POST', '/api/shifts/start', async ({ body }) => {
     const b = await body();
     const identity = str(b.identity, 'identity')!;

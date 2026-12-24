@@ -83,6 +83,44 @@ void main() {
     expect(items.last, isA<ErrorLine>());
   });
 
+  // yoav, 24/12 12:20: the events as hq.db keeps them (seq 8453246 to 8453271), without what he was working on.
+  const apiError = "API Error: claude-opus-5-6's safeguards flagged this message. Our intentionally broad safeguards allow us to deliver more capabilities faster, but can sometimes flag legitimate cybersecurity work. Learn more: https://support.claude.com/en/articles/14604842-real-time-cyber-safeguards-on-claude\n\nDetails: `[cyber]`\n\nRequest ID: req_1\n\nMessage ID: msg_1";
+  Map<String, dynamic> refusal(int seq, String subtype, Map<String, dynamic> raw) =>
+      ev(seq, 'other', {'type': 'system', 'subtype': subtype, 'raw': {'type': 'system', 'subtype': subtype, 'original_model': 'claude-opus-5-6', ...raw}});
+
+  test('a safeguards stop is one line in his language, not the API error; the next failure is an ordinary one', () {
+    final items = <ChatItem>[];
+    final m = EngineModel(items: items, gender: Gender.m);
+    m.apply(ev(1, 'text', {'text': 'בודק את השאלות הפתוחות.', 'messageId': 'a'}));
+    m.apply(ev(2, 'other', {'type': 'system', 'subtype': 'informational', 'raw': {'content': "claude-opus-5-6's safeguards stopped the response above · continuing once with that noted"}}));
+    m.apply(refusal(3, 'model_refusal_no_fallback', {'api_refusal_category': 'cyber', 'content': ''}));
+    m.apply(ev(0, 'text_delta', {'text': 'API Error: claude', 'messageId': 'b'}));
+    m.apply(ev(4, 'text', {'text': apiError, 'messageId': 'b'}));
+    m.apply(ev(5, 'result', {'subtype': 'success', 'isError': true, 'text': apiError}));
+    expect(items.map((i) => i.runtimeType.toString()), ['TextMsg', 'ErrorLine']);
+    expect((items.last as ErrorLine).text, 'מנגנון הבטיחות של המודל עצר את הבקשה, והיא נשארה בלי תשובה. העבודה תימשך רק אחרי הודעה חדשה.');
+    m.apply(ev(6, 'result', {'subtype': 'error_during_execution', 'isError': true}));
+    expect((items.last as ErrorLine).text, startsWith('העבודה נעצרה בשגיאה'));
+    // The shift ended before the stopped turn's result: the next turn's failure is not a stop.
+    m.apply(ev(7, 'text', {'text': apiError, 'messageId': 'c'}));
+    m.apply({'seq': 8, 'ts': 8000, 'type': 'shift.state', 'identity': 'yoav', 'data': {'id': 'yoav-7', 'state': 'ended'}});
+    m.apply(ev(9, 'result', {'subtype': 'error_during_execution', 'isError': true}));
+    expect((items.last as ErrorLine).text, startsWith('העבודה נעצרה בשגיאה'));
+  });
+
+  test('a stop that Claude Code goes on from says on which model; a subagent\'s says nothing', () {
+    final items = <ChatItem>[];
+    final m = EngineModel(items: items, gender: Gender.f);
+    m.apply(refusal(1, 'model_refusal_fallback', {'scope': 'local', 'fallback_model': 'claude-opus-5-5'}));
+    expect(items, isEmpty);
+    m.apply(refusal(2, 'model_refusal_fallback', {'scope': 'session', 'fallback_model': 'claude-opus-4-8'}));
+    final line = items.single as EventLine;
+    expect(line.text, 'מנגנון הבטיחות של Opus 5.6 עצר בקשה. העבודה נמשכת על Opus 4.8.');
+    expect([line.keep, line.strong], [true, false], reason: 'not folded into "system updates", and not bolder than the error line');
+    expect(modelName('claude-opus-5-6[1m]'), 'Opus 5.6');
+    expect(modelName('claude-new'), 'claude-new');
+  });
+
   test('hq snapshot maps to the app model', () {
     final d = mapSnapshot(
       board: [
@@ -335,9 +373,9 @@ void main() {
     final items = <ChatItem>[];
     LiveState? live;
     final m = EngineModel(items: items, gender: Gender.m, onLive: (l) => live = l);
-    m.apply(ev(1, 'tool_use', {'toolUseId': 'a1', 'name': 'mcp__browser__browser_ask_user', 'input': {'need': 'login', 'what': 'להיכנס ל-Contabo\n'}}));
+    m.apply(ev(1, 'tool_use', {'toolUseId': 'a1', 'name': 'mcp__browser__browser_ask_user', 'input': {'need': 'login', 'what': 'להיכנס ל-the provider\n'}}));
     final card = items.single as HandoffCard;
-    expect(card.what, 'להיכנס ל-Contabo');
+    expect(card.what, 'להיכנס ל-the provider');
     expect(card.ended, isFalse);
     expect(live?.label, 'מחכה לך בדפדפן');
     m.apply(ev(2, 'tool_result', {'toolUseId': 'a1', 'isError': false, 'preview': 'The user has done it'}));

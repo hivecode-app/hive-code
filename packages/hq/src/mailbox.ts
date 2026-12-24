@@ -16,6 +16,7 @@ import { QuotaParked, type ShiftManager, type ShiftRow } from './shifts.ts';
 import { getIdentity, isStandingWorker, projectLead } from './org.ts';
 import { toDTO, type AttachmentDTO, type Uploads } from './uploads.ts';
 import { WorktreeMissing } from './workspace.ts';
+import { errorStop } from './model-switch.ts';
 
 /**
  * SQL over messages m: its worker had not taken it by @at. Waiting; or delivered after the last
@@ -738,7 +739,9 @@ export class Mailbox {
       .all(row.identity) as Ev[]).find((r) => shiftOf(r.data) === row.id && (JSON.parse(r.data) as { state?: string }).state === 'starting');
     const window = (db.prepare(`SELECT seq, type, data FROM events WHERE identity = ? AND seq > ? AND seq < ? ORDER BY seq`)
       .all(row.identity, start?.seq ?? 0, cur.seq) as { seq: number; type: string; data: string }[])
-      .map((r) => ({ seq: r.seq, type: r.type, data: JSON.parse(r.data) as Record<string, any> }));
+      .map((r) => ({ seq: r.seq, type: r.type, data: JSON.parse(r.data) as Record<string, any> }))
+      // The CLI's own words on a safeguards' stop are not the worker's: his conversation has a line of its own for it.
+      .filter((e) => e.type !== 'engine.text' || !errorStop(e.data.ev?.text));
     // Tool calls of the turn that reached him (its op may be ingested after the result).
     const reaching = window.filter((e) => {
       if (e.type !== 'engine.tool_use' || e.data.shift !== row.id || e.data.ev?.parentToolUseId) return false;

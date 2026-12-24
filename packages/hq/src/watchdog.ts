@@ -21,8 +21,8 @@ export class Watchdog {
   procCheck: (pid: number) => string | null = procStart;
   /** rotation.ts (set by hq): asks a big lead for its handoff before the rest, and compacts it in a quiet moment. */
   rotator: { beforeRest(s: ShiftRow): boolean; compactIfDue(s: ShiftRow): boolean } | null = null;
-  /** model-switch.ts (set by hq): a run below the configured model goes back to it in a quiet moment. */
-  modelSwitch: { due(s: ShiftRow): boolean; back(s: ShiftRow): Promise<void> } | null = null;
+  /** model-switch.ts (set by hq): a run below the configured model, or on an old Claude Code, starts again in a quiet moment. */
+  modelSwitch: { due(s: ShiftRow): boolean; resting(s: ShiftRow): void; back(s: ShiftRow): Promise<void> } | null = null;
   /** hq: a node's state, polled now (one poll per node at a time); null = no such node. */
   nodeStatus: ((machine: string) => Promise<NodeStatus | null>) | null = null;
   private nodesNow = new Map<string, Promise<NodeStatus | null>>();
@@ -134,6 +134,7 @@ export class Watchdog {
       // A big context writes its handoff first, and rests after that turn (rotation.ts).
       if (this.rotator?.beforeRest(s)) return 'alive';
       await this.shifts.stop(s.id, 'rest', s.started_at);
+      if (lower) this.modelSwitch!.resting(s);
       this.store.emit('watchdog.rest', s.identity, { shift: s.id });
       return 'alive';
     }

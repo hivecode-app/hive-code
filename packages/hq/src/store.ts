@@ -849,6 +849,9 @@ const MIGRATIONS: string[] = [
    UPDATE messages SET state = 'queued', shift_id = NULL, delivered_at = NULL, last_attempt_at = NULL, resurrected = 0, error = NULL
      WHERE id IN (SELECT id FROM was_held WHERE NOT read AND (his OR (NOT closed AND NOT old)));
    DROP TABLE was_held;`,
+  // Task 3791: the Claude Code a run is on. A live run keeps the one it started with, so an update of it is over only when
+  // no live shift is on an older one (model-switch.ts). Filled from the host's hello and each turn's init.
+  `ALTER TABLE shifts ADD COLUMN cli_version TEXT;`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */

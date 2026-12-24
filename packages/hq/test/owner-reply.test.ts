@@ -290,6 +290,31 @@ test('lumo-t552 25/10: the text of a turn he did not start, that he saw stream i
   } finally { await env.cleanup(); }
 });
 
+test('a safeguards\' stop: the CLI\'s English words are kept in nothing he reads, only what the worker wrote (yoav, 24/12)', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher } = env;
+    const error = 'API Error: claude-opus-5-6\'s safeguards flagged this message. Our intentionally broad safeguards allow us to deliver more capabilities.\n\nDetails: `[cyber]`\n\nRequest ID: req_1';
+    const stop = async (id: string, from: string, text?: string) => {
+      hq.mailbox.tell({ msg_id: id, from, to: 'eli', body: 'תבדוק' });
+      await until(() => hq.mailbox.get(id)!.state === 'delivered');
+      const host = launcher.hosts.get('eli-1')!;
+      host.deliveryState(id, 'started');
+      await until(() => hq.mailbox.get(id)!.state === 'seen');
+      if (text) host.event({ kind: 'text', text, messageId: `${id}-a` });
+      host.event({ kind: 'text', text: error, messageId: `${id}-b` });
+      host.event({ kind: 'result', subtype: 'success', isError: true, text: error });
+      await quiet(env);
+    };
+    await stop('r-1', 'rotem', 'בודק את השאלות הפתוחות.');
+    await stop('r-2', 'rotem');
+    await stop('o-1', 'owner', 'מתחיל לבדוק.');
+    const his = hq.mailbox.list('eli').filter((m) => m.to_identity === 'owner');
+    assert.deepEqual(his.map((m) => [m.id, m.body, m.text_ref]), [['eli-note-r-1-a', 'בודק את השאלות הפתוחות.', 'r-1-a']], 'over the bubble he saw');
+    assert.equal(hq.mailbox.get('o-1')!.state, 'seen', 'his message stays unanswered');
+  } finally { await env.cleanup(); }
+});
+
 test('no note for a turn that only wrote "בודק" before its tools, or that reached him itself (a message stored to him)', async () => {
   const env = await makeEnv();
   try {

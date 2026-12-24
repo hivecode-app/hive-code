@@ -3,8 +3,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { EngineEvent } from '@company/shared';
+import type { HqDeps } from '../src/hq.ts';
 import { makeEnv, until, type TestEnv } from './helpers.ts';
-import { REPEAT_MS, RETURN_MS, lowerModel, modelStop } from '../src/model-switch.ts';
+import { REPEAT_MS, RETURN_MS, errorStop, lowerModel, modelStop } from '../src/model-switch.ts';
 
 const TOP = 'claude-new-1', LOWER = 'claude-old-1', MIN = 60_000;
 const other = (subtype: string, raw: object): EngineEvent => ({ kind: 'other', type: 'system', subtype, raw: { type: 'system', subtype, original_model: TOP,
@@ -13,8 +14,8 @@ const fell = (scope?: 'session' | 'local') => other('model_refusal_fallback', { 
 const stopped = other('model_refusal_no_fallback', { original_model: `${TOP}[1m]`, api_refusal_explanation: 'WHAT-WAS-STOPPED', content: '' });
 const init = (model: string): EngineEvent => ({ kind: 'init', model, tools: [] }) as unknown as EngineEvent;
 
-async function env(): Promise<TestEnv> {
-  const e = await makeEnv();
+async function env(deps: HqDeps = {}): Promise<TestEnv> {
+  const e = await makeEnv({ deps });
   e.hq.store.setToggle('rotem/model-switch', true, false); // an owner who is not the manager
   e.hq.watchdog.procCheck = (pid) => e.hq.store.db.prepare('SELECT proc_start FROM shifts WHERE pid = ? LIMIT 1').pluck().get(pid) as string;
   return e;
@@ -159,5 +160,90 @@ test('a resident goes back by starting again on the same conversation: quiet, wi
     assert.equal(starts(), 2, 'it fell again: not a start every few minutes');
     await sweepAfter(e, RETURN_MS);
     assert.equal(starts(), 3);
+  } finally { await e.cleanup(); }
+});
+
+/** yoav, 24/12 12:20, as hq.db keeps it (seq 8453246 to 8453271): the CLI's notice, the refusal, its text, the turn's error. */
+const API_ERROR = 'API Error: claude-opus-5-6\'s safeguards flagged this message. Our intentionally broad safeguards allow us to deliver more capabilities faster, but can sometimes flag legitimate cybersecurity work. '
+  + 'Learn more: https://support.claude.com/en/articles/14604842-real-time-cyber-safeguards-on-claude\n\nDetails: `[cyber]`\n\nRequest ID: req_1\n\nMessage ID: msg_1';
+const failed = { kind: 'result', subtype: 'success', isError: true, text: API_ERROR, numTurns: 3, durationMs: 12_015 } as EngineEvent;
+const real: EngineEvent[] = [
+  { kind: 'other', type: 'system', subtype: 'informational', raw: { type: 'system', subtype: 'informational', level: 'notice',
+    content: 'claude-opus-5-6\'s safeguards stopped the response above · continuing once with that noted' } },
+  other('model_refusal_no_fallback', { original_model: 'claude-opus-5-6', content: '' }),
+  { kind: 'text', text: API_ERROR, messageId: 'b1' } as EngineEvent,
+  failed,
+];
+const on = (version: string): EngineEvent => ({ kind: 'init', model: 'claude-opus-5-6', tools: [], version }) as unknown as EngineEvent;
+
+test('errorStop reads a turn\'s error that is a safeguards\' stop, and no other', () => {
+  assert.deepEqual(errorStop(API_ERROR), { kind: 'stop', local: false, from: 'claude-opus-5-6', to: null, category: 'cyber' });
+  assert.equal(errorStop('API Error: Opus 5.6\'s cryptanalysis safeguards flagged this message.')!.from, 'Opus 5.6');
+  assert.equal(errorStop('API Error: 529 Overloaded'), null);
+  assert.equal(errorStop(undefined), null);
+});
+
+test('the real stop of 24/12: one message, to the owner of the automation, that names the old Claude Code; the turn\'s error alone is enough', async () => {
+  const e = await env({ claudeVersion: () => '2.1.357' });
+  try {
+    const yoav = await up(e, 'yoav');
+    await says(e, yoav, on('2.1.303'), ...real);
+    assert.deepEqual(told(e).map((m) => m.to), ['rotem'], 'the refusal and the turn\'s error are one stop');
+    for (const part of ['claude-opus-5-6', 'cyber', '2.1.303', '2.1.357']) assert.ok(told(e)[0]!.body.includes(part), part);
+    assert.equal(lower(e, yoav), null);
+
+    const eli = await up(e, 'eli');
+    await says(e, eli, on('2.1.357'), failed);
+    assert.deepEqual(told(e).map((m) => m.to), ['rotem', 'yoav']);
+    assert.match(told(e)[1]!.body, /^עבודה נעצרה[^]*cyber/);
+    assert.doesNotMatch(told(e)[1]!.body, /Claude Code ישן|safeguards|req_1/);
+  } finally { await e.cleanup(); }
+});
+
+test('a worker on an old Claude Code rests early once for a version, also when its node gives the old one again', async () => {
+  const e = await env({ claudeVersion: () => '2.1.357' });
+  try {
+    const eli = await up(e, 'eli');
+    await says(e, eli, on('2.1.303'));
+    await sweepAfter(e, 6 * MIN);
+    assert.equal(e.hq.shifts.get(eli)!.end_reason, 'rest');
+    e.clock.advance(RETURN_MS);
+    await up(e, 'eli', 'm-again');
+    await says(e, eli, on('2.1.303'), ...real);
+    assert.match(told(e).at(-1)!.body, /2\.1\.303[^]*כבר ניסה/);
+    await sweepAfter(e, 6 * MIN);
+    assert.equal(e.hq.shifts.get(eli)!.state, 'live', 'the ordinary rest, after 20 minutes');
+  } finally { await e.cleanup(); }
+});
+
+test('a resident on an old Claude Code starts again on the same conversation, once for a version; hq says who is on which', async () => {
+  let current = '2.1.303';
+  const e = await env({ claudeVersion: () => current });
+  try {
+    const { hq, launcher } = e;
+    const yoav = await up(e, 'yoav');
+    const starts = () => launcher.launches.filter((l) => l.identity === 'yoav').length;
+    await says(e, yoav, on('2.1.303'));
+    assert.deepEqual(hq.modelSwitch.cli(), { current, old: [], unknown: [] });
+    await sweepAfter(e, 6 * MIN);
+    assert.equal(starts(), 1, 'on the current one');
+
+    current = '2.1.357';
+    assert.deepEqual(hq.modelSwitch.cli().old, [{ shift: yoav, version: '2.1.303' }]);
+    hq.shifts.setFields(yoav, { in_turn: 1 });
+    await sweepAfter(e, MIN);
+    assert.equal(starts(), 1, 'never in a turn');
+    hq.shifts.setFields(yoav, { in_turn: 0 });
+    await sweepAfter(e, 6 * MIN);
+    assert.equal(starts(), 2);
+    assert.deepEqual([launcher.launches.at(-1)!.resume, hq.shifts.current('yoav')!.id], [true, yoav], 'the same conversation');
+
+    // The host there still gives the old one: not again and again for the same version.
+    await until(() => hq.shifts.get(yoav)!.state === 'live', 'live again');
+    await says(e, yoav, on('2.1.303'));
+    await sweepAfter(e, RETURN_MS + 6 * MIN);
+    assert.equal(starts(), 2);
+    await says(e, yoav, on('2.1.357'));
+    assert.deepEqual(hq.modelSwitch.cli().old, []);
   } finally { await e.cleanup(); }
 });

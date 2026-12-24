@@ -131,6 +131,17 @@ await when('dictation', 'הכתבה', async () => {
   expect(!(open.status === 200 && text.includes('"text"')), 'אין יותר הכתבה פתוחה ב-/dictate', `/dictate/transcribe עדיין מתמלל בלי התחברות (${open.status})`);
 });
 
+// Which Claude Code the live shifts are on: an update is over only when none is on an older one (RUNBOOK). A fact, not a check:
+// a live shift keeps its version until its next start.
+{
+  const r = await req(`${LOCAL}/api/shifts`, { headers: bearer(admin) });
+  const cli = r.status === 200 ? (await r.json().catch(() => ({}))).cli : null;
+  if (cli?.current) {
+    const names = [...cli.old.map((s) => `${s.shift} (${s.version})`), ...cli.unknown.map((s) => `${s} (עוד לא ידוע)`)];
+    console.log(names.length ? `  Claude Code ${cli.current}: עוד לא עליה ${names.join(', ')}` : `  Claude Code ${cli.current}: כל המשמרות החיות עליה`);
+  }
+}
+
 // ── pairing → device token → board, WS, dictation → revoke ───────────────────
 {
   let device = null;

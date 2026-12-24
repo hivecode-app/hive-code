@@ -8,6 +8,10 @@
 // - The way back: the configured model comes with every start (`--model`), and a live run stays on the lower one. So a
 //   worker rests after restOnPressureMs of quiet, not restAfterMs, and a resident, which never rests, starts again on the
 //   same conversation (watchdog.ts). Again on the same conversation: RETURN_MS apart, since what was stopped is still in it.
+// - An old Claude Code (task 3791): the fallback is in the CLI's own table, and one from before a model has none for it. On
+//   24/12 yoav, up since before the update, was on 2.1.303 with Opus 5.6: his turn stopped, where 2.1.357 goes on. So a run
+//   on another version than the one shifts start with now goes the same way back, once for each version.
+// - A stop is told also when only the turn's error says it (turn.error, with no model_refusal_* event).
 // The automation is `model-switch` in org.yaml; off, the labels stay and nothing is told or brought back early.
 import { pre, type EngineEvent, type HqEvent } from '@company/shared';
 import type { Hq } from './hq.ts';
@@ -40,6 +44,13 @@ export function modelStop(ev: EngineEvent): ModelStop | null {
   return ev.subtype === 'model_refusal_fallback' && to ? { kind: 'switch', local: raw.scope === 'local', from, to, category } : null;
 }
 
+/** A turn's error that is a safeguards' stop, in the CLI's words; its names only. */
+export function errorStop(text: unknown): ModelStop | null {
+  const t = typeof text === 'string' ? text : '';
+  const m = /^API Error: ([\w.[\] -]{1,80})'s (?:[\w-]+ )?safeguards flagged /.exec(t);
+  return m ? { kind: 'stop', local: false, from: m[1]!, to: null, category: /^Details: `\[(\w{1,40})\]`/m.exec(t)?.[1] ?? null } : null;
+}
+
 /** shifts.lower_model after this event; undefined = as it was. */
 export function lowerModel(cur: string | null, ev: EngineEvent): string | null | undefined {
   if (ev.kind === 'init') return cur && ev.model && bare(ev.model) !== bare(cur) ? null : undefined;
@@ -49,9 +60,12 @@ export function lowerModel(cur: string | null, ev: EngineEvent): string | null |
 
 export class ModelSwitch {
   private hq: Hq;
-  constructor(hq: Hq) {
+  private current: () => string | null;
+  constructor(hq: Hq, current: () => string | null = () => null) {
     this.hq = hq;
-    hq.store.onEvent((e) => { if (e.type === 'engine.other') queueMicrotask(() => hq.store.bg(this.onEvent(e), AUTOMATION)); });
+    this.current = current;
+    // The refusal's own event comes before the turn's error, so `told` below makes one message of the two.
+    hq.store.onEvent((e) => { if (e.type === 'engine.other' || e.type === 'turn.error') queueMicrotask(() => hq.store.bg(this.onEvent(e), AUTOMATION)); });
   }
 
   /** The identity whose org.yaml automations hold `model-switch`; null = no such automation. */
@@ -63,11 +77,11 @@ export class ModelSwitch {
   enabled(): boolean { return this.hq.automationOn(AUTOMATION); }
 
   async onEvent(e: HqEvent): Promise<void> {
-    const { shift, ev } = e.data as { shift: string; ev: EngineEvent };
-    const s = modelStop(ev);
+    const { shift, ev, text } = e.data as { shift: string; ev?: EngineEvent; text?: string };
+    const s = ev ? modelStop(ev) : errorStop(text);
     if (!s || !e.identity) return;
     const { store, scheduler, mailbox, cfg } = this.hq;
-    const taskId = this.hq.shifts.get(shift)?.task_id ?? null;
+    const row = this.hq.shifts.get(shift), taskId = row?.task_id ?? null;
     const task = taskId == null ? undefined : scheduler.task(taskId);
     if (task && s.to) {
       const label = `${LABEL}${s.to}`;
@@ -80,9 +94,11 @@ export class ModelSwitch {
     store.setMeta(`model_switch.${what}.${shift}`, String(now));
     const who = `${mailbox.label(e.identity)} (\`${e.identity}\`)${task ? `, משימה ${task.id} «${task.title}»` : ''}`;
     const why = `מנגנון הבטיחות של \`${s.from}\` עצר בקשה${s.category ? ` (סוג העצירה: \`${s.category}\`)` : ''}`;
+    const old = row && this.oldCli(row) ? row.cli_version : null;
     const body = s.kind === 'stop'
       ? [`עבודה נעצרה: ${who}.`,
-        `${why}, ול-Claude Code אין מודל אחר לסוג הזה. הבקשה (בשיחה, או בתת-סוכן שלה) נשארה בלי תשובה, ו-hq לא ישלח אותה שוב.`,
+        `${why}, ו-Claude Code לא העביר אותה למודל אחר. הבקשה (בשיחה, או בתת-סוכן שלה) נשארה בלי תשובה, ו-hq לא ישלח אותה שוב.`,
+        ...(old ? [`המשמרת רצה על Claude Code ישן, ${old}, והגרסה הנוכחית היא ${this.current()}. ייתכן שהוא לא מכיר מודל חלופי למודל הזה. ${this.refresh(row!) ? 'אחרי כמה דקות שקטות hq יעביר אותה לנוכחית, על אותה שיחה.' : 'hq כבר ניסה פעם אחת להעביר אותה לנוכחית: לבדוק את `current` בשרת שלה.'}`] : []),
         `לא מנסחים מחדש את מה שנעצר ולא שולחים אותו שוב. צריך להחליט: ממשיכים בחלק אחר של העבודה, או מעלים את זה ${pre('ל', mailbox.names.owner.name)}.`]
       : [`ירידת מודל: ${who}. מ-\`${s.from}\` ל-\`${s.to}\`${s.local ? ', רק בתת-סוכן' : ''}.`,
         `${why}, והעבודה נמשכת על המודל ש-Claude Code קבע לעצירה כזאת.`,
@@ -91,18 +107,44 @@ export class ModelSwitch {
     mailbox.tell({ msg_id: `model-${what}-${shift}-${now}`, from: 'hq', to, kind: 'system', priority: 'next', body: body.join('\n') });
   }
 
-  /** The watchdog's: this run is below the model hq sets, and may go back to it in a quiet moment. */
-  due(s: ShiftRow): boolean {
-    return !!s.lower_model && this.enabled() && this.hq.store.now() - Number(this.hq.store.getMeta(`model_switch.back.${s.identity}`) ?? -RETURN_MS) >= RETURN_MS;
+  /** A run on another Claude Code than the one a shift starts with now. Codex has versions of its own. */
+  oldCli(s: Pick<ShiftRow, 'account' | 'cli_version'>): boolean {
+    const now = this.current();
+    return !!now && !!s.cli_version && s.account !== 'codex' && s.cli_version !== now;
   }
 
-  /** A resident, quiet: the same conversation again, on the configured model. Failed: ensureResidents brings it up. */
+  /** GET /api/shifts: the version shifts start with now, and the live ones that are on another, or not known yet. */
+  cli(): { current: string | null; old: { shift: string; version: string }[]; unknown: string[] } {
+    const live = this.hq.shifts.active().filter((s) => s.kind !== 'foreign' && s.account !== 'codex');
+    return { current: this.current(), old: live.filter((s) => this.oldCli(s)).map((s) => ({ shift: s.id, version: s.cli_version! })),
+      unknown: live.filter((s) => !s.cli_version).map((s) => s.id) };
+  }
+
+  /** On an old Claude Code, and not yet started again for the current one: a node still on the old one would give it again. */
+  private refresh(s: ShiftRow): boolean {
+    return this.oldCli(s) && this.hq.store.getMeta(`model_switch.cli.${s.identity}`) !== this.current();
+  }
+
+  /** The watchdog's: a worker rests for this, and its next start is on the current Claude Code. */
+  resting(s: ShiftRow): void {
+    if (this.oldCli(s)) this.hq.store.setMeta(`model_switch.cli.${s.identity}`, this.current()!);
+  }
+
+  /** The watchdog's: this run is below the model hq sets, or on an old Claude Code, and may start again in a quiet moment. */
+  due(s: ShiftRow): boolean {
+    return (!!s.lower_model || this.refresh(s)) && this.enabled() && this.hq.store.now() - Number(this.hq.store.getMeta(`model_switch.back.${s.identity}`) ?? -RETURN_MS) >= RETURN_MS;
+  }
+
+  /** A resident, quiet: the same conversation again, on the configured model and the current Claude Code. Failed: ensureResidents brings it up. */
   async back(s: ShiftRow): Promise<void> {
     const { store, shifts } = this.hq;
     store.setMeta(`model_switch.back.${s.identity}`, String(store.now()));
+    const version = this.oldCli(s) ? this.current() : null, reason = s.lower_model ? 'model_return' : 'cli_update';
     try {
-      const next = await shifts.relaunch(s.id, 'model_return', s.started_at, { reason: 'model_return', kind: s.kind, taskId: s.task_id });
-      if (next) store.emit('model.returned', s.identity, { shift: s.id, from: s.lower_model });
+      const next = await shifts.relaunch(s.id, reason, s.started_at, { reason, kind: s.kind, taskId: s.task_id });
+      if (!next) return;
+      if (version) store.setMeta(`model_switch.cli.${s.identity}`, version);
+      store.emit('model.returned', s.identity, { shift: s.id, from: s.lower_model, ...(version ? { cli: [s.cli_version, version] } : {}) });
     } catch (e) {
       store.emit('model.return_failed', s.identity, { shift: s.id, error: (e as Error).message });
     }
