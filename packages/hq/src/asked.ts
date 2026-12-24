@@ -31,7 +31,7 @@ export function askedList(store: Store): AskedItem[] {
   const db = store.db;
   const now = store.now();
   const mine = db.prepare(`SELECT id, to_identity, body, created_at, state FROM messages WHERE from_identity = ? AND kind = 'tell'
-    AND to_identity != 'hq' AND created_at >= ? ORDER BY created_at, rowid`).all(OWNER, now - ASKED_WINDOW_MS) as Row[];
+    AND to_identity != 'hq' AND created_at >= ? AND created_at > 0 ORDER BY created_at, rowid`).all(OWNER, now - ASKED_WINDOW_MS) as Row[];
   // A reply is the worker's first message to him at or after his: read once per worker (25 on 19/11), not once for each
   // of his messages (880), and walked in order, since his come oldest first (task 2331: the board read it on every refresh).
   const replyStmt = db.prepare(`SELECT id, body, created_at FROM messages WHERE from_identity = ? AND to_identity = ? AND kind NOT IN ('system','note')

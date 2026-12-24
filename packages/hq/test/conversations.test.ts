@@ -167,6 +167,7 @@ test('migration: what was there before counts as read', () => {
   try {
     // Roll back to v10, put history in, migrate again.
     s.db.exec('DROP TABLE conversations');
+    s.db.exec('DROP INDEX tasks_placed; DROP INDEX tasks_owner_done; DROP INDEX probe_results_jitter'); // v63
     s.db.exec('ALTER TABLE tasks DROP COLUMN summary'); // v12, so the replay from v10 adds it again
     // v13 too (awaiting.ts)
     s.db.exec('DROP INDEX tasks_awaiting; DROP TABLE deploys');

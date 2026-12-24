@@ -456,7 +456,7 @@ export class Home {
     blocks.push({ type: 'headline', text: sentence(this.facts()) });
     if (alert) blocks.push(alert);
     const known = new Set(this.hq.projects().map((p) => p.id));
-    const moved = (this.db.prepare(`SELECT project FROM tasks WHERE project IS NOT NULL AND updated_at > ? GROUP BY project ORDER BY MAX(updated_at) DESC`)
+    const moved = (this.db.prepare(`SELECT project FROM tasks WHERE project IS NOT NULL AND updated_at > ? GROUP BY project ORDER BY MAX(updated_at) DESC, MAX(id) DESC`)
       .all(dayAgo) as { project: string }[]).map((r) => r.project).filter((p) => known.has(p));
     for (const p of moved) {
       // What finished last there, else what is running there now.

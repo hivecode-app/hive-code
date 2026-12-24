@@ -50,11 +50,11 @@ test('pruneEvents: what is older than the month goes, by seq, and the rest stays
     hq.store.emit('task.state', null, { id: 3, state: 'running' });
     const before = (hq.store.db.prepare('SELECT MIN(seq) s FROM events').get() as { s: number }).s;
     assert.ok(before < mid);
-    hq.store.pruneEvents();
+    await hq.store.pruneEvents();
     const left = hq.store.db.prepare(`SELECT type, json_extract(data, '$.id') id FROM events WHERE type IN ('task.state', 'engine.delta') ORDER BY seq`).all();
     assert.deepEqual(left, [{ type: 'task.state', id: 2 }, { type: 'task.state', id: 3 }], 'older than 30 days, and deltas older than a day');
     clock.advance(40 * day);
-    hq.store.pruneEvents();
+    await hq.store.pruneEvents();
     assert.equal((hq.store.db.prepare(`SELECT COUNT(*) n FROM events WHERE type = 'task.state'`).get() as { n: number }).n, 0, 'all of them old: all go');
   } finally { await env.cleanup(); }
 });
@@ -113,5 +113,37 @@ test('task 1547: probe results older than two days leave the log in steps, by th
       const plan = (hq.store.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(null) as { detail: string }[]).map((r) => r.detail);
       assert.ok(!plan.some((d) => /^SCAN events\b/.test(d)), `${sql} → ${plan.join(' / ')}`);
     }
+  } finally { await env.cleanup(); }
+});
+
+test('task 3809: the probes\' samples past a week go in steps from the oldest, never by a read of the whole table, and a step that was slow is followed by a smaller one', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, clock } = env;
+    const { db } = hq.store;
+    const day = 86_400_000;
+    const fill = (n: number) => {
+      const r = db.prepare('INSERT INTO probe_results (probe_id, ok, ts) VALUES (?, 1, ?)');
+      const s = db.prepare('INSERT INTO root_samples (cluster, key, ts, value) VALUES (?, ?, ?, 1)');
+      for (let i = 0; i < n; i++) { r.run(`p${i % 3}`, clock.t); s.run('c1', `k${i % 3}`, clock.t); }
+    };
+    fill(200);
+    await hq.probes.prune(); // with hq's own prepare: HQ_SCAN_GUARD plans its statements
+    clock.advance(8 * day); fill(5);
+    const steps: number[] = [];
+    const prepare = db.prepare.bind(db);
+    db.prepare = ((sql: string) => {
+      const st = prepare(sql);
+      if (/^SELECT rowid AS k, ts FROM root_samples/.test(sql)) {
+        const all = st.all.bind(st);
+        (st as any).all = (n: number) => { steps.push(n); const until = performance.now() + (steps.length === 3 ? 80 : 0); while (performance.now() < until); return all(n); };
+      }
+      return st;
+    }) as typeof db.prepare;
+    try { await hq.probes.prune(); } finally { db.prepare = prepare as typeof db.prepare; }
+    const n = (t: string) => (db.prepare(`SELECT COUNT(*) n FROM ${t}`).get() as { n: number }).n;
+    assert.deepEqual([n('probe_results'), n('root_samples')], [5, 5], 'the last week stays');
+    assert.equal(steps[0], 10);
+    assert.ok(steps[3]! < steps[2]!, `after 80 ms, a smaller step: ${steps}`);
   } finally { await env.cleanup(); }
 });

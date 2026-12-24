@@ -855,6 +855,22 @@ const MIGRATIONS: string[] = [
   // #749: a message of his that became an answer is stored under the answer's id. Its own id is kept here with the message
   // it became (null: hq's own ask, which has none), so the app sending it again gets the same answer and decides nothing.
   `CREATE TABLE answered_by_message (msg_id TEXT PRIMARY KEY, message_id TEXT, at INTEGER NOT NULL) WITHOUT ROWID;`,
+  // Task 3809: what the loops ask every few seconds, each read of a whole table (or of every message of his) to find a few
+  // rows. With the disk busy each page is a wait on the event loop. The partial ones hold the open rows only, and match a
+  // query that names their WHERE.
+  `CREATE INDEX IF NOT EXISTS shifts_up ON shifts(machine) WHERE state IN ('starting','live');
+   CREATE INDEX IF NOT EXISTS shifts_unit ON shifts(ended_at) WHERE state IN ('ended','dead') AND unit IS NOT NULL AND unit_released_at IS NULL;
+   CREATE INDEX IF NOT EXISTS tasks_placed ON tasks(machine) WHERE (state != 'done' OR worktree IS NOT NULL);
+   CREATE INDEX IF NOT EXISTS tasks_open ON tasks(updated_at) WHERE state != 'done';
+   CREATE INDEX IF NOT EXISTS tasks_news ON tasks(project, state, started_at, updated_at);
+   CREATE INDEX IF NOT EXISTS tasks_owner_done ON tasks(owner_done_at, state) WHERE for_owner = 1;
+   CREATE INDEX IF NOT EXISTS tasks_worktree ON tasks(worktree) WHERE worktree IS NOT NULL;
+   CREATE INDEX IF NOT EXISTS leases_active ON leases(created_at, id) WHERE state != 'released';
+   CREATE INDEX IF NOT EXISTS asks_answered ON asks(from_identity, answered_at) WHERE state = 'answered';
+   CREATE INDEX IF NOT EXISTS inbox_go ON inbox(created_at) WHERE kind = 'go';
+   CREATE INDEX IF NOT EXISTS probe_results_jitter ON probe_results(probe_id, ts) WHERE jitter = 1;
+   DROP INDEX IF EXISTS root_samples_key;
+   CREATE INDEX IF NOT EXISTS root_samples_value ON root_samples(cluster, key, ts, value);`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */
@@ -869,6 +885,10 @@ export const defaultToggles = (manager: string): { key: string; enabled: boolean
 ];
 
 type Listener = (e: HqEvent) => void;
+
+/** A step of a prune: how long it may hold the event loop, and how many rows the first one takes. */
+const STEP_MS = 50;
+const FIRST_STEP = 10;
 
 export class Store {
   readonly db: DB;
@@ -951,24 +971,51 @@ export class Store {
   }
 
   /** Token deltas are only useful for live streaming/reconnect; facts are kept much longer. */
-  pruneEvents(deltaMaxAgeMs = 86_400_000, maxAgeMs = 30 * 86_400_000): void {
-    const now = this.now();
-    this.db.prepare(`DELETE FROM events WHERE type = 'engine.delta' AND ts < ?`).run(now - deltaMaxAgeMs);
-    // seq and ts grow together, so the old ones are the first ones: read up to the first one that is not old, never all
-    // of `ts` (no index; every hour on the event loop, a read of the whole 2.6GB log, task 1505).
-    const keep = this.db.prepare('SELECT seq FROM events WHERE ts >= ? ORDER BY seq LIMIT 1').get(now - maxAgeMs) as { seq: number } | undefined;
-    this.db.prepare('DELETE FROM events WHERE seq < ?').run(keep ? keep.seq : Number.MAX_SAFE_INTEGER);
+  async pruneEvents(deltaMaxAgeMs = 86_400_000, maxAgeMs = 30 * 86_400_000): Promise<void> {
+    await this.pruneOldest('events', deltaMaxAgeMs, { type: 'engine.delta' });
+    await this.pruneOldest('events', maxAgeMs);
+  }
+
+  /**
+   * What is older than `maxAgeMs` leaves a table, oldest first, by its key: rows go in as time goes, so the read stops at
+   * the first one that is not old, and never looks for `ts` across the table (events: task 1505; the samples of the
+   * probes: task 3809). A step is as many rows as fit in STEP_MS: with the disk busy every page is a wait on the event loop, and a
+   * fixed step of 500 rows was 2.4 seconds (24/12). Between two steps the loop gets as long as the step took. At most `maxRows` a call.
+   */
+  async pruneOldest(table: 'events' | 'probe_results' | 'root_samples', maxAgeMs: number, opts: { type?: string; batch?: number; maxRows?: number } = {}): Promise<number> {
+    const { type, batch = 5000, maxRows = Infinity } = opts;
+    const key = table === 'events' ? 'seq' : 'rowid';
+    const cutoff = this.now() - maxAgeMs;
+    const of = type == null ? [] : [type];
+    const oldest = this.db.prepare(`SELECT ${key} AS k, ts FROM ${table}${type == null ? '' : ' WHERE type = ?'} ORDER BY ${key} LIMIT ?`);
+    const del = this.db.prepare(`DELETE FROM ${table} WHERE ${type == null ? '' : 'type = ? AND '}${key} <= ?`);
+    let n = 0;
+    let size = Math.min(FIRST_STEP, batch);
+    while (n < maxRows && !this.closed) {
+      const t = performance.now();
+      const step = Math.min(size, maxRows - n);
+      const rows = oldest.all(...of, step) as { k: number; ts: number }[];
+      const keep = rows.findIndex((r) => r.ts >= cutoff);
+      const old = keep < 0 ? rows : rows.slice(0, keep);
+      if (!old.length) break;
+      n += del.run(...of, old[old.length - 1]!.k).changes;
+      if (old.length < step) break;
+      const ms = performance.now() - t;
+      size = ms > STEP_MS ? Math.max(1, Math.floor(size / 2)) : ms < STEP_MS / 3 ? Math.min(batch, size * 2) : size;
+      await new Promise((r) => setTimeout(r, Math.min(ms, 1000)));
+    }
+    return n;
   }
 
   /**
    * Task 1547: a probe's result is in probe_results for its history; in the log it is only for whoever listens live. Older
-   * than `maxAgeMs` it goes, oldest first, `batch` rows a step with a turn of the event loop between steps and at most
+   * than `maxAgeMs` it goes, oldest first, up to `batch` rows a step with a turn of the event loop between steps and at most
    * `maxRows` a call: the first run after the change has a month of them (1.5M rows, 1.8GB), and one DELETE of all of
    * them would hold the loop past freeze-watch's 45 seconds. Each step reads the oldest by the (type, seq) index, never `ts`.
    * Returns how many went.
    */
   async pruneProbeEvents(maxAgeMs = 2 * 86_400_000, batch = 5000, maxRows = 300_000): Promise<number> {
-    return this.pruneTypeEvents('probe.result', maxAgeMs, batch, maxRows);
+    return this.pruneOldest('events', maxAgeMs, { type: 'probe.result', batch, maxRows });
   }
 
   /**
@@ -978,7 +1025,7 @@ export class Store {
    * runs have a month of them and catch up over a few hours.
    */
   async pruneHookEvents(maxAgeMs = 2 * 86_400_000, batch = 500, maxRows = 50_000): Promise<number> {
-    return this.pruneTypeEvents('hook.PostToolUse', maxAgeMs, batch, maxRows);
+    return this.pruneOldest('events', maxAgeMs, { type: 'hook.PostToolUse', batch, maxRows });
   }
 
   /**
@@ -994,26 +1041,8 @@ export class Store {
     const next = this.db.prepare(`SELECT type FROM events WHERE type > ? AND type < 'engine/' ORDER BY type LIMIT 1`).pluck();
     let n = 0;
     for (let type = next.get('engine.') as string | undefined; type && n < maxRows; type = next.get(type) as string | undefined) {
-      n += await this.pruneTypeEvents(type, maxAgeMs, batch, maxRows - n);
+      n += await this.pruneOldest('events', maxAgeMs, { type, batch, maxRows: maxRows - n });
       // A type that ended on a part of a step returns without a turn of the loop; the next one waits for one.
-      await new Promise((r) => setImmediate(r));
-    }
-    return n;
-  }
-
-  private async pruneTypeEvents(type: string, maxAgeMs: number, batch: number, maxRows: number): Promise<number> {
-    const cutoff = this.now() - maxAgeMs;
-    const oldest = this.db.prepare(`SELECT seq, ts FROM events WHERE type = ? ORDER BY seq LIMIT ?`);
-    const del = this.db.prepare(`DELETE FROM events WHERE type = ? AND seq <= ?`);
-    let n = 0;
-    while (n < maxRows) {
-      // The last step is cut to what is left of the budget: pruneEngineEvents shares one budget across the types.
-      const step = Math.min(batch, maxRows - n);
-      const rows = oldest.all(type, step) as { seq: number; ts: number }[];
-      const old = rows.filter((r) => r.ts < cutoff);
-      if (!old.length) break;
-      n += del.run(type, old[old.length - 1]!.seq).changes;
-      if (old.length < rows.length || rows.length < step) break;
       await new Promise((r) => setImmediate(r));
     }
     return n;

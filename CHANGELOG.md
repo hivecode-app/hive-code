@@ -25,6 +25,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - A review is one full round and one narrow round on the fixes.
 - A task's worktree is created from the latest remote branch, not from a local copy that may be behind.
 - *Waiting for deploy* clears by itself once production runs the merged change.
+- The server keeps answering while its disk is busy: the hourly cleanup runs in short steps, and the memory search and the database's checkpoints run on their own threads.
 
 ### Removed
 - Night mode no longer turns on by the clock.

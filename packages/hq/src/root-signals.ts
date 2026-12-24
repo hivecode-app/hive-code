@@ -877,7 +877,7 @@ export class RootWatch {
     this.store.setMeta(key, '');
   }
 
-  prune(olderThanMs = 7 * DAY): void {
-    this.store.db.prepare('DELETE FROM root_samples WHERE ts < ?').run(this.store.now() - olderThanMs);
+  async prune(olderThanMs = 7 * DAY): Promise<void> {
+    await this.store.pruneOldest('root_samples', olderThanMs);
   }
 }

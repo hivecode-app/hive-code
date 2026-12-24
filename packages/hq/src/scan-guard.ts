@@ -9,19 +9,21 @@
 import type { Database } from 'better-sqlite3';
 
 /** The tables that grow with history: a statement that walks one of them reads more of the disk every day. */
-export const HISTORY = ['events', 'ops', 'messages'] as const;
+export const HISTORY = ['events', 'ops', 'messages', 'resource_usage', 'probe_results', 'root_samples'] as const;
 
 /**
  * Statements that walk a history table on purpose, by the start of their SQL, each with why. Not for a query on a hot path:
  * index it instead (see store.ts MIGRATIONS for the partial indexes and why a query must name their WHERE).
  */
 export const ALLOWED: { sql: string; why: string }[] = [
-  { sql: 'DELETE FROM events WHERE seq < ?',
-    why: 'pruneEvents: a range on the key from the start, and every row it reads is one it deletes' },
-  { sql: 'SELECT seq FROM events WHERE ts >= ? ORDER BY seq LIMIT 1',
-    why: 'pruneEvents: in seq order, which is ts order, it stops at the first event inside the month; it reads only what is about to go' },
-  { sql: `SELECT id, identity, op, args FROM ops WHERE op IN ('remember','handoff') ORDER BY received_at DESC LIMIT 2000`,
-    why: 'recall: the partial index ops_recall, newest first, stops at 2,000 (1,743 pages on 19/11)' },
+  ...(['probe_results', 'root_samples'] as const).flatMap((t) => [
+    { sql: `DELETE FROM ${t} WHERE rowid <= ?`, why: 'pruneOldest: as for events' },
+    { sql: `SELECT rowid AS k, ts FROM ${t} ORDER BY rowid LIMIT ?`, why: 'pruneOldest: as for events' },
+  ]),
+  { sql: 'DELETE FROM events WHERE seq <= ?',
+    why: 'pruneOldest: a range on the key from the start, and every row it reads is one it deletes, a step at a time' },
+  { sql: 'SELECT seq AS k, ts FROM events ORDER BY seq LIMIT ?',
+    why: 'pruneOldest: in seq order, which is ts order, one step of the oldest; it stops at the first event inside the month' },
   { sql: `SELECT o.id, o.identity, o.args, o.received_at FROM ops o WHERE o.rowid IN (SELECT p.rowid FROM ops p`,
     why: 'memory files and registries: PENDING_MEMORY_OPS walks only ops_memory_file, the remembers that name a file (62 pages on 19/11), and reads a row only for one that waits' },
   { sql: `SELECT * FROM ops o WHERE op = 'open_ticket'`,

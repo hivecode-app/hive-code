@@ -1648,7 +1648,7 @@ export class ProbeRunner {
     this.store.db.prepare('UPDATE probe_state SET anomaly_open = 1 WHERE probe_id = ?').run(p.key);
     const ff = this.failFor.get(p.key);
     const lasted = ff && p.failForMs != null && now - ff.since >= p.failForMs ? Math.round((now - ff.since) / 1000) : null;
-    const recent = this.store.db.prepare('SELECT ok, status, latency_ms, error, ts FROM probe_results WHERE probe_id = ? ORDER BY id DESC LIMIT ?')
+    const recent = this.store.db.prepare('SELECT ok, status, latency_ms, error, ts FROM probe_results WHERE probe_id = ? ORDER BY ts DESC, id DESC LIMIT ?')
       .all(p.key, sustained ? JITTER_SUSTAIN_ROUNDS : lasted != null ? Math.max(p.failAfter, Math.min(10, Math.ceil(lasted * 1000 / FAIL_FOR_RETRY_MS) + 1)) : p.failAfter) as { status: number | null; latency_ms: number | null; error: string | null; ts: number }[];
     const lastOk = st?.last_ok_at ? new Date(st.last_ok_at).toISOString() : 'אף פעם (מאז שהתחלנו לבדוק)';
     // `prod: false`: the same evidence, at `later` and low urgency (03/11: not production).
@@ -1686,8 +1686,8 @@ export class ProbeRunner {
       every_ms: p.everyMs, ...(p.failForMs != null ? { fail_for_ms: p.failForMs } : {}), ...(this.state(p.key) ?? {}) }));
   }
 
-  prune(olderThanMs = 7 * 86_400_000): void {
-    this.store.db.prepare('DELETE FROM probe_results WHERE ts < ?').run(this.store.now() - olderThanMs);
-    this.roots.prune(olderThanMs);
+  async prune(olderThanMs = 7 * 86_400_000): Promise<void> {
+    await this.store.pruneOldest('probe_results', olderThanMs);
+    await this.roots.prune(olderThanMs);
   }
 }

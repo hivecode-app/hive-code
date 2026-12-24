@@ -508,8 +508,10 @@ export class Resources {
         raw.disk?.pct ?? null, raw.disk?.freeMb ?? null, JSON.stringify(raw.unmeasured), raw.dockerDf ? JSON.stringify(raw.dockerDf) : null);
       const ins = db.prepare(`INSERT INTO resource_usage (at, machine, kind, project, task, name, mem_mb, cpu_pct) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
       for (const r of rows) ins.run(at, machine, r.kind, r.project, r.task, r.name, r.memMb, r.cpuPct);
-      db.prepare(`DELETE FROM resource_machine WHERE at < ?`).run(at - KEEP_MS);
-      db.prepare(`DELETE FROM resource_usage WHERE at < ?`).run(at - KEEP_MS);
+      // Named by machine, as the indexes are: `at < ?` alone read all of resource_usage, every 30 seconds for each machine (task 3809).
+      const known = '(SELECT DISTINCT machine FROM resource_machine)';
+      db.prepare(`DELETE FROM resource_usage WHERE machine IN ${known} AND at < ?`).run(at - KEEP_MS);
+      db.prepare(`DELETE FROM resource_machine WHERE machine IN ${known} AND at < ?`).run(at - KEEP_MS);
     })();
   }
 

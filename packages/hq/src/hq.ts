@@ -68,6 +68,7 @@ import { Cdp } from './tab/cdp.ts';
 import { clockOf, hhmm, readTimeZone } from './timezone.ts';
 import { LoopWatch } from './loop-watch.ts';
 import { UsageFeed } from './usage.ts';
+import { Checkpointer } from './checkpoint.ts';
 import { AUTOMATION as FREEZE_AUTOMATION, FREEZE_COUNT, FREEZE_REF, FreezeWatch, freezeItem } from './freeze-watch.ts';
 import { CodexQuota, type CodexLimitsReader } from './codex-quota.ts';
 import { LOCAL, NODE_AWAY_MS, Nodes, RoutingLauncher, nodeToggle, type RemoteNode, type SshRun } from './nodes.ts';
@@ -168,6 +169,8 @@ export class Hq {
   readonly home: Home;
   /** The usage card's events, kept in memory (usage.ts, task 1505): GET /api/home never reads the log. */
   readonly usageFeed: UsageFeed;
+  /** The WAL's checkpoints, off this event loop (checkpoint.ts). */
+  readonly checkpointer: Checkpointer;
   readonly memoryFiles: MemoryFiles;
   readonly contractReload: ContractReload;
   readonly stallWatch: StallWatch;
@@ -282,6 +285,7 @@ export class Hq {
     });
     this.ingest = new Ingest(this, deps.ticketer);
     this.usageFeed = new UsageFeed(this.store);
+    this.checkpointer = new Checkpointer(this.store);
     this.freezeWatch = new FreezeWatch(join(cfg.stateDir, 'freeze.json'));
     // After freezeWatch: loopWatch's onBegin marks it.
     this.store.onBg = (what) => this.loopWatch.begin(`bg ${what}`);
@@ -549,6 +553,7 @@ export class Hq {
       this.loopWatch.start();
       // The usage card's first read of the log, on its own thread: ready before the app that reconnects asks for it.
       void this.usageFeed.warm();
+      this.checkpointer.start();
       // Armed only from here: the start above (migrations, reattaching shifts) may be long, and it is not a freeze.
       this.freezeWatch.start(() => this.freezeArmed());
       this.every(1_000, 'conversation-alerts', () => this.conversations.flush());
@@ -634,8 +639,8 @@ export class Hq {
         await this.store.pruneHookEvents();
         // Task 2361: a worker's turns after a week.
         await this.store.pruneEngineEvents();
-        this.store.pruneEvents();
-        this.probes.prune();
+        await this.store.pruneEvents();
+        await this.probes.prune();
         if (!this.store.toggle('backup')) return;
         await backupOnce(this.store, join(this.cfg.stateDir, 'backups'), this.cfg.backups, { isolate: true });
       });
@@ -778,6 +783,7 @@ export class Hq {
   async stop(): Promise<void> {
     await this.freezeWatch.stop();
     await this.usageFeed.stop();
+    await this.ingest.recaller.stop();
     this.loopWatch.stop();
     this.pusher.stop();
     for (const t of this.timers) clearInterval(t);
@@ -800,6 +806,7 @@ export class Hq {
     this.nodes.close();
     await this.uploads.drain();
     await this.artifacts.drain();
+    await this.checkpointer.stop();
     this.store.close();
   }
 }

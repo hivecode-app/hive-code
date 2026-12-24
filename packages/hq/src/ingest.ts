@@ -15,14 +15,15 @@
 // Served on the unix socket <state>/hq.sock (0600, no token: filesystem permissions are the auth) and
 // on the TCP API behind the token. Every op is stored first (ops table), then applied.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { existsSync, readdirSync, readFileSync, lstatSync, chmodSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, chmodSync, rmSync } from 'node:fs';
 import { execFile } from './spawner.ts';
-import { join, relative } from 'node:path';
+import { join } from 'node:path';
 import {
-  COMPANY_API_VERSION, g, OWNER, pre, type OpAck, type OpName, type Priority, type RecallItem, type RecallRequest, type RecallResponse,
+  COMPANY_API_VERSION, g, OWNER, pre, type OpAck, type OpName, type Priority, type RecallRequest, type RecallResponse,
   type InboxLink, type Urgency, type WalEntry,
 } from '@company/shared';
 import type { Hq } from './hq.ts';
+import { Recaller, type PrimeMemory } from './recall.ts';
 import { noWorkers, readCharter } from './workspace.ts';
 import { getIdentity, isStandingWorker } from './org.ts';
 import { deployReportOf, DeployReportError, prNumber, taskIds } from './awaiting.ts';
@@ -70,10 +71,12 @@ export const ghTicketer: Ticketer = (repo, title, body, labels) => new Promise((
 export class Ingest {
   private hq: Hq;
   ticketer: Ticketer;
+  readonly recaller: Recaller;
 
   constructor(hq: Hq, ticketer: Ticketer = ghTicketer) {
     this.hq = hq;
     this.ticketer = ticketer;
+    this.recaller = new Recaller(hq.store, hq.cfg.companyHome);
   }
 
   /** Validate, store, apply. A replayed id returns the stored ack without applying again. */
@@ -653,33 +656,10 @@ export class Ingest {
   }
 
   /** Phase 1 recall: term match over memory/ in the company repo + stored remember/handoff ops. */
-  recall(raw: unknown): RecallResponse {
+  async recall(raw: unknown): Promise<RecallResponse> {
     const r = raw as Partial<RecallRequest>;
     if (!r || !s(r.query)) throw new IngestError(400, 'query is required');
-    const terms = r.query!.toLowerCase().split(/\s+/).filter((t) => t.length > 1);
-    const limit = Math.min(50, Math.max(1, Number(r.limit ?? 8)));
-    const items: RecallItem[] = [];
-    const score = (text: string) => { const l = text.toLowerCase(); return terms.reduce((n, t) => n + (l.includes(t) ? 1 : 0), 0); };
-    const scope = r.scope ?? '';
-    const memDir = join(this.hq.cfg.companyHome, 'memory');
-    for (const file of walk(memDir)) {
-      const rel = relative(join(memDir, '..'), file);
-      if (scope.startsWith('project:') && !rel.includes(`projects/${scope.slice(8)}`)) continue;
-      if (scope.startsWith('personal:') && !rel.includes(`personal/${scope.slice(9)}`)) continue;
-      const text = readFileSync(file, 'utf8');
-      const sc = score(text);
-      if (!sc) continue;
-      const line = text.split('\n').find((l) => terms.some((t) => l.toLowerCase().includes(t))) ?? text.slice(0, 200);
-      items.push({ ref: rel, scope: rel.split('/')[1] ?? 'company', title: text.match(/^#\s+(.+)$/m)?.[1], text: line.slice(0, 400), score: sc });
-    }
-    const ops = this.hq.store.db.prepare(`SELECT id, identity, op, args FROM ops WHERE op IN ('remember','handoff') ORDER BY received_at DESC LIMIT 2000`).all() as
-      { id: string; identity: string; op: string; args: string }[];
-    for (const o of ops) {
-      const sc = score(o.args);
-      if (sc) items.push({ ref: o.id, scope: o.op === 'handoff' ? 'archive' : 'store', title: `${o.op} · ${o.identity}`, text: o.args.slice(0, 400), score: sc });
-    }
-    items.sort((x, y) => (y.score ?? 0) - (x.score ?? 0));
-    return { items: items.slice(0, limit) };
+    return { items: await this.recaller.search({ query: r.query!, limit: Math.min(50, Math.max(1, Number(r.limit ?? 8))), scope: r.scope ?? '' }) };
   }
 
   /**
@@ -687,7 +667,7 @@ export class Ingest {
    * once the updates waiting for the memory PR land (#115): what a worker reads before `remember` with `mode: replace`.
    */
   async recallWithFiles(raw: unknown): Promise<RecallResponse> {
-    const res = this.recall(raw);
+    const res = await this.recall(raw);
     const r = raw as Partial<RecallRequest> & { queries?: unknown };
     const file = [r.query, ...strList(r.queries)].map(memoryFilePath).find((f): f is string => !!f);
     if (!file) return res;
@@ -699,15 +679,9 @@ export class Ingest {
   }
 
   /** For prime.json: the top record's full body (bet 9) plus the next refs as an index. */
-  primeRecall(identity: string, query: string): { top?: { ref: string; body: string }; others: string[] } {
+  primeRecall(identity: string, query: string): Promise<PrimeMemory> {
     const project = (this.hq.store.db.prepare('SELECT project FROM identities WHERE id = ?').get(identity) as { project: string | null } | undefined)?.project;
-    let { items } = this.recall({ identity, shift: '', query, limit: 8 });
-    if (project) items = [...items.filter((i) => i.ref.includes(`projects/${project}/`)), ...items.filter((i) => !i.ref.includes(`projects/${project}/`))];
-    if (!items.length) return { others: [] };
-    const [first, ...rest] = items;
-    const memRoot = this.hq.cfg.companyHome;
-    const body = first!.ref.startsWith('memory/') ? readFileSync(join(memRoot, first!.ref), 'utf8') : first!.text;
-    return { top: { ref: first!.ref, body }, others: rest.map((i) => i.ref) };
+    return this.recaller.prime({ query, project: project ?? null });
   }
 
   /** B.9: browser-memory's browser_ask_user creates a handoff and waits on it here. */
@@ -802,16 +776,6 @@ export class Ingest {
     res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify(out));
     return true;
-  }
-}
-
-function* walk(dir: string): Generator<string> {
-  if (!existsSync(dir)) return;
-  for (const f of readdirSync(dir)) {
-    const p = join(dir, f);
-    const st = lstatSync(p); // never follow symlinks (no cycles, no escaping memory/)
-    if (st.isDirectory()) yield* walk(p);
-    else if (f.endsWith('.md') && st.size < 512 * 1024) yield p;
   }
 }
 

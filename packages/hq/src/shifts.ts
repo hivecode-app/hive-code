@@ -19,6 +19,7 @@ import { noWorkers, readCharter, Workspaces, WorktreeMissing } from './workspace
 import { contextTokens, restRotationDue } from './rotation.ts';
 import { lowerModel } from './model-switch.ts';
 import { codexOf } from './codex-quota.ts';
+import type { PrimeMemory } from './recall.ts';
 
 export type ShiftKind = 'work' | 'resident' | 'foreign';
 
@@ -415,7 +416,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       if (last?.unit) await this.launcher.kill(last.id, last.unit, last.machine).catch((e: Error) => { if (e instanceof NodeGone) this.releaseGone(last, e); else throw e; });
       stage = 'launch_failed';
       if (!resume) this.emit('newSession', identity); // before the prime, which lists what is `seen`
-      this.writePrime(shiftId, identity);
+      await this.writePrime(shiftId, identity);
       if (this.cfg.codexLean) this.writeContinuity(shiftId, identity, taskMachine);
       const systemPromptFile = this.writeSystem(shiftId, identity);
       // Every machine the same (#398): the account with room, and its token, here or on a node. Never a login that is
@@ -1008,14 +1009,14 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
   quotaParked: (() => string | null) | null = null;
 
   /** Memory lookup for prime.json (set by hq: ingest recall over memory/). */
-  primeRecall: ((identity: string, query: string) => { top?: { ref: string; body: string }; others: string[] }) | null = null;
+  primeRecall: ((identity: string, query: string) => Promise<PrimeMemory>) | null = null;
 
   /**
    * B.3.3: the SessionStart hook reads shiftDir/prime.json; hq writes it before every (re)start.
    * Sections and budgets per company-api.ts PRIME_BUDGETS (sum 10,000). topRecord = body of the single
    * most relevant L3 record (bet 9).
    */
-  writePrime(shiftId: string, identity: string): void {
+  async writePrime(shiftId: string, identity: string): Promise<void> {
     const dir = shiftDir(this.paths, shiftId);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const handoffRow = this.store.db.prepare(`SELECT args FROM ops WHERE identity = ? AND op = 'handoff' ORDER BY received_at DESC LIMIT 1`)
@@ -1027,14 +1028,14 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       CASE WHEN body = '' AND attachments IS NOT NULL THEN '(attached image)' ELSE body END AS body FROM messages WHERE to_identity = ?
       AND state IN (${states}) ORDER BY created_at LIMIT 20`).all(identity) as { id: string; from_identity: string; body: string }[];
     const open = msgs(`'queued','delivered','seen'`);
-    const pending = msgs(`'seen'`);
     const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
     const handoffArgs = handoffRow ? (JSON.parse(handoffRow.args) as Record<string, unknown>) : null;
     const project = (this.store.db.prepare('SELECT project FROM identities WHERE id = ?').get(identity) as { project: string | null } | undefined)?.project;
     const query = [project, ...open.map((m) => m.body.slice(0, 200)), ...(Array.isArray(handoffArgs?.next) ? handoffArgs!.next as string[] : [])]
       .filter(Boolean).join(' ');
-    let mem: { top?: { ref: string; body: string }; others: string[] } = { others: [] };
-    try { if (query && this.primeRecall) mem = this.primeRecall(identity, query); } catch { /* prime still gets written */ }
+    let mem: PrimeMemory = { others: [] };
+    try { if (query && this.primeRecall) mem = await this.primeRecall(identity, query); } catch { /* prime still gets written */ }
+    const pending = msgs(`'seen'`); // after the wait above: as they are when it is written
     const names = loadNames(this.cfg.companyDir, this.cfg.managerId);
     const prime: PrimeFile = {
       v: 1, shift: shiftId, identity, updatedAt: new Date(this.store.now()).toISOString(),

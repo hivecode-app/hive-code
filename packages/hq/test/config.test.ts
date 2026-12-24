@@ -126,7 +126,7 @@ test('hq reads memory and runs registries in COMPANY_HOME, not companyDir/.. of 
   const env = await makeEnv({ noStart: true, cfg: { companyHome: home } });
   try {
     assert.equal(env.cfg.companyDir, join(home, 'company'));
-    const r = env.hq.ingest.recall({ identity: 'eli', shift: 'eli-1', query: 'zebrafact' });
+    const r = await env.hq.ingest.recall({ identity: 'eli', shift: 'eli-1', query: 'zebrafact' });
     assert.equal(r.items[0]?.ref, 'memory/company/zebra.md');
     assert.equal(env.hq.memoryFiles.repoDir, home, 'registries and the memory PR go to the company repo');
   } finally { await env.cleanup(); rmSync(dir, { recursive: true, force: true }); }

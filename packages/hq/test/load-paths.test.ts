@@ -7,8 +7,13 @@ import assert from 'node:assert/strict';
 import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type Database from 'better-sqlite3';
+import Database from 'better-sqlite3';
 import { charter, makeEnv, until } from './helpers.ts';
+import { Checkpointer, AUTO_PAGES, type Checkpoint } from '../src/checkpoint.ts';
+import { Store } from '../src/store.ts';
+import { Recaller } from '../src/recall.ts';
+import { ownerCompletions } from '../src/owner-completions.ts';
+import { askedList } from '../src/asked.ts';
 import { execFile, MAX_CRASHES, onSpawnerDown, run, setSpawnerChild, setSpawnerEnabled, spawnerCommandPids, spawnerPid } from '../src/spawner.ts';
 import { parsedFile } from '../src/file-cache.ts';
 import { forLog, HOOK_TEXT_MAX } from '../src/shifts.ts';
@@ -511,4 +516,177 @@ test('the board reads of shifts only the columns it shows, not every column of e
     assert.ok(sqls.some((s) => /FROM shifts/.test(s)));
     assert.ok(!sqls.some((s) => /SELECT \* FROM shifts/.test(s)), 'SELECT * FROM shifts on every refresh');
   } finally { await env.cleanup(); }
+});
+
+// Task 3809: on 24/12 the server's disk was busy, hq's loop stood for 46 seconds and freeze-watch killed it.
+
+/** The plan of every statement `fn` runs, by its SQL. */
+function plansOf(db: Database.Database, fn: () => void): Map<string, string> {
+  const plans = new Map<string, string>();
+  const prepare = db.prepare.bind(db);
+  db.prepare = ((sql: string) => {
+    const args = (sql.match(/\?/g) ?? []).map(() => 0);
+    const named = Object.fromEntries((sql.match(/@\w+/g) ?? []).map((n) => [n.slice(1), 0]));
+    const rows = prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...(Object.keys(named).length ? [named] : args)) as { detail: string }[];
+    plans.set(sql.replace(/\s+/g, ' '), rows.map((r) => r.detail).join(' | '));
+    return prepare(sql);
+  }) as typeof db.prepare;
+  try { fn(); } finally { db.prepare = prepare as typeof db.prepare; }
+  return plans;
+}
+
+test('the loops of every few seconds find their rows by an index, not by reading a whole table (task 3809)', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    const expect = (what: string, fn: () => void, index: string) => {
+      const plans = [...plansOf(hq.store.db, fn)];
+      assert.ok(plans.some(([, p]) => p.includes(index)), `${what}: ${index} in\n${plans.map((x) => x.join('\n   ')).join('\n')}`);
+      for (const [sql, p] of plans) assert.doesNotMatch(p, /SCAN (s|t|shifts|tasks|leases|messages|resource_usage)(?= \||$)/, `${what}: ${sql}`);
+    };
+    expect('slots', () => hq.scheduler.slots(), 'shifts_up');
+    expect('leases', () => hq.leases.list(), 'leases_active');
+    expect('closing tasks', () => void hq.scheduler.closeOverdue(), 'tasks_open');
+    expect('ended shifts', () => void hq.shifts.releaseEnded(), 'shifts_unit');
+    expect('his finished tasks', () => ownerCompletions(hq.store, hq.mailbox), 'tasks_owner_done');
+    expect('his requests', () => void askedList(hq.store), 'messages_from_at');
+    expect('a sample of the servers', () => (hq.resources as unknown as { store: (...a: unknown[]) => void }).store('local', { unmeasured: [] }, [], null), 'resource_usage_at');
+    expect("a project's last news", () => (hq.stallWatch as unknown as { lastNews: (p: string, ids: string[]) => number }).lastNews('lumo', ['eli']), 'tasks_news');
+    const task = hq.store.db.prepare(`SELECT 'eli' AS identity, 1 AS created_at`).get();
+    expect('a worker that never took its task', () => void (hq.scheduler as unknown as { neverTook: (t: unknown) => boolean }).neverTook(task), 'messages_to_at');
+    const placed = plansOf(hq.store.db, () => hq.store.db.prepare(`SELECT 1 FROM tasks WHERE machine = ? AND (state != 'done' OR worktree IS NOT NULL) LIMIT 1`));
+    assert.match([...placed.values()][0]!, /tasks_placed/); // pollNodeOnce, which needs a node
+  } finally { await env.cleanup(); }
+});
+
+test('resources: what is past a day goes for every machine, also one no longer sampled', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, clock } = env;
+    const put = (machine: string) => (hq.resources as unknown as { store: (...a: unknown[]) => void })
+      .store(machine, { unmeasured: [] }, [{ kind: 'other', project: null, task: null, name: 'x', memMb: 1, cpuPct: 1 }], null);
+    put('gone'); put('local');
+    clock.advance(25 * 3600_000);
+    put('local');
+    const n = (t: string) => (hq.store.db.prepare(`SELECT machine, COUNT(*) n FROM ${t} GROUP BY machine`).all() as { machine: string; n: number }[]).map((r) => [r.machine, r.n]);
+    assert.deepEqual(n('resource_usage'), [['local', 1]]);
+    assert.deepEqual(n('resource_machine'), [['local', 1]]);
+  } finally { await env.cleanup(); }
+});
+
+test("recall searches on its own thread: hq's loop reads no memory file and none of the records; a worker that dies fails what waited, and the next one answers", async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, clock } = env;
+    const ins = hq.store.db.prepare(`INSERT INTO ops (id, identity, shift, session_id, op, args, ts, received_at, ack) VALUES (?, 'eli', 'eli-1', '', ?, ?, NULL, ?, '{}')`);
+    ins.run('one', 'remember', JSON.stringify({ text: 'Alpha' }), clock.t);
+    ins.run('both', 'handoff', JSON.stringify({ text: 'alpha BRAVO' }), clock.t + 1);
+    const find = async (query: string) => (await hq.ingest.recall({ identity: 'eli', shift: 'eli-1', query })).items.map((i) => [i.ref, i.score]);
+    assert.equal(hq.store.db.memory, false, 'a file, as in production');
+    const plans = plansOf(hq.store.db, () => void find('alpha'));
+    assert.deepEqual([...plans.keys()].filter((q) => /FROM ops/.test(q)), []);
+    assert.deepEqual(await find('alpha bravo bravo'), [['both', 3], ['one', 1]], 'a word said twice counts twice');
+    const { recaller } = hq.ingest;
+    const w = () => (recaller as unknown as { worker: { terminate(): Promise<number> } }).worker;
+    void w().terminate(); // first, so the question can't be answered before it goes
+    await assert.rejects(find('alpha'), /the worker ended/);
+    assert.equal((await find('alpha')).length, 2, 'a new worker');
+    const mute = new Recaller(hq.store, env.cfg.companyHome, { silentMs: 1 });
+    await assert.rejects(mute.search({ query: 'alpha', limit: 8, scope: '' }), /no answer in/);
+    // One question has a limit of its own, also when others are answered; the worker stays for the next.
+    const queued = new Recaller(hq.store, env.cfg.companyHome, { askMs: 1 });
+    await assert.rejects(queued.search({ query: 'alpha', limit: 8, scope: '' }), /to this question/);
+    assert.ok((queued as unknown as { worker: unknown }).worker);
+    await queued.stop();
+  } finally { await env.cleanup(); }
+});
+
+const auto = (s: Store) => s.db.pragma('wal_autocheckpoint', { simple: true }) as number;
+
+test('the checkpoints: a worker folds the WAL, never a commit of hq; a worker that dies or goes quiet gives them back', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 't3809-ckpt-'));
+  const store = new Store(join(dir, 'hq.db'));
+  const downs: string[] = [];
+  store.onEvent((e) => { if (e.type === 'hq.checkpointer_down') downs.push((e.data as { why: string }).why); });
+  try {
+    const c = new Checkpointer(store, { everyMs: 50 });
+    const rounds: Checkpoint[] = [];
+    c.onRound = (r) => rounds.push(r);
+    c.start();
+    assert.equal(auto(store), 0, "none in hq's own commits");
+    for (let i = 0; i < 300; i++) store.emit('test.fill', null, { x: 'x'.repeat(4000) });
+    await until(() => rounds.some((r) => r.frames > 0 && r.checkpointed === r.frames), 'a round that folded all of the WAL');
+    if (process.platform === 'linux') assert.ok(rounds.every((r) => r.synced), 'hq.db is synced by the worker, not left to the loop');
+    (c as unknown as { worker: { terminate(): void } }).worker.terminate();
+    await until(() => downs.length === 1, 'the worker died: said once');
+    assert.equal(auto(store), AUTO_PAGES);
+
+    const quiet = new Checkpointer(store, { everyMs: 60_000, silentMs: 100 });
+    quiet.start();
+    await until(() => downs.length === 2, 'no round in time');
+    assert.match(downs[1]!, /no round/);
+    assert.equal(auto(store), AUTO_PAGES);
+
+    const last = new Checkpointer(store, { everyMs: 60_000 });
+    last.start();
+    await last.stop();
+    assert.equal(downs.length, 2, 'a stop is not a fault');
+  } finally { store.close(); }
+  assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith('-wal')), [], 'the last connection folded what was left');
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('the checkpoints: writes that never pause do not keep the WAL from starting over (task 3809)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 't3809-wal-'));
+  const store = new Store(join(dir, 'hq.db'));
+  try {
+    const c = new Checkpointer(store, { everyMs: 30, foldPages: 200, foldMs: 60_000 }); // a loaded machine: not what is tested here
+    const rounds: number[] = [];
+    c.onRound = (r) => { rounds.push(r.frames); };
+    const overs = () => rounds.filter((f, i) => i > 0 && f < rounds[i - 1]!).length;
+    c.start();
+    const until = Date.now() + 20_000;
+    // Always writing: no gap the worker's round could end in. Without hq's fold it starts over once by luck, if at all.
+    while (overs() < 5 && rounds.length < 60 && Date.now() < until) { for (let i = 0; i < 5; i++) store.emit('test.fill', null, { x: 'x'.repeat(4000) }); await new Promise((r) => setImmediate(r)); }
+    await c.stop();
+    assert.ok(overs() >= 5, `the WAL started over ${overs()} times in rounds of ${rounds.join(', ')} frames`);
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the checkpoints: after a long round the worker repeats it, and hq folds itself only past the cap (task 3809)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 't3809-long-'));
+  const store = new Store(join(dir, 'hq.db'));
+  const folds = async (foldMs: number, capPages?: number) => {
+    const c = new Checkpointer(store, { everyMs: 30, foldPages: 10, foldMs, capPages });
+    let tries = 0;
+    const pragma = store.db.pragma.bind(store.db);
+    let own = 0;
+    store.db.pragma = ((sql: string, o?: never) => { if (sql.startsWith('wal_checkpoint')) own++; return pragma(sql, o); }) as typeof store.db.pragma;
+    const big = new Promise<void>((r) => { c.onRound = (x) => { if (x.frames > 10 && !tries) { tries = x.tries; r(); } }; });
+    for (let i = 0; i < 50; i++) store.emit('test.fill', null, { x: 'x'.repeat(4000) });
+    c.start();
+    await big;
+    await c.stop();
+    store.db.pragma = pragma as typeof store.db.pragma;
+    return { own: own > 0, tries };
+  };
+  try {
+    assert.deepEqual(await folds(-1), { own: false, tries: 5 }, 'every round is too long');
+    assert.deepEqual(await folds(-1, 10), { own: true, tries: 5 }, 'too long, and the WAL is past the cap');
+    assert.deepEqual(await folds(60_000), { own: true, tries: 1 }, 'a short one');
+    const reader = new Database(store.db.name, { readonly: true });
+    try {
+      reader.exec('BEGIN'); reader.prepare('SELECT COUNT(*) FROM events').get();
+      assert.deepEqual(await folds(60_000), { own: false, tries: 1 }, 'a reader holds the WAL');
+    } finally { reader.close(); }
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the checkpoints: a stop holds the process until the store is closed (task 3809)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 't3809-stop-'));
+  const src = (f: string) => JSON.stringify(new URL(`../src/${f}`, import.meta.url).href);
+  const f = join(dir, 'stop.mjs');
+  writeFileSync(f, `const { Store } = await import(${src('store.ts')}); const { Checkpointer } = await import(${src('checkpoint.ts')});
+    const s = new Store(${JSON.stringify(join(dir, 'hq.db'))}); const c = new Checkpointer(s); c.start(); await c.stop(); s.close(); console.log('closed');`);
+  try { assert.match((await run(process.execPath, [f])).stdout, /closed/); } finally { rmSync(dir, { recursive: true, force: true }); }
 });

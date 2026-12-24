@@ -19,11 +19,11 @@ test('store: WAL, migrations idempotent across reopen, toggles seeded once', () 
     const path = join(dir, 'hq.db');
     const s1 = new Store(path);
     assert.equal(s1.db.pragma('journal_mode', { simple: true }), 'wal');
-    assert.equal(s1.schemaVersion, 62);
+    assert.equal(s1.schemaVersion, 63);
     s1.setToggle('probes', false);
     s1.close();
     const s2 = new Store(path);
-    assert.equal(s2.schemaVersion, 62);
+    assert.equal(s2.schemaVersion, 63);
 
     assert.equal(s2.toggle('probes'), false, 'manual off survives restart');
     assert.equal(s2.toggle('scheduler'), true);
@@ -314,6 +314,7 @@ test('v24: an inbox with rows from before `links` upgrades, and they have none',
     s.db.exec('ALTER TABLE inbox DROP COLUMN links');
     s.db.exec('ALTER TABLE asks DROP COLUMN manager_note');
     for (const c of ['context_tokens', 'rest_handoff_at']) s.db.exec(`ALTER TABLE shifts DROP COLUMN ${c}`); // v30
+    s.db.exec('DROP INDEX probe_results_jitter; DROP INDEX tasks_owner_done'); // v63
     for (const c of ['jitter', 'loss_percent', 'avg_ms', 'mdev_ms']) s.db.exec(`ALTER TABLE probe_results DROP COLUMN ${c}`); // v32
     s.db.exec('ALTER TABLE messages DROP COLUMN fyi'); // v34
     s.db.exec('ALTER TABLE messages DROP COLUMN first_word_at'); // v35
@@ -327,7 +328,7 @@ test('v24: an inbox with rows from before `links` upgrades, and they have none',
     s.db.pragma('user_version = 23');
     s.db.prepare(`INSERT INTO inbox (kind, title, body, urgency, blocking, created_at) VALUES ('go', 'GO: ישן', '', 'normal', 1, 100)`).run();
     (s as unknown as { migrate(): void }).migrate();
-    assert.equal(s.schemaVersion, 62);
+    assert.equal(s.schemaVersion, 63);
 
     const row = s.db.prepare('SELECT title, links FROM inbox').get() as { title: string; links: string | null };
     assert.deepEqual(row, { title: 'GO: ישן', links: null });
@@ -339,6 +340,7 @@ test('v25 (#331): an ask the manager "answered" with a plain tell goes back to i
   try {
     s.db.exec('ALTER TABLE asks DROP COLUMN manager_note');
     for (const c of ['context_tokens', 'rest_handoff_at']) s.db.exec(`ALTER TABLE shifts DROP COLUMN ${c}`); // v30
+    s.db.exec('DROP INDEX probe_results_jitter; DROP INDEX tasks_owner_done'); // v63
     for (const c of ['jitter', 'loss_percent', 'avg_ms', 'mdev_ms']) s.db.exec(`ALTER TABLE probe_results DROP COLUMN ${c}`); // v32
     s.db.exec('ALTER TABLE messages DROP COLUMN fyi'); // v34
     s.db.exec('ALTER TABLE messages DROP COLUMN first_word_at'); // v35
@@ -359,7 +361,7 @@ test('v25 (#331): an ask the manager "answered" with a plain tell goes back to i
     item.run('ask', 'dana', 'ask-explicit', 'resolved', 3);
     item.run('escalation_note', 'yoav', 'ask-explicit', 'open', null);
     (s as unknown as { migrate(): void }).migrate();
-    assert.equal(s.schemaVersion, 62);
+    assert.equal(s.schemaVersion, 63);
 
     const open = s.db.prepare(`SELECT kind, from_identity, ref FROM inbox WHERE state = 'open' ORDER BY ref, kind`).all();
     assert.deepEqual(open, [{ kind: 'escalation_note', from_identity: 'yoav', ref: 'ask-explicit' }, { kind: 'ask', from_identity: 'dana', ref: 'ask-plain' }]);
@@ -465,7 +467,7 @@ test('v49 (#261): a message left delivered by a shift no longer up is read, clos
     msg.run('closed', 'w', 'w-1', now - 4000, 0, now - 4000);
     s.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, delivered_at, created_at) VALUES ('his', 'eli', 'owner', 'z', 'delivered', 1, 0)`).run();
     (s as unknown as { migrate(): void }).migrate();
-    assert.equal(s.schemaVersion, 62);
+    assert.equal(s.schemaVersion, 63);
     const rows = Object.fromEntries((s.db.prepare(`SELECT id, state, shift_id, error FROM messages`).all() as { id: string; state: string; shift_id: string | null; error: string | null }[])
       .map((r) => [r.id, `${r.state}${r.shift_id ? `@${r.shift_id}` : ''}${r.error ? `: ${r.error}` : ''}`]));
     assert.deepEqual(rows, {

@@ -1482,7 +1482,7 @@ export class Scheduler {
 
   /** No message to the task's worker since the task was opened was accepted by its CLI: it never started on the task (a standing worker has older messages from before). */
   private neverTook(t: TaskRow): boolean {
-    return !t.identity || !this.store.db.prepare(`SELECT 1 FROM messages WHERE to_identity = ? AND state IN ('delivered','seen','handled') AND created_at >= ? LIMIT 1`).get(t.identity, t.created_at);
+    return !t.identity || !this.store.db.prepare(`SELECT 1 FROM messages WHERE to_identity = ? AND state IN ('delivered','seen','handled') AND created_at >= ? AND created_at > 0 LIMIT 1`).get(t.identity, t.created_at);
   }
 
   private fallingBack = new Set<number>();
