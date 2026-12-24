@@ -613,5 +613,12 @@ test('a model the CLI gives a smaller window than hq sets: one message to the ow
     e.hq.cfg.engine.model = 'claude-new-1';
     await turn('ran', { model: 'claude-new-1', contextWindow: 200_000 });
     assert.match(told()[3]!.body, /להוסיף `\[1m\]` לשם/);
+    // A worker with a model of its own is measured against it, not against the general one.
+    e.hq.cfg.engine.modelByIdentity = { ran: 'claude-own-1' };
+    await turn('ran', { model: 'claude-own-1', contextWindow: AUTO_COMPACT_WINDOW });
+    await turn('ran', { model: 'claude-new-1', contextWindow: 200_000 }, '2.1.400'); // until its next start
+    assert.equal(told().length, 4);
+    await turn('ran', { model: 'claude-own-1', contextWindow: 200_000 });
+    assert.equal(told().length, 5, 'its own model with a small window is told');
   } finally { await e.cleanup(); }
 });

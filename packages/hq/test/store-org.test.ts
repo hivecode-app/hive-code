@@ -399,6 +399,34 @@ test('27/10 eli: every Claude shift starts with --model (a resume never keeps a 
   } finally { await env.cleanup(); }
 });
 
+test('a worker with a model of its own starts on it, new and on resume; its task workers and everyone else on the general one (task 3804)', async () => {
+  const { makeEnv, until } = await import('./helpers.ts');
+  const { hostArgs } = await import('../src/shifts.ts');
+  const { ensureRuntimeIdentity } = await import('../src/org.ts');
+  const env = await makeEnv();
+  try {
+    const { hq, launcher, cfg } = env;
+    assert.deepEqual(cfg.engine.modelByIdentity, {}, 'a config without the field: nobody has one');
+    cfg.engine.model = 'claude-new-1[1m]';
+    cfg.engine.modelByIdentity = { eli: 'claude-own-1' };
+    ensureRuntimeIdentity(hq.store, { id: 'personal-t10', name: 'e', title: 'עוזר', project: null, reports_to: 'eli' });
+    assert.deepEqual(hq.shifts.engineFor('eli'), { model: 'claude-own-1', effort: 'medium' }, 'the effort is still its team\'s');
+    assert.deepEqual(hq.shifts.engineFor('personal-t10'), { model: 'claude-new-1[1m]', effort: 'medium' }, 'the worker alone');
+    const start = async (who: string) => {
+      const n = launcher.launches.length;
+      await hq.shifts.request(who, { reason: 'message' });
+      await until(() => launcher.launches.length === n + 1 && hq.shifts.current(who)?.state === 'live', `${who} is up`);
+      const l = launcher.launches.at(-1)!;
+      return [l.resume, hostArgs(l, cfg.stateDir).model];
+    };
+    assert.deepEqual(await start('eli'), [false, 'claude-own-1']);
+    await hq.shifts.stop('eli-1', 'rest');
+    await until(() => hq.shifts.get('eli-1')!.state === 'ended', 'ended');
+    assert.deepEqual(await start('eli'), [true, 'claude-own-1']);
+    assert.deepEqual(await start('amit'), [false, 'claude-new-1[1m]']);
+  } finally { await env.cleanup(); }
+});
+
 test('v49 (#261): a message left delivered by a shift no longer up is read, closed with its task or its age, or waits again', () => {
   const s = new Store(':memory:');
   try {

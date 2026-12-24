@@ -943,14 +943,15 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     } catch { /* a merge we cannot read must not hold up the spool */ }
   }
 
-  /** --model and --effort of a Claude shift of [identity]: config `engine`, the team's effort over the default. A task
-   *  worker takes its project's team (teamOf), not its own id. */
+  /** --model and --effort of a Claude shift of [identity]: config `engine`, the worker's own model and the team's
+   *  effort over the defaults. A task worker takes its project's team (teamOf), not its own id. */
   engineFor(identity: string): { model?: string; effort?: string } {
     const e = this.cfg.engine;
     const row = getIdentity(this.store, identity);
     const team = row ? teamOf(this.store, row) : null;
     const effort = (team ? e.effortByTeam[team] : undefined) ?? e.effort;
-    return { ...(e.model ? { model: e.model } : {}), ...(effort ? { effort } : {}) };
+    const model = e.modelByIdentity[identity] ?? e.model;
+    return { ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
   }
 
   /** L0 + L1 from the contract, rewritten on every (re)start so a merged contract change applies at the next run. */

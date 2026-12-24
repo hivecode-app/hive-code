@@ -225,7 +225,7 @@ export class ErrorWatch {
     if (this.hq.store.getMeta(key)) return;
     const n = (x: number) => x.toLocaleString('en-US');
     const fix = (set?.startsWith('claude-') ? set : ev.model).endsWith('[1m]') ? 'השם כבר עם `[1m]`, אז לבדוק אם החשבון מקבל חלון כזה, או'
-      : 'להוסיף `[1m]` לשם ב-`engine.model` (`hq.config.json`), או';
+      : 'להוסיף `[1m]` לשם ב-`engine` (`hq.config.json`), או';
     this.hq.mailbox.tell({ msg_id: `error-small-window-${ev.model}-${version}`.replace(/[^\w.-]/g, '-'), from: 'hq', to, kind: 'system', priority: 'next',
       body: `חלון קטן מהצפוי: ה-CLI ‏${version} מריץ את \`${ev.model}\` עם חלון של ${n(ev.contextWindow)} טוקנים, מתחת ל-${n(AUTO_COMPACT_WINDOW)} שהגדרנו (\`AUTO_COMPACT_WINDOW\`). `
         + `שיחות ארוכות נדחסות מוקדם מדי, ותור ארוך יכול להיעצר עם "Autocompact is thrashing". `

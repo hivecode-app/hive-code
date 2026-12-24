@@ -129,6 +129,31 @@ test('below the configured model a worker rests after 5 quiet minutes, and comes
   } finally { await e.cleanup(); }
 });
 
+test('a worker with a model of its own is not below the general one, and after a stop it goes back to its own (task 3804)', async () => {
+  const e = await env();
+  try {
+    const { hq, launcher } = e;
+    const OWN = 'claude-own-1';
+    hq.cfg.engine.model = `${TOP}[1m]`;
+    hq.cfg.engine.modelByIdentity = { yoav: OWN };
+    const yoav = await up(e, 'yoav');
+    const starts = () => launcher.launches.filter((l) => l.identity === 'yoav').map((l) => l.model);
+    await says(e, yoav, init(OWN));
+    assert.equal(lower(e, yoav), null);
+    assert.equal(hq.modelSwitch.due(hq.shifts.get(yoav)!), false);
+    await sweepAfter(e, 6 * MIN);
+    await sweepAfter(e, RETURN_MS);
+    assert.deepEqual(starts(), [OWN], 'not moved to the general model');
+
+    await says(e, yoav, other('model_refusal_fallback', { original_model: OWN, fallback_model: LOWER, scope: 'session' }));
+    assert.equal(lower(e, yoav), LOWER);
+    hq.shifts.setFields(yoav, { in_turn: 0 });
+    await sweepAfter(e, 6 * MIN);
+    assert.deepEqual(starts(), [OWN, OWN]);
+    assert.deepEqual([launcher.launches.at(-1)!.resume, lower(e, yoav)], [true, null]);
+  } finally { await e.cleanup(); }
+});
+
 test('a resident goes back by starting again on the same conversation: quiet, with no mail, and at most once in RETURN_MS', async () => {
   const e = await env();
   try {

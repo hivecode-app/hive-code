@@ -86,6 +86,8 @@ export interface HqConfig {
   engine: {
     model: string | null;
     effort: string | null;
+    /** identity id → model, over `model`: that worker alone, not its team and not its task workers. */
+    modelByIdentity: Record<string, string>;
     /** org.yaml team id → effort, over `effort`. It covers the team's task workers too (org.ts teamOf): by their
      *  project's team, and an errand without a project by its opener's, so personal's helpers run at its effort. */
     effortByTeam: Record<string, string>;
@@ -273,7 +275,7 @@ export function loadConfig(overrides: Partial<HqConfig> = {}): HqConfig {
     },
     rotation: { enabled: true, restIdleMs: 60 * 60_000, restContextTokens: 150_000, maxContextTokens: 600_000, handoffWaitMs: 10 * 60_000,
       compactContextTokens: 250_000, compactQuietMs: 2 * 60_000 },
-    engine: { model: 'claude-opus-5-5', effort: null, effortByTeam: { personal: 'medium' } },
+    engine: { model: 'claude-opus-5-5', effort: null, modelByIdentity: {}, effortByTeam: { personal: 'medium' } },
     batching: { enabled: true, gatherMs: 10 * 60_000 },
     capacity: { reserveMb: 4096, rssIdleMb: 400, rssWorkMb: 1300, residents: org.residents.length ? org.residents : [managerId], maxSlots: 8, maxLoad: 1.5,
       psiMaxPct: 10, swapLowMb: 512, swapLowExtraMb: 2048, swapPsiPct: 1 },
