@@ -23,7 +23,7 @@ The owner does not open sessions, does not wake workers and does not explain rul
 1. **Product first.** Every part of the system exists because it serves a stated need. First what is right, then the risks, then light solutions for them. No bureaucracy and no rules for the sake of rules.
 2. **The engine is the real Claude Code, on the owner's subscription.** It is not replaced.
 3. **A worker does not die when a session closes.** It ends a shift, writes a handoff, and continues from its dossier.
-4. **"You said it once" holds for everyone, immediately.** A directive of the owner is recorded with `remember` and a quote, and is enforced on every worker, new ones too.
+4. **"You said it once" holds for everyone.** A directive of the owner is recorded with `remember` and a quote, and also written into [directives.md](directives.md) in a PR. Nothing copies it there automatically, and only that file is loaded into every worker, new ones too.
 5. **No fake silence.** An undelivered message, a dead worker or a down server shows up for the owner within minutes. Never write "all good" without checking.
 6. **The company does not stop on its own.** Not because of quota percentages and not out of "caution". Only when the owner says so, or when a real limit blocks. Even then, continue on your own as soon as possible.
 7. **Automation without surprises.** Everything that happens on its own is written in `org.yaml` under a team, shows on the board and turns off with one click. An automation that is not written there does not exist.
