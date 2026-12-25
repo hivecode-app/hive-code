@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -171,6 +171,24 @@ test('ClaudeProcess over a fake CLI: echo, lifecycle, control, stop', async () =
   // stop() escalates on timers of its own (TERM, KILL); the process is gone once its exit is seen, however loaded.
   await until(() => p.exited, 'claude exited after stop');
   await assert.rejects(p.usage(), /stdin closed|exited/);
+});
+
+test('a quota read waits 90 seconds for a loaded server, and then gives up (task 3857)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cp-'));
+  const silent = join(dir, 'silent-claude');
+  writeFileSync(silent, '#!/bin/sh\nexec cat >/dev/null\n', { mode: 0o755 });
+  const p = new ClaudeProcess({ identity: 't', shift: 't-1', sessionId: 'S1', resume: false, cwd: dir, settingsFile: '', stateRoot: dir, claudeBin: silent }, {});
+  let failed: Error | null = null;
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const read = p.usage().catch((e: Error) => { failed = e; });
+    mock.timers.tick(89_000);
+    await Promise.resolve();
+    assert.equal(failed, null, 'still waiting at 89 seconds');
+    mock.timers.tick(1_000);
+    await read;
+    assert.match(String(failed), /get_usage timed out/);
+  } finally { mock.timers.reset(); await p.stop(2000); }
 });
 
 test('a safeguards stop: the result is the model the turn went on on, a subagent\'s changes nothing (task 3708)', async () => {

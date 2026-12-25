@@ -21,7 +21,8 @@ const body = { token: readFileSync(file, 'utf8').trim() };
 if (rest.includes('--estimate-from-mtime')) Object.assign(body, { expires_at: statSync(file).mtimeMs + 365 * 24 * 3600_000, estimated: true });
 const res = await fetch(`http://127.0.0.1:${cfg.port || 7420}/api/accounts/${encodeURIComponent(name)}/token`, {
   method: 'PUT', headers: { authorization: `Bearer ${api}`, 'content-type': 'application/json' }, body: JSON.stringify(body),
-  signal: AbortSignal.timeout(180_000),
+  // Above the longest hq may take: a quota read (90 s), then a run on the token (120 s).
+  signal: AbortSignal.timeout(300_000),
 });
 const out = await res.json().catch(() => ({}));
 if (!res.ok) { console.error(`הטוקן לא נכנס: ${out.error ?? res.status}`); process.exit(1); }

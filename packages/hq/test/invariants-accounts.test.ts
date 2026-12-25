@@ -1341,3 +1341,96 @@ test('a managed account whose login is gone keeps taking shifts on its token, an
     assert.equal(await as(`token_sha = NULL`), false, 'no token');
   } finally { await e.cleanup(); }
 });
+
+test('a blocked account whose quota reads free opens only when a run on its token is allowed', async () => {
+  const e = await env();
+  try {
+    const DAY = 24 * 3600_000;
+    const name = 'owner-account';
+    const row = () => e.acct.get(name)!;
+    const token = readFileSync(row().token_path!, 'utf8').trim();
+    const until2 = e.clock.now() + 2 * DAY;
+    const block = () => e.hq.store.db.prepare('UPDATE accounts SET blocked_until = ? WHERE name = ?').run(until2, name);
+    const deps = (e.acct as unknown as { deps: { probe: (t: string) => Promise<TokenProbe>; usage: (a: { name: string }) => Promise<UsageReply> } }).deps;
+    const runs: string[] = [];
+    let answer: () => Promise<TokenProbe> = async () => ({ sevenDayResetsAt: until2, error: null, status: 'allowed' });
+    deps.probe = async (t) => { runs.push(t); return answer(); };
+    const sweep = async () => { runs.length = 0; await e.acct.refresh(); };
+
+    // Not blocked: a sweep runs nothing.
+    await sweep();
+    assert.equal(runs.length, 0, 'an open account is not probed');
+
+    // Free by the meter, and the run is refused, fails, says nothing or does not come back: it stays, one run a sweep.
+    block();
+    for (const [what, a] of [
+      ['rejected', async () => ({ sevenDayResetsAt: until2, error: null, status: 'rejected' })],
+      ['an error', async () => ({ sevenDayResetsAt: until2, error: 'overloaded', status: 'allowed' })],
+      ['no status', async () => ({ sevenDayResetsAt: until2, error: null })],
+      ['no answer', async () => { throw new Error('spawn failed'); }],
+    ] as [string, () => Promise<TokenProbe>][]) {
+      answer = a;
+      await sweep();
+      assert.equal(row().blocked_until, until2, `${what}: still blocked`);
+      assert.deepEqual(runs, [token], `${what}: one run, on its own token`);
+    }
+
+    // A full window: blocked, and no run. Also the week of one model, which the probe's model would not see.
+    answer = async () => ({ sevenDayResetsAt: until2, error: null, status: 'allowed' });
+    const reset = new Date(until2).toISOString();
+    for (const u of [{ fiveHour: 10, sevenDay: 100, resetsAt: { sevenDay: reset } }, { fiveHour: 100, sevenDay: 20, resetsAt: { fiveHour: reset } },
+      { fiveHour: 10, sevenDay: 20, raw: { rate_limits: { seven_day_opus: null, seven_day_sonnet: null,
+        limits: [{ kind: 'weekly_scoped', percent: 100, scope: { model: { display_name: 'Fable' } }, scope_key: 'fable' }] } } }] as Partial<UsageReply>[]) {
+      e.usage.set(name, u);
+      await sweep();
+      assert.ok(e.acct.blocked(row()), 'a full window: still blocked');
+      assert.equal(runs.length, 0, 'a full window: no run');
+    }
+    // What holds it is the latest: a full five hours does not shorten a longer rejection, and with both windows full it is the week.
+    const inHour = new Date(e.clock.now() + 3600_000).toISOString(), week = e.clock.now() + 4 * DAY;
+    e.usage.set(name, { fiveHour: 100, sevenDay: 20, resetsAt: { fiveHour: inHour } });
+    await sweep();
+    assert.equal(row().blocked_until, until2, 'the longer rejection stays');
+    e.usage.set(name, { fiveHour: 100, sevenDay: 100, resetsAt: { fiveHour: inHour, sevenDay: new Date(week).toISOString() } });
+    await sweep();
+    assert.equal(row().blocked_until, week, 'both full: the later reset');
+    block();
+    // A read that failed says nothing either.
+    const read = deps.usage;
+    deps.usage = async () => { throw new Error('get_usage timed out'); };
+    await sweep();
+    assert.ok(e.acct.blocked(row()));
+    assert.equal(runs.length, 0);
+    // A rejection that comes while the quota is read is not erased by the read, nor by a run that began before it.
+    e.usage.delete(name);
+    e.hq.store.db.prepare('UPDATE accounts SET blocked_until = NULL').run();
+    answer = async () => ({ sevenDayResetsAt: until2, error: null, status: 'rejected' });
+    deps.usage = async (a) => { if (a.name === name) block(); return read(a); };
+    await sweep();
+    assert.equal(row().blocked_until, until2, 'a rejection during the read stays');
+    deps.usage = read;
+    answer = async () => {
+      e.hq.store.db.prepare('UPDATE accounts SET blocked_until = ? WHERE name = ?').run(until2 + DAY, name);
+      return { sevenDayResetsAt: until2, error: null, status: 'allowed' };
+    };
+    await sweep();
+    assert.equal(row().blocked_until, until2 + DAY, 'a rejection during the run stays');
+
+    // Every account was full, and he reset this one at claude.ai: it opens at the sweep, the item closes, and "back" is told once.
+    block();
+    fullWeek(e, 'hive-owner');
+    answer = async () => ({ sevenDayResetsAt: until2, error: null, status: 'rejected' });
+    await sweep();
+    const incident = () => e.hq.inbox.open().filter((i) => i.ref === 'accounts-all-full').length;
+    assert.equal(incident(), 1, 'all full');
+    answer = async () => ({ sevenDayResetsAt: until2, error: null, status: 'allowed_warning' });
+    await sweep();
+    assert.equal(row().blocked_until, null, 'open');
+    assert.equal(runs.length, 1);
+    assert.equal(e.acct.openAccount()!.name, name, 'what waits for an open account goes on');
+    assert.equal(incident(), 0);
+    assert.equal((e.hq.store.db.prepare(`SELECT count(*) AS n FROM messages WHERE id LIKE 'accounts-all-full-back-%'`).get() as { n: number }).n, 1);
+    const s = await shift(e, 'rotem', 'local');
+    assert.equal(s.account, name);
+  } finally { await e.cleanup(); }
+});

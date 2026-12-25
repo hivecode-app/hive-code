@@ -110,6 +110,15 @@ export const AUTH_FAILED = /\bauthentication_error\b|\bfailed to authenticate\b|
 export const REFUSED_CHECK_MS = 5 * 60_000;
 const toMs = (sec?: number): number | null => (typeof sec === 'number' ? sec * (sec < 1e12 ? 1000 : 1) : null);
 
+/**
+ * Any window of a quota read at 100%: the five hours, the week, and the week of one model, which a probe on another model
+ * would not see. That one comes in rate_limits.limits[] (`kind: "weekly_scoped"`, `percent`); seven_day_* are null by now.
+ */
+function windowFull(u: UsageReply): boolean {
+  const limits = (u.raw as { rate_limits?: { limits?: { kind?: string; percent?: number | null }[] | null } | null } | null)?.rate_limits?.limits ?? [];
+  return Math.max(u.fiveHour ?? 0, u.sevenDay ?? 0, ...limits.filter((l) => l.kind === 'weekly_scoped').map((l) => l.percent ?? 0)) >= 100;
+}
+
 export function matchesExpect(email: string, expect: string): boolean {
   const e = email.trim().toLowerCase(), x = expect.trim().toLowerCase();
   return x.includes('@') ? e === x : e.split('@')[0] === x;
@@ -578,7 +587,7 @@ export class AccountManager {
   /** get_usage per usable account (B.7: every 10 minutes, no inference). */
   async refresh(): Promise<void> {
     for (const r of this.rows()) {
-      if (this.usable(r)) await this.readUsage(r);
+      if (this.usable(r) && await this.readUsage(r)) await this.recheckBlocked(r.name);
     }
     await this.recheckDisabled();
     this.remindExpiry();
@@ -587,26 +596,52 @@ export class AccountManager {
     if (this.store.toggle('yoav/accounts')) await this.rebalance();
   }
 
-  /** get_usage of one account, from its config dir here (a setup token reads no quota). */
-  private async readUsage(r: AccountRow): Promise<void> {
+  /** get_usage of one account, from its config dir here (a setup token reads no quota). true: it read, and no window is full. */
+  private async readUsage(r: AccountRow): Promise<boolean> {
     // Nothing to read by (watchLogins told its owner): what the shifts' own frames say stays.
-    if (this.deps.loginState(r.config_dir).state === 'empty') return;
+    if (this.deps.loginState(r.config_dir).state === 'empty') return false;
     try {
       const u = await this.deps.usage({ name: r.name, configDir: r.config_dir });
       // get_usage with no login answers with no numbers, not with an error: not a read, and it erases nothing.
       if (u.fiveHour == null && u.sevenDay == null) {
         if (!r.note) this.set(r.name, { note: `${QUOTA_FAILED} אין מספרים בתשובה` });
-        return;
+        return false;
       }
       const five = ms(u.resetsAt.fiveHour), seven = ms(u.resetsAt.sevenDay);
-      const full = (u.fiveHour ?? 0) >= 100 ? five : (u.sevenDay ?? 0) >= 100 ? seven : null;
+      // As it is now, not as it was before the read: a rejection may have come while it waited.
+      const cur = this.get(r.name)!;
+      // The latest of what holds it: a full five hours does not shorten a longer rejection (recheckBlocked opens one that is over).
+      const held = [(u.fiveHour ?? 0) >= 100 ? five : null, (u.sevenDay ?? 0) >= 100 ? seven : null, this.blocked(cur) ? cur.blocked_until : null]
+        .filter((x): x is number => x != null);
       this.set(r.name, { five_hour_pct: u.fiveHour, seven_day_pct: u.sevenDay, five_hour_resets_at: five, seven_day_resets_at: seven ?? resetAhead(r.seven_day_resets_at, this.store.now()),
-        snapshot_at: this.store.now(), blocked_until: full ?? (this.blocked(r) ? r.blocked_until : null),
+        snapshot_at: this.store.now(), blocked_until: held.length ? Math.max(...held) : null,
         // A failed read from before is no longer true.
         ...(r.note?.startsWith(QUOTA_FAILED) ? { note: null } : {}) });
+      return !windowFull(u);
     } catch (e) {
       this.set(r.name, { note: `${QUOTA_FAILED} ${(e as Error).message.slice(0, 160)}` });
+      return false;
     }
+  }
+
+  /**
+   * A blocked account whose quota just read as free (invariant 26): he reset it at claude.ai (24/12), days before its
+   * blocked_until. The percentage alone may lag behind a real refusal, so one run on its token decides (probe), and only
+   * `allowed` opens it. No answer, or a refusal: it stays blocked, and the next sweep asks again.
+   */
+  private async recheckBlocked(name: string): Promise<void> {
+    const r = this.get(name)!;
+    if (!this.blocked(r) || !r.token_path || this.checking.has(name)) return;
+    this.checking.add(name);
+    try {
+      let p: TokenProbe;
+      try { p = await this.deps.probe(readFileSync(r.token_path, 'utf8').trim()); } catch { return; }
+      if (p.error || !p.status?.startsWith('allowed')) return;
+      // A rejection with another reset that came while the probe ran is newer than its answer.
+      if (this.get(name)!.blocked_until !== r.blocked_until) return;
+      this.set(name, { blocked_until: null });
+      this.store.emit('account.reopened', null, { account: name, was: r.blocked_until });
+    } finally { this.checking.delete(name); }
   }
 
   /** A disabled account (its subscription off) back once a probe on its token runs: the manager hears it is back. */

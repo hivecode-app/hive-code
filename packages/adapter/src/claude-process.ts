@@ -162,7 +162,8 @@ export class ClaudeProcess {
   }
 
   interrupt(): Promise<unknown> { return this.control('interrupt', {}, 10_000); }
-  usage(): Promise<any> { return this.control('get_usage', {}, 20_000); }
+  /** Usually ~4 s; on a loaded server it took 24 s (24/12), and at 20 s the quota stayed stale. Nobody waits on it at a screen. */
+  usage(): Promise<any> { return this.control('get_usage', {}, 90_000); }
   contextUsage(): Promise<any> { return this.control('get_context_usage', {}, 15_000); }
 
   events(): AsyncIterable<EngineEvent> {
