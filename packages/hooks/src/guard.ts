@@ -170,7 +170,7 @@ export function bashWrite(command: string, cwd0: string, root: string, home: str
     if (redirect) return redirect;
     if (!cmd) return null;
     if (cmd === 'cd' || cmd === 'pushd') { cwd = args[0] && args[0] !== '-' ? abs(args[0]) : home; return null; }
-    if (cmd === PATCH_TOOL) {
+    if (/(^|\/)apply_?patch$/.test(cmd)) { // Codex runs a patch under both names
       const p = patchTargets(command).find(hit);
       if (p) return `\`${cmd}\` on \`${abs(p)}\``;
     }

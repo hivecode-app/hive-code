@@ -237,6 +237,7 @@ test('apply_patch run from the shell: the Bash check reads its files too, after 
   const patch = (file: string) => `apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: ${file}\n+x\n*** End Patch\nEOF`;
   assert.match(sh(`true; ${patch(`${ROOT}/x.md`)}`)!, /apply_patch/);
   assert.ok(sh(`cd ${ROOT} && ${patch('x.md')}`));
+  assert.ok(sh(patch(`${ROOT}/x.md`).replace('apply_patch', 'applypatch')), 'the other name Codex takes');
   assert.equal(sh(patch('x.md')), null);
   assert.equal(sh(`cat <<'EOF'\n*** Add File: ${ROOT}/x.md\nEOF`), null, 'text, not a patch');
 });
