@@ -163,10 +163,11 @@ test('after the cache expired: a new, small conversation from its handoff, its t
 
     await hq.shifts.stop('w1-2', 'task_done');
     clock.advance(2 * HOUR);
+    hq.store.db.prepare(`UPDATE messages SET dictated = 1 WHERE id = 'm1'`).run();
     write(env, 'm3');
     await read(env, 'm3', 'w1-3');
     const third = readFileSync(mine()[3]!.systemPromptFile!, 'utf8');
-    assert.match(third, /The owner, [^\n]*\n> למה בחרת בזה\?[^]*You, [^\n]*\n> כי זה היה קצר יותר/, 'it knows what they said before');
+    assert.match(third, /The owner \(dictated\), [^\n]*\n> למה בחרת בזה\?[^]*You, [^\n]*\n> כי זה היה קצר יותר/, 'it knows what they said before');
     assert.match(third, /no backoff/);
   } finally { await env.cleanup(); }
 });

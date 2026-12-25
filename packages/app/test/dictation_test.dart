@@ -411,15 +411,17 @@ void main() {
       await tester.pump();
       expect(find.textContaining('מאתמול, '), findsOneWidget);
       expect(find.text('לנסות שוב'), findsNWidgets(2));
+      await tester.enterText(find.byType(TextField), 'draft');
       await tester.tap(find.text('לנסות שוב').first);
       await tester.pump();
       await tester.pump();
       final retry = tester.widget<TextButton>(find.ancestor(of: find.text('לנסות שוב'), matching: find.byType(TextButton)));
       expect(retry.onPressed, isNull);
+      expect(find.bySemanticsLabel('שליחה'), findsOneWidget, reason: 'it goes out without live text, and the draft can still be sent');
       answers.single.complete(ok('אתמול'));
       await tester.pump();
       await tester.pump();
-      expect(find.text('אתמול'), findsOneWidget);
+      expect(find.text('draft אתמול'), findsOneWidget);
     });
   });
 
