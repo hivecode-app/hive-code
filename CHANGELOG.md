@@ -18,6 +18,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - `engine.hostMcp` in `hq.config.json`: a list of projects whose Claude workers have the company tools (`tell`, `recall` and the rest) answered inside the worker's own host process, without a server process per worker. Off by default. If the tools do not connect, the shift stops and whoever opened the task is told.
 
 ### Fixed
+- Long dictation no longer gets stuck or loses its text. The app gave up 6 seconds after the end, before `hq` did (8 seconds), also when sound was still on its way on a slow link. It now waits as long as `hq` is receiving, connects again when the connection drops, and goes on past 13 minutes. The log of `hq` says for each dictation how long the audio was, how long the end took and how it ended, without the words.
 - Live dictation: silence or a short press now says "No speech detected", not that the server has no transcription service. When only part of the text arrived, it stays in the field, marked that the end may be missing. **Try again** sends the kept recording through live dictation when it is on, once per tap. The log of `hq` says why a text was not whole and how long the audio was, without the words.
 - Live dictation opens on a server set up with `install.sh` that lists no `accounts`: an account with an empty `expect` accepts any login. The check at the end of an update also opens live dictation when it is set up, and a failure there reverts the update ([#70](https://github.com/hivecode-app/hive-code/issues/70)).
 - The merge hook refused some commands that merge nothing, with "internal error in the hook" ([#19](https://github.com/hivecode-app/hive-code/issues/19)).
@@ -28,6 +29,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - When a worker's subagent compacts its conversation, its summary no longer replaces the worker's compaction summary, and the subagent no longer gets the worker's opening context ([#49](https://github.com/hivecode-app/hive-code/issues/49)).
 
 ### Changed
+- Dictation: when there is text in the field, the microphone stays beside the send button, and goes on dictating at the cursor. On a phone it takes the place of the camera button, which is also in the attach menu. The field and the buttons are back as soon as you stop: the words so far are in the field, and the end of the text joins them when it arrives. A message sent right after the stop waits up to 1.5 seconds for the last words.
 - Workers run Claude Code 2.1.358 (was 2.1.303). `company update` installs it, and goes back to the previous version if its check fails.
 - When the check before a tool call breaks (it crashes, does not start or takes too long), the call is refused. Until now it went through.
 - A conversation with a worker that finished says so: when, what it did, and a link to the task. The field says who gets the message before it is sent, and a message that was passed on shows "Forwarded to" with a link to the answer, in place of "Not delivered". Older messages show it too. Red is only for a message nobody received.

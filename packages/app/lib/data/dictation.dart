@@ -59,8 +59,11 @@ abstract class Recorder {
   /// [onAudio]: every chunk as it is recorded, beside the whole that [stop] returns.
   Future<void> start({void Function(Uint8List pcm)? onAudio});
 
-  /// Stops and returns everything recorded since [start].
+  /// Stops and returns everything recorded since [start], or since the last [take].
   Future<Uint8List> stop();
+
+  /// Everything recorded so far; the recording goes on.
+  Uint8List take();
 
   Future<void> cancel();
 }
@@ -106,6 +109,9 @@ class MicRecorder implements Recorder {
     if (_broken) throw DictationError.localized(() => UiCopy.copy.microphoneRecordingFailed);
     return pcm;
   }
+
+  @override
+  Uint8List take() => _pcm.takeBytes();
 
   @override
   Future<void> cancel() async {
@@ -328,8 +334,7 @@ class PendingDictation {
   final int seconds;
   final List<String?> texts;
 
-  /// What the live text had when it fell. It goes into the field ([DictationJobs.take]) when the recording did not
-  /// become text in the same try; otherwise the recording brings all of it.
+  /// Live text that waits for the field ([DictationJobs.take]): what there was when he stopped, or when it fell later.
   String heard;
 
   /// The part of the text that is already in the field, and may lack its end. The whole text takes its place.
@@ -338,6 +343,15 @@ class PendingDictation {
   /// The last try found nothing on this hq that transcribes.
   bool noService = false;
   Uint8List? pcm;
+
+  /// Being saved: not a recording that failed yet.
+  bool adding = false;
+
+  /// It goes out because he asked again, whatever he dictated since.
+  bool again = false;
+
+  /// While the end of what he just dictated is on its way; done when it is in the field, or will not come.
+  Future<void>? finishing;
 
   /// Saved in the app's storage, so it outlives the app; false on the web, or when saving failed.
   bool onDisk = false;
@@ -406,8 +420,8 @@ class DictationJobs extends ChangeNotifier {
 
   List<PendingDictation> of(String identityId) => [for (final p in pending) if (p.identityId == identityId) p];
 
-  /// Keeps [pcm] before anything is sent.
-  Future<PendingDictation> add(String identityId, Uint8List pcm) async {
+  /// Keeps [pcm] before anything is sent. [heard]: its live text so far, for the field at once.
+  Future<PendingDictation> add(String identityId, Uint8List pcm, {String heard = ''}) async {
     final now = CompanyTime.now();
     final p = PendingDictation(
       id: '${now.millisecondsSinceEpoch}-${_seq++}',
@@ -416,14 +430,19 @@ class DictationJobs extends ChangeNotifier {
       seconds: pcm.length ~/ (kDictateRate * 2),
       texts: List.filled(splitPcm(pcm).length, null),
       pcm: pcm,
-    );
+      heard: heard,
+    )..adding = true;
     pending.add(p);
+    if (heard.isNotEmpty) notifyListeners();
+    final meta = p.toJson();
     try {
-      await files.write(p.id, p.toJson(), pcm: pcm);
+      await files.write(p.id, meta, pcm: pcm);
       p.onDisk = files is! MemoryDictationFiles;
     } catch (_) {
       // Not on disk, still in memory: a retry works until the app closes, and the strip says so.
     }
+    p.adding = false;
+    if (p.toJson() != meta) await _save(p);
     notifyListeners();
     return p;
   }
@@ -434,8 +453,11 @@ class DictationJobs extends ChangeNotifier {
   /// [again]: he tapped "try again", and [live] is a new connection that gets the kept recording first.
   Future<void> run(PendingDictation p, DictateClient client, {LiveDictation? live, bool again = false}) async {
     if (p.running) throw StateError('already running');
+    final over = Completer<void>();
+    if (live != null && !again) p.finishing = over.future;
     p
       ..running = true
+      ..again = again
       ..error = null
       ..noService = false
       ..startedAt = CompanyTime.now()
@@ -454,7 +476,7 @@ class DictationJobs extends ChangeNotifier {
         return;
       }
       // Another try that fell earlier than the one before it has nothing to add to the field.
-      if (live != null && live.text.length > p.placed.length) {
+      if (live != null && live.text.length > p.placed.length && live.text.length > p.heard.length) {
         p.heard = live.text;
         await _save(p);
       }
@@ -493,8 +515,10 @@ class DictationJobs extends ChangeNotifier {
     } finally {
       p
         ..running = false
+        ..finishing = null
         ..live = null;
       notifyListeners();
+      over.complete();
     }
   }
 
@@ -519,11 +543,12 @@ class DictationJobs extends ChangeNotifier {
 
   /// What this chat's recordings have for the field, oldest first, each once. A finished one is deleted; one that brought
   /// only a part of its text stays. [instead]: the part that is already in the field, which this text replaces.
+  /// What he said later waits for an earlier recording that is still being transcribed with nothing in the field yet.
   List<({String text, String instead})> take(String identityId) {
     final out = <({String text, String instead})>[];
     for (final p in of(identityId)) {
-      if (p.running) continue;
-      if (p.done) {
+      if (!p.again && p.placed.isEmpty && p.heard.isEmpty && (p.adding || (p.running && p.live?.failed != false))) break;
+      if (p.done && !p.running) {
         out.add((text: p.texts.whereType<String>().where((t) => t.isNotEmpty).join(' '), instead: p.placed));
         unawaited(_drop(p));
       } else if (p.heard.isNotEmpty) {
@@ -538,6 +563,7 @@ class DictationJobs extends ChangeNotifier {
   }
 
   Future<void> _save(PendingDictation p) async {
+    if (p.adding) return; // [add] saves it as it is by then
     try {
       await files.write(p.id, p.toJson());
     } catch (_) {}
@@ -553,6 +579,35 @@ class DictationJobs extends ChangeNotifier {
       await files.delete(p.id);
     } catch (_) {}
   }
+}
+
+/// What [whole] has after [part], an earlier version of its start that is no longer in the field as it was (sent, or
+/// edited). A few words may differ, and the last word of [part] may have been cut. null: it does not start the same.
+String? restOf(String whole, String part) {
+  List<String> split(String t) => t.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
+  String plain(String w) => w.toLowerCase().replaceAll(RegExp(r'[^\p{L}\p{N}]', unicode: true), '');
+  final all = split(whole), had = split(part);
+  final a = [for (final w in all) plain(w)], h = [for (final w in had) plain(w)];
+  if (h.isEmpty) return whole;
+  if (a.length < h.length && [for (var j = 0; j < a.length; j++) a[j] == h[j]].every((s) => s)) return '';
+  bool same(int i, int j) => i == h.length - 1 ? a[j].startsWith(h[i]) : a[j] == h[i];
+  // How many words change to make [part] the first j words of [whole]; the j with the fewest is where it ends.
+  var row = [for (var j = 0; j <= a.length; j++) j];
+  for (var i = 0; i < h.length; i++) {
+    final next = [i + 1];
+    for (var j = 0; j < a.length; j++) {
+      next.add([row[j] + (same(i, j) ? 0 : 1), row[j + 1] + 1, next[j] + 1].reduce((x, y) => x < y ? x : y));
+    }
+    row = next;
+  }
+  var end = 0;
+  for (var j = 1; j < row.length; j++) {
+    if (row[j] <= row[end]) end = j;
+  }
+  if (row[end] > h.length * 0.4) return null;
+  // The last word was heard otherwise: the new one is not in what he has.
+  if (a[end - 1] != h.last) end--;
+  return all.sublist(end).join(' ');
 }
 
 /// What the composer's mic uses. Tests swap it.
