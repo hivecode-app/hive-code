@@ -1,0 +1,236 @@
+# 0001: More than one agent engine
+
+- **Status:** proposed. Takes effect when the company contract changes (see [What changes in the contract](#what-changes-in-the-contract-and-in-public-text)); until then Claude Code stays the only default engine.
+- **Date:** 2026-12-25
+- **Scope:** `packages/adapter`, `packages/shift-host`, `packages/hooks`, `packages/hq`, the project charter
+- **Versions checked:** Claude Code 2.1.358, Codex CLI 0.180.0. The other CLIs were checked from their public docs only, not run.
+
+The owner asked for Hive Code to be model agnostic: Codex, Antigravity and the rest.
+
+## Decision
+
+1. **We support agent CLIs, not model APIs.** An engine is a complete coding agent (its own loop, tools and login) that runs as a child process of `shift-host`. We do not write an agent loop of our own.
+2. **Codex first, to full parity with a Claude worker.** It is closer than the code suggests: our existing hooks run under Codex and block, with no change to them.
+3. **Then one ACP adapter, with Antigravity as its first user**, and opencode after it. Not one adapter per CLI.
+4. **An engine without a working pre-tool deny hook does not get to be a worker.** Prompt text is not a guard.
+5. **Nothing changes engine silently.** The engine is chosen explicitly, and a full quota is reported, not worked around.
+6. **Not planned:** Gemini CLI, Aider, Cursor CLI. Reasons are under the matrix.
+
+## What an engine must give the company
+
+"Required" means that without it the engine is not admitted as a worker. "Degradable" means the company works without it, and the column says how.
+
+| # | Need | Used for | Level |
+|---|---|---|---|
+| 1 | Long-lived session, resume by id | A shift survives restarts and rests | Required |
+| 2 | Live event stream (text, tool start and end, turn end with success or failure) | Chat, "stuck" detection, delivery state | Required. Text deltas are degradable: the text appears in blocks |
+| 3 | Message queue with acknowledgement | No lost or doubled messages | Required, but `shift-host` can hold the queue itself |
+| 4 | Input in the middle of a turn | A correction reaches a worker in a long turn | Degradable: interrupt, then send. Without either, it waits for the turn to end |
+| 5 | Interrupt without killing the session | The stop button | Required |
+| 6 | MCP over stdio, configured per session, with our environment | `tell`, `ask`, `status`, `remember` | Required. The browser is optional per task |
+| 7 | A hook that can deny a tool call | The five forbidden classes, the checkout guard, the merge gate | Required |
+| 8 | Hook after a tool call | Recording merges | Degradable: read it from the event stream |
+| 9 | Our text in the system or developer prompt | Contract, directives, identity | Required. A rules file in the worktree is a poor substitute: it dirties the branch |
+| 10 | Session-start context | Handoff and unread messages | Degradable: put it in the prompt or the first message |
+| 11 | Prompt caching | Cost | Degradable. The engine's own business; we only need the numbers |
+| 12 | Compaction | Long shifts | Required to exist. Triggering it ourselves is degradable |
+| 13 | Quota and usage readout | Placement, the home screen | Degradable: errors on a full quota must still be recognisable |
+| 14 | Transcript on disk | Recovering a queue after a crash | Degradable: `shift-host` already logs every event |
+| 15 | Fork of a session | Asking a closed session a question | Degradable |
+| 16 | Unattended login on a server, on terms that allow it | Everything | Required |
+
+## Capability matrix
+
+✓ works · ◐ partly, or with work on our side · ✗ no · ? not documented. For Codex, ✓ was measured on 0.180.0 unless marked "docs".
+
+| Need | Claude Code | Codex (`app-server`) | Antigravity (`agy`) | opencode | Gemini CLI | Grok Build (`grok`) | Aider |
+|---|---|---|---|---|---|---|---|
+| Headless interface | `-p` stream-json | JSON-RPC on stdio | `-p` stream-json, or `agy acp` | HTTP server, or ACP | `-p` stream-json, or ACP | `-p` streaming-json, or ACP | `--message`, one shot |
+| Resume by id | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ? |
+| Event stream | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ |
+| Mid-turn input | ✓ | ✓ `turn/steer` | ✓ over ACP | ✓ over HTTP, ✗ over ACP | ? | ? | ✗ |
+| Interrupt | ✓ | ✓ `turn/interrupt` (docs) | ✓ over ACP | ✓ | ✓ over ACP | ? | ✗ |
+| MCP per session | ✓ | ✓ | ✓ over ACP, ✗ with `-p` | ✓ over ACP | ◐ | ◐ | ✗ |
+| Deny before a tool | ✓ | ✓ | ✓, also over ACP | ◐ config rules and plugins | ✓ with `-p`, ✗ over ACP ([#30005](https://github.com/google-gemini/gemini-cli/issues/30005)) | ✓, headless not documented | ✗ |
+| When the hook itself fails | allows | allows, or blocks with `onFailure: "block"` | allows | ? for plugins, blocks for config rules | allows | allows, or blocks with `failClosed` | |
+| Our prompt text | ✓ append | ✓ `developerInstructions` | ? | ✓ agent `system`, `instructions` | ◐ full replacement only | ✓ `--rules` | ? |
+| Compaction | ✓ | ✓ automatic and on request | ✓ `/compact` | ✓ | ✓ automatic | ◐ | ? |
+| Quota readout | ✓ | ✓ | ✓ `agy usage --json` | ✗ usage only | ? | ◐ | ✗ |
+| Fork | ✓ | ✓ | ✓ over ACP | ✓ | ? | ✓ | ✗ |
+| Login | Claude plan | ChatGPT plan, or API key | Google plan, or API key | API keys, ChatGPT plan, Copilot | Business Code Assist, or API key | xAI account, or API key | API keys |
+
+"Allows" in the hook-failure row for Claude Code describes our own setup: `packages/hooks/src/cli.ts` always exits 0, and only the merge gate turns its own errors into a refusal.
+
+**Why not the others**
+
+- **Gemini CLI:** free and Google AI Pro / Ultra access moved to Antigravity CLI on 2026-06-18 ([README](https://github.com/google-gemini/gemini-cli)). What is left is business accounts and API keys, and its hooks do not run over ACP.
+- **Cursor CLI:** its documentation URLs now redirect to Grok Build (`docs.grok.com`). We could not find current docs for a separate Cursor CLI. Grok Build speaks ACP, so the ACP adapter keeps the door open.
+- **Aider:** one-shot, and we found no native MCP or deny hook. A worker on it could not call `tell`.
+
+## Subscriptions and terms
+
+This is the biggest non-technical risk, and it differs per vendor. These are readings of public pages, not legal advice.
+
+| Engine | What the vendor says | What we do |
+|---|---|---|
+| Codex | ChatGPT login is supported in the CLI, but API keys are "the recommended default for automation" ([auth](https://learn.chatgpt.com/docs/auth)). We found nothing on third-party clients of `app-server` | Keep the ChatGPT login, as today. Never switch to API billing by itself |
+| Antigravity | The [terms](https://antigravity.google/terms) and [FAQ](https://antigravity.google/docs/faq) allow the unmodified CLI in headless mode and "as a tool or subagent from another harness", and forbid a "raw model proxy for an external agent loop". A forum reply that speaks for Google says `agy acp` as a backend of an "autonomous harness" is [not permitted on consumer logins](https://discuss.ai.google.dev/t/200200), and to use an API key | Unresolved. The owner decides before that step: an API key, or his plan with a risk of losing Antigravity access |
+| opencode | Offers ChatGPT and Copilot logins. A Claude plan is used by running Claude Code itself ([providers](https://opencode.ai/docs/providers/)) | API keys, for models that no other engine gives us |
+
+## Codex today
+
+Two modes exist. `codex/lean` moves the whole company to Codex for the owner's direct messages only. `open_team` with `engine: codex` runs one task on Codex, when the project's charter has `codex: { tasks: on-request }` and the week is under 20%.
+
+**On the install we checked, no Codex shift has ever run.** The 17 Codex tests pass, against a fake `codex`. So the list below comes from reading the code and from sessions we ran against the real 0.180.0 `app-server`.
+
+**Works:** start, resume after a restart, ordered turns, tool and text events, interrupt, the `company` MCP, the weekly quota on the home screen, refusing an API-key login, and stopping with a message to the opener when the quota runs out.
+
+**Missing or broken:**
+
+| # | Gap | Effect | Evidence |
+|---|---|---|---|
+| 1 | No hooks are configured | The five classes, the checkout guard and the merge gate are only a request in the prompt. A Codex worker can merge without a review | `codex-process.ts` `codexTaskInstructions` says so itself |
+| 2 | `priority` is ignored and `turn/steer` is not used | A message to a working worker waits until its whole turn ends | `sendUser` and `pump` |
+| 3 | Commands arrive as `/bin/bash -lc '…'` | `safeToInterrupt` recognises none of them, so the owner's urgent message never cuts even an `npm test` | Checked: `npm test` is safe, the wrapped form is not |
+| 4 | Usage has other key names (`inputTokens`, …) | No context size and no cache numbers in `hq` | `contextTokens` reads `iterations`; `cache-use.ts` says so |
+| 5 | The compaction item is not mapped | `hq` does not know a compaction happened | `onLine` has no `contextCompaction` |
+| 6 | Effort is dropped at launch | The configured effort never reaches Codex | `shifts.ts`, launch arguments |
+| 7 | Merges are not recorded | `noteMerge` reads the `PostToolUse` spool, which is empty | follows from 1 |
+| 8 | `~/.codex/AGENTS.md` loads into every worker | The owner's personal instructions mix with the contract. For Claude we exclude the equivalent file | `instructionSources` in the `thread/start` reply |
+| 9 | New instructions on resume wait for a compaction | A changed contract does not reach a resumed Codex shift | Measured: the old text answered until a compaction, then the new one |
+| 10 | Task workers only, on the main server only | No standing worker or manager, no second machine | `ingest.ts`, `scheduler.ts` |
+| 11 | The binary is whatever is on `PATH` | An update can break us with no canary | no Codex rows in `adapter/contract.yaml` |
+| 12 | The review command names a fixed Claude model | It ages with every model release | `codexTaskInstructions` |
+
+### What we measured: our hooks under Codex
+
+We ran `packages/hooks/src/cli.ts`, unchanged, as Codex hooks:
+
+- `shutdown --help` was **refused by the authority check**, and `gh pr merge` of a PR that does not exist was **refused by the merge gate**. The model received our refusal text.
+- The `SessionStart` hook delivered `prime.json`, and `PostToolUse` lines reached the spool.
+- Hook input has the same shape as Claude's (`tool_name: "Bash"`, the bare command in `tool_input.command`), so the lexer works as is.
+- With `onFailure: "block"`, a hook that crashed or timed out blocked the command. This is stricter than Claude Code.
+- Hooks still ran after `thread/resume` in a new process.
+- `turn/steer`, `thread/compact/start`, `thread/fork` and `model_auto_compact_token_limit` all worked.
+
+Four details that will cost time if forgotten:
+
+- **Trust.** Untrusted hooks are skipped with no error to the client. The `--dangerously-bypass-hook-trust` flag had no effect on `app-server`. What worked is `bypass_hook_trust: true` in the `config` of `thread/start` and `thread/resume`. We did not find it documented, so it needs a canary.
+- **Spelling.** It is `onFailure`. With `on_failure` the hook ran, but a crash let the command through, with no warning.
+- **`apply_patch`.** File edits arrive as `tool_name: "apply_patch"` with the patch as text. `guard.ts` does not know it, so a write into a protected checkout passes. Checked: the same path is refused for `Write` and allowed for `apply_patch`.
+- **`PostCompact`** carries no summary, so there is no compaction handoff from it.
+
+Codex documents that text typed into a running process (`write_stdin`) does not go through `PreToolUse` again, and calls tool hooks "a useful guardrail, not a complete enforcement boundary" ([hooks](https://learn.chatgpt.com/docs/hooks)). Our Claude guard has a similar limit: it reads the command, not what a script does.
+
+## Architecture
+
+### The interface
+
+Today's `Engine` in `engine.ts` is shaped like Claude (it takes and returns `ClaudeProcess`), and `hq` uses only its `usage`. The real seam is already `WorkerProcess`, which `shift-host` talks to. We build on that one:
+
+```ts
+interface EngineAdapter {
+  id: 'claude' | 'codex' | 'antigravity' | 'opencode';
+  caps: EngineCaps;
+  start(spec: ShiftSpec, handlers: ProcessHandlers): WorkerProcess;
+  probe(): Promise<{ version: string; login: 'ok' | 'missing' | 'wrong-kind' }>;
+  quota(account?: Account): Promise<UsageReply | null>;
+}
+
+interface EngineCaps {
+  midTurnInput: boolean;
+  denyHook: 'closed' | 'open';
+  quota: boolean;
+  compactOnRequest: boolean;
+  forkSession: boolean;
+  multiAccount: boolean;
+  remoteNode: boolean;
+}
+```
+
+A plain map from id to adapter is enough. No plugin loading.
+
+**Each adapter normalizes on its side of the seam:** the `EngineEvent` stream, bare shell commands, one usage shape, one compaction event. `hq` then asks about capabilities, not names. Around ten checks of `account === 'codex'` in `hq` go away, and `shifts` gets an `engine` column, because "account" currently carries both meanings.
+
+**Stays specific to Claude:** the stream-json protocol, `--settings` generation, several accounts through `CLAUDE_CONFIG_DIR`, the messaging socket, the session registry, and reading its transcript.
+
+### Choosing an engine
+
+The first that is set wins:
+
+1. The task: `open_team` with `engine` and `model`
+2. The worker: `engine` on the identity in `org.yaml`
+3. The project: `engine` in the charter
+4. The company: the default, `claude`
+
+- The charter also lists which engines are allowed in the project. The existing `codex: { tasks: on-request }` keeps working and means "allowed, not default".
+- A session cannot move between engines. A change ends the shift and starts a new one from the handoff; `shifts.ts` already does this.
+- An engine that is full, logged out or not installed: the task does not start, and whoever opened it is told. Moving to another engine by itself stays off unless the owner turns it on as a listed automation.
+
+### Rules on an engine without hooks
+
+| Engine has | Role |
+|---|---|
+| A deny hook that blocks when it fails (`closed`) | Full worker |
+| A deny hook that allows when it fails (`open`) | Full worker, because this is also Claude Code's level today |
+| No deny hook | Not a worker |
+
+- **One policy, several wrappers.** `checkAuthority`, `checkToolUse` and `checkMerge` stay the only implementation. An adapter only translates its engine's hook input and output.
+- **Prove it at start.** `shift-host` lets a shift on a new engine work only after it saw our `SessionStart` hook run. If it did not, the shift fails loudly. Codex skipping untrusted hooks quietly is exactly the case this catches.
+- **We looked at a `gh` wrapper on `PATH` for engines without hooks, and rejected it.** It covers merges only, an absolute path goes around it, and it leaves the five classes and the checkout guard open.
+- **Worth adding for every engine:** GitHub branch protection that requires the CI check. It holds whatever the engine does. It cannot replace the merge gate, which also reads our review comment.
+
+## Plan
+
+Each step is one PR and leaves the company working. Claude workers do not change behaviour in any of them.
+
+| Step | What goes in | What the owner gets | Done when |
+|---|---|---|---|
+| **0. Contract** (manager) | The text changes below | Permission to use what follows | Merged in the company repo |
+| **1. Guards on Codex** | Our hooks in the thread config with `onFailure: "block"`; `apply_patch` in `guard.ts`; the shift fails if the hooks did not run; the handoff through `SessionStart`; merges recorded | A Codex worker cannot merge without a review or run a forbidden command | A real Codex session is refused all three kinds |
+| **2. Messages to a working Codex worker** | `turn/steer` for `next`; bare command names, so `now` can interrupt safely | A message arrives in the middle of the work, not at its end | A message sent during a long command is answered in the same turn |
+| **3. Context, usage and effort** | Usage mapping, compaction event, automatic compaction limit, effort, ignoring the personal `AGENTS.md` | Long Codex tasks do not bloat, and the numbers on screen are real | Context and cache rows exist for a Codex shift |
+| **4. Canary and pinned version** | Codex rows in `adapter/contract.yaml`, checks in `canary.mjs`, a pinned binary, a login check | A Codex update does not break workers by surprise | The canary fails when hook trust stops working |
+| **5. General interface** | `EngineAdapter`, capabilities, the `engine` column; no change in behaviour | Nothing visible. It makes every later engine cheap | No engine names left in `hq` outside the registry |
+| **6. Choosing an engine** | Task, worker, project and company levels; standing workers on Codex; engine shown in the app; quota per engine. Replaces `codex/lean` | Chooses who runs on what, from the app | The manager itself can run a day on Codex |
+| **7. Review across engines** | The reviewer can run on another engine than the author | A second opinion from a different model | A Claude PR reviewed on Codex, and the reverse |
+| **8. ACP adapter, with Antigravity** | A short trial first (hooks, prompt text and MCP over ACP), then `acp-process.ts` | Antigravity workers | Passes the same checks as step 1. Needs the login decision |
+| **9. opencode** | Settings on top of step 8, or its HTTP server if mid-turn input matters | Any other model, through an API key | Same checks |
+
+**Order.** Step 1 comes before any wider use of Codex, because today the guards there are only text. Steps 2 to 4 make it good enough for real tasks. Step 5 waits for them on purpose: an interface drawn from two complete engines is better than one guessed from one and a half.
+
+**Trial between 4 and 5:** turn Codex on in one project and give it a few real tasks. The code has never carried one here, so expect findings the tests do not show.
+
+### Known risks
+
+- `bypass_hook_trust` in the thread config may change or disappear. Step 1 refuses to run without hooks, and step 4 adds the canary.
+- `codex app-server` is marked experimental in its own `--help`.
+- Step 6 touches scheduling and accounts, the most delicate part of `hq`. It may split into two PRs.
+- For Antigravity, how to add our prompt text is not documented in the pages we read. If the trial finds no clean way, step 8 stops there and opencode goes first.
+
+## What changes in the contract and in public text
+
+The manager leads the contract change. This only marks the places.
+
+| Where | Today | Needs to say |
+|---|---|---|
+| `company.md`, principle 2 | "The engine is the real Claude Code, on the owner's subscription. It is not replaced." | The engines are real agent CLIs on the owner's logins, Claude Code is the default, and we do not write our own |
+| `company.md`, "What we do not do" | "No other AI providers are added." | Remove, or: only the engines listed in the decision |
+| `company.md`, "Who we are" | "whose workers are Claude Code agents" | "coding agents" |
+| `company.md`, default charter, "Model" | "the strongest for everyone" | The strongest of the chosen engine |
+| `directives.md` | No directive on engines | The owner's request, with the quote |
+| `directives.md`, Authority | "Workers run in `bypassPermissions`" and the hook's name | The same list on every engine; the hook is one way to enforce it. The text is compared to the engine's copy, so both change together |
+| Project charters | `codex: { tasks }` | `engine` and the allowed engines (step 6) |
+| `starter/` in this repo | The same sentences | The same changes, in a PR here |
+| `README.md`, `docs/faq.md`, `docs/install.md`, `docs/architecture.md`, `SECURITY.md` | "A team of Claude Code agents", "Your subscription" | Update in step 6, when it is true for users, not before |
+
+## Alternatives considered
+
+- **Calling model APIs directly**, with our own agent loop. Rejected: we would rebuild tools, compaction, caching and permissions, and lose the subscriptions.
+- **Everything through opencode.** One integration for many models, but Claude and Codex would lose features their own CLIs give us today, quota readout among them.
+- **ACP for everything, Codex and Claude included.** Tempting as a single protocol, but we already hold richer native connections to both.
+- **A general interface first, engines after.** Rejected for the order, see step 5.
+
+## Sources
+
+Codex: [hooks](https://learn.chatgpt.com/docs/hooks), [app-server](https://learn.chatgpt.com/docs/app-server), [auth](https://learn.chatgpt.com/docs/auth), and the schema from `codex app-server generate-ts`. Antigravity: [CLI reference](https://antigravity.google/docs/cli/reference.md), [headless](https://antigravity.google/docs/cli/headless.md), [ACP](https://antigravity.google/docs/cli/acp/), [hooks](https://antigravity.google/docs/cli/hooks.md), [MCP](https://antigravity.google/docs/mcp/), [usage](https://antigravity.google/docs/cli/commands/usage/), [terms](https://antigravity.google/terms). Gemini CLI: [headless](https://geminicli.com/docs/cli/headless/), [ACP](https://geminicli.com/docs/cli/acp-mode/), [hooks](https://geminicli.com/docs/hooks/reference/), [system prompt](https://geminicli.com/docs/cli/system-prompt/). opencode: [server](https://opencode.ai/docs/server/), [ACP](https://opencode.ai/docs/acp/), [permissions](https://opencode.ai/docs/permissions/), [plugins](https://opencode.ai/docs/plugins/), [config](https://opencode.ai/docs/config/). Grok Build: [headless and ACP](https://docs.grok.com/build/cli/headless-scripting.md), [hooks](https://docs.grok.com/build/features/hooks), [CLI reference](https://docs.grok.com/build/cli/reference). Aider: [scripting](https://aider.chat/docs/scripting.html).
