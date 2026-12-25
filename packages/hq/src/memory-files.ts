@@ -222,17 +222,17 @@ export class MemoryFiles {
         const files = [...new Set(ops.map((o) => o.file))];
         const who = [...new Set(ops.map((o) => this.hq.mailbox.label(o.identity)))];
         const lines = ops.map((o) => `- ${o.file} · ${o.mode} · ${o.identity} · ${o.id}`);
-        await w('commit', '--quiet', '-m', `זיכרון: ${ops.length} עדכונים מ-remember (${who.join(', ')})\n\n${lines.join('\n')}`);
+        await w('commit', '--quiet', '-m', `memory: ${ops.length} updates from remember (${who.join(', ')})\n\n${lines.join('\n')}`);
         // No open PR: whatever is on the branch is stale (merged or abandoned), so it starts again from main.
         await w('push', '--quiet', ...(open ? [] : ['--force']), 'origin', `HEAD:refs/heads/${BRANCH}`);
         // Merged between the look and the push: the commit sits on a branch with no PR, so it gets a new one.
         if (open && !(await this.openPr())) open = null;
         if (!open) {
           const body = [
-            'עדכונים לקבצי זיכרון שנשמרו ב-`remember` עם `file`. hq מצרף כאן כל עדכון שמגיע, עד שה-PR ממוזג.',
-            '', ...lines, '', `קבצים: ${files.map((f) => `\`${f}\``).join(', ')}`,
+            'Memory file updates saved with `remember` and `file`. hq adds every update that arrives here until the PR is merged.',
+            '', ...lines, '', `Files: ${files.map((f) => `\`${f}\``).join(', ')}`,
           ].join('\n');
-          url = (await this.run('gh', ['pr', 'create', '--base', 'main', '--head', BRANCH, '--title', 'זיכרון: עדכונים מ-remember', '--body', body], wt)).trim();
+          url = (await this.run('gh', ['pr', 'create', '--base', 'main', '--head', BRANCH, '--title', 'memory: updates from remember', '--body', body], wt)).trim();
         }
         if (url) this.hq.store.setMeta(PR_META, url);
       }

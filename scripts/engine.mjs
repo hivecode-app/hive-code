@@ -6,7 +6,7 @@
 //   node scripts/engine.mjs pinned-claude                  the Claude Code version this engine is pinned to
 //   node scripts/engine.mjs org-plan <companyHome>         ok | migrate <from> <to> | newer <from> <to> | missing ...
 //   node scripts/engine.mjs org-migrate <companyHome>      rewrites <companyHome>/company/org.yaml to this engine's format;
-//                                                           prints the PR body (Hebrew)
+//                                                           prints the PR body
 //   node scripts/engine.mjs db-backup <hq.db> <out>        online copy (SQLite backup API, safe while hq runs)
 //   node scripts/engine.mjs db-migrate-dry <copy>          runs this engine's hq.db migrations on <copy>: "<before> <after>"
 import { readFileSync, writeFileSync, chmodSync, existsSync } from 'node:fs';
@@ -33,14 +33,14 @@ export function pinnedClaude(engineRoot = engine) {
   return v;
 }
 
-/** The PR body for an org.yaml migration (Hebrew, the company's own repo). */
+/** The PR body for an org.yaml migration, in the company's own repo. */
 export function migrationBody(plan) {
   return [
-    `עדכון המנוע דורש את הפורמט של \`org.yaml\` בגרסה ${plan.to} (עכשיו ${plan.from}).`,
+    `The engine update needs \`org.yaml\` in format ${plan.to} (now ${plan.from}).`,
     '',
     ...plan.steps.map((s) => `- **${s.to}:** ${s.title}`),
     '',
-    'נפתח על ידי `company update`. העדכון ממתין: אחרי המיזוג מריצים שוב `company update`.',
+    'Opened by `company update`. The update is on hold: after the merge, run `company update` again.',
   ].join('\n');
 }
 

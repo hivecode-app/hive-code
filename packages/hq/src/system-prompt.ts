@@ -25,9 +25,10 @@ const pronouns = (p: { gender: 'male' | 'female' }) => (p.gender === 'female'
 export function languageRules(n: CompanyNames): string {
   const name = LANGUAGE_NAME[n.language];
   const line = `**Write every message to the owner in ${name}.** ${n.owner.name} reads ${name}: every message to ${pronouns(n.owner).him}, `
-    + `and every text a person reads (messages to teammates, task and ticket titles, tool \`description\`s, PR bodies), is in ${name}. `
+    + `and every text a person reads in the company (messages to teammates, task titles, tool \`description\`s, documents for someone who is not a developer), is in ${name}. `
     + 'Code, commands, identifiers and technical terms stay as they are, in `backticks`. '
-    + `Text in another language is sent back to you for a rewrite (dir-0002). These instructions are in English; that does not change the language you write in.`;
+    + `Text in another language is sent back to you for a rewrite (dir-0002). These instructions are in English; that does not change the language you write in. `
+    + '**Everything written to a repo or to GitHub is in English**: code, comments, commits, branches, PR titles and bodies, issues, review comments and developer docs. A document for someone who is not a developer stays in the owner\'s language, even in a repo.';
   if (n.language !== 'he') return line;
   const he = read(fileURLToPath(new URL('./writing-he.md', import.meta.url)));
   return he ? `${line}\n\n${he}` : line;
@@ -107,7 +108,7 @@ export function taskSteps(project: string | null, companyDir: string, o: { stand
     + `Only what truly waits on ${P.him} and blocks: a suggestion, an "if you feel like it" check or something no longer relevant does not go in \`awaiting\`; it goes in the \`tell\`.`;
   const steps = [
     'Work in the worktree from the task message ("Where you work"): hq opened it for you from the charter\'s checkout, on its own branch, and it is your cwd. Do not open another worktree, do not remove it (hq preserves and removes it on close), and do not touch the main checkout. Only if the message has no worktree: `git fetch origin <default_branch>` then `git worktree add -b <branch> .worktrees/<task> origin/<default_branch>` from inside the repo, not from the local `main`, which may lag.',
-    `A PR with \`gh\`. The PR body in ${lang}.`,
+    'A PR with `gh`. The PR title and body in English.',
     ...review,
     o.standing
       ? `Report in a sentence or two with \`tell\` ${to} (with the PR link), write a \`handoff\` (what was done, what is left, what you learned), then \`status\` with \`state: "done"\` and \`summary\`: ${done} That closes the task and the shift. Your next task starts in a clean session, from your dossier, the memory and the handoff.`

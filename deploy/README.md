@@ -1,68 +1,68 @@
-# פריסה
+# Deploy
 
-**יש דרך אחת לפרוס, והיא `scripts/deploy.sh`.** לא עורכים שום דבר ביד בשרת: לא את `/etc/caddy`, לא יחידות systemd, ולא את `/var/www/hq-app`. כל שינוי נכנס ב-PR, ואחרי המיזוג מריצים:
+**There is one way to deploy, and it is `scripts/deploy.sh`.** Nothing is edited by hand on the server: not `/etc/caddy`, not systemd units, and not `/var/www/hq-app`. Every change goes in through a PR, and after the merge you run:
 
 ```bash
 cd ~/projects/agent-company
-scripts/deploy.sh all          # או hq | app | caddy
-scripts/deploy.sh hq --sha <sha>   # רק עד commit מסוים ב-main (או DEPLOY_SHA=<sha>)
+scripts/deploy.sh all          # or hq | app | caddy
+scripts/deploy.sh hq --sha <sha>   # only up to a given commit on main (or DEPLOY_SHA=<sha>)
 ```
 
-ספר ההפעלה: [docs/RUNBOOK.md](../docs/RUNBOOK.md).
+The runbook: [docs/RUNBOOK.md](../docs/RUNBOOK.md).
 
-## מה הסקריפט עושה
+## What the script does
 
-1. **בדיקה מקדימה.** רץ רק מ-`~/projects/agent-company` (משם hq רץ), על `main` נקי. אם `origin/main` מקדים, הוא עושה fast-forward. עם `--sha` הוא עושה fast-forward רק עד ה-commit הזה, שחייב להיות ב-`origin/main` ואחרי מה שכבר בפרודקשן, ומדפיס את הטווח שנכנס (`git log prev..sha`) כדי לבדוק אותו מול ה-GO-ים. אם הענף התפצל או שיש שינויים מקומיים, הוא נעצר. הפריסה הראשונה חייבת להיות `all`, כי היא זו שממירה את ה-Caddyfile הראשי. ‏`npm ci` רץ רק כש-`package-lock.json` השתנה, כדי לא להחליף את `node_modules` מתחת ל-hq שרץ.
-2. **בדיקות.** `npm ci`, ‏contract, ‏`test:deploy`, ‏typecheck ו-`npm test`. ל-`app` ול-`all` גם `flutter analyze` ו-`flutter test`.
-3. **פריסה** של היעד:
-   - **`hq`:** כותב את `~/.config/agent-company/hq.env` (הרשאות 600) מתוך `.env` של dictate-server. מקשר ל-`~/.config/systemd/user` את `agent-company-hq`, ‏`agent-company-drift` ו-`agent-company-disk-clean` (service ו-timer), ומסיר את `actions-runner-company` הישן אם הוא עוד שם (company-ci עבר ל-ci-host, `deploy/ci-host/`), ואחרי `daemon-reload` מריץ את השלבים המקומיים של החברה, אם יש (למטה. הם עושים `daemon-reload` משלהם אם הם מוסיפים יחידות). אחרי זה restart ל-hq. בסוף בודק ש-`/health` חזר, ושכל יחידות `company-shift@` שרצו לפני ה-restart עדיין רצות.
-   - **`app`:** בונה web בשורש ו-APK ‏(arm64, בלי כתובת שרת: האפליקציה לומדת אותה מקישור הצימוד או ממסך הכניסה). ה-`applicationId` ו-`google-services.json` של הבעלים מ-`<COMPANY_HOME>/company/local/android/` כשהתיקייה קיימת (אחרת `app.hivecode` בלי FCM). בודק את הגודל, את חתימת השחרור (מול ה-`android:apk-key-hash` ב-`auth.origins` של hq.config.json של החברה) ושה-applicationId הוא של ה-APK שבאוויר, ואז כותב release ב-`/var/www/hq-app/releases/<sha>/` (web ו-`agent-company.apk`; את `assetlinks.json` מגיש hq). ההחלפה היא symlink אטומי `current`. נשמרים ה-release הנוכחי, הקודם ושלושת האחרונים.
-   - **`caddy`:** מתקין את `deploy/caddy/agent-company.caddy` ל-`/etc/caddy/sites/agent-company.caddy`. ב-Caddyfile הראשי הוא מוודא שיש שורת `import sites/*.caddy` אחת ואין אף בלוק של החברה (`scripts/caddy-main.mjs`). בלוקים של אתרים אחרים (desk, ‏dictate, ‏calltr, ‏k8s) נשארים כמו שהם. ההגדרה נבדקת ב-`caddy validate` לפני ההתקנה, ואחרי זה `reload`.
-4. **אימות מקצה לקצה** (`scripts/verify-prod.mjs`), מבחוץ כמו טלפון:
-   - `/health` עונה.
-   - בלי טוקן נחסמים `/api/board`, ‏WS והכתבה.
-   - קוד צימוד הופך ל-token של מכשיר. איתו `/api/board` עונה 200, ה-WS נפתח, וההכתבה עוברת דרך hq. בסוף מכשיר הבדיקה מבוטל, וה-token שלו נחסם.
-   - האפליקציה נטענת בשורש, ‏assetlinks מוגש, וה-APK להורדה, בגודל סביר וחתום במפתח ש-hq מכיר.
-   - `tab.hq` מגיע למסירת הטאב של hq (‏`127.0.0.1:7422`), ורק ל-`/h/` ול-`/ws/`.
-5. **חזרה אחורה.** כל כישלון מחזיר את מה שהריצה הזאת שינתה: את Caddy מהעותק ב-`~/.local/state/agent-company/deploy/caddy-prev/`, את האפליקציה ל-release הקודם, ואת ה-checkout ל-commit הקודם, עם restart ל-hq. קוד היציאה לא אפס.
-6. **סיכום בעברית** בסוף הפלט, ונשמר גם ב-`~/.local/state/agent-company/deploy/last-summary.txt`.
+1. **Preflight.** Runs only from `~/projects/agent-company` (hq runs from there), on a clean `main`. If `origin/main` is ahead, it fast-forwards. With `--sha` it fast-forwards only up to that commit, which must be on `origin/main` and after what is already in production, and prints the range that goes in (`git log prev..sha`) so it can be checked against the GOs. If the branch diverged or there are local changes, it stops. The first deploy must be `all`, because that is the one that converts the main Caddyfile. `npm ci` runs only when `package-lock.json` changed, so as not to replace `node_modules` under a running hq.
+2. **Checks.** `npm ci`, contract, `test:deploy`, typecheck and `npm test`. For `app` and `all` also `flutter analyze` and `flutter test`.
+3. **Deploy** of the target:
+   - **`hq`:** writes `~/.config/agent-company/hq.env` (mode 600) from the `.env` of dictate-server. Links `agent-company-hq`, `agent-company-drift` and `agent-company-disk-clean` (service and timer) into `~/.config/systemd/user`, and removes the old `actions-runner-company` if it is still there (company-ci moved to ci-host, `deploy/ci-host/`). After `daemon-reload` it runs the company's local steps, if any (below; they run their own `daemon-reload` if they add units). Then it restarts hq. At the end it checks that `/health` is back, and that every `company-shift@` unit that ran before the restart is still running.
+   - **`app`:** builds web at the root and an APK (arm64, with no server address: the app learns it from the pairing link or the sign-in screen). The owner's `applicationId` and `google-services.json` come from `<COMPANY_HOME>/company/local/android/` when that folder exists (otherwise `app.hivecode` without FCM). It checks the size, the release signature (against the `android:apk-key-hash` in `auth.origins` of the company's hq.config.json) and that the applicationId is the one of the APK already live, then writes a release to `/var/www/hq-app/releases/<sha>/` (web and `agent-company.apk`; hq serves `assetlinks.json`). The switch is an atomic `current` symlink. The current release, the previous one and the last three are kept.
+   - **`caddy`:** installs `deploy/caddy/agent-company.caddy` to `/etc/caddy/sites/agent-company.caddy`. In the main Caddyfile it makes sure there is exactly one `import sites/*.caddy` line and no company block (`scripts/caddy-main.mjs`). Blocks of other sites (desk, dictate, calltr, k8s) stay as they are. The config is checked with `caddy validate` before install, then `reload`.
+4. **End-to-end verification** (`scripts/verify-prod.mjs`), from outside, like a phone:
+   - `/health` answers.
+   - Without a token, `/api/board`, the WS and dictation are blocked.
+   - A pairing code becomes a device token. With it `/api/board` answers 200, the WS opens, and dictation goes through hq. At the end the test device is revoked, and its token is blocked.
+   - The app loads at the root, assetlinks is served, and the APK downloads, at a reasonable size and signed with a key hq knows.
+   - `tab.hq` reaches hq's tab handoff (`127.0.0.1:7422`), and only `/h/` and `/ws/`.
+5. **Rollback.** Any failure reverts what this run changed: Caddy from the copy in `~/.local/state/agent-company/deploy/caddy-prev/`, the app to the previous release, and the checkout to the previous commit, with an hq restart. The exit code is non-zero.
+6. **A summary in Hebrew** at the end of the output, also saved to `~/.local/state/agent-company/deploy/last-summary.txt`.
 
-## hq: מה צריך לדעת
+## hq: what to know
 
-- **מצב:** `~/.local/state/agent-company/` (`hq.db` WAL, `api-token`, `vapid.json`, `hq.sock`, `backups/`, `shifts/`). כולם במצב 600.
-- **`hq.sock`:** ה-ingest של mcp-company וה-hooks (`/v1/ops`, `/v1/recall`, לפי `packages/shared/src/company-api.ts`). בלי טוקן, ההרשאה היא הרשאת הקובץ.
-- **משמרות:** כל משמרת היא מופע של `packages/shift-host/systemd/company-shift@.service`. hq מקשר את ה-template ל-`~/.config/systemd/user` בהפעלה הראשונה, כותב `shifts/<shift>/host-args.json` (עם `shift` ו-`shift-no` מה-store), ומריץ `enable --now`. משמרת שהופעלה ב-enable חוזרת אחרי אתחול. כשמשמרת נגמרת, hq מריץ עליה `disable --now`.
-- **טוקן ל-API:** `node packages/hq/src/main.ts token`.
-- **גיבוי ידני:** `node packages/hq/src/main.ts backup`. בנוסף hq מגבה כל שעה לבד, ושומר 48 אחרונים.
-- **הגדרות:** `~/.local/state/agent-company/hq.config.json` דורס ברירות מחדל (פורט, טיימרים, RSS לנוסחת הקיבולת, פקודת ה-launch של shift-host). למשל `{"healthListen": "0.0.0.0:7421"}` פותח listener נוסף שמגיש רק `/health`.
-- **הערכים של החברה** (דומיינים, שם המשתמש ב-passkey, חשבונות Claude, טלגרם, dictate, תיקיית העבודה, ייבוא זיכרון) לא בקוד. ברירות המחדל בקוד גנריות, והערכים של hq-host נמצאים ב-`company/hq.config.json`. `scripts/deploy.sh hq` מתקין אותו ל-`~/.local/state/agent-company/hq.config.json` (600) לפני ה-restart, `verify-prod` בודק שהוא זהה, ו-`drift-check` מתריע על סטייה. מי המנהל, ראש הניטור, אזור הזמן והמכונות: `manager`, `monitoring_lead`, `timezone` ו-`machines` ב-`company/org.yaml`. שינוי ערך: PR ל-`company/hq.config.json`, ואז פריסה. לא עורכים את הקובץ בשרת.
-- **מסירת טאב (B.9):** hq מאזין גם על `127.0.0.1:7422` (`tab.listen` ב-`hq.config.json`, `null` מכבה) ומגיש שם רק את דף הטלפון (`/h/<token>`, `/ws/<token>`). הבלוק `tab.hq` ב-`deploy/caddy/agent-company.caddy` מחבר אליו את `tab.hq.example.com`. ה-CDP של ה-Chrome המשותף: `tab.cdpUrl` (ברירת מחדל `http://127.0.0.1:9222`). `browser_ask_user` של browser-memory יוצר מסירה דרך `hq.sock`.
+- **State:** `~/.local/state/agent-company/` (`hq.db` WAL, `api-token`, `vapid.json`, `hq.sock`, `backups/`, `shifts/`). All mode 600.
+- **`hq.sock`:** the ingest of mcp-company and the hooks (`/v1/ops`, `/v1/recall`, per `packages/shared/src/company-api.ts`). No token: the permission is the file's permission.
+- **Shifts:** every shift is an instance of `packages/shift-host/systemd/company-shift@.service`. hq links the template into `~/.config/systemd/user` on first start, writes `shifts/<shift>/host-args.json` (with `shift` and `shift-no` from the store), and runs `enable --now`. A shift started with enable comes back after a reboot. When a shift ends, hq runs `disable --now` on it.
+- **API token:** `node packages/hq/src/main.ts token`.
+- **Manual backup:** `node packages/hq/src/main.ts backup`. hq also backs up every hour on its own, and keeps the last 48.
+- **Settings:** `~/.local/state/agent-company/hq.config.json` overrides the defaults (port, timers, RSS for the capacity formula, the shift-host launch command). For example `{"healthListen": "0.0.0.0:7421"}` opens another listener that serves only `/health`.
+- **The company's values** (domains, the passkey user name, Claude accounts, Telegram, dictate, the work folder, memory import) are not in the code. The defaults in the code are generic, and hq-host's values are in `company/hq.config.json`. `scripts/deploy.sh hq` installs it to `~/.local/state/agent-company/hq.config.json` (600) before the restart, `verify-prod` checks that it is identical, and `drift-check` alerts on a difference. Who the manager is, the monitoring lead, the time zone and the machines: `manager`, `monitoring_lead`, `timezone` and `machines` in `company/org.yaml`. Changing a value: a PR to `company/hq.config.json`, then a deploy. The file is not edited on the server.
+- **Tab handoff (B.9):** hq also listens on `127.0.0.1:7422` (`tab.listen` in `hq.config.json`, `null` turns it off) and serves only the phone page there (`/h/<token>`, `/ws/<token>`). The `tab.hq` block in `deploy/caddy/agent-company.caddy` connects `tab.hq.example.com` to it. The CDP of the shared Chrome: `tab.cdpUrl` (default `http://127.0.0.1:9222`). browser-memory's `browser_ask_user` creates a handoff through `hq.sock`.
 
-## סודות
+## Secrets
 
-- אין סודות ב-git וגם לא ב-Caddy. ‏hq בודק כל token בעצמו.
-- **`~/.config/agent-company/hq.env`** (הרשאות 600): היום רק `DICTATE_TOKEN`, הטוקן ש-hq שולח ל-dictate-server. הסקריפט כותב אותו מ-`~/projects/dictate-server/server/.env`, ולכן מקור האמת הוא dictate-server.
-- **הטוקן של hq** (`~/.local/state/agent-company/api-token`) ומפתח החתימה של האנדרואיד (`~/.local/state/agent-company/android/`) נשארים בשרת.
+- No secrets in git, and none in Caddy. hq checks every token itself.
+- **`~/.config/agent-company/hq.env`** (mode 600): today only `DICTATE_TOKEN`, the token hq sends to dictate-server. The script writes it from `~/projects/dictate-server/server/.env`, so the source of truth is dictate-server.
+- **hq's token** (`~/.local/state/agent-company/api-token`) and the Android signing key (`~/.local/state/agent-company/android/`) stay on the server.
 
-## בדיקת סטייה (נגה)
+## Drift check (Noga)
 
-`scripts/drift-check.sh` בודק בלי לשנות כלום שהפרודקשן הוא בדיוק מה ש-`deploy.sh` היה בונה מ-`origin/main`:
+`scripts/drift-check.sh` checks, without changing anything, that production is exactly what `deploy.sh` would build from `origin/main`:
 
-- ה-checkout נקי ועל `origin/main`.
-- hq והאפליקציה רצים על הקוד של main.
-- קובצי Caddy תואמים.
-- היחידות מקושרות.
-- ל-hq.env יש הרשאות 600.
-- אין גיבויי Caddyfile ידניים של החברה, ואין שאריות ב-`/var/www/hq-app`.
-- הנתיב הסודי הישן לא חזר ל-Caddy, ו-`app-path` לא נשאר.
+- The checkout is clean and on `origin/main`.
+- hq and the app run main's code.
+- The Caddy files match.
+- The units are linked.
+- hq.env has mode 600.
+- There are no manual Caddyfile backups of the company, and no leftovers in `/var/www/hq-app`.
+- The old secret path has not come back to Caddy, and `app-path` is gone.
 
-`agent-company-drift.timer` מריץ אותו כל לילה ב-03:40 (בשעון של השרת), עם `--report`. כל סטייה נכנסת לתיבה של רן מנגה. האוטומציה היא `noga/drift-check` ב-`company/org.yaml`, ואפשר לכבות אותה בלוח. התיקון לסטייה הוא תמיד פריסה מה-repo.
+`agent-company-drift.timer` runs it every night at 03:40 (server time), with `--report`. Every drift goes into the owner's inbox from Noga. The automation is `noga/drift-check` in `company/org.yaml`, and it can be turned off from the board. The fix for drift is always a deploy from the repo.
 
-## שלבים מקומיים של החברה
+## The company's local steps
 
-מה ששייך למכונה של חברה מסוימת ולא למנוע נמצא בחברה עצמה, ב-`<COMPANY_HOME>/company/local/`:
+What belongs to one company's machine and not to the engine lives in the company itself, in `<COMPANY_HOME>/company/local/`:
 
-- **`deploy-hq.sh`:** אם הוא קיים, `scripts/deploy.sh hq` מריץ אותו אחרי היחידות של המנוע ולפני ה-restart של hq. כישלון בו מכשיל את הפריסה ומחזיר אותה אחורה. השורה האחרונה שלו נכנסת לסיכום.
-- **`drift-check.sh`:** אם הוא קיים, `scripts/drift-check.sh` מריץ אותו. כל שורה שהוא מדפיס היא סטייה.
+- **`deploy-hq.sh`:** if it exists, `scripts/deploy.sh hq` runs it after the engine's units and before hq's restart. A failure in it fails the deploy and rolls it back. Its last line goes into the summary.
+- **`drift-check.sh`:** if it exists, `scripts/drift-check.sh` runs it. Every line it prints is a drift.
 
-למשל: כלי אישי שרץ על אותה מכונה עם timer משלו, או בדיקה ממכונה אחרת. מה שבתיקייה הזאת עובר עם החברה (גם אחרי הפיצול), לא עם המנוע.
+For example: a personal tool that runs on the same machine with its own timer, or a check from another machine. What is in this folder moves with the company (also after the split), not with the engine.

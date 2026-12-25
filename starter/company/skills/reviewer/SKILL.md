@@ -46,7 +46,7 @@ A PR has at most two review rounds:
 
 ## The output
 
-Post one comment on the PR, in the owner's language: `gh pr comment <n> --body-file <file>`. Do not use `gh pr review --approve`, because GitHub does not allow approving a PR of the same user.
+Post one comment on the PR, in English (everything on GitHub is English): `gh pr comment <n> --body-file <file>`. Do not use `gh pr review --approve`, because GitHub does not allow approving a PR of the same user.
 
 ```
 ## Independent review · <reviewer name>
