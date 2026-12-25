@@ -6,6 +6,7 @@
 //     device token over the public URL; with it /api/board is 200 and the WebSocket opens; then the
 //     test device is revoked and its token is refused. The device is revoked even when a step fails.
 //   - dictation: only through hq and only with a device token; the old open /dictate route is gone.
+//   - live dictation: its WebSocket opens with a device token, and is closed at once with no audio sent.
 //   - the app: the root loads, assetlinks.json and hq's pairing page are there, the APK is downloadable, big enough, and
 //     signed with the release key that hq trusts (packages/hq/src/config.ts); hq's /api/app/latest
 //     offers that same APK for the in-app update.
@@ -15,7 +16,8 @@
 //     (scripts/company-home-check.mjs).
 // Every install has COMPANY_HOME, hq's health and auth, pairing, the WebSocket, /pair and assetlinks.json. The rest runs
 // only where this install's settings say it is there (scripts/verify-plan.mjs): hq.config.json in git, dictation
-// (dictate.url), the web app, the APK and its in-app update (appReleaseDir), tab.hq (tab.baseUrl).
+// (dictate.url), live dictation (dictate.live.account, its switch on, a login that is not over), the web app,
+// the APK and its in-app update (appReleaseDir), tab.hq (tab.baseUrl).
 // What does not apply prints as a skip with its reason, not a failure.
 // --install is still accepted (older installers pass it) and changes nothing: the settings decide.
 // Prints one Hebrew line per check; exit 1 when any check fails.
@@ -68,9 +70,9 @@ async function req(url, init = {}) {
 const bearer = (t) => ({ authorization: `Bearer ${t}` });
 
 /** Opens the WebSocket; resolves to 'open' or the reason it did not. */
-function ws(url) {
+function ws(url, protocols = []) {
   return new Promise((resolve) => {
-    const s = new WebSocket(url, { handshakeTimeout: 15_000 });
+    const s = new WebSocket(url, protocols, { handshakeTimeout: 15_000 });
     const done = (v) => { try { s.terminate(); } catch {} resolve(v); };
     s.on('open', () => done('open'));
     s.on('unexpected-response', (_q, r) => done(`HTTP ${r.statusCode}`));
@@ -96,8 +98,21 @@ const dictate = (url, token) => {
 
 // ── COMPANY_HOME: hq and the workers read the company from it, not from the engine repo ──
 const companyHome = resolveCompanyHome({ stateRoot: state, fallback: repo });
+/** The switch of live dictation in hq, and when the login it uses ends. What cannot be read stays unknown, and is checked. */
+async function liveState() {
+  if (!cfg.dictate?.live?.account) return {};
+  const t = await req(`${LOCAL}/api/toggles`, { headers: bearer(admin) });
+  const toggles = t.status === 200 ? (await t.json().catch(() => ({}))).toggles : null;
+  const account = cfg.accounts.find((a) => a.name === cfg.dictate.live.account);
+  let expiresAt = null;
+  if (account) try {
+    const dir = account.managed ? join(state, 'accounts', account.name) : cfg.claudeHome;
+    expiresAt = JSON.parse(readFileSync(join(dir, '.credentials.json'), 'utf8')).claudeAiOauth?.expiresAt ?? null;
+  } catch { /* no login to read: hq refuses, and the check says so */ }
+  return { on: toggles?.find((x) => x.key === 'dictation-live')?.enabled, expiresAt };
+}
 const plan = verifyPlan({ fromFile: liveCfgText ? liveCfg : null, cfg, companyHome, engine: repo,
-  env: process.env, apksigner, exists: existsSync });
+  env: process.env, apksigner, exists: existsSync, live: await liveState() });
 {
   let hqEnv = {};
   try {
@@ -155,6 +170,13 @@ await when('dictation', 'הכתבה', async () => {
       const d = plan.dictation.run ? await dictate(`${APP}/hq/api/dictate/transcribe`, device.token) : null;
       const body = d?.status === 200 ? await d.json().catch(() => ({})) : {};
       if (d) expect(d.status === 200 && typeof body.text === 'string', 'הכתבה עם token של מכשיר עוברת דרך hq ל-dictate-server', `הכתבה עם token של מכשיר ענתה ${d.status}`);
+      await when('liveDictation', 'הכתבה חיה', async () => {
+        const open = () => ws(`${APP.replace(/^http/, 'ws')}/hq/api/dictate/live`, ['dictation', `token.${device.token}`]);
+        let l = await open();
+        // hq checks the account in the background when it starts, and may answer 503 until that is done.
+        for (let i = 0; i < 10 && l === 'HTTP 503'; i++) { await new Promise((r) => setTimeout(r, 2000)); l = await open(); }
+        expect(l === 'open', 'הכתבה חיה עם token של מכשיר נפתחת', `הכתבה חיה עם token של מכשיר: ${l}${l === 'HTTP 503' ? ` (אין התחברות תקפה לחשבון ${cfg.dictate.live.account})` : ''}`);
+      });
     }
   } finally {
     if (device?.device?.id) {

@@ -58,8 +58,10 @@ const QUOTA_FAILED = 'קריאת מכסה נכשלה:';
 const ms = (iso?: string): number | null => { const t = iso ? Date.parse(iso) : NaN; return Number.isFinite(t) ? t : null; };
 const toMs = (sec?: number): number | null => (typeof sec === 'number' ? sec * (sec < 1e12 ? 1000 : 1) : null);
 
+/** An empty `expect` (the default account) asks for no particular account: any login matches. */
 export function matchesExpect(email: string, expect: string): boolean {
   const e = email.trim().toLowerCase(), x = expect.trim().toLowerCase();
+  if (!x) return true;
   return x.includes('@') ? e === x : e.split('@')[0] === x;
 }
 
@@ -422,7 +424,7 @@ export class AccountManager {
     if (!matchesExpect(p.email, r.expect)) {
       this.set(name, { ...base, health: 'wrong_account', note: `התחברת כ-${p.email}, ביקשת ${r.expect}. נסה שוב.` });
     } else if (dup) {
-      this.set(name, { ...base, health: 'wrong_account', note: `זה אותו חשבון כמו ${dup.label}. נסה שוב עם ${r.expect}.` });
+      this.set(name, { ...base, health: 'wrong_account', note: `זה אותו חשבון כמו ${dup.label}. נסה שוב עם ${r.expect || 'חשבון אחר'}.` });
     } else {
       this.set(name, { ...base, health: 'ok', note: null });
     }
@@ -469,7 +471,7 @@ export class AccountManager {
     this.set(name, { note: why ?? 'מחכה להתחברות' });
     this.mailbox.ask({ msg_id: askId, from: 'hq', blocking: false, question: [
       why ?? `חיבור החשבון ${d.label} לחברה, מתי שנוח לך.`,
-      `1. פותחים את הקישור (רצוי בחלון פרטי, כדי לא להתחבר בטעות כ-${this.get(this.primary)?.email ?? this.primary}) ומתחברים כ-${d.expect}.`,
+      `1. פותחים את הקישור (רצוי בחלון פרטי, כדי לא להתחבר בטעות כ-${this.get(this.primary)?.email ?? this.primary}) ומתחברים${d.expect ? ` כ-${d.expect}` : ''}.`,
       '2. בסוף מופיע קוד. מדביקים אותו כאן כתשובה.',
       url,
     ].join('\n') });

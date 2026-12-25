@@ -2,12 +2,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage } from 'node:http';
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
+import { loadConfig } from '../src/config.ts';
 import { ensureRuntimeIdentity } from '../src/org.ts';
 import { makeEnv } from './helpers.ts';
-import { LIVE_TOGGLE, Transcript, liveService } from '../src/dictate-live.ts';
+import { LIVE_TOGGLE, Transcript, liveDictation, liveService } from '../src/dictate-live.ts';
 
 const TOKEN = 'made-up-login-token';
 const words = (type: string, data: string) => JSON.stringify({ type, data });
@@ -104,6 +106,19 @@ test('live dictation: the words come back while he speaks, the audio arrives who
     assert.deepEqual({ mtime: statSync(e.file).mtimeMs, text: readFileSync(e.file, 'utf8'), rows: e.hq.store.db.prepare('SELECT * FROM accounts').all() }, before);
     assert.ok(!JSON.stringify(d.got).includes(TOKEN));
   } finally { await e.cleanup(); await s.close(); }
+});
+
+test('live dictation: opens on the default account of an install that lists none, once its login is checked', async () => {
+  const claudeHome = mkdtempSync(join(tmpdir(), 'claude-home-'));
+  writeFileSync(join(claudeHome, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: TOKEN, expiresAt: Date.now() + 3600_000 } }));
+  const accounts = loadConfig({ stateDir: claudeHome }).accounts;
+  const e = await makeEnv({ cfg: { claudeHome, accounts, dictate: { url: null, token: null, live: { account: 'claude' } } },
+    deps: { accounts: { profile: async () => ({ email: 'someone@example.com', accountUuid: 'u', org: null, plan: null }), usage: () => new Promise(() => {}) } } });
+  try {
+    await until(() => e.hq.accounts.get('claude')!.verified_at !== null);
+    assert.equal(e.hq.accounts.get('claude')!.health, 'ok');
+    assert.ok(liveDictation(e.hq));
+  } finally { await e.cleanup(); }
 });
 
 test('live dictation: without a dictate-server the phone hears first that there is nothing to fall back to', async () => {
