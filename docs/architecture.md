@@ -73,6 +73,8 @@ Workers change these files through pull requests, like code. The only exception 
 
 A worker outlives its sessions. When a session ends (the task is done, the context is full, or the machine restarted), the worker writes a handoff, and the next shift starts from it together with the worker's file and the project's memory. `hq` notices sessions that stop responding and restarts them.
 
+`hq` records each turn's prompt-cache use (`turn_cache`: fresh input, cache reads, cache writes). A turn that wrote to the cache much more than it added to the context (10k tokens or more) is a miss, with its cause when `hq` can tell: a new session (`start`), a new run of the same session (`resume`), a compaction (`compact`), another account (`account`), an hour or more since the last turn (`idle`), or `unknown`. `GET /api/cache?hours=&identity=` gives the hit rate per worker and per shift, and the latest misses.
+
 ## More than one machine
 
 Additional machines can join as worker hosts. They run shifts only; `hq` stays on the main server and sends them work over SSH.

@@ -666,6 +666,14 @@ const MIGRATIONS: string[] = [
 
   // v45, task 1589: owner-completions looks up a task's report by `ref` every 30s, and nothing indexed it.
   `CREATE INDEX IF NOT EXISTS messages_ref ON messages(ref);`,
+
+  // v46: cache-use.ts. Each turn's prompt-cache use (usage of engine.result), and the cause of a turn that wrote what was
+  // already there to the cache again (miss: start | resume | compact | account | idle | unknown; NULL = no miss).
+  `CREATE TABLE IF NOT EXISTS turn_cache (shift TEXT NOT NULL, seq INTEGER NOT NULL, identity TEXT NOT NULL, task_id INTEGER, account TEXT,
+     ts INTEGER NOT NULL, input_tokens INTEGER NOT NULL, cache_read_input_tokens INTEGER NOT NULL,
+     cache_creation_input_tokens INTEGER NOT NULL, context_tokens INTEGER, miss TEXT, PRIMARY KEY (shift, seq));
+   CREATE INDEX IF NOT EXISTS turn_cache_ts ON turn_cache(ts);
+   CREATE INDEX IF NOT EXISTS turn_cache_identity ON turn_cache(identity, ts);`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */

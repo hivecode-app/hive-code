@@ -1,0 +1,91 @@
+// How much of what a worker sends the model comes from the prompt cache (task: cache and memory, 25/12). Per turn, the
+// `usage` of engine.result: fresh input, cache reads, cache writes. Hit % = read / (input + read + write).
+// A miss: a turn that wrote to the cache much more than it added to the context, so it wrote what was there before
+// again. The first turn of a session is one by definition (everything after the CLI's own prefix is written). Its
+// cause, when hq can tell: start (a new session), resume (a new run of the same session), compact (a compaction since
+// the last turn), account (another account than the last turn: another cache), idle (an hour or more since the last
+// turn: the 1h cache expired); otherwise unknown. A Codex turn reports other keys (camelCase) and is not recorded.
+import type { ShiftRow } from './shifts.ts';
+import type { Store } from './store.ts';
+
+export const MISS_TOKENS = 10_000;
+const CACHE_TTL_MS = 60 * 60_000;
+
+export type MissReason = 'start' | 'resume' | 'compact' | 'account' | 'idle' | 'unknown';
+
+interface Prev { seq: number; ts: number; account: string | null; context_tokens: number | null }
+
+const num = (u: Record<string, unknown>, k: string) => (typeof u[k] === 'number' ? u[k] as number : 0);
+
+/**
+ * Record one turn's cache use; `seq` is the shift log's, so a replayed result is not counted twice. `ts` is when the turn
+ * ended by the host's clock (a replay after an hq restart keeps it), `durationMs` how long it ran.
+ */
+export function recordTurn(store: Store, row: ShiftRow, seq: number, ts: number, durationMs: number | undefined, usage: unknown,
+  context: number | null): void {
+  if (!usage || typeof usage !== 'object') return;
+  const u = usage as Record<string, unknown>;
+  const input = num(u, 'input_tokens');
+  const read = num(u, 'cache_read_input_tokens');
+  const write = num(u, 'cache_creation_input_tokens');
+  if (input + read + write === 0) return;
+  const db = store.db;
+  const [prev, before] = db.prepare(`SELECT seq, ts, account, context_tokens FROM turn_cache WHERE shift = ? AND seq < ? ORDER BY seq DESC LIMIT 2`)
+    .all(row.id, seq) as Prev[];
+  // No turn recorded and no context: the session's first turn. A shift from before v46 has a context and no turn here.
+  const first = !prev && row.context_tokens == null;
+  const prevContext = prev ? prev.context_tokens : row.context_tokens;
+  const added = context != null && prevContext != null ? Math.max(0, context - prevContext) : 0;
+  const missed = first ? write >= MISS_TOKENS : write - added >= MISS_TOKENS;
+  let miss: MissReason | null = null;
+  if (missed && first) miss = 'start';
+  else if (missed && prev) {
+    // A manual compaction is a turn of its own with no context (shifts.ts): its cost shows in the turn after it.
+    const since = prev.context_tokens == null && before ? before.seq : prev.seq;
+    const compacted = db.prepare(`SELECT 1 FROM events WHERE identity = ? AND type = 'engine.compact'
+      AND json_extract(data, '$.shift') = ? AND json_extract(data, '$.seq') > ? LIMIT 1`).get(row.identity, row.id, since);
+    const newRun = row.run_start_seq != null && prev.seq < row.run_start_seq;
+    miss = (prev.account ?? '') !== (row.account ?? '') ? 'account'
+      : compacted ? 'compact'
+        : newRun ? 'resume'
+          : ts - (durationMs ?? 0) - prev.ts >= CACHE_TTL_MS ? 'idle' : 'unknown';
+  } else if (missed) miss = 'unknown';
+  db.prepare(`INSERT OR IGNORE INTO turn_cache (shift, seq, identity, task_id, account, ts, input_tokens, cache_read_input_tokens,
+      cache_creation_input_tokens, context_tokens, miss) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(row.id, seq, row.identity, row.task_id, row.account, ts, input, read, write, context, miss);
+}
+
+export interface CacheTotals { turns: number; input_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number;
+  hit_pct: number | null; misses: number }
+export interface CacheMiss { shift: string; identity: string; seq: number; ts: number; cache_creation_input_tokens: number; reason: MissReason }
+
+const pct = (read: number, all: number) => (all > 0 ? Math.round((1000 * read) / all) / 10 : null);
+
+const SUMS = `COUNT(*) turns, SUM(input_tokens) input_tokens, SUM(cache_read_input_tokens) cache_read_input_tokens,
+  SUM(cache_creation_input_tokens) cache_creation_input_tokens, SUM(miss IS NOT NULL) misses`;
+
+type SumRow = Omit<CacheTotals, 'hit_pct'>;
+const withPct = <T extends SumRow>(r: T): T & { hit_pct: number | null } =>
+  ({ ...r, hit_pct: pct(r.cache_read_input_tokens, r.input_tokens + r.cache_read_input_tokens + r.cache_creation_input_tokens) });
+
+/** Cache use since `since`, per worker and per shift (lowest hit % first), and the misses with their cause, newest first. */
+export function cacheUse(store: Store, since: number, identity?: string | null): {
+  total: CacheTotals; workers: (CacheTotals & { identity: string })[]; shifts: (CacheTotals & { shift: string; identity: string })[];
+  reasons: Partial<Record<MissReason, number>>; misses: CacheMiss[];
+} {
+  const db = store.db;
+  const where = `ts >= ?${identity ? ' AND identity = ?' : ''}`;
+  const args = identity ? [since, identity] : [since];
+  const total = withPct(db.prepare(`SELECT ${SUMS} FROM turn_cache WHERE ${where}`).get(...args) as SumRow);
+  for (const k of ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'misses'] as const) total[k] ??= 0;
+  const byHit = <T extends CacheTotals>(a: T, b: T) => (a.hit_pct ?? 101) - (b.hit_pct ?? 101);
+  const workers = (db.prepare(`SELECT identity, ${SUMS} FROM turn_cache WHERE ${where} GROUP BY identity`).all(...args) as (SumRow & { identity: string })[])
+    .map(withPct).sort(byHit);
+  const shifts = (db.prepare(`SELECT shift, identity, ${SUMS} FROM turn_cache WHERE ${where} GROUP BY shift`).all(...args) as (SumRow & { shift: string; identity: string })[])
+    .map(withPct).sort(byHit);
+  const reasons = Object.fromEntries((db.prepare(`SELECT miss, COUNT(*) n FROM turn_cache WHERE ${where} AND miss IS NOT NULL GROUP BY miss`)
+    .all(...args) as { miss: MissReason; n: number }[]).map((r) => [r.miss, r.n]));
+  const misses = db.prepare(`SELECT shift, identity, seq, ts, cache_creation_input_tokens, miss AS reason FROM turn_cache
+    WHERE ${where} AND miss IS NOT NULL ORDER BY ts DESC LIMIT 50`).all(...args) as CacheMiss[];
+  return { total, workers, shifts, reasons, misses };
+}

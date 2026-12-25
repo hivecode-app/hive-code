@@ -31,6 +31,7 @@ import { companyDay, dateOf, isDate, messageBody } from './company-day.ts';
 import { recordPrMerged } from './merged.ts';
 import { isCancelled, type TaskRow } from './scheduler.ts';
 import { replyTimes, replyTimesByWorker } from './reply-times.ts';
+import { cacheUse } from './cache-use.ts';
 
 export function loadOrCreateToken(stateDir: string): string {
   if (process.env.HQ_TOKEN) return process.env.HQ_TOKEN;
@@ -378,6 +379,12 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     const identity = url.searchParams.get('identity');
     const times = replyTimes(hq.store, hq.store.now() - hours * 3600_000).filter((t) => !identity || t.identity === identity);
     return { hours, workers: replyTimesByWorker(times), messages: times.slice(0, 50) };
+  });
+
+  // Prompt-cache use (cache-use.ts): hit % per worker and per shift, and the misses with their cause, over `hours` (default 24).
+  route('GET', '/api/cache', ({ url }) => {
+    const hours = Math.min(24 * 30, Math.max(1, Number(url.searchParams.get('hours')) || 24));
+    return { hours, ...cacheUse(hq.store, hq.store.now() - hours * 3600_000, url.searchParams.get('identity')) };
   });
 
   // The company map (company-day.ts): one day's lines and tables, without any message text; a line's text on its own.
