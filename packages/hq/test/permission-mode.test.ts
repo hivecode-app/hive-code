@@ -171,8 +171,10 @@ test('background work does not hold the report, and an account switch keeps the 
   } finally { await e.cleanup(); }
   const b = await running(true);
   try {
-    b.host.event({ kind: 'other', type: 'system', subtype: 'task_started', raw: { task_id: 'bg1' } } as never);
+    b.host.event({ kind: 'other', type: 'system', subtype: 'task_started', raw: { task_id: 'bg1', is_backgrounded: true } } as never);
     b.blocked('toolu_1');
+    await b.settled();
+    assert.equal(b.hq.shifts.get(b.shift.id)!.bg_tasks, '["bg1"]');
     b.end();
     await until(() => b.told().length === 1);
   } finally { await b.cleanup(); }
