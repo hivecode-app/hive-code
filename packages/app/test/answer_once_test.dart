@@ -22,6 +22,11 @@ class _Hq {
   /// Its events do not reach this device.
   bool silent = false;
 
+  /// The next sends do not reach hq at all.
+  int loseSends = 0;
+  Duration replyDelay = Duration.zero;
+  List<String> options = [];
+
   /// The next sends reach hq, but its reply is lost on the way.
   int loseReplies = 0;
   final stored = <Map<String, dynamic>>[];
@@ -46,15 +51,22 @@ class _Hq {
       } else if (path == '/api/inbox') {
         out = {'items': [if (open) ask]};
       } else if (path == '/api/asks') {
-        out = {'asks': [if (open) {'id': 'a9', 'from_identity': 'yoav', 'question': 'איזה שם?', 'headline': 'השמות', 'options': [], 'blocking': true, 'state': 'open', 'created_at': 2000}]};
+        out = {'asks': [if (open) {'id': 'a9', 'from_identity': 'yoav', 'question': 'איזה שם?', 'headline': 'השמות', 'options': options, 'blocking': true, 'state': 'open', 'created_at': 2000}]};
       } else if (path == '/api/messages') {
         out = {'messages': stored.reversed.toList()};
       } else if (path == '/api/events') {
-        out = {'events': [{'seq': 5, 'ts': 2000, 'type': 'inbox.new', 'identity': 'yoav', 'data': ask}]};
+        out = {'events': [{'seq': 5, 'ts': 2000, 'type': 'inbox.new', 'identity': 'yoav', 'data': ask}, {'seq': 6, 'ts': 2000, 'type': 'ask.new', 'identity': 'yoav', 'data': {'id': 'a9', 'options': options}}]};
       } else if (path == '/api/messages/tell' || path == '/api/asks/a9/answer') {
         final b = jsonDecode(body) as Map<String, dynamic>;
         sends.add(b);
+        if (loseSends > 0) {
+          loseSends--;
+          req.response.statusCode = 502;
+          await req.response.close();
+          return;
+        }
         final m = _take(b, answer: path.endsWith('/answer'));
+        await Future<void>.delayed(replyDelay);
         if (loseReplies > 0) {
           loseReplies--;
           req.response.statusCode = 502;
@@ -104,9 +116,11 @@ Future<void> until(bool Function() ok) async {
 
 Future<void> settle() => Future<void>.delayed(const Duration(milliseconds: 300));
 
-Future<(AppStore, HqBackend, _Hq)> up({bool eventFirst = true}) async {
+Future<(AppStore, HqBackend, _Hq)> up({bool eventFirst = true, List<String> options = const []}) async {
   SharedPreferences.setMockInitialValues({'language': 'he'});
-  final hq = _Hq()..eventFirst = eventFirst;
+  final hq = _Hq()
+    ..eventFirst = eventFirst
+    ..options = options;
   await hq.start();
   addTearDown(() => hq.server.close(force: true));
   final b = HqBackend(baseUrl: 'http://127.0.0.1:${hq.server.port}', token: 't');
@@ -200,6 +214,52 @@ void main() {
     expect(hq.stored, hasLength(1));
     expect(mine(store).map((m) => (m.delivery, m.replyTo?.askId)), [(Delivery.queued, 'a9')]);
   }, timeout: wait);
+
+  test('hq\'s reply comes after the worker read it: the ticks do not go back', () async {
+    final (store, _, hq) = await up();
+    hq.replyDelay = const Duration(milliseconds: 400);
+    final sending = store.send('yoav', kText, Priority.now);
+    await until(() => hq.stored.isNotEmpty);
+    hq.state('a9-answer', 'seen');
+    await until(() => mine(store).single.delivery == Delivery.read);
+    await sending;
+    expect(mine(store).map((m) => m.delivery), [Delivery.read]);
+  }, timeout: wait);
+
+  test('the history reloads between the event and hq\'s reply: the bubble stays', () async {
+    final (store, b, hq) = await up();
+    hq.replyDelay = const Duration(milliseconds: 500);
+    final sending = store.send('yoav', kText, Priority.now);
+    await until(() => mine(store).any((m) => m.storedId != null));
+    await b.openConversation('yoav');
+    await sending;
+    expect(mine(store).map((m) => (m.text, m.replyTo?.askId)), [(kText, 'a9')]);
+  }, timeout: wait);
+
+  test('typing the words of one of its options: the bubble stays after a reload, with hq\'s state', () async {
+    final (store, b, hq) = await up(options: ['כן', 'לא']);
+    await store.send('yoav', 'כן', Priority.now);
+    await settle();
+    hq.stored.single['state'] = 'seen'; // read while the link was down
+    await b.openConversation('yoav');
+    expect(mine(store).map((m) => (m.text, m.delivery, m.replyTo?.askId)), [('כן', Delivery.read, 'a9')]);
+  }, timeout: wait);
+
+  for (final tapped in [false, true]) {
+    test('a message that waits to go again is not taken for the same words ${tapped ? 'tapped' : 'typed'} on the card', () async {
+      final (store, b, hq) = await up(options: tapped ? ['כן'] : const []);
+      hq.loseSends = 1;
+      final waiting = await store.send('yoav', 'כן', Priority.now);
+      expect(waiting.delivery, Delivery.pendingConnection);
+      if (tapped) {
+        await b.answerAsk('a9', const AskOption(id: 'כן', label: 'כן'));
+      } else {
+        await store.send('yoav', 'כן', Priority.now, quote: const Quote(author: 'יואב', text: 'השמות', askId: 'a9'));
+      }
+      await until(() => hq.stored.length == 2);
+      expect(hq.stored.map((m) => (m['id'], m['kind'])), [('a9-answer', 'answer'), (waiting.id, 'tell')]);
+    }, timeout: wait);
+  }
 
   test('the same words sent twice on purpose are two messages', () async {
     final (store, b, hq) = await up();

@@ -1032,6 +1032,9 @@ class HqBackend extends Backend {
   /// Messages from this device that hq has not answered for yet: on their way, or tried and waiting to go again.
   final _unanswered = <String>{};
 
+  /// Questions answered from this device on their card: that answer is not a message of his that waits here.
+  final _answeredOnCard = <String?>{};
+
   static String _bodyOf(UserMsg msg) => msg.replyTo == null || msg.replyTo!.askId != null ? msg.text : '> ${msg.replyTo!.text}\n\n${msg.text}';
 
   /// The bubble already here for his answer [m], when hq keeps it under an id of its own.
@@ -1041,8 +1044,9 @@ class HqBackend extends Backend {
     final known = mine.where((u) => u.storedId == m['id']).firstOrNull;
     if (known != null) return known;
     final said = answerText(m['body'] as String).$1;
-    final askId = cardFor(chat.items, m['ref'] as String?)?.askId;
-    bool waits(UserMsg u) => u.replyTo?.askId == null ? _unanswered.contains(u.id) : u.replyTo!.askId == askId && u.delivery != Delivery.failed;
+    final askId = cardFor(chat.items, m['ref'] as String?)?.askId ?? m['ref'] as String?;
+    bool waits(UserMsg u) =>
+        u.replyTo?.askId == null ? _unanswered.contains(u.id) && !_answeredOnCard.contains(askId) : u.replyTo!.askId == askId && u.delivery != Delivery.failed;
     return mine.where((u) => u.storedId == null && waits(u) && _bodyOf(u).trim() == said).firstOrNull;
   }
 
@@ -1051,13 +1055,17 @@ class HqBackend extends Backend {
     final id = m['id'] as String;
     final others = [for (final i in chat.items) if (!identical(i, msg) && i.id != id) i];
     final shown = chat.items.whereType<UserMsg>().where((u) => u.id == id && !identical(u, msg)).firstOrNull;
-    final item = shown ?? _messageItem(m, _data!, others); // closes the card with his words too
+    if (shown == null) _messageItem(m, _data!, others); // closes the card with his words
+    // hq's reply can come after the events that followed it: what is already known of it is not taken back.
+    final known = shown ?? (msg.storedId == id ? msg : null);
     msg.storedId = id;
-    msg.delivery = shown == null ? deliveryOf(m) : furtherDelivery(shown.delivery, deliveryOf(m));
-    msg.forwarded = shown?.forwarded ?? forwardedOf(m);
-    msg.waitingOn = shown?.waitingOn ?? WaitingOn.parse(m['waiting_on']);
-    if (item is UserMsg) msg.replyTo ??= item.replyTo;
-    if (shown != null) chat.items.remove(shown);
+    msg.delivery = known == null ? deliveryOf(m) : furtherDelivery(deliveryOf(m), known.delivery);
+    msg.forwarded = known?.forwarded ?? forwardedOf(m);
+    msg.waitingOn = known?.waitingOn ?? WaitingOn.parse(m['waiting_on']);
+    final card = m['kind'] == 'answer' ? cardFor(others, m['ref'] as String?) : null;
+    if (card != null) msg.replyTo ??= answerQuote(card, _data!.who(card.from).name);
+    // After a reload hq's copy may be the only one left on screen.
+    if (shown != null && chat.items.contains(msg)) chat.items.remove(shown);
   }
 
   /// One stored message as a chat item, the same way whether it came in the history or live.
@@ -1365,6 +1373,8 @@ class HqBackend extends Backend {
           there.delivery = furtherDelivery(there.delivery, m.delivery);
           if (there.delivery == Delivery.forwarded) there.forwarded ??= m.forwarded;
         } else if (const {Delivery.queued, Delivery.pendingConnection, Delivery.failed}.contains(m.delivery) || m.replyTo?.askId != null) {
+          final stored = m.storedId == null ? null : (res[0]['messages'] as List).cast<Map<String, dynamic>>().where((s) => s['id'] == m.storedId).firstOrNull;
+          if (stored != null) m.delivery = furtherDelivery(deliveryOf(stored), m.delivery);
           mine[m.id] = m;
           chat.items.add(m);
         }
@@ -1427,11 +1437,14 @@ class HqBackend extends Backend {
   }
 
   @override
-  Future<CommandResult> answerAsk(String askId, AskOption option, {String? from}) async =>
-      await _stale(askId, null) ?? await _send('POST', '/api/asks/${Uri.encodeComponent(askId)}/answer', {'answer': option.label, 'by': 'owner'}).then(_after);
+  Future<CommandResult> answerAsk(String askId, AskOption option, {String? from}) async {
+    _answeredOnCard.add(askId);
+    return await _stale(askId, null) ?? await _send('POST', '/api/asks/${Uri.encodeComponent(askId)}/answer', {'answer': option.label, 'by': 'owner'}).then(_after);
+  }
 
   @override
   Future<CommandResult> freeAnswer(String askId, String text, {List<Attachment> attachments = const [], bool dictated = false}) async {
+    _answeredOnCard.add(askId);
     final stale = await _stale(askId, null);
     if (stale != null) return stale;
     final (up, _) = await _uploadAll(attachments);
@@ -2472,6 +2485,9 @@ List<RegExp> get _answerEnvelopes {
 CompanyNames? _envelopesFor;
 List<RegExp> _envelopes = const [];
 
+Quote answerQuote(AskCard card, String author) =>
+    Quote(author: author, text: (card.headline ?? card.question).split('\n').first, itemId: card.id, askId: card.askId, go: card is GoCard);
+
 /// His answer to a card: the card closes with it ("ענית: X"). Words he typed are also his message, a reply
 /// to the card (as when he sent them); a button's answer is the card's line only, as when he tapped it.
 ChatItem? answerItem(Map<String, dynamic> m, AskCard card, String author, List<ChatItem> existing) {
@@ -2488,7 +2504,7 @@ ChatItem? answerItem(Map<String, dynamic> m, AskCard card, String author, List<C
     ts: DateTime.fromMillisecondsSinceEpoch(m['created_at'] as int),
     text: text,
     delivery: deliveryOf(m),
-    replyTo: Quote(author: author, text: (card.headline ?? card.question).split('\n').first, itemId: card.id, askId: card.askId, go: card is GoCard),
+    replyTo: answerQuote(card, author),
     attachments: attachmentsOf(m),
     forwarded: forwardedOf(m),
     dictated: m['dictated'] == 1,

@@ -616,6 +616,7 @@ class AppStore extends ChangeNotifier {
   Future<UserMsg> resend(String identityId, UserMsg msg) async {
     if (_inFlight.contains(msg.id)) return msg;
     msg.delivery = Delivery.queued;
+    msg.storedId = null; // a new try: its own result counts, not the copy that failed
     if (msg.replyTo?.askId == null && msg.attachments.any((a) => a.id == null)) _wait(identityId, msg);
     if (msg.replyTo?.askId != null) return _answer(identityId, msg, msg.replyTo!.askId!);
     return _deliver(identityId, msg);
