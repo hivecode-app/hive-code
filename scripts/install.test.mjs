@@ -80,6 +80,9 @@ test('release.sh parses and refuses a version that is not X.Y.Z', () => {
   const r = spawnSync('bash', [release, 'v0.1'], { encoding: 'utf8' });
   assert.equal(r.status, 1);
   assert.match(r.stderr, /scripts\/release\.sh <X\.Y\.Z>/);
+  const next = args => spawnSync('bash', [release, ...args], { encoding: 'utf8', env: { ...process.env, FLUTTER: '/nonexistent' } }).stderr;
+  assert.match(next(['1.2.3-next.abc1234']), /scripts\/release\.sh <X\.Y\.Z>/);
+  assert.doesNotMatch(next(['1.2.3-next.abc1234', '--no-publish']), /scripts\/release\.sh <X\.Y\.Z>/);
 });
 
 test('dry run prints exactly the app acknowledgement in both languages and writes nothing', () => {
