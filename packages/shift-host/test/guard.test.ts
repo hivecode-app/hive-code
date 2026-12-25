@@ -220,6 +220,7 @@ for (const strict of [true, false]) test(`a hostile command is refused in moment
   assert.equal(await ask('(echo $((1 + (2 * 3)))); '.repeat(4_000)), null);
   const t = performance.now();
   assert.equal(await ask(`${'apply_patch;'.repeat(10_000)}\n*** Add File: a`), null);
+  assert.equal(await ask(`apply_patch\n*** Add File: a${' '.repeat(100_000)}b`), null);
   assert.equal(await ask('$(case x in a) [[ b ]];; esac) '.repeat(4_000)), null);
   assert.ok(performance.now() - t < 3000, `took ${Math.round(performance.now() - t)} ms`);
 });

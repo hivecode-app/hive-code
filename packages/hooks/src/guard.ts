@@ -141,7 +141,7 @@ function checkRoot(input: GuardInput, env: GuardEnv, root: string, reason: (what
 
 /** The files a Codex patch adds, updates, deletes or moves to, as written. */
 export function patchTargets(patch: string): string[] {
-  return [...patch.matchAll(/^[ \t]*\*\*\* (?:Add File|Update File|Delete File|Move to):[ \t]*(.+?)[ \t\r]*$/gm)].map((m) => m[1]!);
+  return [...patch.matchAll(/^[ \t]*\*\*\* (?:Add File|Update File|Delete File|Move to):(.*)$/gm)].map((m) => m[1]!.trim()).filter(Boolean);
 }
 
 /** COMPANY_HOME and COMPANY_REPO, which every shift has in its environment, as the paths they hold. A command that sets one
@@ -214,8 +214,24 @@ export function bashWrite(command: string, cwd0: string, root: string, home: str
   /** A path we can resolve without running the shell: no `$`/backtick left after ~ and $HOME. */
   const hit = (p: string): boolean => { const e = expandHome(p, home); return !/[$`]/.test(e) && inMainCheckout(abs(p), root); };
 
+  const blocks: { before: string; branch: string }[] = [];
+  /** A `cd` inside `if`, a loop, `{…}` or a function body counts to the end of that block, and in `if` to the end of its branch:
+   *  it may not run at all. */
+  const block = (words: string[]): void => {
+    for (const w of words) {
+      const top = blocks.at(-1);
+      if (w === 'if' || w === 'while' || w === 'until' || w === 'for' || w === 'select' || w === '{') blocks.push({ before: cwd, branch: cwd });
+      else if (w === 'fi' || w === 'done' || w === '}') { if (top) cwd = blocks.pop()!.before; }
+      else if (w === 'then') { if (top) top.branch = cwd; }
+      else if (w === 'else' || w === 'elif') { if (top) cwd = top.branch; }
+      else if (w !== '!' && w !== 'do' && w !== 'time') return;
+      if (w === 'for' || w === 'select') return;
+    }
+  };
+
   let seg: Tok[] = [];
   const check = (): string | null => {
+    block(seg.map((t) => t.w ?? ''));
     const words: string[] = [];
     let redirect: string | null = null;
     for (let i = 0; i < seg.length; i++) {
@@ -231,6 +247,7 @@ export function bashWrite(command: string, cwd0: string, root: string, home: str
     for (const t of seg) for (const inner of t.subs ?? []) { const r = nested(inner); if (r) return r; }
     const [cmd, ...args] = realCommand(words);
     const base = cmd?.replace(/^.*\//, '');
+    const tool = cmd?.replace(/^(?:\/usr(?:\/local)?)?\/s?bin\//, ''); // `./install` is the project's own script
     const deploy = (w: string | undefined) => !!w && /(^|\/)scripts\/deploy\.sh$/.test(w);
     if (deployer && (deploy(cmd) || ((base === 'bash' || base === 'sh') && deploy(args[0])))) return null;
     if (redirect) return redirect;
@@ -252,18 +269,18 @@ export function bashWrite(command: string, cwd0: string, root: string, home: str
       const sub = code && inlineGit(code, cwd, root, home);
       return sub ? `\`git ${sub}\` in \`${root}\` through \`${base}\`` : null;
     }
-    if (base === 'tee') {
+    if (tool === 'tee') {
       for (const a of args) if (!a.startsWith('-') && hit(a)) return `\`tee\` to \`${abs(a)}\``;
     }
-    if (base === 'sed' && args.some((a) => /^-[a-zA-Z]*i/.test(a) || a.startsWith('--in-place'))) {
+    if (tool === 'sed' && args.some((a) => /^-[a-zA-Z]*i/.test(a) || a.startsWith('--in-place'))) {
       const scripted = args.some((a) => a === '-e' || a === '-f' || a.startsWith('--expression') || a.startsWith('--file'));
       const files = args.filter((a, i) => !a.startsWith('-') && !(i > 0 && /^-[a-zA-Z]*[ef]$/.test(args[i - 1]!)));
       for (const f of scripted ? files : files.slice(1)) if (hit(f)) return `\`sed -i\` on \`${abs(f)}\``;
     }
-    if (base === 'cp' || base === 'mv' || base === 'install') {
+    if (tool === 'cp' || tool === 'mv' || tool === 'install') {
       const t = args.findIndex((a) => /^-[a-zA-Z]*t$/.test(a) || a.startsWith('--target-directory'));
       const dest = t >= 0 ? (args[t]!.includes('=') ? args[t]!.split('=')[1] : args[t + 1]) : args.filter((a) => !a.startsWith('-')).at(-1);
-      if (dest && hit(dest)) return `\`${base}\` to \`${abs(dest)}\``;
+      if (dest && hit(dest)) return `\`${tool}\` to \`${abs(dest)}\``;
     }
     if (base === 'git') {
       let dir = cwd; let i = 0; let gitDir: string | undefined; let workTree: string | undefined;
@@ -281,9 +298,8 @@ export function bashWrite(command: string, cwd0: string, root: string, home: str
       const sub = args[i];
       if (!sub || !(sub === 'commit' || GIT_HEAD_MOVES.has(sub) || movesMain(sub, args.slice(i + 1)))) return null;
       const from = (p: string): string => resolve(dir, expandHome(p, home));
-      const git = gitDir === undefined ? undefined : from(gitDir);
-      const moved = [workTree === undefined ? dir : from(workTree), ...(git && !git.startsWith(join(root, '.git', 'worktrees') + sep) ? [git] : [])]
-        .find((p) => inMainCheckout(p, root));
+      const moved = [workTree === undefined ? dir : from(workTree), gitDir === undefined ? dir : from(gitDir)]
+        .find((p) => inMainCheckout(p, root) && !p.startsWith(join(root, '.git', 'worktrees') + sep));
       if (moved) return `\`git ${sub}\` in \`${moved}\``;
     }
     return null;

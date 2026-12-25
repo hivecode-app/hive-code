@@ -342,3 +342,19 @@ test('the deployer keeps the exemption inside a nested shell, for that command o
   }
   assert.ok(bash("bash -c 'scripts/deploy.sh; git pull'", ROOT, adi));
 });
+
+test('a `cd` inside a block ends with the block: it may not run', () => {
+  for (const c of ['if [ -d /tmp/x ]; then cd /tmp/x; fi; git pull', 'f() { cd /tmp/x && ls; }; git pull', '{ cd /tmp; ls; } | cat; git pull', 'time { cd /tmp; }; git pull',
+    'for t in a b; do cd /tmp/$t && npm test; done; cp /tmp/x README.md', 'while read d; do cd "/tmp/$d"; done; git pull', 'if true; then cd /tmp; fi; echo x > README.md',
+    'if a; then cd /tmp; else ls; git pull; fi', 'if a; then { cd /tmp; if b; then cd /; fi; }; fi; git pull', '{ cd /tmp; ls; } > README.md',
+    '{ cd /tmp; } > README.md', `if ! cd ${ROOT}; then exit; else git pull; fi`]) assert.ok(bash(c, ROOT), c);
+  for (const c of [`show() { cd ${ROOT} && git log -1; }; git commit -m x`, `if a; then cd ${ROOT}; git log -1; fi; git commit -m x`]) assert.equal(bash(c, WT), null, c);
+  for (const c of ['if a; then cd /tmp/x; git pull; fi', '{ cd /tmp/x; git pull; }', 'for d in a b; do cd /tmp/$d; git pull; done', `if cd ${WT}; then git pull; fi`]) assert.equal(bash(c, ROOT), null, c);
+});
+
+test('`--work-tree` alone still moves the repository git runs in; `./install` is not the system one', () => {
+  for (const c of ['git --work-tree=/tmp/x checkout main', 'git --work-tree=.worktrees/t1 commit -m x', '/usr/bin/install a b', '/bin/mv /tmp/a b']) assert.ok(bash(c, ROOT), c);
+  assert.ok(bash(`git -C ${ROOT} --work-tree=/tmp/x checkout main`, '/tmp'));
+  assert.equal(bash(`git -C ${WT} --work-tree=/tmp/x checkout main`, ROOT), null);
+  for (const c of ['./install --yes foo', 'bin/install foo']) assert.equal(bash(c, ROOT), null, c);
+});
