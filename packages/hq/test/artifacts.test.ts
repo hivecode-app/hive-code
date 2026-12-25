@@ -249,5 +249,9 @@ test('the real Caddy artifact route preserves sandbox headers and denies app/API
     assert.equal(response.headers.get('x-content-type-options'),'nosniff');assert.equal(response.headers.get('x-dns-prefetch-control'),'off');
     assert.equal((await fetch(base+'/api/artifacts/anything/open',{method:'POST',headers:env.auth})).status,403);
     assert.equal((await fetch(base+'/hq/api/state',{headers:env.auth})).status,403);
+    const page=env.hq.uploads.save(Buffer.from('<p>html</p>'),'page.html'),opened=env.hq.artifacts.openUpload(page.id);
+    const attached=await fetch(base+new URL(opened.url).pathname);
+    assert.equal(attached.status,200);assert.equal(attached.headers.get('content-security-policy'),env.hq.artifacts.uploadHeaders()['content-security-policy']);
+    assert.equal((await fetch(base+`/api/uploads/${page.id}`,{headers:env.auth})).status,403);
   }finally{if(proc.exitCode===null&&!error)proc.kill('SIGTERM');await exit;await env.cleanup();rmSync(dir,{recursive:true,force:true});}
 });

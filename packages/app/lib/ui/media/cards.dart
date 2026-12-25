@@ -23,6 +23,8 @@ String fileIcon(Attachment a) => a.mime.startsWith('video/')
     ? 'table_chart'
     : a.mime.contains('zip') || a.mime.contains('tar')
     ? 'folder_zip'
+    : RegExp(r'\.html?$', caseSensitive: false).hasMatch(a.name)
+    ? 'web'
     : 'description';
 String fileSize(int size) => size >= 1024 * 1024 ? '${(size / 1024 / 1024).toStringAsFixed(1)} MB' : '${(size / 1024).ceil()} KB';
 String shortFileName(String name) {

@@ -1670,6 +1670,15 @@ class HqBackend extends Backend {
   }
 
   @override
+  Future<String> openHtmlAttachment(String id) async {
+    final r = await _http
+        .post(Uri.parse('$baseUrl/api/uploads/${Uri.encodeComponent(id)}/open'), headers: {'authorization': 'Bearer $token'})
+        .timeout(const Duration(seconds: 30));
+    if (r.statusCode != 200) throw ArtifactAccessFailure(r.statusCode);
+    return (jsonDecode(utf8.decode(r.bodyBytes)) as Map)['url'] as String;
+  }
+
+  @override
   Future<bool> keepArtifact(String id) async => (await _send('POST', '/api/artifacts/${Uri.encodeComponent(id)}/keep', {'keep': true})).ok;
   @override
   Future<Uint8List?> artifactThumb(String id) async {
