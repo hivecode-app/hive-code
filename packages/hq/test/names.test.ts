@@ -90,7 +90,9 @@ test('another org: its names, its genders, none of ours', () => {
     assert.match(t.plain, /Write to דנה with `tell` only when she did not just write to you: a task that finished, something she needs to know/);
     assert.doesNotMatch(t.plain, /\b(?:him|his)\b/);
     assert.match(t.worker, /in her words and in English, on what changed for her/);
-    assert.match(t.worker, /The PR body in English\./);
+    assert.match(t.worker, /The PR title and body in English\./);
+    assert.match(t.plain, /\*\*Everything written to a repo or to GitHub is in English\*\*/);
+    assert.doesNotMatch(t.plain, /PR bodies\), is in/);
     assert.match(t.worker, /and דנה needs to check something herself/);
     assert.match(t.helper, /A sign-in that needs דנה \(a code, 2FA, a QR\) is asked of her directly/);
     assert.match(t.helper, /submitting a form in her name/);

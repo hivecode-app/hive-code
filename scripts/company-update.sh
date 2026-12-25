@@ -178,7 +178,7 @@ case "$action" in
       git -C "$CHOME" push -q -u origin "$branch" || fail "push של $branch ל-repo של החברה נכשל"
       [[ -s "$USTATE/org-migration.md" ]] || echo "עדכון המנוע ל-$tag דורש את org.yaml בפורמט $to. נפתח על ידי \`company update\`." >"$USTATE/org-migration.md"
       pr="$(cd "$CHOME" && gh pr create --head "$branch" --base "$(git rev-parse --abbrev-ref HEAD)" \
-        --title "org.yaml בפורמט $to (עדכון מנוע ל-$tag)" --body-file "$USTATE/org-migration.md")" \
+        --title "org.yaml format $to (engine update to $tag)" --body-file "$USTATE/org-migration.md")" \
         || fail "פתיחת ה-PR של org.yaml נכשלה (הענף $branch נדחף)"
     fi
     if [[ -n "$pr" ]]; then say "השינוי ב-org.yaml (פורמט $from ל-$to) מחכה לסקירה: $pr"

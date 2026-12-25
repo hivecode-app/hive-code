@@ -22,7 +22,7 @@ test('pinned-claude: read from the engine itself', () => {
 });
 
 const ORG = '# comment stays\nversion: 1   # the format\nowner: owner\nteams: []\n';
-const toTwo = { to: 2, title: 'teams נקרא squads', apply: (t) => t.replace(/^teams:/m, 'squads:') };
+const toTwo = { to: 2, title: 'teams is renamed to squads', apply: (t) => t.replace(/^teams:/m, 'squads:') };
 
 test('org.yaml: same version is ok, older needs a migration, newer is refused, a gap is named', () => {
   assert.equal(orgVersion(ORG), 1);
@@ -39,7 +39,8 @@ test('org.yaml migration: works on the text, keeps comments, sets version', () =
   const out = migrateOrg(ORG, plan);
   assert.equal(out, '# comment stays\nversion: 2 # the format\nowner: owner\nsquads: []\n');
   assert.equal(orgVersion(out), 2);
-  assert.match(migrationBody(plan), /teams נקרא squads/);
+  assert.match(migrationBody(plan), /teams is renamed to squads/);
+  assert.doesNotMatch(migrationBody(plan), /[א-ת]/);
   assert.throws(() => migrateOrg(ORG, orgPlan(ORG, 1, [])));
 });
 

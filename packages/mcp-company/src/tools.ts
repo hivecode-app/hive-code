@@ -274,12 +274,13 @@ export function validateArgs(def: ToolDef, args: unknown): string | null {
   return null;
 }
 
-/** Everything a person reads goes out in the owner's language (dir-0002, #51): message text by line, titles whole. */
+/** Everything a person reads goes out in the owner's language (dir-0002, #51): message text by line, titles whole.
+ *  `open_ticket` is not here: an issue is written to GitHub, and that is English. */
 const PERSON_TEXT: Partial<Record<ToolDef['name'], string[]>> = {
-  show: ['note'], tell: ['body'], ask: ['question'], withdraw_ask: ['note'], withdraw_go: ['note'], request_go: ['what'], open_team: ['purpose'], open_ticket: ['body'], request_access: ['why'], reserve: ['note'],
+  show: ['note'], tell: ['body'], ask: ['question'], withdraw_ask: ['note'], withdraw_go: ['note'], request_go: ['what'], open_team: ['purpose'], request_access: ['why'], reserve: ['note'],
 };
 const PERSON_TITLE: Partial<Record<ToolDef['name'], string[]>> = {
-  show: ['title'], open_team: ['name'], open_ticket: ['title'], ask: ['headline'], request_go: ['headline'],
+  show: ['title'], open_team: ['name'], ask: ['headline'], request_go: ['headline'],
   tell: ['eta_what'], status: ['awaiting_note', 'eta_what'], close_team: ['awaiting_note'],
 };
 /** compose_home: every text a block shows him (headline, note, caption, since items) is in his language too. */

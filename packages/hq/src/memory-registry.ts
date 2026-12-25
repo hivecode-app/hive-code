@@ -250,7 +250,7 @@ export class MemoryRegistry {
       await w('add', '--', o.file);
       const who = this.hq.mailbox.label(o.identity);
       await w('commit', '--quiet', '--no-verify', '-m',
-        `זיכרון: ${o.file} (${who}, ${o.mode})\n\nרישום מ-remember, נכנס מיד בלי PR (memory-registry.ts).\n\n${TRAILER}: ${o.id}`);
+        `memory: ${o.file} (${who}, ${o.mode})\n\nRegistry write from remember, goes in right away without a PR (memory-registry.ts).\n\n${TRAILER}: ${o.id}`);
       try {
         await w('push', '--quiet', 'origin', 'HEAD:refs/heads/main');
       } catch (e) {

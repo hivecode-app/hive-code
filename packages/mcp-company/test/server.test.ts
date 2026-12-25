@@ -93,9 +93,8 @@ test('handshake, tools/list, write tools queue to WAL while hq is down', async (
     assert.match(en.result.content[0].text, /must be in Hebrew/);
     const enTitle = await c.call('tools/call', { name: 'open_team', arguments: { name: 'Tab handoff into hq', purpose: 'להעביר את ה-handoff של הטאב ל-hq' } });
     assert.equal(enTitle.result.isError, true);
-    const enTicket = await c.call('tools/call', { name: 'open_ticket', arguments: { repo: 'a/b', title: 'Fix login flow', body: 'תיקון' } });
-    assert.equal(enTicket.result.isError, true);
     assert.equal(walLines(root, 'yoav-3', 'wal.ndjson').length, 1, 'none of them reached the WAL');
+    assert.equal(languageProblem(TOOL_BY_NAME.get('open_ticket')!, { repo: 'a/b', title: 'Fix login flow', body: 'Steps to reproduce.' }, 'he'), null, 'an issue is GitHub, so English');
     const open = TOOL_BY_NAME.get('open_team')!;
     assert.equal(languageProblem(open, { name: 'העברת ה-handoff של הטאב ל-hq', purpose: 'PR עם `company-ci` ירוק' }, 'he'), null);
     // compose_home: blocks are objects, and the words in them are his too.

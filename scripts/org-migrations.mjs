@@ -8,7 +8,7 @@ export const ORG_VERSION = 1;
 
 /**
  * One per format change, in order: { to, title, apply(text) => text }. `to` is the version it produces (from = to - 1).
- * `title` is a Hebrew line for the PR. apply() must not touch `version:`: migrateOrg sets it.
+ * `title` is an English line for the PR. apply() must not touch `version:`: migrateOrg sets it.
  * @type {{ to: number, title: string, apply: (text: string) => string }[]}
  */
 export const ORG_MIGRATIONS = [];

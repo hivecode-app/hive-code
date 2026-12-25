@@ -2,7 +2,7 @@
 
 ## Language
 
-- Every message to the owner is in his or her language (`owner_language` in `company/org.yaml`, set from the app's language). Code, commits and identifiers can be in English.
+- Every message to the owner is in his or her language (`owner_language` in `company/org.yaml`, set from the app's language). Everything written to a repo or to GitHub (code, comments, commits, branches, PRs, issues, review comments, docs) is in English.
 
 ## git
 

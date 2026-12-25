@@ -186,7 +186,9 @@ test('system prompt (L0+L1): dossier, how to reply, Authority, charter; task wor
   // #51: the owner's language to everyone, titles included (no owner_language in this org: English, the engine default).
   assert.match(worker, /The `description` of every tool call \(`Bash` and the rest\) is in English/);
   assert.match(worker, /\*\*Write every message to the owner in English\.\*\* שירה reads English/);
-  assert.match(worker, /task and ticket titles/);
+  assert.match(worker, /task titles, tool `description`s/);
+  assert.match(worker, /\*\*Everything written to a repo or to GitHub is in English\*\*: code, comments, commits, branches, PR titles and bodies, issues/);
+  assert.match(worker, /The PR title and body in English\./);
   assert.match(worker, /gh pr merge --squash/);
   // The worker runs in another project's checkout: the company skills by absolute path.
   assert.ok(worker.includes(`\`${join(companyDir, 'skills', 'reviewer', 'SKILL.md')}\``), 'absolute reviewer skill path');
