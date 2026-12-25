@@ -129,7 +129,7 @@ export function buildReport({ run = sh, state, configDir, data, engine = engineR
     `apiUrl: ${apiUrl ?? '(לא מוגדר ב-hq.config.json)'} · appUrl: ${cfg.auth?.appUrl ?? '(לא מוגדר)'}`,
     apiUrl ? `${apiUrl}/health מבחוץ: ${run('curl', ['-s', '-o', '/dev/null', '-m', '10', '-w', '%{http_code} %{time_total}s', `${apiUrl}/health`])}` : '',
     artOrigin ? `מסמכים (show): ${artOrigin} ${artAnswer === 'artifact token required 403' ? '✓ עונה'
-      : `✗ לא עונה, וקישורי show לא ייפתחו. צריך כתובת DNS (או Public Hostname ב-tunnel) לשם הזה, והרצה חוזרת של ההתקנה. התשובה: ${artAnswer.slice(0, 200)}`}` : '',
+      : `✗ לא עונה, וקישורי show לא ייפתחו. מריצים שוב את ההתקנה: היא קובעת את הכתובת ואומרת מה חסר. התשובה: ${artAnswer.slice(0, 200)}`}` : '',
     `caddy (מערכת): ${run('systemctl', ['is-active', 'caddy'])}`,
     `cloudflared: ${run('systemctl', ['is-active', 'cloudflared'])}`,
     `tailscale funnel:\n${run('tailscale', ['funnel', 'status'], { timeout: 10_000 })}`,

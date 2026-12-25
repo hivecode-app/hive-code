@@ -162,9 +162,27 @@ record_set() {
 for(let i=0;i<kv.length;i+=2)r[kv[i]]=kv[i+1];fs.writeFileSync(f,JSON.stringify(r,null,2)+"\n",{mode:0o600})' "$RECORD" "$@"
 }
 
-# Whether a name is the top of its DNS zone (example.com, example.co.il) or a name inside one (hq.example.com).
+# Whether a name is the top of its DNS zone (example.com, example.co.il) or a name inside one (hq.example.com). A name that
+# does not exist yet counts as inside only when the zone above it is Cloudflare's: above an undelegated example.co.il
+# there is only the registry's co.il.
 dns_zone_top() { # yes | no | unknown
-  node -e 'require("dns").promises.resolveSoa(process.argv[1]).then(() => "yes", (e) => ["ENODATA", "ENOTFOUND"].includes(e.code) ? "no" : "unknown").then((r) => process.stdout.write(r))' "$1"
+  node - "$1" <<'EOF'
+const dns = require('dns').promises, name = process.argv[2];
+const code = (e) => e.code;
+(async () => {
+  if (Array.isArray(await dns.resolveCname(name).catch(code))) return 'no';
+  const own = await dns.resolveSoa(name).catch(code);
+  if (typeof own === 'object') return 'yes';
+  if (own === 'ENODATA') return 'no';
+  if (own !== 'ENOTFOUND') return 'unknown';
+  for (let up = name.split('.').slice(1); up.length; up = up.slice(1)) {
+    const soa = await dns.resolveSoa(up.join('.')).catch(code);
+    if (typeof soa === 'object') return /\.ns\.cloudflare\.com$/i.test(soa.nsname) ? 'no' : 'unknown';
+    if (soa !== 'ENODATA' && soa !== 'ENOTFOUND') return 'unknown';
+  }
+  return 'unknown';
+})().then((r) => process.stdout.write(r));
+EOF
 }
 
 [ "$(id -u)" -ne 0 ] || die "לא מריצים את ההתקנה כ-root." "החברה רצה כמשתמש הרגיל שלך, כ-systemd --user. הריצו שוב בלי sudo."
@@ -457,9 +475,7 @@ case "$address" in
     origin="http://localhost:$WEB_PORT"; art_origin="http://art.localhost:$WEB_PORT"; art_address="$art_origin"
     art_hint="journalctl --user -u agent-company-web -n 30" ;;
   domain)
-    origin="https://$domain"
-    case "$domain" in app.*) art_host="art.${domain#app.}" ;; *) art_host="art.$domain" ;; esac
-    art_origin="https://$art_host"; art_address="$art_host"
+    origin="https://$domain"; art_host="art.$domain"; art_origin="https://$art_host"; art_address="$art_host"
     art_hint="צריך רשומת DNS ל-$art_host, לאותה כתובת כמו $domain. אחרי שהיא קיימת: systemctl --user restart agent-company-web"
     say "ב-DNS צריך שתי רשומות לשרת הזה: $domain, ו-$art_host למסמכים שהעובדים מציגים." ;;
   tunnel)
@@ -469,7 +485,7 @@ case "$address" in
     case "$(dns_zone_top "$domain")" in
       yes) art_host="art.$domain" ;;
       no) case "$domain" in app.*) art_host="art.${domain#app.}" ;; *) art_host="art-$domain" ;; esac ;;
-      *) die "ה-DNS לא עונה על $domain, ובלעדיו אי אפשר לקבוע כתובת למסמכים." "בודקים שהדומיין פעיל ב-Cloudflare, ומריצים שוב." ;;
+      *) die "$domain לא נמצא ב-DNS, ובלי זה אי אפשר לקבוע כתובת בטוחה למסמכים." "בודקים שהדומיין נכון ופעיל ב-Cloudflare, מוסיפים ב-tunnel Public Hostname: $domain → HTTP → 127.0.0.1:$WEB_PORT, ומריצים שוב." ;;
     esac
     art_origin="https://$art_host"; art_address="http://$art_host:$WEB_PORT"
     art_hint="ב-Cloudflare, באותו tunnel, מוסיפים Public Hostname: $art_host → HTTP → 127.0.0.1:$WEB_PORT" ;;

@@ -119,7 +119,7 @@ test('the units it writes hold the shifts back like the engine\'s own: hq first 
 
 /** Runs the installer's own step 6 (the address and the Caddyfile) and the hq.config.json of step 7, in a temporary home,
  *  with stand-ins for what reaches outside: Caddy, tailscale, getcap and the DNS answer. */
-function configure({ address, domain = '', zoneTop = 'no' }) {
+function configure({ address, domain = '', dns = {} }) {
   const home = mkdtempSync(join(tmpdir(), 'install-address-'));
   try {
     const src = readFileSync(script, 'utf8');
@@ -134,19 +134,26 @@ function configure({ address, domain = '', zoneTop = 'no' }) {
     fake(join(bin, 'getcap'), 'echo cap_net_bind_service');
     fake(join(bin, 'tailscale'), `echo '{"BackendState":"Running","Self":{"DNSName":"box.tail1.ts.net."}}'`);
     fake(join(home, 'fake-caddy'), 'exit 0');
+    writeFileSync(join(home, 'dns.cjs'), `const answers = ${JSON.stringify(dns)};
+const answer = (type) => async (name) => {
+  const a = answers[name]?.[type] ?? answers[name]?.error ?? (answers[name] ? 'ENODATA' : 'ENOTFOUND');
+  if (typeof a === 'string') throw Object.assign(new Error(a), { code: a });
+  return a;
+};
+Object.assign(require('dns').promises, { resolveSoa: answer('soa'), resolveCname: answer('cname') });`);
     const run = [
       'set -euo pipefail',
       between("MARK='", '# Versioned copy shared'),
       'step() { :; }; say() { printf "%s\\n" "$*"; }; done_() { :; }; die() { printf "%s\\n" "$@" >&2; exit 1; }',
       'record_get() { :; }; record_set() { :; }',
-      'dns_zone_top() { printf %s "$ZONE_TOP"; }',
+      between('dns_zone_top() {', '[ "$(id -u)" -ne 0 ]'),
       'arch=amd64; address="$1"; domain="$2"; company_home="$HOME/company"',
       'mkdir -p "$BIN" "$ENGINE" "$STATE"; mv "$HOME/fake-caddy" "$BIN/caddy-$CADDY_VERSION"',
       between('# ── 6. the public address', '# ── the browser'),
       between('cfg_changed="$(node - ', 'done_ "hq.config.json:'),
     ].join('\n');
     const r = spawnSync('bash', ['-c', run, 'install', address, domain], {
-      encoding: 'utf8', env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, XDG_CONFIG_HOME: '', ZONE_TOP: zoneTop },
+      encoding: 'utf8', env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, XDG_CONFIG_HOME: '', NODE_OPTIONS: `--require ${join(home, 'dns.cjs')}` },
     });
     if (r.status !== 0) return { status: r.status, stderr: r.stderr };
     return {
@@ -164,13 +171,16 @@ const documentsBody = () => {
   return site.slice(site.indexOf('art.hq.example.com {') + 'art.hq.example.com {'.length).trimEnd();
 };
 
+const cloudflare = { soa: { nsname: 'ada.ns.cloudflare.com' } }, registry = { soa: { nsname: 'ns1.ns.il' } };
 const modes = [
   { name: 'funnel', args: { address: 'funnel' }, app: 'https://box.tail1.ts.net', art: 'https://box.tail1.ts.net:8443', site: 'http://:7481', local: true },
   { name: 'domain', args: { address: 'domain', domain: 'HQ.example.com' }, app: 'https://hq.example.com', art: 'https://art.hq.example.com', site: 'art.hq.example.com' },
-  { name: 'domain, app.', args: { address: 'domain', domain: 'app.example.com' }, app: 'https://app.example.com', art: 'https://art.example.com', site: 'art.example.com' },
-  { name: 'tunnel, inside a zone', args: { address: 'tunnel', domain: 'hq.example.com' }, app: 'https://hq.example.com', art: 'https://art-hq.example.com', site: 'http://art-hq.example.com:7480', local: true },
-  { name: 'tunnel, app.', args: { address: 'tunnel', domain: 'app.example.com' }, app: 'https://app.example.com', art: 'https://art.example.com', site: 'http://art.example.com:7480', local: true },
-  { name: 'tunnel, the top of a zone', args: { address: 'tunnel', domain: 'example.co.il', zoneTop: 'yes' }, app: 'https://example.co.il', art: 'https://art.example.co.il', site: 'http://art.example.co.il:7480', local: true },
+  { name: 'domain, app.', args: { address: 'domain', domain: 'app.example.com' }, app: 'https://app.example.com', art: 'https://art.app.example.com', site: 'art.app.example.com' },
+  { name: 'tunnel, inside a zone', args: { address: 'tunnel', domain: 'hq.example.com', dns: { 'hq.example.com': {} } }, app: 'https://hq.example.com', art: 'https://art-hq.example.com', site: 'http://art-hq.example.com:7480', local: true },
+  { name: 'tunnel, a name not created yet', args: { address: 'tunnel', domain: 'hq.example.com', dns: { 'example.com': cloudflare } }, app: 'https://hq.example.com', art: 'https://art-hq.example.com', site: 'http://art-hq.example.com:7480', local: true },
+  { name: 'tunnel, a CNAME to a zone top', args: { address: 'tunnel', domain: 'hq.example.com', dns: { 'hq.example.com': { cname: ['example.com'], ...cloudflare } } }, app: 'https://hq.example.com', art: 'https://art-hq.example.com', site: 'http://art-hq.example.com:7480', local: true },
+  { name: 'tunnel, app.', args: { address: 'tunnel', domain: 'app.example.com', dns: { 'app.example.com': {} } }, app: 'https://app.example.com', art: 'https://art.example.com', site: 'http://art.example.com:7480', local: true },
+  { name: 'tunnel, the top of a zone', args: { address: 'tunnel', domain: 'example.co.il', dns: { 'example.co.il': cloudflare, 'co.il': registry } }, app: 'https://example.co.il', art: 'https://art.example.co.il', site: 'http://art.example.co.il:7480', local: true },
   { name: 'local', args: { address: 'local' }, app: 'http://localhost:7480', art: 'http://art.localhost:7480', site: 'http://art.localhost:7480', local: true },
 ];
 for (const m of modes) {
@@ -188,8 +198,10 @@ for (const m of modes) {
   });
 }
 
-test('a tunnel whose DNS zone cannot be read stops, rather than guess a name that may belong to someone else', () => {
-  const r = configure({ address: 'tunnel', domain: 'example.co.il', zoneTop: 'unknown' });
-  assert.equal(r.status, 1);
-  assert.match(r.stderr, /example\.co\.il/);
+test('a tunnel on a domain that is not delegated, or whose DNS does not answer, stops rather than guess a name that may belong to someone else', () => {
+  for (const dns of [{ 'co.il': registry }, { 'example.co.il': { error: 'ETIMEOUT' }, 'co.il': registry }, { 'co.il': { error: 'ESERVFAIL' } }]) {
+    const r = configure({ address: 'tunnel', domain: 'example.co.il', dns });
+    assert.equal(r.status, 1, JSON.stringify(dns));
+    assert.match(r.stderr, /example\.co\.il/);
+  }
 });

@@ -23,7 +23,7 @@ Hive Code runs on a Linux server you own, as your regular user, with your Claude
   | Tunnel, the zone itself | `https://example.com` | `https://art.example.com` |
   | Your own domain | `https://hq.example.com` | `https://art.hq.example.com` |
 
-  An address that starts with `app.` gets `art.` in its place: `app.example.com` and `art.example.com`. The tunnel's name is a sibling because Cloudflare's free certificate covers only one level under your zone.
+  With a tunnel, `app.example.com` gets `art.example.com`. The tunnel's name is a sibling because Cloudflare's free certificate covers only one level under your zone.
 - **A phone:** Android has an app. On iPhone, use the browser.
 
 ## Run the installer
