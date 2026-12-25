@@ -1636,5 +1636,12 @@
   "hoursCount": "{count, plural, =1{שעה} =2{שעתיים} other{{count} שעות}}",
   "accountMenu": "הגדרות ומיון",
   "approvalRequest": "בקשת אישור",
-  "codeChangeN": "שינוי {n}"
+  "codeChangeN": "שינוי {n}",
+  "workerFinished": "{gender, select, f{סיימה} other{סיים}}",
+  "messageGoesTo": "{gender, select, f{{name} סיימה} other{{name} סיים}}. ההודעה תגיע ל{to}",
+  "messageForwarded": "הועברה",
+  "messageForwardedTo": "הועברה ל{to} · ",
+  "toTheReply": "לתשובה",
+  "toTheMessage": "להודעה",
+  "toTheTask": "למשימה"
 }

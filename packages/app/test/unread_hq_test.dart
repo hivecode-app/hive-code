@@ -13,6 +13,7 @@ class _FakeHq {
   late HttpServer server;
   final calls = <String>[];
   final sockets = <WebSocket>[];
+  Map<String, List<Map<String, dynamic>>> history = {};
   Map<String, Map<String, dynamic>> convs = {
     'adi': {'identity': 'adi', 'unread': 2, 'muted_until': null},
     'yoav': {'identity': 'yoav', 'unread': 1, 'muted_until': 99999999999999},
@@ -46,6 +47,8 @@ class _FakeHq {
             {'id': 'o1', 'from_identity': 'owner', 'to_identity': 'agent-company-t1', 'kind': 'tell', 'body': 'שלום', 'created_at': 500, 'state': 'delivered'},
           ],
         };
+      } else if (path == '/api/messages') {
+        out = {'messages': history[req.uri.queryParameters['identity']] ?? []};
       } else if (path.endsWith('/mute')) {
         out = {'conversation': {'identity': path.split('/')[3], 'unread': 0, 'muted_until': 1}};
       } else {
@@ -137,6 +140,42 @@ void main() {
     expect(r.ok, isTrue);
     expect(fake.calls, contains('POST /api/conversations/agent-company-t1/mute {"for":"week"}'));
     expect(hq.data!.conversation('agent-company-t1')!.muted, isTrue);
+  });
+
+  test('hq backend: a message to a finished worker says who has it, from the history and live', () async {
+    final fake = _FakeHq();
+    await fake.start();
+    addTearDown(() => fake.server.close(force: true));
+    Map<String, dynamic> mine(String id, int at, {String state = 'failed', Object? forwarded}) =>
+        {'id': id, 'from_identity': 'owner', 'to_identity': 'agent-company-t1', 'kind': 'tell', 'body': id, 'created_at': at, 'state': state, 'forwarded': forwarded};
+    fake.history['agent-company-t1'] = [
+      mine('lost', 400),
+      mine('old', 450, forwarded: {'to': 'yoav', 'id': 'old-fwd', 'reply': 'r1'}),
+      mine('o1', 500, state: 'queued'),
+      {'id': 'r9', 'from_identity': 'agent-company-t1', 'to_identity': 'owner', 'kind': 'tell', 'body': 'א\n\nב', 'text_ref': 'b2', 'created_at': 300, 'state': 'handled'},
+    ];
+    final hq = HqBackend(baseUrl: fake.url, token: 't');
+    addTearDown(hq.dispose);
+    await hq.start();
+    await until(() => hq.status.state == LinkState.online);
+    await hq.openConversation('agent-company-t1');
+    UserMsg msg(String id) => hq.data!.chats['agent-company-t1']!.items.whereType<UserMsg>().firstWhere((m) => m.id == id);
+    expect(hq.data!.chats['agent-company-t1']!.refs['r9']!.textRef, 'b2');
+    expect(msg('lost').delivery, Delivery.failed);
+    expect((msg('old').delivery, msg('old').forwarded), (Delivery.forwarded, (to: 'yoav', id: 'old-fwd', reply: 'r1')));
+
+    void state(int seq, Object? forwarded) => fake.send({'seq': seq, 'type': 'message.state', 'identity': 'agent-company-t1', 'data': {
+      'id': 'o1', 'state': 'failed', 'from': 'owner', 'to': 'agent-company-t1', 'forwarded': ?forwarded}});
+    state(101, {'to': 'yoav', 'id': 'o1-fwd', 'reply': null});
+    await until(() => msg('o1').delivery == Delivery.forwarded);
+    expect(msg('o1').forwarded, (to: 'yoav', id: 'o1-fwd', reply: null));
+    expect(hq.data!.conversation('agent-company-t1')!.delivery, Delivery.forwarded);
+    state(102, {'to': 'yoav', 'id': 'o1-fwd', 'reply': 'r2'});
+    await until(() => msg('o1').forwarded?.reply == 'r2');
+    expect(msg('o1').forwarded?.reply, 'r2');
+    state(103, null);
+    await until(() => msg('o1').delivery == Delivery.failed);
+    expect(msg('o1').delivery, Delivery.failed);
   });
 
   test('hq backend: "since you were here" comes from hq, follows another device, and is told when he leaves', () async {

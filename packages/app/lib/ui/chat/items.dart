@@ -85,6 +85,7 @@ class Meta extends StatelessWidget {
       Delivery.queued => ('schedule', p.text2, UiCopy.copy.queued),
       Delivery.delivered => ('check', p.text3, UiCopy.copy.delivered),
       Delivery.read || Delivery.handled => ('done_all', p.read, UiCopy.copy.read),
+      Delivery.forwarded => ('forward', p.text3, UiCopy.copy.messageForwarded),
       Delivery.failed => ('error', p.urgent, UiCopy.copy.notDelivered),
     };
     return Semantics(
@@ -167,7 +168,7 @@ class UserBubble extends StatelessWidget {
         child: images.isEmpty ? body : IntrinsicWidth(child: body),
       ), // as wide as the image (or the text), WhatsApp
     );
-    final waiting = msg.waitingOn;
+    final waiting = msg.waitingOn, forwarded = msg.forwarded;
     final pendingMedia = msg.attachments.any((a) => a.id == null && a.transfer != null);
     final under = pendingMedia && msg.delivery != Delivery.failed
         ? _QLine(text: AppLocalizations.of(context).mediaWaiting, link: UiCopy.copy.retract, onTap: onRetract)
@@ -178,6 +179,11 @@ class UserBubble extends StatelessWidget {
             Delivery.queued when msg.priority == Priority.now => null,
             Delivery.queued => _QLine(text: UiCopy.copy.queued3(msg.priority == Priority.later ? UiCopy.copy.endQueue : UiCopy.copy.afterCurrentStep), link: UiCopy.copy.retract, onTap: onRetract),
             Delivery.pendingConnection => _QLine(text: UiCopy.copy.waitingConnection2, link: UiCopy.copy.retract, onTap: onRetract),
+            Delivery.forwarded when forwarded != null => _QLine(
+              text: UiCopy.copy.messageForwardedTo(StoreScope.of(context).data!.who(forwarded.to).name),
+              link: forwarded.reply == null ? UiCopy.copy.toTheMessage : UiCopy.copy.toTheReply,
+              onTap: () => Nav.chat(context, forwarded.to, message: (id: forwarded.reply ?? forwarded.id, text: null)),
+            ),
             // hq catches a message it could not deliver by itself (error-watch.ts): "נשלח לטיפול" is true here too.
             Delivery.failed => _QLine(text: ErrorReports.instance.active ? UiCopy.copy.notDelivered2(SentNote.text) : UiCopy.copy.notDelivered3, link: UiCopy.copy.tryAgain2, onTap: onRetry),
             _ => null,

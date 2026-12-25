@@ -18,7 +18,7 @@ import '../system_bar.dart';
 import 'product_theme.dart';
 import 'search_screen.dart';
 
-String productStatus(BuildContext context, WorkerStatus status) {
+String productStatus(BuildContext context, WorkerStatus status, Gender gender) {
   final l = AppLocalizations.of(context);
   return switch (status) {
     WorkerStatus.free => l.available,
@@ -28,7 +28,7 @@ String productStatus(BuildContext context, WorkerStatus status) {
     WorkerStatus.stuck => l.stuck,
     WorkerStatus.restarting => l.restarting,
     WorkerStatus.resting => l.resting,
-    WorkerStatus.done => l.done,
+    WorkerStatus.done => l.workerFinished(gender.name),
   };
 }
 
@@ -332,7 +332,7 @@ class _AccountMenu extends StatelessWidget {
 bool putOff(CompanyData d, String id) => d.waiting.any((w) => w.from == id && w.state == WaitState.notNow && !d.superseded(w));
 
 /// A chat's third line (mockup a-he-home-phone), the first that holds: what he is asked ("מחכה לך", "שאלה אליך"),
-/// stuck, the stage of its task ("בבדיקה: …"), what it works on, "הושלם" (#40). Free and resting have none.
+/// stuck, the stage of its task ("בבדיקה: …"), what it works on, "סיים" (#40). Free and resting have none.
 (String, String, bool)? chatLine(BuildContext context, CompanyData d, AppStore store, String id) {
   final l = AppLocalizations.of(context);
   final asks = [for (final w in d.needsYou) if (w.from == id) w];
@@ -359,7 +359,7 @@ bool putOff(CompanyData d, String id) => d.waiting.any((w) => w.from == id && w.
   if (task != null && task.stage != TaskStage.development) return (task.stage == TaskStage.approval ? 'hourglass_top' : stageIcon(task.stage!), l.stageTask(stageLabel(l, task.stage!), title!), false);
   final now = title ?? presence?.currentTask ?? presence?.activity;
   if (status == WorkerStatus.working && now != null && now.trim().isNotEmpty) return ('play_arrow', plainTitle(now), false);
-  return (statusIcon(status), [productStatus(context, status), if (now?.trim().isNotEmpty == true) plainTitle(now!)].join(' · '), false);
+  return (statusIcon(status), [productStatus(context, status, d.who(id).gender), if (now?.trim().isNotEmpty == true) plainTitle(now!)].join(' · '), false);
 }
 
 /// "מאז שהיית פה" (notifications-policy): what finished since he last left the chats, one folded line.

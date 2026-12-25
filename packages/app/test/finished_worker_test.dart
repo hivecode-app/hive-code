@@ -1,0 +1,169 @@
+// A conversation with a task worker that finished (task 44): the conversation says so, the field says who gets the
+// message before it is sent, and a message that was passed on says to whom, with the way to the answer. Red only
+// when nobody has it.
+import 'package:agent_company/data/fake_backend.dart';
+import 'package:agent_company/data/hq_backend.dart';
+import 'package:agent_company/data/store.dart';
+import 'package:agent_company/l10n/ui_copy.dart';
+import 'package:agent_company/model/models.dart';
+import 'package:agent_company/model/task_progress.dart';
+import 'package:agent_company/ui/chat/chat_screen.dart';
+import 'package:agent_company/ui/common.dart';
+import 'package:agent_company/ui/product/chats.dart';
+import 'package:agent_company/ui/tasks/task_screen.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'helpers.dart';
+import 'product_test.dart' show productApp;
+
+final _at = kDemoNow.subtract(const Duration(hours: 1));
+
+FinishedWork _work({String? to = 'dana'}) =>
+    FinishedWork(task: 3698, title: 'בדיקת מסך התשלום', summary: 'מסך התשלום עובד גם בטלפונים ישנים', at: _at, messagesTo: to);
+
+void _finish(AppStore store, {String? to = 'dana', List<UserMsg> sent = const []}) {
+  final d = store.data!;
+  d.presence['shira'] = Presence(status: WorkerStatus.done, activity: 'בדיקת מסך התשלום', finished: _work(to: to));
+  d.waiting.removeWhere((w) => w.from == 'shira');
+  d.chats['shira'] = Conversation(identityId: 'shira', items: [
+    TextMsg(id: 's1', ts: _at, text: 'סיימתי. מסך התשלום עובד גם בטלפונים ישנים.'),
+    ...sent,
+  ]);
+  store.notifyListeners(); // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
+}
+
+UserMsg _sent(Delivery delivery, {ForwardedTo? forwarded}) =>
+    UserMsg(id: 'm1', ts: kDemoNow, text: 'אפשר לבדוק גם באייפד?', delivery: delivery, forwarded: forwarded);
+
+class _TaskBackend extends FakeBackend {
+  _TaskBackend({this.outcome}) : super(simulate: false, now: kDemoNow);
+  final String? outcome;
+  @override
+  Future<TaskProgress?> taskDetail(int id) async => TaskProgress(id: id, title: 'בדיקת מסך התשלום', worker: 'shira', outcome: outcome);
+}
+
+Finder _icon(String name) => find.byWidgetPredicate((w) => w is Ic && w.name == name);
+
+void main() {
+  testWidgets('the conversation says it finished, when and what, and opens the task', (tester) async {
+    final store = await pumpApp(tester, home: const ChatScreen(identityId: 'shira'));
+    expect(find.byKey(const Key('chat-finished')), findsNothing);
+    _finish(store);
+    await tester.pump();
+    final bar = find.byKey(const Key('chat-finished'));
+    expect(find.descendant(of: bar, matching: findShown('סיימה · 13:06')), findsOneWidget);
+    expect(find.descendant(of: bar, matching: findShown('מסך התשלום עובד גם בטלפונים ישנים')), findsOneWidget);
+    expect(find.descendant(of: bar, matching: _icon('check_circle')), findsOneWidget);
+    await tester.tap(bar);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(tester.widget<ProductTaskScreen>(find.byType(ProductTaskScreen)).id, 3698);
+  });
+
+  testWidgets('the list says "סיימה" with check_circle', (tester) async {
+    final store = await pumpApp(tester, size: const Size(342, 1600), home: const Scaffold(body: ProductChats(compact: true)));
+    _finish(store);
+    if (store.data!.conversation('shira') == null) {
+      store.data!.conversations.add(const ConversationSummary(identityId: 'shira', lastLine: 'סיימתי', time: '13:06'));
+    }
+    store.touch();
+    await tester.pump();
+    final row = find.ancestor(of: find.text('שירה'), matching: find.byType(InkWell)).first;
+    expect(find.descendant(of: row, matching: find.textContaining('סיימה')), findsOneWidget);
+    expect(find.descendant(of: row, matching: _icon('check_circle')), findsOneWidget);
+  });
+
+  testWidgets('the task page says it by the name of who did it', (tester) async {
+    final page = await productApp(tester, language: 'he', backend: _TaskBackend(), home: const ProductTaskScreen(id: 3698));
+    _finish(page);
+    await tester.pump();
+    expect(findShown('סיימה · 13:06'), findsOneWidget);
+  });
+
+  testWidgets('a cancelled task has no "סיימה" on its page', (tester) async {
+    final page = await productApp(tester, language: 'he', backend: _TaskBackend(outcome: 'cancelled'), home: const ProductTaskScreen(id: 3698));
+    _finish(page);
+    await tester.pump();
+    expect(findShown('סיימה · 13:06'), findsNothing);
+  });
+
+  testWidgets('before sending: the field says who gets it; a worker that gets its own messages has no such line', (tester) async {
+    final store = await pumpApp(tester, home: const ChatScreen(identityId: 'shira'));
+    _finish(store);
+    await tester.pump();
+    expect(findShown('שירה סיימה. ההודעה תגיע לדנה'), findsOneWidget);
+    expect(find.text('הודעה לדנה'), findsOneWidget);
+    for (final to in ['shira', null]) {
+      _finish(store, to: to);
+      await tester.pump();
+      expect(findShown('ההודעה תגיע'), findsNothing);
+      expect(find.text('הודעה לשירה'), findsOneWidget);
+      expect(find.byKey(const Key('chat-finished')), findsOneWidget);
+    }
+  });
+
+  testWidgets('after sending: who has it, neutral, then the way to the answer in that conversation', (tester) async {
+    final store = await pumpApp(tester, home: const ChatScreen(identityId: 'shira'));
+    _finish(store, sent: [_sent(Delivery.forwarded, forwarded: (to: 'dana', id: 'm1-fwd', reply: null))]);
+    await tester.pump();
+    expect(findShown('הועברה לדנה'), findsOneWidget);
+    expect(find.text('להודעה'), findsOneWidget);
+    expect(find.text(UiCopy.copy.tryAgain2), findsNothing);
+    expect(_icon('error'), findsNothing);
+
+    // The answer came: the same row changes.
+    store.data!.chats['shira']!.items.whereType<UserMsg>().single.forwarded = (to: 'dana', id: 'm1-fwd', reply: 'a1');
+    store.touch();
+    await tester.pump();
+    await tester.tap(find.text('לתשובה'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(tester.widgetList<ChatScreen>(find.byType(ChatScreen)).last.identityId, 'dana');
+  });
+
+  testWidgets('"לתשובה" reaches a reply that streamed in as several bubbles: its last one', (tester) async {
+    ChatScreen.pendingTarget['dana'] = 'a1';
+    final store = await pumpApp(tester, home: const ChatScreen(identityId: 'dana'));
+    store.data!.chats['dana'] = Conversation(identityId: 'dana', items: [
+      TextMsg(id: 't:b1', ts: _at, text: 'בודקת.'),
+      TextMsg(id: 't:b2', ts: _at, text: 'עובד גם באייפד.'),
+      for (var i = 0; i < 30; i++) TextMsg(id: 'later$i', ts: kDemoNow, text: 'עדכון $i'),
+    ])..refs['a1'] = RefMessage(from: 'dana', to: 'owner', body: 'בודקת.\n\nעובד גם באייפד.', ts: _at, textRef: 'b2');
+    store.touch();
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 200));
+    }
+    expect(findShown('עובד גם באייפד.'), findsOneWidget);
+  });
+
+  testWidgets('nobody has it: still red, with another try', (tester) async {
+    final store = await pumpApp(tester, home: const ChatScreen(identityId: 'shira'));
+    _finish(store, to: null, sent: [_sent(Delivery.failed)]);
+    await tester.pump();
+    expect(findShown('לא נמסר'), findsOneWidget);
+    expect(find.text(UiCopy.copy.tryAgain2), findsOneWidget);
+    expect(_icon('error'), findsOneWidget);
+  });
+
+  test('delivery: hq says who has it, never guessed from the id', () {
+    final to = {'to': 'dana', 'id': 'm1-fwd', 'reply': null};
+    expect(deliveryOf({'state': 'failed', 'forwarded': to}), Delivery.forwarded);
+    expect(forwardedOf({'state': 'failed', 'forwarded': to}), (to: 'dana', id: 'm1-fwd', reply: null));
+    expect(forwardedOf({'forwarded': {...to, 'reply': 'a1'}})!.reply, 'a1');
+    expect(deliveryOf({'id': 'x-fwd', 'state': 'failed', 'forwarded': null}), Delivery.failed);
+    // hq's copy first: it was passed on after this device saw it fail; the copy failed after it was passed on.
+    expect(furtherDelivery(Delivery.forwarded, Delivery.failed), Delivery.forwarded);
+    expect(furtherDelivery(Delivery.failed, Delivery.forwarded), Delivery.failed);
+  });
+
+  for (final dark in [false, true]) {
+    testWidgets('golden: the conversation${dark ? ', dark' : ''}', (tester) async {
+      final store = await pumpApp(tester, dark: dark, home: const ChatScreen(identityId: 'shira'));
+      _finish(store, sent: [_sent(Delivery.forwarded, forwarded: (to: 'dana', id: 'm1-fwd', reply: 'a1'))]);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/chat/finished${dark ? '-dark' : ''}.png'));
+    });
+  }
+}

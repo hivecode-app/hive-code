@@ -261,7 +261,7 @@ class _State extends StatelessWidget {
         const SizedBox(width: 4),
         Flexible(
           child: Text(
-            status == WorkerStatus.waiting ? AppLocalizations.of(context).needsYou : productStatus(context, status),
+            status == WorkerStatus.waiting ? AppLocalizations.of(context).needsYou : productStatus(context, status, d.who(id).gender),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: T.small.copyWith(color: p.text),

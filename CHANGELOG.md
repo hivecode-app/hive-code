@@ -20,6 +20,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 ### Changed
 - Workers run Claude Code 2.1.358 (was 2.1.303). `company update` installs it, and goes back to the previous version if its check fails.
 - When the check before a tool call breaks (it crashes, does not start or takes too long), the call is refused. Until now it went through.
+- A conversation with a worker that finished says so: when, what it did, and a link to the task. The field says who gets the message before it is sent, and a message that was passed on shows "Forwarded to" with a link to the answer, in place of "Not delivered". Older messages show it too. Red is only for a message nobody received.
 - Workers on Codex (off by default) run under the same guards as Claude workers: forbidden commands, the main checkouts, and no merge without a review and green CI. If the guard does not run, the shift stops and whoever opened the task is told. One limit of Codex: text typed into a process that is already running is not checked.
 - A message to a Codex worker reaches it in the middle of its work, not when its turn ends, and an urgent one from the owner stops a command that is safe to stop.
 - The merge gate also checks CI: a pull request cannot merge while a check on its latest commit is failing, still running or was cancelled. A repository with no CI still merges on the review alone.

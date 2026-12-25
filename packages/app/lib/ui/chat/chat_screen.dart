@@ -16,6 +16,7 @@ import '../../theme/tokens.dart';
 import '../common.dart';
 import '../selection.dart';
 import '../convs/conversations_screen.dart';
+import '../tasks/task_screen.dart' show ProductTaskScreen;
 import 'chat_scroll.dart';
 import 'composer.dart';
 import 'conversation_tasks.dart';
@@ -145,9 +146,10 @@ class _ChatScreenState extends State<ChatScreen> {
     final t = _target;
     if (t == null) return null;
     final start = _targetText == null ? null : _snippet(_targetText!);
+    final streamed = chat.refs[t]?.textRef;
     bool hit(ChatItem i) => switch (i) {
           AskCard() => i.askId == t || i.id == t,
-          UserMsg() || TextMsg() || InternalMsg() => i.id == t || i.id == 'msg:$t',
+          UserMsg() || TextMsg() || InternalMsg() => i.id == t || i.id == 'msg:$t' || streamed != null && i.id == 't:$streamed',
           _ => false,
         };
     bool byText(ChatItem i) => start != null && start.isNotEmpty && (i is TextMsg || i is UserMsg || i is InternalMsg) && _snippet(_textOf(i)).startsWith(start);
@@ -521,6 +523,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
     List<Widget> conversation() => [
       if (_sourceMissing) Semantics(liveRegion: true, child: Padding(padding: const EdgeInsets.all(12), child: Text(AppLocalizations.of(context).progressSourceMissing))),
+      if (presence.finished != null && selectedItem == null) _FinishedBar(who: who, work: presence.finished!),
       if (open.isNotEmpty && selectedItem == null) _PinBar(open: open, onTap: () => _toAsk(open.first)),
       Expanded(
         child: Container(
@@ -738,7 +741,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Object? _rowSig(ChatItem it, String? hitId) => switch (it) {
         TextMsg() => (it.text, it.streaming, it.author, it.attachments.length, selected == it.id, hitId == it.id, _flash == it.id, Object.hashAll([for (final t in _taskCards[it.id] ?? const <TaskProgress>[]) (t.id, t.title, t.stage)])),
-        UserMsg() => (it.text, it.delivery, it.priority, it.waitingOn, it.replyTo?.text, selected == it.id, hitId == it.id, _flash == it.id),
+        UserMsg() => (it.text, it.delivery, it.priority, it.waitingOn, it.forwarded, it.replyTo?.text, selected == it.id, hitId == it.id, _flash == it.id),
         _ => null,
       };
 
@@ -1097,6 +1100,48 @@ Set<String> supersededGos(List<ChatItem> items) {
     if (!(newest[g.from]?.ts.isAfter(g.ts) ?? false)) newest[g.from] = g;
   }
   return {for (final g in open) if (!identical(newest[g.from], g)) g.id};
+}
+
+/// The worker finished: when, what it did, and its task.
+class _FinishedBar extends StatelessWidget {
+  const _FinishedBar({required this.who, required this.work});
+  final Identity who;
+  final FinishedWork work;
+  @override
+  Widget build(BuildContext context) {
+    UiCopy.watch(context);
+    final p = context.p;
+    final summary = work.summary?.trim();
+    return Semantics(
+      button: true,
+      child: Material(
+        color: p.surface,
+        child: InkWell(
+          key: const Key('chat-finished'),
+          onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => ProductTaskScreen(id: work.task))),
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 48),
+            decoration: BoxDecoration(border: Border(bottom: BorderSide(color: p.line))),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: Row(children: [
+              Ic(statusIcon(WorkerStatus.done), size: 18, fill: true, color: p.text),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text('${statusWord(WorkerStatus.done, who.gender)} · ${whenV2(work.at, CompanyTime.now())}',
+                      style: TextStyle(fontFamily: kFont, fontSize: 13.5, height: 1.4, fontWeight: FontWeight.w700, color: p.text)),
+                  ProductContentText(summary == null || summary.isEmpty ? work.title : summary,
+                      maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontFamily: kFont, fontSize: 13.5, height: 1.4, color: p.text2)),
+                ]),
+              ),
+              const SizedBox(width: 8),
+              Text(UiCopy.copy.toTheTask, style: TextStyle(fontFamily: kFont, fontSize: 13.5, fontWeight: FontWeight.w700, color: p.accent)),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 /// "מחכה לך" strip: what is open for him here can never scroll away unseen. A tap anywhere on it brings the
