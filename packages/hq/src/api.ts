@@ -854,9 +854,9 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
 
   // WS /ws?after=<seq>&identity=<id>: replays events after seq, then streams live (B.8 "resume from the last seq").
   const wss = new WebSocketServer({ noServer: true });
-  // A revoked device loses its live stream at once, not on its next request.
   const live = hq.cfg.dictate.live?.account;
   if (live && !hq.accounts.get(live)) console.error('dictate-live: off, dictate.live.account names no configured account');
+  // A revoked device loses its live stream at once, not on its next request.
   const deviceSockets = new Map<string, Set<WebSocket>>();
   const offRevoke = hq.auth.onRevoke((ids) => {
     for (const id of ids) for (const ws of deviceSockets.get(id) ?? []) ws.close(4401, 'device revoked');

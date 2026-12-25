@@ -65,11 +65,11 @@ export function finishedBrief(store: Store, identity: string, log: string | null
     .get(identity, OWNER, end) as { to_identity: string; body: string; created_at: number } | undefined;
   if (report) parts.push(`## Your last report, to \`${report.to_identity}\`, ${when(report.created_at)}\n\n${quote(cut(report.body, REPORT_CHARS))}`);
 
-  const talk = db.prepare(`SELECT from_identity, body, created_at FROM messages WHERE ((from_identity = @o AND to_identity = @i) OR (from_identity = @i AND to_identity = @o))
-    AND kind NOT IN ('system','note') AND state != 'queued' AND forwarded_id IS NULL ORDER BY created_at DESC, rowid DESC LIMIT ${MESSAGES}`).all({ o: OWNER, i: identity }) as { from_identity: string; body: string; created_at: number }[];
+  const talk = db.prepare(`SELECT from_identity, body, created_at, dictated FROM messages WHERE ((from_identity = @o AND to_identity = @i) OR (from_identity = @i AND to_identity = @o))
+    AND kind NOT IN ('system','note') AND state != 'queued' AND forwarded_id IS NULL ORDER BY created_at DESC, rowid DESC LIMIT ${MESSAGES}`).all({ o: OWNER, i: identity }) as { from_identity: string; body: string; created_at: number; dictated: number }[];
   if (talk.length) {
     parts.push(`## Your conversation with the owner so far, the last messages\n\n${talk.reverse()
-      .map((m) => `${m.from_identity === OWNER ? 'The owner' : 'You'}, ${when(m.created_at)}\n${quote(cut(m.body, MESSAGE_CHARS))}`).join('\n\n')}`);
+      .map((m) => `${m.from_identity === OWNER ? 'The owner' : 'You'}${m.dictated ? ' (dictated)' : ''}, ${when(m.created_at)}\n${quote(cut(m.body, MESSAGE_CHARS))}`).join('\n\n')}`);
   }
 
   parts.push(log ? `## The work log\n\n\`${log}\`: all you wrote and ran in this task, in order, with the results (long ones are cut). It is big. Each entry opens with \`### <time> · you | message | tool <name> | result\`.`
