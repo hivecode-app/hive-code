@@ -281,7 +281,7 @@ abstract class Backend extends ChangeNotifier {
   Future<CommandResult> answerAsk(String askId, AskOption option, {String? from});
 
   /// Free text (and images, [UserMsg.attachments] style) as the answer to a question.
-  Future<CommandResult> freeAnswer(String askId, String text, {List<Attachment> attachments = const []});
+  Future<CommandResult> freeAnswer(String askId, String text, {List<Attachment> attachments = const [], bool dictated = false});
   Future<CommandResult> go(WaitItem item);
 
   /// "לא עכשיו": the item stays open, below the rest, on every device and after a refresh.

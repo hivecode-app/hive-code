@@ -9,6 +9,9 @@ export interface DictateConfig {
   /** dictate-server's address; null = no dictation on this hq (the mic answers 503). */
   url: string | null;
   token: string | null;
+  /** The live dictation (dictate-live.ts): the account (`accounts[].name`) whose login it goes on. null = off, and the app's mic
+   *  goes on through `url` as before. */
+  live?: { account: string | null };
 }
 
 /** The limit Caddy had before hq took this over: about 13 minutes of 16 kHz mono PCM16. */

@@ -24,7 +24,7 @@ class FakeRecorder implements Recorder {
   bool started = false, cancelled = false;
   int starts = 0, stops = 0;
   @override
-  Future<void> start() async {
+  Future<void> start({void Function(Uint8List pcm)? onAudio}) async {
     starts++;
     if (gate != null) await gate!.future;
     if (startError != null) throw startError!;

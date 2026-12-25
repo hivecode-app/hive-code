@@ -9,6 +9,7 @@ import { productPreferences } from './i18n.ts';
 // /api/auth/* (getting a device token: passkey or pairing code, auth.ts). A token is either hq's own
 // api-token (stays on the server) or a device token. The app uses this through Caddy; mcp-company and
 // hooks use it for writes (idempotent by msg_id). POST /api/dictate/transcribe streams to dictate-server (dictate.ts).
+// WS /api/dictate/live: text while the owner speaks (dictate-live.ts).
 // GET /api/app/latest and /api/app/apk/:code: the in-app update of the Android app (app-release.ts).
 import { ETA_KINDS } from './estimates.ts';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -21,6 +22,7 @@ import type { Hq } from './hq.ts';
 import type { AwaitingOutcome } from './awaiting.ts';
 import { AuthError, type Caller } from './auth.ts';
 import { proxyDictate } from './dictate.ts';
+import { LIVE_PATH, liveDictation } from './dictate-live.ts';
 import { MUTE_FOR } from './conversations.ts';
 import { readRaw, UPLOAD_PART_BYTES, toDTO, UploadError } from './uploads.ts';
 import { OWNER } from '@company/shared';
@@ -230,7 +232,7 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     const b = await body();
     if (hq.inbox.get(Number(params[0]))?.kind === 'awaiting') throw new HttpError(409, 'a task card closes with done or failed');
     const answer = str(b.answer, 'answer', !hasFiles(b)) ?? '';
-    try { return hq.mailbox.reply(Number(params[0]), answer, strings(b.attachments, 'attachments')); }
+    try { return hq.mailbox.reply(Number(params[0]), answer, strings(b.attachments, 'attachments'), b.dictated === true); }
     catch (e) {
       const why = (e as Error).message;
       throw new HttpError(/no inbox item/.test(why) ? 404 : /already handled/.test(why) ? 409 : 400, why);
@@ -275,7 +277,7 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     return { message: hq.mailbox.tell({
       msg_id: str(b.msg_id, 'msg_id', false), from: str(b.from, 'from', false), to: str(b.to, 'to')!, body: str(b.body, 'body', !hasFiles(b)) ?? '',
       urgency: oneOf(b.urgency, URGENCIES, 'urgency'), priority: oneOf(b.priority, PRIORITIES, 'priority'), ref: str(b.ref, 'ref', false),
-      attachments: strings(b.attachments, 'attachments'), chat: true, pass_on: b.pass_on === true,
+      attachments: strings(b.attachments, 'attachments'), chat: true, pass_on: b.pass_on === true, dictated: b.dictated === true,
     }) };
   });
   route('POST', '/api/messages/:id/handled', ({ params }) => ({ ok: hq.mailbox.markHandled(decodeURIComponent(params[0]!)) }));
@@ -327,7 +329,7 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     const by = oneOf(b.by, ['owner', 'manager'] as const, 'by') ?? 'owner';
     try {
       return { ask: hq.mailbox.answer(decodeURIComponent(params[0]!), str(b.answer, 'answer', !hasFiles(b)) ?? '', by, str(b.why, 'why', false),
-        strings(b.attachments, 'attachments')) };
+        strings(b.attachments, 'attachments'), b.dictated === true) };
     } catch (e) { throw new HttpError(/no ask/.test((e as Error).message) ? 404 : /must be/.test((e as Error).message) ? 400 : 409, (e as Error).message); }
   });
 
@@ -853,6 +855,8 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
   // WS /ws?after=<seq>&identity=<id>: replays events after seq, then streams live (B.8 "resume from the last seq").
   const wss = new WebSocketServer({ noServer: true });
   // A revoked device loses its live stream at once, not on its next request.
+  const live = hq.cfg.dictate.live?.account;
+  if (live && !hq.accounts.get(live)) console.error('dictate-live: off, dictate.live.account names no configured account');
   const deviceSockets = new Map<string, Set<WebSocket>>();
   const offRevoke = hq.auth.onRevoke((ids) => {
     for (const id of ids) for (const ws of deviceSockets.get(id) ?? []) ws.close(4401, 'device revoked');
@@ -861,17 +865,26 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
     const url = requestUrl(req);
     if (!url) return rejectUpgrade(socket, 400, 'Bad Request');
     const protoToken = String(req.headers['sec-websocket-protocol'] ?? '').split(',').map((s) => s.trim()).find((p) => p.startsWith('token.'))?.slice(6);
-    const c = url.pathname === '/ws' ? (caller(req, url, true) ?? who(protoToken)) : null;
+    const live = url.pathname === LIVE_PATH;
+    // The live dictation takes the device token only as a protocol or a header: never in the path a proxy logs.
+    const c = url.pathname === '/ws' ? (caller(req, url, true) ?? who(protoToken)) : live ? (caller(req, url) ?? who(protoToken)) : null;
     if (!c) return rejectUpgrade(socket, 401, 'Unauthorized');
+    if (live && c.kind !== 'device') return rejectUpgrade(socket, 403, 'Forbidden');
+    const dictation = live ? liveDictation(hq) : null;
+    if (live && !dictation) return rejectUpgrade(socket, 503, 'Service Unavailable');
     wss.handleUpgrade(req, socket, head, (ws) => {
+      // A malformed frame: ws closes the socket, and 'close' cleans up.
+      ws.on('error', (e) => console.error(`api: ws ${url.pathname} socket error: ${String(e)}`));
       try {
         if (c.kind === 'device') {
           const set = deviceSockets.get(c.id) ?? new Set<WebSocket>();
           deviceSockets.set(c.id, set.add(ws));
-          hq.auth.link(c.id, 1);
-          ws.on('close', () => { set.delete(ws); if (!set.size) deviceSockets.delete(c.id); hq.auth.link(c.id, -1); });
+          // Only the app's own link says "the app is connected": a dictation is a second socket of the same device.
+          if (!dictation) hq.auth.link(c.id, 1);
+          ws.on('close', () => { set.delete(ws); if (!set.size) deviceSockets.delete(c.id); if (!dictation) hq.auth.link(c.id, -1); });
         }
-        streamEvents(hq, ws, url);
+        if (dictation) dictation(ws);
+        else streamEvents(hq, ws, url);
       } catch (e) {
         console.error(`api: ws ${req.url} failed: ${(e as Error)?.stack ?? e}`);
         ws.close(1011, 'internal error');

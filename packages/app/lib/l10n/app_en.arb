@@ -931,6 +931,7 @@
   "attach2": "Attach",
   "send2": "Send",
   "stopRecording": "Stop recording",
+  "liveTextStopped": "Live text stopped. Recording continues, and the full text will appear at the end.",
   "transcribing": "Transcribing",
   "dictation": "Dictation",
   "part2": "Part {p0} of {p1} · ",

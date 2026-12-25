@@ -29,10 +29,10 @@ class Recording extends FakeBackend {
   }
 
   @override
-  Future<CommandResult> freeAnswer(String askId, String text, {List<Attachment> attachments = const []}) async {
+  Future<CommandResult> freeAnswer(String askId, String text, {List<Attachment> attachments = const [], bool dictated = false}) async {
     answers.add((askId, text));
     if (!answerResult.ok) return answerResult;
-    return super.freeAnswer(askId, text, attachments: attachments);
+    return super.freeAnswer(askId, text, attachments: attachments, dictated: dictated);
   }
 
   @override

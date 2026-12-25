@@ -28,13 +28,13 @@ class SlowPost extends FakeBackend {
   }
 
   @override
-  Future<CommandResult> freeAnswer(String askId, String text, {List<Attachment> attachments = const []}) => post.future;
+  Future<CommandResult> freeAnswer(String askId, String text, {List<Attachment> attachments = const [], bool dictated = false}) => post.future;
 }
 
 class ManualAnswer extends GatedMediaBackend {
   final answers = <String>[];
   @override
-  Future<CommandResult> freeAnswer(String askId, String text, {List<Attachment> attachments = const []}) async {
+  Future<CommandResult> freeAnswer(String askId, String text, {List<Attachment> attachments = const [], bool dictated = false}) async {
     answers.add(askId);
     return const CommandResult.ok();
   }
@@ -43,7 +43,7 @@ class ManualAnswer extends GatedMediaBackend {
 class RejectedAnswer extends PartialBackend {
   int retractCalls = 0;
   @override
-  Future<CommandResult> freeAnswer(String askId, String text, {List<Attachment> attachments = const []}) async => const CommandResult.fail('Question already answered', gone: true);
+  Future<CommandResult> freeAnswer(String askId, String text, {List<Attachment> attachments = const [], bool dictated = false}) async => const CommandResult.fail('Question already answered', gone: true);
   @override
   Future<CommandResult> retract(String identityId, String msgId) async {
     retractCalls++;
