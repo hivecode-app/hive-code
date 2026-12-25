@@ -185,6 +185,7 @@ test('update: an org.yaml format change waits on a branch in the company repo; m
     assert.equal(readlinkSync(join(f.engines, 'current')), 'v1.0.0');
     assert.equal(readFileSync(join(f.home, 'company/org.yaml'), 'utf8'), 'version: 1\n', 'main is not rewritten');
     assert.equal(sh(f.home, 'git show engine-update/org-v2:company/org.yaml'), 'version: 2\n');
+    assert.equal(sh(f.home, 'git log -1 --format=%s engine-update/org-v2').trim(), 'org.yaml: format 2, for the engine update to v1.1.0', 'the commit is English');
     assert.equal(sh(f.home, 'git worktree list').trim().split('\n').length, 1, 'the temporary worktree is gone');
     assert.match(r.stdout, /company update v1\.1\.0/);
     // A rerun before the merge does not open it twice.

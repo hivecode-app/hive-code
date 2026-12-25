@@ -84,9 +84,9 @@ else
 fi
 node "$HERE/split-links.mjs" "$src" "$ENGINE" "$slug" | sed 's/^/  /'
 git -C "$src" add -A
-git -C "$src" -c core.hooksPath=/dev/null commit -q -m "החברה ב-COMPANY_HOME: companyHome ב-hq.config.json, וקישורים למנוע
+git -C "$src" -c core.hooksPath=/dev/null commit -q -m "Company in COMPANY_HOME: companyHome in hq.config.json, and links to the engine
 
-פוצל מ-$slug@${from:0:12} (scripts/split-company.sh)." || say "אין מה להתאים"
+Split from $slug@${from:0:12} (scripts/split-company.sh)." || say "אין מה להתאים"
 
 step "check:contract על התוצאה"
 node "$HERE/check-contract.mjs" "$src" || die "check:contract נכשל על התוצאה ($src)"

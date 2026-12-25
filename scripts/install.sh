@@ -391,7 +391,7 @@ else
   ident=()
   git -C "$part" config user.name >/dev/null || ident+=(-c "user.name=$(id -un)")
   git -C "$part" config user.email >/dev/null || ident+=(-c "user.email=$(id -un)@$(hostname)")
-  git -C "$part" "${ident[@]}" commit --quiet -m "החברה נוצרה מערכת הפתיחה של agent-company ($(readlink "$ENGINE"))" \
+  git -C "$part" "${ident[@]}" commit --quiet -m "Company created from the agent-company starter ($(readlink "$ENGINE"))" \
     || die "ה-commit הראשון של החברה נכשל (למשל commit.gpgsign בלי מפתח זמין). מתקנים ומריצים שוב."
   # An existing empty dir (maybe a mount point) gets the contents; otherwise the dir itself moves in.
   if [ -d "$company_home" ]; then

@@ -1,24 +1,24 @@
-# Hive Code: הלוגו
+# Hive Code: the logo
 
-"אות בתוך תא": האות H של Hive, חצובה מתוך תא אחד בכוורת. רן בחר בה, בכחול של האפליקציה, ב-07/11/2026.
+"A letter inside a cell": the H of Hive, carved out of one cell of a honeycomb. The owner chose it, in the app's blue, on 07/11/2026.
 
-| קובץ | מה |
+| File | What |
 |---|---|
-| `mark-light.svg` / `.png` | הסימן לבד, `#1F6FEB`, לרקע בהיר |
-| `mark-dark.svg` / `.png` | הסימן לבד, `#7AAEFF`, לרקע כהה |
-| `logo-light.svg` / `.png` | הסימן והשם (Heebo 700, הומר לקווים), לרקע בהיר |
-| `logo-dark.svg` / `.png` | הסימן והשם, לרקע כהה |
-| `app-icon.svg` / `.png` | האייקון: סימן לבן על ריבוע כחול |
-| `github-avatar.png` | אווטאר ל-GitHub, ‏500×500. GitHub חותך את הפינות בעצמו |
+| `mark-light.svg` / `.png` | The mark alone, `#1F6FEB`, for a light background |
+| `mark-dark.svg` / `.png` | The mark alone, `#7AAEFF`, for a dark background |
+| `logo-light.svg` / `.png` | The mark and the name (Heebo 700, converted to outlines), for a light background |
+| `logo-dark.svg` / `.png` | The mark and the name, for a dark background |
+| `app-icon.svg` / `.png` | The icon: a white mark on a blue square |
+| `github-avatar.png` | A GitHub avatar, 500×500. GitHub rounds the corners itself |
 
-**המקור הוא אחד:** הצורה מוגדרת ב-`packages/app/tool/make_icons.mjs`, שמייצר את האייקון לאנדרואיד (adaptive, כולל monochrome), ל-web, ל-favicon ול-PWA. את הקבצים כאן מייצר `make_brand.mjs`, מאותה הגדרה. משנים את הצורה רק שם, ומריצים את שניהם:
+**There is one source:** the shape is defined in `packages/app/tool/make_icons.mjs`, which generates the icon for Android (adaptive, including monochrome), web, favicon and PWA. `make_brand.mjs` generates the files here from the same definition. Change the shape only there, and run both:
 
 ```
 node packages/app/tool/make_icons.mjs
 npm i --no-save opentype.js && node docs/brand/hive-code/make_brand.mjs
 ```
 
-בראש README ב-GitHub, עם החלפה לפי מצב כהה:
+At the top of a README on GitHub, switching by dark mode:
 
 ```html
 <picture>

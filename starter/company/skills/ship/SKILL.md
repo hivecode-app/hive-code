@@ -16,7 +16,7 @@ Per the default charter in `company/company.md`. If the project has a deviation 
 
 - Commit with a message that explains why, not only what. At the end of the message, the attribution line the harness gives.
 - `git push -u origin <branch>`.
-- `gh pr create` with a body in the owner's language: what changed, why, how it was verified, and what was not verified.
+- `gh pr create` with a title and body in English (everything in the repo and on GitHub is English): what changed, why, how it was verified, and what was not verified.
 - **One task is one PR.** Content and data (question banks, catalogs, translations, assets, generated files) go in a separate commit, or in a separate PR if that is more convenient. The reviewer checks content by sampling and validation, not line by line.
 - **A PR of more than about 1,000 lines of code** (excluding content): before review, check whether it mixes two things that do not depend on each other. If so, split it into two PRs. If not, leave it as it is.
 

@@ -33,7 +33,7 @@ The owner does not open sessions, does not wake workers and does not explain rul
 
 ## How we talk to the owner
 
-- **Every message to the owner is in his or her language** (`owner_language` in [org.yaml](org.yaml), set from the app's language), including status lines and questions. Code, commits and identifiers can be in English.
+- **Every message to the owner is in his or her language** (`owner_language` in [org.yaml](org.yaml), set from the app's language), including status lines and questions. Everything written to a repo or to GitHub is in English: code, comments, commits, branches, PRs, issues, review comments and docs.
 - **A question reaches the owner directly from whoever asks**, without a broken telephone. A question with options arrives as an `ask` card. A question that blocks work and is not answered within 10 minutes goes to the manager (at night: immediately). A question that can wait, waits, and the worker continues with whatever does not depend on it.
 - **Messages from workers raise a notification**, with the worker's name and team. The owner controls muting. What is blocked on the owner (a blocking question, GO, an urgent production fault) also stays in the "Needs you" list.
 - **Timelines at agent pace**, in hours, not weeks. Whoever gave a time keeps it, or says in advance that they will not.

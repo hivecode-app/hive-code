@@ -75,6 +75,8 @@ A worker outlives its sessions. When a session ends (the task is done, the conte
 
 Every shift gets the same kind of system prompt, appended to Claude Code's own (`--append-system-prompt-file`). Its parts go from the most shared to the least: `company.md`, `directives.md` and how workers talk (the same for every shift in the company), then the project's charter (the same for the project's workers), then the worker's identity and whom it reports to, and last the page of the task's domain. Claude Code puts nothing that changes between shifts before the appended part (the working directory and git status go in the first message), so for shifts on the same account, model and tools the shared part is read from the prompt cache instead of being paid for again by every new shift.
 
+`hq` records each turn's prompt-cache use (`turn_cache`: fresh input, cache reads, cache writes). A turn that wrote to the cache much more than it added to the context (10k tokens or more) is a miss, with its cause when `hq` can tell: a new session (`start`), a new run of the same session (`resume`), a compaction (`compact`), another account (`account`), an hour or more since the last turn (`idle`), or `unknown`. `GET /api/cache?hours=&identity=` gives the hit rate per worker and per shift, and the latest misses.
+
 ## More than one machine
 
 Additional machines can join as worker hosts. They run shifts only; `hq` stays on the main server and sends them work over SSH.

@@ -19,11 +19,11 @@ test('store: WAL, migrations idempotent across reopen, toggles seeded once', () 
     const path = join(dir, 'hq.db');
     const s1 = new Store(path);
     assert.equal(s1.db.pragma('journal_mode', { simple: true }), 'wal');
-    assert.equal(s1.schemaVersion, 45);
+    assert.equal(s1.schemaVersion, 46);
     s1.setToggle('probes', false);
     s1.close();
     const s2 = new Store(path);
-    assert.equal(s2.schemaVersion, 45);
+    assert.equal(s2.schemaVersion, 46);
 
     assert.equal(s2.toggle('probes'), false, 'manual off survives restart');
     assert.equal(s2.toggle('scheduler'), true);
@@ -186,7 +186,9 @@ test('system prompt (L0+L1): dossier, how to reply, Authority, charter; task wor
   // #51: the owner's language to everyone, titles included (no owner_language in this org: English, the engine default).
   assert.match(worker, /The `description` of every tool call \(`Bash` and the rest\) is in English/);
   assert.match(worker, /\*\*Write every message to the owner in English\.\*\* שירה reads English/);
-  assert.match(worker, /task and ticket titles/);
+  assert.match(worker, /task titles, tool `description`s/);
+  assert.match(worker, /\*\*Everything written to a repo or to GitHub is in English\*\*: code, comments, commits, branches, PR titles and bodies, issues/);
+  assert.match(worker, /The PR title and body in English\./);
   assert.match(worker, /gh pr merge --squash/);
   // The worker runs in another project's checkout: the company skills by absolute path.
   assert.ok(worker.includes(`\`${join(companyDir, 'skills', 'reviewer', 'SKILL.md')}\``), 'absolute reviewer skill path');
@@ -330,7 +332,7 @@ test('v24: an inbox with rows from before `links` upgrades, and they have none',
     s.db.pragma('user_version = 23');
     s.db.prepare(`INSERT INTO inbox (kind, title, body, urgency, blocking, created_at) VALUES ('go', 'GO: ישן', '', 'normal', 1, 100)`).run();
     (s as unknown as { migrate(): void }).migrate();
-    assert.equal(s.schemaVersion, 45);
+    assert.equal(s.schemaVersion, 46);
 
     const row = s.db.prepare('SELECT title, links FROM inbox').get() as { title: string; links: string | null };
     assert.deepEqual(row, { title: 'GO: ישן', links: null });
@@ -357,7 +359,7 @@ test('v25 (#331): an ask the manager "answered" with a plain tell goes back to i
     item.run('ask', 'dana', 'ask-explicit', 'resolved', 3);
     item.run('escalation_note', 'yoav', 'ask-explicit', 'open', null);
     (s as unknown as { migrate(): void }).migrate();
-    assert.equal(s.schemaVersion, 45);
+    assert.equal(s.schemaVersion, 46);
 
     const open = s.db.prepare(`SELECT kind, from_identity, ref FROM inbox WHERE state = 'open' ORDER BY ref, kind`).all();
     assert.deepEqual(open, [{ kind: 'escalation_note', from_identity: 'yoav', ref: 'ask-explicit' }, { kind: 'ask', from_identity: 'dana', ref: 'ask-plain' }]);

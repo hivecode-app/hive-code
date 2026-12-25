@@ -52,7 +52,7 @@ export function codexTaskInstructions(model?: string): string {
     '- **The independent review runs on Claude**, because you have no subagents and a different model has to review. Run it like this, from the worktree, and wait for the answer: '
       + '`claude -p "<prompt>" --model claude-opus-5-5 --permission-mode bypassPermissions --disallowedTools "Edit,Write,NotebookEdit"` (the prompt first: the last flag takes a list). '
       + 'The prompt: review the PR (the link) per the reviewer skill the task\'s steps point to, with the project\'s charter and lessons, and return findings and a verdict. Fix what came up, and run one narrow review of the fixes\' diff only ("Rounds" in the reviewer skill). After it there is no further round.',
-    '- **In every commit** the trailer `Assisted-by: Codex`. **In the PR body**, a line in the owner\'s language saying it was written on Codex' + (model ? ` (${model})` : '') + ' and reviewed on Claude.',
+    '- **In every commit** the trailer `Assisted-by: Codex`. **In the PR body**, a line in English saying it was written on Codex' + (model ? ` (${model})` : '') + ' and reviewed on Claude.',
   ].join('\n');
 }
 
