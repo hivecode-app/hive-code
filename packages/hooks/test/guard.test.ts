@@ -293,3 +293,52 @@ test('`((a); b)` is nested subshells, not arithmetic: what it runs is checked', 
   assert.ok(sh(`echo $((echo x > ${ROOT}/x.md); ls)`));
   assert.equal(sh(`(( 5 > 3 )) && echo $(( 5 > 3 ))`), null);
 });
+
+test('apply_patch through eval, a shell or a wrapper: the patch text of the outer command is read (#39)', () => {
+  const sh = (command: string) => checkToolUse({ tool_name: 'Bash', tool_input: { command }, cwd: WT }, env);
+  const doc = (file: string) => `<<'EOF'\n*** Begin Patch\n*** Add File: ${file}\n+x\n*** End Patch\nEOF`;
+  for (const run of ['eval apply_patch', 'bash -c apply_patch', "sh -c 'eval apply_patch'", 'env apply_patch', 'timeout 5 apply_patch', `cd ${ROOT}/.worktrees && bash -c apply_patch`]) {
+    assert.match(sh(`${run} ${doc(`${ROOT}/x.md`)}`) ?? '', /apply_patch/, run);
+    assert.equal(sh(`${run} ${doc('x.md')}`), null, run);
+  }
+  assert.ok(sh(`cd ${ROOT} && bash -c apply_patch ${doc('x.md')}`));
+  assert.equal(sh(`eval cat ${doc(`${ROOT}/x.md`)}`), null, 'text, not a patch');
+  assert.equal(sh(`bash -c 'echo apply_patch' ${doc(`${ROOT}/x.md`)}`), null);
+});
+
+test('a keyword counts only where a command starts, and `[[` ends at a `]]` of its own (#39)', () => {
+  for (const c of ['echo then [[ ; git pull', 'echo if [[ x; git pull', 'echo ! [[ ; git pull', 'echo > then [[ ; git pull', '[[ $x =~ ^[[:alnum:]_]+$ ]] && git pull',
+    'if true; then [[ a > b ]]; git pull; fi', 'echo $(case x in a) git pull;; esac)', 'echo "$(case x in (a) ls;; b) git pull;; esac)"',
+    'echo $(if true; then case x in a) git pull;; esac; fi)', 'echo $(case x in a) ls;; esac); git pull', 'echo $(echo case x); git pull', '[[ $([[ a ]] && echo b) ]] && git pull',
+    'git log --grep "$(cat <<\'E\'\ncase sensitivity in paths\nE\n)" && git pull', 'echo $(echo in case ); git pull'])
+    assert.ok(bash(c, ROOT), c);
+  for (const c of ['if true; then [[ $a > $b ]]; fi', 'if ! [[ $a > $b ]]; then ls; fi', 'function f { [[ $a > $b ]]; }', '{ [[ $a > $b ]]; }', '[[ $a =~ [[:alpha:]] && $a > $b ]] && ls',
+    '[[ $a =~ ^[[:alnum:]_]+$ && $a > $b ]]', 'echo then [[ ; git status', 'git log --grep "$(cat <<\'E\'\ncase sensitivity in paths\nE\n)" && git status', 'echo $(case x in a) git log;; esac)', 'echo $(case x in a) echo ">";; esac) "> b"'])
+    assert.equal(bash(c, ROOT), null, c);
+});
+
+test('wrapped git and git that names its directories get the decision of plain git (#38)', () => {
+  const forms = (dir: string) => [`/usr/bin/git -C ${dir} pull`, `env git -C ${dir} pull`, `env -u X A=1 git -C ${dir} commit -m x`, `timeout 60 git -C ${dir} pull`, `command git -C ${dir} pull`,
+    `sudo -u u nice -n 5 git -C ${dir} pull`, `{ git -C ${dir} pull; }`, `if true; then git -C ${dir} pull; fi`, `while ! git -C ${dir} pull; do sleep 1; done`,
+    `{ cd ${dir}; git pull; }`, `if cd ${dir}; then git pull; fi`,
+    `git --git-dir=${dir}/.git --work-tree=${dir} checkout main`, `git --git-dir ${dir}/.git --work-tree ${dir} reset --hard`, `git -C ${dir} --work-tree=. pull`,
+    `git -C ${dir} update-ref refs/heads/main origin/main`, `git -C ${dir} update-ref -m why HEAD origin/main`, `git -C ${dir} fetch . origin/main:main`, `git -C ${dir} fetch -u origin +main:refs/heads/main`];
+  for (const c of forms(ROOT)) assert.match(bash(c, '/tmp') ?? '', /`git [\w-]+` in/, c);
+  for (const c of forms(WT)) assert.equal(bash(c, '/tmp'), null, c);
+  assert.ok(bash(`git --git-dir=${ROOT}/.git update-ref HEAD x`, '/tmp'), 'the git directory alone');
+  assert.match(bash('git update-ref refs/heads/main x', ROOT)!, /scripts\/deploy\.sh/, 'the reason for a move');
+  for (const c of ['git fetch origin', 'git fetch origin main', 'git fetch origin main:refs/remotes/origin/main', 'git fetch origin pull/5/head:pr-5', 'git update-ref refs/company/preserved/t HEAD',
+    '/usr/bin/git status', 'env git log -1', 'timeout 60 git fetch origin', 'command -v git', 'if git diff --quiet; then echo clean; fi', 'echo env git pull', `git --git-dir=/tmp/x/.git --work-tree=/tmp/x commit -m x`,
+    `git --git-dir=${ROOT}/.git/worktrees/t9 --work-tree=${WT} commit -m x`, `env git worktree add -b x .worktrees/x origin/main`])
+    assert.equal(bash(c, ROOT), null, c);
+  for (const c of ['sudo tee memory/a.md', '/bin/cp /tmp/a memory/a', 'ls | xargs -I{} cp {} memory/', 'timeout 5 sed -i s/a/b/ README.md']) assert.ok(bash(c, ROOT), c);
+});
+
+test('the deployer keeps the exemption inside a nested shell, for that command only (#39)', () => {
+  const adi = { home: HOME, identity: 'adi' };
+  for (const c of ["bash -c 'scripts/deploy.sh hq > deploy.log'", 'eval "scripts/deploy.sh > deploy.log"', 'echo "$(scripts/deploy.sh > deploy.log)"', 'timeout 900 scripts/deploy.sh > deploy.log']) {
+    assert.equal(bash(c, ROOT, adi), null, c);
+    assert.ok(bash(c, ROOT), c);
+  }
+  assert.ok(bash("bash -c 'scripts/deploy.sh; git pull'", ROOT, adi));
+});

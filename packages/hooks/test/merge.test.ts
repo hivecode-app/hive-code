@@ -33,11 +33,13 @@ test('detectMerges: other commands are not merges', () => {
 });
 
 test('a word that is the whole command ends the scan, and what runs inside it still counts (#19)', () => {
-  for (const c of ['[[ -n "$x" ]] && gh pr view 5', '(( a + 1 )); gh pr view 5', '$(gh pr view 5)', '`gh pr view 5`', 'if [[ $a == b ]]; then gh pr view 5; fi', 'z=$(f "$1"); case "$z" in yes) $(gh auth status);; esac'])
+  for (const c of ['[[ -n "$x" ]] && gh pr view 5', '(( a + 1 )); gh pr view 5', '$(gh pr view 5)', '`gh pr view 5`', 'if [[ $a == b ]]; then gh pr view 5; fi', 'z=$(f "$1"); case "$z" in yes) $(gh auth status);; esac',
+    'echo then [[ ; gh pr view 5', 'echo $(case x in a) gh pr view 5;; esac)'])
     assert.deepEqual(detectMerges(c, '/w'), [], c);
   for (const c of ['$(gh pr merge 5)', '[[ $(gh pr merge 5) ]]', '[[ -n "$(gh pr merge 5)" ]] && ls', '(( $(gh pr merge 5) ))', '[[ a == b ]] || gh pr merge 5',
     '((gh pr merge 5); ls)', 'ls; ((gh pr merge 5); ls)', '$((gh pr merge 5); ls)', '$(( $(gh pr merge 5) ))', 'echo "$(( 1 + $(gh pr merge 5) ))"',
-    '$(echo ")"; gh pr merge 5)', '((echo "))"; gh pr merge 5); ls)', 'echo [[ ; gh pr merge 5', '[[x; gh pr merge 5'])
+    '$(echo ")"; gh pr merge 5)', '((echo "))"; gh pr merge 5); ls)', 'echo [[ ; gh pr merge 5', '[[x; gh pr merge 5',
+    'echo then [[ ; gh pr merge 5', '[[ $x =~ ^[[:alnum:]_]+$ ]] && gh pr merge 5', 'echo $(case x in a) gh pr merge 5;; esac)', '$(case x in a) ls;; b) gh pr merge 5;; esac)'])
     assert.ok(detectMerges(c, '/w').some((m) => m.ref === '5'), c);
 });
 

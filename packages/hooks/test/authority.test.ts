@@ -33,7 +33,7 @@ test('#480: ordinary commands that mention the words pass', () => {
     'journalctl -b | grep -E "(reboot|shutdown)"', "grep -E 'error|halt|panic' log", 'echo "(halt and catch fire)"',
     "awk '{ halt = 1 }' f", "git commit -m \"$(cat <<'EOF'\nreboot handling: retry\nrm -rf / is refused\nEOF\n)\"",
     "cat > docs/a.md <<'EOF'\nrm -rf / is refused\nshutdown now\nEOF", 'rm -rf /home/u/projects/x', 'rm -rf /var/tmp/x',
-    'systemctl --user status reboot-guard', 'cat /dev/sda1 > /tmp/img',
+    'systemctl --user status reboot-guard', 'cat /dev/sda1 > /tmp/img', 'command -v reboot',
   ]) assert.equal(bash(c), null, c);
   assert.equal(checkAuthority({ tool_name: 'Write', tool_input: { file_path: '/', content: 'rm -rf /' } }), null);
 });
