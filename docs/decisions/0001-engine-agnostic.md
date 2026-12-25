@@ -1,6 +1,6 @@
 # 0001: More than one agent engine
 
-- **Status:** proposed. Takes effect when the company contract changes (see [What changes in the contract](#what-changes-in-the-contract-and-in-public-text)); until then Claude Code stays the only default engine.
+- **Status:** accepted as the plan. The company contract already allows other engines, with Claude Code as the default (dir-0013, 2026-12-25). Nothing here is built yet.
 - **Date:** 2026-12-25
 - **Scope:** `packages/adapter`, `packages/shift-host`, `packages/hooks`, `packages/hq`, the project charter
 - **Versions checked:** Claude Code 2.1.358, Codex CLI 0.180.0. The other CLIs were checked from their public docs only, not run.
@@ -38,6 +38,8 @@ The owner asked for Hive Code to be model agnostic: Codex, Antigravity and the r
 | 14 | Transcript on disk | Recovering a queue after a crash | Degradable: `shift-host` already logs every event |
 | 15 | Fork of a session | Asking a closed session a question | Degradable |
 | 16 | Unattended login on a server, on terms that allow it | Everything | Required |
+| 17 | Subagents, with our hooks running inside them | The independent review, parallel research | Degradable: the review runs as a separate process |
+| 18 | Skills | Repo and company procedures | Degradable: the prompt names the file and the worker reads it. Company skills already work this way |
 
 ## Capability matrix
 
@@ -57,6 +59,8 @@ The owner asked for Hive Code to be model agnostic: Codex, Antigravity and the r
 | Compaction | ✓ | ✓ automatic and on request | ✓ `/compact` | ✓ | ✓ automatic | ◐ | ? |
 | Quota readout | ✓ | ✓ | ✓ `agy usage --json` | ✗ usage only | ? | ◐ | ✗ |
 | Fork | ✓ | ✓ | ✓ over ACP | ✓ | ? | ✓ | ✗ |
+| Subagents | ✓ | ◐ exist, turned off by us; hooks inside them not tested | ? | ✓ | ? | ✓ | ? |
+| Skills | ✓ | ◐ its own folders, not `.claude/skills` | ✓ | ? | ✓ | ? | ? |
 | Login | Claude plan | ChatGPT plan, or API key | Google plan, or API key | API keys, ChatGPT plan, Copilot | Business Code Assist, or API key | xAI account, or API key | API keys |
 
 "Allows" in the hook-failure row for Claude Code describes our own setup: `packages/hooks/src/cli.ts` always exits 0, and only the merge gate turns its own errors into a refusal.
@@ -73,8 +77,8 @@ This is the biggest non-technical risk, and it differs per vendor. These are rea
 
 | Engine | What the vendor says | What we do |
 |---|---|---|
-| Codex | ChatGPT login is supported in the CLI, but API keys are "the recommended default for automation" ([auth](https://learn.chatgpt.com/docs/auth)). We found nothing on third-party clients of `app-server` | Keep the ChatGPT login, as today. Never switch to API billing by itself |
-| Antigravity | The [terms](https://antigravity.google/terms) and [FAQ](https://antigravity.google/docs/faq) allow the unmodified CLI in headless mode and "as a tool or subagent from another harness", and forbid a "raw model proxy for an external agent loop". A forum reply that speaks for Google says `agy acp` as a backend of an "autonomous harness" is [not permitted on consumer logins](https://discuss.ai.google.dev/t/200200), and to use an API key | Unresolved. The owner decides before that step: an API key, or his plan with a risk of losing Antigravity access |
+| Codex | ChatGPT login is supported in the CLI, but for automation API keys are "the recommended default", with access tokens for trusted scripts and private runners ([auth](https://learn.chatgpt.com/docs/auth)). We found nothing on third-party clients of `app-server` | Keep the ChatGPT login, as today. Never switch to API billing by itself |
+| Antigravity | The [terms](https://antigravity.google/terms) and [FAQ](https://antigravity.google/docs/faq) allow the unmodified CLI in headless mode and "as a tool or subagent from another harness", and forbid a "raw model proxy for an external agent loop". A forum reply written on behalf of Antigravity support (the page we read shows no staff badge) says `agy acp` as a backend of an "autonomous harness" is [not permitted on consumer logins](https://discuss.ai.google.dev/t/200200), and to use an API key | Unresolved. The owner decides before that step: an API key, or his plan with a risk of losing Antigravity access |
 | opencode | Offers ChatGPT and Copilot logins. A Claude plan is used by running Claude Code itself ([providers](https://opencode.ai/docs/providers/)) | API keys, for models that no other engine gives us |
 
 ## Codex today
@@ -87,20 +91,21 @@ Two modes exist. `codex/lean` moves the whole company to Codex for the owner's d
 
 **Missing or broken:**
 
-| # | Gap | Effect | Evidence |
-|---|---|---|---|
-| 1 | No hooks are configured | The five classes, the checkout guard and the merge gate are only a request in the prompt. A Codex worker can merge without a review | `codex-process.ts` `codexTaskInstructions` says so itself |
-| 2 | `priority` is ignored and `turn/steer` is not used | A message to a working worker waits until its whole turn ends | `sendUser` and `pump` |
-| 3 | Commands arrive as `/bin/bash -lc '…'` | `safeToInterrupt` recognises none of them, so the owner's urgent message never cuts even an `npm test` | Checked: `npm test` is safe, the wrapped form is not |
-| 4 | Usage has other key names (`inputTokens`, …) | No context size and no cache numbers in `hq` | `contextTokens` reads `iterations`; `cache-use.ts` says so |
-| 5 | The compaction item is not mapped | `hq` does not know a compaction happened | `onLine` has no `contextCompaction` |
-| 6 | Effort is dropped at launch | The configured effort never reaches Codex | `shifts.ts`, launch arguments |
-| 7 | Merges are not recorded | `noteMerge` reads the `PostToolUse` spool, which is empty | follows from 1 |
-| 8 | `~/.codex/AGENTS.md` loads into every worker | The owner's personal instructions mix with the contract. For Claude we exclude the equivalent file | `instructionSources` in the `thread/start` reply |
-| 9 | New instructions on resume wait for a compaction | A changed contract does not reach a resumed Codex shift | Measured: the old text answered until a compaction, then the new one |
-| 10 | Task workers only, on the main server only | No standing worker or manager, no second machine | `ingest.ts`, `scheduler.ts` |
-| 11 | The binary is whatever is on `PATH` | An update can break us with no canary | no Codex rows in `adapter/contract.yaml` |
-| 12 | The review command names a fixed Claude model | It ages with every model release | `codexTaskInstructions` |
+| # | Gap | Effect | Evidence | Closed in step |
+|---|---|---|---|---|
+| 1 | No hooks are configured | The five classes, the checkout guard and the merge gate are only a request in the prompt. A Codex worker can merge without a review | `codex-process.ts` `codexTaskInstructions` says so itself | 1 |
+| 2 | `priority` is ignored and `turn/steer` is not used | A message to a working worker waits until its whole turn ends | `sendUser` and `pump` | 2 |
+| 3 | Commands arrive as `/bin/bash -lc '…'` | `safeToInterrupt` recognises none of them, so the owner's urgent message never cuts even an `npm test` | Checked: `npm test` is safe, the wrapped form is not | 2 |
+| 4 | Usage has other key names (`inputTokens`, …) | No context size and no cache numbers in `hq` | `contextTokens` reads `iterations`; `cache-use.ts` says so | 3 |
+| 5 | The compaction item is not mapped | `hq` does not know a compaction happened | `onLine` has no `contextCompaction` | 3 |
+| 6 | Effort is dropped at launch | The configured effort never reaches Codex | `shifts.ts`, launch arguments | 3 |
+| 7 | Merges are not recorded | `noteMerge` reads the `PostToolUse` spool, which is empty | follows from 1 | 1 |
+| 8 | `~/.codex/AGENTS.md` loads into every worker | The owner's personal instructions mix with the contract. For Claude we exclude the equivalent file | `instructionSources` in the `thread/start` reply | 3 |
+| 9 | New instructions on resume wait for a compaction | A changed contract does not reach a resumed Codex shift | Measured: the old text answered until a compaction, then the new one | 3 |
+| 10 | Task workers only, on the main server only | No standing worker or manager, no second machine | `ingest.ts`, `scheduler.ts` | 7; second machine: not planned |
+| 11 | The binary is whatever is on `PATH` | An update can break us with no canary | no Codex rows in `adapter/contract.yaml` | 4 |
+| 12 | The review command names a fixed Claude model | It ages with every model release | `codexTaskInstructions` | 1 |
+| 13 | No browser, no subagents, and the repo's Claude skills do not load | Tasks that need them stop as blocked, and the review goes through `claude -p` | `CODEX_TASK_NO_MCP`, `features.multi_agent: false` | 5 |
 
 ### What we measured: our hooks under Codex
 
@@ -109,12 +114,13 @@ We ran `packages/hooks/src/cli.ts`, unchanged, as Codex hooks:
 - `shutdown --help` was **refused by the authority check**, and `gh pr merge` of a PR that does not exist was **refused by the merge gate**. The model received our refusal text.
 - The `SessionStart` hook delivered `prime.json`, and `PostToolUse` lines reached the spool.
 - Hook input has the same shape as Claude's (`tool_name: "Bash"`, the bare command in `tool_input.command`), so the lexer works as is.
-- With `onFailure: "block"`, a hook that crashed or timed out blocked the command. This is stricter than Claude Code.
+- With `onFailure: "block"`, a hook that crashed or timed out blocked the command. This covers a hook process that dies, not errors our own code swallows: see below.
 - Hooks still ran after `thread/resume` in a new process.
 - `turn/steer`, `thread/compact/start`, `thread/fork` and `model_auto_compact_token_limit` all worked.
 
-Four details that will cost time if forgotten:
+Five details that will cost time if forgotten:
 
+- **Our hook hides its own failures.** `packages/hooks/src/cli.ts` exits 0 after an internal error, on unreadable input and after 3 seconds, and the engine reads that as "allowed". Only the merge gate refuses on its own errors. So `onFailure: "block"` alone does not make the guard fail closed.
 - **Trust.** Untrusted hooks are skipped with no error to the client. The `--dangerously-bypass-hook-trust` flag had no effect on `app-server`. What worked is `bypass_hook_trust: true` in the `config` of `thread/start` and `thread/resume`. We did not find it documented, so it needs a canary.
 - **Spelling.** It is `onFailure`. With `on_failure` the hook ran, but a crash let the command through, with no warning.
 - **`apply_patch`.** File edits arrive as `tool_name: "apply_patch"` with the patch as text. `guard.ts` does not know it, so a write into a protected checkout passes. Checked: the same path is refused for `Write` and allowed for `apply_patch`.
@@ -141,16 +147,14 @@ interface EngineCaps {
   midTurnInput: boolean;
   denyHook: 'closed' | 'open';
   quota: boolean;
-  compactOnRequest: boolean;
-  forkSession: boolean;
   multiAccount: boolean;
   remoteNode: boolean;
 }
 ```
 
-A plain map from id to adapter is enough. No plugin loading.
+A plain map from id to adapter is enough. No plugin loading. `denyHook` describes the engine together with our hook, not the engine alone. Compaction on request and fork get a method and a flag when a step needs them.
 
-**Each adapter normalizes on its side of the seam:** the `EngineEvent` stream, bare shell commands, one usage shape, one compaction event. `hq` then asks about capabilities, not names. Around ten checks of `account === 'codex'` in `hq` go away, and `shifts` gets an `engine` column, because "account" currently carries both meanings.
+**Each adapter normalizes on its side of the seam:** the `EngineEvent` stream, bare shell commands, one usage shape, one compaction event. `hq` then asks about capabilities, not names. A dozen checks of `account === 'codex'` in `hq` go away, and `shifts` gets an `engine` column, because "account" currently carries both meanings.
 
 **Stays specific to Claude:** the stream-json protocol, `--settings` generation, several accounts through `CLAUDE_CONFIG_DIR`, the messaging socket, the session registry, and reading its transcript.
 
@@ -172,11 +176,11 @@ The first that is set wins:
 | Engine has | Role |
 |---|---|
 | A deny hook that blocks when it fails (`closed`) | Full worker |
-| A deny hook that allows when it fails (`open`) | Full worker, because this is also Claude Code's level today |
+| A deny hook that allows when it fails (`open`) | Full worker, because this is also Claude Code's level today. Codex is here until the strict mode of step 1 |
 | No deny hook | Not a worker |
 
 - **One policy, several wrappers.** `checkAuthority`, `checkToolUse` and `checkMerge` stay the only implementation. An adapter only translates its engine's hook input and output.
-- **Prove it at start.** `shift-host` lets a shift on a new engine work only after it saw our `SessionStart` hook run. If it did not, the shift fails loudly. Codex skipping untrusted hooks quietly is exactly the case this catches.
+- **Prove it, and keep proving it.** Codex skips untrusted hooks quietly, so configuring them is not evidence. Two checks: a shift fails loudly if our `SessionStart` hook did not run (on Codex it also runs on resume), and `shift-host` interrupts the turn if a command starts without a `PreToolUse` run reported before it. The second check matters, because a session hook says nothing about the deny hook. `hooks/list` does not help: it returned nothing for hooks set in the thread config. An engine that does not report hook runs, or does not run a session hook on resume, needs its own proof before it is admitted.
 - **We looked at a `gh` wrapper on `PATH` for engines without hooks, and rejected it.** It covers merges only, an absolute path goes around it, and it leaves the five classes and the checkout guard open.
 - **Worth adding for every engine:** GitHub branch protection that requires the CI check. It holds whatever the engine does. It cannot replace the merge gate, which also reads our review comment.
 
@@ -186,18 +190,21 @@ Each step is one PR and leaves the company working. Claude workers do not change
 
 | Step | What goes in | What the owner gets | Done when |
 |---|---|---|---|
-| **0. Contract** (manager) | The text changes below | Permission to use what follows | Merged in the company repo |
-| **1. Guards on Codex** | Our hooks in the thread config with `onFailure: "block"`; `apply_patch` in `guard.ts`; the shift fails if the hooks did not run; the handoff through `SessionStart`; merges recorded | A Codex worker cannot merge without a review or run a forbidden command | A real Codex session is refused all three kinds |
+| **0. Contract** | Done in the company's repo. Left: the same change in `starter/` | New companies start with the same rule | Merged here |
+| **1. Guards on Codex** | Our hooks in the thread config with `onFailure: "block"`; a strict mode in `cli.ts` that refuses on its own errors, used for Codex; `apply_patch` in `guard.ts`; the two hook checks; the handoff through `SessionStart`; merges recorded; the review model from config | A Codex worker cannot merge without a review or run a forbidden command | A real Codex session is refused all three kinds, and a test that breaks the hook on purpose is refused too |
 | **2. Messages to a working Codex worker** | `turn/steer` for `next`; bare command names, so `now` can interrupt safely | A message arrives in the middle of the work, not at its end | A message sent during a long command is answered in the same turn |
-| **3. Context, usage and effort** | Usage mapping, compaction event, automatic compaction limit, effort, ignoring the personal `AGENTS.md` | Long Codex tasks do not bloat, and the numbers on screen are real | Context and cache rows exist for a Codex shift |
+| **3. Context, usage and effort** | Usage mapping, compaction event, automatic compaction limit, effort, ignoring the personal `AGENTS.md`; a resume whose prompt changed starts a new shift from the handoff | Long Codex tasks do not bloat, and the numbers on screen are real | Context and cache rows exist for a Codex shift, and a contract change reaches a rested worker |
 | **4. Canary and pinned version** | Codex rows in `adapter/contract.yaml`, checks in `canary.mjs`, a pinned binary, a login check | A Codex update does not break workers by surprise | The canary fails when hook trust stops working |
-| **5. General interface** | `EngineAdapter`, capabilities, the `engine` column; no change in behaviour | Nothing visible. It makes every later engine cheap | No engine names left in `hq` outside the registry |
-| **6. Choosing an engine** | Task, worker, project and company levels; standing workers on Codex; engine shown in the app; quota per engine. Replaces `codex/lean` | Chooses who runs on what, from the app | The manager itself can run a day on Codex |
-| **7. Review across engines** | The reviewer can run on another engine than the author | A second opinion from a different model | A Claude PR reviewed on Codex, and the reverse |
-| **8. ACP adapter, with Antigravity** | A short trial first (hooks, prompt text and MCP over ACP), then `acp-process.ts` | Antigravity workers | Passes the same checks as step 1. Needs the login decision |
-| **9. opencode** | Settings on top of step 8, or its HTTP server if mid-turn input matters | Any other model, through an API key | Same checks |
+| **5. The rest of a worker's tools** | The browser, by the task's choice; subagents, only if our hooks run inside them; the repo's skills | Codex takes tasks that need a browser, and can split work | A forbidden command inside a subagent is refused. If not, subagents stay off and this document says so |
+| **6. General interface** | `EngineAdapter`, capabilities, the `engine` column; no change in behaviour | Nothing visible. It makes every later engine cheap | No engine checks left in `hq` outside the registry and `codex/lean`, which step 7 removes |
+| **7. Choosing an engine** | Task, worker, project and company levels; standing workers on Codex; engine shown in the app; quota per engine. Replaces `codex/lean` | Chooses who runs on what, from the app | The manager itself can run a day on Codex |
+| **8. Review across engines** | The reviewer can run on another engine than the author | A second opinion from a different model | A Claude PR reviewed on Codex, and the reverse |
+| **9. ACP adapter, with Antigravity** | A short trial first (hooks, prompt text and MCP over ACP), then `acp-process.ts` | Antigravity workers | Passes the same checks as step 1. Needs the login decision |
+| **10. opencode** | Settings on top of step 9, or its HTTP server if mid-turn input matters | Any other model, through an API key | Same checks |
 
-**Order.** Step 1 comes before any wider use of Codex, because today the guards there are only text. Steps 2 to 4 make it good enough for real tasks. Step 5 waits for them on purpose: an interface drawn from two complete engines is better than one guessed from one and a half.
+**Order.** Step 1 comes before any wider use of Codex, because today the guards there are only text. Steps 2 to 4 make it good enough for real tasks. Step 6 waits for them on purpose: an interface drawn from two complete engines is better than one guessed from one and a half.
+
+**Not planned:** Codex on a second machine. Tasks for it run on the main server, as today, until someone needs otherwise.
 
 **Trial between 4 and 5:** turn Codex on in one project and give it a few real tasks. The code has never carried one here, so expect findings the tests do not show.
 
@@ -205,31 +212,30 @@ Each step is one PR and leaves the company working. Claude workers do not change
 
 - `bypass_hook_trust` in the thread config may change or disappear. Step 1 refuses to run without hooks, and step 4 adds the canary.
 - `codex app-server` is marked experimental in its own `--help`.
-- Step 6 touches scheduling and accounts, the most delicate part of `hq`. It may split into two PRs.
-- For Antigravity, how to add our prompt text is not documented in the pages we read. If the trial finds no clean way, step 8 stops there and opencode goes first.
+- Step 7 touches scheduling and accounts, the most delicate part of `hq`. It may split into two PRs.
+- For Antigravity, how to add our prompt text is not documented in the pages we read. If the trial finds no clean way, step 9 stops there and opencode goes first.
 
 ## What changes in the contract and in public text
 
-The manager leads the contract change. This only marks the places.
+The manager leads the contract. The main change is already in: principle 2 and "Who we are" in `company.md` allow other agents with Claude Code as the default, "No other AI providers are added" is gone, and dir-0013 records the owner's request. What is left:
 
-| Where | Today | Needs to say |
-|---|---|---|
-| `company.md`, principle 2 | "The engine is the real Claude Code, on the owner's subscription. It is not replaced." | The engines are real agent CLIs on the owner's logins, Claude Code is the default, and we do not write our own |
-| `company.md`, "What we do not do" | "No other AI providers are added." | Remove, or: only the engines listed in the decision |
-| `company.md`, "Who we are" | "whose workers are Claude Code agents" | "coding agents" |
-| `company.md`, default charter, "Model" | "the strongest for everyone" | The strongest of the chosen engine |
-| `directives.md` | No directive on engines | The owner's request, with the quote |
-| `directives.md`, Authority | "Workers run in `bypassPermissions`" and the hook's name | The same list on every engine; the hook is one way to enforce it. The text is compared to the engine's copy, so both change together |
-| Project charters | `codex: { tasks }` | `engine` and the allowed engines (step 6) |
-| `starter/` in this repo | The same sentences | The same changes, in a PR here |
-| `README.md`, `docs/faq.md`, `docs/install.md`, `docs/architecture.md`, `SECURITY.md` | "A team of Claude Code agents", "Your subscription" | Update in step 6, when it is true for users, not before |
+| Where | Today | Needs to say | When |
+|---|---|---|---|
+| `company.md`, principle 2 | "on the owner's own subscriptions" | Whether API keys are allowed too. It is extra billing, so the owner decides | Before step 9 |
+| `directives.md`, Authority | "Workers run in `bypassPermissions`", and the hook enforces the list | The same list on every engine. The text is compared to the engine's copy, so both change together | Step 1 |
+| `skills/reviewer` | Edit tools "are blocked at the settings level" | How it is blocked on each engine (`apply_patch` on Codex) | Step 8 |
+| `skills/ship` | "open a subagent" for the review | Or a separate process | Step 1 |
+| `skills/setup`, `org.yaml` | Checks and reads only Claude logins, quota and memory | Every engine that is turned on | Step 7 |
+| Project charters | `codex: { tasks }` | `engine` and the allowed engines | Step 7 |
+| `starter/` in this repo | The old sentences, "No other AI providers are added" among them | The same changes as the company's contract | Step 0 |
+| `README.md`, `docs/faq.md`, `docs/install.md`, `docs/architecture.md`, `SECURITY.md` | "A team of Claude Code agents", "Your subscription" | Engines the user can choose, when it is true for users and not before | Step 7 |
 
 ## Alternatives considered
 
 - **Calling model APIs directly**, with our own agent loop. Rejected: we would rebuild tools, compaction, caching and permissions, and lose the subscriptions.
 - **Everything through opencode.** One integration for many models, but Claude and Codex would lose features their own CLIs give us today, quota readout among them.
 - **ACP for everything, Codex and Claude included.** Tempting as a single protocol, but we already hold richer native connections to both.
-- **A general interface first, engines after.** Rejected for the order, see step 5.
+- **A general interface first, engines after.** Rejected for the order, see step 6.
 
 ## Sources
 
