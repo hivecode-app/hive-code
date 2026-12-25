@@ -38,6 +38,8 @@
 // - A line the CLI accepted and never read is lost when claude dies: --resume
 //   does not bring its queue back (contract row queue_lost_on_crash). The host
 //   fails it with `resend:true`, and hq queues it again.
+// - Codex: queued => `delivered`, its `userMessage` item => `started`. The same
+//   rule on a crash, read from its rollout file (docs/decisions/0001, step 2).
 // - Command replies (ping/status/usage/context) are never logged: full
 //   get_context_usage pings bloated the bet 4 log.
 // - `send` is idempotent on msgId within a log: a repeat replies with the
@@ -203,7 +205,10 @@ export type HostToHq =
        *  a transcript record that merged several lines. */
       text?: string;
       /** On `failed`: accepted by the CLI and never read, so hq must send it again. */
-      resend?: boolean }
+      resend?: boolean;
+      /** With `resend`, from a worker that is still up (Codex: its turn failed before it read the line): hq sends it
+       *  to this same shift, which may be at work on another message, and does not restart it. */
+      live?: boolean }
   | { t: 'lifecycle'; seq: number; ts: string; state: HostState;
       exitCode?: number | null; signal?: string | null; note?: string;
       /** On `starting`: the session this claude runs (auto-resume only matches its own). */

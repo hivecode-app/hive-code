@@ -9,7 +9,7 @@ import {
   type DeliveryState, type EngineEvent, type HostInfo, type HostState, type HostToHq, type HqToHost,
   type LoggedFrame, type ErrorCode, type SendReply,
 } from '@company/shared';
-import { ClaudeProcess, CodexProcess, consumedLines, type ClaudeProcessHandlers, procStartOf, readTranscript, toContextReply, toUsageReply, projectsDir, type ShiftSpec, type WorkerProcess } from '@company/adapter';
+import { ClaudeProcess, CodexProcess, codexConsumedLines, consumedLines, type ClaudeProcessHandlers, procStartOf, readTranscript, toContextReply, toUsageReply, projectsDir, type ShiftSpec, type WorkerProcess } from '@company/adapter';
 import { DurableLog, type FrameInput } from './log.ts';
 import { SpoolReader } from './spool.ts';
 import { safeToInterrupt } from './safe-tools.ts';
@@ -158,6 +158,8 @@ export class ShiftHost {
     if (st === 'queued') this.advance(msgId, 'delivered');
     else if (st === 'started') { this.advance(msgId, 'started'); this.setState('busy'); this.turnOpen = true; }
     else if (st === 'completed') this.advance(msgId, 'completed');
+    // Codex: its turn failed before the conversation held the line. hq sends it again once, then gives up out loud.
+    else if (st === 'unread') this.advance(msgId, 'failed', 'the turn failed before it was read', true, true);
     else if (st === 'cancelled' || st === 'failed' || st === 'discarded') this.advance(msgId, 'failed', `lifecycle ${st}`);
   }
 
@@ -194,13 +196,13 @@ export class ShiftHost {
 
   // ------------------------------------------------------------ deliveries
 
-  private advance(msgId: string, state: DeliveryState, error?: string, resend = false): void {
+  private advance(msgId: string, state: DeliveryState, error?: string, resend = false, live = false): void {
     const d = this.deliveries.get(msgId);
     if (!d) return;
     if (d.state === 'failed' || d.state === 'completed') return;
     if (state !== 'failed' && RANK[state] <= RANK[d.state]) return;
     d.state = state;
-    this.record({ t: 'delivery', msgId, uuid: d.uuid, state, ...(error ? { error } : {}), ...(resend ? { resend } : {}) }, true);
+    this.record({ t: 'delivery', msgId, uuid: d.uuid, state, ...(error ? { error } : {}), ...(resend ? { resend } : {}), ...(live ? { live } : {}) }, true);
   }
 
   /**
@@ -212,7 +214,8 @@ export class ShiftHost {
     const sent = [...this.deliveries.values()].map((d) => ({ uuid: d.uuid, text: d.text ?? '' }));
     let read = new Set<string>();
     try {
-      read = consumedLines(await readTranscript(this.spec.sessionId, { cwd: this.spec.cwd, projects: projectsDir(this.spec.configDir) }), sent);
+      read = this.spec.provider === 'codex' ? await codexConsumedLines(this.spec, sent)
+        : consumedLines(await readTranscript(this.spec.sessionId, { cwd: this.spec.cwd, projects: projectsDir(this.spec.configDir) }), sent);
     } catch { /* unreadable: what never started counts as unread */ }
     for (const [msgId, d] of this.deliveries) {
       if (read.has(d.uuid)) this.advance(msgId, 'started');
@@ -290,7 +293,8 @@ export class ShiftHost {
     // never by cutting the text.
     const wire = priority === 'now' && this.writing ? 'next' : priority;
     // The CLI takes a `now` line by ending the open turn (error_during_execution): that end is ours.
-    if (wire === 'now' && this.turnOpen) this.nowLines.add(msgId);
+    // Codex reads it inside the turn and ends nothing, so an error there is a real one.
+    if (wire === 'now' && this.spec.provider !== 'codex' && this.turnOpen) this.nowLines.add(msgId);
     const uuid = this.claude.sendUser(text, wire);
     if (existing) { this.byUuid.delete(existing.uuid); this.deliveries.delete(msgId); }
     this.deliveries.set(msgId, { uuid, state: 'written' });

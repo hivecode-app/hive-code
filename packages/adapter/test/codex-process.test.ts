@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CodexProcess, codexHooksConfig, codexMcpConfig, codexTaskInstructions } from '../src/codex-process.ts';
+import { bareCommand, CodexProcess, codexHooksConfig, codexMcpConfig, codexTaskInstructions } from '../src/codex-process.ts';
 import type { ShiftSpec } from '../src/spec.ts';
 import type { EngineEvent } from '@company/shared';
 
@@ -24,7 +24,7 @@ test('Codex delivers ordered turns, tools and final text; resumes the same threa
   const { root, spec } = setup(); const events: EngineEvent[] = []; const states: string[] = [];
   let p = new CodexProcess(spec, { onEvent: (e) => events.push(e), onLifecycle: (e) => states.push(`${e.commandUuid}:${e.state}`) });
   try {
-    p.sendUser('אחד', 'next', 'a'); p.sendUser('שתיים', 'next', 'b');
+    p.sendUser('אחד', 'next', 'a'); p.sendUser('שתיים', 'later', 'b');
     await until(() => events.filter((e) => e.kind === 'result').length === 2);
     assert.deepEqual(events.filter((e) => e.kind === 'text').map((e) => e.text), ['תשובה: אחד', 'תשובה: שתיים']);
     assert.ok(states.includes('a:started') && states.includes('b:started'));
@@ -101,7 +101,7 @@ test('our hooks go into the thread config on start and on resume; the handoff is
   writeFileSync(join(root, 'shifts', spec.shift, 'prime.json'), JSON.stringify({ handoff: 'HANDOFF-TEXT' }));
   let p = new CodexProcess(spec, { onEvent: (e) => events.push(e) });
   try {
-    p.sendUser('command'); p.sendUser('edit');
+    p.sendUser('command'); p.sendUser('edit', 'later');
     await until(() => events.filter((e) => e.kind === 'result').length === 2);
     assert.ok(events.every((e) => e.kind !== 'result' || !e.isError), 'a checked command and a checked edit pass');
     await p.stop(100);
@@ -157,4 +157,111 @@ test('without the hooks command Codex does not start', async () => {
 test('the review runs on the model from the config, or on the CLI default', () => {
   assert.match(codexTaskInstructions('gpt-x', 'claude-from-config'), /claude -p "<prompt>" --model claude-from-config --permission-mode/);
   assert.match(codexTaskInstructions('gpt-x'), /claude -p "<prompt>" --permission-mode/);
+});
+
+const calls = (root: string) => readFileSync(join(root, 'rpc.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((x) => /^(turn|thread\/background)/.test(x.method));
+
+async function live(run: (w: { p: CodexProcess; events: EngineEvent[]; states: string[]; root: string; results: () => EngineEvent[] }) => Promise<void>) {
+  const { root, spec } = setup(); const events: EngineEvent[] = []; const states: string[] = [];
+  const p = new CodexProcess(spec, { onEvent: (e) => events.push(e), onLifecycle: (e) => states.push(`${e.commandUuid}:${e.state}`) });
+  try { await run({ p, events, states, root, results: () => events.filter((e) => e.kind === 'result') }); }
+  finally { await p.stop(100); rmSync(root, { recursive: true, force: true }); }
+}
+
+test('a `next` line sent while a command runs is read and answered in the same turn; `later` waits for its own', async () => {
+  await live(async ({ p, events, states, root, results }) => {
+    p.sendUser('work npm test', 'next', 'a');
+    await until(() => events.some((e) => e.kind === 'tool_use'));
+    assert.deepEqual(events.filter((e) => e.kind === 'tool_use').map((e) => e.input), [{ command: 'npm test' }]);
+    p.sendUser('after', 'later', 'c'); p.sendUser('question', 'next', 'b');
+    await until(() => results().length === 2);
+    const order = events.filter((e) => ['user_echo', 'result', 'text'].includes(e.kind)).map((e) => (e.kind === 'user_echo' ? e.uuid : e.kind === 'text' ? e.text : e.kind));
+    assert.deepEqual(order, ['a', 'b', 'answer: question', 'result', 'c', 'תשובה: after', 'result']);
+    assert.deepEqual(states.filter((x) => x.startsWith('b')), ['b:queued', 'b:started']);
+    assert.deepEqual(calls(root).map((c) => c.method), ['turn/start', 'turn/steer', 'turn/start']);
+  });
+});
+
+test('a line sent while Codex writes waits for the text to close', async () => {
+  await live(async ({ p, events, root, results }) => {
+    p.sendUser('write', 'next', 'a');
+    await until(() => events.some((e) => e.kind === 'user_echo'));
+    p.sendUser('question', 'next', 'b');
+    await until(() => results().length === 1);
+    assert.deepEqual(events.filter((e) => e.kind === 'text').map((e) => e.text), ['whole text', 'answer: question']);
+    assert.equal(calls(root).filter((c) => c.method === 'turn/steer').length, 1);
+  });
+});
+
+test('lines Codex refused, or took and dropped when the turn was cut, get a turn of their own: once each, in order', async () => {
+  await live(async ({ p, events, states, root, results }) => {
+    p.sendUser('hang', 'next', 'a');
+    await until(() => states.includes('a:started'));
+    p.sendUser('never read 1', 'next', 'b'); p.sendUser('never read 2', 'next', 'c');
+    await until(() => calls(root).filter((c) => c.method === 'turn/steer').length === 2);
+    assert.ok(!states.includes('b:started'));
+    await p.interrupt();
+    // `c` is steered into the turn of `b`, which ends without reading it.
+    await until(() => results().length === 3);
+    assert.deepEqual(calls(root).filter((c) => c.method === 'turn/start').map((c) => c.params.clientUserMessageId), ['a', 'b', 'c']);
+    p.sendUser('hang', 'next', 'd');
+    await until(() => states.includes('d:started'));
+    p.sendUser('refuse', 'next', 'e');
+    await until(() => states.includes('e:started'));
+    for (const id of ['a', 'b', 'c', 'd', 'e']) assert.equal(events.filter((e) => e.kind === 'user_echo' && e.uuid === id).length, 1, id);
+  });
+});
+
+test('an interrupt also stops the command that was running; a turn cut before it read its line starts again', async () => {
+  await live(async ({ p, events, states, root, results }) => {
+    p.sendUser('work npm test', 'next', 'a');
+    await until(() => events.some((e) => e.kind === 'tool_use'));
+    await p.interrupt();
+    assert.deepEqual(calls(root).at(-1)!.params, { threadId: 'thread-test', processId: '77' });
+    await until(() => results().length === 1);
+    p.sendUser('unread', 'next', 'b');
+    await until(() => calls(root).filter((c) => c.method === 'turn/start').length === 2);
+    await new Promise((r) => setTimeout(r, 50));
+    await p.interrupt();
+    await until(() => calls(root).filter((c) => c.method === 'turn/start').length === 3);
+    assert.ok(!states.includes('b:started'));
+    assert.equal(calls(root).at(-1)!.params.clientUserMessageId, 'b');
+  });
+});
+
+test('Codex wraps a command in a shell; hq gets the bare line, and anything unclear stays wrapped', () => {
+  // The first six as Codex 0.180.0 reported them.
+  for (const [wrapped, bare] of [
+    ["/bin/bash -lc 'sleep 12; echo done | cat'", 'sleep 12; echo done | cat'],
+    ['/bin/bash -lc ls', 'ls'],
+    [`/bin/bash -lc "echo \\"it's\\""`, `echo "it's"`],
+    [`/bin/bash -lc "printf '%s\\\\n' \\""'$HOME" && ls -la >/dev/null 2>&1'`, `printf '%s\\n' "$HOME" && ls -la >/dev/null 2>&1`],
+    [`/bin/bash -lc "git status --short; echo \\"a'b\\" '"'$x'"'"`, `git status --short; echo "a'b" '$x'`],
+    [`/bin/bash -lc "cat <<'EOF'\nline 'one' \\"two\\"\nEOF"`, `cat <<'EOF'\nline 'one' "two"\nEOF`],
+    ['npm test', 'npm test'],
+  ] as const) assert.equal(bareCommand(wrapped), bare);
+  for (const odd of ["/bin/bash -lc 'npm test' x", "/bin/bash -lc 'npm test'; rm -rf x", '/bin/bash -lc "npm test $(rm x)"', "/bin/bash -lc 'npm test", '/bin/bash -lc npm test',
+    '/bin/bash -lc ', "python -c 'npm test'", "./bash -lc 'npm test'"]) assert.equal(bareCommand(odd), odd);
+});
+
+test('an interrupt also stops a command that started while it was asked, and fails when one does not stop', async () => {
+  await live(async ({ p, states, root, results }) => {
+    p.sendUser('late command', 'next', 'a');
+    await until(() => states.includes('a:started'));
+    await p.interrupt();
+    assert.equal(calls(root).at(-1)!.params.processId, '88');
+    await until(() => results().length === 1);
+    p.sendUser('stuck command', 'next', 'b');
+    await until(() => states.includes('b:started'));
+    await assert.rejects(p.interrupt(), /may still be running: cannot stop it/);
+  });
+});
+
+test('a text that never closes does not hold a line back once a tool runs', async () => {
+  await live(async ({ p, events, states }) => {
+    p.sendUser('open text', 'next', 'a');
+    await until(() => events.some((e) => e.kind === 'tool_use'));
+    p.sendUser('question', 'next', 'b');
+    await until(() => states.includes('b:started'));
+  });
 });

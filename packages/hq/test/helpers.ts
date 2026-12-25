@@ -173,6 +173,13 @@ export class FakeHost {
     }
   }
 
+  /** Codex, still up: a turn that failed before it read its line (shift-protocol.ts `live`). */
+  failLive(msgId: string) {
+    const d = this.disk.delivered.get(msgId)!;
+    d.state = 'failed';
+    this.push({ t: 'delivery', ts: this.iso(), msgId, uuid: d.uuid, state: 'failed', error: 'the turn failed before it was read', resend: true, live: true } as Omit<LoggedFrame, 'seq'>);
+  }
+
   closed = false;
   async close(): Promise<void> {
     if (this.closed) return;
