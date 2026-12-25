@@ -1554,6 +1554,7 @@ class HqBackend extends Backend {
       'body': msg.replyTo == null ? msg.text : '> ${msg.replyTo!.text}\n\n${msg.text}',
       'priority': msg.priority.name,
       if (msg.ref != null) 'ref': msg.ref,
+      if (msg.passOn) 'pass_on': true,
       if (up.isNotEmpty) 'attachments': [for (final a in up) a.id],
     });
     if (!r.ok) {

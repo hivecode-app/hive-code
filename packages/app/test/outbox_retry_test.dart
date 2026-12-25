@@ -212,6 +212,17 @@ void main() {
       expect(r.transient, isFalse);
     });
 
+    test('a message for the lead of a finished worker says so, and only that one', () async {
+      final sent = <Map<String, dynamic>>[];
+      final hq = HqBackend(baseUrl: 'http://hq', token: 't', client: MockClient((req) async {
+        sent.add(jsonDecode(req.body) as Map<String, dynamic>);
+        return http.Response('{}', 200);
+      }));
+      await hq.send('w1', UserMsg(id: 'm-1', ts: DateTime(2026, 10, 21), text: 'x', passOn: true));
+      await hq.send('w1', UserMsg(id: 'm-2', ts: DateTime(2026, 10, 21), text: 'x'));
+      expect([for (final m in sent) m['pass_on']], [true, null]);
+    });
+
     test('the retry carries the same msg_id', () async {
       final ids = <String>[];
       var n = 0;

@@ -101,10 +101,16 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       scope: s('company | project:<p> | personal:<domain> | archive'),
       limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Max results (default 8)' },
     }, []),
-    tool('handoff', 'Shift handoff for the next session: state, decisions and what comes next.', {
+    tool('handoff', 'Shift handoff for the next session: state, decisions and what comes next. A task worker writes one before status done: ' + O + '\'s later questions about the task are answered from it. '
+      + 'Facts only, a line each.', {
       state: s('Current state, one line'),
+      asked: s('What was asked, with what changed on the way'),
       done: strs('What was done'),
-      decisions: strs('Decisions made'),
+      decisions: strs('Decisions made, each with its reason'),
+      rejected: strs('What was tried or considered and dropped, and why'),
+      checked: strs('What was checked, how and with what result'),
+      not_checked: strs('What was not checked'),
+      refs: strs('The PR and the main files'),
       next: strs('Next steps'),
       waiting_on: strs('Who or what it waits on'),
       open_questions: strs('Open questions'),

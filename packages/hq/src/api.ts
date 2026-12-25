@@ -275,7 +275,7 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     return { message: hq.mailbox.tell({
       msg_id: str(b.msg_id, 'msg_id', false), from: str(b.from, 'from', false), to: str(b.to, 'to')!, body: str(b.body, 'body', !hasFiles(b)) ?? '',
       urgency: oneOf(b.urgency, URGENCIES, 'urgency'), priority: oneOf(b.priority, PRIORITIES, 'priority'), ref: str(b.ref, 'ref', false),
-      attachments: strings(b.attachments, 'attachments'), chat: true,
+      attachments: strings(b.attachments, 'attachments'), chat: true, pass_on: b.pass_on === true,
     }) };
   });
   route('POST', '/api/messages/:id/handled', ({ params }) => ({ ok: hq.mailbox.markHandled(decodeURIComponent(params[0]!)) }));
@@ -344,14 +344,15 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     const b = await body();
     const id = decodeURIComponent(params[0]!);
     if (!hq.shifts.get(id)) throw new HttpError(404, `no shift ${id}`);
-    hq.mailbox.chatStopped(id);
+    hq.mailbox.chatStopping(id)();
     await hq.shifts.stop(id, str(b.reason, 'reason', false) ?? 'owner_stop');
     return { shift: hq.shifts.get(id) };
   });
   route('POST', '/api/shifts/:id/interrupt', async ({ params }) => {
     const id = decodeURIComponent(params[0]!);
+    const stopped = hq.mailbox.chatStopping(id);
     await hq.shifts.interrupt(id);
-    hq.mailbox.chatStopped(id);
+    stopped();
     return { ok: true };
   });
 

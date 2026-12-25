@@ -8,9 +8,10 @@ import { AUTO_MODE_MIN_VERSION, ENGINE_ROOT as ENGINE, g, OWNER, pre } from '@co
 import type { HqConfig } from './config.ts';
 import type { Store } from './store.ts';
 import { waitingLine, type Mailbox } from './mailbox.ts';
+import { lastHandoff } from './finished-brief.ts';
 import { ShiftBusyError, type ShiftManager, type ShiftRow } from './shifts.ts';
 import { ensureRuntimeIdentity, getIdentity, isStandingWorker, projectLead, taskWorkerName } from './org.ts';
-import { HELPER_TEAM, taskSteps } from './system-prompt.ts';
+import { HELPER_TEAM, LAST_HANDOFF, taskSteps } from './system-prompt.ts';
 import { loadInfo, memInfoMb, type MemInfo } from './proc.ts';
 import { dirname, join } from 'node:path';
 import { BaseFetchFailed, noWorkers, readCharter, Workspaces, type CloseResult } from './workspace.ts';
@@ -1193,38 +1194,63 @@ export class Scheduler {
   /**
    * status done from the worker (#118). Its turn ends first: the text it is still writing may be his reply, and a stop
    * mid-turn loses it. Then, if he is still waiting for an answer from it, the task stays open and the worker hears
-   * so; otherwise [onClose] runs and the task completes. Returns what happened.
+   * so; otherwise its handoff is written, [onClose] runs and the task completes. Returns what happened.
    */
   async finishByWorker(id: number, identity: string, opId: string, onClose?: () => void): Promise<'done' | 'waiting' | 'skipped'> {
     const again = this.finishing.has(id);
     this.finishing.set(id, { opId, onClose });
     if (again) return 'skipped';
     try {
-      const cur = this.shifts.current(identity);
-      if (cur && cur.kind !== 'foreign') await this.shifts.waitTurnEnd(cur.id, this.cfg.timers.turnEndWaitMs);
-      const t = this.task(id);
-      if (!t || t.state === 'done') return 'skipped';
-      const waiting = this.mailbox.unanswered(identity, t.started_at ?? t.created_at);
-      const last = this.finishing.get(id)!;
-      if (waiting.length) {
-        this.mailbox.tell({ msg_id: `${last.opId}-waiting`, from: 'hq', to: identity, kind: 'system', priority: 'now', ref: waiting.at(-1)!.id,
-          body: `The task was not closed: ${waitingLine(waiting, this.mailbox.names.owner.name, true)}. Answer ${g(this.mailbox.names.owner, 'him', 'her')} with \`tell\` to \`owner\`, then \`status\` with \`state: "done"\` again.` });
-        this.store.emit('task.close_waiting', identity, { id, messages: waiting.map((m) => m.id) });
-        return 'waiting';
+      for (let asked = false; ; asked = true) {
+        const cur = this.shifts.current(identity);
+        if (cur && cur.kind !== 'foreign') await this.shifts.waitTurnEnd(cur.id, this.cfg.timers.turnEndWaitMs);
+        const t = this.task(id);
+        if (!t || t.state === 'done') return 'skipped';
+        const waiting = this.mailbox.unanswered(identity, t.started_at ?? t.created_at);
+        const last = this.finishing.get(id)!;
+        if (waiting.length) {
+          this.mailbox.tell({ msg_id: `${last.opId}-waiting`, from: 'hq', to: identity, kind: 'system', priority: 'now', ref: waiting.at(-1)!.id,
+            body: `The task was not closed: ${waitingLine(waiting, this.mailbox.names.owner.name, true)}. Answer ${g(this.mailbox.names.owner, 'him', 'her')} with \`tell\` to \`owner\`, then \`status\` with \`state: "done"\` again.` });
+          this.store.emit('task.close_waiting', identity, { id, messages: waiting.map((m) => m.id) });
+          return 'waiting';
+        }
+        // A GO of its that he has not decided: the task stays, so his answer reaches the one who asked.
+        const gos = this.mailbox.openGos(identity, t.started_at ?? t.created_at);
+        if (gos.length) {
+          this.mailbox.tell({ msg_id: `${last.opId}-go-open`, from: 'hq', to: identity, kind: 'system', priority: 'now', ref: `inbox-${gos[0]!.id}`,
+            body: `The task was not closed: the GO request "${gos[0]!.headline ?? gos[0]!.title}" (inbox ${gos[0]!.id}) is still open with ${this.mailbox.names.owner.name}. `
+              + `Wait for the answer (it reaches you as a message), act on it, then \`status\` with \`state: "done"\` again.` });
+          this.store.emit('task.close_waiting', identity, { id, go: gos.map((x) => x!.id) });
+          return 'waiting';
+        }
+        if (asked || !await this.askLastHandoff(id, identity, opId)) break;
       }
-      // A GO of its that he has not decided: the task stays, so his answer reaches the one who asked.
-      const gos = this.mailbox.openGos(identity, t.started_at ?? t.created_at);
-      if (gos.length) {
-        this.mailbox.tell({ msg_id: `${last.opId}-go-open`, from: 'hq', to: identity, kind: 'system', priority: 'now', ref: `inbox-${gos[0]!.id}`,
-          body: `The task was not closed: the GO request "${gos[0]!.headline ?? gos[0]!.title}" (inbox ${gos[0]!.id}) is still open with ${this.mailbox.names.owner.name}. `
-            + `Wait for the answer (it reaches you as a message), act on it, then \`status\` with \`state: "done"\` again.` });
-        this.store.emit('task.close_waiting', identity, { id, go: gos.map((x) => x!.id) });
-        return 'waiting';
-      }
-      last.onClose?.();
+      this.finishing.get(id)!.onClose?.();
       await this.completeTask(id);
       return 'done';
     } finally { this.finishing.delete(id); }
+  }
+
+  /**
+   * A task worker that closes without a handoff writes it now, while its conversation is in the prompt cache: later his
+   * questions are answered from it (finished-brief.ts). Asked once per close, and the task closes with or without it.
+   * True = asked, and it came or the wait is over.
+   */
+  private async askLastHandoff(id: number, identity: string, opId: string): Promise<boolean> {
+    const cur = this.shifts.current(identity);
+    if (getIdentity(this.store, identity)?.team_kind !== 'task') return false;
+    if (cur?.kind !== 'work' || cur.state !== 'live' || cur.context_tokens == null || lastHandoff(this.store, identity, this.store.now())?.covers) return false;
+    await new Promise<void>((resolve) => {
+      const over = () => { off(); this.shifts.off('ended', onEnded); clearTimeout(timer); resolve(); };
+      const onEnded = (r: ShiftRow) => { if (r.id === cur.id) over(); };
+      const off = this.store.onEvent((e) => { if (e.type === 'op.handoff' && e.identity === identity) over(); });
+      const timer = setTimeout(() => { this.store.emit('task.no_handoff', identity, { id, shift: cur.id }); over(); }, this.cfg.timers.handoffGraceMs);
+      timer.unref();
+      this.shifts.on('ended', onEnded);
+      this.mailbox.tell({ msg_id: `${opId}-handoff`, from: 'hq', to: identity, kind: 'system', priority: 'now',
+        body: `Before the task closes, write a \`handoff\`: ${LAST_HANDOFF}. Only that: no message to anyone, and no \`status\` again. The task closes by itself right after it.` });
+    });
+    return true;
   }
 
   /** close_team on a task that never started: it ends as `done` with the `cancelled` label, so the board and the feed say "בוטלה". */

@@ -19,7 +19,8 @@ import { buildSystemPrompt, writeSystemPrompt, type TaskDomain } from './system-
 import { createdPrFrom, createsPr, recordTaskPr } from './task-prs.ts';
 import { prMergedFrom, recordPrMerged } from './merged.ts';
 import { noWorkers, readCharter, Workspaces } from './workspace.ts';
-import { recordTurn } from './cache-use.ts';
+import { cacheLeft, recordTurn } from './cache-use.ts';
+import { finishedBrief, handoffYaml, writeWorkLog } from './finished-brief.ts';
 import { contextTokens, restRotationDue } from './rotation.ts';
 import { codexOf } from './codex-quota.ts';
 import { autoEnvironment, launchMode, recordDenial } from './permission-mode.ts';
@@ -340,7 +341,8 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     const neverRan = !!last && last.host_seq === 0 && last.run_start_seq == null;
     // A lead that rested past its prompt cache with a big context: a resume would write all of it to the cache again (rotation.ts).
     const restRotate = !!last && !opts.forceNew && !neverRan && !cur && restRotationDue(this.cfg, this.store, last, this.store.now());
-    const wouldResume = !!opts.chat || !!last && last.kind !== 'chat' && (last.account === 'codex') === onCodex && !neverRan && !opts.forceNew && !NEW_SHIFT_REASONS.has(last.end_reason ?? '')
+    // A conversation goes on in the full session only while its prompt cache is warm; else a new one starts from the summary.
+    const wouldResume = opts.chat ? !!this.chatCache(last!) : !!last && last.kind !== 'chat' && (last.account === 'codex') === onCodex && !neverRan && !opts.forceNew && !NEW_SHIFT_REASONS.has(last.end_reason ?? '')
       && !restRotate && !this.pastTask(identity, last.task_id) && (!ownTask || last.task_id === ownTask.id);
     let cwd = (opts.chat ? last!.cwd : null) ?? opts.cwd ?? this.taskCwd(opts.taskId ?? ownTask?.id ?? (wouldResume ? last!.task_id : null), identity) ?? this.projectCwd(identity) ?? this.cfg.defaultCwd;
     // A task placed on a node (nodes.ts) runs there, every run; everything else runs here.
@@ -358,7 +360,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     const sessionId = sessionIdFor(identity, shiftNo);
     const now = this.store.now();
     const kind: ShiftKind = opts.chat ? 'chat' : opts.kind ?? (last?.kind === 'chat' ? 'work' : last?.kind) ?? (this.cfg.capacity.residents.includes(identity) ? 'resident' : 'work');
-    const taskId = remoteConversation ? null : opts.taskId ?? ownTask?.id ?? (resume ? last!.task_id : null);
+    const taskId = remoteConversation ? null : opts.taskId ?? ownTask?.id ?? (resume || opts.chat ? last!.task_id : null);
     this.store.db.prepare(`INSERT INTO shifts (id, identity, shift_no, session_id, state, kind, socket_path, task_id, started_at, last_event_at, cwd, machine)
         VALUES (?, ?, ?, ?, 'starting', ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET state='starting', kind=excluded.kind, started_at=excluded.started_at, ended_at=NULL,
@@ -394,8 +396,8 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       if (this.cfg.codexLean) this.writeContinuity(shiftId, identity, taskMachine);
       const auto = !onCodex && !opts.chat && launchMode(this.store, identity, taskId, workSettings(this.store, this.cfg).autoMode) === 'auto';
       const project = getIdentity(this.store, identity)?.project;
-      const before = opts.chat ? this.lastLaunch(shiftId) : null;
-      const systemPromptFile = before?.systemPromptFile ?? this.writeSystem(shiftId, identity, domain, auto);
+      const before = opts.chat && resume ? this.lastLaunch(shiftId, identity) : null;
+      const systemPromptFile = before?.systemPromptFile ?? this.writeSystem(shiftId, identity, domain, auto, opts.chat ? await this.chatBrief(shiftId, identity) : undefined);
       // A node runs on its own login (nodes.ts): not one of the accounts here, and never moved between them.
       const acct = onCodex ? { name: 'codex', configDir: null }
         : machine === LOCAL ? this.chooseAccount?.(identity, opts.account ?? (opts.chat ? last!.account ?? undefined : undefined)) ?? null : { name: nodeAccount(machine), configDir: null };
@@ -422,27 +424,51 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
 
   /**
    * Why he cannot talk to this finished worker itself (his message goes to its team lead); null = he can. A worker on Codex
-   * or on a node, or one whose transcript is gone, has no session here to go on from.
+   * or on a node would need an engine or a login that is not its own here.
    */
   chatRefusal(identity: string): string | null {
     const last = this.last(identity);
     if (!this.taskClosed(identity) || !last) return 'not a finished task worker';
+    if (!this.store.db.prepare('SELECT 1 FROM shifts WHERE identity = ? AND context_tokens IS NOT NULL LIMIT 1').get(identity)) return 'it never ran a turn';
     if (this.cfg.codexLean || last.account === 'codex') return 'it ran on Codex';
     if ((last.machine ?? LOCAL) !== LOCAL) return `it ran on ${last.machine}`;
-    if (!last.cwd || !last.session_id || last.end_reason === 'resume_rejected'
-      || !existsSync(join(this.cfg.claudeHome, 'projects', projectSlug(last.cwd), `${last.session_id}.jsonl`))) return 'its transcript is gone';
     return null;
   }
 
-  /** What a shift's last run was launched with: its system prompt file as it is on disk, and the model, effort, permission mode and place of the company tools of host-args.json. */
-  private lastLaunch(shiftId: string): Pick<LaunchSpec, 'systemPromptFile' | 'model' | 'effort' | 'companyMcp' | 'autoEnvironment'> {
+  /** The session a finished worker answers from in full: what of it the prompt cache still holds, and until when. Null = it answers from its summary. */
+  chatCache(last: ShiftRow): { tokens: number; until: number } | null {
+    if (last.end_reason === 'resume_rejected') return null;
+    const left = cacheLeft(this.store, last);
+    const file = left && this.transcript(last);
+    return file && existsSync(file) ? left : null;
+  }
+
+  private transcript(s: Pick<ShiftRow, 'cwd' | 'session_id'>): string | null {
+    return s.cwd && s.session_id ? join(this.cfg.claudeHome, 'projects', projectSlug(s.cwd), `${s.session_id}.jsonl`) : null;
+  }
+
+  /** What a finished worker's new conversation starts from (finished-brief.ts), with its transcripts beside it as a log to search. */
+  private async chatBrief(shiftId: string, identity: string): Promise<string> {
+    const dir = shiftDir(this.paths, shiftId);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const sessions = this.store.db.prepare(`SELECT cwd, session_id FROM shifts WHERE identity = ? AND id != ? ORDER BY shift_no`).all(identity, shiftId) as Pick<ShiftRow, 'cwd' | 'session_id'>[];
+    const log = join(dir, 'work-log.md');
+    const written = await writeWorkLog(sessions.map((s) => this.transcript(s)).filter((f) => f != null), log).catch((e: Error) => {
+      this.store.emit('shift.work_log_failed', identity, { shift: shiftId, error: e.message });
+      return false;
+    });
+    return finishedBrief(this.store, identity, written ? log : null);
+  }
+
+  /** What a shift's last run was launched with: its system prompt file as it is on disk, and the model, effort, permission mode and place of the company tools (while its project still has them there) of host-args.json. */
+  private lastLaunch(shiftId: string, identity: string): Pick<LaunchSpec, 'systemPromptFile' | 'model' | 'effort' | 'companyMcp' | 'autoEnvironment'> {
     const dir = shiftDir(this.paths, shiftId);
     const file = join(dir, 'system.md');
     let args: Record<string, unknown> = {};
     try { args = JSON.parse(readFileSync(join(dir, 'host-args.json'), 'utf8')) as Record<string, unknown>; } catch { /* the CLI's defaults */ }
     return { ...(existsSync(file) ? { systemPromptFile: file } : {}),
       ...(typeof args.model === 'string' ? { model: args.model } : {}), ...(typeof args.effort === 'string' ? { effort: args.effort } : {}),
-      ...(args['company-mcp'] === 'host' ? { companyMcp: 'host' as const } : {}),
+      ...(args['company-mcp'] === 'host' && this.engineFor(identity).companyMcp ? { companyMcp: 'host' as const } : {}),
       ...(Array.isArray(args['auto-environment']) ? { autoEnvironment: args['auto-environment'] as string[] } : {}) };
   }
 
@@ -1047,14 +1073,14 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
   }
 
   /** L0 + L1 from the contract, rewritten on every (re)start so a merged contract change applies at the next run. */
-  writeSystem(shiftId: string, identity: string, domain: TaskDomain | null = null, auto = false): string {
+  writeSystem(shiftId: string, identity: string, domain: TaskDomain | null = null, auto = false, brief?: string): string {
     const row = getIdentity(this.store, identity);
     if (!row) {
       // Never launch bare: an unknown identity still learns how to reply, and the board shows why.
       this.store.emit('shift.no_identity', identity, { shift: shiftId });
     }
     return writeSystemPrompt(shiftDir(this.paths, shiftId), buildSystemPrompt(this.cfg.companyDir, row ?? unknownIdentity(identity), this.cfg.managerId,
-      row?.reports_to ? getIdentity(this.store, row.reports_to) : undefined, domain, auto));
+      row?.reports_to ? getIdentity(this.store, row.reports_to) : undefined, domain, auto, brief));
   }
 
   /** Bounded, read-only handover. Original sessions and the full mailbox remain intact. */
@@ -1160,11 +1186,6 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
 function unknownIdentity(id: string): IdentityRow {
   return { id, name: id, title: '', symbol: '', team: null, team_kind: null, project: null, reports_to: null,
     lifecycle: 'dormant', source: 'unknown', active: 1, data: '{}', updated_at: 0 };
-}
-
-function handoffYaml(a: Record<string, unknown>): string {
-  return Object.entries(a).filter(([, v]) => v != null && v !== '' && !(Array.isArray(v) && !v.length))
-    .map(([k, v]) => Array.isArray(v) ? `${k}:\n${v.map((x) => `  - ${String(x)}`).join('\n')}` : `${k}: ${String(v)}`).join('\n');
 }
 
 function exitReason(f: Extract<LoggedFrame, { t: 'lifecycle' }>): string {

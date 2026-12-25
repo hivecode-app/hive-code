@@ -12,7 +12,8 @@ import type { Store } from './store.ts';
 import type { HqConfig } from './config.ts';
 import type { Inbox } from './inbox.ts';
 import type { ShiftManager, ShiftRow } from './shifts.ts';
-import { cacheLeft, turnMiss, type MissReason } from './cache-use.ts';
+import { closedAt } from './finished-brief.ts';
+import { turnMiss, type MissReason } from './cache-use.ts';
 import { getIdentity, isStandingWorker, projectLead } from './org.ts';
 import { toDTO, type AttachmentDTO, type Uploads } from './uploads.ts';
 
@@ -71,11 +72,11 @@ export interface ForwardedTo { to: string; id: string; reply: string | null }
 
 /**
  * A worker whose task is done: what it finished, and who gets what he writes to it: the worker itself while it can still
- * talk (shifts.ts chatRefusal), else whoever is responsible (null = nobody). `cache`: when it answers itself, how much
- * its answer loads again once the prompt cache expired, at `until`.
+ * talk (shifts.ts chatRefusal), else whoever is responsible (null = nobody). `cache`: until when it answers with its whole
+ * conversation; null = from its summary. `lead`: who else he can send it to, whoever is responsible.
  */
 export interface FinishedWorker { task: number; title: string; summary: string | null; at: number; messages_to: string | null;
-  cache: { tokens: number; until: number } | null }
+  cache: { tokens: number; until: number } | null; lead: string | null }
 
 type StoredRow = Omit<MessageRow, 'attachments' | 'waiting_on' | 'forwarded' | 'cache_miss'> & { attachments: string | null; waiting_on: string | null; cache_miss: string | null };
 const hydrate = (r: StoredRow): MessageRow => ({ ...r, attachments: r.attachments ? JSON.parse(r.attachments) as AttachmentDTO[] : null,
@@ -315,7 +316,8 @@ export class Mailbox {
   }
 
   /** Store then deliver. Idempotent by msg_id: a retried request returns the existing message. */
-  tell(req: TellRequest & { kind?: MessageKind; text_ref?: string; cache_miss?: MessageRow['cache_miss']; attachments?: string[]; chat?: boolean; fyi?: boolean; alert_hint?: 'fyi' | 'eta' | null }): MessageRow {
+  tell(req: TellRequest & { kind?: MessageKind; text_ref?: string; cache_miss?: MessageRow['cache_miss']; attachments?: string[]; chat?: boolean; fyi?: boolean; alert_hint?: 'fyi' | 'eta' | null;
+    /** He chose whoever is responsible over the finished worker itself. */ pass_on?: boolean }): MessageRow {
     const id = req.msg_id ?? `m-${randomUUID()}`;
     const existing = this.get(id);
     if (existing) return existing;
@@ -340,7 +342,8 @@ export class Mailbox {
         this.store.emit('ask.noted', a.from_identity, this.getAsk(a.id)!);
       }
     }
-    if (req.chat && from === OWNER && (req.kind ?? 'tell') === 'tell') {
+    const passOn = req.pass_on === true && from === OWNER && this.taskClosed(req.to);
+    if (req.chat && !passOn && from === OWNER && (req.kind ?? 'tell') === 'tell') {
       const target = req.ref ? this.getAsk(req.ref) : undefined;
       const open = target ? [target] : (this.store.db.prepare(`SELECT * FROM asks WHERE from_identity = ? AND state IN ('open','escalated')`).all(req.to) as AskRow[]).map(askDTO);
       if (open.length === 1 && open[0]!.from_identity === req.to && (open[0]!.state === 'open' || open[0]!.state === 'escalated')) {
@@ -377,7 +380,8 @@ export class Mailbox {
       if (orig && orig.to_identity === from && orig.state !== 'handled' && orig.state !== 'failed') this.setState(orig.id, 'handled');
       if (orig && orig.to_identity === from && req.to === OWNER) this.announceOriginal(orig.id);
     }
-    this.store.bg(this.deliver(id), 'mailbox.deliver');
+    if (passOn) this.failClosed(m);
+    else this.store.bg(this.deliver(id), 'mailbox.deliver');
     return this.get(id)!;
   }
 
@@ -507,7 +511,7 @@ export class Mailbox {
       // A task worker whose task is done is not woken again (it would take a slot as <identity>-2).
       if (this.taskClosed(m.to_identity)) {
         if (m.from_identity !== OWNER || m.kind !== 'tell' || !this.canTalk(m.to_identity)) { this.failClosed(m); return; }
-        // He wrote to it: its last session goes on, to talk only. A start that fails passes the message on (`ended`, or here).
+        // He wrote to it: it comes up to talk only. A start that fails passes the message on (`ended`, or here).
         try { await this.shifts.request(m.to_identity, { reason: 'message', chat: true }); } catch (e) {
           this.store.emit('mailbox.chat_failed', m.to_identity, { id, error: (e as Error).message });
           if (this.get(id)?.state === 'queued') this.failClosed(m);
@@ -720,6 +724,8 @@ export class Mailbox {
         lastReachSeq = Math.max(lastReachSeq, lastBlock);
       }
     }
+    // A finished worker's turn that ended well and wrote nothing (after a "thanks"): he is not waiting, nor is its team lead.
+    if (!ev.isError && !lastReachSeq && !lastStoredAt && this.shifts.get(row.id)?.kind === 'chat') lastReachSeq = Infinity;
     // Each message he sent into this turn is answered by what reached him after it was read; not by what came before.
     for (const t of triggers) {
       if (this.get(t.id)!.state !== 'seen') continue;
@@ -910,11 +916,14 @@ export class Mailbox {
     return null;
   }
 
-  /** He stopped a finished worker's answer himself: he is not waiting for it, and neither is its team lead. */
-  chatStopped(shift: string): void {
+  /**
+   * He stops a finished worker's answer himself: he is not waiting for it, and neither is its team lead. Called before the
+   * stop, for the messages it is answering then; the returned function marks them, once it stopped.
+   */
+  chatStopping(shift: string): () => void {
     const row = this.shifts.get(shift);
-    if (row?.kind !== 'chat') return;
-    for (const m of this.unanswered(row.identity)) if (m.state === 'seen' && m.shift_id === row.id) this.setState(m.id, 'handled');
+    const ids = row?.kind === 'chat' ? this.unanswered(row.identity).filter((m) => m.state === 'seen' && m.shift_id === row.id).map((m) => m.id) : [];
+    return () => { for (const id of ids) if (this.get(id)?.state === 'seen') this.setState(id, 'handled'); };
   }
 
   /** What he writes to this finished worker reaches the worker itself; false = whoever is responsible gets it. */
@@ -925,7 +934,7 @@ export class Mailbox {
   /** What a finished worker is told with each of his messages. Here and not in its system prompt: a change there loses the prompt cache. */
   private chatNote(identity: string): string {
     const to = this.responsibleFor(identity);
-    return `\n\n[From hq: your task is closed and this is only a conversation. Your worktree is gone. Answer from what you remember; you can read files, but not edit, run commands, push or merge.${
+    return `\n\n[From hq: your task is closed and this is only a conversation. Your worktree is gone. Answer from what you know of the task, and say so when you do not know; you can read files and search them with a plain \`grep\`, but not edit, run other commands, push or merge.${
       to ? ` If ${this.names.owner.name} asks for a change, pass it with \`tell\` to ${this.label(to)} (\`${to}\`) with the context, and say in your answer that you passed it on.` : ''}]`;
   }
 
@@ -934,12 +943,10 @@ export class Mailbox {
     if (!this.taskClosed(identity)) return null;
     const t = this.store.db.prepare('SELECT id, title, summary, updated_at FROM tasks WHERE identity = ? ORDER BY id DESC LIMIT 1')
       .get(identity) as { id: number; title: string; summary: string | null; updated_at: number };
-    // updated_at moves with a label or what it waits for; the event says when it ended. The type list is the index's (events_task_activity).
-    const end = this.store.db.prepare(`SELECT ts FROM events WHERE type IN ('task.new','task.state','task.awaiting','task.labels','task.priority')
-      AND json_extract(data, '$.id') = ? AND type = 'task.state' AND json_extract(data, '$.state') = 'done' ORDER BY seq DESC LIMIT 1`).get(t.id) as { ts: number } | undefined;
-    return { task: t.id, title: t.title, summary: t.summary, at: end?.ts ?? t.updated_at,
-      ...(this.canTalk(identity, busy) ? { messages_to: identity, cache: cacheLeft(this.store, this.shifts.last(identity)!) }
-        : { messages_to: this.responsibleFor(identity), cache: null }) };
+    const lead = this.responsibleFor(identity);
+    return { task: t.id, title: t.title, summary: t.summary, at: closedAt(this.store, t), lead,
+      ...(this.canTalk(identity, busy) ? { messages_to: identity, cache: this.shifts.chatCache(this.shifts.last(identity)!) }
+        : { messages_to: lead, cache: null }) };
   }
 
   /**

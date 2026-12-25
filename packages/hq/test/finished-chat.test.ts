@@ -1,8 +1,8 @@
-// A conversation with a finished task worker: his message brings its last session up to talk only, and whatever stops it
-// from answering passes the message to its team lead.
+// A conversation with a finished task worker: his message brings its last session up to talk only while the prompt cache is
+// warm, and after it a new one that starts from its summary. Whatever stops it from answering passes the message to its team lead.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { projectSlug } from '@company/adapter';
 import { shiftDir, statePaths, type EngineEvent } from '@company/shared';
@@ -12,18 +12,22 @@ import { modeStats } from '../src/permission-mode.ts';
 import { makeEnv, until, type TestEnv } from './helpers.ts';
 
 const HOUR = 60 * 60_000;
+/** hq calls the cache expired a minute early (cache-use.ts CACHE_MARGIN_MS). */
+const WARM = HOUR - 60_000;
 const result = (read: number, write: number, ctx: number) => ({ kind: 'result', subtype: 'success', isError: false, durationMs: 5_000, usage: {
   input_tokens: 10, cache_read_input_tokens: read, cache_creation_input_tokens: write, output_tokens: 50,
   iterations: [{ input_tokens: 2, output_tokens: 50, cache_read_input_tokens: ctx - 1052, cache_creation_input_tokens: 1000, type: 'message' }],
 } }) as unknown as EngineEvent;
 
 /** `w1`, a task worker eli opened, that ran one turn (80k of context) and finished; its worktree is gone. */
-async function finishedWorker(opts: { transcript?: boolean } = {}) {
-  const env = await makeEnv();
+async function finishedWorker(opts: { transcript?: string | false; ops?: [string, Record<string, unknown>][]; hostMcp?: string[]; listen?: boolean } = {}) {
+  const env = await makeEnv(opts.listen ? { noStart: true } : {});
+  if (opts.listen) await env.hq.start({ listen: true, timers: false });
+  env.cfg.engine.hostMcp = opts.hostMcp ?? ['agent-company'];
   const { hq, launcher, cfg } = env;
   hq.store.setToggle('scheduler', false);
   ensureRuntimeIdentity(hq.store, { id: 'w1', name: 'w1', title: 'Developer', project: 'agent-company', reports_to: 'eli' });
-  const task = hq.scheduler.addTask({ title: 'Task of w1', state: 'running', identity: 'w1', labels: ['opened-by:eli'] });
+  const task = hq.scheduler.addTask({ title: 'Task of w1', body: 'Add a retry to the upload', state: 'running', identity: 'w1', labels: ['opened-by:eli'] });
   const cwd = join(env.dir, 'worktrees', 'company-t1');
   mkdirSync(cwd, { recursive: true });
   const s = await hq.shifts.request('w1', { reason: 'task', taskId: task.id, cwd });
@@ -34,7 +38,8 @@ async function finishedWorker(opts: { transcript?: boolean } = {}) {
   writeFileSync(join(dir, 'host-args.json'), JSON.stringify({ model: 'the-model-it-ran-on', effort: 'high', 'company-mcp': 'host' }));
   writeFileSync(join(dir, 'system.md'), 'the prompt it started with');
   const transcript = join(cfg.claudeHome, 'projects', projectSlug(cwd), `${s.session_id}.jsonl`);
-  if (opts.transcript !== false) { mkdirSync(dirname(transcript), { recursive: true }); writeFileSync(transcript, '{}\n'); }
+  if (opts.transcript !== false) { mkdirSync(dirname(transcript), { recursive: true }); writeFileSync(transcript, opts.transcript ?? '{}\n'); }
+  for (const [i, [op, args]] of (opts.ops ?? []).entries()) hq.ingest.op({ v: 1, id: `w1-1:op${i}`, ts: new Date(env.clock.now()).toISOString(), identity: 'w1', shift: 'w1-1', op, args });
   hq.scheduler.setTaskState(task.id, 'done');
   await hq.shifts.stop('w1-1', 'task_done');
   rmSync(cwd, { recursive: true });
@@ -43,9 +48,9 @@ async function finishedWorker(opts: { transcript?: boolean } = {}) {
 
 const write = (env: TestEnv, id: string, body = 'למה בחרת בזה?') => env.hq.mailbox.tell({ msg_id: id, from: 'owner', to: 'w1', body, chat: true });
 const finished = (env: TestEnv) => env.hq.board().find((b) => b.id === 'w1')!.finished!;
-async function read(env: TestEnv, id: string) {
+async function read(env: TestEnv, id: string, shift = 'w1-1') {
   await until(() => env.hq.mailbox.get(id)!.state === 'delivered', 3000, `${id} delivered`);
-  const host = env.launcher.hosts.get('w1-1')!;
+  const host = env.launcher.hosts.get(shift)!;
   host.deliveryState(id, 'started');
   await until(() => env.hq.mailbox.get(id)!.state === 'seen', 3000, `${id} seen`);
   return host;
@@ -60,7 +65,7 @@ test('his message brings the same session up, to talk only and with nothing of i
   const { hq, launcher, clock } = env;
   try {
     assert.equal(finished(env).messages_to, 'w1');
-    assert.deepEqual(finished(env).cache, { tokens: 80_000, until: clock.now() + HOUR });
+    assert.deepEqual(finished(env).cache, { tokens: 80_000, until: clock.now() + WARM });
     const before = launcher.launches[0]!;
     write(env, 'm1');
     const host = await read(env, 'm1');
@@ -101,19 +106,189 @@ test('his message brings the same session up, to talk only and with nothing of i
   } finally { await env.cleanup(); }
 });
 
-test('after the cache expired: the size is known before he sends, and the answer says it was loaded again', async () => {
-  const { env } = await finishedWorker();
-  const { hq, clock } = env;
+const HANDOFF = { asked: 'A retry on a failed upload', done: ['three tries, in upload.ts'], decisions: ['no backoff: the server answers at once'],
+  rejected: ['a queue: too much for one call'], not_checked: ['a slow network'], refs: ['PR 7'] };
+const LOG = [
+  { type: 'user', timestamp: '2026-10-20T10:00:00Z', message: { content: 'Add a retry' } },
+  { type: 'assistant', timestamp: '2026-10-20T10:01:00Z', message: { content: [{ type: 'thinking', thinking: 'private thought' }, { type: 'text', text: 'Looking at upload.ts' }, { type: 'tool_use', name: 'Bash', input: { command: 'npm test' } }] } },
+  { type: 'user', timestamp: '2026-10-20T10:02:00Z', message: { content: [{ type: 'tool_result', content: [{ type: 'text', text: `the port was 4517 ${'x'.repeat(20_000)}` }] }] } },
+  { type: 'assistant', isSidechain: true, timestamp: '2026-10-20T10:03:00Z', message: { content: [{ type: 'text', text: 'a subagent' }] } },
+].map((l) => JSON.stringify(l)).join('\n') + '\n{"type":"assis';
+
+test('after the cache expired: a new, small conversation from its handoff, its task and its last report, and the next message goes on in it', async () => {
+  const { env, cwd, dir, transcript } = await finishedWorker({ transcript: LOG,
+    ops: [['tell', { to: 'eli', body: 'The retry is in, PR 7' }], ['handoff', HANDOFF]] });
+  const { hq, clock, launcher } = env;
+  const mine = () => launcher.launches.filter((l) => l.identity === 'w1');
   try {
+    clock.advance(WARM - 1);
+    assert.equal(finished(env).cache!.tokens, 80_000, 'the last moment it is warm');
+    clock.advance(1);
+    assert.deepEqual([finished(env).messages_to, finished(env).cache, finished(env).lead], ['w1', null, 'eli']);
+    write(env, 'm1');
+    const host = await read(env, 'm1', 'w1-2');
+    const spec = mine()[1]!;
+    assert.deepEqual([spec.shiftId, spec.resume, spec.cwd, spec.account, spec.chatOnly, spec.kind], ['w1-2', false, cwd, mine()[0]!.account, true, 'chat']);
+    assert.notEqual(spec.sessionId, mine()[0]!.sessionId);
+    assert.equal(hostArgs(spec, env.cfg.stateDir)['chat-only'], true);
+    const prompt = readFileSync(spec.systemPromptFile!, 'utf8');
+    for (const part of [/Add a retry to the upload/, /no backoff: the server answers at once/, /a queue: too much/, /not_checked:\n>\s+- a slow network/, /The retry is in, PR 7/, /say that you do not know/]) assert.match(prompt, part);
+    assert.doesNotMatch(prompt, /left no handoff|Work in the worktree|4517/, 'the transcript stays out of it');
+    assert.equal(readFileSync(join(dir, 'system.md'), 'utf8'), 'the prompt it started with');
+    assert.equal(readFileSync(transcript, 'utf8'), LOG);
+
+    const logFile = join(shiftDir(statePaths('', env.cfg.stateDir), 'w1-2'), 'work-log.md');
+    assert.ok(prompt.includes(logFile));
+    const log = readFileSync(logFile, 'utf8');
+    assert.equal(statSync(logFile).mode & 0o777, 0o600);
+    assert.match(log, /### 2026-10-20 10:00 · message\nAdd a retry\n[^]*· you\nLooking at upload.ts\n[^]*· tool Bash\ncommand: npm test\n[^]*· result\nthe port was 4517/);
+    assert.doesNotMatch(log, /private thought|a subagent/);
+    assert.match(log, /characters cut/);
+    assert.ok(Math.max(...log.split('\n').map((l) => l.length)) <= 1000);
+
+    host.event({ kind: 'text', text: 'כי זה היה קצר יותר', messageId: 'msg_1' } as EngineEvent);
+    writeFileSync(join(dirname(transcript), `${spec.sessionId}.jsonl`), '{}\n');
+    host.event(result(10_000, 9_000, 19_000));
+    await until(() => !!hq.mailbox.get('m1-reply'), 3000, 'answered');
+    assert.equal(hq.mailbox.get('m1-reply')!.cache_miss, null, 'nothing was loaded again');
+    assert.deepEqual(finished(env).cache, { tokens: 19_000, until: clock.now() + WARM }, 'the small conversation is warm now');
+
+    clock.advance(env.cfg.timers.chatRestMs + 1);
+    await hq.shifts.pingAll();
+    await hq.watchdog.sweep();
+    await until(() => !hq.shifts.current('w1'), 3000, 'finished again');
+    write(env, 'm2');
+    await read(env, 'm2', 'w1-2');
+    assert.deepEqual([mine()[2]!.shiftId, mine()[2]!.resume, mine()[2]!.systemPromptFile], ['w1-2', true, spec.systemPromptFile]);
+
+    await hq.shifts.stop('w1-2', 'task_done');
     clock.advance(2 * HOUR);
-    assert.ok(finished(env).cache!.until < clock.now());
+    write(env, 'm3');
+    await read(env, 'm3', 'w1-3');
+    const third = readFileSync(mine()[3]!.systemPromptFile!, 'utf8');
+    assert.match(third, /The owner, [^\n]*\n> למה בחרת בזה\?[^]*You, [^\n]*\n> כי זה היה קצר יותר/, 'it knows what they said before');
+    assert.match(third, /no backoff/);
+  } finally { await env.cleanup(); }
+});
+
+test('no handoff, or one from before the end: it starts from what is on record, marked as that', async () => {
+  const none = await finishedWorker({ transcript: false });
+  try {
+    none.env.clock.advance(2 * HOUR);
+    write(none.env, 'm1');
+    await read(none.env, 'm1', 'w1-2');
+    const prompt = readFileSync(none.env.launcher.launches[1]!.systemPromptFile!, 'utf8');
+    assert.match(prompt, /You left no handoff[^]*not a summary/);
+    assert.match(prompt, /There is none: the transcript is gone/);
+    assert.doesNotMatch(prompt, /Your last report/);
+  } finally { await none.env.cleanup(); }
+
+  const early = await finishedWorker({ ops: [['handoff', HANDOFF]] });
+  const { hq, clock } = early.env;
+  try {
+    const at = hq.store.db.prepare(`SELECT MAX(received_at) FROM ops`).pluck().get() as number;
+    const task = hq.store.db.prepare(`SELECT id FROM tasks WHERE identity = 'w1'`).pluck().get() as number;
+    hq.store.db.prepare(`UPDATE events SET ts = ? WHERE type = 'task.state' AND json_extract(data, '$.id') = ?`).run(at + 60_000, task);
+    clock.advance(30_000);
+    for (let i = 0; i < 6; i++) hq.store.emit('engine.tool_use', 'w1', { shift: 'w1-1', ev: { name: 'Bash', input: {} } });
+    hq.store.emit('engine.text', 'w1', { shift: 'w1-1', ev: { text: 'Now trying four tries' } });
+    hq.store.emit('engine.text', 'w1', { shift: 'w1-1', ev: { text: 'said by a subagent', parentToolUseId: 'x' } });
+    clock.advance(2 * HOUR);
+    hq.store.emit('engine.text', 'w1', { shift: 'w1-1', ev: { text: 'said in a conversation later' } });
+    write(early.env, 'm1');
+    await read(early.env, 'm1', 'w1-2');
+    const prompt = readFileSync(early.env.launcher.launches[1]!.systemPromptFile!, 'utf8');
+    assert.match(prompt, /it does not cover the end of the task[^]*no backoff[^]*After that handoff[^]*Now trying four tries/);
+    assert.doesNotMatch(prompt, /said by a subagent|said in a conversation later/);
+  } finally { await early.env.cleanup(); }
+});
+
+test('the cache is a five minute one: the turn says so, and hq believes it', async () => {
+  const { env } = await finishedWorker();
+  try {
+    env.hq.store.db.prepare(`UPDATE turn_cache SET ttl_ms = 300000 WHERE shift = 'w1-1'`).run();
+    assert.equal(finished(env).cache!.until, env.clock.now() + 4 * 60_000);
+    env.clock.advance(5 * 60_000);
+    assert.equal(finished(env).cache, null);
+  } finally { await env.cleanup(); }
+});
+
+test('he sends it to the lead instead: it goes at once, warm or not, and no session starts', async () => {
+  const { env } = await finishedWorker();
+  const { hq, launcher } = env;
+  try {
+    const m = hq.mailbox.tell({ msg_id: 'm1', from: 'owner', to: 'w1', body: 'תוסיף גם גיבוי', chat: true, pass_on: true });
+    assert.deepEqual([m.state, m.forwarded?.to], ['failed', 'eli']);
+    assert.equal(launcher.launches.filter((l) => l.identity === 'w1').length, 1);
+    hq.mailbox.tell({ msg_id: 'm2', from: 'owner', to: 'eli', body: 'שלום', chat: true, pass_on: true });
+    assert.notEqual(hq.mailbox.get('m2')!.state, 'failed', 'a worker that has not finished gets it itself');
+  } finally { await env.cleanup(); }
+});
+
+test('its project no longer has the company tools in the host: the conversation does not either', async () => {
+  const { env } = await finishedWorker({ hostMcp: [] });
+  try {
+    write(env, 'm1');
+    await read(env, 'm1');
+    assert.equal(env.launcher.launches[1]!.companyMcp, undefined);
+  } finally { await env.cleanup(); }
+});
+
+test('an answer with no words (after a "thanks"): the message is handled, and the lead hears nothing', async () => {
+  const { env } = await finishedWorker();
+  const { hq } = env;
+  try {
+    write(env, 'm1', 'תודה');
+    const host = await read(env, 'm1');
+    host.event(result(80_000, 300, 80_300));
+    await until(() => hq.mailbox.get('m1')!.state === 'handled', 3000, 'handled');
+    await hq.shifts.stop('w1-1', 'task_done');
+    assert.equal(hq.mailbox.get('m1')!.forwarded, null);
+  } finally { await env.cleanup(); }
+});
+
+test('a message that joined after the last words of the answer is not answered by them: it goes to the lead', async () => {
+  const { env } = await finishedWorker();
+  const { hq } = env;
+  try {
     write(env, 'm1');
     const host = await read(env, 'm1');
     host.event({ kind: 'text', text: 'כי זה היה קצר יותר', messageId: 'msg_1' } as EngineEvent);
-    host.event(result(10_000, 70_300, 80_300));
-    await until(() => !!hq.mailbox.get('m1-reply'), 3000, 'answered');
-    assert.deepEqual(hq.mailbox.get('m1-reply')!.cache_miss, { reason: 'idle', tokens: 70_300 });
-    assert.equal(finished(env).cache!.until, clock.now() + HOUR, 'warm again');
+    write(env, 'm2', 'ומה עם הבדיקות?');
+    await read(env, 'm2');
+    host.event(result(80_000, 300, 80_300));
+    await until(() => hq.mailbox.get('m1')!.state === 'handled', 3000, 'm1 answered');
+    assert.equal(hq.mailbox.get('m2')!.state, 'seen');
+    await hq.shifts.stop('w1-1', 'task_done');
+    await wentToLead(env, 'm2');
+    assert.equal(hq.mailbox.get('m1')!.forwarded, null);
+  } finally { await env.cleanup(); }
+});
+
+test('what it passed on in a conversation is not its last report, and what he sent to the lead is not in its conversation', async () => {
+  const { env } = await finishedWorker({ ops: [['tell', { to: 'eli', body: 'The retry is in, PR 7' }]] });
+  const { hq, clock } = env;
+  try {
+    clock.advance(1000);
+    hq.mailbox.tell({ msg_id: 'x1', from: 'w1', to: 'eli', body: 'He wants four tries' });
+    hq.mailbox.tell({ msg_id: 'm0', from: 'owner', to: 'w1', body: 'תוסיף גם גיבוי', chat: true, pass_on: true });
+    clock.advance(2 * HOUR);
+    write(env, 'm1');
+    await read(env, 'm1', 'w1-2');
+    const prompt = readFileSync(env.launcher.launches.filter((l) => l.identity === 'w1')[1]!.systemPromptFile!, 'utf8');
+    assert.match(prompt, /Your last report[^]*The retry is in, PR 7/);
+    assert.doesNotMatch(prompt, /four tries|תוסיף גם גיבוי/);
+  } finally { await env.cleanup(); }
+});
+
+test('a worker that never got to work has nothing to answer from: the message goes to the lead', async () => {
+  const { env } = await finishedWorker();
+  try {
+    env.hq.store.db.prepare(`UPDATE shifts SET context_tokens = NULL WHERE identity = 'w1'`).run();
+    assert.equal(finished(env).messages_to, 'eli');
+    write(env, 'm1');
+    await wentToLead(env, 'm1');
+    assert.equal(env.launcher.launches.filter((l) => l.identity === 'w1').length, 1);
   } finally { await env.cleanup(); }
 });
 
@@ -150,16 +325,7 @@ test('it can pass a change on with tell; any other op is refused, but not one fr
   } finally { await env.cleanup(); }
 });
 
-test('no transcript, a loaded machine, a start that fails: the message goes to the lead, and no session is started for nothing', async () => {
-  const gone = await finishedWorker({ transcript: false });
-  try {
-    assert.equal(finished(gone.env).messages_to, 'eli');
-    assert.equal(finished(gone.env).cache, null);
-    write(gone.env, 'm1');
-    await wentToLead(gone.env, 'm1');
-    assert.equal(gone.env.launcher.launches.filter((l) => l.identity === 'w1').length, 1);
-  } finally { await gone.env.cleanup(); }
-
+test('a loaded machine, a start that fails: the message goes to the lead, and no session is started for nothing', async () => {
   const { env, cwd } = await finishedWorker();
   try {
     env.hq.scheduler.loadInfo = () => ({ load1: 100, cpus: 8 });
@@ -193,7 +359,7 @@ test('it breaks off before it answered: a dead process or a turn that failed pas
   }
 });
 
-test('a session Claude Code refuses to resume: the message goes to the lead, and so does the next one', async () => {
+test('a session Claude Code refuses to resume: the message goes to the lead, and the next one is answered from the summary', async () => {
   const { env } = await finishedWorker();
   try {
     env.launcher.mode = 'mute' as typeof env.launcher.mode;
@@ -204,7 +370,11 @@ test('a session Claude Code refuses to resume: the message goes to the lead, and
     await host.close();
     await wentToLead(env, 'm1');
     assert.equal(env.hq.shifts.get('w1-1')!.end_reason, 'resume_rejected');
-    assert.equal(finished(env).messages_to, 'eli');
+    assert.deepEqual([finished(env).messages_to, finished(env).cache], ['w1', null]);
+    env.launcher.mode = 'echo';
+    write(env, 'm2');
+    await read(env, 'm2', 'w1-2');
+    assert.equal(env.launcher.launches[2]!.resume, false);
   } finally { await env.cleanup(); }
 });
 
@@ -226,17 +396,25 @@ test('a turn cut off with no live error (hq was down, or the watchdog interrupte
   } finally { await env.cleanup(); }
 });
 
-test('he stopped the answer himself: nothing goes to the lead', async () => {
-  const { env } = await finishedWorker();
-  const { hq } = env;
-  try {
-    write(env, 'm1');
-    await read(env, 'm1');
-    hq.mailbox.chatStopped('w1-1');
-    await hq.shifts.stop('w1-1', 'owner_stop');
-    assert.equal(hq.mailbox.get('m1')!.state, 'handled');
-    assert.equal(hq.mailbox.get('m1')!.forwarded, null);
-  } finally { await env.cleanup(); }
+test('he stopped the answer himself: nothing goes to the lead, and a message that came in behind it is still answered', async () => {
+  for (const how of ['stop', 'interrupt'] as const) {
+    const { env } = await finishedWorker({ listen: true });
+    const { hq } = env;
+    try {
+      const token = readFileSync(join(env.cfg.stateDir, 'api-token'), 'utf8').trim();
+      write(env, 'm1');
+      await read(env, 'm1');
+      if (how === 'interrupt') {
+        const interrupt = hq.shifts.interrupt.bind(hq.shifts);
+        hq.shifts.interrupt = async (id) => { await interrupt(id); write(env, 'm2', 'ועוד'); await read(env, 'm2'); };
+      }
+      const r = await fetch(`http://127.0.0.1:${hq.port}/api/shifts/w1-1/${how}`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: '{}' });
+      assert.equal(r.status, 200);
+      assert.equal(hq.mailbox.get('m1')!.state, 'handled', how);
+      assert.equal(hq.mailbox.get('m1')!.forwarded, null);
+      if (how === 'interrupt') assert.equal(hq.mailbox.get('m2')!.state, 'seen');
+    } finally { await env.cleanup(); }
+  }
 });
 
 test('a failed turn with another message behind it: both go to the lead, and the session is stopped before it answers one', async () => {
@@ -266,10 +444,65 @@ test('the conversation is not counted as the work of the task', async () => {
     assert.equal(before.find((m) => m.mode === 'auto')!.cache_creation_input_tokens, 70_000);
     clock.advance(24 * HOUR);
     write(env, 'm1');
-    const host = await read(env, 'm1');
+    const host = await read(env, 'm1', 'w1-2');
     host.event({ kind: 'text', text: 'כן', messageId: 'msg_1' } as EngineEvent);
     host.event(result(10_000, 70_300, 80_300));
     await until(() => !!hq.mailbox.get('m1-reply'), 3000, 'answered');
     assert.deepEqual(modeStats(hq.store), before);
   } finally { await env.cleanup(); }
+});
+
+/** A task worker with its shift up, after a turn (80k of context) that ends when the test says so. */
+async function workingWorker(graceMs: number) {
+  const env = await makeEnv();
+  const { hq, launcher, cfg } = env;
+  cfg.timers.handoffGraceMs = graceMs;
+  hq.store.setToggle('scheduler', false);
+  ensureRuntimeIdentity(hq.store, { id: 'w1', name: 'w1', title: 'Developer', project: 'agent-company', reports_to: 'eli' });
+  const task = hq.scheduler.addTask({ title: 'Task of w1', state: 'running', identity: 'w1' });
+  await hq.shifts.request('w1', { reason: 'task', taskId: task.id, cwd: env.dir });
+  await until(() => hq.shifts.get('w1-1')!.state === 'live', 3000, 'live');
+  launcher.hosts.get('w1-1')!.event(result(10_000, 70_000, 80_000));
+  await until(() => hq.shifts.get('w1-1')!.context_tokens === 80_000, 3000, 'turn recorded');
+  const op = (id: string, name: string, args: unknown) => hq.ingest.op({ v: 1, id, ts: new Date(env.clock.now()).toISOString(), identity: 'w1', shift: 'w1-1', op: name, args });
+  return { env, task, op, state: () => hq.scheduler.task(task.id)!.state, asked: () => hq.mailbox.get('w1-1:done-handoff') };
+}
+
+test('it closes with no handoff: hq asks for one while the conversation is warm, and the task closes after it by itself', async () => {
+  const { env, op, state, asked } = await workingWorker(60_000);
+  try {
+    op('w1-1:done', 'status', { state: 'done', summary: 'x' });
+    await until(() => asked()?.state === 'delivered', 3000, 'asked');
+    assert.match(asked()!.body, /`rejected`[^]*no `status` again/);
+    assert.equal(state(), 'running');
+    op('w1-1:h', 'handoff', HANDOFF);
+    await until(() => state() === 'done', 3000, 'closed');
+    assert.equal(env.hq.shifts.get('w1-1')!.end_reason, 'task_done');
+  } finally { await env.cleanup(); }
+});
+
+test('a handoff that never comes does not hold the task, nor does a shift that dies; one already written is not asked for again', async () => {
+  const late = await workingWorker(50);
+  try {
+    late.op('w1-1:done', 'status', { state: 'done' });
+    await until(() => late.state() === 'done', 3000, 'closed after the grace');
+    assert.ok(late.asked());
+    assert.ok(late.env.hq.store.eventsAfter(0, 5000).some((e) => e.type === 'task.no_handoff'));
+  } finally { await late.env.cleanup(); }
+
+  const dead = await workingWorker(60_000);
+  try {
+    dead.op('w1-1:done', 'status', { state: 'done' });
+    await until(() => dead.asked()?.state === 'delivered', 3000, 'asked');
+    await dead.env.hq.shifts.stop('w1-1', 'owner_stop');
+    await until(() => dead.state() === 'done', 3000, 'closed when the shift ended');
+  } finally { await dead.env.cleanup(); }
+
+  const written = await workingWorker(60_000);
+  try {
+    written.op('w1-1:h', 'handoff', HANDOFF);
+    written.op('w1-1:done', 'status', { state: 'done' });
+    await until(() => written.state() === 'done', 3000, 'closed');
+    assert.equal(written.asked(), undefined);
+  } finally { await written.env.cleanup(); }
 });

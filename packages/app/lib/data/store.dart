@@ -578,7 +578,7 @@ class AppStore extends ChangeNotifier {
     _mediaChanged();
   }
 
-  Future<UserMsg> send(String identityId, String text, Priority priority, {Quote? quote, String? ref, List<Attachment> attachments = const [], bool clearDraft = true}) async {
+  Future<UserMsg> send(String identityId, String text, Priority priority, {Quote? quote, String? ref, bool passOn = false, List<Attachment> attachments = const [], bool clearDraft = true}) async {
     final msg = UserMsg(
       id: 'm-${company_time.CompanyTime.now().millisecondsSinceEpoch}-${_n++}',
       ts: company_time.CompanyTime.now(),
@@ -586,6 +586,7 @@ class AppStore extends ChangeNotifier {
       priority: priority,
       replyTo: quote,
       ref: ref,
+      passOn: passOn,
       delivery: Delivery.queued,
       attachments: [...attachments],
     );
@@ -942,6 +943,7 @@ class AppStore extends ChangeNotifier {
                 ? Quote(author: e['quote']['author'], text: e['quote']['text'], itemId: e['quote']['itemId'], askId: e['quote']['askId'], go: e['quote']['go'] == true)
                 : null,
             ref: e['ref'] as String?,
+            passOn: e['passOn'] == true,
             attachments: [for (final a in (e['attachments'] as List? ?? const []).cast<Map<String, dynamic>>()) uploads.restore(a)],
           ),
         );
@@ -981,6 +983,7 @@ class AppStore extends ChangeNotifier {
       if (m.delivery == Delivery.failed) 'failed': true,
       if (m.submitted) 'submitted': true,
       if (m.ref != null) 'ref': m.ref,
+      if (m.passOn) 'passOn': true,
       if (m.replyTo != null) 'quote': {'author': m.replyTo!.author, 'text': m.replyTo!.text, 'itemId': m.replyTo!.itemId, 'askId': m.replyTo!.askId, 'go': m.replyTo!.go},
       if (m.attachments.isNotEmpty) 'attachments': [for (final a in m.attachments) a.toJson()],
     };
