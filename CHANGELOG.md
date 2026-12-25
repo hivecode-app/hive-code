@@ -5,6 +5,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 ## [Unreleased]
 
 ### Added
+- Live dictation, off by default: the words appear in the message field while you speak. The audio goes from the app to `hq`, and from there to Claude's own speech service on the login of an account you name in `dictate.live.account`. That service is undocumented and may change or refuse; read [what to know first](docs/install.md#live-dictation-optional) before you turn it on. The recording is always kept: if the live text fails, the app sends the recording to your `dictate-server` as before. If the service refuses a valid login, live dictation turns itself off. A worker is told when a message was dictated.
 - Domain pages: a task opened with `domain` starts with what earlier workers in that part of the project learned.
 - Releases, with the signed Android app, are built on GitHub Actions ([releasing](docs/releasing.md)).
 - New companies start with the automations that watch the disk, memory, freezes, stalled projects and account quotas.

@@ -446,10 +446,14 @@ class UserMsg extends ChatItem {
     this.waitingOn,
     this.forwarded,
     this.submitted = false,
+    this.dictated = false,
     super.seq,
   });
   bool cancelled = false;
   bool submitted;
+
+  /// He dictated it, all or part: hq tells the worker some words may be misheard. Not shown in the chat.
+  final bool dictated;
   String text;
   Delivery delivery;
   Priority priority;

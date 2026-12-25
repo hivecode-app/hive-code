@@ -113,7 +113,7 @@ class FakeBackend extends Backend {
   }
 
   @override
-  Future<CommandResult> freeAnswer(String askId, String text, {List<Attachment> attachments = const []}) async {
+  Future<CommandResult> freeAnswer(String askId, String text, {List<Attachment> attachments = const [], bool dictated = false}) async {
     _answered(askId, text);
     notifyListeners();
     return const CommandResult.ok();

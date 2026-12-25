@@ -701,6 +701,9 @@ const MIGRATIONS: string[] = [
 
   // v50: how long what this turn wrote to the prompt cache lives (cache-use.ts ttlOf). NULL = before this version, or not reported.
   `ALTER TABLE turn_cache ADD COLUMN ttl_ms INTEGER;`,
+
+  // v51: the owner spoke this message and a transcription wrote it. The worker is told that words may be misheard (mailbox.ts envelope).
+  `ALTER TABLE messages ADD COLUMN dictated INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */
@@ -711,6 +714,7 @@ export const defaultToggles = (manager: string): { key: string; enabled: boolean
   { key: 'push', enabled: true, description: 'התראות: מה שחסום עליך, והודעות מעובדים' },
   { key: 'backup', enabled: true, description: 'גיבוי של נתוני החברה כל שעה' },
   { key: 'company-sync', enabled: true, description: 'שינוי שאושר בחוקי החברה מגיע לעובדים לבד' },
+  { key: 'dictation-live', enabled: true, description: 'הכתבה חיה: הטקסט מופיע תוך כדי דיבור' },
   { key: 'focus', enabled: false, description: 'מצב פוקוס: רק תקלה דחופה בשירות מתריעה' },
   { key: 'night', enabled: false, description: 'מצב לילה' },
 ];

@@ -22,7 +22,7 @@ Not under the default rules. Merged work waits for your GO before it is deployed
 
 ### Does any of my code or data leave my server?
 
-Only where you send it: the workers talk to Claude (through Claude Code) and to GitHub (through `gh` and git), the same as when you use them yourself. Hive Code has no backend of its own and no telemetry.
+Only where you send it: the workers talk to Claude (through Claude Code) and to GitHub (through `gh` and git), the same as when you use them yourself. Hive Code has no backend of its own and no telemetry. If you turn on [live dictation](install.md#live-dictation-optional), the audio you dictate goes to Anthropic too.
 
 ### Do I need a domain?
 
