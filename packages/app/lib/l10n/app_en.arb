@@ -2844,6 +2844,16 @@
   "workSettingsTitle": "Work settings",
   "workParallel": "Workers in parallel",
   "workAutoAccounts": "Switch Claude accounts automatically",
+  "workAutoMode": "Auto permission mode for new tasks",
+  "workAutoModeAbout": "Claude checks each action of the worker and can block it. When off, workers have full access. Tasks that already started do not change.",
+  "workAutoModeNeeds": "This mode needs Claude Code {version} or later. The server has an older version.",
+  "@workAutoModeNeeds": {
+    "placeholders": {
+      "version": {
+        "type": "String"
+      }
+    }
+  },
   "workContinueLimit": "Work continues until complete. If the plan limit is reached, it resumes when capacity is available.",
   "workSave": "Save work settings",
   "workSaved": "Work settings saved",
@@ -3374,6 +3384,12 @@
   "taskStage": "Stage",
   "taskSource": "Source",
   "taskChecks": "Checks",
+  "taskPermissions": "Permissions",
+  "taskPermissionsAuto": "Auto",
+  "taskPermissionsFull": "Full access",
+  "taskDenials": "{count, plural, =0{no blocks} =1{1 block} other{{count} blocks}}",
+  "@taskDenials": {"placeholders": {"count": {"type": "int"}}},
+  "taskDenialsShow": "Blocked actions",
   "taskNext": "Next",
   "taskActivity": "Activity",
   "taskNotesFiles": "Notes and files",

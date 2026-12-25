@@ -3,7 +3,7 @@
 - **Status:** accepted. Step 1 of the plan (the guard) is built, and off until a project is listed in `engine.hostGuard`. Step 3 (a newer pinned binary) is done. The rest is a recommendation from a spike.
 - **Date:** 2026-12-25
 - **Scope:** `packages/adapter`, `packages/shift-host`, `packages/mcp-company`, `packages/hooks`. The engine interface is defined in [0001](0001-engine-agnostic.md); this document does not change it.
-- **Versions:** Claude Code 2.1.303 (our pinned binary), Agent SDK 0.3.303, Node 22.24, model Haiku. Where noted, also Claude Code 2.1.358.
+- **Versions:** Claude Code 2.1.303 (our pinned binary at the time; now 2.1.358), Agent SDK 0.3.303, Node 22.24, model Haiku. Where noted, also Claude Code 2.1.358.
 - **Code:** branch `company-t19-spike`, [draft PR #23](https://github.com/hivecode-app/hive-code/pull/23). It is not meant to merge.
 
 ## Decision

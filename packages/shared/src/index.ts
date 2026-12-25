@@ -1,6 +1,15 @@
 // Shared types between hq, shift-host, adapter, mcp-company and hooks.
 // Owner of this file: the hq build lane. Other lanes may ADD types; do not rename existing ones.
 import type { Priority } from './shift-protocol.ts';
+/** Older ones miss blocks and read rules from ~/.claude/settings.json (adapter/contract.yaml, auto_permission_mode). */
+export const AUTO_MODE_MIN_VERSION = '2.1.358';
+export function autoModeSupported(version: string | null | undefined): boolean {
+  const n = (v: string) => /^(\d+)\.(\d+)\.(\d+)/.exec(v)?.slice(1).map(Number);
+  const v = n(version ?? ''), min = n(AUTO_MODE_MIN_VERSION)!;
+  if (!v) return false;
+  const i = v.findIndex((x, k) => x !== min[k]);
+  return i < 0 || v[i]! > min[i]!;
+}
 export type IdentityId = string;   // e.g. "yoav", "rotem", "eli"
 export type ShiftId = string;      // `${IdentityId}-${n}`
 /** B.4 two-stage ack: queued → delivered (CLI echo) → seen (assistant turn after it) → handled | failed. */

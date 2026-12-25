@@ -4,7 +4,7 @@ import { setupMayRun } from './onboarding.ts';
 //  - counts a lead idle with no task outside the work slots, and rests it when a task waits for a slot (#128);
 //  - escalates unanswered blocking asks to the manager (A.4: 10 min by day, immediately at night);
 //  - lets night.ts (B.16) scope the queue, add the night note and measure empty slots after every fill.
-import { ENGINE_ROOT as ENGINE, g, OWNER, pre } from '@company/shared';
+import { AUTO_MODE_MIN_VERSION, ENGINE_ROOT as ENGINE, g, OWNER, pre } from '@company/shared';
 import type { HqConfig } from './config.ts';
 import type { Store } from './store.ts';
 import { waitingLine, type Mailbox } from './mailbox.ts';
@@ -15,6 +15,7 @@ import { loadInfo, memInfoMb, type MemInfo } from './proc.ts';
 import { dirname, join } from 'node:path';
 import { BaseFetchFailed, noWorkers, readCharter, Workspaces, type CloseResult } from './workspace.ts';
 import { codexOf } from './codex-quota.ts';
+import { markStuck, type PermissionMode } from './permission-mode.ts';
 import { LOCAL, NEEDS_LOCAL, NodeUnreachable, nodeCanHost, PORTABLE_AWAY_MS, nodeToggle, RemoteWorkspaces, type Nodes, type RemoteNode } from './nodes.ts';
 
 export interface TaskRow {
@@ -27,11 +28,14 @@ export interface TaskRow {
   awaiting?: string | null; awaiting_note?: string | null; awaiting_at?: number | null; pr?: string | null;
   /** Where its worktree and shifts are (nodes.ts): 'local' or a node's name; null = not placed yet. */
   machine?: string | null;
+  /** Of a Claude task worker, from its first launch (permission-mode.ts). */
+  permission_mode?: PermissionMode | null; stuck_reason?: string | null; stuck_at?: number | null;
 }
 
 export interface NewTask {
   ref?: string; project?: string; title: string; body?: string; source?: 'store' | 'github'; state?: string;
   for_owner?: boolean; labels?: string[]; priority?: number; night_weight?: number; worktree?: string; identity?: string;
+  permission_mode?: PermissionMode;
 }
 
 /** A shift this young is still growing to its working size. */
@@ -212,7 +216,7 @@ export class Scheduler {
     mailbox.startPending = (identity) => this.retrying(identity);
     // A slot frees the moment a shift ends: fill it now, don't wait for the next sweep.
     shifts.on('ended', (row, reason) => {
-      if (reason === 'guard_missing') this.guardMissing(row);
+      if (reason === 'guard_missing' || reason === 'auto_mode_missing') this.guardMissing(row, reason);
       if (row.task_id != null) this.onTaskShiftEnded(row.task_id, reason, row.machine, row);
       // A failed launch frees nothing: refilling on it would spin (start → fail → ended → fill → …).
       if (row.kind === 'work' && !['launch_failed', 'account_switch', 'provider_change'].includes(reason)) this.store.bg(this.fill(), 'scheduler.fill');
@@ -234,9 +238,9 @@ export class Scheduler {
       const ex = this.store.db.prepare('SELECT * FROM tasks WHERE ref = ?').get(t.ref) as TaskRow | undefined;
       if (ex) return ex;
     }
-    const r = this.store.db.prepare(`INSERT INTO tasks (ref, project, title, body, source, state, labels, priority, night_weight, worktree, identity, created_at, updated_at, for_owner)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(t.ref ?? null, t.project ?? null, t.title, t.body ?? '', t.source ?? 'store',
-      t.state ?? 'queued', JSON.stringify(t.labels ?? []), t.priority ?? 2, t.night_weight ?? 1, t.worktree ?? null, t.identity ?? null, now, now, t.for_owner ? 1 : 0);
+    const r = this.store.db.prepare(`INSERT INTO tasks (ref, project, title, body, source, state, labels, priority, night_weight, worktree, identity, created_at, updated_at, for_owner, permission_mode)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(t.ref ?? null, t.project ?? null, t.title, t.body ?? '', t.source ?? 'store',
+      t.state ?? 'queued', JSON.stringify(t.labels ?? []), t.priority ?? 2, t.night_weight ?? 1, t.worktree ?? null, t.identity ?? null, now, now, t.for_owner ? 1 : 0, t.permission_mode ?? null);
     const task = this.task(Number(r.lastInsertRowid))!;
     this.store.emit('task.new', task.identity, task);
     // After the caller's transaction (ingest applies ops inside one), never inside it.
@@ -953,9 +957,9 @@ export class Scheduler {
 
   /** A shift whose guard did not run (adapter codex-process.ts, claude-process.ts) stopped itself. Starting it again would only repeat it, so
    *  the task leaves the queue and the opener hears why. A shift with no task (codex/lean): the message it was on fails by itself. */
-  private guardMissing(row: ShiftRow): void {
-    const codex = row.account === 'codex';
-    this.store.emit(codex ? 'codex.guard_missing' : 'claude.guard_missing', row.identity, { shift: row.id, task: row.task_id });
+  private guardMissing(row: ShiftRow, reason: 'guard_missing' | 'auto_mode_missing'): void {
+    const codex = row.account === 'codex', auto = reason === 'auto_mode_missing';
+    this.store.emit(auto ? 'claude.auto_mode_missing' : codex ? 'codex.guard_missing' : 'claude.guard_missing', row.identity, { shift: row.id, task: row.task_id });
     const t = (row.task_id != null ? this.task(row.task_id)
       : this.store.db.prepare(`SELECT t.* FROM tasks t JOIN identities i ON i.id = t.identity
           WHERE t.identity = ? AND i.team_kind = 'task' ORDER BY t.updated_at DESC LIMIT 1`).get(row.identity)) as TaskRow | undefined;
@@ -972,12 +976,14 @@ export class Scheduler {
     const old = JSON.parse(t.labels || '[]') as string[];
     this.store.db.prepare('UPDATE tasks SET labels = ?, updated_at = ? WHERE id = ?').run(JSON.stringify([...new Set([...old, 'needs-decision'])]), this.store.now(), t.id);
     this.onTaskFrozen?.(t.id, 'hq');
+    if (auto) markStuck(this.store, t.id, 'מצב ההרשאות האוטומטי לא נדלק');
     const openedBy = old.find((l) => l.startsWith('opened-by:'))?.slice('opened-by:'.length);
     this.mailbox.tell({ msg_id: `task-${t.id}-guard-missing-${row.started_at}`, from: 'hq', kind: 'system', priority: 'next',
       to: openedBy ?? (t.project ? projectLead(this.store, t.project) : undefined) ?? this.cfg.managerId,
-      body: `Task ${t.ref ?? `#${t.id}`} (${t.title}) was stopped: the company's guard did not run in its ${engine} session, so nothing held it to the rules. `
+      body: `Task ${t.ref ?? `#${t.id}`} (${t.title}) was stopped: ${auto ? 'it was to run in auto permission mode, and Claude Code did not turn it on (the model or the account may not support it, or Claude Code there is older than ' + AUTO_MODE_MIN_VERSION + '). '
+        : `the company's guard did not run in its ${engine} session, so nothing held it to the rules. `}`
         + `It was marked needs-decision and left the queue${codex ? ', and did not move to Claude' : ''}. Its work stayed in the branch and the worktree. `
-        + logs });
+        + (auto ? 'To run it without auto mode, close it and open it again with `permission_mode: "bypassPermissions"`.' : logs) });
   }
 
   private onTaskShiftEnded(taskId: number, reason: string, machine: string = LOCAL, row?: { id: string; started_at: number }): void {

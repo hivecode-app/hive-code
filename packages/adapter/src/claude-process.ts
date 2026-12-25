@@ -1,7 +1,7 @@
 // One `claude -p` stream-json child held open for the whole shift.
 import { spawn, type ChildProcess } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { LineSplitter, type EngineEvent, type Priority } from '@company/shared';
+import { AUTO_MODE_MIN_VERSION, autoModeSupported, LineSplitter, type EngineEvent, type Priority } from '@company/shared';
 import { normalize, type LifecycleSignal, type StreamState } from './normalize.ts';
 import { buildArgs, buildEnv, PRE_TOOL_USE_MATCHER, type ShiftSpec } from './spec.ts';
 import { resolveClaudeBin } from './binary.ts';
@@ -42,8 +42,7 @@ export class ClaudeProcess {
   get failureReason(): string | null {
     if (this.spawnError) return 'spawn_failed';
     if (!this.sawInit && /Session ID \S+ is already in use/i.test(this.stderrTail)) return 'session_id_in_use';
-    if (this.guardFailed) return 'guard_missing';
-    return null;
+    return this.selfStop;
   }
   readonly procStart: string | null;
   readonly spec: ShiftSpec;
@@ -60,7 +59,8 @@ export class ClaudeProcess {
   private readonly queue: EngineEvent[] = [];
   private waiters: Array<(r: IteratorResult<EngineEvent>) => void> = [];
   private readonly exitPromise: Promise<void>;
-  private guardFailed = false;
+  /** Why the adapter ended the shift itself: no guard, or not in the auto mode it was started in. */
+  private selfStop: 'guard_missing' | 'auto_mode_missing' | null = null;
   /** User lines wait here until the CLI confirms the guard; null once they may go straight in. */
   private held: unknown[] | null = null;
   /** Guarded tool calls that have not ended, by id: did the guard answer them? */
@@ -128,7 +128,14 @@ export class ClaudeProcess {
     try { o = JSON.parse(line); } catch { this.stderrTail += `\n[adapter] non-JSON stdout: ${line.slice(0, 200)}`; return; }
     this.h.onRaw?.(o);
     const n = normalize(o, this.stream);
-    if (o?.type === 'system' && o.subtype === 'init') this.sawInit = true;
+    if (o?.type === 'system' && o.subtype === 'init') {
+      this.sawInit = true;
+      // A model without auto mode starts in `default` with no error, and every write is refused: nobody would hear why.
+      if (this.spec.permissionMode === 'auto' && (o.permissionMode !== 'auto' || !autoModeSupported(o.claude_code_version))) {
+        this.failShift('auto_mode_missing', o.permissionMode !== 'auto' ? `Auto permission mode is not on (the CLI says ${o.permissionMode}).`
+          : `Auto permission mode needs Claude Code ${AUTO_MODE_MIN_VERSION} or later (this is ${o.claude_code_version}).`);
+      }
+    }
     if (n.control) {
       const p = this.pending.get(n.control.requestId);
       if (p) {
@@ -185,10 +192,12 @@ export class ClaudeProcess {
   }
 
   /** Nothing holds this worker to the rules: end the shift, loudly. */
-  private guardMissing(why: string): void {
-    if (this.guardFailed) return;
-    this.guardFailed = true;
-    this.stderrTail += `\n[adapter] The company's guard did not run: ${why}. The shift was stopped.`;
+  private guardMissing(why: string): void { this.failShift('guard_missing', `The company's guard did not run: ${why}.`); }
+
+  private failShift(reason: 'guard_missing' | 'auto_mode_missing', why: string): void {
+    if (this.selfStop) return;
+    this.selfStop = reason;
+    this.stderrTail += `\n[adapter] ${why} The shift was stopped.`;
     this.killGroup('SIGTERM');
     void this.stop(1000);
   }
@@ -207,11 +216,14 @@ export class ClaudeProcess {
     this.write({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
   }
 
-  /** bypassPermissions should never ask, but if it does, allow (multica "control auto-allow"). */
+  /** bypassPermissions should never ask, but if it does, allow (multica "control auto-allow"). In auto mode a question is
+   *  an action the classifier blocked: allowing it here would undo the block. */
   private answerInbound(requestId: string, subtype: string, req: any): void {
     if (subtype === 'hook_callback') { void this.answerGuard(requestId, req); return; }
     const response = subtype === 'can_use_tool'
-      ? { behavior: 'allow', updatedInput: req.input ?? {} }
+      ? this.spec.permissionMode === 'auto'
+        ? { behavior: 'deny', message: 'Blocked by auto mode, and nobody is here to approve it. Do not work around it: report it if it holds up the task.' }
+        : { behavior: 'allow', updatedInput: req.input ?? {} }
       : {};
     const ok = subtype === 'can_use_tool';
     this.write(ok
@@ -229,7 +241,7 @@ export class ClaudeProcess {
   /** stdin user line (B.4). Returns the uuid the CLI will echo. Throws if stdin is gone. */
   sendUser(text: string, priority: Priority = 'next', uuid: string = newUuid()): string {
     const line = { type: 'user', uuid, priority, parent_tool_use_id: null, message: { role: 'user', content: text } };
-    if (this.guardFailed) throw new Error('claude stopped: the guard is missing');
+    if (this.selfStop) throw new Error(`claude stopped: ${this.selfStop === 'guard_missing' ? 'the guard is missing' : 'auto mode is not on'}`);
     if (this.stopping) throw new Error('claude is stopping');
     if (this.held && !this.exited && !this.stdinDead) this.held.push(line);
     else if (!this.write(line)) throw new Error('claude stdin closed');
@@ -272,7 +284,7 @@ export class ClaudeProcess {
   /** The guard answers over stdin. Closed in the middle of a turn, the CLI refuses the turn's next call and tells the model
    *  that the user stopped it. So stdin closes when the turn and the lines before it end, or at the end of the grace. */
   private async closeAfterTurn(graceMs: number): Promise<void> {
-    if (!this.h.preToolUse || this.guardFailed || !this.busy) return;
+    if (!this.h.preToolUse || this.selfStop || !this.busy) return;
     let timer: NodeJS.Timeout | undefined;
     await Promise.race([this.exitPromise, new Promise<void>((r) => { this.onIdle = r; timer = setTimeout(r, graceMs); })]);
     clearTimeout(timer);

@@ -483,6 +483,14 @@
             ],
             "description": "Which engine the worker runs on. Default claude. codex only in a project whose charter turns it on (`codex: { tasks: on-request }`), with no assignee, and for code work with a clear check (tests, typecheck). Not for production, a browser or a conversation. When the Codex quota is used up, hq rejects with the reason and does not fall back to Claude"
           },
+          "permission_mode": {
+            "type": "string",
+            "enum": [
+              "bypassPermissions",
+              "auto"
+            ],
+            "description": "The permission mode of this task's fresh Claude worker, over the default in the work settings. auto: Claude Code checks each action and can block it. Not with assignee or engine codex"
+          },
           "model": {
             "type": "string",
             "description": "With engine codex only: the Codex model, e.g. gpt-6-astra. Default: the charter's"

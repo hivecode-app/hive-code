@@ -51,8 +51,8 @@ export function recordTurn(store: Store, row: ShiftRow, seq: number, ts: number,
           : ts - (durationMs ?? 0) - prev.ts >= CACHE_TTL_MS ? 'idle' : 'unknown';
   } else if (missed) miss = 'unknown';
   db.prepare(`INSERT OR IGNORE INTO turn_cache (shift, seq, identity, task_id, account, ts, input_tokens, cache_read_input_tokens,
-      cache_creation_input_tokens, context_tokens, miss) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-    .run(row.id, seq, row.identity, row.task_id, row.account, ts, input, read, write, context, miss);
+      cache_creation_input_tokens, context_tokens, miss, output_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(row.id, seq, row.identity, row.task_id, row.account, ts, input, read, write, context, miss, num(u, 'output_tokens'));
 }
 
 export interface CacheTotals { turns: number; input_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number;

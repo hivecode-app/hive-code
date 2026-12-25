@@ -78,6 +78,9 @@ class TaskProgress {
     this.prs = const [],
     this.op,
     this.about,
+    this.permissionMode,
+    this.denialCount = 0,
+    this.denials = const [],
     this.createdAt,
     this.startedAt,
     this.updatedAt,
@@ -98,6 +101,13 @@ class TaskProgress {
   /// What the task changes for him, in his words (open_team `about`); null on tasks opened without one.
   final String? about;
   final DateTime? createdAt, startedAt, updatedAt;
+
+  /// The permission mode its worker runs in: `auto` or `bypassPermissions`; null when it has none (Codex, a permanent worker).
+  final String? permissionMode;
+
+  /// Actions auto mode blocked: how many, and the last ones.
+  final int denialCount;
+  final List<({DateTime? at, String tool, String command, String reason})> denials;
 
   /// Since when it waits for what [awaiting] says (hq `awaiting_at`).
   final DateTime? awaitingAt;
@@ -130,6 +140,12 @@ class TaskProgress {
     prs: taskRows(j['prs']).map(TaskPr.fromJson).toList(),
     op: j['op'] as String?,
     about: j['about'] as String?,
+    permissionMode: j['permission_mode'] as String?,
+    denialCount: (j['denials'] as Map?)?['count'] as int? ?? 0,
+    denials: [
+      for (final d in taskRows((j['denials'] as Map?)?['last']))
+        (at: _ms(d['ts']), tool: d['tool'] as String? ?? '', command: d['command'] as String? ?? '', reason: d['reason'] as String? ?? ''),
+    ],
     createdAt: _ms(j['created_at']),
     startedAt: _ms(j['started_at']),
     updatedAt: _ms(j['updated_at']),

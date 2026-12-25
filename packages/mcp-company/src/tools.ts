@@ -146,6 +146,8 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
         + 'Code, tests, flutter, docker, building and pushing an image, kubectl, a deploy to dev, the projects\' keys and SOPS are on the second server too, so they are not a need (hq sends such a task first to a server set up with the keys). Without: runs on whichever server has room' },
       engine: { type: 'string', enum: ['claude', 'codex'], description: 'Which engine the worker runs on. Default claude. codex only in a project whose charter turns it on (`codex: { tasks: on-request }`), with no assignee, '
         + 'and for code work with a clear check (tests, typecheck). Not for production, a browser or a conversation. When the Codex quota is used up, hq rejects with the reason and does not fall back to Claude' },
+      permission_mode: { type: 'string', enum: ['bypassPermissions', 'auto'], description: 'The permission mode of this task\'s fresh Claude worker, over the default in the work settings. '
+        + 'auto: Claude Code checks each action and can block it. Not with assignee or engine codex' },
       model: s('With engine codex only: the Codex model, e.g. gpt-6-astra. Default: the charter\'s'),
     }, ['name', 'purpose']),
     tool('close_team', 'Close a task team: the task closes, its shift stops and the work is preserved. Only whoever opened it, their manager, the worker\'s manager or ' + n.manager.name + '. '

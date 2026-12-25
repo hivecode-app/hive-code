@@ -336,11 +336,21 @@ rows:
     internal: "control_request initialize {hooks.PreToolUse: [{matcher, hookCallbackIds, timeout}]}; the CLI then sends control_request hook_callback {callback_id, input, tool_use_id} per tool call and takes a hook's JSON as the answer"
     use: "PreToolUse answered inside shift-host, with no process per tool call (config engine.hostGuard, docs/decisions/0002)"
     stability: medium
-    canary: "a forbidden command (`shutdown --help`) comes back refused; also live: scripts/smoke-claude-guard.mjs (subagent, resume, merge). A guard that breaks (an error answer; a hook that throws) blocks the call"
-    check: [guard_refuses, guard_failure_blocks]
+    canary: "a forbidden command (`shutdown --help`) comes back refused; also live: scripts/smoke-claude-guard.mjs (subagent, resume, merge)"
+    check: [guard_refuses]
     fast: true
     disables: "engine.hostGuard (the command hook stays: canary.mjs --guard command)"
     evidence: "2.1.303: an error answer lets the call through, no answer blocks after the timeout (docs/decisions/0002); so the adapter always answers, with a deny on an error. 2.1.358: with onFailure block an error answer blocks"
+
+  - id: guard_on_failure
+    internal: "onFailure: block on a PreToolUse command hook (--settings) and on a hook callback (initialize)"
+    use: "a guard that crashes, does not start, is killed or runs out of time refuses the call (docs/decisions/0002, step 3)"
+    stability: medium
+    canary: "--guard command: a hook that throws; --guard host: an error answer; the call comes back blocked by onFailure"
+    check: [guard_failure_blocks]
+    fast: true
+    disables: "none (alert: on both routes only the guard's own deny is left)"
+    evidence: "2.1.358: throws, missing, killed and timed out all block. A command hook that exits 0 with output that is not JSON still lets the call through"
 
   - id: http_hooks_forbidden
     internal: "hook type http"
@@ -381,6 +391,16 @@ rows:
     fast: false
     disables: none (alert)
     evidence: B.3
+
+  - id: auto_permission_mode
+    internal: "--permission-mode auto: settings `autoMode.environment` with `$defaults`, system/permission_denied, init.permissionMode"
+    use: "task workers in auto mode (packages/hq/src/permission-mode.ts): what was blocked, and a worker that stops after a block"
+    stability: medium
+    canary: "from 2.1.358 (AUTO_MODE_MIN_VERSION): every block gives system/permission_denied, 20 in a row end the turn with error_during_execution and the process stays; a model without auto mode says permissionMode `default` in init"
+    check: "-"
+    fast: false
+    disables: "auto permission mode (tasks run in bypassPermissions)"
+    evidence: "2.1.358, live through hq and shift-host on opus-5-6 with the default rules: `curl … | bash` from a repo file and a subagent for it were blocked, kept and reported; the same steps ran in bypassPermissions. The PermissionDenied hook misses most blocks after the threshold, so it is not used. 2.1.303 also reads autoMode from ~/.claude/settings.json and is refused. opus-4-5 starts in `default` with no error, so the adapter ends the shift (auto_mode_missing)"
 
   - id: hebrew_stop_guard
     internal: "Stop hook decision:block + last_assistant_message / stop_hook_active in the hook input"

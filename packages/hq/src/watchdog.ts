@@ -12,6 +12,7 @@ import type { Mailbox } from './mailbox.ts';
 import type { Inbox } from './inbox.ts';
 import type { ShiftManager, ShiftRow } from './shifts.ts';
 import { procStart } from './proc.ts';
+import { markStuck, workerTask } from './permission-mode.ts';
 
 export type Health = 'alive' | 'progressing' | 'stuck' | 'dead' | 'suspect';
 
@@ -127,6 +128,8 @@ export class Watchdog {
     if (!s.stuck_since) {
       this.shifts.setFields(s.id, { stuck_since: now });
       this.store.emit('watchdog.stuck', s.identity, { shift: s.id });
+      const t = workerTask(this.store, s.identity, s.task_id);
+      if (t) markStuck(this.store, t.id, null);
     }
     if (!s.nudged_at) {
       // The nudge goes in as `next` (mailbox.ts: no `now` cuts a turn): read at the next step. A turn stuck with no step

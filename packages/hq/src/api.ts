@@ -1,4 +1,4 @@
-import { onboardingRoutes } from './onboarding.ts';
+import { onboardingRoutes, workSettings } from './onboarding.ts';
 import { TaskCatalog, orgTree } from './task-product.ts';
 import { search } from './search.ts';
 import { artifactInfo, ARTIFACT_LINK_TTL, isHtmlUpload, HTML_VIEW_MAX_BYTES, withLinksOut } from './artifacts.ts';
@@ -33,6 +33,7 @@ import { recordPrMerged } from './merged.ts';
 import { isCancelled, type TaskRow } from './scheduler.ts';
 import { replyTimes, replyTimesByWorker } from './reply-times.ts';
 import { cacheUse } from './cache-use.ts';
+import { modeStats } from './permission-mode.ts';
 
 export function loadOrCreateToken(stateDir: string): string {
   if (process.env.HQ_TOKEN) return process.env.HQ_TOKEN;
@@ -387,6 +388,9 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     const hours = Math.min(24 * 30, Math.max(1, Number(url.searchParams.get('hours')) || 24));
     return { hours, ...cacheUse(hq.store, hq.store.now() - hours * 3600_000, url.searchParams.get('identity')) };
   });
+
+  // Task workers in auto permission mode against bypassPermissions (permission-mode.ts): done, stuck, blocks, time and tokens of each.
+  route('GET', '/api/permission-modes', () => ({ default: workSettings(hq.store, hq.cfg).autoMode ? 'auto' : 'bypassPermissions', modes: modeStats(hq.store) }));
 
   // The company map (company-day.ts): one day's lines and tables, without any message text; a line's text on its own.
   route('GET', '/api/company-day', ({ url }) => {
