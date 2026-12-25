@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { ClaudeProcess, type ClaudeProcessHandlers } from '@company/adapter';
 import { companyServer, TOOLS, type CompanyServer } from '@company/mcp-company';
 import type { EngineEvent } from '@company/shared';
+import { ShiftHost } from '../src/host.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const FAKE = join(here, '../../adapter/test/fixtures/fake-claude.mjs');
@@ -115,6 +116,20 @@ test('messages wait for the CLI to take the tools; one that refuses, never answe
   assert.throws(() => broken.p.sendUser('more'), /company tools are missing/);
 });
 
+test('a stop in the middle of a company call lets the turn end, also with no guard', async () => {
+  const root = tmp(); const real = server(root);
+  let called = () => {}; const inCall = new Promise<void>((r) => { called = r; });
+  const s = open(root, async (line) => {
+    if (JSON.parse(line).method === 'tools/call') { called(); await new Promise((r) => setTimeout(r, 300)); }
+    return real.handle(line);
+  });
+  const answer = s.call('status', { state: 'x' });
+  await inCall;
+  await s.p.stop(5000);
+  assert.equal((await answer).error, false);
+  assert.equal(s.p.exitCode, 0);
+});
+
 test('recall without hq answers from the files, and does not hold up the event loop', async () => {
   const root = tmp(); const dir = join(root, 'memory/company');
   mkdirSync(dir, { recursive: true });
@@ -126,6 +141,7 @@ test('recall without hq answers from the files, and does not hold up the event l
   const t = performance.now();
   const reply = JSON.parse((await s.handle(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'recall', arguments: { query: 'only123' } } })))!);
   const took = performance.now() - t;
+  await new Promise((r) => setTimeout(r, 20));   // a beat that was held up is counted only when it runs
   clearInterval(beat);
   const out = JSON.parse(reply.result.content[0].text);
   assert.equal(out.items[0].ref, 'company/f123'); assert.equal(out.partial, true);
@@ -162,4 +178,31 @@ test('shift-host --company-mcp host: no server in the mcp config, and what hq di
   while (hq.seen.length < 2) await new Promise((r) => setTimeout(r, 10));
   assert.deepEqual(hq.seen.map((x) => x.body.args.state), ['one', 'two'], 'in order, once each');
   await b.stop();
+});
+
+test('the host closes the company server before it exits; one that cannot open ends the shift, and the log says why', async () => {
+  const host = async (openCompany: () => CompanyServer) => {
+    const root = tmp(); const order: string[] = [];
+    let exited = (_: number) => {}; const gone = new Promise<number>((r) => { exited = r; });
+    const h = new ShiftHost({ spec: { identity: 't', shift: 'm-3', sessionId: 'S3', resume: false, cwd: root, settingsFile: '', stateRoot: root, claudeBin: FAKE },
+      openCompany: () => { const c = openCompany(); return { ...c, stop: async () => { await c.stop(); order.push('stop'); } }; }, lingerMs: 20, onExit: (c) => { order.push('exit'); exited(c); } });
+    await h.start();
+    cleanup.push(() => h.stop(100));
+    return { h, root, order, gone };
+  };
+  const ok = await host(() => server(tmp()));
+  await ok.h.stop(500);
+  assert.equal(await ok.gone, 0);
+  assert.deepEqual(ok.order, ['stop', 'exit']);
+
+  const bad = await host(() => { throw new Error('no room for the WAL'); });
+  const s = createConnection(join(bad.root, 'shifts/m-3.sock'));
+  s.on('error', () => {}); s.resume();
+  s.write(JSON.stringify({ t: 'hello', v: 1, client: 'test', logId: null, since: 0 }) + '\n');
+  s.write(JSON.stringify({ t: 'send', id: 'c1', msgId: 'one', text: 'hello', priority: 'next' }) + '\n');
+  assert.equal(await bad.gone, 76);
+  s.destroy();
+  const exit = readFileSync(join(bad.root, 'shifts/m-3.ndjson'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).find((f) => f.state === 'exited');
+  assert.equal(exit.error, 'company_tools_missing');
+  assert.match(exit.note, /no room for the WAL/);
 });

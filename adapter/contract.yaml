@@ -346,7 +346,7 @@ rows:
     internal: "control_request initialize {sdkMcpServers: [name]}; the CLI then sends control_request mcp_message {server_name, message} per JSON-RPC message, notifications too, and takes {mcp_response} as the answer; system/init lists the server in mcp_servers with its status"
     use: "the company tools answered inside shift-host, with no server process per worker (config engine.hostMcp, docs/decisions/0002)"
     stability: medium
-    canary: "a call of mcp__company__status lands in the WAL and its answer comes back; also live: scripts/smoke-company-mcp.mjs (every tool, through a real hq, and after a resume)"
+    canary: "with --guard host, a call of mcp__company__status lands in the WAL and its answer comes back; also live: scripts/smoke-company-mcp.mjs (every tool, through a real hq, and after a resume)"
     check: [host_mcp_tools]
     fast: true
     disables: "engine.hostMcp (the stdio server stays)"

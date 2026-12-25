@@ -244,7 +244,9 @@ export class ClaudeProcess {
       const line = await handle(JSON.stringify(req.message));
       reply = line === null ? { jsonrpc: '2.0', id: 0, result: {} } : JSON.parse(line);   // the CLI waits for an answer to a notification too
     } catch (e) {
-      reply = { jsonrpc: '2.0', id: id ?? 0, error: { code: -32603, message: e instanceof Error ? e.message : String(e) } };
+      const message = e instanceof Error ? e.message : String(e);
+      this.stderrTail = `${this.stderrTail}\n[adapter] MCP server ${req.server_name}: ${message}`.slice(-65536);
+      reply = { jsonrpc: '2.0', id: id ?? 0, error: { code: -32603, message } };
     }
     this.write({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response: { mcp_response: reply } } });
   }

@@ -21,7 +21,7 @@ const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const { values: opt } = parseArgs({ options: {
   bin: { type: 'string' }, model: { type: 'string', default: 'haiku' }, json: { type: 'boolean', default: false },
   keep: { type: 'boolean', default: false }, expect: { type: 'string' },
-  guard: { type: 'string', default: 'host' },   // host | command: who answers PreToolUse
+  guard: { type: 'string', default: 'host' },   // host | command: who answers PreToolUse (host: the company tools too)
 } });
 const bin = opt.bin ?? resolveClaudeBin();
 const lab = join(homedir(), '.local/state/agent-company/lab/canary');
@@ -80,15 +80,16 @@ const onEvent = (ev) => {
 };
 const next = (pred, ms, what) => withTimeout(new Promise((res) => waiters.push({ pred, res })), ms, what);
 
-// The company tools answered in this process (engine.hostMcp). No hq here: what they write stays in the WAL.
-const company = companyServer({ COMPANY_STATE_DIR: stateRoot, COMPANY_SHIFT: shift, COMPANY_IDENTITY: 'canary', COMPANY_HOME: cwd }, () => {});
+// The company tools answered in this process (engine.hostMcp), next to the guard; --guard command stays the default route, with
+// no `initialize`. No hq here: what they write stays in the WAL.
+const company = opt.guard !== 'host' ? null : companyServer({ COMPANY_STATE_DIR: stateRoot, COMPANY_SHIFT: shift, COMPANY_IDENTITY: 'canary', COMPANY_HOME: cwd }, () => {});
 
 const p = new ClaudeProcess({
   identity: 'canary', shift, sessionId, resume: false, cwd, settingsFile, stateRoot, claudeBin: bin, model: opt.model,
 }, {
   onEvent,
   ...(opt.guard === 'host' ? { preToolUse: (input) => preToolUse(input, { env: process.env, stateRoot, shift, strict: true }) } : {}),
-  mcpServers: { company: company.handle },
+  ...(company ? { mcpServers: { company: company.handle } } : {}),
   onLifecycle: (l) => { const a = lifecycle.get(l.commandUuid) ?? []; a.push(l.state); lifecycle.set(l.commandUuid, a); },
 });
 
@@ -148,7 +149,7 @@ try {
   } catch (e) { mark('guard_refuses', false, p.failureReason ?? e.message); }
 
   // the company tools over the control channel: offered to the model, and a call reaches our server and comes back
-  try {
+  if (company) try {
     const evs = [];
     waiters.push({ pred: (e) => { evs.push(e); return false; }, res: () => {} });
     p.sendUser('Call the tool mcp__company__status once with state "canary". Then reply DONE.');
@@ -194,7 +195,7 @@ try {
   for (const id of ['init_session_id', 'result_success', 'session_start_context']) mark(id, false, e.message);
 } finally {
   await p.stop(5000);
-  await company.stop();
+  await company?.stop();
 }
 
 // setting sources + transcript (after exit, read-only)

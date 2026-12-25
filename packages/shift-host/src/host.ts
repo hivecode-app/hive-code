@@ -38,7 +38,7 @@ const MAX_CLIENT_BUFFER = 50_000;
 
 /** Exit codes the systemd template must not restart on (RestartPreventExitStatus). */
 export const EXIT_LOCKED = 75;        // another host holds this shift
-export const EXIT_UNRECOVERABLE = 76; // session_id_in_use / spawn_failed / guard_missing: needs hq, not a restart
+export const EXIT_UNRECOVERABLE = 76; // session_id_in_use / spawn_failed / guard_missing / company_tools_missing: needs hq, not a restart
 
 /** How long his `now` waits for a text block to close. With the interrupt after it (up to 10 s) it stays under hq's 15 s
  *  for a stopIfSafe send (host-client.ts); a longer text gets the line as `next`, still without cutting it. */
@@ -109,13 +109,21 @@ export class ShiftHost {
   // ------------------------------------------------------------ claude
 
   private spawnClaude(): void {
-    const company = this.company = this.o.openCompany?.() ?? null;
+    let company: ClaudeProcessHandlers['mcpServers'];
+    if (this.o.openCompany) {
+      try {
+        const server = this.company = this.o.openCompany();
+        company = { company: (line) => server.handle(line) };
+      } catch (e) {
+        company = { company: () => Promise.reject(e) };   // claude then has no company tools, and the shift ends as company_tools_missing
+      }
+    }
     const handlers = {
       onEvent: (ev: EngineEvent) => this.onEngineEvent(ev),
       onLifecycle: (l: { commandUuid: string; state: string }) => this.onLifecycle(l.commandUuid, l.state),
       onExit: (code: number | null, signal: string | null) => this.onClaudeExit(code, signal),
       ...(this.o.preToolUse ? { preToolUse: this.o.preToolUse } : {}),
-      ...(company ? { mcpServers: { company: (line: string) => company.handle(line) } } : {}),
+      ...(company ? { mcpServers: company } : {}),
     };
     this.claude = this.o.makeProcess ? this.o.makeProcess(this.spec, handlers)
       : this.spec.provider === 'codex' ? new CodexProcess(this.spec, handlers) : new ClaudeProcess(this.spec, handlers);
