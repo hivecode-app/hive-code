@@ -210,7 +210,7 @@ for (const strict of [true, false]) test(`a hostile command is refused in moment
   const root = tmp();
   const ask = (command: string) => preToolUse({ tool_name: 'Bash', tool_input: { command }, cwd: root }, { env: {}, stateRoot: root, shift: 'g-1', strict });
   for (const c of ['('.repeat(40_000), '('.repeat(20_000), '(( '.repeat(13_000), `gh ${'('.repeat(40_000)}`, 'cd a;'.repeat(8_000), `echo ${'$('.repeat(20_000)}`,
-    `${'apply_patch;'.repeat(5_000)}${'\n*** Add File: a'.repeat(4_000)}`, `${'eval apply_patch;'.repeat(3_000)}${'\n*** Add File: a'.repeat(4_000)}`]) {
+    `${'apply_patch;'.repeat(5_000)}${'\n*** Add File: a'.repeat(4_000)}`, `${'if a; then cd b; fi; '.repeat(40)}tee ${'a '.repeat(50_000)}`, `${'eval apply_patch;'.repeat(3_000)}${'\n*** Add File: a'.repeat(4_000)}`]) {
     const t = performance.now();
     assert.match((await ask(c))?.hookSpecificOutput.permissionDecisionReason ?? '', /too complex/, c.slice(0, 10));
     assert.ok(performance.now() - t < 3000, `${c.slice(0, 10)} took ${Math.round(performance.now() - t)} ms`);

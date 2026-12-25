@@ -202,36 +202,61 @@ function inlineGit(code: string, cwd: string, root: string, home: string): strin
  * `node -e` and the like by inlineGit; a script file or a heredoc fed to an interpreter is not read. `deployer`: the command that runs `scripts/deploy.sh`
  * passes (only that one, not the rest of the line). Returns what wrote into the main checkout, or null.
  */
-export function bashWrite(command: string, cwd0: string, root: string, home: string, deployer = false,
+export function bashWrite(command: string, cwd0: string | string[], root: string, home: string, deployer = false,
   outerPatches: () => string[] = () => []): string | null {
-  let cwd = cwd0;
-  const stack: string[] = [];
+  let dirs = [cwd0].flat(); // where the shell may be: more than one after an `if` or a loop with a `cd` in it
+  const stack: string[][] = [];
   let targets: string[] | undefined;
   /** The files of the patches in the command and in the ones around it: in `bash -c apply_patch <<EOF` the text is outside. */
   const patches = (): string[] => targets ??= [...patchTargets(command), ...outerPatches()];
-  const nested = (code: string): string | null => bashWrite(code, cwd, root, home, deployer, patches);
-  const abs = (p: string): string => { const e = expandHome(p, home); return isAbsolute(e) ? resolve(e) : resolve(cwd, e); };
-  /** A path we can resolve without running the shell: no `$`/backtick left after ~ and $HOME. */
-  const hit = (p: string): boolean => { const e = expandHome(p, home); return !/[$`]/.test(e) && inMainCheckout(abs(p), root); };
+  const nested = (code: string): string | null => bashWrite(code, dirs, root, home, deployer, patches);
+  /** The path in the main checkout that `p` may be. Only one we can resolve without running the shell: no `$`/backtick left after ~ and $HOME. */
+  const hit = (p: string, from = dirs): string | undefined => {
+    const e = expandHome(p, home);
+    scanned(from.length * 16); // about what one resolve costs, in characters read
+    return /[$`]/.test(e) ? undefined : from.map((d) => resolve(d, e)).find((x) => inMainCheckout(x, root));
+  };
+  /** Both places at once. Kept short, the protected ones first: a run of `if … cd … fi` could double it every time. */
+  const either = (a: string[], b: string[]): string[] => {
+    const all = [...new Set([...a, ...b])];
+    return all.length <= 16 ? all : [...all.filter((d) => inMainCheckout(d, root)), ...all.filter((d) => !inMainCheckout(d, root))].slice(0, 16);
+  };
 
-  const blocks: { before: string; branch: string }[] = [];
-  /** A `cd` inside `if`, a loop, `{…}` or a function body counts to the end of that block, and in `if` to the end of its branch:
-   *  it may not run at all. */
-  const block = (words: string[]): void => {
+  /** Open blocks. `start`: where a branch of the `if` starts; `ends`: where the finished branches ended, null when it is no `if`. */
+  const blocks: { word: string; before: string[]; start: string[]; ends: string[] | null; otherwise: boolean; apart: boolean }[] = [];
+  let prev = ''; let definition = false; // the operator before this segment, and whether it was the `()` of a function
+  /** Follows the blocks that open and close at the start of a segment that ends in `op`. Returns where its redirections are:
+   *  those of a whole block (`} > x`) open before it runs. */
+  const block = (words: string[], op: string): string[] => {
+    let at: string[] | undefined;
+    const open = (word: string, apart: boolean): void => {
+      blocks.push({ word, before: dirs, start: dirs, ends: word === 'if' ? [] : null, otherwise: false, apart: apart || prev === '|' || prev === '|&' });
+    };
     for (const w of words) {
       const top = blocks.at(-1);
-      if (w === 'if' || w === 'while' || w === 'until' || w === 'for' || w === 'select' || w === '{') blocks.push({ before: cwd, branch: cwd });
-      else if (w === 'fi' || w === 'done' || w === '}') { if (top) cwd = blocks.pop()!.before; }
-      else if (w === 'then') { if (top) top.branch = cwd; }
-      else if (w === 'else' || w === 'elif') { if (top) cwd = top.branch; }
-      else if (w !== '!' && w !== 'do' && w !== 'time') return;
-      if (w === 'for' || w === 'select') return;
+      if (w === 'if' || w === 'while' || w === 'until') open(w, false);
+      else if (w === 'for' || w === 'select') { open(w, false); break; }
+      else if (w === 'function') { if (words[2] === '{') open('{', true); break; }
+      else if (w === '{') open(w, definition);
+      else if (w === 'then') { if (top) top.start = dirs; }
+      else if (w === 'else' || w === 'elif') {
+        if (top?.ends) { top.ends = either(top.ends, dirs); dirs = top.start; top.otherwise = w === 'else'; }
+      } else if (w === 'fi' || w === 'done' || w === '}') {
+        if (!top) continue;
+        blocks.pop();
+        at = top.before;
+        // A function body that may never run, a side of a pipe and a background job leave the shell where it was.
+        if (top.apart || op === '|' || op === '|&' || op === '&') dirs = top.before;
+        else if (top.ends) dirs = either(top.otherwise ? top.ends : either(top.ends, top.start), dirs);
+        else if (top.word !== '{') dirs = either(top.before, dirs);
+      } else if (w !== '!' && w !== 'do' && w !== 'time') break;
     }
+    return at ?? dirs;
   };
 
   let seg: Tok[] = [];
-  const check = (): string | null => {
-    block(seg.map((t) => t.w ?? ''));
+  const check = (op: string): string | null => {
+    const outside = block(seg.map((t) => t.w ?? ''), op);
     const words: string[] = [];
     let redirect: string | null = null;
     for (let i = 0; i < seg.length; i++) {
@@ -241,7 +266,8 @@ export function bashWrite(command: string, cwd0: string, root: string, home: str
       if (next === undefined) continue;
       i++; // an operator's operand is never a command word
       if (redirect || !WRITE_REDIRECTS.has(t.op!) || next.startsWith('/dev/') || (t.op === '>&' && /^(\d+|-)$/.test(next))) continue;
-      if (hit(next)) redirect = `Writing to \`${abs(next)}\``;
+      const p = hit(next, outside);
+      if (p) redirect = `Writing to \`${p}\``;
     }
     // `$(…)` and backticks run too (lex keeps what bash would run: not in single quotes, not escaped, not `$((…))`).
     for (const t of seg) for (const inner of t.subs ?? []) { const r = nested(inner); if (r) return r; }
@@ -252,11 +278,15 @@ export function bashWrite(command: string, cwd0: string, root: string, home: str
     if (deployer && (deploy(cmd) || ((base === 'bash' || base === 'sh') && deploy(args[0])))) return null;
     if (redirect) return redirect;
     if (!cmd || !base) return null;
-    if (cmd === 'cd' || cmd === 'pushd') { cwd = args[0] && args[0] !== '-' ? abs(args[0]) : home; scanned(cwd.length); return null; }
+    if (cmd === 'cd' || cmd === 'pushd') {
+      const to = args[0] && args[0] !== '-' ? expandHome(args[0], home) : home;
+      dirs = [...new Set(dirs.map((d) => resolve(d, to)))];
+      for (const d of dirs) scanned(d.length);
+      return null;
+    }
     if (/(^|\/)apply_?patch$/.test(cmd)) { // Codex runs a patch under both names
-      scanned(patches().length * cwd.length);
-      const p = patches().find(hit);
-      if (p) return `\`${cmd}\` on \`${abs(p)}\``;
+      for (const d of dirs) scanned(patches().length * d.length);
+      for (const f of patches()) { const p = hit(f); if (p) return `\`${cmd}\` on \`${p}\``; }
     }
     if (cmd === 'eval') return nested(args.join(' '));
     if (SHELLS.has(base)) {
@@ -266,28 +296,29 @@ export function bashWrite(command: string, cwd0: string, root: string, home: str
     const flag = INLINE.find(([name]) => name.test(base))?.[1];
     if (flag) {
       const code = inlineCode(args, flag);
-      const sub = code && inlineGit(code, cwd, root, home);
+      const sub = code && dirs.map((d) => inlineGit(code, d, root, home)).find(Boolean);
       return sub ? `\`git ${sub}\` in \`${root}\` through \`${base}\`` : null;
     }
     if (tool === 'tee') {
-      for (const a of args) if (!a.startsWith('-') && hit(a)) return `\`tee\` to \`${abs(a)}\``;
+      for (const a of args) { const p = a.startsWith('-') ? undefined : hit(a); if (p) return `\`tee\` to \`${p}\``; }
     }
     if (tool === 'sed' && args.some((a) => /^-[a-zA-Z]*i/.test(a) || a.startsWith('--in-place'))) {
       const scripted = args.some((a) => a === '-e' || a === '-f' || a.startsWith('--expression') || a.startsWith('--file'));
       const files = args.filter((a, i) => !a.startsWith('-') && !(i > 0 && /^-[a-zA-Z]*[ef]$/.test(args[i - 1]!)));
-      for (const f of scripted ? files : files.slice(1)) if (hit(f)) return `\`sed -i\` on \`${abs(f)}\``;
+      for (const f of scripted ? files : files.slice(1)) { const p = hit(f); if (p) return `\`sed -i\` on \`${p}\``; }
     }
     if (tool === 'cp' || tool === 'mv' || tool === 'install') {
       const t = args.findIndex((a) => /^-[a-zA-Z]*t$/.test(a) || a.startsWith('--target-directory'));
       const dest = t >= 0 ? (args[t]!.includes('=') ? args[t]!.split('=')[1] : args[t + 1]) : args.filter((a) => !a.startsWith('-')).at(-1);
-      if (dest && hit(dest)) return `\`${tool}\` to \`${abs(dest)}\``;
+      const p = dest && hit(dest);
+      if (p) return `\`${tool}\` to \`${p}\``;
     }
     if (base === 'git') {
-      let dir = cwd; let i = 0; let gitDir: string | undefined; let workTree: string | undefined;
+      let at = dirs; let i = 0; let gitDir: string | undefined; let workTree: string | undefined;
       for (; i < args.length && args[i]!.startsWith('-'); i++) {
         const o = /^(--git-dir|--work-tree|--namespace)(?:=([^]*))?$/.exec(args[i]!);
         const value = o?.[2] ?? args[i + 1];
-        if (args[i] === '-C' && value) { dir = resolve(dir, expandHome(value, home)); i++; }
+        if (args[i] === '-C' && value) { const to = expandHome(value, home); at = at.map((d) => resolve(d, to)); i++; }
         else if (args[i] === '-c') i++;
         else if (o) {
           if (o[1] === '--git-dir') gitDir = value;
@@ -297,8 +328,7 @@ export function bashWrite(command: string, cwd0: string, root: string, home: str
       }
       const sub = args[i];
       if (!sub || !(sub === 'commit' || GIT_HEAD_MOVES.has(sub) || movesMain(sub, args.slice(i + 1)))) return null;
-      const from = (p: string): string => resolve(dir, expandHome(p, home));
-      const moved = [workTree === undefined ? dir : from(workTree), gitDir === undefined ? dir : from(gitDir)]
+      const moved = at.flatMap((d) => [workTree, gitDir].map((p) => (p === undefined ? d : resolve(d, expandHome(p, home)))))
         .find((p) => inMainCheckout(p, root) && !p.startsWith(join(root, '.git', 'worktrees') + sep));
       if (moved) return `\`git ${sub}\` in \`${moved}\``;
     }
@@ -307,11 +337,12 @@ export function bashWrite(command: string, cwd0: string, root: string, home: str
 
   for (const t of [...lex(command), { op: ';' }]) {
     if (t.op && SEPARATORS.has(t.op)) {
-      const r = check();
+      const r = check(t.op);
       if (r) return r;
+      if (seg.length || t.op !== ';') { definition = !seg.length && prev === '(' && t.op === ')'; prev = t.op; } // a line break changes nothing
       seg = [];
-      if (t.op === '(') stack.push(cwd);
-      if (t.op === ')' && stack.length) cwd = stack.pop()!;
+      if (t.op === '(') stack.push(dirs);
+      if (t.op === ')' && stack.length) dirs = stack.pop()!;
     } else seg.push(t);
   }
   return null;

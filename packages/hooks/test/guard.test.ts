@@ -343,13 +343,20 @@ test('the deployer keeps the exemption inside a nested shell, for that command o
   assert.ok(bash("bash -c 'scripts/deploy.sh; git pull'", ROOT, adi));
 });
 
-test('a `cd` inside a block ends with the block: it may not run', () => {
-  for (const c of ['if [ -d /tmp/x ]; then cd /tmp/x; fi; git pull', 'f() { cd /tmp/x && ls; }; git pull', '{ cd /tmp; ls; } | cat; git pull', 'time { cd /tmp; }; git pull',
+test('a `cd` inside a block: after it the shell may be in every place the block can end in', () => {
+  for (const c of ['if [ -d /tmp/x ]; then cd /tmp/x; fi; git pull', 'f() { cd /tmp/x && ls; }; git pull', '{ cd /tmp; ls; } | cat; git pull',
     'for t in a b; do cd /tmp/$t && npm test; done; cp /tmp/x README.md', 'while read d; do cd "/tmp/$d"; done; git pull', 'if true; then cd /tmp; fi; echo x > README.md',
     'if a; then cd /tmp; else ls; git pull; fi', 'if a; then { cd /tmp; if b; then cd /; fi; }; fi; git pull', '{ cd /tmp; ls; } > README.md',
-    '{ cd /tmp; } > README.md', `if ! cd ${ROOT}; then exit; else git pull; fi`]) assert.ok(bash(c, ROOT), c);
-  for (const c of [`show() { cd ${ROOT} && git log -1; }; git commit -m x`, `if a; then cd ${ROOT}; git log -1; fi; git commit -m x`]) assert.equal(bash(c, WT), null, c);
-  for (const c of ['if a; then cd /tmp/x; git pull; fi', '{ cd /tmp/x; git pull; }', 'for d in a b; do cd /tmp/$d; git pull; done', `if cd ${WT}; then git pull; fi`]) assert.equal(bash(c, ROOT), null, c);
+    '{ cd /tmp; } > README.md', 'ls | while read d; do\ncd /tmp\ndone\ngit pull', 'f()\n{\ncd /tmp\n}\ngit pull', 'function f {\ncd /tmp\n}\ngit pull', 'if a; then\n cd /tmp\nelif b; then\n ls\nelse\n cd /tmp\nfi\ngit pull',
+    `if ! cd ${ROOT}; then exit; else git pull; fi`]) assert.ok(bash(c, ROOT), c);
+  for (const c of [`show() { cd ${ROOT} && git log -1; }; git commit -m x`, `show() {\n cd ${ROOT}\n git log -1\n}\ngit commit -m x`, `ls | while read f; do\n cd ${ROOT}\ndone\ngit commit -m x`]) assert.equal(bash(c, WT), null, c);
+  for (const c of ['if a; then cd /tmp/x; git pull; fi', '{ cd /tmp/x; git pull; }', 'for d in a b; do cd /tmp/$d; git pull; done', `if cd ${WT}; then git pull; fi`, '{ cd /tmp; }; git pull', 'time { cd /tmp; }; git pull', 'case x in a) { cd /tmp; git pull; };; esac',
+    'if [ -d .worktrees/t1 ]; then\n cd .worktrees/t1\nelse\n git worktree add -b t1 .worktrees/t1 origin/main\n cd .worktrees/t1\nfi\ngit commit -m x']) assert.equal(bash(c, ROOT), null, c);
+  for (const c of [`if [ -d ${ROOT} ]; then\n cd ${ROOT}\nfi\ngit pull`, `if a; then\n cd ${ROOT}\nelse\n cd ${ROOT}\nfi\ngit reset --hard`, `{\n cd ${ROOT}\n}\ngit pull`, `for i in 1; do cd ${ROOT}; done; git pull`,
+    `if a; then cd ${ROOT}; fi; bash -c 'git pull'`, `if a; then cd ${ROOT}; fi; echo x > README.md`, `if a; then cd ${ROOT}; fi; node -e "execSync('git pull')"`]) assert.ok(bash(c, WT), c);
+  const many = Array.from({ length: 40 }, (_, i) => `if a; then cd d${i}; fi; `).join('');
+  assert.ok(bash(`${many}git pull`, ROOT), 'the protected place is not dropped');
+  assert.equal(bash(`${many}git pull`, WT), null);
 });
 
 test('`--work-tree` alone still moves the repository git runs in; `./install` is not the system one', () => {
