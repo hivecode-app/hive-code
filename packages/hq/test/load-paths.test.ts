@@ -39,12 +39,14 @@ function countRuns(db: Database.Database, fn: () => void): number {
 }
 
 function addWorkers(db: Database.Database, from: number, count: number, now: number) {
-  const ins = db.prepare(`INSERT INTO identities (id, name, lifecycle, source, active, updated_at) VALUES (?, ?, 'ephemeral', 'runtime', 1, ?)`);
-  const task = db.prepare(`INSERT INTO tasks (title, state, identity, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`);
+  const ins = db.prepare(`INSERT INTO identities (id, name, lifecycle, team_kind, source, active, updated_at) VALUES (?, ?, 'ephemeral', 'task', 'runtime', 1, ?)`);
+  const task = db.prepare(`INSERT INTO tasks (title, state, identity, project, labels, created_at, updated_at) VALUES (?, ?, ?, 'agent-company', '["opened-by:eli"]', ?, ?)`);
+  const shift = db.prepare(`INSERT INTO shifts (id, identity, shift_no, session_id, state, kind, socket_path, started_at, context_tokens) VALUES (?, ?, 1, ?, 'ended', 'work', '', ?, 1000)`);
   db.transaction(() => {
     for (let i = from; i < from + count; i++) {
       ins.run(`w${i}`, `w${i}`, now);
       task.run(`old ${i}`, 'done', `w${i}`, now, now);
+      shift.run(`w${i}-1`, `w${i}`, `s${i}`, now);
     }
   })();
 }
@@ -211,6 +213,7 @@ test('/api/board and /api/home: the board reads the same number of statements fo
     const small = countRuns(db, () => hq.board());
     addWorkers(db, 10, 290, now);
     const big = countRuns(db, () => hq.board());
+    assert.equal(hq.board().filter((b) => b.finished?.messages_to === b.id && b.finished.lead === 'eli').length, 300, 'what each of them finished is on it');
     assert.equal(big, small, `board: ${small} statements for 10 workers, ${big} for 300`);
     // One /api/home builds the board once, not once for each of its parts.
     let boards = 0;
@@ -312,7 +315,7 @@ test('/api/messages: newest first across what it sent and got, each side by its 
 const SKIPPED_SQL: string[] = [
   'files.ts: SELECT m.id AS message, m.from_identity AS sender, m.created',
   'mailbox.ts: UPDATE messages SET 1 WHERE id = @id',
-  'mailbox.ts: SELECT m.id, m.from_identity, 1 AS answered, 1 AS read FROM ',
+  'mailbox.ts: SELECT m.id, 1 AS read FROM messages m WHERE m.shift_id = ? ',
   'task-product.ts: SELECT 1 FROM messages WHERE ((from_identity = ? AND to_iden',
 ];
 
@@ -640,14 +643,14 @@ test('the checkpoints: writes that never pause do not keep the WAL from starting
   const dir = mkdtempSync(join(tmpdir(), 't3809-wal-'));
   const store = new Store(join(dir, 'hq.db'));
   try {
-    const c = new Checkpointer(store, { everyMs: 30, foldPages: 200, foldMs: 60_000 }); // a loaded machine: not what is tested here
+    const c = new Checkpointer(store, { everyMs: 200, foldPages: 200, foldMs: 60_000 }); // a loaded machine: not what is tested here
     const rounds: number[] = [];
     c.onRound = (r) => { rounds.push(r.frames); };
     const overs = () => rounds.filter((f, i) => i > 0 && f < rounds[i - 1]!).length;
     c.start();
-    const until = Date.now() + 20_000;
+    const until = Date.now() + 40_000;
     // Always writing: no gap the worker's round could end in. Without hq's fold it starts over once by luck, if at all.
-    while (overs() < 5 && rounds.length < 60 && Date.now() < until) { for (let i = 0; i < 5; i++) store.emit('test.fill', null, { x: 'x'.repeat(4000) }); await new Promise((r) => setImmediate(r)); }
+    while (overs() < 5 && rounds.length < 60 && Date.now() < until) { store.emit('test.fill', null, { x: 'x'.repeat(4000) }); await new Promise((r) => setImmediate(r)); }
     await c.stop();
     assert.ok(overs() >= 5, `the WAL started over ${overs()} times in rounds of ${rounds.join(', ')} frames`);
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }

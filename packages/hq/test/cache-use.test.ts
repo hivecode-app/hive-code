@@ -67,6 +67,17 @@ test('turn_cache: every turn is kept, a miss has its cause, and /api/cache sums 
   } finally { await env.cleanup(); }
 });
 
+test('turn_cache: a first turn that compacted midway is still the first one (start), not unknown', async () => {
+  const env = await makeEnv();
+  try {
+    env.hq.mailbox.tell({ msg_id: 'm-1', to: 'eli', body: 'שלום' });
+    await until(() => env.hq.mailbox.get('m-1')?.state === 'delivered');
+    env.launcher.hosts.get('eli-1')!.event({ kind: 'compact', trigger: 'auto', preTokens: 300_000, postTokens: 15_000 } as EngineEvent);
+    await send(env, turn(900_000, 400_000, 60_000), 1);
+    assert.deepEqual(rows(env).map((r) => r.miss), ['start']);
+  } finally { await env.cleanup(); }
+});
+
 test('how long the cache lives is what the turn reported: its last request, else the whole turn', () => {
   const w = (five: number, hour: number) => ({ cache_creation: { ephemeral_5m_input_tokens: five, ephemeral_1h_input_tokens: hour } });
   assert.equal(ttlOf(w(0, 10)), 60 * 60_000);

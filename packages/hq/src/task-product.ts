@@ -5,7 +5,7 @@ import type { Hq } from './hq.ts';
 import type { TaskRow } from './scheduler.ts';
 import { projectLead } from './org.ts';
 import { openedBy } from './open-tasks.ts';
-import { taskDenials } from './permission-mode.ts';
+import { taskDenials, tasksDenied } from './permission-mode.ts';
 import { releaseStuck } from './awaiting.ts';
 import { recordedTaskPrs } from './task-prs.ts';
 import { readCharter } from './workspace.ts';
@@ -311,7 +311,7 @@ export class TaskCatalog {
     const charters = new Map([...new Set(tasks.map((t) => t.project).filter((p): p is string => !!p))]
       .map((p) => [p, { charter: readCharter(this.hq.cfg.companyDir, p), lead: projectLead(this.hq.store, p) }]));
     const deployed = new Set((this.hq.store.db.prepare('SELECT tasks FROM deploys').all() as { tasks: string }[]).flatMap(deployTasks));
-    return { people, charters, deployed, ops: this.openOps(), requests: taskRequests(this.hq) };
+    return { people, charters, deployed, denied: tasksDenied(this.hq.store), ops: this.openOps(), requests: taskRequests(this.hq) };
   }
   private opsByTask = new Map<number, string>();
   private opsRowid = 0;
@@ -339,7 +339,7 @@ export class TaskCatalog {
       outcome: task.state === 'closed' || JSON.parse(task.labels).includes('cancelled') ? 'cancelled' : task.state === 'done' ? 'completed' : null,
       summary: task.summary ?? null, about: this.hq.store.getMeta(`task-about:${task.id}`) ?? null, awaiting: task.awaiting ?? null,
       awaiting_at: task.awaiting ? task.awaiting_at ?? null : null, release_stuck: releaseStuck(task, this.hq.store.now()), worker_status: context.people.get(task.identity ?? '')?.status ?? null,
-      permission_mode: task.permission_mode ?? null, denials: taskDenials(this.hq.store, task.id), stuck_reason: task.stuck_reason ?? null,
+      permission_mode: task.permission_mode ?? null, denials: context.denied.has(task.id) ? taskDenials(this.hq.store, task.id) : { count: 0, last: [] }, stuck_reason: task.stuck_reason ?? null,
       requests: context.requests.filter((r) => r.task === task.id), prs, created_at: task.created_at, started_at: task.started_at ?? null, updated_at: task.updated_at };
   }
   async list(): Promise<TaskList> {

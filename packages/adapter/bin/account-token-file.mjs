@@ -81,5 +81,6 @@ export async function accountTokenIfAny(env = process.env) {
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  chooseAccount().then((c) => console.log(c.token_file ?? `login:${c.config_dir ?? 'default'}`), (e) => { console.error(e.message); process.exit(1); });
+  const own = process.env.COMPANY_OAUTH_TOKEN_FILE;
+  (own ? Promise.resolve({ token_file: own }) : chooseAccount()).then((c) => console.log(c.token_file ?? `login:${c.config_dir ?? 'default'}`), (e) => { console.error(e.message); process.exit(1); });
 }

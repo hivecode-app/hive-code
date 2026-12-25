@@ -526,7 +526,8 @@ test('an account that never had a token runs on its login, as before tokens; one
     await hq.shifts.request('rotem', { reason: 'manual', kind: 'work' });
     const l = e.launcher.launches.at(-1)!;
     assert.deepEqual([l.account, l.oauthTokenFile, l.configDir], ['owner-account', null, null]);
-    // A managed one: the config dir its login is in.
+    // A managed one, connected: the config dir its login is in.
+    hq.store.db.prepare(`UPDATE accounts SET health = 'ok' WHERE name = 'hive-owner'`).run();
     assert.equal(acct.choose('hive-owner')!.configDir, acct.get('hive-owner')!.config_dir);
     // Off for a payment, with no token to probe it back: out for a while, not for good.
     acct.disable('hive-owner', 'Your organization has disabled Claude subscription access', null);

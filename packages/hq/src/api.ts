@@ -610,7 +610,7 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     const b = await body();
     if (b.skip != null && !(Array.isArray(b.skip) && b.skip.every((n: unknown) => typeof n === 'string'))) throw new HttpError(400, 'skip: a list of account names');
     const c = hq.accounts.choose(undefined, (b.skip as string[] | undefined) ?? []);
-    if (!c) throw new HttpError(503, 'no account with a token to run on');
+    if (!c) throw new HttpError(503, 'no account to run on');
     // An account that never had a token runs on its login, as its shifts do: the config dir (null: ~/.claude).
     return c.tokenFile ? { name: c.name, token_file: c.tokenFile } : { name: c.name, token_file: null, login: true, config_dir: c.configDir };
   });

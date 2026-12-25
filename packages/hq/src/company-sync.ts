@@ -1,13 +1,13 @@
 // The company's checkout (COMPANY_HOME) follows its origin/main: hq reads the contract from it for every new shift, and
 // nothing else moves it on a server set up with install.sh. Fast-forward only; what is in the way is told, never overwritten.
 // Nodes need nothing here: each op there first moves their copy to this one's commit (workspace-cli.ts syncCompany).
-import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ENGINE_ROOT } from '@company/shared';
 import type { Hq } from './hq.ts';
 import { setupPending } from './onboarding.ts';
+import { execFile } from './spawner.ts';
 
 export const TOGGLE = 'company-sync';
 export const EVERY_MS = 5 * 60_000;

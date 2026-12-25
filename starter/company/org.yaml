@@ -75,7 +75,7 @@ identities:
         when: every minute
         enabled: false
       - id: model-switch
-        what: After a safety stop moved a worker to a fallback model, tells the owner, and moves the worker back to its regular model
+        what: After a safety stop moved a worker to a fallback model, tells the manager, asks the owner when it fell to the lowest one, and moves the worker back to its regular model
         when: when it happens
         enabled: false
       - id: browser-sessions

@@ -125,6 +125,8 @@ let oauthToken: string | undefined;
 if (v['oauth-token-file']) {
   const { readFileSync } = await import('node:fs');
   oauthToken = readFileSync(v['oauth-token-file'], 'utf8').trim();
+  // Without it claude would start on whatever login this user has.
+  if (!oauthToken) { process.stderr.write(`company-shift-host: ${v['oauth-token-file']} is empty\n`); process.exit(2); }
 }
 
 const companyHome = shiftCompanyHome(v['company-home'], process.env, stateRoot);

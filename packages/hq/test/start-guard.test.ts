@@ -211,6 +211,8 @@ test('#224: a brief its worker never took (claude died): no delivery_failure for
     await until(() => hq.mailbox.get('extra')!.state !== 'queued', 'the waiting mail is delivered by the start');
     const sh = hq.shifts.current(who)!;
     await until(() => hq.mailbox.get(`task-${t.id}-${sh.id}-${sh.started_at}`)!.state !== 'queued', 'taken');
+    // It began on it: one claude only accepted goes back at the end of the run, and the start did not take.
+    launcher.hosts.get(sh.id)!.deliveryState(`task-${t.id}-${sh.id}-${sh.started_at}`, 'started');
     await hq.shifts.stop(sh.id, 'stuck');
     await until(() => hq.scheduler.task(t.id)!.state === 'queued', 'back in the queue');
     clock.advance(61_000);

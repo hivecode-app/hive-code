@@ -13,8 +13,8 @@ import type { Store } from './store.ts';
 import type { HqConfig } from './config.ts';
 import { ASKER_WAITS, LOW_ASK, OWN_WORDS, type Inbox } from './inbox.ts';
 import { QuotaParked, type ShiftManager, type ShiftRow } from './shifts.ts';
-import { closedAt } from './finished-brief.ts';
-import { turnMiss, type MissReason } from './cache-use.ts';
+import { closedTs } from './finished-brief.ts';
+import { CACHE_TTL_MS, turnMiss, type MissReason } from './cache-use.ts';
 import { getIdentity, isStandingWorker, projectLead } from './org.ts';
 import { toDTO, type AttachmentDTO, type Uploads } from './uploads.ts';
 import { WorktreeMissing } from './workspace.ts';
@@ -1232,13 +1232,18 @@ export class Mailbox {
     if (!this.taskClosed(identity)) return identity;
     const t = this.store.db.prepare('SELECT labels, project FROM tasks WHERE identity = ? ORDER BY id DESC LIMIT 1')
       .get(identity) as { labels: string | null; project: string | null } | undefined;
+    return this.responsible(identity, t);
+  }
+
+  /** Who gets what is written to the worker of a closed task: who opened it, else its project's lead, else the manager. */
+  private responsible(identity: string, t: { labels: string | null; project: string | null } | undefined,
+    leadOf = (project: string) => projectLead(this.store, project), canTake = (id: string) => this.canTakeOver(id)): string | null {
     const openedBy = (JSON.parse(t?.labels || '[]') as string[]).find((l) => l.startsWith('opened-by:'))?.slice('opened-by:'.length);
-    const lead = t?.project ? projectLead(this.store, t.project) : undefined;
-    for (const c of [openedBy, lead, this.cfg.managerId]) {
-      if (c && c !== identity && c !== OWNER && c !== 'hq' && getIdentity(this.store, c)?.active && !this.taskClosed(c)) return c;
-    }
+    const lead = t?.project ? leadOf(t.project) : undefined;
+    for (const c of [openedBy, lead, this.cfg.managerId]) if (c && c !== identity && c !== OWNER && c !== 'hq' && canTake(c)) return c;
     return null;
   }
+  private canTakeOver(id: string): boolean { return !!getIdentity(this.store, id)?.active && !this.taskClosed(id); }
 
   /**
    * He stops a finished worker's answer himself: he is not waiting for it, and neither is its team lead. Called before the
@@ -1262,15 +1267,33 @@ export class Mailbox {
       to ? ` If ${this.names.owner.name} asks for a change, pass it with \`tell\` to ${this.label(to)} (\`${to}\`) with the context, and say in your answer that you passed it on.` : ''}]`;
   }
 
-  /** What a task worker whose task is done finished, and who gets what he writes to it. Null while its task is open. */
-  finished(identity: string, busy = this.chatBusy): FinishedWorker | null {
-    if (!this.taskClosed(identity)) return null;
-    const t = this.store.db.prepare('SELECT id, title, summary, updated_at FROM tasks WHERE identity = ? ORDER BY id DESC LIMIT 1')
-      .get(identity) as { id: number; title: string; summary: string | null; updated_at: number };
-    const lead = this.responsibleFor(identity);
-    return { task: t.id, title: t.title, summary: t.summary, at: closedAt(this.store, t), lead,
-      ...(this.canTalk(identity, busy) ? { messages_to: identity, cache: this.shifts.chatCache(this.shifts.last(identity)!) }
-        : { messages_to: lead, cache: null }) };
+  /**
+   * What each of these task workers whose task is done finished, and who gets what he writes to it; a worker whose task is
+   * open is not in it. One read for all of them: the board asks for every worker that ever finished, on every refresh.
+   */
+  finished(identities: string[], busy = this.chatBusy): Map<string, FinishedWorker> {
+    const rows = this.store.db.prepare(`SELECT w.value identity, t.id, t.title, t.summary, t.updated_at, t.labels, t.project,
+        ${closedTs('t.id')} closed_ts, s.id shift, s.account, s.machine,
+        EXISTS (SELECT 1 FROM shifts WHERE identity = w.value AND context_tokens IS NOT NULL) ran,
+        EXISTS (SELECT 1 FROM shifts WHERE identity = w.value AND state IN ('starting','live')) up,
+        (SELECT ts FROM turn_cache WHERE shift = s.id ORDER BY seq DESC LIMIT 1) turn_ts
+      FROM json_each(?) w JOIN identities i ON i.id = w.value AND i.team_kind = 'task'
+        JOIN tasks t ON t.id = (SELECT id FROM tasks WHERE identity = w.value ORDER BY id DESC LIMIT 1)
+        LEFT JOIN shifts s ON s.id = (SELECT id FROM shifts WHERE identity = w.value ORDER BY shift_no DESC LIMIT 1)
+      WHERE t.state IN ('done','closed')`).all(JSON.stringify(identities)) as { identity: string; id: number; title: string; summary: string | null; updated_at: number;
+        labels: string | null; project: string | null; closed_ts: number | null; shift: string | null; account: string | null; machine: string | null; ran: number; up: number; turn_ts: number | null }[];
+    // The same few openers and team leads for all of them.
+    const leads = new Map<string, string | undefined>(), open = new Map<string, boolean>();
+    const lead = (project: string) => { if (!leads.has(project)) leads.set(project, projectLead(this.store, project)); return leads.get(project); };
+    const canTake = (id: string) => { if (!open.has(id)) open.set(id, this.canTakeOver(id)); return open.get(id)!; };
+    const now = this.store.now();
+    return new Map(rows.map((r) => {
+      const to = this.responsible(r.identity, r, lead, canTake);
+      const talk = r.shift != null && this.shifts.chatRefused(r, !!r.ran) == null && (!!r.up || !busy?.());
+      // Its files are looked at only while its last turn may still be in the cache.
+      const cache = talk && r.turn_ts != null && now - r.turn_ts < CACHE_TTL_MS ? this.shifts.chatCache(this.shifts.get(r.shift!)!) : null;
+      return [r.identity, { task: r.id, title: r.title, summary: r.summary, at: r.closed_ts ?? r.updated_at, lead: to, messages_to: talk ? r.identity : to, cache }];
+    }));
   }
 
   /**

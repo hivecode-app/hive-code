@@ -457,8 +457,9 @@ export class Hq {
     return this.memo('board', () => {
       let loaded: boolean | undefined; // one reading for all of them
       const busy = () => (loaded ??= this.mailbox.chatBusy!());
-      return board(this.store, this.cfg.timers.livenessMs * 3, this.timeZone(), this.tones())
-        .map((b) => ({ ...b, finished: b.status === 'done' ? this.mailbox.finished(b.id, busy) : null }));
+      const all = board(this.store, this.cfg.timers.livenessMs * 3, this.timeZone(), this.tones());
+      const finished = this.mailbox.finished(all.filter((b) => b.status === 'done').map((b) => b.id), busy);
+      return all.map((b) => ({ ...b, finished: finished.get(b.id) ?? null }));
     });
   }
 

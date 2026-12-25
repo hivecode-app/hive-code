@@ -155,7 +155,7 @@ test('#521: a task worker woken by a message on its interrupted task is running,
   const env = await makeEnv();
   const wt = mkdtempSync(join(tmpdir(), 'w-t-'));
   try {
-    const { hq } = env;
+    const { hq, launcher } = env;
     const t = hq.scheduler.addTask({ title: 'טלגרם ב-dev', project: 'agent-company', priority: 0 });
     const ident = `agent-company-t${t.id}`;
     const sid = `${ident}-1`;
@@ -165,6 +165,10 @@ test('#521: a task worker woken by a message on its interrupted task is running,
     hq.store.db.prepare('UPDATE tasks SET worktree = ? WHERE id = ?').run(wt, t.id);
     hq.store.db.prepare('UPDATE shifts SET cwd = ? WHERE id = ?').run(wt, sid);
     hq.scheduler.memInfo = () => ({ totalMb: 24_031, availableMb: 8000, psiSome10: 50 });
+    // It began on its brief: a run that never did is a failed start, which its next start brings up, not a message.
+    const brief = `task-${t.id}-${sid}-${hq.shifts.get(sid)!.started_at}`;
+    await until(() => hq.mailbox.get(brief)?.state === 'delivered', 'brief taken');
+    launcher.hosts.get(sid)!.deliveryState(brief, 'started');
     await hq.shifts.stop(sid, 'unresponsive');
     await until(() => hq.scheduler.task(t.id)!.state === 'interrupted', 'interrupted');
     assert.ok(hq.scheduler.queue().some((q) => q.id === t.id));

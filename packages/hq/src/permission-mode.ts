@@ -83,6 +83,10 @@ export function markStuck(store: Store, taskId: number, reason: string | null): 
 }
 
 export interface TaskDenial { ts: number; tool: string; command: string; reason: string }
+/** The tasks with a denial at all: the task list asks for the denials of these only, not once per task (task-product.ts). */
+export function tasksDenied(store: Store): Set<number> {
+  return new Set(store.db.prepare('SELECT DISTINCT task_id FROM permission_denials WHERE task_id IS NOT NULL').pluck().all() as number[]);
+}
 export function taskDenials(store: Store, taskId: number, limit = 20): { count: number; last: TaskDenial[] } {
   const { count } = store.db.prepare('SELECT COUNT(*) count FROM permission_denials WHERE task_id = ?').get(taskId) as { count: number };
   return { count, last: count ? store.db.prepare('SELECT ts, tool, command, reason FROM permission_denials WHERE task_id = ? ORDER BY ts DESC LIMIT ?').all(taskId, limit) as TaskDenial[] : [] };

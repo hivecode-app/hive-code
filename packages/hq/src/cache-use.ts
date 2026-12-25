@@ -48,21 +48,22 @@ export function recordTurn(store: Store, row: ShiftRow, seq: number, ts: number,
   const db = store.db;
   const [prev, before] = db.prepare(`SELECT seq, ts, account, context_tokens, ttl_ms FROM turn_cache WHERE shift = ? AND seq < ? ORDER BY seq DESC LIMIT 2`)
     .all(row.id, seq) as Prev[];
-  // No turn recorded and no context: the session's first turn. A shift from before v46 has a context and no turn here.
-  const first = !prev && row.context_tokens == null;
+  // A manual compaction is a turn of its own with no context (shifts.ts): its cost shows in the turn after it.
+  const since = !prev ? 0 : prev.context_tokens == null && before ? before.seq : prev.seq;
+  const compacted = () => !!db.prepare(`SELECT 1 FROM events WHERE identity = ? AND type = 'engine.compact'
+    AND json_extract(data, '$.shift') = ? AND json_extract(data, '$.seq') > ? LIMIT 1`).get(row.identity, row.id, since);
+  // No turn recorded and no context: the session's first turn. Also when it compacted midway, which sets the context before
+  // its result. Otherwise a context and no turn here is a shift from before v46.
+  const first = !prev && (row.context_tokens == null || compacted());
   const prevContext = prev ? prev.context_tokens : row.context_tokens;
   const added = context != null && prevContext != null ? Math.max(0, context - prevContext) : 0;
   const missed = first ? write >= MISS_TOKENS : write - added >= MISS_TOKENS;
   let miss: MissReason | null = null;
   if (missed && first) miss = 'start';
   else if (missed && prev) {
-    // A manual compaction is a turn of its own with no context (shifts.ts): its cost shows in the turn after it.
-    const since = prev.context_tokens == null && before ? before.seq : prev.seq;
-    const compacted = db.prepare(`SELECT 1 FROM events WHERE identity = ? AND type = 'engine.compact'
-      AND json_extract(data, '$.shift') = ? AND json_extract(data, '$.seq') > ? LIMIT 1`).get(row.identity, row.id, since);
     const newRun = row.run_start_seq != null && prev.seq < row.run_start_seq;
     miss = (prev.account ?? '') !== (row.account ?? '') ? 'account'
-      : compacted ? 'compact'
+      : compacted() ? 'compact'
         : ts - (durationMs ?? 0) - prev.ts >= (prev.ttl_ms ?? CACHE_TTL_MS) ? 'idle'
           : newRun ? 'resume' : 'unknown';
   } else if (missed) miss = 'unknown';
