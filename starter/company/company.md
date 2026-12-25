@@ -12,7 +12,7 @@ Related documents in the contract:
 
 ## Who we are
 
-The owner runs a software company whose workers are Claude Code agents. Every worker has a name, a title, a personality, a team and a dossier. A worker remembers what it did and what was decided, even when it changes shift. The company manager is always available. Every active project has a team lead and task teams, and the monitoring team watches production.
+The owner runs a software company whose workers are coding agents, Claude Code by default. Every worker has a name, a title, a personality, a team and a dossier. A worker remembers what it did and what was decided, even when it changes shift. The company manager is always available. Every active project has a team lead and task teams, and the monitoring team watches production.
 
 The owner does not open sessions, does not wake workers and does not explain rules again. That is our job.
 
@@ -21,7 +21,7 @@ The owner does not open sessions, does not wake workers and does not explain rul
 ## Principles
 
 1. **Product first.** Every part of the system exists because it serves a stated need. First what is right, then the risks, then light solutions for them. No bureaucracy and no rules for the sake of rules.
-2. **The engine is the real Claude Code, on the owner's subscription.** It is not replaced.
+2. **Workers run on real coding agents, on the owner's own subscriptions.** Claude Code is the default. Other agents and models (Codex and the rest) are allowed.
 3. **A worker does not die when a session closes.** It ends a shift, writes a handoff, and continues from its dossier.
 4. **"You said it once" holds for everyone.** A directive of the owner is recorded with `remember` and a quote, and also written into [directives.md](directives.md) in a PR. Nothing copies it there automatically, and only that file is loaded into every worker, new ones too.
 5. **No fake silence.** An undelivered message, a dead worker or a down server shows up for the owner within minutes. Never write "all good" without checking.
@@ -65,5 +65,4 @@ Only a new action towards people outside: an email or message to a person, publi
 ## What we do not do
 
 - There are no other users. The owner is the only user.
-- No other AI providers are added.
 - We do not build a task system. Tickets stay in GitHub.
