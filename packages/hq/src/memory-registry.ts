@@ -132,7 +132,7 @@ export class MemoryRegistry {
       try { mine = (JSON.parse(row?.data ?? '{}') as { memory_domain?: unknown }).memory_domain; } catch { /* no domain */ }
       if (mine !== domain) {
         return `\`${file}\` הוא רישום של התחום \`${domain}\`, ו${typeof mine === 'string' && mine ? `התחום שלך הוא \`${mine}\`` : 'אין לך תחום זיכרון'}. `
-          + 'רישום של תחום אחר מעדכנים ב-PR מ-worktree של agent-company, או מבקשים מבעל הקובץ.';
+          + 'רישום של תחום אחר מעדכנים ב-PR מ-worktree של ה-repo של החברה, או מבקשים מבעל הקובץ.';
       }
       if (!existsSync(join(this.host.repoDir, 'memory', domain, 'INDEX.md'))) {
         return `אין תיקייה \`memory/${domain}/\` עם \`INDEX.md\`. תיקייה חדשה נפתחת ב-PR.`;
@@ -143,7 +143,7 @@ export class MemoryRegistry {
     const mine = (this.db.prepare('SELECT project FROM identities WHERE id = ?').get(identity) as { project: string | null } | undefined)?.project;
     if (mine !== project) {
       return `\`${file}\` הוא רישום של הפרויקט \`${project}\`, ו${mine ? `הפרויקט שלך הוא \`${mine}\`` : 'אין לך פרויקט'}. `
-        + 'רישום של פרויקט אחר מעדכנים ב-PR מ-worktree של agent-company, או מבקשים מבעל הקובץ.';
+        + 'רישום של פרויקט אחר מעדכנים ב-PR מ-worktree של ה-repo של החברה, או מבקשים מבעל הקובץ.';
     }
     if (!existsSync(join(this.host.repoDir, 'memory', 'projects', project, 'INDEX.md'))) {
       return `אין תיקייה \`memory/projects/${project}/\` עם \`INDEX.md\`. תיקייה חדשה נפתחת ב-PR.`;

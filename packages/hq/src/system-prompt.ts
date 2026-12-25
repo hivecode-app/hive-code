@@ -147,7 +147,6 @@ export const HELPER_TEAM = 'personal';
 
 export interface TaskDomain { project: string; domain: string; page: string }
 
-/** What only a standing identity (the manager, a team lead) does: a task worker or a helper opens no teams for the owner. */
 const STANDING = 'A task the user asked for: `open_team` with `for_owner: true`, and the summary written directly to the user.';
 
 /** Compose L1 (company.md, directives.md, how we talk, project charter) + L0 (identity) + the task's domain page.
