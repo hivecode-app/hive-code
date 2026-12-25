@@ -3491,5 +3491,15 @@
   "accountMenu": "Settings and sort",
   "approvalRequest": "Approval request",
   "codeChangeN": "Change {n}",
-  "@codeChangeN": {"placeholders": {"n": {"type": "int"}}}
+  "@codeChangeN": {"placeholders": {"n": {"type": "int"}}},
+  "workerFinished": "Finished",
+  "@workerFinished": {"placeholders": {"gender": {"type": "String"}}},
+  "messageGoesTo": "{name} finished. The message will go to {to}",
+  "@messageGoesTo": {"placeholders": {"name": {"type": "String"}, "gender": {"type": "String"}, "to": {"type": "String"}}},
+  "messageForwarded": "Forwarded",
+  "messageForwardedTo": "Forwarded to {to} · ",
+  "@messageForwardedTo": {"placeholders": {"to": {"type": "String"}}},
+  "toTheReply": "See the reply",
+  "toTheMessage": "See the message",
+  "toTheTask": "Open task"
 }

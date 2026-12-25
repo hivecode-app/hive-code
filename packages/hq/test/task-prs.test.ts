@@ -221,3 +221,57 @@ test('two managers keep separate worker and task subtrees', async () => {
     assert(second.children.some((n: any) => n.id === 'worker-b' && n.tasks.some((t: any) => t.id === b.id)));
   } finally { await env.cleanup(); }
 });
+
+test('a finished worker: the board says what it finished and who gets his words, and his message says who has it', async () => {
+  const env = await makeEnv({ noStart: true });
+  try {
+    const { hq, clock } = env; await hq.start({ timers: false }); hq.store.setToggle('scheduler', false);
+    const add = (id: string, opener: string) => {
+      ensureRuntimeIdentity(hq.store, { id, name: id, title: 'Developer', project: 'agent-company', reports_to: 'eli' });
+      return hq.scheduler.addTask({ title: `Task of ${id}`, state: 'running', identity: id, labels: [`opened-by:${opener}`] });
+    };
+    const t = add('w1', 'eli');
+    const entry = (id: string) => hq.board().find((b) => b.id === id)!;
+    assert.equal(entry('w1').finished, null, 'still working');
+    hq.store.db.prepare('UPDATE tasks SET summary = ? WHERE id = ?').run('Uploads work', t.id);
+    const at = clock.now();
+    hq.scheduler.setTaskState(t.id, 'done');
+    clock.advance(60_000);
+    hq.store.db.prepare('UPDATE tasks SET updated_at = ? WHERE id = ?').run(clock.now(), t.id);
+    assert.deepEqual(entry('w1').finished, { task: t.id, title: 'Task of w1', summary: 'Uploads work', at, messages_to: 'eli' });
+    assert.equal(entry('eli').finished, null);
+
+    const states = () => (hq.store.db.prepare(`SELECT data FROM events WHERE type = 'message.state' ORDER BY seq`).all() as { data: string }[])
+      .map((r) => JSON.parse(r.data) as { id: string; state: string; forwarded?: unknown }).filter((e) => e.id === 'm1' && e.state === 'failed');
+    hq.mailbox.tell({ msg_id: 'm1', from: 'owner', to: 'w1', body: 'One more thing', chat: true });
+    await until(() => hq.mailbox.get('m1')!.state === 'failed');
+    const to = { to: 'eli', id: 'm1-fwd', reply: null };
+    assert.deepEqual(hq.mailbox.get('m1')!.forwarded, to);
+    assert.deepEqual(hq.mailbox.list('w1').find((m) => m.id === 'm1')!.forwarded, to);
+    assert.deepEqual(states().map((e) => e.forwarded), [to], 'never failed without saying who has it');
+
+    // The lead's answer to the copy is linked from the original, live too.
+    hq.mailbox.tell({ msg_id: 'a1', from: 'eli', to: 'owner', body: 'Done', ref: 'm1-fwd' });
+    assert.deepEqual(hq.mailbox.get('m1')!.forwarded, { ...to, reply: 'a1' });
+    assert.deepEqual(states().at(-1)!.forwarded, { ...to, reply: 'a1' });
+
+    // The one it went to finished too: the last one who has it.
+    const lead = add('w2', 'eli');
+    add('w3', 'w2');
+    hq.scheduler.setTaskState(hq.scheduler.tasks().find((x) => x.identity === 'w3')!.id, 'done');
+    hq.mailbox.tell({ msg_id: 'm2', from: 'owner', to: 'w3', body: 'And this' });
+    await until(() => !!hq.mailbox.get('m2')!.forwarded);
+    assert.equal(hq.mailbox.get('m2')!.forwarded!.to, 'w2');
+    hq.scheduler.setTaskState(lead.id, 'done');
+    hq.store.db.prepare(`UPDATE messages SET state = 'queued' WHERE id = 'm2-fwd'`).run();
+    clock.advance(hq.cfg.timers.deliveryTimeoutMs * 2);
+    await hq.mailbox.sweep();
+    await until(() => hq.mailbox.get('m2')!.forwarded?.to === 'eli');
+    assert.equal(hq.mailbox.get('m2')!.forwarded!.id, 'm2-fwd-fwd');
+
+    // The copy failed as well: nobody has it, so it is a failure again.
+    (hq.mailbox as unknown as { setState(id: string, state: string): void }).setState('m1-fwd', 'failed');
+    assert.equal(hq.mailbox.get('m1')!.forwarded, null);
+    assert.equal(states().at(-1)!.forwarded, null, 'live too');
+  } finally { await env.cleanup(); }
+});

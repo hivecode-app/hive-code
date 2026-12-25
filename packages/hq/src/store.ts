@@ -688,6 +688,13 @@ const MIGRATIONS: string[] = [
    CREATE TABLE IF NOT EXISTS permission_denials (shift TEXT NOT NULL, tool_use_id TEXT NOT NULL, identity TEXT NOT NULL, task_id INTEGER,
      ts INTEGER NOT NULL, tool TEXT NOT NULL, command TEXT NOT NULL, reason TEXT NOT NULL, PRIMARY KEY (shift, tool_use_id));
    CREATE INDEX IF NOT EXISTS permission_denials_task ON permission_denials(task_id, ts);`,
+
+  // v48: his message to a worker that finished names the copy that went on to whoever is responsible (mailbox.ts
+  // failClosed). The ones from before it are found once, by the copy's id.
+  `ALTER TABLE messages ADD COLUMN forwarded_id TEXT;
+   UPDATE messages SET forwarded_id = id || '-fwd' WHERE state = 'failed' AND from_identity = 'owner'
+     AND EXISTS (SELECT 1 FROM messages f WHERE f.id = messages.id || '-fwd');
+   CREATE INDEX IF NOT EXISTS messages_forwarded ON messages(forwarded_id) WHERE forwarded_id IS NOT NULL;`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */
