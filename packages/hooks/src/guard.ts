@@ -430,7 +430,7 @@ export function bashWrite(command: string, cwd0: string | string[], root: string
       if (seg.length || t.op !== ';') { definition = !seg.length && prev === '(' && t.op === ')'; prev = t.op; } // a line break changes nothing
       seg = [];
       if (t.op === '(') { stack.push([either(rejoin, dirs), skipped, pushed]); skipped = []; rejoin = []; }
-      if (t.op === ')' && stack.length) { [dirs, skipped, pushed] = stack.pop()!; stayed = false; }
+      if (t.op === ')' && stack.length) { [dirs, skipped, pushed] = stack.pop()!; stayed = false; rejoin = []; }
     } else seg.push(t);
   }
   return null;

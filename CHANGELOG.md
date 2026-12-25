@@ -40,6 +40,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - An error is told once per problem and not once per worker, a mute expires, and an error that comes back reaches whoever owns the area.
 - The merge gate reads reviews the way people write them, does not block commands that merge nothing, and does not read the word "reviewed" in a sentence as a review.
 - The app reports "stuck" only for time it was on screen, and a slow image shows its preview meanwhile.
+- When a worker's subagent compacts its conversation, its summary no longer replaces the worker's compaction summary, and the subagent no longer gets the worker's opening context ([#49](https://github.com/hivecode-app/hive-code/issues/49)).
 
 ### Changed
 - Workers run Claude Code 2.1.358 (was 2.1.303). `company update` installs it, and goes back to the previous version if its check fails.

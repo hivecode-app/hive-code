@@ -52,7 +52,7 @@ async function main(): Promise<void> {
   let payload: unknown;
   try { payload = raw.trim() ? JSON.parse(raw) : {}; } catch { payload = { raw }; }
 
-  const p = payload as { hook_event_name?: unknown; source?: unknown } | null;
+  const p = payload as { hook_event_name?: unknown; source?: unknown; agent_id?: unknown } | null;
   const event = argEvent || (typeof p?.hook_event_name === 'string' ? p.hook_event_name : 'unknown');
 
   if (event === 'PreToolUse') {
@@ -66,6 +66,9 @@ async function main(): Promise<void> {
   try {
     appendSpool(stateRoot, shift, { ts: new Date().toISOString(), event, pid: process.pid, payload });
   } catch (e) { logError('spool', e); }
+
+  // Claude Code fires PostCompact and SessionStart for a compaction inside a subagent too: neither the worker's handoff nor its opening context.
+  if (typeof p?.agent_id === 'string' && p.agent_id) return;
 
   if (event === 'PostCompact') {
     try { forgetCards(shiftDir(statePaths('', stateRoot), shift), (payload as { agent_id?: unknown } | null)?.agent_id); } catch (e) { logError('server-card', e); }

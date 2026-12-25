@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { request } from 'node:http';
 import { join } from 'node:path';
-import type { WalEntry } from '@company/shared';
+import { OWNER, type WalEntry } from '@company/shared';
 import { makeEnv, until } from './helpers.ts';
 import { projectLead } from '../src/org.ts';
 import { hostArgs } from '../src/shifts.ts';
@@ -286,5 +286,31 @@ test('the guard did not run in a Claude shift: the opener hears of a task, and t
     const [w] = told('shift-%-guard-missing-%');
     assert.equal(w!.to_identity, e.cfg.managerId, 'the lead itself: its manager');
     assert.match(w!.body, /did not run in its Claude session/);
+  } finally { await e.cleanup(); }
+});
+
+test('the guard did not run in a shift with no task: a worker is reported to its lead, and the manager to the owner', async () => {
+  const e = await env(OFF);
+  try {
+    const { hq, launcher } = e;
+    const lead = projectLead(hq.store, 'agent-company')!;
+    const failed = async (identity: string) => {
+      await until(() => hq.shifts.current(identity)?.state === 'live');
+      const { id } = hq.shifts.current(identity)!;
+      launcher.hosts.get(id)!.push({ t: 'lifecycle', ts: new Date().toISOString(), state: 'exited', exitCode: 76, error: 'guard_missing' } as never);
+      await until(() => hq.shifts.get(id)?.state === 'ended');
+      return hq.store.db.prepare('SELECT body, to_identity FROM messages WHERE id LIKE ?').all(`shift-${id}-guard-missing-%`) as { body: string; to_identity: string }[];
+    };
+    const t = hq.scheduler.addTask({ title: 'משימה', body: 'b', project: 'agent-company', labels: ['opened-by:yoav'] });
+    const worker = `agent-company-t${t.id}`;
+    await hq.scheduler.fill();
+    await until(() => hq.shifts.current(worker)?.state === 'live');
+    hq.shifts.setFields(hq.shifts.current(worker)!.id, { task_id: null });
+    hq.store.db.prepare('UPDATE tasks SET identity = NULL WHERE id = ?').run(t.id);
+    const ofWorker = await failed(worker);
+    assert.deepEqual(ofWorker.map((m) => m.to_identity), [lead]);
+    assert.match(ofWorker[0]!.body, /did not run in its Claude session/);
+    await hq.shifts.request(e.cfg.managerId, { reason: 'manual' });
+    assert.deepEqual((await failed(e.cfg.managerId)).map((m) => m.to_identity), [OWNER]);
   } finally { await e.cleanup(); }
 });
