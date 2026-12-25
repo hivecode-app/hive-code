@@ -10,6 +10,7 @@ import '../../model/task_progress.dart';
 import '../../native/open_url.dart';
 import '../../theme/tokens.dart';
 import '../common.dart';
+import '../convs/convs_v2.dart' show whenV2;
 import '../media/files_screen.dart';
 import '../media/viewer.dart';
 import '../nav.dart';
@@ -394,7 +395,16 @@ class _Facts extends StatelessWidget {
               children: [
                 ProjectMonogram.person(d, t.worker!, size: 32),
                 const SizedBox(width: 10),
-                Flexible(child: Text([d.who(t.worker!).name, d.identities[t.worker!]?.title].whereType<String>().where((s) => s.isNotEmpty).join(', '), style: value)),
+                Flexible(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text([d.who(t.worker!).name, d.identities[t.worker!]?.title].whereType<String>().where((s) => s.isNotEmpty).join(', '), style: value),
+                      if (d.presence[t.worker!]?.finished case final work? when work.task == t.id)
+                        StatusWord.of(d.presence[t.worker!]!, d.who(t.worker!).gender, suffix: whenV2(work.at, CompanyTime.now())),
+                    ],
+                  ),
+                ),
               ],
             ),
           ),

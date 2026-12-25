@@ -197,8 +197,14 @@ class CompanyData {
     return project != null ? projectTone(project) : teamOf(identityId)?.tone;
   }
 
-  /// A finished task worker (APP-SPEC §4.3): its conversation shows "הושלם" and goes below the live ones.
+  /// A finished task worker (APP-SPEC §4.3): its conversation shows "סיים" and goes below the live ones.
   bool isDone(String identityId) => who(identityId).temp && presence[identityId]?.status == WorkerStatus.done;
+
+  /// Who gets what he writes to [identityId], when it finished and that is someone else; null = it does.
+  Identity? messagesGoTo(String identityId) {
+    final to = presence[identityId]?.finished?.messagesTo;
+    return to == null || to == identityId ? null : who(to);
+  }
 }
 
 /// One message from [CompanyData.recent]: whose conversation, its first line, when, and whether he wrote it.

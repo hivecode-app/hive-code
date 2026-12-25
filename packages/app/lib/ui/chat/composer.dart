@@ -583,7 +583,7 @@ class _ComposerState extends State<Composer> {
     final p = context.p;
     final store = StoreScope.of(context);
     final d = store.data!;
-    final who = d.who(widget.identityId);
+    final who = d.who(widget.identityId), goesTo = d.messagesGoTo(widget.identityId);
     final busy = d.chats[widget.identityId]?.live.busy ?? false;
     final images = store.images(widget.identityId);
     final hasText = widget.controller.text.trim().isNotEmpty || images.isNotEmpty;
@@ -625,10 +625,10 @@ class _ComposerState extends State<Composer> {
                 Expanded(
                   child: NativeComposerField.available
                       ? NativeComposerField(
-                          key: ValueKey(widget.identityId),
+                          key: ValueKey((widget.identityId, goesTo?.id)), // the native view takes its hint once
                           controller: widget.controller,
                           focus: widget.focus,
-                          hint: UiCopy.copy.message(who.name),
+                          hint: UiCopy.copy.message((goesTo ?? who).name),
                           style: T.body.copyWith(color: p.text, height: 1.45),
                           hintColor: p.text3,
                           accent: p.accent,
@@ -656,7 +656,7 @@ class _ComposerState extends State<Composer> {
                               isCollapsed: true,
                               border: InputBorder.none,
                               contentPadding: const EdgeInsets.fromLTRB(4, 12, 4, 12),
-                              hintText: UiCopy.copy.message(who.name),
+                              hintText: UiCopy.copy.message((goesTo ?? who).name),
                               hintStyle: T.body.copyWith(color: p.text3),
                             ),
                           ),
@@ -721,6 +721,22 @@ class _ComposerState extends State<Composer> {
                 Padding(
                   padding: const EdgeInsets.only(bottom: 6),
                   child: _KeptRecording(job: job, onRetry: transcribing ? null : () => _transcribeOn(StoreScope.read(context), job), onDiscard: () => _discard(job)),
+                ),
+              if (goesTo != null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
+                  child: Row(
+                    children: [
+                      Ic('forward', size: 16, color: p.text2),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          UiCopy.copy.messageGoesTo(who.name, who.gender.name, goesTo.name),
+                          style: T.small.copyWith(color: p.text2),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               if (widget.quote != null)
                 Padding(

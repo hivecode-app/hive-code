@@ -57,11 +57,21 @@ export interface MessageRow {
   /** His message: the worker's first streamed word after reading it (reply-times.ts). */
   first_word_at: number | null;
   alert_hint: 'fyi' | 'eta' | null;
+  /** The copy that went to whoever is responsible, when this one's worker had finished. The state stays `failed`: that worker never got it. */
+  forwarded_id: string | null;
+  /** Who has it now, for the app; null = nobody passed it on, or the copy failed too. */
+  forwarded: ForwardedTo | null;
 }
 
-type StoredRow = Omit<MessageRow, 'attachments' | 'waiting_on'> & { attachments: string | null; waiting_on: string | null };
+/** `reply`: the first answer to the copy, in the conversation with `to`. */
+export interface ForwardedTo { to: string; id: string; reply: string | null }
+
+/** A worker whose task is done: what it finished, and who gets what he writes to it (null = nobody). */
+export interface FinishedWorker { task: number; title: string; summary: string | null; at: number; messages_to: string | null }
+
+type StoredRow = Omit<MessageRow, 'attachments' | 'waiting_on' | 'forwarded'> & { attachments: string | null; waiting_on: string | null };
 const hydrate = (r: StoredRow): MessageRow => ({ ...r, attachments: r.attachments ? JSON.parse(r.attachments) as AttachmentDTO[] : null,
-  waiting_on: r.waiting_on ? JSON.parse(r.waiting_on) as WaitingOn : null });
+  waiting_on: r.waiting_on ? JSON.parse(r.waiting_on) as WaitingOn : null, forwarded: null });
 
 /** Tools whose output the owner already sees as its own item: a turn that used one has no text reply (chat.md §2.3א). */
 const OWNER_FACING_TOOLS = new Set(['mcp__company__ask', 'mcp__company__request_go']);
@@ -222,8 +232,29 @@ export class Mailbox {
   private currentAttachments(m:MessageRow):MessageRow {
     const artifact = m.id.startsWith('artifact-') ? artifactInfo(this.store,m.id.slice(9)) : null;
     if (artifact) m = {...m, artifact};
+    if (m.forwarded_id) m = {...m, forwarded: this.forwardedTo(m.forwarded_id)};
     if(!m.attachments?.length)return m;
     return {...m,attachments:m.attachments.map(a=>{const u=this.uploads?.get(a.id);return u?toDTO(u):a;})};
+  }
+
+  /** Follows the copies: the one it went to may have finished before reading it too. */
+  private forwardedTo(copy: string): ForwardedTo | null {
+    const q = this.store.db.prepare('SELECT id, to_identity, state, forwarded_id FROM messages WHERE id = ?');
+    let c = q.get(copy) as Pick<MessageRow, 'id' | 'to_identity' | 'state' | 'forwarded_id'> | undefined;
+    while (c?.forwarded_id) c = q.get(c.forwarded_id) as typeof c;
+    if (!c || c.state === 'failed') return null;
+    const reply = this.store.db.prepare(`SELECT id FROM messages WHERE ref = ? AND from_identity = ? AND to_identity = ?
+      AND kind NOT IN ('system','note') ORDER BY created_at, rowid LIMIT 1`).get(c.id, c.to_identity, OWNER) as { id: string } | undefined;
+    return { to: c.to_identity, id: c.id, reply: reply?.id ?? null };
+  }
+
+  /** The copy [id] failed or was answered: the message it was made from shows it. */
+  private announceOriginal(id: string): void {
+    const o = this.store.db.prepare('SELECT id FROM messages WHERE forwarded_id = ?').get(id) as { id: string } | undefined;
+    if (!o) return;
+    const m = this.get(o.id)!;
+    this.store.emit('message.state', m.to_identity, { id: m.id, state: m.state, from: m.from_identity, to: m.to_identity, forwarded: m.forwarded });
+    this.announceOriginal(m.id);
   }
 
   /** His (OWNER) is the last line of every conversation: a note is not one, or a busy worker's notes push the others out. */
@@ -237,7 +268,8 @@ export class Mailbox {
     const sets = ['state = @state', ...(col ? [`${col} = COALESCE(${col}, @now)`] : []), ...Object.keys(extra).map((k) => `${k} = @${k}`)];
     this.store.db.prepare(`UPDATE messages SET ${sets.join(', ')} WHERE id = @id`).run({ id, state, now: this.store.now(), ...extra });
     const m = this.get(id)!;
-    this.store.emit('message.state', m.to_identity, { id, state, from: m.from_identity, to: m.to_identity });
+    this.store.emit('message.state', m.to_identity, { id, state, from: m.from_identity, to: m.to_identity, ...(m.forwarded ? { forwarded: m.forwarded } : {}) });
+    if (state === 'failed') this.announceOriginal(id);
     // The manager takes messages again: "a message to him failed" is over (fail keeps it one item while it lasts).
     if (state === 'delivered' && m.to_identity === this.cfg.managerId) {
       const open = this.store.db.prepare(`SELECT id FROM inbox WHERE kind = 'delivery_failure' AND from_identity = ? AND state = 'open'`).all(m.to_identity) as { id: number }[];
@@ -312,6 +344,7 @@ export class Mailbox {
     if (req.ref) {
       const orig = this.get(req.ref);
       if (orig && orig.to_identity === from && orig.state !== 'handled' && orig.state !== 'failed') this.setState(orig.id, 'handled');
+      if (orig && orig.to_identity === from && req.to === OWNER) this.announceOriginal(orig.id);
     }
     this.store.bg(this.deliver(id), 'mailbox.deliver');
     return this.get(id)!;
@@ -834,6 +867,17 @@ export class Mailbox {
     return null;
   }
 
+  /** What a task worker whose task is done finished, and who gets what he writes to it. Null while its task is open. */
+  finished(identity: string): FinishedWorker | null {
+    if (!this.taskClosed(identity)) return null;
+    const t = this.store.db.prepare('SELECT id, title, summary, updated_at FROM tasks WHERE identity = ? ORDER BY id DESC LIMIT 1')
+      .get(identity) as { id: number; title: string; summary: string | null; updated_at: number };
+    // updated_at moves with a label or what it waits for; the event says when it ended. The type list is the index's (events_task_activity).
+    const end = this.store.db.prepare(`SELECT ts FROM events WHERE type IN ('task.new','task.state','task.awaiting','task.labels','task.priority')
+      AND json_extract(data, '$.id') = ? AND type = 'task.state' AND json_extract(data, '$.state') = 'done' ORDER BY seq DESC LIMIT 1`).get(t.id) as { ts: number } | undefined;
+    return { task: t.id, title: t.title, summary: t.summary, at: end?.ts ?? t.updated_at, messages_to: this.responsibleFor(identity) };
+  }
+
   /**
    * The open GO card of [identity] his chat message is about: the one its ref names (the card's ref or `inbox-<id>`), else
    * its only open GO. Never a request_access card: its yes runs a command, and only his tap on it decides.
@@ -871,15 +915,17 @@ export class Mailbox {
   /** A message to a closed task's worker: failed with the reason, and the sender hears the task is closed. */
   private failClosed(m: MessageRow): void {
     const why = 'המשימה כבר נסגרה';
-    this.setState(m.id, 'failed', { error: why });
     // System notes (a close reason that didn't make it before the stop, hq notices) are not re-reported.
-    if (m.kind === 'system' || m.from_identity === 'hq') return;
-    if (this.fromInboxClose(m)) return;
+    const quiet = m.kind === 'system' || m.from_identity === 'hq' || this.fromInboxClose(m);
+    // His words are never lost to a closed worker: whoever is responsible for the task gets them, with the context.
+    // Passed on before it is marked, so the app never shows it as failed in between.
+    const copy = !quiet && m.from_identity === OWNER ? this.forwardToResponsible(m, why) : null;
+    this.setState(m.id, 'failed', { error: why, ...(copy ? { forwarded_id: copy } : {}) });
+    if (quiet) return;
     const title = `הודעה ל-${this.label(m.to_identity)} לא נמסרה: ${why}`;
     this.store.emit('message.undelivered', m.to_identity, { id: m.id, from: m.from_identity, to: m.to_identity, why });
     if (m.from_identity === OWNER) {
-      // His words are never lost to a closed worker: whoever is responsible for the task gets them, with the context.
-      if (this.forwardToResponsible(m, why)) return;
+      if (copy) return;
       this.inbox.add({ kind: 'delivery_failure', title, body: m.body.slice(0, 400), from_identity: m.to_identity, urgency: 'normal',
         ref: m.id, dedupe_key: `delivery_failure:${m.id}` });
       return;
@@ -888,13 +934,18 @@ export class Mailbox {
       body: `Your message ${m.id} to ${this.label(m.to_identity)} was not delivered: the task is already closed, and the worker is not brought back. If the work needs to continue, open a new team (open_team).` });
   }
 
-  /** His message to a worker whose task closed, passed on to the one responsible for it. False: nobody to pass it to. */
-  private forwardToResponsible(m: MessageRow, why: string): boolean {
+  /** His message to a worker whose task closed, passed on to the one responsible for it: the copy's id. Null: nobody got it. */
+  private forwardToResponsible(m: MessageRow, why: string): string | null {
     const to = this.responsibleFor(m.to_identity);
-    if (!to || to === m.to_identity) return false;
-    this.tell({ msg_id: `${m.id}-fwd`, from: OWNER, to, kind: m.kind === 'answer' ? 'answer' : 'tell', priority: 'next', urgency: m.urgency, attachments: m.attachments?.map((a) => a.id),
-      body: `${this.names.owner.name} כתב ל-${this.label(m.to_identity)}, שכבר נסגר (${why}), ולכן זה מגיע אליך:\n${m.body}` });
-    return true;
+    if (!to || to === m.to_identity) return null;
+    try {
+      return this.tell({ msg_id: `${m.id}-fwd`, from: OWNER, to, kind: m.kind === 'answer' ? 'answer' : 'tell', priority: 'next', urgency: m.urgency, attachments: m.attachments?.map((a) => a.id),
+        body: `${this.names.owner.name} כתב ל-${this.label(m.to_identity)}, שכבר נסגר (${why}), ולכן זה מגיע אליך:\n${m.body}` }).id;
+    } catch (e) {
+      // A file of it is gone: it fails in his sight, and never stops the sweep.
+      this.store.emit('mailbox.forward_failed', m.to_identity, { id: m.id, to, error: (e as Error).message });
+      return null;
+    }
   }
 
   /**

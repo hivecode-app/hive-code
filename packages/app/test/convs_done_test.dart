@@ -1,4 +1,4 @@
-// #40: a finished task worker's conversation says "הושלם" (check_circle and the word), shows the task it
+// #40: a finished task worker's conversation says "סיים" (check_circle and the word), shows the task it
 // did as its second line, and sits below every live conversation; every row says which team it is in.
 // ignore_for_file: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
 import 'package:agent_company/data/store.dart';
@@ -21,7 +21,7 @@ void main() {
 
   double rowY(WidgetTester tester, String name) => tester.getTopLeft(find.text(name).first).dy;
 
-  testWidgets('wide screen: a finished task worker with unread lines goes below the live ones, marked "הושלם"', (tester) async {
+  testWidgets('wide screen: a finished task worker with unread lines goes below the live ones, marked "סיים"', (tester) async {
     final store = await pumpApp(tester, size: const Size(342, 1600), home: const Scaffold(body: ProductChats(compact: true)));
     // Ido is first after Yoav in the demo, with 2 unread: done, he stays in the list (not folded), at its end.
     expect(rowY(tester, 'עידו'), lessThan(rowY(tester, 'רותם')));
@@ -30,8 +30,8 @@ void main() {
       expect(rowY(tester, 'עידו'), greaterThan(rowY(tester, live)), reason: live);
     }
     final row = find.ancestor(of: find.text('עידו'), matching: find.byType(InkWell)).first;
-    expect(find.descendant(of: row, matching: find.textContaining('הושלם')), findsOneWidget);
-    // The icon is check_circle (company.md: הושלם), never a colour.
+    expect(find.descendant(of: row, matching: find.textContaining('סיים')), findsOneWidget);
+    // The icon is check_circle (company.md), never a colour.
     final icons = find.descendant(of: row, matching: find.byType(Ic)).evaluate().map((e) => (e.widget as Ic).name).toList();
     expect(icons, contains('check_circle'));
   });

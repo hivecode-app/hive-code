@@ -114,11 +114,14 @@ extension on String {
 }
 
 class Presence {
-  const Presence({required this.status, this.activity, this.blockedOn, this.shift, this.shiftSince, this.contextPct, this.currentTask, this.queued = 0, this.machine, this.stuckSince});
+  const Presence({required this.status, this.activity, this.blockedOn, this.shift, this.shiftSince, this.contextPct, this.currentTask, this.queued = 0, this.machine, this.stuckSince, this.finished});
   final WorkerStatus status;
 
   /// Stuck: since when (hq `stuck_since`), for "תקועה 40 דקות" in its chat row; null when not stuck or unknown.
   final DateTime? stuckSince;
+
+  /// What a task worker finished (hq `finished`); null while its task is open, and from an hq without it.
+  final FinishedWork? finished;
 
   /// The machine its shift runs on (hq `shift.machine`): hq-host, or another server that takes task shifts.
   final String? machine;
@@ -147,7 +150,28 @@ class Presence {
     queued: queued,
     machine: machine,
     stuckSince: stuckSince,
+    finished: status == null || status == WorkerStatus.done ? finished : null,
   );
+}
+
+/// The task a worker finished, and who gets what he writes to it now ([messagesTo], null = nobody).
+class FinishedWork {
+  const FinishedWork({required this.task, required this.title, this.summary, required this.at, this.messagesTo});
+  final int task;
+  final String title;
+  final String? summary;
+  final DateTime at;
+  final String? messagesTo;
+
+  static FinishedWork? parse(Object? o) => o is Map && o['task'] is int && o['at'] is int
+      ? FinishedWork(
+          task: o['task'] as int,
+          title: o['title'] as String? ?? '',
+          summary: o['summary'] as String?,
+          at: DateTime.fromMillisecondsSinceEpoch(o['at'] as int),
+          messagesTo: o['messages_to'] as String?,
+        )
+      : null;
 }
 
 // ───────────────────────────── waiting for you (home) ─────────────────────────────
@@ -379,7 +403,12 @@ enum MuteFor {
 
 // ───────────────────────────── chat items (chat.md §2, §8) ─────────────────────────────
 
-enum Delivery { pendingConnection, queued, delivered, read, handled, failed }
+/// [forwarded]: its worker had finished, and someone else has it ([UserMsg.forwarded]). [failed]: nobody has it.
+enum Delivery { pendingConnection, queued, delivered, read, handled, forwarded, failed }
+
+/// Who has a message its worker was no longer there to get: the copy's id in the conversation with [to], and the first
+/// answer to it there (hq `forwarded`).
+typedef ForwardedTo = ({String to, String id, String? reply});
 
 enum Priority { now, next, later }
 
@@ -403,6 +432,7 @@ class UserMsg extends ChatItem {
     this.ref,
     this.attachments = const [],
     this.waitingOn,
+    this.forwarded,
     this.submitted = false,
     super.seq,
   });
@@ -418,6 +448,8 @@ class UserMsg extends ChatItem {
 
   /// His `now` waits for this running tool (one that is not safe to stop), until the worker reads it.
   WaitingOn? waitingOn;
+
+  ForwardedTo? forwarded;
 
   /// Images sent with the message. Replaced by the uploaded ones (with hq ids) once they are up.
   List<Attachment> attachments;
