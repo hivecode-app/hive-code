@@ -38,12 +38,12 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     case 'account/read': reply({ account: { type: process.env.CODEX_TEST_AUTH ?? 'chatgpt' } }); break;
     case 'account/rateLimits/read': reply({ rateLimits: { primary: { usedPercent: 4, windowDurationMins: 10080, resetsAt: 1900000000 } } }); break;
     case 'thread/start': reply({ thread: { id: 'thread-test', path: rollout }, model: 'test-codex' }); break;
-    case 'thread/resume': reply({ thread: { id: p.threadId, path: rollout }, model: 'test-codex' }); total = tokens(50_000, 40_000, 500); usage(tokens(9000, 8000, 100)); break;
-    // CODEX_TEST_COMPACT: `fail`, `empty` (ends with nothing compacted), or `hang` (the first one, until it is interrupted).
+    case 'thread/resume': if (process.env.CODEX_TEST_RESUME === 'missing') { send({ id: m.id, error: { code: -32600, message: `no rollout found for thread id ${p.threadId}` } }); break; } reply({ thread: { id: p.threadId, path: rollout }, model: 'test-codex' }); total = tokens(50_000, 40_000, 500); usage(tokens(9000, 8000, 100)); break;
+    // CODEX_TEST_COMPACT: `fail`, `empty` (ends with nothing compacted), `hang` (the first one, until it is interrupted), or `late` (it ends as the interrupt arrives).
     case 'thread/compact/start': {
       const how = process.env.CODEX_TEST_COMPACT; active = `compact-${++turn}`; reply({});
       notice('turn/started', { threadId: 'thread-test', turn: { id: active, status: 'inProgress' } });
-      if (how === 'hang' && turn === 1) break;
+      if ((how === 'hang' || how === 'late') && turn === 1) break;
       if (how === 'fail') { const id = active; active = null; notice('turn/completed', { threadId: 'thread-test', turn: { id, status: 'failed', error: { message: 'usage limit' } } }); break; }
       if (how !== 'empty') compact();
       finish('completed'); break;
@@ -119,6 +119,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     }
     case 'thread/backgroundTerminals/terminate': if (p.processId === 'stuck') send({ id: m.id, error: { code: -32603, message: 'cannot stop it' } }); else reply({ terminated: true }); break;
     case 'turn/interrupt': {
+      if (process.env.CODEX_TEST_COMPACT === 'late' && active?.startsWith('compact')) { compact(); finish('completed'); reply({}); break; }
       reply({});
       if (late) {
         hook('preToolUse', 'pre-tool-use:0:/<session-flags>/config.toml:exec-late');

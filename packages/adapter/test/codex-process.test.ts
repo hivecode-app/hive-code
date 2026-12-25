@@ -387,3 +387,38 @@ test('an interrupt during that compaction loses nothing: it compacts again, and 
     assert.equal(states.filter((x) => x === 'b:started').length, 1);
   });
 });
+
+test('an interrupt that meets the end of that compaction still cuts: the message waits for the next turn, and nothing stays blocked', async () => {
+  await resumed('contract 2', { CODEX_TEST_COMPACT: 'late' }, async ({ p, events, states, methods, held, first }) => {
+    await until(() => events.some((e) => e.kind === 'init') && methods().includes('thread/compact/start'));
+    await new Promise((r) => setTimeout(r, 50));
+    const from = Date.now();
+    await p.interrupt();
+    assert.ok(Date.now() - from < 1500, 'the interrupt saw the turn end');
+    assert.notEqual(held(), first, 'the contract is in all the same');
+    await until(() => events.filter((e) => e.kind === 'result').length === 2);
+    assert.equal(result(events).interrupted, true);
+    assert.deepEqual(methods(), ['thread/resume', 'thread/compact/start', 'turn/interrupt', 'turn/start']);
+    p.sendUser('hang', 'next', 'c');
+    await until(() => states.includes('c:started'));
+    p.sendUser('question', 'next', 'd');
+    await until(() => states.includes('d:started'));
+    assert.equal(methods().at(-1), 'turn/steer');
+  });
+});
+
+test('a conversation Codex does not hold: the start fails with the words hq opens a new shift for', async () => {
+  await resumed('contract 1', { CODEX_TEST_RESUME: 'missing' }, async ({ p }) => {
+    await until(() => p.exited);
+    assert.match(p.stderrTail, /no rollout found for thread id/);
+  });
+});
+
+test('the instructions say they win over what an earlier version left in the summary', async () => {
+  await live(async ({ p, results, root }) => {
+    p.sendUser('one');
+    await until(() => results().length === 1);
+    const start = readFileSync(join(root, 'rpc.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).find((x) => x.method === 'thread/start').params;
+    assert.match(start.developerInstructions, /These instructions are the current ones[^\n]*only this version is in force\.$/);
+  });
+});

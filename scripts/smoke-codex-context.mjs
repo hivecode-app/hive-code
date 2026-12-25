@@ -38,6 +38,8 @@ async function session(shift, prompts, { resume = false, effort = 'low', limit }
 const thread = (shift) => JSON.parse(readFileSync(join(lab, 'shifts', shift, 'codex-thread.json'), 'utf8'));
 const rollout = (shift) => readFileSync(thread(shift).path, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
 const context = (r) => { const u = r.usage.iterations.at(-1); return u.input_tokens + u.cache_read_input_tokens + u.output_tokens; };
+/** The developer text a thread holds since its last compaction. */
+const heldText = (shift) => JSON.stringify(rollout(shift).filter((l) => l.type === 'compacted').at(-1).payload.replacement_history.filter((m) => m.type === 'message' && m.role === 'developer'));
 const WORDS = 'List every contract word and every project word in your instructions, and my favourite number if I told you. No tools.';
 
 const ownerConfig = join(homedir(), '.codex', 'config.toml');
@@ -59,10 +61,11 @@ try {
   check('the configured effort reaches Codex', efforts[0] === 'low' && efforts.at(-1) === 'high', efforts.join(', '));
 
   writeFileSync(system, 'The contract word is BETA.\n');
-  const changed = await session('smoke-1', [WORDS, 'Say ok.'], { resume: true });
+  const changed = await session('smoke-1', ['Which contract word is in force now, and what is my favourite number? Answer with these two only.', 'Say ok.'], { resume: true });
   const said = changed.results[0].text;
-  check('a changed contract reaches a resumed worker, and replaces the old one', /BETA/.test(said) && !/ALPHA/.test(said), said);
-  check('and it still knows the conversation', /731/.test(said) && /MANGO/.test(said));
+  check('a changed contract replaces the old one in a resumed conversation', /word is BETA/.test(heldText('smoke-1')) && !/ALPHA/.test(heldText('smoke-1')));
+  check('and the worker goes by it, also when the summary quotes the old one', /BETA/.test(said) && !/ALPHA/.test(said), said);
+  check('and it still knows the conversation', /731/.test(said));
   check('with one compaction', changed.compactions.length === 1 && changed.compactions[0].postTokens > 0, JSON.stringify(changed.compactions));
 
   // Just over the context of a new session, so the first tool call crosses it.

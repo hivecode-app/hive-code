@@ -158,6 +158,9 @@ export function codexTaskInstructions(model?: string, reviewModel?: string): str
   ].join('\n');
 }
 
+/** A compaction swaps the instructions, but its summary may still quote the old ones (seen live). */
+const CURRENT_INSTRUCTIONS = '**These instructions are the current ones.** The conversation and its summary may quote rules from an earlier version: where they differ from what is written here, only this version is in force.';
+
 const LEAN_INSTRUCTIONS = [
   '# Lean continuity mode — Codex',
   'You continue the worker\'s identity and the company\'s memory on Codex. This is not the original Claude shift.',
@@ -319,7 +322,7 @@ export class CodexProcess implements WorkerProcess {
     const params: Record<string, unknown> = {
       cwd: this.spec.cwd, approvalPolicy: 'never', sandbox: 'danger-full-access',
       ...(this.spec.codexModel ? { model: this.spec.codexModel } : {}),
-      developerInstructions: instructions + '\n\n' + own,
+      developerInstructions: `${instructions}\n\n${own}\n\n${CURRENT_INSTRUCTIONS}`,
       // A task worker: no ChatGPT apps either (`codex_apps`, his connected accounts), like the browser.
       config: { mcp_servers: codexMcpConfig(this.spec.mcpConfigFile, this.spec.codexMode), 'features.multi_agent': false,
         model_auto_compact_token_limit: CodexProcess.autoCompactTokens,
@@ -496,8 +499,8 @@ export class CodexProcess implements WorkerProcess {
         if (!this.promptCompacted) { this.failTurn(new Error('Codex did not compact, so the changed instructions did not reach it')); return; }
         this.promptStale = false; this.turnId = null;
         this.saveThread(this.prompt);
-        this.promptDone(); this.promptDone = null;
-        return;
+        if (!this.cutting) { this.promptDone(); this.promptDone = null; return; }
+        turn.status = 'interrupted';   // the interrupt came as the compaction ended: the line waits, as on any cut
       }
       if (turn.status === 'completed' && !this.sessionHookRan) { this.guardMissing('no SessionStart hook ran in this session'); return; }
       const success = turn.status === 'completed', interrupted = turn.status === 'interrupted';

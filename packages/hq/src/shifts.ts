@@ -1114,9 +1114,9 @@ function handoffYaml(a: Record<string, unknown>): string {
 }
 
 function exitReason(f: Extract<LoggedFrame, { t: 'lifecycle' }>): string {
-  // A resume of a session that never had a turn (claude wrote no transcript): every resume fails the same way, so the
-  // next run must be a new shift, not another resume.
-  if (/No conversation found with session ID/.test(f.note ?? '')) return 'resume_rejected';
+  // A resume of a session that never had a turn (claude wrote no transcript), or that Codex does not hold in its home
+  // (codex-process.ts codexHome): every resume fails the same way, so the next run must be a new shift, not another resume.
+  if (/No conversation found with session ID|no rollout found for thread id/.test(f.note ?? '')) return 'resume_rejected';
   return f.error ?? (f.exitCode === 0 ? 'exit' : 'crash');
 }
 

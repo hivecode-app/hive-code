@@ -127,6 +127,25 @@ test('a Codex shift has a context and cache rows, and its compaction shows', asy
   } finally { await e.cleanup(); }
 });
 
+test('a conversation that Codex does not hold is not resumed again: the next message starts a new shift', async () => {
+  const e = await env(ON);
+  try {
+    const { hq, launcher } = e;
+    const t = hq.scheduler.addTask({ title: 'משימת Codex', body: 'b', project: 'agent-company', labels: ['opened-by:yoav', 'engine:codex'] });
+    await hq.scheduler.fill();
+    await until(() => launcher.launches.length === 1);
+    const identity = `agent-company-t${t.id}`, first = hq.shifts.current(identity)!.id;
+    await until(() => hq.shifts.get(first)?.state === 'live');
+    launcher.hosts.get(first)!.push({ t: 'lifecycle', ts: new Date().toISOString(), state: 'exited', exitCode: null, error: 'spawn_failed',
+      note: 'Codex initialization: no rollout found for thread id 01a2ad1a' } as never);
+    await until(() => hq.shifts.get(first)?.end_reason === 'resume_rejected');
+    const next = await hq.shifts.request(identity, { reason: 'message' });
+    assert.notEqual(next.id, first);
+    assert.equal(launcher.launches.at(-1)!.resume, false);
+    assert.equal(launcher.launches.at(-1)!.provider, 'codex');
+  } finally { await e.cleanup(); }
+});
+
 test('the quota ran out before the start: out of the queue, the opener hears it, nothing starts on Claude', async () => {
   const e = await env(ON);
   try {
