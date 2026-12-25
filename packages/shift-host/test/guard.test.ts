@@ -234,6 +234,14 @@ test('a conversation with a finished worker: reading and tell pass, everything e
     assert.match(await ask(t) ?? '', /your task is closed.*`tell`/s, t);
   }
   assert.match(await ask('Bash', { command: 'git status' }) ?? '', /your task is closed/, 'a command, even one that reads');
+  for (const command of ["grep -n -i 'merge blocked' /s/work-log.md", 'grep -niE "a|b\\.ts" /s/work-log.md | head -20', "grep -A 3 -m5 -e 'x; rm y > z' '/s/a b.md'", 'grep hook /s/a.md | head -n 5']) {
+    assert.equal(await ask('Bash', { command }), null, command);
+  }
+  for (const command of ['grep x a; rm b', 'grep x a && rm b', 'grep x a\nrm b', 'grep x a > b', 'grep x a | sh', 'grep x a | head -1 | sh', 'grep x a | head -1 > b', 'grep "$(rm b)" a', 'grep "`rm b`" a', 'grep $(rm b) a', 'grep x a & rm b',
+    'grep "x\\" a; rm b; echo "y" c', "grep 'x\nrm b' a", 'grep --filter=sh x a', "grep '--filter=sh' x a", 'grep "--pager=sh" x a', 'grep "-"-filter=sh x a', "grep ''--filter=sh x a", 'grep \\--filter=sh x a', 'grep --save-config=b x', 'grep -Q x a', 'grep', 'egrep x a', 'x=1 grep x a', 'cat a']) {
+    assert.match(await ask('Bash', { command }) ?? '', /your task is closed/, command);
+  }
+  assert.match(await ask('Bash', {}) ?? '', /Blocked/);
   assert.equal(await preToolUse({ tool_name: 'Bash', tool_input: { command: 'git status' }, cwd: root }, { env: {}, stateRoot: root, shift: 'g-9', strict: true }), null);
 });
 

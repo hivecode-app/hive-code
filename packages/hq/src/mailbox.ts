@@ -934,7 +934,7 @@ export class Mailbox {
   /** What a finished worker is told with each of his messages. Here and not in its system prompt: a change there loses the prompt cache. */
   private chatNote(identity: string): string {
     const to = this.responsibleFor(identity);
-    return `\n\n[From hq: your task is closed and this is only a conversation. Your worktree is gone. Answer from what you know of the task, and say so when you do not know; you can read files, but not edit, run commands, push or merge.${
+    return `\n\n[From hq: your task is closed and this is only a conversation. Your worktree is gone. Answer from what you know of the task, and say so when you do not know; you can read files and search them with a plain \`grep\`, but not edit, run other commands, push or merge.${
       to ? ` If ${this.names.owner.name} asks for a change, pass it with \`tell\` to ${this.label(to)} (\`${to}\`) with the context, and say in your answer that you passed it on.` : ''}]`;
   }
 

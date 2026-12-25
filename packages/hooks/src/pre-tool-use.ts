@@ -38,10 +38,20 @@ export const UNCHECKED = (why: string): string =>
 const TOO_COMPLEX = "Blocked: this command is too complex for the company's guard to check (too many nested or repeated parentheses). Split it, or put it in a script file.";
 
 /** What a finished worker may call while the owner talks to it. A list of what is allowed, so a new tool is refused until it
- *  is added. No Bash: a command that only reads cannot be told for sure from one that writes. */
+ *  is added. Of Bash only a plain search (plainGrep): Claude Code has no Grep tool on every version, and its `grep` is the search there. */
 const CHAT_TOOLS = new Set(['Read', 'Grep', 'Glob', 'ToolSearch', 'mcp__company__tell', 'mcp__company__recall']);
 
-const CHAT_ONLY = 'Blocked: your task is closed, and this is only a conversation. You can read files (Read, Grep, Glob), `recall` and `tell`. '
+/** One `grep` on files, and at most `| head`. Flags are a list of what is allowed: the `grep` of Claude Code is ugrep, and some
+ *  of its flags run a command or write a file (`--filter`, `--pager`, `--save-config`), also when quoted. */
+const WORD = /'[^'\n]*'|"(?:[^"$`\\\n]|\\[^"$`\n])*"|[\w./,:=@%+-]+/;
+const GREP = new RegExp(`^grep((?: +(?:${WORD.source}))+)(?: *\\| *head(?: +-(?:n *)?\\d+)?)?$`);
+const GREP_FLAG = /^-[ivnwcolLhHrsqEFGP]*(?:[ABCm]\d*|e)?$/;
+export function plainGrep(command: string): boolean {
+  const words = GREP.exec(command.trim())?.[1]!.match(new RegExp(WORD, 'g'));
+  return !!words && words.every((w) => !/^['"]?-/.test(w) || GREP_FLAG.test(w));
+}
+
+const CHAT_ONLY = 'Blocked: your task is closed, and this is only a conversation. You can read files (Read, Glob), search them with one plain command (`grep -n -i \'words\' <file>`, at most `| head -20` after it), `recall` and `tell`. '
   + 'If something has to be changed or run, pass it to your team lead with `tell`, with the context, and say in your answer that you did.';
 
 /** Merge gate (dir-0011: an approving review and CI that is not red, running or cancelled): only a Bash command that merges a PR pays for `gh`. A check that does not finish in time blocks. */
@@ -83,7 +93,10 @@ async function denyReason(payload: unknown, o: PreToolUseOptions): Promise<strin
   const input = (payload ?? {}) as object;
   const why = o.strict ? unreadable(payload) : null;
   if (why) return UNCHECKED(why);
-  if (o.env[ENV.chatOnly] && !CHAT_TOOLS.has(String((input as { tool_name?: unknown }).tool_name))) return CHAT_ONLY;
+  if (o.env[ENV.chatOnly]) {
+    const { tool_name: tool, tool_input: args } = input as { tool_name?: unknown; tool_input?: { command?: unknown } };
+    if (!CHAT_TOOLS.has(String(tool)) && !(tool === 'Bash' && plainGrep(String(args?.command ?? '')))) return CHAT_ONLY;
+  }
   let reason: string | null = null;
   // #480: the five classes of the Authority section, before anything else.
   try { reason = bounded(() => checkAuthority(input)); } catch (e) { reason = failed('authority', e); }

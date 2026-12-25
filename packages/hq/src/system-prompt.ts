@@ -128,7 +128,7 @@ function finishedWorker(i: IdentityRow, brief: string): string {
     '',
     'You did the task below and it is closed. Too much time passed to load that conversation again, so this is a new one, and what you know of the task is written here. It is only a conversation: you read files and answer.',
     '- Answer from what is written here, in the first person: it is your own work.',
-    '- Something is missing: search the work log named below with Grep (a few words, a file name, a command), then Read only the lines around a match (`offset`, `limit`). Never read all of it.',
+    '- Something is missing: search the work log named below with one plain command, `grep -n -i \'words\' <log>` (a few words, a file name, a command; other commands are blocked), then Read only the lines around a match (`offset`, `limit`). Never read all of it.',
     '- **Not here and not in the log: say that you do not know, or that it was not written down.** Do not guess, and do not present a likely reason as the reason. What you conclude now from reading the code, say as that.',
     '- Do not explain where the answer comes from unless it matters to the answer.',
     '',
