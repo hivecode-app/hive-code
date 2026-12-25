@@ -1,0 +1,129 @@
+# 0002: The Claude Agent SDK inside shift-host
+
+- **Status:** recommendation from a spike. Nothing here is built into the product yet.
+- **Date:** 2026-12-25
+- **Scope:** `packages/adapter`, `packages/shift-host`, `packages/mcp-company`, `packages/hooks`. The engine interface is defined in [0001](0001-engine-agnostic.md); this document does not change it.
+- **Versions:** Claude Code 2.1.303 (our pinned binary), Agent SDK 0.3.303, Node 22.24, model Haiku. Where noted, also Claude Code 2.1.358.
+- **Code:** branch `company-t19-spike`, [draft PR #23](https://github.com/hivecode-app/hive-code/pull/23). It is not meant to merge.
+
+## Decision
+
+1. **Do not move to the SDK.** It starts the same `claude` binary and talks to it over the same pipe. It gave us no behaviour we do not already have, and it raises a licence question for a product that others install.
+2. **Take the two things that make it attractive, without it:** the `company` MCP server and the `PreToolUse` guard, answered by `shift-host` over the control channel we already hold open. The spike did this with no new dependency and no change to login. It removes one process and about 34 MB per worker, and about half a second from every guarded tool call.
+3. **Start with the guard**, then the MCP server. The order is in [Plan](#plan).
+
+## What we compared
+
+| Name | How it works |
+|---|---|
+| **Today** | `ClaudeProcess` runs `claude -p` with stream-json. The MCP server is a child process per worker, and every hook starts a new `node` |
+| **SDK** | `SdkProcess` implements the same `WorkerProcess` over `query()`. MCP through `createSdkMcpServer`, the guard as a hook callback |
+| **In-process, no SDK** | Today's `ClaudeProcess` sends an `initialize` control request that names an MCP server and a hook callback, then answers the `mcp_message` and `hook_callback` requests that come back. About 40 lines |
+
+In both new variants only `PreToolUse` moved: the five classes, the checkout guard and the merge gate. The other hooks, such as `SessionStart` and `PostToolUse`, still ran as commands.
+
+## The contract, row by row
+
+✓ supported · ◐ partly · ✗ not supported. The checks ran against the owner's Claude plan with no API key in the environment. All 19 checks of `scripts/canary.mjs` passed in the three variants; the rest ran through a real `shift-host`.
+
+| Behaviour | Today | SDK | In-process, no SDK | Notes |
+|---|---|---|---|---|
+| Session id, event stream, partial messages | ✓ | ✓ | ✓ | Our `normalize.ts` reads the SDK's messages unchanged |
+| Resume | ✓ | ✓ | ✓ | After `kill -9`, the resumed session still had its prompt |
+| A queued message survives a crash | ✗ | ✗ | ✗ | **An existing fault**, see [below](#an-existing-fault-we-found) |
+| Message in mid-turn, `next` | ✓ | ✓ | ✓ | Answered in the same turn |
+| Message in mid-turn, `now` | ✓ | ✓ | ✓ | Waits for a running tool to end, as documented in `host.ts` |
+| Delivery states (`command_lifecycle`, replay echo) | ✓ | ◐ | ✓ | The SDK passes `command_lifecycle` through but leaves it out of its message type. The echo needs a raw CLI flag through `extraArgs` |
+| Interrupt | ✓ | ✓ | ✓ | Under 120 ms, `error_during_execution` in all three |
+| `--append-system-prompt-file` | ✓ | ✓ | ✓ | In the SDK: `systemPrompt` with the `claude_code` preset and `append`. The caller reads the file |
+| Compaction | ✓ | ✓ | ✓ | `/compact` gave the event, the summary in `PostCompact`, and `SessionStart` with source `compact`. Automatic compaction was not triggered |
+| Usage per turn, with `cache_read` | ✓ | ✓ | ✓ | About 24,900 cached tokens on the second turn in all three |
+| Quota readout | ✓ | ◐ | ✓ | Works, but the SDK method is called `usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET` |
+| Context size | ✓ | ✓ | ✓ | |
+| Transcript on disk | ✓ | ✓ | ✓ | Same file, 0 bad lines |
+| `autoMemoryEnabled: false` | ✓ | ✓ | ✓ | "Remember this" wrote no memory file |
+| `--setting-sources`, no `AskUserQuestion`, strict MCP | ✓ | ✓ | ✓ | All are SDK options |
+| Session registry, messaging socket | ✓ | ✓ | ✓ | |
+| Id collision and start failure recognised | ✓ | ◐ | ✓ | The CLI refuses a used id on every path. `SdkProcess` classifies it from stderr as today does, but that classification was not exercised |
+| Process id, process group, clean stop | ✓ | ◐ | ✓ | The SDK does not expose the pid. It needs a custom `spawnClaudeCodeProcess` |
+| `company` MCP inside our process | ✗ | ✓ | ✓ | `createSdkMcpServer` takes zod schemas. Ours are JSON Schema, so the bridge reaches into private fields of the MCP library |
+| Guard as a callback | ✗ | ✓ | ✓ | Refused `shutdown` and `gh pr merge`, also after a resume. `shutdown` was also refused inside a subagent |
+| Claude plan, no API key | ✓ | ✓ | ✓ | See [Login](#login) |
+
+Not tested: a second account with its own login, a remote node, and a long real shift. The spike did confirm that the SDK path honours `CLAUDE_CONFIG_DIR` (an empty one is "Not logged in") and `CLAUDE_CODE_OAUTH_TOKEN` (a bad one gets a 401).
+
+### When the guard itself fails
+
+| Failure | Today (`cli.ts`) | In-process, 2.1.303 | In-process, 2.1.358 with `onFailure: "block"` |
+|---|---|---|---|
+| The guard throws | allows, except the merge gate | allows | **blocks** |
+| The guard hangs | allows after 3 s, except the merge gate | blocks after 10 s | blocks after 10 s |
+
+The first in-process row is what the CLI does with an error reply. Our callback catches its own errors and answers "deny", so it is stricter than today on both versions. `onFailure` is a second net and needs a newer pinned binary (the hook docs say 0.3.317 of the SDK and up).
+
+## Measurements
+
+Memory of one idle worker after two turns, average of four runs, in MB. "Private" is what one more worker really costs; RSS counts shared pages again for every process.
+
+| | Processes | RSS | PSS | Private |
+|---|---|---|---|---|
+| Today | 3 | 443 | 225 | 212 |
+| SDK | 2 | 381 | 212 | 200 |
+| In-process, no SDK | 2 | 358 | 190 | 178 |
+
+- `claude` itself is about 125 MB private in all three. Nothing here makes it smaller.
+- The MCP process costs about 45 MB private. Moving it in adds about 10 MB to `shift-host`, and the SDK adds about 22 MB more. So the SDK gives back most of the saving.
+- For ten workers: about 340 MB saved without the SDK, about 120 MB with it.
+
+**The hook costs more than the memory.** Every `Bash`, `Write` and `Edit` starts a `node` for the guard: a median of 460 to 510 ms on this server while it was busy (load around 10 on 8 cores), against 0.1 ms for the same check as a function call. An idle server will show a smaller gap.
+
+**Install size:** the SDK adds 106 entries to `package-lock.json`. Its optional packages carry another copy of the `claude` binary, 326 MB on Linux, unless installed with `--omit=optional`. We would still point it at our own pinned binary, and then two versions must move together.
+
+## Login
+
+The three paths used the same login in the spike. The question is what is allowed, and it differs by who runs it. This is a reading of public pages, not legal advice.
+
+What Anthropic says:
+
+- Signed in with a Claude plan, "the Claude Agent SDK and `claude -p` still draw from your subscription limits" ([support](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan), page dated 2026-10-30). The separate credit announced for June was paused.
+- "Unless previously approved, Anthropic does not allow third party developers to offer claude.ai login or rate limits for their products, including agents built on the Claude Agent SDK" ([overview](https://code.claude.com/docs/en/agent-sdk/overview)).
+- Developers of products should use API keys. That does not prevent "an end user from signing in to the unmodified Claude Code binary with their own Claude subscription" ([legal](https://code.claude.com/docs/en/legal-and-compliance)).
+
+| Case | SDK with a Claude plan | In-process, no SDK |
+|---|---|---|
+| **The owner's server, for the owner's own use** | Works, and the support page describes this use. The legal page does not settle it in so many words | Same login as today |
+| **Hive Code as installed by others** | **Not without Anthropic's approval**, or an API key per user, which is extra billing for them | Same as today: each user signs in to the unmodified binary with their own plan |
+
+Moving the MCP server and the guard does not touch login at all, so it does not wait for an answer here. It also does not improve today's position: whether a distributed product may drive the unmodified binary this way is the same question as before the spike.
+
+## Risks of the in-process way
+
+- **The control messages are not a documented interface.** They are typed in the SDK's `sdk.d.ts` and used by every SDK user, so they are unlikely to vanish, but nobody promises them to us. We already depend on `interrupt`, `get_usage` and `get_context_usage` in the same way. Each new message gets a row in `adapter/contract.yaml` and a canary check, and command hooks stay as a fallback.
+- **One process, one event loop.** Slow synchronous work in a tool now delays the guard and the event log. `recall` without `hq` indexes the memory files on the spot, so it is the first to check. Past 10 s the guard blocks the tool.
+- **A crash in a tool can take `shift-host` down.** Today it only takes the MCP server. The write-ahead log survives on disk either way.
+
+## Plan
+
+Each step is one PR, behind a switch, on one project first.
+
+| Step | What goes in | Done when |
+|---|---|---|
+| **1. Guard** | `PreToolUse` answered by `shift-host`, with the heavy-command reminder that the spike left out; contract rows and canary checks | The canary fails if a forbidden command is not refused, and the time per tool call drops |
+| **2. MCP server** | `company` in-process; `recall` checked for blocking | A worker runs a full day with two processes, and `hq` sees every operation |
+| **3. Newer pinned binary** | `onFailure: "block"` takes effect | A guard that throws on purpose is refused |
+| **4. Other hooks** | `PostToolUse` and the rest, if step 1 shows the time matters | No `node` process per tool call |
+
+This fits [0001](0001-engine-agnostic.md): the change stays inside the Claude adapter, behind `WorkerProcess`. Codex keeps the stdio MCP server and the command hooks, so both must stay in the repo.
+
+**Look at the SDK again** if Anthropic approves the login for products, if it offers something the pipe does not, or if the control messages stop working for clients other than the SDK.
+
+## An existing fault we found
+
+A message that waits in the CLI's queue when `claude` is killed is lost. This is today's code, not the spike.
+
+- **Steps:** start a long tool, send a message, `kill -9` the `claude` process, resume the session.
+- **Expected**, from the `queue_reinject_on_resume` row in `adapter/contract.yaml`: the CLI puts the message back in and answers it.
+- **What happens:** nothing. It is not answered on resume or after a later message. The same on 2.1.303 and 2.1.358, with one or two queued messages, and with `CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1`: 7 of 7 runs.
+- **Effect:** `shift-host` leaves the message as `delivered` and `hq` marks it `held_by_cli`, which by design is never sent again. We did not check whether anything in `hq` notices later.
+
+It needs its own fix, and that contract row needs an automated check.
