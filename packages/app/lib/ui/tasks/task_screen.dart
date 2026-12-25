@@ -400,7 +400,7 @@ class _Facts extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text([d.who(t.worker!).name, d.identities[t.worker!]?.title].whereType<String>().where((s) => s.isNotEmpty).join(', '), style: value),
-                      if (d.presence[t.worker!]?.finished case final work? when work.task == t.id)
+                      if (d.presence[t.worker!]?.finished case final work? when work.task == t.id && t.outcome != 'cancelled')
                         StatusWord.of(d.presence[t.worker!]!, d.who(t.worker!).gender, suffix: whenV2(work.at, CompanyTime.now())),
                     ],
                   ),

@@ -69,7 +69,7 @@ class HqBackend extends Backend {
     final earlier = <ChatItem>[];
     for (final m in taskRows(j['messages']).reversed) {
       chat.refs[m['id'] as String] = RefMessage(from: m['from_identity'] as String, to: m['to_identity'] as String, body: m['body'] as String,
-        ts: DateTime.fromMillisecondsSinceEpoch(m['created_at'] as int));
+        ts: DateTime.fromMillisecondsSinceEpoch(m['created_at'] as int), textRef: m['text_ref'] as String?);
       if (!chat.items.any((x) => (x.id == m['id'] || x.id == 'msg:${m['id']}'))) {
         final item = _messageItem(m, d, [...chat.items, ...earlier]);
         if (item != null) earlier.add(item);
@@ -1010,7 +1010,7 @@ class HqBackend extends Backend {
         final chat = d.chats[chatId];
         if (chat == null) return;
         if (m['id'] is String && m['body'] is String && m['created_at'] is int) {
-          chat.refs[m['id'] as String] = RefMessage(from: from, to: to, body: m['body'] as String, ts: DateTime.fromMillisecondsSinceEpoch(m['created_at'] as int));
+          chat.refs[m['id'] as String] = RefMessage(from: from, to: to, body: m['body'] as String, ts: DateTime.fromMillisecondsSinceEpoch(m['created_at'] as int), textRef: m['text_ref'] as String?);
         }
         final item = _messageItem(m, d, chat.items);
         if (item != null && !chat.items.any((i) => i.id == item.id)) {
@@ -1304,6 +1304,7 @@ class HqBackend extends Backend {
             to: m['to_identity'] as String? ?? '',
             body: m['body'] as String,
             ts: DateTime.fromMillisecondsSinceEpoch(m['created_at'] as int),
+            textRef: m['text_ref'] as String?,
           );
         }
         final item = _messageItem(m, d, chat.items, typed: typed);

@@ -152,6 +152,7 @@ void main() {
       mine('lost', 400),
       mine('old', 450, forwarded: {'to': 'yoav', 'id': 'old-fwd', 'reply': 'r1'}),
       mine('o1', 500, state: 'queued'),
+      {'id': 'r9', 'from_identity': 'agent-company-t1', 'to_identity': 'owner', 'kind': 'tell', 'body': 'א\n\nב', 'text_ref': 'b2', 'created_at': 300, 'state': 'handled'},
     ];
     final hq = HqBackend(baseUrl: fake.url, token: 't');
     addTearDown(hq.dispose);
@@ -159,6 +160,7 @@ void main() {
     await until(() => hq.status.state == LinkState.online);
     await hq.openConversation('agent-company-t1');
     UserMsg msg(String id) => hq.data!.chats['agent-company-t1']!.items.whereType<UserMsg>().firstWhere((m) => m.id == id);
+    expect(hq.data!.chats['agent-company-t1']!.refs['r9']!.textRef, 'b2');
     expect(msg('lost').delivery, Delivery.failed);
     expect((msg('old').delivery, msg('old').forwarded), (Delivery.forwarded, (to: 'yoav', id: 'old-fwd', reply: 'r1')));
 

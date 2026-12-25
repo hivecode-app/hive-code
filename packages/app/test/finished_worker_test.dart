@@ -37,9 +37,10 @@ UserMsg _sent(Delivery delivery, {ForwardedTo? forwarded}) =>
     UserMsg(id: 'm1', ts: kDemoNow, text: 'אפשר לבדוק גם באייפד?', delivery: delivery, forwarded: forwarded);
 
 class _TaskBackend extends FakeBackend {
-  _TaskBackend() : super(simulate: false, now: kDemoNow);
+  _TaskBackend({this.outcome}) : super(simulate: false, now: kDemoNow);
+  final String? outcome;
   @override
-  Future<TaskProgress?> taskDetail(int id) async => TaskProgress(id: id, title: 'בדיקת מסך התשלום', worker: 'shira');
+  Future<TaskProgress?> taskDetail(int id) async => TaskProgress(id: id, title: 'בדיקת מסך התשלום', worker: 'shira', outcome: outcome);
 }
 
 Finder _icon(String name) => find.byWidgetPredicate((w) => w is Ic && w.name == name);
@@ -80,6 +81,13 @@ void main() {
     expect(findShown('סיימה · 13:06'), findsOneWidget);
   });
 
+  testWidgets('a cancelled task has no "סיימה" on its page', (tester) async {
+    final page = await productApp(tester, language: 'he', backend: _TaskBackend(outcome: 'cancelled'), home: const ProductTaskScreen(id: 3698));
+    _finish(page);
+    await tester.pump();
+    expect(findShown('סיימה · 13:06'), findsNothing);
+  });
+
   testWidgets('before sending: the field says who gets it; a worker that gets its own messages has no such line', (tester) async {
     final store = await pumpApp(tester, home: const ChatScreen(identityId: 'shira'));
     _finish(store);
@@ -112,6 +120,21 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
     expect(tester.widgetList<ChatScreen>(find.byType(ChatScreen)).last.identityId, 'dana');
+  });
+
+  testWidgets('"לתשובה" reaches a reply that streamed in as several bubbles: its last one', (tester) async {
+    ChatScreen.pendingTarget['dana'] = 'a1';
+    final store = await pumpApp(tester, home: const ChatScreen(identityId: 'dana'));
+    store.data!.chats['dana'] = Conversation(identityId: 'dana', items: [
+      TextMsg(id: 't:b1', ts: _at, text: 'בודקת.'),
+      TextMsg(id: 't:b2', ts: _at, text: 'עובד גם באייפד.'),
+      for (var i = 0; i < 30; i++) TextMsg(id: 'later$i', ts: kDemoNow, text: 'עדכון $i'),
+    ])..refs['a1'] = RefMessage(from: 'dana', to: 'owner', body: 'בודקת.\n\nעובד גם באייפד.', ts: _at, textRef: 'b2');
+    store.touch();
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 200));
+    }
+    expect(findShown('עובד גם באייפד.'), findsOneWidget);
   });
 
   testWidgets('nobody has it: still red, with another try', (tester) async {

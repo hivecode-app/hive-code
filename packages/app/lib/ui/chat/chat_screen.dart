@@ -145,12 +145,11 @@ class _ChatScreenState extends State<ChatScreen> {
   String? _targetItem(Conversation chat) {
     final t = _target;
     if (t == null) return null;
-    // A reply that streamed in keeps the stream's id: found by the stored copy's text.
-    final text = _targetText ?? chat.refs[t]?.body;
-    final start = text == null ? null : _snippet(text);
+    final start = _targetText == null ? null : _snippet(_targetText!);
+    final streamed = chat.refs[t]?.textRef;
     bool hit(ChatItem i) => switch (i) {
           AskCard() => i.askId == t || i.id == t,
-          UserMsg() || TextMsg() || InternalMsg() => i.id == t || i.id == 'msg:$t',
+          UserMsg() || TextMsg() || InternalMsg() => i.id == t || i.id == 'msg:$t' || streamed != null && i.id == 't:$streamed',
           _ => false,
         };
     bool byText(ChatItem i) => start != null && start.isNotEmpty && (i is TextMsg || i is UserMsg || i is InternalMsg) && _snippet(_textOf(i)).startsWith(start);
@@ -1103,8 +1102,6 @@ Set<String> supersededGos(List<ChatItem> items) {
   return {for (final g in open) if (!identical(newest[g.from], g)) g.id};
 }
 
-/// "מחכה לך" strip: what is open for him here can never scroll away unseen. A tap anywhere on it brings the
-/// card into view and lights it; with more than one, the first. With nothing open, there is no strip (#258).
 /// The worker finished: when, what it did, and its task.
 class _FinishedBar extends StatelessWidget {
   const _FinishedBar({required this.who, required this.work});
@@ -1147,6 +1144,8 @@ class _FinishedBar extends StatelessWidget {
   }
 }
 
+/// "מחכה לך" strip: what is open for him here can never scroll away unseen. A tap anywhere on it brings the
+/// card into view and lights it; with more than one, the first. With nothing open, there is no strip (#258).
 class _PinBar extends StatelessWidget {
   const _PinBar({required this.open, required this.onTap});
   final List<AskCard> open;

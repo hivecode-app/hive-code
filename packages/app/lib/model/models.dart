@@ -917,11 +917,14 @@ class Conversation {
 }
 
 class RefMessage {
-  const RefMessage({required this.from, this.to = '', required this.body, required this.ts});
+  const RefMessage({required this.from, this.to = '', required this.body, required this.ts, this.textRef});
   final String from;
   final String to;
   final String body;
   final DateTime ts;
+
+  /// hq `text_ref`: it is on screen as the streamed bubbles, and this is the last of them (`t:<textRef>`).
+  final String? textRef;
 }
 
 // ───────────────────────────── board / ticket ─────────────────────────────

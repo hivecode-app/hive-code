@@ -270,7 +270,8 @@ test('a finished worker: the board says what it finished and who gets his words,
     assert.equal(hq.mailbox.get('m2')!.forwarded!.id, 'm2-fwd-fwd');
 
     // The copy failed as well: nobody has it, so it is a failure again.
-    hq.store.db.prepare(`UPDATE messages SET state = 'failed' WHERE id = 'm1-fwd'`).run();
+    (hq.mailbox as unknown as { setState(id: string, state: string): void }).setState('m1-fwd', 'failed');
     assert.equal(hq.mailbox.get('m1')!.forwarded, null);
+    assert.equal(states().at(-1)!.forwarded, null, 'live too');
   } finally { await env.cleanup(); }
 });
