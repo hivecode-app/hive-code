@@ -1,9 +1,13 @@
 // The composer's dictation states on the phone (342 px), light, dark and text at 130%: a recording kept after
-// a failure (from today and from yesterday, with "לנסות שוב" and "מחיקה"), and one on its way ("חלק 2 מתוך 5 · שולח 40%").
+// a failure (from today and from yesterday, with "לנסות שוב" and "מחיקה"), one on its way ("חלק 2 מתוך 5 · שולח 40%"),
+// and the live text while he speaks: as it comes, and after its connection fell.
+import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:agent_company/data/dictation.dart';
 import 'package:agent_company/data/dictation_files.dart';
+import 'package:agent_company/data/live_dictation.dart';
 import 'package:agent_company/ui/chat/chat_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -43,12 +47,33 @@ void main() {
       await tester.pump();
       await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/dictation/sending-$look.png'));
     });
+
+    testWidgets('live text ($look)', (tester) async {
+      final hq = StreamController<dynamic>();
+      Dictation.instance = Dictation(
+        recorder: _NoMic(),
+        client: DictateClient(baseUrl: 'https://d.example', token: 't', client: MockClient((_) async => http.Response('', 500))),
+        live: () => LiveDictation(() async => LiveLink(events: hq.stream, send: (_) {}, close: () {})),
+      );
+      await pumpApp(tester, dark: dark, textScale: scale, home: const ChatScreen(identityId: 'ido'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.bySemanticsLabel('הכתבה'));
+      await tester.pump();
+      hq.add(jsonEncode({'type': 'text', 'settled': 'תבדוק למה ה-build של Android נופל מאז אתמול.', 'interim': 'ואם זה קשור לעדכון של Gradle'}));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 7));
+      await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/dictation/live-$look.png'));
+      unawaited(hq.close());
+      await tester.pump();
+      await tester.pump();
+      await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/dictation/live-cut-$look.png'));
+    });
   }
 }
 
 class _NoMic implements Recorder {
   @override
-  Future<void> start() async {}
+  Future<void> start({void Function(Uint8List pcm)? onAudio}) async {}
   @override
   Future<Uint8List> stop() async => Uint8List(0);
   @override

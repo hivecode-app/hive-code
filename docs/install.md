@@ -82,6 +82,31 @@ Then continue with [getting started](getting-started.md).
 
 If `company` is not found, open a new terminal or run `~/.local/bin/company`.
 
+## Live dictation (optional)
+
+With live dictation the words appear in the message field while you speak, and you edit them before you send. It is off until you turn it on.
+
+**Read this first.** It uses the speech service behind Claude's own voice input. That service has no public documentation and no promise of support: it can change, stop working or refuse at any time. `hq` connects to it with the login of a Claude account on your server, so there is a risk to that account, up to a restriction by Anthropic. Use only your own account, and only if you accept that risk.
+
+To turn it on, add the name of one of your accounts to `~/.local/state/agent-company/hq.config.json`, beside what is already there, and restart `hq`. (If you deploy with `scripts/deploy.sh`, put it in your company's `company/hq.config.json` instead: the deploy overwrites the other file.)
+
+```json
+"dictate": { "live": { "account": "claude" } }
+```
+
+`claude` is the account the installer signed in, unless you listed your own under `accounts`.
+
+```sh
+systemctl --user restart agent-company-hq
+```
+
+- **The audio** goes from the app to `hq` and from there to Anthropic. The account's login never leaves the server.
+- **The language** is your company's `owner_language`.
+- **When it fails,** the app sends the saved recording to your own `dictate-server` (`dictate.url`), as without live dictation. Without a `dictate-server` there is nothing to fall back to: the text that already appeared goes into the message field, the recording is kept, and the app says that this server cannot transcribe recordings. If you set up a `dictate-server` later, reopen the Android app to try a kept recording again.
+- **It works only while Claude Code keeps that account signed in.** `hq` reads the login and never renews it. With an expired login, dictation goes on through the recording if you have a `dictate-server`, with no message about it.
+- **When the service refuses a valid login,** live dictation turns itself off and the manager is told. There are no repeated attempts.
+- **To turn it off** without a restart, turn off the live dictation switch (`dictation-live`) on the app's Automations screen.
+
 ## When something does not work
 
 ```sh

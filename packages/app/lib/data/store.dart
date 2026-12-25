@@ -578,7 +578,7 @@ class AppStore extends ChangeNotifier {
     _mediaChanged();
   }
 
-  Future<UserMsg> send(String identityId, String text, Priority priority, {Quote? quote, String? ref, bool passOn = false, List<Attachment> attachments = const [], bool clearDraft = true}) async {
+  Future<UserMsg> send(String identityId, String text, Priority priority, {Quote? quote, String? ref, bool passOn = false, List<Attachment> attachments = const [], bool dictated = false, bool clearDraft = true}) async {
     final msg = UserMsg(
       id: 'm-${company_time.CompanyTime.now().millisecondsSinceEpoch}-${_n++}',
       ts: company_time.CompanyTime.now(),
@@ -588,6 +588,7 @@ class AppStore extends ChangeNotifier {
       ref: ref,
       passOn: passOn,
       delivery: Delivery.queued,
+      dictated: dictated,
       attachments: [...attachments],
     );
     if (clearDraft) setDraft(identityId, '');
@@ -642,7 +643,7 @@ class AppStore extends ChangeNotifier {
         msg.submitted = true;
         if (data != null) _rewriteOutbox(data!);
       }
-      if (msg.replyTo?.askId != null) return await backend.freeAnswer(msg.replyTo!.askId!, msg.text, attachments: msg.attachments);
+      if (msg.replyTo?.askId != null) return await backend.freeAnswer(msg.replyTo!.askId!, msg.text, attachments: msg.attachments, dictated: msg.dictated);
       return await backend.send(identityId, msg);
     } finally {
       _inFlight.remove(msg.id);
@@ -778,6 +779,7 @@ class AppStore extends ChangeNotifier {
       if (!list.any((b) => identical(a, b) || a.id != null && a.id == b.id || a.transfer != null && a.transfer!.key == b.transfer?.key)) list.add(a);
     }
     setDraft(identityId, text);
+    if (msg.dictated) markDictated(identityId);
     _mediaChanged();
     return text;
   }
@@ -824,6 +826,7 @@ class AppStore extends ChangeNotifier {
       return null;
     }
     setDraft(identityId, msg.text);
+    if (msg.dictated) markDictated(identityId);
     return msg.text;
   }
 
@@ -914,6 +917,15 @@ class AppStore extends ChangeNotifier {
     if (c == null) return;
     c.draft = text;
     _prefs?.setString(_storageKey('draft:$identityId'), text);
+    if (text.isEmpty && _dictated.remove(identityId)) _prefs?.remove(_storageKey('$_kDictated$identityId'));
+  }
+
+  /// The drafts with dictated words in them, until they are emptied (sent, or erased).
+  final _dictated = <String>{};
+  static const _kDictated = 'draft-dictated:';
+  bool isDictated(String identityId) => _dictated.contains(identityId);
+  void markDictated(String identityId) {
+    if (_dictated.add(identityId)) _prefs?.setBool(_storageKey('$_kDictated$identityId'), true);
   }
 
   void _restoreDrafts() {
@@ -924,6 +936,8 @@ class AppStore extends ChangeNotifier {
       final saved = p.getString(_storageKey('draft:${c.identityId}'));
       if (saved != null) c.draft = saved;
     }
+    final spoken = _storageKey(_kDictated);
+    _dictated.addAll([for (final k in p.getKeys()) if (k.startsWith(spoken)) k.substring(spoken.length)]);
     final raw = p.getString(_storageKey('outbox'));
     if (raw != null) {
       for (final e in (jsonDecode(raw) as List).cast<Map<String, dynamic>>()) {
@@ -938,6 +952,7 @@ class AppStore extends ChangeNotifier {
             text: e['text'],
             priority: Priority.values.asNameMap()[e['priority']] ?? Priority.next,
             submitted: e['submitted'] == true,
+            dictated: e['dictated'] == true,
             delivery: e['failed'] == true || e['quote'] is Map && e['quote']['askId'] != null ? Delivery.failed : Delivery.pendingConnection,
             replyTo: e['quote'] is Map
                 ? Quote(author: e['quote']['author'], text: e['quote']['text'], itemId: e['quote']['itemId'], askId: e['quote']['askId'], go: e['quote']['go'] == true)
@@ -962,6 +977,7 @@ class AppStore extends ChangeNotifier {
           text: e['text'],
           priority: Priority.values.asNameMap()[e['priority']] ?? Priority.next,
           delivery: Delivery.failed,
+          dictated: e['dictated'] == true,
           replyTo: Quote(author: q['author'], text: q['text'], itemId: q['itemId'], askId: q['askId'], go: q['go'] == true),
           attachments: [for (final a in e['attachments'] as List? ?? const []) uploads.restore((a as Map).cast<String, dynamic>())],
         ),
@@ -982,6 +998,7 @@ class AppStore extends ChangeNotifier {
       'priority': m.priority.name,
       if (m.delivery == Delivery.failed) 'failed': true,
       if (m.submitted) 'submitted': true,
+      if (m.dictated) 'dictated': true,
       if (m.ref != null) 'ref': m.ref,
       if (m.passOn) 'passOn': true,
       if (m.replyTo != null) 'quote': {'author': m.replyTo!.author, 'text': m.replyTo!.text, 'itemId': m.replyTo!.itemId, 'askId': m.replyTo!.askId, 'go': m.replyTo!.go},

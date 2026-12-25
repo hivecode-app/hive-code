@@ -1042,6 +1042,7 @@ class HqBackend extends Backend {
         attachments: attachmentsOf(m),
         waitingOn: WaitingOn.parse(m['waiting_on']),
         forwarded: forwardedOf(m),
+        dictated: m['dictated'] == 1,
       );
     }
     if (m['to_identity'] == 'owner') {
@@ -1393,7 +1394,7 @@ class HqBackend extends Backend {
       await _stale(askId, null) ?? await _send('POST', '/api/asks/${Uri.encodeComponent(askId)}/answer', {'answer': option.label, 'by': 'owner'}).then(_after);
 
   @override
-  Future<CommandResult> freeAnswer(String askId, String text, {List<Attachment> attachments = const []}) async {
+  Future<CommandResult> freeAnswer(String askId, String text, {List<Attachment> attachments = const [], bool dictated = false}) async {
     final stale = await _stale(askId, null);
     if (stale != null) return stale;
     final (up, _) = await _uploadAll(attachments);
@@ -1403,6 +1404,7 @@ class HqBackend extends Backend {
     return _send('POST', path, {
       'answer': text,
       'by': 'owner',
+      if (dictated) 'dictated': true,
       if (up.isNotEmpty) 'attachments': [for (final a in up) a.id],
     }).then(_after);
   }
@@ -1555,6 +1557,7 @@ class HqBackend extends Backend {
       'priority': msg.priority.name,
       if (msg.ref != null) 'ref': msg.ref,
       if (msg.passOn) 'pass_on': true,
+      if (msg.dictated) 'dictated': true,
       if (up.isNotEmpty) 'attachments': [for (final a in up) a.id],
     });
     if (!r.ok) {
@@ -2439,6 +2442,7 @@ ChatItem? answerItem(Map<String, dynamic> m, AskCard card, String author, List<C
     replyTo: Quote(author: author, text: (card.headline ?? card.question).split('\n').first, itemId: card.id, askId: card.askId, go: card is GoCard),
     attachments: attachmentsOf(m),
     forwarded: forwardedOf(m),
+    dictated: m['dictated'] == 1,
   );
 }
 

@@ -18,6 +18,7 @@ import '../media/upload_strip.dart';
 
 import '../../data/backend.dart';
 import '../../data/dictation.dart';
+import '../../data/live_dictation.dart';
 import '../../data/store.dart';
 import '../../model/models.dart';
 import '../../native/paste.dart';
@@ -53,6 +54,9 @@ class _ComposerState extends State<Composer> {
   bool _sending = false;
   bool recording = false;
   bool _starting = false;
+
+  /// The live text of the recording, until its job has it (the save in between is not a blank field).
+  LiveDictation? _live;
   int recSeconds = 0;
   Timer? _rec;
   Timer? _tick; // the elapsed time while a recording goes out
@@ -160,6 +164,8 @@ class _ComposerState extends State<Composer> {
     // A recording of this chat that is all text goes into the field, wherever it was recorded from.
     final text = _jobs.take(widget.identityId);
     if (text != null && text.isNotEmpty) _insert(text);
+    final heard = _jobs.takeHeard(widget.identityId);
+    if (heard != null) _insert(heard);
     if (transcribing && _tick == null) {
       _elapsed = CompanyTime.now().difference(_running!.startedAt ?? CompanyTime.now()).inSeconds;
       _tick = Timer.periodic(const Duration(seconds: 1), (_) => setState(() => _elapsed++));
@@ -178,7 +184,10 @@ class _ComposerState extends State<Composer> {
     _tick?.cancel();
     _cacheEnd?.cancel();
     _jobs.removeListener(_jobsChanged);
-    if (recording) Dictation.instance.recorder.cancel();
+    if (recording) {
+      Dictation.instance.recorder.cancel();
+      _live?.cancel();
+    }
     super.dispose();
   }
 
@@ -230,7 +239,7 @@ class _ComposerState extends State<Composer> {
       if (!mounted || widget.identityId != id || store.isDisposed) return;
       // Register ownership before removing draft references, so pruning cannot lose a source.
       final passOn = _toLead == id && _leadChoice(store.data!) != null;
-      final delivery = store.send(id, text, p, quote: quote, passOn: passOn, attachments: files, clearDraft: false);
+      final delivery = store.send(id, text, p, quote: quote, passOn: passOn, attachments: files, dictated: store.isDictated(id), clearDraft: false);
       if (widget.controller.text == draft) widget.controller.clear();
       for (final a in [...store.images(id)]) {
         if (files.any((sent) => identical(sent, a) || sent.transfer != null && sent.transfer!.key == a.transfer?.key || sent.id != null && sent.id == a.id)) {
@@ -249,16 +258,21 @@ class _ComposerState extends State<Composer> {
   /// [fault]: sent to hq as well (error_report.dart); his own to fix (a permission, too short) only shown.
   void _fail(String message, {bool fault = true}) => _failOn(StoreScope.read(context), message, fault: fault);
 
-  // Dictation goes to dictate-server and lands in the field for editing (never sent by itself).
+  // Dictation lands in the field for editing (never sent by itself): live while he speaks when that is on, and
+  // otherwise, or when it falls, from the recording through dictate-server.
   Future<void> _toggleRecording() async {
     if (transcribing || _starting) return;
     final dict = Dictation.instance;
     if (recording) return _stopAndTranscribe();
+    if (_live != null) return; // being saved
     if (dict.client == null) return _fail(UiCopy.copy.dictationUnavailableThis, fault: false);
     // Starting waits on the permission prompt; taps meanwhile must not start a second recording.
     _starting = true;
+    LiveDictation? live;
     try {
-      await dict.recorder.start();
+      await dict.recorder.start(onAudio: (pcm) => live?.add(pcm));
+      // After the permission prompt; the first chunk comes later than this line.
+      if (mounted) live = dict.live?.call();
     } on DictationError catch (e) {
       if (mounted) _fail(e.message, fault: e.fault);
       return;
@@ -272,6 +286,7 @@ class _ComposerState extends State<Composer> {
     _rec?.cancel();
     setState(() {
       recording = true;
+      _live = live;
       recSeconds = 0;
     });
     _rec = Timer.periodic(const Duration(seconds: 1), (_) {
@@ -288,6 +303,7 @@ class _ComposerState extends State<Composer> {
     final dict = Dictation.instance;
     final store = StoreScope.read(context);
     final id = widget.identityId;
+    final live = _live;
     _rec?.cancel();
     setState(() => recording = false);
     final PendingDictation job;
@@ -297,20 +313,23 @@ class _ComposerState extends State<Composer> {
         throw DictationError(UiCopy.copy.recordingTooShort, fault: false);
       }
       job = await _jobs.add(id, pcm);
-    } on DictationError catch (e) {
-      return _failOn(store, e.message, fault: e.fault);
-    } catch (_) {
-      return _failOn(store, kMicFailed);
+    } catch (e) {
+      live?.cancel();
+      _live = null;
+      if (mounted) setState(() {});
+      return e is DictationError ? _failOn(store, e.message, fault: e.fault) : _failOn(store, kMicFailed);
     }
-    await _transcribeOn(store, job);
+    final done = _transcribeOn(store, job, live: live); // the job holds the live text from here
+    _live = null;
+    await done;
   }
 
   /// Sends a kept recording; a failure keeps it, with "לנסות שוב" above the field.
-  Future<void> _transcribeOn(AppStore store, PendingDictation job) async {
+  Future<void> _transcribeOn(AppStore store, PendingDictation job, {LiveDictation? live}) async {
     final client = Dictation.instance.client;
-    if (client == null || job.running) return;
+    if (client == null || job.running) return live?.cancel();
     try {
-      await _jobs.run(job, client);
+      await _jobs.run(job, client, live: live);
     } on DictationError catch (e) {
       _failOn(store, e.message, fault: e.fault);
     }
@@ -357,23 +376,56 @@ class _ComposerState extends State<Composer> {
   void _cancelRecording() {
     _rec?.cancel();
     Dictation.instance.recorder.cancel();
-    setState(() => recording = false);
+    _live?.cancel();
+    setState(() {
+      recording = false;
+      _live = null;
+    });
   }
 
-  /// Puts the dictated text at the cursor (or the end), ready for editing.
-  void _insert(String text) {
+  /// What stays before and after a dictated text: it goes in at the cursor (or the end).
+  (String, String) _around() {
     final c = widget.controller;
     final sel = c.selection;
-    final at = sel.isValid ? sel.start : c.text.length;
-    final end = sel.isValid ? sel.end : c.text.length;
-    final before = c.text.substring(0, at);
+    final before = sel.isValid ? c.text.substring(0, sel.start) : c.text;
     final pad = before.isEmpty || before.endsWith(' ') || before.endsWith('\n') ? '' : ' ';
-    final ins = '$pad$text';
-    c.value = TextEditingValue(
-      text: before + ins + c.text.substring(end),
-      selection: TextSelection.collapsed(offset: at + ins.length),
+    return ('$before$pad', sel.isValid ? c.text.substring(sel.end) : '');
+  }
+
+  /// Puts the dictated text in, ready for editing. The message it becomes is marked as dictated for the worker.
+  void _insert(String text) {
+    final (before, after) = _around();
+    widget.controller.value = TextEditingValue(
+      text: '$before$text$after',
+      selection: TextSelection.collapsed(offset: before.length + text.length),
     );
+    StoreScope.read(context).markDictated(widget.identityId);
     widget.focus.requestFocus();
+  }
+
+  /// [bar] (the recording, or its way out), under what the field will hold: the live text in its place, once there is any.
+  Widget _withLive(LiveDictation? live, Widget bar) {
+    if (live == null) return bar;
+    return ListenableBuilder(
+      listenable: live,
+      builder: (context, _) {
+        if (live.text.isEmpty) return bar;
+        final (before, after) = _around();
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _LiveText(before: before, live: live, after: after),
+            if (live.failed && recording)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+                child: Semantics(liveRegion: true, child: Text(live.noFallback ? UiCopy.copy.liveTextStoppedNoService : UiCopy.copy.liveTextStopped, style: T.secondary.copyWith(color: context.p.text2))),
+              ),
+            bar,
+          ],
+        );
+      },
+    );
   }
 
   void _addImage(Uint8List bytes, String name, {String? mime}) {
@@ -622,18 +674,21 @@ class _ComposerState extends State<Composer> {
     final warmUntil = _warmUntil(d.presence[widget.identityId]?.finished);
     _watchCache(warmUntil);
     final images = store.images(widget.identityId);
-    final hasText = widget.controller.text.trim().isNotEmpty || images.isNotEmpty;
-    final staging = images.any(store.staging);
+    // Until the dictated text is in, the round button is the recording's, whatever came into the field meanwhile.
+    final dictating = recording || transcribing || _live != null;
+    // A recording that goes out with no live text on screen holds nothing back: a draft can be sent meanwhile.
+    final out = _running?.live;
+    final holds = recording || _live != null || (out != null && (!out.failed || out.text.isNotEmpty));
+    final hasText = !holds && (widget.controller.text.trim().isNotEmpty || images.isNotEmpty);
+    final staging = !holds && images.any(store.staging);
     final f = who.gender == Gender.f;
 
     final field = Container(
       constraints: const BoxConstraints(minHeight: 46),
       decoration: BoxDecoration(color: p.surface, borderRadius: BorderRadius.circular(23), boxShadow: p.hairShadow),
       padding: const EdgeInsets.symmetric(horizontal: 4),
-      child: transcribing
-          ? _Transcribing(job: _running!, elapsed: _elapsed)
-          : recording
-          ? SizedBox(
+      child: dictating
+          ? _withLive(_running?.live ?? _live, transcribing ? _Transcribing(job: _running!, elapsed: _elapsed) : SizedBox(
               height: 46,
               child: Row(
                 children: [
@@ -646,7 +701,7 @@ class _ComposerState extends State<Composer> {
                   ),
                   const Spacer(),
                   TextButton(
-                    onPressed: _cancelRecording,
+                    onPressed: recording ? _cancelRecording : null,
                     child: Text(
                       UiCopy.copy.cancel,
                       style: T.secondary.copyWith(color: p.accent, fontWeight: FontWeight.w700),
@@ -654,7 +709,7 @@ class _ComposerState extends State<Composer> {
                   ),
                 ],
               ),
-            )
+            ))
           : Row(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
@@ -848,6 +903,40 @@ class _ComposerState extends State<Composer> {
 
 String _clock(int s) => '${s ~/ 60}:${(s % 60).toString().padLeft(2, '0')}';
 
+/// The field while he dictates: what was in it, and the text as it comes. Read-only until it ends, and the last
+/// words are always in sight. The words that may still change are lighter.
+class _LiveText extends StatelessWidget {
+  const _LiveText({required this.before, required this.live, required this.after});
+  final String before;
+  final LiveDictation live;
+  final String after;
+  @override
+  Widget build(BuildContext context) {
+    final p = context.p;
+    final style = T.body.copyWith(color: p.text, height: 1.45);
+    final gap = live.settled.isEmpty || live.interim.isEmpty ? '' : ' ';
+    return ConstrainedBox(
+      // Six lines, as the field itself.
+      constraints: BoxConstraints(maxHeight: MediaQuery.textScalerOf(context).scale(style.fontSize!) * 1.45 * 6 + 12),
+      child: SingleChildScrollView(
+        reverse: true,
+        padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+        child: Text.rich(
+          TextSpan(
+            style: style,
+            children: [
+              TextSpan(text: '$before${live.settled}$gap'),
+              TextSpan(text: live.interim, style: TextStyle(color: live.failed ? p.text : p.text2)),
+              TextSpan(text: after),
+            ],
+          ),
+          textDirection: firstStrongDirection('$before${live.text}'),
+        ),
+      ),
+    );
+  }
+}
+
 /// A recording on its way: which piece, how much of it has left the phone, and for how long.
 class _Transcribing extends StatelessWidget {
   const _Transcribing({required this.job, required this.elapsed});
@@ -858,7 +947,8 @@ class _Transcribing extends StatelessWidget {
     UiCopy.watch(context);
     final p = context.p;
     final piece = job.pieces > 1 ? UiCopy.copy.part2(job.piece + 1, job.pieces) : '';
-    final step = job.sent < 1 ? UiCopy.copy.sending((job.sent * 100).floor()) : UiCopy.copy.transcribing;
+    final waiting = job.live?.failed == false; // for the end of the live text
+    final step = job.sent < 1 && !waiting ? UiCopy.copy.sending((job.sent * 100).floor()) : UiCopy.copy.transcribing;
     // Of the whole recording: pieces done, plus the share of this one that has gone out.
     final done = job.texts.where((t) => t != null).length;
     final share = ((done + job.sent * 0.9) / job.pieces).clamp(0.0, 1.0);
@@ -870,7 +960,7 @@ class _Transcribing extends StatelessWidget {
           SizedBox(
             width: 18,
             height: 18,
-            child: CircularProgressIndicator(strokeWidth: 2, value: share, color: p.accent, backgroundColor: p.line),
+            child: CircularProgressIndicator(strokeWidth: 2, value: waiting ? null : share, color: p.accent, backgroundColor: p.line),
           ),
           const SizedBox(width: 10),
           Expanded(
@@ -929,7 +1019,7 @@ class _KeptRecording extends StatelessWidget {
                       UiCopy.copy.recordingFromWas(at, _clock(job.seconds)),
                       style: T.body.copyWith(color: p.text, fontWeight: FontWeight.w500).merge(tab),
                     ),
-                    Text(UiCopy.copy.tryAgainDelete(kept), style: T.secondary.copyWith(color: p.text2)),
+                    Text(job.noService ? UiCopy.copy.noRecordingServiceKept(kept) : UiCopy.copy.tryAgainDelete(kept), style: T.secondary.copyWith(color: p.text2)),
                   ],
                 ),
               ),
@@ -945,15 +1035,16 @@ class _KeptRecording extends StatelessWidget {
                   style: TextButton.styleFrom(foregroundColor: p.text2, textStyle: T.secondary),
                   child: Text(UiCopy.copy.delete),
                 ),
-                TextButton(
-                  onPressed: onRetry,
-                  style: TextButton.styleFrom(
-                    foregroundColor: p.accent,
-                    disabledForegroundColor: p.text3,
-                    textStyle: T.secondary.copyWith(fontWeight: FontWeight.w700),
+                if (!job.noService)
+                  TextButton(
+                    onPressed: onRetry,
+                    style: TextButton.styleFrom(
+                      foregroundColor: p.accent,
+                      disabledForegroundColor: p.text3,
+                      textStyle: T.secondary.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                    child: Text(UiCopy.copy.tryAgain),
                   ),
-                  child: Text(UiCopy.copy.tryAgain),
-                ),
               ],
             ),
           ),

@@ -99,6 +99,21 @@ void main() {
     expect(reqs.length, 3);
   });
 
+  test('HqBackend: only a message he dictated says so', () async {
+    final sent = <Map>[];
+    final hq = HqBackend(
+      baseUrl: 'http://hq',
+      token: 't',
+      client: MockClient((req) async {
+        if (req.url.path == '/api/messages/tell') sent.add(jsonDecode(req.body) as Map);
+        return http.Response('{}', 200);
+      }),
+    );
+    await hq.send('maya', UserMsg(id: 'm-typed', ts: DateTime(2026, 12, 24), text: 'yes'));
+    await hq.send('maya', UserMsg(id: 'm-spoken', ts: DateTime(2026, 12, 24), text: 'yes', dictated: true));
+    expect([for (final t in sent) if (t['dictated'] == true) t['msg_id']], ['m-spoken']);
+  });
+
   test('HqBackend: an upload that fails fails the message, and a retry skips what is already up', () async {
     final paths = <String>[];
     var fail = true;

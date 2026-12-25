@@ -105,6 +105,22 @@ export class AccountManager {
   private dirOf(d: AccountDef): string | null { return d.managed ? join(this.cfg.stateDir, 'accounts', d.name) : null; }
   private get primary(): string { return this.cfg.accounts.find((a) => !a.managed)?.name ?? this.cfg.accounts[0]?.name ?? ''; }
 
+  /**
+   * The access token of an account's login, for the live dictation (dictate-live.ts). Read from the file on every call and
+   * never written, refreshed or kept: the CLI renews it every few hours. null = nothing to use now: no such account, the
+   * wrong or a disabled one, no login, or a token that is over. The caller sends it to Anthropic only, and never logs it.
+   */
+  accessToken(name: string): { token: string; expiresAt: number } | null {
+    const r = this.get(name);
+    if (!r || r.health === 'wrong_account' || r.health === 'disabled') return null;
+    try {
+      const o = (JSON.parse(readFileSync(join(r.config_dir ?? this.cfg.claudeHome, '.credentials.json'), 'utf8')) as
+        { claudeAiOauth?: { accessToken?: unknown; expiresAt?: unknown } } | null)?.claudeAiOauth;
+      if (typeof o?.accessToken !== 'string' || !o.accessToken || typeof o.expiresAt !== 'number' || o.expiresAt <= this.store.now()) return null;
+      return { token: o.accessToken, expiresAt: o.expiresAt };
+    } catch { return null; }
+  }
+
   /** Upsert the configured accounts. A managed one without credentials waits for a login. */
   sync(): void {
     for (const d of this.cfg.accounts) {

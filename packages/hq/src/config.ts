@@ -147,7 +147,8 @@ export interface HqConfig {
   pushContact: string;
   /** Optional import of the owner's own Claude memory dirs into L3 (the bet-9 corpus). Read-only. */
   memoryImport: { domain: string; dir: string }[];
-  /** dictate-server for the app's mic (dictate.ts). token: DICTATE_TOKEN from hq.env; null = the mic shows an error. */
+  /** dictate-server for the app's mic (dictate.ts). token: DICTATE_TOKEN from hq.env; null = the mic shows an error.
+   *  live.account: text while he speaks, through Claude's dictation (dictate-live.ts); null = off. */
   dictate: DictateConfig;
   /** B.7: the accounts the company runs on. managed=false is the CLI's own ~/.claude login, never touched
    *  (dir-0016); managed=true gets its own config dir under state/accounts/<name>. */
@@ -285,7 +286,7 @@ export function loadConfig(overrides: Partial<HqConfig> = {}): HqConfig {
       userName: 'owner',
       userDisplayName: 'owner',
     },
-    dictate: { url: null, token: process.env.DICTATE_TOKEN || null },
+    dictate: { url: null, token: process.env.DICTATE_TOKEN || null, live: { account: null } },
     // The CLI's own ~/.claude login only. More accounts come from hq.config.json.
     accounts: [{ name: 'claude', label: 'Claude', expect: '', managed: false }],
     claudeHome: join(homedir(), '.claude'),

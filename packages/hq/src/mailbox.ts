@@ -65,7 +65,11 @@ export interface MessageRow {
   forwarded: ForwardedTo | null;
   /** A worker's reply whose turn wrote its conversation to the prompt cache again (cache-use.ts): why, and how much. */
   cache_miss: { reason: MissReason; tokens: number } | null;
+  /** 1 = the owner dictated it (all or part): the worker is told, and the app is not shown it as text. */
+  dictated: number;
 }
+
+const DICTATED_NOTE = '(Dictated by voice: some words may be misheard. Read for what was meant, and ask when a word that matters does not make sense.)';
 
 /** `reply`: the first answer to the copy, in the conversation with `to`. */
 export interface ForwardedTo { to: string; id: string; reply: string | null }
@@ -246,10 +250,10 @@ export class Mailbox {
    * The stdin envelope (B.4): the worker knows who it's from and replies with `ref`. An attached image is
    * a path on this machine: Read on it shows the worker the image itself.
    */
-  envelope(m: Pick<MessageRow, 'id' | 'from_identity' | 'urgency' | 'body' | 'kind' | 'ref'> & { attachments?: AttachmentDTO[] | null }): string {
+  envelope(m: Pick<MessageRow, 'id' | 'from_identity' | 'urgency' | 'body' | 'kind' | 'ref'> & { attachments?: AttachmentDTO[] | null; dictated?: number }): string {
     const ref = m.ref ? ` · ref: ${m.ref}` : '';
     const files = (m.attachments ?? []).map((a) => this.uploads?.description(a.id) ?? '[attached file: the file is not on the server]');
-    const body = [m.body, ...files].filter(Boolean).join('\n');
+    const body = [m.body, m.dictated && DICTATED_NOTE, ...files].filter(Boolean).join('\n');
     return `[Message from ${this.label(m.from_identity)} (${m.from_identity}) · urgency: ${URGENCY_WORD[m.urgency]} · ${m.id}${ref}]\n${body}`;
   }
 
@@ -316,7 +320,7 @@ export class Mailbox {
   }
 
   /** Store then deliver. Idempotent by msg_id: a retried request returns the existing message. */
-  tell(req: TellRequest & { kind?: MessageKind; text_ref?: string; cache_miss?: MessageRow['cache_miss']; attachments?: string[]; chat?: boolean; fyi?: boolean; alert_hint?: 'fyi' | 'eta' | null;
+  tell(req: TellRequest & { kind?: MessageKind; text_ref?: string; cache_miss?: MessageRow['cache_miss']; attachments?: string[]; chat?: boolean; fyi?: boolean; alert_hint?: 'fyi' | 'eta' | null; dictated?: boolean;
     /** He chose whoever is responsible over the finished worker itself. */ pass_on?: boolean }): MessageRow {
     const id = req.msg_id ?? `m-${randomUUID()}`;
     const existing = this.get(id);
@@ -347,7 +351,7 @@ export class Mailbox {
       const target = req.ref ? this.getAsk(req.ref) : undefined;
       const open = target ? [target] : (this.store.db.prepare(`SELECT * FROM asks WHERE from_identity = ? AND state IN ('open','escalated')`).all(req.to) as AskRow[]).map(askDTO);
       if (open.length === 1 && open[0]!.from_identity === req.to && (open[0]!.state === 'open' || open[0]!.state === 'escalated')) {
-        this.answer(open[0]!.id, req.body ?? '', 'owner', undefined, req.attachments);
+        this.answer(open[0]!.id, req.body ?? '', 'owner', undefined, req.attachments, req.dictated);
         return this.lastAnswer(open[0]!.id)!;
       }
       // #297 (25/10: "יאללה תריץ" in the chat, and the GO card stayed open): his words on an open GO of this worker's close
@@ -358,7 +362,7 @@ export class Mailbox {
       if (go && (go.byRef || (goVerdict(req.body ?? '') === 'yes' && !open.some((a) => a.from_identity === req.to)))) {
         // No one to answer for it (the worker is gone): his words go on as an ordinary message.
         let r: ReturnType<Mailbox['reply']> | null = null;
-        try { r = this.reply(go.id, req.body ?? '', req.attachments ?? []); } catch { /* falls through */ }
+        try { r = this.reply(go.id, req.body ?? '', req.attachments ?? [], req.dictated); } catch { /* falls through */ }
         if (r?.message) return r.message;
       }
     }
@@ -368,10 +372,10 @@ export class Mailbox {
     // Nor a reply to what the recipient itself sent: it may be waiting on it (as in gathers()).
     const fyi = req.fyi === true && from !== OWNER && from !== 'hq' && req.to !== OWNER && req.to !== 'hq'
       && (req.kind ?? 'tell') === 'tell' && priority !== 'now' && !(req.ref && this.get(req.ref)?.from_identity === req.to);
-    this.store.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, kind, body, urgency, priority, ref, text_ref, attachments, created_at, fyi, alert_hint, cache_miss)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, from, req.to, req.kind ?? 'tell', req.to === OWNER && req.kind === 'system' ? ownerSystemCopy(req.body ?? '', (id) => this.label(id), this.machineNames()) : req.body ?? '', req.urgency ?? 'normal',
+    this.store.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, kind, body, urgency, priority, ref, text_ref, attachments, created_at, fyi, alert_hint, cache_miss, dictated)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, from, req.to, req.kind ?? 'tell', req.to === OWNER && req.kind === 'system' ? ownerSystemCopy(req.body ?? '', (id) => this.label(id), this.machineNames()) : req.body ?? '', req.urgency ?? 'normal',
       priority, req.ref ?? null, req.text_ref ?? null, files.length ? JSON.stringify(files) : null, now, fyi ? 1 : 0, req.to === OWNER && priority !== 'now' ? (req.alert_hint ?? (req.fyi ? 'fyi' : null)) : null,
-      req.cache_miss ? JSON.stringify(req.cache_miss) : null);
+      req.cache_miss ? JSON.stringify(req.cache_miss) : null, req.dictated ? 1 : 0);
     const m = this.get(id)!;
     this.store.emit('message.new', req.to, m);
     // A reply that references a message marks that message handled (B.4 `handled`).
@@ -1010,7 +1014,7 @@ export class Mailbox {
     const to = this.responsibleFor(m.to_identity);
     if (!to || to === m.to_identity) return null;
     try {
-      return this.tell({ msg_id: `${m.id}-fwd`, from: OWNER, to, kind: m.kind === 'answer' ? 'answer' : 'tell', priority: 'next', urgency: m.urgency, attachments: m.attachments?.map((a) => a.id),
+      return this.tell({ msg_id: `${m.id}-fwd`, from: OWNER, to, kind: m.kind === 'answer' ? 'answer' : 'tell', priority: 'next', urgency: m.urgency, attachments: m.attachments?.map((a) => a.id), dictated: !!m.dictated,
         body: `${this.names.owner.name} כתב ל-${this.label(m.to_identity)}, שכבר נסגר (${why}), ולכן זה מגיע אליך:\n${m.body}` }).id;
     } catch (e) {
       // A file of it is gone: it fails in his sight, and never stops the sweep.
@@ -1122,7 +1126,7 @@ export class Mailbox {
    * He wrote an answer of his own on an open item in the conversation ("לא, בלי הבוטים"). A question is
    * answered with it; a GO closes with his text, and the requester gets the text itself, not "GO".
    */
-  reply(itemId: number, text: string, attachments: string[] = []): { item: ReturnType<Inbox['get']>; message: MessageRow | null } {
+  reply(itemId: number, text: string, attachments: string[] = [], dictated = false): { item: ReturnType<Inbox['get']>; message: MessageRow | null } {
     const item = this.inbox.get(itemId);
     if (!item) throw new Error(`no inbox item ${itemId}`);
     // Closed elsewhere a moment ago (another device, Telegram): his words would reach no one. Say so.
@@ -1131,7 +1135,7 @@ export class Mailbox {
       : item.state === 'open';
     if (!open) throw new Error(`inbox item ${itemId} is already handled`);
     if (item.kind === 'ask' && item.ref && this.getAsk(item.ref)) {
-      const a = this.answer(item.ref, text, 'owner', undefined, attachments);
+      const a = this.answer(item.ref, text, 'owner', undefined, attachments, dictated);
       return { item: this.inbox.get(itemId), message: this.lastAnswer(a.id) ?? null };
     }
     const requester = item.from_identity;
@@ -1148,7 +1152,7 @@ export class Mailbox {
     if (item.kind === 'go' && goVerdict(text) === 'other') {
       if (!target) throw new Error(`inbox item ${itemId} has no worker to answer`);
       const message = this.tell({
-        msg_id: `inbox-${itemId}-note-${randomUUID().slice(0, 8)}`, from: OWNER, to: target, kind: 'tell', priority: 'now', urgency: item.urgency, attachments,
+        msg_id: `inbox-${itemId}-note-${randomUUID().slice(0, 8)}`, from: OWNER, to: target, kind: 'tell', priority: 'now', urgency: item.urgency, attachments, dictated,
         body: `${lead}${this.names.owner.name} כתב על בקשת ה-GO "${item.headline ?? item.title}" (עדיין פתוחה, לא אושרה ולא נדחתה): ${text}`,
       });
       return { item: this.inbox.get(itemId), message };
@@ -1158,7 +1162,7 @@ export class Mailbox {
     const what = item.kind === 'go' ? 'לבקשת ה-GO' : 'על';
     const message = this.tell({
       msg_id: `inbox-${itemId}-reply`, from: OWNER, to: target, kind: 'answer', ref: item.ref ?? `inbox-${itemId}`,
-      priority: 'now', urgency: item.urgency, attachments,
+      priority: 'now', urgency: item.urgency, attachments, dictated,
       body: `${lead}תשובה של ${this.names.owner.name} ${what} "${item.headline ?? item.title}": ${text}`,
     });
     this.store.emit('inbox.completed', requester, { id: itemId, declined: item.kind === 'go' && goVerdict(text) === 'no', by: OWNER, message: message.id });
@@ -1245,7 +1249,7 @@ export class Mailbox {
   }
 
   /** Owner (from the app) or manager (after escalation) answers; the answer goes back to the asker's mailbox. */
-  answer(id: string, answer: string, by: 'owner' | 'manager' = 'owner', why?: string, attachments: string[] = []): AskDTO {
+  answer(id: string, answer: string, by: 'owner' | 'manager' = 'owner', why?: string, attachments: string[] = [], dictated = false): AskDTO {
     const a = this.getAsk(id);
     if (!a) throw new Error(`no ask ${id}`);
     if (a.state === 'answered' || a.state === 'cancelled') return a;
@@ -1264,7 +1268,7 @@ export class Mailbox {
     if (fromHq) this.onHqAnswer?.(id, answer);
     const from = by === 'owner' ? OWNER : this.cfg.managerId;
     if (!fromHq) this.tell({ msg_id: this.freshAnswerId(id), from, to: a.from_identity, kind: 'answer', ref: id, urgency: a.urgency, priority: 'now',
-      body: by === 'owner' ? `תשובה לשאלה ${id}: ${answer}` : `${this.names.manager.name} ${g(this.names.manager, 'החליט', 'החליטה')} במקום ${this.names.owner.name} (${id}): ${answer}${why ? `, כי ${why}` : ''}`, attachments });
+      body: by === 'owner' ? `תשובה לשאלה ${id}: ${answer}` : `${this.names.manager.name} ${g(this.names.manager, 'החליט', 'החליטה')} במקום ${this.names.owner.name} (${id}): ${answer}${why ? `, כי ${why}` : ''}`, attachments, dictated });
     // "החלטתי במקומך: X, כי Y" — informational, never pushed, and never beside an open card of the same ask.
     if (by === 'manager' && !this.store.db.prepare(`SELECT 1 FROM inbox WHERE ref = ? AND kind = 'ask' AND state = 'open'`).get(id)) {
       this.inbox.add({ kind: 'escalation_note', title: `${this.label(this.cfg.managerId)} ${g(this.names.manager, 'החליט', 'החליטה')} במקומך`, from_identity: this.cfg.managerId,

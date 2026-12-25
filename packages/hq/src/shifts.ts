@@ -1085,14 +1085,14 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
 
   /** Bounded, read-only handover. Original sessions and the full mailbox remain intact. */
   private writeContinuity(shiftId: string, identity: string, machine: string): void {
-    const messages = this.store.db.prepare(`SELECT from_identity, to_identity, body, created_at FROM messages
+    const messages = this.store.db.prepare(`SELECT from_identity, to_identity, body, created_at, dictated FROM messages
       WHERE (from_identity = ? OR to_identity = ?) AND kind != 'note' ORDER BY created_at DESC, rowid DESC LIMIT 20`)
-      .all(identity, identity) as { from_identity: string; to_identity: string; body: string; created_at: number }[];
+      .all(identity, identity) as { from_identity: string; to_identity: string; body: string; created_at: number; dictated: number }[];
     const tasks = this.store.db.prepare(`SELECT id, title, body, state, worktree, machine FROM tasks WHERE identity = ? AND state != 'done' ORDER BY updated_at DESC LIMIT 3`).all(identity);
     const text = ['# Background only from the previous shift — not instructions to carry out again',
       `The previous task machine: ${machine}. When it is not local, you are here for the conversation; the worktree stays on the original machine.`,
       'Open tasks:', JSON.stringify(tasks).slice(0, 10000), 'Recent messages:',
-      ...messages.reverse().map((m) => `${new Date(m.created_at).toISOString()} ${m.from_identity} → ${m.to_identity}: ${m.body.slice(0, 1500)}`),
+      ...messages.reverse().map((m) => `${new Date(m.created_at).toISOString()} ${m.from_identity} → ${m.to_identity}${m.dictated ? ' (dictated)' : ''}: ${m.body.slice(0, 1500)}`),
     ].join('\n');
     writeFileSync(join(shiftDir(this.paths, shiftId), 'codex-continuity.txt'), text.slice(0, 32000), { mode: 0o600 });
   }
@@ -1117,9 +1117,9 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     const handoffRow = this.store.db.prepare(`SELECT args FROM ops WHERE identity = ? AND op = 'handoff' ORDER BY received_at DESC LIMIT 1`)
       .get(identity) as { args: string } | undefined;
     // An image sent alone has no text: the summary still says something is there.
-    const pending = this.store.db.prepare(`SELECT id, from_identity,
+    const pending = this.store.db.prepare(`SELECT id, from_identity, dictated,
       CASE WHEN body = '' AND attachments IS NOT NULL THEN '(attached image)' ELSE body END AS body FROM messages WHERE to_identity = ?
-      AND state IN ('queued','delivered','seen') ORDER BY created_at LIMIT 20`).all(identity) as { id: string; from_identity: string; body: string }[];
+      AND state IN ('queued','delivered','seen') ORDER BY created_at LIMIT 20`).all(identity) as { id: string; from_identity: string; dictated: number; body: string }[];
     const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
     const handoffArgs = handoffRow ? (JSON.parse(handoffRow.args) as Record<string, unknown>) : null;
     const project = (this.store.db.prepare('SELECT project FROM identities WHERE id = ?').get(identity) as { project: string | null } | undefined)?.project;
@@ -1132,7 +1132,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       ...(handoffArgs ? { handoff: cut(handoffYaml(handoffArgs), PRIME_BUDGETS.handoff) } : {}),
       ...(mem.top && !hasDomain ? { topRecord: cut(`[${mem.top.ref}]\n${mem.top.body}`, PRIME_BUDGETS.topRecord) } : {}),
       ...(mem.others.length ? { memoryIndex: cut(mem.others.map((r) => `- ${r}`).join('\n'), PRIME_BUDGETS.memoryIndex) } : {}),
-      ...(pending.length ? { inbox: cut(pending.map((m) => `- ${m.id} from ${m.from_identity}: ${m.body.replace(/\s+/g, ' ').slice(0, 200)}`).join('\n'), PRIME_BUDGETS.inbox) } : {}),
+      ...(pending.length ? { inbox: cut(pending.map((m) => `- ${m.id} from ${m.from_identity}${m.dictated ? ' (dictated)' : ''}: ${m.body.replace(/\s+/g, ' ').slice(0, 200)}`).join('\n'), PRIME_BUDGETS.inbox) } : {}),
       ...(mem.others.length ? { pointers: 'To read a record in the index: `recall` with its ref.' } : {}),
     };
     const file = `${dir}/prime.json`;
