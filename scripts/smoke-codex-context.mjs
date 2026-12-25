@@ -1,5 +1,5 @@
 // Live check of context, usage, effort and instructions on a real Codex session (docs/decisions/0001, step 3). Needs the
-// `codex` CLI with its ChatGPT login, and uses a little of its quota, so it is not in CI: node scripts/smoke-codex-context.mjs
+// pinned Codex (scripts/install-codex.sh) with its ChatGPT login, and uses a little of its quota, so it is not in CI: node scripts/smoke-codex-context.mjs
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';

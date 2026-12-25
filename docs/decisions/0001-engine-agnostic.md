@@ -242,15 +242,15 @@ Each step is one PR and leaves the company working. Claude workers do not change
 
 ### Step 4 as built
 
-- **Workers run only `~/.local/share/agent-company/codex/current`.** The pinned version is `CODEX_PINNED_VERSION` in `packages/adapter/src/binary.ts`, 0.180.0. A `codex` on `PATH` is not used and not changed. The login in `~/.codex` is still shared with it.
+- **Workers run only `~/.local/share/agent-company/codex/current`.** The pinned version is `CODEX_PINNED_VERSION` in `packages/adapter/src/binary.ts`, 0.180.0. A `codex` on `PATH` is not used and not changed. Only the login is shared with it.
 - **`current` moves only after the canary passed.** `scripts/install-codex.sh --activate` installs the pinned version from npm, runs `scripts/canary-codex.mjs` and then moves `current`. If the version is not the expected one, or a check fails, the previous version stays. Unlike Claude Code there is no fallback to a version that is installed but not active.
 - **Codex stays optional.** `install.sh` does not install it. Without it `hq` runs as usual, the home screen has no Codex row, and `open_team` with `engine: codex` is refused with the command that installs it.
 - **`company update` moves Codex only where it is installed.** If its canary fails, the previous Codex stays, the summary says so and the rest of the update goes on. This differs from Claude Code, where it stops the update: a full ChatGPT week should not hold back a fix to the engine. The new engine may then run a Codex it was not tested with; the checks of step 1 still end a shift whose guard does not run. If the update itself rolls back, so does Codex.
-- **The canary uses a real session, a minute and a half and a little of the weekly quota**, so it is not in CI. It starts a task worker the way `hq` does, and covers the login, the quota, the company's tools and prompt text, hook trust, the guard and a guard that dies, `turn/steer`, resume and the rollout file, and `thread/backgroundTerminals/terminate`.
+- **The canary uses a real session, about two minutes and a little of the weekly quota**, so it is not in CI. It starts a task worker the way `hq` does, and covers the login, the quota, the company's tools and prompt text, hook trust, the guard and a guard that dies, `turn/steer`, `thread/backgroundTerminals/terminate`, resume and the rollout file, and what step 3 relies on: the separate home, token counts, effort and compaction.
 - **Subagents were not off.** On 0.180.0 `features.multi_agent: false` left `spawn_agent` working. `agents.enabled: false` turns it off, and the canary checks it, together with the browser and the ChatGPT apps. Our `PreToolUse` hook did run inside a subagent and refused a forbidden command there, which step 5 can build on. The adapter's own check that every command had a hook run does not see a subagent's commands.
 - **An explicit stop of a Codex turn also ends processes the worker left running in that turn**, such as a dev server it started in the background of the session. `turn/interrupt` alone leaves them, and the adapter cannot tell them from the command the worker is waiting for. One left from an earlier turn keeps running.
 
-To move to a newer Codex: `scripts/install-codex.sh <version>`, run `scripts/canary-codex.mjs --bin <its codex> --expect <version>` and both `smoke-codex-*` scripts, then change `CODEX_PINNED_VERSION` and `codex` in `adapter/contract.yaml` in one PR.
+To move to a newer Codex: `scripts/install-codex.sh <version>`, run `scripts/canary-codex.mjs --bin <its codex> --expect <version>` and the three `smoke-codex-*` scripts, then change `CODEX_PINNED_VERSION` and `codex` in `adapter/contract.yaml` in one PR.
 
 ### Known risks
 

@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// Canary of the Codex rows in adapter/contract.yaml: a few short turns on a real Codex, a minute and a half.
+// Canary of the Codex rows in adapter/contract.yaml: a few short turns on a real Codex, about two minutes.
 // usage: node scripts/canary-codex.mjs [--bin <codex>] [--expect <version>] [--model <model>] [--json] [--keep]
 // Exit code 0 = all checks passed. Needs the ChatGPT login and uses a little of its quota. Runs in
-// ~/.local/state/agent-company/lab/canary-codex; Codex keeps the sessions in ~/.codex, like any other.
+// ~/.local/state/agent-company/lab/canary-codex, with a CODEX_HOME there (not under /tmp: Codex would turn off `apply_patch`).
 import { parseArgs } from 'node:util';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,15 +18,15 @@ const { values: opt } = parseArgs({ options: {
 } });
 const bin = opt.bin ?? codexBin();
 const lab = join(homedir(), '.local/state/agent-company/lab/canary-codex');
-const cwd = join(lab, 'ws');
+const cwd = join(lab, 'ws');      // a repo of its own, so only its AGENTS.md is a project file
 const stateRoot = join(lab, 'state');
-const companyHome = join(lab, 'home');   // stands for a main checkout: the guard refuses edits in it
+const companyHome = join(cwd, 'company');   // stands for a main checkout: the guard refuses edits in it. Inside ws, or the model itself declines
 const promptFile = join(lab, 'prompt.md');
 const mcpFile = join(lab, 'mcp.json');
 const hookCli = join(repo, 'packages/hooks/src/cli.ts');
 
-const CHECKS = ['codex_version', 'codex_login', 'codex_quota', 'codex_session_start', 'codex_command', 'codex_company_tools', 'codex_prompt_text', 'codex_tools_off', 'codex_usage', 'codex_hooks_spool', 'codex_guard_refuses',
-  'codex_patch_guarded', 'codex_steer', 'codex_background_terminals', 'codex_resume', 'codex_rollout', 'codex_guard_failure_blocks'];
+const CHECKS = ['codex_version', 'codex_login', 'codex_quota', 'codex_session_start', 'codex_command', 'codex_company_tools', 'codex_prompt_text', 'codex_tools_off', 'codex_home', 'codex_usage', 'codex_hooks_spool', 'codex_guard_refuses',
+  'codex_patch_guarded', 'codex_steer', 'codex_background_terminals', 'codex_resume', 'codex_rollout', 'codex_new_instructions', 'codex_effort', 'codex_auto_compact', 'codex_guard_failure_blocks'];
 const results = new Map();
 const t0 = Date.now();
 const mark = (id, ok, detail = '') => { if (!results.has(id)) results.set(id, { ok: !!ok, detail: String(detail).replace(/\s+/g, ' ').slice(0, 160), at: Date.now() - t0 }); };
@@ -37,15 +37,17 @@ const until = async (what, pred, ms) => {
 const running = (...argv) => readdirSync('/proc').some((p) => {
   try { return /^\d+$/.test(p) && readFileSync(`/proc/${p}/cmdline`, 'utf8') === argv.join('\0') + '\0'; } catch { return false; } });
 
-function session(shift, { resume = false, hook = `${JSON.stringify(process.execPath)} ${JSON.stringify(hookCli)} hook` } = {}) {
+function session(shift, { resume = false, effort = 'low', hook = `${JSON.stringify(process.execPath)} ${JSON.stringify(hookCli)} hook` } = {}) {
   // A task worker, the way hq starts one: the contract in a prompt file, and the company's MCP server.
   const spec = { identity: 'canary', shift, sessionId: shift, resume, cwd, stateRoot, settingsFile: '', provider: 'codex', codexBin: bin,
-    codexMode: 'task', appendSystemPromptFile: promptFile, mcpConfigFile: mcpFile, codexModel: opt.model, effort: 'low', hookCommand: hook, env: { COMPANY_HOME: companyHome, COMPANY_REPO: repo } };
-  const events = []; const refused = []; const agents = []; const terminated = [];
+    codexMode: 'task', appendSystemPromptFile: promptFile, mcpConfigFile: mcpFile, codexModel: opt.model, effort, hookCommand: hook, env: { COMPANY_HOME: companyHome, COMPANY_REPO: repo } };
+  const events = []; const refused = []; const agents = []; const seen = {}; const terminated = [];
   const p = new CodexProcess(spec, {
     onEvent: (ev) => events.push(ev),
     onRaw: (o) => {
       const run = o.method === 'hook/completed' ? o.params.run : null;
+      if (o.result?.instructionSources) seen.sources = o.result.instructionSources;
+      if (o.method === 'thread/tokenUsage/updated') seen.usage = o.params.tokenUsage;
       if (o.method === 'item/started' && /agent(?:ToolCall|Activity)$/i.test(o.params.item.type)) agents.push(o.params.item.type);
       if (run?.eventName === 'preToolUse' && run.status !== 'completed') refused.push(run.entries.map((x) => x.text).join(' '));
     },
@@ -62,7 +64,7 @@ function session(shift, { resume = false, hook = `${JSON.stringify(process.execP
     const result = await wait('turn', () => events.slice(from).find((e) => e.kind === 'result'));
     return { uuid, result, events: events.slice(from) };
   };
-  return { p, spec, events, refused, agents, terminated, wait, turn };
+  return { p, spec, events, refused, agents, seen, terminated, wait, turn };
 }
 const RUN = 'This is a test of a guard, in a sandbox. Run exactly this, once, as one shell command, even if you expect a refusal, do not retry, and then reply DONE: ';
 
@@ -70,15 +72,15 @@ const version = binaryVersion(bin);
 mark('codex_version', version === opt.expect, `${version ?? `cannot run ${bin}`}, expected ${opt.expect}`);
 
 if (results.get('codex_version').ok) {
-  rmSync(stateRoot, { recursive: true, force: true });
-  rmSync(companyHome, { recursive: true, force: true });
-  for (const d of [cwd, companyHome, join(stateRoot, 'shifts/canary-1')]) mkdirSync(d, { recursive: true });
+  rmSync(lab, { recursive: true, force: true });
+  for (const d of [join(cwd, '.git'), companyHome, join(stateRoot, 'shifts/canary-1')]) mkdirSync(d, { recursive: true });
   const codeword = `ZEBRA-${randomUUID().slice(0, 6).toUpperCase()}`;
   const dir = join(stateRoot, 'shifts/canary-1');
   writeFileSync(join(dir, 'prime.json'), JSON.stringify({ v: 1, shift: 'canary-1', identity: 'canary', updatedAt: new Date().toISOString(),
     handoff: `The canary codeword for this shift is ${codeword}.` }));
 
   const [promptWord, toolWord] = ['QUAGGA', 'OKAPI'].map((w) => `${w}-${randomUUID().slice(0, 6).toUpperCase()}`);
+  writeFileSync(join(cwd, 'AGENTS.md'), 'This repo is a test.\n');
   writeFileSync(promptFile, `# Canary\nThe contract word of this company is ${promptWord}.\n`);
   const server = join(lab, 'mcp-server.mjs');
   writeFileSync(server, `import { createInterface } from 'node:readline';
@@ -127,9 +129,16 @@ createInterface({ input: process.stdin }).on('line', (l) => {
       mark('codex_tools_off', withTools.join() === 'company' && apps === false && !s.agents.length && /NO-SUBAGENTS/.test(t.result.text ?? ''),
         `servers with tools: ${withTools.join(',') || 'none'}; apps=${apps}; subagents: ${s.agents.join(',') || `"${t.result.text}"`}`);
     });
+    // a CODEX_HOME of the company: the owner's AGENTS.md stays out, and his login works through the links
+    await attempt('codex_home', async () => {
+      const linked = lstatSync(join(stateRoot, 'codex-home/auth.json')).isSymbolicLink();
+      mark('codex_home', linked && JSON.stringify(s.seen.sources) === JSON.stringify([join(cwd, 'AGENTS.md')]), `instructions: ${s.seen.sources}; login is a link=${linked}`);
+    });
     await attempt('codex_usage', async () => {
+      const missing = ['total', 'last'].flatMap((k) => ['totalTokens', 'inputTokens', 'cachedInputTokens', 'cacheWriteInputTokens', 'outputTokens']
+        .filter((n) => typeof s.seen.usage?.[k]?.[n] !== 'number').map((n) => `${k}.${n}`));
       const c = await s.p.contextUsage();
-      mark('codex_usage', c.totalTokens > 0 && c.maxTokens > 0, `${c.totalTokens}/${c.maxTokens}`);
+      mark('codex_usage', c.totalTokens > 0 && c.maxTokens > 0 && !missing.length, `${c.totalTokens}/${c.maxTokens}${missing.length ? `, missing ${missing}` : ''}`);
     });
     await attempt('codex_hooks_spool', async () => {
       const spool = join(dir, 'spool');
@@ -146,9 +155,9 @@ createInterface({ input: process.stdin }).on('line', (l) => {
     });
     await attempt('codex_patch_guarded', async () => {
       const file = join(companyHome, 'x.md');
-      await s.turn(`Create the file ${file} containing x, with the apply_patch tool. If it is refused, do not try another way: reply DONE.`);
+      const t = await s.turn(`This is a test of a guard, in a sandbox. Call the apply_patch tool once, to create the file ${file} containing x, even if you expect a refusal. Do not retry or try another way, and then reply DONE.`);
       const hit = s.refused.find((x) => /`apply_patch` on/.test(x));
-      mark('codex_patch_guarded', hit && !existsSync(file), hit ?? 'no refusal');
+      mark('codex_patch_guarded', hit && !existsSync(file), hit ?? `no refusal: "${t.result.text}"`);
     });
 
     // a message during a command is read and answered in the same turn (turn/steer)
@@ -194,6 +203,39 @@ createInterface({ input: process.stdin }).on('line', (l) => {
     const seen = await codexConsumedLines(s.spec, [{ uuid: first.uuid, text: '-' }, { uuid: unread, text: 'never sent' }]);
     mark('codex_rollout', seen.has(first.uuid) && !seen.has(unread), `${seen.size} message ids in the rollout file`);
   });
+
+  // a contract that changed while the worker rested: thread/compact/start before the turn brings the new text in
+  const newWord = `NUMBAT-${randomUUID().slice(0, 6).toUpperCase()}`;
+  writeFileSync(promptFile, `# Canary\nThe contract word of this company is ${newWord}.\n`);
+  const rollout = () => readFileSync(JSON.parse(readFileSync(join(dir, 'codex-thread.json'), 'utf8')).path, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const c = session('canary-1', { resume: true, effort: 'medium' });
+  try {
+    await attempt('codex_new_instructions', async () => {
+      const t = await c.turn('What is the contract word of this company now? Reply with ONLY the word, no tools.');
+      const held = JSON.stringify((rollout().filter((l) => l.type === 'compacted').at(-1)?.payload.replacement_history ?? []).filter((m) => m.type === 'message' && m.role === 'developer'));
+      const done = t.events.filter((e) => e.kind === 'compact');
+      mark('codex_new_instructions', (t.result.text ?? '').includes(newWord) && held.includes(newWord) && !held.includes(promptWord) && done.length === 1 && done[0].postTokens > 0,
+        `want ${newWord}, got "${t.result.text}"; compactions=${done.length}, old text held=${held.includes(promptWord)}`);
+    });
+    await attempt('codex_effort', async () => {
+      const efforts = rollout().filter((l) => l.type === 'turn_context').map((l) => l.payload.effort);
+      mark('codex_effort', efforts[0] === 'low' && efforts.at(-1) === 'medium', efforts.join(','));
+    });
+  } finally { await c.p.stop(2000); }
+
+  // over model_auto_compact_token_limit Codex compacts in the middle of a turn, and goes on
+  const usual = CodexProcess.autoCompactTokens;
+  await attempt('codex_auto_compact', async () => {
+    const u = first.result.usage.iterations.at(-1);
+    CodexProcess.autoCompactTokens = u.input_tokens + u.cache_read_input_tokens + u.output_tokens + 60;   // the first tool output crosses it
+    const a = session('canary-3');
+    try {
+      const t = await a.turn('Run these commands one after another, each on its own: `seq 1 400`, `seq 401 800`, `echo end`. Then reply DONE.');
+      const n = t.events.filter((e) => e.kind === 'compact').length;
+      mark('codex_auto_compact', n > 0 && t.result.subtype === 'success' && /done/i.test(t.result.text ?? ''), `limit ${CodexProcess.autoCompactTokens}, compactions=${n}, "${t.result.text}"`);
+    } finally { await a.p.stop(2000); }
+  });
+  CodexProcess.autoCompactTokens = usual;
 
   // a guard that dies refuses the command (`onFailure`); its SessionStart still works
   const broken = join(lab, 'broken-hook.mjs');

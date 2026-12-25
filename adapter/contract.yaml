@@ -532,10 +532,10 @@ rows:
 
   - id: codex_token_usage
     engine: codex
-    internal: "thread/tokenUsage/updated (last.totalTokens, modelContextWindow) and thread/read"
-    use: "context size; thread/read is the liveness check"
+    internal: "thread/tokenUsage/updated: `last` (one model call) and `total` (the thread) with totalTokens, inputTokens (cached included), cachedInputTokens, cacheWriteInputTokens, outputTokens; modelContextWindow; thread/read"
+    use: "context size, tokens per turn and cache use in hq; thread/read is the liveness check"
     stability: medium
-    canary: "both numbers > 0 after a turn"
+    canary: "context and window > 0 after a turn, and every count is there by name"
     check: [codex_usage]
     fast: true
     disables: "context size of a Codex shift"
@@ -650,3 +650,47 @@ rows:
     fast: true
     disables: "Codex tasks"
     evidence: "0.180.0: `features.multi_agent: false` alone does NOT turn subagents off (a model with multi_agent_version v2 kept spawn_agent); `agents.enabled: false` does. Our hooks did run inside the subagent"
+
+  - id: codex_home
+    engine: codex
+    internal: "CODEX_HOME = <state>/codex-home, with auth.json and auth.lock as links to the owner's; `instructionSources` in the thread/start reply"
+    use: "the owner's ~/.codex/AGENTS.md, config and skills stay out of the workers, and the login stays one"
+    stability: medium
+    canary: "instructionSources is only the repo's AGENTS.md; the login works, and auth.json is still a link after it"
+    check: [codex_home]
+    fast: true
+    disables: "Codex tasks"
+    evidence: "0.180.0. A home under /tmp turns off Codex's own `apply_patch` command. A refreshed token is written to the link's target (measured on a fake server, not in the canary)"
+
+  - id: codex_compaction
+    engine: codex
+    internal: "thread/compact/start after thread/resume replaces developerInstructions; item `contextCompaction` in item/started and item/completed; a `compacted` line in the rollout file"
+    use: "a changed contract reaches a worker that rested, and hq records compactions"
+    stability: low
+    canary: "the prompt file changes between two runs: one compaction, the new word is quoted, and only the new text is held; also live: scripts/smoke-codex-context.mjs"
+    check: [codex_new_instructions]
+    fast: true
+    disables: "resume under a changed contract (the message fails out loud)"
+    evidence: "0.180.0"
+
+  - id: codex_auto_compact
+    engine: codex
+    internal: "`model_auto_compact_token_limit` in the thread config"
+    use: "long tasks compact at 240,000 tokens"
+    stability: medium
+    canary: "a limit just over the context of a short turn: Codex compacts in the middle of the next one, and finishes it"
+    check: [codex_auto_compact]
+    fast: true
+    disables: "none (Codex's own limit is left)"
+    evidence: "0.180.0"
+
+  - id: codex_effort
+    engine: codex
+    internal: "`effort` in turn/start"
+    use: "the configured effort"
+    stability: medium
+    canary: "turn_context in the rollout file says low, and medium after a resume with medium"
+    check: [codex_effort]
+    fast: true
+    disables: "none (the model's default effort)"
+    evidence: "0.180.0"
