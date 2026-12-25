@@ -171,6 +171,49 @@ test('a merged contract that fails the check: told once, org.yaml is not loaded,
   } finally { await e.cleanup(); }
 });
 
+test('a check that did not run is not a broken contract: tried again next round, told only when it keeps failing', async () => {
+  let fails = 1;
+  const e = await env(async () => { if (fails-- > 0) throw new Error('timed out'); return null; });
+  try {
+    e.merge('company/org.yaml', ORG_YAML.replace(/ {2}- \{id: amit.*\n/, ''));
+    await assert.rejects(e.hq.companySync.sync(), /timed out/);
+    assert.deepEqual(e.told(), []);
+    await e.hq.companySync.sync();
+    assert.equal(e.hq.board().some((i) => i.id === 'amit'), false, 'loaded on the next round');
+
+    e.hq.reloadContract = () => { throw new Error('cannot load'); };
+    e.merge('company/company.md', '# Again\n');
+    for (let i = 0; i < FAIL_NOTIFY_AFTER + 1; i++) await assert.rejects(e.hq.companySync.sync(), /cannot load/);
+    assert.equal(e.told().length, 1);
+    assert.match(e.told()[0]!.body, /cannot load/);
+  } finally { await e.cleanup(); }
+});
+
+test('a round does not settle for a fetch that began before it', async () => {
+  const e = await env();
+  try {
+    const { memoryFiles, companySync } = e.hq;
+    const run = memoryFiles.run;
+    let fetched = () => {};
+    const done = new Promise<void>((r) => { fetched = r; });
+    let release = () => {};
+    const hold = new Promise<void>((r) => { release = r; });
+    let first = true;
+    memoryFiles.run = async (cmd, args, cwd) => {
+      const out = await run(cmd, args, cwd);
+      if (args[0] === 'fetch' && first) { first = false; fetched(); await hold; }
+      return out;
+    };
+    const early = memoryFiles.fetch();
+    await done;
+    const sha = e.merge('company/directives.md', '# Directives\n\n## dir-0012\n');
+    const round = companySync.sync();
+    setTimeout(release, 200);
+    assert.equal((await round).head, sha);
+    await early;
+  } finally { await e.cleanup(); }
+});
+
 test('off, setup pending and no remote do nothing; `company sync` works with the switch off; a dead remote is told after a few rounds', async () => {
   const e = await env();
   try {
@@ -225,5 +268,6 @@ test('runCheck: the real contract check passes the starter, and gives the errors
     const errors = await runCheck(dir);
     assert.match(errors!, /nowhere\.md/);
     assert.doesNotMatch(errors!, /^warn/m);
+    await assert.rejects(runCheck(join(dir, 'x\0')), 'a check that cannot start is not a verdict');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

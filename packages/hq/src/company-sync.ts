@@ -1,10 +1,6 @@
-// The company's checkout (COMPANY_HOME) follows its origin/main. hq reads the contract from it for every new shift, and
-// nothing else moves it on a server set up with install.sh: a merged directive stayed out of every prompt (25/12/2026).
-// Fast-forward only, right after a merge hq sees (`pr.merged`) and every few minutes for one it does not. Anything in the
-// way (changes in the checkout, commits of its own, another branch) stops the move, and the manager hears what it is.
-// A new commit is checked (check-contract.mjs) before hq loads org.yaml and the charters again, in process: no shift stops.
+// The company's checkout (COMPANY_HOME) follows its origin/main: hq reads the contract from it for every new shift, and
+// nothing else moves it on a server set up with install.sh. Fast-forward only; what is in the way is told, never overwritten.
 // Nodes need nothing here: each op there first moves their copy to this one's commit (workspace-cli.ts syncCompany).
-// The switch is `company-sync` (store.ts); `company sync` asks for a round now, also with the switch off.
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -16,7 +12,7 @@ import { setupPending } from './onboarding.ts';
 
 export const TOGGLE = 'company-sync';
 export const EVERY_MS = 5 * 60_000;
-/** Consecutive failed fetches before the manager hears about it (a network blip is not news). */
+/** Consecutive failed rounds before the manager hears about it (a network blip is not news). */
 export const FAIL_NOTIFY_AFTER = 3;
 /** The last commit hq checked, and loaded when the check passed. */
 const CHECKED_META = 'company_sync.checked';
@@ -25,15 +21,16 @@ export type SyncState = 'off' | 'none' | 'current' | 'advanced' | 'blocked' | 'i
 /** `reason`: why it is none or blocked, or what the check said. `restart`: org.yaml values hq reads only when it starts. */
 export interface SyncResult { state: SyncState; head: string | null; from?: string; reason?: string; restart?: boolean }
 
-/** The contract's errors, or null when it is valid. */
+/** The contract's errors, or null when it is valid. Rejects when the check itself did not run: that says nothing of the contract. */
 export type ContractCheck = (home: string) => Promise<string | null>;
 
-export const runCheck: ContractCheck = (home) => new Promise((res) => {
+export const runCheck: ContractCheck = (home) => new Promise((res, rej) => {
   execFile(process.execPath, [join(ENGINE_ROOT, 'scripts', 'check-contract.mjs'), home], { timeout: 60_000, maxBuffer: 8 * 1024 * 1024 }, (err, _out, stderr) => {
     if (!err) return res(null);
     // Warnings go to stderr too.
     const errors = stderr.split('\n').filter((l) => l.startsWith('error ')).map((l) => l.slice(6).trim());
-    res((errors.length ? errors.slice(0, 5).join('\n') : stderr.trim() || err.message).slice(0, 1500));
+    if (err.code === 1 && errors.length) res(errors.slice(0, 5).join('\n').slice(0, 1500));
+    else rej(new Error(`company check did not run: ${(stderr.trim() || err.message).slice(0, 300)}`));
   });
 });
 
@@ -55,7 +52,7 @@ export class CompanySync {
   /** One round at a time. A call during a round gets the next one, whose fetch starts after the call. */
   sync(force = false): Promise<SyncResult> {
     if (!this.running) {
-      this.running = this.round(force).finally(() => { this.running = null; });
+      this.running = this.counted(force).finally(() => { this.running = null; });
       return this.running;
     }
     this.queuedForce ||= force;
@@ -65,6 +62,18 @@ export class CompanySync {
       return this.sync(f);
     });
     return this.queued;
+  }
+
+  private async counted(force: boolean): Promise<SyncResult> {
+    try {
+      const r = await this.round(force);
+      this.failures = 0;
+      return r;
+    } catch (e) {
+      if (++this.failures === FAIL_NOTIFY_AFTER) this.tell(`failed-${this.hq.store.now()}`,
+        `סנכרון החוזה של החברה (\`${this.hq.memoryFiles.repoDir}\`) נכשל ${FAIL_NOTIFY_AFTER} פעמים ברצף, וחוקים שמוזגו אולי לא מגיעים למשמרות חדשות. hq ממשיך לנסות. ${(e as Error).message}`);
+      throw e;
+    }
   }
 
   private async round(force: boolean): Promise<SyncResult> {
@@ -77,12 +86,7 @@ export class CompanySync {
     const from = await git('rev-parse', 'HEAD');
     if (!(await git('remote')).split('\n').includes('origin')) return { state: 'none', head: from, reason: 'no origin remote' };
 
-    try { await memoryFiles.fetch(); this.failures = 0; }
-    catch (e) {
-      if (++this.failures === FAIL_NOTIFY_AFTER) this.tell(`fetch-${store.now()}`,
-        `העותק של החוזה (\`${home}\`) לא מתעדכן: \`git fetch\` נכשל ${FAIL_NOTIFY_AFTER} פעמים ברצף, וחוקים שמוזגו לא מגיעים למשמרות חדשות. ${(e as Error).message}`);
-      throw e;
-    }
+    await memoryFiles.fetchFresh();
     // What a message is about: the last contract change, not the head, which the memory registries move all day (memory-registry.ts).
     const contract = (at: string) => git('log', '-1', '--format=%h', at, '--', 'company');
     const target = await git('rev-parse', 'refs/remotes/origin/main');
@@ -109,7 +113,7 @@ export class CompanySync {
       store.setMeta(CHECKED_META, head);
       store.emit('company.check_failed', null, { head, errors });
       this.tell(`check-${await contract(head)}-${createHash('sha1').update(errors).digest('hex').slice(0, 8)}`, `החוזה ב-\`${home}\` עומד על \`${head.slice(0, 9)}\`, ו-\`company check\` נכשל עליו:\n${errors}\n`
-        + 'hq לא טען מחדש את `org.yaml` ואת האמנות. מתקנים ב-PR לריפו החברה, ואחרי המיזוג hq בודק וטוען לבד.');
+        + 'הצוותים, האוטומציות והבדיקות ב-hq נשארו כמו שהיו, אבל משמרות חדשות כבר קוראות את החוקים והאמנות מהגרסה הזו, ועלייה מחדש של hq תטען גם את `org.yaml` שלה. מתקנים ב-PR לריפו החברה, ואחרי המיזוג hq בודק וטוען לבד.');
       return { state: 'invalid', head, ...moved, reason: errors };
     }
     this.hq.reloadContract();

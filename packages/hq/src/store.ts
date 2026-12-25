@@ -683,7 +683,7 @@ export const defaultToggles = (manager: string): { key: string; enabled: boolean
   { key: 'escalation', enabled: true, description: `שאלה חוסמת שלא נענתה עוברת ${pre('ל', manager)}` },
   { key: 'push', enabled: true, description: 'התראות: מה שחסום עליך, והודעות מעובדים' },
   { key: 'backup', enabled: true, description: 'גיבוי של נתוני החברה כל שעה' },
-  { key: 'company-sync', enabled: true, description: 'שינוי שמוזג בחוזה של החברה מגיע למשמרות חדשות לבד' },
+  { key: 'company-sync', enabled: true, description: 'שינוי שאושר בחוקי החברה מגיע לעובדים לבד' },
   { key: 'focus', enabled: false, description: 'מצב פוקוס: רק תקלה דחופה בשירות מתריעה' },
   { key: 'night', enabled: false, description: 'מצב לילה' },
 ];
