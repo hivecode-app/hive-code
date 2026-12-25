@@ -620,7 +620,12 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
         // A compaction's own result reports the summary call, which read the whole conversation: the boundary said what is left.
         const compacted = this.compacted.delete(id);
         if (ctx != null && !compacted) fields.context_tokens = ctx;
-        recordTurn(this.store, row, f.seq, ev.usage, compacted ? null : ctx);
+        try {
+          const at = Date.parse(f.ts);
+          recordTurn(this.store, row, f.seq, Number.isFinite(at) ? at : now, ev.durationMs, ev.usage, compacted ? null : ctx);
+        } catch (e) {
+          this.store.emit('cache.error', row.identity, { shift: id, seq: f.seq, error: (e as Error).message });
+        }
         // A Codex task worker whose turn hit the ChatGPT usage limit: hq tells the opener (hq.ts), never moves it to Claude.
         // Also replayed after a reconnect: the seq filter above already drops what was seen, and the message id is fixed.
         if (row.account === 'codex' && !this.cfg.codexLean && ev.isError && CODEX_LIMIT.test(ev.text ?? '')) this.emit('codexLimit', row, ev.text ?? '');

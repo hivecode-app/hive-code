@@ -4,7 +4,7 @@
 // again. The first turn of a session is one by definition (everything after the CLI's own prefix is written). Its
 // cause, when hq can tell: start (a new session), resume (a new run of the same session), compact (a compaction since
 // the last turn), account (another account than the last turn: another cache), idle (an hour or more since the last
-// turn: the 1h cache expired); otherwise unknown.
+// turn: the 1h cache expired); otherwise unknown. A Codex turn reports other keys (camelCase) and is not recorded.
 import type { ShiftRow } from './shifts.ts';
 import type { Store } from './store.ts';
 
@@ -17,8 +17,12 @@ interface Prev { seq: number; ts: number; account: string | null; context_tokens
 
 const num = (u: Record<string, unknown>, k: string) => (typeof u[k] === 'number' ? u[k] as number : 0);
 
-/** Record one turn's cache use; `seq` is the shift log's, so a replayed result is not counted twice. */
-export function recordTurn(store: Store, row: ShiftRow, seq: number, usage: unknown, context: number | null): void {
+/**
+ * Record one turn's cache use; `seq` is the shift log's, so a replayed result is not counted twice. `ts` is when the turn
+ * ended by the host's clock (a replay after an hq restart keeps it), `durationMs` how long it ran.
+ */
+export function recordTurn(store: Store, row: ShiftRow, seq: number, ts: number, durationMs: number | undefined, usage: unknown,
+  context: number | null): void {
   if (!usage || typeof usage !== 'object') return;
   const u = usage as Record<string, unknown>;
   const input = num(u, 'input_tokens');
@@ -26,7 +30,6 @@ export function recordTurn(store: Store, row: ShiftRow, seq: number, usage: unkn
   const write = num(u, 'cache_creation_input_tokens');
   if (input + read + write === 0) return;
   const db = store.db;
-  const now = store.now();
   const [prev, before] = db.prepare(`SELECT seq, ts, account, context_tokens FROM turn_cache WHERE shift = ? AND seq < ? ORDER BY seq DESC LIMIT 2`)
     .all(row.id, seq) as Prev[];
   // No turn recorded and no context: the session's first turn. A shift from before v46 has a context and no turn here.
@@ -45,11 +48,11 @@ export function recordTurn(store: Store, row: ShiftRow, seq: number, usage: unkn
     miss = (prev.account ?? '') !== (row.account ?? '') ? 'account'
       : compacted ? 'compact'
         : newRun ? 'resume'
-          : now - prev.ts >= CACHE_TTL_MS ? 'idle' : 'unknown';
+          : ts - (durationMs ?? 0) - prev.ts >= CACHE_TTL_MS ? 'idle' : 'unknown';
   } else if (missed) miss = 'unknown';
   db.prepare(`INSERT OR IGNORE INTO turn_cache (shift, seq, identity, task_id, account, ts, input_tokens, cache_read_input_tokens,
       cache_creation_input_tokens, context_tokens, miss) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-    .run(row.id, seq, row.identity, row.task_id, row.account, now, input, read, write, context, miss);
+    .run(row.id, seq, row.identity, row.task_id, row.account, ts, input, read, write, context, miss);
 }
 
 export interface CacheTotals { turns: number; input_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number;

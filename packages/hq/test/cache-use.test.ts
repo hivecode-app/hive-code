@@ -5,7 +5,7 @@ import { cacheUse, recordTurn } from '../src/cache-use.ts';
 import type { EngineEvent } from '@company/shared';
 
 /** A turn: what it read from the cache, wrote to it, and the context its last call ended with. */
-const turn = (read: number, write: number, ctx: number) => ({ kind: 'result', subtype: 'success', isError: false, usage: {
+const turn = (read: number, write: number, ctx: number, durationMs = 5_000) => ({ kind: 'result', subtype: 'success', isError: false, durationMs, usage: {
   input_tokens: 10, cache_read_input_tokens: read, cache_creation_input_tokens: write, output_tokens: 500,
   iterations: [{ input_tokens: 2, output_tokens: 400, cache_read_input_tokens: ctx - 1402, cache_creation_input_tokens: 1000, type: 'message' }],
 } }) as unknown as EngineEvent;
@@ -41,17 +41,26 @@ test('turn_cache: every turn is kept, a miss has its cause, and /api/cache sums 
     assert.equal(use.total.hit_pct, Math.round(1000 * 150_000 / (50 + 150_000 + 119_000)) / 10);
     assert.equal(use.shifts[0]!.shift, 'eli-1');
 
+    // A manual compaction is a turn of its own with no context: the turn after it carries the miss.
+    env.launcher.hosts.get('eli-1')!.event({ kind: 'compact', trigger: 'manual', preTokens: 18_000 } as EngineEvent);
+    await send(env, turn(18_000, 4_000, 60_000), 6);
+    await send(env, turn(10_000, 14_000, 15_000), 7);
+    // A turn that ran 65 minutes started 5 after the last one ended: its cache was warm, the miss is not `idle`.
+    clock.advance(70 * 60_000);
+    await send(env, turn(10_000, 30_000, 16_000, 65 * 60_000), 8);
+    assert.deepEqual(rows(env).slice(5).map((r) => r.miss), [null, 'compact', 'unknown']);
+
     // A new run of the session (a resume), then another account: each writes the whole context again.
     const seq = () => (hq.store.db.prepare('SELECT MAX(seq) s FROM turn_cache').get() as { s: number }).s;
     hq.shifts.setFields('eli-1', { run_start_seq: seq() + 1 });
-    await send(env, turn(10_000, 20_000, 21_000), 6);
+    await send(env, turn(10_000, 20_000, 21_000), 9);
     hq.shifts.setFields('eli-1', { account: 'other' });
-    await send(env, turn(10_000, 22_000, 23_000), 7);
-    assert.deepEqual(rows(env).slice(5).map((r) => r.miss), ['resume', 'account']);
+    await send(env, turn(10_000, 22_000, 23_000), 10);
+    assert.deepEqual(rows(env).slice(8).map((r) => r.miss), ['resume', 'account']);
 
     // A replayed result (same seq) is not counted again.
-    recordTurn(hq.store, hq.shifts.get('eli-1')!, seq(), (turn(1, 50_000, 2) as { usage: unknown }).usage, 2);
-    assert.equal(rows(env).length, 7);
+    recordTurn(hq.store, hq.shifts.get('eli-1')!, seq(), clock.now(), 0, (turn(1, 50_000, 2) as { usage: unknown }).usage, 2);
+    assert.equal(rows(env).length, 10);
     const empty = cacheUse(hq.store, clock.now() + 1);
     assert.deepEqual([empty.total.turns, empty.total.hit_pct, empty.misses.length], [0, null, 0]);
   } finally { await env.cleanup(); }
