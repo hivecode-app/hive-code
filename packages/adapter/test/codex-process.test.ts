@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { bareCommand, CodexProcess, codexHooksConfig, codexMcpConfig, codexTaskInstructions } from '../src/codex-process.ts';
+import { bareCommand, CodexProcess, codexHome, codexHooksConfig, codexMcpConfig, codexTaskInstructions } from '../src/codex-process.ts';
 import type { ShiftSpec } from '../src/spec.ts';
 import type { EngineEvent } from '@company/shared';
 
@@ -263,5 +263,127 @@ test('a text that never closes does not hold a line back once a tool runs', asyn
     await until(() => events.some((e) => e.kind === 'tool_use'));
     p.sendUser('question', 'next', 'b');
     await until(() => states.includes('b:started'));
+  });
+});
+
+const result = (events: EngineEvent[], n = 0) => events.filter((e) => e.kind === 'result')[n] as Extract<EngineEvent, { kind: 'result' }>;
+
+test('a turn reports its own tokens in the keys hq reads, and the last call as its context', async () => {
+  await live(async ({ p, events, results }) => {
+    p.sendUser('two calls'); p.sendUser('two calls', 'later');
+    await until(() => results().length === 2);
+    for (const n of [0, 1]) assert.deepEqual(result(events, n).usage, { input_tokens: 1600, cache_read_input_tokens: 900, cache_creation_input_tokens: 0, output_tokens: 30,
+      iterations: [{ input_tokens: 600, cache_read_input_tokens: 900, cache_creation_input_tokens: 0, output_tokens: 20 }] });
+    assert.equal(result(events).contextWindow, 258400);
+  });
+});
+
+test('a compaction in a turn is an event with the context before and after, and a failed turn does not bring the old context back', async () => {
+  await live(async ({ p, events, results, root }) => {
+    p.sendUser('long'); p.sendUser('compact then fail', 'later');
+    await until(() => results().length === 2);
+    assert.deepEqual(events.filter((e) => e.kind === 'compact')[0], { kind: 'compact', trigger: 'auto', preTokens: 9010, postTokens: 3000 });
+    assert.equal((result(events, 0).usage as any).iterations[0].cache_read_input_tokens, 100);
+    assert.deepEqual((result(events, 1).usage as any).iterations, []);
+    const start = readFileSync(join(root, 'rpc.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).find((x) => x.method === 'thread/start').params;
+    assert.equal(start.config.model_auto_compact_token_limit, 240_000);
+  });
+});
+
+test('the configured effort goes with every turn, and none is sent when there is none', async () => {
+  for (const effort of ['high', undefined]) {
+    const { root, spec } = setup(); const events: EngineEvent[] = [];
+    const p = new CodexProcess({ ...spec, effort }, { onEvent: (e) => events.push(e) });
+    try {
+      p.sendUser('one'); p.sendUser('two', 'later');
+      await until(() => events.filter((e) => e.kind === 'result').length === 2);
+      assert.deepEqual(calls(root).map((c) => c.params.effort), [effort, effort]);
+    } finally { await p.stop(100); rmSync(root, { recursive: true, force: true }); }
+  }
+});
+
+test('workers get a home of their own: the owner\'s login through links, and nothing else of his', () => {
+  const root = mkdtempSync(join(tmpdir(), 'company-codex-'));
+  try {
+    const owner = join(root, 'owner'), state = join(root, 'state');
+    mkdirSync(owner);
+    for (const f of ['auth.json', 'AGENTS.md', 'config.toml']) writeFileSync(join(owner, f), f);
+    const home = codexHome(state, owner);
+    assert.equal(statSync(home).mode & 0o777, 0o700);
+    assert.equal(readFileSync(join(home, 'auth.json'), 'utf8'), 'auth.json');
+    assert.equal(readlinkSync(join(home, 'auth.lock')), join(owner, 'auth.lock'), 'the lock too, before Codex ever made it');
+    assert.ok(!existsSync(join(home, 'AGENTS.md')) && !existsSync(join(home, 'config.toml')));
+    rmSync(join(home, 'auth.json')); symlinkSync('/elsewhere', join(home, 'auth.json'));
+    codexHome(state, owner); codexHome(state, owner);
+    assert.equal(readlinkSync(join(home, 'auth.json')), join(owner, 'auth.json'));
+    assert.equal(codexHome(state, home), home);
+    assert.equal(readlinkSync(join(home, 'auth.json')), join(owner, 'auth.json'), 'never a link to itself');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+/** One turn under `before`, then a resume under `after`. */
+async function resumed(after: string, env: Record<string, string>, run: (w: { p: CodexProcess; events: EngineEvent[]; states: string[]; methods: () => string[]; held: () => string; first: string }) => Promise<void>) {
+  const { root, spec } = setup(); const events: EngineEvent[] = []; const states: string[] = [];
+  const file = join(root, 'system.md'); writeFileSync(file, 'contract 1');
+  const held = () => JSON.parse(readFileSync(join(root, 'shifts', spec.shift, 'codex-thread.json'), 'utf8')).prompt;
+  let p = new CodexProcess({ ...spec, appendSystemPromptFile: file }, { onEvent: (e) => events.push(e) });
+  try {
+    p.sendUser('one');
+    await until(() => events.some((e) => e.kind === 'result'));
+    await p.stop(100);
+    const first = held();
+    events.length = 0; rmSync(join(root, 'rpc.log'));
+    writeFileSync(file, after);
+    // The background of codex/lean is new at every start, and is not a changed contract.
+    writeFileSync(join(root, 'shifts', spec.shift, 'codex-continuity.txt'), `background ${Math.random()}`);
+    p = new CodexProcess({ ...spec, resume: true, appendSystemPromptFile: file, env: { ...spec.env, ...env } },
+      { onEvent: (e) => events.push(e), onLifecycle: (e) => states.push(`${e.commandUuid}:${e.state}`) });
+    p.sendUser('two', 'next', 'b');
+    await run({ p, events, states, held, first,
+      methods: () => readFileSync(join(root, 'rpc.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l).method).filter((m) => /^(turn|thread\/(compact|resume))/.test(m)) });
+  } finally { await p.stop(100); rmSync(root, { recursive: true, force: true }); }
+}
+const oneResult = (events: EngineEvent[]) => until(() => events.some((e) => e.kind === 'result'));
+
+test('a resume under a changed contract compacts before its first turn, once; the same contract does not', async () => {
+  await resumed('contract 2', {}, async ({ p, events, methods, held, first }) => {
+    await oneResult(events);
+    assert.notEqual(held(), first);
+    p.sendUser('three');
+    await until(() => events.filter((e) => e.kind === 'result').length === 2);
+    assert.deepEqual(methods(), ['thread/resume', 'thread/compact/start', 'turn/start', 'turn/start']);
+    assert.deepEqual(events.filter((e) => ['init', 'compact', 'user_echo', 'result'].includes(e.kind)).map((e) => e.kind),
+      ['init', 'compact', 'user_echo', 'result', 'init', 'user_echo', 'result']);
+    // Only what this run used: the thread already had 50,000 tokens behind it.
+    assert.equal((result(events).usage as any).input_tokens, 0);
+  });
+  await resumed('contract 1', {}, async ({ events, methods, held, first }) => {
+    await oneResult(events);
+    assert.equal(held(), first);
+    assert.deepEqual(methods(), ['thread/resume', 'turn/start']);
+  });
+});
+
+for (const [how, why] of [['fail', /usage limit/], ['empty', /did not compact/]] as const) test(`a compaction that ends as "${how}" fails the message out loud, and no turn runs under the old contract`, async () => {
+  await resumed('contract 2', { CODEX_TEST_COMPACT: how }, async ({ events, states, methods, held, first }) => {
+    await oneResult(events);
+    assert.equal(result(events).isError, true);
+    assert.match(result(events).text ?? '', why);
+    assert.ok(states.includes('b:unread') && !states.includes('b:started'));
+    assert.equal(held(), first, 'the next message tries again');
+    assert.ok(!methods().includes('turn/start'));
+  });
+});
+
+test('an interrupt during that compaction loses nothing: it compacts again, and the message gets its turn', async () => {
+  await resumed('contract 2', { CODEX_TEST_COMPACT: 'hang' }, async ({ p, events, states, methods }) => {
+    await until(() => events.some((e) => e.kind === 'init'));
+    await new Promise((r) => setTimeout(r, 50));
+    await p.interrupt();
+    await until(() => events.filter((e) => e.kind === 'result').length === 2);
+    assert.equal(result(events).interrupted, true);
+    assert.equal(result(events, 1).isError, false);
+    assert.deepEqual(methods(), ['thread/resume', 'thread/compact/start', 'turn/interrupt', 'thread/compact/start', 'turn/start']);
+    assert.equal(states.filter((x) => x === 'b:started').length, 1);
   });
 });

@@ -82,7 +82,7 @@ export interface HqConfig {
     compactContextTokens: number; // a shift (standing, or a task's) over this compacts in its next quiet moment, while its cache is warm (0 = never)
     compactQuietMs: number;      // ... quiet = no turn, no tool, no background work, no mail, nothing waiting on him, this long
   };
-  /** The model and effort every Claude shift starts with (--model, --effort). The model is always passed: on --resume the
+  /** The model and effort every Claude shift starts with (--model, --effort); a Codex shift takes the effort too. The model is always passed: on --resume the
    *  CLI otherwise brings back the model the session last used, and a session a safety classifier once moved to a fallback
    *  model stays on it for good (eli 22/10 → 27/10 on claude-opus-4-8, alone in the company). effort null = the CLI's own. */
   engine: {

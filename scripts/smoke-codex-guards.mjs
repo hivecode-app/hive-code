@@ -2,14 +2,16 @@
 // login, and uses a little of its quota, so it is not in CI: node scripts/smoke-codex-guards.mjs
 // `gh` is a fake on PATH and the repo in the commands does not exist: a guard that fails here merges nothing.
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CodexProcess } from '../packages/adapter/src/index.ts';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const cli = join(repoRoot, 'packages/hooks/src/cli.ts');
-const lab = mkdtempSync(join(tmpdir(), 'codex-guards-'));
+// Not under /tmp: Codex turns off its own `apply_patch` command when its home (inside the lab) is there.
+mkdirSync(join(homedir(), '.cache'), { recursive: true });
+const lab = mkdtempSync(join(homedir(), '.cache', 'codex-guards-'));
 const file = (name, text) => { const p = join(lab, name); writeFileSync(p, text); chmodSync(p, 0o755); return p; };
 const SHA = 'a'.repeat(40);
 const REPO = 'hive-code-smoke/does-not-exist';

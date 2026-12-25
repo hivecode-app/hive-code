@@ -4,7 +4,8 @@
 // again. The first turn of a session is one by definition (everything after the CLI's own prefix is written). Its
 // cause, when hq can tell: start (a new session), resume (a new run of the same session), compact (a compaction since
 // the last turn), account (another account than the last turn: another cache), idle (an hour or more since the last
-// turn: the 1h cache expired); otherwise unknown. A Codex turn reports other keys (camelCase) and is not recorded.
+// turn: the 1h cache expired); otherwise unknown. A Codex turn comes in the same
+// keys (codex-process.ts); Codex reports no cache writes so far, so its turns have a hit % and no misses.
 import type { ShiftRow } from './shifts.ts';
 import type { Store } from './store.ts';
 
