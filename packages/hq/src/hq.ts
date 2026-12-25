@@ -181,7 +181,7 @@ export class Hq {
     this.uploads = new Uploads(this.store, cfg.stateDir, cfg.dictate);
     this.appReleases = new AppReleases(cfg.appReleaseDir);
     this.mailbox = new Mailbox(this.store, cfg, this.shifts, this.inbox, deps.foreign ?? noForeignInjector, this.uploads);
-    this.artifacts = new Artifacts(this.store, cfg.stateDir, this.mailbox, cfg.auth.appUrl);
+    this.artifacts = new Artifacts(this.store, cfg.stateDir, this.mailbox, cfg.auth.appUrl, cfg.artifactOrigin);
     this.scheduler = new Scheduler(this.store, cfg, this.shifts, this.mailbox);
     this.scheduler.nodes = this.nodes;
     this.scheduler.pollNode = (n) => this.pollNode(n);

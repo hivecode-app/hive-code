@@ -69,3 +69,20 @@ test('the report: every section, from what the commands say; no transcript is re
     assert.match(noVerify, /דולג/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('the report says whether the documents\' own origin answers', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'doctor-'));
+  try {
+    const report = (cfg, answer) => {
+      writeFileSync(join(dir, 'hq.config.json'), JSON.stringify(cfg));
+      const run = (cmd, args) => (cmd === 'curl' && args.at(-1) === 'https://art-hq.example.test/' ? answer : `(${cmd})`);
+      return buildReport({ run, state: dir, configDir: dir, data: dir, home: dir, verify: false });
+    };
+    const cfg = { auth: { appUrl: 'https://hq.example.test' }, artifactOrigin: 'https://art-hq.example.test' };
+    assert.match(report(cfg, 'artifact token required 403'), /מסמכים \(show\): https:\/\/art-hq\.example\.test ✓/);
+    assert.match(report(cfg, ' 000'), /https:\/\/art-hq\.example\.test ✗/);
+    assert.match(report(cfg, '<!doctype html> 200'), /https:\/\/art-hq\.example\.test ✗/);
+    assert.match(report({ auth: cfg.auth }, ''), /https:\/\/art\.hq\.example\.test ✗/);
+    assert.doesNotMatch(report({}, ''), /מסמכים \(show\)/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

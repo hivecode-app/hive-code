@@ -8,6 +8,7 @@ import { UploadError } from './uploads.ts';
 import sharp from 'sharp';
 import { fileURLToPath } from 'node:url';
 import { vendorAssets } from './artifact-vendor.ts';
+import { artifactOrigin } from './artifact-origin.ts';
 
 export const ARTIFACT_TTL = 30 * 86_400_000;
 export const ARTIFACT_LINK_TTL = 12 * 3_600_000;
@@ -37,15 +38,13 @@ export class Artifacts {
   private jobs = new Map<string, Promise<string[]>>();
   readonly dir: string;
   readonly origin: string;
-  constructor(store: Store, stateDir: string, mailbox: Mailbox, appOrigin: string | null) {
+  constructor(store: Store, stateDir: string, mailbox: Mailbox, appOrigin: string | null, configuredOrigin: string | null = null) {
     this.store = store; this.stateDir = stateDir; this.mailbox = mailbox; this.appOrigin = appOrigin;
     this.dir = join(stateDir, 'artifacts'); mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     const keyPath = join(stateDir, 'artifact-key');
     if (!existsSync(keyPath)) writeFileSync(keyPath, randomBytes(32), { mode: 0o600 });
     this.key = readFileSync(keyPath);
-    const app = new URL(appOrigin ?? 'http://localhost');
-    app.hostname = app.hostname.startsWith('app.') ? app.hostname.replace(/^app\./, 'art.') : `art.${app.hostname}`;
-    this.origin = app.origin;
+    this.origin = artifactOrigin(appOrigin, configuredOrigin);
   }
   get(id: string): Artifact | undefined { return this.store.db.prepare('SELECT * FROM artifacts WHERE id = ?').get(id) as Artifact | undefined; }
   version(id: string, n: number): Version | undefined { return this.store.db.prepare('SELECT * FROM artifact_versions WHERE artifact = ? AND version = ?').get(id,n) as Version | undefined; }
