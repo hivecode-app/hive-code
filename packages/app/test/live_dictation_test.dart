@@ -232,6 +232,42 @@ void main() {
     await tester.pump(const Duration(seconds: 5));
   });
 
+  testWidgets('sent right after the stop, and he leaves: the last words that came in time go too; back already, nothing is sent twice', (tester) async {
+    final shown = ValueNotifier(true);
+    final store = await pumpApp(tester, size: const Size(342, 1500),
+        home: ValueListenableBuilder(valueListenable: shown, builder: (_, on, _) => on ? const ChatScreen(identityId: 'ido') : const SizedBox()));
+    Future<void> sendAndLeave() async {
+      hq = _Hq();
+      await start(tester);
+      hq.text('תבדוק את הבילד', '');
+      await settle(tester);
+      await stop(tester);
+      await tester.tap(find.bySemanticsLabel('שליחה'));
+      await tester.pump();
+      shown.value = false;
+      await settle(tester);
+    }
+
+    final before = mine(store);
+    await sendAndLeave();
+    hq.done('תבדוק את הבילד. ותעדכן אותי.');
+    await settle(tester);
+    expect(mine(store), before + 1);
+    expect(store.data!.chats['ido']!.items.whereType<UserMsg>().last.text, 'תבדוק את הבילד. ותעדכן אותי.');
+    shown.value = true;
+    await settle(tester);
+    expect(field(tester), '');
+
+    await sendAndLeave();
+    shown.value = true;
+    await settle(tester);
+    hq.done('תבדוק את הבילד. ותעדכן אותי.');
+    await settle(tester);
+    expect(mine(store), before + 1);
+    expect(field(tester), 'תבדוק את הבילד. ותעדכן אותי.');
+    await tester.pump(const Duration(seconds: 5));
+  });
+
   testWidgets('cut in the middle: the words stay, a new connection gets the sound from its start, and it goes on', (tester) async {
     await open(tester);
     await start(tester);

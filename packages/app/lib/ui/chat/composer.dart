@@ -145,6 +145,7 @@ class _ComposerState extends State<Composer> {
   @override
   void initState() {
     super.initState();
+    _open[widget.identityId] = this;
     widget.controller.addListener(_changed);
     _jobs.addListener(_jobsChanged);
     _jobs.load();
@@ -156,6 +157,8 @@ class _ComposerState extends State<Composer> {
     super.didUpdateWidget(old);
     // The desktop keeps this composer when he picks another chat: that chat's text, its own clock.
     if (old.identityId != widget.identityId) {
+      _open.removeWhere((_, c) => identical(c, this));
+      _open[widget.identityId] = this;
       _bindPaste();
       _toLead = null;
       _tick?.cancel();
@@ -182,6 +185,7 @@ class _ComposerState extends State<Composer> {
 
   @override
   void dispose() {
+    _open.removeWhere((_, c) => identical(c, this));
     _stopPaste?.call();
     widget.controller.removeListener(_changed);
     _rec?.cancel();
@@ -200,6 +204,9 @@ class _ComposerState extends State<Composer> {
     setState(() {});
   }
 
+  /// The composer on screen of each conversation.
+  static final _open = <String, _ComposerState>{};
+
   /// How long a message waits for the last words of a dictation that just stopped.
   static const lastWords = Duration(milliseconds: 1500);
 
@@ -213,10 +220,16 @@ class _ComposerState extends State<Composer> {
       await Future.wait(ending).timeout(lastWords, onTimeout: () => const []);
       _sending = _awaitingWords = false;
       if (!mounted || widget.identityId != id) {
-        // He tapped send and went on to another conversation: it goes out all the same.
+        // He tapped send and went on to another conversation: it goes out all the same. Back here already, it is in the field.
+        if (_open[id]?.mounted ?? false) return;
         final files = store.isDisposed ? const <Attachment>[] : [...store.images(id)];
-        final text = store.isDisposed ? '' : store.data!.chats[id]?.draft.trim() ?? '';
+        var text = store.isDisposed ? '' : store.data!.chats[id]?.draft.trim() ?? '';
         if (text.isEmpty || files.length > AppStore.maxImages || files.any((a) => store.staging(a) || store.uploadFailed(a))) return;
+        for (final (text: words, :instead) in _jobs.take(id)) {
+          final there = _find(instead, text);
+          final rest = there == null ? restOf(words, instead) ?? words : '';
+          text = there != null ? text.replaceRange(there.start, there.end, words) : (rest.isEmpty ? text : '$text${_gap(text)}$rest');
+        }
         unawaited(store.send(id, text, p, quote: quote, passOn: passOnThen, attachments: files, dictated: store.isDictated(id)));
         for (final a in files) {
           store.removeImage(id, a);
@@ -450,9 +463,13 @@ class _ComposerState extends State<Composer> {
   /// Where [part] still is in the field: once, as whole words, in a draft not emptied since. Anything less certain could
   /// overwrite his own words.
   Match? _where(String part) {
-    if (part.isEmpty || !StoreScope.read(context).isDictated(widget.identityId)) return null;
+    return StoreScope.read(context).isDictated(widget.identityId) ? _find(part, widget.controller.text) : null;
+  }
+
+  static Match? _find(String part, String text) {
+    if (part.isEmpty) return null;
     const letter = r'[\p{L}\p{M}\p{N}]';
-    final there = RegExp('(?<!$letter)${RegExp.escape(part)}(?!$letter)', unicode: true).allMatches(widget.controller.text).toList();
+    final there = RegExp('(?<!$letter)${RegExp.escape(part)}(?!$letter)', unicode: true).allMatches(text).toList();
     return there.length == 1 ? there.single : null;
   }
 

@@ -234,6 +234,7 @@ void main() {
       expect(restOf('Check the build.', 'Check the build'), '');
       expect(restOf('Yesterday the bild broke, tell Dana.', 'Yesterday the build broke'), 'tell Dana.', reason: 'another engine heard one word otherwise');
       expect(restOf('So we should check the build now', 'we should check the build'), 'now');
+      expect(restOf('Check', 'Check the build'), '');
       expect(restOf('Something else', 'Check the build'), isNull);
       expect(restOf('one two three for all', 'one two three four'), 'for all', reason: 'only the last word was heard otherwise');
       expect(restOf('all of it', ''), 'all of it');

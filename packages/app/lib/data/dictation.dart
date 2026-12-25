@@ -589,6 +589,7 @@ String? restOf(String whole, String part) {
   final all = split(whole), had = split(part);
   final a = [for (final w in all) plain(w)], h = [for (final w in had) plain(w)];
   if (h.isEmpty) return whole;
+  if (a.length < h.length && [for (var j = 0; j < a.length; j++) a[j] == h[j]].every((s) => s)) return '';
   bool same(int i, int j) => i == h.length - 1 ? a[j].startsWith(h[i]) : a[j] == h[i];
   // How many words change to make [part] the first j words of [whole]; the j with the fewest is where it ends.
   var row = [for (var j = 0; j <= a.length; j++) j];
