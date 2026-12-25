@@ -128,4 +128,4 @@ A message that waits in the CLI's queue when `claude` is killed is not answered 
 - **What happens:** nothing. It is not answered on resume or after a later message. The same on 2.1.303 and 2.1.358, with one or two queued messages, and with `CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1`: 7 of 7 runs.
 - **Effect:** `shift-host` leaves the message as `delivered` and `hq` marks it `held_by_cli`. `hq` sends such a message again only when the worker starts a **new** shift (`shifts.ts`). As long as the same session keeps being resumed, the message is stuck and shows as delivered.
 
-It needs its own fix, and that contract row needs an automated check.
+**Fixed in [#26](https://github.com/hivecode-app/hive-code/issues/26).** `shift-host` reports such a message as failed with `resend`, and `hq` queues it and sends it once more. The contract row is now `queue_lost_on_crash`, and the canary checks it.

@@ -76,7 +76,7 @@ const MIGRATIONS: string[] = [
     state TEXT NOT NULL DEFAULT 'queued',   -- queued | delivered | seen | handled | failed
     attempts INTEGER NOT NULL DEFAULT 0,
     resurrected INTEGER NOT NULL DEFAULT 0,
-    held_by_cli INTEGER NOT NULL DEFAULT 0, -- in the CLI's own queue at exit: a resume delivers it, never re-send
+    held_by_cli INTEGER NOT NULL DEFAULT 0, -- left in a dead CLI's queue by an older host: sent again at the next start
     shift_id TEXT,
     error TEXT,
     created_at INTEGER NOT NULL,

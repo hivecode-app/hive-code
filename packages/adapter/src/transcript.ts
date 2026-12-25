@@ -46,49 +46,31 @@ export interface Archive {
   queueOps: Array<{ op: string; content?: string; timestamp?: string }>;
   /** Prompts of attachment.type=="queued_command" (mid-turn messages appear so, not as user). */
   queuedCommands: string[];
-  /** In file order: enqueues and consumptions (user text / queued_command), for pendingQueued. */
-  queueTimeline: Array<{ kind: 'enqueue' | 'consume'; text: string }>;
-}
-
-/** `text` occurs in `line` as whole lines (start/end or newline-bounded), not as a substring of a word. */
-export function containsAsLines(line: string, text: string): boolean {
-  if (!text) return false;
-  let i = line.indexOf(text);
-  while (i >= 0) {
-    const before = i === 0 || line[i - 1] === '\n';
-    const after = i + text.length === line.length || line[i + text.length] === '\n';
-    if (before && after) return true;
-    i = line.indexOf(text, i + 1);
-  }
-  return false;
+  /** In file order: lines that entered the conversation, under the uuid they were sent with (consumedLines). */
+  consumed: Array<{ uuid: string; text: string }>;
 }
 
 /**
- * Messages the CLI enqueued but never consumed; on --resume it re-injects them
- * itself (merged into one user line with a NEW uuid). Matched by content, since
- * uuids do not survive (bet 2): an enqueue is consumed when a later user message
- * or queued_command contains its content.
+ * uuids of the lines in `sent` (everything we wrote to the CLI, in order) that the conversation holds. A user record
+ * keeps the uuid of our line and a mid-turn one keeps it as `source_uuid`; lines that waited together become ONE
+ * record under the uuid of the last, so the earlier ones are found in it by their text.
  */
-export function pendingQueued(a: Archive): string[] {
-  // Walk in file order. Each consumption (a user line or queued_command) takes
-  // the EARLIEST pending enqueues it carries: exact text, or whole-line segments
-  // of a merged re-injected line. Each enqueue is consumed at most once, so two
-  // identical "continue" messages stay two.
-  const pending: string[] = [];
-  for (const ev of a.queueTimeline) {
-    if (ev.kind === 'enqueue') { pending.push(ev.text); continue; }
-    const exact = pending.indexOf(ev.text);
-    if (exact >= 0) { pending.splice(exact, 1); continue; }
-    for (const i of consumeSegments(ev.text, pending).reverse()) pending.splice(i, 1);
+export function consumedLines(a: Archive, sent: ReadonlyArray<{ uuid: string; text: string }>): Set<string> {
+  const out = new Set<string>();
+  for (const c of a.consumed) {
+    const at = sent.findIndex((s) => s.uuid === c.uuid);
+    if (at < 0) continue;
+    const upTo = sent.slice(0, at).filter((s) => !out.has(s.uuid));
+    for (const i of consumeSegments(c.text, upTo.map((s) => s.text))) out.add(upTo[i]!.uuid);
+    out.add(c.uuid);
   }
-  return pending;
+  return out;
 }
 
 /**
  * Which of `candidates` (in order) a merged line carries: each candidate must
  * occur as whole lines, after the previous match, and each occurrence is used
- * once. Returns candidate indices, ascending. Used for the CLI's merged
- * re-injection on --resume (bet 2).
+ * once. Returns candidate indices, ascending.
  */
 export function consumeSegments(line: string, candidates: readonly string[]): number[] {
   const out: number[] = [];
@@ -146,7 +128,7 @@ const textOf = (content: unknown): string => {
 export function emptyArchive(sessionId: string, path: string | null): Archive {
   return { sessionId, path, records: 0, badLines: 0, typeCounts: {}, unknownTypes: [], messages: [],
     compactBoundaries: [], leafUuid: null, lastPrompt: null, attachmentsByType: {}, instructionFiles: [],
-    firstTimestamp: null, lastTimestamp: null, queueOps: [], queuedCommands: [], queueTimeline: [] };
+    firstTimestamp: null, lastTimestamp: null, queueOps: [], queuedCommands: [], consumed: [] };
 }
 
 /** Feed one raw line into an archive (exported for tests and incremental tailers). */
@@ -167,7 +149,7 @@ export function ingestLine(a: Archive, line: string): void {
     case 'user':
     case 'assistant': {
       const c = r.message?.content;
-      if (r.type === 'user') { const t = textOf(c); if (t) a.queueTimeline.push({ kind: 'consume', text: t }); }
+      if (r.type === 'user') { const t = textOf(c); if (t && typeof r.uuid === 'string') a.consumed.push({ uuid: r.uuid, text: t }); }
       a.messages.push({
         uuid: r.uuid, parentUuid: r.parentUuid ?? null, role: r.type, text: textOf(c), timestamp: r.timestamp,
         isSidechain: r.isSidechain === true, isCompactSummary: r.isCompactSummary === true, isMeta: r.isMeta === true,
@@ -183,7 +165,6 @@ export function ingestLine(a: Archive, line: string): void {
       break;
     case 'queue-operation':
       a.queueOps.push({ op: String(r.operation ?? ''), content: typeof r.content === 'string' ? r.content : undefined, timestamp: r.timestamp });
-      if (r.operation === 'enqueue' && typeof r.content === 'string' && r.content) a.queueTimeline.push({ kind: 'enqueue', text: r.content });
       break;
     case 'last-prompt':
       a.leafUuid = r.leafUuid ?? a.leafUuid;
@@ -195,7 +176,8 @@ export function ingestLine(a: Archive, line: string): void {
       if (t === 'queued_command') {
         const pr = r.attachment.prompt ?? r.attachment.content;
         const txt = typeof pr === 'string' ? pr : Array.isArray(pr) ? pr.map((b: any) => b?.text ?? '').join('') : '';
-        if (txt) { a.queuedCommands.push(txt); a.queueTimeline.push({ kind: 'consume', text: txt }); }
+        if (txt) a.queuedCommands.push(txt);
+        if (txt && typeof r.attachment.source_uuid === 'string') a.consumed.push({ uuid: r.attachment.source_uuid, text: txt });
       }
       if (t === 'instructions' && Array.isArray(r.attachment.files)) {
         for (const f of r.attachment.files) if (f?.path && !a.instructionFiles.includes(f.path)) a.instructionFiles.push(f.path);
