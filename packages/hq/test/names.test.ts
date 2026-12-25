@@ -96,7 +96,7 @@ test('another org: its names, its genders, none of ours', () => {
     assert.match(t.worker, /The PR title and body in English\./);
     assert.match(t.plain, /\*\*Everything written to a repo or to GitHub is in English\*\*/);
     assert.doesNotMatch(t.plain, /PR bodies\), is in/);
-    assert.match(t.worker, /and דנה needs to check something herself/);
+    assert.match(t.worker, /If something still truly waits on her and blocks/);
     assert.match(t.helper, /A sign-in that needs דנה \(a code, 2FA, a QR\) is asked of her directly/);
     assert.match(t.helper, /submitting a form in her name/);
     const desc = (n: string) => t.tools.find((x) => x.name === n)!.description;

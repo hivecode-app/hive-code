@@ -15,7 +15,7 @@ final _terms = [
 final _style = RegExp(r'!|—|את/ה');
 final _placeholder = RegExp(r'\{[^{}]*\}');
 
-/// The terms one text uses: a dictionary term, or a style rule (copy-guide.md 3, 4, 5).
+/// The terms one text uses: a dictionary term, or a style rule (CONTRIBUTING.md, "Text in the app").
 List<String> termsIn(String text, [String? lang]) {
   final plain = text.replaceAll(_placeholder, ' ');
   return {

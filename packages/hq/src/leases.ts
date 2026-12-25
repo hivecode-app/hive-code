@@ -24,7 +24,7 @@ const RAMP_MS = 2 * 60_000;
  * company-run is on the PATH of every shift (the shift units), here and on the nodes. Its full path, in case a shell
  * lost it: the engine's own script, at the same path on every machine (nodes.ts: the node mirrors this one's paths).
  */
-const RUN_FALLBACK = 'אם `company-run` לא נמצא: `~/projects/agent-company/scripts/company-run`.';
+const RUN_FALLBACK = 'אם `company-run` לא נמצא: `$COMPANY_REPO/scripts/company-run`.';
 
 export const DEFAULT_WAIT_S = 90;
 export const MAX_WAIT_S = 100;

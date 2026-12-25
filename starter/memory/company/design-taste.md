@@ -60,7 +60,7 @@ Go through the list before sending the owner a screenshot, a version or a page. 
 
 ## 5. The company's own interfaces
 
-- State is shown with a word and an icon, not a colour and not an emoji.
+- State is shown with a word and an icon, not a colour and not an emoji: working (`play_arrow`) · needs you (`front_hand`) · blocked (`block`) · stuck (`warning`) · restarting (`autorenew`) · free (`radio_button_unchecked`) · resting (`bedtime`) · done (`check_circle`).
 - Every identity has a `symbol` (an icon name from Material Symbols) and a `monogram` of two letters. There is no colour field.
 
 ## 6. The owner's preferences

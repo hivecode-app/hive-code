@@ -41,6 +41,13 @@ The app's screen tests are golden tests. If you change a screen on purpose, upda
 - Every pull request gets a review before it merges.
 - Text that users see goes in both `packages/app/lib/l10n/app_en.arb` and `app_he.arb`. Keep it short and plain, and keep error messages to one sentence: what happened and what to do.
 
+## Text in the app
+
+- A button says the action. In Hebrew that is an action noun: "שמירה", not "שמור".
+- Hebrew text addresses the user without assuming a gender.
+- No exclamation marks and no em-dashes.
+- Internal terms (GO, PR, deploy and the like) never reach a screen or a notification. `packages/shared/src/ui-terms.json` has the user's word for each, and the tests check it.
+
 ## Code style
 
 - TypeScript runs directly on Node (`--experimental-strip-types`), without a build step in development. Keep dependencies to a minimum.
