@@ -211,10 +211,11 @@ export class Artifacts {
   async drain(): Promise<void> { await Promise.allSettled(this.jobs.values()); }
 }
 export const isHtmlUpload = (name: string) => /\.html?$/i.test(name);
+export const HTML_VIEW_MAX_BYTES = 20 * 1024 * 1024;
 const LINKS_OUT = `<script>addEventListener('click',e=>{const a=e.target instanceof Element&&e.target.closest('a[href]');if(!a||typeof a.href!=='string')return;const u=new URL(a.href,location.href);if(!/^https?:$/.test(u.protocol)||u.hash&&u.href.split('#')[0]===location.href.split('#')[0])return;a.target='_blank';a.rel='noopener noreferrer'},true)</script>`;
 /** Links leave in a new browser tab: the frame itself never navigates away from the document. */
 export function withLinksOut(html: string): string {
-  const doctype = /^\uFEFF?\s*<!doctype[^>]*>/i.exec(html)?.[0] ?? '';
+  const doctype = /^\uFEFF?(?:\s|<!--[\s\S]*?-->)*<!doctype[^>]*>/i.exec(html)?.[0] ?? '';
   return doctype + LINKS_OUT + html.slice(doctype.length);
 }
 export function artifactMime(path: string): string {

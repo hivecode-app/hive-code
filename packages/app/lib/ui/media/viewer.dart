@@ -183,9 +183,9 @@ class _HtmlViewState extends State<HtmlView> {
         }
         return KeyedSubtree(
           key: ValueKey(url),
-          child: (widget.surfaceBuilder ?? (url, blocked) => artifactSurface(url, blocked, web: true))(url, (to) {
+          child: (widget.surfaceBuilder ?? (url, blocked) => artifactSurface(url, blocked, open: true))(url, (to) {
             final out = Uri.tryParse(to);
-            if (to != url && out != null && ['http', 'https'].contains(out.scheme)) {
+            if (to != url && out != null && ['http', 'https', 'mailto', 'tel'].contains(out.scheme)) {
               openExternalUrl(to);
             } else if (mounted) {
               setState(() => _away = true);

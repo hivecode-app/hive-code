@@ -1,7 +1,7 @@
 import { onboardingRoutes } from './onboarding.ts';
 import { TaskCatalog, orgTree } from './task-product.ts';
 import { search } from './search.ts';
-import { artifactInfo, ARTIFACT_LINK_TTL, isHtmlUpload, withLinksOut } from './artifacts.ts';
+import { artifactInfo, ARTIFACT_LINK_TTL, isHtmlUpload, HTML_VIEW_MAX_BYTES, withLinksOut } from './artifacts.ts';
 import { listFiles } from './files.ts';
 import { productPreferences } from './i18n.ts';
 // HTTP + WebSocket API on 127.0.0.1 (B.8). Token auth on everything except GET /health (heartbeat), the
@@ -14,6 +14,7 @@ import { ETA_KINDS } from './estimates.ts';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { timingSafeEqual, randomBytes } from 'node:crypto';
 import { createReadStream, statSync, existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { join, resolve, sep, basename } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { Hq } from './hq.ts';
@@ -691,10 +692,12 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
         const match = /^\/uploads\/(u-[0-9a-f-]+)\/([^/]+)\/index\.html$/.exec(url.pathname);
         if (!match || req.method !== 'GET') return json(res, 403, { error: 'upload token required' });
         hq.artifacts.uploadToken(match[1]!, match[2]!);
-        const read = hq.uploads.read(match[1]!);
-        if (!read || !isHtmlUpload(read.upload.name)) return json(res, 404, { error: 'no such html file' });
+        const upload = hq.uploads.get(match[1]!);
+        if (!upload || !isHtmlUpload(upload.name) || !existsSync(upload.path)) return json(res, 404, { error: 'no such html file' });
+        if (upload.bytes > HTML_VIEW_MAX_BYTES) return json(res, 413, { error: 'html too large to view' });
+        const html = await readFile(upload.path, 'utf8');
         res.writeHead(200, hq.artifacts.uploadHeaders());
-        return res.end(withLinksOut(read.data.toString('utf8')));
+        return res.end(withLinksOut(html));
       }
       const c = caller(req, url);
       if (!c) return json(res, 401, { error: 'unauthorized' });
@@ -721,6 +724,7 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
         const upload = hq.uploads.get(decodeURIComponent(uploadOpen[1]!));
         if (!upload || !existsSync(upload.path)) return json(res, 404, { error: 'no such upload' });
         if (!isHtmlUpload(upload.name)) return json(res, 415, { error: 'only html files open in the app' });
+        if (upload.bytes > HTML_VIEW_MAX_BYTES) return json(res, 413, { error: 'html too large to view' });
         return json(res, 200, hq.artifacts.openUpload(upload.id));
       }
       const artifactKeep = req.method === 'POST' ? /^\/api\/artifacts\/([^/]+)\/keep$/.exec(url.pathname) : null;

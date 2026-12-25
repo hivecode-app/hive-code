@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeEnv } from './helpers.ts';
-import { ARTIFACT_LINK_TTL, ARTIFACT_TTL } from '../src/artifacts.ts';
+import { ARTIFACT_LINK_TTL, ARTIFACT_TTL, HTML_VIEW_MAX_BYTES, withLinksOut } from '../src/artifacts.ts';
 
 test('artifact app metadata is structured; version access renews independently of newer versions', async () => {
   const env = await makeEnv({ noStart: true });
@@ -82,7 +82,16 @@ test('an html attachment opens only on the opaque artifact origin, with network 
     assert.equal((await fetch(`${base}/uploads/${text.id}/${token}/index.html`)).status,403,'a token is bound to its upload');
     assert.equal((await fetch(base+link.pathname.replace(/.\/index\.html$/,'x/index.html'))).status,403);
     assert.equal((await fetch(base+link.pathname.replace(/index\.html$/,'other.js'))).status,403);
+    const big=env.hq.uploads.save(Buffer.alloc(HTML_VIEW_MAX_BYTES+1,32),'big.html');
+    assert.equal((await open(big.id)).status,413);
+    const signedBig=new URL(env.hq.artifacts.openUpload(big.id).url).pathname;
+    assert.equal((await fetch(base+signedBig)).status,413);
     env.clock.advance(ARTIFACT_LINK_TTL+1);
     assert.equal((await fetch(base+link.pathname)).status,403);
   } finally { await env.cleanup(); }
+});
+
+test('the link script lands after a doctype, also one behind a comment, so the page stays in standards mode', () => {
+  assert.match(withLinksOut('<!-- built --><!doctype html><p>x'),/^<!-- built --><!doctype html><script>/);
+  assert.match(withLinksOut('<p>no doctype'),/^<script>.*<\/script><p>no doctype$/);
 });

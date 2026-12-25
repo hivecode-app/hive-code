@@ -3,12 +3,12 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:web/web.dart' as web;
 
-Widget artifactSurface(String url, void Function(String url) onBlocked, {bool web = false}) => _Frame(url: url, onBlocked: onBlocked, web: web);
+Widget artifactSurface(String url, void Function(String url) onBlocked, {bool open = false}) => _Frame(url: url, onBlocked: onBlocked, open: open);
 
 class _Frame extends StatefulWidget {
-  const _Frame({required this.url, required this.onBlocked, required this.web});
+  const _Frame({required this.url, required this.onBlocked, required this.open});
   final String url;
-  final bool web;
+  final bool open;
   final void Function(String url) onBlocked;
   @override
   State<_Frame> createState() => _FrameState();
@@ -29,7 +29,7 @@ class _FrameState extends State<_Frame> {
     onElementCreated: (element) {
       final frame = element as web.HTMLIFrameElement;
       frame.sandbox.add('allow-scripts');
-      if (widget.web) {
+      if (widget.open) {
         frame.sandbox.add('allow-popups');
         frame.sandbox.add('allow-popups-to-escape-sandbox');
       }
