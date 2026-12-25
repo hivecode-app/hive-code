@@ -211,7 +211,7 @@ test('#32 the watchdog leaves a shift that is being stopped alone', async () => 
     await until(() => !!hq.shifts.stopDone('eli-1'));
     await hq.watchdog.sweep();
     await stop;
-    assert.equal(launcher.launches.length, 1);
+    assert.equal(launcher.launches.filter((l) => l.identity === 'eli').length, 1);
     assert.equal(hq.shifts.get('eli-1')!.end_reason, 'owner_stop');
   } finally { await env.cleanup(); }
 });
@@ -257,4 +257,30 @@ test('#32 with the real shift-host: stopped mid-turn, the message behind the tur
     for (const h of real.hosts.values()) await h.stop();
     await env.cleanup();
   }
+});
+
+test('Codex turn that failed before it read the message: sent once more to the same shift, which is never stopped, then a visible failure', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher, clock, cfg } = env;
+    hq.mailbox.tell({ msg_id: 'h-1', to: 'eli', body: 'ראשונה' });
+    await until(() => state(env, 'h-1') === 'delivered');
+    const host = launcher.hosts.get('eli-1')!;
+    hq.mailbox.tell({ msg_id: 'h-2', to: 'eli', body: 'פריסה' });
+    await until(() => state(env, 'h-2') === 'delivered');
+    host.failLive('h-1');
+    host.deliveryState('h-2', 'started');
+    host.event({ kind: 'tool_use', toolUseId: 't', name: 'Bash', input: { command: './deploy.sh' } });
+    await until(() => sentTo(env, 'h-1').length === 2 && state(env, 'h-1') === 'delivered', 3000, 'sent again');
+    clock.advance(cfg.timers.deliveryTimeoutMs + 1);
+    await hq.mailbox.sweep();
+    host.failLive('h-1');
+    await until(() => state(env, 'h-1') === 'failed', 3000, 'second failure');
+    clock.advance(cfg.timers.deliveryTimeoutMs + 1);
+    await hq.mailbox.sweep();
+    assert.deepEqual(sentTo(env, 'h-1'), ['eli-1', 'eli-1']);
+    assert.equal(hq.store.db.prepare(`SELECT COUNT(*) FROM inbox WHERE kind = 'delivery_failure' AND ref = 'h-1'`).pluck().get(), 1);
+    assert.equal(launcher.launches.filter((l) => l.identity === 'eli').length, 1);
+    assert.ok(!host.received.some((f) => f.t === 'stop'), 'the shift at work on another message goes on');
+  } finally { await env.cleanup(); }
 });

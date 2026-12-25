@@ -17,7 +17,7 @@ const until = async (pred: () => boolean, ms = 5000): Promise<void> => {
   while (!pred()) { if (Date.now() - t > ms) throw new Error('until timeout'); await new Promise((r) => setTimeout(r, 10)); }
 };
 
-type Frame = { t: string; msgId?: string; state?: string; error?: string; resend?: boolean; ev?: { kind: string; text?: string; interrupted?: boolean; isError?: boolean } };
+type Frame = { t: string; msgId?: string; state?: string; error?: string; resend?: boolean; live?: boolean; ev?: { kind: string; text?: string; interrupted?: boolean; isError?: boolean } };
 type Inner = {
   send: (id: string, text: string, priority: string, retry: boolean) => SendReply;
   sendNow: (id: string, text: string, retry: boolean) => Promise<SendReply>;
@@ -147,7 +147,7 @@ for (const [name, text] of [['refused', 'reject'], ['failed before it read the l
     send(h, 'm-1', text);
     await until(() => events('result').length === 1);
     assert.equal(of('m-1', 'started').length, 0);
-    assert.deepEqual(of('m-1', 'failed').map((f) => f.resend), [true]);
+    assert.deepEqual(of('m-1', 'failed').map((f) => [f.resend, f.live]), [[true, true]]);
     send(h, 'm-2', 'hello');
     await until(() => of('m-2', 'completed').length === 1);
   });

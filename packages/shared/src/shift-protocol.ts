@@ -205,7 +205,10 @@ export type HostToHq =
        *  a transcript record that merged several lines. */
       text?: string;
       /** On `failed`: accepted by the CLI and never read, so hq must send it again. */
-      resend?: boolean }
+      resend?: boolean;
+      /** With `resend`, from a worker that is still up (Codex: its turn failed before it read the line): hq sends it
+       *  to this same shift, which may be at work on another message, and does not restart it. */
+      live?: boolean }
   | { t: 'lifecycle'; seq: number; ts: string; state: HostState;
       exitCode?: number | null; signal?: string | null; note?: string;
       /** On `starting`: the session this claude runs (auto-resume only matches its own). */

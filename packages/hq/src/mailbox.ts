@@ -127,7 +127,7 @@ export class Mailbox {
     // `seen` comes only from the host's delivery frames (started/completed = dequeued into the
     // conversation). Assistant text is not proof: a `later` message can still be waiting behind the turn.
     shifts.on('frame', (row, f, live?: boolean) => {
-      if (f.t === 'delivery') this.onDelivery(row, f.msgId, f.state, f.error, f.resend);
+      if (f.t === 'delivery') this.onDelivery(row, f.msgId, f.state, f.error, f.resend, f.live);
       // The CLI retries a request that failed before a token (adi-1 22/10 06:45: error after 2s, a new `init` at once, the
       // message answered): that error is no failure of the turn. A held one is raised only if no new turn begins.
       if (f.t === 'event' && f.ev.kind === 'init' && live !== false) this.dropHeld(row.id);
@@ -522,8 +522,10 @@ export class Mailbox {
    * delivered = the CLI accepted the line (any priority) → `delivered`;
    * started/completed = dequeued into the conversation → `seen`. `written` is not an ack.
    * failed with `resend` = accepted, and claude died before reading it → `queued` again (#26).
+   * With `live` the worker is still up: sent to it once more at once, and a second failure is a visible one. Left to the
+   * sweep, it would restart a shift that may be at work on another message.
    */
-  private onDelivery(row: Pick<ShiftRow, 'id'>, msgId: string, state: DeliveryState, error?: string, resend = false): void {
+  private onDelivery(row: Pick<ShiftRow, 'id'>, msgId: string, state: DeliveryState, error?: string, resend = false, live = false): void {
     const m = this.get(msgId);
     if (!m) return;
     if (state === 'failed') {
@@ -531,6 +533,11 @@ export class Mailbox {
       if (this.cfg.codexLean) {
         if (this.leanMessage?.id === msgId) this.leanMessage = null;
         this.fail({ ...m, error: error ?? 'Codex לא קיבל את הפנייה; אפשר לשלוח מחדש' });
+      } else if (resend && live && m.state === 'delivered') {
+        if (m.resurrected) { this.fail({ ...m, error: 'Codex לא התחיל לעבוד על ההודעה, גם בניסיון שני' }); return; }
+        this.setState(msgId, 'queued', { shift_id: null, delivered_at: null, held_by_cli: 0, waiting_on: null, resurrected: 1, last_attempt_at: this.store.now() });
+        this.store.emit('message.retry', m.to_identity, { id: msgId });
+        this.store.bg(this.deliver(msgId, true, true), 'mailbox.resend');
       } else if (resend && m.state === 'delivered') {
         // `resurrected` stays: a message that keeps landing in a dying claude ends as a visible failure (sweep).
         // An fyi goes back to waiting for the next turn, never a wake of its own.
