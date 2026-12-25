@@ -149,6 +149,26 @@ test('git that moves HEAD in the main checkout is blocked with what to do instea
   assert.equal(bash('scripts/deploy.sh all', ROOT, { home: HOME, identity: 'adi' }), null, 'the deploy itself still runs');
 });
 
+test('the same git through node -e, sh -c, eval or the environment variable is blocked too; other inline code passes', () => {
+  const CO = `${HOME}/company`;
+  const e = { home: HOME, identity: 'manager', company: CO };
+  for (const c of [
+    `node -e "require('child_process').execFileSync('git', ['-C', '${CO}', 'merge', '--ff-only', 'origin/main'])"`,
+    `node -e "require('child_process').execSync('git merge --ff-only origin/main', { cwd: process.env.COMPANY_HOME })"`,
+    `node --input-type=module -e "import {execSync} from 'node:child_process'; execSync('git pull', {cwd: homedir() + '/company'})"`,
+    `python3 -c "import subprocess; subprocess.run(['git', 'reset', '--hard'], cwd='${CO}')"`,
+    `bash -c "git -C ${CO} pull"`, `bash -lc 'cd ~/company && git merge --ff-only origin/main'`, `eval "git -C ${CO} pull"`,
+    'git -C "$COMPANY_HOME" merge --ff-only origin/main', 'cd ${COMPANY_HOME} && git pull', `git -C ${CO} merge --ff-only origin/main`,
+  ]) assert.match(bash(c, WT, e) ?? 'passed', /`company sync`/, `should block: ${c}`);
+  assert.ok(bash(`node -e "require('child_process').execSync('git pull')"`, CO, e), 'run from inside it');
+  for (const c of [
+    `node -e "require('child_process').execSync('git log -3', { cwd: '${CO}' })"`,
+    `node -e "require('child_process').execSync('git merge origin/main', { cwd: '${CO}/.worktrees/t1' })"`,
+    `node -e "console.log('${CO}')"`, `python3 -c "print('git merge')"`, `bash -c "git -C ${CO} log -1"`, 'bash scripts/x.sh', 'node app.js',
+    'git -C "$COMPANY_HOME" fetch origin', 'git -C $COMPANY_HOME worktree add -b t .worktrees/t origin/main', 'company sync', `bash -c "company sync"`,
+  ]) assert.equal(bash(c, WT, e), null, `should pass: ${c}`);
+});
+
 test('bashWrite reports what it saw', () => {
   assert.match(bashWrite('git commit -m x', ROOT, ROOT, HOME)!, /git commit/);
   assert.match(bashWrite('echo > a', ROOT, ROOT, HOME)!, new RegExp(`${ROOT}/a`));

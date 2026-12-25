@@ -3,7 +3,7 @@
 // `remember` with `file` (hq folds them into a PR). Pure and synchronous: it runs before every tool call.
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, resolve, sep } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 export const GUARDED_TOOLS = ['Write', 'Edit', 'NotebookEdit', 'Bash'] as const;
 /** PreToolUse matcher for the generated settings (adapter buildSettings). */
@@ -116,7 +116,7 @@ function checkRoot(input: GuardInput, env: GuardEnv, root: string, reason: (what
     return inMainCheckout(target, root) ? reason(`\`${tool}\` on \`${target}\``, root) : null;
   }
   if (tool === 'Bash' && typeof ti.command === 'string') {
-    const hit = bashWrite(ti.command, cwd, root, home, deployer);
+    const hit = bashWrite(withRoots(ti.command, env), cwd, root, home, deployer);
     if (!hit) return null;
     const move = /^`git (\w+)`/.exec(hit);
     return move && GIT_HEAD_MOVES.has(move[1]!) ? GIT_MOVE_REASON(hit, root, reason === COMPANY_GUARD_REASON) : reason(`\`Bash\` (${hit})`, root);
@@ -124,11 +124,36 @@ function checkRoot(input: GuardInput, env: GuardEnv, root: string, reason: (what
   return null;
 }
 
+/** COMPANY_HOME and COMPANY_REPO, which every shift has in its environment, as the paths they hold. */
+function withRoots(command: string, env: GuardEnv): string {
+  let out = command;
+  for (const [name, path] of [['COMPANY_HOME', env.company], ['COMPANY_REPO', env.repo]] as const) {
+    if (path) out = out.replace(new RegExp(`\\$\\{${name}\\}|\\$${name}\\b|\\bprocess\\.env\\.${name}\\b|\\bos\\.environ\\[["']${name}["']\\]`, 'g'), () => path);
+  }
+  return out;
+}
+
+const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash']);
+const INTERPRETER = /^(node|nodejs|bun|deno|python[\d.]*|perl|ruby)$/;
+const INLINE_FLAG = /^(-[a-zA-Z]*[ecpE]|--eval|--print|eval)$/;
+
+/** Inline code (`node -e`, `python -c`) that runs git to move the checkout or commit in it: the subcommand, or null. Read as
+ *  text: git, a subcommand as a word, and the checkout, by its path or as the directory it runs in. */
+function inlineGit(code: string, cwd: string, root: string, home: string): string | null {
+  if (!/\bgit\b/.test(code)) return null;
+  const sub = ['commit', ...GIT_HEAD_MOVES].find((s) => new RegExp(`(?<![\\w.-])${s}(?![\\w-])`).test(code));
+  if (!sub) return null;
+  const rel = relative(home, root);
+  const tail = (rel.startsWith('..') ? root : `/${rel}`).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return inMainCheckout(cwd, root) || new RegExp(`${tail}(?![\\w.-]|/\\.worktrees/)`).test(code) ? sub : null;
+}
+
 /**
  * Simple detection, not a shell: `>`/`>>` redirections, `tee`, `sed -i`, `cp`/`mv`/`install`, `git commit` and the
  * `GIT_HEAD_MOVES` subcommands, with `cd`
  * tracked across `&&`/`;` (and undone when a subshell ends). Quotes, heredoc bodies, `$(…)`, `((…))` and `[[…]]` are not
- * commands, and a target hidden in a variable is not guessed at. `deployer`: the command that runs `scripts/deploy.sh`
+ * commands, and a target hidden in a variable is not guessed at. `sh -c` and `eval` strings are read as commands, and
+ * `node -e` and the like by inlineGit; a script file or a heredoc fed to an interpreter is not read. `deployer`: the command that runs `scripts/deploy.sh`
  * passes (only that one, not the rest of the line). Returns what wrote into the main checkout, or null.
  */
 export function bashWrite(command: string, cwd0: string, root: string, home: string, deployer = false): string | null {
@@ -160,6 +185,18 @@ export function bashWrite(command: string, cwd0: string, root: string, home: str
     if (redirect) return redirect;
     if (!cmd) return null;
     if (cmd === 'cd' || cmd === 'pushd') { cwd = args[0] && args[0] !== '-' ? abs(args[0]) : home; return null; }
+    const base = cmd.replace(/^.*\//, '');
+    if (cmd === 'eval') return bashWrite(args.join(' '), cwd, root, home);
+    if (SHELLS.has(base)) {
+      const c = args.findIndex((a) => /^-[a-z]*c$/.test(a));
+      return c >= 0 && args[c + 1] ? bashWrite(args[c + 1]!, cwd, root, home) : null;
+    }
+    if (INTERPRETER.test(base)) {
+      const c = args.findIndex((a) => INLINE_FLAG.test(a) || a.startsWith('--eval='));
+      const code = c < 0 ? undefined : args[c]!.startsWith('--eval=') ? args[c]!.slice(7) : args[c + 1];
+      const sub = code && inlineGit(code, cwd, root, home);
+      return sub ? `\`git ${sub}\` in \`${root}\` through \`${base}\`` : null;
+    }
     if (cmd === 'tee') {
       for (const a of args) if (!a.startsWith('-') && hit(a)) return `\`tee\` to \`${abs(a)}\``;
     }
