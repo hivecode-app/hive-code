@@ -1,6 +1,6 @@
 # 0001: More than one agent engine
 
-- **Status:** accepted as the plan. The company contract already allows other engines, with Claude Code as the default (dir-0013, 2026-12-25). Steps 0 and 1 are built; Codex is still off in every project.
+- **Status:** accepted as the plan. The company contract already allows other engines, with Claude Code as the default (dir-0013, 2026-12-25). Steps 0 to 2 are built; Codex is still off in every project.
 - **Date:** 2026-12-25
 - **Scope:** `packages/adapter`, `packages/shift-host`, `packages/hooks`, `packages/hq`, the project charter
 - **Versions checked:** Claude Code 2.1.358, Codex CLI 0.180.0. The other CLIs were checked from their public docs only, not run.
@@ -92,7 +92,7 @@ Two modes exist. `codex/lean` moves the whole company to Codex for the owner's d
 
 **Works:** start, resume after a restart, ordered turns, tool and text events, interrupt, the `company` MCP, the weekly quota on the home screen, refusing an API-key login, and stopping with a message to the opener when the quota runs out.
 
-**Missing or broken** (when this was written; the last column says which step closes it, and step 1 is in):
+**Missing or broken** (when this was written; the last column says which step closes it, and steps 1 and 2 are in):
 
 | # | Gap | Effect | Evidence | Closed in step |
 |---|---|---|---|---|
@@ -136,6 +136,14 @@ Measured in step 1:
 - **The hook's `cwd` follows the `workdir`** the model gives a command, so relative paths resolve correctly.
 - **Over 2,500 tokens, hook context goes to a file** and the model sees only its start. `additionalContextLimit: 0` turns that off.
 - **`bypass_hook_trust` covers every enabled hook**, also ones in the repo's own `.codex` folder.
+
+Measured in step 2:
+
+- **"Read" is the `userMessage` item.** It carries the id we sent (`clientUserMessageId`), and by the time it completes the message is in the rollout file on disk. The reply to `turn/steer` only means "taken": a turn that is interrupted, or a process that dies, before the item appears drops the message with no notice. So a message counts as read only from the item, one that a turn ended without reading goes back to the line, and after a crash `shift-host` checks the rollout file and hands `hq` what is not there, to send again.
+- **Codex reads a steered message at once, also while a command runs.** The command keeps running and the turn goes on after the answer.
+- **A message steered while Codex writes a text makes it drop that text and start over.** The adapter holds the message until the text closes.
+- **`turn/interrupt` leaves the turn's commands running.** `thread/backgroundTerminals/terminate` stops them, by the item's `processId`. It needs `experimentalApi` in `initialize`, so it belongs in the canary of step 4.
+- **The wrapper is one shell-quoted word**, sometimes in mixed quotes. `commandActions` also has the bare command, but it drops parts of a pipe (`| head -2`), so it cannot decide what is safe to cut. We undo the quoting, and a line we do not fully understand stays wrapped, which is never safe.
 
 Codex documents that text typed into a running process (`write_stdin`) does not go through `PreToolUse` again, and calls tool hooks "a useful guardrail, not a complete enforcement boundary" ([hooks](https://learn.chatgpt.com/docs/hooks)). Our Claude guard has a similar limit: it reads the command, not what a script does.
 
@@ -203,7 +211,7 @@ Each step is one PR and leaves the company working. Claude workers do not change
 |---|---|---|---|
 | **0. Contract** (done, #22) | The company's repo, and the same change in `starter/` | New companies start with the same rule | Merged here |
 | **1. Guards on Codex** (done; live check: `scripts/smoke-codex-guards.mjs`) | Our hooks in the thread config with `onFailure: "block"`; a strict mode in `cli.ts` that refuses on its own errors, used for Codex; `apply_patch` in `guard.ts`; the two hook checks; the handoff through `SessionStart`; merges recorded; the review model from config | A Codex worker cannot merge without a review or run a forbidden command | A real Codex session is refused all three kinds, and a test that breaks the hook on purpose is refused too |
-| **2. Messages to a working Codex worker** | `turn/steer` for `next`; bare command names, so `now` can interrupt safely | A message arrives in the middle of the work, not at its end | A message sent during a long command is answered in the same turn |
+| **2. Messages to a working Codex worker** (done; live check: `scripts/smoke-codex-messages.mjs`) | `turn/steer` for `next`; bare command names, so `now` can interrupt safely | A message arrives in the middle of the work, not at its end | A message sent during a long command is answered in the same turn |
 | **3. Context, usage and effort** | Usage mapping, compaction event, automatic compaction limit, effort, ignoring the personal `AGENTS.md`; a resume whose prompt changed starts a new shift from the handoff | Long Codex tasks do not bloat, and the numbers on screen are real | Context and cache rows exist for a Codex shift, and a contract change reaches a rested worker |
 | **4. Canary and pinned version** | Codex rows in `adapter/contract.yaml`, checks in `canary.mjs`, a pinned binary, a login check | A Codex update does not break workers by surprise | The canary fails when hook trust stops working |
 | **5. The rest of a worker's tools** | The browser, by the task's choice; subagents, only if our hooks run inside them; the repo's skills | Codex takes tasks that need a browser, and can split work | A forbidden command inside a subagent is refused. If not, subagents stay off and this document says so |

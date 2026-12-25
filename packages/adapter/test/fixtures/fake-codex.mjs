@@ -1,12 +1,26 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline';
 import { appendFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 const notice = (method, params) => send({ method, params });
 let turn = 0, active = null, primed = false;
 // CODEX_TEST_HOOKS: what this fake leaves out, as Codex does when hooks are untrusted: `no-session`, `no-pre`, `session-failed`.
 const hooks = process.env.CODEX_TEST_HOOKS ?? '';
 const hook = (eventName, id, status = 'completed', source = 'sessionFlags') => notice('hook/completed', { threadId: 'thread-test', turnId: active, run: { id, eventName, status, source, entries: [] } });
+// The conversation, as Codex keeps it on disk, and the notice that a line entered it.
+const rollout = process.env.CODEX_TEST_LOG ? join(dirname(process.env.CODEX_TEST_LOG), 'rollout.jsonl') : null;
+const record = (payload) => { if (rollout) appendFileSync(rollout, JSON.stringify({ payload }) + '\n'); };
+const read = (clientId, text) => {
+  const item = { type: 'userMessage', id: `u-${clientId}`, clientId, content: [{ type: 'text', text }] };
+  record({ type: 'message', role: 'user', content: [{ type: 'input_text', text }] });
+  if (text.startsWith('DIE-UNREPORTED')) process.kill(process.pid, 'SIGKILL');
+  record({ type: 'item_completed', item: { type: 'UserMessage', client_id: clientId } });
+  notice('item/started', { threadId: 'thread-test', item });
+  notice('item/completed', { threadId: 'thread-test', item });
+};
+const say = (id, text) => notice('item/completed', { threadId: 'thread-test', item: { type: 'agentMessage', id, text } });
+const finish = (status) => { const id = active; active = null; notice('turn/completed', { threadId: 'thread-test', turn: { id, status } }); };
 createInterface({ input: process.stdin }).on('line', (line) => {
   const m = JSON.parse(line), p = m.params ?? {};
   if (process.env.CODEX_TEST_LOG) appendFileSync(process.env.CODEX_TEST_LOG, line + '\n');
@@ -15,8 +29,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     case 'initialize': reply({}); break;
     case 'account/read': reply({ account: { type: process.env.CODEX_TEST_AUTH ?? 'chatgpt' } }); break;
     case 'account/rateLimits/read': reply({ rateLimits: { primary: { usedPercent: 4, windowDurationMins: 10080, resetsAt: 1900000000 } } }); break;
-    case 'thread/start': reply({ thread: { id: 'thread-test' }, model: 'test-codex' }); break;
-    case 'thread/resume': reply({ thread: { id: p.threadId }, model: 'test-codex' }); break;
+    case 'thread/start': reply({ thread: { id: 'thread-test', path: rollout }, model: 'test-codex' }); break;
+    case 'thread/resume': reply({ thread: { id: p.threadId, path: rollout }, model: 'test-codex' }); break;
     case 'thread/read': reply({ thread: { id: p.threadId } }); break;
     case 'turn/start': {
       const id = `turn-${++turn}`, text = p.input[0].text;
@@ -25,7 +39,20 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       notice('turn/started', { threadId: 'thread-test', turn: { id, status: 'inProgress' } });
       if (!primed && hooks !== 'no-session') hook('sessionStart', 'session-start:2:/<session-flags>/config.toml', hooks === 'session-failed' ? 'failed' : 'completed');
       primed = true;
+      if (text === 'unread') break;
+      read(p.clientUserMessageId, text);
       if (text === 'hang') break;
+      // `work <command>`: a command that runs until the turn is steered or cut. `write`: a text that stays open for 150 ms.
+      if (text.startsWith('work ')) {
+        hook('preToolUse', `pre-tool-use:0:/<session-flags>/config.toml:exec-${id}`);
+        notice('item/started', { threadId: 'thread-test', item: { type: 'commandExecution', id: `exec-${id}`, processId: '77', command: `/bin/bash -lc '${text.slice(5)}'`, source: 'unifiedExecStartup' } });
+        break;
+      }
+      if (text === 'write') {
+        notice('item/started', { threadId: 'thread-test', item: { type: 'agentMessage', id, text: '' } });
+        setTimeout(() => { say(id, 'whole text'); setTimeout(() => { if (active === id) finish('completed'); }, 50); }, 150);
+        break;
+      }
       if (text === 'command' || text === 'edit') {
         const item = text === 'command' ? { type: 'commandExecution', id: `exec-${id}`, command: "/bin/bash -lc 'echo hi'", source: 'unifiedExecStartup' } : { type: 'fileChange', id: `exec-${id}`, changes: [] };
         const pre = (tool, source) => hook('preToolUse', `pre-tool-use:0:/<session-flags>/config.toml:${tool}`, 'completed', source);
@@ -50,6 +77,17 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       }, 25);
       break;
     }
+    case 'turn/steer': {
+      const text = p.input[0].text;
+      if (p.expectedTurnId !== active || text === 'refuse') { send({ id: m.id, error: { code: -32600, message: 'no active turn to steer' } }); if (text === 'refuse' && active) finish('completed'); break; }
+      reply({ turnId: active });
+      if (text.startsWith('never read')) break;
+      read(p.clientUserMessageId, text);
+      say(`steer-${p.clientUserMessageId}`, `answer: ${text}`);
+      if (text !== 'more') finish('completed');
+      break;
+    }
+    case 'thread/backgroundTerminals/terminate': reply({ terminated: true }); break;
     case 'turn/interrupt': {
       reply({});
       if (active) notice('turn/completed', { threadId: 'thread-test', turn: { id: active, status: 'interrupted' } });

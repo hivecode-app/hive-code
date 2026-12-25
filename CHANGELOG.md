@@ -17,6 +17,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 
 ### Changed
 - Workers on Codex (off by default) run under the same guards as Claude workers: forbidden commands, the main checkouts, and no merge without a review and green CI. If the guard does not run, the shift stops and whoever opened the task is told. One limit of Codex: text typed into a process that is already running is not checked.
+- A message to a Codex worker reaches it in the middle of its work, not when its turn ends, and an urgent one from the owner stops a command that is safe to stop.
 - The merge gate also checks CI: a pull request cannot merge while a check on its latest commit is failing, still running or was cancelled. A repository with no CI still merges on the review alone.
 - `install.sh` gives the services the engine's CPU and memory limits. Run it again to get them on an existing server.
 - Documents that workers show (`show`) open on every kind of address. With a Cloudflare Tunnel or your own domain, run `install.sh` again and add the public hostname or DNS record it names ([install](docs/install.md)).

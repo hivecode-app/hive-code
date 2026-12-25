@@ -1,15 +1,22 @@
 // Codex app-server (stdio JSON-RPC), normalized onto the existing durable shift protocol.
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { createInterface } from 'node:readline';
 import { LineSplitter, type EngineEvent, type Priority } from '@company/shared';
 import { procStartOf, type ClaudeProcessHandlers } from './claude-process.ts';
 import { buildEnv, type ShiftSpec } from './spec.ts';
 import type { WorkerProcess } from './worker-process.ts';
 
 interface Pending { resolve: (v: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }
-interface Input { text: string; uuid: string }
+interface Input { text: string; uuid: string; priority: Priority; seq: number }
+const RANK: Record<Priority, number> = { now: 0, next: 1, later: 2 };
+const inOrder = (a: Input, b: Input): number => RANK[a.priority] - RANK[b.priority] || a.seq - b.seq;
+/** Codex is gone, so whatever was in flight has no answer: the host settles it on exit. */
+class CodexGone extends Error {}
+/** Codex answered with an error: the request was refused, not lost. */
+class CodexRefused extends Error {}
 
 /** MCP servers a Codex task worker never gets: the live browser of the owner (his bank, Gmail, Cloudflare). A code task has no use for it. */
 export const CODEX_TASK_NO_MCP = ['browser'];
@@ -33,6 +40,44 @@ export function codexMcpConfig(file?: string, mode?: 'task'): Record<string, unk
   }
   return out;
 }
+
+/**
+ * Codex reports a command as it runs it (`/bin/bash -lc '…'`); hq and safe-tools.ts know the bare line. Undoes one shell
+ * word of quoting, and leaves anything it does not fully understand as it came: a wrapped line is never safe to cut.
+ */
+export function bareCommand(command: string): string {
+  const wrapper = /^(?:\/\S*\/)?(?:bash|zsh|sh) -l?c /.exec(command);
+  if (!wrapper) return command;
+  const word = command.slice(wrapper[0].length);
+  const piece = /'([^']*)'|"((?:[^"\\$`]|\\[\s\S])*)"|\\([^\n])|([\w@%+=:,./\]-]+)/y;
+  let out = '';
+  while (piece.lastIndex < word.length) {
+    const m = piece.exec(word);
+    if (!m) return command;
+    out += m[1] ?? m[2]?.replace(/\\(\n|["\\$`])/g, (_, c: string) => (c === '\n' ? '' : c)) ?? m[3] ?? m[4];
+  }
+  return out || command;
+}
+
+/**
+ * uuids of the lines in `sent` that the Codex conversation holds, from its rollout file. Codex writes a line it read as the
+ * message and then, milliseconds later, as an item with our uuid; when it died between the two, the text tells.
+ */
+export async function codexConsumedLines(spec: Pick<ShiftSpec, 'stateRoot' | 'shift' | 'sessionId'>, sent: ReadonlyArray<{ uuid: string; text: string }>): Promise<Set<string>> {
+  const out = new Set<string>();
+  const saved = JSON.parse(readFileSync(codexThreadFile(spec), 'utf8'));
+  if (saved.sessionId !== spec.sessionId || typeof saved.path !== 'string') return out;
+  let unnamed: string[] = [];
+  for await (const line of createInterface({ input: createReadStream(saved.path, { encoding: 'utf8' }), crlfDelay: Infinity })) {
+    if (!line.includes('"UserMessage"') && !line.includes('"role":"user"')) continue;
+    let p: any; try { p = JSON.parse(line).payload; } catch { continue; }
+    if (p?.type === 'item_completed' && p.item?.type === 'UserMessage') { unnamed = []; if (p.item.client_id) out.add(p.item.client_id); }
+    else if (p?.type === 'message' && p.role === 'user') unnamed.push((p.content ?? []).map((c: any) => c.text ?? '').join(''));
+  }
+  for (const text of unnamed) { const hit = sent.find((l) => l.text === text && !out.has(l.uuid)); if (hit) out.add(hit.uuid); }
+  return out;
+}
+const codexThreadFile = (spec: Pick<ShiftSpec, 'stateRoot' | 'shift'>) => join(spec.stateRoot, 'shifts', spec.shift, 'codex-thread.json');
 
 /** The tools the guard checks on Codex. A renamed tool falls out of the matcher, runs with no PreToolUse report, and onLine stops the shift. */
 const CODEX_GUARD_MATCHER = '^(Bash|apply_patch)$';
@@ -95,8 +140,20 @@ export class CodexProcess implements WorkerProcess {
   private threadId: string | null = null;
   private turnId: string | null = null;
   private model = 'codex';
+  /** Lines waiting for a turn, in order. */
   private inputs: Input[] = [];
+  private inputSeq = 0;
   private active: Input | null = null;
+  /** The conversation holds `active`; until then nothing is steered, so the lines keep their order. */
+  private activeRead = false;
+  /** Lines Codex took into the running turn and has not read yet. It drops them if the turn ends first (measured on 0.180.0). */
+  private steered: Input[] = [];
+  /** Codex is writing a text block: a line steered now would make it drop the text and start over. */
+  private writing = false;
+  /** We asked to interrupt this turn: a line steered into it would be dropped. */
+  private cutting = false;
+  /** Running commands of this turn, item id -> Codex process id. */
+  private readonly commands = new Map<string, string>();
   private pumping = false;
   private ready: Promise<void>;
   private lastText = '';
@@ -113,7 +170,7 @@ export class CodexProcess implements WorkerProcess {
     this.spec = spec; this.h = handlers;
     const dir = join(spec.stateRoot, 'shifts', spec.shift);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    this.threadFile = join(dir, 'codex-thread.json');
+    this.threadFile = codexThreadFile(spec);
     const env = buildEnv({ ...spec, configDir: undefined, oauthToken: undefined });
     // The existing ChatGPT login is the credential. No implicit API-key billing.
     delete env.OPENAI_API_KEY;
@@ -131,7 +188,7 @@ export class CodexProcess implements WorkerProcess {
       const finish = (code: number | null, signal: string | null) => {
         if (done) return; done = true;
         this.exited = true;
-        for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error('codex exited')); }
+        for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new CodexGone('codex exited')); }
         this.pending.clear();
         this.h.onExit?.(code, signal); resolve();
       };
@@ -147,7 +204,7 @@ export class CodexProcess implements WorkerProcess {
   }
 
   private write(o: unknown): void {
-    if (this.exited || this.child.stdin?.destroyed) throw new Error('codex stdin closed');
+    if (this.exited || this.child.stdin?.destroyed) throw new CodexGone('codex stdin closed');
     this.child.stdin!.write(JSON.stringify(o) + '\n');
   }
   private rpc(method: string, params: unknown = {}, timeoutMs = 30_000): Promise<any> {
@@ -185,7 +242,8 @@ export class CodexProcess implements WorkerProcess {
 
   private async initialize(): Promise<void> {
     if (!this.spec.hookCommand) throw new Error('Codex does not start without the company hooks (hookCommand)');
-    await this.rpc('initialize', { clientInfo: { name: 'agent_company', title: 'Agent Company', version: '0.1' } });
+    await this.rpc('initialize', { clientInfo: { name: 'agent_company', title: 'Agent Company', version: '0.1' },
+      capabilities: { experimentalApi: true } });   // thread/backgroundTerminals, see interrupt()
     this.write({ method: 'initialized' });
     const auth = await this.rpc('account/read', { refreshToken: false });
     if (auth.account?.type !== 'chatgpt') throw new Error('Codex requires the existing ChatGPT login (no API-key billing)');
@@ -220,16 +278,51 @@ export class CodexProcess implements WorkerProcess {
     }
     if (!result.thread?.id) throw new Error('Codex did not return a thread id');
     this.threadId = result.thread.id; this.model = result.model ?? this.spec.codexModel ?? 'codex';
-    writeFileSync(this.threadFile + '.tmp', JSON.stringify({ sessionId: this.spec.sessionId, threadId: this.threadId }), { mode: 0o600 });
+    writeFileSync(this.threadFile + '.tmp', JSON.stringify({ sessionId: this.spec.sessionId, threadId: this.threadId, path: result.thread.path }), { mode: 0o600 });
     renameSync(this.threadFile + '.tmp', this.threadFile);
   }
 
-  sendUser(text: string, _priority: Priority = 'next', uuid = randomUUID()): string {
+  sendUser(text: string, priority: Priority = 'next', uuid = randomUUID()): string {
     if (this.exited || this.stopping || this.failureReason) throw new Error('codex is not running');
-    this.inputs.push({ text, uuid });
+    this.queue({ text, uuid, priority, seq: ++this.inputSeq });
     // shift-host registers the UUID after this method returns.
-    queueMicrotask(() => { this.h.onLifecycle?.({ commandUuid: uuid, state: 'queued' }); void this.pump(); });
+    queueMicrotask(() => { this.h.onLifecycle?.({ commandUuid: uuid, state: 'queued' }); this.steer(); void this.pump(); });
     return uuid;
+  }
+  private queue(...lines: Input[]): void { this.inputs = [...this.inputs, ...lines].sort(inOrder); }
+  /** Lines that wait go into the running turn, all but `later`: Codex reads them at its next step, also while a command runs. */
+  private steer(): void {
+    if (!this.active || !this.activeRead || !this.turnId || this.writing || this.cutting || this.stopping || this.exited || this.failureReason) return;
+    const lines = this.inputs.filter((i) => i.priority !== 'later');
+    this.inputs = this.inputs.filter((i) => i.priority === 'later');
+    for (const input of lines) {
+      this.steered.push(input);
+      void this.rpc('turn/steer', { threadId: this.threadId, expectedTurnId: this.turnId, clientUserMessageId: input.uuid,
+        input: [{ type: 'text', text: input.text }] }).catch((e) => {
+        // Refused (the turn just ended, or takes no input): it waits for the next turn. With no answer, it stays in
+        // `steered` until it is read or the turn ends.
+        if (!(e instanceof CodexRefused) || !this.steered.includes(input)) return;
+        this.steered = this.steered.filter((i) => i !== input);
+        this.queue(input);
+        void this.pump();
+      });
+    }
+  }
+  /** The conversation holds this line. */
+  private read(uuid: string): void {
+    const input = this.active?.uuid === uuid ? this.active : this.steered.find((i) => i.uuid === uuid);
+    if (!input) return;
+    if (input === this.active) { if (this.activeRead) return; this.activeRead = true; }
+    this.steered = this.steered.filter((i) => i !== input);
+    this.h.onLifecycle?.({ commandUuid: uuid, state: 'started' });
+    this.emit({ kind: 'user_echo', uuid, text: input.text });
+    this.steer();
+  }
+  /** The turn is over. What it never read goes back to its place in the line. */
+  private endTurn(): void {
+    this.queue(...this.steered);
+    this.steered = []; this.active = null; this.turnId = null;
+    this.activeRead = this.writing = this.cutting = false; this.commands.clear();
   }
   private async pump(): Promise<void> {
     if (this.pumping || this.active || this.stopping || this.exited) return;
@@ -243,7 +336,7 @@ export class CodexProcess implements WorkerProcess {
       const result = await this.rpc('turn/start', { threadId: this.threadId, clientUserMessageId: input.uuid,
         input: [{ type: 'text', text: input.text }], ...(this.spec.effort ? { effort: this.spec.effort } : {}) }, 90_000);
       if (this.active === input) this.turnId = result.turn?.id ?? this.turnId;
-    } catch (e) { this.failTurn(e); }
+    } catch (e) { if (!(e instanceof CodexGone)) this.failTurn(e); }
     finally { this.pumping = false; if (!this.active && this.inputs.length && !this.failureReason) queueMicrotask(() => { void this.pump(); }); }
   }
   private failTurn(error: unknown): void {
@@ -251,7 +344,7 @@ export class CodexProcess implements WorkerProcess {
     if (this.active) {
       this.h.onLifecycle?.({ commandUuid: this.active.uuid, state: 'started' });
       this.emit({ kind: 'result', subtype: 'error_during_execution', isError: true, text, durationMs: Date.now() - this.startedAt });
-      this.active = null; this.turnId = null;
+      this.endTurn();
     }
   }
 
@@ -261,7 +354,7 @@ export class CodexProcess implements WorkerProcess {
     if (o.id != null && !o.method) {
       const p = this.pending.get(o.id); if (!p) return;
       this.pending.delete(o.id); clearTimeout(p.timer);
-      if (o.error) p.reject(new Error(o.error.message ?? JSON.stringify(o.error))); else p.resolve(o.result);
+      if (o.error) p.reject(new CodexRefused(o.error.message ?? JSON.stringify(o.error))); else p.resolve(o.result);
       return;
     }
     // Do not hang on interactive requests the unattended adapter cannot display.
@@ -276,10 +369,6 @@ export class CodexProcess implements WorkerProcess {
     if (o.method === 'hook/completed') { this.onHook(p.run); return; }
     if (o.method === 'turn/started') {
       this.turnId = p.turn?.id ?? null; this.checked.clear();
-      if (this.active) {
-        this.h.onLifecycle?.({ commandUuid: this.active.uuid, state: 'started' });
-        this.emit({ kind: 'user_echo', uuid: this.active.uuid, text: this.active.text });
-      }
     } else if (o.method === 'item/agentMessage/delta') {
       this.emit({ kind: 'text_delta', text: p.delta ?? '', messageId: p.itemId });
     } else if (o.method === 'item/reasoning/summaryTextDelta') {
@@ -287,16 +376,23 @@ export class CodexProcess implements WorkerProcess {
     } else if (o.method === 'item/started' || o.method === 'item/completed') {
       const item = p.item ?? {};
       const complete = o.method === 'item/completed';
-      if (item.type === 'agentMessage' && complete) {
+      if (item.type === 'userMessage') {
+        if (complete && item.clientId) this.read(item.clientId);
+      } else if (item.type === 'agentMessage') {
+        this.writing = !complete;
+        if (!complete) return;
         this.lastText = item.text ?? '';
         this.emit({ kind: 'text', text: this.lastText, messageId: item.id });
+        this.steer();
       } else if (['commandExecution', 'mcpToolCall', 'fileChange', 'webSearch'].includes(item.type)) {
         // `unifiedExecInteraction` is text typed into a running process: Codex documents that no PreToolUse runs for it.
         const guarded = item.type === 'fileChange' || (item.type === 'commandExecution' && item.source !== 'unifiedExecInteraction');
+        if (complete) this.commands.delete(item.id);
+        else if (item.type === 'commandExecution' && item.source !== 'unifiedExecInteraction' && item.processId) this.commands.set(item.id, item.processId);
         const unguarded = !complete && guarded && !this.checked.has(item.id);
         if (!complete) this.emit({ kind: 'tool_use', toolUseId: item.id,
           name: item.type === 'mcpToolCall' ? `mcp__${item.server}__${item.tool}` : item.type === 'commandExecution' ? 'Bash' : item.type,
-          input: item.type === 'mcpToolCall' ? item.arguments : item.type === 'commandExecution' ? { command: item.command } : {} });
+          input: item.type === 'mcpToolCall' ? item.arguments : item.type === 'commandExecution' ? { command: bareCommand(item.command ?? '') } : {} });
         else this.emit({ kind: 'tool_result', toolUseId: item.id, isError: item.status === 'failed' || !!item.error,
           preview: String(item.aggregatedOutput ?? item.error?.message ?? '').slice(0, 2000) });
         if (unguarded) this.guardMissing(`a ${item.type === 'fileChange' ? 'file edit' : 'command'} started with no PreToolUse check reported before it`);
@@ -305,17 +401,28 @@ export class CodexProcess implements WorkerProcess {
       const turn = p.turn ?? {};
       if (turn.status === 'completed' && !this.sessionHookRan) { this.guardMissing('no SessionStart hook ran in this session'); return; }
       const success = turn.status === 'completed', interrupted = turn.status === 'interrupted';
+      // An interrupted turn that never read its own line leaves it unread, like a steered one.
+      this.cutting = true;
+      if (!this.activeRead) { if (interrupted) this.steered.push(this.active); else this.read(this.active.uuid); }
       this.emit({ kind: 'result', subtype: success ? 'success' : 'error_during_execution', isError: !success,
         ...(interrupted ? { interrupted: true } : {}), text: success ? this.lastText : turn.error?.message ?? turn.status ?? 'Codex turn failed',
         durationMs: Date.now() - this.startedAt, usage: this.tokenUsage?.last, contextWindow: this.tokenUsage?.modelContextWindow });
-      this.active = null; this.turnId = null;
+      this.endTurn();
       queueMicrotask(() => { void this.pump(); });
     }
   }
 
   async interrupt(): Promise<unknown> {
     await this.ready;
-    return this.turnId ? this.rpc('turn/interrupt', { threadId: this.threadId, turnId: this.turnId }) : {};
+    if (!this.turnId) return {};
+    const running = [...this.commands.values()];
+    this.cutting = true;
+    try { await this.rpc('turn/interrupt', { threadId: this.threadId, turnId: this.turnId }, 8000); }
+    catch (e) { this.cutting = false; this.steer(); throw e; }
+    // Codex ends the turn and leaves its commands running; an interrupt stops them on Claude, and here too.
+    await Promise.all(running.map((processId) => this.rpc('thread/backgroundTerminals/terminate', { threadId: this.threadId, processId }, 2000)
+      .catch((e) => { this.stderrTail += `\nthe interrupted command ${processId} was not stopped: ${e.message}`; })));
+    return {};
   }
   async usage(): Promise<any> {
     await this.ready;

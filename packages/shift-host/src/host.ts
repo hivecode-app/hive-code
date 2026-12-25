@@ -9,7 +9,7 @@ import {
   type DeliveryState, type EngineEvent, type HostInfo, type HostState, type HostToHq, type HqToHost,
   type LoggedFrame, type ErrorCode, type SendReply,
 } from '@company/shared';
-import { ClaudeProcess, CodexProcess, consumedLines, type ClaudeProcessHandlers, procStartOf, readTranscript, toContextReply, toUsageReply, projectsDir, type ShiftSpec, type WorkerProcess } from '@company/adapter';
+import { ClaudeProcess, CodexProcess, codexConsumedLines, consumedLines, type ClaudeProcessHandlers, procStartOf, readTranscript, toContextReply, toUsageReply, projectsDir, type ShiftSpec, type WorkerProcess } from '@company/adapter';
 import { DurableLog, type FrameInput } from './log.ts';
 import { SpoolReader } from './spool.ts';
 import { safeToInterrupt } from './safe-tools.ts';
@@ -212,7 +212,8 @@ export class ShiftHost {
     const sent = [...this.deliveries.values()].map((d) => ({ uuid: d.uuid, text: d.text ?? '' }));
     let read = new Set<string>();
     try {
-      read = consumedLines(await readTranscript(this.spec.sessionId, { cwd: this.spec.cwd, projects: projectsDir(this.spec.configDir) }), sent);
+      read = this.spec.provider === 'codex' ? await codexConsumedLines(this.spec, sent)
+        : consumedLines(await readTranscript(this.spec.sessionId, { cwd: this.spec.cwd, projects: projectsDir(this.spec.configDir) }), sent);
     } catch { /* unreadable: what never started counts as unread */ }
     for (const [msgId, d] of this.deliveries) {
       if (read.has(d.uuid)) this.advance(msgId, 'started');
@@ -290,7 +291,8 @@ export class ShiftHost {
     // never by cutting the text.
     const wire = priority === 'now' && this.writing ? 'next' : priority;
     // The CLI takes a `now` line by ending the open turn (error_during_execution): that end is ours.
-    if (wire === 'now' && this.turnOpen) this.nowLines.add(msgId);
+    // Codex reads it inside the turn and ends nothing, so an error there is a real one.
+    if (wire === 'now' && this.spec.provider !== 'codex' && this.turnOpen) this.nowLines.add(msgId);
     const uuid = this.claude.sendUser(text, wire);
     if (existing) { this.byUuid.delete(existing.uuid); this.deliveries.delete(msgId); }
     this.deliveries.set(msgId, { uuid, state: 'written' });

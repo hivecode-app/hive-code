@@ -38,6 +38,8 @@
 // - A line the CLI accepted and never read is lost when claude dies: --resume
 //   does not bring its queue back (contract row queue_lost_on_crash). The host
 //   fails it with `resend:true`, and hq queues it again.
+// - Codex: queued => `delivered`, its `userMessage` item => `started`. The same
+//   rule on a crash, read from its rollout file (docs/decisions/0001, step 2).
 // - Command replies (ping/status/usage/context) are never logged: full
 //   get_context_usage pings bloated the bet 4 log.
 // - `send` is idempotent on msgId within a log: a repeat replies with the
