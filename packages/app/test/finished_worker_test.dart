@@ -19,12 +19,12 @@ import 'product_test.dart' show productApp;
 
 final _at = kDemoNow.subtract(const Duration(hours: 1));
 
-FinishedWork _work({String? to = 'dana', ({int tokens, DateTime until})? cache}) =>
-    FinishedWork(task: 3698, title: 'בדיקת מסך התשלום', summary: 'מסך התשלום עובד גם בטלפונים ישנים', at: _at, messagesTo: to, cache: cache);
+FinishedWork _work({String? to = 'dana', String? lead, ({int tokens, DateTime until})? cache}) =>
+    FinishedWork(task: 3698, title: 'בדיקת מסך התשלום', summary: 'מסך התשלום עובד גם בטלפונים ישנים', at: _at, messagesTo: to, lead: lead, cache: cache);
 
-void _finish(AppStore store, {String? to = 'dana', ({int tokens, DateTime until})? cache, List<ChatItem> sent = const []}) {
+void _finish(AppStore store, {String? to = 'dana', String? lead, ({int tokens, DateTime until})? cache, List<ChatItem> sent = const []}) {
   final d = store.data!;
-  d.presence['shira'] = Presence(status: WorkerStatus.done, activity: 'בדיקת מסך התשלום', finished: _work(to: to, cache: cache));
+  d.presence['shira'] = Presence(status: WorkerStatus.done, activity: 'בדיקת מסך התשלום', finished: _work(to: to, lead: lead, cache: cache));
   d.waiting.removeWhere((w) => w.from == 'shira');
   d.chats['shira'] = Conversation(identityId: 'shira', items: [
     TextMsg(id: 's1', ts: _at, text: 'סיימתי. מסך התשלום עובד גם בטלפונים ישנים.'),
@@ -103,15 +103,49 @@ void main() {
     }
   });
 
-  testWidgets('it answers itself: a line only once the cache expired, with the size, and none while it answers', (tester) async {
+  testWidgets('it answers itself: until when it has the whole conversation, and then the choice, on time and by itself', (tester) async {
     final store = await pumpApp(tester, home: const ChatScreen(identityId: 'shira'));
-    _finish(store, to: 'shira', cache: (tokens: 83400, until: kDemoNow.add(const Duration(minutes: 10))));
+    _finish(store, to: 'shira', lead: 'dana', cache: (tokens: 83400, until: CompanyTime.now().add(const Duration(minutes: 10))));
     await tester.pump();
-    expect(findShown('התשובה תטען מחדש'), findsNothing);
-    _finish(store, to: 'shira', cache: (tokens: 83400, until: kDemoNow.subtract(const Duration(minutes: 10))));
-    await tester.pump();
-    expect(findShown('התשובה תטען מחדש את כל השיחה, כ-83 אלף טוקנים'), findsOneWidget);
+    expect(findShown('זוכרת את כל השיחה עד ${hm(CompanyTime.now().add(const Duration(minutes: 10)))}'), findsOneWidget);
+    expect(find.byKey(const Key('send-to-lead')), findsNothing);
     expect(find.text('הודעה לשירה'), findsOneWidget);
+    _finish(store, to: 'shira', lead: 'dana');
+    await tester.pump();
+    expect(findShown('זוכרת את כל השיחה'), findsNothing);
+    expect(find.byKey(const Key('send-to-lead')), findsOneWidget);
+    // It answers: no choice in the middle. An hq that offers no lead: none at all.
+    store.data!.chats['shira']!.live = const LiveState(phase: LivePhase.thinking);
+    store.touch();
+    await tester.pump();
+    expect(find.byKey(const Key('send-to-lead')), findsNothing);
+    _finish(store, to: 'shira');
+    await tester.pump();
+    expect(find.byKey(const Key('send-to-lead')), findsNothing);
+  });
+
+  testWidgets('one tap sends it to the lead, another back; the default is the worker', (tester) async {
+    final store = await pumpApp(tester, home: const ChatScreen(identityId: 'shira'));
+    _finish(store, to: 'shira', lead: 'dana');
+    await tester.pump();
+    Future<UserMsg> say(String text) async {
+      await tester.enterText(find.byType(EditableText).last, text);
+      await tester.pump();
+      await tester.tap(_icon('send'));
+      await tester.pump();
+      return store.data!.chats['shira']!.items.whereType<UserMsg>().last;
+    }
+
+    expect(findShown('לשירה · מהסיכום'), findsOneWidget);
+    expect((await say('למה?')).passOn, isFalse);
+    await tester.tap(find.byKey(const Key('send-to-lead')));
+    await tester.pump();
+    expect(find.text('הודעה לדנה'), findsOneWidget);
+    expect((await say('תוסיפו גם אייפד')).passOn, isTrue);
+    await tester.tap(find.byKey(const Key('send-to-worker')));
+    await tester.pump();
+    expect(find.text('הודעה לשירה'), findsOneWidget);
+    expect((await say('ועוד שאלה')).passOn, isFalse);
   });
 
   testWidgets('its answer says when the conversation was loaded again, why and how much; a warm one says nothing', (tester) async {
@@ -129,6 +163,8 @@ void main() {
   test('cache: from hq, and nothing when it is missing', () {
     final f = {'task': 1, 'title': 'x', 'at': 5, 'messages_to': 'w1'};
     expect(FinishedWork.parse(f)!.cache, isNull);
+    expect(FinishedWork.parse(f)!.lead, isNull);
+    expect(FinishedWork.parse({...f, 'lead': 'yael'})!.lead, 'yael');
     expect(FinishedWork.parse({...f, 'cache': {'tokens': 80000, 'until': 7}})!.cache, (tokens: 80000, until: DateTime.fromMillisecondsSinceEpoch(7)));
     expect(cacheMissOf({'cache_miss': {'reason': 'idle', 'tokens': 5}}), (reason: 'idle', tokens: 5));
     expect(cacheMissOf({'cache_miss': null}), isNull);
@@ -188,12 +224,14 @@ void main() {
     expect(furtherDelivery(Delivery.failed, Delivery.forwarded), Delivery.failed);
   });
 
-  testWidgets('golden: it answers itself after the cache expired', (tester) async {
+  testWidgets('golden: it answers itself, with its whole conversation and then from its summary', (tester) async {
     final store = await pumpApp(tester, home: const ChatScreen(identityId: 'shira'));
-    _finish(store, to: 'shira', cache: (tokens: 83400, until: kDemoNow.subtract(const Duration(minutes: 10))), sent: [
-      _sent(Delivery.handled),
-      TextMsg(id: 't:a', ts: kDemoNow, text: 'כן, בדקתי גם באייפד.', cacheMiss: (reason: 'idle', tokens: 83700)),
-    ]);
+    final sent = [_sent(Delivery.handled), TextMsg(id: 't:a', ts: kDemoNow, text: 'כן, בדקתי גם באייפד.')];
+    _finish(store, to: 'shira', lead: 'dana', cache: (tokens: 83400, until: CompanyTime.now().add(const Duration(minutes: 10))), sent: sent);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/chat/finished-warm.png'));
+    _finish(store, to: 'shira', lead: 'dana', sent: sent);
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
     await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/chat/finished-answers.png'));

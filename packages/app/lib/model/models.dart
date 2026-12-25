@@ -154,16 +154,19 @@ class Presence {
   );
 }
 
-/// The task a worker finished, and who gets what he writes to it now ([messagesTo], null = nobody).
+/// The task a worker finished, and who gets what he writes to it now ([messagesTo], null = nobody). When that is the worker
+/// itself, [lead] is who else he can send it to; null = nobody, or an hq that does not offer it.
 class FinishedWork {
-  const FinishedWork({required this.task, required this.title, this.summary, required this.at, this.messagesTo, this.cache});
+  const FinishedWork({required this.task, required this.title, this.summary, required this.at, this.messagesTo, this.lead, this.cache});
   final int task;
   final String title;
   final String? summary;
   final DateTime at;
   final String? messagesTo;
 
-  /// When it answers itself: what its answer loads again once the prompt cache is gone, at `until`. Null = not known.
+  final String? lead;
+
+  /// When it answers itself: it goes on with its whole conversation, until `until`. Null = it answers from its summary.
   final ({int tokens, DateTime until})? cache;
 
   static FinishedWork? parse(Object? o) => o is Map && o['task'] is int && o['at'] is int
@@ -173,6 +176,7 @@ class FinishedWork {
           summary: o['summary'] as String?,
           at: DateTime.fromMillisecondsSinceEpoch(o['at'] as int),
           messagesTo: o['messages_to'] as String?,
+          lead: o['lead'] as String?,
           cache: switch (o['cache']) {
             {'tokens': final int tokens, 'until': final int until} => (tokens: tokens, until: DateTime.fromMillisecondsSinceEpoch(until)),
             _ => null,
@@ -437,6 +441,7 @@ class UserMsg extends ChatItem {
     this.priority = Priority.next,
     this.replyTo,
     this.ref,
+    this.passOn = false,
     this.attachments = const [],
     this.waitingOn,
     this.forwarded,
@@ -452,6 +457,9 @@ class UserMsg extends ChatItem {
 
   /// What it is about, for hq (`task-<id>`): sent from a task's page, it belongs to that task, not to whatever the worker does now.
   final String? ref;
+
+  /// To a finished worker: he chose whoever is responsible for its task instead of it (hq `pass_on`).
+  final bool passOn;
 
   /// His `now` waits for this running tool (one that is not safe to stop), until the worker reads it.
   WaitingOn? waitingOn;

@@ -698,6 +698,9 @@ const MIGRATIONS: string[] = [
 
   // v49: a reply whose turn wrote its conversation to the prompt cache again says why and how much (cache-use.ts turnMiss).
   `ALTER TABLE messages ADD COLUMN cache_miss TEXT;`,
+
+  // v50: how long what this turn wrote to the prompt cache lives (cache-use.ts ttlOf). NULL = before this version, or not reported.
+  `ALTER TABLE turn_cache ADD COLUMN ttl_ms INTEGER;`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */

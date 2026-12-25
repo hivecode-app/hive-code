@@ -88,7 +88,13 @@ test('orphans: an old worktree no task holds is preserved and removed; fresh, in
     // A separate clone in the worktree dir (lumo's company-t1461-fork): reported, not touched.
     execFileSync('git', ['clone', '--quiet', r.checkout, join(r.checkout, '.worktrees', 'company-t9-fork')]);
 
+    // The empty directory a live conversation with a finished worker runs in: neither touched nor reported.
+    const talk = join(r.checkout, '.worktrees', 'company-t8');
+    mkdirSync(talk);
+    hq.store.db.prepare(`INSERT INTO shifts (id, identity, shift_no, state, kind, started_at, cwd) VALUES ('yoav-99', 'yoav', 99, 'live', 'chat', ?, ?)`).run(clock.t, talk);
+
     const res = (await hq.leftovers.sweep())!;
+    assert.ok(existsSync(talk));
     assert.deepEqual(res.removed.map((x) => x.path).sort(), [ours, old, same].sort());
     assert.equal(git(r.checkout, 'branch', '--list', 'tamar-x').replace(/^[ *+]+/, ''), 'tamar-x', 'a worker\'s branch is never deleted, even when it has nothing beyond main');
     assert.equal(git(r.checkout, 'branch', '--list', 'company-x'), '', 'a company-* branch with nothing beyond main goes');

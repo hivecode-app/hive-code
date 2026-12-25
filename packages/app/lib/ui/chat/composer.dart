@@ -16,6 +16,7 @@ import 'package:file_picker/file_picker.dart';
 import '../../l10n/app_localizations.dart';
 import '../media/upload_strip.dart';
 
+import '../../data/backend.dart';
 import '../../data/dictation.dart';
 import '../../data/store.dart';
 import '../../model/models.dart';
@@ -57,6 +58,34 @@ class _ComposerState extends State<Composer> {
   Timer? _tick; // the elapsed time while a recording goes out
   int _elapsed = 0;
   final _jobs = Dictation.instance.jobs;
+
+  /// The finished worker whose messages he sends to its lead instead, until he taps back or leaves the conversation.
+  String? _toLead;
+  Timer? _cacheEnd; // the line about the whole conversation gives way to the choice on time
+  DateTime? _cacheUntil;
+
+  void _watchCache(DateTime? until) {
+    if (until == _cacheUntil) return;
+    _cacheUntil = until;
+    _cacheEnd?.cancel();
+    _cacheEnd = until == null ? null : Timer(until.difference(CompanyTime.now()), () {
+      if (mounted) setState(() {});
+    });
+  }
+
+  /// Its whole conversation is still there, until then; null = it answers from its summary, or the message is not for it.
+  DateTime? _warmUntil(FinishedWork? work) {
+    final until = work?.messagesTo == widget.identityId ? work?.cache?.until : null;
+    return until != null && CompanyTime.now().isBefore(until) ? until : null;
+  }
+
+  /// Who else can get the message of a finished worker that answers from its summary. Null = there is no choice.
+  Identity? _leadChoice(CompanyData d) {
+    final work = d.presence[widget.identityId]?.finished;
+    final busy = d.chats[widget.identityId]?.live.busy ?? false;
+    if (work == null || work.messagesTo != widget.identityId || work.lead == null || busy || _warmUntil(work) != null) return null;
+    return d.who(work.lead!);
+  }
 
   /// The recordings of this chat that wait for transcription; the one going out now, if any.
   List<PendingDictation> get _pending => _jobs.of(widget.identityId);
@@ -119,6 +148,7 @@ class _ComposerState extends State<Composer> {
     // The desktop keeps this composer when he picks another chat: that chat's text, its own clock.
     if (old.identityId != widget.identityId) {
       _bindPaste();
+      _toLead = null;
       _tick?.cancel();
       _tick = null;
       WidgetsBinding.instance.addPostFrameCallback((_) => _jobsChanged());
@@ -146,6 +176,7 @@ class _ComposerState extends State<Composer> {
     widget.controller.removeListener(_changed);
     _rec?.cancel();
     _tick?.cancel();
+    _cacheEnd?.cancel();
     _jobs.removeListener(_jobsChanged);
     if (recording) Dictation.instance.recorder.cancel();
     super.dispose();
@@ -198,7 +229,8 @@ class _ComposerState extends State<Composer> {
       if (text.isEmpty && files.isEmpty) return;
       if (!mounted || widget.identityId != id || store.isDisposed) return;
       // Register ownership before removing draft references, so pruning cannot lose a source.
-      final delivery = store.send(id, text, p, quote: quote, attachments: files, clearDraft: false);
+      final passOn = _toLead == id && _leadChoice(store.data!) != null;
+      final delivery = store.send(id, text, p, quote: quote, passOn: passOn, attachments: files, clearDraft: false);
       if (widget.controller.text == draft) widget.controller.clear();
       for (final a in [...store.images(id)]) {
         if (files.any((sent) => identical(sent, a) || sent.transfer != null && sent.transfer!.key == a.transfer?.key || sent.id != null && sent.id == a.id)) {
@@ -584,9 +616,11 @@ class _ComposerState extends State<Composer> {
     final store = StoreScope.of(context);
     final d = store.data!;
     final who = d.who(widget.identityId), goesTo = d.messagesGoTo(widget.identityId);
+    final lead = _leadChoice(d), toLead = lead != null && _toLead == widget.identityId;
+    final to = toLead ? lead : goesTo ?? who;
     final busy = d.chats[widget.identityId]?.live.busy ?? false;
-    final cache = d.presence[widget.identityId]?.finished?.cache;
-    final reloads = cache != null && !busy && CompanyTime.now().isAfter(cache.until);
+    final warmUntil = _warmUntil(d.presence[widget.identityId]?.finished);
+    _watchCache(warmUntil);
     final images = store.images(widget.identityId);
     final hasText = widget.controller.text.trim().isNotEmpty || images.isNotEmpty;
     final staging = images.any(store.staging);
@@ -627,10 +661,10 @@ class _ComposerState extends State<Composer> {
                 Expanded(
                   child: NativeComposerField.available
                       ? NativeComposerField(
-                          key: ValueKey((widget.identityId, goesTo?.id)), // the native view takes its hint once
+                          key: ValueKey((widget.identityId, to.id)), // the native view takes its hint once
                           controller: widget.controller,
                           focus: widget.focus,
-                          hint: UiCopy.copy.message((goesTo ?? who).name),
+                          hint: UiCopy.copy.message(to.name),
                           style: T.body.copyWith(color: p.text, height: 1.45),
                           hintColor: p.text3,
                           accent: p.accent,
@@ -658,7 +692,7 @@ class _ComposerState extends State<Composer> {
                               isCollapsed: true,
                               border: InputBorder.none,
                               contentPadding: const EdgeInsets.fromLTRB(4, 12, 4, 12),
-                              hintText: UiCopy.copy.message((goesTo ?? who).name),
+                              hintText: UiCopy.copy.message(to.name),
                               hintStyle: T.body.copyWith(color: p.text3),
                             ),
                           ),
@@ -724,22 +758,44 @@ class _ComposerState extends State<Composer> {
                   padding: const EdgeInsets.only(bottom: 6),
                   child: _KeptRecording(job: job, onRetry: transcribing ? null : () => _transcribeOn(StoreScope.read(context), job), onDiscard: () => _discard(job)),
                 ),
-              if (goesTo != null || reloads)
+              if (goesTo != null || warmUntil != null)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
                   child: Row(
                     children: [
-                      Ic(goesTo != null ? 'forward' : 'history', size: 16, color: p.text2),
+                      Ic(goesTo != null ? 'forward' : 'schedule', size: 16, color: p.text2),
                       const SizedBox(width: 6),
                       Expanded(
                         child: Text(
                           goesTo != null
                               ? UiCopy.copy.messageGoesTo(who.name, who.gender.name, goesTo.name)
-                              : UiCopy.copy.answerReloads((cache!.tokens / 1000).round()),
+                              : UiCopy.copy.remembersUntil(who.gender.name, hm(warmUntil!)),
                           style: T.small.copyWith(color: p.text2),
                         ),
                       ),
                     ],
+                  ),
+                ),
+              if (lead != null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
+                  child: Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: Wrap(
+                      spacing: 8,
+                      children: [
+                        for (final (key, label, picked) in [
+                          ('send-to-worker', UiCopy.copy.toWorkerFromSummary(who.name), !toLead),
+                          ('send-to-lead', UiCopy.copy.toLead(lead.name), toLead),
+                        ])
+                          ChoiceChip(
+                            key: Key(key),
+                            label: Text(label),
+                            selected: picked,
+                            onSelected: (_) => setState(() => _toLead = key == 'send-to-lead' ? widget.identityId : null),
+                          ),
+                      ],
+                    ),
                   ),
                 ),
               if (widget.quote != null)

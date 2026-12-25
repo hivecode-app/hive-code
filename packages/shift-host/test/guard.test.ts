@@ -237,10 +237,10 @@ test('a conversation with a finished worker: reading and tell pass, everything e
   assert.equal(await preToolUse({ tool_name: 'Bash', tool_input: { command: 'git status' }, cwd: root }, { env: {}, stateRoot: root, shift: 'g-9', strict: true }), null);
 });
 
-test('shift-host --chat-only: the command hook is asked about every tool, also when the project guards in the host', async () => {
+test('shift-host --chat-only: the command hook is asked about every tool, also when the project guards and answers the company tools in the host', async () => {
   const root = tmp(); const sock = join(root, 'shifts/g-4.sock');
   const args = join(root, 'args.json');
-  writeFileSync(args, JSON.stringify({ identity: 't', shift: 'g-4', 'session-id': 'S4', cwd: root, 'state-dir': root, 'claude-bin': FAKE, guard: 'host', 'chat-only': true, 'linger-ms': '20' }));
+  writeFileSync(args, JSON.stringify({ identity: 't', shift: 'g-4', 'session-id': 'S4', cwd: root, 'state-dir': root, 'claude-bin': FAKE, guard: 'host', 'company-mcp': 'host', 'chat-only': true, 'linger-ms': '20' }));
   const child = spawn(process.execPath, [join(here, '../src/cli.ts'), '--args-file', args], { stdio: 'ignore' });
   const { existsSync } = await import('node:fs');
   while (!existsSync(sock)) await new Promise((r) => setTimeout(r, 20));
@@ -248,5 +248,6 @@ test('shift-host --chat-only: the command hook is asked about every tool, also w
   child.kill('SIGTERM');
   await new Promise((r) => child.on('exit', r));
   assert.equal(pre.matcher, '*');
+  assert.equal(JSON.parse(readFileSync(join(root, 'shifts/g-4/mcp.json'), 'utf8')).mcpServers.company, undefined, 'they are in the host');
   assert.match(pre.hooks[0].command, /hook PreToolUse --strict/);
 });

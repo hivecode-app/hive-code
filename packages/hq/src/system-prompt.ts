@@ -109,12 +109,31 @@ export function taskSteps(project: string | null, companyDir: string, o: { stand
     ...review,
     o.standing
       ? `Report in a sentence or two with \`tell\` ${to} (with the PR link), write a \`handoff\` (what was done, what is left, what you learned), then \`status\` with \`state: "done"\` and \`summary\`: ${done} That closes the task and the shift. Your next task starts in a clean session, from your dossier, the memory and the handoff.`
-      : `Report in a sentence or two with \`tell\` ${to} (with the PR link), then \`status\` with \`state: "done"\` and \`summary\`: ${done} That closes the task and the shift.`,
+      : `Report in a sentence or two with \`tell\` ${to} (with the PR link), write a \`handoff\` (${LAST_HANDOFF}), then \`status\` with \`state: "done"\` and \`summary\`: ${done} That closes the task and the shift.`,
   ];
   // Not a numbered step of its own: the steps keep their numbers (the project rules and the app refer to them).
   const eta = 'A time estimate ("ready in an hour") goes in the `eta_*` fields of `tell` or `status`, not only in the text, and `eta_done: true` when it is ready.';
   steps[steps.length - 1] += ` ${eta}`;
   return steps.map((x, n) => `${n + 1}. ${x}`);
+}
+
+/** What a task worker leaves behind: an hour later its conversation is not loaded again, and it answers the owner from this (finished-brief.ts). */
+export const LAST_HANDOFF = 'short and factual, for yourself: later questions about the task are answered from it, not from this conversation. `asked`: what was asked, with what changed on the way; '
+  + '`done`; `decisions`, each with its reason; `rejected`: what was tried or considered and dropped, and why; `checked` and `not_checked`; `next`: what is left; `refs`: the PR and the main files';
+
+/** A task worker whose task is done, talking with the owner in a new session: what it knows is the brief (finished-brief.ts). */
+function finishedWorker(i: IdentityRow, brief: string): string {
+  return [
+    `# You are ${i.name}${i.title ? `, ${i.title}` : ''} (\`${i.id}\`): your task is done`,
+    '',
+    'You did the task below and it is closed. Too much time passed to load that conversation again, so this is a new one, and what you know of the task is written here. It is only a conversation: you read files and answer.',
+    '- Answer from what is written here, in the first person: it is your own work.',
+    '- Something is missing: search the work log named below with Grep (a few words, a file name, a command), then Read only the lines around a match (`offset`, `limit`). Never read all of it.',
+    '- **Not here and not in the log: say that you do not know, or that it was not written down.** Do not guess, and do not present a likely reason as the reason. What you conclude now from reading the code, say as that.',
+    '- Do not explain where the answer comes from unless it matters to the answer.',
+    '',
+    brief,
+  ].join('\n');
 }
 
 function taskWorker(i: IdentityRow, companyDir: string): string {
@@ -138,7 +157,7 @@ function helperWorker(i: IdentityRow, n: CompanyNames): string {
     `1. Work in the browser and with the machine's tools as needed. A sign-in that needs ${o.name} (a code, 2FA, a QR) is asked of ${P.him} directly with \`ask\`.`,
     `2. **A new act toward people outside** (an email or message to a person, a payment, a transfer, submitting a form in ${P.his} name, a publication) only after ${o.name}'s approval. Ask with \`ask\`, once, briefly.`,
     '3. Knowledge that saves time next time (how a site behaves, what was decided, what is still open) is saved with `remember`, in the memory domain of whoever opened you (usually `memory/personal/`). No passwords or identification numbers.',
-    `4. Sum up in a sentence or two with \`tell\` to \`${opener}\`: what was done, and what waits on someone. Then \`status\` with \`state: "done"\` and \`summary\`: one line in ${P.his} words, in ${LANGUAGE_NAME[n.language]}, without PR numbers. If something still waits on ${P.him} (a deploy, or a check of ${P.his}), also \`awaiting\`, \`awaiting_note\` and \`pr\`. That closes the task and the shift.`,
+    `4. Sum up in a sentence or two with \`tell\` to \`${opener}\`: what was done, and what waits on someone. Then \`status\` with \`state: "done"\` and \`summary\`: one line in ${P.his} words, in ${LANGUAGE_NAME[n.language]}, without PR numbers. Between the two, write a \`handoff\` (${LAST_HANDOFF}). If something still waits on ${P.him} (a deploy, or a check of ${P.his}), also \`awaiting\`, \`awaiting_note\` and \`pr\`. That closes the task and the shift.`,
   ].join('\n');
 }
 
@@ -152,7 +171,7 @@ const STANDING = 'A task the user asked for: `open_team` with `for_owner: true`,
 /** Compose L1 (company.md, directives.md, how we talk, project charter) + L0 (identity) + the task's domain page.
  *  Ordered from the most shared to the least: Claude Code puts nothing per shift before the appended prompt (with auto
  *  memory off), so the company part is one cached prefix for every shift and the charter extends it for the project's
- *  workers. `opener` = the identity `i` reports to. */
+ *  workers. `opener` = the identity `i` reports to. `brief`: its task is done, and it talks with the owner from this. */
 const AUTO_MODE = `# Your permission mode: auto
 
 You do not run in \`bypassPermissions\`. This replaces what the Authority block says about that and about nobody checking you: Claude Code's auto mode checks each action before it runs and can block it. The rest of the Authority block still holds.
@@ -163,7 +182,7 @@ You do not run in \`bypassPermissions\`. This replaces what the Authority block 
 - When a block holds up work that was approved, \`tell\` whoever gave you the task before your turn ends: the exact action, the reason you got, and what waits for it. Then \`status\` with \`state: "blocked"\` and the same in \`note\`. Try again only after they answer and ask for that action by name.
 - Never end a turn after a block without saying so.`;
 
-export function buildSystemPrompt(companyDir: string, i: IdentityRow, managerId: string, opener?: IdentityRow, domain?: TaskDomain | null, auto = false): string {
+export function buildSystemPrompt(companyDir: string, i: IdentityRow, managerId: string, opener?: IdentityRow, domain?: TaskDomain | null, auto = false, brief?: string): string {
   const parts: string[] = [];
   const names = loadNames(companyDir, managerId);
   const company = read(join(companyDir, 'company.md'));
@@ -177,7 +196,9 @@ export function buildSystemPrompt(companyDir: string, i: IdentityRow, managerId:
   }
   const boss = `You report to \`${i.reports_to ?? OWNER}\`.`;
   const dossier = read(join(companyDir, 'identities', `${i.id}.md`));
-  if (dossier) {
+  if (brief != null) {
+    parts.push(`${finishedWorker(i, brief)}\n\n${boss}`);
+  } else if (dossier) {
     parts.push(`# Your identity\n\nYou are ${i.name}${i.title ? `, ${i.title}` : ''} (identity: \`${i.id}\`) in ${names.owner.name}'s agent company. ${boss} ${STANDING} This is your dossier:\n\n${dossier}`);
   } else if (i.team_kind === 'task' || i.source === 'runtime') {
     parts.push(`${!i.project && opener?.team === HELPER_TEAM ? helperWorker(i, names) : taskWorker(i, companyDir)}\n\n${boss}`);

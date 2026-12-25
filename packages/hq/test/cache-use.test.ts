@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeEnv, until, type TestEnv } from './helpers.ts';
-import { cacheUse, recordTurn } from '../src/cache-use.ts';
+import { cacheUse, recordTurn, ttlOf } from '../src/cache-use.ts';
+import { ensureRuntimeIdentity } from '../src/org.ts';
 import type { EngineEvent } from '@company/shared';
 
 /** A turn: what it read from the cache, wrote to it, and the context its last call ended with. */
@@ -63,5 +64,29 @@ test('turn_cache: every turn is kept, a miss has its cause, and /api/cache sums 
     assert.equal(rows(env).length, 10);
     const empty = cacheUse(hq.store, clock.now() + 1);
     assert.deepEqual([empty.total.turns, empty.total.hit_pct, empty.misses.length], [0, null, 0]);
+  } finally { await env.cleanup(); }
+});
+
+test('how long the cache lives is what the turn reported: its last request, else the whole turn', () => {
+  const w = (five: number, hour: number) => ({ cache_creation: { ephemeral_5m_input_tokens: five, ephemeral_1h_input_tokens: hour } });
+  assert.equal(ttlOf(w(0, 10)), 60 * 60_000);
+  assert.equal(ttlOf(w(10, 0)), 5 * 60_000);
+  assert.equal(ttlOf({ ...w(10, 90), iterations: [w(10, 0), w(0, 90)] }), 60 * 60_000);
+  assert.equal(ttlOf({ ...w(0, 90), iterations: [w(0, 90), w(0, 0)] }), 60 * 60_000, 'the last request wrote nothing');
+  assert.equal(ttlOf({ cache_creation_input_tokens: 5 }), null);
+});
+
+test('a task worker woken into a fresh shift that names no task: its turns count for its task (#56)', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    ensureRuntimeIdentity(hq.store, { id: 'w1', name: 'w1', title: 'Developer', project: 'agent-company', reports_to: 'eli' });
+    const task = hq.scheduler.addTask({ title: 'x', state: 'running', identity: 'w1' });
+    await hq.shifts.request('w1', { reason: 'message' });
+    await until(() => hq.shifts.get('w1-1')!.state === 'live');
+    hq.store.db.prepare('UPDATE shifts SET task_id = NULL').run();
+    env.launcher.hosts.get('w1-1')!.event(turn(10_000, 20_000, 31_000));
+    await until(() => rows(env).length === 1);
+    assert.equal(hq.store.db.prepare('SELECT task_id FROM turn_cache').pluck().get(), task.id);
   } finally { await env.cleanup(); }
 });
