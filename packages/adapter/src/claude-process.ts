@@ -16,12 +16,15 @@ export interface ClaudeProcessHandlers {
   /** Answers PreToolUse in this process, over the control channel, instead of a command hook in --settings
    *  (SettingsInput.preToolUseInHost). null lets the call through; an error refuses it. */
   preToolUse?: (input: unknown) => Promise<object | null>;
+  /** How long the CLI has to confirm the guard (tests). */
+  guardReadyMs?: number;
 }
 
 const GUARD_CALLBACK = 'pre-tool-use';
 const GUARDED = new Set(PRE_TOOL_USE_MATCHER.split('|'));
 /** The CLI answers `initialize` once it is up; on a loaded server that takes a while. */
 const GUARD_READY_MS = 60_000;
+const TURN_EVENTS = new Set(['user_echo', 'text', 'text_delta', 'thinking_delta', 'tool_use', 'tool_result']);
 
 export function procStartOf(pid: number): string | null {
   try {
@@ -62,6 +65,11 @@ export class ClaudeProcess {
   private held: unknown[] | null = null;
   /** Guarded tool calls that have not ended, by id: did the guard answer them? */
   private readonly guardedCalls = new Map<string, boolean>();
+  /** Lines the CLI has not started on, and whether a turn is open: stop() waits for them (closeAfterTurn). */
+  private readonly waiting = new Set<string>();
+  private turnOpen = false;
+  private stopping = false;
+  private onIdle: (() => void) | null = null;
 
   constructor(spec: ShiftSpec, handlers: ClaudeProcessHandlers = {}, spawnFn: typeof spawn = spawn) {
     this.spec = spec;
@@ -130,7 +138,16 @@ export class ClaudeProcess {
       }
     }
     if (n.inboundControl) this.answerInbound(n.inboundControl.requestId, n.inboundControl.subtype, n.inboundControl.request);
-    if (n.lifecycle) this.h.onLifecycle?.(n.lifecycle);
+    if (n.lifecycle) {
+      if (n.lifecycle.state === 'started') this.turnOpen = true;
+      if (n.lifecycle.state !== 'queued') this.waiting.delete(n.lifecycle.commandUuid);
+      this.h.onLifecycle?.(n.lifecycle);
+    }
+    for (const ev of n.events) {
+      if (ev.kind === 'result') this.turnOpen = false;
+      else if (TURN_EVENTS.has(ev.kind)) this.turnOpen = true;
+    }
+    if (!this.busy) this.onIdle?.();
     for (const ev of n.events) {
       if (this.h.preToolUse) this.watchGuard(ev);
       this.h.onEvent?.(ev);
@@ -146,7 +163,7 @@ export class ClaudeProcess {
     this.control('initialize', {
       // onFailure is read from 2.1.317 on; before it an error answer lets the call through, so answerGuard never sends one.
       hooks: { PreToolUse: [{ matcher: PRE_TOOL_USE_MATCHER, hookCallbackIds: [GUARD_CALLBACK], timeout: 10, onFailure: 'block' }] },
-    }, GUARD_READY_MS).then(() => {
+    }, this.h.guardReadyMs ?? GUARD_READY_MS).then(() => {
       const lines = this.held ?? [];
       this.held = null;
       for (const l of lines) this.write(l);
@@ -213,8 +230,10 @@ export class ClaudeProcess {
   sendUser(text: string, priority: Priority = 'next', uuid: string = newUuid()): string {
     const line = { type: 'user', uuid, priority, parent_tool_use_id: null, message: { role: 'user', content: text } };
     if (this.guardFailed) throw new Error('claude stopped: the guard is missing');
+    if (this.stopping) throw new Error('claude is stopping');
     if (this.held && !this.exited && !this.stdinDead) this.held.push(line);
     else if (!this.write(line)) throw new Error('claude stdin closed');
+    this.waiting.add(uuid);
     return uuid;
   }
 
@@ -248,12 +267,27 @@ export class ClaudeProcess {
 
   waitExit(): Promise<void> { return this.exitPromise; }
 
+  private get busy(): boolean { return this.turnOpen || this.waiting.size > 0; }
+
+  /** The guard answers over stdin. Closed in the middle of a turn, the CLI refuses the turn's next call and tells the model
+   *  that the user stopped it. So stdin closes when the turn and the lines before it end, or at the end of the grace. */
+  private async closeAfterTurn(graceMs: number): Promise<void> {
+    if (!this.h.preToolUse || this.guardFailed || !this.busy) return;
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([this.exitPromise, new Promise<void>((r) => { this.onIdle = r; timer = setTimeout(r, graceMs); })]);
+    clearTimeout(timer);
+    this.onIdle = null;
+  }
+
   /** Close stdin, wait graceMs, then SIGTERM the process group, then SIGKILL. */
   async stop(graceMs = 5000): Promise<void> {
     if (this.exited) return;
+    this.stopping = true;
+    const until = Date.now() + graceMs;
+    await this.closeAfterTurn(graceMs);
     try { this.child.stdin?.end(); } catch { /* ignore */ }
     const race = (ms: number) => Promise.race([this.exitPromise, new Promise((r) => setTimeout(r, ms).unref())]);
-    await race(graceMs);
+    await race(Math.max(0, until - Date.now()));
     if (this.exited) return;
     this.killGroup('SIGTERM');
     await race(3000);

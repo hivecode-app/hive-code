@@ -22,10 +22,10 @@ const bash = (command: string, cwd?: string): Call => ({ name: 'Bash', input: { 
 const opened: ClaudeProcess[] = [];
 after(() => Promise.all(opened.map((p) => p.stop(100)))); // a failed test must not leave its child holding the run open
 
-function open(root: string, guard: ClaudeProcessHandlers['preToolUse'], env: Record<string, string> = {}) {
+function open(root: string, guard: ClaudeProcessHandlers['preToolUse'], env: Record<string, string> = {}, guardReadyMs?: number) {
   const events: EngineEvent[] = [];
   const p = new ClaudeProcess({ identity: 't', shift: 'g-1', sessionId: 'S1', resume: false, cwd: root, settingsFile: '', stateRoot: root, claudeBin: FAKE, env },
-    { onEvent: (e) => events.push(e), preToolUse: guard });
+    { onEvent: (e) => events.push(e), preToolUse: guard, guardReadyMs });
   opened.push(p);
   const call = async (c: Call) => {
     const from = events.length;
@@ -75,7 +75,7 @@ test('the control channel and the command hook give the same answer', async () =
     [bash('gh api graphql -f query="mutation { mergePullRequest }"'), /cannot be tied to a PR/],
     [bash('[[ -n "$x" ]] && gh pr view 5'), null],
     [{ name: 'Bash', input: {} }, /no command text/],
-    [bash(`echo ${'$('.repeat(20_000)}`), /an internal error/],
+    [bash(`echo ${'$('.repeat(20_000)}`), /too complex/],
   ];
   for (const [c, want] of cases) {
     const label = JSON.stringify(c).slice(0, 120);
@@ -171,4 +171,50 @@ test('shift-host --guard host: no PreToolUse command hook in the settings, and a
   s.destroy(); child.kill('SIGTERM');
   assert.match(got, /Permission authority refused this/);
   await new Promise((r) => child.on('exit', r));
+});
+
+test('a CLI that never answers the registration ends the shift as guard_missing', async () => {
+  const s = open(tmp(), async () => null, { FAKE_CLAUDE_HOOKS: 'silent' }, 100);
+  s.p.sendUser('hello');
+  await s.p.waitExit();
+  assert.equal(s.p.failureReason, 'guard_missing');
+  assert.ok(!s.events.some((e) => e.kind === 'user_echo'), 'the line never reached it');
+});
+
+test('a stop in the middle of a turn still answers the calls of that turn and of the line behind it', async () => {
+  let asked = 0; let first: () => void = () => {};
+  const began = new Promise<void>((r) => { first = r; });
+  const s = open(tmp(), async () => { asked++; first(); await new Promise((r) => setTimeout(r, 100)); return null; });
+  s.p.sendUser(`TOOL ${JSON.stringify({ ...bash('echo a'), ms: 1 })}`);
+  s.p.sendUser(`TOOL ${JSON.stringify({ ...bash('echo b'), ms: 1 })}`);
+  await began;
+  const t = Date.now();
+  const stopped = s.p.stop(20_000);
+  assert.throws(() => s.p.sendUser('late'), /stopping/);
+  await stopped;
+  assert.ok(Date.now() - t < 10_000, 'does not wait out the grace');
+  assert.equal(asked, 2);
+  assert.deepEqual(s.events.flatMap((e) => (e.kind === 'tool_result' ? [e.isError] : [])), [false, false]);
+  assert.equal(s.p.exitCode, 0);
+});
+
+test('a turn longer than the grace is still stopped', async () => {
+  const s = open(tmp(), async () => null);
+  s.p.sendUser('THINK 60000');
+  while (!s.events.some((e) => e.kind === 'user_echo')) await new Promise((r) => setTimeout(r, 5));
+  await s.p.stop(100);
+  assert.equal(s.p.exited, true);
+});
+
+for (const strict of [true, false]) test(`a hostile command is refused in moments, and a long ordinary one passes (strict: ${strict})`, async () => {
+  const root = tmp();
+  const ask = (command: string) => preToolUse({ tool_name: 'Bash', tool_input: { command }, cwd: root }, { env: {}, stateRoot: root, shift: 'g-1', strict });
+  for (const c of ['('.repeat(40_000), '('.repeat(20_000), '(( '.repeat(13_000), `gh ${'('.repeat(40_000)}`, 'cd a;'.repeat(8_000), `echo ${'$('.repeat(20_000)}`]) {
+    const t = performance.now();
+    assert.match((await ask(c))?.hookSpecificOutput.permissionDecisionReason ?? '', /too complex/, c.slice(0, 10));
+    assert.ok(performance.now() - t < 3000, `${c.slice(0, 10)} took ${Math.round(performance.now() - t)} ms`);
+  }
+  assert.equal(await ask(`cat > /tmp/x <<'E'\n${'a line $(x) ((y)) "z"\n'.repeat(15_000)}E\ngh pr view 5`), null);
+  assert.equal(await ask(`python3 -c "${'print((1, (2)))\n'.repeat(7_000)}"`), null);
+  assert.equal(await ask('(echo $((1 + (2 * 3)))); '.repeat(4_000)), null);
 });

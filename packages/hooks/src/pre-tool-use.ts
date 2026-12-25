@@ -2,7 +2,7 @@
 // shift-host answers Claude's hook_callback with it, inside its own process (docs/decisions/0002).
 import { ENV } from '@company/shared';
 import { checkAuthority } from './authority.ts';
-import { checkToolUse, companySetupPending, PATCH_TOOL, patchTargets } from './guard.ts';
+import { bounded, checkToolUse, companySetupPending, PATCH_TOOL, patchTargets, TooComplex } from './guard.ts';
 import { HEAVY_EVENT, heavyReminder } from './heavy.ts';
 import { checkMerge, detectMerges, type GhRun } from './merge.ts';
 import { appendSpool, logHookError } from './spool.ts';
@@ -35,6 +35,8 @@ export const denyOutput = (reason: string): PreToolUseOutput => ({
 export const UNCHECKED = (why: string): string =>
   `Blocked: the company's guard could not check this call (${why}), and on this engine nothing runs unchecked. Try again; if it repeats, report it, and do not work around it.`;
 
+const TOO_COMPLEX = "Blocked: this command is too complex for the company's guard to check (too many nested or repeated parentheses). Split it, or put it in a script file.";
+
 /** Merge gate (dir-0011: an approving review and CI that is not red, running or cancelled): only a Bash command that merges a PR pays for `gh`. A check that does not finish in time blocks. */
 async function mergeGate(payload: unknown, o: PreToolUseOptions): Promise<string | null> {
   const p = (payload ?? {}) as { tool_name?: unknown; tool_input?: { command?: unknown }; cwd?: unknown };
@@ -42,7 +44,7 @@ async function mergeGate(payload: unknown, o: PreToolUseOptions): Promise<string
   if (p.tool_name !== 'Bash' || typeof command !== 'string' || !/\bgh\b/.test(command)) return null;
   const cwd = typeof p.cwd === 'string' && p.cwd ? p.cwd : process.cwd();
   try {
-    if (!detectMerges(command, cwd).length) return null;
+    if (!bounded(() => detectMerges(command, cwd)).length) return null;
     o.onMerge?.();
     let timer: NodeJS.Timeout | undefined;
     const late = new Promise<string>((res) => {
@@ -66,17 +68,21 @@ function unreadable(payload: unknown): string | null {
 }
 
 async function denyReason(payload: unknown, o: PreToolUseOptions): Promise<string | null> {
-  const failed = (where: string, e: unknown): string | null => { logHookError(o.stateRoot, where, e); return o.strict ? UNCHECKED('an internal error') : null; };
+  const failed = (where: string, e: unknown): string | null => {
+    logHookError(o.stateRoot, where, e);
+    if (e instanceof TooComplex) return TOO_COMPLEX;
+    return o.strict ? UNCHECKED('an internal error') : null;
+  };
   const input = (payload ?? {}) as object;
   const why = o.strict ? unreadable(payload) : null;
   if (why) return UNCHECKED(why);
   let reason: string | null = null;
   // #480: the five classes of the Authority section, before anything else.
-  try { reason = checkAuthority(input); } catch (e) { reason = failed('authority', e); }
+  try { reason = bounded(() => checkAuthority(input)); } catch (e) { reason = failed('authority', e); }
   // #115: no writes into the main agent-company checkout.
   if (!reason) try {
-    reason = checkToolUse(input, { repo: o.env[ENV.repo], company: o.env[ENV.home], identity: o.env[ENV.identity],
-      setupPending: companySetupPending(o.env[ENV.home]) });
+    reason = bounded(() => checkToolUse(input, { repo: o.env[ENV.repo], company: o.env[ENV.home], identity: o.env[ENV.identity],
+      setupPending: companySetupPending(o.env[ENV.home]) }));
   } catch (e) { reason = failed('guard', e); }
   return reason ?? mergeGate(payload, o);
 }
@@ -94,7 +100,7 @@ export async function preToolUse(payload: unknown, o: PreToolUseOptions): Promis
   try {
     const bp = (payload ?? {}) as { tool_name?: unknown; tool_input?: { command?: unknown } };
     const command = bp.tool_input?.command;
-    const reminder = bp.tool_name === 'Bash' && typeof command === 'string' ? heavyReminder(command) : null;
+    const reminder = bp.tool_name === 'Bash' && typeof command === 'string' ? bounded(() => heavyReminder(command)) : null;
     if (reminder) {
       appendSpool(o.stateRoot, o.shift, { ts: new Date().toISOString(), event: HEAVY_EVENT, pid: process.pid, payload: { class: reminder.hit.class, what: reminder.hit.what, command } });
       return { hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: reminder.text } };

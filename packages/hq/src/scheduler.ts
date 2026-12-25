@@ -4,7 +4,7 @@ import { setupMayRun } from './onboarding.ts';
 //  - counts a lead idle with no task outside the work slots, and rests it when a task waits for a slot (#128);
 //  - escalates unanswered blocking asks to the manager (A.4: 10 min by day, immediately at night);
 //  - lets night.ts (B.16) scope the queue, add the night note and measure empty slots after every fill.
-import { ENGINE_ROOT as ENGINE, g, pre } from '@company/shared';
+import { ENGINE_ROOT as ENGINE, g, OWNER, pre } from '@company/shared';
 import type { HqConfig } from './config.ts';
 import type { Store } from './store.ts';
 import { waitingLine, type Mailbox } from './mailbox.ts';
@@ -959,16 +959,25 @@ export class Scheduler {
     const t = (row.task_id != null ? this.task(row.task_id)
       : this.store.db.prepare(`SELECT t.* FROM tasks t JOIN identities i ON i.id = t.identity
           WHERE t.identity = ? AND i.team_kind = 'task' ORDER BY t.updated_at DESC LIMIT 1`).get(row.identity)) as TaskRow | undefined;
-    if (!t || t.state === 'done') return;
+    const engine = codex ? 'Codex' : 'Claude';
+    const logs = `Check the end of the log of shift \`${row.id}\`, and \`hooks-errors.log\` in the state directory.`;
+    if (!t || t.state === 'done') {
+      const project = getIdentity(this.store, row.identity)?.project;
+      const lead = project ? projectLead(this.store, project) : undefined;
+      this.mailbox.tell({ msg_id: `shift-${row.id}-guard-missing-${row.started_at}`, from: 'hq', kind: 'system', priority: 'next',
+        to: row.identity === this.cfg.managerId ? OWNER : lead && lead !== row.identity ? lead : this.cfg.managerId,
+        body: `The shift of ${this.mailbox.label(row.identity)} was stopped: the company's guard did not run in its ${engine} session, so nothing held it to the rules. ${logs}` });
+      return;
+    }
     const old = JSON.parse(t.labels || '[]') as string[];
     this.store.db.prepare('UPDATE tasks SET labels = ?, updated_at = ? WHERE id = ?').run(JSON.stringify([...new Set([...old, 'needs-decision'])]), this.store.now(), t.id);
     this.onTaskFrozen?.(t.id, 'hq');
     const openedBy = old.find((l) => l.startsWith('opened-by:'))?.slice('opened-by:'.length);
     this.mailbox.tell({ msg_id: `task-${t.id}-guard-missing-${row.started_at}`, from: 'hq', kind: 'system', priority: 'next',
       to: openedBy ?? (t.project ? projectLead(this.store, t.project) : undefined) ?? this.cfg.managerId,
-      body: `Task ${t.ref ?? `#${t.id}`} (${t.title}) was stopped: the company's guard did not run in its ${codex ? 'Codex' : 'Claude'} session, so nothing held it to the rules. `
+      body: `Task ${t.ref ?? `#${t.id}`} (${t.title}) was stopped: the company's guard did not run in its ${engine} session, so nothing held it to the rules. `
         + `It was marked needs-decision and left the queue${codex ? ', and did not move to Claude' : ''}. Its work stayed in the branch and the worktree. `
-        + `Check the end of the log of shift \`${row.id}\`, and \`hooks-errors.log\` in the state directory.` });
+        + logs });
   }
 
   private onTaskShiftEnded(taskId: number, reason: string, machine: string = LOCAL, row?: { id: string; started_at: number }): void {
