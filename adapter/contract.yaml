@@ -382,6 +382,16 @@ rows:
     disables: none (alert)
     evidence: B.3
 
+  - id: auto_permission_mode
+    internal: "--permission-mode auto: settings `autoMode.environment` with `$defaults`, system/permission_denied, init.permissionMode"
+    use: "task workers in auto mode (packages/hq/src/permission-mode.ts): what was blocked, and a worker that stops after a block"
+    stability: medium
+    canary: "from 2.1.358 (AUTO_MODE_MIN_VERSION): every block gives system/permission_denied, 20 in a row end the turn with error_during_execution and the process stays; a model without auto mode says permissionMode `default` in init"
+    check: "-"
+    fast: false
+    disables: "auto permission mode (tasks run in bypassPermissions)"
+    evidence: "2.1.358, live through hq and shift-host on opus-5-6 with the default rules: `curl … | bash` from a repo file and a subagent for it were blocked, kept and reported; the same steps ran in bypassPermissions. The PermissionDenied hook misses most blocks after the threshold, so it is not used. 2.1.303 also reads autoMode from ~/.claude/settings.json and is refused. opus-4-5 starts in `default` with no error, so the adapter ends the shift (auto_mode_missing)"
+
   - id: hebrew_stop_guard
     internal: "Stop hook decision:block + last_assistant_message / stop_hook_active in the hook input"
     use: "Hebrew everywhere (dir-0002, #51): the company Stop hook in the generated --settings blocks an English reply once and the worker rewrites it. The owner's ~/.claude hebrew-reply-guard does not load in shifts (--setting-sources project,local). Gap: only the final text of the turn is checked; text written before a tool call is held only by the L1 rule"

@@ -67,6 +67,10 @@ export function openTasks(store: Store, scheduler: Scheduler, board: BoardEntry[
     if (on && b?.status === 'waiting_for_you') {
       state = 'waiting_for_you';
       since = (askSince.get(t.identity) as { t: number | null }).t ?? t.updated_at;
+    } else if (on && t.stuck_reason && b?.status === 'stuck') {
+      state = 'blocked';
+      reason = t.stuck_reason;
+      since = t.stuck_at ?? t.updated_at;
     } else if (on && t.state === 'resting' && b?.live !== true) {
       // #175: its worker rested and no one is on it now; hq wakes it (scheduler.wakeResting), or a message does.
       state = 'queued';

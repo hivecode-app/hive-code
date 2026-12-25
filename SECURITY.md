@@ -14,7 +14,7 @@ Hive Code is in early access. Security fixes go into the latest release only. Ru
 
 Read this before you report, because some of it is by design:
 
-- **Workers have full access to the server and to the accounts signed in on it.** They run Claude Code with `bypassPermissions`, and the installer asks you to accept this explicitly. A worker running a command you did not expect is not, on its own, a vulnerability.
+- **Workers have full access to the server and to the accounts signed in on it.** They run Claude Code with `bypassPermissions` (task workers can be switched to its auto mode, which can block an action but is not a sandbox), and the installer asks you to accept this explicitly. A worker running a command you did not expect is not, on its own, a vulnerability.
 - **`hq` listens on `127.0.0.1` only.** It is reachable from outside only through the address you configured (Tailscale Funnel, Cloudflare Tunnel or your own domain), over HTTPS.
 - **Devices sign in with a short-lived pairing code or a passkey,** and each device gets its own token that you can revoke.
 - **Only a paired device answers as you.** The server's own `api-token` can be read by the workers, so `hq` refuses it for approvals, answers and messages in your name. This is a guard, not a wall: workers run as the same user as `hq`, and one that sets out to can still pair a device of its own. Review the device list in the app.

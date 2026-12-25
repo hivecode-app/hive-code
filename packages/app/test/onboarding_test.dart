@@ -111,6 +111,27 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+  testWidgets('work settings: the auto permission mode switch, on a server that has it', (tester) async {
+    final api = SetupApi(); addTearDown(api.client.close);
+    api.settings['autoMode'] = false;
+    await productApp(tester, language: 'he', scale: 2, home: WorkSettingsScreen(client: api.client));
+    await tester.ensureVisible(find.byKey(const Key('auto-mode')));
+    await tester.tap(find.byKey(const Key('auto-mode')));
+    await tester.pumpAndSettle();
+    final save = find.text('שמירת הגדרות העבודה');
+    await tester.scrollUntilVisible(save, 200);
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(api.savedSettings, {'parallel': 2, 'autoAccounts': false, 'autoMode': true});
+    expect(tester.takeException(), isNull);
+  });
+  testWidgets('work settings: the auto mode switch is locked, with the reason, on an old Claude Code', (tester) async {
+    final api = SetupApi(); addTearDown(api.client.close);
+    api.settings.addAll({'autoMode': false, 'autoModeNeeds': '2.1.358'});
+    await productApp(tester, language: 'he', home: WorkSettingsScreen(client: api.client));
+    expect(tester.widget<SwitchListTile>(find.byKey(const Key('auto-mode'))).onChanged, isNull);
+    expect(find.textContaining('2.1.358'), findsOneWidget);
+  });
   testWidgets('work settings failure restores the confirmed value and reports failure', (tester) async {
     final api = SetupApi()..failSave = true; addTearDown(api.client.close);
     await productApp(tester, home: WorkSettingsScreen(client: api.client));

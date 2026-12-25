@@ -22,6 +22,8 @@ export const DEFAULT_ETA_TIME_ZONE = 'Asia/Jerusalem';
 export interface HqConfig {
   /** Temporary, owner-message-only Codex continuity. Off unless explicitly enabled. */
   codexLean?: boolean;
+  /** Tests: the Claude Code version that shifts run (permission-mode.ts); absent = read from the install. */
+  claudeVersion?: string | null;
   codexModel?: string;
   /** The codex CLI (codex-quota.ts reads the weekly quota through it). Default: `codex` on PATH. */
   codexBin?: string;

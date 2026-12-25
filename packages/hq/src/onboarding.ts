@@ -9,6 +9,7 @@ import type { Store } from './store.ts';
 import type { HqConfig } from './config.ts';
 import type { Caller } from './auth.ts';
 import { AuthError } from './auth.ts';
+import { autoModeRefusal } from './permission-mode.ts';
 import { sufficientUntil } from './usage.ts';
 
 export const CONSENT_VERSION = '2026-11-04';
@@ -52,23 +53,25 @@ export async function repositories(page: number, run: SetupCommand = setupComman
   return { repos, more: rows.length === 50, page };
 }
 
-export interface WorkSettings { parallel: number; autoAccounts: boolean }
+export interface WorkSettings { parallel: number; autoAccounts: boolean; /** New Claude task workers start in auto permission mode (permission-mode.ts). */ autoMode: boolean }
 export function workSettings(store: Store, cfg: HqConfig): WorkSettings {
   const saved = store.getMeta('work.settings');
   if (saved) {
-    const { parallel, autoAccounts } = JSON.parse(saved) as WorkSettings;
-    return { parallel, autoAccounts };
+    const { parallel, autoAccounts, autoMode } = JSON.parse(saved) as WorkSettings;
+    return { parallel, autoAccounts, autoMode: autoMode === true };
   }
   const fresh = setupPending(cfg.companyDir);
-  return { parallel: cfg.capacity.maxSlots, autoAccounts: !fresh };
+  return { parallel: cfg.capacity.maxSlots, autoAccounts: !fresh, autoMode: false };
 }
 export function saveWorkSettings(store: Store, cfg: HqConfig, body: Record<string, unknown>): WorkSettings {
   const v = { ...workSettings(store, cfg), ...body };
   if (!Number.isInteger(v.parallel) || v.parallel < 1 || v.parallel > 32 ||
-      typeof v.autoAccounts !== 'boolean') {
+      typeof v.autoAccounts !== 'boolean' || typeof v.autoMode !== 'boolean') {
     throw new AuthError(400, 'invalid work settings');
   }
-  const value: WorkSettings = { parallel: v.parallel, autoAccounts: v.autoAccounts };
+  const old = v.autoMode && !workSettings(store, cfg).autoMode ? autoModeRefusal(cfg) : null;
+  if (old) throw new AuthError(409, `auto permission mode needs Claude Code ${old.min} or later; this server runs ${old.version}`);
+  const value: WorkSettings = { parallel: v.parallel, autoAccounts: v.autoAccounts, autoMode: v.autoMode };
   store.setMeta('work.settings', JSON.stringify(value));
   applyWorkSettings(store, cfg);
   store.emit('settings.changed', null, value);
@@ -87,8 +90,9 @@ export function autoAccounts(store: Store): boolean {
 }
 // APK 2328 reads these fields after both loading and saving. Remove this response-only
 // compatibility shim after the new APK is deployed; these values never schedule work.
-function workSettingsResponse(settings: WorkSettings) {
-  return { settings: { ...settings, nightEnabled: false, nightStart: '23:00', nightEnd: '07:00' } };
+function workSettingsResponse(settings: WorkSettings, cfg: HqConfig) {
+  const old = autoModeRefusal(cfg);
+  return { settings: { ...settings, ...(old ? { autoModeNeeds: old.min } : {}), nightEnabled: false, nightStart: '23:00', nightEnd: '07:00' } };
 }
 
 type Context = { body: () => Promise<Record<string, unknown>>; caller: Caller; url: URL };
@@ -145,8 +149,8 @@ export function onboardingRoutes(hq: Hq, route: Route): void {
     hq.mailbox.tell({ to: hq.cfg.managerId, body: 'Begin company setup using skills/setup/SKILL.md and setup_repositories in org.yaml. Consent is recorded. Continue setup in this conversation, then demonstrate one task with a PR, independent review and owner approval. Never deploy.', msg_id: 'first-company-setup' });
     return { started: true, manager: hq.cfg.managerId };
   });
-  route('GET', '/api/settings/work', () => workSettingsResponse(workSettings(hq.store, hq.cfg)));
-  route('POST', '/api/settings/work', async ({ body }) => workSettingsResponse(saveWorkSettings(hq.store, hq.cfg, await body())));
+  route('GET', '/api/settings/work', () => workSettingsResponse(workSettings(hq.store, hq.cfg), hq.cfg));
+  route('POST', '/api/settings/work', async ({ body }) => workSettingsResponse(saveWorkSettings(hq.store, hq.cfg, await body()), hq.cfg));
   route('GET', '/api/usage/forecast', () => {
     const accounts = hq.accounts.capacity();
     const u = hq.usageFeed.usage(accounts.map(a => a.name), id => hq.mailbox.label(id));

@@ -1,4 +1,4 @@
-import { setupMayRun } from './onboarding.ts';
+import { setupMayRun, workSettings } from './onboarding.ts';
 // Shift lifecycle in hq (B.2, B.5): request (new or resume), connect to the shift-host socket,
 // fold its logged frames into facts on the shift row, reconnect after hq restarts.
 import { EventEmitter } from 'node:events';
@@ -21,6 +21,7 @@ import { noWorkers, readCharter, Workspaces } from './workspace.ts';
 import { recordTurn } from './cache-use.ts';
 import { contextTokens, restRotationDue } from './rotation.ts';
 import { codexOf } from './codex-quota.ts';
+import { autoEnvironment, launchMode, recordDenial } from './permission-mode.ts';
 
 export type ShiftKind = 'work' | 'resident' | 'foreign';
 
@@ -47,6 +48,8 @@ export interface ShiftRow {
   context_tokens: number | null;
   /** This run rested after writing the handoff hq asked for (rotation.ts): a late wake starts clean from it. */
   rest_handoff_at: number | null;
+  /** Auto mode: the last blocked action, until the worker reports it or its turn ends (permission-mode.ts). */
+  denied: string | null;
 }
 
 export interface LaunchSpec {
@@ -61,6 +64,8 @@ export interface LaunchSpec {
   effort?: string | null;
   /** Claude: who answers PreToolUse (config `engine.hostGuard`); absent = the command hook. */
   guard?: 'host';
+  /** A task worker in Claude Code's auto mode: what its classifier is told about where it runs. Absent = bypassPermissions. */
+  autoEnvironment?: string[];
   shiftId: string; identity: string; shiftNo: number; sessionId: string; resume: boolean;
   kind: ShiftKind; cwd: string; socketPath: string; taskId: number | null;
   /** systemd unit: company-shift@<shift>.service (the template instance). */
@@ -129,7 +134,7 @@ export const CODEX_LIMIT = /usage limit|rate limit reached|\b429\b.*too many req
 export const shiftUnit = (shiftId: string) => `company-shift@${shiftId}.service`;
 
 /** The flags hq passes to the shift-host (shift-host cli.ts --args-file). shift-no comes from the store. */
-export function hostArgs(spec: LaunchSpec, stateDir: string): Record<string, string | boolean> {
+export function hostArgs(spec: LaunchSpec, stateDir: string): Record<string, string | boolean | string[]> {
   return {
     identity: spec.identity, shift: spec.shiftId, 'shift-no': String(spec.shiftNo), 'session-id': spec.sessionId,
     cwd: spec.cwd, 'state-dir': stateDir, resume: spec.resume,
@@ -140,6 +145,7 @@ export function hostArgs(spec: LaunchSpec, stateDir: string): Record<string, str
     ...(spec.model && spec.provider !== 'codex' ? { model: spec.model } : {}),
     ...(spec.effort && spec.provider !== 'codex' ? { effort: spec.effort } : {}),
     ...(spec.guard && spec.provider !== 'codex' ? { guard: spec.guard } : {}),
+    ...(spec.autoEnvironment ? { 'permission-mode': 'auto', 'auto-environment': spec.autoEnvironment } : {}),
     ...(spec.systemPromptFile ? { 'append-system-prompt-file': spec.systemPromptFile } : {}),
     ...(spec.configDir ? { 'config-dir': spec.configDir } : {}),
   };
@@ -204,6 +210,7 @@ export interface ShiftEvents {
   unread: [ShiftRow]; // its process is gone and nothing more comes from it: what is still `delivered` there was never read
   launchFailed: [string, string, Error]; // identity, shiftId, error
   codexLimit: [ShiftRow, string]; // a Codex task worker's turn hit the usage limit: the error text
+  deniedStop: [ShiftRow, string, number, string | null]; // auto mode: the turn ended after a block nobody heard of, or the process did (its end reason); the last seq
 }
 
 export class ShiftManager extends EventEmitter<ShiftEvents> {
@@ -365,7 +372,9 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       const domain = await this.taskDomain(taskId, identity);
       this.writePrime(shiftId, identity, !!domain);
       if (this.cfg.codexLean) this.writeContinuity(shiftId, identity, taskMachine);
-      const systemPromptFile = this.writeSystem(shiftId, identity, domain);
+      const auto = !onCodex && launchMode(this.store, identity, taskId, workSettings(this.store, this.cfg).autoMode) === 'auto';
+      const project = getIdentity(this.store, identity)?.project;
+      const systemPromptFile = this.writeSystem(shiftId, identity, domain, auto);
       // A node runs on its own login (nodes.ts): not one of the accounts here, and never moved between them.
       const acct = onCodex ? { name: 'codex', configDir: null }
         : machine === LOCAL ? this.chooseAccount?.(identity, opts.account) ?? null : { name: nodeAccount(machine), configDir: null };
@@ -377,6 +386,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
           : codexTask ? { provider: 'codex' as const, codexMode: 'task' as const, codexModel: codexTask.model ?? this.cfg.codexModel,
             ...(this.cfg.engine.model ? { reviewModel: this.cfg.engine.model } : {}) }
           : this.engineFor(identity)),
+        ...(auto ? { autoEnvironment: autoEnvironment(project ? readCharter(this.cfg.companyDir, project) : null, cwd, machine) } : {}),
       });
     } catch (e) {
       this.markEnded(shiftId, 'dead', stage);
@@ -593,6 +603,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     if (f.seq <= row.host_seq) return; // already folded (replay overlap)
     const now = this.store.now();
     const fields: Partial<ShiftRow> = { host_seq: f.seq };
+    let deniedStop: string | null = null;
     // Progress = the engine doing something. Our own deliveries and their echoes are not progress (B.5 stuck).
     if ((f.t === 'event' && f.ev.kind !== 'user_echo') || f.t === 'lifecycle') {
       Object.assign(fields, { last_event_at: now, stuck_since: null, nudged_at: null, interrupted_at: null });
@@ -621,12 +632,14 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       } else if (ev.kind === 'result') {
         for (const key of this.prCreates.keys()) if (key.startsWith(`${id}:`)) this.prCreates.delete(key);
       }
+      if (row.denied && ev.kind === 'tool_result' && !ev.isError && this.reportedBlock(row, ev.toolUseId)) fields.denied = null;
       // A tool call in flight is not "stuck" (B.5): long builds and subagents legitimately stay quiet.
       if (ev.kind === 'tool_use') { fields.in_turn = 1; fields.long_tool = 1; }
       else if (ev.kind === 'tool_result') fields.long_tool = 0;
       else if (ev.kind === 'text' || ev.kind === 'text_delta' || ev.kind === 'thinking_delta' || ev.kind === 'user_echo') fields.in_turn = 1;
       else if (ev.kind === 'result') {
         fields.in_turn = 0; fields.long_tool = 0;
+        if (row.denied) { fields.denied = null; deniedStop = row.denied; }
         const ctx = contextTokens(ev.usage);
         // A compaction's own result reports the summary call, which read the whole conversation: the boundary said what is left.
         const compacted = this.compacted.delete(id);
@@ -655,6 +668,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       else if (ev.kind === 'other' && ev.type === 'system' && (row.run_start_seq == null || f.seq >= row.run_start_seq)) {
         const bg = bgTasks(JSON.parse(row.bg_tasks || '[]') as string[], ev.subtype, ev.raw as Record<string, unknown>);
         if (bg) fields.bg_tasks = JSON.stringify(bg);
+        if (ev.subtype === 'permission_denied') fields.denied = recordDenial(this.store, row, f.ts, ev.raw as Record<string, unknown>);
       }
       // Deltas are live-only (never persisted by hq); everything else is a fact in the event log.
       if (ev.kind === 'text_delta' || ev.kind === 'thinking_delta') this.emit('delta', row, ev);
@@ -669,6 +683,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       if (ours && f.state === 'idle') fields.in_turn = 0;
       // A new run (resume, restart) or an exit: the old process's background work died with it.
       if (fields.run_start_seq != null || (ours && f.state === 'exited')) fields.bg_tasks = '[]';
+      this.noteTurnStart(row, fields);
       this.patch(id, fields);
       // Only from a host older than `resend` (shift-protocol.ts): sent again at the next start.
       if (f.heldByCli?.length) {
@@ -682,8 +697,29 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       this.emit('frame', this.get(id)!, f, live);
       return;
     }
+    this.noteTurnStart(row, fields);
     this.patch(id, fields);
     this.emit('frame', this.get(id)!, f, live);
+    if (deniedStop) this.emit('deniedStop', row, deniedStop, f.seq, null);
+  }
+
+  /** The worker goes on: the task is no longer shown as stopped. The host says `busy` before the turn's first event. */
+  private noteTurnStart(row: ShiftRow, fields: Partial<ShiftRow>): void {
+    if (fields.in_turn === 1 && !row.in_turn) this.store.db.prepare('UPDATE tasks SET stuck_reason = NULL WHERE identity = ? AND stuck_reason IS NOT NULL').run(row.identity);
+  }
+
+  /** This call told someone who can act on the block (its opener, the manager or the owner) or ended the task, and nothing
+   *  was blocked after it was sent. Read from the event log, so an hq restart in between loses nothing. */
+  private reportedBlock(row: ShiftRow, toolUseId: string): boolean {
+    const use = this.store.db.prepare(`SELECT seq, json_extract(data, '$.ev.name') name, json_extract(data, '$.ev.input') input FROM events
+      WHERE identity = ? AND type = 'engine.tool_use' AND json_extract(data, '$.shift') = ? AND json_extract(data, '$.ev.toolUseId') = ? ORDER BY seq DESC LIMIT 1`)
+      .get(row.identity, row.id, toolUseId) as { seq: number; name: string; input: string | null } | undefined;
+    if (!use?.name.startsWith('mcp__company__')) return false;
+    if (this.store.db.prepare(`SELECT 1 FROM events WHERE identity = ? AND type = 'engine.other' AND seq > ? AND json_extract(data, '$.shift') = ?
+      AND json_extract(data, '$.ev.subtype') = 'permission_denied' LIMIT 1`).get(row.identity, use.seq, row.id)) return false;
+    const op = use.name.slice('mcp__company__'.length), a = JSON.parse(use.input ?? '{}') as { to?: unknown; state?: unknown };
+    if (op === 'tell') return ['owner', this.cfg.managerId, getIdentity(this.store, row.identity)?.reports_to].includes(a.to as string);
+    return op === 'ask' || op === 'request_go' || (op === 'status' && (a.state === 'done' || a.state === 'task_done'));
   }
 
   /** `startedAt` guards against ending a newer run of the same shift id (a resume) by a stale caller. */
@@ -691,12 +727,13 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     const row = this.get(id);
     if (!row || row.state === 'ended' || row.state === 'dead') return;
     if (startedAt != null && row.started_at !== startedAt) return;
-    this.patch(id, { state, ended_at: this.store.now(), end_reason: reason, in_turn: 0, bg_tasks: '[]' });
+    this.patch(id, { state, ended_at: this.store.now(), end_reason: reason, in_turn: 0, bg_tasks: '[]', denied: reason === 'account_switch' ? row.denied : null });
     this.conns.get(id)?.close();
     this.conns.delete(id);
     this.compacted.delete(id);
     this.store.emit('shift.state', row.identity, { shift: id, state, reason });
     this.emit('ended', this.get(id)!, reason);
+    if (row.denied && !['task_done', 'account_switch'].includes(reason)) this.emit('deniedStop', row, row.denied, row.host_seq, reason);
   }
 
   /** Stop a run and start the next one under a single lock (B.7 account switch: same session, other account). */
@@ -955,14 +992,14 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
   }
 
   /** L0 + L1 from the contract, rewritten on every (re)start so a merged contract change applies at the next run. */
-  writeSystem(shiftId: string, identity: string, domain: TaskDomain | null = null): string {
+  writeSystem(shiftId: string, identity: string, domain: TaskDomain | null = null, auto = false): string {
     const row = getIdentity(this.store, identity);
     if (!row) {
       // Never launch bare: an unknown identity still learns how to reply, and the board shows why.
       this.store.emit('shift.no_identity', identity, { shift: shiftId });
     }
     return writeSystemPrompt(shiftDir(this.paths, shiftId), buildSystemPrompt(this.cfg.companyDir, row ?? unknownIdentity(identity), this.cfg.managerId,
-      row?.reports_to ? getIdentity(this.store, row.reports_to) : undefined, domain));
+      row?.reports_to ? getIdentity(this.store, row.reports_to) : undefined, domain, auto));
   }
 
   /** Bounded, read-only handover. Original sessions and the full mailbox remain intact. */

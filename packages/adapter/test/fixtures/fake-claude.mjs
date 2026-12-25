@@ -5,6 +5,8 @@
 // `TOOL {"name":"Bash","input":{...},"ms":N}` runs one tool for N ms first. As measured on 2.1.289, a `now`
 // line queued meanwhile ends the turn right after the tool (before the next step), and an interrupt cuts it.
 // PreToolUse in the host (hook_callback, measured on 2.1.303): `initialize` registers it, and a TOOL then asks before it runs.
+// FAKE_CLAUDE_MODE=default starts in another permission mode than the asked one (a model without auto mode).
+// FAKE_CLAUDE_VERSION is the version it says it is.
 // FAKE_CLAUDE_HOOKS=refuse answers initialize with an error, `silent` never answers it, `skip` takes it and never asks.
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
@@ -34,7 +36,7 @@ function runNext() {
   if (!inited) {
     inited = true;
     out({ type: 'system', subtype: 'init', cwd: process.cwd(), model: 'fake-haiku', tools: ['Bash'],
-      permissionMode: 'bypassPermissions', claude_code_version: '0.0.0-fake', messaging_socket_path: '/tmp/cc-socks/0.sock' });
+      permissionMode: process.env.FAKE_CLAUDE_MODE ?? args[args.indexOf('--permission-mode') + 1], claude_code_version: process.env.FAKE_CLAUDE_VERSION ?? '0.0.0-fake', messaging_socket_path: '/tmp/cc-socks/0.sock' });
   }
   out({ type: 'command_lifecycle', command_uuid: m.uuid, state: 'started', uuid: randomUUID() });
   out({ type: 'user', message: m.message, parent_tool_use_id: null, uuid: m.uuid, isReplay: true });
@@ -112,6 +114,7 @@ rl.on('line', (line) => {
   let o;
   try { o = JSON.parse(line); } catch { return; }
   if (o.type === 'user') {
+    if (o.message.content === 'PERMISSION') { out({ type: 'control_request', request_id: 'perm-1', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'x' } } }); return; }
     out({ type: 'command_lifecycle', command_uuid: o.uuid, state: 'queued', uuid: randomUUID() });
     if (o.priority === 'now') queue.unshift(o); else queue.push(o);
     if (o.priority === 'now' && current?.writing) {
@@ -149,6 +152,7 @@ rl.on('line', (line) => {
     // As the real CLI before 2.1.317: an error answer lets the call through.
     asked.get(o.response?.request_id)?.(o.response.subtype === 'success' ? o.response.response : null);
     asked.delete(o.response?.request_id);
+    if (o.response?.request_id === 'perm-1') out({ type: 'system', subtype: 'answered', answer: o.response.response });
   }
 });
 rl.on('close', () => {

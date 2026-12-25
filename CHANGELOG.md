@@ -9,6 +9,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - Releases, with the signed Android app, are built on GitHub Actions ([releasing](docs/releasing.md)).
 - New companies start with the automations that watch the disk, memory, freezes, stalled projects and account quotas.
 - A merged change to the company's rules reaches new sessions by itself: `hq` fast-forwards `~/company` to `origin/main`, checks it and loads it. It never overwrites local changes, and tells the manager when something is in the way. The switch is `company-sync`, and `company sync` does it on request.
+- Auto permission mode for task workers, off by default: Claude Code checks each action of the worker and can block it. A switch in the app's work settings sets it for new Claude tasks, and `permission_mode` in `open_team` for one task. It needs Claude Code 2.1.358 or later, and is refused with the reason on an older one. A task keeps its mode. The task page shows the mode and the blocked actions, a worker that stops after a block marks the task stuck and its opener is told, and `GET /api/permission-modes` compares the two modes: tasks done and stuck, blocks, time and tokens.
 - `engine.hostGuard` in `hq.config.json`: a list of projects whose Claude workers have every tool call checked inside the worker's own host process, without starting a process per call. Off by default. If the check cannot run, the call is refused.
 
 ### Fixed

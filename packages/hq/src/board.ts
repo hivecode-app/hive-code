@@ -29,7 +29,7 @@ export interface BoardEntry {
 }
 
 export function deriveStatus(i: IdentityRow, s: ShiftRow | undefined, f: {
-  openAsks: number; taskState: string | null; now: number; hadEarlierShift: boolean; unresponsiveAfterMs?: number; tz?: string;
+  openAsks: number; taskState: string | null; now: number; hadEarlierShift: boolean; unresponsiveAfterMs?: number; tz?: string; stuck?: { reason: string; at: number } | null;
 }): { status: DerivedStatus; blocked_on: string | null; stuck_since?: number } {
   if (i.lifecycle === 'ephemeral' && f.taskState === 'done') return { status: 'done', blocked_on: null };
   if (f.openAsks > 0) return { status: 'waiting_for_you', blocked_on: null };
@@ -47,10 +47,12 @@ export function deriveStatus(i: IdentityRow, s: ShiftRow | undefined, f: {
     if (s.state === 'starting') return { status: f.hadEarlierShift ? 'restarting' : 'working', blocked_on: null };
     // Between turns but with background work of its own running (CI, a build): working, not "פנוי" (#175).
     if (s.in_turn || (s.bg_tasks ?? '[]') !== '[]') return { status: 'working', blocked_on: null };
+    if (f.stuck) return { status: 'stuck', blocked_on: f.stuck.reason, stuck_since: f.stuck.at };
     // Live and idle: awake, answers right away (APP-SPEC §6.2 "פנוי"). Never "נח" while a shift is up.
     return { status: 'free', blocked_on: null };
   }
   if (f.taskState === 'parked' || f.taskState === 'needs_decision') return { status: 'blocked', blocked_on: 'מחכה להחלטה' };
+  if (f.stuck) return { status: 'stuck', blocked_on: f.stuck.reason, stuck_since: f.stuck.at };
   return { status: 'resting', blocked_on: null };
 }
 
@@ -65,6 +67,7 @@ export function board(store: Store, unresponsiveAfterMs?: number, tz?: string,
   const taskQ = store.db.prepare(`SELECT id, ref, title, state FROM tasks WHERE identity = ? ORDER BY CASE state WHEN 'running' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1`);
   const currentQ = store.db.prepare(`SELECT id, ref, title, state FROM tasks WHERE identity = ? AND (state IN ('running','resting')
     OR (state IN ('open','interrupted') AND started_at IS NOT NULL)) ORDER BY CASE state WHEN 'running' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1`);
+  const stuckQ = store.db.prepare(`SELECT stuck_reason reason, stuck_at at FROM tasks WHERE identity = ? AND stuck_reason IS NOT NULL AND state != 'done' LIMIT 1`);
   const queuedQ = store.db.prepare(`SELECT COUNT(*) n FROM tasks WHERE identity = ? AND state = 'queued'`);
   return listIdentities(store).map((i) => {
     const [latest, older] = shiftQ.all(i.id) as ShiftRow[];
@@ -73,7 +76,8 @@ export function board(store: Store, unresponsiveAfterMs?: number, tz?: string,
     const hadEarlierShift = !!live && (older != null || endedQ.get(i.id) != null);
     const openAsks = (askQ.get(i.id) as { n: number }).n;
     const task = taskQ.get(i.id) as BoardEntry['task'] | undefined;
-    const d = deriveStatus(i, live, { openAsks, taskState: task?.state ?? null, now, hadEarlierShift, unresponsiveAfterMs, tz });
+    const d = deriveStatus(i, live, { openAsks, taskState: task?.state ?? null, now, hadEarlierShift, unresponsiveAfterMs, tz,
+      stuck: stuckQ.get(i.id) as { reason: string; at: number } | undefined });
     return {
       id: i.id, name: i.name, title: i.title, symbol: i.symbol, team: i.team, team_kind: i.team_kind, project: i.project,
       reports_to: i.reports_to, lifecycle: i.lifecycle,

@@ -65,6 +65,8 @@ class _WorkSettingsScreenState extends State<WorkSettingsScreen> {
           IconButton(tooltip: l.workIncreaseParallel, onPressed: saving || draft!['parallel'] == 32 ? null : () => setState(() { draft!['parallel']++; saved = false; }), icon: const Ic('add')),
         ]),
         SwitchListTile(key: const Key('auto-accounts'), contentPadding: EdgeInsets.zero, title: Text(l.workAutoAccounts), value: draft!['autoAccounts'] as bool, onChanged: saving ? null : (v) => setState(() { draft!['autoAccounts'] = v; saved = false; })),
+        if (draft!['autoMode'] is bool)
+          SwitchListTile(key: const Key('auto-mode'), contentPadding: EdgeInsets.zero, title: Text(l.workAutoMode), subtitle: Text(draft!['autoModeNeeds'] is String ? l.workAutoModeNeeds(draft!['autoModeNeeds'] as String) : l.workAutoModeAbout), value: draft!['autoMode'] as bool, onChanged: saving || (draft!['autoModeNeeds'] is String && draft!['autoMode'] == false) ? null : (v) => setState(() { draft!['autoMode'] = v; saved = false; })),
         Text(l.workContinueLimit), const SizedBox(height: 20),
         FilledButton(onPressed: saving ? null : save, child: saving ? const SizedBox(width: 24, height: 24, child: CircularProgressIndicator()) : Text(l.workSave)),
       ],
