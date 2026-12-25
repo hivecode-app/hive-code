@@ -17,6 +17,7 @@ import { buildSystemPrompt, writeSystemPrompt, type TaskDomain } from './system-
 import { createdPrFrom, createsPr, recordTaskPr } from './task-prs.ts';
 import { prMergedFrom, recordPrMerged } from './merged.ts';
 import { noWorkers, readCharter, Workspaces } from './workspace.ts';
+import { recordTurn } from './cache-use.ts';
 import { contextTokens, restRotationDue } from './rotation.ts';
 import { codexOf } from './codex-quota.ts';
 
@@ -619,6 +620,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
         // A compaction's own result reports the summary call, which read the whole conversation: the boundary said what is left.
         const compacted = this.compacted.delete(id);
         if (ctx != null && !compacted) fields.context_tokens = ctx;
+        recordTurn(this.store, row, f.seq, ev.usage, compacted ? null : ctx);
         // A Codex task worker whose turn hit the ChatGPT usage limit: hq tells the opener (hq.ts), never moves it to Claude.
         // Also replayed after a reconnect: the seq filter above already drops what was seen, and the message id is fixed.
         if (row.account === 'codex' && !this.cfg.codexLean && ev.isError && CODEX_LIMIT.test(ev.text ?? '')) this.emit('codexLimit', row, ev.text ?? '');
