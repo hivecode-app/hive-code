@@ -316,16 +316,16 @@ export class Hq {
           + `העבודה שלה נשארה בענף וב-worktree. אם להמשיך על Claude, סוגרים אותה (\`close_team\`) ופותחים משימה חדשה בלי \`engine\` שממשיכה מהענף.` });
     });
     // Auto mode: the worker stopped after a blocked action and told nobody. Fixed id: a replayed frame tells once.
-    this.shifts.on('deniedStop', (row, text, seq) => {
+    this.shifts.on('deniedStop', (row, text, seq, ended) => {
       const t = workerTask(this.store, row.identity, row.task_id);
       const msgId = t && `task-${t.id}-denied-${row.id}-${seq}`;
-      if (!t || !msgId || t.state === 'done' || this.mailbox.get(msgId)) return;
+      if (!t || !msgId || t.permission_mode !== 'auto' || t.state === 'done' || this.mailbox.get(msgId)) return;
       const what = text.split('\n')[0]!;
       markStuck(this.store, t.id, `נעצר אחרי פעולה שנחסמה: ${what.slice(0, 200)}`);
       this.store.emit('task.stuck', row.identity, { id: t.id, shift: row.id, reason: text });
       this.mailbox.tell({ msg_id: msgId, from: 'hq', kind: 'system', priority: 'next',
         to: openedBy(t) ?? (t.project ? projectLead(this.store, t.project) : undefined) ?? this.cfg.managerId,
-        body: `Task ${t.ref ?? `#${t.id}`} (${t.title}) is stuck: ${row.identity} runs in auto permission mode, an action was blocked, and its turn ended without a report. The last block:\n${text}\n`
+        body: `Task ${t.ref ?? `#${t.id}`} (${t.title}) is stuck: ${row.identity} runs in auto permission mode, an action was blocked, and its ${ended ? `process ended (${ended})` : 'turn ended'} without a report.${ended ? ' hq may start it again by itself.' : ''} The last block:\n${text}\n`
           + `If the action is approved, tell ${row.identity} so and name the exact action. If not, tell it how to go on, or close the task.` });
     });
     this.shifts.on('launchFailed', (identity, shiftId, err) => {

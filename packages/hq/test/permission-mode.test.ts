@@ -36,9 +36,10 @@ async function running(auto: boolean, extra: Record<string, unknown> = {}) {
     host.event({ kind: 'tool_result', toolUseId, isError: false, preview: '{"queued":true}' } as never);
   };
   const end = () => host.event({ kind: 'result', subtype: 'success', isError: false, text: 'done' } as never);
+  const busy = () => host.push({ t: 'lifecycle', ts: new Date().toISOString(), state: 'busy' } as never);
   const settled = () => until(() => e.hq.shifts.get(shift.id)!.host_seq >= host.disk.log.at(-1)!.seq);
   const told = () => e.hq.store.db.prepare(`SELECT to_identity, body FROM messages WHERE id LIKE ?`).all(`task-${t.id}-denied-%`) as { to_identity: string; body: string }[];
-  return { ...e, t, id, mine, shift, host, blocked, tell, end, settled, told, task: () => e.hq.scheduler.task(t.id)! };
+  return { ...e, t, id, mine, shift, host, blocked, tell, busy, end, settled, told, task: () => e.hq.scheduler.task(t.id)! };
 }
 
 test('the switch: off, a task worker runs in bypassPermissions; on, new ones run in auto and started ones do not change', async () => {
@@ -113,6 +114,7 @@ test('a turn that ends after a block nobody heard of: the task is stuck with the
     const row = e.hq.board().find((b) => b.id === e.id)!;
     assert.equal(row.status, 'stuck');
     assert.match(row.blocked_on!, /gh pr merge/);
+    e.busy();
     e.host.event({ kind: 'user_echo', text: 'go on' } as never);
     await until(() => e.task().stuck_reason == null);
     e.end();
@@ -143,6 +145,37 @@ test('20 blocks in a row, and the CLI ends the turn with an error: all are kept 
     assert.equal(taskDenials(e.hq.store, e.t.id).count, 20);
     assert.ok(e.task().stuck_reason);
   } finally { await e.cleanup(); }
+});
+
+test('a block while a report is on its way is not covered by it', async () => {
+  const e = await running(true);
+  try {
+    e.blocked('toolu_1');
+    e.host.event({ kind: 'tool_use', name: 'mcp__company__tell', input: { to: 'yoav', body: 'x' }, toolUseId: 'toolu_2' } as never);
+    e.blocked('toolu_3', 'gh release create v9');
+    e.host.event({ kind: 'tool_result', toolUseId: 'toolu_2', isError: false, preview: '{"queued":true}' } as never);
+    e.end();
+    await until(() => e.told().length === 1);
+    assert.match(e.told()[0]!.body, /gh release create v9/);
+  } finally { await e.cleanup(); }
+});
+
+test('background work does not hold the report, and an account switch keeps the block', async () => {
+  const e = await running(true);
+  try {
+    e.blocked('toolu_1');
+    await e.settled();
+    e.hq.shifts.markEnded(e.shift.id, 'ended', 'account_switch');
+    assert.equal(e.told().length, 0);
+    assert.match(e.hq.shifts.get(e.shift.id)!.denied!, /gh pr merge/);
+  } finally { await e.cleanup(); }
+  const b = await running(true);
+  try {
+    b.host.event({ kind: 'other', type: 'system', subtype: 'task_started', raw: { task_id: 'bg1' } } as never);
+    b.blocked('toolu_1');
+    b.end();
+    await until(() => b.told().length === 1);
+  } finally { await b.cleanup(); }
 });
 
 test('the process ends after a block: reported', async () => {

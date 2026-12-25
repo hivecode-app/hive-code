@@ -210,7 +210,7 @@ export interface ShiftEvents {
   unread: [ShiftRow]; // its process is gone and nothing more comes from it: what is still `delivered` there was never read
   launchFailed: [string, string, Error]; // identity, shiftId, error
   codexLimit: [ShiftRow, string]; // a Codex task worker's turn hit the usage limit: the error text
-  deniedStop: [ShiftRow, string, number]; // auto mode: the turn or the process ended after a block nobody heard of; the last seq
+  deniedStop: [ShiftRow, string, number, string | null]; // auto mode: the turn ended after a block nobody heard of, or the process did (its end reason); the last seq
 }
 
 export class ShiftManager extends EventEmitter<ShiftEvents> {
@@ -632,16 +632,14 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       } else if (ev.kind === 'result') {
         for (const key of this.prCreates.keys()) if (key.startsWith(`${id}:`)) this.prCreates.delete(key);
       }
-      if (ev.kind === 'tool_use' && this.reportsBlock(row, ev.name, ev.input)) this.reports.add(prKey);
-      else if (ev.kind === 'tool_result' && this.reports.delete(prKey) && !ev.isError) fields.denied = null;
+      if (row.denied && ev.kind === 'tool_result' && !ev.isError && this.reportedBlock(row, ev.toolUseId)) fields.denied = null;
       // A tool call in flight is not "stuck" (B.5): long builds and subagents legitimately stay quiet.
       if (ev.kind === 'tool_use') { fields.in_turn = 1; fields.long_tool = 1; }
       else if (ev.kind === 'tool_result') fields.long_tool = 0;
       else if (ev.kind === 'text' || ev.kind === 'text_delta' || ev.kind === 'thinking_delta' || ev.kind === 'user_echo') fields.in_turn = 1;
       else if (ev.kind === 'result') {
         fields.in_turn = 0; fields.long_tool = 0;
-        for (const key of this.reports) if (key.startsWith(`${id}:`)) this.reports.delete(key);
-        if (row.denied && row.bg_tasks === '[]') { fields.denied = null; deniedStop = row.denied; }
+        if (row.denied) { fields.denied = null; deniedStop = row.denied; }
         const ctx = contextTokens(ev.usage);
         // A compaction's own result reports the summary call, which read the whole conversation: the boundary said what is left.
         const compacted = this.compacted.delete(id);
@@ -685,6 +683,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       if (ours && f.state === 'idle') fields.in_turn = 0;
       // A new run (resume, restart) or an exit: the old process's background work died with it.
       if (fields.run_start_seq != null || (ours && f.state === 'exited')) fields.bg_tasks = '[]';
+      this.noteTurnStart(row, fields);
       this.patch(id, fields);
       // Only from a host older than `resend` (shift-protocol.ts): sent again at the next start.
       if (f.heldByCli?.length) {
@@ -698,19 +697,29 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       this.emit('frame', this.get(id)!, f, live);
       return;
     }
-    if (fields.in_turn === 1 && !row.in_turn) this.store.db.prepare('UPDATE tasks SET stuck_reason = NULL WHERE identity = ? AND stuck_reason IS NOT NULL').run(row.identity);
+    this.noteTurnStart(row, fields);
     this.patch(id, fields);
     this.emit('frame', this.get(id)!, f, live);
-    if (deniedStop) this.emit('deniedStop', row, deniedStop, f.seq);
+    if (deniedStop) this.emit('deniedStop', row, deniedStop, f.seq, null);
   }
 
-  private reports = new Set<string>();
-  /** The worker tells someone who can act on a block: its opener, the manager or the owner, or it ends the task. */
-  private reportsBlock(row: ShiftRow, name: string, input: unknown): boolean {
-    if (!row.denied || !name.startsWith('mcp__company__')) return false;
-    const op = name.slice('mcp__company__'.length), a = (input ?? {}) as { to?: unknown; state?: unknown };
+  /** The worker goes on: the task is no longer shown as stopped. The host says `busy` before the turn's first event. */
+  private noteTurnStart(row: ShiftRow, fields: Partial<ShiftRow>): void {
+    if (fields.in_turn === 1 && !row.in_turn) this.store.db.prepare('UPDATE tasks SET stuck_reason = NULL WHERE identity = ? AND stuck_reason IS NOT NULL').run(row.identity);
+  }
+
+  /** This call told someone who can act on the block (its opener, the manager or the owner) or ended the task, and nothing
+   *  was blocked after it was sent. Read from the event log, so an hq restart in between loses nothing. */
+  private reportedBlock(row: ShiftRow, toolUseId: string): boolean {
+    const use = this.store.db.prepare(`SELECT seq, json_extract(data, '$.ev.name') name, json_extract(data, '$.ev.input') input FROM events
+      WHERE identity = ? AND type = 'engine.tool_use' AND json_extract(data, '$.shift') = ? AND json_extract(data, '$.ev.toolUseId') = ? ORDER BY seq DESC LIMIT 1`)
+      .get(row.identity, row.id, toolUseId) as { seq: number; name: string; input: string | null } | undefined;
+    if (!use?.name.startsWith('mcp__company__')) return false;
+    if (this.store.db.prepare(`SELECT 1 FROM events WHERE identity = ? AND type = 'engine.other' AND seq > ? AND json_extract(data, '$.shift') = ?
+      AND json_extract(data, '$.ev.subtype') = 'permission_denied' LIMIT 1`).get(row.identity, use.seq, row.id)) return false;
+    const op = use.name.slice('mcp__company__'.length), a = JSON.parse(use.input ?? '{}') as { to?: unknown; state?: unknown };
     if (op === 'tell') return ['owner', this.cfg.managerId, getIdentity(this.store, row.identity)?.reports_to].includes(a.to as string);
-    return op === 'ask' || op === 'request_go' || (op === 'status' && a.state === 'done');
+    return op === 'ask' || op === 'request_go' || (op === 'status' && (a.state === 'done' || a.state === 'task_done'));
   }
 
   /** `startedAt` guards against ending a newer run of the same shift id (a resume) by a stale caller. */
@@ -718,13 +727,13 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     const row = this.get(id);
     if (!row || row.state === 'ended' || row.state === 'dead') return;
     if (startedAt != null && row.started_at !== startedAt) return;
-    this.patch(id, { state, ended_at: this.store.now(), end_reason: reason, in_turn: 0, bg_tasks: '[]', denied: null });
+    this.patch(id, { state, ended_at: this.store.now(), end_reason: reason, in_turn: 0, bg_tasks: '[]', denied: reason === 'account_switch' ? row.denied : null });
     this.conns.get(id)?.close();
     this.conns.delete(id);
     this.compacted.delete(id);
     this.store.emit('shift.state', row.identity, { shift: id, state, reason });
     this.emit('ended', this.get(id)!, reason);
-    if (row.denied && !['task_done', 'account_switch'].includes(reason)) this.emit('deniedStop', row, row.denied, row.host_seq);
+    if (row.denied && !['task_done', 'account_switch'].includes(reason)) this.emit('deniedStop', row, row.denied, row.host_seq, reason);
   }
 
   /** Stop a run and start the next one under a single lock (B.7 account switch: same session, other account). */
