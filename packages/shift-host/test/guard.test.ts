@@ -225,16 +225,16 @@ for (const strict of [true, false]) test(`a hostile command is refused in moment
   assert.ok(performance.now() - t < 3000, `took ${Math.round(performance.now() - t)} ms`);
 });
 
-test('a conversation with a finished worker: reading and tell pass, everything else is refused, a new tool included', () => {
+test('a conversation with a finished worker: reading and tell pass, everything else is refused, a new tool included', async () => {
   const root = tmp();
-  const ask = (tool_name: string, tool_input: unknown = {}) => preToolUse({ tool_name, tool_input, cwd: root },
-    { env: { COMPANY_CHAT_ONLY: '1' }, stateRoot: root, shift: 'g-9', strict: true });
-  for (const t of ['Read', 'Grep', 'Glob', 'ToolSearch', 'mcp__company__tell', 'mcp__company__recall']) assert.equal(ask(t), null, t);
+  const ask = async (tool_name: string, tool_input: unknown = {}) => (await preToolUse({ tool_name, tool_input, cwd: root },
+    { env: { COMPANY_CHAT_ONLY: '1' }, stateRoot: root, shift: 'g-9', strict: true }))?.hookSpecificOutput.permissionDecisionReason ?? null;
+  for (const t of ['Read', 'Grep', 'Glob', 'ToolSearch', 'mcp__company__tell', 'mcp__company__recall']) assert.equal(await ask(t), null, t);
   for (const t of ['Edit', 'Write', 'NotebookEdit', 'Agent', 'Skill', 'mcp__company__status', 'mcp__company__open_team', 'mcp__browser__browser_click', 'SomeNewTool']) {
-    assert.match(ask(t) ?? '', /your task is closed.*`tell`/s, t);
+    assert.match(await ask(t) ?? '', /your task is closed.*`tell`/s, t);
   }
-  assert.match(ask('Bash', { command: 'git status' }) ?? '', /your task is closed/, 'a command, even one that reads');
-  assert.equal(preToolUse({ tool_name: 'Bash', tool_input: { command: 'git status' }, cwd: root }, { env: {}, stateRoot: root, shift: 'g-9', strict: true }), null);
+  assert.match(await ask('Bash', { command: 'git status' }) ?? '', /your task is closed/, 'a command, even one that reads');
+  assert.equal(await preToolUse({ tool_name: 'Bash', tool_input: { command: 'git status' }, cwd: root }, { env: {}, stateRoot: root, shift: 'g-9', strict: true }), null);
 });
 
 test('shift-host --chat-only: the command hook is asked about every tool, also when the project guards in the host', async () => {
