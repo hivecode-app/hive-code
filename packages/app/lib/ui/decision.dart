@@ -158,14 +158,20 @@ class DecisionLine extends StatelessWidget {
   if (notNow) return (icon: 'schedule', text: UiCopy.copy.notNow2);
   if (card.state == AskState.decidedByManager) {
     final n = companyNames;
-    return (icon: 'check_circle', text: UiCopy.copy.yourBehalf(n.manager, n.m(UiCopy.copy.decided, UiCopy.copy.decided2), card.answer ?? ''));
+    return (icon: 'check_circle', text: UiCopy.copy.yourBehalf(n.manager, n.m(UiCopy.copy.decided, UiCopy.copy.decided2), _oneLine(card.answer ?? '')));
   }
   final at = card.answeredAt == null ? '' : UiCopy.copy.at(hm(card.answeredAt!));
   final a = card.answer;
   if (a == null) return (icon: 'check_circle', text: card is GoCard ? UiCopy.copy.requestClosed : UiCopy.copy.questionClosed);
   if (card is GoCard && a == 'GO') return (icon: 'check_circle', text: UiCopy.copy.approved2(at));
   if (a == InputCopy.v7 || a == 'not_now') return (icon: 'do_not_disturb_on', text: UiCopy.copy.deferred2(at));
-  return (icon: 'check_circle', text: UiCopy.copy.answered2(at, a));
+  return (icon: 'check_circle', text: UiCopy.copy.answered2(at, _oneLine(a)));
+}
+
+/// An answer in the line: in its own direction, so that the "…" of a cut one is at its end in either language.
+String _oneLine(String answer) {
+  final a = answer.trim().replaceAll(RegExp(r'\s+'), ' ');
+  return '${paragraphDirection(a) == TextDirection.rtl ? kRLI : kLRI}$a$kPDI';
 }
 
 /// The line while it can still be taken back: "אישרת · 02:14".
