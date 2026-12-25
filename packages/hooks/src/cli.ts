@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // `company hook <Event>`: spool the hook payload, and for SessionStart print
 // the prime context. Always exits 0, never touches the network (B.3.3, B.5).
-// `--strict` (Codex, docs/decisions/0001): a PreToolUse that could not check the call refuses it, instead of passing.
+// `--strict` (every shift, docs/decisions/0001 and 0002): a PreToolUse that could not check the call refuses it, instead of passing.
 import { homedir } from 'node:os';
 import { ENV, shiftDir, statePaths } from '@company/shared';
 import { writeCompactHandoff } from './compact.ts';

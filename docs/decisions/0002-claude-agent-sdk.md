@@ -1,9 +1,9 @@
 # 0002: The Claude Agent SDK inside shift-host
 
-- **Status:** accepted. Step 1 of the plan (the guard) is built, and off until a project is listed in `engine.hostGuard`. The rest is a recommendation from a spike.
+- **Status:** accepted. Step 1 of the plan (the guard) is built, and off until a project is listed in `engine.hostGuard`. Step 3 (a newer pinned binary) is done. The rest is a recommendation from a spike.
 - **Date:** 2026-12-25
 - **Scope:** `packages/adapter`, `packages/shift-host`, `packages/mcp-company`, `packages/hooks`. The engine interface is defined in [0001](0001-engine-agnostic.md); this document does not change it.
-- **Versions:** Claude Code 2.1.303 (our pinned binary), Agent SDK 0.3.303, Node 22.24, model Haiku. Where noted, also Claude Code 2.1.358.
+- **Versions:** Claude Code 2.1.303 (our pinned binary at the time; now 2.1.358), Agent SDK 0.3.303, Node 22.24, model Haiku. Where noted, also Claude Code 2.1.358.
 - **Code:** branch `company-t19-spike`, [draft PR #23](https://github.com/hivecode-app/hive-code/pull/23). It is not meant to merge.
 
 ## Decision
@@ -112,7 +112,7 @@ Each step is one PR, behind a switch, on one project first.
 |---|---|---|
 | **1. Guard** (built, see [below](#step-1-as-built)) | `PreToolUse` answered by `shift-host`, with the heavy-command reminder that the spike left out; contract rows and canary checks | The canary fails if a forbidden command is not refused, and the time per tool call drops |
 | **2. MCP server** | `company` in-process; `recall` checked for blocking | A worker runs a full day with two processes, and `hq` sees every operation |
-| **3. Newer pinned binary** | `onFailure: "block"` takes effect | A guard that throws on purpose is refused |
+| **3. Newer pinned binary** (done, see [below](#step-3-as-built)) | `onFailure: "block"` takes effect | A guard that throws on purpose is refused |
 | **4. Other hooks** | `PostToolUse` and the rest, if step 1 shows the time matters | No `node` process per tool call |
 
 ### Step 1 as built
@@ -133,6 +133,14 @@ Measured with `scripts/smoke-claude-guard.mjs` on 2.1.303 and Haiku: `true` as a
 | 3 | 1,035 ms | 547 ms | 1 → 0 |
 
 What is left includes the `PostToolUse` hook, which still starts a process after every `Bash` (step 4). The same script checks, both ways, that a real session is refused a forbidden command (also in a subagent and after a resume) and a merge with no review, and that a reviewed merge goes through.
+
+### Step 3 as built
+
+- **The pinned binary is 2.1.358.** The canary passes on both routes.
+- **A guard that breaks blocks the call, on both routes.** In the host, an error answer now blocks (2.1.303 let the call through); the adapter still answers with a deny of its own. The command hook runs with `--strict` and `onFailure: "block"`: a hook that throws, does not start, is killed or runs out of time blocks. This replaces the "Today" column of [When the guard itself fails](#when-the-guard-itself-fails). A hook that exits 0 with output that is not JSON still lets the call through, on both versions.
+- **It does not bring [#19](https://github.com/hivecode-app/hive-code/issues/19) back.** On 4,978 different tool calls from this server's transcripts, `--strict` refused nothing that the hook did not refuse before.
+- **The canary checks it** (`guard_failure_blocks`): a hook that throws, and an error answer from the host.
+- **An account switch still resumes the session.** From 2.1.341 on, `claude -p` stops before it continues a session of another account, so workers run with `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1`.
 
 This fits [0001](0001-engine-agnostic.md): the change stays inside the Claude adapter, behind `WorkerProcess`. Codex keeps the stdio MCP server and the command hooks, so both must stay in the repo.
 

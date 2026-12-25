@@ -187,7 +187,7 @@ The first that is set wins:
 | Engine has | Role |
 |---|---|
 | A deny hook that blocks when it fails (`closed`) | Full worker |
-| A deny hook that allows when it fails (`open`) | Full worker, because this is also Claude Code's level today. Codex was here until the strict mode of step 1, and is `closed` since |
+| A deny hook that allows when it fails (`open`) | Full worker. Codex was here until the strict mode of step 1, and Claude Code until 2.1.358 was pinned ([0002](0002-claude-agent-sdk.md#step-3-as-built)). Both are `closed` since |
 | No deny hook | Not a worker |
 
 - **One policy, several wrappers.** `checkAuthority`, `checkToolUse` and `checkMerge` stay the only implementation. An adapter only translates its engine's hook input and output.

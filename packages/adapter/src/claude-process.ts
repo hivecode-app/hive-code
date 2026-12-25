@@ -168,7 +168,7 @@ export class ClaudeProcess {
   private registerGuard(): void {
     this.held = [];
     this.control('initialize', {
-      // onFailure is read from 2.1.317 on; before it an error answer lets the call through, so answerGuard never sends one.
+      // A second net: answerGuard always answers, with a deny on an error. onFailure is read from 2.1.317 on.
       hooks: { PreToolUse: [{ matcher: PRE_TOOL_USE_MATCHER, hookCallbackIds: [GUARD_CALLBACK], timeout: 10, onFailure: 'block' }] },
     }, this.h.guardReadyMs ?? GUARD_READY_MS).then(() => {
       const lines = this.held ?? [];

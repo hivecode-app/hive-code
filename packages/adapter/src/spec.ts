@@ -68,7 +68,7 @@ export interface SettingsInput {
   preToolUseInHost?: boolean;
 }
 
-type HookEntry = { matcher?: string; hooks: Array<{ type: 'command'; command: string; timeout?: number }> };
+type HookEntry = { matcher?: string; hooks: Array<{ type: 'command'; command: string; timeout?: number; onFailure?: 'block' }> };
 
 /** Generated --settings (B.5): crossSessionInbound accept, no auto-memory, command hooks only. */
 export function buildSettings(inp: SettingsInput): Record<string, unknown> {
@@ -79,8 +79,11 @@ export function buildSettings(inp: SettingsInput): Record<string, unknown> {
     if (ev === 'PostToolUse') entry.matcher = inp.postToolUseMatcher ?? 'SendMessage|Bash';
     hooks[ev] = [entry];
   }
-  // #115: the main-checkout write guard (packages/hooks/src/guard.ts) answers before the tool runs.
-  if (!inp.preToolUseInHost) hooks.PreToolUse = [{ matcher: PRE_TOOL_USE_MATCHER, hooks: [{ type: 'command', command: cmd('PreToolUse'), timeout: 10 }] }];
+  // #115: the main-checkout write guard (packages/hooks/src/guard.ts) answers before the tool runs. A call it could not check
+  // is refused: `--strict` for an error inside it, onFailure for a hook that crashed, did not start or ran out of time.
+  if (!inp.preToolUseInHost) {
+    hooks.PreToolUse = [{ matcher: PRE_TOOL_USE_MATCHER, hooks: [{ type: 'command', command: cmd('PreToolUse --strict'), timeout: 20, onFailure: 'block' }] }];
+  }
   // Not in auto mode: a PermissionRequest hook that allows would run what the classifier blocked.
   if (!inp.autoMode && inp.permissionRequestCommands?.length) {
     hooks.PermissionRequest = [{ hooks: inp.permissionRequestCommands.map((c) => ({ type: 'command' as const, command: c, timeout: 15 })) }];
@@ -135,6 +138,8 @@ export function buildEnv(spec: ShiftSpec, base: NodeJS.ProcessEnv = process.env)
   }
   Object.assign(env, {
     DISABLE_AUTOUPDATER: '1',
+    // An account switch (B.7) resumes the same session on another account; from 2.1.341 on, `-p` stops there without this.
+    CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: '1',
     // The CLI's own compaction: on a 1M-context model it would wait for ~1M, so a turn that never pauses (a task worker
     // between CI runs and reviews) grew to 625k (27/10). hq compacts a quiet shift at 250k with its own instructions
     // (rotation.ts); this catches the rest a little above it. spec.env can override it.

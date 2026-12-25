@@ -1,5 +1,5 @@
 # Claude Code internals the company depends on (B.6), one row per internal.
-# Source: research/05 §8 (adopted as is) + B.6 extensions + findings on 2.1.303.
+# Source: research/05 §8 (adopted as is) + B.6 extensions + findings on 2.1.303 and 2.1.358.
 #
 # Fields
 #   id          stable key; scripts/canary.mjs reports by it
@@ -13,11 +13,11 @@
 #   evidence    where it was last observed
 #
 # Run: node scripts/canary.mjs [--bin <claude>] [--model haiku] [--json]
-# Pinned binary: ~/.local/share/agent-company/claude/<ver>/claude (current -> 2.1.303).
+# Pinned binary: ~/.local/share/agent-company/claude/<ver>/claude (current -> 2.1.358).
 
 version: 1
-pinned: "2.1.303"
-verified_on: ["2.1.303"]
+pinned: "2.1.358"
+verified_on: ["2.1.303", "2.1.358"]
 
 rows:
   - id: stream_json
@@ -340,7 +340,17 @@ rows:
     check: [guard_refuses]
     fast: true
     disables: "engine.hostGuard (the command hook stays: canary.mjs --guard command)"
-    evidence: "2.1.303: an error answer lets the call through, no answer blocks after the timeout (docs/decisions/0002); so the adapter always answers, with a deny on an error"
+    evidence: "2.1.303: an error answer lets the call through, no answer blocks after the timeout (docs/decisions/0002); so the adapter always answers, with a deny on an error. 2.1.358: with onFailure block an error answer blocks"
+
+  - id: guard_on_failure
+    internal: "onFailure: block on a PreToolUse command hook (--settings) and on a hook callback (initialize)"
+    use: "a guard that crashes, does not start, is killed or runs out of time refuses the call (docs/decisions/0002, step 3)"
+    stability: medium
+    canary: "--guard command: a hook that throws; --guard host: an error answer; the call comes back blocked by onFailure"
+    check: [guard_failure_blocks]
+    fast: true
+    disables: "none (alert: on both routes only the guard's own deny is left)"
+    evidence: "2.1.358: throws, missing, killed and timed out all block. A command hook that exits 0 with output that is not JSON still lets the call through"
 
   - id: http_hooks_forbidden
     internal: "hook type http"
