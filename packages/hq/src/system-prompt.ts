@@ -1,4 +1,4 @@
-// L0 + L1 for a shift (B.3): who you are, the company law, the project charter, how to talk.
+// L1 + L0 for a shift (B.3): the company law, how to talk, the project charter, who you are.
 // Written to shifts/<shift>/system.md before every (re)start and passed to the CLI as
 // --append-system-prompt-file, so it holds for the whole shift (also after a resume).
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -34,7 +34,7 @@ export function languageRules(n: CompanyNames): string {
 }
 
 /**
- * How work moves through hq. Short on purpose: the contract files below carry the rules.
+ * How work moves through hq. Short on purpose: the contract files before it carry the rules.
  * The conversation model (docs/app/chat.md §2.3א): with the owner your own text is the reply, streamed into the app
  * like Claude Code, and hq stores the turn's final text as one message to him. `tell` to him is only for things
  * he did not just write about. With everyone else, `tell`.

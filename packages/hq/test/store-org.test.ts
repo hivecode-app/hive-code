@@ -198,7 +198,7 @@ test('system prompt (L0+L1): dossier, how to reply, Authority, charter; task wor
   const other = buildSystemPrompt(companyDir, { ...base, id: 'engine-t8', name: 'גיא', title: 'מפתח', team_kind: 'task',
     project: 'engine', reports_to: 'gal', lifecycle: 'ephemeral', source: 'runtime' }, 'gal');
   let shared = 0;
-  while (worker[shared] === other[shared]) shared++;
+  while (shared < worker.length && worker[shared] === other[shared]) shared++;
   assert.ok(worker.slice(0, shared).includes('# אמנת המנוע'), 'two workers of a project share everything up to their identity');
   assert.ok(worker.indexOf('## How we talk') < worker.indexOf('# אמנת המנוע'));
   assert.ok(worker.indexOf('# אמנת המנוע') < worker.indexOf('# You are דנה'));
