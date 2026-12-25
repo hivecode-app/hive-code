@@ -105,7 +105,7 @@ export function modeStats(store: Store): ModeStats[] {
     FROM (SELECT t.*, (SELECT COUNT(*) FROM permission_denials p WHERE p.task_id = t.id) n FROM tasks t
         WHERE t.permission_mode IS NOT NULL AND t.started_at IS NOT NULL) t
       LEFT JOIN (SELECT identity, MAX(ts) ended, SUM(input_tokens) input, SUM(cache_read_input_tokens) read,
-        SUM(cache_creation_input_tokens) write, SUM(output_tokens) output FROM turn_cache GROUP BY identity) u ON u.identity = t.identity
+        SUM(cache_creation_input_tokens) write, SUM(output_tokens) output FROM turn_cache WHERE task_id IS NOT NULL GROUP BY identity) u ON u.identity = t.identity
     GROUP BY t.permission_mode`).all() as ModeStats[];
   return PERMISSION_MODES.map((mode) => {
     const r = rows.find((x) => x.mode === mode);

@@ -176,7 +176,7 @@ export class Mailbox {
         if (m && ['queued', 'delivered'].includes(m.state)) this.fail({ ...m, error: 'משמרת Codex הסתיימה לפני קבלת הפנייה; אפשר לשלוח אותה מחדש' });
       }
       this.raiseHeld(row.id); this.requeueUndelivered(row);
-      if (reason !== 'task_done') this.passOnChat(row);
+      if (row.kind === 'chat') this.passOnChat(row, reason);
     });
     shifts.on('unread', (row) => {
       const rows = this.store.db.prepare(`SELECT id FROM messages WHERE shift_id = ? AND state = 'delivered' ORDER BY created_at, rowid`).all(row.id) as { id: string }[];
@@ -201,14 +201,18 @@ export class Mailbox {
   private turnError(shift: string, identity: string, err: Record<string, unknown>): void {
     this.store.emit('turn.error', identity, err);
     const row = this.shifts.get(shift);
-    if (row) this.passOnChat(row);
+    // Its Claude Code still holds what came in behind the turn: stopped first, so nothing is both passed on and answered.
+    if (row?.kind === 'chat') this.store.bg(this.shifts.stop(row.id, 'turn_error', row.started_at), 'mailbox.chat_stop');
   }
 
-  /** A conversation with a finished worker that broke off: what he wrote in it and got no answer to goes to the one responsible. */
-  private passOnChat(row: ShiftRow): void {
-    if (row.kind !== 'chat') return;
+  /**
+   * A conversation with a finished worker ended: what it read and did not answer goes to the one responsible, however it
+   * ended (a turn cut off while hq was down leaves no other trace). What is still queued starts the next conversation
+   * after an ordinary end, and goes the same way after one that broke off.
+   */
+  private passOnChat(row: ShiftRow, reason: string): void {
     for (const m of this.unanswered(row.identity)) {
-      if (m.state === 'queued' || m.shift_id === row.id && (m.state === 'delivered' || m.state === 'seen') && m.delivered_at! >= row.started_at) this.failClosed(m);
+      if (m.state === 'queued' ? reason !== 'task_done' : m.shift_id === row.id && (m.state === 'delivered' || m.state === 'seen') && m.delivered_at! >= row.started_at) this.failClosed(m);
     }
   }
 
@@ -904,6 +908,13 @@ export class Mailbox {
       if (c && c !== identity && c !== OWNER && c !== 'hq' && getIdentity(this.store, c)?.active && !this.taskClosed(c)) return c;
     }
     return null;
+  }
+
+  /** He stopped a finished worker's answer himself: he is not waiting for it, and neither is its team lead. */
+  chatStopped(shift: string): void {
+    const row = this.shifts.get(shift);
+    if (row?.kind !== 'chat') return;
+    for (const m of this.unanswered(row.identity)) if (m.state === 'seen' && m.shift_id === row.id) this.setState(m.id, 'handled');
   }
 
   /** What he writes to this finished worker reaches the worker itself; false = whoever is responsible gets it. */

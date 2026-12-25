@@ -52,7 +52,8 @@ export function recordTurn(store: Store, row: ShiftRow, seq: number, ts: number,
   } else if (missed) miss = 'unknown';
   db.prepare(`INSERT OR IGNORE INTO turn_cache (shift, seq, identity, task_id, account, ts, input_tokens, cache_read_input_tokens,
       cache_creation_input_tokens, context_tokens, miss, output_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-    .run(row.id, seq, row.identity, row.task_id, row.account, ts, input, read, write, context, miss, num(u, 'output_tokens'));
+    // A conversation after the task closed is not the task's work (permission-mode.ts modeStats).
+    .run(row.id, seq, row.identity, row.kind === 'chat' ? null : row.task_id, row.account, ts, input, read, write, context, miss, num(u, 'output_tokens'));
 }
 
 /** What a turn wrote to the cache again, for the mark on its reply; null = no miss. A session's first turn is not one to him. */

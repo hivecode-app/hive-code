@@ -344,11 +344,14 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     const b = await body();
     const id = decodeURIComponent(params[0]!);
     if (!hq.shifts.get(id)) throw new HttpError(404, `no shift ${id}`);
+    hq.mailbox.chatStopped(id);
     await hq.shifts.stop(id, str(b.reason, 'reason', false) ?? 'owner_stop');
     return { shift: hq.shifts.get(id) };
   });
   route('POST', '/api/shifts/:id/interrupt', async ({ params }) => {
-    await hq.shifts.interrupt(decodeURIComponent(params[0]!));
+    const id = decodeURIComponent(params[0]!);
+    await hq.shifts.interrupt(id);
+    hq.mailbox.chatStopped(id);
     return { ok: true };
   });
 

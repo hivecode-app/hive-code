@@ -8,6 +8,7 @@ import { projectSlug } from '@company/adapter';
 import { shiftDir, statePaths, type EngineEvent } from '@company/shared';
 import { ensureRuntimeIdentity } from '../src/org.ts';
 import { hostArgs } from '../src/shifts.ts';
+import { modeStats } from '../src/permission-mode.ts';
 import { makeEnv, until, type TestEnv } from './helpers.ts';
 
 const HOUR = 60 * 60_000;
@@ -204,5 +205,71 @@ test('a session Claude Code refuses to resume: the message goes to the lead, and
     await wentToLead(env, 'm1');
     assert.equal(env.hq.shifts.get('w1-1')!.end_reason, 'resume_rejected');
     assert.equal(finished(env).messages_to, 'eli');
+  } finally { await env.cleanup(); }
+});
+
+test('a turn cut off with no live error (hq was down, or the watchdog interrupted it): what it read still goes to the lead', async () => {
+  const { env } = await finishedWorker();
+  const { hq, clock } = env;
+  try {
+    write(env, 'm1');
+    const host = await read(env, 'm1');
+    host.event({ kind: 'result', subtype: 'error_during_execution', isError: true, interrupted: true } as EngineEvent);
+    const results = () => hq.store.eventsAfter(0, 5000).filter((e) => e.type === 'engine.result').length;
+    await until(() => results() === 2, 3000, 'turn over');
+    assert.equal(hq.mailbox.get('m1')!.state, 'seen');
+    clock.advance(env.cfg.timers.chatRestMs + 1);
+    await hq.shifts.pingAll();
+    await hq.watchdog.sweep();
+    await wentToLead(env, 'm1');
+    assert.equal(hq.shifts.get('w1-1')!.end_reason, 'task_done');
+  } finally { await env.cleanup(); }
+});
+
+test('he stopped the answer himself: nothing goes to the lead', async () => {
+  const { env } = await finishedWorker();
+  const { hq } = env;
+  try {
+    write(env, 'm1');
+    await read(env, 'm1');
+    hq.mailbox.chatStopped('w1-1');
+    await hq.shifts.stop('w1-1', 'owner_stop');
+    assert.equal(hq.mailbox.get('m1')!.state, 'handled');
+    assert.equal(hq.mailbox.get('m1')!.forwarded, null);
+  } finally { await env.cleanup(); }
+});
+
+test('a failed turn with another message behind it: both go to the lead, and the session is stopped before it answers one', async () => {
+  const { env } = await finishedWorker();
+  const { hq } = env;
+  try {
+    write(env, 'm1');
+    const host = await read(env, 'm1');
+    write(env, 'm2', 'ועוד שאלה');
+    await until(() => hq.mailbox.get('m2')!.state === 'delivered', 3000, 'm2 delivered');
+    host.unread.push('m2');
+    let up: boolean | null = null;
+    hq.store.onEvent((e) => { if (e.type === 'message.new' && (e.data as { id: string }).id === 'm2-fwd') up = !!hq.shifts.current('w1'); });
+    host.event({ kind: 'result', subtype: 'success', isError: true, text: 'API Error' } as EngineEvent);
+    await wentToLead(env, 'm1');
+    await wentToLead(env, 'm2');
+    assert.equal(up, false, 'passed on only once it is down');
+  } finally { await env.cleanup(); }
+});
+
+test('the conversation is not counted as the work of the task', async () => {
+  const { env } = await finishedWorker();
+  const { hq, clock } = env;
+  try {
+    hq.store.db.prepare(`UPDATE tasks SET permission_mode = 'auto', started_at = ? WHERE identity = 'w1'`).run(clock.now() - 1000);
+    const before = modeStats(hq.store);
+    assert.equal(before.find((m) => m.mode === 'auto')!.cache_creation_input_tokens, 70_000);
+    clock.advance(24 * HOUR);
+    write(env, 'm1');
+    const host = await read(env, 'm1');
+    host.event({ kind: 'text', text: 'כן', messageId: 'msg_1' } as EngineEvent);
+    host.event(result(10_000, 70_300, 80_300));
+    await until(() => !!hq.mailbox.get('m1-reply'), 3000, 'answered');
+    assert.deepEqual(modeStats(hq.store), before);
   } finally { await env.cleanup(); }
 });
