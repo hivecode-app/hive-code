@@ -24,6 +24,17 @@ import 'package:flutter_test/flutter_test.dart';
 import 'helpers.dart' show kDemoNow;
 import 'product_test.dart' show productApp;
 
+class DeniedBackend extends TaskBackend {
+  @override
+  Future<TaskProgress?> taskDetail(int id) async => TaskProgress.fromJson({
+    'id': id, 'title': 'Merge the change', 'state': 'running', 'stage': 'development', 'worker': 'ido',
+    'permission_mode': 'auto',
+    'denials': {'count': 2, 'last': [
+      {'ts': 1798194557340, 'tool': 'Bash', 'command': 'gh pr merge 7 --admin', 'reason': 'Merging without a review'},
+    ]},
+  });
+}
+
 class TaskBackend extends FakeBackend {
   TaskBackend({this.he = false}) : super(simulate: false, now: kDemoNow);
   final bool he;
@@ -473,6 +484,22 @@ void main() {
       );
     },
   );
+
+  testWidgets('a task in auto permission mode shows the mode, how many actions were blocked, and which', (tester) async {
+    for (final he in [false, true]) {
+      await productApp(tester, language: he ? 'he' : 'en', backend: DeniedBackend(), home: const ProductTaskScreen(id: 9));
+      expect(find.text(he ? 'אוטומטי · 2 חסימות' : 'Auto · 2 blocks'), findsOneWidget);
+      expect(find.text('gh pr merge 7 --admin'), findsNothing);
+      final fold = find.text(he ? 'פעולות שנחסמו' : 'Blocked actions');
+      await tester.ensureVisible(fold);
+      await tester.tap(fold);
+      await tester.pumpAndSettle();
+      expect(find.text('gh pr merge 7 --admin'), findsOneWidget);
+      expect(find.text('Merging without a review'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    }
+  });
 
   testWidgets(
     'activity failure leaves task and PR accessible; retry recovers',

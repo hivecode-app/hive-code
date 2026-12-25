@@ -446,6 +446,34 @@ class _Facts extends StatelessWidget {
               size: 14,
             ),
           ),
+        if (t.permissionMode != null)
+          row(
+            l.taskPermissions,
+            Text([
+              t.permissionMode == 'auto' ? l.taskPermissionsAuto : l.taskPermissionsFull,
+              if (t.permissionMode == 'auto' || t.denialCount > 0) l.taskDenials(t.denialCount),
+            ].join(' · '), style: value),
+          ),
+        if (t.denials.isNotEmpty)
+          FoldTile(
+            key: const PageStorageKey('task-denials'),
+            tilePadding: EdgeInsets.zero,
+            title: Text(l.taskDenialsShow, style: value),
+            children: [
+              for (final d in t.denials)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (d.at != null) Text('${d.tool} · ${_when(context, d.at!)}', style: T.secondary.copyWith(color: p.text2)),
+                      Directionality(textDirection: TextDirection.ltr, child: SizedBox(width: double.infinity, child: Text(d.command, maxLines: 4, overflow: TextOverflow.ellipsis, style: value))),
+                      Directionality(textDirection: TextDirection.ltr, child: SizedBox(width: double.infinity, child: Text(d.reason, style: T.secondary.copyWith(color: p.text2)))),
+                    ],
+                  ),
+                ),
+            ],
+          ),
         if (side && t.outcome == null) row(l.taskNext, Text(_next(l, t), style: value)),
       ],
     );

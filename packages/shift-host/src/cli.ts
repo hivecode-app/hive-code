@@ -37,6 +37,8 @@ const OPTIONS = {
     'codex-mode': { type: 'string' },
     'review-model': { type: 'string' },         // Codex task: the Claude model of its independent review
     guard: { type: 'string' },                  // Claude: `host` = this process answers PreToolUse; default `command` = the hooks CLI
+    'permission-mode': { type: 'string' },      // Claude: `auto`; default bypassPermissions
+    'auto-environment': { type: 'string', multiple: true }, // auto mode: settings autoMode.environment
     'oauth-token-file': { type: 'string' },
     'config-dir': { type: 'string' },           // managed CLAUDE_CONFIG_DIR of the account hq picked (B.7)
     'company-repo': { type: 'string' },         // the engine's main checkout (COMPANY_REPO, the hooks guard)
@@ -71,6 +73,8 @@ const identity = v.identity ?? die('--identity required');
 if (v.provider && !['claude', 'codex'].includes(v.provider)) die('--provider must be claude or codex');
 if (v.guard && !['host', 'command'].includes(v.guard)) die('--guard must be host or command');
 const guardInHost = v.guard === 'host' && v.provider !== 'codex';
+if (v['permission-mode'] && !['auto', 'bypassPermissions'].includes(v['permission-mode'])) die('--permission-mode must be auto or bypassPermissions');
+const auto = v['permission-mode'] === 'auto' && v.provider !== 'codex';
 const epochNo = Number(v.epoch ?? 0);
 // hq should always pass --shift (= the systemd instance name %i, where host-args.json lives).
 const shift = v.shift ?? (v['shift-no'] ? (epochNo ? `${identity}-e${epochNo}-${v['shift-no']}` : `${identity}-${v['shift-no']}`) : die('--shift or --shift-no required'));
@@ -94,6 +98,7 @@ if (!settingsFile) {
     hookCommand: hookCmd,
     permissionRequestCommands: v['permission-hook'] ?? defaultPermissionHooks(),
     preToolUseInHost: guardInHost,
+    ...(auto ? { autoMode: { environment: v['auto-environment'] ?? [] } } : {}),
   }), null, 2));
 }
 
@@ -123,6 +128,7 @@ const spec: ShiftSpec = {
   claudeBin: v['claude-bin'],
   provider: v.provider === 'codex' ? 'codex' : 'claude', codexBin: v['codex-bin'], codexModel: v['codex-model'],
   ...(v['codex-mode'] === 'task' ? { codexMode: 'task' as const } : {}), hookCommand: hookCmd, reviewModel: v['review-model'],
+  ...(auto ? { permissionMode: 'auto' as const } : {}),
   env: {
     COMPANY_REPO: v['company-repo'] ?? process.env.COMPANY_REPO ?? repoRoot,
     // COMPANY_HOME from the same hq.config.json hq reads, at every start: a `systemctl restart` of the shift follows a

@@ -36,6 +36,8 @@ export interface ShiftSpec {
   hookCommand?: string;
   /** Codex task: the Claude model of the independent review (hq config `engine.model`). Absent = the CLI's default. */
   reviewModel?: string;
+  /** Claude: `auto` = Claude Code's classifier checks each action. Absent = bypassPermissions. */
+  permissionMode?: 'auto';
   extraArgs?: string[];
 }
 
@@ -59,6 +61,8 @@ export interface SettingsInput {
    *  otherwise loads as an ANCESTOR project file for any cwd under $HOME even with
    *  --setting-sources project,local (canary setting_sources, 2.1.303). */
   claudeMdExcludes?: string[];
+  /** Permission mode `auto`: what its classifier is told about where the worker runs (`$defaults` is always kept). */
+  autoMode?: { environment: string[] };
   extra?: Record<string, unknown>;
   /** The host answers PreToolUse itself (ClaudeProcessHandlers.preToolUse): no command hook for it. */
   preToolUseInHost?: boolean;
@@ -77,7 +81,8 @@ export function buildSettings(inp: SettingsInput): Record<string, unknown> {
   }
   // #115: the main-checkout write guard (packages/hooks/src/guard.ts) answers before the tool runs.
   if (!inp.preToolUseInHost) hooks.PreToolUse = [{ matcher: PRE_TOOL_USE_MATCHER, hooks: [{ type: 'command', command: cmd('PreToolUse'), timeout: 10 }] }];
-  if (inp.permissionRequestCommands?.length) {
+  // Not in auto mode: a PermissionRequest hook that allows would run what the classifier blocked.
+  if (!inp.autoMode && inp.permissionRequestCommands?.length) {
     hooks.PermissionRequest = [{ hooks: inp.permissionRequestCommands.map((c) => ({ type: 'command' as const, command: c, timeout: 15 })) }];
   }
   const out: Record<string, unknown> = {
@@ -86,6 +91,7 @@ export function buildSettings(inp: SettingsInput): Record<string, unknown> {
     claudeMdExcludes: inp.claudeMdExcludes ?? [join(homedir(), '.claude', 'CLAUDE.md')],
     env: { DISABLE_AUTOUPDATER: '1' },
     hooks,
+    ...(inp.autoMode ? { autoMode: { environment: ['$defaults', ...inp.autoMode.environment] } } : {}),
     ...inp.extra,
   };
   // Never http (or anything but command): a stuck hq added 30s to EVERY tool
@@ -106,7 +112,7 @@ export function buildArgs(spec: ShiftSpec): string[] {
     spec.resume ? '--resume' : '--session-id', spec.sessionId,
     '--setting-sources', 'project,local',
     '--settings', spec.settingsFile,
-    '--permission-mode', 'bypassPermissions',
+    '--permission-mode', spec.permissionMode ?? 'bypassPermissions',
     '--disallowedTools', 'AskUserQuestion',
     '--strict-mcp-config',
   ];

@@ -1185,6 +1185,16 @@
   "workSettingsTitle": "הגדרות עבודה",
   "workParallel": "עובדים במקביל",
   "workAutoAccounts": "מעבר אוטומטי בין חשבונות Claude",
+  "workAutoMode": "מצב הרשאות אוטומטי למשימות חדשות",
+  "workAutoModeAbout": "Claude בודק כל פעולה של העובד ויכול לחסום אותה. במצב כבוי לעובדים יש הרשאה מלאה. משימות שכבר התחילו לא משתנות.",
+  "workAutoModeNeeds": "המצב הזה דורש Claude Code {version} ומעלה. בשרת מותקנת גרסה ישנה יותר.",
+  "@workAutoModeNeeds": {
+    "placeholders": {
+      "version": {
+        "type": "String"
+      }
+    }
+  },
   "workContinueLimit": "העבודה נמשכת עד לסיום. אם המכסה נגמרת, העבודה מתחדשת כשמתפנה מכסה.",
   "workSave": "שמירת הגדרות העבודה",
   "workSaved": "הגדרות העבודה נשמרו",
@@ -1583,6 +1593,11 @@
   "taskStage": "שלב",
   "taskSource": "מקור",
   "taskChecks": "בדיקות",
+  "taskPermissions": "הרשאות",
+  "taskPermissionsAuto": "אוטומטי",
+  "taskPermissionsFull": "מלא",
+  "taskDenials": "{count, plural, =0{בלי חסימות} =1{חסימה אחת} other{{count} חסימות}}",
+  "taskDenialsShow": "פעולות שנחסמו",
   "taskNext": "השלב הבא",
   "taskActivity": "פעילות",
   "taskNotesFiles": "הערות וקבצים",

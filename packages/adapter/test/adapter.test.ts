@@ -45,6 +45,48 @@ test('buildArgs/buildSettings follow B.5', () => {
   assert.deepEqual(s.claudeMdExcludes.length, 1);
 });
 
+test('auto mode: the flag, the environment, and no hook that could allow', () => {
+  const spec = { identity: 'w', shift: 'w-1', sessionId: 'S', resume: false, cwd: '/w', settingsFile: '/s.json', stateRoot: '/st' };
+  const mode = (a: string[]) => a[a.indexOf('--permission-mode') + 1];
+  assert.equal(mode(buildArgs(spec)), 'bypassPermissions');
+  assert.equal(mode(buildArgs({ ...spec, permissionMode: 'auto', resume: true })), 'auto');
+  const base = { hookCommand: 'node /h/cli.ts hook', permissionRequestCommands: ['node /pa.mjs'] };
+  const off = buildSettings(base) as any;
+  assert.equal(off.autoMode, undefined);
+  const on = buildSettings({ ...base, autoMode: { environment: ['Repo: github.com/o/r'] } }) as any;
+  assert.deepEqual(on.autoMode, { environment: ['$defaults', 'Repo: github.com/o/r'] });
+  assert.equal(on.hooks.PermissionRequest, undefined);
+  assert.equal(on.hooks.PreToolUse[0].matcher, 'Write|Edit|NotebookEdit|Bash', 'the guard stays');
+});
+
+test('auto mode: a permission question is refused (bypass allows it), and a CLI that did not turn auto on, or is too old for it, ends the shift', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cp-auto-'));
+  const start = (extra: object, onRaw?: (o: any) => void) => new ClaudeProcess({ identity: 't', shift: 't-1', sessionId: 'S1', resume: false, cwd: dir,
+    settingsFile: '', stateRoot: dir, claudeBin: FAKE, ...extra }, { onRaw });
+  for (const [permissionMode, behavior] of [['auto', 'deny'], [undefined, 'allow']] as const) {
+    const answer = await new Promise<any>((res) => {
+      const p = start({ permissionMode }, (o) => { if (o.subtype === 'answered') { res(o.answer); void p.stop(500); } });
+      p.sendUser('PERMISSION');
+    });
+    assert.equal(answer.behavior, behavior);
+  }
+  const p = start({ permissionMode: 'auto', env: { FAKE_CLAUDE_MODE: 'default', FAKE_CLAUDE_VERSION: '2.1.358' } });
+  p.sendUser('ping');
+  await p.waitExit();
+  assert.equal(p.failureReason, 'auto_mode_missing');
+  assert.match(p.stderrTail, /the CLI says default/);
+  const old = start({ permissionMode: 'auto', env: { FAKE_CLAUDE_VERSION: '2.1.357' } });
+  old.sendUser('ping');
+  await old.waitExit();
+  assert.equal(old.failureReason, 'auto_mode_missing');
+  assert.match(old.stderrTail, /needs Claude Code 2\.1\.358 or later \(this is 2\.1\.357\)/);
+  const ok = start({ permissionMode: 'auto', env: { FAKE_CLAUDE_VERSION: '2.1.358' } });
+  ok.sendUser('ping');
+  for await (const ev of ok.events()) if (ev.kind === 'result') break;
+  assert.equal(ok.failureReason, null);
+  await ok.stop(500);
+});
+
 test('buildEnv strips parent session identity and sets COMPANY_*', () => {
   const env = buildEnv({ identity: 'a', shift: 'a-1', sessionId: 'S', resume: false, cwd: '/', settingsFile: '', stateRoot: '/st', oauthToken: 'tok' },
     { PATH: '/bin', CLAUDE_CODE_MESSAGING_TOKEN: 'x', CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: 'p' });

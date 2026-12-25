@@ -33,6 +33,7 @@ import { AccessError } from './access.ts';
 import { LeaseError } from './leases.ts';
 import type { ShowArgs, ShowResult } from './artifacts.ts';
 import { UploadError } from './uploads.ts';
+import { autoModeRefusal, markStuck, PERMISSION_MODES, workerTask, type PermissionMode } from './permission-mode.ts';
 import { CODEX_LABEL, CODEX_MODEL_LABEL } from './codex-quota.ts';
 import { needsToLabels } from './nodes.ts';
 
@@ -257,6 +258,10 @@ export class Ingest {
           }
           return { ok: true, id: e.id, result: { stored: true, task_done: t?.id ?? null, ...(estimate ? { estimate } : {}) } };
         }
+        if (a.state === 'blocked') {
+          const t = workerTask(this.hq.store, e.identity, null);
+          if (t && t.state !== 'done') markStuck(this.hq.store, t.id, t.permission_mode === 'auto' ? s(a.note) ?? 'חסום' : null);
+        }
         return { ok: true, id: e.id, result: { stored: true, ...(estimate ? { estimate } : {}) } };
       }
       case 'open_team': {
@@ -327,6 +332,19 @@ export class Ingest {
           }
           codexModel = s(a.model)?.trim() || ch.codex.model;
         }
+        const mode = s(a.permission_mode)?.trim() || undefined;
+        if (mode && !PERMISSION_MODES.includes(mode)) {
+          throw new IngestError(400, `open_team: unknown permission_mode ${mode}`, 'ה-`permission_mode` הוא `bypassPermissions` או `auto`');
+        }
+        if (mode && (assignee || engine === 'codex')) {
+          throw new IngestError(400, 'open_team: permission_mode is only for a fresh Claude task worker',
+            'מצב הרשאות בוחרים רק לעובד משימה חדש של Claude, בלי `assignee` ובלי `engine: codex`');
+        }
+        const old = mode === 'auto' ? autoModeRefusal(this.hq.cfg) : null;
+        if (old) {
+          throw new IngestError(409, `open_team: auto permission mode needs Claude Code ${old.min} or later; this server runs ${old.version}`,
+            `מצב \`auto\` דורש Claude Code ${old.min} ומעלה, ובשרת רצה ${old.version}. אפשר לפתוח את המשימה בלי \`permission_mode\``);
+        }
         // Same ticket while its task is still open → that task. A finished one is not reopened silently.
         const base = s(a.ref) ?? `team:${e.id}`;
         const open = db.prepare(`SELECT ref FROM tasks WHERE (ref = ? OR ref LIKE ? ESCAPE '\\') AND state != 'done' ORDER BY id DESC LIMIT 1`)
@@ -350,7 +368,7 @@ export class Ingest {
             ...needs,
             ...(domain ? [`${DOMAIN_LABEL}${domain}`] : []),
             ...(engine === 'codex' ? [CODEX_LABEL, ...(codexModel ? [`${CODEX_MODEL_LABEL}${codexModel}`] : [])] : [])],
-          identity: worker?.id, for_owner: a.for_owner === true,
+          permission_mode: mode as PermissionMode | undefined, identity: worker?.id, for_owner: a.for_owner === true,
           // A proposal waits for him: it starts only when he presses "התחלה" in the tasks tab (POST /api/tasks/:id/start).
           ...(a.proposal === true ? { state: 'proposal' } : {}),
         });

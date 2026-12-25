@@ -674,6 +674,20 @@ const MIGRATIONS: string[] = [
      cache_creation_input_tokens INTEGER NOT NULL, context_tokens INTEGER, miss TEXT, PRIMARY KEY (shift, seq));
    CREATE INDEX IF NOT EXISTS turn_cache_ts ON turn_cache(ts);
    CREATE INDEX IF NOT EXISTS turn_cache_identity ON turn_cache(identity, ts);`,
+
+  // v47: permission-mode.ts. tasks.permission_mode is set at a task worker's first launch (those already started ran in
+  // bypass); stuck_reason shows until the worker's next turn, stuck_at stays for the comparison. shifts.denied: the last
+  // blocked action nobody heard of yet.
+  `ALTER TABLE tasks ADD COLUMN permission_mode TEXT;
+   ALTER TABLE tasks ADD COLUMN stuck_reason TEXT;
+   ALTER TABLE tasks ADD COLUMN stuck_at INTEGER;
+   ALTER TABLE shifts ADD COLUMN denied TEXT;
+   ALTER TABLE turn_cache ADD COLUMN output_tokens INTEGER;
+   UPDATE tasks SET permission_mode = 'bypassPermissions' WHERE started_at IS NOT NULL AND state != 'done'
+     AND identity IN (SELECT id FROM identities WHERE team_kind = 'task') AND NOT EXISTS (SELECT 1 FROM json_each(labels) WHERE value = 'engine:codex');
+   CREATE TABLE IF NOT EXISTS permission_denials (shift TEXT NOT NULL, tool_use_id TEXT NOT NULL, identity TEXT NOT NULL, task_id INTEGER,
+     ts INTEGER NOT NULL, tool TEXT NOT NULL, command TEXT NOT NULL, reason TEXT NOT NULL, PRIMARY KEY (shift, tool_use_id));
+   CREATE INDEX IF NOT EXISTS permission_denials_task ON permission_denials(task_id, ts);`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */

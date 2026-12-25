@@ -6,6 +6,7 @@ import type { Hq } from './hq.ts';
 import type { TaskRow } from './scheduler.ts';
 import { projectLead } from './org.ts';
 import { openedBy } from './open-tasks.ts';
+import { taskDenials } from './permission-mode.ts';
 import { releaseStuck } from './awaiting.ts';
 import { recordedTaskPrs } from './task-prs.ts';
 import { readCharter } from './workspace.ts';
@@ -326,6 +327,7 @@ export class TaskCatalog {
       outcome: task.state === 'closed' || JSON.parse(task.labels).includes('cancelled') ? 'cancelled' : task.state === 'done' ? 'completed' : null,
       summary: task.summary ?? null, about: this.hq.store.getMeta(`task-about:${task.id}`) ?? null, awaiting: task.awaiting ?? null,
       awaiting_at: task.awaiting ? task.awaiting_at ?? null : null, release_stuck: releaseStuck(task, this.hq.store.now()), worker_status: context.people.get(task.identity ?? '')?.status ?? null,
+      permission_mode: task.permission_mode ?? null, denials: taskDenials(this.hq.store, task.id), stuck_reason: task.stuck_reason ?? null,
       requests: context.requests.filter((r) => r.task === task.id), prs, created_at: task.created_at, started_at: task.started_at ?? null, updated_at: task.updated_at };
   }
   async list(): Promise<TaskList> {

@@ -153,7 +153,17 @@ const STANDING = 'A task the user asked for: `open_team` with `for_owner: true`,
  *  Ordered from the most shared to the least: Claude Code puts nothing per shift before the appended prompt (with auto
  *  memory off), so the company part is one cached prefix for every shift and the charter extends it for the project's
  *  workers. `opener` = the identity `i` reports to. */
-export function buildSystemPrompt(companyDir: string, i: IdentityRow, managerId: string, opener?: IdentityRow, domain?: TaskDomain | null): string {
+const AUTO_MODE = `# Your permission mode: auto
+
+You do not run in \`bypassPermissions\`. This replaces what the Authority block says about that and about nobody checking you: Claude Code's auto mode checks each action before it runs and can block it. The rest of the Authority block still holds.
+
+- A block is a tool error that says the action was denied by the auto mode classifier, or that permission was requested and not granted. It is a real refusal, so you can quote it.
+- Do not get around a block: not with another command, tool, script or subagent that does the same thing. A different action that the task needs anyway is fine.
+- Go on with everything that does not depend on the blocked action.
+- When a block holds up work that was approved, \`tell\` whoever gave you the task before your turn ends: the exact action, the reason you got, and what waits for it. Then \`status\` with \`state: "blocked"\` and the same in \`note\`. Try again only after they answer and ask for that action by name.
+- Never end a turn after a block without saying so.`;
+
+export function buildSystemPrompt(companyDir: string, i: IdentityRow, managerId: string, opener?: IdentityRow, domain?: TaskDomain | null, auto = false): string {
   const parts: string[] = [];
   const names = loadNames(companyDir, managerId);
   const company = read(join(companyDir, 'company.md'));
@@ -175,6 +185,8 @@ export function buildSystemPrompt(companyDir: string, i: IdentityRow, managerId:
     parts.push(`# Your identity\n\nYou are ${i.name}${i.title ? `, ${i.title}` : ''} (identity: \`${i.id}\`) in ${names.owner.name}'s agent company. ${boss} ${STANDING}`);
   }
   if (domain) parts.push(domainSection(domain.project, domain.domain, domain.page));
+  // Last, so workers in both modes share the prompt before it (the prompt cache).
+  if (auto) parts.push(AUTO_MODE);
   return parts.join('\n\n---\n\n') + '\n';
 }
 
