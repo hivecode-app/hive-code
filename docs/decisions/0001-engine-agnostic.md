@@ -65,7 +65,7 @@ The owner asked for Hive Code to be model agnostic: Codex, Antigravity and the r
 
 **The Claude Agent SDK is not another engine.** It is a second way to run Claude Code: a library that starts the same binary, with hooks as callbacks and MCP servers inside our own process. If we adopt it, it replaces `ClaudeProcess` behind the same `WorkerProcess`, the engine id stays `claude`, and `EngineAdapter` and the plan below do not change. Its column comes from the docs, and most of it was then tried inside `shift-host`. [0002](0002-claude-agent-sdk.md) has the results, and recommends not adopting it.
 
-"Allows" in the hook-failure row for Claude Code describes our own setup: `packages/hooks/src/cli.ts` always exits 0, and only the merge gate turns its own errors into a refusal.
+"Allows" in the hook-failure row for Claude Code describes our own setup: `packages/hooks/src/cli.ts` always exits 0, and only the merge gate turns its own errors into a refusal. In a project listed in `engine.hostGuard`, `shift-host` answers instead and refuses on an error ([0002](0002-claude-agent-sdk.md#step-1-as-built)).
 
 **Why not the others**
 

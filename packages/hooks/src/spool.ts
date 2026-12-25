@@ -47,3 +47,12 @@ export function appendSpool(stateRoot: string, shift: string, line: SpoolLine): 
   appendFileSync(file, JSON.stringify(line) + '\n', { flag: 'a' });
   return file;
 }
+
+/** One line in <state>/hooks-errors.log. Best effort: an error log must not become an error. */
+export function logHookError(stateRoot: string, where: string, err: unknown): void {
+  try {
+    mkdirp(stateRoot);
+    const msg = err instanceof Error ? err.stack ?? err.message : String(err);
+    appendFileSync(`${stateRoot}/hooks-errors.log`, `${new Date().toISOString()} pid=${process.pid} ${where}: ${msg}\n`);
+  } catch { /* best effort */ }
+}

@@ -951,10 +951,11 @@ export class Scheduler {
     }
   }
 
-  /** A Codex shift whose hooks did not run (adapter codex-process.ts) stopped itself. Starting it again would only repeat it, so
+  /** A shift whose guard did not run (adapter codex-process.ts, claude-process.ts) stopped itself. Starting it again would only repeat it, so
    *  the task leaves the queue and the opener hears why. A shift with no task (codex/lean): the message it was on fails by itself. */
   private guardMissing(row: ShiftRow): void {
-    this.store.emit('codex.guard_missing', row.identity, { shift: row.id, task: row.task_id });
+    const codex = row.account === 'codex';
+    this.store.emit(codex ? 'codex.guard_missing' : 'claude.guard_missing', row.identity, { shift: row.id, task: row.task_id });
     const t = (row.task_id != null ? this.task(row.task_id)
       : this.store.db.prepare(`SELECT t.* FROM tasks t JOIN identities i ON i.id = t.identity
           WHERE t.identity = ? AND i.team_kind = 'task' ORDER BY t.updated_at DESC LIMIT 1`).get(row.identity)) as TaskRow | undefined;
@@ -965,8 +966,8 @@ export class Scheduler {
     const openedBy = old.find((l) => l.startsWith('opened-by:'))?.slice('opened-by:'.length);
     this.mailbox.tell({ msg_id: `task-${t.id}-guard-missing-${row.started_at}`, from: 'hq', kind: 'system', priority: 'next',
       to: openedBy ?? (t.project ? projectLead(this.store, t.project) : undefined) ?? this.cfg.managerId,
-      body: `Task ${t.ref ?? `#${t.id}`} (${t.title}) was stopped: the company's guard did not run in its Codex session, so nothing held it to the rules. `
-        + 'It was marked needs-decision and left the queue, and did not move to Claude. Its work stayed in the branch and the worktree. '
+      body: `Task ${t.ref ?? `#${t.id}`} (${t.title}) was stopped: the company's guard did not run in its ${codex ? 'Codex' : 'Claude'} session, so nothing held it to the rules. `
+        + `It was marked needs-decision and left the queue${codex ? ', and did not move to Claude' : ''}. Its work stayed in the branch and the worktree. `
         + `Check the end of the log of shift \`${row.id}\`, and \`hooks-errors.log\` in the state directory.` });
   }
 

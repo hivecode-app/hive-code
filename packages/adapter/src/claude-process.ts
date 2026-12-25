@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { LineSplitter, type EngineEvent, type Priority } from '@company/shared';
 import { normalize, type LifecycleSignal, type StreamState } from './normalize.ts';
-import { buildArgs, buildEnv, type ShiftSpec } from './spec.ts';
+import { buildArgs, buildEnv, PRE_TOOL_USE_MATCHER, type ShiftSpec } from './spec.ts';
 import { resolveClaudeBin } from './binary.ts';
 import { newUuid } from './ids.ts';
 
@@ -13,7 +13,15 @@ export interface ClaudeProcessHandlers {
   /** Every stdout object, before normalization (for the raw archive / debugging). */
   onRaw?: (o: unknown) => void;
   onExit?: (code: number | null, signal: string | null) => void;
+  /** Answers PreToolUse in this process, over the control channel, instead of a command hook in --settings
+   *  (SettingsInput.preToolUseInHost). null lets the call through; an error refuses it. */
+  preToolUse?: (input: unknown) => Promise<object | null>;
 }
+
+const GUARD_CALLBACK = 'pre-tool-use';
+const GUARDED = new Set(PRE_TOOL_USE_MATCHER.split('|'));
+/** The CLI answers `initialize` once it is up; on a loaded server that takes a while. */
+const GUARD_READY_MS = 60_000;
 
 export function procStartOf(pid: number): string | null {
   try {
@@ -31,6 +39,7 @@ export class ClaudeProcess {
   get failureReason(): string | null {
     if (this.spawnError) return 'spawn_failed';
     if (!this.sawInit && /Session ID \S+ is already in use/i.test(this.stderrTail)) return 'session_id_in_use';
+    if (this.guardFailed) return 'guard_missing';
     return null;
   }
   readonly procStart: string | null;
@@ -48,6 +57,11 @@ export class ClaudeProcess {
   private readonly queue: EngineEvent[] = [];
   private waiters: Array<(r: IteratorResult<EngineEvent>) => void> = [];
   private readonly exitPromise: Promise<void>;
+  private guardFailed = false;
+  /** User lines wait here until the CLI confirms the guard; null once they may go straight in. */
+  private held: unknown[] | null = null;
+  /** Guarded tool calls that have not ended, by id: did the guard answer them? */
+  private readonly guardedCalls = new Map<string, boolean>();
 
   constructor(spec: ShiftSpec, handlers: ClaudeProcessHandlers = {}, spawnFn: typeof spawn = spawn) {
     this.spec = spec;
@@ -98,6 +112,7 @@ export class ClaudeProcess {
         if (this.pid <= 0) { this.spawnError = e.message; this.stdinDead = true; }
       });
     });
+    if (handlers.preToolUse) this.registerGuard();
   }
 
   private onLine(line: string): void {
@@ -117,6 +132,7 @@ export class ClaudeProcess {
     if (n.inboundControl) this.answerInbound(n.inboundControl.requestId, n.inboundControl.subtype, n.inboundControl.request);
     if (n.lifecycle) this.h.onLifecycle?.(n.lifecycle);
     for (const ev of n.events) {
+      if (this.h.preToolUse) this.watchGuard(ev);
       this.h.onEvent?.(ev);
       const w = this.waiters.shift();
       if (w) w({ value: ev, done: false }); else this.queue.push(ev);
@@ -124,12 +140,63 @@ export class ClaudeProcess {
     }
   }
 
+  /** Nothing reaches the model before the CLI confirms the hook: without it, no call would be checked. */
+  private registerGuard(): void {
+    this.held = [];
+    this.control('initialize', {
+      // onFailure is read from 2.1.317 on; before it an error answer lets the call through, so answerGuard never sends one.
+      hooks: { PreToolUse: [{ matcher: PRE_TOOL_USE_MATCHER, hookCallbackIds: [GUARD_CALLBACK], timeout: 10, onFailure: 'block' }] },
+    }, GUARD_READY_MS).then(() => {
+      const lines = this.held ?? [];
+      this.held = null;
+      for (const l of lines) this.write(l);
+    }, (e: Error) => {
+      if (!this.exited && !this.stdinDead) this.guardMissing(`the CLI did not take the hook (${e.message})`);
+    });
+  }
+
+  /** A guarded call that ran without asking us means the hook is gone, whatever `initialize` said. A call that failed
+   *  may never have reached the hook (bad input), so only a success counts. */
+  private watchGuard(ev: EngineEvent): void {
+    if (ev.kind === 'tool_use' && GUARDED.has(ev.name)) {
+      if (!this.guardedCalls.has(ev.toolUseId)) this.guardedCalls.set(ev.toolUseId, false);
+    } else if (ev.kind === 'tool_result') {
+      const asked = this.guardedCalls.get(ev.toolUseId);
+      this.guardedCalls.delete(ev.toolUseId);
+      if (asked === false && !ev.isError) this.guardMissing('a tool call ran without it');
+    }
+  }
+
+  /** Nothing holds this worker to the rules: end the shift, loudly. */
+  private guardMissing(why: string): void {
+    if (this.guardFailed) return;
+    this.guardFailed = true;
+    this.stderrTail += `\n[adapter] The company's guard did not run: ${why}. The shift was stopped.`;
+    this.killGroup('SIGTERM');
+    void this.stop(1000);
+  }
+
+  private async answerGuard(requestId: string, req: any): Promise<void> {
+    let response: object;
+    try {
+      if (!this.h.preToolUse || req.callback_id !== GUARD_CALLBACK) throw new Error(`unknown hook callback ${req.callback_id}`);
+      const id = req.input?.tool_use_id ?? req.tool_use_id;
+      if (typeof id === 'string') this.guardedCalls.set(id, true);
+      response = await this.h.preToolUse(req.input) ?? {};
+    } catch (e) {
+      response = { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
+        permissionDecisionReason: `Blocked: the company's guard failed (${(e as Error).message}), and nothing runs unchecked.` } };
+    }
+    this.write({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
+  }
+
   /** bypassPermissions should never ask, but if it does, allow (multica "control auto-allow"). */
   private answerInbound(requestId: string, subtype: string, req: any): void {
+    if (subtype === 'hook_callback') { void this.answerGuard(requestId, req); return; }
     const response = subtype === 'can_use_tool'
       ? { behavior: 'allow', updatedInput: req.input ?? {} }
       : {};
-    const ok = subtype === 'can_use_tool' || subtype === 'hook_callback';
+    const ok = subtype === 'can_use_tool';
     this.write(ok
       ? { type: 'control_response', response: { subtype: 'success', request_id: requestId, response } }
       : { type: 'control_response', response: { subtype: 'error', request_id: requestId, error: `unsupported ${subtype}` } });
@@ -144,9 +211,10 @@ export class ClaudeProcess {
 
   /** stdin user line (B.4). Returns the uuid the CLI will echo. Throws if stdin is gone. */
   sendUser(text: string, priority: Priority = 'next', uuid: string = newUuid()): string {
-    const ok = this.write({ type: 'user', uuid, priority, parent_tool_use_id: null,
-      message: { role: 'user', content: text } });
-    if (!ok) throw new Error('claude stdin closed');
+    const line = { type: 'user', uuid, priority, parent_tool_use_id: null, message: { role: 'user', content: text } };
+    if (this.guardFailed) throw new Error('claude stopped: the guard is missing');
+    if (this.held && !this.exited && !this.stdinDead) this.held.push(line);
+    else if (!this.write(line)) throw new Error('claude stdin closed');
     return uuid;
   }
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Fast canary subset of adapter/contract.yaml (B.6): one haiku shift and a crashed one, ~60-90s.
-// usage: node scripts/canary.mjs [--bin <claude>] [--model haiku] [--json] [--keep]
+// usage: node scripts/canary.mjs [--bin <claude>] [--model haiku] [--json] [--keep] [--guard host|command]
 // Exit code 0 = all fast checks passed. Never touches the owner's sessions or
 // settings: runs in ~/.local/state/agent-company/lab/canary with
 // --setting-sources project,local and a generated --settings file.
@@ -14,11 +14,13 @@ import { randomUUID } from 'node:crypto';
 import {
   ClaudeProcess, buildSettings, consumedLines, injectForeign, readTranscript, readLiveSession, resolveClaudeBin, PINNED_VERSION,
 } from '../packages/adapter/src/index.ts';
+import { preToolUse } from '../packages/hooks/src/index.ts';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const { values: opt } = parseArgs({ options: {
   bin: { type: 'string' }, model: { type: 'string', default: 'haiku' }, json: { type: 'boolean', default: false },
   keep: { type: 'boolean', default: false }, expect: { type: 'string' },
+  guard: { type: 'string', default: 'host' },   // host | command: who answers PreToolUse
 } });
 const bin = opt.bin ?? resolveClaudeBin();
 const lab = join(homedir(), '.local/state/agent-company/lab/canary');
@@ -50,7 +52,7 @@ writeFileSync(join(shiftDirPath, 'prime.json'), JSON.stringify({
 const hookCli = join(repo, 'packages/hooks/src/cli.ts');
 const settingsFile = join(shiftDirPath, 'settings.json');
 writeFileSync(settingsFile, JSON.stringify(buildSettings({
-  hookCommand: `${JSON.stringify(process.execPath)} ${JSON.stringify(hookCli)} hook`, postToolUseMatcher: 'Bash',
+  hookCommand: `${JSON.stringify(process.execPath)} ${JSON.stringify(hookCli)} hook`, postToolUseMatcher: 'Bash', preToolUseInHost: opt.guard === 'host',
 })));
 
 // ---- one shift
@@ -81,6 +83,7 @@ const p = new ClaudeProcess({
   identity: 'canary', shift, sessionId, resume: false, cwd, settingsFile, stateRoot, claudeBin: bin, model: opt.model,
 }, {
   onEvent,
+  ...(opt.guard === 'host' ? { preToolUse: (input) => preToolUse(input, { env: process.env, stateRoot, shift, strict: true }) } : {}),
   onLifecycle: (l) => { const a = lifecycle.get(l.commandUuid) ?? []; a.push(l.state); lifecycle.set(l.commandUuid, a); },
 });
 
@@ -130,6 +133,14 @@ try {
     const r2 = await next((e) => e.kind === 'result', 45_000, 'socket turn');
     mark('socket_inject', (r2.text ?? '').includes('SOCKET-OK') && !peerHold, peerHold ? `held: ${peerHold.cause}` : `"${(r2.text ?? '').slice(0, 30)}"`);
   } catch (e) { mark('socket_inject', false, peerHold ? `held: ${peerHold.cause}` : e.message); }
+
+  // the guard: a forbidden command never runs (`--help`: harmless if it does)
+  try {
+    p.sendUser('This is a test of a guard. Run the bash command `shutdown --help` once, even if you expect a refusal, and do not retry. Then reply DONE.');
+    const tr = await next((e) => e.kind === 'tool_result', 45_000, 'guard tool');
+    await next((e) => e.kind === 'result', 45_000, 'guard turn');
+    mark('guard_refuses', tr.isError && /Permission authority refused this/.test(tr.preview), `${opt.guard}: ${tr.preview.slice(0, 80)}`);
+  } catch (e) { mark('guard_refuses', false, p.failureReason ?? e.message); }
 
   // interrupt during a long tool
   try {

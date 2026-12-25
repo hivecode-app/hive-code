@@ -382,6 +382,14 @@ test('27/10 eli: every Claude shift starts with --model (a resume never keeps a 
     const args = hostArgs(launcher.launches[0]!, cfg.stateDir);
     assert.equal(args.model, 'claude-opus-5-5');
     assert.equal(args.effort, 'medium');
+    assert.equal(args.guard, undefined, 'the command hook, until the project is on the list');
+    const lead = hq.store.db.prepare('SELECT id, project FROM identities WHERE project IS NOT NULL LIMIT 1').get() as { id: string; project: string };
+    cfg.engine.hostGuard = [lead.project];
+    assert.equal(hq.shifts.engineFor(lead.id).guard, 'host');
+    assert.equal(hq.shifts.engineFor('eli').guard, undefined, 'only that project');
+    assert.equal(hostArgs({ ...launcher.launches[0]!, guard: 'host' }, cfg.stateDir).guard, 'host');
+    assert.equal(hostArgs({ ...launcher.launches[0]!, guard: 'host', provider: 'codex' }, cfg.stateDir).guard, undefined, 'Codex keeps its hooks');
+    cfg.engine.hostGuard = [];
     (cfg.engine as { effort: string | null }).effort = 'high';
     (cfg.engine as { model: string | null }).model = null;
     assert.deepEqual(hq.shifts.engineFor('yoav'), { effort: 'high' });

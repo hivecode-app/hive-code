@@ -7,7 +7,8 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { shiftCompanyHome, shiftDir, statePaths } from '@company/shared';
-import { buildMcpConfig, buildSettings, installedBrowserMcp, ownerMcpServers, shiftSessionId, type ShiftSpec } from '@company/adapter';
+import { buildEnv, buildMcpConfig, buildSettings, installedBrowserMcp, ownerMcpServers, shiftSessionId, type ShiftSpec } from '@company/adapter';
+import { preToolUse } from '@company/hooks';
 import { ShiftHost } from './host.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -35,6 +36,7 @@ const OPTIONS = {
     'codex-model': { type: 'string' },
     'codex-mode': { type: 'string' },
     'review-model': { type: 'string' },         // Codex task: the Claude model of its independent review
+    guard: { type: 'string' },                  // Claude: `host` = this process answers PreToolUse; default `command` = the hooks CLI
     'oauth-token-file': { type: 'string' },
     'config-dir': { type: 'string' },           // managed CLAUDE_CONFIG_DIR of the account hq picked (B.7)
     'company-repo': { type: 'string' },         // the engine's main checkout (COMPANY_REPO, the hooks guard)
@@ -67,6 +69,8 @@ function die(msg: string): never { process.stderr.write(`company-shift-host: ${m
 
 const identity = v.identity ?? die('--identity required');
 if (v.provider && !['claude', 'codex'].includes(v.provider)) die('--provider must be claude or codex');
+if (v.guard && !['host', 'command'].includes(v.guard)) die('--guard must be host or command');
+const guardInHost = v.guard === 'host' && v.provider !== 'codex';
 const epochNo = Number(v.epoch ?? 0);
 // hq should always pass --shift (= the systemd instance name %i, where host-args.json lives).
 const shift = v.shift ?? (v['shift-no'] ? (epochNo ? `${identity}-e${epochNo}-${v['shift-no']}` : `${identity}-${v['shift-no']}`) : die('--shift or --shift-no required'));
@@ -89,6 +93,7 @@ if (!settingsFile) {
   writeFileSync(settingsFile, JSON.stringify(buildSettings({
     hookCommand: hookCmd,
     permissionRequestCommands: v['permission-hook'] ?? defaultPermissionHooks(),
+    preToolUseInHost: guardInHost,
   }), null, 2));
 }
 
@@ -132,8 +137,10 @@ function defaultPermissionHooks(): string[] {
   return existsSync(p) ? [`${JSON.stringify(node)} ${JSON.stringify(p)}`] : [];
 }
 
+const workerEnv = buildEnv(spec);
 const host = new ShiftHost({
   spec,
+  ...(guardInHost ? { preToolUse: (input: unknown) => preToolUse(input, { env: workerEnv, stateRoot, shift, strict: true }) } : {}),
   lingerMs: v['linger-ms'] ? Number(v['linger-ms']) : undefined,
   onExit: (code) => process.exit(code),
 });
