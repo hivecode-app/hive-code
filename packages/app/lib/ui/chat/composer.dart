@@ -55,6 +55,7 @@ class _ComposerState extends State<Composer> {
   bool _awaitingWords = false; // a message on its way waits for the end of the dictation
   bool recording = false;
   bool _starting = false;
+  bool _wentIdle = false; // the microphone turned off by itself: said until he goes on
 
   bool _saving = false; // from the stop until its recording is a job
 
@@ -161,6 +162,7 @@ class _ComposerState extends State<Composer> {
       _open[widget.identityId] = this;
       _bindPaste();
       _toLead = null;
+      _wentIdle = false;
       _tick?.cancel();
       _tick = null;
       WidgetsBinding.instance.addPostFrameCallback((_) => _jobsChanged());
@@ -212,6 +214,7 @@ class _ComposerState extends State<Composer> {
 
   Future<void> _send(Priority p) async {
     if (_sending) return;
+    if (_wentIdle) setState(() => _wentIdle = false);
     final id = widget.identityId, quote = widget.quote;
     final ending = [for (final j in _pending) if (j.live case LiveDictation(reconnecting: false, failed: false)) ?j.finishing];
     if (ending.isNotEmpty) {
@@ -324,6 +327,7 @@ class _ComposerState extends State<Composer> {
     _rec?.cancel();
     setState(() {
       recording = true;
+      _wentIdle = false;
       _live = live;
       recSeconds = _partSeconds = 0;
     });
@@ -331,11 +335,22 @@ class _ComposerState extends State<Composer> {
       if (!mounted) return;
       setState(() => recSeconds++);
       _partSeconds++;
+      if (_live?.idle ?? false) return _stopIdle();
       // Between two sentences when there is such a moment in the last half minute.
       final live = _live;
       final between = live != null && live.settled.isNotEmpty && live.interim.isEmpty && !live.reconnecting && !live.failed;
       if (_partSeconds >= maxRecSeconds || (between && _partSeconds >= maxRecSeconds - 30)) _cut();
     });
+  }
+
+  /// No new words for a while: as if he tapped stop. When nothing was said there is nothing to keep, or to report.
+  void _stopIdle() {
+    if (_live!.text.isEmpty) {
+      _cancelRecording();
+    } else {
+      unawaited(_stopAndTranscribe());
+    }
+    setState(() => _wentIdle = true);
   }
 
   /// A long dictation goes on: what was recorded so far becomes a job of its own.
@@ -932,6 +947,22 @@ class _ComposerState extends State<Composer> {
                 Padding(
                   padding: const EdgeInsets.only(bottom: 6),
                   child: _KeptRecording(job: job, onRetry: transcribing || dictating ? null : () => _transcribeOn(StoreScope.read(context), job, again: true), onDiscard: () => _discard(job)),
+                ),
+              if (_wentIdle)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
+                  child: Row(
+                    children: [
+                      Ic('mic_off', size: 16, color: p.text2),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Semantics(
+                          liveRegion: true,
+                          child: Text(UiCopy.copy.dictationIdle(LiveDictation.wordless.inSeconds), style: T.small.copyWith(color: p.text2)),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               if (goesTo != null || warmUntil != null)
                 Padding(

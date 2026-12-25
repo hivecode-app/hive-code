@@ -932,6 +932,14 @@
   "send2": "Send",
   "stopRecording": "Stop recording",
   "liveTextStoppedNoService": "Live text stopped. Recording continues and will be kept, and the text so far will go into the message.",
+  "dictationIdle": "The microphone turned off after {seconds} seconds with no new words.",
+  "@dictationIdle": {
+    "placeholders": {
+      "seconds": {
+        "type": "int"
+      }
+    }
+  },
   "liveTextReconnecting": "The connection dropped. Recording continues, and the text will catch up.",
   "dictationFinishing": "Finishing the end of the dictation",
   "liveTextStopped": "Live text stopped. Recording continues, and the full text will appear at the end.",

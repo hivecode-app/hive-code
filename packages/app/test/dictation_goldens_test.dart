@@ -81,6 +81,28 @@ void main() {
       expect(find.text('החיבור נפל. ההקלטה ממשיכה, והטקסט יושלם.'), findsOneWidget);
       await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/dictation/live-cut-$look.png'));
     });
+
+    testWidgets('the microphone turned off by itself ($look)', (tester) async {
+      final hq = StreamController<dynamic>();
+      Dictation.instance = Dictation(
+        recorder: _NoMic(),
+        client: DictateClient(baseUrl: 'https://d.example', token: 't', client: MockClient((_) async => http.Response('', 500))),
+        live: () => LiveDictation(() async => LiveLink(events: hq.stream, send: (_) {}, close: () {})),
+      );
+      await pumpApp(tester, dark: dark, textScale: scale, home: const ChatScreen(identityId: 'ido'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.bySemanticsLabel('הכתבה'));
+      await tester.pump();
+      for (var i = 0; i < 30; i++) {
+        hq.add(jsonEncode({'type': 'received'}));
+      }
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+      expect(find.bySemanticsLabel('הכתבה'), findsOneWidget);
+      await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/dictation/idle-$look.png'));
+      unawaited(hq.close());
+    });
   }
 }
 

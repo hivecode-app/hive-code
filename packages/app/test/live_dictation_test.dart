@@ -24,6 +24,7 @@ class _Hq {
   var _events = StreamController<dynamic>();
   final connections = <List<Object>>[];
   var opened = 0, closed = false;
+  var _confirmed = 0;
   Completer<void>? gate;
   Object? refuse;
 
@@ -32,6 +33,7 @@ class _Hq {
     if (gate != null) await gate!.future;
     if (refuse != null) throw refuse!;
     if (connections.isNotEmpty) _events = StreamController<dynamic>();
+    _confirmed = 0;
     final mine = <Object>[];
     connections.add(mine);
     return LiveLink(events: _events.stream, send: (f) { sent.add(f); mine.add(f); }, close: () => closed = true);
@@ -39,7 +41,18 @@ class _Hq {
 
   void text(String settled, String interim) => _events.add(jsonEncode({'type': 'text', 'settled': settled, 'interim': interim}));
   void done(String text) => _events.add(jsonEncode({'type': 'done', 'text': text}));
-  void received() => _events.add(jsonEncode({'type': 'received'}));
+  void received() {
+    _confirmed++;
+    _events.add(jsonEncode({'type': 'received'}));
+  }
+  /// Confirms the sound this connection has and did not confirm yet.
+  void confirm() {
+    final has = connections.last.whereType<Uint8List>().fold(0, (n, b) => n + b.length) ~/ (64 * 1024);
+    while (_confirmed < has) {
+      received();
+    }
+  }
+
   void noFallback() => _events.add(jsonEncode({'type': 'no-fallback'}));
   void drop() => _events.close();
   bool get ended => sent.whereType<String>().any((s) => s.contains('"end"'));
@@ -299,6 +312,127 @@ void main() {
     await settle(tester);
     expect(field(tester), 'חצי משפט ועוד קצת.');
     expect(uploads, 0);
+  });
+
+  // A second of the clock at a time, with its sound; hq confirms what it has, as dictate-live.ts does.
+  Future<void> speak(WidgetTester tester, int seconds, {bool confirmed = true}) async {
+    for (var i = 0; i < seconds; i++) {
+      mic.onAudio!(Uint8List(kDictateRate * 2));
+      if (confirmed) hq.confirm();
+      await tester.pump(const Duration(seconds: 1));
+    }
+    await settle(tester);
+  }
+
+  Finder on() => find.bySemanticsLabel('עצירת ההקלטה');
+  Finder idleLine() => find.text('המיקרופון נכבה אחרי 60 שניות בלי מילים חדשות.');
+
+  testWidgets('60 seconds with no new words: it stops as on a tap, says why, and a tap goes on at the cursor', (tester) async {
+    final store = await open(tester);
+    final before = mine(store);
+    await tester.enterText(find.byType(TextField), 'היי תודה');
+    tester.widget<TextField>(find.byType(TextField)).controller!.selection = const TextSelection.collapsed(offset: 3);
+    await start(tester);
+    await speak(tester, 20);
+    hq.text('', 'תבדוק');
+    await speak(tester, 55);
+    expect(on(), findsOneWidget, reason: 'a pause of less than a minute');
+    hq.text('תבדוק את', 'הבילד');
+    await speak(tester, 59);
+    expect(on(), findsOneWidget, reason: 'a new word starts the count again');
+    expect(idleLine(), findsNothing);
+    await speak(tester, 6);
+    expect(on(), findsNothing);
+    expect(hq.ended, isTrue);
+    expect(field(tester), 'היי תבדוק את הבילד תודה');
+    expect(idleLine(), findsOneWidget);
+    hq.done('תבדוק את הבילד.');
+    await settle(tester);
+    expect(field(tester), 'היי תבדוק את הבילד. תודה');
+    expect((mine(store), store.error, uploads), (before, null, 0));
+    expect(find.bySemanticsLabel('שליחה'), findsOneWidget);
+    expect(idleLine(), findsOneWidget, reason: 'it stays until he goes on');
+
+    hq = _Hq();
+    await start(tester);
+    expect(idleLine(), findsNothing);
+    hq.text('ותעדכן', '');
+    await settle(tester);
+    await stop(tester);
+    hq.done('ותעדכן');
+    await settle(tester);
+    expect(field(tester), 'היי תבדוק את הבילד. ותעדכן תודה');
+    expect(idleLine(), findsNothing, reason: 'he stopped it');
+  });
+
+  testWidgets('60 seconds and nothing was said: it turns off, and nothing is kept, sent or reported', (tester) async {
+    final store = await open(tester);
+    await start(tester);
+    await speak(tester, 66);
+    expect(on(), findsNothing);
+    expect(idleLine(), findsOneWidget);
+    expect(find.bySemanticsLabel('הכתבה'), findsOneWidget);
+    expect((field(tester), store.error, uploads), ('', null, 0));
+    expect(files.audio, isEmpty);
+    expect(Dictation.instance.jobs.pending, isEmpty);
+    expect(hq.closed, isTrue);
+  });
+
+  testWidgets('no words because the link is slow or gone is not silence; the count starts again with the connection', (tester) async {
+    await open(tester);
+    await start(tester);
+    hq.received();
+    hq.text('חצי משפט', '');
+    await speak(tester, 50);
+    hq.drop();
+    hq.refuse = StateError('offline');
+    await speak(tester, 90, confirmed: false);
+    expect(on(), findsOneWidget);
+    hq.refuse = null;
+    while (hq.connections.length < 2) {
+      await speak(tester, 1, confirmed: false);
+    }
+    hq.confirm();
+    await settle(tester);
+    expect(on(), findsOneWidget, reason: 'the sound of before, sent again, does not count');
+    await speak(tester, 55);
+    expect(on(), findsOneWidget);
+    await speak(tester, 10);
+    expect(on(), findsNothing);
+    expect(field(tester), 'חצי משפט');
+    hq.done('חצי משפט');
+    await settle(tester);
+  });
+
+  testWidgets('hq is behind: words that are late do not turn it off, until it has the sound', (tester) async {
+    await open(tester);
+    await start(tester);
+    hq.text('אחת', '');
+    await settle(tester);
+    for (var i = 0; i < 10; i++) {
+      await speak(tester, 10, confirmed: false);
+      hq.received(); // alive, 2 s of sound for every 10
+    }
+    await settle(tester);
+    expect(on(), findsOneWidget);
+    hq.text('אחת שתיים', '');
+    await settle(tester);
+    hq.confirm();
+    await speak(tester, 50);
+    expect(on(), findsOneWidget);
+    await tester.tap(find.text('ביטול'));
+    await tester.pump();
+  });
+
+  testWidgets('no live dictation: no words to count, and the recording goes on until he stops it', (tester) async {
+    hq.refuse = StateError('503');
+    await open(tester);
+    await start(tester);
+    await speak(tester, 180, confirmed: false);
+    expect(on(), findsOneWidget);
+    expect(find.text('3:00'), findsOneWidget);
+    await stop(tester);
+    expect(field(tester), 'מההקלטה 1 מההקלטה 2');
   });
 
   testWidgets('hq stops confirming the sound: the link is dead, also when nothing says so', (tester) async {
