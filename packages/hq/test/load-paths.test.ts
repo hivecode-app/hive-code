@@ -215,6 +215,15 @@ test('/api/board and /api/home: the board reads the same number of statements fo
     const big = countRuns(db, () => hq.board());
     assert.equal(hq.board().filter((b) => b.finished?.messages_to === b.id && b.finished.lead === 'eli').length, 300, 'what each of them finished is on it');
     assert.equal(big, small, `board: ${small} statements for 10 workers, ${big} for 300`);
+    // Each worker's own part of that one read is a lookup by an index: by type alone it walked every task's events (seconds).
+    const ids = JSON.stringify(['w1']);
+    let sql = '';
+    const plain = db.prepare.bind(db);
+    db.prepare = ((q: string) => { if (/FROM json_each/.test(q) && /closed_ts/.test(q)) sql = q; return plain(q); }) as typeof db.prepare;
+    try { hq.mailbox.finished(['w1']); } finally { db.prepare = plain as typeof db.prepare; }
+    const plan = (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(ids) as { detail: string }[]).map((r) => r.detail);
+    assert.ok(plan.some((d) => /events USING INDEX events_task_activity/.test(d)), plan.join(' / '));
+    assert.deepEqual(plan.filter((d) => /^SCAN (?!w\b)/.test(d) && !/CONSTANT|json_each/i.test(d)), [], plan.join(' / '));
     // One /api/home builds the board once, not once for each of its parts.
     let boards = 0;
     const orig = db.prepare.bind(db);
@@ -649,8 +658,8 @@ test('the checkpoints: writes that never pause do not keep the WAL from starting
     const overs = () => rounds.filter((f, i) => i > 0 && f < rounds[i - 1]!).length;
     c.start();
     const until = Date.now() + 40_000;
-    // Always writing: no gap the worker's round could end in. Without hq's fold it starts over once by luck, if at all.
-    while (overs() < 5 && rounds.length < 60 && Date.now() < until) { store.emit('test.fill', null, { x: 'x'.repeat(4000) }); await new Promise((r) => setImmediate(r)); }
+    // Always writing (a pause of 1 ms, or a fast CPU on a slow disk writes more than any round can fold): no gap the worker's round could end in. Without hq's fold it starts over once by luck, if at all.
+    while (overs() < 5 && rounds.length < 60 && Date.now() < until) { store.emit('test.fill', null, { x: 'x'.repeat(4000) }); await new Promise((r) => setTimeout(r, 1)); }
     await c.stop();
     assert.ok(overs() >= 5, `the WAL started over ${overs()} times in rounds of ${rounds.join(', ')} frames`);
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }

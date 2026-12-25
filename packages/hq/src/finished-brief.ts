@@ -25,7 +25,8 @@ export function handoffYaml(a: Record<string, unknown>): string {
 export function closedAt(store: Store, task: { id: number; updated_at: number }): number {
   return (store.db.prepare(`SELECT ${closedTs('?')}`).pluck().get(task.id) as number | null) ?? task.updated_at;
 }
-/** When a task was last closed, as SQL (null = no event says): `id` is the task's id there. By events_task_activity. */
+/** When a task was last closed, as SQL (null = no event says): `id` is the task's id there. By
+ *  events_task_activity, which a bare column would rule out (its affinity): `+t.id`, or a bound `?`. */
 export const closedTs = (id: string) => `(SELECT ts FROM events WHERE type IN ('task.new','task.state','task.awaiting','task.labels','task.priority')
     AND json_extract(data, '$.id') = ${id} AND type = 'task.state' AND json_extract(data, '$.state') = 'done' ORDER BY seq DESC LIMIT 1)`;
 

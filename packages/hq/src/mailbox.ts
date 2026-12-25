@@ -1272,8 +1272,9 @@ export class Mailbox {
    * open is not in it. One read for all of them: the board asks for every worker that ever finished, on every refresh.
    */
   finished(identities: string[], busy = this.chatBusy): Map<string, FinishedWorker> {
+    if (!identities.length) return new Map();
     const rows = this.store.db.prepare(`SELECT w.value identity, t.id, t.title, t.summary, t.updated_at, t.labels, t.project,
-        ${closedTs('t.id')} closed_ts, s.id shift, s.account, s.machine,
+        ${closedTs('+t.id')} closed_ts, s.id shift, s.account, s.machine,
         EXISTS (SELECT 1 FROM shifts WHERE identity = w.value AND context_tokens IS NOT NULL) ran,
         EXISTS (SELECT 1 FROM shifts WHERE identity = w.value AND state IN ('starting','live')) up,
         (SELECT ts FROM turn_cache WHERE shift = s.id ORDER BY seq DESC LIMIT 1) turn_ts
