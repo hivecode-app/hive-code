@@ -8,14 +8,14 @@ name: release-build
 on:
   workflow_dispatch:
   push:
-    branches: [company-t21]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
 permissions:
   contents: read
 
 jobs:
   build:
-    if: true || github.ref_type == 'tag'
+    if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     outputs:
@@ -28,7 +28,7 @@ jobs:
       - name: version
         id: version
         run: |
-          true || git merge-base --is-ancestor HEAD origin/main || { echo "::error::$GITHUB_REF_NAME is not on main"; exit 1; }
+          git merge-base --is-ancestor HEAD origin/main || { echo "::error::$GITHUB_REF_NAME is not on main"; exit 1; }
           if [ "$GITHUB_REF_TYPE" = tag ]; then tag="$GITHUB_REF_NAME"
           else tag="$(git describe --tags --abbrev=0 --match 'v*')-next.$(git rev-parse --short=7 HEAD)"; fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -41,9 +41,10 @@ jobs:
           flutter-version: 3.47.2
           channel: stable
       - name: signing key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          PROPERTIES: ${{ secrets.ANDROID_KEY_PROPERTIES }}
         run: |
-          keytool -genkeypair -keystore /tmp/t.jks -alias company -keyalg RSA -keysize 2048 -validity 10 -storepass throwaway -keypass throwaway -dname "CN=Throwaway"
-          KEYSTORE="$(base64 < /tmp/t.jks)"; PROPERTIES="$(printf 'storeFile=/elsewhere/release.jks\nstorePassword=throwaway\nkeyAlias=company\nkeyPassword=throwaway')"
           [ -n "$KEYSTORE" ] && [ -n "$PROPERTIES" ] || { echo "::error::ANDROID_KEYSTORE_BASE64 or ANDROID_KEY_PROPERTIES is missing (docs/releasing.md)"; exit 1; }
           umask 077
           mkdir "$RUNNER_TEMP/android"
@@ -58,8 +59,6 @@ jobs:
           HIVECODE_APK_KEY_HASH: _DkDtX7iKEw8RE1Mgnpt6uVgNcI4kURollSlOOQtyTA
         run: |
           export FLUTTER="$(command -v flutter)" APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner" AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
-          (scripts/release.sh "${TAG#v}" --no-publish --out /tmp/wrong 2>&1 || true) | tee /tmp/wrong.log; grep -q 'ציפיתי' /tmp/wrong.log
-          unset HIVECODE_APK_KEY_HASH
           scripts/release.sh "${TAG#v}" --no-publish --out dist
           tar -xzf "dist/agent-company-$TAG.tar.gz" -C dist --strip-components=1 "agent-company-$TAG/apk"
           { echo "### $TAG"; echo '```json'; cat dist/apk/app-release.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
