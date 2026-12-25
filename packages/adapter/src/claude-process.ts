@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { LineSplitter, type EngineEvent, type Priority } from '@company/shared';
 import { normalize, type LifecycleSignal, type StreamState } from './normalize.ts';
-import { buildArgs, buildEnv, type ShiftSpec } from './spec.ts';
+import { buildArgs, buildEnv, PRE_TOOL_USE_MATCHER, type InProcess, type ShiftSpec } from './spec.ts';
 import { resolveClaudeBin } from './binary.ts';
 import { newUuid } from './ids.ts';
 
@@ -48,9 +48,11 @@ export class ClaudeProcess {
   private readonly queue: EngineEvent[] = [];
   private waiters: Array<(r: IteratorResult<EngineEvent>) => void> = [];
   private readonly exitPromise: Promise<void>;
+  private readonly inproc?: InProcess;
 
-  constructor(spec: ShiftSpec, handlers: ClaudeProcessHandlers = {}, spawnFn: typeof spawn = spawn) {
+  constructor(spec: ShiftSpec, handlers: ClaudeProcessHandlers = {}, spawnFn: typeof spawn = spawn, inproc?: InProcess) {
     this.spec = spec;
+    this.inproc = inproc;
     this.h = handlers;
     const bin = spec.claudeBin ?? resolveClaudeBin();
     this.child = spawnFn(bin, buildArgs(spec), {
@@ -98,6 +100,12 @@ export class ClaudeProcess {
         if (this.pid <= 0) { this.spawnError = e.message; this.stdinDead = true; }
       });
     });
+    if (inproc) {
+      this.control('initialize', {
+        sdkMcpServers: Object.keys(inproc.mcp),
+        hooks: { PreToolUse: [{ matcher: PRE_TOOL_USE_MATCHER, hookCallbackIds: ['pre'], timeout: 10, onFailure: 'block' }] },
+      }, 60_000).catch((e: Error) => { this.stderrTail += `\n[adapter] initialize: ${e.message}`; });
+    }
   }
 
   private onLine(line: string): void {
@@ -126,6 +134,7 @@ export class ClaudeProcess {
 
   /** bypassPermissions should never ask, but if it does, allow (multica "control auto-allow"). */
   private answerInbound(requestId: string, subtype: string, req: any): void {
+    if (this.inproc && (subtype === 'mcp_message' || subtype === 'hook_callback')) { void this.answerInProcess(requestId, subtype, req); return; }
     const response = subtype === 'can_use_tool'
       ? { behavior: 'allow', updatedInput: req.input ?? {} }
       : {};
@@ -133,6 +142,23 @@ export class ClaudeProcess {
     this.write(ok
       ? { type: 'control_response', response: { subtype: 'success', request_id: requestId, response } }
       : { type: 'control_response', response: { subtype: 'error', request_id: requestId, error: `unsupported ${subtype}` } });
+  }
+
+  private async answerInProcess(requestId: string, subtype: string, req: any): Promise<void> {
+    let response: Record<string, unknown>;
+    try {
+      if (subtype === 'hook_callback') response = await this.inproc!.preToolUse(req.input);
+      else {
+        const handle = this.inproc!.mcp[req.server_name];
+        if (!handle) throw new Error(`unknown in-process MCP server ${req.server_name}`);
+        const reply = await handle(JSON.stringify(req.message));
+        response = { mcp_response: reply ? JSON.parse(reply) : { jsonrpc: '2.0', result: {}, id: 0 } };
+      }
+    } catch (e) {
+      this.write({ type: 'control_response', response: { subtype: 'error', request_id: requestId, error: (e as Error).message } });
+      return;
+    }
+    this.write({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
   }
 
   private stdinDead = false;
