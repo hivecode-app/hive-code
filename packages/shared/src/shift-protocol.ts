@@ -35,10 +35,9 @@
 //   So: queued => `delivered`, started or echo => `started`, completed =>
 //   `completed`. If lifecycle frames disappear (canary), echo alone still
 //   yields `started`.
-// - After a crash + --resume the CLI re-injects its own unconsumed queue as ONE
-//   user line with a NEW uuid (bet 2). The host keeps those deliveries as
-//   `delivered` (reinjected:true) instead of failing them, and matches the new
-//   echo by content; hq must not resend them.
+// - A line the CLI accepted and never read is lost when claude dies: --resume
+//   does not bring its queue back (contract row queue_lost_on_crash). The host
+//   fails it with `resend:true`, and hq queues it again.
 // - Command replies (ping/status/usage/context) are never logged: full
 //   get_context_usage pings bloated the bet 4 log.
 // - `send` is idempotent on msgId within a log: a repeat replies with the
@@ -199,11 +198,11 @@ export type HostToHq =
   | { t: 'event'; seq: number; ts: string; ev: EngineEvent }
   | { t: 'delivery'; seq: number; ts: string; msgId: string; uuid: string;
       state: DeliveryState; error?: string;
-      /** Only on `written`: the exact text, so a restarted host can match the
-       *  CLI's own re-injected queue by content (bet 2). */
+      /** Only on `written`: the exact text, so a restarted host can find it in
+       *  a transcript record that merged several lines. */
       text?: string;
-      /** true when the CLI re-injected it on --resume under a new uuid. */
-      reinjected?: boolean }
+      /** On `failed`: accepted by the CLI and never read, so hq must send it again. */
+      resend?: boolean }
   | { t: 'lifecycle'; seq: number; ts: string; state: HostState;
       exitCode?: number | null; signal?: string | null; note?: string;
       /** On `starting`: the session this claude runs (auto-resume only matches its own). */
@@ -214,8 +213,8 @@ export type HostToHq =
        *  (CLAUDE_CODE_RESUME_INTERRUPTED_TURN, bet 3): side-effect tools need an
        *  idempotency check in the Resume Delta. */
       interruptedTools?: Array<{ name: string; preview: string; sideEffect: boolean }>;
-      /** msgIds still `delivered`: held in the CLI's own transcript queue; a
-       *  --resume of this session delivers them, a new shift must resend. */
+      /** Only from hosts older than `resend`: msgIds left `delivered` that the
+       *  CLI never read. hq sends them again at the next start. */
       heldByCli?: string[] }
   /** End of replay; everything after is live. */
   | { t: 'live'; lastSeq: number }
