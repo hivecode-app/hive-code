@@ -519,10 +519,11 @@ art_bind=""
 [ "$address" = domain ] || art_bind=$'\n\tbind 127.0.0.1'
 art_site="$(cat <<EOF
 
-# Opaque-origin artifact documents, at $art_origin. Only signed content paths reach hq.
+# Opaque-origin artifact documents and HTML attachments, at $art_origin. Only signed content paths reach hq.
 $art_address {$art_bind
 	encode zstd gzip
-	handle /artifacts/* {
+	@signed path /artifacts/* /uploads/*
+	handle @signed {
 		reverse_proxy 127.0.0.1:7420 {
 			header_up X-Forwarded-For {http.vars.client_ip}
 		}
