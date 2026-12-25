@@ -1,5 +1,7 @@
 # Deploy
 
+This is for a server that runs from a checkout. A server set up with `install.sh` gets its releases, with the Android app, from GitHub Actions: [docs/releasing.md](../docs/releasing.md).
+
 **There is one way to deploy, and it is `scripts/deploy.sh`.** Nothing is edited by hand on the server: not `/etc/caddy`, not systemd units, and not `/var/www/hq-app`. Every change goes in through a PR, and after the merge you run:
 
 ```bash

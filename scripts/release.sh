@@ -17,6 +17,8 @@
 # the default of install.sh), not from agent-company. --no-publish only builds into --out.
 #
 # Built from a clean export of the commit, never from the working tree, so the release is exactly the tag.
+# GitHub Actions runs this with --no-publish, with the signing key from its secrets (.github/workflows/release-build.yml,
+# docs/releasing.md). There a build between releases is named <X.Y.Z>-next.<sha>; such a name is never published.
 # Needs (hq-host): ~/flutter, the Android SDK, the release key (~/.local/state/agent-company/android/key.properties).
 # HIVECODE_APK_KEY_HASH=<b64url sha256>, when set, is the key the APK must be signed with.
 set -euo pipefail
@@ -40,12 +42,12 @@ while (($#)); do
     --ref) ref="${2:?}"; shift 2 ;;
     --out) out="${2:?}"; shift 2 ;;
     --no-publish) publish=0; shift ;;
-    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
     -*) die "ארגומנט לא מוכר: $1" ;;
     *) [[ -z "$version" ]] || die "גרסה אחת בלבד"; version="$1"; shift ;;
   esac
 done
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "שימוש: scripts/release.sh <X.Y.Z> [--ref REF] [--out DIR] [--no-publish]"
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ( $publish == 0 && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-next\.[0-9a-f]{7,40}$ ) ]] || die "שימוש: scripts/release.sh <X.Y.Z> [--ref REF] [--out DIR] [--no-publish]"
 tag="v$version"
 name="agent-company-$tag"
 repo_root="$(git rev-parse --show-toplevel)"

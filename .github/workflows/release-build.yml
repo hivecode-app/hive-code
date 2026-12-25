@@ -1,0 +1,95 @@
+# release-build: the release tarball (scripts/release.sh: engine, web app, signed APK) on a GitHub-hosted runner.
+# The signing key exists only as repository secrets, never on a company's server (docs/releasing.md).
+#   manual run on main   -> an artifact of the run, named vX.Y.Z-next.<sha>
+#   a pushed tag vX.Y.Z  -> the artifact, and a draft GitHub Release
+# Never on pull_request: the job holds the signing key.
+name: release-build
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: version
+        id: version
+        run: |
+          git merge-base --is-ancestor HEAD origin/main || { echo "::error::$GITHUB_REF_NAME is not on main"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ]; then tag="$GITHUB_REF_NAME"
+          else tag="$(git describe --tags --abbrev=0 --match 'v*')-next.$(git rev-parse --short=7 HEAD)"; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # Pinned to a commit (v2.24.0): it runs in the job that holds the signing key.
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc
+        with:
+          flutter-version: 3.47.2
+          channel: stable
+      - name: signing key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          PROPERTIES: ${{ secrets.ANDROID_KEY_PROPERTIES }}
+        run: |
+          [ -n "$KEYSTORE" ] && [ -n "$PROPERTIES" ] || { echo "::error::ANDROID_KEYSTORE_BASE64 or ANDROID_KEY_PROPERTIES is missing (docs/releasing.md)"; exit 1; }
+          umask 077
+          mkdir "$RUNNER_TEMP/android"
+          base64 -di <<<"$KEYSTORE" > "$RUNNER_TEMP/android/release.jks"
+          # The last storeFile wins over the path on the machine the key came from.
+          printf '%s\nstoreFile=%s\n' "$PROPERTIES" "$RUNNER_TEMP/android/release.jks" > "$RUNNER_TEMP/android/key.properties"
+      - name: build
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          AGENT_COMPANY_KEY_PROPERTIES: ${{ runner.temp }}/android/key.properties
+          # The key of the published APKs since v0.3.0. Android installs an update only when it is signed with the same key.
+          HIVECODE_APK_KEY_HASH: _DkDtX7iKEw8RE1Mgnpt6uVgNcI4kURollSlOOQtyTA
+        run: |
+          export FLUTTER="$(command -v flutter)" APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner" AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
+          scripts/release.sh "${TAG#v}" --no-publish --out dist
+          tar -xzf "dist/agent-company-$TAG.tar.gz" -C dist --strip-components=1 "agent-company-$TAG/apk"
+          { echo "### $TAG"; echo '```json'; cat dist/apk/app-release.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: remove the signing key
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/android"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-company-${{ steps.version.outputs.tag }}
+          path: dist
+          if-no-files-found: error
+          compression-level: 0
+
+  # Its own job: the token that can write releases never meets the signing key.
+  draft-release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: agent-company-${{ needs.build.outputs.tag }}
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          # A local scripts/release.sh pushes the tag and creates the release itself.
+          if gh release view "$TAG" >/dev/null 2>&1; then echo "::notice::$TAG already has a release; left as it is"; exit 0; fi
+          gh release create "$TAG" "dist/agent-company-$TAG.tar.gz" dist/SHA256SUMS --verify-tag --draft --prerelease \
+            --title "Hive Code ${TAG#v}" --notes "Update an installed server: \`company update $TAG\`."
