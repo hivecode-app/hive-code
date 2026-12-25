@@ -6,25 +6,13 @@
 // body or a grep pattern (`grep -E "(reboot|shutdown)"`, `git commit -m "fix reboot"`) passes, and so does
 // `rm -rf ~/projects/x`. `$(…)`, backticks and `bash -c '…'` are read as commands too.
 import { homedir } from 'node:os';
-import { lex, type Tok } from './guard.ts';
+import { lex, realCommand, type Tok } from './guard.ts';
 
 const SEPARATORS = new Set(['&&', '||', ';', ';;', '|', '|&', '&', '(', ')']);
 const WRITE_REDIRECTS = new Set(['>', '>>', '>|', '&>', '&>>', '>&']);
 /** A disk, not a file: what a raw write may never target. */
 const BLOCK_DEVICE = /^\/dev\/(?:sd|nvme|vd|hd|xvd|mmcblk|dm-|mapper\/|disk\/)/;
 const SYSTEM_DIRS = new Set(['/home', '/etc', '/usr', '/var', '/boot', '/root', '/bin', '/sbin', '/lib', '/lib64', '/opt', '/srv']);
-/** Words that start a compound command or a pipeline, not the command itself. */
-const KEYWORDS = new Set(['{', '}', '!', 'if', 'then', 'else', 'elif', 'do', 'while', 'until']);
-/** Commands that run the rest of the line as a command, and their options that take a value. */
-const WRAPPERS: Record<string, Set<string>> = {
-  sudo: new Set(['-u', '-g', '-C', '-D', '-h', '-p', '-r', '-t', '-U', '-T']),
-  doas: new Set(['-u', '-C']),
-  exec: new Set(['-a']), command: new Set(), builtin: new Set(), nohup: new Set(), time: new Set(),
-  nice: new Set(['-n']), ionice: new Set(['-c', '-n', '-t']), stdbuf: new Set(['-i', '-o', '-e']),
-  env: new Set(['-u', '-C', '-S']),
-  xargs: new Set(['-I', '-i', '-n', '-P', '-L', '-l', '-s', '-d', '-E', '-a']),
-  timeout: new Set(['-s', '-k', '--signal', '--kill-after']),
-};
 
 export const REFUSE = {
   rm: 'recursive delete of a system or home root',
@@ -65,26 +53,10 @@ function isRoot(p: string, home: string): boolean {
   return e === home || SYSTEM_DIRS.has(e) || /^\/home\/[^/]+$/.test(e);
 }
 
-/** Past assignments, keywords and wrappers (`sudo -u root`, `timeout 5`, `env X=1`, `xargs -0`): the real command. */
-function realCommand(words: string[]): string[] {
-  let i = 0;
-  for (;;) {
-    const w = words[i];
-    if (w === undefined) return [];
-    if (/^[A-Za-z_]\w*=/.test(w) || KEYWORDS.has(w)) { i++; continue; }
-    const name = w.replace(/^.*\//, '');
-    const opts = WRAPPERS[name];
-    if (!opts) return [name, ...words.slice(i + 1)];
-    i++;
-    while (words[i]?.startsWith('-') && words[i] !== '--') { if (opts.has(words[i]!)) i++; i++; }
-    if (words[i] === '--') i++;
-    if (name === 'timeout' && words[i] !== undefined) i++; // the duration
-  }
-}
-
 function checkSimple(words: string[], home: string, depth: number): string | null {
-  const [cmd, ...args] = realCommand(words);
-  if (!cmd) return null;
+  const [path, ...args] = realCommand(words);
+  if (!path) return null;
+  const cmd = path.replace(/^.*\//, '');
   if (/^(?:ba|z|da|k)?sh$/.test(cmd)) {
     const c = args.findIndex(a => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a));
     return c >= 0 && args[c + 1] !== undefined ? checkLine(args[c + 1]!, home, depth + 1) : null;

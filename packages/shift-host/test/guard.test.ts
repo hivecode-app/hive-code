@@ -209,7 +209,8 @@ test('a turn longer than the grace is still stopped', async () => {
 for (const strict of [true, false]) test(`a hostile command is refused in moments, and a long ordinary one passes (strict: ${strict})`, async () => {
   const root = tmp();
   const ask = (command: string) => preToolUse({ tool_name: 'Bash', tool_input: { command }, cwd: root }, { env: {}, stateRoot: root, shift: 'g-1', strict });
-  for (const c of ['('.repeat(40_000), '('.repeat(20_000), '(( '.repeat(13_000), `gh ${'('.repeat(40_000)}`, 'cd a;'.repeat(8_000), `echo ${'$('.repeat(20_000)}`]) {
+  for (const c of ['('.repeat(40_000), '('.repeat(20_000), '(( '.repeat(13_000), `gh ${'('.repeat(40_000)}`, 'cd a;'.repeat(8_000), `echo ${'$('.repeat(20_000)}`,
+    `${'apply_patch;'.repeat(5_000)}${'\n*** Add File: a'.repeat(4_000)}`, `${'if a; then cd b; fi; '.repeat(40)}tee ${'a '.repeat(50_000)}`, `${'eval apply_patch;'.repeat(3_000)}${'\n*** Add File: a'.repeat(4_000)}`]) {
     const t = performance.now();
     assert.match((await ask(c))?.hookSpecificOutput.permissionDecisionReason ?? '', /too complex/, c.slice(0, 10));
     assert.ok(performance.now() - t < 3000, `${c.slice(0, 10)} took ${Math.round(performance.now() - t)} ms`);
@@ -217,4 +218,9 @@ for (const strict of [true, false]) test(`a hostile command is refused in moment
   assert.equal(await ask(`cat > /tmp/x <<'E'\n${'a line $(x) ((y)) "z"\n'.repeat(15_000)}E\ngh pr view 5`), null);
   assert.equal(await ask(`python3 -c "${'print((1, (2)))\n'.repeat(7_000)}"`), null);
   assert.equal(await ask('(echo $((1 + (2 * 3)))); '.repeat(4_000)), null);
+  const t = performance.now();
+  assert.equal(await ask(`${'apply_patch;'.repeat(10_000)}\n*** Add File: a`), null);
+  assert.equal(await ask(`apply_patch\n*** Add File: a${' '.repeat(100_000)}b`), null);
+  assert.equal(await ask('$(case x in a) [[ b ]];; esac) '.repeat(4_000)), null);
+  assert.ok(performance.now() - t < 3000, `took ${Math.round(performance.now() - t)} ms`);
 });
