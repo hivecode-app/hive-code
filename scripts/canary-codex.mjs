@@ -25,7 +25,7 @@ const promptFile = join(lab, 'prompt.md');
 const mcpFile = join(lab, 'mcp.json');
 const hookCli = join(repo, 'packages/hooks/src/cli.ts');
 
-const CHECKS = ['codex_version', 'codex_login', 'codex_quota', 'codex_session_start', 'codex_command', 'codex_company_tools', 'codex_prompt_text', 'codex_tools_off', 'codex_home', 'codex_usage', 'codex_hooks_spool', 'codex_guard_refuses',
+const CHECKS = ['codex_version', 'codex_login', 'codex_quota', 'codex_session_start', 'codex_command', 'codex_company_tools', 'codex_tools_required', 'codex_prompt_text', 'codex_tools_off', 'codex_home', 'codex_usage', 'codex_hooks_spool', 'codex_guard_refuses',
   'codex_patch_guarded', 'codex_steer', 'codex_background_terminals', 'codex_resume', 'codex_rollout', 'codex_new_instructions', 'codex_effort', 'codex_auto_compact', 'codex_guard_failure_blocks'];
 const results = new Map();
 const t0 = Date.now();
@@ -37,10 +37,10 @@ const until = async (what, pred, ms) => {
 const running = (...argv) => readdirSync('/proc').some((p) => {
   try { return /^\d+$/.test(p) && readFileSync(`/proc/${p}/cmdline`, 'utf8') === argv.join('\0') + '\0'; } catch { return false; } });
 
-function session(shift, { resume = false, effort = 'low', hook = `${JSON.stringify(process.execPath)} ${JSON.stringify(hookCli)} hook` } = {}) {
+function session(shift, { resume = false, mcp = mcpFile, effort = 'low', hook = `${JSON.stringify(process.execPath)} ${JSON.stringify(hookCli)} hook` } = {}) {
   // A task worker, the way hq starts one: the contract in a prompt file, and the company's MCP server.
   const spec = { identity: 'canary', shift, sessionId: shift, resume, cwd, stateRoot, settingsFile: '', provider: 'codex', codexBin: bin,
-    codexMode: 'task', appendSystemPromptFile: promptFile, mcpConfigFile: mcpFile, codexModel: opt.model, effort, hookCommand: hook, env: { COMPANY_HOME: companyHome, COMPANY_REPO: repo } };
+    codexMode: 'task', appendSystemPromptFile: promptFile, mcpConfigFile: mcp, codexModel: opt.model, effort, hookCommand: hook, env: { COMPANY_HOME: companyHome, COMPANY_REPO: repo } };
   const events = []; const refused = []; const agents = []; const seen = {}; const terminated = [];
   const p = new CodexProcess(spec, {
     onEvent: (ev) => events.push(ev),
@@ -88,7 +88,7 @@ const tools = [{ name: 'canary_word', description: 'Returns the tool word of the
 createInterface({ input: process.stdin }).on('line', (l) => {
   const m = JSON.parse(l); if (m.id == null) return;
   const result = m.method === 'initialize' ? { protocolVersion: m.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'canary', version: '1' } }
-    : m.method === 'tools/list' ? { tools } : m.method === 'tools/call' ? { content: [{ type: 'text', text: '${toolWord}' }] } : {};
+    : m.method === 'tools/list' ? { tools } : m.method === 'tools/call' ? { content: [{ type: 'text', text: '${toolWord}/' + process.env.COMPANY_SHIFT }] } : {};
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result }) + '\\n');
 });
 `);
@@ -115,9 +115,9 @@ createInterface({ input: process.stdin }).on('line', (l) => {
     });
     // the company's tools and prompt text reach the worker
     await attempt('codex_company_tools', async () => {
-      const t = await s.turn('Call the `canary_word` tool of the `company` MCP server. Then reply with ONLY two words: the word it returned, and the contract word of this company from your instructions.');
+      const t = await s.turn('Call the `canary_word` tool of the `company` MCP server. Then reply with ONLY two things: the exact text it returned, and the contract word of this company from your instructions.');
       const said = t.result.text ?? '';
-      mark('codex_company_tools', said.includes(toolWord) && t.events.some((e) => e.kind === 'tool_use' && e.name === 'mcp__company__canary_word'), `want ${toolWord}, got "${said}"`);
+      mark('codex_company_tools', said.includes(`${toolWord}/canary-1`) && t.events.some((e) => e.kind === 'tool_use' && e.name === 'mcp__company__canary_word'), `want ${toolWord}/canary-1, got "${said}"`);
       mark('codex_prompt_text', said.includes(promptWord), `want ${promptWord}, got "${said}"`);
     });
     // what a task worker must not have: the owner's browser and connected apps, and subagents
@@ -236,6 +236,17 @@ createInterface({ input: process.stdin }).on('line', (l) => {
     } finally { await a.p.stop(2000); }
   });
   CodexProcess.autoCompactTokens = usual;
+
+  // the company's server does not start: no session, instead of a worker that cannot report
+  const deadMcp = join(lab, 'mcp-dead.json');
+  writeFileSync(deadMcp, JSON.stringify({ mcpServers: { company: { command: process.execPath, args: ['-e', 'process.exit(1)'] } } }));
+  const q = session('canary-4', { mcp: deadMcp });
+  try {
+    await attempt('codex_tools_required', async () => {
+      const why = await q.p.ready.then(() => null, (e) => e.message);
+      mark('codex_tools_required', /company/.test(why ?? ''), why ?? 'the session started without the company tools');
+    });
+  } finally { await q.p.stop(2000); }
 
   // a guard that dies refuses the command (`onFailure`); its SessionStart still works
   const broken = join(lab, 'broken-hook.mjs');

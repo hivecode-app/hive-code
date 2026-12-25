@@ -623,8 +623,8 @@ rows:
     internal: "`mcp_servers` in the thread config: command, args, env, env_vars, required"
     use: "the `company` tools (tell, status, ask) of a Codex worker"
     stability: medium
-    canary: "the model calls a tool of a tiny stdio server named `company` and quotes its answer"
-    check: [codex_company_tools]
+    canary: "the model calls a tool of a tiny stdio server named `company` and quotes its answer, with the COMPANY_SHIFT it got through env_vars; a `company` server that does not start fails thread/start"
+    check: [codex_company_tools, codex_tools_required]
     fast: true
     disables: "Codex tasks (a worker that cannot report)"
     evidence: "0.180.0"
