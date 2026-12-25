@@ -1,6 +1,6 @@
 # 0001: More than one agent engine
 
-- **Status:** accepted as the plan. The company contract already allows other engines, with Claude Code as the default (dir-0013, 2026-12-25). Steps 0 to 2 are built; Codex is still off in every project.
+- **Status:** accepted as the plan. The company contract already allows other engines, with Claude Code as the default (dir-0013, 2026-12-25). Steps 0 to 3 are built; Codex is still off in every project.
 - **Date:** 2026-12-25
 - **Scope:** `packages/adapter`, `packages/shift-host`, `packages/hooks`, `packages/hq`, the project charter
 - **Versions checked:** Claude Code 2.1.358, Codex CLI 0.180.0. The other CLIs were checked from their public docs only, not run.
@@ -92,7 +92,7 @@ Two modes exist. `codex/lean` moves the whole company to Codex for the owner's d
 
 **Works:** start, resume after a restart, ordered turns, tool and text events, interrupt, the `company` MCP, the weekly quota on the home screen, refusing an API-key login, and stopping with a message to the opener when the quota runs out.
 
-**Missing or broken** (when this was written; the last column says which step closes it, and steps 1 and 2 are in):
+**Missing or broken** (when this was written; the last column says which step closes it, and steps 1 to 3 are in):
 
 | # | Gap | Effect | Evidence | Closed in step |
 |---|---|---|---|---|
@@ -144,6 +144,19 @@ Measured in step 2:
 - **A message steered while Codex writes a text makes it drop that text and start over.** The adapter holds the message until the text closes.
 - **`turn/interrupt` leaves the turn's commands running.** `thread/backgroundTerminals/terminate` stops them, by the item's `processId`. It needs `experimentalApi` in `initialize`, so it belongs in the canary of step 4.
 - **The wrapper is one shell-quoted word**, sometimes in mixed quotes. `commandActions` also has the bare command, but it drops parts of a pipe (`| head -2`), so it cannot decide what is safe to cut. We undo the quoting, and a line we do not fully understand stays wrapped, which is never safe.
+
+Measured in step 3:
+
+- **No setting skips `~/.codex/AGENTS.md`.** `project_doc_max_bytes` covers project files only. Workers therefore get a home of their own, `<state>/codex-home`, as `CODEX_HOME`. The owner's `config.toml`, skills and plugins stay out too, as his user settings do on Claude. The repo's `AGENTS.md` still loads.
+- **The login stays one file.** `auth.json` and `auth.lock` in that home are links to the owner's. We ran token refreshes against a local fake server: Codex writes the new token to the link's target, keeps the link, and takes its lock next to the target. Two processes that refresh together both send the old token, but they do that in one shared home as well. A login kept in the system keyring (`cli_auth_credentials_store`) was not tried.
+- **`thread/start` writes to `config.toml`**: it marks the working directory as trusted. With the separate home, that is no longer the owner's file.
+- **A home under `/tmp` turns off Codex's own `apply_patch` command.** The live checks keep theirs in `~/.cache`.
+- **Token counts.** `inputTokens` includes the cached ones. `total` runs over the whole thread, also after a resume, so a turn's own use is the difference. `last` is one model call, and so the context. `cacheWriteInputTokens` was always 0, so Codex turns have a hit rate and no cache "misses".
+- **A compaction reports a `last` of zeros**, except `totalTokens`, which is Codex's estimate of what is left. In our short sessions it was a few thousand tokens too high; the next call corrects it. The call that writes the summary is not counted in `total`.
+- **`model_auto_compact_token_limit` works in the middle of a turn.** We set 240,000: under Codex's usual limit on a 272,000-token model, and about half the window on a 500,000-token one.
+- **A compaction right after `thread/resume` swaps the instructions.** The rollout then holds only the new developer text, and the model still knew the conversation. The summary can still quote an old rule the worker had repeated: once, asked to list every contract word, it gave both. So the instructions end by saying that they are the current version and win over anything older. After the compaction, `SessionStart` runs twice in the next turn (`resume` and `compact`), so the handoff arrives as well.
+
+**Gap 9 is closed differently from the first plan**, which was a new shift from the handoff. A task worker that rested has often written no handoff, and a new shift would lose its conversation. Instead the adapter keeps a hash of the instructions the thread holds. When a resume comes with others, it compacts before the first turn. If that compaction fails, the message fails out loud and no turn runs under the old contract. This also covers a restart that `hq` did not start, and a change in the Codex instructions of the engine itself. A conversation that Codex no longer holds, such as one from before the separate home, continues in a new shift instead of failing on every message.
 
 Codex documents that text typed into a running process (`write_stdin`) does not go through `PreToolUse` again, and calls tool hooks "a useful guardrail, not a complete enforcement boundary" ([hooks](https://learn.chatgpt.com/docs/hooks)). Our Claude guard has a similar limit: it reads the command, not what a script does.
 
@@ -212,7 +225,7 @@ Each step is one PR and leaves the company working. Claude workers do not change
 | **0. Contract** (done, #22) | The company's repo, and the same change in `starter/` | New companies start with the same rule | Merged here |
 | **1. Guards on Codex** (done; live check: `scripts/smoke-codex-guards.mjs`) | Our hooks in the thread config with `onFailure: "block"`; a strict mode in `cli.ts` that refuses on its own errors, used for Codex; `apply_patch` in `guard.ts`; the two hook checks; the handoff through `SessionStart`; merges recorded; the review model from config | A Codex worker cannot merge without a review or run a forbidden command | A real Codex session is refused all three kinds, and a test that breaks the hook on purpose is refused too |
 | **2. Messages to a working Codex worker** (done; live check: `scripts/smoke-codex-messages.mjs`) | `turn/steer` for `next`; bare command names, so `now` can interrupt safely | A message arrives in the middle of the work, not at its end | A message sent during a long command is answered in the same turn |
-| **3. Context, usage and effort** | Usage mapping, compaction event, automatic compaction limit, effort, ignoring the personal `AGENTS.md`; a resume whose prompt changed starts a new shift from the handoff | Long Codex tasks do not bloat, and the numbers on screen are real | Context and cache rows exist for a Codex shift, and a contract change reaches a rested worker |
+| **3. Context, usage and effort** (done; live check: `scripts/smoke-codex-context.mjs`) | Usage mapping, compaction event, automatic compaction limit, effort, ignoring the personal `AGENTS.md`; a resume whose prompt changed compacts first | Long Codex tasks do not bloat, and the numbers on screen are real | Context and cache rows exist for a Codex shift, and a contract change reaches a rested worker |
 | **4. Canary and pinned version** | Codex rows in `adapter/contract.yaml`, checks in `canary.mjs`, a pinned binary, a login check | A Codex update does not break workers by surprise | The canary fails when hook trust stops working |
 | **5. The rest of a worker's tools** | The browser, by the task's choice; subagents, only if our hooks run inside them; the repo's skills | Codex takes tasks that need a browser, and can split work | A forbidden command inside a subagent is refused. If not, subagents stay off and this document says so |
 | **6. General interface** | `EngineAdapter`, capabilities, the `engine` column; no change in behaviour | Nothing visible. It makes every later engine cheap | No engine checks left in `hq` outside the registry and `codex/lean`, which step 7 removes |
