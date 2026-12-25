@@ -37,6 +37,7 @@ const OPTIONS = {
     'codex-mode': { type: 'string' },
     'review-model': { type: 'string' },         // Codex task: the Claude model of its independent review
     guard: { type: 'string' },                  // Claude: `host` = this process answers PreToolUse; default `command` = the hooks CLI
+    'company-mcp': { type: 'string' },          // Claude: `host` = this process answers the company tools; default `stdio` = a server process per shift
     'permission-mode': { type: 'string' },      // Claude: `auto`; default bypassPermissions
     'auto-environment': { type: 'string', multiple: true }, // auto mode: settings autoMode.environment
     'oauth-token-file': { type: 'string' },
@@ -73,6 +74,8 @@ const identity = v.identity ?? die('--identity required');
 if (v.provider && !['claude', 'codex'].includes(v.provider)) die('--provider must be claude or codex');
 if (v.guard && !['host', 'command'].includes(v.guard)) die('--guard must be host or command');
 const guardInHost = v.guard === 'host' && v.provider !== 'codex';
+if (v['company-mcp'] && !['host', 'stdio'].includes(v['company-mcp'])) die('--company-mcp must be host or stdio');
+const companyInHost = v['company-mcp'] === 'host' && v.provider !== 'codex';
 if (v['permission-mode'] && !['auto', 'bypassPermissions'].includes(v['permission-mode'])) die('--permission-mode must be auto or bypassPermissions');
 const auto = v['permission-mode'] === 'auto' && v.provider !== 'codex';
 const epochNo = Number(v.epoch ?? 0);
@@ -109,7 +112,7 @@ if (!mcpConfigFile) {
   // browser the installer set up, so a new installation has one too.
   const warn = (m: string) => process.stderr.write(`company-shift-host: warning: ${m}\n`);
   const others = { ...installedBrowserMcp(stateRoot, warn), ...ownerMcpServers(undefined, warn), ...(v['browser-mcp'] ? { browser: JSON.parse(v['browser-mcp']) } : {}) };
-  writeFileSync(mcpConfigFile, JSON.stringify(buildMcpConfig([node, join(repoRoot, 'packages/mcp-company/src/server.ts')], others), null, 2));
+  writeFileSync(mcpConfigFile, JSON.stringify(buildMcpConfig(companyInHost ? null : [node, join(repoRoot, 'packages/mcp-company/src/server.ts')], others), null, 2));
 }
 
 let oauthToken: string | undefined;
@@ -134,6 +137,7 @@ const spec: ShiftSpec = {
     // COMPANY_HOME from the same hq.config.json hq reads, at every start: a `systemctl restart` of the shift follows a
     // change (the split, a rollback). Not configured: no COMPANY_HOME, and the worker reads the engine repo as before.
     ...(companyHome ? { COMPANY_HOME: companyHome } : {}),
+    COMPANY_MCP: companyInHost ? 'host' : 'stdio',   // verify-prod (company-home-check.mjs) finds the shift by it
   },
 };
 
@@ -144,9 +148,12 @@ function defaultPermissionHooks(): string[] {
 }
 
 const workerEnv = buildEnv(spec);
+// Loaded only here: a shift with the stdio server does not pay its memory twice.
+const mcp = companyInHost ? await import('@company/mcp-company') : null;
 const host = new ShiftHost({
   spec,
   ...(guardInHost ? { preToolUse: (input: unknown) => preToolUse(input, { env: workerEnv, stateRoot, shift, strict: true }) } : {}),
+  ...(mcp ? { openCompany: () => mcp.companyServer(workerEnv, (m) => process.stderr.write(`[company-mcp] ${m}\n`)) } : {}),
   lingerMs: v['linger-ms'] ? Number(v['linger-ms']) : undefined,
   onExit: (code) => process.exit(code),
 });

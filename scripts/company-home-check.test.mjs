@@ -56,7 +56,14 @@ test('liveReaders: a shift in an install test container on the same host (anothe
     pid('11', 'mnt:[2]', { COMPANY_SHIFT: 'manager-1', COMPANY_HOME: '/home/tester/company' });
     pid('12', 'mnt:[1]', { COMPANY_SHIFT: 'x-1' }, 'node something-else.js');
     pid('13', 'mnt:[1]', { PATH: '/bin' });
-    assert.deepEqual(liveReaders(proc), [{ shift: 'adi-1', home: '/home/ran/company' }]);
+    // engine.hostMcp: no server process. The claude under the host counts once, and a command it runs does not.
+    pid('20', 'mnt:[1]', {}, `node packages${sep}shift-host${sep}src${sep}cli.ts`);
+    const inHost = { COMPANY_SHIFT: 'ido-4', COMPANY_HOME: '/home/ran/company', COMPANY_MCP: 'host' };
+    pid('21', 'mnt:[1]', inHost, 'claude -p');
+    pid('22', 'mnt:[1]', { ...inHost, COMPANY_HOME: '/tmp/a-test' }, 'node a-test.js');
+    writeFileSync(join(proc, '21', 'status'), 'Name:\tclaude\nPPid:\t20\n');
+    writeFileSync(join(proc, '22', 'status'), 'Name:\tnode\nPPid:\t21\n');
+    assert.deepEqual(liveReaders(proc), [{ shift: 'adi-1', home: '/home/ran/company' }, { shift: 'ido-4', home: '/home/ran/company' }]);
   } finally { rmSync(proc, { recursive: true, force: true }); }
 });
 

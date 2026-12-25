@@ -22,10 +22,10 @@ const bash = (command: string, cwd?: string): Call => ({ name: 'Bash', input: { 
 const opened: ClaudeProcess[] = [];
 after(() => Promise.all(opened.map((p) => p.stop(100)))); // a failed test must not leave its child holding the run open
 
-function open(root: string, guard: ClaudeProcessHandlers['preToolUse'], env: Record<string, string> = {}, guardReadyMs?: number) {
+function open(root: string, guard: ClaudeProcessHandlers['preToolUse'], env: Record<string, string> = {}, hostReadyMs?: number) {
   const events: EngineEvent[] = [];
   const p = new ClaudeProcess({ identity: 't', shift: 'g-1', sessionId: 'S1', resume: false, cwd: root, settingsFile: '', stateRoot: root, claudeBin: FAKE, env },
-    { onEvent: (e) => events.push(e), preToolUse: guard, guardReadyMs });
+    { onEvent: (e) => events.push(e), preToolUse: guard, hostReadyMs });
   opened.push(p);
   const call = async (c: Call) => {
     const from = events.length;

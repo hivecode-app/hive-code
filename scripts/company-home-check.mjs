@@ -32,7 +32,16 @@ export function companyHomeFindings({ home, engineRoot, hqHome, readers, exists 
   return out;
 }
 
-/** Live company-mcp processes of this user: their shift and where they read memory from. Linux /proc.
+/** The claude of a shift whose host answers the company tools itself (engine.hostMcp): it has the environment the host reads
+ *  by. Its own children inherit COMPANY_MCP, so only a direct child of the host counts. */
+function inHostReader(pid, env, proc) {
+  if (env.COMPANY_MCP !== 'host') return false;
+  const ppid = /^PPid:\s+(\d+)/m.exec(readFileSync(`${proc}/${pid}/status`, 'utf8'))?.[1];
+  return !!ppid && readFileSync(`${proc}/${ppid}/cmdline`, 'utf8').includes(`shift-host${sep}src${sep}cli.ts`);
+}
+
+/** Who reads the company for each live worker of this user, its company-mcp process or its shift-host: the shift and where it
+ *  reads memory from. Linux /proc.
  *  Only processes in this one's mount namespace: an install test's container on the same host (its own
  *  manager-1, its own COMPANY_HOME) shows up in /proc too, and is not a shift of this company. */
 export function liveReaders(proc = '/proc') {
@@ -44,10 +53,10 @@ export function liveReaders(proc = '/proc') {
   for (const pid of pids) {
     try {
       const cmd = readFileSync(`${proc}/${pid}/cmdline`, 'utf8');
-      if (!cmd.includes(`mcp-company${sep}src${sep}server.ts`)) continue;
-      if (mine && readlinkSync(`${proc}/${pid}/ns/mnt`) !== mine) continue;
       const env = procEnv(pid, proc);
       if (!env.COMPANY_SHIFT) continue;
+      if (!cmd.includes(`mcp-company${sep}src${sep}server.ts`) && !inHostReader(pid, env, proc)) continue;
+      if (mine && readlinkSync(`${proc}/${pid}/ns/mnt`) !== mine) continue;
       let cwd = null;
       try { cwd = readlinkSync(`${proc}/${pid}/cwd`); } catch { /* gone */ }
       out.push({ shift: env.COMPANY_SHIFT, home: readerHome(env, cwd) });

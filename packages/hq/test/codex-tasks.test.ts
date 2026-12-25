@@ -243,10 +243,10 @@ test('the guard did not run in a Claude shift: the opener hears of a task, and t
   try {
     const { hq, launcher } = e;
     const lead = projectLead(hq.store, 'agent-company')!;
-    const fail = async (identity: string) => {
+    const fail = async (identity: string, error = 'guard_missing') => {
       await until(() => hq.shifts.current(identity)?.state === 'live');
       const s = hq.shifts.current(identity)!;
-      launcher.hosts.get(s.id)!.push({ t: 'lifecycle', ts: new Date().toISOString(), state: 'exited', exitCode: 76, error: 'guard_missing' } as never);
+      launcher.hosts.get(s.id)!.push({ t: 'lifecycle', ts: new Date().toISOString(), state: 'exited', exitCode: 76, error } as never);
       await until(() => hq.shifts.get(s.id)?.state === 'ended');
     };
     const told = (like: string) => hq.store.db.prepare('SELECT body, to_identity FROM messages WHERE id LIKE ?').all(like) as { body: string; to_identity: string }[];
@@ -257,6 +257,10 @@ test('the guard did not run in a Claude shift: the opener hears of a task, and t
     assert.equal(m!.to_identity, 'yoav');
     assert.match(m!.body, /did not run in its Claude session/);
     assert.doesNotMatch(m!.body, /did not move to Claude/);
+    const t2 = hq.scheduler.addTask({ title: 'משימה', body: 'b', project: 'agent-company', labels: ['opened-by:yoav'] });
+    await hq.scheduler.fill();
+    await fail(`agent-company-t${t2.id}`, 'company_tools_missing');
+    assert.match(told(`task-${t2.id}-guard-missing-%`)[0]!.body, /company tools .* did not connect .*engine\.hostMcp/);
     await hq.shifts.request(lead, { reason: 'manual' });
     await fail(lead);
     const [w] = told('shift-%-guard-missing-%');

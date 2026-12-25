@@ -2,4 +2,4 @@
   "exports": { ".": { "types": "./src/index.ts", "default": "./src/index.ts" } },
   "main": "src/index.ts", "types": "src/index.ts",
   "bin": { "company-shift-host": "src/cli.ts" },
-  "dependencies": { "@company/shared": "*", "@company/adapter": "*", "@company/hooks": "*" } }
+  "dependencies": { "@company/shared": "*", "@company/adapter": "*", "@company/hooks": "*", "@company/mcp-company": "*" } }

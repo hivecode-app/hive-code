@@ -7,6 +7,8 @@
 // PreToolUse in the host (hook_callback, measured on 2.1.303): `initialize` registers it, and a TOOL then asks before it runs.
 // FAKE_CLAUDE_MODE=default starts in another permission mode than the asked one (a model without auto mode).
 // FAKE_CLAUDE_VERSION is the version it says it is.
+// MCP in the host (mcp_message, measured on 2.1.358): `initialize` names the servers, and each gets the MCP handshake before the
+// first turn. `TOOL {"name":"mcp__<server>__<tool>","input":{...}}` calls one of its tools.
 // FAKE_CLAUDE_HOOKS=refuse answers initialize with an error, `silent` never answers it, `skip` takes it and never asks.
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
@@ -24,18 +26,43 @@ const queue = [];
 const hooksMode = process.env.FAKE_CLAUDE_HOOKS;
 let preToolUse = null;
 const asked = new Map();
+let mcp = [];
+let connecting = false;
+const mcpWaits = new Map();
+let mcpSeq = 0;
+function mcpAsk(server, method, params) {
+  const rid = randomUUID();
+  const message = { jsonrpc: '2.0', method, ...(params ? { params } : {}), ...(method.startsWith('notifications/') ? {} : { id: mcpSeq++ }) };
+  out({ type: 'control_request', request_id: rid, request: { subtype: 'mcp_message', server_name: server, message } });
+  return new Promise((r) => mcpWaits.set(rid, r));
+}
+async function connect(names) {
+  connecting = true;
+  for (const name of names) {
+    const s = { name, status: 'connected', tools: [] };
+    const i = await mcpAsk(name, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fake', version: '0' } });
+    if (!i?.result) s.status = 'failed';
+    else {
+      await mcpAsk(name, 'notifications/initialized');
+      s.tools = ((await mcpAsk(name, 'tools/list'))?.result?.tools ?? []).map((t) => `mcp__${name}__${t.name}`);
+    }
+    mcp.push(s);
+  }
+  connecting = false;
+  runNext();
+}
 let busy = false;
 let inited = false;
 let current = null;
 
 function runNext() {
-  if (busy || !queue.length) return;
+  if (busy || connecting || !queue.length) return;
   const m = queue.shift();
   busy = true;
   current = m;
   if (!inited) {
     inited = true;
-    out({ type: 'system', subtype: 'init', cwd: process.cwd(), model: 'fake-haiku', tools: ['Bash'],
+    out({ type: 'system', subtype: 'init', cwd: process.cwd(), model: 'fake-haiku', tools: ['Bash', ...mcp.flatMap((s) => s.tools)], mcp_servers: mcp.map(({ name, status }) => ({ name, status, source: 'sdk' })),
       permissionMode: process.env.FAKE_CLAUDE_MODE ?? args[args.indexOf('--permission-mode') + 1], claude_code_version: process.env.FAKE_CLAUDE_VERSION ?? '0.0.0-fake', messaging_socket_path: '/tmp/cc-socks/0.sock' });
   }
   out({ type: 'command_lifecycle', command_uuid: m.uuid, state: 'started', uuid: randomUUID() });
@@ -67,6 +94,15 @@ function runNext() {
         m.timer = setTimeout(() => endTurn(m, text), turnMs);
       }, denied ? 0 : tool.ms ?? 50);
     };
+    const [, server, toolName] = /^mcp__([^_]+)__(.+)$/.exec(tool.name) ?? [];
+    if (server) {
+      void mcpAsk(server, 'tools/call', { name: toolName, arguments: tool.input ?? {} }).then((a) => {
+        const text = a?.error ? a.error.message : (a?.result?.content ?? []).map((c) => c.text).join('');
+        out({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: text, is_error: !!a?.error || a?.result?.isError === true }] }, parent_tool_use_id: null });
+        m.timer = setTimeout(() => endTurn(m, text), turnMs);
+      });
+      return;
+    }
     if (!preToolUse || hooksMode === 'skip' || tool.fail || !new RegExp(`^(?:${preToolUse.matcher})$`).test(tool.name)) return run(null);
     const rid = randomUUID();
     asked.set(rid, run);
@@ -135,6 +171,7 @@ rl.on('line', (line) => {
       if (hooksMode === 'silent') return;
       if (hooksMode === 'refuse') { out({ type: 'control_response', response: { subtype: 'error', request_id: o.request_id, error: 'unsupported initialize' } }); return; }
       preToolUse = o.request.hooks?.PreToolUse?.[0] ?? null;
+      if (o.request.sdkMcpServers?.length) void connect(o.request.sdkMcpServers);
     }
     if (st === 'get_usage') response = { rate_limits: { five_hour: { utilization: 12, resets_at: '2026-10-20T05:00:00Z' }, seven_day: { utilization: 40, resets_at: '2026-10-24T04:00:00Z' } } };
     else if (st === 'get_context_usage') response = { totalTokens: 1234, maxTokens: 200000 };
@@ -150,6 +187,8 @@ rl.on('line', (line) => {
     out({ type: 'control_response', response: { subtype: 'success', request_id: o.request_id, response } });
   } else if (o.type === 'control_response') {
     // As the real CLI before 2.1.317: an error answer lets the call through.
+    mcpWaits.get(o.response?.request_id)?.(o.response.response?.mcp_response);
+    mcpWaits.delete(o.response?.request_id);
     asked.get(o.response?.request_id)?.(o.response.subtype === 'success' ? o.response.response : null);
     asked.delete(o.response?.request_id);
     if (o.response?.request_id === 'perm-1') out({ type: 'system', subtype: 'answered', answer: o.response.response });

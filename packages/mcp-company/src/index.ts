@@ -2,7 +2,9 @@ export { Wal } from './wal.ts';
 export type { OpTransport, TransportReply, WalOptions } from './wal.ts';
 export { postJson, HqTimeoutError } from './hq-client.ts';
 export type { HqTarget, HttpReply } from './hq-client.ts';
-export { recall, localRecall, scopeOf, RECALL_TIMEOUT_MS, DEFAULT_RECALL_LIMIT, FALLBACK_NOTE } from './recall.ts';
+export { companyServer } from './embed.ts';
+export type { CompanyServer } from './embed.ts';
+export { recall, localRecall, localRecallInThread, scopeOf, RECALL_TIMEOUT_MS, DEFAULT_RECALL_LIMIT, FALLBACK_NOTE } from './recall.ts';
 export type { LocalRecallOptions, RecallDeps, RecallQuery, RecallResult, RecallTransport } from './recall.ts';
 export {
   addNameStopWords, bet9Sources, createIndex, defaultStateRoot, extraSourcesFromEnv, keywordCachePath, loadKeywordCache, loadRecords, openL3,

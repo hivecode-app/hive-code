@@ -342,6 +342,16 @@ rows:
     disables: "engine.hostGuard (the command hook stays: canary.mjs --guard command)"
     evidence: "2.1.303: an error answer lets the call through, no answer blocks after the timeout (docs/decisions/0002); so the adapter always answers, with a deny on an error. 2.1.358: with onFailure block an error answer blocks"
 
+  - id: host_mcp
+    internal: "control_request initialize {sdkMcpServers: [name]}; the CLI then sends control_request mcp_message {server_name, message} per JSON-RPC message, notifications too, and takes {mcp_response} as the answer; system/init lists the server in mcp_servers with its status"
+    use: "the company tools answered inside shift-host, with no server process per worker (config engine.hostMcp, docs/decisions/0002)"
+    stability: medium
+    canary: "with --guard host, a call of mcp__company__status lands in the WAL and its answer comes back; also live: scripts/smoke-company-mcp.mjs (every tool, through a real hq, and after a resume)"
+    check: [host_mcp_tools]
+    fast: true
+    disables: "engine.hostMcp (the stdio server stays)"
+    evidence: "2.1.358: a call that took 130s was waited for; an interrupt sends notifications/cancelled and drops the late answer; a server that fails its handshake shows status `failed` and the session goes on without it, so the adapter ends the shift (company_tools_missing)"
+
   - id: guard_on_failure
     internal: "onFailure: block on a PreToolUse command hook (--settings) and on a hook callback (initialize)"
     use: "a guard that crashes, does not start, is killed or runs out of time refuses the call (docs/decisions/0002, step 3)"

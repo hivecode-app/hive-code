@@ -13,7 +13,7 @@ export function stripTechnical(text: string): string {
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/`[^`\n]*`/g, ' ')
     .replace(/https?:\/\/\S+/g, ' ')
-    .replace(/[\w.-]*\/[\w./-]+/g, ' ');
+    .replace(/(?<![\w.-])[\w.-]*\/[\w./-]+/g, ' ');   // from the start of a word only: tried at every letter, a long word took minutes
 }
 
 const count = (s: string, re: RegExp): number => (s.match(re) ?? []).length;
