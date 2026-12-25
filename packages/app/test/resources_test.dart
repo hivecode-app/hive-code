@@ -90,6 +90,26 @@ void main() {
     expect(findShown('אין הזמנות פעילות'), findsOneWidget);
   });
 
+  testWidgets('a worker slowed down for memory is a row; an hq that does not send the list shows no section', (tester) async {
+    final v = ResourcesView.fromJson({
+      'machines': [
+        {'name': 'local', 'label': 'a', 'measured': true, 'unmeasured': <String>[], 'holders': <Object>[], 'unidentified': <Object>[]},
+      ],
+      'throttled': [
+        {'shift': 'dana-1', 'name': 'דנה', 'title': 'בניית האפליקציה', 'mem_mb': 6144, 'limit_mb': 4096, 'since_min': 3},
+      ],
+    });
+    await pumpApp(tester, home: _screen(() async => v));
+    await tester.pump();
+    await tester.pump();
+    expect(findShown('מואטים בגלל זיכרון'), findsOneWidget);
+    expect(findShown('דנה'), findsOneWidget);
+    expect(findShown("כבר 3 דק'"), findsOneWidget);
+    expect(findShown('מחזיק 6.0GB זיכרון, והמגבלה היא 4.0GB.\nבניית האפליקציה'), findsOneWidget);
+    expect(ResourcesView.fromJson(const {}).throttled, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('hq does not answer: a sentence and a retry; then it loads', (tester) async {
     var calls = 0;
     await pumpApp(tester, home: _screen(() async => ++calls == 1 ? null : demoResources()));

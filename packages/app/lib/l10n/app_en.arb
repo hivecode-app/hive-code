@@ -2091,6 +2091,34 @@
   "unknown": "Unknown",
   "none": "None",
   "waitingCapacity": "Waiting for capacity",
+  "slowedMemory": "Slowed down for memory",
+  "slowedFor": "For {p0} min",
+  "@slowedFor": {
+    "placeholders": {
+      "p0": {
+        "type": "Object"
+      }
+    }
+  },
+  "slowedUsage": "Holds {p0} of memory, and the limit is {p1}.",
+  "@slowedUsage": {
+    "placeholders": {
+      "p0": {
+        "type": "Object"
+      },
+      "p1": {
+        "type": "Object"
+      }
+    }
+  },
+  "slowedUsageNoLimit": "Holds {p0} of memory.",
+  "@slowedUsageNoLimit": {
+    "placeholders": {
+      "p0": {
+        "type": "Object"
+      }
+    }
+  },
   "noActiveReservations": "No active reservations",
   "oneActiveReservation": "One active reservation",
   "activeReservations": "{p0} active reservations",

@@ -33,6 +33,7 @@ OOMScoreAdjust=500
 # throttled past 4G. A working shift is 0.5GB at p99 (6 hours of samples on hq-host, 08/11); the one that reached 5.2GB ran
 # `go vet` and two Go test links unreserved, the build that froze hq at 07:12. Throttled, not killed: it slows itself down,
 # not the machine. A build under `company-run` runs in its own scope, outside the shift, with its lease's ceiling.
+# 4G is where a shift starts and returns to: hq raises it while the server has memory free (packages/hq/src/memory-limit.ts).
 # Applied by `daemon-reload` to the shifts already running too (MemoryHigh; Slice and Nice only to new ones).
 Slice=app-shifts.slice
 MemoryHigh=4G

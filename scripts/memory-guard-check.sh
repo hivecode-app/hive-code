@@ -19,7 +19,9 @@ for u in $(systemctl --user list-units 'company-shift@*' --state=active --no-leg
   # A shift started before task 1547 sits in the old slice, which never enabled the memory controller for its children:
   # the kernel has no memory.high for it, and MemoryHigh takes effect only when the shift next starts, in app-shifts.slice.
   high="$(val "$c" memory.high)"; [[ "$high" == '?' ]] && high='none(old-slice,no-memory-controller)'
-  echo "  $u: slice=$(basename "$(dirname "$c")") memory.high=$high nice=$(ps -o ni= -p "$p" 2>/dev/null | tr -d ' ') oom=$(cat "/proc/$p/oom_score_adj" 2>/dev/null)"
+  # memory.high over 4294967296: hq raised it into free memory (packages/hq/src/memory-limit.ts). stalled: the last minute, from the kernel.
+  stalled="$(awk '$1=="some" {sub("avg60=","",$3); print $3"%"}' "$CG$c/memory.pressure" 2>/dev/null)"
+  echo "  $u: slice=$(basename "$(dirname "$c")") memory.high=$high stalled=${stalled:-?} nice=$(ps -o ni= -p "$p" 2>/dev/null | tr -d ' ') oom=$(cat "/proc/$p/oom_score_adj" 2>/dev/null)"
 done
 echo "now: $(awk '/^MemAvailable/ {a=$2} /^SwapFree/ {s=$2} END {printf "available %.1fGB, swap free %dMB", a/1048576, s/1024}' /proc/meminfo) · memory PSI $(head -1 /proc/pressure/memory)"
 
