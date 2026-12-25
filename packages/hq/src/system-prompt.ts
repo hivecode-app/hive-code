@@ -28,7 +28,7 @@ export function languageRules(n: CompanyNames): string {
     + `and every text a person reads in the company (messages to teammates, task titles, tool \`description\`s, documents for someone who is not a developer), is in ${name}. `
     + 'Code, commands, identifiers and technical terms stay as they are, in `backticks`. '
     + `Text in another language is sent back to you for a rewrite (dir-0002). These instructions are in English; that does not change the language you write in. `
-    + '**Everything written to a repo or to GitHub is in English**: code, comments, commits, branches, PR titles and bodies, issues, review comments and docs.';
+    + '**Everything written to a repo or to GitHub is in English**: code, comments, commits, branches, PR titles and bodies, issues, review comments and developer docs. A document for someone who is not a developer stays in the owner\'s language, even in a repo.';
   if (n.language !== 'he') return line;
   const he = read(fileURLToPath(new URL('./writing-he.md', import.meta.url)));
   return he ? `${line}\n\n${he}` : line;

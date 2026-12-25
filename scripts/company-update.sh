@@ -168,7 +168,7 @@ case "$action" in
       git -C "$CHOME" worktree add -q --detach "$wt" HEAD
       made=0
       if node "$new/scripts/engine.mjs" org-migrate "$wt" >"$USTATE/org-migration.md" \
-        && git -C "$wt" commit -q -am "org.yaml: פורמט $to, לעדכון המנוע ל-$tag"; then
+        && git -C "$wt" commit -q -am "org.yaml: format $to, for the engine update to $tag"; then
         git -C "$CHOME" branch "$branch" "$(git -C "$wt" rev-parse HEAD)" && made=1
       fi
       git -C "$CHOME" worktree remove --force "$wt" || true
@@ -176,7 +176,7 @@ case "$action" in
     fi
     if [[ -z "$pr" ]] && git -C "$CHOME" remote get-url origin >/dev/null 2>&1 && command -v gh >/dev/null; then
       git -C "$CHOME" push -q -u origin "$branch" || fail "push של $branch ל-repo של החברה נכשל"
-      [[ -s "$USTATE/org-migration.md" ]] || echo "עדכון המנוע ל-$tag דורש את org.yaml בפורמט $to. נפתח על ידי \`company update\`." >"$USTATE/org-migration.md"
+      [[ -s "$USTATE/org-migration.md" ]] || echo "The engine update to $tag needs org.yaml in format $to. Opened by \`company update\`." >"$USTATE/org-migration.md"
       pr="$(cd "$CHOME" && gh pr create --head "$branch" --base "$(git rev-parse --abbrev-ref HEAD)" \
         --title "org.yaml format $to (engine update to $tag)" --body-file "$USTATE/org-migration.md")" \
         || fail "פתיחת ה-PR של org.yaml נכשלה (הענף $branch נדחף)"
