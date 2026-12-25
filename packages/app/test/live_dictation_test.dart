@@ -211,6 +211,27 @@ void main() {
     await tester.pump(const Duration(seconds: 5));
   });
 
+  testWidgets('sent right after the stop, and he leaves the conversation: the message goes out', (tester) async {
+    final shown = ValueNotifier(true);
+    final store = await pumpApp(tester, size: const Size(342, 1500),
+        home: ValueListenableBuilder(valueListenable: shown, builder: (_, on, _) => on ? const ChatScreen(identityId: 'ido') : const SizedBox()));
+    final before = mine(store);
+    await start(tester);
+    hq.text('תבדוק את הבילד', '');
+    await settle(tester);
+    await stop(tester);
+    await tester.tap(find.bySemanticsLabel('שליחה'));
+    await tester.pump();
+    shown.value = false;
+    await tester.pump(const Duration(milliseconds: 1600));
+    await settle(tester);
+    expect(mine(store), before + 1);
+    expect(store.data!.chats['ido']!.items.whereType<UserMsg>().last.text, 'תבדוק את הבילד');
+    expect(store.data!.chats['ido']!.draft, '');
+    hq.done('תבדוק את הבילד.');
+    await tester.pump(const Duration(seconds: 5));
+  });
+
   testWidgets('cut in the middle: the words stay, a new connection gets the sound from its start, and it goes on', (tester) async {
     await open(tester);
     await start(tester);
@@ -266,7 +287,7 @@ void main() {
     await tester.pump();
     for (var i = 0; i < 20; i++) {
       hq.drop();
-      await tester.pump(const Duration(seconds: 10));
+      await tester.pump(const Duration(seconds: 20));
       await tester.pump();
     }
     expect((hq.opened, live.failed), (LiveDictation.maxOpens, true));

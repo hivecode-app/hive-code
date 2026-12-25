@@ -232,7 +232,8 @@ void main() {
       expect(restOf('תבדוק את הבילד. ותעדכן אותי.', 'תבדוק את הבילד ותע'), 'ותעדכן אותי.');
       expect(restOf('Check the build, please.', 'check the build'), 'please.');
       expect(restOf('Check the build.', 'Check the build'), '');
-      expect(restOf('Check', 'Check the build'), '');
+      expect(restOf('Yesterday the bild broke, tell Dana.', 'Yesterday the build broke'), 'tell Dana.', reason: 'another engine heard one word otherwise');
+      expect(restOf('So we should check the build now', 'we should check the build'), 'now');
       expect(restOf('Something else', 'Check the build'), isNull);
       expect(restOf('one two three for all', 'one two three four'), 'for all', reason: 'only the last word was heard otherwise');
       expect(restOf('all of it', ''), 'all of it');
@@ -419,6 +420,45 @@ void main() {
       await tester.pump();
       await tester.pump();
       expect(tester.widget<TextField>(find.byType(TextField)).controller!.text, endsWith(' לעידו בלבד'));
+    });
+
+    testWidgets('a short part that is ready before the long one before it waits: the text stays in order', (tester) async {
+      final (d, answers) = gated();
+      Dictation.instance = d;
+      await pumpApp(tester, size: const Size(342, 1500), home: const ChatScreen(identityId: 'ido'));
+      await tester.tap(find.bySemanticsLabel('הכתבה'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 13 * 60));
+      await tester.pump();
+      await tester.tap(find.bySemanticsLabel('עצירת ההקלטה'));
+      await tester.pump();
+      await tester.pump();
+      expect(answers, hasLength(2));
+      String field() => tester.widget<TextField>(find.byType(TextField)).controller!.text;
+      final had = field();
+      answers.last.complete(ok('הסוף'));
+      await tester.pump();
+      await tester.pump();
+      expect(field(), had);
+      answers.first.complete(ok('ההתחלה'));
+      await tester.pump();
+      await tester.pump();
+      expect(field(), endsWith('ההתחלה הסוף'));
+      expect(d.jobs.pending, isEmpty);
+    });
+
+    testWidgets('a text that comes while words are selected goes in after them, and deletes nothing', (tester) async {
+      final (d, answers) = gated();
+      Dictation.instance = d;
+      await pumpApp(tester, size: const Size(342, 1500), home: const ChatScreen(identityId: 'ido'));
+      await record(tester);
+      await tester.enterText(find.byType(TextField), 'one two three');
+      final c = tester.widget<TextField>(find.byType(TextField)).controller!;
+      c.selection = const TextSelection(baseOffset: 4, extentOffset: 7);
+      answers.single.complete(ok('NEW'));
+      await tester.pump();
+      await tester.pump();
+      expect(c.text, 'one two NEW three');
     });
 
     testWidgets('a recording of yesterday says so, and "לנסות שוב" waits while another one goes out', (tester) async {

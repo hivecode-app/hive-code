@@ -347,6 +347,9 @@ class PendingDictation {
   /// Being saved: not a recording that failed yet.
   bool adding = false;
 
+  /// It goes out because he asked again, whatever he dictated since.
+  bool again = false;
+
   /// While the end of what he just dictated is on its way; done when it is in the field, or will not come.
   Future<void>? finishing;
 
@@ -454,6 +457,7 @@ class DictationJobs extends ChangeNotifier {
     if (live != null && !again) p.finishing = over.future;
     p
       ..running = true
+      ..again = again
       ..error = null
       ..noService = false
       ..startedAt = CompanyTime.now()
@@ -539,9 +543,11 @@ class DictationJobs extends ChangeNotifier {
 
   /// What this chat's recordings have for the field, oldest first, each once. A finished one is deleted; one that brought
   /// only a part of its text stays. [instead]: the part that is already in the field, which this text replaces.
+  /// What he said later waits for an earlier recording that is still being transcribed with nothing in the field yet.
   List<({String text, String instead})> take(String identityId) {
     final out = <({String text, String instead})>[];
     for (final p in of(identityId)) {
+      if (!p.again && p.placed.isEmpty && p.heard.isEmpty && (p.adding || (p.running && p.live?.failed != false))) break;
       if (p.done && !p.running) {
         out.add((text: p.texts.whereType<String>().where((t) => t.isNotEmpty).join(' '), instead: p.placed));
         unawaited(_drop(p));
@@ -575,21 +581,32 @@ class DictationJobs extends ChangeNotifier {
   }
 }
 
-/// What [whole] has after [part], a shorter version of its start that is no longer in the field as it was (sent, or
-/// edited); null: it does not start the same. The last word of [part] may have been cut, or heard otherwise since.
+/// What [whole] has after [part], an earlier version of its start that is no longer in the field as it was (sent, or
+/// edited). A few words may differ, and the last word of [part] may have been cut. null: it does not start the same.
 String? restOf(String whole, String part) {
   List<String> split(String t) => t.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
   String plain(String w) => w.toLowerCase().replaceAll(RegExp(r'[^\p{L}\p{N}]', unicode: true), '');
   final all = split(whole), had = split(part);
-  if (had.isEmpty) return whole;
-  for (var i = 0; i < had.length - 1; i++) {
-    if (i >= all.length) return '';
-    if (plain(all[i]) != plain(had[i])) return null;
+  final a = [for (final w in all) plain(w)], h = [for (final w in had) plain(w)];
+  if (h.isEmpty) return whole;
+  bool same(int i, int j) => i == h.length - 1 ? a[j].startsWith(h[i]) : a[j] == h[i];
+  // How many words change to make [part] the first j words of [whole]; the j with the fewest is where it ends.
+  var row = [for (var j = 0; j <= a.length; j++) j];
+  for (var i = 0; i < h.length; i++) {
+    final next = [i + 1];
+    for (var j = 0; j < a.length; j++) {
+      next.add([row[j] + (same(i, j) ? 0 : 1), row[j + 1] + 1, next[j] + 1].reduce((x, y) => x < y ? x : y));
+    }
+    row = next;
   }
-  final last = had.length - 1;
-  if (last >= all.length) return '';
-  if (plain(all[last]) == plain(had[last])) return all.sublist(last + 1).join(' ');
-  return last >= 3 || plain(all[last]).startsWith(plain(had[last])) ? all.sublist(last).join(' ') : null;
+  var end = 0;
+  for (var j = 1; j < row.length; j++) {
+    if (row[j] <= row[end]) end = j;
+  }
+  if (row[end] > h.length * 0.4) return null;
+  // The last word was heard otherwise: the new one is not in what he has.
+  if (a[end - 1] != h.last) end--;
+  return all.sublist(end).join(' ');
 }
 
 /// What the composer's mic uses. Tests swap it.

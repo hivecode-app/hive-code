@@ -58,8 +58,8 @@ class LiveDictation extends ChangeNotifier {
   /// How many times in a row it looks for hq after the recording ended. While he records it goes on looking.
   static const maxMisses = 3;
 
-  /// Before another connection. More than the 1.5 s hq waits to learn that the service refused (dictate-live.ts `codeMs`).
-  static Duration pause(int misses) => Duration(seconds: misses < 2 ? 2 << misses : 8);
+  /// Before another connection, longer each time. More than the 1.5 s hq waits to learn that the service refused (dictate-live.ts `codeMs`).
+  static Duration pause(int tries) => Duration(seconds: tries < 4 ? 2 << tries : 16);
 
   /// After the end of the sound, nothing heard for this long: the connection is gone. Longer than hq waits for the
   /// service (8 s, and 2 s for each minute of sound); on a slow link hq says meanwhile that it is receiving.
@@ -168,7 +168,7 @@ class LiveDictation extends ChangeNotifier {
     _drop();
     if (_once || _opens == 0 || _opens >= maxOpens || (_ending && (!noFallback || _misses >= maxMisses))) return _over(null);
     reconnecting = true;
-    _timer = Timer(pause(_misses), _open);
+    _timer = Timer(pause(_opens - 1 + _misses), _open);
     notifyListeners();
   }
 

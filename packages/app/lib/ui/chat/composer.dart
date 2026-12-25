@@ -208,10 +208,21 @@ class _ComposerState extends State<Composer> {
     final id = widget.identityId, quote = widget.quote;
     final ending = [for (final j in _pending) if (j.live case LiveDictation(reconnecting: false, failed: false)) ?j.finishing];
     if (ending.isNotEmpty) {
+      final store = StoreScope.read(context), passOnThen = _toLead == id && _leadChoice(store.data!) != null;
       setState(() => _sending = _awaitingWords = true);
       await Future.wait(ending).timeout(lastWords, onTimeout: () => const []);
       _sending = _awaitingWords = false;
-      if (!mounted || widget.identityId != id) return;
+      if (!mounted || widget.identityId != id) {
+        // He tapped send and went on to another conversation: it goes out all the same.
+        final files = store.isDisposed ? const <Attachment>[] : [...store.images(id)];
+        final text = store.isDisposed ? '' : store.data!.chats[id]?.draft.trim() ?? '';
+        if (text.isEmpty || files.length > AppStore.maxImages || files.any((a) => store.staging(a) || store.uploadFailed(a))) return;
+        unawaited(store.send(id, text, p, quote: quote, passOn: passOnThen, attachments: files, dictated: store.isDictated(id)));
+        for (final a in files) {
+          store.removeImage(id, a);
+        }
+        return;
+      }
       setState(() {});
     }
     final draft = widget.controller.text;
@@ -426,11 +437,11 @@ class _ComposerState extends State<Composer> {
     });
   }
 
-  /// What stays before and after a dictated text at the cursor (or the end).
+  /// What stays before and after a dictated text at the cursor (or the end). Selected words stay too: it goes in after them.
   (String, String) _around() {
     final c = widget.controller;
     final sel = c.selection;
-    final before = sel.isValid ? c.text.substring(0, sel.start) : c.text;
+    final before = sel.isValid ? c.text.substring(0, sel.end) : c.text;
     return ('$before${_gap(before)}', sel.isValid ? c.text.substring(sel.end) : '');
   }
 
@@ -463,8 +474,9 @@ class _ComposerState extends State<Composer> {
       final rest = instead.isEmpty ? null : restOf(text, instead);
       if (rest != null) {
         if (rest.isEmpty) return;
-        c.text = '${c.text}${_gap(c.text)}$rest';
-        c.selection = TextSelection.collapsed(offset: c.text.length);
+        final was = c.value, whole = '${was.text}${_gap(was.text)}$rest';
+        final editing = was.selection.isValid && was.selection.end < was.text.length;
+        c.value = TextEditingValue(text: whole, selection: editing ? was.selection : TextSelection.collapsed(offset: whole.length));
       } else {
         final (before, after) = _around();
         c.value = TextEditingValue(

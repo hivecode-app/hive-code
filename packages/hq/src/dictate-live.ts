@@ -12,7 +12,7 @@
 // Phone → hq: binary frames of 16 kHz mono PCM16, then {"type":"end"}.
 // hq → phone: first {"type":"no-fallback"} when this hq has no dictate-server to send the recording to, then {"type":"text","settled","interim"} (the whole text so far; `interim` may still change), then {"type":"done","text"} (no text: no speech was heard).
 // {"type":"received"} comes every RECEIVED_EVERY of audio, so a phone that sends a saved recording knows the link is alive.
-// Any close before `done` means: use the recording.
+// Any close before `done` means: this connection brings no more. The app connects again, or uses the recording.
 import { WebSocket, type RawData } from 'ws';
 import { DICTATE_MAX_BYTES, transcribes } from './dictate.ts';
 import type { Hq } from './hq.ts';
@@ -178,7 +178,8 @@ export function liveDictation(hq: Hq): ((phone: WebSocket) => void) | null {
     up.on('close', (code) => {
       clearTimeout(timer);
       if (code === 1008) refused(hq, account, login, code);
-      finish('the service closed the connection');
+      if (over && ![1000, 1005, 1006].includes(code)) console.error(`dictate-live: the service then closed with ${code}`);
+      finish(`the service closed the connection with ${code}`);
     });
   };
 }
