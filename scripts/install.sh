@@ -908,6 +908,11 @@ if [ "$address" = tunnel ] || [ "$address" = domain ]; then
 fi
 if out="$(node "$ENGINE/scripts/verify-prod.mjs" 2>&1)"; then
   printf '%s\n' "$out" | sed 's/^/  /'
+  if [ "$address" = funnel ]; then
+    art_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$origin:$ART_FUNNEL_PORT/" 2>/dev/null || true)"
+    if [ "$art_code" = 403 ]; then done_ "המסמכים עונים ב-$origin:$ART_FUNNEL_PORT"
+    else say "המסמכים לא עונים ב-$origin:$ART_FUNNEL_PORT (קוד ${art_code:-אין}), וקישורי show לא ייפתחו. tailscale funnel status, ומריצים שוב."; fi
+  fi
   printf '\n\033[1mהחברה מותקנת וזמינה ב-%s. סורקים את ה-QR, והמנהל מחכה לך באפליקציה.\033[0m\n' "$origin"
   # From this server the ts.net name may resolve inside the tailnet, so the check above need not cross Funnel.
   [ "$address" = funnel ] && say "ב-Funnel הבדיקה רצה מהשרת עצמו. מהטלפון, עם Wi-Fi כבוי, פותחים $origin/pair?code=TEST כדי לראות שהכתובת נגישה מבחוץ."
