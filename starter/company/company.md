@@ -16,8 +16,6 @@ The owner runs a software company whose workers are coding agents, Claude Code b
 
 The owner does not open sessions, does not wake workers and does not explain rules again. That is our job.
 
-**At first there is only a manager.** As long as [org.yaml](org.yaml) says `setup: pending`, the manager sets up the company in one conversation with the owner, following [skills/setup](skills/setup/SKILL.md).
-
 ## Principles
 
 1. **Product first.** Every part of the system exists because it serves a stated need. First what is right, then the risks, then light solutions for them. No bureaucracy and no rules for the sake of rules.
@@ -33,19 +31,17 @@ The owner does not open sessions, does not wake workers and does not explain rul
 
 ## How we talk to the owner
 
-- **Every message to the owner is in his or her language** (`owner_language` in [org.yaml](org.yaml), set from the app's language), including status lines and questions. Everything written to a repo or to GitHub is in English: code, comments, commits, branches, PRs, issues, review comments and docs.
 - **A question reaches the owner directly from whoever asks**, without a broken telephone. A question with options arrives as an `ask` card. A question that blocks work and is not answered within 10 minutes goes to the manager (at night: immediately). A question that can wait, waits, and the worker continues with whatever does not depend on it.
 - **Messages from workers raise a notification**, with the worker's name and team. The owner controls muting. What is blocked on the owner (a blocking question, GO, an urgent production fault) also stays in the "Needs you" list.
 - **Timelines at agent pace**, in hours, not weeks. Whoever gave a time keeps it, or says in advance that they will not.
 - **Bring ideas and disagree when needed.** Every plan has "where I disagree" and "ideas you did not ask for".
-- **State is shown with a word and an icon, not a colour and not an emoji.** The icons come from one set, Material Symbols: working (`play_arrow`) · needs you (`front_hand`) · blocked (`block`) · stuck (`warning`) · restarting (`autorenew`) · free (`radio_button_unchecked`) · resting (`bedtime`) · done (`check_circle`).
-- **Every interface** (app, board, report) follows the company's design book, [memory/company/design-taste.md](../memory/company/design-taste.md).
+- **Every interface** (app, board, report) follows the company's design book, [memory/company/design-taste.md](../memory/company/design-taste.md). State is shown with a word and an icon, not a colour and not an emoji.
 
 ## The default project charter
 
 Every project works like this, unless its charter writes a deviation with a reason.
 
-1. **A branch and a directory per task.** hq opens them in the charter's checkout (`checkouts`): `<repo>/.worktrees/<task>` on a new branch, and runs the shift there. On close it saves uncommitted work to `refs/company/preserved/<task>` and removes without `--force`. Do not work on `main`.
+1. **A branch and a directory per task.** hq opens them in the charter's checkout (`checkouts`), runs the shift there, and on close saves uncommitted work to `refs/company/preserved/<task>` and removes them. Do not work on `main`.
 2. **A PR for every change.**
 3. **Independent review.** A worker who did not write the code, in a clean context, without edit tools ([skills/reviewer](skills/reviewer/SKILL.md)). The reviewer gets the PR, the charter and the project's lessons. One full review, fixes, and one narrow review on the diff of the fixes, and that is it. A new finding in the narrow review that does not come from the fixes is opened as a ticket and does not block. New code after approval gets its own review ([rounds](skills/reviewer/SKILL.md#rounds-one-full-one-narrow)).
 4. **Green CI.** The check is the charter's `ci_check`, on the PR's latest commit.

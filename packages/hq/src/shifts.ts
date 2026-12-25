@@ -1011,7 +1011,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       ...(mem.top && !hasDomain ? { topRecord: cut(`[${mem.top.ref}]\n${mem.top.body}`, PRIME_BUDGETS.topRecord) } : {}),
       ...(mem.others.length ? { memoryIndex: cut(mem.others.map((r) => `- ${r}`).join('\n'), PRIME_BUDGETS.memoryIndex) } : {}),
       ...(pending.length ? { inbox: cut(pending.map((m) => `- ${m.id} from ${m.from_identity}: ${m.body.replace(/\s+/g, ' ').slice(0, 200)}`).join('\n'), PRIME_BUDGETS.inbox) } : {}),
-      ...(mem.others.length ? { pointers: cut(`Details: ${mem.others.slice(0, 3).map((r) => `recall ${r}`).join(' · ')}`, PRIME_BUDGETS.pointers) } : {}),
+      ...(mem.others.length ? { pointers: 'To read a record in the index: `recall` with its ref.' } : {}),
     };
     const file = `${dir}/prime.json`;
     writeFileSync(`${file}.tmp`, JSON.stringify(prime, null, 2), { mode: 0o600 });

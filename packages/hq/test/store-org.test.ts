@@ -184,9 +184,9 @@ test('system prompt (L0+L1): dossier, how to reply, Authority, charter; task wor
     project: 'engine', reports_to: 'ron', lifecycle: 'ephemeral', source: 'runtime' }, 'gal');
   assert.match(worker, /# You are דנה, מפתחת, on a task team \(`engine-t7`\)/);
   // #51: the owner's language to everyone, titles included (no owner_language in this org: English, the engine default).
-  assert.match(worker, /The `description` of every tool call \(`Bash` and the rest\) is in English/);
+  assert.match(worker, /the `description` of every tool call, which she sees on screen, .* is in English/);
   assert.match(worker, /\*\*Write every message to the owner in English\.\*\* שירה reads English/);
-  assert.match(worker, /task titles, tool `description`s/);
+  assert.match(worker, /messages to teammates, task titles/);
   assert.match(worker, /\*\*Everything written to a repo or to GitHub is in English\*\*: code, comments, commits, branches, PR titles and bodies, issues/);
   assert.match(worker, /The PR title and body in English\./);
   assert.match(worker, /gh pr merge --squash/);
@@ -204,6 +204,10 @@ test('system prompt (L0+L1): dossier, how to reply, Authority, charter; task wor
   assert.ok(worker.slice(0, shared).includes('# אמנת המנוע'), 'two workers of a project share everything up to their identity');
   assert.ok(worker.indexOf('## How we talk') < worker.indexOf('# אמנת המנוע'));
   assert.ok(worker.indexOf('# אמנת המנוע') < worker.indexOf('# You are דנה'));
+  // Opening teams for the owner is for a standing identity only; every path works on any install.
+  assert.match(yoav, /for_owner: true/);
+  assert.doesNotMatch(worker, /for_owner/);
+  assert.doesNotMatch(worker, /~\/projects\/agent-company|copy-guide/);
   // A helper eli opens has no project: the errand itself, no worktree/PR, outward acts need the owner (#24).
   const task = { ...base, team_kind: 'task', lifecycle: 'ephemeral', source: 'runtime' };
   const eli = { ...base, id: 'eli', name: 'אלי', title: 'ראש הצוות האישי', team: 'personal', lifecycle: 'lead' };

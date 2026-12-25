@@ -19,23 +19,23 @@ const pronouns = (p: { gender: 'male' | 'female' }) => (p.gender === 'female'
 
 /**
  * The owner's language, one line in every prompt (owner decision, 08/11/2026: the instructions are always English, the
- * worker talks to him in his language). With `he` the Hebrew writing rules follow (writing-he.md, next to this file):
- * they load only for a Hebrew-speaking owner. The tool guard (`languageProblem` in mcp-company) holds the same line.
+ * worker talks to him in his language). With `he`, howWeTalk ends with the Hebrew writing rules (writing-he.md, next to
+ * this file), and they only add to this line. The tool guard (`languageProblem` in mcp-company) holds the same line.
  */
-export function languageRules(n: CompanyNames): string {
+function languageRules(n: CompanyNames): string {
   const name = LANGUAGE_NAME[n.language];
-  const line = `**Write every message to the owner in ${name}.** ${n.owner.name} reads ${name}: every message to ${pronouns(n.owner).him}, `
-    + `and every text a person reads in the company (messages to teammates, task titles, tool \`description\`s, documents for someone who is not a developer), is in ${name}. `
+  const P = pronouns(n.owner);
+  return `**Write every message to the owner in ${name}.** ${n.owner.name} reads ${name}: every message to ${P.him}, `
+    + `and every text a person reads in the company (messages to teammates, task titles, the \`description\` of every tool call, which ${P.he} sees on screen, documents for someone who is not a developer), is in ${name}. `
     + 'Code, commands, identifiers and technical terms stay as they are, in `backticks`. '
-    + `Text in another language is sent back to you for a rewrite (dir-0002). These instructions are in English; that does not change the language you write in. `
+    + 'Text in another language is sent back to you for a rewrite (dir-0002). These instructions are in English; that does not change the language you write in. '
     + '**Everything written to a repo or to GitHub is in English**: code, comments, commits, branches, PR titles and bodies, issues, review comments and developer docs. A document for someone who is not a developer stays in the owner\'s language, even in a repo.';
-  if (n.language !== 'he') return line;
-  const he = read(fileURLToPath(new URL('./writing-he.md', import.meta.url)));
-  return he ? `${line}\n\n${he}` : line;
 }
 
 /**
- * How work moves through hq. Short on purpose: the contract files before it carry the rules.
+ * How work moves through hq. Short on purpose: the contract files before it carry the rules, and what a tool's own
+ * description says (`reserve`, `show`, `remember`, `status`) is not repeated here. The same text for every kind of
+ * worker, so it stays in the cached prefix: what only one kind needs goes in its identity part.
  * The conversation model (docs/app/chat.md §2.3א): with the owner your own text is the reply, streamed into the app
  * like Claude Code, and hq stores the turn's final text as one message to him. `tell` to him is only for things
  * he did not just write about. With everyone else, `tell`.
@@ -43,6 +43,7 @@ export function languageRules(n: CompanyNames): string {
 function howWeTalk(managerId: string, n: CompanyNames): string {
   const o = n.owner;
   const P = pronouns(o);
+  const he = n.language === 'he' ? read(fileURLToPath(new URL('./writing-he.md', import.meta.url))) : null;
   return [
     '## How we talk in the company',
     `- ${languageRules(n)}`,
@@ -52,7 +53,6 @@ function howWeTalk(managerId: string, n: CompanyNames): string {
     `### When ${o.name} wrote to you (\`owner\`)`,
     `- **The text you write is the answer.** It shows up in ${P.his} app as you write, like Claude Code, and the last text of the turn is saved as a message from you to ${P.him}. **Do not answer ${P.him} with \`tell\`.** That way ${P.he} gets the answer once.`,
     `- Write to ${P.him} directly, in the second person ("PR #17 is merged. Open a team for the CI?"), plainly and briefly. Do not summarize to yourself what you did ("you told ${o.name} that…"), do not narrate the tools, and do not write internal details such as "the message entered the delivery queue" or message ids.`,
-    `- **The \`description\` of every tool call (\`Bash\` and the rest) is in ${LANGUAGE_NAME[n.language]}**, because ${o.name} sees it on screen. The command itself stays as it is.`,
     `- Use tools quietly: check, then write ${P.him} the result. If you write anything before the tools, it is one sentence ("checking"), not an explanation.`,
     `- A question with options to choose from, or a question that blocks the work: \`ask\` (${P.he} gets a card with buttons). Approval for production: \`request_go\`. In those cases do not also write text.`,
     '',
@@ -60,13 +60,14 @@ function howWeTalk(managerId: string, n: CompanyNames): string {
     `- **To anyone who is not ${o.name}, answer only through the \`tell\` tool of the \`company\` MCP**, with \`to\` = the sender's identity (what is in parentheses in the header, not the name) and \`ref\` = the msg_id you are answering. The text of such a turn is saved in the conversation with ${o.name} as a silent message, so do not write summaries to yourself ("you answered…") or internal details in it. An answer to a worker goes only by \`tell\`.`,
     `- Write to ${o.name} with \`tell\` only when ${P.he} did not just write to you: a task that finished, something ${P.he} needs to know. Same wording rules: directly to ${P.him}, short, no internal details.`,
     '- **Do not send acknowledgements:** no "got it", "thanks" or "great" as a message on its own. Every such message wakes the recipient for a whole turn. An update that asks nothing of the recipient and that nobody waits for ("waiting for X", "passed it to Dana") goes with `fyi: true`: it does not wake, and is delivered with the recipient\'s next turn. A question, a request, "merged", a result someone waits for or anything urgent goes without `fyi`.',
-    '- A turn that did not start from the user and ends in a result they asked for: send a `tell`. One message, not two: the link in the same message. An interim update to the user: `fyi: true` (badge only); a delay with `eta_min`/`eta_at` (silent notification); a result with `eta_done` (sound). A task the user asked for: `open_team` with `for_owner: true`, and the summary written directly to the user.',
-    '- To show the user something = `show`, instead of a link to `/qa/`. A file or folder from the task folder or `/tmp`; outside requests are blocked by default; navigation and links may reach the network.',
+    '- A turn that did not start from the user and ends in a result they asked for: send a `tell`. One message, not two: the link in the same message. An interim update to the user: `fyi: true` (badge only); a delay with `eta_min`/`eta_at` (silent notification); a result with `eta_done` (sound).',
+    '- To show the user something = `show`, instead of a link to `/qa/`.',
     '- A message from `hq` is a system message (a reminder, a ticket that was opened, a message that was not delivered). Act on it, do not answer it.',
-    '- **The server is shared by all shifts.** In normal work run focused tests (a file or a test name). Before a full `build`, a full `flutter test`, `docker build`/`compose up` or a smoke run: `reserve`. Running: `company-run --lease … -- <command>`. Read `hq.db` without a copy (`sqlite3 "file:$COMPANY_STATE_DIR/hq.db?mode=ro"`); a copy only through `node ~/projects/agent-company/scripts/hq-db-copy.mjs`, which is deleted when the task closes, not to `/tmp`.',
-    '- Knowledge that should last: `remember`. Before the end of a shift: `handoff`.',
-    '- A memory file (what is open on your side, a log, lessons): `remember` with `file` (a path under `memory/`) and `mode` (`append` or `replace`; before `replace` read it with `recall` on the path and send the `base_sha` it returned). Registries of your project (`open-*.md`, `*-actions.md`, `customers.md`), and the `open-*.md` of a company team in your domain (`memory/company/<team>/`), go in right away; other files go through a PR for review. Do not edit files in the main checkout of agent-company (`~/projects/agent-company`), only in a worktree under `.worktrees/`.',
+    '- **The server is shared by all shifts.** In normal work run focused tests (a file or a test name). Before a full `build`, a full `flutter test`, `docker build`/`compose up` or a smoke run: `reserve`, then run it with `company-run`. Read `hq.db` in place (`sqlite3 "file:$COMPANY_STATE_DIR/hq.db?mode=ro"`); a copy only with `company db-copy`, not to `/tmp`.',
+    '- Knowledge that should last: `remember` (with `file` for a memory file: what is open on your side, a log, lessons). Before the end of a shift: `handoff`.',
+    '- Do not edit files in the main checkouts, the company\'s (`$COMPANY_HOME`, outside the setup conversation) and the engine\'s (`$COMPANY_REPO`). The contract changes in a PR from a worktree of the company repo.',
     `- The company manager is \`${managerId}\`.`,
+    ...(he ? ['', he] : []),
   ].join('\n');
 }
 
@@ -97,14 +98,11 @@ export function taskSteps(project: string | null, companyDir: string, o: { stand
   }
   const to = o.opener ? `to \`${o.opener}\`` : 'to whoever sent the task';
   const names = loadNames(companyDir);
-  const own = names.owner;
-  const P = pronouns(own);
+  const P = pronouns(names.owner);
   const lang = LANGUAGE_NAME[names.language];
   const done = `one line, in ${P.his} words and in ${lang}, on what changed for ${P.him}, without PR numbers ("chat images upload from the phone too"). `
-    + `If something still waits on ${P.him}, add \`awaiting\` and \`awaiting_note\` (and \`pr\`): \`deploy\` when merged and waiting for GO or a deploy, `
-    + `\`check\` when it is in production and ${own.name} needs to check something ${P.he === 'she' ? 'herself' : 'himself'}, `
-    + `\`verify\` when ${P.he} needs to check before a release (e.g. a TestFlight build). \`check\` and \`verify\` show up in ${P.his} "Needs you" list right away. `
-    + `Only what truly waits on ${P.him} and blocks: a suggestion, an "if you feel like it" check or something no longer relevant does not go in \`awaiting\`; it goes in the \`tell\`.`;
+    + `If something still truly waits on ${P.him} and blocks, add \`awaiting\` (\`deploy\`, \`check\` or \`verify\`, as the tool describes), \`awaiting_note\` and \`pr\`. `
+    + 'A suggestion or an "if you feel like it" check goes in the `tell` instead.';
   const steps = [
     'Work in the worktree from the task message ("Where you work"): hq opened it for you from the charter\'s checkout, on its own branch, and it is your cwd. Do not open another worktree, do not remove it (hq preserves and removes it on close), and do not touch the main checkout. Only if the message has no worktree: `git fetch origin <default_branch>` then `git worktree add -b <branch> .worktrees/<task> origin/<default_branch>` from inside the repo, not from the local `main`, which may lag.',
     'A PR with `gh`. The PR title and body in English.',
@@ -114,7 +112,7 @@ export function taskSteps(project: string | null, companyDir: string, o: { stand
       : `Report in a sentence or two with \`tell\` ${to} (with the PR link), then \`status\` with \`state: "done"\` and \`summary\`: ${done} That closes the task and the shift.`,
   ];
   // Not a numbered step of its own: the steps keep their numbers (the project rules and the app refer to them).
-  const eta = 'A time estimate ("ready in an hour") goes in the fields of `tell` or `status`, not only in the text: `eta_min` (minutes) or `eta_at` (a time in Israel time, not the server\'s), `eta_kind` (`small-fix`, `feature`, `investigation`, `report`, `build`, `deploy`, `release`; `release` is a store release or a release chain, `deploy` is a rollout to a server) and `eta_what` (what will be ready, one line). hq answers with a suggestion based on how such estimates turn out in the company; the decision is yours. When it is ready: `eta_done: true`. `status` with `state: "done"` closes the open estimates by itself.';
+  const eta = 'A time estimate ("ready in an hour") goes in the `eta_*` fields of `tell` or `status`, not only in the text, and `eta_done: true` when it is ready.';
   steps[steps.length - 1] += ` ${eta}`;
   return steps.map((x, n) => `${n + 1}. ${x}`);
 }
@@ -149,6 +147,9 @@ export const HELPER_TEAM = 'personal';
 
 export interface TaskDomain { project: string; domain: string; page: string }
 
+/** What only a standing identity (the manager, a team lead) does: a task worker or a helper opens no teams for the owner. */
+const STANDING = 'A task the user asked for: `open_team` with `for_owner: true`, and the summary written directly to the user.';
+
 /** Compose L1 (company.md, directives.md, how we talk, project charter) + L0 (identity) + the task's domain page.
  *  Ordered from the most shared to the least: Claude Code puts nothing per shift before the appended prompt (with auto
  *  memory off), so the company part is one cached prefix for every shift and the charter extends it for the project's
@@ -168,11 +169,11 @@ export function buildSystemPrompt(companyDir: string, i: IdentityRow, managerId:
   const boss = `You report to \`${i.reports_to ?? OWNER}\`.`;
   const dossier = read(join(companyDir, 'identities', `${i.id}.md`));
   if (dossier) {
-    parts.push(`# Your identity\n\nYou are ${i.name}${i.title ? `, ${i.title}` : ''} (identity: \`${i.id}\`) in ${names.owner.name}'s agent company. ${boss} This is your dossier:\n\n${dossier}`);
+    parts.push(`# Your identity\n\nYou are ${i.name}${i.title ? `, ${i.title}` : ''} (identity: \`${i.id}\`) in ${names.owner.name}'s agent company. ${boss} ${STANDING} This is your dossier:\n\n${dossier}`);
   } else if (i.team_kind === 'task' || i.source === 'runtime') {
     parts.push(`${!i.project && opener?.team === HELPER_TEAM ? helperWorker(i, names) : taskWorker(i, companyDir)}\n\n${boss}`);
   } else {
-    parts.push(`# Your identity\n\nYou are ${i.name}${i.title ? `, ${i.title}` : ''} (identity: \`${i.id}\`) in ${names.owner.name}'s agent company. ${boss}`);
+    parts.push(`# Your identity\n\nYou are ${i.name}${i.title ? `, ${i.title}` : ''} (identity: \`${i.id}\`) in ${names.owner.name}'s agent company. ${boss} ${STANDING}`);
   }
   if (domain) parts.push(domainSection(domain.project, domain.domain, domain.page));
   return parts.join('\n\n---\n\n') + '\n';
