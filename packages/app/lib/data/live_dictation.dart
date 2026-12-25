@@ -4,7 +4,8 @@
 //
 // An addition to the recording, never instead of it: the recording is kept whole as always, and anything
 // that goes wrong here (switched off, no connection, cut in the middle, no answer) only means that its text
-// comes from the recording. One try per dictation, and no error of its own.
+// comes from the recording. One try per dictation, and no error of its own. When he taps "try again" on a kept
+// recording, it goes out on a connection of its own ([LiveDictation.replay]), once per tap.
 import 'dart:async';
 import 'dart:convert';
 
@@ -52,6 +53,10 @@ class LiveDictation extends ChangeNotifier {
   /// After [finish], nothing heard for this long: the connection is gone.
   static const silence = Duration(seconds: 6);
 
+  /// The same for a kept recording: hq says it is receiving, and then waits up to 34 s for the text of 13 minutes.
+  static const replaySilence = Duration(seconds: 45);
+  Duration _patience = silence;
+
   /// What will not change any more, and what still may.
   String settled = '';
   String interim = '';
@@ -96,6 +101,15 @@ class LiveDictation extends ChangeNotifier {
     link == null ? _waiting.add(pcm) : link.send(pcm);
   }
 
+  /// Sends a kept recording, all of it at once; [finish] brings its text.
+  void replay(Uint8List pcm) {
+    _patience = replaySilence;
+    const slice = 32 * 1024;
+    for (var at = 0; at < pcm.length; at += slice) {
+      add(Uint8List.sublistView(pcm, at, at + slice < pcm.length ? at + slice : pcm.length));
+    }
+  }
+
   /// The recording ended: the whole text, or null to take it from the recording.
   Future<String?> finish() {
     if (!_ending && !_result.isCompleted) {
@@ -112,7 +126,7 @@ class LiveDictation extends ChangeNotifier {
 
   void _arm() {
     _timer?.cancel();
-    _timer = Timer(silence, () => _over(null));
+    _timer = Timer(_patience, () => _over(null));
   }
 
   void _heard(dynamic raw) {

@@ -163,6 +163,62 @@ test('live dictation: a connection that falls in the middle, or a text that is n
   } finally { await mute.close(); await e.cleanup(); }
 });
 
+test('live dictation: no speech is a dictation with no text; a text that is not whole says why in the log, with no words', async () => {
+  const e = await env({ recordings: false });
+  const logs: string[] = [];
+  const error = console.error;
+  console.error = (...a: unknown[]) => { logs.push(a.map(String).join(' ')); };
+  const end = async (o: object, said?: string) => {
+    logs.length = 0;
+    const s = await service({ on: (ws, f) => {
+      if (typeof f !== 'string') return;
+      if (said) ws.send(words('TranscriptText', said));
+      ws.send(JSON.stringify({ type: 'TranscriptStreamEnd', ...o }));
+    } });
+    try {
+      const d = e.dictate();
+      await d.opened;
+      d.ws.send(Buffer.alloc(48_000));
+      d.ws.send(JSON.stringify({ type: 'end' }));
+      return { code: await d.closed, last: d.got.at(-1), log: logs.filter((l) => l.startsWith('dictate-live')) };
+    } finally { await s.close(); }
+  };
+  try {
+    assert.deepEqual(await end({ outcome: 'empty', complete: true }), { code: 1000, last: { type: 'done', text: '' }, log: [] });
+    const text = { type: 'text', settled: 'חצי משפט', interim: '' };
+    assert.deepEqual(await end({ outcome: 'ok', complete: false }, 'חצי משפט'),
+      { code: 1011, last: text, log: ['dictate-live: the text is not whole: outcome ok, complete false (1.5 s of audio)'] });
+    assert.deepEqual(await end({ outcome: 'empty', complete: true }, 'חצי משפט'),
+      { code: 1011, last: text, log: ['dictate-live: the text is not whole: outcome empty, complete true (1.5 s of audio)'] });
+    assert.deepEqual((await end({ outcome: 'heard: חצי משפט' })).log,
+      ['dictate-live: the text is not whole: outcome unknown, complete unknown (1.5 s of audio)']);
+  } finally { console.error = error; await e.cleanup(); }
+});
+
+test('live dictation: a saved recording sent at once arrives whole, the phone hears that it does, and its text gets more time', async () => {
+  const s = await service({ on: (ws, f) => {
+    if (typeof f !== 'string') return;
+    setTimeout(() => {
+      ws.send(words('TranscriptText', 'הכול'));
+      ws.send(JSON.stringify({ type: 'TranscriptStreamEnd', outcome: 'ok', complete: true }));
+    }, 300);
+  } });
+  liveService.finishMs = 50;
+  const e = await env();
+  try {
+    const d = e.dictate();
+    await d.opened;
+    const minute = Buffer.alloc(32_000 * 60, 7);
+    for (let at = 0; at < minute.length; at += 32 * 1024) d.ws.send(minute.subarray(at, at + 32 * 1024));
+    d.ws.send(JSON.stringify({ type: 'end' }));
+    assert.equal(await d.closed, 1000);
+    assert.deepEqual(d.got.at(-1), { type: 'done', text: 'הכול' });
+    assert.equal(d.got.filter((m) => m.type === 'received').length, Math.floor(minute.length / (64 * 1024)));
+    assert.ok(Buffer.concat(s.seen[0]!.audio).equals(minute));
+    assert.equal(s.seen.length, 1);
+  } finally { await e.cleanup(); await s.close(); }
+});
+
 test('live dictation: only a paired device, and only while the config and the switch are on', async () => {
   const s = await service();
   const e = await env();

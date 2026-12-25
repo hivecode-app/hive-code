@@ -47,7 +47,7 @@ class DictationError implements Exception {
   String get message => _copy?.call() ?? _message!;
   final bool fault;
 
-  /// This hq has no dictate-server: trying again gives the same answer.
+  /// This hq has no dictate-server and no live dictation: trying again gives the same answer.
   final bool noService;
   @override
   String toString() => message;
@@ -250,6 +250,7 @@ bool _noService(http.Response r) {
 }
 
 final kNoService = DictationError.localized(() => UiCopy.copy.noRecordingService, fault: false, noService: true);
+final kPartial = DictationError.localized(() => UiCopy.copy.dictationEndMissing, fault: false);
 final kNoSpeech = DictationError.localized(() => UiCopy.copy.noSpeechDetected, fault: false);
 
 /// The multipart body handed to the socket a slice at a time, so [_sent] tracks what has left the
@@ -320,18 +321,21 @@ List<Uint8List> splitPcm(Uint8List pcm, {int seconds = kPieceSeconds, int rate =
 /// A recording kept on the device until all of it is transcribed. [texts]: one per piece, null
 /// while that piece is not done.
 class PendingDictation {
-  PendingDictation({required this.id, required this.identityId, required this.at, required this.seconds, required this.texts, this.pcm, this.heard = ''});
+  PendingDictation({required this.id, required this.identityId, required this.at, required this.seconds, required this.texts, this.pcm, this.heard = '', this.placed = ''});
   final String id;
   final String identityId;
   final DateTime at;
   final int seconds;
   final List<String?> texts;
 
-  /// What the live text had when it fell. It goes into the field ([DictationJobs.takeHeard]) only when the recording
-  /// cannot be transcribed; otherwise the recording brings all of it.
+  /// What the live text had when it fell. It goes into the field ([DictationJobs.take]) when the recording did not
+  /// become text in the same try; otherwise the recording brings all of it.
   String heard;
 
-  /// The last try found no dictate-server on this hq.
+  /// The part of the text that is already in the field, and may lack its end. The whole text takes its place.
+  String placed;
+
+  /// The last try found nothing on this hq that transcribes.
   bool noService = false;
   Uint8List? pcm;
 
@@ -355,7 +359,7 @@ class PendingDictation {
 
   int get pieces => texts.length;
 
-  String toJson() => jsonEncode({'identity': identityId, 'at': at.millisecondsSinceEpoch, 'seconds': seconds, 'texts': texts, if (heard.isNotEmpty) 'heard': heard});
+  String toJson() => jsonEncode({'identity': identityId, 'at': at.millisecondsSinceEpoch, 'seconds': seconds, 'texts': texts, if (heard.isNotEmpty) 'heard': heard, if (placed.isNotEmpty) 'placed': placed});
 
   static PendingDictation? fromJson(String id, String raw) {
     try {
@@ -367,6 +371,7 @@ class PendingDictation {
         seconds: m['seconds'] as int,
         texts: [for (final t in m['texts'] as List) t as String?],
         heard: m['heard'] as String? ?? '',
+        placed: m['placed'] as String? ?? '',
       )..onDisk = true;
     } catch (_) {
       return null;
@@ -426,7 +431,8 @@ class DictationJobs extends ChangeNotifier {
   /// Transcribes the pieces not done yet; then the text waits for [take]. On a failure the recording
   /// stays, with what was done so far, and the [DictationError] is rethrown. [live]: when it brings the
   /// whole text there is nothing to send; otherwise the recording goes out as if it had not been.
-  Future<void> run(PendingDictation p, DictateClient client, {LiveDictation? live}) async {
+  /// [again]: he tapped "try again", and [live] is a new connection that gets the kept recording first.
+  Future<void> run(PendingDictation p, DictateClient client, {LiveDictation? live, bool again = false}) async {
     if (p.running) throw StateError('already running');
     p
       ..running = true
@@ -437,6 +443,7 @@ class DictationJobs extends ChangeNotifier {
       ..sent = 0;
     notifyListeners();
     try {
+      if (again && live != null) live.replay(await _audio(p));
       if (await live?.finish() case final text?) {
         p.texts
           ..fillRange(0, p.texts.length, '')
@@ -446,21 +453,19 @@ class DictationJobs extends ChangeNotifier {
         } catch (_) {}
         return;
       }
-      if (live != null && live.text.isNotEmpty) {
+      // Another try that fell earlier than the one before it has nothing to add to the field.
+      if (live != null && live.text.length > p.placed.length) {
         p.heard = live.text;
         await _save(p);
       }
       if (live != null && live.noFallback) {
-        if (!live.silent) throw kNoService;
-        await _drop(p);
-        throw kNoSpeech;
+        if (live.silent) {
+          await _drop(p);
+          throw kNoSpeech;
+        }
+        throw p.heard.isNotEmpty || p.placed.isNotEmpty ? kPartial : DictationError.localized(() => UiCopy.copy.recordingCouldNot);
       }
-      final pcm = p.pcm ??= await files.pcm(p.id);
-      if (pcm == null) {
-        await _drop(p);
-        throw DictationError.localized(() => UiCopy.copy.thisRecordingNo, fault: false);
-      }
-      final parts = splitPcm(pcm);
+      final parts = splitPcm(await _audio(p));
       for (var i = 0; i < parts.length; i++) {
         if (i < p.texts.length && p.texts[i] != null) continue;
         p
@@ -482,11 +487,13 @@ class DictationJobs extends ChangeNotifier {
         throw kNoSpeech;
       }
     } on DictationError catch (e) {
+      live?.cancel();
       p
         ..error = e.message
         ..noService = e.noService;
       rethrow;
     } catch (_) {
+      live?.cancel();
       p.error = UiCopy.copy.recordingWasNot;
       throw DictationError.localized(() => UiCopy.copy.recordingWasNotTranscribed);
     } finally {
@@ -497,26 +504,32 @@ class DictationJobs extends ChangeNotifier {
     }
   }
 
-  /// The text of this chat's finished recordings, oldest first, and they are deleted; null: none.
-  String? take(String identityId) {
-    final ready = [for (final p in of(identityId)) if (p.done && !p.running) p];
-    if (ready.isEmpty) return null;
-    for (final p in ready) {
-      unawaited(_drop(p));
-    }
-    return [for (final p in ready) ...p.texts.whereType<String>().where((t) => t.isNotEmpty)].join(' ');
+  /// The sound of [p]. Gone from the device: there is nothing to keep either.
+  Future<Uint8List> _audio(PendingDictation p) async {
+    final pcm = p.pcm ??= await files.pcm(p.id);
+    if (pcm != null) return pcm;
+    await _drop(p);
+    throw DictationError.localized(() => UiCopy.copy.thisRecordingNo, fault: false);
   }
 
-  /// The live text of this chat's recordings that have no service to transcribe them, once; the recordings stay. null: none.
-  String? takeHeard(String identityId) {
-    final heard = [for (final p in of(identityId)) if (p.noService && !p.running && p.heard.isNotEmpty) p];
-    if (heard.isEmpty) return null;
-    final text = heard.map((p) => p.heard).join(' ');
-    for (final p in heard) {
-      p.heard = '';
-      unawaited(_save(p));
+  /// What this chat's recordings have for the field, oldest first, each once. A finished one is deleted; one that brought
+  /// only a part of its text stays. [instead]: the part that is already in the field, which this text replaces.
+  List<({String text, String instead})> take(String identityId) {
+    final out = <({String text, String instead})>[];
+    for (final p in of(identityId)) {
+      if (p.running) continue;
+      if (p.done) {
+        out.add((text: p.texts.whereType<String>().where((t) => t.isNotEmpty).join(' '), instead: p.placed));
+        unawaited(_drop(p));
+      } else if (p.heard.isNotEmpty) {
+        out.add((text: p.heard, instead: p.placed));
+        p
+          ..placed = p.heard
+          ..heard = '';
+        unawaited(_save(p));
+      }
     }
-    return text;
+    return out;
   }
 
   Future<void> _save(PendingDictation p) async {

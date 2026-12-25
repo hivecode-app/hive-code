@@ -492,8 +492,8 @@ void main() {
       expect(sent, hasLength(4));
       // All text now, but kept until the composer of its chat takes it.
       expect(files.audio, contains(job.id));
-      expect(jobs.take('dana'), isNull);
-      expect(jobs.take('ido'), 'חלק1 חלק3 חלק4');
+      expect(jobs.take('dana'), isEmpty);
+      expect(jobs.take('ido').single.text, 'חלק1 חלק3 חלק4');
       await pumpEventQueue();
       expect(jobs.pending, isEmpty);
       expect(files.audio, isEmpty);

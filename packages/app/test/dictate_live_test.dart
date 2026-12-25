@@ -43,7 +43,7 @@ void main() {
     jobs.addListener(() => ticks.add(job.sent));
     final t = Stopwatch()..start();
     await jobs.run(job, DictateClient(baseUrl: url!, token: token!));
-    final text = jobs.take('live')!;
+    final text = jobs.take('live').single.text;
     // ignore: avoid_print
     print('${job.pieces} pieces, ${ticks.toSet().length} progress steps, ${t.elapsedMilliseconds} ms: ${text.length} chars');
     expect(job.pieces, inInclusiveRange(5, 6)); // cuts land at the quiet spot before each minute
