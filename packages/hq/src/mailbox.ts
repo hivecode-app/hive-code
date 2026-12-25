@@ -1023,6 +1023,8 @@ export class Mailbox {
    * A local shift that is `dead` may still run: it is sorted once its unit is gone (shifts.ts settleDead, sortDead).
    */
   private settle(row: Pick<ShiftRow, 'id' | 'identity' | 'account'>, filter = '', ...args: string[]): void {
+    // Lean Codex has no resend: a message its host fails is a failure he sees, and a stop is not one.
+    if (this.cfg.codexLean) return;
     const now = this.shifts.get(row.id);
     if (now?.state === 'dead' && (now.machine ?? 'local') === 'local') return;
     this.sortTaken(row, filter, ...args);

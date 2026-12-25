@@ -610,8 +610,9 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     const b = await body();
     if (b.skip != null && !(Array.isArray(b.skip) && b.skip.every((n: unknown) => typeof n === 'string'))) throw new HttpError(400, 'skip: a list of account names');
     const c = hq.accounts.choose(undefined, (b.skip as string[] | undefined) ?? []);
-    if (!c?.tokenFile) throw new HttpError(503, 'no account with a token to run on');
-    return { name: c.name, token_file: c.tokenFile };
+    if (!c) throw new HttpError(503, 'no account with a token to run on');
+    // An account that never had a token runs on its login, as its shifts do: the config dir (null: ~/.claude).
+    return c.tokenFile ? { name: c.name, token_file: c.tokenFile } : { name: c.name, token_file: null, login: true, config_dir: c.configDir };
   });
   // A run outside a shift that Claude refused (rate_limit, or 401 on the token): the account it got from choose is marked
   // as a shift's rejection would mark it, so the next choose skips it (invariant 20).

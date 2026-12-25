@@ -51,7 +51,7 @@ identities:
         when: every 10 minutes
         enabled: true
       - id: disk-watch
-        what: Removes the company's own old backups when the disk reaches 85%, and tells the owner at 92% what takes the space
+        what: Removes the company's own old backups when the disk reaches 80%, and tells the owner at 92% what takes the space
         when: every 5 minutes
         enabled: true
       - id: freeze-watch
@@ -70,6 +70,18 @@ identities:
         what: Tells the owner when an urgent task cannot start because the machine is short of memory
         when: after 10 minutes of waiting
         enabled: true
+      - id: unreserved-watch
+        what: Finds heavy work that runs without a reservation, tells the worker, and lowers its CPU share if it goes on
+        when: every minute
+        enabled: false
+      - id: model-switch
+        what: After a safety stop moved a worker to a fallback model, tells the owner, and moves the worker back to its regular model
+        when: when it happens
+        enabled: false
+      - id: browser-sessions
+        what: Opens each site in browserSessions.sites (hq.config.json) in the shared browser, so its sign-in lasts, and says when one is lost
+        when: once a day
+        enabled: false
       - id: stall-watch
         what: Reminds the team lead when a project stands still with work open
         when: every minute

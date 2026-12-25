@@ -19,7 +19,7 @@ import { join } from 'node:path';
 import { g, OWNER, type LoggedFrame, type UsageReply } from '@company/shared';
 import type { AccountDef, HqConfig } from './config.ts';
 import type { Store } from './store.ts';
-import type { AccountChoice, ShiftManager, ShiftRow } from './shifts.ts';
+import { onNodeLogin, type AccountChoice, type ShiftManager, type ShiftRow } from './shifts.ts';
 import type { Mailbox } from './mailbox.ts';
 import type { Inbox } from './inbox.ts';
 import { readTimeZone, whenLocal } from './timezone.ts';
@@ -515,7 +515,7 @@ export class AccountManager {
         body: `חשבון ${r.label} נחסם, צריך תשלום. Claude עונה: "${text.slice(0, 200)}". שום משמרת לא תעלה עליו עד שהוא חוזר, ואני בודק אותו בכל קריאת מכסה. זו פעולה של ${this.mailbox.names.owner.name}.` });
       this.watchFull();
     }
-    if (row && this.store.toggle('yoav/accounts')) this.store.bg(this.switchAway(row), 'accounts.switch');
+    if (row && this.store.automationOn('accounts')) this.store.bg(this.switchAway(row), 'accounts.switch');
   }
 
   /** The shift's account ran out: resume the same session on the account with the most room, if there is one. */
@@ -591,6 +591,9 @@ export class AccountManager {
       if (!cur || cur.state !== 'live' || cur.started_at !== row.started_at) return false;
       // A conversation with a finished worker is not carried over: what it did not answer goes to its team lead (mailbox.ts).
       if (cur.kind === 'chat') return false;
+      // On its node's own login, and the account asked for has no token to take there: it would come up where it is.
+      const target = this.get(to);
+      if (onNodeLogin(cur.account) && target && this.onLogin(target)) return false;
       // One lock for stop + resume: nothing can start this identity in between. The task's worktree comes from
       // the shift manager (taskCwd), same as any resume.
       let next: ShiftRow | null;
@@ -879,7 +882,7 @@ export class AccountManager {
       const at = expired ? l.expiresAt! : l.changedAt ?? now;
       save({ ...was, down: now });
       this.store.emit('account.login_down', null, { name: r.name, at, state: expired ? 'expired' : l.state });
-      const runs = this.usable(r) ? 'המשמרות ממשיכות לרוץ עליו, על הטוקן' : `הוא גם לא מקבל משמרות${r.note ? ` (${r.note})` : ''}`;
+      const runs = this.usable(r) ? this.hasToken(r) ? 'המשמרות ממשיכות לרוץ עליו, על הטוקן' : 'אין לו טוקן, אז גם משמרות לא ירוצו עליו עד שמתחברים' : `הוא גם לא מקבל משמרות${r.note ? ` (${r.note})` : ''}`;
       this.mailbox.tell({ msg_id: `account-login-down-${r.name}-${now}`, from: 'hq', to: this.owner, priority: 'now',
         body: `ההתחברות של החשבון ${r.label} (${where}) ${expired ? 'פגה' : l.state === 'none' ? 'נמחקה' : 'התרוקנה'} ${whenLocal(at, now, tz)}. `
           + `מה נפגע: המכסה והפרופיל שלו לא נקראים, והאחוזים מתעדכנים רק ממשמרות שרצות עליו${r.config_dir ? '' : '. גם `claude` שמישהו מריץ בשרת על ~/.claude לא מחובר'}. ${runs}. ${fix}.` });

@@ -24,7 +24,7 @@ import type { AccountManager } from './accounts.ts';
 import type { Mailbox } from './mailbox.ts';
 import { openedBy } from './open-tasks.ts';
 import { getIdentity, projectLead } from './org.ts';
-import type { ShiftManager, ShiftRow } from './shifts.ts';
+import { onNodeLogin, type ShiftManager, type ShiftRow } from './shifts.ts';
 import type { Store } from './store.ts';
 import { hhmm } from './timezone.ts';
 import type { Wakes } from './wakes.ts';
@@ -67,6 +67,8 @@ export class QuotaStops {
     d.shifts.on('frame', (row: ShiftRow, f: LoggedFrame, live?: boolean) => {
       if (live === false) return;
       if (row.account === 'codex' || row.kind === 'foreign') return; // Codex: hq.ts codexLimit
+      // A node's own login: hq reads no quota of it, and an account that is open here opens nothing there.
+      if (onNodeLogin(row.account)) return;
       if (f.t === 'lifecycle' && f.state === 'exited') { this.confirm(row); return; }
       if (f.t !== 'event') return;
       if (f.ev.kind === 'rate_limit' && f.ev.status === 'rejected') {

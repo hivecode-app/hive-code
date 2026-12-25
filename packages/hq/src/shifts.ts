@@ -34,6 +34,7 @@ export type ShiftKind = 'work' | 'resident' | 'foreign' | 'chat';
 const LOCAL = 'local';
 /** The account of a shift that runs on its node's own login: no row of `accounts`, so its quota is not counted as ours. */
 const nodeAccount = (machine: string) => `node:${machine}`;
+export const onNodeLogin = (account: string | null | undefined): boolean => !!account?.startsWith('node:');
 /** How long a stop waits for the host's `exited` frame. The adapter gives claude up to 10 s (stdin, SIGTERM, SIGKILL). */
 const STOP_WAIT_MS = 15_000;
 
@@ -485,12 +486,12 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       const acct: AccountChoice | null = onCodex ? { name: 'codex', tokenFile: null, tokenSha: null, configDir: null }
         : this.chooseAccount ? this.chooseAccount(identity, opts.account ?? (opts.chat ? last!.account ?? undefined : undefined)) : null;
       if (!acct && this.chooseAccount) throw new Error('אין חשבון Claude עם טוקן מוכן להפעלה');
-      const onNodeLogin = !!acct && !onCodex && !acct.tokenFile && machine !== LOCAL;
-      this.patch(shiftId, { account: onNodeLogin ? nodeAccount(machine) : acct?.name ?? null });
+      const nodeLogin = !!acct && !onCodex && !acct.tokenFile && machine !== LOCAL;
+      this.patch(shiftId, { account: nodeLogin ? nodeAccount(machine) : acct?.name ?? null });
       await this.launcher.launch({
         shiftId, identity, shiftNo, sessionId, resume, kind, socketPath, taskId, unit,
-        cwd, systemPromptFile, account: onNodeLogin ? nodeAccount(machine) : acct?.name ?? null, oauthTokenFile: acct?.tokenFile ?? null,
-        tokenSha: acct?.tokenSha ?? null, configDir: onNodeLogin ? null : acct?.configDir ?? null, machine,
+        cwd, systemPromptFile, account: nodeLogin ? nodeAccount(machine) : acct?.name ?? null, oauthTokenFile: acct?.tokenFile ?? null,
+        tokenSha: acct?.tokenSha ?? null, configDir: nodeLogin ? null : acct?.configDir ?? null, machine,
         ...(this.cfg.codexLean ? { provider: 'codex' as const, codexModel: this.cfg.codexModel, effort: this.engineFor(identity).effort }
           : codexTask ? { provider: 'codex' as const, codexMode: 'task' as const, codexModel: codexTask.model ?? this.cfg.codexModel,
             effort: this.engineFor(identity).effort,
@@ -1024,6 +1025,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     return { done, cancel };
   }
 
+  private killFailed = new Set<string>();
   /**
    * Shifts of [identity] whose exit hq never saw: a resume replays its own log, and nobody reads the others' again (#32).
    * One whose unit still runs may yet read its messages: it waits for the next start.
@@ -1033,7 +1035,9 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       AND EXISTS (SELECT 1 FROM messages m WHERE m.shift_id = s.id AND m.state = 'delivered') ORDER BY shift_no`).all(identity, resumed) as ShiftRow[];
     for (const row of rows) {
       try { await this.launcher.kill(row.id, row.unit, row.machine); } catch (e) {
-        this.store.emit('shift.kill_failed', identity, { shift: row.id, error: (e as Error).message });
+        // Tried again on every sweep, for up to a day: said once.
+        if (!this.killFailed.has(row.id)) this.store.emit('shift.kill_failed', identity, { shift: row.id, error: (e as Error).message });
+        this.killFailed.add(row.id);
         continue;
       }
       await this.settleUnread(row);

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // The token file a `claude` run outside hq's own launcher goes on (task 2470): the shift's account
 // (COMPANY_OAUTH_TOKEN_FILE, adapter spec.ts buildEnv), else the account hq chooses (POST /api/accounts/choose), as for
-// a new shift. Never ~/.claude. Used by bin/claude and scripts/canary.mjs. As a command: prints the path, or exits 1.
+// a new shift. Used by bin/claude and scripts/canary.mjs. As a command: prints the path, or `login:<config dir>`
+// (`login:default`: ~/.claude) for an account that never had a token, or exits 1.
 // A service that runs claude itself: chooseAccount, then reportRefused when Claude refuses the run (invariants 19, 20).
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -10,7 +11,9 @@ import { fileURLToPath } from 'node:url';
 
 export async function accountTokenFile(env = process.env) {
   if (env.COMPANY_OAUTH_TOKEN_FILE) return env.COMPANY_OAUTH_TOKEN_FILE;
-  return (await chooseAccount(env)).token_file;
+  const c = await chooseAccount(env);
+  if (!c.token_file) throw new Error(`the account hq chose (${c.name}) has no token, it runs on its login`);
+  return c.token_file;
 }
 
 /**
@@ -38,12 +41,13 @@ async function hqPost(env, path, body, timeoutMs = 10_000) {
 }
 
 /**
- * The account hq chooses for a run outside a shift, as for a new shift: { name, token_file }. skip: accounts this run was
+ * The account hq chooses for a run outside a shift, as for a new shift: { name, token_file }. One that never had a token
+ * runs on its login: { name, token_file: null, login: true, config_dir } (config_dir null: ~/.claude). skip: accounts this run was
  * just refused on; hq leaves them out of this choice while another is open, and gives one of them back when none is (invariant 21).
  */
 export async function chooseAccount(env = process.env, { skip } = {}) {
   const { r, b } = await hqPost(env, '/api/accounts/choose', skip?.length ? { skip } : undefined);
-  if (!r.ok || !b.token_file) throw new Error(`hq chose no account: ${b.error ?? r.status}`);
+  if (!r.ok || !(b.token_file || b.login)) throw new Error(`hq chose no account: ${b.error ?? r.status}`);
   return b;
 }
 
@@ -77,5 +81,5 @@ export async function accountTokenIfAny(env = process.env) {
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  accountTokenFile().then((f) => console.log(f), (e) => { console.error(e.message); process.exit(1); });
+  chooseAccount().then((c) => console.log(c.token_file ?? `login:${c.config_dir ?? 'default'}`), (e) => { console.error(e.message); process.exit(1); });
 }

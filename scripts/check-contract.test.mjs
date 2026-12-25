@@ -70,6 +70,18 @@ test('a local disk probe above the cleaning threshold passes, and a disk hq does
   }
 });
 
+test('a local disk probe at the cleaning threshold is a warning: it must not stop `company update`', () => {
+  const dir = copy();
+  try {
+    edit(dir, 'company/projects/engine.md', 'monitoring: []', "monitoring:\n  - {id: disk, disk: 'local:/', every: 5m, max_percent: 80, fail_after: 2}");
+    const r = run(dir);
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /where hq's own disk cleaning starts/);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
 test('a team tone from the eight passes, though "blue" is a colour word', () => {
   const dir = copy();
   try {
@@ -141,7 +153,6 @@ const cases = [
   ['access grant without a quote', 'access grant is missing "quote"', (d) => edit(d, 'company/projects/shop.md', 'grants: []', "grants: []\naccess:\n  - resource: kube:shop-dev\n    date: '2026-10-22'")],
   ['access grant on a resource that is not ours', 'is not kube:<name>', (d) => edit(d, 'company/projects/shop.md', 'grants: []', "grants: []\naccess:\n  - resource: env:shop\n    quote: x\n    date: '2026-10-22'")],
   ['access grant with a verb outside read|write|exec', 'verbs must be a list of read|write|exec', (d) => edit(d, 'company/projects/shop.md', 'grants: []', "grants: []\naccess:\n  - resource: kube:shop-dev\n    verbs: [admin]\n    quote: x\n    date: '2026-10-22'")],
-  ['a local disk probe at the cleaning threshold', 'where hq\'s own disk cleaning starts', (d) => edit(d, 'company/projects/engine.md', 'monitoring: []', "monitoring:\n  - {id: disk, disk: 'local:/', every: 5m, max_percent: 80, fail_after: 2}")],
   ['merge_instructions that is not text', 'must be a string or a list', (d) => edit(d, 'company/projects/engine.md', 'ci_check: engine-ci', 'ci_check: engine-ci\nmerge_instructions: [1, 2]')],
 ];
 

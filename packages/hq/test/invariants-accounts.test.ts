@@ -320,6 +320,9 @@ test('an account without a config dir takes a token', async () => {
 test('a subscription disabled for payment marks the account disabled, skips it, and the manager hears at once', async () => {
   const e = await env();
   try {
+    // Whoever holds the automation in org.yaml.
+    e.hq.store.db.prepare(`DELETE FROM toggles WHERE key = 'yoav/accounts'`).run();
+    e.hq.store.setToggle('manager/accounts', true);
     (e.hq.mailbox as unknown as { deliver: () => Promise<void> }).deliver = async () => {};
     for (const [id, m] of [['rotem', 'local'], ['eli', NODE]] as const) {
       e.hq.store.db.prepare(`UPDATE accounts SET health = 'ok', note = NULL`).run();
@@ -882,10 +885,10 @@ test('a claude a shift runs from its Bash, on any machine, runs on the shift\'s 
     e.probes.set('sk-ant-oat01-owner-b', { sevenDayResetsAt: e.clock.now() + 2 * 24 * 3600_000, error: null });
     await e.acct.setToken('owner-account', 'sk-ant-oat01-owner-b');
     assert.match(await bashInShift(args, 'claude -p hi'), /EXIT:0\nran-on:sk-ant-oat01-owner-b/);
-    // A shift with no account token (Codex) asks hq (the next test); with no hq on the machine, as ci-host: an error, not ~/.claude.
+    // An account that never had a token: the shift's own login (here an empty one, so the CLI itself says so).
     const none = await bashInShift({ ...args, 'oauth-token-file': undefined }, 'claude -p hi');
     assert.doesNotMatch(none, /ran-on/);
-    assert.match(none, /COMPANY_OAUTH_TOKEN_FILE/);
+    assert.match(none, /OAuth session expired/);
 
     // On a node: the flags RemoteLauncher writes there, with the account's token file there.
     const there = mkdtempSync(join(tmpdir(), 'inv-node-'));
@@ -948,6 +951,57 @@ test('a claude outside a shift runs on the account hq chooses, never on ~/.claud
     const empty = await run({ COMPANY_STATE_DIR: st });
     assert.notEqual(empty.status, 0);
     assert.match(empty.stderr, /hq chose no account/);
+  } finally { await e.cleanup(); }
+});
+
+test('an installation with no tokens: a claude in a shift\'s Bash, and one outside a shift, run on the login', async () => {
+  const e = await env({ listen: true });
+  try {
+    e.hq.store.db.prepare(`UPDATE accounts SET token_path = NULL, token_sha = NULL`).run();
+    e.acct.setPinned('owner-account');
+    const { env: m, dir } = machine();
+    // The login the CLI finds: its config dir, and that no token came along.
+    writeFileSync(join(dir, 'bin', 'claude'), '#!/bin/sh\necho "login:${CLAUDE_CONFIG_DIR:-default} token:${CLAUDE_CODE_OAUTH_TOKEN:-none}"\n');
+    const st = join(dir, 'state');
+    mkdirSync(st);
+    writeFileSync(join(st, 'hq.config.json'), JSON.stringify({ port: e.hq.port }));
+    copyFileSync(join(e.cfg.stateDir, 'api-token'), join(st, 'api-token'));
+    const run = (envOver: NodeJS.ProcessEnv) => new Promise<string>((res) => {
+      const p = spawn(join(ROOT, 'packages/adapter/bin/claude'), ['-p', 'hi'], { env: { ...m, ...envOver }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      p.stdout.on('data', (d) => { out += String(d); });
+      p.stderr.on('data', (d) => { out += String(d); });
+      p.on('close', () => res(out.trim()));
+    });
+    assert.equal(await run({ COMPANY_STATE_DIR: st }), 'login:default token:none', 'the main account: ~/.claude');
+    e.acct.setPinned('hive-owner');
+    assert.equal(await run({ COMPANY_STATE_DIR: st }), `login:${e.acct.get('hive-owner')!.config_dir} token:none`, 'a managed one: its config dir');
+    // In a shift, with no hq to ask: the login of the shift itself (buildEnv).
+    const { buildEnv } = await import('../../adapter/src/spec.ts');
+    const spec = { identity: 'a', shift: 'a-1', sessionId: 'S', resume: false, cwd: '/', settingsFile: '', stateRoot: join(dir, 'none') };
+    assert.equal(await run(buildEnv(spec, m)), 'login:default token:none');
+    assert.equal(await run(buildEnv({ ...spec, configDir: '/cfg/x' }, m)), 'login:/cfg/x token:none');
+    assert.equal(buildEnv({ ...spec, oauthToken: 't', oauthTokenFile: '/t' }, { ...m, COMPANY_ACCOUNT_LOGIN: 'default' }).COMPANY_ACCOUNT_LOGIN, undefined, 'an account with a token: never the login');
+  } finally { await e.cleanup(); }
+});
+
+test('no tokens, and a shift on a node\'s own login: a pin does not restart it in a loop, and its quota opens no stop here', async () => {
+  const e = await env();
+  try {
+    e.hq.store.db.prepare(`UPDATE accounts SET token_path = NULL, token_sha = NULL`).run();
+    const s = await shift(e, 'eli', NODE);
+    assert.equal(s.account, `node:${NODE}`);
+    const launches = e.launcher.launches.length;
+    e.acct.setPinned('hive-owner');
+    e.launcher.hosts.get(s.id)!.push({ t: 'lifecycle', ts: new Date(e.clock.now()).toISOString(), state: 'idle' } as never);
+    await quiet(e);
+    assert.equal(e.launcher.launches.length, launches, 'it stays where it is');
+    assert.equal(told(e, 'account-switch-%').length, 0);
+    reject(e, s, Math.floor(e.clock.now() / 1000) + 3600);
+    await quiet(e);
+    e.clock.advance(HOLD_MS);
+    e.hq.quotaStops.sweep();
+    assert.equal(e.hq.quotaStops.get('eli'), undefined, 'an account open here opens nothing there');
   } finally { await e.cleanup(); }
 });
 

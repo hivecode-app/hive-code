@@ -237,6 +237,7 @@ export class CodexProcess implements WorkerProcess {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.threadFile = codexThreadFile(spec);
     const env = buildEnv({ ...spec, configDir: undefined, oauthToken: undefined, oauthTokenFile: undefined });
+    delete env.COMPANY_ACCOUNT_LOGIN; // no Claude login of its own: bin/claude asks hq for an account
     env.CODEX_HOME = codexHome(spec.stateRoot);
     // The existing ChatGPT login is the credential. No implicit API-key billing.
     delete env.OPENAI_API_KEY;

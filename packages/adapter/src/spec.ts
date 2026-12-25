@@ -159,7 +159,7 @@ export function buildEnv(spec: ShiftSpec, base: NodeJS.ProcessEnv = process.env)
   const env: NodeJS.ProcessEnv = { ...base };
   // Never let a parent session's identity leak into a worker.
   for (const k of Object.keys(env)) {
-    if (k.startsWith('CLAUDE_CODE_') || k === 'CLAUDECODE' || k === 'CLAUDE_CONFIG_DIR' || k === 'COMPANY_OAUTH_TOKEN_FILE') delete env[k];
+    if (k.startsWith('CLAUDE_CODE_') || k === 'CLAUDECODE' || k === 'CLAUDE_CONFIG_DIR' || k === 'COMPANY_OAUTH_TOKEN_FILE' || k === 'COMPANY_ACCOUNT_LOGIN') delete env[k];
   }
   // The CLI drops CLAUDE_CODE_* from its Bash, so a `claude -p` there fell to ~/.claude, an empty login on hq-host and
   // ci-host (22/11). COMPANY_* reaches it: the path of the account's token, read by bin/claude, first on the PATH.
@@ -180,6 +180,8 @@ export function buildEnv(spec: ShiftSpec, base: NodeJS.ProcessEnv = process.env)
   if (spec.oauthToken) env.CLAUDE_CODE_OAUTH_TOKEN = spec.oauthToken;
   if (spec.oauthTokenFile) env.COMPANY_OAUTH_TOKEN_FILE = spec.oauthTokenFile;
   if (spec.configDir) env.CLAUDE_CONFIG_DIR = spec.configDir;
+  // An account that never had a token: a `claude` in the shift's Bash runs on the login the shift itself runs on.
+  if (!spec.oauthToken && !spec.oauthTokenFile) env.COMPANY_ACCOUNT_LOGIN = spec.configDir ?? 'default';
   return env;
 }
 

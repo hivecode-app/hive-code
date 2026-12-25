@@ -738,8 +738,8 @@ const MIGRATIONS: string[] = [
   // that ends sorts them (mailbox.ts requeueUndelivered); these ended before that, by the same rule (delivery-read.ts).
   // Read without its echo: `seen`. Unread, to a worker whose task closed since: closed quietly, weeks late, with no
   // notice to anyone. Unread and older than a day: closed too, since sent now it would be acted on late (a GO for a
-  // rollout of 02/11). Otherwise it waits again, from scratch. What the CLI holds for a resume is left to the resume.
-  `CREATE TEMP TABLE stale_delivered AS SELECT m.id, ${READ_WITHOUT_ECHO} AS read,
+  // rollout of 02/11). Otherwise, and always when it is the owner's, it waits again, from scratch. What the CLI holds for a resume is left to the resume.
+  `CREATE TEMP TABLE stale_delivered AS SELECT m.id, m.from_identity = 'owner' AS his, ${READ_WITHOUT_ECHO} AS read,
      COALESCE((SELECT t.state = 'done' FROM tasks t JOIN identities i ON i.id = t.identity
        WHERE t.identity = m.to_identity AND i.team_kind = 'task' ORDER BY t.id DESC LIMIT 1), 0) AS closed,
      m.created_at < CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 86400000 AS old
@@ -748,12 +748,12 @@ const MIGRATIONS: string[] = [
    UPDATE messages SET state = 'seen', seen_at = COALESCE(seen_at, delivered_at, created_at)
      WHERE id IN (SELECT id FROM stale_delivered WHERE read);
    UPDATE messages SET state = 'failed', failed_at = COALESCE(failed_at, delivered_at, created_at), error = 'המשימה כבר נסגרה'
-     WHERE id IN (SELECT id FROM stale_delivered WHERE NOT read AND closed);
+     WHERE id IN (SELECT id FROM stale_delivered WHERE NOT read AND NOT his AND closed);
    UPDATE messages SET state = 'failed', failed_at = COALESCE(failed_at, delivered_at, created_at),
        error = 'נמסרה למשמרת שנגמרה בלי שנקראה, וישנה מכדי לשלוח אותה עכשיו'
-     WHERE held_by_cli = 0 AND id IN (SELECT id FROM stale_delivered WHERE NOT read AND NOT closed AND old);
+     WHERE held_by_cli = 0 AND id IN (SELECT id FROM stale_delivered WHERE NOT read AND NOT his AND NOT closed AND old);
    UPDATE messages SET state = 'queued', shift_id = NULL, delivered_at = NULL, last_attempt_at = NULL, resurrected = 0
-     WHERE held_by_cli = 0 AND id IN (SELECT id FROM stale_delivered WHERE NOT read AND NOT closed AND NOT old);
+     WHERE held_by_cli = 0 AND id IN (SELECT id FROM stale_delivered WHERE NOT read AND (his OR NOT closed AND NOT old));
    DROP TABLE stale_delivered;`,
 
   // v56, task 1955: a wake at a time a worker committed to (wakes.ts), kept here and not in its session: a timer inside

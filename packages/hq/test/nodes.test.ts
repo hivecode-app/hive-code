@@ -703,8 +703,10 @@ test('a node whose fetch of the base fails: hq gets a BaseFetchFailed (the task 
 test('RemoteLauncher ownLogin: a machine with a user of its own runs the shift as that user, never on its own Claude login (#398)', async () => {
   const calls: { args: string[]; input?: string }[] = [];
   let ownToken = false; // a node-oauth-token file there
+  let sshDown = false;
   const run: SshRun = async (args, input) => {
     calls.push({ args, input });
+    if (args.at(-1)!.includes('test -s') && sshDown) throw Object.assign(new Error('ssh: connection closed'), { code: 255 });
     if (args.at(-1)!.includes('test -s') && !ownToken) throw Object.assign(new Error('exit 1'), { code: 1 });
     return '';
   };
@@ -730,6 +732,12 @@ test('RemoteLauncher ownLogin: a machine with a user of its own runs the shift a
     ownToken = true;
     assert.equal(await token(), '/home/ran/.local/state/agent-company/node-oauth-token');
     ownToken = false;
+    sshDown = true;
+    calls.length = 0;
+    await assert.rejects(launch(), NodeUnreachable, 'ssh failing on the check stops the launch: not "no token"');
+    assert.ok(!calls.some((c) => c.input?.includes('host-args.json')), 'no host-args.json written');
+    assert.ok(!calls.some((c) => c.args.at(-1)!.includes('enable --now')), 'no unit enabled');
+    sshDown = false;
   } finally { node.close(); rmSync(state, { recursive: true, force: true }); }
   // A node with no user of its own and no token file has nothing to run on.
   const state2 = mkdtempSync(join(tmpdir(), 'rl-'));

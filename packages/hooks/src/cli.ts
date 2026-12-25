@@ -67,11 +67,15 @@ async function main(): Promise<void> {
     appendSpool(stateRoot, shift, { ts: new Date().toISOString(), event, pid: process.pid, payload });
   } catch (e) { logError('spool', e); }
 
+  // A compaction drops the cards its conversation was shown, a subagent's too.
+  if (event === 'PostCompact') {
+    try { forgetCards(shiftDir(statePaths('', stateRoot), shift), (payload as { agent_id?: unknown } | null)?.agent_id); } catch (e) { logError('server-card', e); }
+  }
+
   // Claude Code fires PostCompact and SessionStart for a compaction inside a subagent too: neither the worker's handoff nor its opening context.
   if (typeof p?.agent_id === 'string' && p.agent_id) return;
 
   if (event === 'PostCompact') {
-    try { forgetCards(shiftDir(statePaths('', stateRoot), shift), (payload as { agent_id?: unknown } | null)?.agent_id); } catch (e) { logError('server-card', e); }
     const cs = (payload as { compact_summary?: unknown } | null)?.compact_summary;
     if (typeof cs === 'string' && cs.trim()) {
       try { writeCompactHandoff(shiftDir(statePaths('', stateRoot), shift), cs); } catch (e) { logError('compact', e); }

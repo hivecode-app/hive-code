@@ -101,6 +101,9 @@ test('once per server in a shift; again after a compaction, when a row changed, 
   assert.match((await hook(c, bash('kubectl cordon box-1'))).card!, /פודים בלי שרת/, 'a fault not shown yet');
   assert.ok((await hook(c, bash('ssh box-1 uptime', { agent_id: 'sub-1' }))).card, 'a subagent has its own conversation');
   assert.ok((await hook(c, bash('ssh box-1 uptime'), 'PreToolUse', 'eli-2')).card, 'another shift');
+  await hook(c, { hook_event_name: 'PostCompact', compact_summary: 'x', agent_id: 'sub-1' }, 'PostCompact');
+  assert.ok((await hook(c, bash('ssh box-1 uptime', { agent_id: 'sub-1' }))).card, 'a subagent lost its cards to its own compaction');
+  assert.equal((await hook(c, bash('ssh box-1 uptime'))).out, '', 'the worker did not');
   await hook(c, { hook_event_name: 'PostCompact', compact_summary: 'x' }, 'PostCompact');
   assert.ok((await hook(c, bash('ssh box-1 uptime'))).card);
   writeFileSync(join(serversDirOf(c.home), 'faults.yaml'), FAULTS.replace('דיסק מלא', 'דיסק מלא לגמרי'));

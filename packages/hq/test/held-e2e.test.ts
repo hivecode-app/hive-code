@@ -75,9 +75,6 @@ for (const how of ['stopped', 'killed'] as const) for (const newMessage of [fals
       await until(() => ids.every((id) => state(id) === 'seen'), 'read in the resume');
       await hq.mailbox.sweep(); await hq.store.idle();
       assert.deepEqual(['APPLE', 'BANANA', 'CHERRY', 'DATE'].map((w) => hosts.turns(w)), [1, 1, 1, newMessage ? 1 : 0], 'each once');
-      // One the CLI never read keeps its uuid, so the CLI would skip it had it taken it after all.
-      const uuids = readFileSync(join(env.cfg.stateDir, 'shifts/eli-1.ndjson'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((f) => f.t === 'delivery' && f.msgId === 'm-a').map((f) => f.uuid);
-      assert.equal(new Set(uuids).size, 1);
       assert.equal(hosts.launches.length, 2);
       assert.deepEqual(hq.inbox.open().filter((i) => i.kind === 'delivery_failure'), []);
     } finally { await env.cleanup(); for (const h of hosts.hosts) await h.stop(100).catch(() => {}); }

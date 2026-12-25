@@ -780,6 +780,7 @@ RestartSec=2
 # hq first when the machine runs out: the reasons are in deploy/agent-company-hq.service.
 CPUWeight=1000
 OOMScoreAdjust=100
+MemorySwapMax=0
 TimeoutStopSec=20
 KillMode=mixed
 
@@ -835,7 +836,7 @@ c.artifactOrigin = artifactOrigin;
 c.appReleaseDir = appReleaseDir;
 c.shiftTemplate = shiftTemplate;
 c.defaultCwd ??= home;
-// At 85% disk, clean only the company's own files, like the daily timer: never the machine's docker or /tmp.
+// At 80% disk, clean only the company's own files, like the daily timer: never the machine's docker or /tmp.
 c.diskClean ??= 'company';
 c.auth = { ...(c.auth ?? {}) };
 // A new address means a new rpId: passkeys made for the old one stop working there (pairing still does).
