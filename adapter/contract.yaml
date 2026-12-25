@@ -1,5 +1,5 @@
 # Claude Code internals the company depends on (B.6), one row per internal.
-# Source: research/05 §8 (adopted as is) + B.6 extensions + findings on 2.1.303.
+# Source: research/05 §8 (adopted as is) + B.6 extensions + findings on 2.1.303 and 2.1.358.
 #
 # Fields
 #   id          stable key; scripts/canary.mjs reports by it
@@ -13,11 +13,11 @@
 #   evidence    where it was last observed
 #
 # Run: node scripts/canary.mjs [--bin <claude>] [--model haiku] [--json]
-# Pinned binary: ~/.local/share/agent-company/claude/<ver>/claude (current -> 2.1.303).
+# Pinned binary: ~/.local/share/agent-company/claude/<ver>/claude (current -> 2.1.358).
 
 version: 1
-pinned: "2.1.303"
-verified_on: ["2.1.303"]
+pinned: "2.1.358"
+verified_on: ["2.1.303", "2.1.358"]
 
 rows:
   - id: stream_json
@@ -336,11 +336,11 @@ rows:
     internal: "control_request initialize {hooks.PreToolUse: [{matcher, hookCallbackIds, timeout}]}; the CLI then sends control_request hook_callback {callback_id, input, tool_use_id} per tool call and takes a hook's JSON as the answer"
     use: "PreToolUse answered inside shift-host, with no process per tool call (config engine.hostGuard, docs/decisions/0002)"
     stability: medium
-    canary: "a forbidden command (`shutdown --help`) comes back refused; also live: scripts/smoke-claude-guard.mjs (subagent, resume, merge)"
-    check: [guard_refuses]
+    canary: "a forbidden command (`shutdown --help`) comes back refused; also live: scripts/smoke-claude-guard.mjs (subagent, resume, merge). A guard that breaks (an error answer; a hook that throws) blocks the call"
+    check: [guard_refuses, guard_failure_blocks]
     fast: true
     disables: "engine.hostGuard (the command hook stays: canary.mjs --guard command)"
-    evidence: "2.1.303: an error answer lets the call through, no answer blocks after the timeout (docs/decisions/0002); so the adapter always answers, with a deny on an error"
+    evidence: "2.1.303: an error answer lets the call through, no answer blocks after the timeout (docs/decisions/0002); so the adapter always answers, with a deny on an error. 2.1.358: with onFailure block an error answer blocks"
 
   - id: http_hooks_forbidden
     internal: "hook type http"

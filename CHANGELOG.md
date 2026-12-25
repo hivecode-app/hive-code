@@ -17,6 +17,8 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - Merges by workers are recorded again: `gh pr merge` prints nothing without a terminal, so the pull request state that follows it counts too.
 
 ### Changed
+- Workers run Claude Code 2.1.358 (was 2.1.303). `company update` installs it, and goes back to the previous version if its check fails.
+- When the check before a tool call breaks (it crashes, does not start or takes too long), the call is refused. Until now it went through.
 - Workers on Codex (off by default) run under the same guards as Claude workers: forbidden commands, the main checkouts, and no merge without a review and green CI. If the guard does not run, the shift stops and whoever opened the task is told. One limit of Codex: text typed into a process that is already running is not checked.
 - The merge gate also checks CI: a pull request cannot merge while a check on its latest commit is failing, still running or was cancelled. A repository with no CI still merges on the review alone.
 - `install.sh` gives the services the engine's CPU and memory limits. Run it again to get them on an existing server.

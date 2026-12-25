@@ -7,7 +7,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 
-export const PINNED_VERSION = '2.1.303';
+export const PINNED_VERSION = '2.1.358';
 
 export function claudeRoot(home = homedir()): string {
   return join(home, '.local/share/agent-company/claude');

@@ -37,7 +37,7 @@ test('buildArgs/buildSettings follow B.5', () => {
   assert.equal(s.hooks.SessionStart[0].hooks[0].command, 'node /h/cli.ts hook SessionStart');
   assert.equal(s.hooks.PostToolUse[0].matcher, 'SendMessage|Bash');
   assert.equal(s.hooks.PreToolUse[0].matcher, 'Write|Edit|NotebookEdit|Bash');
-  assert.equal(s.hooks.PreToolUse[0].hooks[0].command, 'node /h/cli.ts hook PreToolUse');
+  assert.deepEqual(s.hooks.PreToolUse[0].hooks, [{ type: 'command', command: 'node /h/cli.ts hook PreToolUse --strict', timeout: 20, onFailure: 'block' }], 'a guard that fails blocks');
   assert.equal((buildSettings({ hookCommand: 'x', preToolUseInHost: true }) as any).hooks.PreToolUse, undefined);
   assert.equal(s.hooks.PermissionRequest[0].hooks[0].command, 'node /pa.mjs');
   for (const ev of Object.keys(s.hooks)) for (const h of s.hooks[ev]) for (const x of h.hooks) assert.equal(x.type, 'command');
@@ -53,6 +53,7 @@ test('buildEnv strips parent session identity and sets COMPANY_*', () => {
   assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, 'tok');
   assert.equal(env.COMPANY_SHIFT, 'a-1');
   assert.equal(env.DISABLE_AUTOUPDATER, '1');
+  assert.equal(env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG, '1', 'an account switch resumes the same session');
 });
 
 test('normalize: wire shapes observed on 2.1.303', () => {

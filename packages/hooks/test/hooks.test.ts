@@ -182,7 +182,7 @@ test('Stop: an English reply is not blocked, only spooled (owner, 07/11: the blo
 const refusal = (r: Run): string | undefined =>
   r.stdout ? (JSON.parse(r.stdout) as { hookSpecificOutput: { permissionDecision?: string; permissionDecisionReason?: string } }).hookSpecificOutput.permissionDecisionReason : undefined;
 
-test('--strict (Codex): a call the guard cannot read is refused; without it, it passes as before', async () => {
+test('--strict: a call the guard cannot read is refused; without it, it passes as before', async () => {
   const env = { COMPANY_STATE_DIR: tmpState(), COMPANY_SHIFT: 'cx-1' };
   const unreadable = ['not json{', '', '[]', '{"tool_input":{"command":"ls"}}', '{"tool_name":"Bash","tool_input":{"cmd":"ls"}}', '{"tool_name":"Bash","tool_input":null}',
     '{"tool_name":"apply_patch","tool_input":{"command":"*** Some Future Header: x"}}'];

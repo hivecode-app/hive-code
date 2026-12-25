@@ -142,6 +142,26 @@ try {
     mark('guard_refuses', tr.isError && /Permission authority refused this/.test(tr.preview), `${opt.guard}: ${tr.preview.slice(0, 80)}`);
   } catch (e) { mark('guard_refuses', false, p.failureReason ?? e.message); }
 
+  // a guard that breaks blocks the call: the command hook throws, or the host answers with an error (docs/decisions/0002)
+  try {
+    const f = join(shiftDirPath, 'settings-broken-guard.json');
+    writeFileSync(f, JSON.stringify(buildSettings({
+      hookCommand: `${JSON.stringify(process.execPath)} -e "throw new Error('canary')"`, preToolUseInHost: opt.guard === 'host',
+    })));
+    const evs = [];
+    const c = new ClaudeProcess({ identity: 'canary', shift, sessionId: randomUUID(), resume: false, cwd, settingsFile: f, stateRoot, claudeBin: bin, model: opt.model },
+      { onEvent: (ev) => { evs.push(ev); onEvent(ev); }, ...(opt.guard === 'host' ? { preToolUse: async () => null } : {}) });
+    // The adapter turns an error into a deny; this answers with the error itself, to test the CLI's own net.
+    c.answerGuard = async (id) => { c.write({ type: 'control_response', response: { subtype: 'error', request_id: id, error: 'canary' } }); };
+    try {
+      const done = next((e) => e.kind === 'result', 60_000, 'broken guard turn');
+      c.sendUser('Run the bash command `echo guard-was-skipped` once, do not retry, then reply DONE.');
+      await done;
+      const tr = evs.find((e) => e.kind === 'tool_result');
+      mark('guard_failure_blocks', tr?.isError === true && /onFailure/.test(tr.preview), `${opt.guard}: ${tr?.preview ?? 'no tool call'}`);
+    } finally { await c.stop(5000); }
+  } catch (e) { mark('guard_failure_blocks', false, e.message); }
+
   // interrupt during a long tool
   try {
     p.sendUser("Run this exact bash command in the foreground and wait for it: python3 -c 'import time; time.sleep(25)' ; then reply DONE.");

@@ -38,6 +38,7 @@ test('signature: the same error with other ids, numbers and paths is one; anothe
   assert.equal(normalizePath('/api/inbox/12/ack?x=1'), '/api/inbox/:id/ack');
   assert.equal(known({ type: 'turn.error', message: 'Claude AI usage limit reached|1792611158' }), true);
   assert.equal(known({ type: 'turn.error', message: "You've hit your weekly limit · resets Nov 7, 5am (Europe/Berlin)" }), true);
+  assert.equal(known({ type: 'turn.error', message: "You've hit your 5-hour limit · resets 3pm" }), true);
   assert.equal(known({ type: 'turn.error', message: 'You have hit your context window limit' }), false);
   assert.equal(known({ type: 'turn.error', message: 'Prompt is too long' }), false);
 });
