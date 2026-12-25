@@ -102,7 +102,7 @@ systemctl --user restart agent-company-hq
 
 - **The audio** goes from the app to `hq` and from there to Anthropic. The account's login never leaves the server.
 - **The language** is your company's `owner_language`.
-- **When it fails,** the app sends the saved recording to your own `dictate-server` (`dictate.url`), as without live dictation. Without a `dictate-server` there is nothing to fall back to: the text that already appeared goes into the message field, the recording is kept, and the app says that this server cannot transcribe recordings.
+- **When it fails,** the app sends the saved recording to your own `dictate-server` (`dictate.url`), as without live dictation. Without a `dictate-server` there is nothing to fall back to: the text that already appeared goes into the message field, the recording is kept, and the app says that this server cannot transcribe recordings. If you set up a `dictate-server` later, reopen the Android app to try a kept recording again.
 - **It works only while Claude Code keeps that account signed in.** `hq` reads the login and never renews it. With an expired login, dictation goes on through the recording if you have a `dictate-server`, with no message about it.
 - **When the service refuses a valid login,** live dictation turns itself off and the manager is told. There are no repeated attempts.
 - **To turn it off** without a restart, turn off the live dictation switch (`dictation-live`) on the app's Automations screen.

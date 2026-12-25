@@ -168,14 +168,13 @@ void main() {
 
   testWidgets('cut in the middle on a server with no dictate-server: the text goes into the field and the recording stays', (tester) async {
     var asked = 0;
-    http.Response answer = http.Response('{"error":"x","code":"no_dictate_server"}', 503);
     Dictation.instance = Dictation(
       recorder: mic,
       jobs: DictationJobs(files),
       live: () => LiveDictation(hq.connect),
       client: DictateClient(baseUrl: 'https://d.example', token: 't', client: MockClient((_) async {
         asked++;
-        return answer;
+        throw http.ClientException('offline');
       })),
     );
     final store = await open(tester);
@@ -190,13 +189,36 @@ void main() {
     await settle(tester);
     expect(field(tester), 'חצי משפט ועוד');
     expect(store.isDictated('ido'), isTrue);
-    expect(asked, 1);
+    expect(asked, 0, reason: 'the connection may be gone too, and there is nothing to ask');
     expect(files.audio, isNotEmpty);
     expect(store.error, 'אין בשרת הזה שירות שמתמלל הקלטות, ולכן ניסיון נוסף לא יעזור. ההקלטה נשמרה.');
     expect(find.textContaining('אין בשרת הזה שירות שמתמלל הקלטות.'), findsOneWidget);
     expect(find.text('לנסות שוב'), findsNothing);
     expect(find.bySemanticsLabel('שליחה'), findsOneWidget);
     await tester.pump(const Duration(seconds: 10));
+  });
+
+  test('nothing said on a server with no dictate-server: no speech, and not a missing service', () async {
+    final jobs = DictationJobs(files);
+    final job = await jobs.add('ido', Uint8List(kDictateRate * 2));
+    final live = LiveDictation(hq.connect);
+    hq.noFallback();
+    final run = jobs.run(job, DictateClient(baseUrl: 'https://d.example', token: 't', client: MockClient((_) async => http.Response('', 500))), live: live);
+    hq.done('');
+    await expectLater(run, throwsA(same(kNoSpeech)));
+    expect(jobs.pending, isEmpty);
+  });
+
+  test('the recording comes back empty after live words were shown: the words are the text', () async {
+    final jobs = DictationJobs(files);
+    final job = await jobs.add('ido', Uint8List(kDictateRate * 2));
+    final live = LiveDictation(hq.connect);
+    hq.text('חצי משפט', '');
+    await Future<void>.delayed(Duration.zero);
+    hq.drop();
+    await Future<void>.delayed(Duration.zero);
+    await jobs.run(job, DictateClient(baseUrl: 'https://d.example', token: 't', client: MockClient((_) async => http.Response('{"text":""}', 200))), live: live);
+    expect(jobs.take('ido'), 'חצי משפט');
   });
 
   test('a live text that fell is kept with its recording until it is known that nothing transcribes it', () async {

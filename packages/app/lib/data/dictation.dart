@@ -450,6 +450,11 @@ class DictationJobs extends ChangeNotifier {
         p.heard = live.text;
         await _save(p);
       }
+      if (live != null && live.noFallback) {
+        if (!live.silent) throw kNoService;
+        await _drop(p);
+        throw kNoSpeech;
+      }
       final pcm = p.pcm ??= await files.pcm(p.id);
       if (pcm == null) {
         await _drop(p);
@@ -471,6 +476,7 @@ class DictationJobs extends ChangeNotifier {
           await files.write(p.id, p.toJson());
         } catch (_) {}
       }
+      if (p.texts.every((t) => t!.isEmpty) && p.heard.isNotEmpty) p.texts[0] = p.heard;
       if (p.texts.every((t) => t!.isEmpty)) {
         await _drop(p);
         throw kNoSpeech;

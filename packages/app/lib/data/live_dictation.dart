@@ -63,6 +63,9 @@ class LiveDictation extends ChangeNotifier {
   /// This hq has nothing to transcribe a recording with: when this falls, [text] is all there will be.
   bool noFallback = false;
 
+  /// The service listened to the end and heard no words.
+  bool silent = false;
+
   LiveLink? _link;
   StreamSubscription<dynamic>? _events;
   final _waiting = <Uint8List>[];
@@ -134,6 +137,7 @@ class LiveDictation extends ChangeNotifier {
         settled = whole;
         interim = '';
       }
+      silent = _ending && text.isEmpty;
       // Nothing was heard: the recording has the last word on that.
       _over(whole.isEmpty || !_ending ? null : whole);
     }
