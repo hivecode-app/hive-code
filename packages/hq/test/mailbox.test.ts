@@ -231,7 +231,56 @@ test('a replayed `exited` from an earlier run of the same shift id does not end 
   } finally { await env.cleanup(); }
 });
 
-test('heldByCli messages are never re-sent on resume, and are re-sent to a new shift', async () => {
+/** What the real host logs when claude dies with this message accepted and unread. */
+const lostInQueue = (env: Awaited<ReturnType<typeof makeEnv>>, shift: string, msgId: string) => {
+  const host = env.launcher.hosts.get(shift)!;
+  const d = host.disk.delivered.get(msgId)!;
+  d.state = 'failed';
+  host.push({ t: 'delivery', ts: host.iso(), msgId, uuid: d.uuid, state: 'failed', error: 'claude exited while queued', resend: true } as never);
+  host.push({ t: 'lifecycle', ts: host.iso(), state: 'exited', exitCode: 1, error: 'crashed' } as never);
+};
+
+test('#26: a message lost in the queue of a claude that died is queued again, and sent once on the resume', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher, clock } = env;
+    hq.mailbox.tell({ msg_id: 'h-1', to: 'eli', body: 'בתור של ה-CLI' });
+    await until(() => hq.mailbox.get('h-1')!.state === 'delivered');
+    clock.advance(1000);
+    lostInQueue(env, 'eli-1', 'h-1');
+    await until(() => hq.shifts.get('eli-1')!.state === 'ended', 2000, 'ended');
+    assert.equal(hq.mailbox.get('h-1')!.state, 'queued', 'not shown as delivered');
+    await hq.shifts.request('eli', { reason: 'resurrect' });
+    await until(() => hq.mailbox.get('h-1')!.state === 'delivered', 3000, 'delivered on the resumed run');
+    const host = launcher.hosts.get('eli-1')!;
+    assert.deepEqual(host.sent.map((s) => s.msgId), ['h-1']);
+    host.deliveryState('h-1', 'started');
+    await until(() => hq.mailbox.get('h-1')!.state === 'seen', 2000, 'seen');
+    await hq.mailbox.sweep();
+    assert.equal(host.sent.length, 1);
+  } finally { await env.cleanup(); }
+});
+
+test('#26: with nobody resuming the worker, the sweep brings it back for the lost message; lost twice, it fails visibly', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, clock, cfg } = env;
+    hq.mailbox.tell({ msg_id: 'h-1', to: 'eli', body: 'א' });
+    await until(() => hq.mailbox.get('h-1')!.state === 'delivered');
+    lostInQueue(env, 'eli-1', 'h-1');
+    await until(() => hq.shifts.get('eli-1')!.state === 'ended', 2000, 'ended');
+    clock.advance(cfg.timers.deliveryTimeoutMs + 1);
+    await hq.mailbox.sweep();
+    await until(() => hq.mailbox.get('h-1')!.state === 'delivered', 3000, 'delivered again');
+    lostInQueue(env, 'eli-1', 'h-1');
+    await until(() => hq.shifts.get('eli-1')!.state === 'ended', 2000, 'ended again');
+    clock.advance(cfg.timers.deliveryTimeoutMs + 1);
+    await hq.mailbox.sweep();
+    assert.equal(hq.mailbox.get('h-1')!.state, 'failed');
+  } finally { await env.cleanup(); }
+});
+
+test('#26: what an older host left as heldByCli is sent on the resume too', async () => {
   const env = await makeEnv();
   try {
     const { hq, launcher, clock } = env;
@@ -239,16 +288,13 @@ test('heldByCli messages are never re-sent on resume, and are re-sent to a new s
     await until(() => hq.mailbox.get('h-1')!.state === 'delivered');
     const host = launcher.hosts.get('eli-1')!;
     clock.advance(1000);
-    host.push({ t: 'lifecycle', ts: new Date(clock.t).toISOString(), state: 'exited', exitCode: 1, error: 'crashed', heldByCli: ['h-1'] } as never);
+    host.push({ t: 'lifecycle', ts: host.iso(), state: 'exited', exitCode: 1, error: 'crashed', heldByCli: ['h-1'] } as never);
     await until(() => hq.shifts.get('eli-1')!.state === 'ended', 2000, 'ended');
-    assert.equal(hq.store.db.prepare(`SELECT held_by_cli FROM messages WHERE id = 'h-1'`).pluck().get(), 1);
+    // the host that starts now settles the old one's queue
+    host.disk.delivered.get('h-1')!.state = 'failed';
     await hq.shifts.request('eli', { reason: 'resurrect' });
-    await until(() => hq.shifts.get('eli-1')!.state === 'live', 2000, 'resumed');
-    await new Promise((r) => setTimeout(r, 50));
-    assert.equal(launcher.hosts.get('eli-1')!.sent.length, 0, 'resume: the CLI delivers it itself');
-    await hq.shifts.request('eli', { reason: 'rotation', forceNew: true });
-    await until(() => (launcher.hosts.get('eli-2')?.sent.length ?? 0) === 1, 3000, 'new shift gets it');
-    assert.equal(launcher.hosts.get('eli-2')!.sent[0]!.msgId, 'h-1');
+    await until(() => (launcher.hosts.get('eli-1')?.sent.length ?? 0) === 1, 3000, 'sent on the resume');
+    assert.equal(launcher.hosts.get('eli-1')!.sent[0]!.msgId, 'h-1');
   } finally { await env.cleanup(); }
 });
 

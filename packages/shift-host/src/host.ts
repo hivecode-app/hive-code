@@ -9,7 +9,7 @@ import {
   type DeliveryState, type EngineEvent, type HostInfo, type HostState, type HostToHq, type HqToHost,
   type LoggedFrame, type ErrorCode, type SendReply,
 } from '@company/shared';
-import { ClaudeProcess, CodexProcess, consumeSegments, pendingQueued, procStartOf, readTranscript, toContextReply, toUsageReply, type ShiftSpec, type WorkerProcess } from '@company/adapter';
+import { ClaudeProcess, CodexProcess, consumedLines, procStartOf, readTranscript, toContextReply, toUsageReply, projectsDir, type ShiftSpec, type WorkerProcess } from '@company/adapter';
 import { DurableLog, type FrameInput } from './log.ts';
 import { SpoolReader } from './spool.ts';
 import { safeToInterrupt } from './safe-tools.ts';
@@ -53,8 +53,6 @@ export class ShiftHost {
   private readonly deliveries = new Map<string, Delivery>();   // msgId -> delivery
   private readonly byUuid = new Map<string, string>();         // uuid -> msgId
   private readonly activeTools = new Map<string, { name: string; preview: string; input: unknown; since: string }>();
-  /** msgId -> text of deliveries the CLI re-injected on resume (matched by content). */
-  private readonly reinjected = new Map<string, string>();
   private lastEventAt: string | null = null;
   private claudeVersion: string | null = null;
   private readonly startedAt = new Date().toISOString();
@@ -127,15 +125,6 @@ export class ShiftHost {
       case 'user_echo': {
         const msgId = this.byUuid.get(ev.uuid);
         if (msgId) this.advance(msgId, 'started');
-        else {
-          // insertion order = queue order; each occurrence matches one delivery
-          const entries = [...this.reinjected];
-          for (const i of consumeSegments(ev.text, entries.map(([, t]) => t))) {
-            const mid = entries[i]![0];
-            this.reinjected.delete(mid);
-            this.advance(mid, 'started');
-          }
-        }
         break;
       }
       case 'result':
@@ -174,19 +163,10 @@ export class ShiftHost {
   }
 
   private async finishExit(code: number | null, signal: string | null): Promise<void> {
-    // Queued-but-unconsumed messages live in the CLI's transcript queue and are
-    // re-injected by a --resume (bet 2): keep those `delivered` (heldByCli), fail the rest.
-    let pending: string[] = [];
-    try { pending = pendingQueued(await readTranscript(this.spec.sessionId, { cwd: this.spec.cwd })); } catch { /* none */ }
-    const heldByCli: string[] = [];
-    const why: Record<string, string> = {
+    await this.failOpenDeliveries({
       written: 'claude exited before accepting', delivered: 'claude exited while queued',
       started: 'interrupted mid-turn',
-    };
-    for (const [msgId, d] of this.deliveries) {
-      if (d.state === 'delivered' && d.text && takePending(pending, d.text)) { heldByCli.push(msgId); continue; }
-      if (why[d.state]) this.advance(msgId, 'failed', why[d.state]);
-    }
+    });
     // A turn that ends without a `result` is a failure, never an empty success (bet 1).
     const error = this.claude?.failureReason ?? (this.turnOpen ? 'no_result' : (code !== 0 && !this.closing ? 'crashed' : undefined));
     const interruptedTools = [...this.activeTools.values()].map(({ name, preview }) => ({ name, preview, sideEffect: SIDE_EFFECT.test(`${name} ${preview}`) }));
@@ -194,7 +174,6 @@ export class ShiftHost {
     this.state = 'exited';
     this.record({ t: 'lifecycle', state: 'exited', exitCode: code, signal, ...(error ? { error } : {}),
       ...(interruptedTools.length ? { interruptedTools } : {}),
-      ...(heldByCli.length ? { heldByCli } : {}),
       note: this.claude?.stderrTail ? this.claude.stderrTail.slice(-2000) : undefined }, true);
     this.writeHostJson();
     const linger = this.closing ? 0 : (this.o.lingerMs ?? 10 * 60_000);
@@ -212,13 +191,31 @@ export class ShiftHost {
 
   // ------------------------------------------------------------ deliveries
 
-  private advance(msgId: string, state: DeliveryState, error?: string): void {
+  private advance(msgId: string, state: DeliveryState, error?: string, resend = false): void {
     const d = this.deliveries.get(msgId);
     if (!d) return;
     if (d.state === 'failed' || d.state === 'completed') return;
     if (state !== 'failed' && RANK[state] <= RANK[d.state]) return;
     d.state = state;
-    this.record({ t: 'delivery', msgId, uuid: d.uuid, state, ...(error ? { error } : {}) }, true);
+    this.record({ t: 'delivery', msgId, uuid: d.uuid, state, ...(error ? { error } : {}), ...(resend ? { resend } : {}) }, true);
+  }
+
+  /**
+   * The claude these lines went to is gone, and a --resume does not bring back what waited in its queue
+   * (adapter/contract.yaml, queue_lost_on_crash). A line the conversation holds was read, even when its `started`
+   * never reached us; one that was accepted and never read is failed with `resend`, so hq sends it again.
+   */
+  private async failOpenDeliveries(why: Record<'written' | 'delivered' | 'started', string>): Promise<void> {
+    const sent = [...this.deliveries.values()].map((d) => ({ uuid: d.uuid, text: d.text ?? '' }));
+    let read = new Set<string>();
+    try {
+      read = consumedLines(await readTranscript(this.spec.sessionId, { cwd: this.spec.cwd, projects: projectsDir(this.spec.configDir) }), sent);
+    } catch { /* unreadable: what never started counts as unread */ }
+    for (const [msgId, d] of this.deliveries) {
+      if (read.has(d.uuid)) this.advance(msgId, 'started');
+      const { state } = d;
+      if (state === 'written' || state === 'delivered' || state === 'started') this.advance(msgId, 'failed', why[state], state === 'delivered');
+    }
   }
 
   private async rebuildDeliveries(): Promise<void> {
@@ -229,27 +226,14 @@ export class ShiftHost {
         && (startedSession === this.spec.sessionId || startedSession === null)) this.sawInit = true;
       if (f.t !== 'delivery') continue;
       const prev = this.deliveries.get(f.msgId);
+      if (f.state === 'written') this.deliveries.delete(f.msgId);   // a re-send: back of the line, as in send()
       this.deliveries.set(f.msgId, { uuid: f.uuid, state: f.state, text: f.text ?? prev?.text });
       this.byUuid.set(f.uuid, f.msgId);
     }
     // Our own log shows this session already started: a restart (systemd, boot)
     // must --resume it. A transcript WITHOUT our log is a collision -> loud failure.
     if (!this.spec.resume && this.sawInit) this.spec.resume = true;
-    // On --resume the CLI re-injects what it had queued but not consumed (bet 2).
-    let pending: string[] = [];
-    if (this.spec.resume) {
-      try { pending = pendingQueued(await readTranscript(this.spec.sessionId, { cwd: this.spec.cwd })); } catch { /* none */ }
-    }
-    for (const [msgId, d] of this.deliveries) {
-      if (d.state !== 'written' && d.state !== 'delivered' && d.state !== 'started') continue;
-      if (d.state === 'delivered' && d.text && takePending(pending, d.text)) {
-        this.reinjected.set(msgId, d.text);
-        this.log.append({ t: 'delivery', msgId, uuid: d.uuid, state: 'delivered', reinjected: true }, true);
-        continue;
-      }
-      d.state = 'failed';
-      this.log.append({ t: 'delivery', msgId, uuid: d.uuid, state: 'failed', error: 'host restarted' }, true);
-    }
+    await this.failOpenDeliveries({ written: 'host restarted', delivered: 'host restarted', started: 'host restarted' });
   }
 
   /**
@@ -305,7 +289,7 @@ export class ShiftHost {
     // The CLI takes a `now` line by ending the open turn (error_during_execution): that end is ours.
     if (wire === 'now' && this.turnOpen) this.nowLines.add(msgId);
     const uuid = this.claude.sendUser(text, wire);
-    if (existing) this.byUuid.delete(existing.uuid);
+    if (existing) { this.byUuid.delete(existing.uuid); this.deliveries.delete(msgId); }
     this.deliveries.set(msgId, { uuid, state: 'written' });
     this.byUuid.set(uuid, msgId);
     this.deliveries.get(msgId)!.text = text;
@@ -555,14 +539,6 @@ export function socketAnswers(path: string, ms = 500): Promise<boolean> {
     s.once('connect', () => { clearTimeout(t); s.destroy(); res(true); });
     s.once('error', () => { clearTimeout(t); res(false); });
   });
-}
-
-/** Removes and returns true for the first pending entry exactly equal to `text`. */
-function takePending(pending: string[], text: string): boolean {
-  const i = pending.indexOf(text);
-  if (i < 0) return false;
-  pending.splice(i, 1);
-  return true;
 }
 
 class HostError extends Error {

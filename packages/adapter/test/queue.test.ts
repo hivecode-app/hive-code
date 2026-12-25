@@ -1,25 +1,32 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { emptyArchive, ingestLine, pendingQueued, containsAsLines } from '../src/index.ts';
+import { consumedLines, emptyArchive, ingestLine } from '../src/index.ts';
 
-test('pendingQueued: ordered multiset, exact or whole-line match, no substring false positives', () => {
+const archive = (...records: unknown[]) => {
   const a = emptyArchive('s', null);
-  const L = (o: unknown) => ingestLine(a, JSON.stringify(o));
-  L({ type: 'queue-operation', operation: 'enqueue', content: 'continue' });
-  L({ type: 'queue-operation', operation: 'enqueue', content: 'continue' });
-  L({ type: 'queue-operation', operation: 'enqueue', content: 'ok' });
-  L({ type: 'user', uuid: 'u1', message: { role: 'user', content: 'continue' } });       // consumes ONE continue
-  L({ type: 'user', uuid: 'u2', message: { role: 'user', content: 'look at this' } });   // must not consume "ok"
-  assert.deepEqual(pendingQueued(a), ['continue', 'ok']);
-  L({ type: 'user', uuid: 'u3', message: { role: 'user', content: 'continue\nok' } });   // merged re-injection
-  assert.deepEqual(pendingQueued(a), []);
-  assert.equal(containsAsLines('look', 'ok'), false);
-  assert.equal(containsAsLines('a\nok\nb', 'ok'), true);
+  for (const r of records) ingestLine(a, JSON.stringify(r));
+  return a;
+};
+const user = (uuid: string, content: string) => ({ type: 'user', uuid, message: { role: 'user', content } });
+const enqueue = (content: string) => ({ type: 'queue-operation', operation: 'enqueue', content });
+
+test('consumedLines: an enqueue is not a read, a user record is', () => {
+  const sent = [{ uuid: 'u1', text: 'first' }, { uuid: 'u2', text: 'second' }];
+  assert.deepEqual([...consumedLines(archive(enqueue('first'), user('u1', 'first'), enqueue('second')), sent)], ['u1']);
 });
 
-test('queued_command attachments consume like user lines', () => {
-  const a = emptyArchive('s', null);
-  ingestLine(a, JSON.stringify({ type: 'queue-operation', operation: 'enqueue', content: 'mid-turn note' }));
-  ingestLine(a, JSON.stringify({ type: 'attachment', attachment: { type: 'queued_command', prompt: 'mid-turn note' } }));
-  assert.deepEqual(pendingQueued(a), []);
+test('consumedLines: a line read under an earlier uuid does not count for its repeat', () => {
+  const sent = [{ uuid: 'u1', text: 'continue' }, { uuid: 'u2', text: 'continue' }];
+  assert.deepEqual([...consumedLines(archive(user('u1', 'continue'), enqueue('continue')), sent)], ['u1']);
+});
+
+test('consumedLines: a merged record carries the uuid of its last line', () => {
+  const sent = [{ uuid: 'u1', text: 'one' }, { uuid: 'u2', text: 'two\nlines' }, { uuid: 'u3', text: 'three' }, { uuid: 'u4', text: 'four' }];
+  assert.deepEqual([...consumedLines(archive(user('u3', 'one\ntwo\nlines\nthree')), sent)].sort(), ['u1', 'u2', 'u3']);
+});
+
+test('consumedLines: a mid-turn line is found by source_uuid', () => {
+  const a = archive({ type: 'attachment', uuid: 'x', attachment: { type: 'queued_command', prompt: 'note', source_uuid: 'u1' } });
+  assert.deepEqual([...consumedLines(a, [{ uuid: 'u1', text: 'note' }])], ['u1']);
+  assert.deepEqual(a.queuedCommands, ['note']);
 });

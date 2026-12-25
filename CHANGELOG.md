@@ -6,6 +6,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 
 ### Added
 - Domain pages: a task opened with `domain` starts with what earlier workers in that part of the project learned.
+- Releases, with the signed Android app, are built on GitHub Actions ([releasing](docs/releasing.md)).
 - New companies start with the automations that watch the disk, memory, freezes, stalled projects and account quotas.
 
 ### Fixed

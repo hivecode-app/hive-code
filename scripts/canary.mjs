@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Fast canary subset of adapter/contract.yaml (B.6): one haiku shift, ~30-60s.
+// Fast canary subset of adapter/contract.yaml (B.6): one haiku shift and a crashed one, ~60-90s.
 // usage: node scripts/canary.mjs [--bin <claude>] [--model haiku] [--json] [--keep]
 // Exit code 0 = all fast checks passed. Never touches the owner's sessions or
 // settings: runs in ~/.local/state/agent-company/lab/canary with
@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { execFile, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
-  ClaudeProcess, buildSettings, injectForeign, readTranscript, readLiveSession, resolveClaudeBin, PINNED_VERSION,
+  ClaudeProcess, buildSettings, consumedLines, injectForeign, readTranscript, readLiveSession, resolveClaudeBin, PINNED_VERSION,
 } from '../packages/adapter/src/index.ts';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -171,6 +171,34 @@ try {
   mark('session_id_collision', inUse && out.code !== 0, inUse ? `exit ${out.code}, "already in use"` : `exit ${out.code}: ${(out.stderr || out.stdout).slice(0, 80)}`);
 } catch (e) { mark('session_id_collision', false, e.message); }
 mark('sessions_registry_gone', !existsSync(join(homedir(), '.claude/sessions', `${p.pid}.json`)), 'removed on exit');
+
+// kill -9 with two queued messages (#26): the resumed session must not answer them by itself, and a resend is read once
+try {
+  const sid = randomUUID();
+  const run = (resume) => {
+    const evs = [];
+    const c = new ClaudeProcess({ identity: 'canary', shift, sessionId: sid, resume, cwd, settingsFile, stateRoot, claudeBin: bin, model: opt.model },
+      { onEvent: (ev) => { evs.push(ev); onEvent(ev); } });
+    return { c, evs };
+  };
+  const lines = ['Reply with the token GOLF.', 'Reply with the token HOTEL.'];
+  const a = run(false);
+  const tool = next((e) => e.kind === 'tool_use', 60_000, 'crash tool_use');
+  a.c.sendUser("Run this exact bash command in the foreground and wait for it: python3 -c 'import time; time.sleep(25)' ; then reply DONE.");
+  try { await tool; for (const l of lines) a.c.sendUser(l); await new Promise((r) => setTimeout(r, 1500)); } finally { a.c.killGroup('SIGKILL'); await a.c.waitExit(); }
+  const b = run(true);
+  try {
+    await new Promise((r) => setTimeout(r, 8000));
+    const alone = b.evs.filter((e) => ['user_echo', 'text', 'result'].includes(e.kind)).length;
+    const sent = lines.map((text) => ({ uuid: b.c.sendUser(text), text }));
+    const reads = () => b.evs.filter((e) => e.kind === 'user_echo').map((e) => e.uuid);
+    for (let i = 0; i < 300 && !(sent.every((l) => reads().includes(l.uuid)) && b.evs.at(-1)?.kind === 'result'); i++) await new Promise((r) => setTimeout(r, 200));
+    const once = reads().length === 2 && sent.every((l) => reads().includes(l.uuid));
+    mark('queue_lost_on_crash', alone === 0 && once, `events before the resend=${alone}, reads after it=${reads().length}`);
+    const seen = consumedLines(await readTranscript(sid, { cwd }), sent);
+    mark('transcript_line_uuid', seen.size === 2, `${seen.size}/2 uuids in the transcript`);
+  } finally { await b.c.stop(5000); }
+} catch (e) { for (const id of ['queue_lost_on_crash', 'transcript_line_uuid']) mark(id, false, e.message); }
 
 // ---- report
 const contract = readFileSync(join(repo, 'adapter/contract.yaml'), 'utf8');

@@ -127,7 +127,7 @@ export class Mailbox {
     // `seen` comes only from the host's delivery frames (started/completed = dequeued into the
     // conversation). Assistant text is not proof: a `later` message can still be waiting behind the turn.
     shifts.on('frame', (row, f, live?: boolean) => {
-      if (f.t === 'delivery') this.onDelivery(row, f.msgId, f.state, f.error);
+      if (f.t === 'delivery') this.onDelivery(row, f.msgId, f.state, f.error, f.resend);
       // The CLI retries a request that failed before a token (adi-1 22/10 06:45: error after 2s, a new `init` at once, the
       // message answered): that error is no failure of the turn. A held one is raised only if no new turn begins.
       if (f.t === 'event' && f.ev.kind === 'init' && live !== false) this.dropHeld(row.id);
@@ -508,8 +508,9 @@ export class Mailbox {
    * Host delivery states → mailbox states (shift-protocol.ts, measured on 2.1.303):
    * delivered = the CLI accepted the line (any priority) → `delivered`;
    * started/completed = dequeued into the conversation → `seen`. `written` is not an ack.
+   * failed with `resend` = accepted, and claude died before reading it → `queued` again (#26).
    */
-  private onDelivery(row: Pick<ShiftRow, 'id'>, msgId: string, state: DeliveryState, error?: string): void {
+  private onDelivery(row: Pick<ShiftRow, 'id'>, msgId: string, state: DeliveryState, error?: string, resend = false): void {
     const m = this.get(msgId);
     if (!m) return;
     if (state === 'failed') {
@@ -517,6 +518,11 @@ export class Mailbox {
       if (this.cfg.codexLean) {
         if (this.leanMessage?.id === msgId) this.leanMessage = null;
         this.fail({ ...m, error: error ?? 'Codex לא קיבל את הפנייה; אפשר לשלוח מחדש' });
+      } else if (resend && m.state === 'delivered') {
+        // `resurrected` stays: a message that keeps landing in a dying claude ends as a visible failure (sweep).
+        // An fyi goes back to waiting for the next turn, never a wake of its own.
+        this.setState(msgId, 'queued', { shift_id: null, delivered_at: null, held_by_cli: 0, waiting_on: null,
+          last_attempt_at: m.fyi ? null : this.store.now() });
       }
       return;
     }

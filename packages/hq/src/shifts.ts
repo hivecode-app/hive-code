@@ -350,11 +350,9 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       // before it is gone). Stop it and wait, so two hosts never serve one shift.
       if (last?.unit) await this.launcher.kill(last.id, last.unit, last.machine);
       stage = 'launch_failed';
-      // A new shift (not a resume) won't see what the old CLI still held in its own queue: send it again.
-      if (!resume) {
-        this.store.db.prepare(`UPDATE messages SET state = 'queued', held_by_cli = 0, shift_id = NULL, resurrected = 0
-          WHERE to_identity = ? AND state = 'delivered' AND held_by_cli = 1`).run(identity);
-      }
+      // What an older host left in the dead CLI's queue: no start brings it back, a resume included (#26).
+      this.store.db.prepare(`UPDATE messages SET state = 'queued', held_by_cli = 0, shift_id = NULL, resurrected = 0
+        WHERE to_identity = ? AND state = 'delivered' AND held_by_cli = 1`).run(identity);
       const domain = await this.taskDomain(taskId, identity);
       this.writePrime(shiftId, identity, !!domain);
       if (this.cfg.codexLean) this.writeContinuity(shiftId, identity, taskMachine);
@@ -663,7 +661,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       // A new run (resume, restart) or an exit: the old process's background work died with it.
       if (fields.run_start_seq != null || (ours && f.state === 'exited')) fields.bg_tasks = '[]';
       this.patch(id, fields);
-      // Held in the CLI's own queue: a --resume delivers them, so they are never re-sent (bet 2).
+      // Only from a host older than `resend` (shift-protocol.ts): sent again at the next start.
       if (f.heldByCli?.length) {
         const mark = this.store.db.prepare(`UPDATE messages SET held_by_cli = 1 WHERE id = ?`);
         for (const m of f.heldByCli) mark.run(m);
