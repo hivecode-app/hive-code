@@ -30,6 +30,7 @@ import { resolveCompanyHome } from '../packages/shared/src/company-home.ts';
 import { companyLocation, loadConfig } from '../packages/hq/src/config.ts';
 import { companyHomeFindings, liveReaders, procEnv } from './company-home-check.mjs';
 import { verifyPlan } from './verify-plan.mjs';
+import { req } from './verify-req.mjs';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const state = process.env.COMPANY_STATE ?? join(homedir(), '.local/state/agent-company');
@@ -58,13 +59,6 @@ const skip = (what, why) => { skipped++; console.log(`– דילוג: ${what}: $
 /** Runs the group when this install has it (plan[key].run), else prints why it is skipped. */
 const when = async (key, what, fn) => (plan[key].run ? fn() : skip(what, plan[key].why));
 
-async function req(url, init = {}) {
-  try {
-    return await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(20_000), ...init });
-  } catch (e) {
-    return { status: 0, headers: new Headers(), text: async () => String(e), json: async () => ({}), arrayBuffer: async () => new ArrayBuffer(0) };
-  }
-}
 const bearer = (t) => ({ authorization: `Bearer ${t}` });
 
 /** Opens the WebSocket; resolves to 'open' or the reason it did not. */
@@ -110,7 +104,9 @@ const plan = verifyPlan({ fromFile: liveCfgText ? liveCfg : null, cfg, companyHo
 
 // ── hq.config.json: this company's values, exactly as in git ─────────────────
 await when('configInGit', 'hq.config.json מה-git של החברה', () => {
-  const src = join(companyHome, 'company/hq.config.json');
+  // The copy the deploy installed: after it, hq moves the checkout to a merged contract by itself (company-sync.ts).
+  const installed = join(state, 'deploy/company-installed');
+  const src = join(existsSync(installed) ? installed : companyHome, 'company/hq.config.json');
   const want = existsSync(src) ? readFileSync(src, 'utf8') : null;
   expect(want != null && liveCfgText === want, `hq.config.json של hq זהה ל-${src}`,
     !want ? `אין ${src}` : liveCfgText == null ? `אין ${join(state, 'hq.config.json')}: hq רץ עם ברירות מחדל גנריות` : `hq.config.json של hq שונה מ-${src}`);
@@ -134,6 +130,17 @@ await when('dictation', 'הכתבה', async () => {
   const text = open.status === 200 ? await open.text() : '';
   expect(!(open.status === 200 && text.includes('"text"')), 'אין יותר הכתבה פתוחה ב-/dictate', `/dictate/transcribe עדיין מתמלל בלי התחברות (${open.status})`);
 });
+
+// Which Claude Code the live shifts are on: an update is over only when none is on an older one (RUNBOOK). A fact, not a check:
+// a live shift keeps its version until its next start.
+{
+  const r = await req(`${LOCAL}/api/shifts`, { headers: bearer(admin) });
+  const cli = r.status === 200 ? (await r.json().catch(() => ({}))).cli : null;
+  if (cli?.current) {
+    const names = [...cli.old.map((s) => `${s.shift} (${s.version})`), ...cli.unknown.map((s) => `${s} (עוד לא ידוע)`)];
+    console.log(names.length ? `  Claude Code ${cli.current}: עוד לא עליה ${names.join(', ')}` : `  Claude Code ${cli.current}: כל המשמרות החיות עליה`);
+  }
+}
 
 // ── pairing → device token → board, WS, dictation → revoke ───────────────────
 {
@@ -211,7 +218,7 @@ await when('apk', 'ה-APK והעדכון באפליקציה', async () => {
   const sum = createHash('sha256').update(bytes).digest('hex');
   expect(latest?.sha256 === sum && latest?.bytes === bytes.length,
     `hq מציע לאפליקציה את הגרסה הזו לעדכון (versionCode ${latest?.version_code})`,
-    lr.status !== 200 ? `‏/api/app/latest ענה ${lr.status}` : latest ? `hq מציע APK אחר (${latest.sha256?.slice(0, 16)}…)` : 'hq לא מציע גרסה לעדכון');
+    lr.status !== 200 ? `‏/api/app/latest ענה ${lr.status}${lr.reason ? ` (${lr.reason})` : ''}` : latest ? `hq מציע APK אחר (${latest.sha256?.slice(0, 16)}…)` : 'hq לא מציע גרסה לעדכון');
 });
 
 // ── tab.hq: hq's handoff listener answers, and only for /h/ and /ws/ ─────────

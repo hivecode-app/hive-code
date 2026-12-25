@@ -55,6 +55,27 @@ export interface DeployReport {
   prs?: string[];
 }
 
+/** A deploy report hq can't read: 400 on both doors. */
+export class DeployReportError extends Error { status = 400; }
+
+/**
+ * The body of a deploy report, checked: POST /api/deploys (the token) and POST /v1/deploys on hq.sock, which a
+ * shift on another node reaches through its ssh forward (task 3515: a deploy from ci-host had no token to send).
+ */
+export function deployReportOf(b: Record<string, unknown>): DeployReport {
+  const str = (v: unknown, name: string, required = true): string | undefined => {
+    if (v == null || v === '') { if (required) throw new DeployReportError(`${name} is required`); return undefined; }
+    if (typeof v !== 'string') throw new DeployReportError(`${name} must be a string`);
+    return v;
+  };
+  const tasks = b.tasks == null ? [] : b.tasks;
+  if (!Array.isArray(tasks) || tasks.some((t) => !Number.isInteger(t))) throw new DeployReportError('tasks must be an array of task ids');
+  const prs = b.prs == null ? [] : b.prs;
+  if (!Array.isArray(prs) || prs.some((p) => typeof p !== 'string' && !Number.isInteger(p))) throw new DeployReportError('prs must be an array of PR numbers');
+  return { project: str(b.project, 'project')!, sha: str(b.sha, 'sha')!, target: str(b.target, 'target', false),
+    repo: str(b.repo, 'repo', false), tasks: tasks as number[], prs: (prs as (string | number)[]).map(String) };
+}
+
 /** One line, cut: what he reads. */
 const line = (v: unknown, max = 200): string | null => {
   if (typeof v !== 'string') return null;
@@ -73,6 +94,14 @@ export function prNumber(v: unknown): string | null {
   const s = typeof v === 'number' ? String(v) : typeof v === 'string' ? v.trim() : '';
   const m = /^#?(\d+)$/.exec(s) ?? /\/pull\/(\d+)\b/.exec(s);
   return m ? m[1]! : null;
+}
+
+/** request_go `tasks`: the task ids a GO covers. A number, "2087", "t2087" or "task-2087"; anything else is dropped. */
+export function taskIds(v: unknown): number[] {
+  if (!Array.isArray(v)) return [];
+  const ids = v.map((x) => typeof x === 'number' ? x : typeof x === 'string' ? Number(/^\s*(?:t|task-|משימה\s*)?(\d+)\s*$/i.exec(x)?.[1] ?? NaN) : NaN)
+    .filter((n) => Number.isInteger(n) && n > 0);
+  return [...new Set(ids)];
 }
 
 export class AwaitingBoard {
@@ -153,10 +182,14 @@ export class AwaitingBoard {
     let n = 0;
     for (const t of rows) {
       // `status` comes from the task's worker; `close_team` from whoever closed it, naming the team (t<N> or its identity).
+      // Two halves, not an OR: each by its index (ops_identity, ops_close_team), where the OR read every `ops` row (task 2335).
+      const to = (t.awaiting_at ?? this.store.now()) + 60_000;
+      const like = `%/pull/${t.pr}`;
       const urls = (this.store.db.prepare(`SELECT json_extract(args, '$.pr') AS pr FROM ops
-        WHERE ((op = 'status' AND identity = ?) OR (op = 'close_team' AND json_extract(args, '$.team') IN (?, ?)))
-        AND received_at BETWEEN ? AND ? AND json_extract(args, '$.pr') LIKE ?`)
-        .all(t.identity ?? '', `t${t.id}`, t.identity ?? '', t.created_at, (t.awaiting_at ?? this.store.now()) + 60_000, `%/pull/${t.pr}`) as { pr: string }[]).map((r) => r.pr);
+        WHERE identity = ? AND op = 'status' AND received_at BETWEEN ? AND ? AND json_extract(args, '$.pr') LIKE ?
+        UNION ALL SELECT json_extract(args, '$.pr') AS pr FROM ops
+        WHERE op = 'close_team' AND received_at BETWEEN ? AND ? AND json_extract(args, '$.team') IN (?, ?) AND json_extract(args, '$.pr') LIKE ?`)
+        .all(t.identity ?? '', t.created_at, to, like, t.created_at, to, `t${t.id}`, t.identity ?? '', like) as { pr: string }[]).map((r) => r.pr);
       const repos = new Set([...urls, ...this.prLinksOf(t.id)].filter((u) => prNumber(u) === t.pr).map(prRepo).filter((r): r is string => !!r));
       const repo = repos.size === 1 ? [...repos][0]! : repos.size > 1 ? null : this.resolvePrRepo(t.id, t.pr);
       if (repo) { this.store.db.prepare('UPDATE tasks SET pr_repo = ? WHERE id = ?').run(repo, t.id); n++; }
@@ -292,17 +325,19 @@ export class AwaitingBoard {
 
   /**
    * A GO about this task that is asked (already his card) or given (waits on the deployer). A declined one is not:
-   * the deploy is stuck again. About it = asked by the task's own worker, or naming its PR (a GO from the same
-   * project: a PR number means nothing outside its repo) or `t<id>` / `task-<id>` / "משימה <id>".
+   * the deploy is stuck again. About it = listed in its `tasks` (request_go: a lead's GO that bundles a release is
+   * written to him in product words, with no numbers, task 2145), asked by the task's own worker, or naming its PR
+   * (a GO from the same project: a PR number means nothing outside its repo) or `t<id>` / `task-<id>` / "משימה <id>".
    */
   private goAbout(t: AwaitingTask): boolean {
     const since = (this.store.db.prepare('SELECT created_at FROM tasks WHERE id = ?').get(t.id) as { created_at: number } | undefined)?.created_at ?? 0;
-    const gos = this.store.db.prepare(`SELECT g.from_identity, g.title, g.body, g.headline, i.project, i.team_kind FROM inbox g
+    const gos = this.store.db.prepare(`SELECT g.from_identity, g.title, g.body, g.headline, g.tasks, i.project, i.team_kind FROM inbox g
       LEFT JOIN identities i ON i.id = g.from_identity WHERE g.kind = 'go' AND g.state != 'dismissed' AND g.created_at >= ?`)
-      .all(since) as { from_identity: string | null; title: string; body: string; headline: string | null; project: string | null; team_kind: string | null }[];
+      .all(since) as { from_identity: string | null; title: string; body: string; headline: string | null; tasks: string | null; project: string | null; team_kind: string | null }[];
     const pr = t.pr ? new RegExp(`#${t.pr}(?!\\d)`) : null;
     const id = new RegExp(`(?:\\bt|task-|משימה )${t.id}(?!\\d)`);
     return gos.some((g) => {
+      if (listed(g.tasks, t.id)) return true;
       const text = `${g.title}\n${g.headline ?? ''}\n${g.body}`;
       if (t.identity && g.from_identity === t.identity && g.team_kind === 'task') return true;
       if (pr && t.project && g.project === t.project && pr.test(text)) return true;
@@ -355,6 +390,12 @@ export class AwaitingBoard {
     this.store.emit('deploy.recorded', null, { id, project: r.project, sha: r.sha, target: r.target ?? null, cleared });
     return { id, cleared };
   }
+}
+
+/** A GO's `tasks` column (a JSON array of ids) names [id]. */
+function listed(tasks: string | null, id: number): boolean {
+  if (!tasks) return false;
+  try { const v = JSON.parse(tasks) as unknown; return Array.isArray(v) && v.includes(id); } catch { return false; }
 }
 
 const COLS = 'id, ref, project, title, summary, identity, awaiting, awaiting_note, awaiting_at, pr, pr_repo';

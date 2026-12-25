@@ -14,7 +14,6 @@ async function sync(base, token) {
   const line = { advanced: `moved to ${at}, checked and loaded`, current: `already up to date at ${at}, checked and loaded`,
     none: `nothing to sync (${v.reason})`, blocked: `stays at ${at}: ${v.reason}`, invalid: `at ${at}, but company check failed:\n${v.reason}` }[v.state] ?? v.state;
   console.log(`Company: ${line}`);
-  if (v.restart) console.log('org.yaml changed values hq reads only at start: systemctl --user restart agent-company-hq');
   return v.state === 'blocked' || v.state === 'invalid' ? 1 : 0;
 }
 

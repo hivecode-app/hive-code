@@ -353,6 +353,12 @@ if [ -f "$ENGINE/scripts/company-run" ]; then
   mkdir -p "$HOME/.local/bin"
   ln -sfn "$ENGINE/scripts/company-run" "$HOME/.local/bin/company-run"
 fi
+# `company-claude`: claude on an account hq chooses, for a unit or a script outside a shift (task 2470). A shift's own
+# `claude` is the same file, first on its PATH (adapter spec.ts buildEnv).
+if [ -f "$ENGINE/packages/adapter/bin/claude" ]; then
+  mkdir -p "$HOME/.local/bin"
+  ln -sfn "$ENGINE/packages/adapter/bin/claude" "$HOME/.local/bin/company-claude"
+fi
 
 # ── 4. Claude Code ───────────────────────────────────────────────────────────
 step 4 "Claude Code ו-GitHub"

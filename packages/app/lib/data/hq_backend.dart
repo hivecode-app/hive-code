@@ -257,9 +257,7 @@ class HqBackend extends Backend {
       notifyListeners(); // the snapshot shows at once; the WebSocket only adds what is new
       unawaited(_loadHome(opened: true));
       _connect();
-      _homeTick = Timer.periodic(const Duration(minutes: 1), (_) {
-        if (_visible && !_disposed) unawaited(_loadHome(looking: true));
-      });
+      _startHomeTick();
     } catch (_) {
       _setDown();
       _scheduleRetry();
@@ -304,7 +302,7 @@ class HqBackend extends Backend {
 
   void _scheduleRetry() {
     _retry?.cancel();
-    if (_disposed || _unauthorized) return;
+    if (_disposed || _unauthorized || !_foreground) return;
     final gen = _linkGen;
     _retry = Timer(const Duration(seconds: 5), () async {
       if (_unauthorized) return;
@@ -737,6 +735,7 @@ class HqBackend extends Backend {
 
   /// [quiet]: a link that looks fine is being replaced; the status stays as it is until it fails.
   void _connect({bool quiet = false}) {
+    if (!_foreground) return; // the background keeps no socket: coming back connects (setForeground)
     _linkGen++;
     _linkAt = company_time.CompanyTime.now();
     _wsSub?.cancel();
@@ -1089,6 +1088,53 @@ class HqBackend extends Backend {
     _onScreenChanged();
   }
 
+  /// In the background nothing runs (task 3034: Android killed the app for 7 s of CPU in the background). The socket
+  /// carries every event of every worker, ~1.5 a second, and many of them reload the whole board: it closes, and the
+  /// timers stop. Alerts come through FCM (PushService), never through it. Back in front: a socket from the last seq,
+  /// and the 'live' after it reloads the board and the open conversation, so what happened meanwhile shows.
+  bool _foreground = true;
+
+  @override
+  void setForeground(bool foreground) {
+    if (_foreground == foreground || _disposed) return;
+    _foreground = foreground;
+    if (!foreground) return _pause();
+    if (_unauthorized) return;
+    _startHomeTick();
+    if (_data == null) {
+      _scheduleRetry(); // it never loaded: the start's retry, which the background stopped
+      return;
+    }
+    _resync = true;
+    _connect(quiet: true);
+  }
+
+  @visibleForTesting
+  bool get linkOpen => _ws != null;
+
+  void _pause() {
+    _linkGen++; // a retry already waiting on hq does nothing
+    for (final t in [_homeTick, _retry, _silence, _replayGuard, _onlineAgain, _heartbeat, _refresh, _convsSoon]) {
+      t?.cancel();
+    }
+    _homeTick = null;
+    _heartbeat = null;
+    _replaying = false;
+    _holdRedraws = false;
+    _wsSub?.cancel(); // before the close, so its onDone doesn't take the closing for a drop and retry
+    _wsSub = null;
+    _ws?.sink.close();
+    _ws = null;
+  }
+
+  void _startHomeTick() {
+    _homeTick?.cancel();
+    if (!_foreground) return;
+    _homeTick = Timer.periodic(const Duration(minutes: 1), (_) {
+      if (_visible && !_disposed) unawaited(_loadHome(looking: true));
+    });
+  }
+
   /// The app is in front (AppLifecycleListener in main.dart): an open conversation is read only while he sees it.
   bool _visible = true;
   Timer? _heartbeat;
@@ -1115,7 +1161,7 @@ class HqBackend extends Backend {
     if (open != null) _markRead(open);
     _sayPresence(open);
     _heartbeat?.cancel();
-    _heartbeat = open == null
+    _heartbeat = open == null || !_foreground
         ? null
         : Timer.periodic(const Duration(seconds: 30), (_) {
             final now = _visible ? openIdentity : null;
@@ -1558,6 +1604,7 @@ class HqBackend extends Backend {
       if (msg.ref != null) 'ref': msg.ref,
       if (msg.passOn) 'pass_on': true,
       if (msg.dictated) 'dictated': true,
+      'quote': ?quotedId(msg.replyTo?.itemId),
       if (up.isNotEmpty) 'attachments': [for (final a in up) a.id],
     });
     if (!r.ok) {
@@ -1886,6 +1933,9 @@ List<Map<String, dynamic>> inboxOf(dynamic r) => [
   if (r is Map && r['checks'] is List) ...(r['checks'] as List).cast<Map<String, dynamic>>(),
 ];
 
+/// A fault in production that came to him because no account takes work (hq's inbox.ts WHEN_FULL_REF).
+bool isWhenFull(String? ref) => ref?.startsWith('owner-when-full:') ?? false;
+
 /// Blocked on him and only on him (hq's inbox.ts forOwner): a question, a GO, a sign-in, not a fault the system caught;
 /// and a fault the manager can't take ([manager]'s own fall, every account full), which would otherwise reach nobody.
 bool isHis(WaitItem w, {String manager = ''}) => switch (w.kind) {
@@ -1894,6 +1944,7 @@ bool isHis(WaitItem w, {String manager = ''}) => switch (w.kind) {
   // A failed delivery or shift (by its kicker, kickerFor below); "the manager decided" (escalation_note) is not one.
   WaitKind.urgentProd || WaitKind.failure =>
     w.ref == 'accounts-all-full' ||
+        isWhenFull(w.ref) ||
         (manager.isNotEmpty &&
             w.from == manager &&
             (const {'delivery_failure', 'shift_failure'}.contains(w.sourceKind) || (w.sourceKind == null && const {InputCopy.v20, InputCopy.v21}.contains(w.kicker)))),
@@ -2055,8 +2106,8 @@ CompanyData mapSnapshot({
   for (final i in inbox) {
     if (i['state'] != 'open') continue;
     final kind = switch (i['kind'] as String) {
-      // "All the accounts are full" is not a fault in prod to approve a fix for: no GO on it, only what it says.
-      'incident' when i['ref'] == 'accounts-all-full' => WaitKind.failure,
+      // Every account full, or a fault nobody can work on until then: no fix to approve, so no GO on it, only what it says.
+      'incident' when i['ref'] == 'accounts-all-full' || isWhenFull(i['ref'] as String?) => WaitKind.failure,
       'incident' => i['urgency'] == 'urgent' ? WaitKind.urgentProd : WaitKind.failure,
       'go' => WaitKind.go,
       'login' => WaitKind.login,
@@ -2364,6 +2415,18 @@ List<AskCard> historyCards(List<Map<String, dynamic>> events, String identityId)
     }
   }
   return out;
+}
+
+/// The id hq knows a quoted item by: the item's own id without the prefix this app gives it. A streamed text keeps
+/// its engine id, and hq finds the stored message by it (`text_ref`).
+String? quotedId(String? itemId) {
+  if (itemId == null) return null;
+  final i = itemId.indexOf(':');
+  return switch (i < 0 ? '' : itemId.substring(0, i)) {
+    'msg' || 'ask' || 't' => itemId.substring(i + 1),
+    'go' || 'check' => 'inbox-${itemId.substring(i + 1)}',
+    _ => itemId,
+  };
 }
 
 /// The card his answer message points at (its ref), if it is in this conversation.

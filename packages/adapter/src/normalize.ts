@@ -39,32 +39,36 @@ const textOf = (content: unknown): string =>
  * Per-process stream state. Deltas carry no message id on the wire; the id arrives once in `message_start`.
  * Stamping it on every delta lets a client grow the bubble that the final `text` (same messageId) replaces,
  * instead of a second bubble (chat.md §2.3א: one reply, one bubble).
+ * model: the main conversation's, from `init`, or the one it fell to since.
  */
-export interface StreamState { messageId?: string }
+export interface StreamState { messageId?: string; model?: string }
 
 export function normalize(o: J, st: StreamState = {}): Normalized {
   const type = o?.type;
   const ev: EngineEvent[] = [];
   switch (type) {
     case 'system': {
-      const st = o.subtype;
-      if (st === 'init') {
+      const sub = o.subtype;
+      if (sub === 'init') {
+        st.model = o.model;
         ev.push({ kind: 'init', sessionId: o.session_id, model: o.model, cwd: o.cwd, tools: o.tools ?? [],
           permissionMode: o.permissionMode, messagingSocketPath: o.messaging_socket_path,
           memoryPaths: o.memory_paths, version: o.claude_code_version });
-      } else if (st === 'compact_boundary') {
+      } else if (sub === 'compact_boundary') {
         const m = o.compact_metadata ?? o.compactMetadata ?? {};
         ev.push({ kind: 'compact', trigger: m.trigger, preTokens: m.pre_tokens ?? m.preTokens,
           postTokens: m.post_tokens ?? m.postTokens });
-      } else if (st === 'status') {
+      } else if (sub === 'status') {
         ev.push({ kind: 'status', status: o.status ?? null });
-      } else if (st === 'hook_started' || st === 'hook_response') {
-        ev.push({ kind: 'hook', phase: st === 'hook_started' ? 'started' : 'response',
+      } else if (sub === 'hook_started' || sub === 'hook_response') {
+        ev.push({ kind: 'hook', phase: sub === 'hook_started' ? 'started' : 'response',
           event: o.hook_event ?? o.hook_event_name ?? '', name: o.hook_name, outcome: o.outcome });
-      } else if (st === 'peer_message_hold') {
+      } else if (sub === 'peer_message_hold') {
         ev.push({ kind: 'peer_hold', state: o.state, cause: o.cause, lane: o.lane });
       } else {
-        ev.push({ kind: 'other', type, subtype: st, raw: o });
+        // Safeguards stopped the turn and it goes on on another model: the conversation's from here, unless only a subagent's.
+        if (sub === 'model_refusal_fallback' && o.scope !== 'local' && typeof o.fallback_model === 'string') st.model = o.fallback_model;
+        ev.push({ kind: 'other', type, subtype: sub, raw: o });
       }
       return { events: ev };
     }
@@ -112,10 +116,11 @@ export function normalize(o: J, st: StreamState = {}): Normalized {
     }
     case 'result': {
       const mu = o.modelUsage ?? {};
-      const cw = Object.values(mu).map((x: any) => x?.contextWindow).find((x) => typeof x === 'number');
+      // modelUsage holds every model the session ever used, a resumed one's old model first, and its subagents' (task 3691).
+      const cw = (st.model ? [mu[st.model]] : Object.values(mu)).map((x: any) => x?.contextWindow).find((x) => typeof x === 'number');
       ev.push({ kind: 'result', subtype: o.subtype, isError: o.is_error === true, text: o.result,
         numTurns: o.num_turns, costUsd: o.total_cost_usd, durationMs: o.duration_ms, usage: o.usage,
-        contextWindow: cw as number | undefined, permissionDenials: o.permission_denials });
+        ...(st.model ? { model: st.model } : {}), contextWindow: cw as number | undefined, permissionDenials: o.permission_denials });
       return { events: ev };
     }
     case 'rate_limit_event': {

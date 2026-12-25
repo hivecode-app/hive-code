@@ -859,9 +859,14 @@ class ShiftMarker extends ChatItem {
 }
 
 class EventLine extends ChatItem {
-  EventLine({required super.id, required super.ts, required this.text, this.icon, this.strong = false, super.seq});
-  final String text;
+  EventLine({required super.id, required super.ts, required String text, this.textBuilder, this.icon, this.strong = false, this.keep = false, super.seq}) : _text = text; // ignore: prefer_initializing_formals
+  final String _text;
+  final String Function()? textBuilder;
+  String get text => textBuilder?.call() ?? _text;
   final String? icon;
+
+  /// Stays a line of its own, not folded into "system updates".
+  final bool keep;
 
   /// "2 הודעות חדשות" divider is strong.
   final bool strong;

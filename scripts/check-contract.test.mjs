@@ -37,6 +37,39 @@ test('the example company passes', () => {
   assert.equal(r.code, 0, r.out);
 });
 
+test('charter YAML that hq reads passes: a flow list over two lines, a flow mapping (lumo-bot #335)', () => {
+  const dir = copy();
+  try {
+    edit(dir, 'company/projects/engine.md', 'merge: worker-squash', 'design_review:\n  reviewer: lior\n  paths: [packages/app/lib/,\n    packages/app/test/]\n  meta: {wait_minutes: 30}\nmerge: worker-squash');
+    const r = run(dir);
+    assert.equal(r.code, 0, r.out);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test('a live part with sha: none and paths passes (tooling nothing deploys, task 3020)', () => {
+  const dir = copy();
+  try {
+    edit(dir, 'company/projects/engine.md', 'merge: worker-squash', 'live:\n  - part: hq\n    sha: cat a\n    paths: [src/]\n  - part: tooling\n    sha: none\n    paths: [scripts/, docs/, .github/]\nmerge: worker-squash');
+    const r = run(dir);
+    assert.equal(r.code, 0, r.out);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test('a local disk probe above the cleaning threshold passes, and a disk hq does not clean may warn at it (task 3356)', () => {
+  const dir = copy();
+  try {
+    edit(dir, 'company/projects/engine.md', 'monitoring: []', "monitoring:\n  - {id: disk, disk: 'local:/', every: 5m, max_percent: 85, fail_after: 2}\n  - {id: far, disk: 'root@203.0.113.12:/', every: 5m, max_percent: 80}");
+    const r = run(dir);
+    assert.equal(r.code, 0, r.out);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
 test('a team tone from the eight passes, though "blue" is a colour word', () => {
   const dir = copy();
   try {
@@ -70,10 +103,20 @@ const cases = [
   ['rgb colour value', 'colour value', (d) => edit(d, 'company/org.yaml', 'helpers: ephemeral   #', 'helpers: "rgb(255,0,0)"   #')],
   ['heavy class without memory', 'heavy "build" needs "mem"', (d) => edit(d, 'company/projects/engine.md', 'merge: worker-squash', 'heavy:\n  - class: build\nmerge: worker-squash')],
   ['heavy not a list', '"heavy" must be a list', (d) => edit(d, 'company/projects/engine.md', 'merge: worker-squash', 'heavy: build\nmerge: worker-squash')],
+  ['service without a name', 'services[0] needs "name"', (d) => edit(d, 'company/projects/engine.md', 'merge: worker-squash', 'services:\n  - port: 5820\n    what: a sim\nmerge: worker-squash')],
+  ['service without what', 'service "sim" needs "what"', (d) => edit(d, 'company/projects/engine.md', 'merge: worker-squash', 'services:\n  - name: sim\n    port: 5820\nmerge: worker-squash')],
+  ['service port not a port', 'service "sim" "port" must be a port number', (d) => edit(d, 'company/projects/engine.md', 'merge: worker-squash', 'services:\n  - name: sim\n    port: "x"\n    what: a sim\nmerge: worker-squash')],
+  ['owner reviewer unknown', 'owner_reviews "accounts" needs "reviewer"', (d) => edit(d, 'company/projects/engine.md', 'merge: worker-squash', 'owner_reviews:\n  - reviewer: nobody\n    area: accounts\n    paths: [src/accounts.ts]\nmerge: worker-squash')],
+  ['owner review without paths', 'needs "paths"', (d) => edit(d, 'company/projects/engine.md', 'merge: worker-squash', 'owner_reviews:\n  - reviewer: lior\n    area: accounts\nmerge: worker-squash')],
   ['design reviewer unknown', 'design_review needs "reviewer"', (d) => edit(d, 'company/projects/engine.md', 'merge: worker-squash', 'design_review:\n  reviewer: nobody\n  paths: [packages/app/lib/]\nmerge: worker-squash')],
   ['live part without a command', 'live part "hq" needs "sha"', (d) => edit(d, 'company/projects/engine.md', 'merge: worker-squash', 'live:\n  - part: hq\nmerge: worker-squash')],
   ['live part twice', 'live part "hq" appears twice', (d) => edit(d, 'company/projects/engine.md', 'merge: worker-squash', 'live:\n  - part: hq\n    sha: cat a\n  - part: hq\n    sha: cat b\nmerge: worker-squash')],
   ['live part bad repo', 'needs "repo" (owner/name)', (d) => edit(d, 'company/projects/engine.md', 'merge: worker-squash', 'live:\n  - part: hq\n    repo: nope\n    sha: cat a\nmerge: worker-squash')],
+  ['live paths ! with no path', '"!" needs a path after it', (d) => edit(d, 'company/projects/engine.md', 'merge: worker-squash', 'live:\n  - part: hq\n    sha: cat a\n    paths: [src/, "!"]\nmerge: worker-squash')],
+  ['live paths unquoted !', 'needs quotes', (d) => edit(d, 'company/projects/engine.md', 'merge: worker-squash', 'live:\n  - part: hq\n    sha: cat a\n    paths: [src/, !src/release-*.json]\nmerge: worker-squash')],
+  ['live sha: none without paths', 'has "sha: none"', (d) => edit(d, 'company/projects/engine.md', 'merge: worker-squash', 'live:\n  - part: tooling\n    sha: none\nmerge: worker-squash')],
+  ['live sha: none with only ! paths', 'has "sha: none"', (d) => edit(d, 'company/projects/engine.md', 'merge: worker-squash', 'live:\n  - part: tooling\n    sha: none\n    paths: ["!docs/"]\nmerge: worker-squash')],
+  ['live sha: none with each', '"each" means nothing there', (d) => edit(d, 'company/projects/engine.md', 'merge: worker-squash', 'live:\n  - part: tooling\n    sha: none\n    each: true\n    paths: [docs/]\nmerge: worker-squash')],
   ['paused not a reason', '"paused" must be true or the reason', (d) => edit(d, 'company/projects/engine.md', 'merge: worker-squash', 'paused: 3\nmerge: worker-squash')],
   ['colour in skill frontmatter', 'colour fields', (d) => edit(d, 'company/skills/verify/SKILL.md', 'name: verify\n', 'name: verify\ncolor: x\n')],
   ['malformed percent escape', 'not valid URL encoding', (d) => appendFileSync(join(d, 'memory/company/machines.md'), '\n[x](a%zz.md)\n')],
@@ -91,13 +134,14 @@ const cases = [
   ['worktree_dir outside the checkout', 'inside the checkout', (d) => edit(d, 'company/projects/shop.md', 'worktree_dir: .worktrees', 'worktree_dir: ../wt')],
   ['required CI without a check name', 'needs "ci_check"', (d) => edit(d, 'company/projects/engine.md', 'ci_check: engine-ci', 'ci_check: null')],
   ['unquoted ": " in a charter value (#70)', 'company/projects/shop.md:', (d) => edit(d, 'company/projects/shop.md', 'worktree_dir: .worktrees', 'worktree_dir: a: b')],
-  ['charter YAML the subset accepts but yaml rejects', 'invalid YAML', (d) => edit(d, 'company/projects/shop.md', 'worktree_dir: .worktrees', 'worktree_dir: "a" b')],
+  ['charter YAML that yaml rejects', 'invalid YAML', (d) => edit(d, 'company/projects/shop.md', 'worktree_dir: .worktrees', 'worktree_dir: "a" b')],
   ['broken YAML in org.yaml', 'company/org.yaml:', (d) => edit(d, 'company/org.yaml', 'home: srv1', 'home: srv1: x')],
   ['team tone outside the eight', 'tone "purple" is not one of', (d) => edit(d, 'company/org.yaml', '    symbol: tune\n', '    symbol: tune\n    tone: purple\n')],
   ['tone on an identity, not its team', 'colour value', (d) => edit(d, 'company/org.yaml', '    symbol: shield\n', '    symbol: shield\n    tone: blue\n')],
   ['access grant without a quote', 'access grant is missing "quote"', (d) => edit(d, 'company/projects/shop.md', 'grants: []', "grants: []\naccess:\n  - resource: kube:shop-dev\n    date: '2026-10-22'")],
   ['access grant on a resource that is not ours', 'is not kube:<name>', (d) => edit(d, 'company/projects/shop.md', 'grants: []', "grants: []\naccess:\n  - resource: env:shop\n    quote: x\n    date: '2026-10-22'")],
   ['access grant with a verb outside read|write|exec', 'verbs must be a list of read|write|exec', (d) => edit(d, 'company/projects/shop.md', 'grants: []', "grants: []\naccess:\n  - resource: kube:shop-dev\n    verbs: [admin]\n    quote: x\n    date: '2026-10-22'")],
+  ['a local disk probe at the cleaning threshold', 'where hq\'s own disk cleaning starts', (d) => edit(d, 'company/projects/engine.md', 'monitoring: []', "monitoring:\n  - {id: disk, disk: 'local:/', every: 5m, max_percent: 80, fail_after: 2}")],
   ['merge_instructions that is not text', 'must be a string or a list', (d) => edit(d, 'company/projects/engine.md', 'ci_check: engine-ci', 'ci_check: engine-ci\nmerge_instructions: [1, 2]')],
 ];
 

@@ -16,12 +16,30 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - The app says until when a finished worker still has its whole conversation. After that, one tap chooses who gets the message: the worker, from its summary (the default), or whoever is responsible for the task. An answer whose turn did load a conversation again says so, with the reason and the size.
 - `engine.hostGuard` in `hq.config.json`: a list of projects whose Claude workers have every tool call checked inside the worker's own host process, without starting a process per call. Off by default. If the check cannot run, the call is refused.
 - `engine.hostMcp` in `hq.config.json`: a list of projects whose Claude workers have the company tools (`tell`, `recall` and the rest) answered inside the worker's own host process, without a server process per worker. Off by default. If the tools do not connect, the shift stops and whoever opened the task is told.
+- Accounts: an account can get a token (`company account-token`), and then its shifts run on that token on every machine, and never on a login left on a server. An account without one goes on running on its login, as before. A token is checked before it goes in, and whoever owns the accounts is told 14 days before it expires. An account whose quota ran out gets no shift, a task that a full account stopped goes on by itself when an account opens, and whoever depends on that worker is told.
+- Wakes: a worker that says "I'll check at 06:00" has it kept by `hq` (`wake_at` in `status`), so it also happens after its session rested or was replaced.
+- Reservations take CPU into account, can be asked for a length of time, are renewed while the command runs, and work for another machine. An urgent task does not wait behind heavy work of a lower priority. Heavy work without a reservation is found by what it really uses, the worker is told, and its CPU share goes down if it goes on.
+- Owners for areas of the code: a charter can name who must approve a change in given paths (`owner_reviews`), and the merge gate checks that approval on the commit it was given for.
+- Monitoring: probes for the expiry of certificates and dates (`tls_expiry`) and for the age of backups. Lost pings are measured again from a second machine, and an outside control target tells a fault at the provider from one at the measuring machine, before anyone is woken. A company can add probe kinds of its own in `company/local/hq-probes`.
+- After a safety stop moves a worker to a fallback model, the owner is told, the task is marked, there is a list of what was written on that model, and the worker goes back to its regular model. `engine.modelByIdentity` sets a model for one worker.
+- Videos and recordings sent in the chat are transcribed for the worker.
+- A quoted reply reaches the worker with the message it quotes, and does not answer another open question.
+- A GO request shows what happened before with the same service, and names the tasks it covers.
+- `show` and files in `tell` work for workers on another machine too.
+- The shared browser: every tab has an owner and is closed when its owner is gone. The sites named in `browserSessions.sites` are opened once a day so they stay signed in, and a lost sign-in is told.
+- A nightly copy of `hq.db` and the uploads to another server, when one is configured.
 
 ### Fixed
 - The merge hook refused some commands that merge nothing, with "internal error in the hook" ([#19](https://github.com/hivecode-app/hive-code/issues/19)).
 - The command guard reads more forms of the commands it already refuses: `git` behind a path or a wrapper such as `env` or `timeout`, `git update-ref` and `git fetch` into `main`, a patch run through `eval` or `bash -c`, and commands after `[[` or inside `case` ([#38](https://github.com/hivecode-app/hive-code/issues/38), [#39](https://github.com/hivecode-app/hive-code/issues/39)).
 - A message with one very long word (100,000 characters and up) no longer hangs the tool that sends it.
 - Merges by workers are recorded again: `gh pr merge` prints nothing without a terminal, so the pull request state that follows it counts too.
+- `hq` no longer stops answering for seconds at a time: long reads of history are indexed, bounded or moved off the main thread, and it is not swapped out when the server is short of memory.
+- A message that a session received and never read goes back to the queue when the session ends. One that arrives while the worker is closing its task keeps the task open. A message sent twice is acted on once.
+- Alerts about undelivered messages are only about messages that were not delivered.
+- An error is told once per problem and not once per worker, a mute expires, and an error that comes back reaches whoever owns the area.
+- The merge gate reads reviews the way people write them, does not block commands that merge nothing, and does not read the word "reviewed" in a sentence as a review.
+- The app reports "stuck" only for time it was on screen, and a slow image shows its preview meanwhile.
 
 ### Changed
 - Workers run Claude Code 2.1.358 (was 2.1.303). `company update` installs it, and goes back to the previous version if its check fails.
@@ -37,13 +55,19 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - `install.sh` gives the services the engine's CPU and memory limits. Run it again to get them on an existing server.
 - Documents that workers show (`show`) open on every kind of address. With a Cloudflare Tunnel or your own domain, run `install.sh` again and add the public hostname or DNS record it names ([install](docs/install.md)).
 - On servers set up with `install.sh`, `disk-watch` cleans only the company's own files (`diskClean`).
+- The time zone comes from `timezone` in `company/org.yaml` everywhere: in the app, in worker instructions and in the times workers give.
+- A changed manager, monitoring lead or `resident` in `org.yaml` takes effect without a restart of `hq`.
+- Worker instructions leave out the charter's `monitoring` and `live` settings, which only `hq` reads. In a long charter they were a third of the instructions.
+- The automatic cleaning starts when a disk is 80% full. It also removes a closed task's temporary directory and containers, old build caches, and unused anonymous docker volumes older than a day. Volumes are left alone on a portable machine and with `diskClean: "company"`.
+- Engine events are kept for a week, not a month.
+- Effort set for a team (`engine.effortByTeam`) also holds for its task workers.
 
 ### Fixed
 - A message a worker had not read yet when its shift was stopped or died is sent again to its next shift, once, and the app shows it as queued until then.
 
 ### Security
 - Only a paired device can answer or write as the owner. The server's `api-token` cannot.
-- `ws` and `semver` updated to versions without known vulnerabilities.
+- `ws` and `semver` updated to versions without known vulnerabilities (`ws` 8.23.4).
 
 ## [0.3.0] - 2026-11-08
 
@@ -68,6 +92,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - A review is one full round and one narrow round on the fixes.
 - A task's worktree is created from the latest remote branch, not from a local copy that may be behind.
 - *Waiting for deploy* clears by itself once production runs the merged change.
+- The server keeps answering while its disk is busy: the hourly cleanup runs in short steps, and the memory search and the database's checkpoints run on their own threads.
 
 ### Removed
 - Night mode no longer turns on by the clock.

@@ -39,6 +39,9 @@ export function guardedUpgrade(handler: (req: IncomingMessage, socket: Duplex, h
     rejectUpgrade(socket, 500, 'Internal Server Error');
   };
   return (req: IncomingMessage, socket: Duplex, head: Buffer): void => {
+    // Node takes its own 'error' listener off a socket it hands to `upgrade`: a peer that resets while we answer
+    // would be an uncaught exception.
+    socket.on('error', () => { /* the socket is destroyed by it */ });
     try {
       const r = handler(req, socket, head);
       if (r instanceof Promise) r.catch((e) => fail(req, socket, e));

@@ -11,12 +11,15 @@
 //   commands (systemctl, the worktree ops of workspace-cli.ts, the health read) over the same connection.
 // The master is a child of hq: an hq restart opens it again, and attach() forwards each live shift again.
 import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile } from './spawner.ts';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { BaseFetchFailed, FETCH_FAILED, type Charter, type Checkout, type CloseResult, type Worktree } from './workspace.ts';
+import type { TaskTmpResult } from '../../../scripts/disk-clean.mjs';
 import type { Launcher, LaunchSpec } from './shifts.ts';
-import { hostArgs, shiftUnit } from './shifts.ts';
+import { hostArgs, NodeGone, shiftUnit, TokenDrift } from './shifts.ts';
+import { CpuMeter, parseCpuStat } from './proc.ts';
 
 /** A machine in hq.config.json `nodes`. */
 export interface NodeDef {
@@ -35,8 +38,8 @@ export interface NodeDef {
   /** No new shift while the 1-minute load average per CPU is above this. */
   maxLoad: number;
   /**
-   * A machine with a user of its own (the laptop, ci-host): the shifts run as that user, on its own Claude login (its
-   * ~/.claude, or node-oauth-token there when node-install.sh --token wrote one: never ours), and node-install leaves its ~/.claude, git identity, gh login and packages as they are.
+   * A machine with a user of its own (the laptop, ci-host): the shifts run as that user, and node-install leaves its ~/.claude,
+   * git identity, gh login and packages as they are. Not a login: a shift there runs on the account's token like anywhere (#398).
    */
   ownLogin?: boolean;
   /** A laptop: it sleeps and leaves the network. On battery it takes no new shift; its tasks do not wait for it (PORTABLE_AWAY_MS). */
@@ -50,7 +53,7 @@ export interface NodeDef {
    */
   has?: Capability[];
   /**
-   * `scripts/node-install.sh <node> --keys` ran there: ssh to the clusters, the registry login and the projects' keys
+   * `scripts/node-install.sh <node> --keys` ran there: ssh to the clusters and to the main server, the registry login and the projects' keys
    * (hq.config.json `nodeKeys`), at the same paths as here. Without it a node has the checkouts and the toolchains only:
    * its workers hear so (nodeNote), and the scheduler prefers a node with keys (placeFor).
    */
@@ -101,8 +104,12 @@ export function nodeCanHost(def: Pick<NodeDef, 'has'>, labels: string[]): boolea
 export interface NodeStatus {
   up: boolean; at: number; error: string | null;
   totalMb: number; availableMb: number; load1: number; cpus: number;
+  /** Task 2278: the share of its CPU idle over the last minute (CpuMeter); absent until two reads are far enough apart. */
+  cpuIdlePct?: number | null;
   /** On battery (a laptop unplugged); null = no power supply to read (a server). */
   onBattery?: boolean | null;
+  /** Down: since its first failed poll in a row (the watchdog's NODE_AWAY_MS counts from it). In memory: an hq restart starts it again. */
+  downSince?: number;
 }
 
 /**
@@ -111,6 +118,13 @@ export interface NodeStatus {
  * its end is disabled when the node answers again (ShiftManager.releaseEnded).
  */
 export const PORTABLE_AWAY_MS = 10 * 60_000;
+
+/**
+ * A shift on a node that does not answer while the node itself does not answer is not dead yet, this long: hq's own way
+ * out may be what is down (22/11: hq-host lost its outbound network for minutes at a time while ci-host and its shifts were
+ * fine, task 2478). Only new starts wait for the node meanwhile (scheduler). Past it, the watchdog's usual rule holds.
+ */
+export const NODE_AWAY_MS = 10 * 60_000;
 
 /**
  * The node's own bin dir, first on the PATH of every command and shift there (node-install.sh): a private node where
@@ -131,21 +145,21 @@ export class NodeUnreachable extends Error { override name = 'NodeUnreachable'; 
 export type SshRun = (args: string[], input?: string, timeoutMs?: number) => Promise<string>;
 
 export const runSsh: SshRun = (args, input, timeoutMs = 60_000) => new Promise((res, rej) => {
-  const p = spawn('ssh', args, { stdio: ['pipe', 'pipe', 'pipe'] });
-  let out = '', err = '';
-  const timer = setTimeout(() => { p.kill('SIGKILL'); }, timeoutMs);
-  p.stdout.on('data', (d) => { out += String(d); });
-  p.stderr.on('data', (d) => { err = (err + String(d)).slice(-2000); });
-  p.on('error', (e) => { clearTimeout(timer); rej(e); });
-  p.on('close', (code, signal) => {
-    clearTimeout(timer);
-    if (code === 0) res(out);
-    else rej(Object.assign(new Error(err.trim() || (signal ? `ssh killed (${signal})` : `ssh exit ${code}`)), { code }));
+  // Through the spawner (spawner.ts): ssh runs every few seconds per node, and a fork from hq froze its loop each time.
+  execFile('ssh', args, { input: input ?? '', timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 64 << 20 }, (e, out, stderr) => {
+    if (!e) return res(out);
+    const err = stderr.slice(-2000).trim();
+    const code = typeof e.code === 'number' ? e.code : null;
+    // No exit code and no signal: ssh never ran or never answered (ENOENT, the spawner gone): its own message.
+    if (code == null && !e.signal) return rej(e);
+    rej(Object.assign(new Error(err || (e.signal ? `ssh killed (${e.signal})` : `ssh exit ${code}`)), { code }));
   });
-  p.stdin.on('error', () => { /* the remote side closed early: the exit code tells */ });
-  p.stdin.end(input ?? '');
 });
 
+/** The /tmp/t<N> of a closed task (task 3209): a du and an rm of one directory, here or on a node. */
+export const TASK_TMP_TIMEOUT_MS = 10 * 60_000;
+/** A worker's files from a node (remote-files.ts): 20 files of up to 200MB over the master. */
+export const PULL_TIMEOUT_MS = 10 * 60_000;
 /** One argument for the remote shell. */
 export const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
@@ -159,6 +173,7 @@ export class RemoteNode {
   readonly def: NodeDef;
   readonly ctlPath: string;
   status: NodeStatus | null = null;
+  private cpu = new CpuMeter();
   private master: ChildProcess | null = null;
   private opening: Promise<void> | null = null;
   /** The last failed open: within FAIL_FAST_MS everything fails at once, so a down node never stalls a sweep. */
@@ -261,19 +276,35 @@ export class RemoteNode {
       // ac: 1 when any mains or USB supply is online, 0 when there are such supplies and none is, empty on a server.
       const out = await this.exec(`grep -E '^(MemTotal|MemAvailable):' /proc/meminfo; cut -d' ' -f1 /proc/loadavg; nproc; `
         + `a=; for f in /sys/class/power_supply/*; do case "$(cat "$f/type" 2>/dev/null)" in Mains|USB*) a="$a$(cat "$f/online" 2>/dev/null)";; esac; done; `
-        + `case "$a" in '') echo ac:;; *1*) echo ac:1;; *) echo ac:0;; esac`, undefined, 20_000);
+        + `case "$a" in '') echo ac:;; *1*) echo ac:1;; *) echo ac:0;; esac; head -1 /proc/stat`, undefined, 20_000);
       const kb = (k: string) => Number(new RegExp(`${k}:\\s+(\\d+)`).exec(out)?.[1] ?? NaN);
       const ac = /^ac:([01]?)$/m.exec(out)?.[1];
-      const [load1, cpus] = out.trim().split('\n').filter((l) => !l.startsWith('ac:')).slice(-2).map(Number);
+      const [load1, cpus] = out.trim().split('\n').filter((l) => !l.startsWith('ac:') && !l.startsWith('cpu')).slice(-2).map(Number);
+      this.cpu.add(now, parseCpuStat(out));
       const s = { up: true, at: now, error: null, totalMb: Math.floor(kb('MemTotal') / 1024), availableMb: Math.floor(kb('MemAvailable') / 1024),
-        load1: load1 ?? NaN, cpus: cpus ?? NaN, onBattery: ac ? ac === '0' : null };
+        load1: load1 ?? NaN, cpus: cpus ?? NaN, cpuIdlePct: this.cpu.idlePct(), onBattery: ac ? ac === '0' : null };
       if (![s.totalMb, s.availableMb, s.load1, s.cpus].every(Number.isFinite)) throw new Error(`unreadable health: ${out.slice(0, 200)}`);
       this.status = s;
     } catch (e) {
-      this.status = { up: false, at: now, error: (e as Error).message.slice(0, 300), totalMb: 0, availableMb: 0, load1: 0, cpus: 0 };
+      const downSince = this.status && !this.status.up ? (this.status.downSince ?? this.status.at) : now;
+      this.status = { up: false, at: now, error: (e as Error).message.slice(0, 300), totalMb: 0, availableMb: 0, load1: 0, cpus: 0, downSince };
     }
     return this.status;
   }
+
+  /**
+   * A directory there → `local` here (not existing yet: scp creates it), over the master (remote-files.ts: what a
+   * worker there attaches). Tests substitute it.
+   */
+  copyFrom = async (remote: string, local: string, timeoutMs = PULL_TIMEOUT_MS): Promise<void> => {
+    await this.ensure();
+    await new Promise<void>((res, rej) => execFile('scp', ['-r', '-q', '-o', `ControlPath=${this.ctlPath}`, '-o', 'ControlMaster=no', ...this.base(),
+      `${this.def.ssh}:${remote}`, local], { timeout: timeoutMs, killSignal: 'SIGKILL' }, (e, _out, stderr) => {
+      if (!e) return res();
+      const err = new Error(`${this.def.name}: scp ${remote}: ${(stderr || e.message).trim().slice(0, 300)}`);
+      rej(e.code === SSH_FAILED ? new NodeUnreachable(err.message) : err);
+    }));
+  };
 
   /** git fetch from this node over the master (the preserved ref of a task closed there). */
   gitSsh(): string {
@@ -299,7 +330,7 @@ export class Nodes {
   /** ShiftManager's NodeLinks: a shift's socket there, forwarded here. */
   async forward(machine: string, sock: string): Promise<void> {
     const n = this.get(machine);
-    if (!n) throw new Error(`no node ${machine} in hq.config.json`);
+    if (!n) throw new NodeGone(machine);
     await n.forward(sock);
   }
   close(): void { for (const n of this.list) n.close(); }
@@ -317,22 +348,41 @@ export class RemoteLauncher {
     this.stateDir = stateDir;
   }
 
-  /** The token file there (node-install.sh): the shift runs on it, with that node's own ~/.claude (never ours). */
-  get tokenFile(): string { return join(this.stateDir, 'node-oauth-token'); }
-
+  /**
+   * A Claude shift runs on the token of the account hq chose (#398), like a shift here: hq holds it (accounts.ts) and
+   * writes it there for every launch, so an account switch is a switch there too (09/11: ci-host looped on a spent account
+   * for two and a half hours while the other had room). What landed there is checked against the sha hq holds. With
+   * no token here (accounts.ts onLogin) it runs on the node's own login: its node-oauth-token file, or with ownLogin ~/.claude.
+   */
   async launch(spec: LaunchSpec): Promise<{ unit?: string }> {
-    const args = hostArgs({ ...spec, configDir: null }, this.stateDir);
-    // ownLogin: the login in that user's ~/.claude, as the CLI finds it by itself, unless the node has its own token
-    // file (claude setup-token, node-install.sh --token): an interactive login there expires when nobody refreshes it.
-    if (!this.node.def.ownLogin || await this.node.exec(`test -s ${q(this.tokenFile)}`, undefined, 30_000)
-      .then(() => true, (e: { code?: unknown }) => { if (e?.code === 1) return false; throw e; })) {
-      args['oauth-token-file'] = this.tokenFile;
+    const args = hostArgs({ ...spec, oauthTokenFile: null, configDir: null }, this.stateDir);
+    const files: Record<string, string> = {};
+    // One file per account there, written again at every launch: no copy per shift left behind (tamar, #547).
+    const tokenThere = spec.account && /^[\w.@-]+$/.test(spec.account) ? join(this.stateDir, 'accounts', spec.account, 'oauth-token') : null;
+    if (spec.oauthTokenFile && !tokenThere) throw new Error(`${this.node.def.name}: account name ${JSON.stringify(spec.account)} is not a plain name`);
+    if (spec.oauthTokenFile && tokenThere) {
+      files[tokenThere] = readFileSync(spec.oauthTokenFile, 'utf8');
+      args['oauth-token-file'] = tokenThere;
+    } else if (spec.provider !== 'codex') {
+      const own = join(this.stateDir, 'node-oauth-token');
+      const there = await this.node.exec(`test -s ${q(own)}`, undefined, 30_000)
+        .then(() => true, (e: { code?: unknown }) => { if (e?.code === 1) return false; throw e; });
+      if (there) args['oauth-token-file'] = own;
+      else if (!this.node.def.ownLogin) throw new Error(`${this.node.def.name}: no login to run on; give an account a token (company account-token)`);
     }
-    const files: Record<string, string> = { [join(this.stateDir, 'shifts', spec.shiftId, 'host-args.json')]: JSON.stringify(args, null, 2) };
+    files[join(this.stateDir, 'shifts', spec.shiftId, 'host-args.json')] = JSON.stringify(args, null, 2);
     for (const f of [join(this.stateDir, 'shifts', spec.shiftId, 'prime.json'), spec.systemPromptFile]) {
       if (f && existsSync(f)) files[f] = readFileSync(f, 'utf8');
     }
-    await this.node.exec(`node -e ${q(WRITE_FILES)}`, JSON.stringify(files), 30_000);
+    const written = await this.node.exec(`node -e ${q(WRITE_FILES)}`, JSON.stringify(files), 30_000);
+    if (spec.oauthTokenFile) {
+      let sha: string | undefined;
+      try { sha = (JSON.parse(written) as Record<string, string>)[tokenThere!]; } catch { /* below */ }
+      if (!sha || sha !== spec.tokenSha) {
+        throw new TokenDrift(spec.account ?? '', this.node.def.name,
+          `הטוקן של ${spec.account} ב-${this.node.def.name} לא תואם לזה ש-hq מחזיק (sha ${sha?.slice(0, 12) ?? 'לא נקרא'}, ציפינו ${spec.tokenSha?.slice(0, 12) ?? 'לא ידוע'})`);
+      }
+    }
     await this.node.exec(`${SC} sc reset-failed ${q(spec.unit)} 2>/dev/null; sc enable --now ${q(spec.unit)}`, undefined, 60_000);
     return { unit: spec.unit };
   }
@@ -369,8 +419,10 @@ export function nestedRepos(checkout: string, worktreeDir = '.worktrees'): strin
 }
 
 /** Writes {path: content} from stdin, owner-only, atomically (the remote half of RemoteLauncher.launch). */
-const WRITE_FILES = `const fs=require('fs'),p=require('path');let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{
-for(const [f,c] of Object.entries(JSON.parse(s))){fs.mkdirSync(p.dirname(f),{recursive:true,mode:0o700});fs.writeFileSync(f+'.tmp',c,{mode:0o600});fs.renameSync(f+'.tmp',f);}})`;
+/** Writes each file (600), then prints the sha256 of each oauth-token as it is there (RemoteLauncher's drift check). */
+const WRITE_FILES = `const fs=require('fs'),p=require('path'),h=require('crypto');let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{
+const sha={};for(const [f,c] of Object.entries(JSON.parse(s))){fs.mkdirSync(p.dirname(f),{recursive:true,mode:0o700});const t=f+'.'+process.pid+'.tmp';fs.writeFileSync(t,c,{mode:0o600});fs.renameSync(t,f);
+if(p.basename(f)==='oauth-token')sha[f]=h.createHash('sha256').update(fs.readFileSync(f)).digest('hex');}process.stdout.write(JSON.stringify(sha));})`;
 
 /** Local shifts go to the template launcher, a node's to its RemoteLauncher. */
 export class RoutingLauncher implements Launcher {
@@ -383,11 +435,12 @@ export class RoutingLauncher implements Launcher {
   private of(machine: string | null | undefined): Launcher | RemoteLauncher {
     if (!machine || machine === LOCAL) return this.local;
     const r = this.remote.get(machine);
-    if (!r) throw new Error(`no node ${machine} in hq.config.json`);
+    if (!r) throw new NodeGone(machine);
     return r;
   }
-  launch(spec: LaunchSpec): Promise<{ unit?: string }> { return this.of(spec.machine).launch(spec); }
-  kill(shiftId: string, unit: string | null, machine?: string | null): Promise<void> { return this.of(machine).kill(shiftId, unit); }
+  // async: a node gone from the config (NodeGone) is a rejection, like every other failure here, never a throw.
+  async launch(spec: LaunchSpec): Promise<{ unit?: string }> { return this.of(spec.machine).launch(spec); }
+  async kill(shiftId: string, unit: string | null, machine?: string | null): Promise<void> { return this.of(machine).kill(shiftId, unit); }
 }
 
 /**
@@ -474,7 +527,7 @@ export class RemoteWorkspaces {
     return stale.length ? { ...w, stale } : w;
   }
 
-  ensure(path: string, checkout?: string, ch?: Charter): Promise<boolean> {
+  ensure(path: string, checkout?: string, ch?: Charter): Promise<boolean | 'restored'> {
     return this.op({ op: 'ensure', path, checkout: checkout ?? null, project: ch?.project ?? null });
   }
 
@@ -494,5 +547,12 @@ export class RemoteWorkspaces {
     delete r.branch;
     delete r.repo;
     return r;
+  }
+
+  /** The task's /tmp/t<N> there (task 3209): scripts/task-tmp-clean.mjs, at the same path on the node as here. */
+  async removeTaskTmp(task: number): Promise<TaskTmpResult> {
+    const out = await this.node.exec(`cd ${q(this.engine)} && node scripts/task-tmp-clean.mjs ${Number(task)}`, undefined, TASK_TMP_TIMEOUT_MS);
+    const line = out.trim().split('\n').pop() ?? '';
+    try { return JSON.parse(line) as TaskTmpResult; } catch { throw new Error(`${this.node.def.name}: task-tmp-clean: ${out.slice(-400)}`); }
   }
 }

@@ -1,4 +1,4 @@
-// task-382: the disk at 85% is cleaned at once; at 92% after the cleaning it becomes one urgent item with the biggest consumers.
+// task-382: the disk at 80% (task 2741) is cleaned at once; at 92% after the cleaning it becomes one urgent item with the biggest consumers.
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeEnv as make } from './helpers.ts';
@@ -43,19 +43,19 @@ function fake(name: string, pcts: number[], log: string[]): Machine {
   };
 }
 
-test('מתחת ל-85%: לא נוגעים בכלום', async () => {
+test('מתחת ל-80%: לא נוגעים בכלום', async () => {
   const { hq } = await makeEnv({ org: ORG(true), noStart: false });
   const log: string[] = [];
-  hq.diskWatch.machines = () => [fake('local', [84], log)];
+  hq.diskWatch.machines = () => [fake('local', [79], log)];
   await hq.diskWatch.sweep();
   assert.deepEqual(log, []);
   assert.equal(hq.inbox.open().filter((i) => i.kind === 'incident').length, 0);
 });
 
-test('85%: ניקוי מיידי, ואם ירד אין פריט; לא יותר מפעם ב-30 דקות', async () => {
+test('80%: ניקוי מיידי, ואם ירד אין פריט; לא יותר מפעם ב-30 דקות', async () => {
   const { hq, clock } = await makeEnv({ org: ORG(true), noStart: false });
   const log: string[] = [];
-  hq.diskWatch.machines = () => [fake('local', [88, 70, 88, 88], log)];
+  hq.diskWatch.machines = () => [fake('local', [80, 70, 82, 82], log)];
   await hq.diskWatch.sweep();
   assert.equal(log.length, 1);
   assert.equal(hq.inbox.open().filter((i) => i.kind === 'incident').length, 0);
@@ -178,4 +178,33 @@ test('a machine set up by hand keeps the full cleaning; the installer asks for t
   const e = await makeEnv({ noStart: true });
   assert.equal(e.hq.cfg.diskClean, 'machine');
   assert.match(readFileSync(new URL('../../../scripts/install.sh', import.meta.url), 'utf8'), /^c\.diskClean \?\?= 'company';$/m);
+});
+
+test('docker volumes נמחקים בשרת, ולא בלפטופ (node שהוא portable) (משימה 3730)', async () => {
+  const { DiskWatch } = await import('../src/disk-watch.ts');
+  const cmds: Record<string, string> = {};
+  const node = (name: string, portable?: boolean) => ({ def: { name, portable }, exec: async (c: string) => { cmds[name] = c; return '{"freed":0,"steps":[]}'; } });
+  const hq = { cfg: { stateDir: '/tmp', companyDir: '/tmp' }, nodes: { list: [node('ci-host2'), node('laptop', true)] } } as unknown as ConstructorParameters<typeof DiskWatch>[0];
+  for (const m of new DiskWatch(hq).machines().filter((x) => x.name !== 'local')) await m.clean([3]);
+  assert.match(cmds['ci-host2']!, / --volumes /);
+  assert.doesNotMatch(cmds.laptop!, /--volumes/);
+});
+
+test('80%: /tmp של משימה שנסגרה לפני יותר משעתיים נשלח לניקוי, שנסגרה עכשיו לא (#527)', async () => {
+  const { hq, clock } = await makeEnv({ org: ORG(true), noStart: false });
+  const add = (state: string, at: number) => Number(hq.store.db.prepare(`INSERT INTO tasks (title, state, created_at, updated_at) VALUES ('x', ?, 0, ?)`).run(state, at).lastInsertRowid);
+  const old = add('done', clock.t - 3 * 60 * MIN);
+  add('done', clock.t - 30 * MIN);
+  add('running', clock.t - 3 * 60 * MIN);
+  const log: string[] = [];
+  hq.diskWatch.machines = () => [fake('local', [88, 70], log)];
+  await hq.diskWatch.sweep();
+  assert.deepEqual(log, [`clean local closed=${old}`]);
+});
+
+test('סף אחד: hq מנקה מאותו אחוז שהסקריפט רואה בו לחץ, 80% כמו בדיקת הניטור (משימה 2741)', async () => {
+  const { CLEAN_AT } = await import('../src/disk-watch.ts');
+  const { PRESSED_AT } = await import('../../../scripts/disk-clean.mjs');
+  assert.equal(CLEAN_AT, PRESSED_AT);
+  assert.equal(CLEAN_AT, 80);
 });

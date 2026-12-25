@@ -10,6 +10,7 @@ import { ENV, shiftCompanyHome, shiftDir, statePaths } from '@company/shared';
 import { buildEnv, buildMcpConfig, buildSettings, installedBrowserMcp, ownerMcpServers, shiftSessionId, type ShiftSpec } from '@company/adapter';
 import { preToolUse } from '@company/hooks';
 import { ShiftHost } from './host.ts';
+import { taskTmpDir } from './tmp-dir.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '../../..');
@@ -127,12 +128,13 @@ if (v['oauth-token-file']) {
 }
 
 const companyHome = shiftCompanyHome(v['company-home'], process.env, stateRoot);
+const tmpDir = taskTmpDir(cwd);
 
 const spec: ShiftSpec = {
   identity, shift, sessionId, resume: v.resume === true, cwd, stateRoot,
   model: v.model, effort: v.effort,
   appendSystemPromptFile: v['append-system-prompt-file'],
-  mcpConfigFile, settingsFile, oauthToken, configDir: v['config-dir'],
+  mcpConfigFile, settingsFile, oauthToken, oauthTokenFile: v['oauth-token-file'] ? resolve(v['oauth-token-file']) : undefined, configDir: v['config-dir'],
   claudeBin: v['claude-bin'],
   provider: v.provider === 'codex' ? 'codex' : 'claude', codexBin: v['codex-bin'], codexModel: v['codex-model'],
   ...(v['codex-mode'] === 'task' ? { codexMode: 'task' as const } : {}), hookCommand: hookCmd, reviewModel: v['review-model'],
@@ -144,6 +146,7 @@ const spec: ShiftSpec = {
     ...(companyHome ? { COMPANY_HOME: companyHome } : {}),
     ...(chatOnly ? { [ENV.chatOnly]: '1' } : {}),
     COMPANY_MCP: companyInHost ? 'host' : 'stdio',   // verify-prod (company-home-check.mjs) finds the shift by it
+    ...(tmpDir ? { TMPDIR: tmpDir } : {}),
   },
 };
 

@@ -29,7 +29,7 @@ test('#128: queued tasks are on the board with their opener, place in line and w
     const get = async (path: string) => (await (await fetch(`http://127.0.0.1:${hq.port}${path}`, { headers: { authorization: `Bearer ${token}` } })).json()) as Record<string, any>;
 
     const a = hq.scheduler.addTask({ title: 'hq: שגיאת המפתח בקבלות (#81)', project: 'agent-company', priority: 0, labels: ['opened-by:yoav'] });
-    await until(() => hq.scheduler.task(a.id)!.state === 'running', 3000, 'a running');
+    await until(() => hq.scheduler.task(a.id)!.state === 'running', 'a running');
     env.clock.advance(1000);
     const b = hq.scheduler.addTask({ title: 'אפליקציה: דבר שני PR #12', project: 'agent-company', labels: ['opened-by:yoav'] });
     env.clock.advance(1000);
@@ -44,7 +44,7 @@ test('#128: queued tasks are on the board with their opener, place in line and w
     assert.deepEqual(open.map((t) => t.id), [a.id, b.id, c.id, d.id], 'running, the queue in its order, the blocked; done is gone');
     const [ra, rb, rc, rd] = open;
     assert.deepEqual({ ...ra, since: undefined }, { id: a.id, ref: null, project: 'agent-company', title: 'שגיאת המפתח בקבלות', opened_by: 'yoav',
-      worker: `agent-company-t${a.id}`, state: 'running', position: null, reason: null, since: undefined });
+      worker: `agent-company-t${a.id}`, state: 'running', position: null, reason: null, since: undefined, wake_at: null });
     assert.equal(ra.since, hq.scheduler.task(a.id)!.started_at);
     // Slots follow the free memory, so a full slot is a memory wait.
     assert.deepEqual([rb.state, rb.position, rb.reason, rb.worker, rb.title, rb.opened_by], ['queued', 1, 'מחכה לזיכרון', null, 'דבר שני', 'yoav']);
@@ -68,7 +68,7 @@ test('#128: a task handed to a busy standing worker waits for that worker, not f
     await hq.start({ listen: false, timers: false });
     hq.store.db.prepare(`UPDATE identities SET lifecycle = 'standing', active = 1 WHERE id = 'amit'`).run();
     const one = hq.scheduler.addTask({ title: 'ראשונה', identity: 'amit' });
-    await until(() => hq.scheduler.task(one.id)!.state === 'running', 3000, 'first running');
+    await until(() => hq.scheduler.task(one.id)!.state === 'running', 'first running');
     const two = hq.scheduler.addTask({ title: 'שנייה', identity: 'amit' });
     await hq.scheduler.fill();
     const t = hq.openTasks().find((x) => x.id === two.id)!;

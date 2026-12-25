@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeEnv, until } from './helpers.ts';
-import { BUSY_REASON } from '../src/scheduler.ts';
+import { BUSY_REASON, TURN_REASON } from '../src/scheduler.ts';
 import { openTasks } from '../src/open-tasks.ts';
 
 test('#224: over the load or short of memory here, nothing starts and the queue says why; it starts when that passes', async () => {
@@ -30,8 +30,118 @@ test('#224: over the load or short of memory here, nothing starts and the queue 
 
     hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 19_000 });
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 3000, 'running once it passed');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running once it passed');
     assert.equal(hq.scheduler.slots().pressure, null);
+  } finally { await env.cleanup(); }
+});
+
+const OVER = () => ({ load1: 30, cpus: 8 }); // 3.75 per CPU, over 1.5
+/** Its state, and why it waits. */
+const at = (hq: Awaited<ReturnType<typeof makeEnv>>['hq'], id: number) => {
+  const t = hq.scheduler.task(id)!;
+  return t.state === 'running' ? 'running' : hq.scheduler.waitReason(t, hq.scheduler.slots());
+};
+
+test('task 3602: over the load a p0 starts and a p1 waits', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    hq.scheduler.loadInfo = OVER;
+    const p1 = hq.scheduler.addTask({ title: 'p1', project: 'agent-company', priority: 1 });
+    const p0 = hq.scheduler.addTask({ title: 'p0', project: 'agent-company', priority: 0 });
+    await until(() => at(hq, p0.id) === 'running', 'the p0 runs');
+    env.clock.advance(5 * 60_000);
+    await hq.scheduler.fill();
+    assert.equal(at(hq, p1.id), BUSY_REASON);
+  } finally { await env.cleanup(); }
+});
+
+test('task 3602: over the load two p0s start one at a time, the second once the first is 2 minutes in', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, clock } = env;
+    hq.store.setToggle('scheduler', false);
+    const add = (title: string) => hq.scheduler.addTask({ title, project: 'agent-company', priority: 0 });
+    const [a, b] = [add('א'), add('ב')];
+    hq.scheduler.loadInfo = OVER;
+    hq.store.setToggle('scheduler', true);
+    await hq.scheduler.fill();
+    await until(() => at(hq, a.id) === 'running', 'the first runs');
+    assert.equal(at(hq, b.id), TURN_REASON);
+    clock.advance(60_000);
+    await hq.scheduler.fill();
+    assert.equal(at(hq, b.id), TURN_REASON);
+    clock.advance(61_000);
+    await hq.scheduler.fill();
+    await until(() => at(hq, b.id) === 'running', 'the second runs');
+  } finally { await env.cleanup(); }
+});
+
+test('task 3602: over the load p0s whose launch fails go one every 2 minutes too', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher, clock } = env;
+    launcher.fail = true;
+    hq.scheduler.loadInfo = OVER;
+    const ids = ['א', 'ב', 'ג'].map((title) => hq.scheduler.addTask({ title, project: 'agent-company', priority: 0 }).id);
+    const tries = () => launcher.launches.filter((l) => ids.some((id) => l.identity === `agent-company-t${id}`)).length;
+    await until(() => tries() === 1, 'the first try');
+    await hq.scheduler.fill();
+    await hq.scheduler.fill();
+    assert.equal(tries(), 1);
+    clock.advance(2 * 60_000 + 1000);
+    await hq.scheduler.fill();
+    await until(() => tries() === 2, 'the next one');
+    await hq.scheduler.fill();
+    assert.equal(tries(), 2);
+    // A failing one does not take every turn: the third, which never tried, is next, and it starts.
+    launcher.fail = false;
+    clock.advance(2 * 60_000 + 1000);
+    await hq.scheduler.fill();
+    await until(() => hq.scheduler.task(ids[2]!)!.state === 'running', 'the third runs');
+    assert.deepEqual(ids.map((id) => launcher.launches.filter((l) => l.identity === `agent-company-t${id}`).length), [1, 1, 1]);
+  } finally { await env.cleanup(); }
+});
+
+test('task 3602: a lone p0 whose start failed over the load does not say it waits for another p0', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher, clock } = env;
+    launcher.fail = true;
+    hq.scheduler.loadInfo = OVER;
+    const t = hq.scheduler.addTask({ title: 'לבד', project: 'agent-company', priority: 0 });
+    await until(() => hq.scheduler.inBackoff(t.id) && !hq.scheduler.isStarting(t.id), 'its start failed');
+    clock.advance(61_000);
+    assert.equal(hq.scheduler.inBackoff(t.id), false);
+    assert.equal(at(hq, t.id), 'ניסיון חוזר בעוד רגע');
+  } finally { await env.cleanup(); }
+});
+
+test('task 3602: over the load a p0 still waits for memory, a memory stall and maxSlots, and the reason is that one', async () => {
+  const env = await makeEnv({ cfg: { capacity: { maxSlots: 1 } as never } });
+  try {
+    const { hq } = env;
+    hq.scheduler.loadInfo = OVER;
+    hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 4096 + 1000 });
+    const t = hq.scheduler.addTask({ title: 'p0', project: 'agent-company', priority: 0 });
+    await hq.scheduler.fill();
+    assert.equal(at(hq, t.id), BUSY_REASON);
+    const why: string[] = [];
+    openTasks(hq.store, hq.scheduler, hq.board(), (w) => { why.push(w); return { reason: w, waiting_for: null, eta_min: null }; });
+    assert.deepEqual(why, ['memory'], 'not "waiting for the load to go down"');
+
+    hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 19_000, psiSome10: 31 });
+    await hq.scheduler.fill();
+    assert.equal(at(hq, t.id), BUSY_REASON);
+    assert.equal(hq.scheduler.heldFor(hq.scheduler.task(t.id)!, hq.scheduler.slots()), 'memory');
+
+    hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 19_000 });
+    await hq.scheduler.fill();
+    await until(() => at(hq, t.id) === 'running', 'running once memory is back, the load as high');
+    env.clock.advance(5 * 60_000);
+    const next = hq.scheduler.addTask({ title: 'p0 נוספת', project: 'agent-company', priority: 0 });
+    await hq.scheduler.fill();
+    assert.equal(at(hq, next.id), 'מחכה למשבצת', 'the one slot is taken');
   } finally { await env.cleanup(); }
 });
 
@@ -54,17 +164,17 @@ test('#224: a brief its worker never took (claude died): no delivery_failure for
     const t = hq.scheduler.addTask({ title: 'בריף שלא נלקח', project: 'agent-company' });
     const who = `agent-company-t${t.id}`;
     const crashRun = async (n: number) => {
-      await until(() => hq.scheduler.task(t.id)!.state === 'running', 3000, `running ${n}`);
+      await until(() => hq.scheduler.task(t.id)!.state === 'running', `running ${n}`);
       const sh = hq.shifts.current(who)!;
-      await until(() => hq.shifts.get(sh.id)?.state === 'live', 3000, `live ${n}`);
+      await until(() => hq.shifts.get(sh.id)?.state === 'live', `live ${n}`);
       const brief = `task-${t.id}-${sh.id}-${sh.started_at}`;
-      await until(() => hq.mailbox.get(brief)?.last_attempt_at != null, 3000, `brief ${n} sent`);
+      await until(() => hq.mailbox.get(brief)?.last_attempt_at != null, `brief ${n} sent`);
       // Like the real host when claude exits before accepting: the delivery fails, then the exit.
       const h = launcher.hosts.get(sh.id)!;
       const ts = new Date(clock.t).toISOString();
       h.push({ t: 'delivery', ts, msgId: brief, uuid: 'u', state: 'failed', error: 'claude exited before accepting' } as never);
       h.push({ t: 'lifecycle', ts, state: 'exited', exitCode: 1, error: 'crashed' } as never);
-      await until(() => hq.scheduler.task(t.id)!.state !== 'running', 3000, `ended ${n}`);
+      await until(() => hq.scheduler.task(t.id)!.state !== 'running', `ended ${n}`);
       assert.equal(hq.mailbox.get(brief)!.state, 'failed', 'the brief is dropped: the next start sends its own');
       return brief;
     };
@@ -97,12 +207,12 @@ test('#224: a brief its worker never took (claude died): no delivery_failure for
     launcher.mode = 'echo';
     clock.advance(5 * 60_000);
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 3000, 'running again');
-    await until(() => hq.mailbox.get('extra')!.state !== 'queued', 3000, 'the waiting mail is delivered by the start');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running again');
+    await until(() => hq.mailbox.get('extra')!.state !== 'queued', 'the waiting mail is delivered by the start');
     const sh = hq.shifts.current(who)!;
-    await until(() => hq.mailbox.get(`task-${t.id}-${sh.id}-${sh.started_at}`)!.state !== 'queued', 3000, 'taken');
+    await until(() => hq.mailbox.get(`task-${t.id}-${sh.id}-${sh.started_at}`)!.state !== 'queued', 'taken');
     await hq.shifts.stop(sh.id, 'stuck');
-    await until(() => hq.scheduler.task(t.id)!.state === 'queued', 3000, 'back in the queue');
+    await until(() => hq.scheduler.task(t.id)!.state === 'queued', 'back in the queue');
     clock.advance(61_000);
     assert.equal(hq.scheduler.inBackoff(t.id), false, 'back to the plain backoff');
   } finally { await env.cleanup(); }
@@ -115,13 +225,13 @@ test('#224: a shift that is up but never takes its brief: the sweep stops it and
     launcher.mode = 'mute';
     const t = hq.scheduler.addTask({ title: 'תקועה', project: 'agent-company' });
     const who = `agent-company-t${t.id}`;
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 3000, 'running');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running');
     const sh = hq.shifts.current(who)!;
     const brief = `task-${t.id}-${sh.id}-${sh.started_at}`;
-    await until(() => hq.mailbox.get(brief)?.last_attempt_at != null, 3000, 'sent');
+    await until(() => hq.mailbox.get(brief)?.last_attempt_at != null, 'sent');
     clock.advance(61_000);
     await hq.mailbox.sweep();
-    await until(() => hq.scheduler.task(t.id)!.state === 'queued', 3000, 'back in the queue');
+    await until(() => hq.scheduler.task(t.id)!.state === 'queued', 'back in the queue');
     assert.equal(hq.mailbox.get(brief)!.state, 'failed');
     assert.equal(hq.shifts.get(sh.id)!.end_reason, 'brief_failed');
     clock.advance(61_000);
@@ -139,19 +249,19 @@ test('#224: launches that fail three times in a row: the monitoring lead hears o
     const t = hq.scheduler.addTask({ title: 'לא עולה', project: 'agent-company' });
     // Its own launches (rotem's shift, woken by the note, fails to launch here too).
     const tries = () => launcher.launches.filter((l) => l.identity === `agent-company-t${t.id}`).length;
-    await until(() => tries() === 1, 3000, 'first try');
+    await until(() => tries() === 1, 'first try');
     for (const wait of [61_000, 121_000]) {
       clock.advance(wait);
       await hq.scheduler.fill();
     }
-    await until(() => tries() === 3, 3000, 'three tries');
+    await until(() => tries() === 3, 'three tries');
     const notes = hq.mailbox.list('rotem').filter((m) => m.to_identity === 'rotem' && m.from_identity === 'hq');
     assert.equal(notes.length, 1);
     assert.match(notes[0]!.body, new RegExp(`#${t.id}`));
     assert.ok(!hq.inbox.open().some((i) => i.kind === 'delivery_failure'));
     clock.advance(4 * 60_000 + 1000);
     await hq.scheduler.fill();
-    await until(() => tries() === 4, 3000, 'it goes on trying');
+    await until(() => tries() === 4, 'it goes on trying');
     assert.equal(hq.mailbox.list('rotem').filter((m) => m.to_identity === 'rotem' && m.from_identity === 'hq').length, 1, 'still one');
   } finally { await env.cleanup(); }
 });
@@ -163,16 +273,16 @@ test('#224: two briefs of one task waiting (an older run\'s too) are one failure
     launcher.mode = 'mute';
     const t = hq.scheduler.addTask({ title: 'שני בריפים', project: 'agent-company' });
     const who = `agent-company-t${t.id}`;
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 3000, 'running');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running');
     const sh = hq.shifts.current(who)!;
     const brief = `task-${t.id}-${sh.id}-${sh.started_at}`;
-    await until(() => hq.mailbox.get(brief)?.last_attempt_at != null, 3000, 'sent');
+    await until(() => hq.mailbox.get(brief)?.last_attempt_at != null, 'sent');
     // An older run's brief still waiting, as after a resurrection.
     hq.mailbox.tell({ msg_id: `task-${t.id}-${sh.id}-1`, from: 'hq', to: who, body: 'בריף ישן' });
-    await until(() => hq.mailbox.get(`task-${t.id}-${sh.id}-1`)?.last_attempt_at != null, 3000, 'old sent');
+    await until(() => hq.mailbox.get(`task-${t.id}-${sh.id}-1`)?.last_attempt_at != null, 'old sent');
     clock.advance(61_000);
     await hq.mailbox.sweep();
-    await until(() => hq.scheduler.task(t.id)!.state === 'queued', 3000, 'back in the queue');
+    await until(() => hq.scheduler.task(t.id)!.state === 'queued', 'back in the queue');
     const n = hq.store.eventsAfter(0, 5000).filter((e) => e.type === 'task.start_not_taken');
     assert.equal(n.length, 1, 'one failure');
     for (const id of [brief, `task-${t.id}-${sh.id}-1`]) assert.equal(hq.mailbox.get(id)!.state, 'failed', id);

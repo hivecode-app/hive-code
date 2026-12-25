@@ -2,13 +2,14 @@ import { applyWorkSettings, setupCommand, type SetupCommand } from './onboarding
 // `company hq` composition root: one process (B.1) wiring store, mailboxes, inbox, scheduler,
 // watchdog, probe-runner, push, backups and the API. Timers are plain intervals; every loop is
 // independently guarded so one failing loop never stops the others.
-import { g, loadNames, OWNER, pre } from '@company/shared';
+import { g, loadNames, OWNER, pastText, pre, readServersData } from '@company/shared';
 import { createServer, type Server } from 'node:http';
 import { join } from 'node:path';
-import type { HqConfig } from './config.ts';
+import { followOrg, orgDefaults, type HqConfig, type OrgDefaults } from './config.ts';
 import { Store } from './store.ts';
 import { readCharter, repoOfWorktree } from './workspace.ts';
-import { syncOrg, getIdentity, listIdentities, listProjects, listTones, projectLead, renameTaskWorkers } from './org.ts';
+import { onSpawnerDown } from './spawner.ts';
+import { syncOrg, getIdentity, listIdentities, listProjects, listTones, projectLead, renameTaskWorkers, type IdentityRow } from './org.ts';
 import { Inbox } from './inbox.ts';
 import { Artifacts } from './artifacts.ts';
 import { ownerCompletions } from './owner-completions.ts';
@@ -17,36 +18,46 @@ import { AwaitingBoard, DEPLOY_STUCK_MS } from './awaiting.ts';
 import { LIVE_EVERY_MS, LiveWatch, type LiveGit, type LiveRun } from './live.ts';
 import { recordedTaskPrs } from './task-prs.ts';
 import { Estimates } from './estimates.ts';
+import { Wakes } from './wakes.ts';
+import { QuotaStops } from './quota-stops.ts';
+import { OwnerWhenFullWatch } from './owner-when-full.ts';
 import { Access, type JobRunner } from './access.ts';
 import { Leases } from './leases.ts';
 import { ShiftManager, TemplateLauncher, type Launcher, type ConnectionFactory } from './shifts.ts';
 import { Mailbox, noForeignInjector, type ForeignInjector } from './mailbox.ts';
 import { Uploads } from './uploads.ts';
+import { RemoteFiles } from './remote-files.ts';
 import { AppReleases } from './app-release.ts';
 import { Scheduler } from './scheduler.ts';
 import { Night, type IssueSource } from './night.ts';
 import { Watchdog } from './watchdog.ts';
 import { Rotator } from './rotation.ts';
-import { ProbeRunner } from './probes.ts';
+import { ProbeRunner, registerProbeKinds } from './probes.ts';
 import { loadProbeKinds } from './probe-kit.ts';
+import { backupKind } from './backup-probe.ts';
+import { tlsExpiryKind } from './tls-expiry.ts';
 import { Pusher, loadOrCreateVapid, telegramVia, type TelegramSend, type WebPushSend } from './push.ts';
 import { fcmFromFile, type FcmSend } from './fcm.ts';
 import { backupOnce } from './backup.ts';
 import { board } from './board.ts';
 import { openedBy, openTasks } from './open-tasks.ts';
 import { Home } from './home.ts';
+import { probeKindsDir } from './company-installed.ts';
 import { MemoryFiles, type Run } from './memory-files.ts';
 import { CompanySync, EVERY_MS as COMPANY_SYNC_EVERY_MS, type ContractCheck } from './company-sync.ts';
 import { PressureWatch } from './pressure-watch.ts';
 import { MemoryLimit, SWEEP_MS as MEMORY_LIMIT_EVERY_MS } from './memory-limit.ts';
 import { UnidentifiedWatch } from './unidentified-watch.ts';
+import { UnreservedWatch } from './unreserved-watch.ts';
 import { CodemagicWatch } from './codemagic-watch.ts';
 import { DiskWatch } from './disk-watch.ts';
 import { LeftoversGc } from './leftovers-gc.ts';
 import { Resources, SAMPLE_EVERY_MS } from './resources.ts';
 import { StallWatch, type OpenFilesReader } from './stall-watch.ts';
 import { ErrorWatch } from './error-watch.ts';
-import { startApi, loadOrCreateToken, health, type ApiServer } from './api.ts';
+import { ModelSwitch } from './model-switch.ts';
+import { FreshConversation } from './fresh-conversation.ts';
+import { startApi, loadOrCreateToken, health, ACCOUNTS_KEY_FILE, type ApiServer } from './api.ts';
 import { Auth } from './auth.ts';
 import { Ingest, startIngestSocket, type Ticketer } from './ingest.ts';
 import { AccountManager, type AccountDeps } from './accounts.ts';
@@ -54,13 +65,17 @@ import { TabHandoffs } from './tab/handoffs.ts';
 import { CdpTabBrowser, type TabBrowser } from './tab/browser.ts';
 import { startTabServer, type TabServer } from './tab/server.ts';
 import { PasskeyVault } from './tab/passkeys.ts';
+import { BrowserTabs, AUTOMATION as BROWSER_TABS, type TabsCdp } from './tab/tabs.ts';
+import { BrowserSessions, AUTOMATION as BROWSER_SESSIONS, type SessionsCdp } from './tab/sessions.ts';
+import { Cdp } from './tab/cdp.ts';
 import { clockOf, hhmm, readTimeZone } from './timezone.ts';
 import { LoopWatch } from './loop-watch.ts';
 import { UsageFeed } from './usage.ts';
+import { Checkpointer } from './checkpoint.ts';
 import { AUTOMATION as FREEZE_AUTOMATION, FREEZE_COUNT, FREEZE_REF, FreezeWatch, freezeItem } from './freeze-watch.ts';
 import { markStuck, workerTask } from './permission-mode.ts';
 import { CodexQuota, type CodexLimitsReader } from './codex-quota.ts';
-import { LOCAL, Nodes, RoutingLauncher, nodeToggle, type RemoteNode, type SshRun } from './nodes.ts';
+import { LOCAL, NODE_AWAY_MS, Nodes, RoutingLauncher, nodeToggle, type RemoteNode, type SshRun } from './nodes.ts';
 
 /** A broken key file turns FCM off (the old socket and Telegram still work) rather than keeping hq down. */
 function fcmOrOff(file: string): FcmSend | null {
@@ -81,6 +96,9 @@ export interface HqDeps {
   issues?: IssueSource;
   accounts?: AccountDeps;
   tabBrowser?: TabBrowser;
+  /** The connection the tab keeper watches Chrome on (tab/tabs.ts); tests inject a fake. */
+  tabsCdp?: TabsCdp;
+  sessionsCdp?: SessionsCdp;
   /** git/gh runner for the rolling memory PR (memory-files.ts). */
   memoryRun?: Run;
   /** The contract check after the company's checkout moved (company-sync.ts); tests inject one. */
@@ -89,6 +107,8 @@ export interface HqDeps {
   openFiles?: OpenFilesReader;
   /** ssh for the nodes (nodes.ts). */
   ssh?: SshRun;
+  /** The Claude Code a shift that starts now gets (model-switch.ts); default: not known, and no shift counts as old. */
+  claudeVersion?: () => string | null;
   /** Starts the jobs of request_access (access.ts). */
   accessRunner?: JobRunner;
   /** Reads Codex's rate limits (codex-quota.ts; default: a short-lived `codex app-server`). */
@@ -125,12 +145,17 @@ export class Hq {
   readonly awaiting: AwaitingBoard;
   readonly live: LiveWatch;
   readonly estimates: Estimates;
+  readonly wakes: Wakes;
+  readonly quotaStops: QuotaStops;
+  readonly ownerWhenFull: OwnerWhenFullWatch;
   readonly access: Access;
   readonly leases: Leases;
   readonly shifts: ShiftManager;
   readonly mailbox: Mailbox;
   readonly artifacts: Artifacts;
   readonly uploads: Uploads;
+  /** What a worker on a node attaches is pulled from there (tell files, show). */
+  readonly remoteFiles: RemoteFiles;
   readonly appReleases: AppReleases;
   readonly scheduler: Scheduler;
   readonly night: Night;
@@ -143,25 +168,34 @@ export class Hq {
   /** Codex's weekly quota, for task workers on Codex (codex-quota.ts). */
   readonly codexQuota: CodexQuota;
   readonly tab: TabHandoffs;
+  /** Who owns each tab of the shared Chrome, and closing what nobody needs (task 2223). */
+  readonly browserTabs: BrowserTabs;
+  readonly browserSessions: BrowserSessions;
   passkeys?: PasskeyVault;
   readonly home: Home;
   /** The usage card's events, kept in memory (usage.ts, task 1505): GET /api/home never reads the log. */
   readonly usageFeed: UsageFeed;
+  /** The WAL's checkpoints, off this event loop (checkpoint.ts). */
+  readonly checkpointer: Checkpointer;
   readonly memoryFiles: MemoryFiles;
   /** The company's checkout follows its origin/main (company-sync.ts). */
   readonly companySync: CompanySync;
   readonly stallWatch: StallWatch;
   readonly errorWatch: ErrorWatch;
+  readonly modelSwitch: ModelSwitch;
+  readonly freshConversation: FreshConversation;
   readonly pressureWatch: PressureWatch;
   readonly memoryLimit: MemoryLimit;
   readonly unidentifiedWatch: UnidentifiedWatch;
+  readonly unreservedWatch: UnreservedWatch;
   readonly codemagicWatch: CodemagicWatch;
   readonly diskWatch: DiskWatch;
   readonly leftovers: LeftoversGc;
   readonly resources: Resources;
   readonly nodes: Nodes;
-  /** hq's own event loop, frozen (loop-watch.ts): `hq.event_loop_stall`. */
-  readonly loopWatch = new LoopWatch((r) => this.store.emit('hq.event_loop_stall', null, r), { onBegin: (w) => this.freezeWatch.mark(w) });
+  /** hq's own event loop, frozen (loop-watch.ts): `hq.event_loop_stall`, and every 10 minutes `hq.event_loop`. */
+  readonly loopWatch = new LoopWatch((r) => this.store.emit('hq.event_loop_stall', null, r), { onBegin: (w) => this.freezeWatch.mark(w),
+    summary: (s) => this.store.emit('hq.event_loop', null, s) });
   /** hq frozen for 45 seconds: a worker thread kills it for systemd to restart, and the next one tells him (freeze-watch.ts). */
   readonly freezeWatch: FreezeWatch;
   private tabServer: TabServer | null = null;
@@ -170,10 +204,26 @@ export class Hq {
   private api: ApiServer | null = null;
   private healthServer: Server | null = null;
 
+  /**
+   * «מה קרה כאן בעבר» for an approval request that names a server, component and action of the company's fault list
+   *, or null. Information on the card and to the worker who asks: whatever goes wrong here, the request goes on.
+   */
+  past(texts: string[], identity: string, ref: string): string | null {
+    try {
+      const r = pastText(texts.join('\n'), readServersData(this.cfg.companyHome));
+      if (r) this.store.emit('go.past', identity, { ref, faults: r.faults });
+      return r?.text ?? null;
+    } catch (e) {
+      try { this.store.emit('go.past_failed', identity, { ref, error: (e as Error).message }); } catch { /* the request goes on */ }
+      return null;
+    }
+  }
+
   readonly cfg: HqConfig;
   constructor(cfg: HqConfig, deps: HqDeps = {}) {
     this.setupCommand = deps.setupCommand ?? setupCommand;
     this.cfg = cfg;
+    this.orgWas = orgDefaults(cfg.companyDir);
     this.store = new Store(cfg.dbPath, { now: deps.now, managerName: loadNames(cfg.companyDir, cfg.managerId).manager.name });
     this.store.ensureToggle('codex/lean', cfg.codexLean ?? false, 'Codex זמני: רק פניות שלך, עובד פעיל אחד בכל רגע');
     cfg.codexLean = this.store.toggle('codex/lean');
@@ -182,15 +232,18 @@ export class Hq {
     this.nodes = new Nodes(cfg.nodes, cfg.stateDir, deps.ssh);
     // A node's switch, on by default: off, nothing new starts there (what runs there finishes there).
     for (const n of cfg.nodes) this.store.ensureToggle(nodeToggle(n.name), true, `משימות רצות גם על ${n.name}`);
-    // A launcher given by the caller (tests) launches on every machine itself.
-    const launcher = deps.launcher ?? (cfg.nodes.length ? new RoutingLauncher(lazyTemplateLauncher(cfg), this.nodes, cfg.stateDir) : lazyTemplateLauncher(cfg));
+    // A launcher given by the caller (tests) launches on every machine itself. Routed with no nodes too: a run on a node
+    // since removed (the last one included) is NodeGone, never stopped here as if it were local (#562).
+    const launcher = deps.launcher ?? new RoutingLauncher(lazyTemplateLauncher(cfg), this.nodes, cfg.stateDir);
     this.shifts = new ShiftManager(this.store, cfg, launcher, deps.connect);
     this.shifts.nodes = this.nodes;
     this.uploads = new Uploads(this.store, cfg.stateDir, cfg.dictate);
+    this.remoteFiles = new RemoteFiles(this.store, cfg.stateDir, this.nodes);
     this.appReleases = new AppReleases(cfg.appReleaseDir);
     this.mailbox = new Mailbox(this.store, cfg, this.shifts, this.inbox, deps.foreign ?? noForeignInjector, this.uploads);
     this.artifacts = new Artifacts(this.store, cfg.stateDir, this.mailbox, cfg.auth.appUrl, cfg.artifactOrigin);
     this.scheduler = new Scheduler(this.store, cfg, this.shifts, this.mailbox);
+    this.shifts.worktreeOk = (id, opts) => this.scheduler.worktreeForSpawn(id, opts);
     this.scheduler.nodes = this.nodes;
     this.mailbox.chatBusy = () => this.scheduler.slots().pressure != null;
     this.shifts.worktreeClosing = (task) => this.scheduler.closing.get(task ?? -1);
@@ -203,18 +256,50 @@ export class Hq {
     this.watchdog = new Watchdog(this.store, cfg, this.shifts, this.mailbox, this.inbox);
     this.rotator = new Rotator(this.store, cfg, this.shifts, this.mailbox);
     this.watchdog.rotator = this.rotator;
+    this.watchdog.nodeStatus = async (machine) => {
+      const n = this.nodes.get(machine);
+      if (!n) return null;
+      await this.pollNode(n);
+      return n.status;
+    };
     this.probes = new ProbeRunner(this.store, cfg, this.mailbox, this.inbox);
     this.pusher = new Pusher(this.store, this.inbox, this.auth, cfg, loadOrCreateVapid(cfg.stateDir, cfg.pushContact),
       deps.telegram ?? telegramVia(cfg.telegramCmd, cfg.telegramChat), deps.webPush,
       deps.fcm !== undefined ? deps.fcm : fcmOrOff(join(cfg.stateDir, 'fcm-service-account.json')));
     this.store.onEvent((e) => this.pusher.onEvent(e.type));
+    // Commands back on hq's own forks (spawner.ts): the stalls return, so it is said, not quiet.
+    onSpawnerDown((why) => this.store.emit('hq.spawner_down', null, { why }));
     // A revoked device's phone stops getting pushes at once, as its socket closes (api.ts).
     this.auth.onRevoke((ids) => { for (const id of ids) this.pusher.unregisterFcm(id); });
     // The CDP connection is opened on first use, so an hq with no handoff never touches Chrome.
     this.tab = new TabHandoffs(this.store, this.inbox, this.mailbox, cfg.tab, deps.tabBrowser ?? new CdpTabBrowser(cfg.tab.cdpUrl, tabLog));
+    // Its own connection, like the passkeys': it listens to every target Chrome creates, from the first sweep on.
+    this.browserTabs = new BrowserTabs({
+      store: this.store,
+      cdp: deps.tabsCdp ?? new Cdp(cfg.tab.cdpUrl),
+      enabled: () => this.automationOn(BROWSER_TABS),
+      shiftLive: (id) => { const r = this.store.db.prepare('SELECT state FROM shifts WHERE id = ?').get(id) as { state: string } | undefined; return !r || r.state === 'starting' || r.state === 'live'; },
+      held: () => new Set((this.store.db.prepare(`SELECT target_id FROM tab_handoffs WHERE state = 'live'`).all() as { target_id: string }[]).map((r) => r.target_id)),
+      log: tabLog,
+    });
+    // task 3533: signed-in sites renewed once a day, a lost one told to the automation's owner. Its own connection, opened on the first pass.
+    this.browserSessions = new BrowserSessions({
+      store: this.store,
+      cdp: deps.sessionsCdp ?? new Cdp(cfg.tab.cdpUrl),
+      enabled: () => this.automationOn(BROWSER_SESSIONS),
+      sites: cfg.browserSessions?.sites ?? [],
+      tell: (body, id) => {
+        const r = this.store.db.prepare(`SELECT key FROM toggles WHERE key LIKE ? ORDER BY key LIMIT 1`).get(`%/${BROWSER_SESSIONS}`) as { key: string } | undefined;
+        if (r) this.mailbox.tell({ msg_id: id, from: 'hq', to: r.key.slice(0, -(BROWSER_SESSIONS.length + 1)), priority: 'next', body });
+      },
+      log: tabLog,
+    });
     this.ingest = new Ingest(this, deps.ticketer);
     this.usageFeed = new UsageFeed(this.store);
+    this.checkpointer = new Checkpointer(this.store);
     this.freezeWatch = new FreezeWatch(join(cfg.stateDir, 'freeze.json'));
+    // After freezeWatch: loopWatch's onBegin marks it.
+    this.store.onBg = (what) => this.loopWatch.begin(`bg ${what}`);
     this.home = new Home(this);
     this.memoryFiles = new MemoryFiles(this, deps.memoryRun);
     this.companySync = new CompanySync(this, deps.contractCheck);
@@ -222,9 +307,13 @@ export class Hq {
     this.store.onEvent((e) => { if (e.type === 'pr.merged') this.store.bg(this.companySync.sync(), 'company-sync'); });
     this.stallWatch = new StallWatch(this, deps.openFiles);
     this.errorWatch = new ErrorWatch(this);
+    this.modelSwitch = new ModelSwitch(this, deps.claudeVersion);
+    this.watchdog.modelSwitch = this.modelSwitch;
+    this.freshConversation = new FreshConversation(this);
     this.pressureWatch = new PressureWatch(this);
     this.memoryLimit = new MemoryLimit(this);
     this.unidentifiedWatch = new UnidentifiedWatch(this);
+    this.unreservedWatch = new UnreservedWatch(this);
     this.codemagicWatch = new CodemagicWatch(this);
     this.diskWatch = new DiskWatch(this);
     this.leftovers = new LeftoversGc(this);
@@ -280,22 +369,41 @@ export class Hq {
     this.awaiting.onStuck = (t, to) => {
       this.mailbox.tell({ msg_id: `task-${t.id}-deploy-stuck-${t.awaiting_at}`, from: 'hq', to, kind: 'system', ref: `task-${t.id}`, priority: 'next',
         body: `משימה ${t.id} (${t.title}${t.pr ? `, PR #${t.pr}` : ''}) מוזגה ומחכה לפריסה כבר ${Math.round(DEPLOY_STUCK_MS / 3600_000)} שעות, בלי בקשת GO. `
-          + `מאחדים את כל מה שמחכה לפריסה בפרויקט לבקשת GO אחת (request_go). אם היא כבר נפרסה ו-hq לא ראה: חסר באמנה חלק ב-\`live:\` שמראה מה רץ בפרודקשן (למה היא נשארת: GET /api/deploys/live). עד שיתוקן: status עם awaiting: "none" על המשימה.` });
+          + `מאחדים את כל מה שמחכה לפריסה בפרויקט לבקשת GO אחת (request_go). בבקשת GO שמאגדת כמה משימות, ציינו אותן ב-tasks. אם היא כבר נפרסה ו-hq לא ראה: חסר באמנה חלק ב-\`live:\` שמראה מה רץ בפרודקשן, ולקבצים ששום דבר לא פורס (כלים, docs) חלק עם \`sha: none\` (למה היא נשארת: GET /api/deploys/live). עד שיתוקן: \`close_team\` עם \`team: "t${t.id}"\` ו-\`awaiting: "none"\` (ה-\`status\` לא מגיע למשימה סגורה).` });
     };
     this.estimates = new Estimates(this.store);
     this.access = new Access(this, deps.accessRunner);
     this.leases = new Leases(this);
     this.scheduler.heldMb = () => this.leases.heldMb(LOCAL) + this.leases.waitingMb(LOCAL);
     this.shifts.on('ended', (row) => this.leases.releaseShift(row.id));
+    // A shift that ended (and a closed task's, whose shift ends with it) leaves no tab behind: its tabs close now, not in a minute.
+    this.shifts.on('ended', () => { if (this.browserTabs.watching) this.store.bg(this.browserTabs.sweep(), 'browser-tabs'); });
     this.night.estimates = this.estimates;
     this.scheduler.onTaskDone = (id) => { this.estimates.cancelForTask(id); this.awaiting.followUpDone(id); this.store.db.prepare('UPDATE tasks SET owner_done_at = COALESCE(owner_done_at, ?) WHERE id = ? AND for_owner = 1').run(this.store.now(), id); };
     this.scheduler.onTaskFrozen = (id, by) => this.estimates.freezeForTask(id, by);
+    this.wakes = new Wakes({ store: this.store, mailbox: this.mailbox, tz: () => this.timeZone(), restWakeMs: this.cfg.timers.restWakeMs,
+      get managerId() { return cfg.managerId; }, estimateReminder: (id) => this.estimates.reminder(id, this.timeZone(), this.mailbox.names.owner.name) });
+    this.scheduler.onTaskRested = (id) => { this.wakes.onRest(id); };
+    // A CronCreate or ScheduleWakeup the worker called, turned by the hook into a wake here (packages/hooks/src/wake.ts).
+    this.shifts.on('wakeHook', (row, payload) => { this.wakes.fromHook(row.identity, payload); });
+    // First in every sweep, apart from the rest of it: a step that throws there does not hold back a worker's wake.
+    // A worker's wake is its commitment, not an automation of hq's: it is sent with the scheduler off too, and at night.
+    // A shift Claude refused for quota mid-work (task 3396): who depends on it hears, its wakes go again, and it goes on
+    // once an account is open. Before the wakes: what it did not handle reaches it in the same minute as a wake that goes again.
+    this.quotaStops = new QuotaStops({ store: this.store, accounts: this.accounts, shifts: this.shifts, mailbox: this.mailbox, wakes: this.wakes,
+      get managerId() { return cfg.managerId; }, tz: () => this.timeZone() });
+    this.ownerWhenFull = new OwnerWhenFullWatch({ store: this.store, cfg, accounts: this.accounts, mailbox: this.mailbox, inbox: this.inbox,
+      probes: this.probes, tz: () => this.timeZone() });
+    this.scheduler.onWakes = () => {
+      try { this.quotaStops.sweep(); } catch (e) { this.store.emit('quota.sweep_failed', null, { error: (e as Error).message }); }
+      this.wakes.sweep({ hq: this.store.toggle('scheduler') });
+    };
     this.scheduler.onSweep = () => {
       if (!this.store.toggle('scheduler')) return;
-      this.estimates.remind((to, msg_id, body) => { this.mailbox.tell({ msg_id, from: 'hq', to, kind: 'system', priority: 'next', body }); }, this.etaTimeZone(),
+      this.estimates.remind((to, msg_id, body) => { this.mailbox.tell({ msg_id, from: 'hq', to, kind: 'system', priority: 'next', body }); }, this.timeZone(),
         (id) => { const m = getIdentity(this.store, id)?.reports_to ?? this.cfg.managerId; return m === 'owner' || m === id ? null : m; }, this.mailbox.names.owner.name);
     };
-    this.conversations = new Conversations(this.store, (id) => this.conversationTitle(id));
+    this.conversations = new Conversations(this.store, (id, row) => this.conversationTitle(id, row));
     this.conversations.setAlert((m) => this.store.bg(this.pusher.notifyMessage(m), 'push.message'));
     this.pusher.titleOf = (id) => this.conversationTitle(id);
     this.shifts.on('delta', (row, ev) => this.store.publish('engine.delta', row.identity, { shift: row.id, ...ev }));
@@ -338,21 +446,37 @@ export class Hq {
     });
   }
 
-  /** The company's time zone, org.yaml `timezone` (#121). Everything that knows what hour it is for him reads this. */
+  /** The company's time zone, org.yaml `timezone` (#121). Everything that knows what hour it is for him reads this,
+   *  and a worker's `eta_at` and `wake_at` without a zone are read in it too (#301): the workers write on his clock. */
   timeZone(): string { return readTimeZone(this.cfg.companyDir); }
 
-  /** #301: the zone a worker's `eta_at` without a zone is read in (hq.config.json `etaTimeZone`). Workers think in Israel time,
-   *  wherever he is: org.yaml's `timezone` follows him, this does not. */
-  etaTimeZone(): string { return this.cfg.etaTimeZone; }
-
-  /** For the app: the zone and its offset now. */
+  /** For the app: the zone, its offset now and its offsets around now. */
   clock() { return clockOf(this.timeZone(), this.store.now()); }
 
   board() {
-    let loaded: boolean | undefined; // one reading for all of them
-    const busy = () => (loaded ??= this.mailbox.chatBusy!());
-    return board(this.store, this.cfg.timers.livenessMs * 3, this.timeZone(), this.tones())
-      .map((b) => ({ ...b, finished: b.status === 'done' ? this.mailbox.finished(b.id, busy) : null }));
+    return this.memo('board', () => {
+      let loaded: boolean | undefined; // one reading for all of them
+      const busy = () => (loaded ??= this.mailbox.chatBusy!());
+      return board(this.store, this.cfg.timers.livenessMs * 3, this.timeZone(), this.tones())
+        .map((b) => ({ ...b, finished: b.status === 'done' ? this.mailbox.finished(b.id, busy) : null }));
+    });
+  }
+
+  /**
+   * Task 2287: one /api/home asked for the board three times over (its refs, the default recipe, the facts), and each
+   * board reads every worker. Inside `oneRead`, the board and the open tasks are built once and shared; outside it
+   * every call reads fresh, as code that writes and then reads the board expects.
+   */
+  private memos: Map<string, unknown> | null = null;
+  oneRead<T>(fn: () => T): T {
+    if (this.memos) return fn();
+    this.memos = new Map();
+    try { return fn(); } finally { this.memos = null; }
+  }
+  private memo<T>(key: string, make: () => T): T {
+    if (!this.memos) return make();
+    if (!this.memos.has(key)) this.memos.set(key, make());
+    return this.memos.get(key) as T;
   }
 
   /** org.yaml's tones, read at most once a minute: the board is asked for on every refresh. */
@@ -364,7 +488,10 @@ export class Hq {
   }
 
   /** "בעבודה ובתור" (#128): every task not done, with who opened it, who is on it and why it waits. */
-  openTasks(b = this.board()) { return openTasks(this.store, this.scheduler, b, () => this.resources.busy()); }
+  openTasks(b?: ReturnType<Hq['board']>) {
+    const make = () => openTasks(this.store, this.scheduler, b ?? this.board(), (why) => this.resources.busy(undefined, why), this.timeZone());
+    return b ? make() : this.memo('openTasks', make);
+  }
 
   teams() {
     // A project's team shows the owner's name for the project (org.yaml `projects[].name`), or null.
@@ -380,8 +507,8 @@ export class Hq {
   }
 
   /** "קרן · מפתחת · voice-bot": the worker, its title, and the project its team works on when the title doesn't say it. */
-  conversationTitle(id: string): string {
-    const i = getIdentity(this.store, id);
+  conversationTitle(id: string, row?: IdentityRow | null): string {
+    const i = row === undefined ? getIdentity(this.store, id) : row;
     if (!i) return id;
     const project = i.team_kind === 'project' && i.project ? this.projectName(i.project) : null;
     const title = i.title && project && !i.title.includes(project) ? `${i.title} · ${project}` : i.title || project || '';
@@ -403,11 +530,16 @@ export class Hq {
 
   identityExists(id: string): boolean { return !!getIdentity(this.store, id); }
 
-  reloadContract(): void {
+  private orgWas: OrgDefaults;
+  /** org.yaml and the charters' probes as they are on the disk now. `live`: hq is running (company-sync.ts), not starting. */
+  reloadContract(opts: { live?: boolean } = {}): void {
+    this.orgWas = followOrg(this.cfg, this.orgWas);
     syncOrg(this.store, this.cfg.companyDir, this.cfg.capacity.residents, this.cfg.managerId);
     this.toneCache = null;
+    this.projectNames = null;
     renameTaskWorkers(this.store);
-    this.probes.reload();
+    this.probes.reload(opts);
+    if (opts.live && !this.cfg.codexLean) this.scheduler.wakeNewLeads();
   }
 
   private every(ms: number, name: string, fn: () => unknown): void {
@@ -427,10 +559,13 @@ export class Hq {
     if (this.cfg.codexLean && this.store.getMeta('codex.lean_active') !== '1') this.store.setMeta('codex.lean_since', String(this.store.now()));
     this.store.setMeta('codex.lean_active', this.cfg.codexLean ? '1' : '0');
     // The company's own probe kinds (probe-kit.ts), before the charters are read: a probe of a kind not loaded is unsupported, and told.
-    const pk = await loadProbeKinds(this.cfg.probeKindsDir ?? join(this.cfg.companyDir, 'local', 'hq-probes'));
-    if (pk.kinds.length || pk.errors.length) this.store.emit('probes.kinds', this.cfg.monitoringLeadId, pk);
+    registerProbeKinds([backupKind, tlsExpiryKind]);  // the engine's own kinds on the same hooks (backup-probe.ts, tls-expiry.ts)
+    const pk = await loadProbeKinds(this.cfg.probeKindsDir ?? probeKindsDir(this.cfg.stateDir, this.cfg.companyDir));
+    if (pk.kinds.length || pk.ownerWhenFull.length || pk.errors.length) this.store.emit('probes.kinds', this.cfg.monitoringLeadId, { ...pk, ownerWhenFull: pk.ownerWhenFull.map((r) => r.probe) });
+    this.ownerWhenFull.rules = pk.ownerWhenFull;
     for (const e of pk.errors) console.warn(`[hq] probe kinds: ${e.file}: ${e.error}`);
     this.reloadContract();
+    for (const e of pk.errors) this.ownerWhenFull.broken(`load-${e.file}`, `${e.file} בתיקיית הבדיקות של החברה לא נטען: ${e.error}. בדיקות או כללים שמוגדרים בו לא פועלים עד שיתוקן וייפרס${pk.ownerWhenFull.length ? '' : `, ותקלות לא יגיעו ${pre('ל', this.mailbox.label('owner'))} כשהמכסה נגמרת`}.`);
     applyWorkSettings(this.store, this.cfg);
     this.accounts.sync();
     // The identity check runs once at start for every account (no inference; profile + cached oauthAccount).
@@ -451,6 +586,9 @@ export class Hq {
     if (opts.timers !== false) {
       const T = this.cfg.timers;
       this.loopWatch.start();
+      // The usage card's first read of the log, on its own thread: ready before the app that reconnects asks for it.
+      void this.usageFeed.warm();
+      this.checkpointer.start();
       // Armed only from here: the start above (migrations, reattaching shifts) may be long, and it is not a freeze.
       this.freezeWatch.start(() => this.freezeArmed());
       this.every(1_000, 'conversation-alerts', () => this.conversations.flush());
@@ -460,7 +598,7 @@ export class Hq {
       this.every(5_000, 'mailbox', () => this.mailbox.sweep());
       if (this.nodes.list.length) this.every(30_000, 'nodes', () => this.pollNodes());
       this.every(5_000, 'spool', () => this.shifts.collectSpools());
-      this.every(T.watchdogMs, 'watchdog', async () => { await this.watchdog.sweep(); await this.shifts.releaseEnded(); });
+      this.every(T.watchdogMs, 'watchdog', async () => { await this.watchdog.sweep(); await this.shifts.releaseEnded(); this.modelSwitch.written(); await this.freshConversation.sweep(); });
       this.every(T.livenessMs, 'liveness', () => this.shifts.pingAll());
       this.every(T.schedulerMs, 'scheduler', async () => {
         await this.scheduler.sweep();
@@ -469,6 +607,8 @@ export class Hq {
         this.inbox.returnStale((i) => this.mailbox.returnToManager(i));
       });
       this.every(5_000, 'probes', () => this.probes.tick());
+      // On its own timer: a probe's round that hangs doesn't hold it back.
+      this.every(15_000, 'owner-when-full', () => this.ownerWhenFull.sweep());
       // task 1476: "מחכה לפריסה" clears by what production runs (the charters' `live:`), now and every 30 minutes.
       this.store.bg(this.live.tick(), 'live.tick');
       this.every(LIVE_EVERY_MS, 'live', () => this.live.tick());
@@ -478,6 +618,15 @@ export class Hq {
       // A handoff link never outlives its 10 minutes, and never leaves a phone viewport on a tab.
       this.every(15_000, 'tab', () => this.tab.sweep());
       this.store.bg(this.tab.clearStale(), 'tab.clearStale');
+      // task 2223: the shared Chrome's tabs, by owner. Off (org.yaml) = recorded, nothing closed.
+      if (this.cfg.tab.cdpUrl) this.every(60_000, 'browser-tabs', () => this.browserTabs.sweep());
+      if (this.cfg.tab.cdpUrl) {
+        this.every(3600_000, 'browser-sessions', () => this.browserSessions.tick());
+        // The first pass soon after a start, not an hour later: an hq restarted more often than hourly would never refresh.
+        const first = setTimeout(() => void this.browserSessions.tick(), 120_000);
+        first.unref();
+        this.timers.push(first);
+      }
       // Passkeys the server answers itself (tab/passkeys.ts). The timer also covers a Chrome that was down at start.
       if (this.cfg.tab.passkeys) {
         this.passkeys = new PasskeyVault(join(this.cfg.stateDir, 'passkeys.json'), this.cfg.tab.cdpUrl, tabLog);
@@ -511,19 +660,26 @@ export class Hq {
       this.every(60_000, 'unidentified-watch', () => this.unidentifiedWatch.sweep());
       // task-1192: Codemagic's macOS minutes this month, once a day; past 400, 800 and 1,500 → one message to him.
       this.every(10 * 60_000, 'codemagic-minutes', () => this.codemagicWatch.sweep());
-      // task-382: the disk at 85% → scripts/disk-clean.mjs now; at 92% after it → one urgent item with the biggest consumers.
+      // task-382: the disk at 80% → scripts/disk-clean.mjs now; at 92% after it → one urgent item with the biggest consumers.
       this.every(5 * 60_000, 'disk-watch', () => this.diskWatch.sweep());
       // task-1531: worktrees no task holds (workers open their own), a task's close that keeps failing, copies of hq.db.
       this.every(60 * 60_000, 'leftovers-gc', () => this.leftovers.sweep());
       // resources stage 1: disk, memory, cgroups and docker of each machine, by project (reads a node only while its poll says it is up).
       this.every(SAMPLE_EVERY_MS, 'resources', () => this.resources.sample());
+      // task-2479: a shift or a scope with no lease over 3 cores (1.5 on a machine over its maxLoad), 16 running threads or 4GB for a minute → it hears; 2 minutes
+      // more on CPU → its CPU weight goes down; 5 calm minutes → back. Twice a reading, so none is missed (unreserved-watch.ts).
+      this.every(SAMPLE_EVERY_MS / 2, 'unreserved-watch', () => this.unreservedWatch.sweep());
       this.every(T.backupMs, 'backup', async () => {
         // Task 1547: the probe results leave the log whatever the backup does (off, or failing): they are what grew hq.db.
+        // Task 2287: so do the tools' hooks and everything past the month, which waited on a backup that succeeded.
         await this.store.pruneProbeEvents();
+        await this.store.pruneHookEvents();
+        // Task 2361: a worker's turns after a week.
+        await this.store.pruneEngineEvents();
+        await this.store.pruneEvents();
+        await this.probes.prune();
         if (!this.store.toggle('backup')) return;
         await backupOnce(this.store, join(this.cfg.stateDir, 'backups'), this.cfg.backups, { isolate: true });
-        this.probes.prune();
-        this.store.pruneEvents();
       });
       // First quota read right away, so placement doesn't wait 10 minutes for numbers.
       if (this.store.automationOn('accounts')) this.store.bg(this.accounts.refresh(), 'accounts.refresh');
@@ -532,7 +688,8 @@ export class Hq {
       await this.scheduler.sweep();
     }
     if (opts.listen !== false) {
-      this.api = await startApi(this, loadOrCreateToken(this.cfg.stateDir), this.cfg.host, this.cfg.port);
+      this.api = await startApi(this, loadOrCreateToken(this.cfg.stateDir), this.cfg.host, this.cfg.port,
+        loadOrCreateToken(this.cfg.stateDir, ACCOUNTS_KEY_FILE));
       if (this.cfg.healthListen) this.healthServer = await this.startHealthListener(this.cfg.healthListen);
       if (this.cfg.tab.listen) {
         const i = this.cfg.tab.listen.lastIndexOf(':');
@@ -540,7 +697,7 @@ export class Hq {
           tabLog);
       }
       // mcp-company and hooks write here (company-api.ts); 0600 socket, no token.
-      this.ingestServer = await startIngestSocket(this.ingest, join(this.cfg.stateDir, 'hq.sock'));
+      this.ingestServer = await startIngestSocket(this.ingest, join(this.cfg.stateDir, 'hq.sock'), (w) => this.loopWatch.begin(w));
     }
   }
 
@@ -578,7 +735,7 @@ export class Hq {
     // A laptop that sleeps with nothing of ours running is its everyday, not news.
     if (!st.up && (running || !n.def.portable)) {
       this.mailbox.tell({ msg_id: `node-down-${name}-${this.store.now()}`, from: 'hq', to: this.cfg.managerId, priority: 'next',
-        body: `השרת ${name} לא עונה (${st.error ?? 'בלי פרטים'}). ${running ? `${running} משמרות רצות שם, וה-watchdog יסמן אותן כמתות. ` : ''}משימות חדשות לא יוצאות אליו עד שיחזור. כיבוי: המתג \`${nodeToggle(name)}\` באוטומציות.` });
+        body: `אין חיבור מכאן לשרת ${name} (${st.error ?? 'בלי פרטים'}). ייתכן שנפלה הרשת של hq עצמו. ${running ? `${running} משמרות רשומות שם. ה-watchdog לא יסמן אותן כמתות לפני ${NODE_AWAY_MS / 60_000} דקות בלי חיבור. ` : ''}משימות חדשות לא יוצאות אליו עד שיחזור. כיבוי: המתג \`${nodeToggle(name)}\` באוטומציות.` });
     }
   }
 
@@ -622,6 +779,12 @@ export class Hq {
     }
   }
 
+  /** An automation of org.yaml, by its id under whichever identity holds it: on only when it is written there and switched on. */
+  automationOn(id: string): boolean {
+    const r = this.store.db.prepare(`SELECT key FROM toggles WHERE key LIKE ? ORDER BY key LIMIT 1`).get(`%/${id}`) as { key: string } | undefined;
+    return !!r && this.store.toggle(r.key);
+  }
+
   /** The identity whose org.yaml automations hold `freeze-watch`; null = no such automation. */
   private freezeOwner(): string | null {
     const r = this.store.db.prepare(`SELECT key FROM toggles WHERE key LIKE ? ORDER BY key LIMIT 1`).get(`%/${FREEZE_AUTOMATION}`) as { key: string } | undefined;
@@ -629,8 +792,7 @@ export class Hq {
   }
 
   private freezeArmed(): boolean {
-    const o = this.freezeOwner();
-    return !!o && this.store.toggle(`${o}/${FREEZE_AUTOMATION}`);
+    return this.automationOn(FREEZE_AUTOMATION);
   }
 
   /** The last hq froze and was killed (freeze-watch.ts): one urgent item for him, from the automation's owner. Freezing again
@@ -657,6 +819,8 @@ export class Hq {
 
   async stop(): Promise<void> {
     await this.freezeWatch.stop();
+    await this.usageFeed.stop();
+    await this.ingest.recaller.stop();
     this.loopWatch.stop();
     this.pusher.stop();
     for (const t of this.timers) clearInterval(t);
@@ -666,15 +830,20 @@ export class Hq {
     await this.tabServer?.close();
     this.tab.browser.close?.();
     this.passkeys?.close();
+    this.browserTabs.close();
+    this.browserSessions.close();
     await new Promise<void>((r) => (this.healthServer ? this.healthServer.close(() => r()) : r()));
     if (this.ingestServer) { this.ingestServer.closeAllConnections(); await new Promise<void>((r) => this.ingestServer!.close(() => r())); }
     // Shift-hosts are separate units and keep running across hq restarts (B.5): only drop our sockets.
     await this.ingest.drain();
     await this.shifts.drain();
     this.shifts.closeAll();
+    // After closeAll: until then a frame of an error result can still hold a new one during the waits above.
+    this.mailbox.stop();
     this.nodes.close();
     await this.uploads.drain();
     await this.artifacts.drain();
+    await this.checkpointer.stop();
     this.store.close();
   }
 }

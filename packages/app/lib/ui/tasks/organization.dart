@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../../data/foreground.dart';
 import '../../data/store.dart';
 import '../../l10n/app_localizations.dart';
 import '../../model/task_progress.dart';
@@ -24,28 +25,21 @@ class ConversationHierarchy extends StatefulWidget {
   State<ConversationHierarchy> createState() => _ConversationHierarchyState();
 }
 
-class _ConversationHierarchyState extends State<ConversationHierarchy>
-    with WidgetsBindingObserver {
+class _ConversationHierarchyState extends State<ConversationHierarchy> {
   List<OrgPerson>? people;
   bool pending = false, failed = false, initialized = false;
-  Timer? timer;
+  /// Every 30 s while the app is in front, and once on coming back.
+  ForegroundTimer? timer;
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
-    timer = Timer.periodic(const Duration(seconds: 30), (_) => refresh());
+    timer = ForegroundTimer(const Duration(seconds: 30), refresh);
   }
 
   @override
   void dispose() {
     timer?.cancel();
-    WidgetsBinding.instance.removeObserver(this);
     super.dispose();
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState s) {
-    if (s == AppLifecycleState.resumed) refresh();
   }
 
   Future<void> refresh() async {

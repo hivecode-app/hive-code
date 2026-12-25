@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { loadConfig } from './config.ts';
 import { Hq, loadForeignInjector } from './hq.ts';
 import { backupOnce, pruneBackups, restoreBackup } from './backup.ts';
-import { loadOrCreateToken } from './api.ts';
+import { loadOrCreateToken, ACCOUNTS_KEY_FILE } from './api.ts';
 import { Store } from './store.ts';
 import { Auth } from './auth.ts';
 import { hhmm, readTimeZone } from './timezone.ts';
@@ -36,6 +36,12 @@ if (values.host) cfg.host = values.host;
 
 if (args[0] === 'token') {
   console.log(loadOrCreateToken(cfg.stateDir));
+  process.exit(0);
+}
+
+// The key for a run outside a shift (a service): choose and refused only (api.ts ACCOUNTS_KEY_ROUTES).
+if (args[0] === 'accounts-key') {
+  console.log(loadOrCreateToken(cfg.stateDir, ACCOUNTS_KEY_FILE));
   process.exit(0);
 }
 
@@ -66,7 +72,8 @@ if (args[0] === 'restore') {
   process.exit(0);
 }
 
-const hq = new Hq(cfg, { foreign: await loadForeignInjector() });
+const { currentPinned } = (await import('@company/adapter' as string)) as { currentPinned: () => string | null };
+const hq = new Hq(cfg, { foreign: await loadForeignInjector(), claudeVersion: () => (process.env.COMPANY_CLAUDE_BIN ? null : currentPinned()) });
 
 if (args[0] === 'backup') {
   console.log(await backupOnce(hq.store, join(cfg.stateDir, 'backups'), cfg.backups));

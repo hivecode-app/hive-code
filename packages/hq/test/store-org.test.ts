@@ -19,11 +19,11 @@ test('store: WAL, migrations idempotent across reopen, toggles seeded once', () 
     const path = join(dir, 'hq.db');
     const s1 = new Store(path);
     assert.equal(s1.db.pragma('journal_mode', { simple: true }), 'wal');
-    assert.equal(s1.schemaVersion, 51);
+    assert.equal(s1.schemaVersion, 69);
     s1.setToggle('probes', false);
     s1.close();
     const s2 = new Store(path);
-    assert.equal(s2.schemaVersion, 51);
+    assert.equal(s2.schemaVersion, 69);
 
     assert.equal(s2.toggle('probes'), false, 'manual off survives restart');
     assert.equal(s2.toggle('scheduler'), true);
@@ -328,15 +328,21 @@ test('v24: an inbox with rows from before `links` upgrades, and they have none',
     s.db.exec('ALTER TABLE inbox DROP COLUMN links');
     s.db.exec('ALTER TABLE asks DROP COLUMN manager_note');
     for (const c of ['context_tokens', 'rest_handoff_at']) s.db.exec(`ALTER TABLE shifts DROP COLUMN ${c}`); // v30
+    s.db.exec('DROP INDEX probe_results_jitter; DROP INDEX tasks_owner_done'); // v69
     for (const c of ['jitter', 'loss_percent', 'avg_ms', 'mdev_ms']) s.db.exec(`ALTER TABLE probe_results DROP COLUMN ${c}`); // v32
     s.db.exec('ALTER TABLE messages DROP COLUMN fyi'); // v34
     s.db.exec('ALTER TABLE messages DROP COLUMN first_word_at'); // v35
     s.db.exec('ALTER TABLE inbox DROP COLUMN returned_at'); // v36
     dropProductSchema(s);
+    s.db.exec('ALTER TABLE probe_results DROP COLUMN dns_ms'); // v63
+    s.db.exec('DROP TABLE quota_stops; ALTER TABLE wakes DROP COLUMN tries'); // v64
+    s.db.exec('ALTER TABLE shifts DROP COLUMN lower_model'); // v65
+    s.db.exec('ALTER TABLE shifts DROP COLUMN cli_version'); // v67
+    s.db.exec('DROP TABLE answered_by_message'); // v68
     s.db.pragma('user_version = 23');
     s.db.prepare(`INSERT INTO inbox (kind, title, body, urgency, blocking, created_at) VALUES ('go', 'GO: ישן', '', 'normal', 1, 100)`).run();
     (s as unknown as { migrate(): void }).migrate();
-    assert.equal(s.schemaVersion, 51);
+    assert.equal(s.schemaVersion, 69);
 
     const row = s.db.prepare('SELECT title, links FROM inbox').get() as { title: string; links: string | null };
     assert.deepEqual(row, { title: 'GO: ישן', links: null });
@@ -348,11 +354,17 @@ test('v25 (#331): an ask the manager "answered" with a plain tell goes back to i
   try {
     s.db.exec('ALTER TABLE asks DROP COLUMN manager_note');
     for (const c of ['context_tokens', 'rest_handoff_at']) s.db.exec(`ALTER TABLE shifts DROP COLUMN ${c}`); // v30
+    s.db.exec('DROP INDEX probe_results_jitter; DROP INDEX tasks_owner_done'); // v69
     for (const c of ['jitter', 'loss_percent', 'avg_ms', 'mdev_ms']) s.db.exec(`ALTER TABLE probe_results DROP COLUMN ${c}`); // v32
     s.db.exec('ALTER TABLE messages DROP COLUMN fyi'); // v34
     s.db.exec('ALTER TABLE messages DROP COLUMN first_word_at'); // v35
     s.db.exec('ALTER TABLE inbox DROP COLUMN returned_at'); // v36
     dropProductSchema(s);
+    s.db.exec('ALTER TABLE probe_results DROP COLUMN dns_ms'); // v63
+    s.db.exec('DROP TABLE quota_stops; ALTER TABLE wakes DROP COLUMN tries'); // v64
+    s.db.exec('ALTER TABLE shifts DROP COLUMN lower_model'); // v65
+    s.db.exec('ALTER TABLE shifts DROP COLUMN cli_version'); // v67
+    s.db.exec('DROP TABLE answered_by_message'); // v68
     s.db.pragma('user_version = 24');
     const ask = s.db.prepare(`INSERT INTO asks (id, from_identity, question, options, blocking, state, answer, answered_by, created_at, escalated_at, answered_at) VALUES (?, 'dana', 'איזה?', '["א","ב","ג"]', 1, 'answered', ?, 'manager', 1, 2, 3)`);
     const item = s.db.prepare(`INSERT INTO inbox (kind, title, body, from_identity, urgency, blocking, ref, state, resolved_at, created_at) VALUES (?, 't', '', ?, 'low', 0, ?, ?, ?, 1)`);
@@ -363,7 +375,7 @@ test('v25 (#331): an ask the manager "answered" with a plain tell goes back to i
     item.run('ask', 'dana', 'ask-explicit', 'resolved', 3);
     item.run('escalation_note', 'yoav', 'ask-explicit', 'open', null);
     (s as unknown as { migrate(): void }).migrate();
-    assert.equal(s.schemaVersion, 51);
+    assert.equal(s.schemaVersion, 69);
 
     const open = s.db.prepare(`SELECT kind, from_identity, ref FROM inbox WHERE state = 'open' ORDER BY ref, kind`).all();
     assert.deepEqual(open, [{ kind: 'escalation_note', from_identity: 'yoav', ref: 'ask-explicit' }, { kind: 'ask', from_identity: 'dana', ref: 'ask-plain' }]);
@@ -378,13 +390,22 @@ test('v48: his old message to a finished worker names the copy that was passed o
   try {
     s.db.exec('DROP INDEX messages_forwarded');
     s.db.exec('ALTER TABLE messages DROP COLUMN forwarded_id; ALTER TABLE messages DROP COLUMN cache_miss; ALTER TABLE messages DROP COLUMN dictated; ALTER TABLE turn_cache DROP COLUMN ttl_ms');
+    for (const c of ['area', 'identities', 'rounds', 'history', 'muted_at', 'muted_by', 'muted_count', 'from_owner', 'heard']) s.db.exec(`ALTER TABLE error_signatures DROP COLUMN ${c}`); // v52, v53
+    for (const c of ['token_sha', 'expires_estimated', 'expiry_told_at']) s.db.exec(`ALTER TABLE accounts DROP COLUMN ${c}`); // v54
+    s.db.exec('ALTER TABLE inbox DROP COLUMN tasks'); // v57
+    for (const c of ['asked_ms', 'max_ms', 'renewed_at']) s.db.exec(`ALTER TABLE leases DROP COLUMN ${c}`); // v61
+    s.db.exec('ALTER TABLE probe_results DROP COLUMN dns_ms'); // v63
+    s.db.exec('DROP TABLE quota_stops; ALTER TABLE wakes DROP COLUMN tries'); // v64
+    s.db.exec('ALTER TABLE shifts DROP COLUMN lower_model'); // v65
+    s.db.exec('ALTER TABLE shifts DROP COLUMN cli_version'); // v67
+    s.db.exec('DROP TABLE answered_by_message'); // v68
     s.db.pragma('user_version = 47');
     const put = s.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, created_at) VALUES (?, ?, ?, 'x', ?, 1)`);
     put.run('passed', 'owner', 'w', 'failed');
     put.run('passed-fwd', 'owner', 'eli', 'handled');
     put.run('lost', 'owner', 'w', 'failed');
     (s as unknown as { migrate(): void }).migrate();
-    assert.equal(s.schemaVersion, 51);
+    assert.equal(s.schemaVersion, 69);
     assert.deepEqual(s.db.prepare('SELECT id, forwarded_id FROM messages ORDER BY id').all(), [
       { id: 'lost', forwarded_id: null }, { id: 'passed', forwarded_id: 'passed-fwd' }, { id: 'passed-fwd', forwarded_id: null }]);
   } finally { s.close(); }
@@ -398,8 +419,20 @@ test('27/10 eli: every Claude shift starts with --model (a resume never keeps a 
     const { hq, launcher, cfg } = env;
     assert.deepEqual(hq.shifts.engineFor('eli'), { model: 'claude-opus-5-5', effort: 'medium' }, 'personal team');
     assert.deepEqual(hq.shifts.engineFor('yoav'), { model: 'claude-opus-5-5' }, 'no effort: the CLI default');
+    // A task worker's `team` is its own id: it takes its project's team, an errand its opener's (my-company#490).
+    const { ensureRuntimeIdentity } = await import('../src/org.ts');
+    (cfg.engine.effortByTeam as Record<string, string>)['agent-company'] = 'high';
+    ensureRuntimeIdentity(hq.store, { id: 'agent-company-t9', name: 'w', title: 'מפתח', project: 'agent-company', reports_to: 'ac-ceo' });
+    ensureRuntimeIdentity(hq.store, { id: 'personal-t10', name: 'e', title: 'עוזר', project: null, reports_to: 'eli' });
+    ensureRuntimeIdentity(hq.store, { id: 'personal-t11', name: 'h', title: 'עוזר', project: null, reports_to: 'agent-company-t9' });
+    ensureRuntimeIdentity(hq.store, { id: 'mgmt-t12', name: 'm', title: 'עוזר', project: null, reports_to: 'yoav' });
+    assert.deepEqual(hq.shifts.engineFor('agent-company-t9'), { model: 'claude-opus-5-5', effort: 'high' }, 'its project\'s team');
+    assert.deepEqual(hq.shifts.engineFor('personal-t10'), { model: 'claude-opus-5-5', effort: 'medium' }, 'an errand: its opener\'s team');
+    assert.deepEqual(hq.shifts.engineFor('personal-t11'), { model: 'claude-opus-5-5', effort: 'high' }, 'a helper of a task worker');
+    assert.deepEqual(hq.shifts.engineFor('mgmt-t12'), { model: 'claude-opus-5-5' }, 'a team without one: the default');
+    assert.deepEqual(hq.shifts.engineFor('eli'), { model: 'claude-opus-5-5', effort: 'medium' }, 'the lead is unchanged');
     await hq.shifts.request('eli', { reason: 'message' });
-    await until(() => launcher.launches.length === 1, 3000, 'launched');
+    await until(() => launcher.launches.length === 1, 'launched');
     const args = hostArgs(launcher.launches[0]!, cfg.stateDir);
     assert.equal(args.model, 'claude-opus-5-5');
     assert.equal(args.effort, 'medium');
@@ -422,4 +455,119 @@ test('27/10 eli: every Claude shift starts with --model (a resume never keeps a 
     assert.deepEqual(hq.shifts.engineFor('yoav'), { effort: 'high' });
     assert.equal(hostArgs({ ...launcher.launches[0]!, provider: 'codex' }, cfg.stateDir).model, undefined, 'codex has its own model');
   } finally { await env.cleanup(); }
+});
+
+test('a worker with a model of its own starts on it, new and on resume; its task workers and everyone else on the general one (task 3804)', async () => {
+  const { makeEnv, until } = await import('./helpers.ts');
+  const { hostArgs } = await import('../src/shifts.ts');
+  const { ensureRuntimeIdentity } = await import('../src/org.ts');
+  const env = await makeEnv();
+  try {
+    const { hq, launcher, cfg } = env;
+    assert.deepEqual(cfg.engine.modelByIdentity, {}, 'a config without the field: nobody has one');
+    cfg.engine.model = 'claude-new-1[1m]';
+    cfg.engine.modelByIdentity = { eli: 'claude-own-1' };
+    ensureRuntimeIdentity(hq.store, { id: 'personal-t10', name: 'e', title: 'עוזר', project: null, reports_to: 'eli' });
+    assert.deepEqual(hq.shifts.engineFor('eli'), { model: 'claude-own-1', effort: 'medium' }, 'the effort is still its team\'s');
+    assert.deepEqual(hq.shifts.engineFor('personal-t10'), { model: 'claude-new-1[1m]', effort: 'medium' }, 'the worker alone');
+    const start = async (who: string) => {
+      const n = launcher.launches.length;
+      await hq.shifts.request(who, { reason: 'message' });
+      await until(() => launcher.launches.length === n + 1 && hq.shifts.current(who)?.state === 'live', `${who} is up`);
+      const l = launcher.launches.at(-1)!;
+      return [l.resume, hostArgs(l, cfg.stateDir).model];
+    };
+    assert.deepEqual(await start('eli'), [false, 'claude-own-1']);
+    await hq.shifts.stop('eli-1', 'rest');
+    await until(() => hq.shifts.get('eli-1')!.state === 'ended', 'ended');
+    assert.deepEqual(await start('eli'), [true, 'claude-own-1']);
+    assert.deepEqual(await start('amit'), [false, 'claude-new-1[1m]']);
+  } finally { await env.cleanup(); }
+});
+
+test('v55 (#261): a message left delivered by a shift no longer up is read, closed with its task or its age, or waits again', () => {
+  const s = new Store(':memory:');
+  try {
+    s.db.exec('ALTER TABLE inbox DROP COLUMN tasks'); // v57
+    for (const c of ['asked_ms', 'max_ms', 'renewed_at']) s.db.exec(`ALTER TABLE leases DROP COLUMN ${c}`); // v61
+    s.db.exec('ALTER TABLE probe_results DROP COLUMN dns_ms'); // v63
+    s.db.exec('DROP TABLE quota_stops; ALTER TABLE wakes DROP COLUMN tries'); // v64
+    s.db.exec('ALTER TABLE shifts DROP COLUMN lower_model'); // v65
+    s.db.exec('ALTER TABLE shifts DROP COLUMN cli_version'); // v67
+    s.db.exec('DROP TABLE answered_by_message'); // v68
+    s.db.pragma('user_version = 54');
+    const now = Date.now();
+    const ident = s.db.prepare(`INSERT INTO identities (id, name, team_kind, lifecycle, source, updated_at) VALUES (?, ?, ?, ?, 'runtime', 0)`);
+    for (const [id, kind, life] of [['eli', 'project', 'standing'], ['yoav', 'company', 'resident'], ['w', 'task', 'ephemeral']]) ident.run(id, id, kind, life);
+    const shift = s.db.prepare(`INSERT INTO shifts (id, identity, shift_no, state, kind, started_at, last_event_at) VALUES (?, ?, ?, ?, 'work', ?, ?)`);
+    shift.run('eli-1', 'eli', 1, 'ended', now - 9000, now - 1000); // its exit moved last_event_at past every delivery
+    shift.run('eli-2', 'eli', 2, 'live', now - 900, now - 100);
+    shift.run('w-1', 'w', 1, 'ended', now - 9000, now - 1000);
+    s.db.prepare(`INSERT INTO tasks (title, state, identity, created_at, updated_at) VALUES ('נסגרה', 'done', 'w', 0, 0)`).run();
+    const ev = s.db.prepare(`INSERT INTO events (ts, type, identity, data) VALUES (?, ?, ?, ?)`);
+    ev.run(now - 9000, 'shift.state', 'eli', JSON.stringify({ shift: 'eli-1', state: 'starting' }));
+    ev.run(now - 5000, 'engine.text', 'eli', JSON.stringify({ shift: 'eli-1' })); // it worked after 'went-on' only
+    ev.run(now - 5000, 'engine.text', 'yoav', JSON.stringify({ shift: 'yoav-1' }));
+    const msg = s.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, shift_id, delivered_at, held_by_cli, created_at)
+      VALUES (?, 'yoav', ?, 'x', 'delivered', ?, ?, ?, ?)`);
+    const day = 86_400_000;
+    msg.run('went-on', 'eli', 'eli-1', now - 6000, 0, now - 2 * day); // read, however old
+    msg.run('answered', 'eli', 'eli-1', now - 4000, 0, now - 4000);
+    s.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, ref, created_at) VALUES ('ans', 'eli', 'yoav', 'y', 'handled', 'answered', ?)`).run(now - 3000);
+    msg.run('unread', 'eli', 'eli-1', now - 4000, 0, now - 4000);
+    msg.run('unread-old', 'eli', 'eli-1', now - 4000, 0, now - 2 * day); // a GO a week late is acted on late
+    msg.run('held', 'eli', 'eli-1', now - 4000, 1, now - 4000);
+    msg.run('live', 'eli', 'eli-2', now - 500, 0, now - 500);
+    msg.run('closed', 'w', 'w-1', now - 4000, 0, now - 4000);
+    s.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, delivered_at, created_at) VALUES ('his', 'eli', 'owner', 'z', 'delivered', 1, 0)`).run();
+    (s as unknown as { migrate(): void }).migrate();
+    assert.equal(s.schemaVersion, 69);
+    const rows = Object.fromEntries((s.db.prepare(`SELECT id, state, shift_id, error FROM messages`).all() as { id: string; state: string; shift_id: string | null; error: string | null }[])
+      .map((r) => [r.id, `${r.state}${r.shift_id ? `@${r.shift_id}` : ''}${r.error ? `: ${r.error}` : ''}`]));
+    assert.deepEqual(rows, {
+      'went-on': 'seen@eli-1', answered: 'seen@eli-1', ans: 'handled', unread: 'queued',
+      'unread-old': 'failed@eli-1: נמסרה למשמרת שנגמרה בלי שנקראה, וישנה מכדי לשלוח אותה עכשיו',
+      held: 'queued', /* v66 */ live: 'delivered@eli-2', closed: 'failed@w-1: המשימה כבר נסגרה', his: 'delivered',
+    });
+  } finally { s.close(); }
+});
+
+test('v66: what waited for a resume that never delivers it is read, closed quietly, or waits again; his is never closed', () => {
+  const s = new Store(':memory:');
+  try {
+    s.db.exec('ALTER TABLE shifts DROP COLUMN cli_version'); // v67
+    s.db.exec('DROP TABLE answered_by_message'); // v68
+    s.db.pragma('user_version = 65');
+    const now = Date.now(), day = 86_400_000;
+    const ident = s.db.prepare(`INSERT INTO identities (id, name, team_kind, lifecycle, source, updated_at) VALUES (?, ?, ?, 'standing', 'runtime', 0)`);
+    for (const [id, kind] of [['eli', 'project'], ['w', 'task'], ['r', 'task']]) ident.run(id, id, kind);
+    const shift = s.db.prepare(`INSERT INTO shifts (id, identity, shift_no, state, kind, started_at, last_event_at) VALUES (?, ?, ?, ?, 'work', ?, ?)`);
+    for (const [id, who, state] of [['eli-1', 'eli', 'ended'], ['eli-2', 'eli', 'live'], ['w-1', 'w', 'ended'], ['r-1', 'r', 'ended']]) shift.run(id, who, Number(id.at(-1)), state, now - 9000, now - 1000);
+    const task = s.db.prepare(`INSERT INTO tasks (title, state, identity, created_at, updated_at) VALUES ('משימה', ?, ?, 0, 0)`);
+    task.run('done', 'w'); task.run('resting', 'r');
+    s.db.prepare(`INSERT INTO events (ts, type, identity, data) VALUES (?, 'engine.text', 'eli', ?)`).run(now - 5000, JSON.stringify({ shift: 'eli-1' }));
+    const msg = s.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, shift_id, delivered_at, held_by_cli, created_at)
+      VALUES (?, ?, ?, 'x', ?, ?, ?, ?, ?)`);
+    msg.run('reported', 'yoav', 'eli', 'delivered', 'eli-1', now - 6000, 1, now - 6000); // its exit said it was not read, whatever was worked on after it
+    msg.run('assumed-read', 'yoav', 'eli', 'delivered', 'eli-1', now - 6000, 2, now - 6000);
+    msg.run('assumed', 'yoav', 'eli', 'delivered', 'eli-1', now - 4000, 2, now - 4000);
+    msg.run('answered', 'yoav', 'eli', 'delivered', 'eli-1', now - 6000, 1, now - 6000);
+    s.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, ref, created_at) VALUES ('ans', 'eli', 'yoav', 'y', 'handled', 'answered', ?)`).run(now - 3000);
+    msg.run('old', 'yoav', 'eli', 'delivered', 'eli-1', now - 4000, 1, now - 2 * day);
+    msg.run('his-old', 'owner', 'eli', 'delivered', 'eli-1', now - 4000, 1, now - 2 * day);
+    msg.run('close', 'hq', 'w', 'delivered', 'w-1', now - 4000, 1, now - 4000);
+    msg.run('his-closed', 'owner', 'w', 'delivered', 'w-1', now - 4000, 1, now - 4000);
+    msg.run('resting', 'yoav', 'r', 'delivered', 'r-1', now - 4000, 1, now - 4000);
+    msg.run('up', 'yoav', 'eli', 'delivered', 'eli-2', now - 500, 1, now - 500); // that shift's end sorts it
+    msg.run('seen-flagged', 'yoav', 'eli', 'seen', 'eli-1', now - 4000, 1, now - 4000);
+    (s as unknown as { migrate(): void }).migrate();
+    const rows = Object.fromEntries((s.db.prepare(`SELECT id, state, error FROM messages`).all() as { id: string; state: string; error: string | null }[])
+      .map((r) => [r.id, `${r.state}${r.error ? `: ${r.error}` : ''}`]));
+    assert.deepEqual(rows, {
+      reported: 'queued', 'assumed-read': 'seen', assumed: 'queued', answered: 'seen', ans: 'handled',
+      old: 'failed: נמסרה למשמרת שנגמרה בלי שנקראה, וישנה מכדי לשלוח אותה עכשיו', 'his-old': 'queued',
+      close: 'failed: המשימה כבר נסגרה', 'his-closed': 'queued', resting: 'queued', up: 'delivered', 'seen-flagged': 'seen',
+    });
+    assert.equal(s.db.prepare(`SELECT COUNT(*) FROM messages WHERE held_by_cli != 0 OR (state = 'queued' AND (shift_id IS NOT NULL OR delivered_at IS NOT NULL))`).pluck().get(), 0);
+  } finally { s.close(); }
 });

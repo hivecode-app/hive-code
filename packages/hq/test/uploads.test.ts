@@ -65,7 +65,7 @@ test('an attached image: uploaded, stored owner-only, sent as a path the worker 
     assert.equal(t.status, 200);
     assert.equal(t.json.message.attachments[0].id, a.id);
     assert.equal(t.json.message.attachments[0].name, 'צילום מסך.png');
-    await until(() => env.hq.mailbox.get('img-1')!.state === 'delivered', 3000, 'delivered');
+    await until(() => env.hq.mailbox.get('img-1')!.state === 'delivered', 'delivered');
     const sent = env.launcher.hosts.get('eli-1')!.sent.find((s) => s.msgId === 'img-1')!;
     assert.match(sent.text, /קובץ מצורף: צילום מסך.png.*image\/png/);
     assert.ok(sent.text.includes(path));
@@ -73,7 +73,7 @@ test('an attached image: uploaded, stored owner-only, sent as a path the worker 
     const only = await env.tell({ msg_id: 'img-2', to: 'eli', attachments: [a.id] });
     assert.equal(only.status, 200);
     assert.equal(only.json.message.body, '');
-    await until(() => env.launcher.hosts.get('eli-1')!.sent.some((s) => s.msgId === 'img-2'), 3000, 'img-2 sent');
+    await until(() => env.launcher.hosts.get('eli-1')!.sent.some((s) => s.msgId === 'img-2'), 'img-2 sent');
     assert.match(env.launcher.hosts.get('eli-1')!.sent.find((s) => s.msgId === 'img-2')!.text, /· img-2\]\n\[קובץ מצורף: /);
 
     // History carries them too, so the app can draw the bubble after a reload.

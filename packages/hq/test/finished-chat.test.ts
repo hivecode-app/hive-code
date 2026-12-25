@@ -31,9 +31,9 @@ async function finishedWorker(opts: { transcript?: string | false; ops?: [string
   const cwd = join(env.dir, 'worktrees', 'company-t1');
   mkdirSync(cwd, { recursive: true });
   const s = await hq.shifts.request('w1', { reason: 'task', taskId: task.id, cwd });
-  await until(() => hq.shifts.get('w1-1')!.state === 'live', 3000, 'live');
+  await until(() => hq.shifts.get('w1-1')!.state === 'live', 'live');
   launcher.hosts.get('w1-1')!.event(result(10_000, 70_000, 80_000));
-  await until(() => hq.shifts.get('w1-1')!.context_tokens === 80_000, 3000, 'turn recorded');
+  await until(() => hq.shifts.get('w1-1')!.context_tokens === 80_000, 'turn recorded');
   const dir = shiftDir(statePaths('', cfg.stateDir), 'w1-1');
   writeFileSync(join(dir, 'host-args.json'), JSON.stringify({ model: 'the-model-it-ran-on', effort: 'high', 'company-mcp': 'host' }));
   writeFileSync(join(dir, 'system.md'), 'the prompt it started with');
@@ -49,14 +49,14 @@ async function finishedWorker(opts: { transcript?: string | false; ops?: [string
 const write = (env: TestEnv, id: string, body = 'למה בחרת בזה?') => env.hq.mailbox.tell({ msg_id: id, from: 'owner', to: 'w1', body, chat: true });
 const finished = (env: TestEnv) => env.hq.board().find((b) => b.id === 'w1')!.finished!;
 async function read(env: TestEnv, id: string, shift = 'w1-1') {
-  await until(() => env.hq.mailbox.get(id)!.state === 'delivered', 3000, `${id} delivered`);
+  await until(() => env.hq.mailbox.get(id)!.state === 'delivered', `${id} delivered`);
   const host = env.launcher.hosts.get(shift)!;
   host.deliveryState(id, 'started');
-  await until(() => env.hq.mailbox.get(id)!.state === 'seen', 3000, `${id} seen`);
+  await until(() => env.hq.mailbox.get(id)!.state === 'seen', `${id} seen`);
   return host;
 }
 async function wentToLead(env: TestEnv, id: string) {
-  await until(() => env.hq.mailbox.get(id)!.state === 'failed', 3000, `${id} passed on`);
+  await until(() => env.hq.mailbox.get(id)!.state === 'failed', `${id} passed on`);
   assert.equal(env.hq.mailbox.get(id)!.forwarded?.to, 'eli');
 }
 
@@ -81,7 +81,7 @@ test('his message brings the same session up, to talk only and with nothing of i
 
     host.event({ kind: 'text', text: 'כי זה היה קצר יותר', messageId: 'msg_1' } as EngineEvent);
     host.event(result(80_000, 300, 80_300));
-    await until(() => !!hq.mailbox.get('m1-reply'), 3000, 'answered');
+    await until(() => !!hq.mailbox.get('m1-reply'), 'answered');
     assert.equal(hq.mailbox.get('m1')!.state, 'handled');
     assert.equal(hq.mailbox.get('m1-reply')!.cache_miss, null, 'read from the cache: no mark');
     assert.equal(hq.board().find((b) => b.id === 'w1')!.status, 'done', 'its task stays closed');
@@ -95,11 +95,11 @@ test('his message brings the same session up, to talk only and with nothing of i
     assert.equal(launcher.launches.length, 2, 'the next message goes to the same run');
     host.event({ kind: 'text', text: 'כן', messageId: 'msg_2' } as EngineEvent);
     host.event(result(80_300, 100, 80_400));
-    await until(() => !!hq.mailbox.get('m2-reply'), 3000, 'answered again');
+    await until(() => !!hq.mailbox.get('m2-reply'), 'answered again');
     clock.advance(env.cfg.timers.chatRestMs + 1);
     await hq.shifts.pingAll();
     await hq.watchdog.sweep();
-    await until(() => !hq.shifts.current('w1'), 3000, 'finished again');
+    await until(() => !hq.shifts.current('w1'), 'finished again');
     assert.equal(hq.shifts.get('w1-1')!.end_reason, 'task_done');
     assert.equal(existsSync(cwd), false, 'the empty directory went with it');
     assert.equal(hq.mailbox.get('m2')!.state, 'handled');
@@ -149,14 +149,14 @@ test('after the cache expired: a new, small conversation from its handoff, its t
     host.event({ kind: 'text', text: 'כי זה היה קצר יותר', messageId: 'msg_1' } as EngineEvent);
     writeFileSync(join(dirname(transcript), `${spec.sessionId}.jsonl`), '{}\n');
     host.event(result(10_000, 9_000, 19_000));
-    await until(() => !!hq.mailbox.get('m1-reply'), 3000, 'answered');
+    await until(() => !!hq.mailbox.get('m1-reply'), 'answered');
     assert.equal(hq.mailbox.get('m1-reply')!.cache_miss, null, 'nothing was loaded again');
     assert.deepEqual(finished(env).cache, { tokens: 19_000, until: clock.now() + WARM }, 'the small conversation is warm now');
 
     clock.advance(env.cfg.timers.chatRestMs + 1);
     await hq.shifts.pingAll();
     await hq.watchdog.sweep();
-    await until(() => !hq.shifts.current('w1'), 3000, 'finished again');
+    await until(() => !hq.shifts.current('w1'), 'finished again');
     write(env, 'm2');
     await read(env, 'm2', 'w1-2');
     assert.deepEqual([mine()[2]!.shiftId, mine()[2]!.resume, mine()[2]!.systemPromptFile], ['w1-2', true, spec.systemPromptFile]);
@@ -242,7 +242,7 @@ test('an answer with no words (after a "thanks"): the message is handled, and th
     write(env, 'm1', 'תודה');
     const host = await read(env, 'm1');
     host.event(result(80_000, 300, 80_300));
-    await until(() => hq.mailbox.get('m1')!.state === 'handled', 3000, 'handled');
+    await until(() => hq.mailbox.get('m1')!.state === 'handled', 'handled');
     await hq.shifts.stop('w1-1', 'task_done');
     assert.equal(hq.mailbox.get('m1')!.forwarded, null);
   } finally { await env.cleanup(); }
@@ -258,7 +258,7 @@ test('a message that joined after the last words of the answer is not answered b
     write(env, 'm2', 'ומה עם הבדיקות?');
     await read(env, 'm2');
     host.event(result(80_000, 300, 80_300));
-    await until(() => hq.mailbox.get('m1')!.state === 'handled', 3000, 'm1 answered');
+    await until(() => hq.mailbox.get('m1')!.state === 'handled', 'm1 answered');
     assert.equal(hq.mailbox.get('m2')!.state, 'seen');
     await hq.shifts.stop('w1-1', 'task_done');
     await wentToLead(env, 'm2');
@@ -298,13 +298,13 @@ test('others do not bring it up, nor reach it while it talks with him', async ()
   const { hq, launcher } = env;
   try {
     hq.mailbox.tell({ msg_id: 'e1', from: 'eli', to: 'w1', body: 'עוד משהו' });
-    await until(() => hq.mailbox.get('e1')!.state === 'failed', 3000, 'refused');
+    await until(() => hq.mailbox.get('e1')!.state === 'failed', 'refused');
     assert.equal(launcher.launches.filter((l) => l.identity === 'w1').length, 1);
     write(env, 'm1');
     const host = await read(env, 'm1');
     hq.mailbox.tell({ msg_id: 'e2', from: 'eli', to: 'w1', body: 'ועוד' });
     hq.mailbox.tell({ msg_id: 'e3', from: 'eli', to: 'w1', body: 'לידיעה', fyi: true });
-    await until(() => ['e2', 'e3'].every((id) => hq.mailbox.get(id)!.state === 'failed'), 3000, 'refused while it is up');
+    await until(() => ['e2', 'e3'].every((id) => hq.mailbox.get(id)!.state === 'failed'), 'refused while it is up');
     assert.deepEqual(host.sent.map((m) => m.msgId), ['m1']);
   } finally { await env.cleanup(); }
 });
@@ -365,7 +365,7 @@ test('a session Claude Code refuses to resume: the message goes to the lead, and
   try {
     env.launcher.mode = 'mute' as typeof env.launcher.mode;
     write(env, 'm1');
-    await until(() => env.launcher.launches.length === 2 && env.hq.shifts.current('w1')?.state === 'live', 3000, 'up');
+    await until(() => env.launcher.launches.length === 2 && env.hq.shifts.current('w1')?.state === 'live', 'up');
     const host = env.launcher.hosts.get('w1-1')!;
     host.push({ t: 'lifecycle', ts: host.iso(), state: 'exited', exitCode: 1, note: 'No conversation found with session ID: x' } as Parameters<typeof host.push>[0]);
     await host.close();
@@ -387,7 +387,7 @@ test('a turn cut off with no live error (hq was down, or the watchdog interrupte
     const host = await read(env, 'm1');
     host.event({ kind: 'result', subtype: 'error_during_execution', isError: true, interrupted: true } as EngineEvent);
     const results = () => hq.store.eventsAfter(0, 5000).filter((e) => e.type === 'engine.result').length;
-    await until(() => results() === 2, 3000, 'turn over');
+    await until(() => results() === 2, 'turn over');
     assert.equal(hq.mailbox.get('m1')!.state, 'seen');
     clock.advance(env.cfg.timers.chatRestMs + 1);
     await hq.shifts.pingAll();
@@ -425,7 +425,7 @@ test('a failed turn with another message behind it: both go to the lead, and the
     write(env, 'm1');
     const host = await read(env, 'm1');
     write(env, 'm2', 'ועוד שאלה');
-    await until(() => hq.mailbox.get('m2')!.state === 'delivered', 3000, 'm2 delivered');
+    await until(() => hq.mailbox.get('m2')!.state === 'delivered', 'm2 delivered');
     host.unread.push('m2');
     let up: boolean | null = null;
     hq.store.onEvent((e) => { if (e.type === 'message.new' && (e.data as { id: string }).id === 'm2-fwd') up = !!hq.shifts.current('w1'); });
@@ -448,7 +448,7 @@ test('the conversation is not counted as the work of the task', async () => {
     const host = await read(env, 'm1', 'w1-2');
     host.event({ kind: 'text', text: 'כן', messageId: 'msg_1' } as EngineEvent);
     host.event(result(10_000, 70_300, 80_300));
-    await until(() => !!hq.mailbox.get('m1-reply'), 3000, 'answered');
+    await until(() => !!hq.mailbox.get('m1-reply'), 'answered');
     assert.deepEqual(modeStats(hq.store), before);
   } finally { await env.cleanup(); }
 });
@@ -462,9 +462,9 @@ async function workingWorker(graceMs: number) {
   ensureRuntimeIdentity(hq.store, { id: 'w1', name: 'w1', title: 'Developer', project: 'agent-company', reports_to: 'eli' });
   const task = hq.scheduler.addTask({ title: 'Task of w1', state: 'running', identity: 'w1' });
   await hq.shifts.request('w1', { reason: 'task', taskId: task.id, cwd: env.dir });
-  await until(() => hq.shifts.get('w1-1')!.state === 'live', 3000, 'live');
+  await until(() => hq.shifts.get('w1-1')!.state === 'live', 'live');
   launcher.hosts.get('w1-1')!.event(result(10_000, 70_000, 80_000));
-  await until(() => hq.shifts.get('w1-1')!.context_tokens === 80_000, 3000, 'turn recorded');
+  await until(() => hq.shifts.get('w1-1')!.context_tokens === 80_000, 'turn recorded');
   const op = (id: string, name: string, args: unknown) => hq.ingest.op({ v: 1, id, ts: new Date(env.clock.now()).toISOString(), identity: 'w1', shift: 'w1-1', op: name, args });
   return { env, task, op, state: () => hq.scheduler.task(task.id)!.state, asked: () => hq.mailbox.get('w1-1:done-handoff') };
 }
@@ -473,11 +473,11 @@ test('it closes with no handoff: hq asks for one while the conversation is warm,
   const { env, op, state, asked } = await workingWorker(60_000);
   try {
     op('w1-1:done', 'status', { state: 'done', summary: 'x' });
-    await until(() => asked()?.state === 'delivered', 3000, 'asked');
+    await until(() => asked()?.state === 'delivered', 'asked');
     assert.match(asked()!.body, /`rejected`[^]*no `status` again/);
     assert.equal(state(), 'running');
     op('w1-1:h', 'handoff', HANDOFF);
-    await until(() => state() === 'done', 3000, 'closed');
+    await until(() => state() === 'done', 'closed');
     assert.equal(env.hq.shifts.get('w1-1')!.end_reason, 'task_done');
   } finally { await env.cleanup(); }
 });
@@ -486,7 +486,7 @@ test('a handoff that never comes does not hold the task, nor does a shift that d
   const late = await workingWorker(50);
   try {
     late.op('w1-1:done', 'status', { state: 'done' });
-    await until(() => late.state() === 'done', 3000, 'closed after the grace');
+    await until(() => late.state() === 'done', 'closed after the grace');
     assert.ok(late.asked());
     assert.ok(late.env.hq.store.eventsAfter(0, 5000).some((e) => e.type === 'task.no_handoff'));
   } finally { await late.env.cleanup(); }
@@ -494,16 +494,16 @@ test('a handoff that never comes does not hold the task, nor does a shift that d
   const dead = await workingWorker(60_000);
   try {
     dead.op('w1-1:done', 'status', { state: 'done' });
-    await until(() => dead.asked()?.state === 'delivered', 3000, 'asked');
+    await until(() => dead.asked()?.state === 'delivered', 'asked');
     await dead.env.hq.shifts.stop('w1-1', 'owner_stop');
-    await until(() => dead.state() === 'done', 3000, 'closed when the shift ended');
+    await until(() => dead.state() === 'done', 'closed when the shift ended');
   } finally { await dead.env.cleanup(); }
 
   const written = await workingWorker(60_000);
   try {
     written.op('w1-1:h', 'handoff', HANDOFF);
     written.op('w1-1:done', 'status', { state: 'done' });
-    await until(() => written.state() === 'done', 3000, 'closed');
+    await until(() => written.state() === 'done', 'closed');
     assert.equal(written.asked(), undefined);
   } finally { await written.env.cleanup(); }
 });

@@ -7,7 +7,13 @@ export interface HeavyClass {
   memMb: number;
   cpu: number;
   diskMb: number;
+  /** What a lease of the class is expected to take when `reserve` does not say (`minutes`): its estimate for whoever waits. */
   timeoutMs: number;
+  /**
+   * Task 2482: the upper ceiling (`max_minutes`). A worker may ask up to it in `reserve`, and a lease whose company-run still
+   * beats is renewed past what it asked, up to it. Never below timeoutMs. A class that sets none: DEFAULT_MAX_MS (task 2484).
+   */
+  maxMs: number;
   /** One lease at a time per key, whatever the memory (the old `flock`): `flutter-test`. */
   exclusive: string | null;
   /** Set by company-run in the command's environment. */
@@ -36,6 +42,11 @@ export function parseDurationMs(v: unknown): number | null {
 }
 
 export const DEFAULT_TIMEOUT_MS = 30 * 60_000;
+/**
+ * The upper ceiling of a class that sets none (task 2484): an hour, so a stuck `build` does not hold its 8GB for hours. A
+ * class whose work really runs longer (a board of small-apps with rounds of `claude -p`) sets its own `max_minutes`.
+ */
+export const DEFAULT_MAX_MS = 60 * 60_000;
 const NAME = /^[a-z][a-z0-9-]{0,31}$/;
 
 /** The company's classes when hq.config.json says nothing. `build` keeps Gradle from leaving a daemon behind. */
@@ -55,10 +66,11 @@ export function parseHeavy(v: unknown): HeavyClass[] {
     const memMb = parseSizeMb(o.mem);
     if (!NAME.test(name) || !memMb) continue;
     const cpu = typeof o.cpu === 'number' && o.cpu > 0 ? o.cpu : 1;
+    const timeoutMs = parseDurationMs(o.timeout) ?? DEFAULT_TIMEOUT_MS;
     const env: Record<string, string> = {};
     if (o.env && typeof o.env === 'object') for (const [k, val] of Object.entries(o.env)) if (/^[A-Z_][A-Z0-9_]*$/.test(k) && typeof val === 'string') env[k] = val;
     out.push({
-      name, memMb, cpu, diskMb: parseSizeMb(o.disk) ?? 0, timeoutMs: parseDurationMs(o.timeout) ?? DEFAULT_TIMEOUT_MS,
+      name, memMb, cpu, diskMb: parseSizeMb(o.disk) ?? 0, timeoutMs, maxMs: Math.max(timeoutMs, parseDurationMs(o.max_minutes) ?? DEFAULT_MAX_MS),
       exclusive: typeof o.exclusive === 'string' && NAME.test(o.exclusive) ? o.exclusive : null, env,
     });
   }
@@ -72,7 +84,10 @@ export function classesFor(defaults: unknown, charter: HeavyClass[]): Map<string
   return m;
 }
 
-/** What company-run gives the scope: the memory ceiling, and a CPU weight (100 = a shift's share) by the cpus the class asks. */
-export function scopeProps(c: Pick<HeavyClass, 'memMb' | 'cpu'>): { memoryMax: string; cpuWeight: number } {
-  return { memoryMax: `${c.memMb}M`, cpuWeight: Math.min(1000, Math.max(10, Math.round(c.cpu * 25))) };
+/**
+ * What company-run gives the scope: the memory ceiling, a CPU weight (100 = a shift's share) by the cpus the class asks, and
+ * (task 2278) a CPU ceiling of those cpus: a weight only shares a full machine, and jest under a lease still ran a worker per core.
+ */
+export function scopeProps(c: Pick<HeavyClass, 'memMb' | 'cpu'>): { memoryMax: string; cpuWeight: number; cpuQuota: string } {
+  return { memoryMax: `${c.memMb}M`, cpuWeight: Math.min(1000, Math.max(10, Math.round(c.cpu * 25))), cpuQuota: `${Math.max(10, Math.round(c.cpu * 100))}%` };
 }

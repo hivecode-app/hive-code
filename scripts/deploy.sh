@@ -59,13 +59,18 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
 mkdir -p "$DSTATE"
 chmod 700 "$DSTATE"
+# Task 2714: the deploy runs in a scope of its own, so stopping the shift (or the command) that started it does not
+# SIGKILL it halfway. Here only follows its log and exits with its code. Before the lock: the detached run takes it.
+# shellcheck source=lib/deploy-detach.sh
+source "$repo/scripts/lib/deploy-detach.sh"
+deploy_detach "$repo/scripts/deploy.sh" "${orig_args[@]}"
 # A re-exec (deploy_move_or_reexec) inherits fd 9 with the lock held. Reopening it would drop the lock, so it only
 # locks again, which on the same open file is a no-op.
 if [[ "${DEPLOY_REEXEC:-}" == 1 ]]; then
   flock -n 9 2>/dev/null || { echo "DEPLOY_REEXEC=1 בלי הנעילה שעוברת בירושה (fd 9): ריצה חוזרת באה רק מ-deploy_move_or_reexec." >&2; exit 1; }
 else
   exec 9>"$DSTATE/lock"
-  flock -n 9 || { echo "פריסה אחרת כבר רצה (נעילה ב-$DSTATE/lock)." >&2; exit 1; }
+  flock -w 10 9 || { echo "פריסה אחרת כבר רצה (נעילה ב-$DSTATE/lock)." >&2; exit 1; }
 fi
 
 summary=()
@@ -73,7 +78,7 @@ say() { summary+=("$1"); echo "• $1"; }
 step() { echo; echo "── $1"; }
 
 # What this run changed, for the rollback.
-prev_sha=""; sha=""; range_log=""; moved_checkout=0; company_prev=""; moved_company=0; lock_changed=1; hq_restarted=0; app_swapped=0; prev_release=""; caddy_changed=0; config_changed=0
+prev_sha=""; sha=""; caddy_stage=""; range_log=""; lease=""; moved_checkout=0; company_prev=""; moved_company=0; lock_changed=1; hq_restarted=0; app_swapped=0; prev_release=""; caddy_changed=0; config_changed=0; company_installed=0
 
 finish() {
   local rc=$1
@@ -116,14 +121,30 @@ rollback() {
       say "hq.config.json הוסר (לא היה לפני הפריסה)"
     fi
   fi
+  if ((company_installed)); then
+    if company_uninstall "$DSTATE"; then say "העותק המותקן של company/local חזר לקודם"; else say "העותק המותקן של company/local לא חזר לקודם, צריך לבדוק ידנית ($DSTATE/company-installed)"; fi
+  fi
   if ((moved_company)); then
-    git -C "$CHOME" reset -q --keep "$company_prev"
-    say "החברה ב-$CHOME חזרה ל-${company_prev:0:7}"
+    git -C "$CHOME" update-index -q --refresh || true
+    if git -C "$CHOME" reset -q --keep "$company_prev"; then
+      say "החברה ב-$CHOME חזרה ל-${company_prev:0:7}"
+    else
+      say "החברה ב-$CHOME לא חזרה: היא עדיין על $(git -C "$CHOME" rev-parse --short HEAD), צריך לבדוק ידנית (git -C $CHOME status)"
+    fi
   fi
   if ((moved_checkout)); then
-    git reset -q --keep "$prev_sha"
-    if ! git diff --quiet "$prev_sha" "$sha" -- package-lock.json; then npm ci --no-audit --no-fund >/dev/null; rm -f "$DSTATE/npm-lock.sha256"; fi
-    say "ה-checkout חזר ל-${prev_sha:0:7}"
+    # The tests chmod tracked fixtures (same mode, new ctime): without a refresh, --keep sees a stale stat as a local
+    # change and refuses ("not uptodate", 22/11, a fixture changed in the range).
+    # A failed reset is said as it is (22/11 the summary said "back" while the checkout stayed on the new commit), and
+    # hq is not restarted: it would come up on the new code and report the old sha.
+    git update-index -q --refresh || true
+    if git reset -q --keep "$prev_sha"; then
+      if ! git diff --quiet "$prev_sha" "$sha" -- package-lock.json; then npm ci --no-audit --no-fund >/dev/null; rm -f "$DSTATE/npm-lock.sha256"; fi
+      say "ה-checkout חזר ל-${prev_sha:0:7}"
+    else
+      say "ה-checkout לא חזר: הוא עדיין על $(git rev-parse --short HEAD), ולא ${prev_sha:0:7}. צריך לבדוק ידנית (git status), ו-hq לא הופעל מחדש"
+      hq_restarted=0
+    fi
   fi
   if ((hq_restarted)); then
     systemctl --user restart agent-company-hq
@@ -131,12 +152,18 @@ rollback() {
   fi
 }
 
+# The checks' lease (task 2497), given back when the run stops before or during them: else it holds the place of whoever
+# waits for 5 minutes. After company-run it is already released, and this is a no-op.
+release_lease() { [[ "$lease" != lease-* ]] || node "$repo/scripts/lib/deploy-lease.mjs" --release "$lease" || true; }
 fail() {
   # The ERR trap also fires inside $(...) subshells (set -E): only the main shell rolls back.
   [[ $BASHPID == "$$" ]] || exit 1
   trap - ERR
   set +e
   say "נכשל: $1"
+  release_lease
+  # The Caddy stage holds copies of other projects' sites, secrets included (scripts/lib/caddy-stage.sh).
+  [[ -z "$caddy_stage" ]] || rm -rf "$caddy_stage"
   rollback
   finish 1
   exit 1
@@ -145,6 +172,7 @@ trap 'fail "פקודה נכשלה בשורה $LINENO: $BASH_COMMAND"' ERR
 # A refusal in the preflight: nothing to undo, unless this is a re-exec whose old copy already moved the checkout.
 refuse() {
   if ((moved_checkout)); then fail "$1"; fi
+  release_lease
   echo "$1" >&2
   if [[ -n "${2:-}" ]]; then echo "$2" >&2; fi
   exit 1
@@ -153,7 +181,7 @@ refuse() {
 # now on (not only after deploy_move_or_reexec) puts the checkout back.
 if [[ "${DEPLOY_REEXEC:-}" == 1 && -n "${DEPLOY_PREV:-}" && "${DEPLOY_SHA_TO:-}" == "$(git -C "$repo" rev-parse HEAD)" ]]; then
   cd "$repo"
-  prev_sha="$DEPLOY_PREV"; sha="$DEPLOY_SHA_TO"; moved_checkout="${DEPLOY_MOVED:-0}"
+  prev_sha="$DEPLOY_PREV"; sha="$DEPLOY_SHA_TO"; moved_checkout="${DEPLOY_MOVED:-0}"; lease="${DEPLOY_LEASE:-}"; lease="${lease%% *}"
 fi
 
 # wait_health, active_shifts, hq_safe_restart: the same safe restart `company update` uses.
@@ -161,6 +189,10 @@ fi
 source "$repo/scripts/lib/hq-restart.sh"
 # shellcheck source=lib/deploy-sha.sh
 source "$repo/scripts/lib/deploy-sha.sh"
+# shellcheck source=lib/company-installed.sh
+source "$repo/scripts/lib/company-installed.sh"
+# shellcheck source=lib/caddy-stage.sh
+source "$repo/scripts/lib/caddy-stage.sh"
 
 # ── preflight: only the production checkout, clean main, at origin/main (or the sha asked for) ──
 step "בדיקה מקדימה"
@@ -170,7 +202,15 @@ cd "$repo"
 [[ -z "$(git status --porcelain)" ]] || refuse "ה-checkout לא נקי:" "$(git status --short)"
 # A re-exec already has origin/main from the old copy's fetch.
 [[ "${DEPLOY_REEXEC:-}" == 1 ]] || git fetch -q origin main
+# The checks' lease (task 2497), before the checkout moves: a wait in the queue changes nothing in production, and a stop
+# there leaves nothing to roll back. A re-exec inherits it (DEPLOY_LEASE); one from a deploy.sh older than this asks here.
+if [[ "${DEPLOY_REEXEC:-}" == 1 && -n "${DEPLOY_LEASE:-}" ]]; then lease_line="$DEPLOY_LEASE"
+else lease_line="$(node scripts/lib/deploy-lease.mjs test-full "פריסה ($target)")" || lease_line="none deploy-lease.mjs נכשל"; fi
+lease="${lease_line%% *}"
+export DEPLOY_LEASE="$lease_line"
 deploy_move_or_reexec "$repo/scripts/deploy.sh" "${orig_args[@]}" || refuse "$DEPLOY_SHA_ERR."
+export -n DEPLOY_LEASE
+if [[ "$lease" == lease-* ]]; then say "הבדיקות רצות תחת $lease (test-full)"; else say "הבדיקות רצות בלי הזמנה: ${lease_line#none }"; fi
 prev_sha="$DEPLOY_PREV"; sha="$DEPLOY_SHA_TO"; moved_checkout="$DEPLOY_MOVED"
 range_log="$(git log --oneline "$prev_sha..$sha")"
 if [[ -n "$range_log" ]]; then echo "הטווח שנפרס (${prev_sha:0:7}..${sha:0:7}):"; sed 's/^/  /' <<<"$range_log"; fi
@@ -222,19 +262,22 @@ if [[ "$target" != all ]] && ! node scripts/caddy-main.mjs --check </etc/caddy/C
 fi
 
 step "בדיקות"
-# npm ci replaces node_modules under the running hq and shifts: only when the lock file changed.
-if ((lock_changed)); then npm ci --no-audit --no-fund >/dev/null; echo "$lock_hash" >"$DSTATE/npm-lock.sha256"; say "npm ci (package-lock.json השתנה)"; fi
-npm run -s check:contract >/dev/null || fail "check:contract"
-npm run -s test:contract >/dev/null 2>&1 || fail "test:contract"
-npm run -s test:deploy >/dev/null 2>&1 || fail "test:deploy"
-npm run -s typecheck || fail "typecheck"
-npm test >"$DSTATE/last-test.log" 2>&1 || fail "npm test (הלוג: $DSTATE/last-test.log)"
-say "contract, typecheck ו-npm test עברו ($(grep -m1 -o 'pass [0-9]*' "$DSTATE/last-test.log" | tail -1 || true))"
-if [[ "$target" == app || "$target" == all ]]; then
-  (cd packages/app && "$FLUTTER" pub get >/dev/null && "$FLUTTER" analyze >/dev/null) || fail "flutter analyze"
-  (cd packages/app && "$FLUTTER" test >"$DSTATE/last-flutter-test.log" 2>&1) || fail "flutter test (הלוג: $DSTATE/last-flutter-test.log)"
-  say "flutter analyze ו-flutter test עברו"
+# Under the lease taken before the move, like any heavy run (task 2497): no exception in unreserved-watch for the deploy.
+# npm ci replaces node_modules under the running hq and shifts: only when the lock file changed. It runs inside the lease.
+checks_failed="$DSTATE/checks-failed"
+rm -f "$checks_failed"
+checks=(env DSTATE="$DSTATE" FLUTTER="$FLUTTER" NPM_CI="$lock_changed" DEPLOY_CHECKS_FAILED="$checks_failed" bash scripts/lib/deploy-checks.sh "$target")
+if [[ "$lease" == lease-* ]]; then checks=(scripts/company-run --lease "$lease" -- "${checks[@]}"); fi
+rc=0
+"${checks[@]}" || rc=$?
+if ((rc)); then
+  if [[ -s "$checks_failed" ]]; then fail "$(tail -1 "$checks_failed")"
+  elif ((rc == 125)); then fail "company-run לא קיבל את $lease (קוד 125, הסיבה בשורת company-run למעלה): הבדיקות לא רצו"
+  else fail "הבדיקות נעצרו באמצע (קוד $rc; ראו את שורת company-run למעלה: ההזמנה הסתיימה, או OOM בתקרה)"; fi
 fi
+if ((lock_changed)); then echo "$lock_hash" >"$DSTATE/npm-lock.sha256"; say "npm ci (package-lock.json השתנה)"; fi
+say "contract, typecheck ו-npm test עברו ($(grep -m1 -o 'pass [0-9]*' "$DSTATE/last-test.log" | tail -1 || true))"
+if [[ "$target" == app || "$target" == all ]]; then say "flutter analyze ו-flutter test עברו"; fi
 
 # ── hq ───────────────────────────────────────────────────────────────────────
 deploy_hq() {
@@ -264,7 +307,7 @@ deploy_hq() {
 
   # User units: symlinks to this checkout, so there is one copy and nothing to drift.
   mkdir -p "$UNITS"
-  for u in agent-company-hq.service agent-company-drift.service agent-company-drift.timer agent-company-disk-clean.service agent-company-disk-clean.timer; do
+  for u in agent-company-hq.service agent-company-drift.service agent-company-drift.timer agent-company-disk-clean.service agent-company-disk-clean.timer agent-company-offsite-backup.service agent-company-offsite-backup.timer; do
     [[ "$(readlink "$UNITS/$u" || true)" == "$repo/deploy/$u" ]] || { ln -sfn "$repo/deploy/$u" "$UNITS/$u"; say "יחידה $u מקושרת ל-repo"; }
   done
   # The shifts' slice (task 1547): its ceiling keeps hq alive when the shifts take the machine. Its own name, so a link.
@@ -276,6 +319,19 @@ deploy_hq() {
     rm -f "$UNITS/actions-runner-company.service"
     say "היחידה actions-runner-company הוסרה (company-ci רץ ב-ci-host)"
   fi
+  # `company-claude` (task 2470): claude on the account hq chooses, for a unit or a script outside a shift. A link to
+  # this checkout, like the units.
+  mkdir -p "$HOME/.local/bin"
+  [[ "$(readlink "$HOME/.local/bin/company-claude" || true)" == "$repo/packages/adapter/bin/claude" ]] \
+    || { ln -sfn "$repo/packages/adapter/bin/claude" "$HOME/.local/bin/company-claude"; say "company-claude מקושר ל-repo"; }
+  # task-2477: a Gradle daemon a worker started outside company-run (an APK built over ssh from a node, on 22/11) stops
+  # after 10 idle minutes, not Gradle's 3 hours. Under company-run the build class runs without a daemon anyway. A value
+  # already set in the user's gradle.properties stays.
+  if ! grep -qs '^org.gradle.daemon.idletimeout=' "$HOME/.gradle/gradle.properties"; then
+    mkdir -p "$HOME/.gradle"
+    printf '# scripts/deploy.sh (task 2477): an idle Gradle daemon stops after 10 minutes.\norg.gradle.daemon.idletimeout=600000\n' >>"$HOME/.gradle/gradle.properties"
+    say "ל-daemon של gradle נקבעו 10 דקות חוסר פעילות (~/.gradle/gradle.properties)"
+  fi
   systemctl --user daemon-reload
   # daemon-reload gives the shifts already running their MemoryHigh; Nice and OOMScoreAdjust are set per process when a
   # shift starts, so the ones running before task 1505 still had 0 and 200 on 08/11 (yoav-7, lumo-t1503-1). Now they too.
@@ -284,12 +340,25 @@ deploy_hq() {
   systemctl --user enable -q agent-company-hq
   systemctl --user enable -q --now agent-company-drift.timer
   systemctl --user enable -q --now agent-company-disk-clean.timer
+  # To another machine only when the company says where (`offsite` in hq.config.json, scripts/offsite-backup.mjs).
+  if node -e 'process.exit(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).offsite ? 0 : 1)' "$STATE/hq.config.json"; then
+    systemctl --user enable -q --now agent-company-offsite-backup.timer
+  else
+    systemctl --user disable -q --now agent-company-offsite-backup.timer 2>/dev/null || true
+  fi
   # This machine's own steps (not the engine's): <COMPANY_HOME>/company/local/deploy-hq.sh, when the company has one.
   # ENGINE: the checkout being deployed, for what the company's own code runs against it (its probe kinds' tests).
   local hook="$CHOME/company/local/deploy-hq.sh" out
   if [[ -f "$hook" ]]; then
     out="$(UNITS="$UNITS" ENGINE="$repo" bash "$hook")" || fail "$hook נכשל"
     say "השלבים המקומיים של החברה ($hook): $(tail -1 <<<"$out")"
+  fi
+
+  # What hq loads its probe kinds from, now that the steps above (their tests) passed: company-sync.ts moves the checkout
+  # after this, never this copy. Not when the engine is its own company: nothing moves it between deploys.
+  if [[ "$CHOME" != "$repo" ]]; then
+    company_install "$CHOME" "$DSTATE" || fail "העתקת company/local ל-$DSTATE/company-installed נכשלה"
+    company_installed=1
   fi
 
   # Nodes (hq.config.json `nodes`, packages/hq/src/nodes.ts): the engine there to this commit, so the shifts there run
@@ -299,6 +368,9 @@ deploy_hq() {
     if nout="$(timeout 600 bash "$repo/scripts/node-install.sh" "$n" --update 2>&1)"; then say "$(tail -1 <<<"$nout")"
     else say "השרת $n לא עודכן (המשמרות שם רצות על הגרסה הקודמת; כיבוי: המתג node:$n): $(tail -1 <<<"$nout")"; fi
   done
+  # ssh between them, for a lease on one from a shift on another (task 3704): a node that was off when it was installed gets it here.
+  if nout="$(timeout 300 bash "$repo/scripts/node-peers.sh" 2>&1)"; then say "$(tail -1 <<<"$nout")"
+  else say "לא כל ה-ssh בין השרתים עובד (\`reserve\` שם יגיד מאיפה אין דרך): $nout"; fi
 
   # Safe restart: shifts are their own units (company-shift@), outside hq's cgroup (scripts/lib/hq-restart.sh).
   hq_restarted=1
@@ -309,22 +381,44 @@ deploy_hq() {
 }
 
 # ── app ──────────────────────────────────────────────────────────────────────
-deploy_app() {
-  step "app"
-  # A new dir per build (sha + time): a rerun at the same commit never touches the live release.
-  local rel="$WWW/releases/$sha-$(date +%Y%m%d%H%M%S)" apk size hex got want build code name
+# The build (web and APK) runs under a lease of `build`, through company-run, like the checks (task 2536): on 24/11 Gradle
+# ran in the deploying shift at 4.3 cores and 4.8GB without one, and unreserved-watch caught it. Its own lease, asked
+# when the build starts: one nobody runs under goes back after 5 minutes, and the checks take 10. In `all` it comes after
+# deploy_hq, so hq does not wait on the build queue with the checkout already moved. No place: it waits, and says so.
+build_app() {
+  step "build של האפליקציה"
+  app_build_started="$(date +%s)"
   # No hq address goes into the APK: one app for every server, which it learns from a pairing link or
   # its sign-in screen (packages/app/lib/data/backend_select.dart). One APK per ABI keeps the download small; the owner's phone (OnePlus 13) is arm64.
   # The build number is the commit count of main, so every deploy has a higher versionCode than the
   # one before (Android adds 1000 x ABI on top); the in-app update compares exactly that number.
   [[ "$(git rev-parse --is-shallow-repository)" == false ]] || fail "ה-checkout רדוד, ולכן מספר ה-build לא אמין"
-  build="$(git rev-list --count HEAD)"
+  local app_build
+  app_build="$(git rev-list --count HEAD)"
   # The owner's own Android values (applicationId, google-services.json), outside the engine: packages/app/android/app/build.gradle.kts.
   local android_cfg="${HIVECODE_ANDROID_CONFIG:-$CHOME/company/local/android}"
   if [[ -d "$android_cfg" ]]; then export HIVECODE_ANDROID_CONFIG="$android_cfg"; else unset HIVECODE_ANDROID_CONFIG; fi
-  (cd packages/app \
+  local line cmd rc=0
+  line="$(node scripts/lib/deploy-lease.mjs build "פריסה ($target): build של האפליקציה")" || line="none deploy-lease.mjs נכשל"
+  lease="${line%% *}"
+  cmd=(env FLUTTER="$FLUTTER" APP_BUILD="$app_build" bash -c 'cd packages/app \
     && "$FLUTTER" build web --release --base-href / --no-web-resources-cdn >/dev/null \
-    && "$FLUTTER" build apk --release --split-per-abi --build-number="$build" >/dev/null) || fail "flutter build"
+    && "$FLUTTER" build apk --release --split-per-abi --build-number="$APP_BUILD" >/dev/null')
+  if [[ "$lease" == lease-* ]]; then
+    cmd=(scripts/company-run --lease "$lease" -- "${cmd[@]}")
+    say "ה-build של האפליקציה רץ תחת $lease (build)"
+  else say "ה-build של האפליקציה רץ בלי הזמנה: ${line#none }"; fi
+  "${cmd[@]}" || rc=$?
+  # company-run gave the lease back when the build ended.
+  lease=""
+  if ((rc == 125)); then fail "company-run לא קיבל את ההזמנה של ה-build (קוד 125, הסיבה בשורת company-run למעלה)"
+  elif ((rc)); then fail "flutter build (קוד $rc; תחת הזמנה ראו את שורת company-run למעלה: ההזמנה הסתיימה, או OOM בתקרה)"; fi
+}
+
+deploy_app() {
+  step "app"
+  # A new dir per build (sha + time): a rerun at the same commit never touches the live release.
+  local rel="$WWW/releases/$sha-$(date +%Y%m%d%H%M%S)" apk size hex got want code name
   apk=packages/app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
   size="$(stat -c %s "$apk")"
   ((size > 5 * 1024 * 1024)) || fail "ה-APK קטן מדי ($size bytes)"
@@ -362,6 +456,14 @@ deploy_app() {
   chmod -R a+rX "$rel.tmp"
   mv "$rel.tmp" "$rel"
   rm -rf packages/app/build/web packages/app/build/app/intermediates packages/app/build/app/tmp
+  # Every build gets its own .dart_tool/flutter_build/<hash> (the build number is part of it), and nothing removed the
+  # ones before: 59 of them, 4.9GB, on 01/12 (task 2738). What this build did not write goes.
+  local fb
+  for fb in packages/app/.dart_tool/flutter_build/*/; do
+    [[ -d "$fb" ]] || continue
+    # A cache: one that will not go is said, not a failed deploy.
+    [[ -n "$(find "$fb" -newermt "@$app_build_started" -print -quit)" ]] || rm -rf "$fb" || say "לא נמחק $fb (מטמון של flutter, ממשיכים)"
+  done
 
   # Only a real earlier release counts (first deploy: none, so the rollback removes current).
   prev_release="$(readlink -e "$WWW/current" 2>/dev/null || true)"
@@ -385,12 +487,11 @@ deploy_caddy() {
   [[ -e "$WWW/current" ]] || fail "אין $WWW/current: קודם scripts/deploy.sh app"
   local stage
   stage="$(mktemp -d)"
+  caddy_stage="$stage"
   mkdir -p "$stage/sites"
   node scripts/caddy-main.mjs </etc/caddy/Caddyfile >"$stage/Caddyfile"
-  # Sites of other projects in /etc/caddy/sites stay as they are; validate sees all of them.
-  for f in /etc/caddy/sites/*.caddy; do
-    if [[ -e "$f" && "$(basename "$f")" != agent-company.caddy ]]; then cp "$f" "$stage/sites/"; fi
-  done
+  # Sites of other projects in /etc/caddy/sites stay as they are; validate sees all of them. Read as root: some are 640.
+  caddy_stage_sites /etc/caddy/sites "$stage/sites"
   # The engine's file with this company's domain in place of the placeholder (scripts/caddy-main.mjs --site).
   node scripts/caddy-main.mjs --site >"$stage/sites/agent-company.caddy" || fail "אין דומיין לאתרי Caddy (HQ_DOMAIN או apiUrl ב-hq.config.json)"
   sudo -n caddy validate --adapter caddyfile --config "$stage/Caddyfile" >"$DSTATE/caddy-validate.log" 2>&1 \
@@ -398,7 +499,7 @@ deploy_caddy() {
   if cmp -s "$stage/Caddyfile" /etc/caddy/Caddyfile && cmp -s "$stage/sites/agent-company.caddy" /etc/caddy/sites/agent-company.caddy; then
     say "Caddy ללא שינוי"
     rm -f "$STATE/app-path"
-    rm -rf "$stage"
+    rm -rf "$stage"; caddy_stage=""
     return
   fi
   # One previous copy for the rollback, in our state dir (not another Caddyfile.bak-* in /etc/caddy).
@@ -411,7 +512,7 @@ deploy_caddy() {
   sudo -n install -d -m755 /etc/caddy/sites
   sudo -n install -m644 "$stage/sites/agent-company.caddy" /etc/caddy/sites/agent-company.caddy
   sudo -n install -m644 "$stage/Caddyfile" /etc/caddy/Caddyfile
-  rm -rf "$stage"
+  rm -rf "$stage"; caddy_stage=""
   sudo -n systemctl reload caddy || fail "systemctl reload caddy נכשל"
   sleep 2
   [[ "$(curl -s -o /dev/null -w '%{http_code}' "$API_URL/health")" == 200 ]] || fail "$API_URL לא עונה אחרי reload"
@@ -422,9 +523,9 @@ deploy_caddy() {
 
 case "$target" in
   hq) deploy_hq ;;
-  app) deploy_app ;;
+  app) build_app; deploy_app ;;
   caddy) deploy_caddy ;;
-  all) deploy_hq; deploy_app; deploy_caddy ;;
+  all) deploy_hq; build_app; deploy_app; deploy_caddy ;;
 esac
 
 # ── end to end ───────────────────────────────────────────────────────────────
@@ -437,7 +538,10 @@ else
 fi
 trap - ERR
 # What runs now, for drift-check: written only after the end-to-end check passed.
-if [[ "$target" == hq || "$target" == all ]]; then echo "$sha" >"$DSTATE/hq.sha"; fi
+if [[ "$target" == hq || "$target" == all ]]; then
+  echo "$sha" >"$DSTATE/hq.sha"
+  if ((company_installed)); then git -C "$CHOME" rev-parse HEAD >"$DSTATE/company.sha"; fi
+fi
 if [[ "$target" == caddy || "$target" == all ]]; then echo "$sha" >"$DSTATE/caddy.sha"; fi
 # "מה לבדוק" (#108): hq hears which merged PRs are now live. Production is already verified: a failure here is said, not fatal.
 if out="$(node scripts/deploy-report.mjs "$target" "$sha" 2>&1)"; then say "$out"; else say "$out (הפריסה עצמה הצליחה. לשלוח שוב: node scripts/deploy-report.mjs $target $sha)"; fi

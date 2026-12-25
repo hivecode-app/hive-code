@@ -7,17 +7,15 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parse } from 'yaml';
+import { parsedFile } from './file-cache.ts';
 import { COMPANY_HOME_ENV, ENGINE_ROOT, companyDirOf, expandHome } from '@company/shared';
 import type { TabConfig } from './tab/handoffs.ts';
+import type { SiteSession } from './tab/sessions.ts';
 import type { DictateConfig } from './dictate.ts';
 import type { NodeDef } from './nodes.ts';
 import { DEFAULT_HEAVY } from './heavy.ts';
-import { validTimeZone } from './timezone.ts';
 import type { CodemagicConfig } from './codemagic-watch.ts';
 import { APP_PACKAGE } from './pairing.ts';
-
-/** #301: the workers write in Hebrew and think in Israel time, wherever the server or he is. */
-export const DEFAULT_ETA_TIME_ZONE = 'Asia/Jerusalem';
 
 export interface HqConfig {
   /** Temporary, owner-message-only Codex continuity. Off unless explicitly enabled. */
@@ -31,6 +29,8 @@ export interface HqConfig {
   codexTaskMaxPercent?: number;
   /** codemagic-watch.ts: the token of the daily Codemagic minutes read. Absent = the automation reads nothing. */
   codemagic?: CodemagicConfig;
+  /** Where a task's shifts had their TMPDIR (/tmp/t<N>), removed as the task closes (task 3209). Default /tmp; tests: their own, with no docker. */
+  taskTmp?: { dir: string; dockerBin?: string };
   stateDir: string;
   dbPath: string;
   /** COMPANY_HOME: the company's checkout, company/ and memory/ at its root (shared company-home.ts). */
@@ -48,10 +48,10 @@ export interface HqConfig {
   /** Extra listener serving only GET /health (for an external heartbeat), e.g. "0.0.0.0:7421". Off by default. */
   healthListen: string | null;
   morningFromHour: number;       // night mode ends on his first message from this hour (org.yaml `timezone`)
-  etaTimeZone: string;           // #301: `eta_at` HH:MM (or a date and time with no zone) is read in this IANA zone, not org.yaml's
   timers: {
     retryGraceMs: number;        // #237: an empty zero-token error result waits this long for a new `init` of the same shift (the CLI's own retry)
     deliveryTimeoutMs: number;   // B.4: 60s without `delivered` → retry with resurrection → visible failure
+    fyiExpireMs: number;         // a message for the record still waiting after this is closed `failed` with why (invariant 7): 24h
     watchdogMs: number;          // B.5: 15s
     schedulerMs: number;         // B.16: sweep every minute (also runs on slot-free)
     stuckAfterMs: number;        // B.5: 10 min without an event during a turn
@@ -89,7 +89,10 @@ export interface HqConfig {
   engine: {
     model: string | null;
     effort: string | null;
-    /** org.yaml team id → effort, over `effort` (the personal team answers him in conversation, not in tasks). */
+    /** identity id → model, over `model`: that worker alone, not its team and not its task workers. */
+    modelByIdentity: Record<string, string>;
+    /** org.yaml team id → effort, over `effort`. It covers the team's task workers too (org.ts teamOf): by their
+     *  project's team, and an errand without a project by its opener's, so personal's helpers run at its effort. */
     effortByTeam: Record<string, string>;
     /** Projects whose Claude shifts have PreToolUse answered inside shift-host, with no process per tool call
      *  (docs/decisions/0002, step 1). The rest keep the command hook. */
@@ -121,11 +124,15 @@ export interface HqConfig {
   diskClean: 'machine' | 'company';
   /** B.11: hq.db backups kept (backup.ts): the newest `hourly`, and the newest of each of the last `daily` days. */
   backups: { hourly: number; daily: number };
-  /** resources-design.md §1, `reserve`: the classes of heavy work (heavy.ts parseHeavy: class, mem, cpu, disk, timeout, exclusive, env), and
+  /** resources-design.md §1, `reserve`: the classes of heavy work (heavy.ts parseHeavy: class, mem, cpu, disk, timeout, max_minutes, exclusive, env), and
    *  the memory the leases of one machine may hold together: `machines.<name>.memMb` (`local` = this one), else `budgetPct` of its total. */
   heavy: { classes: unknown[]; budgetPct: number; machines: Record<string, { memMb?: number }>;
     /** Task 1547: a lease here also needs this share of its ceiling free now, over the reserve (leases.ts blockedBy). */
-    liveSharePct: number };
+    liveSharePct: number;
+    /** Task 2278: a lease also needs this share of its class's cpus idle on its machine now (leases.ts cpuShort) … */
+    cpuSharePct?: number;
+    /** … but not for longer than this: after it the lease is granted anyway, held to its CPUQuota. A p0 never waits for CPU. */
+    cpuMaxWaitMin?: number };
   /** WebAuthn and device pairing (auth.ts). */
   auth: {
     rpId: string;                // passkeys are bound to this host (and its subdomains)
@@ -157,13 +164,16 @@ export interface HqConfig {
   claudeHome: string;
   /** B.9 tab handoff: the phone page listener (tab.hq behind Caddy) and the shared Chrome's CDP. */
   tab: TabConfig;
+  /** The sites the shared Chrome is kept signed in to (tab/sessions.ts), each with the cookie that is there only while signed
+   *  in and a page behind the login. The company's own list: none here. */
+  browserSessions?: { sites?: SiteSession[] };
   /** The live app release dir (scripts/deploy.sh app): its app-release.json and APK feed the in-app update. null = none. */
   appReleaseDir: string | null;
   /** Other machines that take task shifts over ssh (nodes.ts). None = everything runs here. */
   nodes: NodeDef[];
   /** A second vantage point for probes (probes.ts): ssh target that runs curl; `name` is how resources.ts shows it. null = no second check. */
   probeWitness: { ssh: string; identityFile: string | null; name?: string } | null;
-  /** Probe kinds of the company's own (probe-kit.ts): the modules in it that export `kinds`. Default <companyDir>/local/hq-probes. */
+  /** Probe kinds of the company's own (probe-kit.ts): the modules in it that export `kinds`. Default: the copy the last deploy installed (company-installed.ts), else <companyDir>/local/hq-probes. */
   probeKindsDir?: string;
   /** night.ts: how the owner says a project's name ("לילה, רק <name>"), spoken name → project id. Ids and their case need none. */
   projectAliases: Record<string, string>;
@@ -181,12 +191,12 @@ export interface AccountDef {
   managed: boolean;
 }
 
-interface OrgDefaults { manager?: string; monitoringLead?: string; residents: string[] }
+export interface OrgDefaults { manager?: string; monitoringLead?: string; residents: string[] }
 
 /** What hq takes from company/org.yaml as defaults. A missing or broken file gives none. */
 export function orgDefaults(companyDir: string): OrgDefaults {
   try {
-    const org = parse(readFileSync(join(companyDir, 'org.yaml'), 'utf8')) as Record<string, unknown> | null;
+    const org = parsedFile(join(companyDir, 'org.yaml'), parse) as Record<string, unknown> | null;
     if (!org || typeof org !== 'object') return { residents: [] };
     const str = (v: unknown) => (typeof v === 'string' && v ? v : undefined);
     const people = Array.isArray(org.identities) ? org.identities as { id?: unknown; resident?: unknown }[] : [];
@@ -195,6 +205,18 @@ export function orgDefaults(companyDir: string): OrgDefaults {
       residents: people.filter((p) => p?.resident === true && typeof p.id === 'string').map((p) => p.id as string),
     };
   } catch { return { residents: [] }; }
+}
+
+/** The same defaults from org.yaml as it is now, into a running hq's config (company-sync.ts). A field that did not follow
+ *  org.yaml (`was`) was set in hq.config.json, and stays. Returns what it read, the `was` of the next time. */
+export function followOrg(cfg: HqConfig, was: OrgDefaults): OrgDefaults {
+  const now = orgDefaults(cfg.companyDir);
+  const residents = (o: OrgDefaults, manager: string) => (o.residents.length ? o.residents : [manager]);
+  const { managerId } = cfg;
+  if (cfg.monitoringLeadId === (was.monitoringLead ?? managerId)) cfg.monitoringLeadId = now.monitoringLead ?? now.manager ?? managerId;
+  if (now.manager && was.manager === managerId) cfg.managerId = now.manager;
+  if (cfg.capacity.residents.join() === residents(was, managerId).join()) cfg.capacity.residents = residents(now, cfg.managerId);
+  return now;
 }
 
 /** Where the company is, from one source (COMPANY_HOME, shared company-home.ts), first match wins: overrides
@@ -241,10 +263,10 @@ export function loadConfig(overrides: Partial<HqConfig> = {}): HqConfig {
     shiftTemplate: resolve(import.meta.dirname, '..', '..', 'shift-host', 'systemd', 'company-shift@.service'),
     healthListen: null,
     morningFromHour: 5,
-    etaTimeZone: DEFAULT_ETA_TIME_ZONE,
     timers: {
       retryGraceMs: 8_000,
       deliveryTimeoutMs: 60_000,
+      fyiExpireMs: 24 * 60 * 60_000,
       watchdogMs: 15_000,
       schedulerMs: 60_000,
       stuckAfterMs: 10 * 60_000,
@@ -268,7 +290,7 @@ export function loadConfig(overrides: Partial<HqConfig> = {}): HqConfig {
     },
     rotation: { enabled: true, restIdleMs: 60 * 60_000, restContextTokens: 150_000, maxContextTokens: 600_000, handoffWaitMs: 10 * 60_000,
       compactContextTokens: 250_000, compactQuietMs: 2 * 60_000 },
-    engine: { model: 'claude-opus-5-5', effort: null, effortByTeam: { personal: 'medium' }, hostGuard: [], hostMcp: [] },
+    engine: { model: 'claude-opus-5-5', effort: null, modelByIdentity: {}, effortByTeam: { personal: 'medium' }, hostGuard: [], hostMcp: [] },
     batching: { enabled: true, gatherMs: 10 * 60_000 },
     capacity: { reserveMb: 4096, rssIdleMb: 400, rssWorkMb: 1300, residents: org.residents.length ? org.residents : [managerId], maxSlots: 8, maxLoad: 1.5,
       psiMaxPct: 10, swapLowMb: 512, swapLowExtraMb: 2048, swapPsiPct: 1 },
@@ -276,7 +298,7 @@ export function loadConfig(overrides: Partial<HqConfig> = {}): HqConfig {
     // back is enough to undo a bad hour; past that, one a day for a week.
     diskClean: 'machine',
     backups: { hourly: 5, daily: 7 },
-    heavy: { classes: DEFAULT_HEAVY, budgetPct: 65, machines: {}, liveSharePct: 50 },
+    heavy: { classes: DEFAULT_HEAVY, budgetPct: 65, machines: {}, liveSharePct: 50, cpuSharePct: 50, cpuMaxWaitMin: 20 },
     auth: {
       rpId: 'localhost',
       rpName: 'החברה',
@@ -323,10 +345,6 @@ export function loadConfig(overrides: Partial<HqConfig> = {}): HqConfig {
   cfg.companyHome = companyHome;
   cfg.companyDir = companyDir;
   if (!overrides.dbPath && !fromFile.dbPath) cfg.dbPath = join(cfg.stateDir, 'hq.db');
-  if (!validTimeZone(cfg.etaTimeZone)) {
-    console.warn(`[hq] etaTimeZone ${JSON.stringify(cfg.etaTimeZone)} is not an IANA zone; using ${DEFAULT_ETA_TIME_ZONE}`);
-    cfg.etaTimeZone = DEFAULT_ETA_TIME_ZONE;
-  }
   if (process.env.HQ_PORT) cfg.port = Number(process.env.HQ_PORT);
   if (process.env.HQ_HOST) cfg.host = process.env.HQ_HOST;
   return cfg;

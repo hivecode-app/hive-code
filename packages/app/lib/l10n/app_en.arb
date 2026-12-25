@@ -2451,6 +2451,18 @@
       }
     }
   },
+  "safetyStopped": "The model's safeguards stopped the request, and it was not answered. Work continues only after a new message.",
+  "safetySwitched": "{from} safeguards stopped a request. Work continues on {to}.",
+  "@safetySwitched": {
+    "placeholders": {
+      "from": {
+        "type": "String"
+      },
+      "to": {
+        "type": "String"
+      }
+    }
+  },
   "savedMemory": "Saved to memory",
   "savedMemory2": "Saved to memory",
   "searchedMemory": "Searched memory",

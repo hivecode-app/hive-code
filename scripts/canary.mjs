@@ -14,6 +14,7 @@ import { randomUUID } from 'node:crypto';
 import {
   ClaudeProcess, buildSettings, consumedLines, injectForeign, readTranscript, readLiveSession, resolveClaudeBin, PINNED_VERSION,
 } from '../packages/adapter/src/index.ts';
+import { accountTokenIfAny } from '../packages/adapter/bin/account-token-file.mjs';
 import { preToolUse } from '../packages/hooks/src/index.ts';
 import { companyServer } from '../packages/mcp-company/src/index.ts';
 
@@ -80,12 +81,17 @@ const onEvent = (ev) => {
 };
 const next = (pred, ms, what) => withTimeout(new Promise((res) => waiters.push({ pred, res })), ms, what);
 
+// On an account of the company, as a shift: the adapter drops the caller's CLAUDE_CODE_*. No account yet (a new install,
+// an older hq during `company update`): the CLI's own login, as before.
+const { token: oauthToken, why } = await accountTokenIfAny();
+if (why) console.error(`canary: ${why}; running on the CLI's own login`);
+
 // The company tools answered in this process (engine.hostMcp), next to the guard; --guard command stays the default route, with
 // no `initialize`. No hq here: what they write stays in the WAL.
 const company = opt.guard !== 'host' ? null : companyServer({ COMPANY_STATE_DIR: stateRoot, COMPANY_SHIFT: shift, COMPANY_IDENTITY: 'canary', COMPANY_HOME: cwd }, () => {});
 
 const p = new ClaudeProcess({
-  identity: 'canary', shift, sessionId, resume: false, cwd, settingsFile, stateRoot, claudeBin: bin, model: opt.model,
+  identity: 'canary', shift, sessionId, resume: false, cwd, settingsFile, stateRoot, claudeBin: bin, model: opt.model, oauthToken,
 }, {
   onEvent,
   ...(opt.guard === 'host' ? { preToolUse: (input) => preToolUse(input, { env: process.env, stateRoot, shift, strict: true }) } : {}),
@@ -99,7 +105,10 @@ try {
     const u = await p.usage();
     const f = u?.rate_limits?.five_hour?.utilization, s = u?.rate_limits?.seven_day?.utilization;
     // five_hour is null while no 5-hour window is open (an account that has not been used in 5 hours).
-    mark('get_usage', (typeof f === 'number' || f == null) && typeof s === 'number', `5h=${f ?? '-'}% 7d=${s}%`);
+    // A setup token (the account's, below hq) reads no quota numbers, and the answer says so.
+    const none = !!oauthToken && u?.rate_limits_available === false && u.rate_limits === null;
+    mark('get_usage', none || ((typeof f === 'number' || f == null) && typeof s === 'number'),
+      none ? 'answered; a setup token reads no quota' : `5h=${f ?? '-'}% 7d=${s}% keys=${Object.keys(u ?? {})}`);
   } catch (e) { mark('get_usage', false, e.message); }
 
   // turn 1: hook context + Bash tool + streaming + echo + lifecycle
@@ -214,7 +223,7 @@ try {
   const out = await new Promise((res) => {
     execFile(bin, ['-p', '--session-id', sessionId, '--setting-sources', 'project,local', '--strict-mcp-config',
       '--model', opt.model, '--output-format', 'json', '--', 'Reply OK'],
-    { cwd, timeout: 60_000, env: { ...process.env, DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_SESSION_ID: '' } },
+    { cwd, timeout: 60_000, env: { ...process.env, DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_SESSION_ID: '', ...(oauthToken ? { CLAUDE_CODE_OAUTH_TOKEN: oauthToken } : {}) } },
     (err, stdout, stderr) => res({ code: err?.code ?? 0, stdout, stderr }));
   });
   const inUse = /already in use/i.test(out.stderr + out.stdout);
@@ -227,7 +236,7 @@ try {
   const sid = randomUUID();
   const run = (resume) => {
     const evs = [];
-    const c = new ClaudeProcess({ identity: 'canary', shift, sessionId: sid, resume, cwd, settingsFile, stateRoot, claudeBin: bin, model: opt.model },
+    const c = new ClaudeProcess({ identity: 'canary', shift, sessionId: sid, resume, cwd, settingsFile, stateRoot, claudeBin: bin, model: opt.model, oauthToken },
       { onEvent: (ev) => { evs.push(ev); onEvent(ev); } });
     return { c, evs };
   };

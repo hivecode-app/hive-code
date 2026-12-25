@@ -1,17 +1,17 @@
 // A disk that fills up under the company (task 382). On 22/10 at 18:40 the disk of hq-host hit 100% with 273MB left,
 // which killed the worktree of task 347: docker had piled up 55GB of images and 43GB of build cache, and /tmp another 7GB.
 // Now, every 5 minutes, hq reads how full the disk is, here and on each node:
-//   85% → scripts/disk-clean.mjs runs at once (at most once in 30 minutes per machine; the daily timer runs the same script);
+//   80% (PRESSED_AT of disk-clean.mjs) → scripts/disk-clean.mjs runs at once (at most once in 30 minutes per machine; the daily timer runs the same script);
 //   92% (after that cleaning) → one urgent item for him, with the five biggest consumers.
 // Task 1531: on 07/11 the 92% item sat in his inbox for 13 hours while the disk went to 100%, and the cleaning freed 0:
 // what had grown (worktrees workers opened in lumo, hourly backups of a 2.6GB hq.db, copies of hq.db in /tmp) was
 // outside it, and the consumers list did not even show the lumo worktrees (~/new-lumo-application is not under
 // ~/projects). The monitoring probe at 80% had told רותם once, on 01/11, and stayed open since. Now, here (not on a
-// node): at 85% the leftovers of tasks go too (leftovers-gc.ts) and the backups are pruned to their policy; the
+// node): at that threshold the leftovers of tasks go too (leftovers-gc.ts) and the backups are pruned to their policy; the
 // consumers list has every charter's worktree_dir, the backups and hq.db; and at 92%, and again at 97%, the
 // automation's owner gets a `now` message too, so a worker acts and not only an inbox item waits for him.
 // The automation is `disk-watch` in org.yaml; off, nothing is read and nothing is deleted.
-import { execFile } from 'node:child_process';
+import { execFile } from './spawner.ts';
 import { existsSync, readdirSync, statfsSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
@@ -20,14 +20,17 @@ import type { Hq } from './hq.ts';
 import { q } from './nodes.ts';
 import { pruneBackups } from './backup.ts';
 import { readCharter } from './workspace.ts';
+import { PRESSED_AT } from '../../../scripts/disk-clean.mjs';
 
 export const AUTOMATION = 'disk-watch';
-export const CLEAN_AT = 85;
+/** The script's own threshold (task 2741): one number for both. The monitoring probe warns above it (85%, task 3356). */
+export const CLEAN_AT = PRESSED_AT;
 export const ALERT_AT = 92;
 /** A second, separate alert the same day: 92% that kept growing. */
 export const CRITICAL_AT = 97;
 export const CLEAN_EVERY_MS = 30 * 60_000;
-const KEEP_AFTER_CLOSE_MS = 24 * 3600_000;
+/** hq cleans only from CLEAN_AT, a disk under pressure: a closed task's /tmp goes 2 hours after close (#527, disk-clean.mjs). */
+export const KEEP_AFTER_CLOSE_MS = 2 * 3600_000;
 const SCRIPT = fileURLToPath(new URL('../../../scripts/disk-clean.mjs', import.meta.url));
 
 export interface Usage { pct: number; freeMb: number }
@@ -53,7 +56,7 @@ export function parseBytes(text: string): number {
   return Math.round(Number(m[1]) * 1024 ** pow[m[2]!]!);
 }
 
-/** The output of CONSUMERS_CMD → biggest first. Docker volumes are listed (they are space) but the cleaning never touches them. */
+/** The output of CONSUMERS_CMD → biggest first. Docker volumes are listed whole; the cleaning takes only anonymous ones, unused and over 24 hours old, and none on a portable node. */
 export function parseConsumers(out: string): Consumer[] {
   const rows: Consumer[] = [];
   for (const line of out.split('\n')) {
@@ -87,8 +90,9 @@ export const consumersCmd = (paths: string[] = []) => paths.length
   : CONSUMERS_CMD;
 
 export type CleanScope = 'machine' | 'company';
-export const cleanArgs = (closed: number[], scope: CleanScope): string[] =>
-  ['--json', '--closed-tasks', closed.join(','), ...(scope === 'company' ? ['--company-only'] : [])];
+/** `volumes`: unused anonymous docker volumes go too. They are the whole machine's, so never with --company-only. */
+export const cleanArgs = (closed: number[], scope: CleanScope, volumes = false): string[] =>
+  ['--json', ...(volumes && scope === 'machine' ? ['--volumes'] : []), '--closed-tasks', closed.join(','), ...(scope === 'company' ? ['--company-only'] : [])];
 /** The last line the script prints; --company-only answers with the names it removed and no sizes. */
 export function cleanResult(out: string): CleanResult {
   const r = JSON.parse(out.trim().split('\n').pop()!) as CleanResult & { removed?: string[] };
@@ -103,7 +107,7 @@ export function localMachine(path: string, extra: () => string[] = () => [], sco
       return { pct: Math.round(((s.blocks - s.bavail) / s.blocks) * 100), freeMb: Math.round((s.bavail * s.bsize) / 1024 ** 2) };
     },
     async clean(closed) {
-      return cleanResult(await sh(process.execPath, [SCRIPT, ...cleanArgs(closed, scope)], 35 * 60_000));
+      return cleanResult(await sh(process.execPath, [SCRIPT, ...cleanArgs(closed, scope, true)], 35 * 60_000));
     },
     async consumers() {
       // du of a path inside another one counts it twice: the list is "who is big", not a sum.
@@ -114,8 +118,11 @@ export function localMachine(path: string, extra: () => string[] = () => [], sco
 }
 
 type Exec = (cmd: string, input?: string, timeoutMs?: number) => Promise<string>;
-/** A node mirrors this machine's $HOME and checkouts (nodes.ts), so the same script is at the same path there. */
-export function remoteMachine(name: string, exec: Exec, scope: CleanScope = 'machine'): Machine {
+/**
+ * A node mirrors this machine's $HOME and checkouts (nodes.ts), so the same script is at the same path there.
+ * `volumes`: may the cleaning remove unused anonymous docker volumes there. Not on a portable node, the owner's laptop (task 3730).
+ */
+export function remoteMachine(name: string, exec: Exec, scope: CleanScope = 'machine', volumes = false): Machine {
   return {
     name,
     async usage() {
@@ -123,7 +130,7 @@ export function remoteMachine(name: string, exec: Exec, scope: CleanScope = 'mac
       return { pct: parseInt(pct ?? '0', 10), freeMb: parseInt(avail ?? '0', 10) };
     },
     async clean(closed) {
-      const args = cleanArgs(closed, scope).map((a) => (a.startsWith('--') ? a : q(a))).join(' ');
+      const args = cleanArgs(closed, scope, volumes).map((a) => (a.startsWith('--') ? a : q(a))).join(' ');
       return cleanResult(await exec(`node ${q(SCRIPT)} ${args}`, undefined, 35 * 60_000));
     },
     async consumers() { return parseConsumers(await exec(CONSUMERS_CMD, undefined, 3 * 60_000).catch(() => '')); },
@@ -138,7 +145,7 @@ export class DiskWatch {
     this.hq = hq;
     this.machines = machines ?? (() => [
       localMachine(hq.cfg.stateDir, () => localPaths(hq.cfg.companyDir, hq.cfg.stateDir), hq.cfg.diskClean),
-      ...hq.nodes.list.map((n) => remoteMachine(n.def.name, (c, i, t) => n.exec(c, i, t), hq.cfg.diskClean)),
+      ...hq.nodes.list.map((n) => remoteMachine(n.def.name, (c, i, t) => n.exec(c, i, t), hq.cfg.diskClean, !n.def.portable)),
     ]);
   }
 
@@ -153,7 +160,7 @@ export class DiskWatch {
     return !!o && this.hq.store.toggle(`${o}/${AUTOMATION}`);
   }
 
-  /** Tasks known to be done for more than 24 hours: only their /tmp may go. */
+  /** Tasks known to be done for more than KEEP_AFTER_CLOSE_MS: only their /tmp may go. */
   closedTasks(): number[] {
     const { db } = this.hq.store;
     return (db.prepare(`SELECT id FROM tasks WHERE state = 'done' AND updated_at <= ?`).all(this.hq.store.now() - KEEP_AFTER_CLOSE_MS) as { id: number }[]).map((r) => r.id);

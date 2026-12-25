@@ -4,7 +4,7 @@
 // PR that is still open. It flushes when enough updates wait or the oldest has waited long enough, so at least daily.
 // The automation is `memory-files` in org.yaml; its owner gets the PR to review and merge.
 // Registries (open-*.md, *-actions.md, customers.md; a company team's memory/company/<team>/open-*.md) skip the PR and land on main at once: memory-registry.ts.
-import { execFile } from 'node:child_process';
+import { execFile } from './spawner.ts';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, normalize } from 'node:path';
@@ -28,6 +28,14 @@ export function memoryFilePath(raw: unknown): string | null {
   if (!/^memory\/[A-Za-z0-9._/-]+\.md$/.test(p) || p.split('/').some((s) => s === '..' || s === '.' || s === '')) return null;
   return p;
 }
+
+/**
+ * The `remember` ops with a file that no write took yet (memory_file_ops), by the ops_memory_file index alone (task 2335): only
+ * the few that wait have their row and `args` read. Reading `args` to tell a registry from a file, before that, read every
+ * `remember` there ever was; with every `ops` row, 13,004 pages from disk to find 3, and a 31-second freeze of hq.
+ */
+export const PENDING_MEMORY_OPS = `SELECT p.rowid FROM ops p WHERE p.op = 'remember' AND json_extract(p.args, '$.file') IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM memory_file_ops f WHERE f.op_id = p.id)`;
 
 /** One file update applied to the file's current text. */
 export function applyUpdate(current: string | null, text: string, mode: FileMode): string {
@@ -90,9 +98,7 @@ export class MemoryFiles {
 
   pending(): Pending[] {
     const rows = this.db.prepare(`SELECT o.id, o.identity, o.args, o.received_at FROM ops o
-      WHERE o.op = 'remember' AND json_extract(o.args, '$.file') IS NOT NULL
-        AND COALESCE(json_extract(o.args, '$.registry'), 0) != 1
-        AND NOT EXISTS (SELECT 1 FROM memory_file_ops f WHERE f.op_id = o.id)
+      WHERE o.rowid IN (${PENDING_MEMORY_OPS}) AND COALESCE(json_extract(o.args, '$.registry'), 0) != 1
       ORDER BY o.received_at, o.rowid`).all() as PendingRow[];
     return rows.flatMap((r) => {
       const a = JSON.parse(r.args) as Record<string, unknown>;

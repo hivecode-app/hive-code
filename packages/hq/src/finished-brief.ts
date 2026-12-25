@@ -16,7 +16,8 @@ const when = (ts: number) => `${new Date(ts).toISOString().slice(0, 16).replace(
 const quote = (s: string) => s.trim().split('\n').map((l) => `> ${l}`).join('\n');
 
 export function handoffYaml(a: Record<string, unknown>): string {
-  return Object.entries(a).filter(([, v]) => v != null && v !== '' && !(Array.isArray(v) && !v.length))
+  // `new_conversation` started this very conversation: not an instruction to it.
+  return Object.entries(a).filter(([k, v]) => k !== 'new_conversation' && v != null && v !== '' && !(Array.isArray(v) && !v.length))
     .map(([k, v]) => Array.isArray(v) ? `${k}:\n${v.map((x) => `  - ${String(x)}`).join('\n')}` : `${k}: ${String(v)}`).join('\n');
 }
 

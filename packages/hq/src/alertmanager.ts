@@ -3,7 +3,9 @@
 // Only GET: no POST, no silences. A critical alert (labels.severity == "critical") wakes רותם once by its fingerprint, and one note
 // when it has been gone from the list for `resolve_after` (5m): one that flaps (gone for a round, then back) says nothing more.
 // A namespace marked `prod: false` in the charter (a dev namespace) is not production: its alerts reach her at `later`, not urgent and not as
-// a production anomaly (the mailbox still delivers it, a resting shift included, like any message from hq). ssh or exec that failed, no alertmanager pod, garbage: that namespace is unknown, not a failure,
+// a production anomaly (the mailbox still delivers it, a resting shift included, like any message from hq). Such a namespace can also
+// list `quiet: [alertname, ..]`: those alerts there tell no one, not when they open and not when they are gone (lumo-dev's TinodeReadsOnPrimary,
+// 13/12: the owner of the project decided dev is not told about it). Only on `prod: false`: production is never quieted this way. ssh or exec that failed, no alertmanager pod, garbage: that namespace is unknown, not a failure,
 // and its open alerts stay as they were. Unknown for more than BLIND_MS: one separate message, "no sight of Alertmanager".
 // One cluster's Alertmanager can carry another project's alerts (a bot's in a product's prod namespace, 28/10): `match` keeps only the alerts whose
 // labels have every key=value of it, `exclude` drops those matching any of its selectors (so the two probes don't both tell), and
@@ -17,7 +19,12 @@ export type LabelSelector = Record<string, string>;
 export interface AmFilter { match?: LabelSelector; exclude?: LabelSelector[]; critical?: string[]; warning?: string[] }
 
 export interface AlertmanagerSpec extends AmFilter { target: string; identityFile: string | null; namespaces: string[]; nonProd?: string[]; resolveAfterMs?: number;
-  notify?: string; cc?: string[] }
+  /** Per `prod: false` namespace: the alertnames that tell no one there (`quiet` in the charter). */
+  quiet?: Record<string, string[]>;
+  notify?: string; cc?: string[];
+  /** `service_alerts`: the alertnames that are the service failing (MessageNotDelivered), what brings a lasting root to the owner
+   *  (root-signals.ts, failingService). Not every critical alert: a certificate expiring in days is not the service failing now. */
+  serviceAlerts?: string[] }
 
 export type AmSeverity = 'critical' | 'warning';
 
@@ -113,7 +120,7 @@ export interface AmState { open: Record<string, { ns: string; alertname: string;
 
 export interface AmMessage { id: string; anomaly: boolean; priority: 'now' | 'next' | 'later'; body: string; event: 'probe.anomaly' | 'probe.warning' | 'probe.recovered' | 'probe.nonprod' }
 
-export interface AmOptions { toOwner?: string; nonProd?: string[]; resolveAfterMs?: number }
+export interface AmOptions { toOwner?: string; nonProd?: string[]; resolveAfterMs?: number; quiet?: Record<string, string[]> }
 
 const span = (ms: number): string => ms % 60_000 ? `${Math.round(ms / 1000)} שניות` : ms === 60_000 ? 'דקה' : `${ms / 60_000} דקות`;
 const utc = (s: string): string => { const t = Date.parse(s); return Number.isFinite(t) ? `${new Date(t).toISOString().replace('T', ' ').slice(0, 19)} UTC` : s || '—'; };
@@ -123,12 +130,16 @@ export function amRound(key: string, target: string, prev: AmState, reading: AmR
   const toOwner = opts.toOwner ?? 'לבעלים';
   const nonProd = new Set(opts.nonProd ?? []);
   const resolveAfter = opts.resolveAfterMs ?? RESOLVE_AFTER_MS;
+  // Quiet only where the namespace is not production, whatever the options say.
+  const quiet = (ns: string, name: string | undefined): boolean => nonProd.has(ns) && !!opts.quiet?.[ns]?.includes(name ?? '');
   const state: AmState = { open: { ...prev.open }, blind: { ...prev.blind } };
   const messages: AmMessage[] = [];
   const fresh: { ns: string; a: AmAlert }[] = [];
   const gone: string[] = [];
   const back: string[] = [];
-  for (const [ns, r] of Object.entries(reading)) {
+  // One told before it was quieted is dropped without a note: its close would be the message quiet is there to stop.
+  for (const [k, o] of Object.entries(state.open)) if (quiet(o.ns, o.alertname)) delete state.open[k];
+  for (let [ns, r] of Object.entries(reading)) {
     if (!Array.isArray(r)) {
       // No answer: the open alerts of this namespace stay as they were. Its clock of blindness starts or goes on.
       const b = state.blind[ns] ?? { since: now, told: false, error: r.error };
@@ -137,6 +148,7 @@ export function amRound(key: string, target: string, prev: AmState, reading: AmR
     }
     if (state.blind[ns]?.told) back.push(ns);
     delete state.blind[ns];
+    r = r.filter((a) => !quiet(ns, a.labels.alertname));
     const now_ = new Set(r.map((a) => `${ns}/${a.fingerprint}`));
     for (const a of r) {
       const k = `${ns}/${a.fingerprint}`;

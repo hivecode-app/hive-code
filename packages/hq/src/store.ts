@@ -4,6 +4,8 @@ import Database from 'better-sqlite3';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DEFAULT_NAMES, pre, type HqEvent, type IdentityId } from '@company/shared';
+import { ANSWERED, READ_WITHOUT_ECHO } from './delivery-read.ts';
+import { guardScans } from './scan-guard.ts';
 
 export type DB = Database.Database;
 
@@ -76,7 +78,7 @@ const MIGRATIONS: string[] = [
     state TEXT NOT NULL DEFAULT 'queued',   -- queued | delivered | seen | handled | failed
     attempts INTEGER NOT NULL DEFAULT 0,
     resurrected INTEGER NOT NULL DEFAULT 0,
-    held_by_cli INTEGER NOT NULL DEFAULT 0, -- left in a dead CLI's queue by an older host: sent again at the next start
+    held_by_cli INTEGER NOT NULL DEFAULT 0, -- 1 on a queued one: a host from before resend left it in its CLI's queue; sent again at the next start
     shift_id TEXT,
     error TEXT,
     created_at INTEGER NOT NULL,
@@ -704,6 +706,209 @@ const MIGRATIONS: string[] = [
 
   // v51: the owner spoke this message and a transcription wrote it. The worker is told that words may be misheard (mailbox.ts envelope).
   `ALTER TABLE messages ADD COLUMN dictated INTEGER NOT NULL DEFAULT 0;`,
+
+  // v52, task 1725: the error-catcher's signature is the problem (type, area, message), not the worker or the message id
+  // (183 signatures were 29 errors, 151 of them muted). area: accounts | messages | servers | …; identities: {identity: n};
+  // rounds: how many times it came up; history: [{at, count, end, by, task}] of the rounds before; a mute has who, when,
+  // and how many came since (muted_count: over MUTE_WAKE it wakes). from_owner: his message that was not delivered, never muted.
+  // The old rows are grouped again by error-watch.ts regroup(), once, at the first sweep after deploy.
+  `ALTER TABLE error_signatures ADD COLUMN area TEXT NOT NULL DEFAULT '';
+   ALTER TABLE error_signatures ADD COLUMN identities TEXT NOT NULL DEFAULT '{}';
+   ALTER TABLE error_signatures ADD COLUMN rounds INTEGER NOT NULL DEFAULT 1;
+   ALTER TABLE error_signatures ADD COLUMN history TEXT NOT NULL DEFAULT '[]';
+   ALTER TABLE error_signatures ADD COLUMN muted_at INTEGER;
+   ALTER TABLE error_signatures ADD COLUMN muted_by TEXT;
+   ALTER TABLE error_signatures ADD COLUMN muted_count INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE error_signatures ADD COLUMN from_owner INTEGER NOT NULL DEFAULT 0;`,
+
+  // v53, task 1726: heard, how many rounds of a signature reached someone (not taken back by a storm), counted apart from
+  // its history, which keeps only the last 20: "זו הפעם ה-N" does not go down after a storm. From the history kept so far.
+  `ALTER TABLE error_signatures ADD COLUMN heard INTEGER NOT NULL DEFAULT 0;
+   UPDATE error_signatures SET heard = (SELECT COUNT(*) FROM json_each(error_signatures.history) WHERE json_extract(value, '$.end') IS NOT 'storm');`,
+
+  // v54, #398: every shift on every machine runs on the token of an account hq holds (accounts.ts setToken). token_path
+  // and expires_at were there since v1 and never written. token_sha: sha256 of the file, checked at every launch (drift);
+  // expires_estimated: a token from before, whose expiry is its file's mtime + a year; expiry_told_at: the reminder 14
+  // days before it, once per expiry.
+  `ALTER TABLE accounts ADD COLUMN token_sha TEXT;
+   ALTER TABLE accounts ADD COLUMN expires_estimated INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE accounts ADD COLUMN expiry_told_at INTEGER;`,
+
+  // v55, task 1728 (#261): a message left `delivered` by a shift that is no longer up (136 on 09/11). From here on a shift
+  // that ends sorts them (mailbox.ts requeueUndelivered); these ended before that, by the same rule (delivery-read.ts).
+  // Read without its echo: `seen`. Unread, to a worker whose task closed since: closed quietly, weeks late, with no
+  // notice to anyone. Unread and older than a day: closed too, since sent now it would be acted on late (a GO for a
+  // rollout of 02/11). Otherwise it waits again, from scratch. What the CLI holds for a resume is left to the resume.
+  `CREATE TEMP TABLE stale_delivered AS SELECT m.id, ${READ_WITHOUT_ECHO} AS read,
+     COALESCE((SELECT t.state = 'done' FROM tasks t JOIN identities i ON i.id = t.identity
+       WHERE t.identity = m.to_identity AND i.team_kind = 'task' ORDER BY t.id DESC LIMIT 1), 0) AS closed,
+     m.created_at < CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 86400000 AS old
+   FROM messages m WHERE m.state = 'delivered' AND m.to_identity != 'owner'
+     AND NOT EXISTS (SELECT 1 FROM shifts s WHERE s.id = m.shift_id AND s.state IN ('starting','live'));
+   UPDATE messages SET state = 'seen', seen_at = COALESCE(seen_at, delivered_at, created_at)
+     WHERE id IN (SELECT id FROM stale_delivered WHERE read);
+   UPDATE messages SET state = 'failed', failed_at = COALESCE(failed_at, delivered_at, created_at), error = 'המשימה כבר נסגרה'
+     WHERE id IN (SELECT id FROM stale_delivered WHERE NOT read AND closed);
+   UPDATE messages SET state = 'failed', failed_at = COALESCE(failed_at, delivered_at, created_at),
+       error = 'נמסרה למשמרת שנגמרה בלי שנקראה, וישנה מכדי לשלוח אותה עכשיו'
+     WHERE held_by_cli = 0 AND id IN (SELECT id FROM stale_delivered WHERE NOT read AND NOT closed AND old);
+   UPDATE messages SET state = 'queued', shift_id = NULL, delivered_at = NULL, last_attempt_at = NULL, resurrected = 0
+     WHERE held_by_cli = 0 AND id IN (SELECT id FROM stale_delivered WHERE NOT read AND NOT closed AND NOT old);
+   DROP TABLE stale_delivered;`,
+
+  // v56, task 1955: a wake at a time a worker committed to (wakes.ts), kept here and not in its session: a timer inside
+  // the session (CronCreate, ScheduleWakeup, a loop) died with it when it rested or rotated. One table for the three
+  // kinds: the worker's own (`status` wake_at, or its CronCreate/ScheduleWakeup turned into one by the hook), an
+  // estimate's reminder (due − lead), and hq's wake of a task that rested (was scheduler.wakeResting).
+  // Pending: fired_at and closed_at NULL. Fired, waiting for a turn: fired_at set, closed_at NULL.
+  // outcome: taken (a turn took it) | escalated | fired (no follow-up for its kind) | replaced | cancelled.
+  `CREATE TABLE IF NOT EXISTS wakes (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     identity TEXT NOT NULL,
+     task INTEGER,                           -- the task it was set on; it closes with it
+     at INTEGER NOT NULL,
+     reason TEXT NOT NULL,                   -- one line
+     source TEXT NOT NULL,                   -- worker | estimate | rest
+     ref TEXT,                               -- estimate: its id · worker: the op or tool_use id · rest: the message id
+     created_at INTEGER NOT NULL,
+     fired_at INTEGER,
+     msg_id TEXT,
+     escalated_to TEXT,
+     closed_at INTEGER,
+     outcome TEXT
+   );
+   CREATE INDEX IF NOT EXISTS wakes_open ON wakes(closed_at, at);
+   CREATE INDEX IF NOT EXISTS wakes_identity ON wakes(identity, closed_at);
+   CREATE INDEX IF NOT EXISTS wakes_ref ON wakes(ref);
+   CREATE INDEX IF NOT EXISTS wakes_task ON wakes(task, source);
+   -- What was open when this went in: a task that rests now is woken as if it rested now (it was, by wakeResting),
+   -- and an open estimate not reminded yet gets its reminder (estimates.ts remindLead), if there is still time for it.
+   INSERT INTO wakes (identity, task, at, reason, source, ref, created_at)
+     SELECT t.identity, t.id, CAST(strftime('%s','now') AS INTEGER) * 1000 + 600000, 'המשימה נחה באמצע', 'rest',
+       'task-' || t.id || '-rest-wake-' || t.updated_at, CAST(strftime('%s','now') AS INTEGER) * 1000
+     FROM tasks t WHERE t.state = 'resting' AND t.identity IS NOT NULL;
+   INSERT INTO wakes (identity, task, at, reason, source, ref, created_at)
+     SELECT e.identity, e.task, e.due_at - MIN(MAX((e.due_at - e.created_at) * 0.2, 120000), 600000), e.what, 'estimate', CAST(e.id AS TEXT),
+       CAST(strftime('%s','now') AS INTEGER) * 1000
+     FROM estimates e WHERE e.closed_at IS NULL AND e.reminded_at IS NULL AND e.due_at > CAST(strftime('%s','now') AS INTEGER) * 1000
+       AND MIN(MAX((e.due_at - e.created_at) * 0.2, 120000), 600000) < e.due_at - e.created_at;`,
+  // v57, task 2145: the tasks a GO covers, as the requester named them (request_go `tasks`, a JSON array of task ids).
+  // A lead's GO that bundles a release is written to him in product words, with no numbers: without this, every task
+  // in it was "stuck with no GO" after 6 hours (awaiting.ts goAbout) and woke its opener for nothing.
+  `ALTER TABLE inbox ADD COLUMN tasks TEXT;`,
+  // v58, task 2223: who owns each tab of the shared Chrome (tab/tabs.ts). A tab is closed when its owners are gone or it was
+  // left untouched, so 35 tabs of finished work no longer hold 10GB of the server (18/11/2026).
+  `CREATE TABLE IF NOT EXISTS browser_tabs (
+    target TEXT PRIMARY KEY,                 -- CDP target id
+    kind TEXT NOT NULL,                      -- agent | person | orphan | unknown
+    owners TEXT NOT NULL DEFAULT '[]',       -- JSON [{session, pid, start, identity, shift}] of the agent kind
+    url TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    touched_at INTEGER NOT NULL,
+    gone_at INTEGER,                         -- no longer in Chrome; kept a day to know a tab Chrome restored by its url
+    closed TEXT,                             -- hq closed it: owner-gone | idle | orphan | unknown
+    told INTEGER NOT NULL DEFAULT 0          -- its living owners were told (\`lost\` on their next call)
+  );`,
+  // Task 2287: a worker's messages newest first (mailbox.list), and his conversations' last message per worker
+  // and his unread per worker (conversations.ts), by index: an OR over to and from sorted every message of that worker,
+  // every time, and the unread count read every message to him for its kind (with kind in the index, none is read).
+  // Partial (`created_at > 0`, true of every message): hq.db has no ANALYZE statistics, so the planner picks among
+  // indexes by their shape, and a plain index on to_identity took over the queries tuned for messages_to and
+  // messages_ref (pending mail, a report by its ref). Only a query that says `created_at > 0` can use these.
+  `CREATE INDEX IF NOT EXISTS messages_to_at ON messages(to_identity, created_at) WHERE created_at > 0;
+   CREATE INDEX IF NOT EXISTS messages_from_at ON messages(from_identity, created_at) WHERE created_at > 0;
+   CREATE INDEX IF NOT EXISTS messages_to_from ON messages(to_identity, from_identity, created_at, kind) WHERE created_at > 0;`,
+  // Task 2335: the history walks that froze hq for 3 to 30 seconds, read from disk one page at a time (measured on 19/11).
+  // Partial, so only a query that names their WHERE uses them (see v59): the memory files' pending writes read every
+  // `ops` row (13,004 pages for 3 rows; now 62, with the query in memory-files.ts), recall read every `ops` row for
+  // its newest 2,000 remembers (13,810 pages; now 1,743), and the gathering window read every message ever delivered to
+  // its recipient for the last one (14,090 pages; now 15). The tickets left unopened by a crash (ingest.ts
+  // drainPendingTickets) read every `ops` row on each start, and so did the PR backfill (awaiting.ts backfillPrRepos), once
+  // per task it fills. The company's day (company-day.ts) read every message for one day's. Built on `ops` and `messages`
+  // only, none on `events`.
+  `CREATE INDEX IF NOT EXISTS ops_memory_file ON ops(received_at, id) WHERE op = 'remember' AND json_extract(args, '$.file') IS NOT NULL;
+   CREATE INDEX IF NOT EXISTS ops_recall ON ops(received_at) WHERE op IN ('remember','handoff');
+   CREATE INDEX IF NOT EXISTS messages_to_delivered ON messages(to_identity, delivered_at) WHERE delivered_at IS NOT NULL;
+   CREATE INDEX IF NOT EXISTS ops_open_ticket ON ops(id) WHERE op = 'open_ticket';
+   CREATE INDEX IF NOT EXISTS ops_close_team ON ops(received_at) WHERE op = 'close_team';
+   CREATE INDEX IF NOT EXISTS messages_day ON messages(created_at) WHERE kind != 'note';`,
+  // Task 2482: a lease's duration as the worker asked it in reserve (`minutes`; null = the class's timeout), its upper ceiling
+  // (the class's max_minutes; null on a lease from before, whose ceiling is timeout_ms), and when it went past what it asked
+  // while company-run still beat and was renewed (leases.ts sweep): the worker hears that once.
+  `ALTER TABLE leases ADD COLUMN asked_ms INTEGER;
+   ALTER TABLE leases ADD COLUMN max_ms INTEGER;
+   ALTER TABLE leases ADD COLUMN renewed_at INTEGER;`,
+  // Task 2545: the task list's open_team calls (task-product.ts openOps) read every `ops` row on the first call after each
+  // start: `rowid > 0` is a SEARCH by the primary key from the first row to the last (15,886 pages, 0.6 to 1 second on a cold
+  // disk, more under load). On 24/11 hq froze 46 seconds on its first /api/tasks and was restarted. Partial, with the
+  // task in it: the list reads the 2,537 calls from the index alone (11 ms cold).
+  `CREATE INDEX IF NOT EXISTS ops_open_team ON ops(json_extract(ack, '$.result.task'), id) WHERE op = 'open_team';`,
+  // Task 3002: how much of an http probe's latency was hq's own DNS lookup (probes.ts runHttpProbe; 0 from its cache, null for other kinds).
+  `ALTER TABLE probe_results ADD COLUMN dns_ms INTEGER;`,
+  // Task 3396: a shift Claude refused for quota mid-work (quota-stops.ts). On 18/12 a worker's turn was refused a second after a
+  // change in production with a GO, every account was full, and nothing said so: the turn "ended", its messages and the
+  // wakes that came after counted as taken, and no one woke it when an account opened. One row per identity while it stands:
+  // the messages that went into refused turns (msgs, JSON [{id, from, body}]), who heard (told), and what was at stake.
+  // A wake whose message went into such a turn fires again (wakes.tries names its new message: wake-<id>-<tries>).
+  `CREATE TABLE IF NOT EXISTS quota_stops (
+     identity TEXT PRIMARY KEY,
+     shift_id TEXT NOT NULL,
+     account TEXT,
+     task INTEGER,
+     at INTEGER NOT NULL,                    -- the first refused turn
+     last_at INTEGER NOT NULL,               -- the latest one
+     text TEXT NOT NULL,                     -- the window that ran out, in words (rate_limit's rateLimitType)
+     msgs TEXT NOT NULL DEFAULT '[]',
+     stakes TEXT NOT NULL DEFAULT '',
+     told TEXT NOT NULL DEFAULT '[]'
+   );
+   ALTER TABLE wakes ADD COLUMN tries INTEGER NOT NULL DEFAULT 0;`,
+  // Task 3708: the model a run fell to after a safeguards' stop (model-switch.ts); null = the one hq started it with.
+  `ALTER TABLE shifts ADD COLUMN lower_model TEXT;`,
+  // Task 3719: what the CLI left in its queue waited `delivered` for a resume that never delivers it (held_by_cli 1: its exit
+  // said so, 2: assumed). 49 on 23/12, all of ended shifts, 40 of them the close notes of closed tasks. By v55's rule:
+  // answered, or assumed held and worked after: `seen`. To a worker whose task closed, or older than a day: closed quietly,
+  // never sent late. His words are never closed quietly: they wait again, and reach the worker or whoever is responsible.
+  // One whose shift is still up is sorted as that shift ends.
+  `CREATE TEMP TABLE was_held AS SELECT m.id, m.from_identity = 'owner' AS his, (${ANSWERED} OR (m.held_by_cli = 2 AND ${READ_WITHOUT_ECHO})) AS read,
+     COALESCE((SELECT t.state = 'done' FROM tasks t JOIN identities i ON i.id = t.identity
+       WHERE t.identity = m.to_identity AND i.team_kind = 'task' ORDER BY t.id DESC LIMIT 1), 0) AS closed,
+     m.created_at < CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 86400000 AS old
+   FROM messages m WHERE m.state = 'delivered' AND m.held_by_cli != 0
+     AND NOT EXISTS (SELECT 1 FROM shifts s WHERE s.id = m.shift_id AND s.state IN ('starting','live'));
+   UPDATE messages SET held_by_cli = 0 WHERE held_by_cli != 0;
+   UPDATE messages SET state = 'seen', seen_at = COALESCE(seen_at, delivered_at, created_at)
+     WHERE id IN (SELECT id FROM was_held WHERE read);
+   UPDATE messages SET state = 'failed', failed_at = COALESCE(failed_at, delivered_at, created_at), error = 'המשימה כבר נסגרה'
+     WHERE id IN (SELECT id FROM was_held WHERE NOT read AND NOT his AND closed);
+   UPDATE messages SET state = 'failed', failed_at = COALESCE(failed_at, delivered_at, created_at),
+       error = 'נמסרה למשמרת שנגמרה בלי שנקראה, וישנה מכדי לשלוח אותה עכשיו'
+     WHERE id IN (SELECT id FROM was_held WHERE NOT read AND NOT his AND NOT closed AND old);
+   UPDATE messages SET state = 'queued', shift_id = NULL, delivered_at = NULL, last_attempt_at = NULL, resurrected = 0, error = NULL
+     WHERE id IN (SELECT id FROM was_held WHERE NOT read AND (his OR (NOT closed AND NOT old)));
+   DROP TABLE was_held;`,
+  // Task 3791: the Claude Code a run is on. A live run keeps the one it started with, so an update of it is over only when
+  // no live shift is on an older one (model-switch.ts). Filled from the host's hello and each turn's init.
+  `ALTER TABLE shifts ADD COLUMN cli_version TEXT;`,
+  // #749: a message of his that became an answer is stored under the answer's id. Its own id is kept here with the message
+  // it became (null: hq's own ask, which has none), so the app sending it again gets the same answer and decides nothing.
+  `CREATE TABLE answered_by_message (msg_id TEXT PRIMARY KEY, message_id TEXT, at INTEGER NOT NULL) WITHOUT ROWID;`,
+  // Task 3809: what the loops ask every few seconds, each read of a whole table (or of every message of his) to find a few
+  // rows. With the disk busy each page is a wait on the event loop. The partial ones hold the open rows only, and match a
+  // query that names their WHERE.
+  `CREATE INDEX IF NOT EXISTS shifts_up ON shifts(machine) WHERE state IN ('starting','live');
+   CREATE INDEX IF NOT EXISTS shifts_unit ON shifts(ended_at) WHERE state IN ('ended','dead') AND unit IS NOT NULL AND unit_released_at IS NULL;
+   CREATE INDEX IF NOT EXISTS tasks_placed ON tasks(machine) WHERE (state != 'done' OR worktree IS NOT NULL);
+   CREATE INDEX IF NOT EXISTS tasks_open ON tasks(updated_at) WHERE state != 'done';
+   CREATE INDEX IF NOT EXISTS tasks_news ON tasks(project, state, started_at, updated_at);
+   CREATE INDEX IF NOT EXISTS tasks_owner_done ON tasks(owner_done_at, state) WHERE for_owner = 1;
+   CREATE INDEX IF NOT EXISTS tasks_worktree ON tasks(worktree) WHERE worktree IS NOT NULL;
+   CREATE INDEX IF NOT EXISTS leases_active ON leases(created_at, id) WHERE state != 'released';
+   CREATE INDEX IF NOT EXISTS asks_answered ON asks(from_identity, answered_at) WHERE state = 'answered';
+   CREATE INDEX IF NOT EXISTS inbox_go ON inbox(created_at) WHERE kind = 'go';
+   CREATE INDEX IF NOT EXISTS probe_results_jitter ON probe_results(probe_id, ts) WHERE jitter = 1;
+   DROP INDEX IF EXISTS root_samples_key;
+   CREATE INDEX IF NOT EXISTS root_samples_value ON root_samples(cluster, key, ts, value);`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */
@@ -721,6 +926,10 @@ export const defaultToggles = (manager: string): { key: string; enabled: boolean
 
 type Listener = (e: HqEvent) => void;
 
+/** A step of a prune: how long it may hold the event loop, and how many rows the first one takes. */
+const STEP_MS = 50;
+const FIRST_STEP = 10;
+
 export class Store {
   readonly db: DB;
   private listeners = new Set<Listener>();
@@ -729,6 +938,9 @@ export class Store {
   constructor(path: string, opts: { now?: () => number; managerName?: string } = {}) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new Database(path);
+    // The test run (HQ_SCAN_GUARD=1): a statement that walks all of a history table fails where it is prepared (scan-guard.ts).
+    const guard = process.env.HQ_SCAN_GUARD;
+    if (guard === '1' || guard === 'report') guardScans(this.db, { mode: guard === '1' ? 'throw' : 'report' });
     // Messages and asks are his private life (B.3 ⚠): owner-only. -wal/-shm inherit this mode.
     if (path !== ':memory:') chmodSync(path, 0o600);
     this.db.pragma('journal_mode = WAL');
@@ -799,33 +1011,78 @@ export class Store {
   }
 
   /** Token deltas are only useful for live streaming/reconnect; facts are kept much longer. */
-  pruneEvents(deltaMaxAgeMs = 86_400_000, maxAgeMs = 30 * 86_400_000): void {
-    const now = this.now();
-    this.db.prepare(`DELETE FROM events WHERE type = 'engine.delta' AND ts < ?`).run(now - deltaMaxAgeMs);
-    // seq and ts grow together, so the old ones are the first ones: read up to the first one that is not old, never all
-    // of `ts` (no index; every hour on the event loop, a read of the whole 2.6GB log, task 1505).
-    const keep = this.db.prepare('SELECT seq FROM events WHERE ts >= ? ORDER BY seq LIMIT 1').get(now - maxAgeMs) as { seq: number } | undefined;
-    this.db.prepare('DELETE FROM events WHERE seq < ?').run(keep ? keep.seq : Number.MAX_SAFE_INTEGER);
+  async pruneEvents(deltaMaxAgeMs = 86_400_000, maxAgeMs = 30 * 86_400_000): Promise<void> {
+    await this.pruneOldest('events', deltaMaxAgeMs, { type: 'engine.delta' });
+    await this.pruneOldest('events', maxAgeMs);
+  }
+
+  /**
+   * What is older than `maxAgeMs` leaves a table, oldest first, by its key: rows go in as time goes, so the read stops at
+   * the first one that is not old, and never looks for `ts` across the table (events: task 1505; the samples of the
+   * probes: task 3809). A step is as many rows as fit in STEP_MS: with the disk busy every page is a wait on the event loop, and a
+   * fixed step of 500 rows was 2.4 seconds (24/12). Between two steps the loop gets as long as the step took. At most `maxRows` a call.
+   */
+  async pruneOldest(table: 'events' | 'probe_results' | 'root_samples', maxAgeMs: number, opts: { type?: string; batch?: number; maxRows?: number } = {}): Promise<number> {
+    const { type, batch = 5000, maxRows = Infinity } = opts;
+    const key = table === 'events' ? 'seq' : 'rowid';
+    const cutoff = this.now() - maxAgeMs;
+    const of = type == null ? [] : [type];
+    const oldest = this.db.prepare(`SELECT ${key} AS k, ts FROM ${table}${type == null ? '' : ' WHERE type = ?'} ORDER BY ${key} LIMIT ?`);
+    const del = this.db.prepare(`DELETE FROM ${table} WHERE ${type == null ? '' : 'type = ? AND '}${key} <= ?`);
+    let n = 0;
+    let size = Math.min(FIRST_STEP, batch);
+    while (n < maxRows && !this.closed) {
+      const t = performance.now();
+      const step = Math.min(size, maxRows - n);
+      const rows = oldest.all(...of, step) as { k: number; ts: number }[];
+      const keep = rows.findIndex((r) => r.ts >= cutoff);
+      const old = keep < 0 ? rows : rows.slice(0, keep);
+      if (!old.length) break;
+      n += del.run(...of, old[old.length - 1]!.k).changes;
+      if (old.length < step) break;
+      const ms = performance.now() - t;
+      size = ms > STEP_MS ? Math.max(1, Math.floor(size / 2)) : ms < STEP_MS / 3 ? Math.min(batch, size * 2) : size;
+      await new Promise((r) => setTimeout(r, Math.min(ms, 1000)));
+    }
+    return n;
   }
 
   /**
    * Task 1547: a probe's result is in probe_results for its history; in the log it is only for whoever listens live. Older
-   * than `maxAgeMs` it goes, oldest first, `batch` rows a step with a turn of the event loop between steps and at most
+   * than `maxAgeMs` it goes, oldest first, up to `batch` rows a step with a turn of the event loop between steps and at most
    * `maxRows` a call: the first run after the change has a month of them (1.5M rows, 1.8GB), and one DELETE of all of
    * them would hold the loop past freeze-watch's 45 seconds. Each step reads the oldest by the (type, seq) index, never `ts`.
    * Returns how many went.
    */
   async pruneProbeEvents(maxAgeMs = 2 * 86_400_000, batch = 5000, maxRows = 300_000): Promise<number> {
-    const cutoff = this.now() - maxAgeMs;
-    const oldest = this.db.prepare(`SELECT seq, ts FROM events WHERE type = 'probe.result' ORDER BY seq LIMIT ?`);
-    const del = this.db.prepare(`DELETE FROM events WHERE type = 'probe.result' AND seq <= ?`);
+    return this.pruneOldest('events', maxAgeMs, { type: 'probe.result', batch, maxRows });
+  }
+
+  /**
+   * Task 2287: a tool call's hook (hook.PostToolUse) is read live, never from the log: not by hq, not by the app. With
+   * the tool's whole output it was 1.2GB of hq.db on 19/11, a third of it, kept 30 days. Two days stay, for whoever looks
+   * into a shift. Small steps (a row carries its output across overflow pages, and freeing them reads them): the first
+   * runs have a month of them and catch up over a few hours.
+   */
+  async pruneHookEvents(maxAgeMs = 2 * 86_400_000, batch = 500, maxRows = 50_000): Promise<number> {
+    return this.pruneOldest('events', maxAgeMs, { type: 'hook.PostToolUse', batch, maxRows });
+  }
+
+  /**
+   * Task 2361: a worker's turns in the log (engine.other, tool_use, tool_result, text, result…) were 950MB of hq.db on
+   * 19/11, kept 30 days. No reader goes back more than two days: the app's conversation (the last 2,000 of a worker),
+   * the usage card (48 hours of engine.result), and the reply and delivery windows (the current turn of a live shift).
+   * A week stays, for whoever looks into a fault. Every engine.* type, also one the adapter adds later: the types are
+   * found one seek at a time in events_type, never by reading the rows. One budget for all of them, in the same steps
+   * as the hooks (a tool's result is as big): the log grew about 85k rows a day on 08/11, all types, so the three weeks
+   * the first runs find go within about a day and a half, and after that one run a hour takes what aged in it.
+   */
+  async pruneEngineEvents(maxAgeMs = 7 * 86_400_000, batch = 500, maxRows = 50_000): Promise<number> {
+    const next = this.db.prepare(`SELECT type FROM events WHERE type > ? AND type < 'engine/' ORDER BY type LIMIT 1`).pluck();
     let n = 0;
-    while (n < maxRows) {
-      const rows = oldest.all(batch) as { seq: number; ts: number }[];
-      const old = rows.filter((r) => r.ts < cutoff);
-      if (!old.length) break;
-      n += del.run(old[old.length - 1]!.seq).changes;
-      if (old.length < rows.length || rows.length < batch) break;
+    for (let type = next.get('engine.') as string | undefined; type && n < maxRows; type = next.get(type) as string | undefined) {
+      n += await this.pruneOldest('events', maxAgeMs, { type, batch, maxRows: maxRows - n });
+      // A type that ended on a part of a step returns without a turn of the loop; the next one waits for one.
       await new Promise((r) => setImmediate(r));
     }
     return n;
@@ -876,10 +1133,34 @@ export class Store {
 
   /** Run fire-and-forget work: errors become visible `loop.error` events; after close() they are dropped. */
   bg(p: Promise<unknown>, what: string): void {
+    this.inFlight.set(p, what);
+    const done = this.onBg?.(what);
+    void p.then(() => { this.inFlight.delete(p); done?.(); }, () => { this.inFlight.delete(p); done?.(); });
     p.catch((e: unknown) => {
       if (this.closed) return;
       try { this.emit('loop.error', null, { loop: what, error: e instanceof Error ? e.message : String(e) }); } catch { /* closing */ }
     });
+  }
+
+  /** Told of every bg() work as it starts; what it returns is called when the work ends. hq's LoopWatch (task 2309): a
+   *  stall during startup's background work named nothing (`ran: []`). */
+  onBg: ((what: string) => () => void) | null = null;
+
+  /** What bg() started and has not ended yet, by what it is. */
+  private readonly inFlight = new Map<Promise<unknown>, string>();
+
+  /** What bg() work is still running, by name: what idle() still waits for. */
+  get busy(): string[] { return [...this.inFlight.values()]; }
+
+  /** Resolves once nothing bg() started is still running, including what that work started in turn: a test's signal that
+   *  a step ran to its end, instead of a sleep that a loaded machine outlasts (task 2292). */
+  async idle(): Promise<void> {
+    for (;;) {
+      // One turn of the event loop first: what a microtask or a callback is about to start is started.
+      await new Promise((r) => setImmediate(r));
+      if (!this.inFlight.size) return;
+      await Promise.allSettled([...this.inFlight.keys()]);
+    }
   }
 
   close(): void {

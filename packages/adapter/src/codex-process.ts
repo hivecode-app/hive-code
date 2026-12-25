@@ -236,7 +236,7 @@ export class CodexProcess implements WorkerProcess {
     const dir = join(spec.stateRoot, 'shifts', spec.shift);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.threadFile = codexThreadFile(spec);
-    const env = buildEnv({ ...spec, configDir: undefined, oauthToken: undefined });
+    const env = buildEnv({ ...spec, configDir: undefined, oauthToken: undefined, oauthTokenFile: undefined });
     env.CODEX_HOME = codexHome(spec.stateRoot);
     // The existing ChatGPT login is the credential. No implicit API-key billing.
     delete env.OPENAI_API_KEY;

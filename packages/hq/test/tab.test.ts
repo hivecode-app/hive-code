@@ -76,7 +76,7 @@ test('handoff: link in "מחכה לך" (login, pushes), one live login per site'
     assert.equal(item.link, r.json.link);
     assert.equal(item.from_identity, 'amit');
     // No push subscription in tests → the Telegram fallback, and it carries the link.
-    await until(() => env.telegrams.length > 0, 2000, 'telegram');
+    await until(() => env.telegrams.length > 0, 'telegram');
     assert.ok(env.telegrams[0]!.includes(r.json.link));
 
     const other = await env.call('POST', '/v1/handoffs', { identity: 'eli', url: 'https://gist.github.com/', what: 'x' });
@@ -146,7 +146,8 @@ test('handoff: preview bots never claim the link; the first phone owns it; "סי
     const reload = await get(env.pub + path, { headers: { ...phoneUa, cookie } });
     assert.equal(reload.status, 200, 'the same phone can reload');
 
-    // The worker's browser_ask_user is blocked on this long-poll.
+    // The worker's browser_ask_user is blocked on this long-poll. It ends with the handoff, not on its own clock (task 2292).
+    env.hq.tab.after = () => () => {};
     const waiting = env.call('GET', `/v1/handoffs/${r.json.handoff.id}?wait=20000`);
     const noCookie = new WebSocket(`ws://127.0.0.1:${env.hq.tabPort}${path.replace('/h/', '/ws/')}`);
     await new Promise((res) => noCookie.on('error', res).on('close', res));
@@ -154,7 +155,7 @@ test('handoff: preview bots never claim the link; the first phone owns it; "סי
     const msgs: any[] = [];
     ws.on('message', (raw) => msgs.push(JSON.parse(raw.toString())));
     await new Promise((res) => ws.on('open', res));
-    await until(() => env.tabBrowser.phones.length === 1, 2000, 'phone attached');
+    await until(() => env.tabBrowser.phones.length === 1, 'phone attached');
     assert.deepEqual(env.tabBrowser.phones[0]!.size, { w: 412, h: 800, dsf: 2 });
     assert.equal(env.tabBrowser.phones[0]!.targetId, 'agent-tab');
     ws.send(JSON.stringify({ t: 'done' }));
@@ -162,7 +163,7 @@ test('handoff: preview bots never claim the link; the first phone owns it; "סי
     assert.equal(w.json.handoff.state, 'done');
     assert.equal(w.json.handoff.ended_by, 'phone');
     assert.equal(w.json.handoff.final_url, 'https://github.com/');
-    await until(() => msgs.some((m) => m.t === 'finished'), 2000, 'phone told');
+    await until(() => msgs.some((m) => m.t === 'finished'), 'phone told');
     assert.equal(env.hq.inbox.get(r.json.inbox_id)!.state, 'resolved');
     assert.deepEqual(env.tabBrowser.closed, [], 'the worker\'s own tab stays open');
     // The waiting tool was the wake-up: no extra message on top of it.
@@ -170,6 +171,30 @@ test('handoff: preview bots never claim the link; the first phone owns it; "סי
     assert.equal((await get(env.pub + path, { headers: { ...phoneUa, cookie } })).status, 410, 'burnt');
     // The site is free again.
     assert.equal((await env.call('POST', '/v1/handoffs', { identity: 'eli', url: 'https://github.com/login' })).status, 200);
+  } finally { await env.cleanup(); }
+});
+
+test('handoff: a malformed frame from the phone closes its socket, and hq keeps serving (#728)', async () => {
+  const env = await tabEnv();
+  try {
+    const r = await env.call('POST', '/v1/handoffs', { identity: 'amit', target: 'agent-tab', url: 'https://github.com/login', what: 'x' });
+    const path = env.phonePath(r.json.link);
+    const cookie = (await get(env.pub + path, { headers: phoneUa })).headers.get('set-cookie')!.split(';')[0]!;
+    const open = async () => {
+      const ws = new WebSocket(`ws://127.0.0.1:${env.hq.tabPort}${path.replace('/h/', '/ws/')}`, { headers: { cookie } });
+      ws.on('error', () => {});
+      await new Promise((res) => ws.on('open', res));
+      return ws;
+    };
+    const bad = await open();
+    const closed = new Promise<number>((res) => bad.on('close', res));
+    // Reserved bits and an unknown opcode, past the client library, which would never send it.
+    (bad as unknown as { _socket: import('node:net').Socket })._socket.write(Buffer.from([0xff, 0xff, 0xff, 0xff]));
+    assert.equal(await closed, 1002, 'closed as a protocol error');
+    const again = await open();
+    await until(() => env.tabBrowser.phones.length === 2, 'the phone reconnects');
+    again.close();
+    assert.equal((await get(env.pub + path, { headers: { ...phoneUa, cookie } })).status, 200, 'still serving');
   } finally { await env.cleanup(); }
 });
 
@@ -183,7 +208,7 @@ test('handoff: "סיימתי" in the app with nothing waiting wakes the worker b
     const msg = env.hq.mailbox.list('amit').find((m) => m.from_identity === OWNER);
     assert.ok(msg, 'the requester hears it');
     assert.equal(msg!.priority, 'now');
-    await until(() => env.tabBrowser.closed.length === 1, 2000, 'window closed');
+    await until(() => env.tabBrowser.closed.length === 1, 'window closed');
     assert.deepEqual(env.tabBrowser.closed, ['win-1'], 'the window hq opened is closed');
     assert.equal(env.tabBrowser.released.at(-1)!.tell, 'finished');
     assert.equal(env.hq.inbox.get(r.json.inbox_id)!.link, null, 'a spent link does not stay in the store');
@@ -229,7 +254,7 @@ test('handoff: the agent closing its tab ends the handoff', async () => {
   try {
     const a = await env.call('POST', '/v1/handoffs', { identity: 'amit', target: 'agent-tab', url: 'https://github.com/login' });
     env.tabBrowser.onTargetGone('agent-tab');
-    await until(() => env.hq.tab.get(a.json.handoff.id)!.state === 'closed', 2000, 'closed');
+    await until(() => env.hq.tab.get(a.json.handoff.id)!.state === 'closed', 'closed');
     assert.equal(env.hq.inbox.get(a.json.inbox_id)!.state, 'dismissed');
   } finally { await env.cleanup(); }
 });
@@ -242,7 +267,7 @@ test('handoff: "לא עכשיו"/dismiss and expiry with nothing waiting still r
     assert.equal(env.hq.tab.get(a.json.handoff.id)!.state, 'cancelled');
     assert.equal(env.hq.inbox.get(a.json.inbox_id)!.state, 'dismissed');
     assert.ok(env.hq.mailbox.list('amit').some((m) => m.from_identity === OWNER && /דחה/.test(m.body)), 'declined, said so');
-    await until(() => env.tabBrowser.released.some((x) => x.tell === 'cancelled'), 2000, 'phone told cancelled');
+    await until(() => env.tabBrowser.released.some((x) => x.tell === 'cancelled'), 'phone told cancelled');
 
     const b = await env.call('POST', '/v1/handoffs', { identity: 'eli', url: 'https://pay.example.com/login' });
     env.clock.advance(11 * 60_000);
@@ -261,10 +286,10 @@ test('handoff: a long-poll whose caller went away is not a waiter (the worker ge
     const ac = new AbortController();
     const poll = fetch(`http://127.0.0.1:${env.hq.port}/v1/handoffs/${a.json.handoff.id}?wait=20000`,
       { headers: { authorization: `Bearer ${token}` }, signal: ac.signal }).catch(() => null);
-    await new Promise((r) => setTimeout(r, 100));
+    await until(() => env.hq.tab.waiting(a.json.handoff.id) === 1, 'the long-poll waiting');
     ac.abort();
     await poll;
-    await new Promise((r) => setTimeout(r, 100));
+    await until(() => env.hq.tab.waiting(a.json.handoff.id) === 0, 'the poll that went away is no longer a waiter');
     await env.callAsOwner('POST', `/api/inbox/${a.json.inbox_id}/done`, {});
     assert.ok(env.hq.mailbox.list('amit').some((m) => m.from_identity === OWNER), 'mail, since nobody waits any more');
   } finally { await env.cleanup(); }
@@ -274,11 +299,18 @@ test('handoff: the login lock holds across the await that opens a window', async
   const env = await tabEnv();
   try {
     const slow = env.tabBrowser.openWindow.bind(env.tabBrowser);
-    env.tabBrowser.openWindow = async (url: string) => { await new Promise((r) => setTimeout(r, 50)); return slow(url); };
-    const [x, y] = await Promise.all([
+    // Both are inside the await that opens a window at once, however slowly the second request comes in (task 2292).
+    let entered = 0;
+    let both!: () => void;
+    const together = new Promise<void>((r) => { both = r; });
+    env.tabBrowser.openWindow = async (url: string) => { entered++; await together; return slow(url); };
+    const calls = Promise.all([
       env.call('POST', '/v1/handoffs', { identity: 'amit', url: 'https://bank.co.il/login' }),
       env.call('POST', '/v1/handoffs', { identity: 'eli', url: 'https://www.bank.co.il/' }),
     ]);
+    await until(() => entered === 2, 'both opening a window');
+    both();
+    const [x, y] = await calls;
     assert.deepEqual([x.status, y.status].sort(), [200, 409]);
     assert.equal(env.tabBrowser.opened.length, 2);
     assert.equal(env.tabBrowser.closed.length, 1, 'the loser\'s window is closed again');
@@ -308,7 +340,7 @@ test('handoff: after a reconnect, a live handoff whose tab is gone ends, and the
     const a = await env.call('POST', '/v1/handoffs', { identity: 'amit', target: 'agent-tab', url: 'https://github.com/login' });
     env.tabBrowser.targets.delete('agent-tab'); // Chrome restarted without it
     env.tabBrowser.onConnected!();
-    await until(() => env.hq.tab.get(a.json.handoff.id)!.state === 'closed', 2000, 'closed');
+    await until(() => env.hq.tab.get(a.json.handoff.id)!.state === 'closed', 'closed');
     assert.equal(env.hq.tab.get(a.json.handoff.id)!.ended_by, 'tab-gone');
     assert.ok(env.hq.mailbox.list('amit').some((m) => m.from_identity === 'hq' && /נסגר/.test(m.body)));
   } finally { await env.cleanup(); }

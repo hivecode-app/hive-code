@@ -181,4 +181,51 @@ void main() {
     expect(fake.wsQueries.length, 2);
     expect(hq.status.state, isNot(LinkState.connecting));
   }, timeout: const Timeout(Duration(seconds: 40)));
+
+  // Task 3034: Android killed the app on his phone for 7 s of CPU in the background. The socket stayed open there and
+  // carried every worker's events, many of them reloading the whole board. In the background: no socket, no reconnect,
+  // no reload; alerts come through FCM. Back in front: one new socket from the last seq, and what changed shows.
+  test('in the background the socket closes and nothing reconnects or reloads; back in front it catches up', () async {
+    final (fake, hq) = await opened();
+    hq.silence = const Duration(milliseconds: 300);
+    fake.sockets.first.add(jsonEncode({'type': 'ping', 'seq': 0})); // this hq pings: the silence clock is armed
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+
+    hq.setForeground(false);
+    expect(hq.linkOpen, isFalse);
+    final boards = fake.boards, toggles = fake.toggles;
+    fake
+      ..msgState = 'handled'
+      ..adiStatus = 'working';
+    // Longer than the silence clock and the 5 s retry: neither may open a socket or ask hq anything.
+    await Future<void>.delayed(const Duration(seconds: 6));
+    expect(fake.wsQueries.length, 1);
+    expect(fake.boards, boards);
+    expect(fake.toggles, toggles);
+    expect(sent(hq)?.delivery, Delivery.queued, reason: 'nothing ran in the background');
+
+    hq.setForeground(true);
+    await until(() => fake.wsQueries.length >= 2);
+    expect(fake.wsQueries.length, 2);
+    expect(fake.wsQueries.last['after'], '9000', reason: 'it resumes, nothing is lost');
+    await until(() => sent(hq)?.delivery == Delivery.handled && hq.data!.presence['adi']?.status == WorkerStatus.working);
+    expect(sent(hq)?.delivery, Delivery.handled);
+    expect(hq.data!.presence['adi']?.status, WorkerStatus.working);
+    expect(hq.status.state, isNot(LinkState.offline));
+  }, timeout: const Timeout(Duration(seconds: 30)));
+
+  test('a link that was down when the app left retries only once it is back in front', () async {
+    final (fake, hq) = await opened();
+    await fake.sockets.first.close(); // the link drops: a retry is set for 5 s
+    await until(() => hq.status.state == LinkState.offline);
+    hq.setForeground(false);
+    final toggles = fake.toggles;
+    await Future<void>.delayed(const Duration(seconds: 6));
+    expect(fake.toggles, toggles, reason: 'the retry stopped with the background');
+    expect(fake.wsQueries.length, 1);
+    hq.setForeground(true);
+    await until(() => fake.wsQueries.length >= 2);
+    await until(() => hq.status.state == LinkState.online || hq.status.state == LinkState.reconnected);
+    expect(hq.status.state, anyOf(LinkState.online, LinkState.reconnected));
+  }, timeout: const Timeout(Duration(seconds: 30)));
 }

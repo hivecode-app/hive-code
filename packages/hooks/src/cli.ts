@@ -6,6 +6,7 @@ import { homedir } from 'node:os';
 import { ENV, shiftDir, statePaths } from '@company/shared';
 import { writeCompactHandoff } from './compact.ts';
 import { denyOutput, preToolUse, UNCHECKED } from './pre-tool-use.ts';
+import { forgetCards } from './server-card.ts';
 import { appendSpool, logHookError, UNKNOWN_SHIFT } from './spool.ts';
 import { buildAdditionalContext, readPrimeFile } from './prime.ts';
 
@@ -55,7 +56,9 @@ async function main(): Promise<void> {
   const event = argEvent || (typeof p?.hook_event_name === 'string' ? p.hook_event_name : 'unknown');
 
   if (event === 'PreToolUse') {
-    const answer = await preToolUse(payload, { env: process.env, stateRoot, shift, strict, onMerge: () => clearTimeout(guardTimer) });
+    const answer = await preToolUse(payload, { env: process.env, stateRoot, shift, strict, onMerge: () => clearTimeout(guardTimer),
+      // The deny is written by then: end a second later, rather than wait for a `gh` past the hook's own timeout.
+      onLate: () => { setTimeout(() => process.exit(), 1000).unref(); } });
     if (answer) process.stdout.write(JSON.stringify(answer));
     return;
   }
@@ -65,6 +68,7 @@ async function main(): Promise<void> {
   } catch (e) { logError('spool', e); }
 
   if (event === 'PostCompact') {
+    try { forgetCards(shiftDir(statePaths('', stateRoot), shift), (payload as { agent_id?: unknown } | null)?.agent_id); } catch (e) { logError('server-card', e); }
     const cs = (payload as { compact_summary?: unknown } | null)?.compact_summary;
     if (typeof cs === 'string' && cs.trim()) {
       try { writeCompactHandoff(shiftDir(statePaths('', stateRoot), shift), cs); } catch (e) { logError('compact', e); }

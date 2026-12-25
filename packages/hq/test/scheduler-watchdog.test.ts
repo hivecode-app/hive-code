@@ -68,7 +68,7 @@ test('scheduler fills free slots immediately with task workers under the project
     const t1 = hq.scheduler.addTask({ title: 'תקן את ה-CI', project: 'agent-company' });
     const t2 = hq.scheduler.addTask({ title: 'שני', project: 'agent-company' });
     const t3 = hq.scheduler.addTask({ title: 'שלישי', project: 'agent-company' });
-    await until(() => hq.scheduler.task(t1.id)!.state === 'running' && hq.scheduler.task(t2.id)!.state === 'running', 3000, 'two running');
+    await until(() => hq.scheduler.task(t1.id)!.state === 'running' && hq.scheduler.task(t2.id)!.state === 'running', 'two running');
     await hq.scheduler.fill();
     assert.equal(launcher.launches.length, 2, 'no third slot');
     assert.equal(hq.scheduler.task(t1.id)!.state, 'running');
@@ -81,11 +81,11 @@ test('scheduler fills free slots immediately with task workers under the project
     assert.notEqual(other.name, ident.name);
     assert.equal(ident.lifecycle, 'ephemeral');
     const promptOf = (id: number) => hq.store.db.prepare(`SELECT state FROM messages WHERE id LIKE ?`).get(`task-${id}-agent-company-t${id}-1-%`) as { state: string } | undefined;
-    await until(() => promptOf(t1.id)?.state === 'delivered', 3000, 'task prompt');
+    await until(() => promptOf(t1.id)?.state === 'delivered', 'task prompt');
 
     // A slot frees → the next task starts without waiting for the sweep.
     await hq.shifts.stop(`agent-company-t${t2.id}-1`, 'task_done');
-    await until(() => hq.scheduler.task(t3.id)!.state === 'running', 3000, 'third task starts on slot free');
+    await until(() => hq.scheduler.task(t3.id)!.state === 'running', 'third task starts on slot free');
     assert.equal(launcher.launches.length, 3);
     assert.equal(hq.scheduler.task(t2.id)!.state, 'done');
     assert.equal(hq.scheduler.task(t3.id)!.state, 'running');
@@ -143,7 +143,7 @@ test('watchdog: stuck in a turn → nudge → interrupt → new shift', async ()
     clock.advance(5 * 60_000);
     await hq.shifts.pingAll();
     await hq.watchdog.sweep();
-    await until(() => launcher.launches.some((l) => l.shiftId === 'eli-2'), 3000, 'new shift');
+    await until(() => launcher.launches.some((l) => l.shiftId === 'eli-2'), 'new shift');
     assert.equal(launcher.launches.at(-1)!.resume, false);
   } finally { await env.cleanup(); }
 });
@@ -193,7 +193,7 @@ test('liveness (bet 4): claude not answering pings → warning "לא עונה" o
     assert.ok(launcher.hosts.get('eli-1')!.received.some((f) => f.t === 'interrupt'));
     clock.advance(61_000);
     await hq.watchdog.sweep();
-    await until(() => launcher.launches.length === 2, 3000, 'relaunch');
+    await until(() => launcher.launches.length === 2, 'relaunch');
     assert.equal(launcher.launches[1]!.resume, true, 'same session, fresh process');
   } finally { await env.cleanup(); }
 });
@@ -221,7 +221,7 @@ test('residents are kept up by the scheduler sweep (B.2: יואב always runs)',
   try {
     const { hq, launcher } = env;
     await hq.scheduler.sweep();
-    await until(() => hq.shifts.get('yoav-1')?.state === 'live', 3000, 'yoav up');
+    await until(() => hq.shifts.get('yoav-1')?.state === 'live', 'yoav up');
     assert.equal(hq.shifts.get('yoav-1')!.kind, 'resident');
     await hq.scheduler.sweep();
     assert.equal(launcher.launches.filter((l) => l.identity === 'yoav').length, 1, 'once');
@@ -238,7 +238,7 @@ test('a failing launch does not spin the scheduler (backoff per task)', async ()
     hq.scheduler.addTask({ title: 'א', project: 'agent-company' });
     hq.store.setToggle('scheduler', true);
     await hq.scheduler.fill();
-    await new Promise((r) => setTimeout(r, 100));
+    await hq.store.idle(); // every refill the failure started has run
     assert.equal(launcher.launches.length, 1, 'one attempt, no refill storm');
     await hq.scheduler.fill();
     assert.equal(launcher.launches.length, 1, 'backoff window');
@@ -255,7 +255,7 @@ test('task lifecycle: rest parks the task (no restart loop), a message wakes it,
     const { hq, launcher, clock } = env;
     const t = hq.scheduler.addTask({ title: 'טיקט', project: 'agent-company' });
     const sid = `agent-company-t${t.id}-1`;
-    await until(() => hq.shifts.get(sid)?.state === 'live', 3000, 'task shift live');
+    await until(() => hq.shifts.get(sid)?.state === 'live', 'task shift live');
     hq.watchdog.procCheck = () => hq.shifts.get(sid)!.proc_start;
     hq.store.db.prepare(`UPDATE messages SET state = 'handled' WHERE to_identity = ?`).run(`agent-company-t${t.id}`);
     clock.advance(21 * 60_000);
@@ -267,13 +267,16 @@ test('task lifecycle: rest parks the task (no restart loop), a message wakes it,
     assert.equal(launcher.launches.length, 1, 'not restarted by the scheduler');
 
     hq.mailbox.tell({ msg_id: 'wake-1', from: 'ac-ceo', to: `agent-company-t${t.id}`, body: 'יש review' });
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 3000, 'woken by mail');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'woken by mail');
     assert.equal(launcher.launches[1]!.resume, true);
     assert.equal(hq.shifts.get(sid)!.task_id, t.id);
+    // It says done after it took the message that woke it: one it never got would keep the task open (invariant 15).
+    await until(() => hq.mailbox.get('wake-1')!.state === 'delivered', 'wake-1 delivered');
+    hq.mailbox.markHandled('wake-1');
 
     hq.ingest.op({ id: `${sid}:done`, v: 1, ts: '', identity: `agent-company-t${t.id}`, shift: sid, sessionId: null, op: 'status', args: { state: 'done' } });
-    await until(() => hq.scheduler.task(t.id)!.state === 'done', 3000, 'done');
-    await until(() => hq.shifts.get(sid)!.state === 'ended', 3000, 'shift ended');
+    await until(() => hq.scheduler.task(t.id)!.state === 'done', 'done');
+    await until(() => hq.shifts.get(sid)!.state === 'ended', 'shift ended');
     assert.equal(hq.shifts.get(sid)!.end_reason, 'task_done');
     assert.equal(hq.board().find((b) => b.id === `agent-company-t${t.id}`)!.status, 'done');
   } finally { await env.cleanup(); }
@@ -285,10 +288,10 @@ test('a lead added to org.yaml wakes once after hq loads, told to write to ran (
     const { hq, launcher } = env;
     // eli already ran once: only leads that never had a shift are new.
     await hq.shifts.request('eli', { reason: 'manual' });
-    await until(() => hq.shifts.get('eli-1')?.state === 'live', 3000, 'eli up');
+    await until(() => hq.shifts.get('eli-1')?.state === 'live', 'eli up');
     const woke = hq.scheduler.wakeNewLeads();
     assert.deepEqual(woke.sort(), ['ac-ceo', 'rotem'], 'leads only, never-run only (not yoav the resident, not amit)');
-    await until(() => !!hq.shifts.get('ac-ceo-1') && !!hq.shifts.get('rotem-1'), 3000, 'leads up');
+    await until(() => !!hq.shifts.get('ac-ceo-1') && !!hq.shifts.get('rotem-1'), 'leads up');
     const m = hq.mailbox.get('hq-lead-up-ac-ceo')!;
     assert.equal(m.from_identity, 'hq');
     assert.equal(m.kind, 'system');
@@ -307,7 +310,7 @@ test('hq start (with its loops) wakes a never-run lead by itself (#68)', async (
   const env = await makeEnv({ noStart: true });
   try {
     await env.hq.start({ listen: false });
-    await until(() => !!env.hq.shifts.get('ac-ceo-1'), 3000, 'ac-ceo woken by start');
+    await until(() => !!env.hq.shifts.get('ac-ceo-1'), 'ac-ceo woken by start');
     assert.ok(env.hq.mailbox.get('hq-lead-up-ac-ceo'));
     assert.equal(env.hq.passkeys, undefined, 'a test never covers the shared Chrome\'s tabs (helpers: tab.passkeys off, cdpUrl dead)');
   } finally { await env.cleanup(); }
@@ -322,16 +325,16 @@ test('#128: idle leads hold no work slot; with a task waiting they rest after 5 
     hq.store.setToggle('scheduler', false);
     await hq.scheduler.ensureResidents();
     for (const [id, to] of [['l-1', 'eli'], ['l-2', 'ac-ceo']]) hq.mailbox.tell({ msg_id: id, to, body: 'שלום' });
-    await until(() => ['l-1', 'l-2'].every((m) => hq.mailbox.get(m)!.state === 'delivered'), 3000, 'leads up');
+    await until(() => ['l-1', 'l-2'].every((m) => hq.mailbox.get(m)!.state === 'delivered'), 'leads up');
     hq.mailbox.markHandled('l-1'); hq.mailbox.markHandled('l-2');
-    await until(() => !hq.shifts.get('eli-1')!.in_turn && !hq.shifts.get('ac-ceo-1')!.in_turn && hq.shifts.get('yoav-1')?.state === 'live', 3000, 'idle');
+    await until(() => !hq.shifts.get('eli-1')!.in_turn && !hq.shifts.get('ac-ceo-1')!.in_turn && hq.shifts.get('yoav-1')?.state === 'live', 'idle');
     assert.deepEqual(hq.scheduler.slots(), { total: 2, running: 0, free: 2, pressure: null, load: 0.06, availableMb: 6796, tasks: 0, leads: { active: 0, idle: 2, resting: 0 } });
 
     hq.store.setToggle('scheduler', true);
     const t1 = hq.scheduler.addTask({ title: 'א', project: 'agent-company' });
     const t2 = hq.scheduler.addTask({ title: 'ב', project: 'agent-company' });
     const t3 = hq.scheduler.addTask({ title: 'ג', project: 'agent-company' });
-    await until(() => hq.scheduler.task(t1.id)!.state === 'running' && hq.scheduler.task(t2.id)!.state === 'running', 3000, 'queue fills past idle leads');
+    await until(() => hq.scheduler.task(t1.id)!.state === 'running' && hq.scheduler.task(t2.id)!.state === 'running', 'queue fills past idle leads');
     assert.equal(hq.scheduler.task(t3.id)!.state, 'queued');
 
     // Idle under 5 min: nobody rests yet.
@@ -340,13 +343,20 @@ test('#128: idle leads hold no work slot; with a task waiting they rest after 5 
     clock.advance(2 * 60_000);
     // A lead with a message waiting, or one in a turn, is never rested.
     hq.mailbox.tell({ msg_id: 'l-w', to: 'ac-ceo', body: 'רגע' });
-    await until(() => hq.mailbox.get('l-w')!.state === 'delivered', 3000, 'ac-ceo has mail');
+    await until(() => hq.mailbox.get('l-w')!.state === 'delivered', 'ac-ceo has mail');
     hq.shifts.setFields('eli-1', { in_turn: 1 });
     assert.deepEqual(await hq.scheduler.restOnPressure(), []);
     hq.mailbox.markHandled('l-w');
     hq.shifts.setFields('eli-1', { in_turn: 0 });
     for (const id of ['eli-1', 'ac-ceo-1']) hq.shifts.setFields(id, { last_event_at: hq.store.now() - 6 * 60_000 });
+    // Over the load resting frees no CPU: only for a p0, which waits there for memory alone (task 3602).
+    const load = hq.scheduler.loadInfo;
+    hq.scheduler.loadInfo = () => ({ load1: 30, cpus: 8 });
+    assert.deepEqual(await hq.scheduler.restOnPressure(), []);
+    hq.store.db.prepare('UPDATE tasks SET priority = 0 WHERE id = ?').run(t3.id);
     assert.deepEqual((await hq.scheduler.restOnPressure()).sort(), ['ac-ceo-1', 'eli-1']);
+    hq.scheduler.loadInfo = load;
+    hq.store.db.prepare('UPDATE tasks SET priority = 2 WHERE id = ?').run(t3.id);
     assert.equal(hq.shifts.get('eli-1')!.end_reason, 'rest');
     assert.equal(hq.shifts.get('yoav-1')!.state, 'live', 'the resident never rests');
     assert.equal(hq.board().find((b) => b.id === 'eli')!.status, 'resting');
@@ -355,7 +365,7 @@ test('#128: idle leads hold no work slot; with a task waiting they rest after 5 
     // A message wakes a rested lead on its own session, as always.
     const before = launcher.launches.filter((l) => l.identity === 'eli').length;
     hq.mailbox.tell({ msg_id: 'l-3', to: 'eli', body: 'עוד משהו' });
-    await until(() => hq.mailbox.get('l-3')!.state === 'delivered', 3000, 'eli woken');
+    await until(() => hq.mailbox.get('l-3')!.state === 'delivered', 'eli woken');
     const wake = launcher.launches.filter((l) => l.identity === 'eli');
     assert.equal(wake.length, before + 1);
     assert.equal(wake.at(-1)!.resume, true, 'session kept');
@@ -370,14 +380,14 @@ test('#128: a message left delivered by an earlier shift does not keep an idle s
     hq.store.setToggle('scheduler', false);
     await hq.scheduler.ensureResidents();
     for (const [id, to] of [['o-1', 'eli'], ['o-2', 'ac-ceo']]) hq.mailbox.tell({ msg_id: id, to, body: 'שלום' });
-    await until(() => ['o-1', 'o-2'].every((m) => hq.mailbox.get(m)!.state === 'delivered'), 3000, 'leads up');
-    await until(() => !hq.shifts.get('eli-1')!.in_turn && !hq.shifts.get('ac-ceo-1')!.in_turn && hq.shifts.get('yoav-1')?.state === 'live', 3000, 'idle');
+    await until(() => ['o-1', 'o-2'].every((m) => hq.mailbox.get(m)!.state === 'delivered'), 'leads up');
+    await until(() => !hq.shifts.get('eli-1')!.in_turn && !hq.shifts.get('ac-ceo-1')!.in_turn && hq.shifts.get('yoav-1')?.state === 'live', 'idle');
     // eli's message was taken by a shift that closed before it saw it: delivered, from another shift.
     hq.store.db.prepare(`UPDATE messages SET shift_id = 'eli-0' WHERE id = 'o-1'`).run();
     hq.mailbox.markHandled('o-2');
     hq.store.setToggle('scheduler', true);
     for (const n of ['א', 'ב', 'ג']) hq.scheduler.addTask({ title: n, project: 'agent-company' });
-    await until(() => hq.scheduler.queue().length > 0 && hq.scheduler.slots().free === 0, 3000, 'queue waits for a slot');
+    await until(() => hq.scheduler.queue().length > 0 && hq.scheduler.slots().free === 0, 'queue waits for a slot');
     clock.advance(10 * 60_000);
     for (const id of ['eli-1', 'ac-ceo-1']) hq.shifts.setFields(id, { last_event_at: hq.store.now() - 6 * 60_000 });
     assert.deepEqual((await hq.scheduler.restOnPressure()).sort(), ['ac-ceo-1', 'eli-1']);
@@ -390,7 +400,7 @@ test('#128: no pressure (empty queue) → idle leads stay up; a lead in a turn h
     const { hq, clock } = env;
     hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 4096 + 2 * 1300 + 100 - 1300 * taskShifts(hq) });
     hq.mailbox.tell({ msg_id: 'n-1', to: 'eli', body: 'שלום' });
-    await until(() => hq.mailbox.get('n-1')!.state === 'delivered', 3000, 'eli up');
+    await until(() => hq.mailbox.get('n-1')!.state === 'delivered', 'eli up');
     hq.shifts.setFields('eli-1', { in_turn: 1 });
     assert.deepEqual(hq.scheduler.slots().leads, { active: 1, idle: 0, resting: 0 });
     assert.equal(hq.scheduler.slots().running, 1, 'in a turn it holds a slot');
@@ -424,14 +434,14 @@ test('#175: a task shift waiting on its background work does not rest; it does o
     const { hq, launcher, clock } = env;
     const t = hq.scheduler.addTask({ title: 'מחכה ל-CI', project: 'agent-company' });
     const sid = `agent-company-t${t.id}-1`;
-    await until(() => hq.shifts.get(sid)?.state === 'live', 3000, 'task shift live');
+    await until(() => hq.shifts.get(sid)?.state === 'live', 'task shift live');
     hq.watchdog.procCheck = () => hq.shifts.get(sid)!.proc_start;
     hq.store.db.prepare(`UPDATE messages SET state = 'handled' WHERE to_identity = ?`).run(`agent-company-t${t.id}`);
     const host = launcher.hosts.get(sid)!;
     const sys = (subtype: string, raw: Record<string, unknown>) => host.event({ kind: 'other', type: 'system', subtype, raw: { type: 'system', subtype, ...raw } });
     sys('task_started', { task_id: 'bci', task_type: 'local_bash', is_backgrounded: true });
     sys('background_tasks_changed', { tasks: [{ task_id: 'bci', task_type: 'local_bash' }] });
-    await until(() => hq.shifts.get(sid)!.bg_tasks === '["bci"]', 3000, 'background work recorded');
+    await until(() => hq.shifts.get(sid)!.bg_tasks === '["bci"]', 'background work recorded');
     assert.equal(hq.board().find((b) => b.id === `agent-company-t${t.id}`)!.status, 'working', 'not "פנוי" while its work runs');
 
     clock.advance(40 * 60_000);
@@ -442,7 +452,7 @@ test('#175: a task shift waiting on its background work does not rest; it does o
 
     sys('task_notification', { task_id: 'bci', status: 'completed' });
     sys('background_tasks_changed', { tasks: [] });
-    await until(() => hq.shifts.get(sid)!.bg_tasks === '[]', 3000, 'background work over');
+    await until(() => hq.shifts.get(sid)!.bg_tasks === '[]', 'background work over');
     clock.advance(21 * 60_000);
     await hq.shifts.pingAll();
     await hq.watchdog.sweep();
@@ -456,11 +466,11 @@ test('#175: background work that never ends keeps a shift up only until restBgMa
     const { hq, launcher, clock } = env;
     const t = hq.scheduler.addTask({ title: 'שרת שרץ לנצח', project: 'agent-company' });
     const sid = `agent-company-t${t.id}-1`;
-    await until(() => hq.shifts.get(sid)?.state === 'live', 3000, 'task shift live');
+    await until(() => hq.shifts.get(sid)?.state === 'live', 'task shift live');
     hq.watchdog.procCheck = () => hq.shifts.get(sid)!.proc_start;
     hq.store.db.prepare(`UPDATE messages SET state = 'handled' WHERE to_identity = ?`).run(`agent-company-t${t.id}`);
     launcher.hosts.get(sid)!.event({ kind: 'other', type: 'system', subtype: 'background_tasks_changed', raw: { tasks: [{ task_id: 'srv' }] } });
-    await until(() => hq.shifts.get(sid)!.bg_tasks === '["srv"]', 3000, 'background work recorded');
+    await until(() => hq.shifts.get(sid)!.bg_tasks === '["srv"]', 'background work recorded');
     clock.advance(hq.cfg.timers.restBgMaxMs + 60_000);
     await hq.shifts.pingAll();
     await hq.watchdog.sweep();
@@ -476,7 +486,7 @@ test('#175: a rested task is not shown as running, and hq wakes it after restWak
     const t = hq.scheduler.addTask({ title: 'hq: משימה שנחה', project: 'agent-company' });
     const who = `agent-company-t${t.id}`;
     const sid = `${who}-1`;
-    await until(() => hq.shifts.get(sid)?.state === 'live', 3000, 'task shift live');
+    await until(() => hq.shifts.get(sid)?.state === 'live', 'task shift live');
     hq.watchdog.procCheck = () => hq.shifts.get(sid)!.proc_start;
     hq.store.db.prepare(`UPDATE messages SET state = 'handled' WHERE to_identity = ?`).run(who);
     assert.equal(hq.openTasks().find((o) => o.id === t.id)!.state, 'running');
@@ -492,11 +502,11 @@ test('#175: a rested task is not shown as running, and hq wakes it after restWak
     const head = hq.home.defaultRecipe().blocks.find((b) => b.type === 'headline') as { text: string };
     assert.doesNotMatch(head.text, /משימה אחת בעבודה/, 'the home headline does not count it as running');
 
-    assert.deepEqual(hq.scheduler.wakeResting(), [], 'not before restWakeMs');
+    assert.deepEqual(hq.wakes.sweep().fired, [], 'not before restWakeMs');
     clock.advance(hq.cfg.timers.restWakeMs);
-    assert.deepEqual(hq.scheduler.wakeResting(), [t.id]);
-    assert.deepEqual(hq.scheduler.wakeResting(), [], 'once per rest');
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 3000, 'woken by hq');
+    assert.equal(hq.wakes.sweep().fired.length, 1);
+    assert.deepEqual(hq.wakes.sweep().fired, [], 'once per rest');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'woken by hq');
     assert.equal(launcher.launches.at(-1)!.resume, true);
     const wake = hq.store.db.prepare(`SELECT body, from_identity FROM messages WHERE id LIKE ?`).get(`task-${t.id}-rest-wake-%`) as { body: string; from_identity: string };
     assert.equal(wake.from_identity, 'hq');

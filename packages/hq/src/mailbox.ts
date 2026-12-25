@@ -4,18 +4,41 @@
 // No `delivered` in 60s → one retry with resurrection → visible failure in the sender's inbox and the owner's.
 // msg_id is the idempotency key end to end (API, host `send`, retries after crash).
 import { artifactInfo, type ArtifactInfo } from './artifacts.ts';
+import { ANSWERED, READ_WITHOUT_ECHO } from './delivery-read.ts';
 import { ownerSystemCopy } from './system-copy.ts';
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
-import { g, loadNames, OWNER, englishLines, hebrewLines, type OwnerLanguage, type CompanyNames, type AskDTO, type InboxItemDTO, type AskRequest, type DeliveryState, type MessageKind, type MessageState, type Priority, type TellRequest, type Urgency, type WaitingOn } from '@company/shared';
+import { g, loadNames, OWNER, englishLines, hebrewLines, ownerLanguageReminder, type OwnerLanguage, type CompanyNames, type AskDTO, type InboxItemDTO, type AskRequest, type DeliveryState, type MessageKind, type MessageState, type Priority, type TellRequest, type Urgency, type WaitingOn } from '@company/shared';
 import type { Store } from './store.ts';
 import type { HqConfig } from './config.ts';
-import type { Inbox } from './inbox.ts';
-import type { ShiftManager, ShiftRow } from './shifts.ts';
+import { ASKER_WAITS, LOW_ASK, OWN_WORDS, type Inbox } from './inbox.ts';
+import { QuotaParked, type ShiftManager, type ShiftRow } from './shifts.ts';
 import { closedAt } from './finished-brief.ts';
 import { turnMiss, type MissReason } from './cache-use.ts';
 import { getIdentity, isStandingWorker, projectLead } from './org.ts';
 import { toDTO, type AttachmentDTO, type Uploads } from './uploads.ts';
+import { WorktreeMissing } from './workspace.ts';
+import { errorStop } from './model-switch.ts';
+
+/**
+ * SQL over messages m: its worker had not taken it by @at. Waiting; or delivered after the last
+ * message its shift began on by @at, and not begun on by then (`delivered`, or `seen` only after @at). Claude echoes each
+ * message as it takes it, so one delivered after that echo sits in its queue behind the turn (task 2527: his GO,
+ * delivered mid-turn, began only as the turn ended). With no echo by then (Codex never sends one), only what was
+ * delivered after @at: a Codex message is `seen` only when its shift ends (settle), long after it was read. Not the
+ * scheduler's own messages about the task (`task-<id>-…`: its brief, a handoff ask), sent in the opener's name.
+ */
+const AFTER_LAST_TAKEN = `COALESCE(m.delivered_at, m.created_at) > COALESCE((SELECT MAX(e.ts) FROM events e
+  WHERE e.identity = m.to_identity AND e.type = 'engine.user_echo' AND e.ts <= @at AND json_extract(e.data, '$.shift') = m.shift_id), @at)`;
+const UNTAKEN_SINCE = `NOT m.id GLOB 'task-*' AND (m.state = 'queued'
+  OR (m.state = 'seen' AND m.seen_at > @at AND ${AFTER_LAST_TAKEN})
+  OR (m.state = 'delivered' AND ${AFTER_LAST_TAKEN}))`;
+
+/** Event: a message taken as read with no echo of it (settle). */
+const SETTLED = 'message.settled';
+
+/** messages.error of a message parked on quota (park): what holds it, for its sender. */
+export const QUOTA_PARKED = 'חונה על מכסה';
 
 /**
  * A message that is nothing but a thank-you or a receipt ("תודה.", "קיבלתי, תודה!"): it asks nothing, so it waits for the
@@ -56,6 +79,8 @@ export interface MessageRow {
   waiting_on: WaitingOn | null;
   /** 1 = for the record only: never wakes the recipient, goes in with its next turn or shift (heldFyi). */
   fyi: number;
+  /** 1 = a host from before `resend` (shift-protocol.ts) left it in its CLI's queue: sent again at the next start. */
+  held_by_cli: number;
   /** His message: the worker's first streamed word after reading it (reply-times.ts). */
   first_word_at: number | null;
   alert_hint: 'fyi' | 'eta' | null;
@@ -102,6 +127,19 @@ export const noForeignInjector: ForeignInjector = {
 /** The manager's explicit decision on an escalated ask, as the escalation message asks for it. */
 const MANAGER_DECISION = /^\s*החלטתי במקומך\s*[:,\-–]?\s*/;
 
+/**
+ * Why a shift ended before it came up, in his words: the host's exit (shifts.ts exitReason), a launch that failed, the
+ * watchdog's `crash: never came up`, hq restarting it still not up. Null: hq stopped it for its own reason (task_done, an
+ * account switch), no reason to show.
+ */
+const START_FAILED: Record<string, string> = {
+  spawn_failed: 'העבודה לא עלתה: התהליך לא הצליח להתחיל', session_id_in_use: 'העבודה לא עלתה: השיחה כבר פתוחה במקום אחר',
+  resume_rejected: 'העבודה לא עלתה: אי אפשר היה להמשיך את השיחה הקודמת', crash: 'העבודה קרסה בעלייה', crashed: 'העבודה קרסה בעלייה',
+  no_result: 'העבודה נעצרה בעלייה', launch_failed: 'הפעלת העבודה נכשלה',
+  // hq restarts a shift that is still `starting` after the delivery timeout: it did not come up in time.
+  resurrect: 'העבודה לא עלתה בזמן',
+};
+const startFailed = (reason: string): string | null => START_FAILED[reason] ?? (reason.startsWith('crash:') ? 'העבודה לא עלתה בזמן' : null);
 const URGENCY_WORD: Record<Urgency, string> = { urgent: 'urgent', normal: 'normal', low: 'low' };
 
 interface AskRow { id: string; from_identity: string; question: string; headline: string | null; options: string; blocking: number; urgency: Urgency;
@@ -117,6 +155,32 @@ export function tokenless(ev: { text?: string; usage?: unknown }): boolean {
   if (ev.text) return false;
   const u = (ev.usage ?? {}) as Record<string, unknown>;
   return !(Number(u.input_tokens) > 0) && !(Number(u.output_tokens) > 0);
+}
+
+/**
+ * The one definition of "mail waiting for a worker": every check that asks
+ * whether an identity has work in its mailbox (scheduler, watchdog, rotation, stall-watch) uses it.
+ * - `queued` and not `fyi`: on its way. A message for the record waits for its next turn and keeps no one up, and so does
+ *   one parked on quota (QUOTA_PARKED, invariant 17 in accounts): its worker can run nowhere until an account reopens,
+ *   so its shift rests as usual, and retryParked wakes it then.
+ * - `delivered`: only to its current live shift, and only while that shift has not moved on since it took it in. A shift
+ *   that ends puts back what it never started (requeueUndelivered), so one it went past is not lost: if it rests, the
+ *   message waits again (#260: an idle worker whose ack was lost no longer stays up for good).
+ * `to` is a SQL expression for the identity (a column such as `s.identity`, or `?`). `exceptRotate` leaves out hq's own
+ * ask for a handoff (rotation.ts), which must not hold off the rotation it asks for.
+ */
+export function pendingFor(to: string, opts: { exceptRotate?: boolean } = {}): string {
+  return `EXISTS (SELECT 1 FROM messages m WHERE m.to_identity = ${to} AND ((m.state = 'queued' AND m.fyi = 0
+      AND (m.error IS NULL OR m.error NOT LIKE '${QUOTA_PARKED}%'))
+    OR (m.state = 'delivered' AND EXISTS (SELECT 1 FROM shifts ps WHERE ps.id = m.shift_id AND ps.identity = m.to_identity
+      AND ps.state IN ('starting','live') AND m.delivered_at >= COALESCE(ps.last_event_at, ps.started_at))))${
+    opts.exceptRotate ? `\n    AND NOT (m.from_identity = 'hq' AND m.id LIKE 'rotate-%')` : ''})`;
+}
+
+/** pendingFor for one identity or several: does any of them have mail waiting. */
+export function hasPendingMail(db: Store['db'], ids: string | string[], opts: { exceptRotate?: boolean } = {}): boolean {
+  const q = db.prepare(`SELECT ${pendingFor('?', opts)} p`);
+  return (typeof ids === 'string' ? [ids] : ids).some((id) => (q.get(id) as { p: number }).p === 1);
 }
 
 export class Mailbox {
@@ -151,7 +215,7 @@ export class Mailbox {
     // `seen` comes only from the host's delivery frames (started/completed = dequeued into the
     // conversation). Assistant text is not proof: a `later` message can still be waiting behind the turn.
     shifts.on('frame', (row, f, live?: boolean) => {
-      if (f.t === 'delivery') this.onDelivery(row, f.msgId, f.state, f.error, f.resend, f.live);
+      if (f.t === 'delivery') this.onDelivery(row, f.msgId, f.state, f.error, f.resend, f.live, f.late);
       // The CLI retries a request that failed before a token (adi-1 22/10 06:45: error after 2s, a new `init` at once, the
       // message answered): that error is no failure of the turn. A held one is raised only if no new turn begins.
       if (f.t === 'event' && f.ev.kind === 'init' && live !== false) this.dropHeld(row.id);
@@ -174,7 +238,14 @@ export class Mailbox {
         this.turnEndAt.set(row.identity, this.store.now());
       }
     });
-    shifts.on('ended', (row, reason) => {
+    shifts.on('ended', (row, reason, was) => {
+      // A shift that never came up (spawn_failed, 09/11 lumo-t972): what waits for it carries why, so its failure says so.
+      // hq's own stop of a shift still coming up (resurrect, task_done, an account switch) is no reason to show.
+      const why = startFailed(reason);
+      if (was === 'starting' && why) {
+        this.store.db.prepare(`UPDATE messages SET error = ? WHERE to_identity = ? AND state = 'queued' AND (shift_id IS NULL OR shift_id = ?)`)
+          .run(`${why} (${reason})`, row.identity, row.id);
+      }
       if (this.leanMessage?.identity === row.identity) {
         const m = this.get(this.leanMessage.id);
         this.leanMessage = null;
@@ -183,17 +254,19 @@ export class Mailbox {
       this.raiseHeld(row.id); this.requeueUndelivered(row);
       if (row.kind === 'chat') this.passOnChat(row, reason);
     });
-    shifts.on('unread', (row) => {
-      const rows = this.store.db.prepare(`SELECT id FROM messages WHERE shift_id = ? AND state = 'delivered' ORDER BY created_at, rowid`).all(row.id) as { id: string }[];
-      for (const r of rows) this.onDelivery(row, r.id, 'failed', 'the shift ended before it was read', true);
-      this.dropOwnAsks(row);
-    });
+    // Its unit is gone, a `dead` one too (shifts.ts settleUnread).
+    shifts.on('unread', (row) => this.sortTaken(row));
   }
 
   /** A new turn began: the held error was the CLI's own retry, nothing to raise. */
   private dropHeld(shift: string): void {
     const h = this.heldErrors.get(shift);
     if (h) { clearTimeout(h.timer); this.heldErrors.delete(shift); }
+  }
+  /** hq stops: a held error's grace timer must not fire into a closed store (#511); a restart drops it, as an exit did. */
+  stop(): void {
+    for (const h of this.heldErrors.values()) clearTimeout(h.timer);
+    this.heldErrors.clear();
   }
   /** The grace ended (or the shift did, or another error came): the held error is real. */
   private raiseHeld(shift: string): void {
@@ -231,6 +304,8 @@ export class Mailbox {
   chatBusy: (() => boolean) | null = null;
   /** #224: a task worker between failed starts: its next start brings it up, so nothing here wakes it. */
   startPending: ((identity: string) => boolean) | null = null;
+  /** A live shift on an account that ran out (accounts.ts leaveBlocked): moving to an open one, parked, or null. */
+  leaveBlocked: ((row: ShiftRow) => Promise<{ moved: true } | { park: string } | null>) | null = null;
 
   /** The owner's and the manager's names in texts, from org.yaml (re-read when it changes). */
   get names(): CompanyNames { return loadNames(this.cfg.companyDir, this.cfg.managerId); }
@@ -253,7 +328,12 @@ export class Mailbox {
   envelope(m: Pick<MessageRow, 'id' | 'from_identity' | 'urgency' | 'body' | 'kind' | 'ref'> & { attachments?: AttachmentDTO[] | null; dictated?: number }): string {
     const ref = m.ref ? ` · ref: ${m.ref}` : '';
     const files = (m.attachments ?? []).map((a) => this.uploads?.description(a.id) ?? '[attached file: the file is not on the server]');
-    const body = [m.body, m.dictated && DICTATED_NOTE, ...files].filter(Boolean).join('\n');
+    // His messages end with a line in his language: the turn that answers him stays in it (ownerLanguageReminder).
+    const names = m.from_identity === OWNER ? this.names : null;
+    // Answered from the notification of an item: the words alone do not say which one.
+    const n = names && m.kind === 'tell' && !isQuoting(m.body) ? /^inbox-(\d+)$/.exec(m.ref ?? '')?.[1] : undefined;
+    const item = n ? this.inbox.get(Number(n)) : undefined;
+    const body = [item && `> ${item.headline ?? item.title}\n`, m.body, m.dictated && DICTATED_NOTE, ...files, names && `\n${ownerLanguageReminder(names.language, names.owner.name)}`].filter(Boolean).join('\n');
     return `[Message from ${this.label(m.from_identity)} (${m.from_identity}) · urgency: ${URGENCY_WORD[m.urgency]} · ${m.id}${ref}]\n${body}`;
   }
 
@@ -294,8 +374,15 @@ export class Mailbox {
 
   /** His (OWNER) is the last line of every conversation: a note is not one, or a busy worker's notes push the others out. */
   list(identity: string, limit = 200, beforeTs?: number): MessageRow[] {
-    return (this.store.db.prepare(`SELECT * FROM messages WHERE (to_identity = ? OR from_identity = ?) AND created_at < ?
-      ${identity === OWNER ? "AND kind != 'note'" : ''} ORDER BY created_at DESC, rowid DESC LIMIT ?`).all(identity, identity, beforeTs ?? Number.MAX_SAFE_INTEGER, limit) as StoredRow[]).map(r=>this.currentAttachments(hydrate(r)));
+    // Each side newest first by its own index (messages_to_at, messages_from_at), then merged: an OR of the two sorted
+    // every message the worker ever had, on every open of a conversation (task 2287). `created_at > 0` (every message)
+    // is what lets the planner use those partial indexes (store.ts).
+    const note = identity === OWNER ? "AND kind != 'note'" : '';
+    const side = (where: string) => `SELECT * FROM (SELECT rowid AS _rid, * FROM messages WHERE ${where} AND created_at > 0 AND created_at < @before ${note}
+      ORDER BY created_at DESC, rowid DESC LIMIT @limit)`;
+    const rows = this.store.db.prepare(`SELECT * FROM (${side('to_identity = @id')} UNION ALL ${side('from_identity = @id AND to_identity != @id')})
+      ORDER BY created_at DESC, _rid DESC LIMIT @limit`).all({ id: identity, before: beforeTs ?? Number.MAX_SAFE_INTEGER, limit }) as (StoredRow & { _rid?: number })[];
+    return rows.map(({ _rid, ...r }) => this.currentAttachments(hydrate(r as StoredRow)));
   }
 
   private setState(id: string, state: MessageState, extra: Record<string, unknown> = {}): void {
@@ -310,6 +397,27 @@ export class Mailbox {
       const open = this.store.db.prepare(`SELECT id FROM inbox WHERE kind = 'delivery_failure' AND from_identity = ? AND state = 'open'`).all(m.to_identity) as { id: number }[];
       for (const r of open) this.inbox.resolve(r.id);
     }
+    if (state === 'delivered' || state === 'seen') this.reached(m);
+  }
+
+  /**
+   * A message reached its worker: an open "לא נמסרה" item about it, or about the one it carries, is over (09/11: yoav
+   * passed on his 10:32 message to lumo-t972, and the card stayed). Carries: the same id acked late (lateAck), its `ref`,
+   * or his words quoted in it (20 characters at least, not by hq), to the same worker after it failed.
+   */
+  private reached(m: MessageRow): void {
+    const open = this.store.db.prepare(`SELECT id, ref FROM inbox WHERE kind = 'delivery_failure' AND from_identity = ? AND state = 'open' AND ref IS NOT NULL`)
+      .all(m.to_identity) as { id: number; ref: string }[];
+    const flat = (t: string) => t.replace(/\s+/g, ' ').trim();
+    for (const item of open) {
+      const orig = item.ref === m.id ? m : this.get(item.ref);
+      if (!orig) continue;
+      const head = flat(orig.body).slice(0, 80);
+      // A quote is someone passing it on by hand (hq never does), and long enough not to be a common phrase.
+      const carries = orig.id === m.id || (orig.state === 'failed' && (orig.failed_at ?? 0) <= m.created_at
+        && (m.ref === orig.id || (m.from_identity !== 'hq' && head.length >= 20 && flat(m.body).includes(head))));
+      if (carries) this.inbox.resolve(item.id);
+    }
   }
 
   /** What his message waits for, to the app on the same `message.state` stream (the state itself is unchanged). */
@@ -319,12 +427,28 @@ export class Mailbox {
     this.store.emit('message.state', m.to_identity, { id, state: m.state, from: m.from_identity, to: m.to_identity, waiting_on: w });
   }
 
-  /** Store then deliver. Idempotent by msg_id: a retried request returns the existing message. */
-  tell(req: TellRequest & { kind?: MessageKind; text_ref?: string; cache_miss?: MessageRow['cache_miss']; attachments?: string[]; chat?: boolean; fyi?: boolean; alert_hint?: 'fyi' | 'eta' | null; dictated?: boolean;
+  /**
+   * Runs what turns the message [id] into an answer, and keeps that it did (with the message the worker got), in one
+   * transaction: the answer is stored under an id of its own, so without this a resend of [id] would be decided again, on
+   * whatever is open by then (#749: a "כן" that answered a question approved a GO when the app sent it twice).
+   */
+  private answerOnce(id: string, act: () => MessageRow | null | undefined): MessageRow | undefined {
+    return this.store.db.transaction(() => {
+      const m = act() ?? undefined;
+      // hq's own ask has no message (its answer goes to onHqAnswer): kept as null, so a resend is not stored as one.
+      this.store.db.prepare('INSERT INTO answered_by_message (msg_id, message_id, at) VALUES (?, ?, ?)').run(id, m?.id ?? null, this.store.now());
+      return m;
+    })();
+  }
+
+  /** Store then deliver. Idempotent by msg_id: a retried request returns the existing message, or the answer it became. */
+  tell(req: TellRequest & { kind?: MessageKind; text_ref?: string; cache_miss?: MessageRow['cache_miss']; attachments?: string[]; chat?: boolean; quote?: string; fyi?: boolean; alert_hint?: 'fyi' | 'eta' | null; dictated?: boolean;
     /** He chose whoever is responsible over the finished worker itself. */ pass_on?: boolean }): MessageRow {
     const id = req.msg_id ?? `m-${randomUUID()}`;
     const existing = this.get(id);
     if (existing) return existing;
+    const took = this.store.db.prepare('SELECT message_id FROM answered_by_message WHERE msg_id = ?').get(id) as { message_id: string | null } | undefined;
+    if (took) return this.get(took.message_id ?? '')!;
     const files = this.attachmentsFor(req.attachments ?? []);
     if (!req.to || (!req.body && !files.length)) throw new Error('to and body are required');
     const from = req.from ?? OWNER;
@@ -337,33 +461,40 @@ export class Mailbox {
         if (MANAGER_DECISION.test(req.body ?? '')) {
           // hq's own ask (a fault the error-catcher caught) reads the decision itself, without the line around it.
           const words = a.from_identity === 'hq' ? (req.body ?? '').replace(MANAGER_DECISION, '') : req.body ?? '';
-          this.answer(a.id, words, 'manager', undefined, req.attachments);
+          const m = this.answerOnce(id, () => { this.answer(a.id, words, 'manager', undefined, req.attachments); return this.lastAnswer(a.id); });
           // hq has no mailbox to answer to: the manager's words are kept as a message to it, below.
-          const m = this.lastAnswer(a.id);
           if (m) return m;
         }
         this.store.db.prepare('UPDATE asks SET manager_note = ? WHERE id = ?').run(req.body ?? '', a.id);
         this.store.emit('ask.noted', a.from_identity, this.getAsk(a.id)!);
       }
     }
+    // What he quoted, when it is something hq knows: the worker sees its id in the header (`ref`).
     const passOn = req.pass_on === true && from === OWNER && this.taskClosed(req.to);
+    let quoted: string | null = null;
     if (req.chat && !passOn && from === OWNER && (req.kind ?? 'tell') === 'tell') {
-      const target = req.ref ? this.getAsk(req.ref) : undefined;
-      const open = target ? [target] : (this.store.db.prepare(`SELECT * FROM asks WHERE from_identity = ? AND state IN ('open','escalated')`).all(req.to) as AskRow[]).map(askDTO);
+      const about = this.pointsAt(req);
+      if (req.quote) quoted = about?.id ?? null;
+      const target = about?.id ? this.getAsk(about.id) : undefined;
+      // On the question or the GO he quoted, his answer is what he wrote under the quote.
+      const words = about?.id ? unquoted(req.body ?? '') : req.body ?? '';
+      // The question about a fallen model is answered on its card (a ref): hq asked it, so words here are about something else.
+      // Words that point at something else (a quote) are about that, and never the answer to what happens to be open (24/12, task 3810).
+      const open = target ? [target] : about ? [] : (this.store.db.prepare(`SELECT * FROM asks WHERE from_identity = ? AND ${ASKER_WAITS}`).all(req.to) as AskRow[]).map(askDTO);
       if (open.length === 1 && open[0]!.from_identity === req.to && (open[0]!.state === 'open' || open[0]!.state === 'escalated')) {
-        this.answer(open[0]!.id, req.body ?? '', 'owner', undefined, req.attachments, req.dictated);
-        return this.lastAnswer(open[0]!.id)!;
+        const ask = open[0]!.id;
+        return this.answerOnce(id, () => { this.answer(ask, words, 'owner', undefined, req.attachments, req.dictated); return this.lastAnswer(ask); })!;
       }
       // #297 (25/10: "יאללה תריץ" in the chat, and the GO card stayed open): his words on an open GO of this worker's close
-      // it as on the card. With a ref to the card they are his answer on it (only a clear yes or no closes it, as reply);
+      // it as on the card. With a ref to the card, or quoting it, they are his answer on it (only a clear yes or no closes it, as reply);
       // without one, only a clear yes, only when it is the worker's one open GO and no question of its is open (that "כן" may be
       // the answer to one of them). A no without a ref may be about anything.
-      const go = this.chatGo(req.to, req.ref);
-      if (go && (go.byRef || (goVerdict(req.body ?? '') === 'yes' && !open.some((a) => a.from_identity === req.to)))) {
+      const go = about ? (about.id ? this.chatGo(req.to, about.id) : null) : req.ref ? null : this.chatGo(req.to);
+      if (go && (go.byRef || (goVerdict(words) === 'yes' && !open.some((a) => a.from_identity === req.to)))) {
         // No one to answer for it (the worker is gone): his words go on as an ordinary message.
-        let r: ReturnType<Mailbox['reply']> | null = null;
-        try { r = this.reply(go.id, req.body ?? '', req.attachments ?? [], req.dictated); } catch { /* falls through */ }
-        if (r?.message) return r.message;
+        let m: MessageRow | undefined;
+        try { m = this.answerOnce(id, () => this.reply(go.id, words, req.attachments ?? [], req.dictated).message); } catch { /* falls through */ }
+        if (m) return m;
       }
     }
     const now = this.store.now();
@@ -374,7 +505,7 @@ export class Mailbox {
       && (req.kind ?? 'tell') === 'tell' && priority !== 'now' && !(req.ref && this.get(req.ref)?.from_identity === req.to);
     this.store.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, kind, body, urgency, priority, ref, text_ref, attachments, created_at, fyi, alert_hint, cache_miss, dictated)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, from, req.to, req.kind ?? 'tell', req.to === OWNER && req.kind === 'system' ? ownerSystemCopy(req.body ?? '', (id) => this.label(id), this.machineNames()) : req.body ?? '', req.urgency ?? 'normal',
-      priority, req.ref ?? null, req.text_ref ?? null, files.length ? JSON.stringify(files) : null, now, fyi ? 1 : 0, req.to === OWNER && priority !== 'now' ? (req.alert_hint ?? (req.fyi ? 'fyi' : null)) : null,
+      priority, req.ref ?? quoted, req.text_ref ?? null, files.length ? JSON.stringify(files) : null, now, fyi ? 1 : 0, req.to === OWNER && priority !== 'now' ? (req.alert_hint ?? (req.fyi ? 'fyi' : null)) : null,
       req.cache_miss ? JSON.stringify(req.cache_miss) : null, req.dictated ? 1 : 0);
     const m = this.get(id)!;
     this.store.emit('message.new', req.to, m);
@@ -405,6 +536,25 @@ export class Mailbox {
     if (!m || m.state === 'failed') return false;
     if (m.state !== 'handled') this.setState(id, 'handled');
     return true;
+  }
+
+  /**
+   * A new conversation replaces [shift] after a safeguards' stop, and goes on from the handoff of [handoffAt] (fresh-conversation.ts).
+   * What hq itself told the worker about that shift is over. What it read after the handoff and left open is in neither: it
+   * goes back to `queued`, and the new conversation gets it whole. The rest it read stays `seen`. When it was read is not known without an echo (SETTLED):
+   * then one delivered before the handoff counts as read before it.
+   */
+  carryOver(identity: string, shift: string, handoffAt: number): void {
+    const rows = this.store.db.prepare(`SELECT id, state, seen_at, delivered_at FROM messages WHERE to_identity = ? AND state IN ('queued','seen')`).all(identity) as Pick<MessageRow, 'id' | 'state' | 'seen_at' | 'delivered_at'>[];
+    const noEcho = new Set(this.store.db.prepare(`SELECT json_extract(data, '$.id') FROM events WHERE identity = ? AND type = ? AND ts >= ?`).pluck().all(identity, SETTLED, handoffAt) as string[]);
+    const after = (m: (typeof rows)[number]) => (m.state === 'seen'
+      && ((noEcho.has(m.id) ? m.delivered_at : m.seen_at) ?? 0) > handoffAt);
+    for (const m of rows) {
+      if (m.id.startsWith(`${LOW_ASK}${shift}-`) || m.id.startsWith(`rotate-${shift}-`)) this.markHandled(m.id);
+      else if (after(m)) {
+        this.setState(m.id, 'queued', { shift_id: null, delivered_at: null, seen_at: null, last_attempt_at: null, resurrected: 0, error: null, held_by_cli: 0 });
+      }
+    }
   }
 
   /** One delivery attempt over the best channel available right now. */
@@ -453,6 +603,8 @@ export class Mailbox {
     // Gathered (24/10, quota): a worker's message that can wait waits for the batch, and wakes the worker once for all of it.
     if (!force && this.heldUntil(m) > this.store.now()) return;
     this.store.db.prepare('UPDATE messages SET attempts = attempts + 1, last_attempt_at = ? WHERE id = ?').run(this.store.now(), id);
+    // Parked before: this try decides again (it parks again, or goes).
+    if (m.error?.startsWith(QUOTA_PARKED)) this.store.db.prepare('UPDATE messages SET error = NULL WHERE id = ?').run(id);
 
     if (m.to_identity === 'hq') {
       // hq is not a worker: a reply to a system notice is recorded and closed, never delivered to a shift.
@@ -477,7 +629,7 @@ export class Mailbox {
         await this.foreign.injectForeign(shift.pid, this.envelope(m), { fromName: this.label(m.from_identity), priority: m.priority });
         this.setState(id, 'delivered', { shift_id: shift.id });
       } catch (e) {
-        this.store.db.prepare('UPDATE messages SET error = ? WHERE id = ?').run((e as Error).message, id);
+        this.noteError(id, (e as Error).message);
       }
       return;
     }
@@ -485,6 +637,11 @@ export class Mailbox {
     const chat = shift?.kind === 'chat';
     if (chat && m.from_identity !== OWNER && m.from_identity !== 'hq') { this.failClosed(m); return; }
     const text = this.envelope(m) + (chat ? this.chatNote(m.to_identity) : '');
+    // A live shift on a blocked account would only fail this turn: it comes up on an open account (same session), and the
+    // flush on its `live` delivers this, as after a wake.
+    const away = shift && !chat && !this.shifts.midTurn(shift) ? await this.leaveBlocked?.(shift) : null;
+    if (away && 'moved' in away) return;
+    if (away) { this.park(m, away.park); return; }
     const conn = shift ? this.shifts.connection(shift.id) : undefined;
     if (shift && conn?.isLive) {
       try {
@@ -507,7 +664,7 @@ export class Mailbox {
       } catch (e) {
         // A timeout/disconnect is not proof of rejection: the host may already be running this prompt.
         // Keep the durable slot until its delivery/result/exit is reconciled.
-        this.store.db.prepare('UPDATE messages SET error = ? WHERE id = ?').run((e as Error).message, id);
+        this.noteError(id, (e as Error).message);
       }
       return;
     }
@@ -531,7 +688,10 @@ export class Mailbox {
         await this.shifts.request(m.to_identity, { reason: 'message', ...(bound != null ? { taskId: bound } : {}) });
       } catch (e) {
         if (bound != null && this.taskDone(bound)) { this.failBound(m); return; }
-        this.store.db.prepare('UPDATE messages SET error = ? WHERE id = ?').run(`wake failed: ${(e as Error).message}`, id);
+        // Its worktree is gone with nothing to bring it back from: no later wake will do better. It fails now, with that reason.
+        if (e instanceof WorktreeMissing) { this.fail({ ...m, error: (e as Error).message }); return; }
+        if (e instanceof QuotaParked) { this.park(m, e.message); return; }
+        this.noteError(id, `wake failed: ${(e as Error).message}`);
       }
     }
     // shift exists but not live yet: `live` → flush() delivers it.
@@ -550,6 +710,20 @@ export class Mailbox {
     if (cur && cur.kind !== 'chat' && cur.state === 'live' && cur.in_turn && this.shifts.connection(cur.id)?.isLive) return false;
     if ((!cur || cur.kind === 'chat') && this.taskClosed(m.to_identity)) { this.setState(m.id, 'failed', { error: 'לידיעה בלבד, והמשימה נסגרה לפני שנמסרה' }); return true; }
     return true;
+  }
+
+  /**
+   * Invariant 7: a message for the record does not wait forever. It wakes no one, so a worker that rests for days never
+   * gets it, and when it does, it is old news it would act on. After `fyiExpireMs` it is closed `failed` with why, in
+   * the log and on the message, quietly: it asked nothing of anyone, so its sender is not told (as with a closed task).
+   */
+  private expireFyi(): void {
+    const cut = this.store.now() - this.cfg.timers.fyiExpireMs;
+    // Not one already on its way (sent, its ack awaited): if taken, it was read, and failing it would be a false record.
+    const old = this.store.db.prepare(`SELECT id FROM messages WHERE state = 'queued' AND fyi = 1 AND last_attempt_at IS NULL AND created_at <= ?`)
+      .pluck().all(cut) as string[];
+    const hours = Math.max(1, Math.round(this.cfg.timers.fyiExpireMs / 3_600_000));
+    for (const id of old) this.setState(id, 'failed', { error: `לידיעה בלבד, ולא נמסרה תוך ${hours} שעות: ישנה מכדי למסור` });
   }
 
   /** What waited for the record goes in now, behind a turn that began. */
@@ -585,11 +759,14 @@ export class Mailbox {
       WHERE to_identity = ? AND state = 'queued' AND last_attempt_at IS NULL ORDER BY created_at, rowid`).all(m.to_identity) as
       (Pick<MessageRow, 'from_identity' | 'to_identity' | 'priority' | 'kind' | 'state' | 'ref'> & { created_at: number })[]).find((o) => this.gathers(o));
     if (!waiting) return 0;
-    const last = this.store.db.prepare(`SELECT MAX(delivered_at) AS t FROM messages WHERE to_identity = ? AND delivered_at IS NOT NULL
+    // Newest first by messages_to_delivered, stopping at the first that counts: MAX() read every message ever delivered to
+    // this recipient, 14,090 pages from disk for the owner's (task 2335).
+    const last = this.store.db.prepare(`SELECT delivered_at AS t FROM messages WHERE to_identity = ? AND delivered_at IS NOT NULL
       AND delivered_at <= ? AND priority != 'now' AND kind NOT IN ('answer','escalation') AND from_identity NOT IN (?, 'hq')
-      AND NOT EXISTS (SELECT 1 FROM messages o WHERE o.id = messages.ref AND o.from_identity = messages.to_identity)`)
-      .get(m.to_identity, waiting.created_at, OWNER) as { t: number | null };
-    return last.t == null ? 0 : last.t + gather;
+      AND NOT EXISTS (SELECT 1 FROM messages o WHERE o.id = messages.ref AND o.from_identity = messages.to_identity)
+      ORDER BY delivered_at DESC LIMIT 1`)
+      .get(m.to_identity, waiting.created_at, OWNER) as { t: number } | undefined;
+    return last == null ? 0 : last.t + gather;
   }
 
   private gathers(m: Pick<MessageRow, 'from_identity' | 'to_identity' | 'priority' | 'kind' | 'state' | 'ref'>): boolean {
@@ -609,11 +786,14 @@ export class Mailbox {
    * With `live` the worker is still up: sent to it once more at once, and a second failure is a visible one. Left to the
    * sweep, it would restart a shift that may be at work on another message.
    */
-  private onDelivery(row: Pick<ShiftRow, 'id'>, msgId: string, state: DeliveryState, error?: string, resend = false, live = false): void {
+  private onDelivery(row: Pick<ShiftRow, 'id'>, msgId: string, state: DeliveryState, error?: string, resend = false, live = false, late = false): void {
     const m = this.get(msgId);
     if (!m) return;
     if (state === 'failed') {
-      this.store.db.prepare('UPDATE messages SET error = ? WHERE id = ?').run(error ?? 'host reported failure', msgId);
+      this.noteError(msgId, error ?? 'host reported failure');
+      if (this.cfg.codexLean && this.leanMessage?.id === msgId && m.state === 'failed') this.leanMessage = null;
+      // Already failed (a restarted host's late frame): its reason and its card stay as they are, in lean mode too.
+      if (m.state === 'failed') return;
       if (this.cfg.codexLean) {
         if (this.leanMessage?.id === msgId) this.leanMessage = null;
         this.fail({ ...m, error: error ?? 'Codex לא קיבל את הפנייה; אפשר לשלוח מחדש' });
@@ -623,18 +803,41 @@ export class Mailbox {
         this.store.emit('message.retry', m.to_identity, { id: msgId });
         this.store.bg(this.deliver(msgId, true, true), 'mailbox.resend');
       } else if (resend && m.state === 'delivered') {
-        // `resurrected` stays: a message that keeps landing in a dying claude ends as a visible failure (sweep).
-        // An fyi goes back to waiting for the next turn, never a wake of its own.
+        // The next sweep wakes its worker for it at once. `resurrected`: a message that lands in a dying claude again waits
+        // for the next start, and with none it ends as a visible failure (sweep).
+        // An fyi goes back to waiting for the next turn, never a wake of its own. A brief, and what waits on a closed task,
+        // are the sweep's to decide on (briefStale, failClosed): never sent again here.
+        const once = !m.fyi && !m.resurrected && !m.id.startsWith('task-') && !this.taskClosed(m.to_identity);
         this.setState(msgId, 'queued', { shift_id: null, delivered_at: null, held_by_cli: 0, waiting_on: null,
-          last_attempt_at: m.fyi ? null : this.store.now() });
+          last_attempt_at: m.fyi || once ? null : this.store.now(), resurrected: once ? 1 : m.resurrected });
       }
       return;
     }
     if (state === 'written') return;
-    if (m.state === 'queued') this.setState(msgId, 'delivered', { shift_id: row.id, error: null });
+    // It failed here, and the worker took it after all (a late ack): failed stays final (a brief failed on purpose must
+    // not come back next to the new one), but it did arrive, and his "לא נמסרה" card closes.
+    if (m.state === 'failed') { this.lateAck(m, row.id); return; }
+    if (m.state === 'queued') this.setState(msgId, 'delivered', { shift_id: row.id, error: null, held_by_cli: 0 });
     if ((state === 'started' || state === 'completed') && this.get(msgId)!.state === 'delivered') {
       this.setState(msgId, 'seen');
+      if (late) this.store.emit(SETTLED, m.to_identity, { id: msgId }); // seen_at is now, not when it was read (carryOver)
       if (m.from_identity === OWNER && m.kind === 'tell') this.awaitingWord.set(m.to_identity, true);
+    }
+  }
+
+  /**
+   * A failed message its worker took after all. Once (frames replay after a reconnect): `message.late_ack`, his card
+   * about it closes, and a sender told "not delivered" hears it arrived, so it does not send it again.
+   */
+  private lateAck(m: MessageRow, shift: string): void {
+    const seen = this.store.db.prepare(`SELECT 1 FROM events WHERE identity = ? AND type = 'message.late_ack' AND json_extract(data, '$.id') = ? LIMIT 1`)
+      .get(m.to_identity, m.id);
+    if (seen) return;
+    this.store.emit('message.late_ack', m.to_identity, { id: m.id, shift, from: m.from_identity, to: m.to_identity });
+    this.reached(m);
+    if (this.get(`${m.id}-failed`)) {
+      this.tell({ msg_id: `${m.id}-arrived`, from: 'hq', to: m.from_identity, kind: 'system', ref: m.id, priority: 'next',
+        body: `Your message ${m.id} to ${this.label(m.to_identity)} did arrive after all, late. No need to send it again.` });
     }
   }
 
@@ -647,8 +850,9 @@ export class Mailbox {
   private firstWord(row: Pick<ShiftRow, 'id' | 'identity'>): void {
     if (this.awaitingWord.get(row.identity) === false) return;
     this.awaitingWord.set(row.identity, false);
-    const since = this.turnEndAt.get(row.identity) ?? (this.store.db.prepare(`SELECT MAX(ts) FROM events WHERE identity = ? AND type = 'engine.result'`)
-      .pluck().get(row.identity) as number | null) ?? 0;
+    // The newest by seq (it grows with ts), one row of events_identity_type: MAX(ts) read every result of the worker (task 2335).
+    const since = this.turnEndAt.get(row.identity) ?? (this.store.db.prepare(`SELECT ts FROM events WHERE identity = ? AND type = 'engine.result' ORDER BY seq DESC LIMIT 1`)
+      .pluck().get(row.identity) as number | undefined) ?? 0;
     this.store.db.prepare(`UPDATE messages SET first_word_at = ? WHERE to_identity = ? AND from_identity = ? AND kind = 'tell'
       AND state = 'seen' AND shift_id = ? AND first_word_at IS NULL AND seen_at > ?`).run(this.store.now(), row.identity, OWNER, row.id, since);
   }
@@ -681,7 +885,9 @@ export class Mailbox {
       .all(row.identity) as Ev[]).find((r) => shiftOf(r.data) === row.id && (JSON.parse(r.data) as { state?: string }).state === 'starting');
     const window = (db.prepare(`SELECT seq, type, data FROM events WHERE identity = ? AND seq > ? AND seq < ? ORDER BY seq`)
       .all(row.identity, start?.seq ?? 0, cur.seq) as { seq: number; type: string; data: string }[])
-      .map((r) => ({ seq: r.seq, type: r.type, data: JSON.parse(r.data) as Record<string, any> }));
+      .map((r) => ({ seq: r.seq, type: r.type, data: JSON.parse(r.data) as Record<string, any> }))
+      // The CLI's own words on a safeguards' stop are not the worker's: his conversation has a line of its own for it.
+      .filter((e) => e.type !== 'engine.text' || !errorStop(e.data.ev?.text));
     // Tool calls of the turn that reached him (its op may be ingested after the result).
     const reaching = window.filter((e) => {
       if (e.type !== 'engine.tool_use' || e.data.shift !== row.id || e.data.ev?.parentToolUseId) return false;
@@ -708,7 +914,7 @@ export class Mailbox {
     if (before.length) this.saveNote(row, cur.seq, before, reaching.some((e) => e.seq < firstTriggerSeq), start?.ts ?? 0);
     // The last moment something reached him: a tool call to him, or a message stored to him (any path: MCP, the API from Bash).
     let lastReachSeq = reaching.at(-1)?.seq ?? 0;
-    const lastStoredAt = (db.prepare(`SELECT MAX(created_at) FROM messages WHERE from_identity = ? AND to_identity = ? AND kind != 'note'
+    const lastStoredAt = (db.prepare(`SELECT MAX(created_at) FROM messages WHERE from_identity = ? AND to_identity = ? AND kind != 'note' AND ${OWN_WORDS('id')}
       AND id NOT IN (${triggers.map(() => '?').join(',')}) AND created_at >= ?`).pluck()
       .get(row.identity, OWNER, ...triggers.map((t) => `${t.id}-reply`), Math.min(...triggers.map((t) => t.seen_at ?? t.created_at))) as number | null) ?? 0;
     if (!ev.isError) {
@@ -750,7 +956,7 @@ export class Mailbox {
     reached: boolean, sinceTs: number): void {
     if (reached) return;
     const stored = this.store.db.prepare(`SELECT 1 FROM messages WHERE from_identity = ? AND to_identity = ? AND kind != 'note'
-      AND id NOT LIKE '%-reply' AND created_at >= ? LIMIT 1`).get(row.identity, OWNER, sinceTs);
+      AND id NOT LIKE '%-reply' AND ${OWN_WORDS('id')} AND created_at >= ? LIMIT 1`).get(row.identity, OWNER, sinceTs);
     if (stored) return;
     const mine = window.filter((e) => e.data.shift === row.id);
     const lastTool = mine.filter((e) => e.type === 'engine.tool_use' && !e.data.ev?.parentToolUseId).at(-1)?.seq ?? 0;
@@ -785,27 +991,107 @@ export class Mailbox {
   unanswered(identity: string, since = 0): MessageRow[] {
     return (this.store.db.prepare(`SELECT * FROM messages m WHERE m.from_identity = @owner AND m.to_identity = @identity AND m.kind = 'tell'
       AND m.created_at >= @since AND m.state != 'handled' AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.from_identity = m.to_identity
-        AND r.to_identity = @owner AND r.kind NOT IN ('system','note') AND r.created_at >= m.created_at
+        AND r.to_identity = @owner AND r.kind NOT IN ('system','note') AND ${OWN_WORDS('r.id')} AND r.created_at >= m.created_at
         AND NOT (r.id LIKE '%-reply' AND r.ref IS NOT m.id AND (SELECT q.rowid FROM messages q WHERE q.id = r.ref) < m.rowid))
       ORDER BY m.created_at, m.rowid`).all({ owner: OWNER, identity, since }) as StoredRow[]).map(r=>this.currentAttachments(hydrate(r)));
   }
 
-  /** A shift ended before echoing: its messages go back to waiting for the next shift. */
+  /**
+   * A shift ended: no message stays `delivered` to it (invariant 3, #261). Every one still `queued` on it waits for the
+   * next shift; what it took in is sorted by settle(). Not the brief of this very run: the scheduler first decides
+   * whether it was taken, then drops it (the next run sends its own) or settles it (settleBrief).
+   */
   private requeueUndelivered(row: ShiftRow): void {
     this.store.db.prepare(`UPDATE messages SET shift_id = NULL WHERE shift_id = ? AND state = 'queued'`).run(row.id);
+    this.dropOwnAsks(row);
+    this.settle(row, 'AND NOT m.id GLOB ?', `task-*-${row.id}-${row.started_at}`);
+  }
+
+  /** The brief of a run that ended and goes on in the same session (a rest, an account switch): sorted like the rest. */
+  settleBrief(row: Pick<ShiftRow, 'id' | 'identity' | 'account'>, id: string): void {
+    this.settle(row, 'AND m.id = ?', id);
+  }
+
+  /**
+   * What a run that ended took in (`delivered`), when its host never said whether it was read: a host that saw claude exit
+   * says it for each one (shift-protocol.ts `resend`), one that was killed or is on a node out of reach does not. So
+   * nothing stays `delivered` to a run that is over:
+   * - one it answered was read: `seen`, never sent again. In Codex, whose hosts before `resend` never echoed a read, so is
+   *   one the shift worked after (READ_WITHOUT_ECHO);
+   * - hq's note about that very shift (a nudge, a handoff ask) is over with it: closed quietly;
+   * - the rest goes back to `queued`, as after a `resend`.
+   * A local shift that is `dead` may still run: it is sorted once its unit is gone (shifts.ts settleDead, sortDead).
+   */
+  private settle(row: Pick<ShiftRow, 'id' | 'identity' | 'account'>, filter = '', ...args: string[]): void {
+    const now = this.shifts.get(row.id);
+    if (now?.state === 'dead' && (now.machine ?? 'local') === 'local') return;
+    this.sortTaken(row, filter, ...args);
+  }
+
+  private sortTaken(row: Pick<ShiftRow, 'id' | 'identity' | 'account'>, filter = '', ...args: string[]): void {
+    const left = this.store.db.prepare(`SELECT m.id, ${row.account === 'codex' ? READ_WITHOUT_ECHO : ANSWERED} AS read FROM messages m WHERE m.shift_id = ?
+      AND m.state = 'delivered' AND m.to_identity != ? ${filter} ORDER BY m.created_at, m.rowid`).all(row.id, OWNER, ...args) as { id: string; read: number }[];
+    for (const m of left) {
+      if (m.read) {
+        this.setState(m.id, 'seen', { error: null, held_by_cli: 0 });
+        this.store.emit(SETTLED, row.identity, { id: m.id }); // seen_at is now, not when it was read (carryOver)
+      } else this.onDelivery(row, m.id, 'failed', 'the shift ended before it was read', true);
+    }
     this.dropOwnAsks(row);
   }
 
   /** hq's own words to one shift (the watchdog's nudge, a handoff before its rotation) mean nothing to the next one. */
-  private dropOwnAsks(row: ShiftRow): void {
+  private dropOwnAsks(row: Pick<ShiftRow, 'id' | 'identity'>): void {
     const rows = this.store.db.prepare(`SELECT id FROM messages WHERE to_identity = ? AND from_identity = 'hq' AND state = 'queued'`).all(row.identity) as { id: string }[];
     for (const r of rows) {
       if (r.id.startsWith(`nudge-${row.id}-`) || r.id.startsWith(`rotate-${row.id}-`)) this.setState(r.id, 'failed', { error: 'the shift ended before it was read' });
     }
   }
 
+  /**
+   * Invariant 17 (accounts): its worker can run nowhere now, every account blocked (or, rarely, its live shift on one that
+   * ran out could neither move nor stop). Not a failure: it stays queued, its sender sees why (`error`), it keeps no one
+   * up (pendingFor), and every sweep tries it again (retryParked), with no resurrection. Once an account is open it goes
+   * as a first delivery.
+   */
+  private park(m: Pick<MessageRow, 'id' | 'to_identity' | 'error'>, why: string): void {
+    if (!m.error?.startsWith(QUOTA_PARKED)) this.store.emit('message.parked', m.to_identity, { id: m.id, why });
+    this.noteError(m.id, `${QUOTA_PARKED}: ${why}`);
+    // Not a resurrection spent: once an account reopens it goes as a first delivery, with the whole window again.
+    this.store.db.prepare('UPDATE messages SET resurrected = 0 WHERE id = ?').run(m.id);
+  }
+
+  /** The parked messages, tried again: by the sweep once per deliveryTimeoutMs each, and all at once when an account reopens. */
+  async retryParked(olderThan = Infinity): Promise<void> {
+    // The gates of deliver(): a mode switch in progress, or Codex lean, where what waited is never replayed (deliver).
+    if (this.deliveryPaused || this.cfg.codexLean) return;
+    const ids = this.store.db.prepare(`SELECT id FROM messages WHERE state = 'queued' AND error LIKE ? AND last_attempt_at <= ?
+      ORDER BY created_at, rowid`).pluck().all(`${QUOTA_PARKED}%`, Math.min(olderThan, Number.MAX_SAFE_INTEGER)) as string[];
+    // One try per worker a round (a failed move is a relaunch): the rest of its parked mail waits for the next round.
+    const tried = new Set<string>();
+    const touch = this.store.db.prepare('UPDATE messages SET last_attempt_at = ? WHERE id = ?');
+    for (const id of ids) {
+      const to = this.get(id)?.to_identity;
+      if (!to) continue;
+      if (tried.has(to)) { touch.run(this.store.now(), id); continue; }
+      await this.deliverOne(id);
+      if (this.get(id)?.error?.startsWith(QUOTA_PARKED)) tried.add(to);
+    }
+  }
+
+  /**
+   * What an attempt ran into, kept for the reason the message fails with. A failed message's error is final: it is the
+   * reason his card and its sender were given, and what comes after (a restarted host's late `failed` frame, a send that
+   * timed out after the sweep failed it) does not change it (task 2292: the card said "host socket closed", the message
+   * "host restarted").
+   */
+  private noteError(id: string, error: string): void {
+    this.store.db.prepare(`UPDATE messages SET error = ? WHERE id = ? AND state != 'failed'`).run(error, id);
+  }
+
   /** B.4 visible failures: 60s → retry with resurrection; another 60s → failed, in both inboxes. */
   async sweep(): Promise<void> {
+    this.expireFyi();
     if (this.cfg.codexLean) {
       // No stale-message resurrection storms while other identities wait for the single active turn.
       if (this.leanMessage) {
@@ -823,13 +1109,21 @@ export class Mailbox {
       for (const r of rows) await this.deliver(r.id);
       return;
     }
+    await this.shifts.sortDead(this.store.now() - this.cfg.timers.deliveryTimeoutMs);
     // What was gathered and is due now (or rides with a turn that began): never attempted yet, so not stale either.
     const held = this.store.db.prepare(`SELECT id FROM messages WHERE state = 'queued' AND last_attempt_at IS NULL ORDER BY created_at, rowid`)
       .all() as { id: string }[];
-    for (const r of held) await this.deliver(r.id);
+    for (const r of held) {
+      const m = this.get(r.id)!;
+      // Lost as its shift ended, and its task closed since: it closes as below, and never wakes the worker.
+      if (m.resurrected && m.state === 'queued' && !this.shifts.current(m.to_identity) && this.taskClosed(m.to_identity)) this.failClosed(m);
+      else await this.deliver(r.id);
+    }
+    // Parked on quota (invariant 17 in accounts): never stale, never resurrected; tried again here.
     const cutoff = this.store.now() - this.cfg.timers.deliveryTimeoutMs;
+    await this.retryParked(cutoff);
     let stale = (this.store.db.prepare(`SELECT * FROM messages WHERE state = 'queued' AND last_attempt_at IS NOT NULL AND last_attempt_at <= ?
-      ORDER BY created_at, rowid`).all(cutoff) as StoredRow[]).map(r=>this.currentAttachments(hydrate(r)));
+      AND (error IS NULL OR error NOT LIKE ?) ORDER BY created_at, rowid`).all(cutoff, `${QUOTA_PARKED}%`) as StoredRow[]).map(r=>this.currentAttachments(hydrate(r)));
     // A worker on a node that never took its task: the task moves here (scheduler fallbackLocal), its messages wait
     // for the shift here. Not a failure for him, and no resurrection there. A task worker whose task has not started
     // yet is not resurrected either: its start delivers them.
@@ -852,7 +1146,11 @@ export class Mailbox {
     // One resurrection per identity, however many of its messages are stale.
     const byIdentity = new Map<string, MessageRow[]>();
     for (const m of stale.filter((x) => !x.resurrected && this.get(x.id)!.state === 'queued')) byIdentity.set(m.to_identity, [...(byIdentity.get(m.to_identity) ?? []), m]);
+    // Every account blocked (invariant 17 in accounts): no resurrection, and no stop of a running shift, for a start that
+    // can only fail. Its messages park, and go once an account reopens.
+    const parkedWhy = this.shifts.quotaParked?.() ?? null;
     for (const [identity, msgs] of byIdentity) {
+      if (parkedWhy && this.shifts.current(identity)?.account !== 'codex') { for (const m of msgs) this.park(m, parkedWhy); continue; }
       const mark = this.store.db.prepare('UPDATE messages SET resurrected = 1, last_attempt_at = ? WHERE id = ?');
       for (const m of msgs) { mark.run(this.store.now(), m.id); this.store.emit('message.retry', identity, { id: m.id }); }
       const cur = this.shifts.current(identity);
@@ -873,8 +1171,7 @@ export class Mailbox {
         // The task may have closed while the old shift was stopping.
         if ((!cur || cur.kind !== 'foreign') && !this.taskClosed(identity)) await this.shifts.request(identity, { reason: 'resurrect' });
       } catch (e) {
-        const err = this.store.db.prepare('UPDATE messages SET error = ? WHERE id = ?');
-        for (const m of msgs) err.run(`resurrect failed: ${(e as Error).message}`, m.id);
+        for (const m of msgs) this.noteError(m.id, `resurrect failed: ${(e as Error).message}`);
       }
       for (const m of msgs) await this.deliver(m.id, true);
     }
@@ -889,6 +1186,11 @@ export class Mailbox {
     return r?.state === 'queued' && r.started_at == null;
   }
 
+  /** The brief of a task's run that ended before its worker began on it: the next run sends its own. */
+  dropBrief(id: string, why: string): void {
+    if (this.get(id)?.state === 'delivered') this.setState(id, 'failed', { error: why });
+  }
+
   /** A task's prompts to its worker that it never took (on a node, fallbackLocal): failed quietly, its next start sends one. */
   dropTaskPrompts(identity: string, taskId: number, why: string, prefix = `task-${taskId}-`): void {
     const rows = this.store.db.prepare(`SELECT id FROM messages WHERE to_identity = ? AND id LIKE ? AND state = 'queued'`)
@@ -897,11 +1199,27 @@ export class Mailbox {
     this.store.db.prepare(`UPDATE messages SET resurrected = 0 WHERE to_identity = ? AND state = 'queued'`).run(identity);
   }
 
-  /** The identity is a task worker and its task is done: nothing should start a shift for it. */
+  /** The identity is a task worker and its task ended (`done`, or `closed`: its issue closed while it waited in the queue): nothing should start a shift for it. */
   taskClosed(identity: string): boolean {
     const r = this.store.db.prepare(`SELECT t.state FROM tasks t JOIN identities i ON i.id = t.identity
       WHERE t.identity = ? AND i.team_kind = 'task' ORDER BY t.id DESC LIMIT 1`).get(identity) as { state: string } | undefined;
-    return r?.state === 'done';
+    return r?.state === 'done' || r?.state === 'closed';
+  }
+
+  /**
+   * A worker's tell to [to] that would only bounce: its task is closed, and the worker is not brought back. The reason
+   * for the tool to return in the same turn (the MCP asks before it writes the op), with whoever is responsible for the
+   * task. Null: it goes through. His messages and hq's are never refused here: his are forwarded (failClosed).
+   * Nor the manager's on the worker's question that escalated to it (`ref`): that decides the question, or is a note on it.
+   */
+  refusal(from: string, to: string, ref?: string): string | null {
+    if (from === OWNER || from === 'hq' || to === OWNER || to === 'hq' || !this.taskClosed(to)) return null;
+    const ask = ref && from === this.cfg.managerId ? this.getAsk(ref) : undefined;
+    if (ask?.from_identity === to && ask.state === 'escalated') return null;
+    const who = this.responsibleFor(to);
+    // The sender itself is often the one responsible (it opened the task): no "write to yourself".
+    const resp = who && who !== to && who !== from ? ` האחראי על המשימה: ${this.label(who)} (\`${who}\`), ואליו כותבים אם זה נוגע לה.` : '';
+    return `ההודעה ל-${this.label(to)} (\`${to}\`) לא נשלחה: המשימה הזו כבר נסגרה, והעובד לא חוזר.${resp} אם צריך להמשיך את העבודה, פותחים צוות חדש (\`open_team\`).`;
   }
 
   /**
@@ -954,6 +1272,27 @@ export class Mailbox {
   }
 
   /**
+   * What his message in the chat points at: null = nothing (plain words, or a `ref` to the task whose page he wrote from).
+   * `id` is the ask, `inbox-<n>` or message; null inside = he quoted something hq cannot name (an app that sends only the
+   * quoted text, `> …`, or a text that is not a stored message), or answered some notification of an app that does not say which. The one place that decides it, for `tell` and `closeGo`.
+   */
+  private pointsAt(m: { id?: string; msg_id?: string; to?: string; to_identity?: string; body?: string | null; ref?: string | null; quote?: string | null }): { id: string | null } | null {
+    const ref = m.ref && !/^task-\d+$/.test(m.ref) ? m.ref : null;
+    const q = m.quote || ref;
+    if (!q) return isQuoting(m.body ?? '') || NOTIFICATION_REPLY.test(m.id ?? m.msg_id ?? '') ? { id: null } : null;
+    if (this.getAsk(q)) return { id: q };
+    const n = /^inbox-(\d+)$/.exec(q)?.[1];
+    const item = n ? this.inbox.get(Number(n)) : undefined;
+    if (item) return { id: item.kind === 'ask' && item.ref ? item.ref : q };
+    if (this.get(q)) return { id: q };
+    // A worker's answer in the chat is known to the app by its engine text (`text_ref`), not by the stored message.
+    const said = this.store.db.prepare('SELECT id FROM messages WHERE from_identity = ? AND to_identity = ? AND created_at > 0 AND text_ref = ? ORDER BY created_at DESC LIMIT 1')
+      .get(m.to ?? m.to_identity, OWNER, q) as { id: string } | undefined;
+    // Nothing hq knows: a quote names nothing, and a `ref` (a GO's own ref, for one) stays as it was given.
+    return { id: said?.id ?? ref };
+  }
+
+  /**
    * The open GO card of [identity] his chat message is about: the one its ref names (the card's ref or `inbox-<id>`), else
    * its only open GO. Never a request_access card: its yes runs a command, and only his tap on it decides.
    */
@@ -987,39 +1326,119 @@ export class Mailbox {
     this.setState(m.id, 'failed', { error: 'המשימה כבר נסגרה' });
   }
 
+  /**
+   * Mail that reached [identity] and that it had not taken when it said done ([doneAt]), and asks something of it: not
+   * fyi, not hq's (UNTAKEN_SINCE). By when it was taken, not when it was written: his GO written before
+   * hq read the done, and begun only as that turn ended, is still untaken (task 2527, Lior's review on #636).
+   */
+  sinceDone(identity: string, doneAt: number): MessageRow[] {
+    return (this.store.db.prepare(`SELECT m.* FROM messages m WHERE m.to_identity = @id AND m.fyi = 0
+      AND m.from_identity != 'hq' AND m.kind NOT IN ('system','note') AND ${UNTAKEN_SINCE}
+      ORDER BY m.created_at, m.rowid`).all({ id: identity, at: doneAt }) as StoredRow[]).map((r) => hydrate(r));
+  }
+
+  /**
+   * A task closed, and [identity] will never act on what it had not taken by the time the close began ([since]): what
+   * waits, and what it began on only as its shift was stopping.
+   * Each goes on as to a closed worker: his words to whoever is responsible, a worker's back to its sender. Never
+   * swallowed as `seen` on a shift that is gone (24/11, task 2527).
+   */
+  passOnUntaken(identity: string, since: number): number {
+    if (!this.taskClosed(identity)) return 0;
+    const rows = this.store.db.prepare(`SELECT m.* FROM messages m WHERE m.to_identity = @id AND m.fyi = 0
+      AND m.from_identity != 'hq' AND m.kind NOT IN ('system','note') AND ${UNTAKEN_SINCE}
+      ORDER BY m.created_at, m.rowid`).all({ id: identity, at: since }) as StoredRow[];
+    for (const r of rows) this.failClosed(hydrate(r), 'המשימה נסגרה לפני שהעובד פעל על ההודעה');
+    return rows.length;
+  }
+
   /** A message to a closed task's worker: failed with the reason, and the sender hears the task is closed. */
-  private failClosed(m: MessageRow): void {
-    const why = 'המשימה כבר נסגרה';
+  private failClosed(m: MessageRow, why = 'המשימה כבר נסגרה'): void {
     // System notes (a close reason that didn't make it before the stop, hq notices) are not re-reported.
-    const quiet = m.kind === 'system' || m.from_identity === 'hq' || this.fromInboxClose(m);
-    // His words are never lost to a closed worker: whoever is responsible for the task gets them, with the context.
+    // Nor a brief its worker never began on: the task it is about is over.
+    const quiet = m.kind === 'system' || m.from_identity === 'hq' || /^task-\d+-/.test(m.id);
+    // His words are never lost to a closed worker: whoever is responsible for the task gets them, with the context. His
+    // "GO" or "סיימתי" on its card too: the worker that asked will never act on it. And an answer on what it asked (the
+    // manager's "החלטתי במקומך"): acting on it is the one responsible's.
     // Passed on before it is marked, so the app never shows it as failed in between.
-    const copy = !quiet && m.from_identity === OWNER ? this.forwardToResponsible(m, why) : null;
-    this.setState(m.id, 'failed', { error: why, ...(copy ? { forwarded_id: copy } : {}) });
+    const copy = !quiet && (m.from_identity === OWNER || m.kind === 'answer') ? this.forwardToResponsible(m, why) : null;
+    this.setState(m.id, 'failed', { error: why, held_by_cli: 0, ...(copy ? { forwarded_id: copy.id } : {}) });
     if (quiet) return;
     const title = `הודעה ל-${this.label(m.to_identity)} לא נמסרה: ${why}`;
-    this.store.emit('message.undelivered', m.to_identity, { id: m.id, from: m.from_identity, to: m.to_identity, why });
+    const ev = { id: m.id, from: m.from_identity, to: m.to_identity, why };
+    // That reached someone: `message.forwarded`, not a failure (only what reached no one is `message.undelivered`).
+    if (copy) { this.store.emit('message.forwarded', m.to_identity, { ...ev, forwarded_to: copy.to_identity, forward_id: copy.id }); return; }
     if (m.from_identity === OWNER) {
-      if (copy) return;
+      if (this.fromInboxClose(m)) return;
+      this.store.emit('message.undelivered', m.to_identity, ev);
       this.inbox.add({ kind: 'delivery_failure', title, body: m.body.slice(0, 400), from_identity: m.to_identity, urgency: 'normal',
         ref: m.id, dedupe_key: `delivery_failure:${m.id}` });
       return;
     }
+    // A worker's message goes back to its sender with the reason: it reached someone, so `message.bounced`.
+    this.store.emit('message.bounced', m.to_identity, ev);
     this.tell({ msg_id: `${m.id}-failed`, from: 'hq', to: m.from_identity, kind: 'system', ref: m.id, priority: 'next',
       body: `Your message ${m.id} to ${this.label(m.to_identity)} was not delivered: the task is already closed, and the worker is not brought back. If the work needs to continue, open a new team (open_team).` });
   }
 
-  /** His message to a worker whose task closed, passed on to the one responsible for it: the copy's id. Null: nobody got it. */
-  private forwardToResponsible(m: MessageRow, why: string): string | null {
+  /** A message (his, or an answer) to a worker whose task closed, passed on to the one responsible for it: the copy. Null: nobody to pass it to, or it is the sender. */
+  private forwardToResponsible(m: MessageRow, why: string): MessageRow | null {
     const to = this.responsibleFor(m.to_identity);
-    if (!to || to === m.to_identity) return null;
+    if (!to || to === m.to_identity || to === m.from_identity) return null;
+    const sender = m.from_identity === OWNER ? this.names.owner.name : this.label(m.from_identity);
+    const item = /^inbox-(\d+)-/.exec(m.id)?.[1];
     try {
-      return this.tell({ msg_id: `${m.id}-fwd`, from: OWNER, to, kind: m.kind === 'answer' ? 'answer' : 'tell', priority: 'next', urgency: m.urgency, attachments: m.attachments?.map((a) => a.id), dictated: !!m.dictated,
-        body: `${this.names.owner.name} כתב ל-${this.label(m.to_identity)}, שכבר נסגר (${why}), ולכן זה מגיע אליך:\n${m.body}` }).id;
+      return this.tell({ msg_id: `${m.id}-fwd`, from: m.from_identity, to, kind: m.kind === 'answer' ? 'answer' : 'tell', priority: item ? 'now' : 'next', urgency: m.urgency,
+        attachments: m.attachments?.map((a) => a.id), ref: m.ref ?? undefined, dictated: !!m.dictated,
+        body: `${sender} כתב ל-${this.label(m.to_identity)}, שכבר נסגר (${why}), ולכן זה מגיע אליך:\n${m.body}${this.closedContext(m.to_identity, item ? Number(item) : this.askCard(m.ref))}` });
     } catch (e) {
       // A file of it is gone: it fails in his sight, and never stops the sweep.
       this.store.emit('mailbox.forward_failed', m.to_identity, { id: m.id, to, error: (e as Error).message });
       return null;
+    }
+  }
+
+  /**
+   * What the one responsible needs to act on something meant for a closed worker: its task, and when it answers a card
+   * (a GO, a question), what that card asked and its links (the PR).
+   */
+  private closedContext(identity: string, itemId: number | null): string {
+    const t = this.store.db.prepare('SELECT id, ref, title FROM tasks WHERE identity = ? ORDER BY id DESC LIMIT 1').get(identity) as
+      { id: number; ref: string | null; title: string } | undefined;
+    const lines = t ? [`המשימה: ${t.ref ?? `#${t.id}`} (${t.title})`] : [];
+    const item = itemId != null ? this.inbox.get(itemId) : null;
+    if (item) {
+      lines.push(`${item.kind === 'go' ? 'בקשת ה-GO' : item.kind === 'ask' ? 'השאלה' : 'הבקשה'}: ${item.headline ?? item.title}`);
+      if (item.body) lines.push(item.body.slice(0, item.kind === 'ask' ? 1500 : 600));
+      const options = item.kind === 'ask' && item.ref ? this.getAsk(item.ref)?.options ?? [] : [];
+      if (options.length) lines.push(`אפשרויות: ${options.join(' / ')}`);
+      for (const l of item.links ?? []) if (l.url && !item.body?.includes(l.url)) lines.push(l.url);
+    }
+    return lines.length ? `\n\n${lines.join('\n')}` : '';
+  }
+
+  /** The card of the question [ref] names, if it names one. */
+  private askCard(ref: string | null | undefined): number | null {
+    const r = ref ? this.store.db.prepare(`SELECT id FROM inbox WHERE kind = 'ask' AND ref = ? ORDER BY id DESC LIMIT 1`).get(ref) as { id: number } | undefined : undefined;
+    return r?.id ?? null;
+  }
+
+  /**
+   * A task ended (any way: scheduler.ts), or a question was read after its asker's task ended: every open question whose
+   * asker is closed goes to whoever is responsible for that task now, with what was asked and by whom. All of them, not
+   * only those of the worker that closed: it may have been the one responsible for another closed worker's question, which
+   * goes on to the next. Each recipient hears it once (the message's id). The question itself stays as it is:
+   * responsibleFor says who its answer reaches and who may close it, as with a GO. None closes by itself: only the one
+   * responsible knows whether the answer is still needed.
+   */
+  handOverAsks(): void {
+    for (const { id, from_identity: identity } of this.openAsks()) {
+      const to = this.taskClosed(identity) ? this.responsibleFor(identity) : null;
+      if (!to) continue; // With nobody responsible his answer ends as a delivery failure he sees (failClosed), not in silence.
+      this.tell({ msg_id: `${id}-handover-${to}`, from: 'hq', to, kind: 'system', ref: id, priority: 'next',
+        body: `${this.label(identity)} (\`${identity}\`) was closed while its question to ${this.names.owner.name} is still open. `
+          + `${g(this.names.owner, 'His', 'Her')} answer on it will reach you, and acting on it is yours. If no answer is needed any more, close it: withdraw_ask(ask="${id}").`
+          + this.closedContext(identity, this.askCard(id)) });
     }
   }
 
@@ -1035,6 +1454,8 @@ export class Mailbox {
     this.setState(m.id, 'failed', { error: m.error });
     if (this.fromInboxClose(m)) return;
     this.store.emit('message.undelivered', m.to_identity, { id: m.id, from: m.from_identity, to: m.to_identity, why: m.error ?? 'לא נמסרה בזמן' });
+    // A worker's wake has its own way up (wakes.ts escalates it to whoever opened the task), and never to him (rule 12).
+    if (m.from_identity === 'hq' && this.store.db.prepare(`SELECT 1 FROM wakes WHERE msg_id = ? AND source = 'worker'`).get(m.id)) return;
     const why = m.error ? ` (${m.error})` : '';
     const title = `הודעה ל-${this.label(m.to_identity)} לא נמסרה`;
     const body = `${m.body.slice(0, 400)}${why}`;
@@ -1116,7 +1537,7 @@ export class Mailbox {
     const message = this.tell({
       msg_id: `inbox-${itemId}-${opts.declined ? 'declined' : 'done'}`, from: by, to: target, kind: 'answer',
       ref: item.ref ?? `inbox-${itemId}`, priority: 'now', urgency: item.urgency,
-      body: `${target === requester ? '' : `${this.closedNote(requester)}\n`}${body}${opts.note ? `\n${opts.note}` : ''}`,
+      body: `${target === requester ? '' : `${this.closedNote(requester)}\n`}${body}${opts.note ? `\n${opts.note}` : ''}${target === requester ? '' : this.closedContext(requester, itemId)}`,
     });
     this.store.emit('inbox.completed', requester, { id: itemId, declined: !!opts.declined, by, message: message.id });
     return { item: this.inbox.get(itemId), message };
@@ -1190,6 +1611,8 @@ export class Mailbox {
       urgency: req.urgency ?? 'normal', blocking: !!req.blocking, ref: id, headline, dedupe_key: `ask:${id}` });
     // task 986: a fault the error-catcher caught is the manager's to decide, not his. It goes there at once.
     if (req.from === 'hq' && id.startsWith('err-')) this.toManager(this.getAsk(id)!);
+    // Written by the worker before its shift ended, and read here only after its task closed.
+    this.handOverAsks();
     const a = this.getAsk(id)!;
     this.store.emit('ask.new', req.from, a);
     return a;
@@ -1248,7 +1671,7 @@ export class Mailbox {
     return (this.store.db.prepare(`SELECT * FROM asks WHERE state IN ('open','escalated') ORDER BY blocking DESC, created_at`).all() as AskRow[]).map(askDTO);
   }
 
-  /** Owner (from the app) or manager (after escalation) answers; the answer goes back to the asker's mailbox. */
+  /** Owner (from the app) or manager (after escalation) answers; the answer goes back to the asker's mailbox, or to whoever is responsible for its task once that is closed. */
   answer(id: string, answer: string, by: 'owner' | 'manager' = 'owner', why?: string, attachments: string[] = [], dictated = false): AskDTO {
     const a = this.getAsk(id);
     if (!a) throw new Error(`no ask ${id}`);
@@ -1267,8 +1690,12 @@ export class Mailbox {
     this.inbox.resolveByRef('ask', id);
     if (fromHq) this.onHqAnswer?.(id, answer);
     const from = by === 'owner' ? OWNER : this.cfg.managerId;
-    if (!fromHq) this.tell({ msg_id: this.freshAnswerId(id), from, to: a.from_identity, kind: 'answer', ref: id, urgency: a.urgency, priority: 'now',
-      body: by === 'owner' ? `תשובה לשאלה ${id}: ${answer}` : `${this.names.manager.name} ${g(this.names.manager, 'החליט', 'החליטה')} במקום ${this.names.owner.name} (${id}): ${answer}${why ? `, כי ${why}` : ''}`, attachments, dictated });
+    const target = this.responsibleFor(a.from_identity) ?? a.from_identity;
+    const moved = target !== a.from_identity;
+    // The manager deciding a question that is its own to act on by now has no one to tell: kept as said to hq, which starts no turn.
+    if (!fromHq) this.tell({ msg_id: this.freshAnswerId(id), from, to: target === from ? 'hq' : target, kind: 'answer', ref: id, urgency: a.urgency, priority: 'now',
+      body: (moved ? `${this.closedNote(a.from_identity)}\n` : '') + (by === 'owner' ? `תשובה לשאלה ${id}: ${answer}` : `${this.names.manager.name} ${g(this.names.manager, 'החליט', 'החליטה')} במקום ${this.names.owner.name} (${id}): ${answer}${why ? `, כי ${why}` : ''}`)
+        + (moved ? this.closedContext(a.from_identity, this.askCard(id)) : ''), attachments, dictated });
     // "החלטתי במקומך: X, כי Y" — informational, never pushed, and never beside an open card of the same ask.
     if (by === 'manager' && !this.store.db.prepare(`SELECT 1 FROM inbox WHERE ref = ? AND kind = 'ask' AND state = 'open'`).get(id)) {
       this.inbox.add({ kind: 'escalation_note', title: `${this.label(this.cfg.managerId)} ${g(this.names.manager, 'החליט', 'החליטה')} במקומך`, from_identity: this.cfg.managerId,
@@ -1295,7 +1722,35 @@ export class Mailbox {
     return r ? this.get(r.id) : undefined;
   }
 
-  /** A worker closes its own ask (decided another way): the card goes, nothing is sent. False = nothing was open. */
+  /** Who may close a card of [requester]'s without his decision on it: itself, its manager, the company manager, and whoever is responsible for its closed task. */
+  private mayClose(requester: string | null): Set<string> {
+    return new Set([requester, this.cfg.managerId, requester ? getIdentity(this.store, requester)?.reports_to : null,
+      requester ? this.responsibleFor(requester) : null].filter((x): x is string => !!x && x !== OWNER && x !== 'hq'));
+  }
+
+  /**
+   * withdraw_ask: [by] closes a question (its id, or `inbox-<n>`), under the same rule as a GO (mayClose). Whoever would
+   * have got the answer hears it when someone else closed it: it may be waiting. False = it was not open.
+   */
+  withdrawAsk(ref: string, by: string, note?: string): { id: string; withdrawn: boolean } {
+    const n = /^inbox-(\d+)$/.exec(ref)?.[1];
+    const item = n ? this.inbox.get(Number(n)) : undefined;
+    const a = this.getAsk(item?.kind === 'ask' && item.ref ? item.ref : ref);
+    // hq's own questions (a fault, an account sign-in) close where they are handled.
+    if (!a || a.from_identity === 'hq') throw new CardCloseError(404, `withdraw_ask: no ask ${ref}`, `There is no question of a worker with the id ${ref} (the ref ask returned, or inbox-<number>)`);
+    if (!this.mayClose(a.from_identity).has(by)) {
+      throw new CardCloseError(403, `withdraw_ask: ${by} may not close ask ${a.id}`, 'Only whoever asked the question, their manager, whoever is responsible for their closed task or the company manager can close it');
+    }
+    const withdrawn = this.withdraw(a.id, note);
+    const target = this.responsibleFor(a.from_identity);
+    if (withdrawn && target && target !== by) {
+      this.tell({ msg_id: `${a.id}-withdrawn`, from: 'hq', to: target, kind: 'tell', ref: a.id, priority: 'next',
+        body: `${this.label(by)} closed the question${target === a.from_identity ? '' : ` of ${this.label(a.from_identity)}`} "${a.headline ?? a.question.slice(0, 200)}" (${a.id}): no answer from ${this.names.owner.name} is coming.${note ? ` ${note}` : ''}` });
+    }
+    return { id: a.id, withdrawn };
+  }
+
+  /** The question closes (decided another way): the card goes, no answer is sent. False = nothing was open. */
   withdraw(id: string, note?: string): boolean {
     const a = this.getAsk(id);
     if (!a || (a.state !== 'open' && a.state !== 'escalated')) return false;
@@ -1311,7 +1766,7 @@ export class Mailbox {
    * Never ran by his own close, so a card of request_access (whose yes runs a command) cannot be closed here.
    */
   closeGo(ref: string, outcome: 'approved_in_chat' | 'withdrawn', by: string, messageId?: string, note?: string): { item: NonNullable<ReturnType<Inbox['get']>>; already: boolean; quote: string | null } {
-    const fail = (status: number, why: string, he: string): never => { throw new GoCloseError(status, why, he); };
+    const fail = (status: number, why: string, he: string): never => { throw new CardCloseError(status, why, he); };
     const num = /^inbox-(\d+)$/.exec(ref)?.[1] ?? (/^\d+$/.test(ref) ? ref : undefined);
     const row = (num
       ? this.store.db.prepare(`SELECT id FROM inbox WHERE kind = 'go' AND id = ?`).get(Number(num))
@@ -1322,9 +1777,7 @@ export class Mailbox {
       return fail(409, `withdraw_go: ${ref} is an access request`, `This is an access request (request_access): it closes only by ${g(this.names.owner, 'his', 'her')} decision on the card, not through withdraw_go`);
     }
     const requester = item.from_identity;
-    const allowed = new Set([requester, this.cfg.managerId, requester ? getIdentity(this.store, requester)?.reports_to : null,
-      requester ? this.responsibleFor(requester) : null].filter((x): x is string => !!x && x !== OWNER && x !== 'hq'));
-    if (!allowed.has(by)) {
+    if (!this.mayClose(requester).has(by)) {
       return fail(403, `withdraw_go: ${by} may not close GO ${ref}`, 'Only whoever opened the GO request, their manager or the company manager can close it');
     }
     if (item.state !== 'open') return { item, already: true, quote: null };
@@ -1342,7 +1795,12 @@ export class Mailbox {
       if (m.created_at < item.created_at) {
         return fail(400, `withdraw_go: ${messageId} was written before the card opened`, `The message was written before the card opened, so it is not ${g(this.names.owner, 'his', 'her')} approval of it`);
       }
-      quote = ownerWords(m.body);
+      // His words under a quote are about what he quoted: a yes there approves this card only when it is the card he quoted.
+      const about = this.pointsAt(m);
+      if (about && about.id !== `inbox-${item.id}` && about.id !== item.ref) {
+        return fail(409, `withdraw_go: ${messageId} quotes another message`, `The message quotes something other than this GO request, so it is not ${g(this.names.owner, 'his', 'her')} approval of it. The card stays open: ${this.names.owner.name} can press GO`);
+      }
+      quote = ownerWords(about ? unquoted(m.body) : m.body);
       if (!quote) return fail(400, `withdraw_go: ${messageId} has no text`, 'The message has no text that can be quoted as evidence');
       // The same bar as his own words on the card (reply): only a bare yes closes it, anything else stays open.
       if (goVerdict(quote) !== 'yes') {
@@ -1379,8 +1837,8 @@ export class Mailbox {
   }
 }
 
-/** A rejected `withdraw_go`: a 4xx with the reason the worker reads (ingest.ts turns it into the IngestError the worker hears). */
-export class GoCloseError extends Error {
+/** A rejected `withdraw_go` or `withdraw_ask`: a 4xx with the reason the worker reads (ingest.ts turns it into the IngestError the worker hears). */
+export class CardCloseError extends Error {
   status: number;
   he: string;
   constructor(status: number, why: string, he: string) { super(why); this.status = status; this.he = he; }
@@ -1390,6 +1848,22 @@ export class GoCloseError extends Error {
 export function ownerWords(body: string): string {
   const wrapped = /^[\s\S]*\(עדיין פתוחה, לא אושרה ולא נדחתה\): ([\s\S]*)$/.exec(body);
   return (wrapped ? wrapped[1]! : body).trim();
+}
+
+/**
+ * The id the Android app gives a reply typed in an item's notification (PendingSends.kt), and nothing else: the chat sends
+ * `m-…`. Such a reply is about that item, also from an app that does not send which (before task 3810).
+ */
+const NOTIFICATION_REPLY = /^app-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+/** His message opens with a quote (`> …`): the app writes the quoted line above his words, also one that does not send its id. */
+export function isQuoting(body: string): boolean {
+  return /^\s*>/.test(body);
+}
+
+/** His own words, without the quoted line the app wrote above them (`> <line>\n\n<words>`). */
+export function unquoted(body: string): string {
+  return isQuoting(body) ? body.replace(/^\s*>[^\n]*(?:\n+|$)/, '').trim() : body;
 }
 
 function shiftOf(data: string): string | undefined {

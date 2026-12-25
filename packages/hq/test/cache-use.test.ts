@@ -16,7 +16,7 @@ const rows = (env: TestEnv) => env.hq.store.db.prepare('SELECT seq, miss, cache_
 
 async function send(env: TestEnv, ev: EngineEvent, n: number) {
   env.launcher.hosts.get('eli-1')!.event(ev);
-  await until(() => rows(env).length === n, 3000, `turn ${n} recorded`);
+  await until(() => rows(env).length === n, `turn ${n} recorded`);
 }
 
 test('turn_cache: every turn is kept, a miss has its cause, and /api/cache sums it per worker and shift', async () => {

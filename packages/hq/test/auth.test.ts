@@ -139,7 +139,7 @@ test('auth: revoking a device stops its token now, closes its live stream, and l
     const events: string[] = [];
     const ws = new WebSocket(`ws://127.0.0.1:${env.hq.port}/ws`, [`token.${a.token}`]);
     ws.on('message', (m) => events.push(JSON.parse(String(m)).type));
-    await until(() => events.includes('live'), 3000, 'ws live');
+    await until(() => events.includes('live'), 'ws live');
     const closed = new Promise<number>((r) => ws.on('close', (code) => r(code)));
 
     const rv = await call('POST', `/api/devices/${a.device.id}/revoke`, {}, b.token);

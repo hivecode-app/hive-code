@@ -1,11 +1,14 @@
 // The PreToolUse decision, one for every engine: cli.ts answers a command hook with it (Codex, and Claude by default), and
 // shift-host answers Claude's hook_callback with it, inside its own process (docs/decisions/0002).
-import { ENV } from '@company/shared';
+import { companyDirOf, ENV, ownerReviewsOfRepo, readServersData, serversDirOf, shiftCompanyHome, shiftDir, statePaths, WAKE_HOOK_EVENT } from '@company/shared';
 import { checkAuthority } from './authority.ts';
+import { companyRepo, contractGate } from './contract.ts';
 import { bounded, checkToolUse, companySetupPending, PATCH_TOOL, patchTargets, TooComplex } from './guard.ts';
 import { HEAVY_EVENT, heavyReminder } from './heavy.ts';
-import { checkMerge, detectMerges, type GhRun } from './merge.ts';
-import { appendSpool, logHookError } from './spool.ts';
+import { checkMerge, detectMerges, type GhRun, type OwnersFor } from './merge.ts';
+import { CARD_EVENT, serverCard, SETTLED_EVENT, settledAsk } from './server-card.ts';
+import { appendSpool, logHookError, UNKNOWN_SHIFT } from './spool.ts';
+import { wakeFromTool } from './wake.ts';
 
 export interface PreToolUseOutput {
   hookSpecificOutput: {
@@ -25,6 +28,8 @@ export interface PreToolUseOptions {
   strict: boolean;
   /** The call merges a PR, so `gh` runs now and the answer takes longer. */
   onMerge?: () => void;
+  /** The merge gate ran out of time and answers a deny. A `gh` already running may outlive it: a hook of its own process ends then. */
+  onLate?: () => void;
   gh?: GhRun;
 }
 
@@ -54,7 +59,8 @@ export function plainGrep(command: string): boolean {
 const CHAT_ONLY = 'Blocked: your task is closed, and this is only a conversation. You can read files (Read, Glob), search them with one plain command (`grep -n -i \'words\' <file>`, at most `| head -20` after it), `recall` and `tell`. '
   + 'If something has to be changed or run, pass it to your team lead with `tell`, with the context, and say in your answer that you did.';
 
-/** Merge gate (dir-0011: an approving review and CI that is not red, running or cancelled): only a Bash command that merges a PR pays for `gh`. A check that does not finish in time blocks. */
+/** Merge gate (dir-0011: an approving review, the area owners' approvals, and CI that is not red, running or cancelled): only a Bash
+ *  command that merges a PR pays for `gh`. A check that does not finish in time blocks. */
 async function mergeGate(payload: unknown, o: PreToolUseOptions): Promise<string | null> {
   const p = (payload ?? {}) as { tool_name?: unknown; tool_input?: { command?: unknown }; cwd?: unknown };
   const command = p.tool_input?.command;
@@ -64,10 +70,24 @@ async function mergeGate(payload: unknown, o: PreToolUseOptions): Promise<string
     if (!bounded(() => detectMerges(command, cwd)).length) return null;
     o.onMerge?.();
     let timer: NodeJS.Timeout | undefined;
+    // One deadline for the whole gate, inside the hook's own timeout: on it the contract check's processes stop too.
+    const deadline = new AbortController();
     const late = new Promise<string>((res) => {
-      timer = setTimeout(() => res('Merge blocked: the review and CI check did not run (the `gh` call did not finish in time), and there is no merge without it passing. Try again.'), 8000);
+      timer = setTimeout(() => {
+        deadline.abort();
+        o.onLate?.();
+        res('Merge blocked: the review and CI check did not finish in time (`gh`, or the contract check), and there is no merge without it passing. Try again.');
+      }, 8000);
     });
-    try { return await Promise.race([checkMerge(command, cwd, o.gh), late]); } finally { clearTimeout(timer); }
+    // The area owners' approvals (owner_reviews) are read from the company's charters, by the PR's repo:
+    // COMPANY_HOME, else hq.config.json's companyHome, as shift-host gives it.
+    const home = shiftCompanyHome(undefined, o.env, o.stateRoot);
+    const owners: OwnersFor | undefined = home
+      ? (repo) => ({ ...ownerReviewsOfRepo(companyDirOf(home), repo), self: o.env[ENV.identity] || undefined })
+      : undefined;
+    // A PR in the company's own repo (COMPANY_HOME's origin): check:contract on its head too.
+    const contract = home ? contractGate(() => companyRepo(home), undefined, deadline.signal) : undefined;
+    try { return await Promise.race([checkMerge(command, cwd, o.gh, undefined, owners, contract), late]); } finally { clearTimeout(timer); }
   } catch (e) {
     logHookError(o.stateRoot, 'merge-gate', e);
     return 'Merge blocked: the review and CI check did not run (an internal error in the hook), and there is no merge without it passing.';
@@ -84,7 +104,7 @@ function unreadable(payload: unknown): string | null {
   return p.tool_name === PATCH_TOOL && !patchTargets(command).length ? 'no file name was found in the patch' : null;
 }
 
-async function denyReason(payload: unknown, o: PreToolUseOptions): Promise<string | null> {
+function guardReason(payload: unknown, o: PreToolUseOptions): string | null {
   const failed = (where: string, e: unknown): string | null => {
     logHookError(o.stateRoot, where, e);
     if (e instanceof TooComplex) return TOO_COMPLEX;
@@ -105,27 +125,61 @@ async function denyReason(payload: unknown, o: PreToolUseOptions): Promise<strin
     reason = bounded(() => checkToolUse(input, { repo: o.env[ENV.repo], company: o.env[ENV.home], identity: o.env[ENV.identity],
       setupPending: companySetupPending(o.env[ENV.home]) }));
   } catch (e) { reason = failed('guard', e); }
-  return reason ?? mergeGate(payload, o);
+  return reason;
 }
 
-/** The hook's answer, or null to let the call through. Only a block and a heavy command are spooled (the board sees them);
- *  every other tool call passes silently. */
+/** The hook's answer, or null to let the call through. A block, a timer kept as a wake, a heavy command and a server's card are
+ *  spooled (the board sees them); every other tool call passes silently. */
 export async function preToolUse(payload: unknown, o: PreToolUseOptions): Promise<PreToolUseOutput | null> {
-  const reason = await denyReason(payload, o);
+  const input = (payload ?? {}) as { tool_name?: unknown; tool_input?: { command?: unknown } };
+  const known = o.shift !== UNKNOWN_SHIFT;
+  const spool = (event: string, data: unknown): void => {
+    appendSpool(o.stateRoot, o.shift, { ts: new Date().toISOString(), event, pid: process.pid, payload: data });
+  };
+  let reason = guardReason(payload, o);
+  // A timer in the session becomes a wake in hq. If the spool cannot take it, the session's own timer runs.
+  if (!reason && known) try {
+    const w = wakeFromTool(input, Date.now());
+    if (w?.wake) spool(WAKE_HOOK_EVENT, w.wake);
+    if (w) return denyOutput(w.reason);
+  } catch (e) { logHookError(o.stateRoot, 'wake', e); }
+  reason ??= await mergeGate(payload, o);
   if (reason) {
-    try { appendSpool(o.stateRoot, o.shift, { ts: new Date().toISOString(), event: 'PreToolUse.denied', pid: process.pid, payload }); }
+    try { spool('PreToolUse.denied', payload); }
     catch (e) { logHookError(o.stateRoot, 'spool', e); }
     return denyOutput(reason);
   }
+  const serversData = () => {
+    const home = shiftCompanyHome(undefined, o.env, o.stateRoot);
+    return home ? { data: readServersData(home), file: `${serversDirOf(home)}/faults.yaml` } : null;
+  };
+  const cardDir = shiftDir(statePaths('', o.stateRoot), o.shift);
+  // A question the owner already answered comes back once. Any error lets it through.
+  if (known) {
+    let settled: ReturnType<typeof settledAsk> = null;
+    try { settled = settledAsk(input, serversData, cardDir); } catch (e) { logHookError(o.stateRoot, 'settled-ask', e); }
+    if (settled) {
+      try { spool(SETTLED_EVENT, { faults: settled.faults }); } catch (e) { logHookError(o.stateRoot, 'spool', e); }
+      return denyOutput(settled.reason);
+    }
+  }
+  const notes: string[] = [];
   // Stage 4 of resource management: a reminder, never a block. The event is how the false-positive rate is measured.
   try {
-    const bp = (payload ?? {}) as { tool_name?: unknown; tool_input?: { command?: unknown } };
-    const command = bp.tool_input?.command;
-    const reminder = bp.tool_name === 'Bash' && typeof command === 'string' ? bounded(() => heavyReminder(command)) : null;
+    const command = input.tool_input?.command;
+    const reminder = input.tool_name === 'Bash' && typeof command === 'string' ? bounded(() => heavyReminder(command)) : null;
     if (reminder) {
-      appendSpool(o.stateRoot, o.shift, { ts: new Date().toISOString(), event: HEAVY_EVENT, pid: process.pid, payload: { class: reminder.hit.class, what: reminder.hit.what, command } });
-      return { hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: reminder.text } };
+      notes.push(reminder.text);
+      spool(HEAVY_EVENT, { class: reminder.hit.class, what: reminder.hit.what, command });
     }
   } catch (e) { logHookError(o.stateRoot, 'heavy-reminder', e); }
-  return null;
+  // What already happened on the server the call names. Any error is silence, the call goes on.
+  if (known) try {
+    const card = bounded(() => serverCard(input, serversData, cardDir));
+    if (card) {
+      notes.push(card.text);
+      spool(CARD_EVENT, { tool: input.tool_name, servers: card.servers, faults: card.faults, notes: card.notes });
+    }
+  } catch (e) { logHookError(o.stateRoot, 'server-card', e); }
+  return notes.length ? { hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: notes.join('\n\n') } } : null;
 }

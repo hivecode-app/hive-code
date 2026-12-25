@@ -1,7 +1,9 @@
 // Test doubles: a protocol-speaking fake shift-host on a real unix socket, and a launcher that starts it.
-import { createServer, type Server, type Socket } from 'node:net';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import '../../../scripts/lib/test-tmp.mjs'; // tmpdir() with a package.json of its own, also when one file runs by itself
+import { createServer, type Server as NetServer, type Socket } from 'node:net';
+import type { Server } from 'node:http';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -29,6 +31,8 @@ export class ShiftDisk {
   log: LoggedFrame[] = [];
   logId = randomUUID();
   delivered = new Map<string, DeliveryRec>();
+  /** What claude accepted and never read, by its transcript. No resume delivers it: the host fails it with `resend`. */
+  cliQueue: string[] = [];
 }
 
 /**
@@ -38,7 +42,7 @@ export class ShiftDisk {
  * before the host is gone.
  */
 export class FakeHost {
-  server: Server;
+  server: NetServer;
   sent: { msgId: string; text: string; priority: string; retry: boolean; stopIfSafe: boolean }[] = [];
   /** What a real host would say the next `stopIfSafe` send waits for (an unsafe tool running). */
   waitingOn: Record<string, unknown> | null = null;
@@ -63,13 +67,30 @@ export class FakeHost {
     this.now = now;
     this.server = createServer((s) => this.onClient(s));
     this.push({ t: 'lifecycle', ts: this.iso(), state: 'starting', sessionId: spec.sessionId, resume: spec.resume } as Omit<LoggedFrame, 'seq'>);
-    // Restart of a host on the same log: whatever claude never accepted is failed (real host: "host restarted").
-    for (const [msgId, d] of disk.delivered) {
-      if (d.state === 'written') {
-        d.state = 'failed';
-        this.push({ t: 'delivery', ts: this.iso(), msgId, uuid: d.uuid, state: 'failed', error: 'host restarted' } as Omit<LoggedFrame, 'seq'>);
-      }
+    // Restart of a host on the same log: whatever the run before did not finish is failed (real host: "host restarted").
+    this.failUnfinished('host restarted');
+  }
+
+  /**
+   * Like the real host's failOpenDeliveries: a line the transcript holds was read (`started`), one claude accepted and
+   * never read is failed with `resend`. Read here: it is not in the queue, and claude worked after it took it in.
+   */
+  private failUnfinished(error: string) {
+    const worked = (msgId: string) => {
+      const at = this.disk.log.findLastIndex((f) => f.t === 'delivery' && f.msgId === msgId && f.state === 'delivered');
+      return this.disk.log.slice(at + 1).some((f) => f.t === 'event' && ['text', 'tool_use', 'result'].includes(f.ev.kind));
+    };
+    const fail = (msgId: string, d: DeliveryRec, resend: boolean) => {
+      d.state = 'failed';
+      this.push({ t: 'delivery', ts: this.iso(), msgId, uuid: d.uuid, state: 'failed', error, ...(resend ? { resend } : {}) } as Omit<LoggedFrame, 'seq'>);
+    };
+    for (const [msgId, d] of this.disk.delivered) {
+      if (d.state === 'completed' || d.state === 'failed') continue;
+      if (d.state !== 'delivered') { fail(msgId, d, false); continue; }
+      if (!this.disk.cliQueue.includes(msgId) && !this.unread.includes(msgId) && worked(msgId)) { this.deliveryState(msgId, 'started', true); fail(msgId, d, false); }
+      else fail(msgId, d, true);
     }
+    this.unread = [];
   }
 
   get log() { return this.disk.log; }
@@ -92,10 +113,10 @@ export class FakeHost {
   /** Live-only frames (not logged): streaming deltas, spool notifications. */
   live(f: HostToHq) { for (const c of this.clients) c.write(encodeFrame(f)); }
 
-  deliveryState(msgId: string, state: 'started' | 'completed') {
+  deliveryState(msgId: string, state: 'started' | 'completed', late = false) {
     const d = this.disk.delivered.get(msgId)!;
     d.state = state;
-    return this.push({ t: 'delivery', ts: this.iso(), msgId, uuid: d.uuid, state } as Omit<LoggedFrame, 'seq'>);
+    return this.push({ t: 'delivery', ts: this.iso(), msgId, uuid: d.uuid, state, ...(late ? { late } : {}) } as Omit<LoggedFrame, 'seq'>);
   }
 
   private onClient(s: Socket) {
@@ -128,6 +149,7 @@ export class FakeHost {
           const uuid = randomUUID();
           this.sent.push({ msgId: f.msgId, text: f.text, priority: f.priority, retry: f.retry === true, stopIfSafe: f.stopIfSafe === true });
           this.disk.delivered.set(f.msgId, { uuid, state: 'written' });
+          this.disk.cliQueue = this.disk.cliQueue.filter((id) => id !== f.msgId);
           this.push({ t: 'delivery', ts: this.iso(), msgId: f.msgId, uuid, state: 'written' } as Omit<LoggedFrame, 'seq'>);
           write({ t: 'reply', re: f.id, ok: true, data: { uuid, state: 'written', ...(f.stopIfSafe && this.waitingOn ? { waitingOn: this.waitingOn } : {}) } });
           if (this.mode === 'echo') {
@@ -152,9 +174,8 @@ export class FakeHost {
           write({ t: 'reply', re: f.id, ok: true, data: { stopping: true } });
           setTimeout(() => {
             // Already killed (systemd stop waits until the process is gone): a dead host writes nothing more.
-            if (this.closed) return;
-            this.failUnread();
-            this.push({ t: 'lifecycle', ts: this.iso(), state: 'exited', exitCode: 0, note: f.reason } as Omit<LoggedFrame, 'seq'>);
+            if (this.closed || this.silentExit) return;
+            this.exitFrames(0, f.reason);
             void this.close();
           }, 20);
           break;
@@ -165,13 +186,13 @@ export class FakeHost {
     s.on('error', () => {});
   }
 
-  failUnread() {
-    for (const msgId of this.unread.splice(0)) {
-      const d = this.disk.delivered.get(msgId)!;
-      d.state = 'failed';
-      this.push({ t: 'delivery', ts: this.iso(), msgId, uuid: d.uuid, state: 'failed', error: 'claude exited while queued', resend: true } as Omit<LoggedFrame, 'seq'>);
-    }
+  /** Like the real host's end of a run: what claude took in is settled, then `exited`. */
+  exitFrames(exitCode: number, note?: string) {
+    this.failUnfinished('claude exited while queued');
+    this.push({ t: 'lifecycle', ts: this.iso(), state: 'exited', exitCode, note } as unknown as Omit<LoggedFrame, 'seq'>);
   }
+  /** It answers a stop and never reports its exit (killed hard, the machine gone): what claude held is not known. */
+  silentExit = false;
 
   /** Codex, still up: a turn that failed before it read its line (shift-protocol.ts `live`). */
   failLive(msgId: string) {
@@ -222,7 +243,7 @@ export class FakeLauncher implements Launcher {
     this.kills.push(shiftId);
     const h = this.hosts.get(shiftId);
     // Like the real host under `disable --now`: it logs its own `exited` before going away.
-    if (h && !h.closed) h.push({ t: 'lifecycle', ts: h.iso(), state: 'exited', exitCode: 0, note: 'stopped' } as Omit<LoggedFrame, 'seq'>);
+    if (h && !h.closed) h.exitFrames(0, 'stopped');
     await h?.close().catch(() => {});
   }
 
@@ -230,7 +251,7 @@ export class FakeLauncher implements Launcher {
   async restartBySystemd(shiftId: string, opts: { listen?: boolean } = {}): Promise<FakeHost> {
     const old = this.hosts.get(shiftId)!;
     if (!old.closed) {
-      old.push({ t: 'lifecycle', ts: old.iso(), state: 'exited', exitCode: null, signal: 'SIGTERM', note: 'systemd stop' } as Omit<LoggedFrame, 'seq'>);
+      old.exitFrames(143, 'systemd stop');
       await old.close();
     }
     rmSync(old.spec.socketPath, { force: true });
@@ -324,7 +345,10 @@ export async function makeEnv(opts: { cfg?: Partial<HqConfig>; deps?: HqDeps; pr
   writeFileSync(join(company, 'org.yaml'), opts.org ?? ORG_YAML);
   for (const [p, md] of Object.entries(opts.projects ?? {})) writeFileSync(join(company, 'projects', `${p}.md`), md);
   // claudeHome: never the real ~/.claude (its token would go to /api/oauth/profile from a test).
+  // A task's /tmp/t<N> goes when it closes (task 3209): never the machine's /tmp from a test, whose task ids are small.
+  mkdirSync(join(dir, 'tmp'));
   const cfg = loadConfig({ stateDir: join(dir, 'state'), companyDir: company, port: 0, claudeHome: join(dir, 'claude-home'), appReleaseDir: join(dir, 'app-release'), probeWitness: null, claudeVersion: '2.1.358',
+    taskTmp: { dir: join(dir, 'tmp'), dockerBin: join(dir, 'no-docker') },
     // Gathering (mailbox.ts heldUntil) is its own test: elsewhere a worker's message goes in at once, as the tests expect.
     batching: { enabled: false, gatherMs: 10 * 60_000 }, ...opts.cfg });
   // The phone listener stays off unless a test asks for it (it would collide on 7422 across test files).
@@ -344,9 +368,33 @@ export async function makeEnv(opts: { cfg?: Partial<HqConfig>; deps?: HqDeps; pr
     telegram: async (t) => { telegrams.push(t); },
     webPush: async (sub, payload) => { webPushes.push({ endpoint: sub.endpoint, payload }); },
     ...opts.deps,
+    // Never a real `claude -p` on a token from a test.
+    accounts: { probe: async () => { throw new Error('no token probe in this test'); }, ...opts.deps?.accounts },
   });
+  // Every account has its token (#398), as after `company account-token`: a test of a missing one takes it away.
+  hq.accounts.sync();
+  for (const a of cfg.accounts) giveToken(hq, a.name);
   hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 19_000 });
   hq.scheduler.loadInfo = () => ({ load1: 0.5, cpus: 8 });
+  // Task 2278: the CPU gate of reserve reads /proc/stat; a test gives it a machine whose CPU it does not know, unless it sets one.
+  hq.leases.cpuNow = () => null;
+  // No real ping to the latency control (probes.ts controlRound) from a test: one that checks it gives its own.
+  hq.probes.controlPing = null;
+  // A test's client (fetch, http's global agent) keeps an idle socket for its next call, and drops it on a timer of its own
+  // (4 s) a loaded machine runs late, after the server already closed it (keepAliveTimeout, 5 s): the next call got
+  // ECONNRESET (task 2292). Here hq's servers never close an idle socket on a clock; stop() closes them all.
+  const start = hq.start.bind(hq);
+  hq.start = async (o) => {
+    await start(o);
+    const own = hq as unknown as { api: { server: Server } | null; ingestServer: Server | null };
+    for (const s of [own.api?.server, own.ingestServer]) if (s) s.keepAliveTimeout = 0;
+  };
+  // idle() has no deadline either: HANG_MS names the background work that never ended, instead of a silent hang.
+  const idle = hq.store.idle.bind(hq.store);
+  hq.store.idle = () => new Promise<void>((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`never idle in ${HANG_MS / 1000}s: ${hq.store.busy.join(', ')}`)), HANG_MS);
+    idle().then(() => { clearTimeout(t); resolve(); }, (e: unknown) => { clearTimeout(t); reject(e); });
+  });
   if (!opts.noStart) await hq.start({ listen: false, timers: false });
   return {
     hq, cfg, clock, launcher, dir, telegrams, webPushes, tabBrowser,
@@ -359,13 +407,32 @@ export async function makeEnv(opts: { cfg?: Partial<HqConfig>; deps?: HqDeps; pr
   };
 }
 
-export async function until(cond: () => boolean, ms = 3000, what = 'condition'): Promise<void> {
+/** An account's token, as setToken leaves it (without its probe): the file (600) and its row. */
+export function giveToken(hq: Hq, name: string, token = `sk-ant-oat01-test-${name}`): string {
+  const file = hq.accounts.tokenPath(name);
+  mkdirSync(join(file, '..'), { recursive: true, mode: 0o700 });
+  writeFileSync(file, `${token}\n`, { mode: 0o600 });
+  hq.store.db.prepare('UPDATE accounts SET token_path = ?, token_sha = ?, expires_at = ? WHERE name = ?')
+    .run(file, createHash('sha256').update(readFileSync(file)).digest('hex'), hq.store.now() + 365 * 24 * 3600_000, name);
+  return file;
+}
+
+/**
+ * Waits for a condition. It has no deadline of its own: how long a step takes on the wall clock depends on how loaded the
+ * machine is (task 2292: load 28 on 8 cores, and waits of 2-8 s failed tests that passed again unchanged). HANG_MS only
+ * turns a test that will never get there into a failure that says what it waited for, instead of a hang.
+ */
+export async function until(cond: () => boolean, ...label: [what?: string] | [ms: number, what?: string]): Promise<void> {
+  const what = label.find((l) => typeof l === 'string') ?? 'condition';
   const t0 = Date.now();
   while (!cond()) {
-    if (Date.now() - t0 > ms) throw new Error(`timeout waiting for ${what}`);
+    if (Date.now() - t0 > HANG_MS) throw new Error(`never happened: ${what} (${HANG_MS / 1000}s)`);
     await new Promise((r) => setTimeout(r, 10));
   }
 }
+
+/** The hang guard of every wait in the tests: not a timing the test relies on, see until(). */
+export const HANG_MS = 60_000;
 
 // A real temp repository and a charter over it, for worktree tests (B.5).
 const ENV = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
