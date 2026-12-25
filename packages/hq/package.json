@@ -15,6 +15,7 @@
     "typecheck": "tsc -p . --noEmit"
   },
   "dependencies": {
+    "@company/adapter": "^0.0.0",
     "@company/shared": "^0.0.0",
     "@simplewebauthn/server": "^13.3.3",
     "better-sqlite3": "^12.11.1",
