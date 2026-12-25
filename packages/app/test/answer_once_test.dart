@@ -65,7 +65,7 @@ class _Hq {
           await req.response.close();
           return;
         }
-        final m = _take(b, answer: path.endsWith('/answer'));
+        final m = {..._take(b, answer: path.endsWith('/answer'))}; // as it was when hq took it
         await Future<void>.delayed(replyDelay);
         if (loseReplies > 0) {
           loseReplies--;
