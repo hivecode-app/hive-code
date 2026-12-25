@@ -27,6 +27,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - A message to a Codex worker reaches it in the middle of its work, not when its turn ends, and an urgent one from the owner stops a command that is safe to stop.
 - Codex workers report their context size, token use and compactions, run at the configured effort, and compact at 240,000 tokens. A changed contract reaches a Codex worker that continues its conversation. They no longer read the owner's `~/.codex/AGENTS.md`, settings or skills, and still use the same login.
 - Workers on Codex (off by default) run a pinned Codex, 0.180.0, and no longer the `codex` on `PATH`. Install it with `scripts/install-codex.sh --activate`, which checks it on a short real session first. `company update` moves it to a new version only if that check passes. A server without Codex works as before.
+- Workers on Codex have no subagents. The setting that was meant to turn them off did not work on Codex 0.180.0.
 - Stopping a Codex worker in the middle of a turn also ends processes it left running in that turn.
 - The merge gate also checks CI: a pull request cannot merge while a check on its latest commit is failing, still running or was cancelled. A repository with no CI still merges on the review alone.
 - `install.sh` gives the services the engine's CPU and memory limits. Run it again to get them on an existing server.

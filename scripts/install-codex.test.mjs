@@ -45,6 +45,7 @@ test('install-codex: the canary fails, so the previous version stays', () => {
     assert.notEqual(r.status, 0);
     assert.match(r.stdout, /PASS {2}codex_version/);
     assert.match(r.stdout, /FAIL {2}codex_login/);
+    assert.match(r.stderr, /current stays 0\.179\.0.*sign in with: \S+\/0\.180\.0\/codex login/);
     assert.equal(f.current(), '0.179.0');
   } finally { f.done(); }
 });

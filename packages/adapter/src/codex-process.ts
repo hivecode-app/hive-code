@@ -327,6 +327,7 @@ export class CodexProcess implements WorkerProcess {
       // A task worker: no ChatGPT apps either (`codex_apps`, his connected accounts), like the browser.
       config: { mcp_servers: codexMcpConfig(this.spec.mcpConfigFile, this.spec.codexMode), 'features.multi_agent': false,
         model_auto_compact_token_limit: CodexProcess.autoCompactTokens,
+        'agents.enabled': false,   // what turns subagents off on 0.180.0: with the feature flag alone, spawn_agent still worked
         ...codexHooksConfig(this.spec.hookCommand),
         ...(this.spec.codexMode === 'task' ? { 'features.apps': false } : {}) },
     };

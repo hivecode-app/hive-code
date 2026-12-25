@@ -238,7 +238,7 @@ if [[ -n "$codex_prev" && -n "$codex_pin" ]]; then
     codex_changed=1
     say "Codex $codex_prev→$codex_pin, ה-canary עבר"
   else
-    say "Codex נשאר $codex_prev: ההתקנה או ה-canary של $codex_pin נכשלו ($USTATE/last-codex.txt). שאר העדכון ממשיך"
+    say "Codex נשאר $codex_prev: ההתקנה או ה-canary של $codex_pin נכשלו ($USTATE/last-codex.txt). שאר העדכון ממשיך. ניסיון חוזר אחרי העדכון: $ENGINES/current/scripts/install-codex.sh --activate"
   fi
 fi
 

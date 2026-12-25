@@ -168,7 +168,7 @@ test('update: a Codex whose canary fails leaves the previous one, says so, and t
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.equal(current(), '0.180.0');
     assert.equal(readlinkSync(join(f.engines, 'current')), 'v1.1.0');
-    assert.match(readFileSync(join(f.state, 'update/last-summary.txt'), 'utf8'), /Codex נשאר 0\.180\.0/);
+    assert.match(readFileSync(join(f.state, 'update/last-summary.txt'), 'utf8'), /Codex נשאר 0\.180\.0.*engine\/current\/scripts\/install-codex\.sh --activate/);
   } finally { f.done(); }
 });
 

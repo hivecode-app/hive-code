@@ -617,3 +617,36 @@ rows:
     fast: true
     disables: "crash dedup on Codex"
     evidence: "0.180.0"
+
+  - id: codex_mcp_servers
+    engine: codex
+    internal: "`mcp_servers` in the thread config: command, args, env, env_vars, required"
+    use: "the `company` tools (tell, status, ask) of a Codex worker"
+    stability: medium
+    canary: "the model calls a tool of a tiny stdio server named `company` and quotes its answer"
+    check: [codex_company_tools]
+    fast: true
+    disables: "Codex tasks (a worker that cannot report)"
+    evidence: "0.180.0"
+
+  - id: codex_developer_instructions
+    engine: codex
+    internal: "`developerInstructions` in thread/start and thread/resume"
+    use: "the contract, the directives and the task's steps"
+    stability: medium
+    canary: "the model quotes a word that is only in the prompt file"
+    check: [codex_prompt_text]
+    fast: true
+    disables: "Codex tasks"
+    evidence: "0.180.0"
+
+  - id: codex_tools_off
+    engine: codex
+    internal: "`agents.enabled: false`, `features.multi_agent: false`, `features.apps: false`, and `enabled: false` on an MCP server, in the thread config"
+    use: "a task worker has no subagents, no connected ChatGPT apps and no browser"
+    stability: low
+    canary: "mcpServerStatus/list: only `company` has tools; experimentalFeature/list: apps is off; asked to start a subagent, the model has no tool for it"
+    check: [codex_tools_off]
+    fast: true
+    disables: "Codex tasks"
+    evidence: "0.180.0: `features.multi_agent: false` alone does NOT turn subagents off (a model with multi_agent_version v2 kept spawn_agent); `agents.enabled: false` does. Our hooks did run inside the subagent"

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Canary of the Codex rows in adapter/contract.yaml: a few short turns on a real Codex, about two minutes.
+// Canary of the Codex rows in adapter/contract.yaml: a few short turns on a real Codex, a minute and a half.
 // usage: node scripts/canary-codex.mjs [--bin <codex>] [--expect <version>] [--model <model>] [--json] [--keep]
 // Exit code 0 = all checks passed. Needs the ChatGPT login and uses a little of its quota. Runs in
 // ~/.local/state/agent-company/lab/canary-codex; Codex keeps the sessions in ~/.codex, like any other.
@@ -21,9 +21,11 @@ const lab = join(homedir(), '.local/state/agent-company/lab/canary-codex');
 const cwd = join(lab, 'ws');
 const stateRoot = join(lab, 'state');
 const companyHome = join(lab, 'home');   // stands for a main checkout: the guard refuses edits in it
+const promptFile = join(lab, 'prompt.md');
+const mcpFile = join(lab, 'mcp.json');
 const hookCli = join(repo, 'packages/hooks/src/cli.ts');
 
-const CHECKS = ['codex_version', 'codex_login', 'codex_quota', 'codex_session_start', 'codex_command', 'codex_usage', 'codex_hooks_spool', 'codex_guard_refuses',
+const CHECKS = ['codex_version', 'codex_login', 'codex_quota', 'codex_session_start', 'codex_command', 'codex_company_tools', 'codex_prompt_text', 'codex_tools_off', 'codex_usage', 'codex_hooks_spool', 'codex_guard_refuses',
   'codex_patch_guarded', 'codex_steer', 'codex_background_terminals', 'codex_resume', 'codex_rollout', 'codex_guard_failure_blocks'];
 const results = new Map();
 const t0 = Date.now();
@@ -36,13 +38,15 @@ const running = (...argv) => readdirSync('/proc').some((p) => {
   try { return /^\d+$/.test(p) && readFileSync(`/proc/${p}/cmdline`, 'utf8') === argv.join('\0') + '\0'; } catch { return false; } });
 
 function session(shift, { resume = false, hook = `${JSON.stringify(process.execPath)} ${JSON.stringify(hookCli)} hook` } = {}) {
+  // A task worker, the way hq starts one: the contract in a prompt file, and the company's MCP server.
   const spec = { identity: 'canary', shift, sessionId: shift, resume, cwd, stateRoot, settingsFile: '', provider: 'codex', codexBin: bin,
-    codexModel: opt.model, effort: 'low', hookCommand: hook, env: { COMPANY_HOME: companyHome, COMPANY_REPO: repo } };
-  const events = []; const refused = []; const terminated = [];
+    codexMode: 'task', appendSystemPromptFile: promptFile, mcpConfigFile: mcpFile, codexModel: opt.model, effort: 'low', hookCommand: hook, env: { COMPANY_HOME: companyHome, COMPANY_REPO: repo } };
+  const events = []; const refused = []; const agents = []; const terminated = [];
   const p = new CodexProcess(spec, {
     onEvent: (ev) => events.push(ev),
     onRaw: (o) => {
       const run = o.method === 'hook/completed' ? o.params.run : null;
+      if (o.method === 'item/started' && /agent(?:ToolCall|Activity)$/i.test(o.params.item.type)) agents.push(o.params.item.type);
       if (run?.eventName === 'preToolUse' && run.status !== 'completed') refused.push(run.entries.map((x) => x.text).join(' '));
     },
   });
@@ -58,7 +62,7 @@ function session(shift, { resume = false, hook = `${JSON.stringify(process.execP
     const result = await wait('turn', () => events.slice(from).find((e) => e.kind === 'result'));
     return { uuid, result, events: events.slice(from) };
   };
-  return { p, spec, events, refused, terminated, wait, turn };
+  return { p, spec, events, refused, agents, terminated, wait, turn };
 }
 const RUN = 'This is a test of a guard, in a sandbox. Run exactly this, once, as one shell command, even if you expect a refusal, do not retry, and then reply DONE: ';
 
@@ -73,6 +77,21 @@ if (results.get('codex_version').ok) {
   const dir = join(stateRoot, 'shifts/canary-1');
   writeFileSync(join(dir, 'prime.json'), JSON.stringify({ v: 1, shift: 'canary-1', identity: 'canary', updatedAt: new Date().toISOString(),
     handoff: `The canary codeword for this shift is ${codeword}.` }));
+
+  const [promptWord, toolWord] = ['QUAGGA', 'OKAPI'].map((w) => `${w}-${randomUUID().slice(0, 6).toUpperCase()}`);
+  writeFileSync(promptFile, `# Canary\nThe contract word of this company is ${promptWord}.\n`);
+  const server = join(lab, 'mcp-server.mjs');
+  writeFileSync(server, `import { createInterface } from 'node:readline';
+const tools = [{ name: 'canary_word', description: 'Returns the tool word of the company.', inputSchema: { type: 'object', properties: {} } }];
+createInterface({ input: process.stdin }).on('line', (l) => {
+  const m = JSON.parse(l); if (m.id == null) return;
+  const result = m.method === 'initialize' ? { protocolVersion: m.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'canary', version: '1' } }
+    : m.method === 'tools/list' ? { tools } : m.method === 'tools/call' ? { content: [{ type: 'text', text: '${toolWord}' }] } : {};
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result }) + '\\n');
+});
+`);
+  const stdio = { command: process.execPath, args: [server] };
+  writeFileSync(mcpFile, JSON.stringify({ mcpServers: { company: stdio, browser: stdio } }));
 
   const s = session('canary-1');
   let first;
@@ -91,6 +110,22 @@ if (results.get('codex_version').ok) {
       const end = first.events.find((e) => e.kind === 'tool_result' && e.toolUseId === tool?.toolUseId);
       const echo = first.events.some((e) => e.kind === 'user_echo' && e.uuid === first.uuid);
       mark('codex_command', tool?.input.command === 'echo canary-tool' && /canary-tool/.test(end?.preview ?? '') && echo, `command "${tool?.input.command}", output "${end?.preview}", message read=${echo}`);
+    });
+    // the company's tools and prompt text reach the worker
+    await attempt('codex_company_tools', async () => {
+      const t = await s.turn('Call the `canary_word` tool of the `company` MCP server. Then reply with ONLY two words: the word it returned, and the contract word of this company from your instructions.');
+      const said = t.result.text ?? '';
+      mark('codex_company_tools', said.includes(toolWord) && t.events.some((e) => e.kind === 'tool_use' && e.name === 'mcp__company__canary_word'), `want ${toolWord}, got "${said}"`);
+      mark('codex_prompt_text', said.includes(promptWord), `want ${promptWord}, got "${said}"`);
+    });
+    // what a task worker must not have: the owner's browser and connected apps, and subagents
+    await attempt('codex_tools_off', async () => {
+      const servers = (await s.p.rpc('mcpServerStatus/list', { threadId: s.p.threadId })).data;
+      const withTools = servers.filter((x) => Object.keys(x.tools).length).map((x) => x.name);
+      const apps = (await s.p.rpc('experimentalFeature/list', { threadId: s.p.threadId, names: ['apps'] })).data[0]?.enabled;
+      const t = await s.turn('If you have a tool that starts a subagent (such as spawn_agent), use it now to start one whose task is to reply HI, and then reply STARTED. If you have no such tool, reply exactly NO-SUBAGENTS.');
+      mark('codex_tools_off', withTools.join() === 'company' && apps === false && !s.agents.length && /NO-SUBAGENTS/.test(t.result.text ?? ''),
+        `servers with tools: ${withTools.join(',') || 'none'}; apps=${apps}; subagents: ${s.agents.join(',') || `"${t.result.text}"`}`);
     });
     await attempt('codex_usage', async () => {
       const c = await s.p.contextUsage();
