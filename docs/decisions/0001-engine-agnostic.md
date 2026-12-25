@@ -45,23 +45,25 @@ The owner asked for Hive Code to be model agnostic: Codex, Antigravity and the r
 
 ✓ works · ◐ partly, or with work on our side · ✗ no · ? not documented. For Codex, ✓ was measured on 0.180.0 unless marked "docs".
 
-| Need | Claude Code | Codex (`app-server`) | Antigravity (`agy`) | opencode | Gemini CLI | Grok Build (`grok`) | Aider |
-|---|---|---|---|---|---|---|---|
-| Headless interface | `-p` stream-json | JSON-RPC on stdio | `-p` stream-json, or `agy acp` | HTTP server, or ACP | `-p` stream-json, or ACP | `-p` streaming-json, or ACP | `--message`, one shot |
-| Resume by id | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ? |
-| Event stream | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ |
-| Mid-turn input | ✓ | ✓ `turn/steer` | ✓ over ACP | ✓ over HTTP, ✗ over ACP | ? | ? | ✗ |
-| Interrupt | ✓ | ✓ `turn/interrupt` (docs) | ✓ over ACP | ✓ | ✓ over ACP | ? | ✗ |
-| MCP per session | ✓ | ✓ | ✓ over ACP, ✗ with `-p` | ✓ over ACP | ◐ | ◐ | ✗ |
-| Deny before a tool | ✓ | ✓ | ✓, also over ACP | ◐ config rules and plugins | ✓ with `-p`, ✗ over ACP ([#30005](https://github.com/google-gemini/gemini-cli/issues/30005)) | ✓, headless not documented | ✗ |
-| When the hook itself fails | allows | allows, or blocks with `onFailure: "block"` | allows | ? for plugins, blocks for config rules | allows | allows, or blocks with `failClosed` | |
-| Our prompt text | ✓ append | ✓ `developerInstructions` | ? | ✓ agent `system`, `instructions` | ◐ full replacement only | ✓ `--rules` | ? |
-| Compaction | ✓ | ✓ automatic and on request | ✓ `/compact` | ✓ | ✓ automatic | ◐ | ? |
-| Quota readout | ✓ | ✓ | ✓ `agy usage --json` | ✗ usage only | ? | ◐ | ✗ |
-| Fork | ✓ | ✓ | ✓ over ACP | ✓ | ? | ✓ | ✗ |
-| Subagents | ✓ | ◐ exist, turned off by us; hooks inside them not tested | ? | ✓ | ? | ✓ | ? |
-| Skills | ✓ | ◐ its own folders, not `.claude/skills` | ✓ | ? | ✓ | ? | ? |
-| Login | Claude plan | ChatGPT plan, or API key | Google plan, or API key | API keys, ChatGPT plan, Copilot | Business Code Assist, or API key | xAI account, or API key | API keys |
+| Need | Claude Code | Claude Agent SDK | Codex (`app-server`) | Antigravity (`agy`) | opencode | Gemini CLI | Grok Build (`grok`) | Aider |
+|---|---|---|---|---|---|---|---|---|
+| Headless interface | `-p` stream-json | library that runs the Claude Code binary | JSON-RPC on stdio | `-p` stream-json, or `agy acp` | HTTP server, or ACP | `-p` stream-json, or ACP | `-p` streaming-json, or ACP | `--message`, one shot |
+| Resume by id | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ? |
+| Event stream | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ |
+| Mid-turn input | ✓ | ✓ with a `priority` | ✓ `turn/steer` | ✓ over ACP | ✓ over HTTP, ✗ over ACP | ? | ? | ✗ |
+| Interrupt | ✓ | ✓ `interrupt()` | ✓ `turn/interrupt` (docs) | ✓ over ACP | ✓ | ✓ over ACP | ? | ✗ |
+| MCP per session | ✓ | ✓, also inside our process | ✓ | ✓ over ACP, ✗ with `-p` | ✓ over ACP | ◐ | ◐ | ✗ |
+| Deny before a tool | ✓ | ✓ callback in our process | ✓ | ✓, also over ACP | ◐ config rules and plugins | ✓ with `-p`, ✗ over ACP ([#30005](https://github.com/google-gemini/gemini-cli/issues/30005)) | ✓, headless not documented | ✗ |
+| When the hook itself fails | allows | allows, or blocks with `onFailure: "block"` | allows, or blocks with `onFailure: "block"` | allows | ? for plugins, blocks for config rules | allows | allows, or blocks with `failClosed` | |
+| Our prompt text | ✓ append | ✓ append | ✓ `developerInstructions` | ? | ✓ agent `system`, `instructions` | ◐ full replacement only | ✓ `--rules` | ? |
+| Compaction | ✓ | ✓ reported; on request not checked | ✓ automatic and on request | ✓ `/compact` | ✓ | ✓ automatic | ◐ | ? |
+| Quota readout | ✓ | ? not checked | ✓ | ✓ `agy usage --json` | ✗ usage only | ? | ◐ | ✗ |
+| Fork | ✓ | ✓ | ✓ | ✓ over ACP | ✓ | ? | ✓ | ✗ |
+| Subagents | ✓ | ✓ | ◐ exist, turned off by us; hooks inside them not tested | ? | ✓ | ✓ | ✓ | ? |
+| Skills | ✓ | ✓ | ◐ its own folders, not `.claude/skills` | ✓ | ✓ reads `.claude/skills` too | ✓ | ✓ | ? |
+| Login | Claude plan | API key; Claude plan: see terms | ChatGPT plan, or API key | Google plan, or API key | API keys, ChatGPT plan, Copilot | Business Code Assist, or API key | xAI account, or API key | API keys |
+
+**The Claude Agent SDK is not another engine.** It is a second way to run Claude Code: a library that starts the same binary, with hooks as callbacks and MCP servers inside our own process. If we adopt it, it replaces `ClaudeProcess` behind the same `WorkerProcess`, the engine id stays `claude`, and `EngineAdapter` and the plan below do not change. Its column comes from the docs only. Trying it inside `shift-host` is a separate task, which will write its own decision (0002).
 
 "Allows" in the hook-failure row for Claude Code describes our own setup: `packages/hooks/src/cli.ts` always exits 0, and only the merge gate turns its own errors into a refusal.
 
@@ -76,7 +78,8 @@ The owner asked for Hive Code to be model agnostic: Codex, Antigravity and the r
 This is the biggest non-technical risk, and it differs per vendor. These are readings of public pages, not legal advice.
 
 | Engine | What the vendor says | What we do |
-|---|---|---|
+|---|---|---|---|
+| Claude Agent SDK | "Unless previously approved, Anthropic does not allow third party developers to offer claude.ai login or rate limits for their products, including agents built on the Claude Agent SDK" ([overview](https://code.claude.com/docs/en/agent-sdk/overview)). The pages we read do not say whether an owner may use their own plan on their own server | Open, for decision 0002: Hive Code is also installed by others, so a working login on the owner's server does not settle it |
 | Codex | ChatGPT login is supported in the CLI, but for automation API keys are "the recommended default", with access tokens for trusted scripts and private runners ([auth](https://learn.chatgpt.com/docs/auth)). We found nothing on third-party clients of `app-server` | Keep the ChatGPT login, as today. Never switch to API billing by itself |
 | Antigravity | The [terms](https://antigravity.google/terms) and [FAQ](https://antigravity.google/docs/faq) allow the unmodified CLI in headless mode and "as a tool or subagent from another harness", and forbid a "raw model proxy for an external agent loop". A forum reply written on behalf of Antigravity support (the page we read shows no staff badge) says `agy acp` as a backend of an "autonomous harness" is [not permitted on consumer logins](https://discuss.ai.google.dev/t/200200), and to use an API key | Unresolved. The owner decides before that step: an API key, or his plan with a risk of losing Antigravity access |
 | opencode | Offers ChatGPT and Copilot logins. A Claude plan is used by running Claude Code itself ([providers](https://opencode.ai/docs/providers/)) | API keys, for models that no other engine gives us |
@@ -180,7 +183,7 @@ The first that is set wins:
 | No deny hook | Not a worker |
 
 - **One policy, several wrappers.** `checkAuthority`, `checkToolUse` and `checkMerge` stay the only implementation. An adapter only translates its engine's hook input and output.
-- **Prove it, and keep proving it.** Codex skips untrusted hooks quietly, so configuring them is not evidence. Two checks: a shift fails loudly if our `SessionStart` hook did not run (on Codex it also runs on resume), and `shift-host` interrupts the turn if a command starts without a `PreToolUse` run reported before it. The second check matters, because a session hook says nothing about the deny hook. `hooks/list` does not help: it returned nothing for hooks set in the thread config. An engine that does not report hook runs, or does not run a session hook on resume, needs its own proof before it is admitted.
+- **Prove it, and keep proving it.** Codex skips untrusted hooks quietly, so configuring them is not evidence. Two checks: a shift fails loudly if our `SessionStart` hook did not run (on Codex it also runs on resume), and `shift-host` interrupts the turn if a command or a file edit (`apply_patch`) starts without a `PreToolUse` run reported before it. The run report carries no tool-call id, so step 1 has to match them by order. The second check matters, because a session hook says nothing about the deny hook. `hooks/list` is only a partial check: with a `threadId` it returns the thread's hooks and matchers, so it can catch a missing hook, but it reports `untrusted` with and without the bypass, so it does not prove they will run. With `cwds` it returned nothing for them. An engine that does not report hook runs, or does not run a session hook on resume, needs its own proof before it is admitted.
 - **We looked at a `gh` wrapper on `PATH` for engines without hooks, and rejected it.** It covers merges only, an absolute path goes around it, and it leaves the five classes and the checkout guard open.
 - **Worth adding for every engine:** GitHub branch protection that requires the CI check. It holds whatever the engine does. It cannot replace the merge gate, which also reads our review comment.
 
@@ -239,4 +242,4 @@ The manager leads the contract. The main change is already in: principle 2 and "
 
 ## Sources
 
-Codex: [hooks](https://learn.chatgpt.com/docs/hooks), [app-server](https://learn.chatgpt.com/docs/app-server), [auth](https://learn.chatgpt.com/docs/auth), and the schema from `codex app-server generate-ts`. Antigravity: [CLI reference](https://antigravity.google/docs/cli/reference.md), [headless](https://antigravity.google/docs/cli/headless.md), [ACP](https://antigravity.google/docs/cli/acp/), [hooks](https://antigravity.google/docs/cli/hooks.md), [MCP](https://antigravity.google/docs/mcp/), [usage](https://antigravity.google/docs/cli/commands/usage/), [terms](https://antigravity.google/terms). Gemini CLI: [headless](https://geminicli.com/docs/cli/headless/), [ACP](https://geminicli.com/docs/cli/acp-mode/), [hooks](https://geminicli.com/docs/hooks/reference/), [system prompt](https://geminicli.com/docs/cli/system-prompt/). opencode: [server](https://opencode.ai/docs/server/), [ACP](https://opencode.ai/docs/acp/), [permissions](https://opencode.ai/docs/permissions/), [plugins](https://opencode.ai/docs/plugins/), [config](https://opencode.ai/docs/config/). Grok Build: [headless and ACP](https://docs.grok.com/build/cli/headless-scripting.md), [hooks](https://docs.grok.com/build/features/hooks), [CLI reference](https://docs.grok.com/build/cli/reference). Aider: [scripting](https://aider.chat/docs/scripting.html).
+Claude Agent SDK: [overview](https://code.claude.com/docs/en/agent-sdk/overview), [TypeScript](https://code.claude.com/docs/en/agent-sdk/typescript), [hooks](https://code.claude.com/docs/en/agent-sdk/hooks), [streaming input](https://code.claude.com/docs/en/agent-sdk/streaming-input), [MCP](https://code.claude.com/docs/en/agent-sdk/mcp), [sessions](https://code.claude.com/docs/en/agent-sdk/sessions). Codex: [hooks](https://learn.chatgpt.com/docs/hooks), [app-server](https://learn.chatgpt.com/docs/app-server), [auth](https://learn.chatgpt.com/docs/auth), and the schema from `codex app-server generate-ts`. Antigravity: [CLI reference](https://antigravity.google/docs/cli/reference.md), [headless](https://antigravity.google/docs/cli/headless.md), [ACP](https://antigravity.google/docs/cli/acp/), [hooks](https://antigravity.google/docs/cli/hooks.md), [MCP](https://antigravity.google/docs/mcp/), [usage](https://antigravity.google/docs/cli/commands/usage/), [terms](https://antigravity.google/terms). Gemini CLI: [headless](https://geminicli.com/docs/cli/headless/), [ACP](https://geminicli.com/docs/cli/acp-mode/), [hooks](https://geminicli.com/docs/hooks/reference/), [system prompt](https://geminicli.com/docs/cli/system-prompt/). opencode: [server](https://opencode.ai/docs/server/), [ACP](https://opencode.ai/docs/acp/), [permissions](https://opencode.ai/docs/permissions/), [plugins](https://opencode.ai/docs/plugins/), [config](https://opencode.ai/docs/config/). Grok Build: [headless and ACP](https://docs.grok.com/build/cli/headless-scripting.md), [hooks](https://docs.grok.com/build/features/hooks), [CLI reference](https://docs.grok.com/build/cli/reference). Aider: [scripting](https://aider.chat/docs/scripting.html).
