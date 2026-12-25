@@ -1643,5 +1643,7 @@
   "messageForwardedTo": "הועברה ל{to} · ",
   "toTheReply": "לתשובה",
   "toTheMessage": "להודעה",
-  "toTheTask": "למשימה"
+  "toTheTask": "למשימה",
+  "answerReloads": "התשובה תטען מחדש את כל השיחה, כ-{thousands} אלף טוקנים",
+  "answerReloaded": "השיחה נטענה מחדש, כ-{thousands} אלף טוקנים: {reason, select, idle{עברה יותר משעה} resume{העבודה הופעלה מחדש} compact{השיחה קוצרה} account{החשבון הוחלף} other{הסיבה לא ידועה}}"
 }

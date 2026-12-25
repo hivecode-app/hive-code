@@ -476,7 +476,7 @@ class _TextBubbleState extends State<TextBubble> {
         if (widget.footer.isNotEmpty) const SizedBox(height: 14),
       ],
     );
-    return Bubble(
+    final bubble = Bubble(
       out: false,
       wide: wide || widget.footer.isNotEmpty,
       child: _WithMeta(
@@ -486,6 +486,24 @@ class _TextBubbleState extends State<TextBubble> {
         child: images.isEmpty ? body : IntrinsicWidth(child: body), // as wide as the images (or the text), like UserBubble
       ),
     );
+    final miss = m.cacheMiss;
+    if (miss == null) return bubble;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      bubble,
+      Padding(
+        padding: const EdgeInsets.fromLTRB(14, 0, 14, 4),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          Ic('history', size: 15, color: p.text2),
+          const SizedBox(width: 4),
+          Flexible(
+            child: Text(
+              UiCopy.copy.answerReloaded((miss.tokens / 1000).round(), miss.reason),
+              style: TextStyle(fontFamily: kFont, fontSize: 12, height: 1.5, color: p.text2),
+            ),
+          ),
+        ]),
+      ),
+    ]);
   }
 }
 

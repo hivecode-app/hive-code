@@ -3501,5 +3501,9 @@
   "@messageForwardedTo": {"placeholders": {"to": {"type": "String"}}},
   "toTheReply": "See the reply",
   "toTheMessage": "See the message",
-  "toTheTask": "Open task"
+  "toTheTask": "Open task",
+  "answerReloads": "The reply will load the whole conversation again, about {thousands}k tokens",
+  "@answerReloads": {"placeholders": {"thousands": {"type": "int"}}},
+  "answerReloaded": "The conversation was loaded again, about {thousands}k tokens: {reason, select, idle{more than an hour passed} resume{the session restarted} compact{the conversation was shortened} account{the account changed} other{the reason is unknown}}",
+  "@answerReloaded": {"placeholders": {"thousands": {"type": "int"}, "reason": {"type": "String"}}}
 }

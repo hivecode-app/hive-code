@@ -156,12 +156,15 @@ class Presence {
 
 /// The task a worker finished, and who gets what he writes to it now ([messagesTo], null = nobody).
 class FinishedWork {
-  const FinishedWork({required this.task, required this.title, this.summary, required this.at, this.messagesTo});
+  const FinishedWork({required this.task, required this.title, this.summary, required this.at, this.messagesTo, this.cache});
   final int task;
   final String title;
   final String? summary;
   final DateTime at;
   final String? messagesTo;
+
+  /// When it answers itself: what its answer loads again once the prompt cache is gone, at `until`. Null = not known.
+  final ({int tokens, DateTime until})? cache;
 
   static FinishedWork? parse(Object? o) => o is Map && o['task'] is int && o['at'] is int
       ? FinishedWork(
@@ -170,6 +173,10 @@ class FinishedWork {
           summary: o['summary'] as String?,
           at: DateTime.fromMillisecondsSinceEpoch(o['at'] as int),
           messagesTo: o['messages_to'] as String?,
+          cache: switch (o['cache']) {
+            {'tokens': final int tokens, 'until': final int until} => (tokens: tokens, until: DateTime.fromMillisecondsSinceEpoch(until)),
+            _ => null,
+          },
         )
       : null;
 }
@@ -555,10 +562,16 @@ String? imageMime(Uint8List b) {
   return null;
 }
 
+/// Why, and how many tokens.
+typedef CacheMiss = ({String reason, int tokens});
+
 class TextMsg extends ChatItem {
-  TextMsg({required super.id, required super.ts, required this.text, this.streaming = false, this.author, this.artifact, this.attachments = const [], super.seq});
+  TextMsg({required super.id, required super.ts, required this.text, this.streaming = false, this.author, this.artifact, this.attachments = const [], this.cacheMiss, super.seq});
 
   Map<String, dynamic>? artifact;
+
+  /// Writing it loaded the conversation again instead of reading it from the prompt cache (hq `cache_miss`).
+  CacheMiss? cacheMiss;
 
   /// Markdown (subset): paragraphs, lists, **bold**, `code`, ``` blocks ```, > quotes.
   String text;
