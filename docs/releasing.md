@@ -21,7 +21,7 @@ gh secret set ANDROID_KEY_PROPERTIES -R hivecode-app/hive-code < key.properties
 `key.properties` is the file `packages/app/tool/make_keystore.sh` writes next to the key: `storePassword`, `keyAlias` and `keyPassword`. The workflow replaces its `storeFile`.
 
 - **Keep a copy of both files outside GitHub.** Secrets cannot be read back, and without the key no update can be installed over the app people already have.
-- **Another key is another app for Android.** A phone with the old app must uninstall it first. The new hash goes into `HIVECODE_APK_KEY_HASH`, and each server needs `install.sh` again, which adds the hash to `hq`'s passkey origins.
+- **Another key is another app for Android.** A phone with the old app must uninstall it first. The new hash goes into `HIVECODE_APK_KEY_HASH`, and each server needs `install.sh` again after the update: it replaces the app's passkey origin in `hq` with the new key's, so passkeys stop working in an app signed with the old one.
 - **Anyone with write access to the repository can run a workflow that reads repository secrets.** An admin can narrow that: move both secrets to an environment that only `main` and `v*` tags may use, and add `environment: <name>` to the `build` job.
 
 The APK is the generic app (`app.hivecode`, without Firebase), so no `google-services.json` is needed.
@@ -41,12 +41,18 @@ gh run download <run id> -R hivecode-app/hive-code -D ~/hive-install
 company update --from-tarball ~/hive-install/agent-company-<version>/agent-company-<version>.tar.gz
 ```
 
+- **Do not run a plain `company update` on that server until the next release is out.** It installs the highest tag, which is older than the `-next` build, on a database the newer engine may have migrated.
+- **A server that was installed without an APK** needs `install.sh` again after its first update with one, so that `hq` accepts passkeys from the app.
+
 ## A release
 
 1. Update `CHANGELOG.md` in a pull request, and merge it.
-2. Tag the commit on `main` and push the tag: `git tag -a vX.Y.Z -m "Hive Code X.Y.Z" <sha>`, then `git push origin vX.Y.Z`.
-3. When the run ends, read the draft release, write its notes and publish it.
-4. On a server: `company update vX.Y.Z`.
+2. Run the workflow by hand on `main`, and wait until it is green. This proves that the commit builds and the key is right before anything is public.
+3. Tag that same commit and push the tag: `git tag -a vX.Y.Z -m "Hive Code X.Y.Z" <sha>`, then `git push origin vX.Y.Z`.
+4. As soon as the run ends, read the draft release, write its notes and publish it.
+5. On a server: `company update vX.Y.Z`.
+
+Between steps 3 and 4 the tag is public and its release is not. A server that runs `company update` then installs the engine from the source, without the web app and the APK. So publish right away, and if the tag's run fails and a rerun does not fix it, delete the tag (`git push origin :refs/tags/vX.Y.Z`) and any draft of it before you try again.
 
 ## How the phone gets the update
 

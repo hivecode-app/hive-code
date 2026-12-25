@@ -45,7 +45,7 @@ jobs:
           KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           PROPERTIES: ${{ secrets.ANDROID_KEY_PROPERTIES }}
         run: |
-          [ -n "$KEYSTORE" ] && [ -n "$PROPERTIES" ] || { echo "::error::ANDROID_KEYSTORE_BASE64 or ANDROID_KEY_PROPERTIES is missing (docs/releasing.md)"; exit 1; }
+          if [ -z "$KEYSTORE" ] || [ -z "$PROPERTIES" ]; then echo "::error::ANDROID_KEYSTORE_BASE64 or ANDROID_KEY_PROPERTIES is missing (docs/releasing.md)"; exit 1; fi
           umask 077
           mkdir "$RUNNER_TEMP/android"
           base64 -di <<<"$KEYSTORE" > "$RUNNER_TEMP/android/release.jks"
@@ -58,7 +58,8 @@ jobs:
           # The key of the published APKs since v0.3.0. Android installs an update only when it is signed with the same key.
           HIVECODE_APK_KEY_HASH: _DkDtX7iKEw8RE1Mgnpt6uVgNcI4kURollSlOOQtyTA
         run: |
-          export FLUTTER="$(command -v flutter)" APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner" AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
+          FLUTTER="$(command -v flutter)"
+          export FLUTTER APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner" AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
           scripts/release.sh "${TAG#v}" --no-publish --out dist
           tar -xzf "dist/agent-company-$TAG.tar.gz" -C dist --strip-components=1 "agent-company-$TAG/apk"
           { echo "### $TAG"; echo '```json'; cat dist/apk/app-release.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
@@ -89,7 +90,15 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.build.outputs.tag }}
         run: |
-          # A local scripts/release.sh pushes the tag and creates the release itself.
-          if gh release view "$TAG" >/dev/null 2>&1; then echo "::notice::$TAG already has a release; left as it is"; exit 0; fi
+          # A local scripts/release.sh pushes the tag and creates the release itself: fine when it is of the same commit.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            f="agent-company-$TAG.tar.gz"
+            gh release download "$TAG" -p "$f" -D existing
+            mine="$(tar -xzOf "dist/$f" "agent-company-$TAG/.engine-release")"
+            theirs="$(tar -xzOf "existing/$f" "agent-company-$TAG/.engine-release")"
+            [ "$mine" = "$theirs" ] || { echo "::error::$TAG already has a release of another commit ($theirs, this run is $mine): delete it and run again"; exit 1; }
+            echo "::notice::$TAG already has a release of this commit; left as it is"
+            exit 0
+          fi
           gh release create "$TAG" "dist/agent-company-$TAG.tar.gz" dist/SHA256SUMS --verify-tag --draft --prerelease \
             --title "Hive Code ${TAG#v}" --notes "Update an installed server: \`company update $TAG\`."
