@@ -247,6 +247,51 @@ test('an answer with no words (after a "thanks"): the message is handled, and th
   } finally { await env.cleanup(); }
 });
 
+test('a message that joined after the last words of the answer is not answered by them: it goes to the lead', async () => {
+  const { env } = await finishedWorker();
+  const { hq } = env;
+  try {
+    write(env, 'm1');
+    const host = await read(env, 'm1');
+    host.event({ kind: 'text', text: 'כי זה היה קצר יותר', messageId: 'msg_1' } as EngineEvent);
+    write(env, 'm2', 'ומה עם הבדיקות?');
+    await read(env, 'm2');
+    host.event(result(80_000, 300, 80_300));
+    await until(() => hq.mailbox.get('m1')!.state === 'handled', 3000, 'm1 answered');
+    assert.equal(hq.mailbox.get('m2')!.state, 'seen');
+    await hq.shifts.stop('w1-1', 'task_done');
+    await wentToLead(env, 'm2');
+    assert.equal(hq.mailbox.get('m1')!.forwarded, null);
+  } finally { await env.cleanup(); }
+});
+
+test('what it passed on in a conversation is not its last report, and what he sent to the lead is not in its conversation', async () => {
+  const { env } = await finishedWorker({ ops: [['tell', { to: 'eli', body: 'The retry is in, PR 7' }]] });
+  const { hq, clock } = env;
+  try {
+    clock.advance(1000);
+    hq.mailbox.tell({ msg_id: 'x1', from: 'w1', to: 'eli', body: 'He wants four tries' });
+    hq.mailbox.tell({ msg_id: 'm0', from: 'owner', to: 'w1', body: 'תוסיף גם גיבוי', chat: true, pass_on: true });
+    clock.advance(2 * HOUR);
+    write(env, 'm1');
+    await read(env, 'm1', 'w1-2');
+    const prompt = readFileSync(env.launcher.launches.filter((l) => l.identity === 'w1')[1]!.systemPromptFile!, 'utf8');
+    assert.match(prompt, /Your last report[^]*The retry is in, PR 7/);
+    assert.doesNotMatch(prompt, /four tries|תוסיף גם גיבוי/);
+  } finally { await env.cleanup(); }
+});
+
+test('a worker that never got to work has nothing to answer from: the message goes to the lead', async () => {
+  const { env } = await finishedWorker();
+  try {
+    env.hq.store.db.prepare(`UPDATE shifts SET context_tokens = NULL WHERE identity = 'w1'`).run();
+    assert.equal(finished(env).messages_to, 'eli');
+    write(env, 'm1');
+    await wentToLead(env, 'm1');
+    assert.equal(env.launcher.launches.filter((l) => l.identity === 'w1').length, 1);
+  } finally { await env.cleanup(); }
+});
+
 test('others do not bring it up, nor reach it while it talks with him', async () => {
   const { env } = await finishedWorker();
   const { hq, launcher } = env;

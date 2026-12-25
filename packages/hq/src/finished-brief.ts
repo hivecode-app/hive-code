@@ -61,12 +61,12 @@ export function finishedBrief(store: Store, identity: string, log: string | null
       ...(texts.length ? ['', 'The last things you wrote while working:', '', ...texts.map((e) => `${when(e.ts)}\n${quote(cut(e.text, MESSAGE_CHARS))}\n`)] : [])].join('\n'));
   }
 
-  const report = db.prepare(`SELECT to_identity, body, created_at FROM messages WHERE from_identity = ? AND to_identity NOT IN (?, 'hq') AND kind = 'tell' ORDER BY created_at DESC, rowid DESC LIMIT 1`)
-    .get(identity, OWNER) as { to_identity: string; body: string; created_at: number } | undefined;
+  const report = db.prepare(`SELECT to_identity, body, created_at FROM messages WHERE from_identity = ? AND to_identity NOT IN (?, 'hq') AND kind = 'tell' AND created_at <= ? ORDER BY created_at DESC, rowid DESC LIMIT 1`)
+    .get(identity, OWNER, end) as { to_identity: string; body: string; created_at: number } | undefined;
   if (report) parts.push(`## Your last report, to \`${report.to_identity}\`, ${when(report.created_at)}\n\n${quote(cut(report.body, REPORT_CHARS))}`);
 
   const talk = db.prepare(`SELECT from_identity, body, created_at FROM messages WHERE ((from_identity = @o AND to_identity = @i) OR (from_identity = @i AND to_identity = @o))
-    AND kind NOT IN ('system','note') AND state != 'queued' ORDER BY created_at DESC, rowid DESC LIMIT ${MESSAGES}`).all({ o: OWNER, i: identity }) as { from_identity: string; body: string; created_at: number }[];
+    AND kind NOT IN ('system','note') AND state != 'queued' AND forwarded_id IS NULL ORDER BY created_at DESC, rowid DESC LIMIT ${MESSAGES}`).all({ o: OWNER, i: identity }) as { from_identity: string; body: string; created_at: number }[];
   if (talk.length) {
     parts.push(`## Your conversation with the owner so far, the last messages\n\n${talk.reverse()
       .map((m) => `${m.from_identity === OWNER ? 'The owner' : 'You'}, ${when(m.created_at)}\n${quote(cut(m.body, MESSAGE_CHARS))}`).join('\n\n')}`);

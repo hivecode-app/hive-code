@@ -725,7 +725,7 @@ export class Mailbox {
       }
     }
     // A finished worker's turn that ended well and wrote nothing (after a "thanks"): he is not waiting, nor is its team lead.
-    if (!ev.isError && this.shifts.get(row.id)?.kind === 'chat') lastReachSeq = Infinity;
+    if (!ev.isError && !lastReachSeq && !lastStoredAt && this.shifts.get(row.id)?.kind === 'chat') lastReachSeq = Infinity;
     // Each message he sent into this turn is answered by what reached him after it was read; not by what came before.
     for (const t of triggers) {
       if (this.get(t.id)!.state !== 'seen') continue;

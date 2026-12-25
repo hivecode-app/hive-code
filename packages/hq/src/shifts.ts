@@ -429,6 +429,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
   chatRefusal(identity: string): string | null {
     const last = this.last(identity);
     if (!this.taskClosed(identity) || !last) return 'not a finished task worker';
+    if (!this.store.db.prepare('SELECT 1 FROM shifts WHERE identity = ? AND context_tokens IS NOT NULL LIMIT 1').get(identity)) return 'it never ran a turn';
     if (this.cfg.codexLean || last.account === 'codex') return 'it ran on Codex';
     if ((last.machine ?? LOCAL) !== LOCAL) return `it ran on ${last.machine}`;
     return null;
