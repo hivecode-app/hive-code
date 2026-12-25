@@ -2,9 +2,10 @@
 // of Claude itself and sends the words back while he speaks. An undocumented service on a subscription login, so:
 //   - it is off unless hq.config.json names an account (`dictate.live.account`), and the toggle `dictation-live` turns it off at once;
 //   - hq names itself as what it is. If the service starts asking for the marks of Claude Code or of the site, this way ends;
-//   - one connection per dictation, never a retry by itself. Whatever goes wrong closes the phone's socket, and the app sends its
-//     saved recording through dictate-server (dictate.ts) as before. When he taps "try again", the app sends the saved recording
-//     here, once per tap and as fast as the link goes: the service took 11 minutes of audio at once and answered in 11 s (12/2026);
+//   - one connection to the service per connection of the phone, and hq never opens another by itself. Whatever goes wrong closes
+//     the phone's socket. The app then connects again a few times at most and sends the sound from its start, as fast as the link
+//     goes (live_dictation.dart): the service took 11 minutes of audio at once and answered in 11 s (12/2026). It waits longer
+//     than `codeMs` first, so a refusal is known here before it asks. "Try again" on a kept recording is one connection per tap;
 //   - a refusal of a valid token (401, 403, or a close with 1008) turns the toggle off and tells the manager once: it is not knocked on again.
 // The login is read by AccountManager.accessToken, and never reaches the phone, a log, an event or an error text.
 //
@@ -97,7 +98,7 @@ export function liveDictation(hq: Hq): ((phone: WebSocket) => void) | null {
   return (phone) => {
     const text = new Transcript();
     const waiting: Buffer[] = [];
-    let bytes = 0, open = false, ended = false, over = false;
+    let bytes = 0, open = false, ended = 0, over = false;
     let timer: NodeJS.Timeout | undefined;
     const up = new WebSocket(`${liveService.url}?${new URLSearchParams({ ...PARAMS, language: productPreferences(hq.cfg.companyDir).owner_language })}`, {
       headers: { authorization: `Bearer ${login.token}`, 'user-agent': USER_AGENT }, handshakeTimeout: liveService.connectMs, perMessageDeflate: false });
@@ -112,7 +113,9 @@ export function liveDictation(hq: Hq): ((phone: WebSocket) => void) | null {
       clearTimeout(timer);
       if (code) timer = setTimeout(() => up.terminate(), liveService.codeMs);
       else up.terminate();
-      if (why) console.error(`dictate-live: ${why} (${(bytes / BYTES_PER_SECOND).toFixed(1)} s of audio)`);
+      const seconds = (n: number): string => `${n.toFixed(1)} s`;
+      if (why || bytes) console.error(`dictate-live: ${why ?? (!ended ? 'the phone left while recording' : text.text ? 'done' : 'no speech')} `
+        + `(${seconds(bytes / BYTES_PER_SECOND)} of audio${ended ? `, ${seconds((performance.now() - ended) / 1000)} after its end` : ''})`);
       if (phone.readyState !== WebSocket.OPEN) return;
       if (!why) phone.send(JSON.stringify({ type: 'done', text: text.text }));
       phone.close(why ? 1011 : 1000);
@@ -128,7 +131,7 @@ export function liveDictation(hq: Hq): ((phone: WebSocket) => void) | null {
         let type: unknown;
         try { type = (JSON.parse(String(data)) as { type?: unknown } | null)?.type; } catch { return; }
         if (type !== 'end') return;
-        ended = true;
+        ended = performance.now();
         if (open) end();
         return;
       }

@@ -22,7 +22,7 @@ class FakeRecorder implements Recorder {
   DictationError? startError;
   Completer<void>? gate; // holds start() open, like a permission prompt
   bool started = false, cancelled = false;
-  int starts = 0, stops = 0;
+  int starts = 0, stops = 0, takes = 0;
   @override
   Future<void> start({void Function(Uint8List pcm)? onAudio}) async {
     starts++;
@@ -36,6 +36,12 @@ class FakeRecorder implements Recorder {
     stops++;
     return pcm ?? Uint8List(kDictateRate * 2);
   }
+  @override
+  Uint8List take() {
+    takes++;
+    return Uint8List(kDictateRate * 2);
+  }
+
   @override
   Future<void> cancel() async => cancelled = true;
 }
@@ -200,19 +206,36 @@ void main() {
       await tester.pump();
     });
 
-    testWidgets('a long recording stops by itself at 13:00 and goes to transcription', (tester) async {
+    testWidgets('a long recording is cut at 13:00 and goes on: nothing stops, and both parts land in the field', (tester) async {
       final rec = FakeRecorder();
-      Dictation.instance = Dictation(recorder: rec, client: client((_) => http.Response('{"text":"הכתבה ארוכה"}', 200, headers: {'content-type': 'application/json; charset=utf-8'})));
+      var n = 0;
+      Dictation.instance = Dictation(recorder: rec, client: client((_) => http.Response('{"text":"חלק ${++n}"}', 200, headers: {'content-type': 'application/json; charset=utf-8'})));
       await pumpApp(tester, size: const Size(342, 1500), home: const ChatScreen(identityId: 'ido'));
       await tester.tap(find.bySemanticsLabel('הכתבה'));
       await tester.pump();
       await tester.pump(const Duration(seconds: 13 * 60 - 1));
-      expect(find.text('12:59'), findsOneWidget);
-      expect(rec.stops, 0);
+      expect(rec.takes, 0);
       await tester.pump(const Duration(seconds: 1));
       await tester.pump();
-      expect(rec.stops, 1);
-      expect(find.text('הכתבה ארוכה'), findsOneWidget);
+      expect((rec.takes, rec.stops), (1, 0));
+      expect(find.text('13:00'), findsOneWidget);
+      expect(find.bySemanticsLabel('עצירת ההקלטה'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 13 * 60));
+      expect(rec.takes, 2);
+      await tester.tap(find.bySemanticsLabel('עצירת ההקלטה'));
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('חלק 1 חלק 2 חלק 3'), findsOneWidget);
+    });
+
+    test('restOf: what comes after the part he already sent or edited', () {
+      expect(restOf('תבדוק את הבילד. ותעדכן אותי.', 'תבדוק את הבילד ותע'), 'ותעדכן אותי.');
+      expect(restOf('Check the build, please.', 'check the build'), 'please.');
+      expect(restOf('Check the build.', 'Check the build'), '');
+      expect(restOf('Check', 'Check the build'), '');
+      expect(restOf('Something else', 'Check the build'), isNull);
+      expect(restOf('one two three for all', 'one two three four'), 'for all', reason: 'only the last word was heard otherwise');
+      expect(restOf('all of it', ''), 'all of it');
     });
 
     testWidgets('a failed recording is kept: "לנסות שוב" sends it again and the text lands in the field', (tester) async {

@@ -180,18 +180,18 @@ test('live dictation: no speech is a dictation with no text; a text that is not 
       await d.opened;
       d.ws.send(Buffer.alloc(48_000));
       d.ws.send(JSON.stringify({ type: 'end' }));
-      return { code: await d.closed, last: d.got.at(-1), log: logs.filter((l) => l.startsWith('dictate-live')) };
+      return { code: await d.closed, last: d.got.at(-1), log: logs.filter((l) => l.startsWith('dictate-live')).map((l) => l.replace(/\d+\.\d s after/, 'after')) };
     } finally { await s.close(); }
   };
   try {
-    assert.deepEqual(await end({ outcome: 'empty', complete: true }), { code: 1000, last: { type: 'done', text: '' }, log: [] });
+    assert.deepEqual(await end({ outcome: 'empty', complete: true }), { code: 1000, last: { type: 'done', text: '' }, log: ['dictate-live: no speech (1.5 s of audio, after its end)'] });
     const text = { type: 'text', settled: 'חצי משפט', interim: '' };
     assert.deepEqual(await end({ outcome: 'ok', complete: false }, 'חצי משפט'),
-      { code: 1011, last: text, log: ['dictate-live: the text is not whole: outcome ok, complete false (1.5 s of audio)'] });
+      { code: 1011, last: text, log: ['dictate-live: the text is not whole: outcome ok, complete false (1.5 s of audio, after its end)'] });
     assert.deepEqual(await end({ outcome: 'empty', complete: true }, 'חצי משפט'),
-      { code: 1011, last: text, log: ['dictate-live: the text is not whole: outcome empty, complete true (1.5 s of audio)'] });
+      { code: 1011, last: text, log: ['dictate-live: the text is not whole: outcome empty, complete true (1.5 s of audio, after its end)'] });
     assert.deepEqual((await end({ outcome: 'heard: חצי משפט' })).log,
-      ['dictate-live: the text is not whole: outcome unknown, complete unknown (1.5 s of audio)']);
+      ['dictate-live: the text is not whole: outcome unknown, complete unknown (1.5 s of audio, after its end)']);
   } finally { console.error = error; await e.cleanup(); }
 });
 

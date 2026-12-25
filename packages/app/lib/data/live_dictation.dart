@@ -4,8 +4,9 @@
 //
 // An addition to the recording, never instead of it: the recording is kept whole as always, and anything
 // that goes wrong here (switched off, no connection, cut in the middle, no answer) only means that its text
-// comes from the recording. One try per dictation, and no error of its own. When he taps "try again" on a kept
-// recording, it goes out on a connection of its own ([LiveDictation.replay]), once per tap.
+// comes from the recording, and there is no error of its own. A connection that falls after it was open is opened again
+// and gets the sound from its start, so no word is lost between the two; the words shown stay until it caught up. When he
+// taps "try again" on a kept recording, it goes out on a connection of its own ([LiveDictation.replay]), once per tap.
 import 'dart:async';
 import 'dart:convert';
 
@@ -46,16 +47,27 @@ Future<LiveLink> connectLive() async {
 
 /// One dictation. Connects at once, beside the start of the recording; what is recorded until then waits.
 class LiveDictation extends ChangeNotifier {
-  LiveDictation([Future<LiveLink> Function() connect = connectLive]) {
-    unawaited(_open(connect));
+  LiveDictation([this._connect = connectLive]) {
+    unawaited(_open());
   }
+  final Future<LiveLink> Function() _connect;
 
-  /// After [finish], nothing heard for this long: the connection is gone.
-  static const silence = Duration(seconds: 6);
+  /// How many times one dictation may reach the speech service.
+  static const maxOpens = 5;
 
-  /// The same for a kept recording: hq says it is receiving, and then waits up to 34 s for the text of 13 minutes.
-  static const replaySilence = Duration(seconds: 45);
-  Duration _patience = silence;
+  /// How many times in a row it looks for hq after the recording ended. While he records it goes on looking.
+  static const maxMisses = 3;
+
+  /// Before another connection. More than the 1.5 s hq waits to learn that the service refused (dictate-live.ts `codeMs`).
+  static Duration pause(int misses) => Duration(seconds: misses < 2 ? 2 << misses : 8);
+
+  /// After the end of the sound, nothing heard for this long: the connection is gone. Longer than hq waits for the
+  /// service (8 s, and 2 s for each minute of sound); on a slow link hq says meanwhile that it is receiving.
+  static Duration patience(int bytes) => Duration(seconds: 15 + bytes ~/ (_bytesPerSecond * 30));
+
+  /// While he records: sound goes out, and hq does not say that it receives.
+  static const lost = Duration(seconds: 20);
+  static const _bytesPerSecond = 16000 * 2;
 
   /// What will not change any more, and what still may.
   String settled = '';
@@ -65,6 +77,9 @@ class LiveDictation extends ChangeNotifier {
   /// It fell: the text comes from the recording. [text] stays as it was, to be shown until then.
   bool failed = false;
 
+  /// The connection fell, and the next one did not catch up with [text] yet.
+  bool reconnecting = false;
+
   /// This hq has nothing to transcribe a recording with: when this falls, [text] is all there will be.
   bool noFallback = false;
 
@@ -73,37 +88,46 @@ class LiveDictation extends ChangeNotifier {
 
   LiveLink? _link;
   StreamSubscription<dynamic>? _events;
-  final _waiting = <Uint8List>[];
+  final _sound = <Uint8List>[];
+  int _bytes = 0;
   final _result = Completer<String?>();
   bool _ending = false;
+  bool _once = false;
+  bool _confirms = false; // this hq says when it receives
+  int _opens = 0, _misses = 0;
   Timer? _timer;
+  Timer? _lost;
 
-  Future<void> _open(Future<LiveLink> Function() connect) async {
+  Future<void> _open() async {
     final LiveLink link;
     try {
-      link = await connect();
+      link = await _connect();
     } catch (_) {
-      return _over(null);
+      _misses++;
+      return _fell();
     }
     if (_result.isCompleted) return link.close();
     _link = link;
-    _events = link.events.listen(_heard, onError: (_) => _over(null), onDone: () => _over(null));
-    for (final pcm in _waiting) {
-      link.send(pcm);
-    }
-    _waiting.clear();
+    _opens++;
+    _misses = 0;
+    _events = link.events.listen(_heard, onError: (_) => _fell(), onDone: _fell);
+    _sound.forEach(link.send);
     if (_ending) _end();
   }
 
   void add(Uint8List pcm) {
     if (_result.isCompleted || _ending) return;
+    _sound.add(pcm);
+    _bytes += pcm.length;
     final link = _link;
-    link == null ? _waiting.add(pcm) : link.send(pcm);
+    if (link == null) return;
+    link.send(pcm);
+    if (_confirms) _lost ??= Timer(lost, _fell);
   }
 
-  /// Sends a kept recording, all of it at once; [finish] brings its text.
+  /// Sends a kept recording, all of it at once and on one connection; [finish] brings its text.
   void replay(Uint8List pcm) {
-    _patience = replaySilence;
+    _once = true;
     const slice = 32 * 1024;
     for (var at = 0; at < pcm.length; at += slice) {
       add(Uint8List.sublistView(pcm, at, at + slice < pcm.length ? at + slice : pcm.length));
@@ -114,23 +138,54 @@ class LiveDictation extends ChangeNotifier {
   Future<String?> finish() {
     if (!_ending && !_result.isCompleted) {
       _ending = true;
-      _arm();
-      if (_link != null) _end();
+      _misses = 0;
+      _lost?.cancel();
+      if (_link != null) {
+        _end();
+      } else if (_opens > 0 && !noFallback) {
+        _over(null);
+      }
     }
     return _result.future;
   }
 
   void cancel() => _over(null);
 
-  void _end() => _link!.send(jsonEncode({'type': 'end'}));
+  void _end() {
+    _link!.send(jsonEncode({'type': 'end'}));
+    _arm();
+  }
 
   void _arm() {
     _timer?.cancel();
-    _timer = Timer(_patience, () => _over(null));
+    _timer = Timer(patience(_bytes), _fell);
+  }
+
+  /// The connection is gone, or did not open. Another one, unless there never was one, the recording has a better way, or
+  /// it was enough.
+  void _fell() {
+    if (_result.isCompleted) return;
+    _drop();
+    if (_once || _opens == 0 || _opens >= maxOpens || (_ending && (!noFallback || _misses >= maxMisses))) return _over(null);
+    reconnecting = true;
+    _timer = Timer(pause(_misses), _open);
+    notifyListeners();
+  }
+
+  void _drop() {
+    _timer?.cancel();
+    _lost?.cancel();
+    _lost = null;
+    unawaited(_events?.cancel());
+    _events = null;
+    _link?.close();
+    _link = null;
   }
 
   void _heard(dynamic raw) {
     if (_result.isCompleted) return;
+    _lost?.cancel();
+    _lost = null;
     if (_ending) _arm();
     final Map<dynamic, dynamic> m;
     try {
@@ -141,9 +196,14 @@ class LiveDictation extends ChangeNotifier {
     String word(String key) => m[key] is String ? (m[key] as String).trim() : '';
     if (m['type'] == 'no-fallback') {
       noFallback = true;
+    } else if (m['type'] == 'received') {
+      _confirms = true;
     } else if (m['type'] == 'text') {
-      settled = word('settled');
-      interim = word('interim');
+      final (sure, maybe) = (word('settled'), word('interim'));
+      if (reconnecting && sure.length + maybe.length < settled.length + interim.length) return;
+      reconnecting = false;
+      settled = sure;
+      interim = maybe;
       notifyListeners();
     } else if (m['type'] == 'done') {
       final whole = word('text');
@@ -161,10 +221,9 @@ class LiveDictation extends ChangeNotifier {
     if (_result.isCompleted) return;
     _result.complete(result);
     failed = result == null;
-    _timer?.cancel();
-    _waiting.clear();
-    unawaited(_events?.cancel());
-    _link?.close();
+    reconnecting = false;
+    _drop();
+    _sound.clear();
     notifyListeners();
   }
 }
