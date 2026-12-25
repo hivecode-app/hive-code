@@ -201,15 +201,34 @@ class LeaseRes {
   }
 }
 
+/// A worker the server slows down for memory now (hq's memory-limit.ts).
+class ThrottledRes {
+  const ThrottledRes({required this.name, required this.memMb, required this.sinceMin, this.title, this.limitMb});
+  final String name;
+  final String? title;
+  final double memMb;
+  final double? limitMb;
+  final int sinceMin;
+
+  static ThrottledRes? fromJson(Object? j) {
+    if (j is! Map) return null;
+    final name = _str(j['name']), mem = _num(j['mem_mb']);
+    if (name == null || mem == null) return null;
+    return ThrottledRes(name: name, title: _str(j['title']), memMb: mem.toDouble(), limitMb: _num(j['limit_mb'])?.toDouble(), sinceMin: _num(j['since_min'])?.toInt() ?? 0);
+  }
+}
+
 class ResourcesView {
-  const ResourcesView({required this.machines, required this.waiting, required this.leases});
+  const ResourcesView({required this.machines, required this.waiting, required this.leases, this.throttled = const []});
   final List<MachineRes> machines;
   final List<WaitingRes> waiting;
   final List<LeaseRes> leases;
+  final List<ThrottledRes> throttled;
 
   static ResourcesView fromJson(Map<String, dynamic> j) => ResourcesView(
         machines: [for (final m in (j['machines'] as List?) ?? const []) ?MachineRes.fromJson(m)],
         waiting: [for (final w in (j['waiting'] as List?) ?? const []) ?WaitingRes.fromJson(w)],
         leases: [for (final l in (j['leases'] as List?) ?? const []) ?LeaseRes.fromJson(l)],
+        throttled: [for (final t in (j['throttled'] as List?) ?? const []) ?ThrottledRes.fromJson(t)],
       );
 }

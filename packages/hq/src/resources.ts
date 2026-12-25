@@ -16,6 +16,7 @@ import { q } from './nodes.ts';
 import { parseBytes } from './disk-watch.ts';
 import { BUSY_REASON } from './scheduler.ts';
 import type { LeaseView } from './leases.ts';
+import type { Throttled } from './memory-limit.ts';
 
 export const SAMPLE_EVERY_MS = 30_000;
 export const KEEP_MS = 6 * 3600_000;
@@ -288,7 +289,9 @@ export interface MachineView {
 
 /** A task held back for the machine: for whom it waits (a sentence) and in how many minutes it is expected to start; null = not known. */
 export interface WaitingTask { task: number; ref: string | null; title: string; project: string | null; waiting_min: number; waiting_for: string | null; eta_min: number | null }
-export interface ResourcesView { at: number; machines: MachineView[]; waiting: WaitingTask[]; leases: LeaseView[] }
+export interface ResourcesView { at: number; machines: MachineView[]; waiting: WaitingTask[]; leases: LeaseView[];
+  /** the workers of `local` that the kernel slows down for memory now (memory-limit.ts) */
+  throttled: Throttled[] }
 
 export class Resources {
   private hq: Hq;
@@ -406,7 +409,7 @@ export class Resources {
     const busy = this.busy(machines.find((m) => m.name === 'local'));
     const waiting = scheduler.queue().filter((t) => scheduler.waitReason(t, slots) === BUSY_REASON)
       .map((t): WaitingTask => ({ task: t.id, ref: t.ref ?? null, title: t.title, project: t.project ?? null, waiting_min: Math.max(0, Math.round((now - (t.created_at ?? now)) / 60_000)), waiting_for: busy.waiting_for, eta_min: busy.eta_min }));
-    return { at: now, machines, waiting, leases: this.hq.leases.active() };
+    return { at: now, machines, waiting, leases: this.hq.leases.active(), throttled: this.hq.memoryLimit.throttled() };
   }
 
   /**
@@ -463,6 +466,7 @@ export class Resources {
       for (const u of m.unidentified.slice(0, 4)) lines.push(`  לא מזוהה · ${u.name} · ${gb(u.mem_mb)}GB`);
       if (m.docker_df?.length) lines.push(`  docker בדיסק: ${m.docker_df.map((d) => `${d.type} ${gb(d.size_mb)}GB`).join(', ')}`);
     }
+    if (v.throttled.length) lines.push(`מואטים בגלל זיכרון: ${v.throttled.map((t) => `${t.name} (${gb(t.mem_mb)}GB, ${t.since_min} דקות)`).join(' · ')}`);
     if (v.waiting.length) lines.push(`מחכים למקום: ${v.waiting.map((w) => `${w.ref ?? `#${w.task}`} ${w.title} (${w.waiting_min} דקות)`).join(' · ')}`);
     else lines.push('אף אחד לא מחכה למקום.');
     return lines.join('\n');

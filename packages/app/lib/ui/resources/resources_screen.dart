@@ -101,6 +101,7 @@ class _ResourcesScreenState extends State<ResourcesScreen> {
                             key: ValueKey('machine-${m.name}'),
                             m: m,
                             waiting: m.name == 'local' ? v.waiting : const [],
+                            throttled: m.name == 'local' ? v.throttled : const [],
                             leases: [
                               for (final l in v.leases)
                                 if (l.machine == m.name) l,
@@ -156,8 +157,9 @@ String gb(double mb) => '${(mb / 1024).toStringAsFixed(1)}GB';
 
 /// A machine: its name and whether it is read, three lines of numbers, who holds it, who waits; a tap opens its leases.
 class _MachineCard extends StatefulWidget {
-  const _MachineCard({super.key, required this.m, required this.waiting, required this.leases});
+  const _MachineCard({super.key, required this.m, required this.waiting, required this.throttled, required this.leases});
   final MachineRes m;
+  final List<ThrottledRes> throttled;
   final List<WaitingRes> waiting;
   final List<LeaseRes> leases;
   @override
@@ -237,6 +239,10 @@ class _MachineCardState extends State<_MachineCard> {
               ),
             ],
           ),
+        ],
+        if (widget.throttled.isNotEmpty) ...[
+          Section(UiCopy.copy.slowedMemory, count: '${widget.throttled.length}', top: 12),
+          ListBlock(inset: 16, children: [for (final t in widget.throttled) _ThrottledRow(t: t)]),
         ],
         if (widget.waiting.isNotEmpty || queued > 0) ...[
           Section(UiCopy.copy.waitingCapacity, count: '${widget.waiting.length + queued}', top: 12),
@@ -419,6 +425,18 @@ class _WaitRow extends StatelessWidget {
     final holder = w.waitingFor ?? UiCopy.copy.serverBusy;
     final sentence = w.etaMin != null ? UiCopy.copy.available2(holder, _eta(w.etaMin)) : UiCopy.copy.availabilityUnknown(holder);
     return _Item(icon: 'schedule', title: w.title, meta: UiCopy.copy.waitingMin(w.waitingMin), sentence: sentence, auto: true);
+  }
+}
+
+/// A worker slowed down for memory: who, for how long, what it holds against its limit, and on what it works.
+class _ThrottledRow extends StatelessWidget {
+  const _ThrottledRow({required this.t});
+  final ThrottledRes t;
+  @override
+  Widget build(BuildContext context) {
+    UiCopy.watch(context);
+    final usage = t.limitMb == null ? UiCopy.copy.slowedUsageNoLimit(gb(t.memMb)) : UiCopy.copy.slowedUsage(gb(t.memMb), gb(t.limitMb!));
+    return _Item(icon: 'warning', title: t.name, meta: UiCopy.copy.slowedFor(t.sinceMin), sentence: [usage, ?t.title].join('\n'));
   }
 }
 

@@ -38,6 +38,7 @@ import { Home } from './home.ts';
 import { MemoryFiles, type Run } from './memory-files.ts';
 import { CompanySync, EVERY_MS as COMPANY_SYNC_EVERY_MS, type ContractCheck } from './company-sync.ts';
 import { PressureWatch } from './pressure-watch.ts';
+import { MemoryLimit, SWEEP_MS as MEMORY_LIMIT_EVERY_MS } from './memory-limit.ts';
 import { UnidentifiedWatch } from './unidentified-watch.ts';
 import { CodemagicWatch } from './codemagic-watch.ts';
 import { DiskWatch } from './disk-watch.ts';
@@ -152,6 +153,7 @@ export class Hq {
   readonly stallWatch: StallWatch;
   readonly errorWatch: ErrorWatch;
   readonly pressureWatch: PressureWatch;
+  readonly memoryLimit: MemoryLimit;
   readonly unidentifiedWatch: UnidentifiedWatch;
   readonly codemagicWatch: CodemagicWatch;
   readonly diskWatch: DiskWatch;
@@ -221,6 +223,7 @@ export class Hq {
     this.stallWatch = new StallWatch(this, deps.openFiles);
     this.errorWatch = new ErrorWatch(this);
     this.pressureWatch = new PressureWatch(this);
+    this.memoryLimit = new MemoryLimit(this);
     this.unidentifiedWatch = new UnidentifiedWatch(this);
     this.codemagicWatch = new CodemagicWatch(this);
     this.diskWatch = new DiskWatch(this);
@@ -502,6 +505,8 @@ export class Hq {
       this.every(30_000, 'error-catcher', () => this.errorWatch.sweep());
       // task-297: a p0 task held back for memory or load for 10 minutes → one incident for him, with the top processes.
       this.every(30_000, 'pressure-watch', () => this.pressureWatch.sweep());
+      // #59: a worker's memory limit follows the room on this machine; one that is throttled anyway hears it.
+      this.every(MEMORY_LIMIT_EVERY_MS, 'memory-limit', () => this.memoryLimit.sweep());
       // resources stage 3: a consumer no project owns holding a lot of memory for an hour → one item for him.
       this.every(60_000, 'unidentified-watch', () => this.unidentifiedWatch.sweep());
       // task-1192: Codemagic's macOS minutes this month, once a day; past 400, 800 and 1,500 → one message to him.
