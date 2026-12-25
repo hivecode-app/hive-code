@@ -381,6 +381,9 @@ test('a `for` variable in `cd` is read from its list', () => {
   for (const c of ['for d in packages/a/src packages/b/src; do cd $d; npm test; cd ../../..; done; git commit -m x', 'for d in packages/*/src; do cd "${d}"; npm test; cd ../../..; done; git commit -m x']) assert.equal(bash(c, WT), null, c);
   assert.equal(bash('for d in /tmp/a /tmp/b; do cd $d; git pull; done', ROOT), null);
   assert.ok(bash(`for d in /tmp/a ${ROOT}; do cd $d; git pull; done`));
+  for (const c of ['for d in /tmp/a /tmp/b; do ls $d; done; ls packages | while read d; do cd $d; git pull; done', 'for d in /tmp/a /tmp/b; do ls $d; done; d=.; cd $d; git pull',
+    'for d in /tmp/a; do ls $d; done; d=packages/hq; cd "$d" && git commit -m x', 'for d in /tmp/a; do d=packages; cd $d; git pull; done', 'for d in /tmp/a; do for d; do cd $d; git pull; done; done',
+    'for d in $(ls ../../../); do cd $d; git pull; done', 'for d in; do ls; done; cd $d; git pull']) assert.ok(bash(c, ROOT), c);
   assert.ok(bash('for d in packages/a/src; do cd $d; cd ../../../../..; git pull; done'), 'climbs out of the worktree');
   for (const c of ['for d in a/b c/d; do cd $d; ls; cd ../..; done; git pull', 'cd .worktrees/$t && npm test; cd ../..; git pull', 'cd ~/projects/$p; cd ../agent-company; git pull']) assert.ok(bash(c, ROOT), c);
 });
@@ -401,4 +404,19 @@ test('the directories of a command count toward the scan limit: the check runs i
   }
   assert.ok(bounded(() => bash(`git ${'-C . '.repeat(1000)}pull`, ROOT)));
   assert.equal(bounded(() => bash(`git ${'-C . '.repeat(1000)}pull`, WT)), null);
+});
+
+test('`continue` and `break` leave the loop body, and the place they leave from counts after it', () => {
+  for (const out of ['continue', 'break', '{ echo skip; continue; }', '{ echo skip; break; }']) {
+    assert.equal(bash(`for d in packages/a packages/b; do [ -d $d ] && cd $d || ${out}; npm test; cd ../..; done; git commit -m x`, WT), null, out);
+  }
+  assert.equal(bash('while [ -d /tmp/x ] && cd /tmp/x; do git pull; done', ROOT), null);
+  for (const c of [`for i in 1 2; do if a; then cd ${ROOT}; continue; fi; git commit -m x; done`, `for i in 1 2; do if a; then cd ${ROOT}; break; fi; done; git commit -m x`,
+    `for i in 1 2; do cd ${ROOT}; a && break; cd ${WT}; done; git commit -m x`, `while cd ${ROOT}; [ -d ${WT} ] && cd ${WT}; do ls; done; git commit -m x`]) assert.ok(bash(c, WT), c);
+  for (const c of ['a && continue; git pull', 'for i in 1 2; do a || continue; git pull; done']) assert.ok(bash(c, ROOT), c);
+});
+
+test('a `popd` that may not run, and a `pushd` in a subshell', () => {
+  for (const c of [`pushd /tmp; cd ${ROOT} || popd; git pull`, `pushd ${ROOT} && git fetch && popd; git pull`, `[ -d ${ROOT} ] && cd ${ROOT} && ([ a ] && cd /tmp) || git pull`]) assert.ok(bash(c, WT), c);
+  for (const c of ['(pushd /tmp; pushd /x); popd; git pull', 'f() { pushd /tmp; pushd /x; }; popd; git pull']) assert.ok(bash(c, ROOT), c);
 });
