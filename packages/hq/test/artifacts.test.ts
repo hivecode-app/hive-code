@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { ARTIFACT_LINK_TTL, ARTIFACT_TTL, csvRows, type ShowResult } from '../src/artifacts.ts';
+import { ARTIFACT_LINK_TTL, ARTIFACT_TTL, artifactOrigin, csvRows, type ShowResult } from '../src/artifacts.ts';
 import sharp from 'sharp';
 import { vendorAssets } from '../src/artifact-vendor.ts';
 import { makeEnv, until } from './helpers.ts';
@@ -139,6 +139,13 @@ test('a slow older version cannot replace the latest card or thumbnail',async()=
   }finally{release?.();server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));await env.cleanup();}
 });
 
+
+test('documents get their own origin: art.<host>, or port 8443 on a ts.net name that has no subdomains',()=>{
+  assert.equal(artifactOrigin('https://app.example.com/'),'https://art.example.com');
+  assert.equal(artifactOrigin('https://hq.example.com'),'https://art.hq.example.com');
+  assert.equal(artifactOrigin('https://box.tail1.ts.net'),'https://box.tail1.ts.net:8443');
+  assert.equal(artifactOrigin(null),'http://art.localhost');
+});
 
 test('CSV preserves quoted commas, newlines, escaped quotes and Hebrew cells',()=>{
   assert.deepEqual(csvRows('name,value\r\n"אחד, שניים","line 1\nline 2"\r\n"a""b",42'),[['name','value'],['אחד, שניים','line 1\nline 2'],['a"b','42']]);

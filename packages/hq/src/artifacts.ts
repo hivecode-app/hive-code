@@ -11,6 +11,7 @@ import { vendorAssets } from './artifact-vendor.ts';
 
 export const ARTIFACT_TTL = 30 * 86_400_000;
 export const ARTIFACT_LINK_TTL = 12 * 3_600_000;
+export const ARTIFACT_FUNNEL_PORT = '8443';
 const MAX_BYTES = 50 * 1024 * 1024, MAX_FILES = 2000;
 interface Artifact { id: string; owner: string; task_id: number | null; title: string; latest: number; expires_at: number; pinned: number; expired: number; message_id: string; thumb: string | null }
 interface Version { artifact: string; version: number; path: string; title: string; note: string; network: number; op_id: string; ready: number; warnings: string }
@@ -43,9 +44,7 @@ export class Artifacts {
     const keyPath = join(stateDir, 'artifact-key');
     if (!existsSync(keyPath)) writeFileSync(keyPath, randomBytes(32), { mode: 0o600 });
     this.key = readFileSync(keyPath);
-    const app = new URL(appOrigin ?? 'http://localhost');
-    app.hostname = app.hostname.startsWith('app.') ? app.hostname.replace(/^app\./, 'art.') : `art.${app.hostname}`;
-    this.origin = app.origin;
+    this.origin = artifactOrigin(appOrigin);
   }
   get(id: string): Artifact | undefined { return this.store.db.prepare('SELECT * FROM artifacts WHERE id = ?').get(id) as Artifact | undefined; }
   version(id: string, n: number): Version | undefined { return this.store.db.prepare('SELECT * FROM artifact_versions WHERE artifact = ? AND version = ?').get(id,n) as Version | undefined; }
@@ -193,6 +192,14 @@ export class Artifacts {
     }
   }
   async drain(): Promise<void> { await Promise.allSettled(this.jobs.values()); }
+}
+/** The documents' own origin, apart from the app's. A ts.net name has no subdomains (MagicDNS, Funnel), so there it is the
+ *  same host on Funnel's port 8443 (scripts/install.sh). */
+export function artifactOrigin(appOrigin: string | null): string {
+  const app = new URL(appOrigin ?? 'http://localhost');
+  if (app.hostname.endsWith('.ts.net')) { app.port = ARTIFACT_FUNNEL_PORT; return app.origin; }
+  app.hostname = app.hostname.startsWith('app.') ? app.hostname.replace(/^app\./, 'art.') : `art.${app.hostname}`;
+  return app.origin;
 }
 export function artifactMime(path: string): string {
   return ({ '.html':'text/html; charset=utf-8', '.css':'text/css', '.js':'text/javascript', '.mjs':'text/javascript', '.json':'application/json', '.svg':'image/svg+xml', '.png':'image/png', '.jpg':'image/jpeg', '.jpeg':'image/jpeg', '.pdf':'application/pdf', '.woff':'font/woff', '.woff2':'font/woff2', '.ttf':'font/ttf' } as Record<string,string>)[extname(path)] ?? 'application/octet-stream';

@@ -16,7 +16,8 @@
 #   4. Claude Code at the version the engine pins (scripts/install-claude.sh), `claude auth login`, canary
 #   5. the company from starter/ in COMPANY_HOME, a local git repo
 #   6. the public address: Caddy (own domain), Cloudflare Tunnel, or Tailscale Funnel; all of them go
-#      through a user Caddy on 127.0.0.1:7480 that serves hq under /hq, /pair and assetlinks.json
+#      through a user Caddy on 127.0.0.1:7480 that serves hq under /hq, /pair and assetlinks.json. With Funnel, the
+#      artifact documents (`show`) get their own origin on Funnel's port 8443 -> 127.0.0.1:7481, signed paths only
 #   7. hq.config.json, linger, the units, hq up; a pairing code and its QR in the terminal
 #   8. scripts/verify-prod.mjs against the public address (it skips what this install does not have)
 #
@@ -45,6 +46,8 @@ BROWSER_MEMORY_SHA='6b95d931096adc8ca3f97a82c8daa725648fd9b8'
 CDP_PORT=9222
 PLAYWRIGHT_MCP_PORT=8931
 WEB_PORT=7480
+ART_PORT=7481
+ART_FUNNEL_PORT=8443
 HQ_LOCAL='http://127.0.0.1:7420'
 
 SHARE="$HOME/.local/share/agent-company"
@@ -469,6 +472,25 @@ fi
 # (a site named 127.0.0.1 would answer every other Host with Caddy's empty 200). A domain gets its own TLS site too.
 domain_site=""
 [ "$address" = domain ] && domain_site="$(printf '\n%s {\n\timport hq\n}' "$domain")"
+# A ts.net name has no subdomains, so the documents' separate origin (packages/hq/src/artifacts.ts) is a second port.
+art_site=""
+[ "$address" = funnel ] && art_site="$(cat <<EOF
+
+# Opaque-origin artifact documents, on Funnel's port $ART_FUNNEL_PORT. Only signed content paths reach hq.
+http://:$ART_PORT {
+	bind 127.0.0.1
+	encode zstd gzip
+	handle /artifacts/* {
+		reverse_proxy 127.0.0.1:7420 {
+			header_up X-Forwarded-For {http.vars.client_ip}
+		}
+	}
+	handle {
+		respond "artifact token required" 403
+	}
+}
+EOF
+)"
 caddyfile="$CONF/Caddyfile"
 caddy_new="$(cat <<EOF
 $MARK
@@ -523,7 +545,7 @@ http://:$WEB_PORT {
 	bind 127.0.0.1
 	import hq
 }
-$domain_site
+$domain_site$art_site
 EOF
 )"
 mkdir -p "$CONF"
@@ -848,21 +870,27 @@ curl -fsS -o /dev/null -X POST "http://127.0.0.1:$PLAYWRIGHT_MCP_PORT/mcp" -H 'c
 done_ "הדפדפן עונה (CDP על $CDP_PORT, Playwright MCP על $PLAYWRIGHT_MCP_PORT)"
 
 if [ "$address" = funnel ]; then
-  # On only when the same site both proxies to our Caddy and is open to Funnel.
+  # On only when the site on that HTTPS port both proxies to our Caddy and is open to Funnel.
   funnel_on() {
     tailscale funnel status --json 2>/dev/null | node -e '
-const s = JSON.parse(require("fs").readFileSync(0, "utf8") || "{}"), want = "127.0.0.1:" + process.argv[1];
-const on = Object.entries(s.Web ?? {}).some(([site, w]) => s.AllowFunnel?.[site] &&
+const s = JSON.parse(require("fs").readFileSync(0, "utf8") || "{}"), [https, port] = process.argv.slice(1), want = "127.0.0.1:" + port;
+const on = Object.entries(s.Web ?? {}).some(([site, w]) => site.endsWith(":" + https) && s.AllowFunnel?.[site] &&
   Object.values(w.Handlers ?? {}).some((h) => String(h.Proxy ?? "").includes(want)));
-process.exit(on ? 0 : 1)' "$WEB_PORT"
+process.exit(on ? 0 : 1)' "$1" "$2"
   }
-  if funnel_on; then done_ "Funnel פעיל: $origin"
+  if funnel_on 443 "$WEB_PORT"; then done_ "Funnel פעיל: $origin"
   else
     say "מפעיל Tailscale Funnel ל-127.0.0.1:$WEB_PORT. אם Funnel עוד לא מאושר ב-tailnet, יופיע קישור לאישור."
     tailscale funnel --bg "http://127.0.0.1:$WEB_PORT" </dev/null 2>&1 | sed 's/^/    /' || true
-    funnel_on \
+    funnel_on 443 "$WEB_PORT" \
       || die "Funnel לא הופעל." "אם כתוב Access denied: sudo tailscale set --operator=$(id -un)" "אם Funnel לא מאושר: מאשרים בקישור שהודפס, ומריצים שוב."
     done_ "Funnel פעיל: $origin"
+  fi
+  if funnel_on "$ART_FUNNEL_PORT" "$ART_PORT"; then done_ "Funnel למסמכים פעיל: $origin:$ART_FUNNEL_PORT"
+  else
+    tailscale funnel --bg --https="$ART_FUNNEL_PORT" "http://127.0.0.1:$ART_PORT" </dev/null 2>&1 | sed 's/^/    /' || true
+    funnel_on "$ART_FUNNEL_PORT" "$ART_PORT" || die "Funnel למסמכים (פורט $ART_FUNNEL_PORT) לא הופעל." "tailscale funnel --bg --https=$ART_FUNNEL_PORT http://127.0.0.1:$ART_PORT"
+    done_ "Funnel למסמכים פעיל: $origin:$ART_FUNNEL_PORT"
   fi
 fi
 
@@ -880,6 +908,11 @@ if [ "$address" = tunnel ] || [ "$address" = domain ]; then
 fi
 if out="$(node "$ENGINE/scripts/verify-prod.mjs" 2>&1)"; then
   printf '%s\n' "$out" | sed 's/^/  /'
+  if [ "$address" = funnel ]; then
+    art_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$origin:$ART_FUNNEL_PORT/" 2>/dev/null || true)"
+    if [ "$art_code" = 403 ]; then done_ "המסמכים עונים ב-$origin:$ART_FUNNEL_PORT"
+    else say "המסמכים לא עונים ב-$origin:$ART_FUNNEL_PORT (קוד ${art_code:-אין}), וקישורי show לא ייפתחו. tailscale funnel status, ומריצים שוב."; fi
+  fi
   printf '\n\033[1mהחברה מותקנת וזמינה ב-%s. סורקים את ה-QR, והמנהל מחכה לך באפליקציה.\033[0m\n' "$origin"
   # From this server the ts.net name may resolve inside the tailnet, so the check above need not cross Funnel.
   [ "$address" = funnel ] && say "ב-Funnel הבדיקה רצה מהשרת עצמו. מהטלפון, עם Wi-Fi כבוי, פותחים $origin/pair?code=TEST כדי לראות שהכתובת נגישה מבחוץ."
