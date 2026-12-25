@@ -960,7 +960,7 @@ export class Scheduler {
   }
 
   /** A shift whose guard did not run, or that had no company tools (adapter codex-process.ts, claude-process.ts), stopped itself. Starting it again would only repeat it, so
-   *  the task leaves the queue and the opener hears why. A shift with no task (codex/lean): the message it was on fails by itself. */
+   *  the task leaves the queue and the opener hears why. For a shift with no open task its project's lead is told, for a lead the manager, and for the manager the owner. */
   private guardMissing(row: ShiftRow, reason: 'guard_missing' | 'company_tools_missing' | 'auto_mode_missing'): void {
     const codex = row.account === 'codex', auto = reason === 'auto_mode_missing', tools = reason === 'company_tools_missing';
     this.store.emit(auto || tools ? `claude.${reason}` : codex ? 'codex.guard_missing' : 'claude.guard_missing', row.identity, { shift: row.id, task: row.task_id });
