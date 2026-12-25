@@ -6,6 +6,8 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 
 export const GUARDED_TOOLS = ['Write', 'Edit', 'NotebookEdit', 'Bash'] as const;
+/** Codex's file edit: the patch is text, in `tool_input.command`. A patch run from the shell reaches the hook under this name too. */
+export const PATCH_TOOL = 'apply_patch';
 /** PreToolUse matcher for the generated settings (adapter buildSettings). */
 export const GUARD_MATCHER = GUARDED_TOOLS.join('|');
 
@@ -114,6 +116,10 @@ function checkRoot(input: GuardInput, env: GuardEnv, root: string, reason: (what
     const target = abs(p);
     return inMainCheckout(target, root) ? reason(`\`${tool}\` on \`${target}\``, root) : null;
   }
+  if (tool === PATCH_TOOL && typeof ti.command === 'string') {
+    const target = patchTargets(ti.command).map(abs).find((p) => inMainCheckout(p, root));
+    return target ? reason(`\`${tool}\` on \`${target}\``, root) : null;
+  }
   if (tool === 'Bash' && typeof ti.command === 'string') {
     const hit = bashWrite(ti.command, cwd, root, home, deployer);
     if (!hit) return null;
@@ -121,6 +127,11 @@ function checkRoot(input: GuardInput, env: GuardEnv, root: string, reason: (what
     return move && GIT_HEAD_MOVES.has(move[1]!) ? GIT_MOVE_REASON(hit, root, reason === COMPANY_GUARD_REASON) : reason(`\`Bash\` (${hit})`, root);
   }
   return null;
+}
+
+/** The files a Codex patch adds, updates, deletes or moves to, as written. */
+export function patchTargets(patch: string): string[] {
+  return [...patch.matchAll(/^[ \t]*\*\*\* (?:Add File|Update File|Delete File|Move to):[ \t]*(.+?)[ \t\r]*$/gm)].map((m) => m[1]!);
 }
 
 /**
@@ -219,7 +230,7 @@ function groupEnd(s: string, i: number, open: string, close: string): number {
 
 /**
  * Words (quotes removed) and operators. A digit fd prefix (`2>`) folds into its operator; heredoc bodies are skipped;
- * `$(…)`, backticks, `((…))` and `[[…]]` stay inside one opaque word.
+ * `$(…)`, backticks, `((…))` and `[[…]]` stay inside one opaque word; what runs inside them is in its `subs`.
  */
 export function lex(s: string): Tok[] {
   const out: Tok[] = [];
@@ -252,7 +263,9 @@ export function lex(s: string): Tok[] {
     if (c === '$' && s[i + 1] === '(') { const e = dollar(i); cur += s.slice(i, e); inWord = true; i = e; continue; }
     if (c === '`') { const e = tick(i); cur += s.slice(i, e); inWord = true; i = e; continue; }
     if (!inWord && (s.startsWith('((', i) || s.startsWith('[[', i))) {
-      const e = groupEnd(s, i, s.slice(i, i + 2), s[i] === '(' ? '))' : ']]'); out.push({ w: s.slice(i, e) }); i = e; continue;
+      const e = groupEnd(s, i, s.slice(i, i + 2), s[i] === '(' ? '))' : ']]');
+      const inner = lex(s.slice(i + 2, e)).flatMap((t) => t.subs ?? []);
+      out.push(inner.length ? { w: s.slice(i, e), subs: inner } : { w: s.slice(i, e) }); i = e; continue;
     }
     if (c === '"') {
       let j = i + 1;

@@ -1,7 +1,8 @@
 // `pr.merged` (the company map's merges): a PR a worker merged, as hq's own event, so the day's merges come from
 // hq.db and not from GitHub. A merge is read off the worker's hook spool: a PostToolUse `gh pr merge` (or the
-// `gh api …/pulls/<n>/merge` form) whose output says it merged. Only a merge that happened is recorded:
-// `--auto` and a refused merge print something else. One event per PR, whoever reports it first.
+// `gh api …/pulls/<n>/merge` form) whose output says it merged. Without a terminal `gh pr merge` prints nothing when it
+// merged, so the `gh pr view <n> --json state` that workers run right after it counts too. Only a merge that happened is
+// recorded: `--auto` and a refused merge print something else. One event per PR, whoever reports it first.
 import type { Store } from './store.ts';
 
 export interface PrMerged { repo: string | null; number: number; title: string | null; project: string | null; by: string | null }
@@ -28,6 +29,12 @@ function target(command: string): { repo: string | null; ref: string | null } | 
   return { repo, ref };
 }
 
+/** The PR number whose state the same command read after the merge (`gh pr view <n> --json state…`), or null. */
+function viewed(command: string): string | null {
+  const after = command.slice(command.search(/\bgh\s+pr\s+merge\b/));
+  return /\bgh\s+pr\s+view\s+(\d+)\b[^\n;&|]*--json[ =]\S*\bstate\b/.exec(after)?.[1] ?? null;
+}
+
 /** The text of a tool's answer, whichever shape the hook payload carries it in. */
 export function outputOf(resp: unknown): string {
   if (typeof resp === 'string') return resp;
@@ -47,8 +54,10 @@ export function prMergedFrom(payload: unknown): Omit<PrMerged, 'project' | 'by'>
   // gh: "✓ Squashed and merged pull request #226 (title)" · the API: {"merged":true,…}
   const said = /\bmerged pull request (?:([^\s#]+\/[^\s#]+))?#(\d+)(?:\s+\((.*)\))?/i.exec(out);
   const api = /"merged"\s*:\s*true/.test(out);
-  if (!said && !api) return null;
-  const number = said ? Number(said[2]) : /^\d+$/.test(t.ref ?? '') ? Number(t.ref) : NaN;
+  const ref = /^\d+$/.test(t.ref ?? '') ? t.ref : null;
+  const seen = !said && !api && /^MERGED\b|"state"\s*:\s*"MERGED"/m.test(out) ? viewed(command) : null;
+  if (!said && !api && (!seen || (ref && ref !== seen))) return null;
+  const number = said ? Number(said[2]) : Number(ref ?? seen ?? NaN);
   if (!Number.isInteger(number) || number <= 0) return null;
   // Without --repo, the repo is the checkout's: a task worktree is <repo>/.worktrees/<task>.
   const cwd = typeof p.cwd === 'string' ? /([^/]+)\/\.worktrees\//.exec(p.cwd)?.[1] : undefined;

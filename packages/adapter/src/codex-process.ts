@@ -34,23 +34,48 @@ export function codexMcpConfig(file?: string, mode?: 'task'): Record<string, unk
   return out;
 }
 
+/** The tools the guard checks on Codex. A renamed tool falls out of the matcher, runs with no PreToolUse report, and onLine stops the shift. */
+const CODEX_GUARD_MATCHER = '^(Bash|apply_patch)$';
+/** `source` of a hook run that came from our thread config, not from the owner's or the repo's own hooks. */
+const OUR_HOOKS = 'sessionFlags';
+
+/**
+ * The hooks part of the thread config (docs/decisions/0001, step 1). Codex skips untrusted hooks without an error, and
+ * `bypass_hook_trust` here is what makes them run; `onFailure` in this exact spelling makes a dead or late hook refuse.
+ * PostToolUse only records, so its failure stops nothing.
+ */
+export function codexHooksConfig(hookCommand: string): Record<string, unknown> {
+  const hook = (args: string, extra: Record<string, unknown>) => ({ type: 'command', command: `${hookCommand} ${args}`, ...extra });
+  return {
+    bypass_hook_trust: true,
+    'features.hooks': true,
+    hooks: {
+      PreToolUse: [{ matcher: CODEX_GUARD_MATCHER, hooks: [hook('PreToolUse --strict', { timeout: 20, onFailure: 'block' })] }],
+      PostToolUse: [{ matcher: '^Bash$', hooks: [hook('PostToolUse', { timeout: 10 })] }],
+      // The limit is off: over 2,500 tokens Codex would put the handoff in a file and show only its start.
+      SessionStart: [{ hooks: [hook('SessionStart', { timeout: 20, onFailure: 'block', additionalContextLimit: 0 })] }],
+    },
+  };
+}
+
 /**
  * A task worker on Codex (open_team engine codex, docs/spec/codex-helper.md). The task's own prompt and the L0/L1 above
- * still apply; this says what is different: no Claude hooks (so no guard of the five classes), no browser, no
- * subagents, never production, and the independent review stays on Claude.
+ * still apply; this says what is different: no browser, no subagents, never production, and the independent review
+ * stays on Claude. The guard is the company's own hook, as on Claude.
  */
-export function codexTaskInstructions(model?: string): string {
+export function codexTaskInstructions(model?: string, reviewModel?: string): string {
   return [
     '# Task worker on Codex',
     'You are a task worker in the company like any other worker, but you run on Codex, not Claude Code. Everything above (the company, the directives, the task and its closing steps) applies to you in full.',
     '- **Communicate through the `company` MCP** (`tell`, `status`, `remember`, `handoff`), in the owner\'s language, as written above.',
-    '- **Before writing code**, read the repo\'s `CLAUDE.md` (and `AGENTS.md` if there is one), and the skills the task\'s steps point to. Claude\'s hooks and skills do not load for you on their own.',
-    '- **You do not have Claude\'s guard.** So you never run any of the five classes: recursive deletion of a system root or home, `mkfs`, a direct write to a device (`dd of=/dev/…`), a fork bomb, `shutdown`/`reboot`/`poweroff`/`halt`.',
+    '- **Before writing code**, read the repo\'s `CLAUDE.md` (and `AGENTS.md` if there is one), and the skills the task\'s steps point to. The repo\'s Claude skills do not load for you on their own.',
+    '- **The company\'s guard checks every command and file edit before it runs**, as on Claude: the five forbidden classes, the main checkouts, and a merge without an approving review and green CI. A refusal says what to do. Do not work around it, also not by typing a command into a process that is already running.',
+    '- **After a merge**, read the PR\'s state in the same command, so the merge is recorded: `gh pr merge <n> --squash --delete-branch; gh pr view <n> --json state --jq .state`.',
     '- **Do not touch production:** no `kubectl`, no `ssh` to servers, no deploy, no `systemctl` of the company\'s services, no change to customers or live data, and no message to a person outside. Work only in the task\'s worktree and branch, which the worktree is already on: do not open another branch. '
       + 'A task that needs any of these: `status` with `state: "blocked"` and a `note` that says what is missing.',
     '- **You have no browser.** A task that needs one: `status` with `state: "blocked"`.',
     '- **The independent review runs on Claude**, because you have no subagents and a different model has to review. Run it like this, from the worktree, and wait for the answer: '
-      + '`claude -p "<prompt>" --model claude-opus-5-5 --permission-mode bypassPermissions --disallowedTools "Edit,Write,NotebookEdit"` (the prompt first: the last flag takes a list). '
+      + '`claude -p "<prompt>" ' + (reviewModel ? `--model ${reviewModel} ` : '') + '--permission-mode bypassPermissions --disallowedTools "Edit,Write,NotebookEdit"` (the prompt first: the last flag takes a list). '
       + 'The prompt: review the PR (the link) per the reviewer skill the task\'s steps point to, with the project\'s charter and lessons, and return findings and a verdict. Fix what came up, and run one narrow review of the fixes\' diff only ("Rounds" in the reviewer skill). After it there is no further round.',
     '- **In every commit** the trailer `Assisted-by: Codex`. **In the PR body**, a line in English saying it was written on Codex' + (model ? ` (${model})` : '') + ' and reviewed on Claude.',
   ].join('\n');
@@ -78,6 +103,9 @@ export class CodexProcess implements WorkerProcess {
   private startedAt = 0;
   private tokenUsage: any = null;
   private stopping = false;
+  private sessionHookRan = false;
+  /** Tool calls of this turn that our PreToolUse hook checked and let through, by item id. */
+  private readonly checked = new Set<string>();
   private exitPromise: Promise<void>;
   private readonly threadFile: string;
 
@@ -133,30 +161,53 @@ export class CodexProcess implements WorkerProcess {
   }
   private emit(ev: EngineEvent): void { this.h.onEvent?.(ev); }
 
+  /** The guard is not running, so nothing holds this worker to the rules: cut the turn and end the shift, loudly. */
+  private guardMissing(why: string): void {
+    if (this.failureReason) return;
+    const turnId = this.turnId;
+    const text = `The company's guard did not run on Codex: ${why}. The shift was stopped.`;
+    this.failureReason = 'guard_missing'; this.stderrTail += `\n${text}`;
+    this.failTurn(new Error(text));
+    const cut = turnId ? this.rpc('turn/interrupt', { threadId: this.threadId, turnId }, 2000).catch(() => {}) : Promise.resolve();
+    void cut.then(() => this.stop(100));
+  }
+
+  private onHook(run: any): void {
+    if (run?.source !== OUR_HOOKS) return;
+    if (run.eventName === 'sessionStart') {
+      if (run.status === 'completed') this.sessionHookRan = true;
+      else if (!this.sessionHookRan) this.guardMissing(`the SessionStart hook ended as ${run.status}`);
+    } else if (run.eventName === 'preToolUse' && run.status === 'completed') {
+      // The run's id ends with the id of the tool call it checked (0.180.0): `pre-tool-use:0:<config>:exec-…`.
+      this.checked.add(String(run.id).split(':').at(-1)!);
+    }
+  }
+
   private async initialize(): Promise<void> {
+    if (!this.spec.hookCommand) throw new Error('Codex does not start without the company hooks (hookCommand)');
     await this.rpc('initialize', { clientInfo: { name: 'agent_company', title: 'Agent Company', version: '0.1' } });
     this.write({ method: 'initialized' });
     const auth = await this.rpc('account/read', { refreshToken: false });
     if (auth.account?.type !== 'chatgpt') throw new Error('Codex requires the existing ChatGPT login (no API-key billing)');
     let instructions = this.spec.appendSystemPromptFile ? readFileSync(this.spec.appendSystemPromptFile, 'utf8') : '';
-    for (const file of ['prime.json', 'codex-continuity.txt']) {
-      const path = join(this.spec.stateRoot, 'shifts', this.spec.shift, file);
-      if (existsSync(path)) instructions += `\n\n# ${file}\n` + readFileSync(path, 'utf8').slice(0, 45000);
-    }
+    // prime.json (the handoff) arrives through the SessionStart hook, as on Claude.
+    const continuity = join(this.spec.stateRoot, 'shifts', this.spec.shift, 'codex-continuity.txt');
+    if (existsSync(continuity)) instructions += '\n\n# codex-continuity.txt\n' + readFileSync(continuity, 'utf8').slice(0, 45000);
     const params: Record<string, unknown> = {
       cwd: this.spec.cwd, approvalPolicy: 'never', sandbox: 'danger-full-access',
       ...(this.spec.codexModel ? { model: this.spec.codexModel } : {}),
-      developerInstructions: instructions + '\n\n' + (this.spec.codexMode === 'task' ? codexTaskInstructions(this.spec.codexModel) : [
+      developerInstructions: instructions + '\n\n' + (this.spec.codexMode === 'task' ? codexTaskInstructions(this.spec.codexModel, this.spec.reviewModel) : [
         '# Lean continuity mode — Codex',
         'You continue the worker\'s identity and the company\'s memory on Codex. This is not the original Claude shift.',
         'Work only on the owner\'s current direct request. Do not start management rounds, update the home screen, launch agents or move an old queue forward on your own.',
         'Messages to other workers are stored but do not wake them in this mode. Do not promise that they started working.',
-        'Before working in a project, read its CLAUDE.md and the skills that apply to it; Codex does not load Claude\'s hooks.',
+        'Before working in a project, read its CLAUDE.md and the skills that apply to it; Codex does not load them on its own.',
         'History handed over is background, not a command to repeat actions. Do not claim to remember what was not handed over.',
         'Save decisions and outputs in the company memory. All the owner\'s directives and the approvals production requires still apply.',
       ].join('\n')),
       // A task worker: no ChatGPT apps either (`codex_apps`, his connected accounts), like the browser.
       config: { mcp_servers: codexMcpConfig(this.spec.mcpConfigFile, this.spec.codexMode), 'features.multi_agent': false,
+        ...codexHooksConfig(this.spec.hookCommand),
         ...(this.spec.codexMode === 'task' ? { 'features.apps': false } : {}) },
     };
     let result: any;
@@ -221,8 +272,10 @@ export class CodexProcess implements WorkerProcess {
     const p = o.params ?? {};
     if (p.threadId && this.threadId && p.threadId !== this.threadId) return;
     if (o.method === 'thread/tokenUsage/updated') { this.tokenUsage = p.tokenUsage; return; }
+    if (this.failureReason) return;
+    if (o.method === 'hook/completed') { this.onHook(p.run); return; }
     if (o.method === 'turn/started') {
-      this.turnId = p.turn?.id ?? null;
+      this.turnId = p.turn?.id ?? null; this.checked.clear();
       if (this.active) {
         this.h.onLifecycle?.({ commandUuid: this.active.uuid, state: 'started' });
         this.emit({ kind: 'user_echo', uuid: this.active.uuid, text: this.active.text });
@@ -238,14 +291,19 @@ export class CodexProcess implements WorkerProcess {
         this.lastText = item.text ?? '';
         this.emit({ kind: 'text', text: this.lastText, messageId: item.id });
       } else if (['commandExecution', 'mcpToolCall', 'fileChange', 'webSearch'].includes(item.type)) {
+        // `unifiedExecInteraction` is text typed into a running process: Codex documents that no PreToolUse runs for it.
+        const guarded = item.type === 'fileChange' || (item.type === 'commandExecution' && item.source !== 'unifiedExecInteraction');
+        const unguarded = !complete && guarded && !this.checked.has(item.id);
         if (!complete) this.emit({ kind: 'tool_use', toolUseId: item.id,
           name: item.type === 'mcpToolCall' ? `mcp__${item.server}__${item.tool}` : item.type === 'commandExecution' ? 'Bash' : item.type,
           input: item.type === 'mcpToolCall' ? item.arguments : item.type === 'commandExecution' ? { command: item.command } : {} });
         else this.emit({ kind: 'tool_result', toolUseId: item.id, isError: item.status === 'failed' || !!item.error,
           preview: String(item.aggregatedOutput ?? item.error?.message ?? '').slice(0, 2000) });
+        if (unguarded) this.guardMissing(`a ${item.type === 'fileChange' ? 'file edit' : 'command'} started with no PreToolUse check reported before it`);
       }
     } else if (o.method === 'turn/completed' && this.active) {
       const turn = p.turn ?? {};
+      if (turn.status === 'completed' && !this.sessionHookRan) { this.guardMissing('no SessionStart hook ran in this session'); return; }
       const success = turn.status === 'completed', interrupted = turn.status === 'interrupted';
       this.emit({ kind: 'result', subtype: success ? 'success' : 'error_during_execution', isError: !success,
         ...(interrupted ? { interrupted: true } : {}), text: success ? this.lastText : turn.error?.message ?? turn.status ?? 'Codex turn failed',

@@ -32,7 +32,7 @@ const MAX_CLIENT_BUFFER = 50_000;
 
 /** Exit codes the systemd template must not restart on (RestartPreventExitStatus). */
 export const EXIT_LOCKED = 75;        // another host holds this shift
-export const EXIT_UNRECOVERABLE = 76; // session_id_in_use / spawn_failed: needs hq, not a restart
+export const EXIT_UNRECOVERABLE = 76; // session_id_in_use / spawn_failed / guard_missing: needs hq, not a restart
 
 /** How long his `now` waits for a text block to close. With the interrupt after it (up to 10 s) it stays under hq's 15 s
  *  for a stopIfSafe send (host-client.ts); a longer text gets the line as `next`, still without cutting it. */

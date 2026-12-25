@@ -32,6 +32,10 @@ export interface ShiftSpec {
   codexModel?: string;
   /** `task`: a Codex task worker (open_team engine codex): task instructions, no browser. Absent = codex/lean continuity. */
   codexMode?: 'task';
+  /** Codex: command prefix of the hooks CLI (SettingsInput.hookCommand). Codex does not start without it. */
+  hookCommand?: string;
+  /** Codex task: the Claude model of the independent review (hq config `engine.model`). Absent = the CLI's default. */
+  reviewModel?: string;
   extraArgs?: string[];
 }
 

@@ -50,6 +50,8 @@ export interface LaunchSpec {
   codexModel?: string;
   /** `task`: a Codex task worker (task 836); absent = the codex/lean continuity. */
   codexMode?: 'task';
+  /** The Claude model that reviews a Codex task's PR: the workers' own (config `engine.model`). */
+  reviewModel?: string;
   /** --model / --effort of a Claude shift (config `engine`). */
   model?: string | null;
   effort?: string | null;
@@ -128,6 +130,7 @@ export function hostArgs(spec: LaunchSpec, stateDir: string): Record<string, str
     ...(spec.provider ? { provider: spec.provider } : {}),
     ...(spec.codexModel ? { 'codex-model': spec.codexModel } : {}),
     ...(spec.codexMode ? { 'codex-mode': spec.codexMode } : {}),
+    ...(spec.reviewModel ? { 'review-model': spec.reviewModel } : {}),
     ...(spec.model && spec.provider !== 'codex' ? { model: spec.model } : {}),
     ...(spec.effort && spec.provider !== 'codex' ? { effort: spec.effort } : {}),
     ...(spec.systemPromptFile ? { 'append-system-prompt-file': spec.systemPromptFile } : {}),
@@ -364,7 +367,8 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
         shiftId, identity, shiftNo, sessionId, resume, kind, socketPath, taskId, unit,
         cwd, systemPromptFile, account: acct?.name ?? null, configDir: acct?.configDir ?? null, machine,
         ...(this.cfg.codexLean ? { provider: 'codex' as const, codexModel: this.cfg.codexModel }
-          : codexTask ? { provider: 'codex' as const, codexMode: 'task' as const, codexModel: codexTask.model ?? this.cfg.codexModel }
+          : codexTask ? { provider: 'codex' as const, codexMode: 'task' as const, codexModel: codexTask.model ?? this.cfg.codexModel,
+            ...(this.cfg.engine.model ? { reviewModel: this.cfg.engine.model } : {}) }
           : this.engineFor(identity)),
       });
     } catch (e) {
