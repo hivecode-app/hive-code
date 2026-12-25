@@ -169,7 +169,7 @@ export class Rotator {
 
   private async onTurnEnd(id: string): Promise<void> {
     const s = this.shifts.get(id);
-    if (!s || s.state !== 'live' || !rotatable(s)) return;
+    if (!s || s.state !== 'live' || this.shifts.stopDone(id) || !rotatable(s)) return;
     const p = this.pending.get(id);
     if (p && p.startedAt !== s.started_at) this.pending.delete(id);
     else if (p) return this.finish(s, p);

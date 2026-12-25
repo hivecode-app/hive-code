@@ -42,6 +42,8 @@ export class FakeHost {
   sent: { msgId: string; text: string; priority: string; retry: boolean; stopIfSafe: boolean }[] = [];
   /** What a real host would say the next `stopIfSafe` send waits for (an unsafe tool running). */
   waitingOn: Record<string, unknown> | null = null;
+  /** Accepted by claude and never read: a stop fails them with `resend` before the `exited` frame, as the real host does. */
+  unread: string[] = [];
   received: HqToHost[] = [];
   clients = new Set<Socket>();
   sockets = new Set<Socket>();
@@ -151,6 +153,7 @@ export class FakeHost {
           setTimeout(() => {
             // Already killed (systemd stop waits until the process is gone): a dead host writes nothing more.
             if (this.closed) return;
+            this.failUnread();
             this.push({ t: 'lifecycle', ts: this.iso(), state: 'exited', exitCode: 0, note: f.reason } as Omit<LoggedFrame, 'seq'>);
             void this.close();
           }, 20);
@@ -160,6 +163,14 @@ export class FakeHost {
     s.on('data', (d) => split.push(d));
     s.on('close', () => this.clients.delete(s));
     s.on('error', () => {});
+  }
+
+  failUnread() {
+    for (const msgId of this.unread.splice(0)) {
+      const d = this.disk.delivered.get(msgId)!;
+      d.state = 'failed';
+      this.push({ t: 'delivery', ts: this.iso(), msgId, uuid: d.uuid, state: 'failed', error: 'claude exited while queued', resend: true } as Omit<LoggedFrame, 'seq'>);
+    }
   }
 
   closed = false;

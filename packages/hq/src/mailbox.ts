@@ -158,6 +158,11 @@ export class Mailbox {
       }
       this.raiseHeld(row.id); this.requeueUndelivered(row);
     });
+    shifts.on('unread', (row) => {
+      const rows = this.store.db.prepare(`SELECT id FROM messages WHERE shift_id = ? AND state = 'delivered' ORDER BY created_at, rowid`).all(row.id) as { id: string }[];
+      for (const r of rows) this.onDelivery(row, r.id, 'failed', 'the shift ended before it was read', true);
+      this.dropOwnAsks(row);
+    });
   }
 
   /** A new turn began: the held error was the CLI's own retry, nothing to raise. */
@@ -361,8 +366,16 @@ export class Mailbox {
   }
 
   private async deliverOne(id: string, retry = false, force = false): Promise<void> {
-    const m = this.get(id);
+    let m = this.get(id);
     if (!m || m.state !== 'queued') return;
+    // Its shift is being stopped: what goes in now is not read. Decided after the stop, as for a shift that is gone.
+    const cur = this.shifts.current(m.to_identity);
+    const stop = cur && this.shifts.stopDone(cur.id);
+    if (stop) {
+      await stop;
+      m = this.get(id);
+      if (!m || m.state !== 'queued') return;
+    }
     // For the record only (27/10, quota): it waits for the recipient's next turn or shift, and never starts one.
     if (!force && this.heldFyi(m)) return;
     // Gathered (24/10, quota): a worker's message that can wait waits for the batch, and wakes the worker once for all of it.
@@ -687,6 +700,15 @@ export class Mailbox {
   /** A shift ended before echoing: its messages go back to waiting for the next shift. */
   private requeueUndelivered(row: ShiftRow): void {
     this.store.db.prepare(`UPDATE messages SET shift_id = NULL WHERE shift_id = ? AND state = 'queued'`).run(row.id);
+    this.dropOwnAsks(row);
+  }
+
+  /** hq's own words to one shift (the watchdog's nudge, a handoff before its rotation) mean nothing to the next one. */
+  private dropOwnAsks(row: ShiftRow): void {
+    const rows = this.store.db.prepare(`SELECT id FROM messages WHERE to_identity = ? AND from_identity = 'hq' AND state = 'queued'`).all(row.identity) as { id: string }[];
+    for (const r of rows) {
+      if (r.id.startsWith(`nudge-${row.id}-`) || r.id.startsWith(`rotate-${row.id}-`)) this.setState(r.id, 'failed', { error: 'the shift ended before it was read' });
+    }
   }
 
   /** B.4 visible failures: 60s → retry with resurrection; another 60s → failed, in both inboxes. */

@@ -15,6 +15,9 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - Documents that workers show (`show`) open on every kind of address. With a Cloudflare Tunnel or your own domain, run `install.sh` again and add the public hostname or DNS record it names ([install](docs/install.md)).
 - On servers set up with `install.sh`, `disk-watch` cleans only the company's own files (`diskClean`).
 
+### Fixed
+- A message a worker had not read yet when its shift was stopped or died is sent again to its next shift, once, and the app shows it as queued until then.
+
 ### Security
 - Only a paired device can answer or write as the owner. The server's `api-token` cannot.
 - `ws` and `semver` updated to versions without known vulnerabilities.

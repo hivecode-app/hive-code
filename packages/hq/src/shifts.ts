@@ -3,10 +3,11 @@ import { setupMayRun } from './onboarding.ts';
 // fold its logged frames into facts on the shift row, reconnect after hq restarts.
 import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
-import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve as resolvePath } from 'node:path';
-import { statePaths, shiftSocketPath, shiftDir, PRIME_BUDGETS, type EngineDelta, type LoggedFrame, type HostInfo, type PrimeFile } from '@company/shared';
+import { createInterface } from 'node:readline';
+import { statePaths, shiftLogPath, shiftSocketPath, shiftDir, PRIME_BUDGETS, type EngineDelta, type LoggedFrame, type HostInfo, type PrimeFile } from '@company/shared';
 import { HostClient, type HostConnection } from './host-client.ts';
 import { procStart, sessionIdFor } from './proc.ts';
 import type { Store } from './store.ts';
@@ -25,6 +26,9 @@ export type ShiftKind = 'work' | 'resident' | 'foreign';
 
 /** shifts.machine of this machine (nodes.ts LOCAL; not imported, nodes.ts imports this file). */
 const LOCAL = 'local';
+
+/** How long a stop waits for the host's `exited` frame. The adapter gives claude up to 10 s (stdin, SIGTERM, SIGKILL). */
+const STOP_WAIT_MS = 15_000;
 
 /** The account a node's shift is recorded on: its own login there, none of the accounts here. */
 export const nodeAccount = (machine: string) => `node:${machine}`;
@@ -191,6 +195,7 @@ export interface ShiftEvents {
   delta: [ShiftRow, EngineDelta];
   frame: [ShiftRow, LoggedFrame, boolean]; // live=false: replayed after a reconnect
   ended: [ShiftRow, string];
+  unread: [ShiftRow]; // its process is gone and nothing more comes from it: what is still `delivered` there was never read
   launchFailed: [string, string, Error]; // identity, shiftId, error
   codexLimit: [ShiftRow, string]; // a Codex task worker's turn hit the usage limit: the error text
 }
@@ -347,6 +352,8 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       // before it is gone). Stop it and wait, so two hosts never serve one shift.
       if (last?.unit) await this.launcher.kill(last.id, last.unit, last.machine);
       stage = 'launch_failed';
+      // Found dead, so its exit was never folded: a resume replays its log, and a new shift never reads it (#32).
+      if (last?.state === 'dead' && !resume) await this.settleUnread(last);
       // What an older host left in the dead CLI's queue: no start brings it back, a resume included (#26).
       this.store.db.prepare(`UPDATE messages SET state = 'queued', held_by_cli = 0, shift_id = NULL, resurrected = 0
         WHERE to_identity = ? AND state = 'delivered' AND held_by_cli = 1`).run(identity);
@@ -545,7 +552,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       this.heldExits.delete(id);
       for (const f of held) {
         const r = this.get(id);
-        if (r && (r.run_start_seq == null || f.seq > r.run_start_seq)) this.markEnded(id, 'ended', this.stopping.get(id) ?? exitReason(f), r.started_at);
+        if (r && (r.run_start_seq == null || f.seq > r.run_start_seq)) this.markEnded(id, 'ended', this.stopping.get(id)?.reason ?? exitReason(f), r.started_at);
       }
       const row = this.get(id);
       if (!row || (row.state !== 'starting' && row.state !== 'live')) return;
@@ -663,7 +670,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
         for (const m of f.heldByCli) mark.run(m);
       }
       if (f.state === 'exited' && ours) {
-        if (live) this.markEnded(id, 'ended', this.stopping.get(id) ?? exitReason(f), row.started_at);
+        if (live) this.markEnded(id, 'ended', this.stopping.get(id)?.reason ?? exitReason(f), row.started_at);
         else this.heldExits.set(id, [...(this.heldExits.get(id) ?? []), f]); // decided at `live`
       }
       this.emit('frame', this.get(id)!, f, live);
@@ -734,21 +741,79 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     const row = this.get(id);
     if (!row || (row.state !== 'starting' && row.state !== 'live')) return;
     if (startedAt != null && row.started_at !== startedAt) return; // a newer run; not ours to stop
-    const c = this.connection(id);
-    let stopped = false;
-    if (c) {
-      // The host's `exited` frame can land before c.stop resolves: it ends the shift with the reason we are stopping for.
-      this.stopping.set(id, reason);
-      try { await c.stop(reason); stopped = true; } catch { /* host may already be gone */ }
-      finally { this.stopping.delete(id); }
+    let release = (): void => {};
+    this.stopping.set(id, { reason, done: new Promise<void>((r) => { release = r; }) });
+    try {
+      const c = this.connection(id);
+      // The host answers `stop` first and only then ends claude and logs what it never read (`resend`): the connection
+      // stays open until its `exited` frame, which ends the shift with the reason we are stopping for (#32).
+      if (c) {
+        const exited = this.waitExited(id, c);
+        try {
+          await c.stop(reason);
+          // Lean Codex has no resend: a message its host fails is a failure he sees, and a stop is not one.
+          if (this.cfg.codexLean) this.markEnded(id, 'ended', reason, row.started_at);
+          else await exited.done;
+        } catch { /* host may already be gone */ }
+        finally { exited.cancel(); }
+      }
+      const now = this.get(id);
+      if (!now || (now.state !== 'starting' && now.state !== 'live')) return;
+      // Not reachable over the socket (still booting, wedged) or never exited: stop the unit so no orphan keeps running.
+      if (row.kind !== 'foreign' && await this.launcher.kill(id, row.unit, row.machine).then(() => true, () => false)) await this.settleUnread(row);
+      this.markEnded(id, 'ended', reason, row.started_at);
+    } finally {
+      this.stopping.delete(id);
+      release();
     }
-    // Not reachable over the socket (still booting, wedged): stop the unit so no orphan keeps running.
-    if (!stopped && row.kind !== 'foreign') await this.launcher.kill(id, row.unit, row.machine).catch(() => {});
-    this.markEnded(id, 'ended', reason, row.started_at);
   }
 
-  /** Shifts being stopped on purpose (id → reason), so an exit frame racing the stop keeps the stop's reason. */
-  private stopping = new Map<string, string>();
+  /** `done` once the shift ended or its connection closed, or after STOP_WAIT_MS. */
+  private waitExited(id: string, c: HostConnection): { done: Promise<void>; cancel: () => void } {
+    let cancel = (): void => {};
+    const done = new Promise<void>((resolve) => {
+      const onEnded = (r: ShiftRow) => { if (r.id === id) cancel(); };
+      const timer = setTimeout(() => cancel(), STOP_WAIT_MS);
+      cancel = () => {
+        clearTimeout(timer);
+        this.off('ended', onEnded);
+        c.off('close', cancel);
+        resolve();
+      };
+      this.on('ended', onEnded);
+      c.on('close', cancel);
+    });
+    return { done, cancel };
+  }
+
+  /**
+   * A local shift whose process is gone and whose last frames never reached us, with messages still `delivered`: the rest
+   * of its log says which were read, and `unread` sends back the others (a host that was killed logs nothing for them).
+   */
+  private async settleUnread(row: ShiftRow): Promise<void> {
+    if (this.cfg.codexLean || row.kind === 'foreign' || (row.machine ?? LOCAL) !== LOCAL) return;
+    const unread = this.store.db.prepare(`SELECT 1 FROM messages WHERE shift_id = ? AND state = 'delivered' LIMIT 1`);
+    if (!unread.get(row.id)) return;
+    const path = shiftLogPath(this.paths, row.id);
+    if (existsSync(path)) {
+      for await (const line of createInterface({ input: createReadStream(path, 'utf8'), crlfDelay: Infinity })) {
+        let f: LoggedFrame;
+        try { f = JSON.parse(line) as LoggedFrame; } catch { continue; } // torn last line
+        this.onFrame(row.id, f, false);
+      }
+      this.heldExits.delete(row.id);
+      this.patch(row.id, { in_turn: 0, long_tool: 0, bg_tasks: '[]' });
+    }
+    if (unread.get(row.id)) this.emit('unread', this.get(row.id)!);
+  }
+
+  /** Shifts being stopped on purpose: the reason, so an exit frame keeps it, and the end of the stop. */
+  private stopping = new Map<string, { reason: string; done: Promise<void> }>();
+
+  /** While hq is stopping this shift: resolves when the stop is over. Nothing new goes to it meanwhile. */
+  stopDone(id: string): Promise<void> | undefined {
+    return this.stopping.get(id)?.done;
+  }
 
   async interrupt(id: string): Promise<void> {
     const c = this.connection(id);
