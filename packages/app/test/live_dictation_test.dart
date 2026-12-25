@@ -35,6 +35,7 @@ class _Hq {
 
   void text(String settled, String interim) => _events.add(jsonEncode({'type': 'text', 'settled': settled, 'interim': interim}));
   void done(String text) => _events.add(jsonEncode({'type': 'done', 'text': text}));
+  void noFallback() => _events.add(jsonEncode({'type': 'no-fallback'}));
   void drop() => _events.close();
   bool get ended => sent.whereType<String>().any((s) => s.contains('"end"'));
 }
@@ -163,6 +164,82 @@ void main() {
     await stop(tester);
     await settle(tester);
     expect(field(tester), 'מההקלטה 1 מההקלטה 2');
+  });
+
+  testWidgets('cut in the middle on a server with no dictate-server: the text goes into the field and the recording stays', (tester) async {
+    var asked = 0;
+    Dictation.instance = Dictation(
+      recorder: mic,
+      jobs: DictationJobs(files),
+      live: () => LiveDictation(hq.connect),
+      client: DictateClient(baseUrl: 'https://d.example', token: 't', client: MockClient((_) async {
+        asked++;
+        throw http.ClientException('offline');
+      })),
+    );
+    final store = await open(tester);
+    await start(tester);
+    hq.noFallback();
+    hq.text('חצי משפט', 'ועוד');
+    await settle(tester);
+    hq.drop();
+    await settle(tester);
+    expect(find.text('הטקסט החי נעצר, והשרת הזה לא יכול לתמלל את ההקלטה. מה שהופיע עד עכשיו ייכנס להודעה.'), findsOneWidget);
+    await stop(tester);
+    await settle(tester);
+    expect(field(tester), 'חצי משפט ועוד');
+    expect(store.isDictated('ido'), isTrue);
+    expect(asked, 0, reason: 'the connection may be gone too, and there is nothing to ask');
+    expect(files.audio, isNotEmpty);
+    expect(store.error, 'אין בשרת הזה שירות שמתמלל הקלטות, ולכן ניסיון נוסף לא יעזור. ההקלטה נשמרה.');
+    expect(find.textContaining('אין בשרת הזה שירות שמתמלל הקלטות.'), findsOneWidget);
+    expect(find.text('לנסות שוב'), findsNothing);
+    expect(find.bySemanticsLabel('שליחה'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 10));
+  });
+
+  test('nothing said on a server with no dictate-server: no speech, and not a missing service', () async {
+    final jobs = DictationJobs(files);
+    final job = await jobs.add('ido', Uint8List(kDictateRate * 2));
+    final live = LiveDictation(hq.connect);
+    hq.noFallback();
+    final run = jobs.run(job, DictateClient(baseUrl: 'https://d.example', token: 't', client: MockClient((_) async => http.Response('', 500))), live: live);
+    hq.done('');
+    await expectLater(run, throwsA(same(kNoSpeech)));
+    expect(jobs.pending, isEmpty);
+  });
+
+  test('the recording comes back empty after live words were shown: the words are the text', () async {
+    final jobs = DictationJobs(files);
+    final job = await jobs.add('ido', Uint8List(kDictateRate * 2));
+    final live = LiveDictation(hq.connect);
+    hq.text('חצי משפט', '');
+    await Future<void>.delayed(Duration.zero);
+    hq.drop();
+    await Future<void>.delayed(Duration.zero);
+    await jobs.run(job, DictateClient(baseUrl: 'https://d.example', token: 't', client: MockClient((_) async => http.Response('{"text":""}', 200))), live: live);
+    expect(jobs.take('ido'), 'חצי משפט');
+  });
+
+  test('a live text that fell is kept with its recording until it is known that nothing transcribes it', () async {
+    final answers = [http.Response('', 502), http.Response('{"code":"no_dictate_server"}', 503)];
+    final client = DictateClient(baseUrl: 'https://d.example', token: 't', client: MockClient((_) async => answers.removeAt(0)));
+    final live = LiveDictation(hq.connect);
+    hq.text('חצי משפט', '');
+    await Future<void>.delayed(Duration.zero);
+    hq.drop();
+    await Future<void>.delayed(Duration.zero);
+    final first = DictationJobs(files);
+    final job = await first.add('ido', Uint8List(kDictateRate * 2));
+    await expectLater(first.run(job, client, live: live), throwsA(isA<DictationError>()));
+    expect(first.takeHeard('ido'), isNull, reason: 'another try may bring all of it');
+
+    final reopened = DictationJobs(files);
+    await reopened.load();
+    await expectLater(reopened.run(reopened.pending.single, client), throwsA(isA<DictationError>().having((e) => e.noService, 'noService', isTrue)));
+    expect(reopened.takeHeard('ido'), 'חצי משפט');
+    expect(reopened.takeHeard('ido'), isNull);
+    expect(files.audio, isNotEmpty);
   });
 
   testWidgets('switched off, or no answer to the connection: dictation as it always was', (tester) async {

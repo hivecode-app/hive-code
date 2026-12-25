@@ -18,18 +18,23 @@ export interface DictateConfig {
 export const DICTATE_MAX_BYTES = 25 * 1024 * 1024;
 const TIMEOUT_MS = 60_000;
 
+/** Can this hq have a recording transcribed? Without it a 503 carries `code: NO_SERVICE`, and the app does not offer to try again. */
+export const transcribes = (cfg: DictateConfig): boolean => !!cfg.url && !!cfg.token;
+export const NO_SERVICE = 'no_dictate_server';
+
 export function proxyDictate(cfg: DictateConfig, req: IncomingMessage, res: ServerResponse): Promise<void> {
   return new Promise((resolve) => {
     let settled = false;
-    const fail = (status: number, error: string) => {
+    const fail = (status: number, error: string, code?: string) => {
       if (settled) return;
       settled = true;
       res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-      res.end(JSON.stringify({ error }));
+      res.end(JSON.stringify({ error, code }));
       resolve();
     };
-    if (!cfg.url) return fail(503, 'dictation is not configured on this hq (dictate.url)');
-    if (!cfg.token) return fail(503, 'dictation is not configured on this hq (DICTATE_TOKEN)');
+    const none = (error: string) => { req.resume(); fail(503, error, NO_SERVICE); }; // read to the end, or the phone sees a broken connection
+    if (!cfg.url) return none('dictation is not configured on this hq (dictate.url)');
+    if (!cfg.token) return none('dictation is not configured on this hq (DICTATE_TOKEN)');
     if (Number(req.headers['content-length'] ?? 0) > DICTATE_MAX_BYTES) { req.resume(); return fail(413, 'recording too large'); }
     const headers: Record<string, string> = { authorization: `Bearer ${cfg.token}` };
     if (req.headers['content-type']) headers['content-type'] = req.headers['content-type'];

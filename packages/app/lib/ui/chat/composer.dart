@@ -164,6 +164,8 @@ class _ComposerState extends State<Composer> {
     // A recording of this chat that is all text goes into the field, wherever it was recorded from.
     final text = _jobs.take(widget.identityId);
     if (text != null && text.isNotEmpty) _insert(text);
+    final heard = _jobs.takeHeard(widget.identityId);
+    if (heard != null) _insert(heard);
     if (transcribing && _tick == null) {
       _elapsed = CompanyTime.now().difference(_running!.startedAt ?? CompanyTime.now()).inSeconds;
       _tick = Timer.periodic(const Duration(seconds: 1), (_) => setState(() => _elapsed++));
@@ -417,7 +419,7 @@ class _ComposerState extends State<Composer> {
             if (live.failed && recording)
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
-                child: Semantics(liveRegion: true, child: Text(UiCopy.copy.liveTextStopped, style: T.secondary.copyWith(color: context.p.text2))),
+                child: Semantics(liveRegion: true, child: Text(live.noFallback ? UiCopy.copy.liveTextStoppedNoService : UiCopy.copy.liveTextStopped, style: T.secondary.copyWith(color: context.p.text2))),
               ),
             bar,
           ],
@@ -1017,7 +1019,7 @@ class _KeptRecording extends StatelessWidget {
                       UiCopy.copy.recordingFromWas(at, _clock(job.seconds)),
                       style: T.body.copyWith(color: p.text, fontWeight: FontWeight.w500).merge(tab),
                     ),
-                    Text(UiCopy.copy.tryAgainDelete(kept), style: T.secondary.copyWith(color: p.text2)),
+                    Text(job.noService ? UiCopy.copy.noRecordingServiceKept(kept) : UiCopy.copy.tryAgainDelete(kept), style: T.secondary.copyWith(color: p.text2)),
                   ],
                 ),
               ),
@@ -1033,15 +1035,16 @@ class _KeptRecording extends StatelessWidget {
                   style: TextButton.styleFrom(foregroundColor: p.text2, textStyle: T.secondary),
                   child: Text(UiCopy.copy.delete),
                 ),
-                TextButton(
-                  onPressed: onRetry,
-                  style: TextButton.styleFrom(
-                    foregroundColor: p.accent,
-                    disabledForegroundColor: p.text3,
-                    textStyle: T.secondary.copyWith(fontWeight: FontWeight.w700),
+                if (!job.noService)
+                  TextButton(
+                    onPressed: onRetry,
+                    style: TextButton.styleFrom(
+                      foregroundColor: p.accent,
+                      disabledForegroundColor: p.text3,
+                      textStyle: T.secondary.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                    child: Text(UiCopy.copy.tryAgain),
                   ),
-                  child: Text(UiCopy.copy.tryAgain),
-                ),
               ],
             ),
           ),
