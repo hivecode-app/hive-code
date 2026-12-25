@@ -21,6 +21,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - The command guard reads more forms of the commands it already refuses: `git` behind a path or a wrapper such as `env` or `timeout`, `git update-ref` and `git fetch` into `main`, a patch run through `eval` or `bash -c`, and commands after `[[` or inside `case` ([#38](https://github.com/hivecode-app/hive-code/issues/38), [#39](https://github.com/hivecode-app/hive-code/issues/39)).
 - A message with one very long word (100,000 characters and up) no longer hangs the tool that sends it.
 - Merges by workers are recorded again: `gh pr merge` prints nothing without a terminal, so the pull request state that follows it counts too.
+- When a worker's subagent compacts its conversation, its summary no longer replaces the worker's compaction summary, and the subagent no longer gets the worker's opening context ([#49](https://github.com/hivecode-app/hive-code/issues/49)).
 
 ### Changed
 - Workers run Claude Code 2.1.358 (was 2.1.303). `company update` installs it, and goes back to the previous version if its check fails.
