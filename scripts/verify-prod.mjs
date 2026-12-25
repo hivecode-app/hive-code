@@ -100,12 +100,12 @@ const dictate = (url, token) => {
 const companyHome = resolveCompanyHome({ stateRoot: state, fallback: repo });
 /** The switch of live dictation in hq, and when the login it uses ends. What cannot be read stays unknown, and is checked. */
 async function liveState() {
-  const account = cfg.accounts.find((a) => a.name === cfg.dictate?.live?.account);
-  if (!account) return {};
+  if (!cfg.dictate?.live?.account) return {};
   const t = await req(`${LOCAL}/api/toggles`, { headers: bearer(admin) });
   const toggles = t.status === 200 ? (await t.json().catch(() => ({}))).toggles : null;
+  const account = cfg.accounts.find((a) => a.name === cfg.dictate.live.account);
   let expiresAt = null;
-  try {
+  if (account) try {
     const dir = account.managed ? join(state, 'accounts', account.name) : cfg.claudeHome;
     expiresAt = JSON.parse(readFileSync(join(dir, '.credentials.json'), 'utf8')).claudeAiOauth?.expiresAt ?? null;
   } catch { /* no login to read: hq refuses, and the check says so */ }
