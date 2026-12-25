@@ -27,7 +27,8 @@ export interface ShiftSpec {
   env?: Record<string, string>;
   stateRoot: string;
   claudeBin?: string;
-  provider?: 'claude' | 'codex';
+  /** Spike: `claude-sdk` = through the Agent SDK, `claude-inproc` = our own stream-json with in-process MCP and hook. */
+  provider?: 'claude' | 'codex' | 'claude-sdk' | 'claude-inproc';
   codexBin?: string;
   codexModel?: string;
   /** `task`: a Codex task worker (open_team engine codex): task instructions, no browser. Absent = codex/lean continuity. */
@@ -56,6 +57,8 @@ export interface SettingsInput {
    *  --setting-sources project,local (canary setting_sources, 2.1.303). */
   claudeMdExcludes?: string[];
   extra?: Record<string, unknown>;
+  /** The host answers PreToolUse itself (hook_callback): no command hook for it. */
+  preToolUseInProcess?: boolean;
 }
 
 type HookEntry = { matcher?: string; hooks: Array<{ type: 'command'; command: string; timeout?: number }> };
@@ -70,7 +73,7 @@ export function buildSettings(inp: SettingsInput): Record<string, unknown> {
     hooks[ev] = [entry];
   }
   // #115: the main-checkout write guard (packages/hooks/src/guard.ts) answers before the tool runs.
-  hooks.PreToolUse = [{ matcher: PRE_TOOL_USE_MATCHER, hooks: [{ type: 'command', command: cmd('PreToolUse'), timeout: 10 }] }];
+  if (!inp.preToolUseInProcess) hooks.PreToolUse = [{ matcher: PRE_TOOL_USE_MATCHER, hooks: [{ type: 'command', command: cmd('PreToolUse'), timeout: 10 }] }];
   if (inp.permissionRequestCommands?.length) {
     hooks.PermissionRequest = [{ hooks: inp.permissionRequestCommands.map((c) => ({ type: 'command' as const, command: c, timeout: 15 })) }];
   }
@@ -135,6 +138,13 @@ export function buildEnv(spec: ShiftSpec, base: NodeJS.ProcessEnv = process.env)
   if (spec.oauthToken) env.CLAUDE_CODE_OAUTH_TOKEN = spec.oauthToken;
   if (spec.configDir) env.CLAUDE_CONFIG_DIR = spec.configDir;
   return env;
+}
+
+/** What the host answers in-process, over the control channel, instead of in child processes. */
+export interface InProcess {
+  /** JSON-RPC line in, reply line out (null: a notification). */
+  mcp: Record<string, (line: string) => Promise<string | null>>;
+  preToolUse: (payload: any) => Promise<Record<string, unknown>>;
 }
 
 /** --mcp-config content for the per-shift company server (+ optional others; `company` is always ours). */

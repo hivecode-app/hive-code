@@ -19,6 +19,7 @@ const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const { values: opt } = parseArgs({ options: {
   bin: { type: 'string' }, model: { type: 'string', default: 'haiku' }, json: { type: 'boolean', default: false },
   keep: { type: 'boolean', default: false }, expect: { type: 'string' },
+  engine: { type: 'string', default: 'claude' },   // spike: claude | claude-sdk | claude-inproc
 } });
 const bin = opt.bin ?? resolveClaudeBin();
 const lab = join(homedir(), '.local/state/agent-company/lab/canary');
@@ -50,7 +51,7 @@ writeFileSync(join(shiftDirPath, 'prime.json'), JSON.stringify({
 const hookCli = join(repo, 'packages/hooks/src/cli.ts');
 const settingsFile = join(shiftDirPath, 'settings.json');
 writeFileSync(settingsFile, JSON.stringify(buildSettings({
-  hookCommand: `${JSON.stringify(process.execPath)} ${JSON.stringify(hookCli)} hook`, postToolUseMatcher: 'Bash',
+  hookCommand: `${JSON.stringify(process.execPath)} ${JSON.stringify(hookCli)} hook`, postToolUseMatcher: 'Bash', preToolUseInProcess: opt.engine !== 'claude',
 })));
 
 // ---- one shift
@@ -77,7 +78,10 @@ const onEvent = (ev) => {
 };
 const next = (pred, ms, what) => withTimeout(new Promise((res) => waiters.push({ pred, res })), ms, what);
 
-const p = new ClaudeProcess({
+const { SdkProcess } = opt.engine === 'claude-sdk' ? await import('../packages/adapter/src/sdk-process.ts') : {};
+const inproc = opt.engine === 'claude' ? undefined : { mcp: {}, preToolUse: async () => ({}) };
+const Proc = SdkProcess ? class extends SdkProcess { constructor(s, h) { super(s, h, inproc); } } : class extends ClaudeProcess { constructor(s, h) { super(s, h, undefined, inproc); } };
+const p = new Proc({
   identity: 'canary', shift, sessionId, resume: false, cwd, settingsFile, stateRoot, claudeBin: bin, model: opt.model,
 }, {
   onEvent,

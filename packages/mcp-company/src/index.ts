@@ -1,3 +1,5 @@
+export { companyServer } from './embed.ts';
+export type { CompanyServer } from './embed.ts';
 export { Wal } from './wal.ts';
 export type { OpTransport, TransportReply, WalOptions } from './wal.ts';
 export { postJson, HqTimeoutError } from './hq-client.ts';

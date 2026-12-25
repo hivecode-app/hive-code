@@ -7,7 +7,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { shiftCompanyHome, shiftDir, statePaths } from '@company/shared';
-import { buildMcpConfig, buildSettings, installedBrowserMcp, ownerMcpServers, shiftSessionId, type ShiftSpec } from '@company/adapter';
+import { ClaudeProcess, buildMcpConfig, buildSettings, installedBrowserMcp, ownerMcpServers, shiftSessionId, type InProcess, type ShiftSpec } from '@company/adapter';
 import { ShiftHost } from './host.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -65,7 +65,8 @@ const v = { ...fileValues, ...cliValues } as typeof cliValues;
 function die(msg: string): never { process.stderr.write(`company-shift-host: ${msg}\n`); process.exit(2); }
 
 const identity = v.identity ?? die('--identity required');
-if (v.provider && !['claude', 'codex'].includes(v.provider)) die('--provider must be claude or codex');
+if (v.provider && !['claude', 'codex', 'claude-sdk', 'claude-inproc'].includes(v.provider)) die('--provider must be claude, codex, claude-sdk or claude-inproc');
+const inProcess = v.provider === 'claude-sdk' || v.provider === 'claude-inproc';
 const epochNo = Number(v.epoch ?? 0);
 // hq should always pass --shift (= the systemd instance name %i, where host-args.json lives).
 const shift = v.shift ?? (v['shift-no'] ? (epochNo ? `${identity}-e${epochNo}-${v['shift-no']}` : `${identity}-${v['shift-no']}`) : die('--shift or --shift-no required'));
@@ -88,6 +89,7 @@ if (!settingsFile) {
   writeFileSync(settingsFile, JSON.stringify(buildSettings({
     hookCommand: hookCmd,
     permissionRequestCommands: v['permission-hook'] ?? defaultPermissionHooks(),
+    preToolUseInProcess: inProcess,
   }), null, 2));
 }
 
@@ -98,7 +100,7 @@ if (!mcpConfigFile) {
   // browser the installer set up, so a new installation has one too.
   const warn = (m: string) => process.stderr.write(`company-shift-host: warning: ${m}\n`);
   const others = { ...installedBrowserMcp(stateRoot, warn), ...ownerMcpServers(undefined, warn), ...(v['browser-mcp'] ? { browser: JSON.parse(v['browser-mcp']) } : {}) };
-  writeFileSync(mcpConfigFile, JSON.stringify(buildMcpConfig([node, join(repoRoot, 'packages/mcp-company/src/server.ts')], others), null, 2));
+  writeFileSync(mcpConfigFile, JSON.stringify(inProcess ? { mcpServers: others } : buildMcpConfig([node, join(repoRoot, 'packages/mcp-company/src/server.ts')], others), null, 2));
 }
 
 let oauthToken: string | undefined;
@@ -115,7 +117,7 @@ const spec: ShiftSpec = {
   appendSystemPromptFile: v['append-system-prompt-file'],
   mcpConfigFile, settingsFile, oauthToken, configDir: v['config-dir'],
   claudeBin: v['claude-bin'],
-  provider: v.provider === 'codex' ? 'codex' : 'claude', codexBin: v['codex-bin'], codexModel: v['codex-model'],
+  provider: (v.provider ?? 'claude') as ShiftSpec['provider'], codexBin: v['codex-bin'], codexModel: v['codex-model'],
   ...(v['codex-mode'] === 'task' ? { codexMode: 'task' as const } : {}),
   env: {
     COMPANY_REPO: v['company-repo'] ?? process.env.COMPANY_REPO ?? repoRoot,
@@ -131,8 +133,20 @@ function defaultPermissionHooks(): string[] {
   return existsSync(p) ? [`${JSON.stringify(node)} ${JSON.stringify(p)}`] : [];
 }
 
+let makeProcess: ConstructorParameters<typeof ShiftHost>[0]['makeProcess'];
+if (inProcess) {
+  // Loaded only here, so a plain claude shift does not pay their memory.
+  const { companyServer } = await import('@company/mcp-company');
+  const { preToolUse } = await import('@company/hooks');
+  const sdk = v.provider === 'claude-sdk' ? await import('@company/adapter/sdk') : null;
+  const env = { ...process.env, ...spec.env, COMPANY_IDENTITY: identity, COMPANY_SHIFT: shift, COMPANY_SESSION_ID: sessionId, COMPANY_STATE_DIR: stateRoot };
+  const company = companyServer(env, (m) => process.stderr.write(`[company-mcp] ${m}\n`));
+  const inproc: InProcess = { mcp: { company: company.handle }, preToolUse: (p) => preToolUse(p, env, stateRoot, shift) };
+  makeProcess = (s, h) => (sdk ? new sdk.SdkProcess(s, h, inproc) : new ClaudeProcess(s, h, undefined, inproc));
+}
+
 const host = new ShiftHost({
-  spec,
+  spec, makeProcess,
   lingerMs: v['linger-ms'] ? Number(v['linger-ms']) : undefined,
   onExit: (code) => process.exit(code),
 });
