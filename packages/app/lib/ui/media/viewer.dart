@@ -10,10 +10,13 @@ import 'package:video_player/video_player.dart';
 import '../../data/store.dart';
 import '../../l10n/app_localizations.dart';
 import '../../model/models.dart';
+import '../../native/artifact_surface.dart';
 import '../../native/media_player.dart';
+import '../../native/open_url.dart';
 import '../../theme/tokens.dart';
 import '../common.dart';
 import 'actions.dart';
+import 'artifact.dart' show ArtifactSurfaceBuilder;
 import 'cards.dart';
 import 'gallery.dart';
 
@@ -30,9 +33,12 @@ Future<void> openFile(BuildContext context, Attachment a) async {
   );
 }
 
+bool isHtmlFile(Attachment a) => RegExp(r'\.html?$', caseSensitive: false).hasMatch(a.name);
+
 class FileViewer extends StatefulWidget {
-  const FileViewer({super.key, required this.attachment});
+  const FileViewer({super.key, required this.attachment, this.surfaceBuilder});
   final Attachment attachment;
+  final ArtifactSurfaceBuilder? surfaceBuilder;
   @override
   State<FileViewer> createState() => _FileViewerState();
 }
@@ -72,6 +78,7 @@ class _FileViewerState extends State<FileViewer> {
         body: FutureBuilder<Uint8List?>(
           future: _data,
           builder: (context, snap) {
+            if (isHtmlFile(a) && a.id != null) return HtmlView(id: a.id!, surfaceBuilder: widget.surfaceBuilder);
             if (snap.connectionState != ConnectionState.done) {
               return Center(
                 child: Column(mainAxisSize: MainAxisSize.min, children: [const CircularProgressIndicator(), Text(l.mediaLoading)]),
@@ -124,6 +131,68 @@ class _FileViewerState extends State<FileViewer> {
           },
         ),
       ),
+    );
+  }
+}
+
+/// A worker's HTML runs on the sandboxed artifact origin: scripts and network yes, the app's token and API no.
+class HtmlView extends StatefulWidget {
+  const HtmlView({super.key, required this.id, this.surfaceBuilder});
+  final String id;
+  final ArtifactSurfaceBuilder? surfaceBuilder;
+  @override
+  State<HtmlView> createState() => _HtmlViewState();
+}
+
+class _HtmlViewState extends State<HtmlView> {
+  Future<String>? _url;
+  bool _away = false;
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _url ??= StoreScope.read(context).backend.openHtmlAttachment(widget.id);
+  }
+
+  void _reload() => setState(() {
+    _away = false;
+    _url = StoreScope.read(context).backend.openHtmlAttachment(widget.id);
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final l = AppLocalizations.of(context);
+    return FutureBuilder<String>(
+      future: _url,
+      builder: (context, snap) {
+        if (snap.connectionState != ConnectionState.done) {
+          return Center(
+            child: Column(mainAxisSize: MainAxisSize.min, children: [const CircularProgressIndicator(), Text(l.mediaLoading)]),
+          );
+        }
+        final url = snap.data;
+        if (url == null || _away) {
+          return Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(url == null ? l.mediaPreviewFailed : l.mediaBlockedNavigation),
+                TextButton(onPressed: _reload, child: Text(l.retry)),
+              ],
+            ),
+          );
+        }
+        return KeyedSubtree(
+          key: ValueKey(url),
+          child: (widget.surfaceBuilder ?? (url, blocked) => artifactSurface(url, blocked, web: true))(url, (to) {
+            final out = Uri.tryParse(to);
+            if (to != url && out != null && ['http', 'https'].contains(out.scheme)) {
+              openExternalUrl(to);
+            } else if (mounted) {
+              setState(() => _away = true);
+            }
+          }),
+        );
+      },
     );
   }
 }

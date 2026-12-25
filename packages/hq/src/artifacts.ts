@@ -181,6 +181,22 @@ export class Artifacts {
     return { 'content-security-policy': `default-src 'self' 'unsafe-inline' data: blob:${network ? ' https:' : ''}; form-action 'none'; base-uri 'none'; frame-ancestors ${app}; sandbox allow-scripts`,
       'access-control-allow-origin': '*', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff', 'x-dns-prefetch-control': 'off', 'cache-control': 'no-store' };
   }
+  openUpload(id: string): { url: string; access_expires_at: number } {
+    const expires = this.store.now() + ARTIFACT_LINK_TTL;
+    return { url: `${this.origin}/uploads/${id}/${expires}-${this.uploadSignature(id,expires)}/index.html`, access_expires_at: expires };
+  }
+  uploadToken(id: string, token: string): void {
+    const split = token.indexOf('-'), expires = Number(token.slice(0,split));
+    const supplied = Buffer.from(token.slice(split+1)), wanted = Buffer.from(this.uploadSignature(id,expires));
+    if (split < 1 || !Number.isFinite(expires) || expires <= this.store.now() || supplied.length !== wanted.length || !timingSafeEqual(supplied,wanted)) throw new UploadError(403,'invalid upload token');
+  }
+  private uploadSignature(id: string, expires: number): string { return createHmac('sha256',this.key).update(`upload/${id}/${expires}`).digest('base64url'); }
+  /** Network is open; isolation is the opaque origin the sandbox gives, away from the app's token and API. */
+  uploadHeaders(): Record<string,string> {
+    const app = this.appOrigin ? new URL(this.appOrigin).origin : 'http://localhost';
+    return { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': `default-src * data: blob: 'unsafe-inline' 'unsafe-eval'; frame-ancestors ${app}; sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox`,
+      'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff', 'cache-control': 'no-store' };
+  }
   keep(id: string, pinned: boolean): void { const a=this.get(id); if (!a) throw new UploadError(404,'no such artifact'); if(pinned && (a.expired || !a.pinned && a.expires_at<=this.store.now())) throw new UploadError(410,'artifact expired'); this.store.db.prepare('UPDATE artifacts SET pinned = ? WHERE id = ?').run(pinned ? 1 : 0,id); this.store.emit('artifact.updated','owner',{artifact:artifactInfo(this.store,id)}); }
   sweep(): void {
     const rows = this.store.db.prepare('SELECT * FROM artifacts WHERE pinned=0 AND expired=0 AND expires_at<=?').all(this.store.now()) as Artifact[];
@@ -193,6 +209,13 @@ export class Artifacts {
     }
   }
   async drain(): Promise<void> { await Promise.allSettled(this.jobs.values()); }
+}
+export const isHtmlUpload = (name: string) => /\.html?$/i.test(name);
+const LINKS_OUT = `<script>addEventListener('click',e=>{const a=e.target instanceof Element&&e.target.closest('a[href]');if(!a||typeof a.href!=='string')return;const u=new URL(a.href,location.href);if(!/^https?:$/.test(u.protocol)||u.hash&&u.href.split('#')[0]===location.href.split('#')[0])return;a.target='_blank';a.rel='noopener noreferrer'},true)</script>`;
+/** Links leave in a new browser tab: the frame itself never navigates away from the document. */
+export function withLinksOut(html: string): string {
+  const doctype = /^\uFEFF?\s*<!doctype[^>]*>/i.exec(html)?.[0] ?? '';
+  return doctype + LINKS_OUT + html.slice(doctype.length);
 }
 export function artifactMime(path: string): string {
   return ({ '.html':'text/html; charset=utf-8', '.css':'text/css', '.js':'text/javascript', '.mjs':'text/javascript', '.json':'application/json', '.svg':'image/svg+xml', '.png':'image/png', '.jpg':'image/jpeg', '.jpeg':'image/jpeg', '.pdf':'application/pdf', '.woff':'font/woff', '.woff2':'font/woff2', '.ttf':'font/ttf' } as Record<string,string>)[extname(path)] ?? 'application/octet-stream';

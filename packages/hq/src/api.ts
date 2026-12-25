@@ -1,7 +1,7 @@
 import { onboardingRoutes } from './onboarding.ts';
 import { TaskCatalog, orgTree } from './task-product.ts';
 import { search } from './search.ts';
-import { artifactInfo, ARTIFACT_LINK_TTL } from './artifacts.ts';
+import { artifactInfo, ARTIFACT_LINK_TTL, isHtmlUpload, withLinksOut } from './artifacts.ts';
 import { listFiles } from './files.ts';
 import { productPreferences } from './i18n.ts';
 // HTTP + WebSocket API on 127.0.0.1 (B.8). Token auth on everything except GET /health (heartbeat), the
@@ -687,6 +687,15 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
         res.writeHead(200, { 'content-type': content.mime, ...content.headers });
         const stream = createReadStream(content.path); stream.on('error', () => res.destroy()); stream.pipe(res); return;
       }
+      if (url.pathname.startsWith('/uploads/')) {
+        const match = /^\/uploads\/(u-[0-9a-f-]+)\/([^/]+)\/index\.html$/.exec(url.pathname);
+        if (!match || req.method !== 'GET') return json(res, 403, { error: 'upload token required' });
+        hq.artifacts.uploadToken(match[1]!, match[2]!);
+        const read = hq.uploads.read(match[1]!);
+        if (!read || !isHtmlUpload(read.upload.name)) return json(res, 404, { error: 'no such html file' });
+        res.writeHead(200, hq.artifacts.uploadHeaders());
+        return res.end(withLinksOut(read.data.toString('utf8')));
+      }
       const c = caller(req, url);
       if (!c) return json(res, 401, { error: 'unauthorized' });
       const artifactThumb = req.method === 'GET' ? /^\/api\/artifacts\/([^/]+)\/thumb$/.exec(url.pathname) : null;
@@ -706,6 +715,13 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
         const body = await readBody(req);
         if (body.version != null && (!Number.isInteger(body.version) || Number(body.version) < 1)) throw new UploadError(400, 'invalid version');
         return json(res,200,{...hq.artifacts.open(artifactOpen[1]!, body.version as number | undefined), access_expires_at: hq.store.now()+ARTIFACT_LINK_TTL});
+      }
+      const uploadOpen = req.method === 'POST' ? /^\/api\/uploads\/([^/]+)\/open$/.exec(url.pathname) : null;
+      if (uploadOpen) {
+        const upload = hq.uploads.get(decodeURIComponent(uploadOpen[1]!));
+        if (!upload || !existsSync(upload.path)) return json(res, 404, { error: 'no such upload' });
+        if (!isHtmlUpload(upload.name)) return json(res, 415, { error: 'only html files open in the app' });
+        return json(res, 200, hq.artifacts.openUpload(upload.id));
       }
       const artifactKeep = req.method === 'POST' ? /^\/api\/artifacts\/([^/]+)\/keep$/.exec(url.pathname) : null;
       if (artifactKeep) { const body = await readBody(req); hq.artifacts.keep(artifactKeep[1]!, body.keep !== false); return json(res,200,{ok:true}); }

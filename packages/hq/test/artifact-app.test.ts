@@ -50,3 +50,39 @@ test('removed or expired content keeps its card and cannot report a successful k
     assert.equal(env.hq.artifacts.get(shown.id)!.pinned,0);
   } finally { await env.cleanup(); }
 });
+
+test('an html attachment opens only on the opaque artifact origin, with network allowed and links sent out', async () => {
+  const env = await makeEnv({ noStart: true });
+  try {
+    await env.hq.start({ listen: true, timers: false });
+    const auth = { authorization: `Bearer ${readFileSync(join(env.cfg.stateDir,'api-token'),'utf8').trim()}` };
+    const base=`http://127.0.0.1:${env.hq.port}`;
+    const page=env.hq.uploads.save(Buffer.from('<!DOCTYPE html><html><body><a href="https://example.com">out</a><script>fetch("/api/state")</script></body></html>'),'research.html');
+    const text=env.hq.uploads.save(Buffer.from('plain'),'notes.txt');
+    const open=(id:string)=>fetch(`${base}/api/uploads/${id}/open`,{method:'POST',headers:auth});
+    assert.equal((await open(text.id)).status,415);
+    assert.equal((await fetch(`${base}/api/uploads/${page.id}/open`,{method:'POST'})).status,401);
+    const opened=await (await open(page.id)).json() as any;
+    const link=new URL(opened.url);
+    assert.equal(link.origin,env.hq.artifacts.origin);assert.notEqual(link.origin,new URL(base).origin);
+    assert.equal(opened.access_expires_at,env.clock.t+ARTIFACT_LINK_TTL);
+    const served=await fetch(base+link.pathname);
+    assert.equal(served.status,200);
+    const csp=served.headers.get('content-security-policy')!;
+    assert.match(csp,/sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox$/);
+    assert.doesNotMatch(csp,/allow-same-origin|allow-top-navigation|allow-forms/);
+    assert.match(csp,/default-src \* /);
+    assert.match(csp,/frame-ancestors http:\/\/localhost/);
+    const body=await served.text();
+    assert.match(body,/^<!DOCTYPE html><script>addEventListener\('click'/);assert.match(body,/<a href="https:\/\/example.com">out<\/a>/);
+    assert.equal(served.headers.get('set-cookie'),null);assert.equal(served.headers.get('access-control-allow-origin'),null);
+    const original=await fetch(`${base}/api/uploads/${page.id}`,{headers:auth});
+    assert.match(original.headers.get('content-disposition')!,/^attachment/,'the app origin never renders the html');
+    const [token]=link.pathname.split('/').slice(3);
+    assert.equal((await fetch(`${base}/uploads/${text.id}/${token}/index.html`)).status,403,'a token is bound to its upload');
+    assert.equal((await fetch(base+link.pathname.replace(/.\/index\.html$/,'x/index.html'))).status,403);
+    assert.equal((await fetch(base+link.pathname.replace(/index\.html$/,'other.js'))).status,403);
+    env.clock.advance(ARTIFACT_LINK_TTL+1);
+    assert.equal((await fetch(base+link.pathname)).status,403);
+  } finally { await env.cleanup(); }
+});

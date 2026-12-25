@@ -4,11 +4,12 @@ import 'package:webview_flutter_android/webview_flutter_android.dart';
 
 import '../l10n/app_localizations.dart';
 
-Widget artifactSurface(String url, void Function(String url) onBlocked) => _Surface(url: url, onBlocked: onBlocked);
+Widget artifactSurface(String url, void Function(String url) onBlocked, {bool web = false}) => _Surface(url: url, onBlocked: onBlocked, web: web);
 
 class _Surface extends StatefulWidget {
-  const _Surface({required this.url, required this.onBlocked});
+  const _Surface({required this.url, required this.onBlocked, required this.web});
   final String url;
+  final bool web;
   final void Function(String url) onBlocked;
   @override
   State<_Surface> createState() => _SurfaceState();
@@ -40,6 +41,7 @@ class _SurfaceState extends State<_Surface> {
             if (destination != null && ['http', 'https'].contains(destination.scheme) && destination.origin == source.origin && destination.path.startsWith(root)) {
               return NavigationDecision.navigate;
             }
+            if (widget.web && !request.isMainFrame) return NavigationDecision.navigate;
             widget.onBlocked(request.url);
             return NavigationDecision.prevent;
           },

@@ -85,10 +85,11 @@ tab.hq.example.com {
 	}
 }
 
-# Opaque-origin artifact documents. Only signed content paths reach hq; no app or API routes here.
+# Opaque-origin artifact documents and HTML attachments. Only signed content paths reach hq; no app or API routes here.
 art.hq.example.com {
 	encode zstd gzip
-	handle /artifacts/* {
+	@signed path /artifacts/* /uploads/*
+	handle @signed {
 		reverse_proxy 127.0.0.1:7420 {
 			header_up X-Forwarded-For {http.vars.client_ip}
 		}

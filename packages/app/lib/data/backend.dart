@@ -313,6 +313,9 @@ abstract class Backend extends ChangeNotifier {
   Future<Map<String, dynamic>?> artifact(String id) async => null;
   Future<Map<String, dynamic>> openArtifact(String id, int version) async => throw StateError('artifact unavailable');
   Future<bool> keepArtifact(String id) async => false;
+
+  /// A signed link to an HTML attachment on the sandboxed artifact origin (`POST /api/uploads/:id/open`).
+  Future<String> openHtmlAttachment(String id) async => throw StateError('html unavailable');
   Future<Uint8List?> artifactThumb(String id) async => null;
   @override
   void dispose() {
