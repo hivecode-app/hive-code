@@ -18,6 +18,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - `engine.hostMcp` in `hq.config.json`: a list of projects whose Claude workers have the company tools (`tell`, `recall` and the rest) answered inside the worker's own host process, without a server process per worker. Off by default. If the tools do not connect, the shift stops and whoever opened the task is told.
 
 ### Fixed
+- Live dictation opens on a server set up with `install.sh` that lists no `accounts`: an account with an empty `expect` accepts any login. The check at the end of an update also opens live dictation when it is set up, and a failure there reverts the update ([#70](https://github.com/hivecode-app/hive-code/issues/70)).
 - The merge hook refused some commands that merge nothing, with "internal error in the hook" ([#19](https://github.com/hivecode-app/hive-code/issues/19)).
 - The command guard reads more forms of the commands it already refuses: `git` behind a path or a wrapper such as `env` or `timeout`, `git update-ref` and `git fetch` into `main`, a patch run through `eval` or `bash -c`, and commands after `[[` or inside `case` ([#38](https://github.com/hivecode-app/hive-code/issues/38), [#39](https://github.com/hivecode-app/hive-code/issues/39)).
 - A message with one very long word (100,000 characters and up) no longer hangs the tool that sends it.
