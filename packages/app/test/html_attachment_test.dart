@@ -61,7 +61,7 @@ void main() {
       home: const FileViewer(attachment: Attachment(name: 'draft.html', bytes: 10, mime: 'application/octet-stream')),
     );
     expect(backend.opened, isEmpty);
-    expect(find.text('Save'), findsWidgets);
+    expect(find.text('Save original'), findsWidgets);
   });
 
   test('the link comes from hq and the app token never travels in it', () async {
