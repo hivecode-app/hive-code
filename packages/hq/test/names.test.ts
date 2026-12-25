@@ -56,7 +56,10 @@ const eli = { ...base, id: 'eli', name: 'אלי', title: 'ראש הצוות הא
 
 /** Every text that names the owner or the manager, as a worker sees it. The company dir stays out of the snapshot. */
 function texts(dir: string, managerId: string) {
-  const head = (s: string) => s.split('\n\n---\n\n').slice(0, 2).join('\n\n---\n\n').replaceAll(dir, '<company>');
+  const head = (s: string) => {
+    const parts = s.trimEnd().split('\n\n---\n\n');
+    return [parts.at(-1)!, parts.find((p) => p.startsWith('## How we talk'))!].join('\n\n---\n\n').replaceAll(dir, '<company>');
+  };
   return {
     plain: head(buildSystemPrompt(dir, { ...base, id: 'nobody', name: 'פלוני' }, managerId)),
     worker: head(buildSystemPrompt(dir, { ...task, id: 'agent-company-t7', name: 'דנה', title: 'מפתחת', project: 'agent-company', reports_to: 'adi' }, managerId)),

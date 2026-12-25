@@ -196,6 +196,14 @@ test('system prompt (L0+L1): dossier, how to reply, Authority, charter; task wor
   assert.match(worker, /`engine-ci`/);
   assert.match(worker, /# אמנת המנוע/);                          // project charter
   assert.match(worker, /You report to `ron`/);
+  // The most shared parts first (prompt cache): company, directives, how we talk, charter; the identity after them.
+  const other = buildSystemPrompt(companyDir, { ...base, id: 'engine-t8', name: 'גיא', title: 'מפתח', team_kind: 'task',
+    project: 'engine', reports_to: 'gal', lifecycle: 'ephemeral', source: 'runtime' }, 'gal');
+  let shared = 0;
+  while (shared < worker.length && worker[shared] === other[shared]) shared++;
+  assert.ok(worker.slice(0, shared).includes('# אמנת המנוע'), 'two workers of a project share everything up to their identity');
+  assert.ok(worker.indexOf('## How we talk') < worker.indexOf('# אמנת המנוע'));
+  assert.ok(worker.indexOf('# אמנת המנוע') < worker.indexOf('# You are דנה'));
   // A helper eli opens has no project: the errand itself, no worktree/PR, outward acts need the owner (#24).
   const task = { ...base, team_kind: 'task', lifecycle: 'ephemeral', source: 'runtime' };
   const eli = { ...base, id: 'eli', name: 'אלי', title: 'ראש הצוות האישי', team: 'personal', lifecycle: 'lead' };
@@ -203,7 +211,7 @@ test('system prompt (L0+L1): dossier, how to reply, Authority, charter; task wor
   assert.match(helper, /# You are איתי, עוזר אישי: a one-off helper/);
   assert.match(helper, /`eli` opened you/);
   assert.match(helper, /toward people outside/);
-  assert.doesNotMatch(helper.split('\n---\n')[0]!, /git worktree|gh pr merge/); // company.md below still mentions them
+  assert.doesNotMatch(helper.split('\n\n---\n\n').at(-1)!, /git worktree|gh pr merge/); // company.md above still mentions them
   // Any other task without a project (noga's contract PRs, an owner task with no project) keeps the code-task rules.
   const noga = { ...base, id: 'noga', name: 'נגה', title: 'ראש מחלקת השיפור', team: 'improvement', lifecycle: 'lead' };
   for (const opener of [noga, undefined]) {

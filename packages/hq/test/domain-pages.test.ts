@@ -52,7 +52,8 @@ test('a task without a domain gets the prompt it always had', async () => {
     const { prompt, prime } = await e.launched(e.open({}, 'd:1'));
     assert.ok(!prompt.includes('Never send the same notification twice'));
     assert.ok(!prompt.includes('/domains/'));
-    assert.ok(prompt.trimEnd().endsWith('# The charter'));
+    assert.match(prompt.trimEnd().split('\n\n---\n\n').at(-1)!, /^# You are .*on a task team/, 'the identity is last, after the charter');
+    assert.ok(prompt.includes('# The charter'));
     assert.ok(prime.topRecord, 'still picked by words');
   } finally { await e.cleanup(); }
 });

@@ -1,4 +1,4 @@
-// L0 + L1 for a shift (B.3): who you are, the company law, the project charter, how to talk.
+// L1 + L0 for a shift (B.3): the company law, how to talk, the project charter, who you are.
 // Written to shifts/<shift>/system.md before every (re)start and passed to the CLI as
 // --append-system-prompt-file, so it holds for the whole shift (also after a resume).
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -35,13 +35,12 @@ export function languageRules(n: CompanyNames): string {
 }
 
 /**
- * How work moves through hq. Short on purpose: the contract files below carry the rules.
+ * How work moves through hq. Short on purpose: the contract files before it carry the rules.
  * The conversation model (docs/app/chat.md §2.3א): with the owner your own text is the reply, streamed into the app
  * like Claude Code, and hq stores the turn's final text as one message to him. `tell` to him is only for things
  * he did not just write about. With everyone else, `tell`.
  */
-function howWeTalk(i: IdentityRow, managerId: string, n: CompanyNames): string {
-  const boss = i.reports_to ?? OWNER;
+function howWeTalk(managerId: string, n: CompanyNames): string {
   const o = n.owner;
   const P = pronouns(o);
   return [
@@ -67,7 +66,7 @@ function howWeTalk(i: IdentityRow, managerId: string, n: CompanyNames): string {
     '- **The server is shared by all shifts.** In normal work run focused tests (a file or a test name). Before a full `build`, a full `flutter test`, `docker build`/`compose up` or a smoke run: `reserve`. Running: `company-run --lease … -- <command>`. Read `hq.db` without a copy (`sqlite3 "file:$COMPANY_STATE_DIR/hq.db?mode=ro"`); a copy only through `node ~/projects/agent-company/scripts/hq-db-copy.mjs`, which is deleted when the task closes, not to `/tmp`.',
     '- Knowledge that should last: `remember`. Before the end of a shift: `handoff`.',
     '- A memory file (what is open on your side, a log, lessons): `remember` with `file` (a path under `memory/`) and `mode` (`append` or `replace`; before `replace` read it with `recall` on the path and send the `base_sha` it returned). Registries of your project (`open-*.md`, `*-actions.md`, `customers.md`), and the `open-*.md` of a company team in your domain (`memory/company/<team>/`), go in right away; other files go through a PR for review. Do not edit files in the main checkout of agent-company (`~/projects/agent-company`), only in a worktree under `.worktrees/`.',
-    `- You report to \`${boss}\`. The company manager is \`${managerId}\`.`,
+    `- The company manager is \`${managerId}\`.`,
   ].join('\n');
 }
 
@@ -150,27 +149,30 @@ export const HELPER_TEAM = 'personal';
 
 export interface TaskDomain { project: string; domain: string; page: string }
 
-/** Compose L0 (identity) + L1 (company.md, directives.md, project charter). `opener` = the identity `i` reports to.
- *  `domain`: the page of its task's domain, last, so what the project's workers share stays one cached prefix. */
+/** Compose L1 (company.md, directives.md, how we talk, project charter) + L0 (identity) + the task's domain page.
+ *  Ordered from the most shared to the least: Claude Code puts nothing per shift before the appended prompt (with auto
+ *  memory off), so the company part is one cached prefix for every shift and the charter extends it for the project's
+ *  workers. `opener` = the identity `i` reports to. */
 export function buildSystemPrompt(companyDir: string, i: IdentityRow, managerId: string, opener?: IdentityRow, domain?: TaskDomain | null): string {
   const parts: string[] = [];
   const names = loadNames(companyDir, managerId);
-  const dossier = read(join(companyDir, 'identities', `${i.id}.md`));
-  if (dossier) {
-    parts.push(`# Your identity\n\nYou are ${i.name}${i.title ? `, ${i.title}` : ''} (identity: \`${i.id}\`) in ${names.owner.name}'s agent company. This is your dossier:\n\n${dossier}`);
-  } else if (i.team_kind === 'task' || i.source === 'runtime') {
-    parts.push(!i.project && opener?.team === HELPER_TEAM ? helperWorker(i, names) : taskWorker(i, companyDir));
-  } else {
-    parts.push(`# Your identity\n\nYou are ${i.name}${i.title ? `, ${i.title}` : ''} (identity: \`${i.id}\`) in ${names.owner.name}'s agent company.`);
-  }
-  parts.push(howWeTalk(i, managerId, names));
   const company = read(join(companyDir, 'company.md'));
   if (company) parts.push(company);
   const directives = read(join(companyDir, 'directives.md'));
   if (directives) parts.push(directives);
+  parts.push(howWeTalk(managerId, names));
   if (i.project) {
     const charter = read(join(companyDir, 'projects', `${i.project}.md`));
     if (charter) parts.push(charter);
+  }
+  const boss = `You report to \`${i.reports_to ?? OWNER}\`.`;
+  const dossier = read(join(companyDir, 'identities', `${i.id}.md`));
+  if (dossier) {
+    parts.push(`# Your identity\n\nYou are ${i.name}${i.title ? `, ${i.title}` : ''} (identity: \`${i.id}\`) in ${names.owner.name}'s agent company. ${boss} This is your dossier:\n\n${dossier}`);
+  } else if (i.team_kind === 'task' || i.source === 'runtime') {
+    parts.push(`${!i.project && opener?.team === HELPER_TEAM ? helperWorker(i, names) : taskWorker(i, companyDir)}\n\n${boss}`);
+  } else {
+    parts.push(`# Your identity\n\nYou are ${i.name}${i.title ? `, ${i.title}` : ''} (identity: \`${i.id}\`) in ${names.owner.name}'s agent company. ${boss}`);
   }
   if (domain) parts.push(domainSection(domain.project, domain.domain, domain.page));
   return parts.join('\n\n---\n\n') + '\n';
