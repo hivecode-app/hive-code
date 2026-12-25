@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import Database from 'better-sqlite3';
-import { latestTag, pinnedClaude, migrationBody } from './engine.mjs';
+import { latestTag, pinnedClaude, pinnedCodex, migrationBody } from './engine.mjs';
 import { ORG_VERSION, orgVersion, orgPlan, migrateOrg } from './org-migrations.mjs';
 
 const ENGINE = join(import.meta.dirname, 'engine.mjs');
@@ -19,6 +19,13 @@ test('latest-tag: the highest vX.Y.Z by number, pre-releases and other tags skip
 test('pinned-claude: read from the engine itself', () => {
   assert.match(pinnedClaude(), /^\d+\.\d+\.\d+$/);
   assert.equal(execFileSync('node', [ENGINE, 'pinned-claude'], { encoding: 'utf8' }).trim(), pinnedClaude());
+});
+
+test('pinned-codex: read from the engine itself, and the contract names the same version', () => {
+  assert.equal(execFileSync('node', [ENGINE, 'pinned-codex'], { encoding: 'utf8' }).trim(), pinnedCodex());
+  const contract = readFileSync(join(import.meta.dirname, '../adapter/contract.yaml'), 'utf8');
+  assert.equal(/^codex:\n  pinned: "([^"]+)"/m.exec(contract)?.[1], pinnedCodex());
+  assert.notEqual(pinnedCodex(), pinnedClaude());
 });
 
 const ORG = '# comment stays\nversion: 1   # the format\nowner: owner\nteams: []\n';

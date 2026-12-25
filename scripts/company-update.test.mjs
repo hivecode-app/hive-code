@@ -14,13 +14,14 @@ const git = 'git -c user.email=t@t -c user.name=t -c init.defaultBranch=main';
 
 // The stub engine.mjs: org-plan from $FAKE_ORG_PLAN, Claude pin from the engine's own `pin` file.
 const ENGINE_STUB = `#!/usr/bin/env node
-import { readFileSync, writeFileSync, copyFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, copyFileSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const [cmd, a, b] = process.argv.slice(2);
 if (cmd === 'latest-tag') console.log(process.env.FAKE_LATEST ?? '');
 if (cmd === 'pinned-claude') console.log(readFileSync(join(root, 'pin'), 'utf8').trim());
+if (cmd === 'pinned-codex' && existsSync(join(root, 'codex-pin'))) console.log(readFileSync(join(root, 'codex-pin'), 'utf8').trim());
 if (cmd === 'org-plan') console.log(process.env.FAKE_ORG_PLAN ?? 'ok 1 1');
 if (cmd === 'org-migrate') { if (process.env.FAKE_MIGRATE_FAIL) process.exit(1); const f = join(a, 'company/org.yaml'); writeFileSync(f, readFileSync(f, 'utf8').replace('version: 1', 'version: 2')); console.log('body'); }
 if (cmd === 'events-seq') console.log(5);
@@ -58,11 +59,16 @@ if [[ "$*" == *http_code* ]]; then echo 200; else echo '{"live_shifts":1}'; fi`)
   writeFileSync(join(origin, 'scripts/install-claude.sh'), `#!/usr/bin/env bash
 set -e; root="$AGENT_COMPANY_DATA/claude"; mkdir -p "$root/$1"; ln -sfn "$1" "$root/current"`);
   chmodSync(join(origin, 'scripts/install-claude.sh'), 0o755);
+  writeFileSync(join(origin, 'scripts/install-codex.sh'), `#!/usr/bin/env bash
+echo "install-codex $*" >>"${log}"; [[ -z "$FAKE_CODEX_FAIL" ]] || exit 1
+root="$AGENT_COMPANY_DATA/codex"; mkdir -p "$root/$1"; ln -sfn "$1" "$root/current"`);
+  chmodSync(join(origin, 'scripts/install-codex.sh'), 0o755);
   chmodSync(join(origin, 'scripts/company-update.sh'), 0o755);
   writeFileSync(join(origin, 'pin'), '2.1.303\n');
   sh(origin, `${git} init -q && ${git} add -A && ${git} commit -qm one && git tag v1.0.0`);
   writeFileSync(join(origin, 'pin'), '2.1.400\n');
-  sh(origin, `${git} commit -qam two && git tag v1.1.0`);
+  writeFileSync(join(origin, 'codex-pin'), '0.181.0\n');
+  sh(origin, `${git} add -A && ${git} commit -qm two && git tag v1.1.0`);
 
   // The install: v1.0.0 live, Claude 2.1.303 live, a state with hq.db, a company repo.
   const data = join(t, 'data'); const engines = join(data, 'engine');
@@ -119,6 +125,50 @@ test('update: verify fails after the switch, so engine and Claude go back and hq
     assert.equal(readlinkSync(join(f.data, 'claude/current')), '2.1.303');
     assert.equal(f.calls().match(/restart agent-company-hq/g).length, 2);
     assert.match(r.stdout, /engine\/current חזר ל-v1\.0\.0/);
+  } finally { f.done(); }
+});
+
+/** Codex 0.180.0 active on this install. */
+const withCodex = (f) => {
+  mkdirSync(join(f.data, 'codex/0.180.0'), { recursive: true });
+  symlinkSync('0.180.0', join(f.data, 'codex/current'));
+  return () => readlinkSync(join(f.data, 'codex/current'));
+};
+
+test('update: without Codex nothing about it is installed or said', () => {
+  const f = fixture();
+  try {
+    const r = f.run();
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.ok(!existsSync(join(f.data, 'codex')));
+    assert.doesNotMatch(f.calls() + r.stdout, /codex/i);
+  } finally { f.done(); }
+});
+
+test('update: an installed Codex moves to the pinned version, and goes back with the engine', () => {
+  const f = fixture();
+  try {
+    const current = withCodex(f);
+    const failed = f.run([], { FAKE_VERIFY_FAIL: '1' });
+    assert.equal(failed.status, 1);
+    assert.match(failed.stdout, /Codex חזר ל-0\.180\.0/);
+    assert.equal(current(), '0.180.0');
+    const r = f.run();
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(f.calls(), /install-codex 0\.181\.0 --activate/);
+    assert.equal(current(), '0.181.0');
+  } finally { f.done(); }
+});
+
+test('update: a Codex whose canary fails leaves the previous one, says so, and the engine is updated', () => {
+  const f = fixture();
+  try {
+    const current = withCodex(f);
+    const r = f.run([], { FAKE_CODEX_FAIL: '1' });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.equal(current(), '0.180.0');
+    assert.equal(readlinkSync(join(f.engines, 'current')), 'v1.1.0');
+    assert.match(readFileSync(join(f.state, 'update/last-summary.txt'), 'utf8'), /Codex נשאר 0\.180\.0/);
   } finally { f.done(); }
 });
 

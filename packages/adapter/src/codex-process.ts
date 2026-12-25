@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { LineSplitter, type EngineEvent, type Priority } from '@company/shared';
+import { codexBin } from './binary.ts';
 import { procStartOf, type ClaudeProcessHandlers } from './claude-process.ts';
 import { buildEnv, type ShiftSpec } from './spec.ts';
 import type { WorkerProcess } from './worker-process.ts';
@@ -239,7 +240,7 @@ export class CodexProcess implements WorkerProcess {
     env.CODEX_HOME = codexHome(spec.stateRoot);
     // The existing ChatGPT login is the credential. No implicit API-key billing.
     delete env.OPENAI_API_KEY;
-    this.child = spawnFn(spec.codexBin ?? 'codex', ['app-server', '--listen', 'stdio://'], {
+    this.child = spawnFn(spec.codexBin ?? codexBin(), ['app-server', '--listen', 'stdio://'], {
       cwd: spec.cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true,
     });
     this.pid = this.child.pid ?? -1;

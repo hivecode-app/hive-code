@@ -23,6 +23,18 @@ export function resolveClaudeBin(opts: { env?: NodeJS.ProcessEnv; home?: string 
   throw new Error(`pinned claude not found under ${root}; run scripts/install-claude.sh ${PINNED_VERSION}`);
 }
 
+/** The Codex version the adapter is written against (adapter/contract.yaml `codex`). Installed only where Codex is wanted. */
+export const CODEX_PINNED_VERSION = '0.180.0';
+
+/**
+ * The Codex that runs workers: ~/.local/share/agent-company/codex/current/codex, next to Claude's. `current` moves only
+ * after scripts/canary-codex.mjs passed (scripts/install-codex.sh), so there is no fallback to another version or to
+ * `codex` on PATH. Not installed: starting it fails with ENOENT.
+ */
+export function codexBin(home = homedir()): string {
+  return join(home, '.local/share/agent-company/codex/current/codex');
+}
+
 export function binaryVersion(bin: string): string | null {
   try {
     const out = execFileSync(bin, ['--version'], {

@@ -1,6 +1,6 @@
 # 0001: More than one agent engine
 
-- **Status:** accepted as the plan. The company contract already allows other engines, with Claude Code as the default (dir-0013, 2026-12-25). Steps 0 to 3 are built; Codex is still off in every project.
+- **Status:** accepted as the plan. The company contract already allows other engines, with Claude Code as the default (dir-0013, 2026-12-25). Steps 0 to 4 are built; Codex is still off in every project.
 - **Date:** 2026-12-25
 - **Scope:** `packages/adapter`, `packages/shift-host`, `packages/hooks`, `packages/hq`, the project charter
 - **Versions checked:** Claude Code 2.1.358, Codex CLI 0.180.0. The other CLIs were checked from their public docs only, not run.
@@ -106,7 +106,7 @@ Two modes exist. `codex/lean` moves the whole company to Codex for the owner's d
 | 8 | `~/.codex/AGENTS.md` loads into every worker | The owner's personal instructions mix with the contract. For Claude we exclude the equivalent file | `instructionSources` in the `thread/start` reply | 3 |
 | 9 | New instructions on resume wait for a compaction | A changed contract does not reach a resumed Codex shift | Measured: the old text answered until a compaction, then the new one | 3 |
 | 10 | Task workers only, on the main server only | No standing worker or manager, no second machine | `ingest.ts`, `scheduler.ts` | 7; second machine: not planned |
-| 11 | The binary is whatever is on `PATH` | An update can break us with no canary | no Codex rows in `adapter/contract.yaml` | 4 |
+| 11 | The binary is whatever is on `PATH` | An update can break us with no canary | no Codex rows in `adapter/contract.yaml` | 4 (closed, see [below](#step-4-as-built)) |
 | 12 | The review command names a fixed Claude model | It ages with every model release | `codexTaskInstructions` | 1 |
 | 13 | No browser, no subagents, and the repo's Claude skills do not load | Tasks that need them stop as blocked, and the review goes through `claude -p` | `CODEX_TASK_NO_MCP`, `features.multi_agent: false` | 5 |
 
@@ -142,7 +142,7 @@ Measured in step 2:
 - **"Read" is the `userMessage` item.** It carries the id we sent (`clientUserMessageId`), and by the time it completes the message is in the rollout file on disk. The reply to `turn/steer` only means "taken": a turn that is interrupted, or a process that dies, before the item appears drops the message with no notice. So a message counts as read only from the item, one that a turn ended without reading goes back to the line, one whose turn was refused or failed before the item goes back to `hq`, which sends it once more to the same shift and then reports it as failed, and after a crash `shift-host` checks the rollout file and hands `hq` what is not there, to send again.
 - **Codex reads a steered message at once, also while a command runs.** The command keeps running and the turn goes on after the answer.
 - **A message steered while Codex writes a text makes it drop that text and start over.** The adapter holds the message until the text closes.
-- **`turn/interrupt` leaves the turn's commands running.** `thread/backgroundTerminals/terminate` stops them, by the item's `processId`. It needs `experimentalApi` in `initialize`, so it belongs in the canary of step 4.
+- **`turn/interrupt` leaves the turn's commands running.** `thread/backgroundTerminals/terminate` stops them, by the item's `processId`. It needs `experimentalApi` in `initialize`, so the canary of step 4 checks it.
 - **The wrapper is one shell-quoted word**, sometimes in mixed quotes. `commandActions` also has the bare command, but it drops parts of a pipe (`| head -2`), so it cannot decide what is safe to cut. We undo the quoting, and a line we do not fully understand stays wrapped, which is never safe.
 
 Measured in step 3:
@@ -226,7 +226,7 @@ Each step is one PR and leaves the company working. Claude workers do not change
 | **1. Guards on Codex** (done; live check: `scripts/smoke-codex-guards.mjs`) | Our hooks in the thread config with `onFailure: "block"`; a strict mode in `cli.ts` that refuses on its own errors, used for Codex; `apply_patch` in `guard.ts`; the two hook checks; the handoff through `SessionStart`; merges recorded; the review model from config | A Codex worker cannot merge without a review or run a forbidden command | A real Codex session is refused all three kinds, and a test that breaks the hook on purpose is refused too |
 | **2. Messages to a working Codex worker** (done; live check: `scripts/smoke-codex-messages.mjs`) | `turn/steer` for `next`; bare command names, so `now` can interrupt safely | A message arrives in the middle of the work, not at its end | A message sent during a long command is answered in the same turn |
 | **3. Context, usage and effort** (done; live check: `scripts/smoke-codex-context.mjs`) | Usage mapping, compaction event, automatic compaction limit, effort, ignoring the personal `AGENTS.md`; a resume whose prompt changed compacts first | Long Codex tasks do not bloat, and the numbers on screen are real | Context and cache rows exist for a Codex shift, and a contract change reaches a rested worker |
-| **4. Canary and pinned version** | Codex rows in `adapter/contract.yaml`, checks in `canary.mjs`, a pinned binary, a login check | A Codex update does not break workers by surprise | The canary fails when hook trust stops working |
+| **4. Canary and pinned version** (done, see [below](#step-4-as-built)) | Codex rows in `adapter/contract.yaml`, a canary of its own (`scripts/canary-codex.mjs`), a pinned binary, a login check | A Codex update does not break workers by surprise | The canary fails when hook trust stops working |
 | **5. The rest of a worker's tools** | The browser, by the task's choice; subagents, only if our hooks run inside them; the repo's skills | Codex takes tasks that need a browser, and can split work | A forbidden command inside a subagent is refused. If not, subagents stay off and this document says so |
 | **6. General interface** | `EngineAdapter`, capabilities, the `engine` column; no change in behaviour | Nothing visible. It makes every later engine cheap | No engine checks left in `hq` outside the registry and `codex/lean`, which step 7 removes |
 | **7. Choosing an engine** | Task, worker, project and company levels; standing workers on Codex; engine shown in the app; quota per engine. Replaces `codex/lean` | Chooses who runs on what, from the app | The manager itself can run a day on Codex |
@@ -240,9 +240,20 @@ Each step is one PR and leaves the company working. Claude workers do not change
 
 **Trial between 4 and 5:** turn Codex on in one project and give it a few real tasks. The code has never carried one here, so expect findings the tests do not show.
 
+### Step 4 as built
+
+- **Workers run only `~/.local/share/agent-company/codex/current`.** The pinned version is `CODEX_PINNED_VERSION` in `packages/adapter/src/binary.ts`, 0.180.0. A `codex` on `PATH` is not used and not changed. The login in `~/.codex` is still shared with it.
+- **`current` moves only after the canary passed.** `scripts/install-codex.sh --activate` installs the pinned version from npm, runs `scripts/canary-codex.mjs` and then moves `current`. If the version is not the expected one, or a check fails, the previous version stays. Unlike Claude Code there is no fallback to a version that is installed but not active.
+- **Codex stays optional.** `install.sh` does not install it. Without it `hq` runs as usual, the home screen has no Codex row, and `open_team` with `engine: codex` is refused with the command that installs it.
+- **`company update` moves Codex only where it is installed.** If its canary fails, the previous Codex stays, the summary says so and the rest of the update goes on. This differs from Claude Code, where it stops the update: a full ChatGPT week should not hold back a fix to the engine. The new engine may then run a Codex it was not tested with; the checks of step 1 still end a shift whose guard does not run. If the update itself rolls back, so does Codex.
+- **The canary uses a real session, about a minute and a little of the weekly quota**, so it is not in CI. It covers the login, the quota, hook trust, the guard and a guard that dies, `turn/steer`, resume and the rollout file, and `thread/backgroundTerminals/terminate`.
+- **An explicit stop of a Codex turn also ends processes the worker left running in that turn**, such as a dev server it started in the background of the session. `turn/interrupt` alone leaves them, and the adapter cannot tell them from the command the worker is waiting for. One left from an earlier turn keeps running.
+
+To move to a newer Codex: `scripts/install-codex.sh <version>`, run `scripts/canary-codex.mjs --bin <its codex> --expect <version>` and both `smoke-codex-*` scripts, then change `CODEX_PINNED_VERSION` and `codex` in `adapter/contract.yaml` in one PR.
+
 ### Known risks
 
-- `bypass_hook_trust` in the thread config may change or disappear. Step 1 refuses to run without hooks, and step 4 adds the canary.
+- `bypass_hook_trust` in the thread config may change or disappear. Step 1 refuses to run without hooks, and the canary of step 4 fails.
 - `codex app-server` is marked experimental in its own `--help`.
 - Step 7 touches scheduling and accounts, the most delicate part of `hq`. It may split into two PRs.
 - For Antigravity, how to add our prompt text is not documented in the pages we read. If the trial finds no clean way, step 9 stops there and opencode goes first.

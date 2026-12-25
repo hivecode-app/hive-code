@@ -11,9 +11,11 @@
 #      the update stops until it is merged: nothing is rewritten in place), then `company check`;
 #   3. backs hq.db up and runs the new engine's migrations on a copy of it;
 #   4. installs the Claude Code version the new engine is pinned to (scripts/install-claude.sh, with its canary);
+#      where Codex is installed too (codex/current), its pinned version the same way (scripts/install-codex.sh). Codex is
+#      optional, so if its canary fails the previous Codex stays and the update goes on;
 #   5. switches engine/current, restarts hq safely (live shifts survive, scripts/lib/hq-restart.sh), and verifies
 #      production end to end (scripts/verify-prod.mjs);
-#   6. anything failing after the switch puts the previous engine and Claude Code back and restarts hq on them.
+#   6. anything failing after the switch puts the previous engine, Claude Code and Codex back and restarts hq on them.
 #      hq.db stays as the new hq migrated it: migrations only add (packages/hq/src/store.ts), and an older hq reads a
 #      newer schema. The backup from step 3 is kept and named in the summary.
 #   7. old versions go once no live shift runs them: a shift runs the code of the version that was current when it
@@ -55,7 +57,7 @@ say() { summary+=("$1"); echo "• $1"; }
 step() { echo; echo "── $1"; }
 
 cur="$(basename "$self")"
-tag=""; new=""; switched=0; claude_prev=""; claude_changed=0; hq_restarted=0; backup=""
+tag=""; new=""; switched=0; claude_prev=""; claude_changed=0; codex_prev=""; codex_changed=0; hq_restarted=0; backup=""
 
 finish() {
   local rc=$1
@@ -88,6 +90,10 @@ rollback() {
       rm -f "$DATA/claude/current"
       say "Claude Code: לא הייתה גרסה פעילה לפני העדכון, current הוסר"
     fi
+  fi
+  if ((codex_changed)); then
+    ln -sfn "$codex_prev" "$DATA/codex/.current.new" && mv -T "$DATA/codex/.current.new" "$DATA/codex/current"
+    say "Codex חזר ל-$codex_prev"
   fi
   if ((hq_restarted)); then
     if systemctl --user restart agent-company-hq && wait_health; then say "hq הופעל מחדש על $cur"
@@ -220,6 +226,20 @@ else
   claude_changed=1
   "$new/scripts/install-claude.sh" "$pin" --activate >"$USTATE/last-claude.txt" 2>&1 || fail "התקנת Claude Code $pin נכשלה ($USTATE/last-claude.txt)"
   say "Claude Code ${claude_prev:-(אין)}→$pin, ה-canary עבר"
+fi
+
+# ── Codex, only where it is installed: the version this engine is pinned to ──
+codex_prev="$(readlink "$DATA/codex/current" 2>/dev/null || true)"
+codex_pin="$(node "$new/scripts/engine.mjs" pinned-codex 2>/dev/null || true)"   # an engine from before the pin has none
+if [[ -n "$codex_prev" && -n "$codex_pin" ]]; then
+  step "Codex"
+  if [[ "$codex_prev" == "$codex_pin" ]]; then say "Codex $codex_pin, כמו קודם"
+  elif "$new/scripts/install-codex.sh" "$codex_pin" --activate >"$USTATE/last-codex.txt" 2>&1; then
+    codex_changed=1
+    say "Codex $codex_prev→$codex_pin, ה-canary עבר"
+  else
+    say "Codex נשאר $codex_prev: ההתקנה או ה-canary של $codex_pin נכשלו ($USTATE/last-codex.txt). שאר העדכון ממשיך"
+  fi
 fi
 
 # ── switch, safe restart, verify ────────────────────────────────────────────

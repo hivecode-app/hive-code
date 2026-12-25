@@ -4,6 +4,7 @@
 // its own Claude Code version before anything is switched.
 //   node scripts/engine.mjs latest-tag <git-url>          the highest vX.Y.Z tag there (nothing printed: no tag)
 //   node scripts/engine.mjs pinned-claude                  the Claude Code version this engine is pinned to
+//   node scripts/engine.mjs pinned-codex                   the same for Codex
 //   node scripts/engine.mjs org-plan <companyHome>         ok | migrate <from> <to> | newer <from> <to> | missing ...
 //   node scripts/engine.mjs org-migrate <companyHome>      rewrites <companyHome>/company/org.yaml to this engine's format;
 //                                                           prints the PR body
@@ -30,6 +31,13 @@ export function pinnedClaude(engineRoot = engine) {
   const src = readFileSync(join(engineRoot, 'packages/adapter/src/binary.ts'), 'utf8');
   const v = /export const PINNED_VERSION = '([^']+)'/.exec(src)?.[1];
   if (!v) throw new Error(`אין PINNED_VERSION ב-${engineRoot}`);
+  return v;
+}
+
+export function pinnedCodex(engineRoot = engine) {
+  const src = readFileSync(join(engineRoot, 'packages/adapter/src/binary.ts'), 'utf8');
+  const v = /export const CODEX_PINNED_VERSION = '([^']+)'/.exec(src)?.[1];
+  if (!v) throw new Error(`אין CODEX_PINNED_VERSION ב-${engineRoot}`);
   return v;
 }
 
@@ -64,6 +72,9 @@ async function main([cmd, ...a]) {
     }
     case 'pinned-claude':
       console.log(pinnedClaude());
+      return;
+    case 'pinned-codex':
+      console.log(pinnedCodex());
       return;
     case 'org-plan': {
       const p = orgPlan(readFileSync(join(a[0], 'company/org.yaml'), 'utf8'));
@@ -118,7 +129,7 @@ async function main([cmd, ...a]) {
       console.log(ORG_VERSION);
       return;
     default:
-      console.error('usage: engine.mjs latest-tag|pinned-claude|org-plan|org-migrate|db-backup|db-migrate-dry|events-seq|shifts-rested|org-version');
+      console.error('usage: engine.mjs latest-tag|pinned-claude|pinned-codex|org-plan|org-migrate|db-backup|db-migrate-dry|events-seq|shifts-rested|org-version');
       process.exit(2);
   }
 }

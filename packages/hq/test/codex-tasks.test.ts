@@ -229,6 +229,24 @@ test('the home shows Codex\'s week after the accounts; a failed read keeps the l
   } finally { await e.cleanup(); }
 });
 
+test('Codex is not installed: no row on the home, a Codex task is refused with the way to install it, Claude tasks go on', async () => {
+  const e = await env(ON, 23);
+  try {
+    let missing: Error | null = null;
+    await appServerLimits('/nonexistent/codex')().catch((x: Error) => { missing = x; });
+    e.limits.set(missing!);
+    await e.hq.codexQuota.refresh();
+    assert.equal(e.hq.home.current().quota!.find((q) => q.name === 'codex'), undefined);
+    const r = await post(e.sock, open({ name: 'x', purpose: 'y', project: 'agent-company', engine: 'codex' }, 'yoav-c:1'));
+    assert.equal(r.status, 409);
+    assert.match(r.json.reason, /Codex לא מותקן.*install-codex\.sh/);
+    assert.equal((await post(e.sock, open({ name: 'רגילה', purpose: 'y', project: 'agent-company' }, 'yoav-c:2'))).status, 200);
+    e.limits.set({ usedPercent: 3, resetsAt: null, plan: null });
+    await e.hq.codexQuota.refresh();
+    assert.equal(e.hq.codexQuota.blocked(), null, 'installed since');
+  } finally { await e.cleanup(); }
+});
+
 test('the quota is read from codex app-server itself (the fake speaks its protocol)', async () => {
   const fake = new URL('../../adapter/test/fixtures/fake-codex.mjs', import.meta.url).pathname;
   assert.deepEqual(await appServerLimits(fake)(), { usedPercent: 4, resetsAt: 1_900_000_000_000, plan: null });
