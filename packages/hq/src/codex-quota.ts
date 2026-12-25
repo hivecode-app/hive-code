@@ -23,6 +23,8 @@ export type CodexLimitsReader = () => Promise<CodexLimits>;
 export interface CodexQuotaState extends CodexLimits {
   snapshotAt: number | null;
   error: string | null;
+  /** The pinned Codex is not on this server (scripts/install-codex.sh). */
+  missing?: boolean;
 }
 
 const META = 'codex.quota';
@@ -39,8 +41,15 @@ export function codexOf(labels: string | null | undefined): { model: string | nu
 export const DEFAULT_TASK_MAX_PERCENT = 20;
 
 /** One short-lived `codex app-server`: initialize, read the rate limits, exit. No turn, no thread. */
-export function appServerLimits(bin = 'codex', timeoutMs = 20_000): CodexLimitsReader {
-  return () => new Promise((resolve, reject) => {
+export function appServerLimits(codexBin?: string, timeoutMs = 20_000): CodexLimitsReader {
+  return async () => {
+    const bin = codexBin ?? ((await import('@company/adapter' as string)) as { codexBin: () => string }).codexBin();
+    return readLimits(bin, timeoutMs);
+  };
+}
+
+function readLimits(bin: string, timeoutMs: number): Promise<CodexLimits> {
+  return new Promise((resolve, reject) => {
     const env = { ...process.env };
     delete env.OPENAI_API_KEY; // the ChatGPT login only, as in codex-process.ts
     const child = spawn(bin, ['app-server', '--listen', 'stdio://'], { stdio: ['pipe', 'pipe', 'ignore'], env });
@@ -99,8 +108,9 @@ export class CodexQuota {
     try {
       next = { ...(await this.read()), snapshotAt: this.store.now(), error: null };
     } catch (e) {
-      // The last good numbers stay, with why this read failed.
-      next = { usedPercent: prev?.usedPercent ?? null, resetsAt: prev?.resetsAt ?? null, plan: prev?.plan ?? null,
+      // Not installed: no numbers at all, so the home shows no Codex row. Otherwise the last good ones stay, with why this read failed.
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') next = { usedPercent: null, resetsAt: null, plan: null, snapshotAt: null, error: 'codex is not installed', missing: true };
+      else next = { usedPercent: prev?.usedPercent ?? null, resetsAt: prev?.resetsAt ?? null, plan: prev?.plan ?? null,
         snapshotAt: prev?.snapshotAt ?? null, error: (e as Error).message.slice(0, 160) };
     }
     this.store.setMeta(META, JSON.stringify(next));
@@ -111,6 +121,7 @@ export class CodexQuota {
   /** Why a new Codex task can't start now (Hebrew, for the opener), or null when it can. Unknown = it may start. */
   blocked(): string | null {
     const s = this.state();
+    if (s?.missing) return 'Codex לא מותקן בשרת הזה. מתקינים עם `scripts/install-codex.sh --activate` מתיקיית המנוע, ותוך 10 דקות מההתקנה אפשר לפתוח משימות';
     const now = this.store.now();
     // A read from a week that has already reset says nothing about this one: unknown, like no read.
     if (s?.usedPercent == null || (s.resetsAt != null && s.resetsAt <= now)) return null;

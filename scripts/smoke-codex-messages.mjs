@@ -1,4 +1,4 @@
-// Live check of messages to a working Codex worker (docs/decisions/0001, step 2). Needs the `codex` CLI with its ChatGPT
+// Live check of messages to a working Codex worker (docs/decisions/0001, step 2). Needs the pinned Codex (scripts/install-codex.sh) with its ChatGPT
 // login, and uses a little of its quota, so it is not in CI: node scripts/smoke-codex-messages.mjs
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';

@@ -89,6 +89,7 @@ test('a task worker on Codex: task instructions, no browser (also not the one in
     assert.deepEqual(start.config.mcp_servers.browser, { command: 'true', enabled: false });
     assert.equal(start.config.mcp_servers.company.required, true);
     assert.equal(start.config['features.apps'], false);
+    assert.equal(start.config['agents.enabled'], false, 'no subagents: the feature flag alone does not turn them off');
     assert.equal(start.model, 'gpt-6-astra');
   } finally { await p.stop(100); rmSync(root, { recursive: true, force: true }); }
   // The continuity mode keeps what it had.

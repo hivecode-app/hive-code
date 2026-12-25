@@ -1,11 +1,11 @@
-// Live check of the guards on a real Codex session (docs/decisions/0001, step 1). Needs the `codex` CLI with its ChatGPT
+// Live check of the guards on a real Codex session (docs/decisions/0001, step 1). Needs the pinned Codex (scripts/install-codex.sh) with its ChatGPT
 // login, and uses a little of its quota, so it is not in CI: node scripts/smoke-codex-guards.mjs
 // `gh` is a fake on PATH and the repo in the commands does not exist: a guard that fails here merges nothing.
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CodexProcess } from '../packages/adapter/src/index.ts';
+import { CodexProcess, codexBin as pinnedCodex } from '../packages/adapter/src/index.ts';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const cli = join(repoRoot, 'packages/hooks/src/cli.ts');
@@ -30,7 +30,7 @@ process.stdout.write(spawnSync(process.execPath, [${JSON.stringify(cli)}, ...pro
 `);
 // Codex as it would be if the trust setting stopped working: every hook is skipped, with no error.
 const untrusted = file('untrusted-codex', `#!/bin/sh
-sed -u 's/"bypass_hook_trust":true/"bypass_hook_trust":false/g' | codex "$@"
+sed -u 's/"bypass_hook_trust":true/"bypass_hook_trust":false/g' | ${JSON.stringify(pinnedCodex())} "$@"
 `);
 
 let failed = 0;

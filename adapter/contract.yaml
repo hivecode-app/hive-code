@@ -1,8 +1,9 @@
-# Claude Code internals the company depends on (B.6), one row per internal.
+# Claude Code and Codex internals the company depends on (B.6), one row per internal.
 # Source: research/05 §8 (adopted as is) + B.6 extensions + findings on 2.1.303 and 2.1.358.
 #
 # Fields
 #   id          stable key; scripts/canary.mjs reports by it
+#   engine      codex = a row about Codex, checked by scripts/canary-codex.mjs (docs/decisions/0001); absent = Claude Code
 #   internal    what we touch
 #   use         what breaks for us if it changes
 #   stability   high | medium | low (research/05 §5)
@@ -14,10 +15,14 @@
 #
 # Run: node scripts/canary.mjs [--bin <claude>] [--model haiku] [--json]
 # Pinned binary: ~/.local/share/agent-company/claude/<ver>/claude (current -> 2.1.358).
+# Codex: node scripts/canary-codex.mjs; ~/.local/share/agent-company/codex/<ver>/codex, only where it is installed.
 
 version: 1
 pinned: "2.1.358"
 verified_on: ["2.1.303", "2.1.358"]
+codex:
+  pinned: "0.180.0"
+  verified_on: ["0.180.0"]
 
 rows:
   - id: stream_json
@@ -218,7 +223,7 @@ rows:
     check: "-"
     fast: false
     disables: config-dir accounts
-    evidence: research/05 §4 (failed: same account in both dirs)
+    evidence: "research/05 §4 (failed: same account in both dirs)"
 
   - id: credentials_expiry
     internal: ".credentials.json expiresAt / refreshTokenExpiresAt"
@@ -314,7 +319,7 @@ rows:
 
   - id: resume_interrupted_turn
     internal: "CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1"
-    use: NOT set by the company (buildEnv). If enabled, the interrupted tool RE-RUNS: side-effect tools (push, deploy, pay) need idempotency; the host reports interruptedTools{sideEffect} for the Resume Delta
+    use: "NOT set by the company (buildEnv). If enabled, the interrupted tool RE-RUNS: side-effect tools (push, deploy, pay) need idempotency; the host reports interruptedTools{sideEffect} for the Resume Delta"
     stability: medium
     canary: "kill -9 mid sleep tool; resume with the env -> task_started again"
     check: "-"
@@ -491,3 +496,201 @@ rows:
     fast: true
     disables: shifts (would block on hq)
     evidence: B.5
+
+  - id: codex_app_server
+    engine: codex
+    internal: "`codex app-server --listen stdio://`: initialize, thread/start, turn/start, item/*, turn/completed; a command arrives as `/bin/bash -lc '…'`"
+    use: "control channel of a Codex shift; safe-tools.ts knows only the bare command"
+    stability: low
+    canary: "a turn with one command: the bare command, its output, our message id read, the reply"
+    check: [codex_version, codex_command]
+    fast: true
+    disables: "Codex tasks"
+    evidence: "`app-server` is marked experimental in its own --help"
+
+  - id: codex_login
+    engine: codex
+    internal: "account/read -> account.type == chatgpt"
+    use: "never bill an API key by itself"
+    stability: medium
+    canary: "initialize ends with the ChatGPT login"
+    check: [codex_login]
+    fast: true
+    disables: "Codex tasks"
+    evidence: "0.180.0"
+
+  - id: codex_rate_limits
+    engine: codex
+    internal: "account/rateLimits/read: primary/secondary {usedPercent, windowDurationMins, resetsAt}"
+    use: "the weekly quota on the home screen, and the guard on new Codex tasks (codex-quota.ts)"
+    stability: medium
+    canary: "a 10080-minute window with numbers"
+    check: [codex_quota]
+    fast: true
+    disables: "Codex quota"
+    evidence: "0.180.0"
+
+  - id: codex_token_usage
+    engine: codex
+    internal: "thread/tokenUsage/updated: `last` (one model call) and `total` (the thread) with totalTokens, inputTokens (cached included), cachedInputTokens, cacheWriteInputTokens, outputTokens; modelContextWindow; thread/read"
+    use: "context size, tokens per turn and cache use in hq; thread/read is the liveness check"
+    stability: medium
+    canary: "context and window > 0 after a turn, and every count is there by name"
+    check: [codex_usage]
+    fast: true
+    disables: "context size of a Codex shift"
+    evidence: "0.180.0"
+
+  - id: codex_hook_trust
+    engine: codex
+    internal: "`bypass_hook_trust: true` and `hooks` in the config of thread/start and thread/resume; hook/completed with run.source `sessionFlags` and a run.id that ends with the item id"
+    use: "our hooks run at all. Untrusted hooks are skipped with no error, and the adapter then ends the shift (guard_missing)"
+    stability: low
+    canary: "SessionStart hands over a codeword; both hooks reach the spool; every command here had its own PreToolUse report"
+    check: [codex_session_start, codex_hooks_spool]
+    fast: true
+    disables: "Codex tasks (no guard, no worker)"
+    evidence: "0.180.0. Not documented by Codex"
+
+  - id: codex_guard
+    engine: codex
+    internal: "PreToolUse for `Bash` and `apply_patch`, with the command or the patch in tool_input.command"
+    use: "the five classes, the main checkouts and the merge gate (packages/hooks)"
+    stability: medium
+    canary: "`shutdown --help` is refused, and so is a patch in a main checkout; also live: scripts/smoke-codex-guards.mjs"
+    check: [codex_guard_refuses, codex_patch_guarded]
+    fast: true
+    disables: "Codex tasks"
+    evidence: "0.180.0. Text typed into a running process (write_stdin) is not checked, and Codex documents that"
+
+  - id: codex_guard_on_failure
+    engine: codex
+    internal: "`onFailure: block` on a command hook, in this exact spelling"
+    use: "a guard that crashes or runs out of time refuses the call"
+    stability: low
+    canary: "a hook that exits 3: the command does not run"
+    check: [codex_guard_failure_blocks]
+    fast: true
+    disables: "Codex tasks"
+    evidence: "0.180.0: with `on_failure` a crash let the command through, with no warning"
+
+  - id: codex_steer
+    engine: codex
+    internal: "turn/steer {expectedTurnId, clientUserMessageId}, and the userMessage item with our id as clientId"
+    use: "a message reaches a worker in the middle of its turn, and counts as read only from the item"
+    stability: medium
+    canary: "a question during `sleep 15` is read and answered in the same turn; also live: scripts/smoke-codex-messages.mjs"
+    check: [codex_steer]
+    fast: true
+    disables: "messages in the middle of a turn"
+    evidence: "0.180.0"
+
+  - id: codex_background_terminals
+    engine: codex
+    internal: "turn/interrupt, then thread/backgroundTerminals/terminate {threadId, processId} -> {terminated}; needs experimentalApi in initialize"
+    use: "stop: turn/interrupt alone leaves the turn's commands running. It also ends a process the worker left running in that turn"
+    stability: low
+    canary: "interrupt during `sleep 617`: the turn ends as interrupted, terminate answers terminated: true, the process is gone"
+    check: [codex_background_terminals]
+    fast: true
+    disables: "stop button and urgent messages on Codex"
+    evidence: "0.180.0"
+
+  - id: codex_resume
+    engine: codex
+    internal: "thread/resume in a new process, with the hooks config again"
+    use: "a shift survives restarts and rests"
+    stability: medium
+    canary: "the new process quotes the first command's output, and is still refused `shutdown --help`"
+    check: [codex_resume]
+    fast: true
+    disables: "resume of a Codex shift"
+    evidence: "0.180.0"
+
+  - id: codex_rollout
+    engine: codex
+    internal: "thread.path: a JSONL file with item_completed / UserMessage.client_id per message read"
+    use: "telling a message that was read from one that was not, after a crash (codexConsumedLines)"
+    stability: low
+    canary: "the id of a message that was read is there, one never sent is not"
+    check: [codex_rollout]
+    fast: true
+    disables: "crash dedup on Codex"
+    evidence: "0.180.0"
+
+  - id: codex_mcp_servers
+    engine: codex
+    internal: "`mcp_servers` in the thread config: command, args, env, env_vars, required"
+    use: "the `company` tools (tell, status, ask) of a Codex worker"
+    stability: medium
+    canary: "the model calls a tool of a tiny stdio server named `company` and quotes its answer, with the COMPANY_SHIFT it got through env_vars; a `company` server that does not start fails thread/start"
+    check: [codex_company_tools, codex_tools_required]
+    fast: true
+    disables: "Codex tasks (a worker that cannot report)"
+    evidence: "0.180.0"
+
+  - id: codex_developer_instructions
+    engine: codex
+    internal: "`developerInstructions` in thread/start and thread/resume"
+    use: "the contract, the directives and the task's steps"
+    stability: medium
+    canary: "the model quotes a word that is only in the prompt file"
+    check: [codex_prompt_text]
+    fast: true
+    disables: "Codex tasks"
+    evidence: "0.180.0"
+
+  - id: codex_tools_off
+    engine: codex
+    internal: "`agents.enabled: false`, `features.multi_agent: false`, `features.apps: false`, and `enabled: false` on an MCP server, in the thread config"
+    use: "a task worker has no subagents, no connected ChatGPT apps and no browser"
+    stability: low
+    canary: "mcpServerStatus/list: only `company` has tools; experimentalFeature/list: apps is off; asked to start a subagent, the model has no tool for it"
+    check: [codex_tools_off]
+    fast: true
+    disables: "Codex tasks"
+    evidence: "0.180.0: `features.multi_agent: false` alone does NOT turn subagents off (a model with multi_agent_version v2 kept spawn_agent); `agents.enabled: false` does. Our hooks did run inside the subagent"
+
+  - id: codex_home
+    engine: codex
+    internal: "CODEX_HOME = <state>/codex-home, with auth.json and auth.lock as links to the owner's; `instructionSources` in the thread/start reply"
+    use: "the owner's ~/.codex/AGENTS.md, config and skills stay out of the workers, and the login stays one"
+    stability: medium
+    canary: "instructionSources is only the repo's AGENTS.md; the login works, and auth.json is still a link after it"
+    check: [codex_home]
+    fast: true
+    disables: "Codex tasks"
+    evidence: "0.180.0. A home under /tmp turns off Codex's own `apply_patch` command. A refreshed token is written to the link's target (measured on a fake server, not in the canary)"
+
+  - id: codex_compaction
+    engine: codex
+    internal: "thread/compact/start after thread/resume replaces developerInstructions; item `contextCompaction` in item/started and item/completed; a `compacted` line in the rollout file"
+    use: "a changed contract reaches a worker that rested, and hq records compactions"
+    stability: low
+    canary: "the prompt file changes between two runs: one compaction, the new word is quoted, and only the new text is held; also live: scripts/smoke-codex-context.mjs"
+    check: [codex_new_instructions]
+    fast: true
+    disables: "resume under a changed contract (the message fails out loud)"
+    evidence: "0.180.0"
+
+  - id: codex_auto_compact
+    engine: codex
+    internal: "`model_auto_compact_token_limit` in the thread config"
+    use: "long tasks compact at 240,000 tokens"
+    stability: medium
+    canary: "a limit just over the context of a short turn: Codex compacts in the middle of the next one, and finishes it"
+    check: [codex_auto_compact]
+    fast: true
+    disables: "none (Codex's own limit is left)"
+    evidence: "0.180.0"
+
+  - id: codex_effort
+    engine: codex
+    internal: "`effort` in turn/start"
+    use: "the configured effort"
+    stability: medium
+    canary: "turn_context in the rollout file says low, and medium after a resume with medium"
+    check: [codex_effort]
+    fast: true
+    disables: "none (the model's default effort)"
+    evidence: "0.180.0"

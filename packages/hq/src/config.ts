@@ -25,7 +25,7 @@ export interface HqConfig {
   /** Tests: the Claude Code version that shifts run (permission-mode.ts); absent = read from the install. */
   claudeVersion?: string | null;
   codexModel?: string;
-  /** The codex CLI (codex-quota.ts reads the weekly quota through it). Default: `codex` on PATH. */
+  /** The codex CLI (codex-quota.ts reads the weekly quota through it). Default: the pinned one (scripts/install-codex.sh). */
   codexBin?: string;
   /** Codex task workers (codex-quota.ts): a new task goes to Codex only while the week is under this %. Default 20. */
   codexTaskMaxPercent?: number;

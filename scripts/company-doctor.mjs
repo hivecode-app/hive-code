@@ -83,6 +83,8 @@ export function buildReport({ run = sh, state, configDir, data, engine = engineR
   const cfg = (() => { try { return JSON.parse(readFileSync(join(state, 'hq.config.json'), 'utf8')); } catch { return {}; } })();
   const companyHome = resolveCompanyHome({ stateRoot: state, fallback: engine, env: { ...process.env, AGENT_COMPANY_STATE: state } });
   const pinned = /export const PINNED_VERSION = '([^']+)'/.exec(readOr(join(engine, 'packages/adapter/src/binary.ts'), ''))?.[1] ?? '(לא ידוע)';
+  const codexPinned = /export const CODEX_PINNED_VERSION = '([^']+)'/.exec(readOr(join(engine, 'packages/adapter/src/binary.ts'), ''))?.[1] ?? '(לא ידוע)';
+  const codexBin = join(data, 'codex', 'current', 'codex');
   const claudeBin = join(data, 'claude', 'current', 'claude');
 
   parts.push(`# company doctor\n\nנוצר: ${now.toISOString()} · מכונה: ${hostname()}\n`
@@ -94,6 +96,7 @@ export function buildReport({ run = sh, state, configDir, data, engine = engineR
     `git: ${run('git', ['-C', engine, 'describe', '--tags', '--always', '--dirty'])} (${run('git', ['-C', engine, 'rev-parse', '--abbrev-ref', 'HEAD'])})`,
     `node: ${process.version}`,
     `Claude Code: נעול ל-${pinned}, current → ${linkOr(join(data, 'claude', 'current'))}, ${existsSync(claudeBin) ? run(claudeBin, ['--version'], { env: { ...process.env, DISABLE_AUTOUPDATER: '1' } }) : '(לא מותקן)'}`,
+    `Codex (לא חובה): נעול ל-${codexPinned}, current → ${linkOr(join(data, 'codex', 'current'))}, ${existsSync(codexBin) ? run(codexBin, ['--version']) : '(לא מותקן)'}`,
     `מערכת: ${/^PRETTY_NAME="?([^"\n]*)"?/m.exec(readOr('/etc/os-release', ''))?.[1] ?? '?'} · kernel ${run('uname', ['-r'])}`,
     `systemd: ${run('systemctl', ['--version']).split('\n')[0]}`,
     `gh: ${run('gh', ['--version']).split('\n')[0]}`,
