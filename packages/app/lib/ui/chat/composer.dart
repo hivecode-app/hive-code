@@ -674,8 +674,9 @@ class _ComposerState extends State<Composer> {
     final images = store.images(widget.identityId);
     // Until the dictated text is in, the round button is the recording's, whatever came into the field meanwhile.
     final dictating = recording || transcribing || _live != null;
-    // A recording that goes out without live text holds nothing back: a draft can be sent meanwhile.
-    final holds = recording || _live != null || _running?.live != null;
+    // A recording that goes out with no live text on screen holds nothing back: a draft can be sent meanwhile.
+    final out = _running?.live;
+    final holds = recording || _live != null || (out != null && (!out.failed || out.text.isNotEmpty));
     final hasText = !holds && (widget.controller.text.trim().isNotEmpty || images.isNotEmpty);
     final staging = !holds && images.any(store.staging);
     final f = who.gender == Gender.f;

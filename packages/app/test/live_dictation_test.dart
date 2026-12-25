@@ -178,6 +178,28 @@ void main() {
     expect(store.error, isNull);
   });
 
+  testWidgets('switched off: a draft can be sent while the recording is transcribed', (tester) async {
+    hq.refuse = StateError('503');
+    final upload = Completer<http.Response>();
+    Dictation.instance = Dictation(
+      recorder: mic,
+      jobs: DictationJobs(files),
+      live: () => LiveDictation(hq.connect),
+      client: DictateClient(baseUrl: 'https://d.example', token: 't', client: MockClient((_) => upload.future)),
+    );
+    final store = await open(tester);
+    final before = mine(store);
+    await tester.enterText(find.byType(TextField), 'draft');
+    await start(tester);
+    await stop(tester);
+    await tester.tap(find.bySemanticsLabel('שליחה'));
+    await settle(tester);
+    expect(mine(store), before + 1);
+    upload.complete(http.Response('{"text":"x"}', 200, headers: {'content-type': 'application/json; charset=utf-8'}));
+    await settle(tester);
+    expect(field(tester), 'x x');
+  });
+
   testWidgets('no last word after the end: after the silence it is taken from the recording', (tester) async {
     await open(tester);
     await start(tester);
