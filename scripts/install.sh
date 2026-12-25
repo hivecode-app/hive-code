@@ -16,8 +16,9 @@
 #   4. Claude Code at the version the engine pins (scripts/install-claude.sh), `claude auth login`, canary
 #   5. the company from starter/ in COMPANY_HOME, a local git repo
 #   6. the public address: Caddy (own domain), Cloudflare Tunnel, or Tailscale Funnel; all of them go
-#      through a user Caddy on 127.0.0.1:7480 that serves hq under /hq, /pair and assetlinks.json. With Funnel, the
-#      artifact documents (`show`) get their own origin on Funnel's port 8443 -> 127.0.0.1:7481, signed paths only
+#      through a user Caddy on 127.0.0.1:7480 that serves hq under /hq, /pair and assetlinks.json. The artifact
+#      documents (`show`) get their own origin, signed paths only: with Funnel, port 8443 -> 127.0.0.1:7481; with a
+#      domain, art.<domain>; with a tunnel, a name next to the domain (art-hq.example.com for hq.example.com)
 #   7. hq.config.json, linger, the units, hq up; a pairing code and its QR in the terminal
 #   8. scripts/verify-prod.mjs against the public address (it skips what this install does not have)
 #
@@ -159,6 +160,29 @@ record_set() {
   mkdir -p "$CONF"
   node -e 'const fs=require("fs");const [f,...kv]=process.argv.slice(1);let r={};try{r=JSON.parse(fs.readFileSync(f,"utf8"))}catch{}
 for(let i=0;i<kv.length;i+=2)r[kv[i]]=kv[i+1];fs.writeFileSync(f,JSON.stringify(r,null,2)+"\n",{mode:0o600})' "$RECORD" "$@"
+}
+
+# Whether a name is the top of its DNS zone (example.com, example.co.il) or a name inside one (hq.example.com). A name that
+# does not exist yet counts as inside only when the zone above it is Cloudflare's: above an undelegated example.co.il
+# there is only the registry's co.il.
+dns_zone_top() { # yes | no | unknown
+  node - "$1" <<'EOF'
+const dns = require('dns').promises, name = process.argv[2];
+const code = (e) => e.code;
+(async () => {
+  if (Array.isArray(await dns.resolveCname(name).catch(code))) return 'no';
+  const own = await dns.resolveSoa(name).catch(code);
+  if (typeof own === 'object') return 'yes';
+  if (own === 'ENODATA') return 'no';
+  if (own !== 'ENOTFOUND') return 'unknown';
+  for (let up = name.split('.').slice(1); up.length; up = up.slice(1)) {
+    const soa = await dns.resolveSoa(up.join('.')).catch(code);
+    if (typeof soa === 'object') return /\.ns\.cloudflare\.com$/i.test(soa.nsname) ? 'no' : 'unknown';
+    if (soa !== 'ENODATA' && soa !== 'ENOTFOUND') return 'unknown';
+  }
+  return 'unknown';
+})().then((r) => process.stdout.write(r));
+EOF
 }
 
 [ "$(id -u)" -ne 0 ] || die "לא מריצים את ההתקנה כ-root." "החברה רצה כמשתמש הרגיל שלך, כ-systemd --user. הריצו שוב בלי sudo."
@@ -426,7 +450,7 @@ EOF
 fi
 case "$address" in funnel|tunnel|domain|local) ;; *) die "‏--address: funnel, tunnel, domain או local." ;; esac
 if [[ "$address" = tunnel || "$address" = domain ]] && [ -z "$domain" ]; then domain="$(ask 'הדומיין (למשל hq.example.com):')"; fi
-domain="${domain#https://}"; domain="${domain%%/*}"
+domain="${domain#https://}"; domain="${domain%%/*}"; domain="${domain,,}"
 if [[ "$address" = tunnel || "$address" = domain ]]; then
   [[ "$domain" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "דומיין לא תקין: '$domain'"
 fi
@@ -444,10 +468,27 @@ if [ ! -x "$caddy" ]; then
 fi
 done_ "Caddy $CADDY_VERSION"
 
-origin=""
+# The documents' own origin (hq.config.json's artifactOrigin) and the Caddy site that answers it.
+origin=""; art_origin=""; art_address=""; art_hint=""
 case "$address" in
-  local) origin="http://localhost:$WEB_PORT" ;;
-  domain|tunnel) origin="https://$domain" ;;
+  local)
+    origin="http://localhost:$WEB_PORT"; art_origin="http://art.localhost:$WEB_PORT"; art_address="$art_origin"
+    art_hint="journalctl --user -u agent-company-web -n 30" ;;
+  domain)
+    origin="https://$domain"; art_host="art.$domain"; art_origin="https://$art_host"; art_address="$art_host"
+    art_hint="צריך רשומת DNS ל-$art_host, לאותה כתובת כמו $domain. אחרי שהיא קיימת: systemctl --user restart agent-company-web"
+    say "ב-DNS צריך שתי רשומות לשרת הזה: $domain, ו-$art_host למסמכים שהעובדים מציגים." ;;
+  tunnel)
+    origin="https://$domain"
+    # Cloudflare's free certificate covers the zone and one level under it, so art.hq.example.com has none: inside a
+    # zone the documents get a sibling name. At the top of a zone a sibling would be someone else's domain.
+    case "$(dns_zone_top "$domain")" in
+      yes) art_host="art.$domain" ;;
+      no) case "$domain" in app.*) art_host="art.${domain#app.}" ;; *) art_host="art-$domain" ;; esac ;;
+      *) die "$domain לא נמצא ב-DNS, ובלי זה אי אפשר לקבוע כתובת בטוחה למסמכים." "בודקים שהדומיין נכון ופעיל ב-Cloudflare, מוסיפים ב-tunnel Public Hostname: $domain → HTTP → 127.0.0.1:$WEB_PORT, ומריצים שוב." ;;
+    esac
+    art_origin="https://$art_host"; art_address="http://$art_host:$WEB_PORT"
+    art_hint="ב-Cloudflare, באותו tunnel, מוסיפים Public Hostname: $art_host → HTTP → 127.0.0.1:$WEB_PORT" ;;
   funnel)
     command -v tailscale >/dev/null || die "Tailscale לא מותקן. מתקינים פעם אחת (דורש sudo), ומריצים שוב:" \
       "curl -fsSL https://tailscale.com/install.sh | sh" "sudo tailscale up" "sudo tailscale set --operator=$(id -un)"
@@ -455,7 +496,9 @@ case "$address" in
     ts_host="$(node -e 'const s=JSON.parse(require("fs").readFileSync(0,"utf8"));if(s.BackendState!=="Running")process.exit(1);process.stdout.write((s.Self?.DNSName??"").replace(/\.$/,""))' <<<"$ts_json")" \
       || die "Tailscale לא מחובר. sudo tailscale up, ומריצים שוב."
     [ -n "$ts_host" ] || die "ל-Tailscale אין שם DNS למכונה. מפעילים MagicDNS ו-HTTPS ב-tailnet ומריצים שוב:" "https://login.tailscale.com/admin/dns"
-    origin="https://$ts_host" ;;
+    # A ts.net name has no subdomains, so the separate origin is a second port.
+    origin="https://$ts_host"; art_origin="$origin:$ART_FUNNEL_PORT"; art_address="http://:$ART_PORT"
+    art_hint="tailscale funnel status" ;;
 esac
 record_set address "$address" domain "$domain"
 
@@ -472,13 +515,12 @@ fi
 # (a site named 127.0.0.1 would answer every other Host with Caddy's empty 200). A domain gets its own TLS site too.
 domain_site=""
 [ "$address" = domain ] && domain_site="$(printf '\n%s {\n\timport hq\n}' "$domain")"
-# A ts.net name has no subdomains, so the documents' separate origin (packages/hq/src/artifacts.ts) is a second port.
-art_site=""
-[ "$address" = funnel ] && art_site="$(cat <<EOF
+art_bind=""
+[ "$address" = domain ] || art_bind=$'\n\tbind 127.0.0.1'
+art_site="$(cat <<EOF
 
-# Opaque-origin artifact documents, on Funnel's port $ART_FUNNEL_PORT. Only signed content paths reach hq.
-http://:$ART_PORT {
-	bind 127.0.0.1
+# Opaque-origin artifact documents, at $art_origin. Only signed content paths reach hq.
+$art_address {$art_bind
 	encode zstd gzip
 	handle /artifacts/* {
 		reverse_proxy 127.0.0.1:7420 {
@@ -680,7 +722,10 @@ if [ "$address" = tunnel ]; then
       has_tty || die "צריך את ה-token של ה-Cloudflare Tunnel, ואין terminal." "מריצים עם CLOUDFLARE_TUNNEL_TOKEN=<token>."
       cat <<EOF >/dev/tty
   ב-Cloudflare: Zero Trust → Networks → Tunnels → Create a tunnel (Cloudflared). שם: מה שתרצה.
-  ב-Public Hostname: $domain → HTTP → 127.0.0.1:$WEB_PORT. אחר כך מעתיקים את ה-token מפקודת ההתקנה שהוא מציג.
+  ב-Public Hostname מוסיפים שניים, שניהם HTTP → 127.0.0.1:$WEB_PORT:
+    $domain (האפליקציה)
+    $art_host (המסמכים שהעובדים מציגים)
+  אחר כך מעתיקים את ה-token מפקודת ההתקנה שהוא מציג.
 EOF
       token="$(ask 'ה-token של ה-tunnel:')"
     fi
@@ -693,7 +738,7 @@ EOF
   fi
   write_unit agent-company-tunnel.service "$MARK
 [Unit]
-Description=agent-company Cloudflare Tunnel ($domain -> 127.0.0.1:$WEB_PORT)
+Description=agent-company Cloudflare Tunnel ($domain, $art_host -> 127.0.0.1:$WEB_PORT)
 After=network-online.target
 Wants=network-online.target
 
@@ -767,9 +812,9 @@ WantedBy=default.target"
 # ── 7. hq ────────────────────────────────────────────────────────────────────
 step 7 "hq"
 mkdir -p "$STATE"; chmod 700 "$STATE"
-cfg_changed="$(node - "$STATE/hq.config.json" "$company_home" "$origin" "$UNITS/company-shift@.service" "$(id -un)" "$HOME" "$ENGINE/apk" <<'EOF'
+cfg_changed="$(node - "$STATE/hq.config.json" "$company_home" "$origin" "$UNITS/company-shift@.service" "$(id -un)" "$HOME" "$ENGINE/apk" "$art_origin" <<'EOF'
 const fs = require('fs');
-const [file, companyHome, origin, shiftTemplate, user, home, appReleaseDir] = process.argv.slice(2);
+const [file, companyHome, origin, shiftTemplate, user, home, appReleaseDir, artifactOrigin] = process.argv.slice(2);
 let c = {};
 try { c = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
 const before = JSON.stringify(c);
@@ -777,6 +822,8 @@ const host = new URL(origin).hostname;
 c.companyHome = companyHome;
 delete c.companyDir;
 c.apiUrl = `${origin}/hq`;
+// The origin of the `show` links, answered by the documents' site in the Caddyfile above.
+c.artifactOrigin = artifactOrigin;
 // The APK of the live engine (engine/current/apk), for the in-app update; hq follows the symlink on every read.
 c.appReleaseDir = appReleaseDir;
 c.shiftTemplate = shiftTemplate;
@@ -908,11 +955,10 @@ if [ "$address" = tunnel ] || [ "$address" = domain ]; then
 fi
 if out="$(node "$ENGINE/scripts/verify-prod.mjs" 2>&1)"; then
   printf '%s\n' "$out" | sed 's/^/  /'
-  if [ "$address" = funnel ]; then
-    art_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$origin:$ART_FUNNEL_PORT/" 2>/dev/null || true)"
-    if [ "$art_code" = 403 ]; then done_ "המסמכים עונים ב-$origin:$ART_FUNNEL_PORT"
-    else say "המסמכים לא עונים ב-$origin:$ART_FUNNEL_PORT (קוד ${art_code:-אין}), וקישורי show לא ייפתחו. tailscale funnel status, ומריצים שוב."; fi
-  fi
+  art_answers() { [ "$(curl -s --max-time 10 "$art_origin/" 2>/dev/null)" = 'artifact token required' ]; }
+  for _ in $(seq 10); do art_answers && break; sleep 2; done
+  if art_answers; then done_ "המסמכים עונים ב-$art_origin"
+  else say "המסמכים לא עונים ב-$art_origin, וקישורי show לא ייפתחו. $art_hint. אחר כך מריצים שוב."; fi
   printf '\n\033[1mהחברה מותקנת וזמינה ב-%s. סורקים את ה-QR, והמנהל מחכה לך באפליקציה.\033[0m\n' "$origin"
   # From this server the ts.net name may resolve inside the tailnet, so the check above need not cross Funnel.
   [ "$address" = funnel ] && say "ב-Funnel הבדיקה רצה מהשרת עצמו. מהטלפון, עם Wi-Fi כבוי, פותחים $origin/pair?code=TEST כדי לראות שהכתובת נגישה מבחוץ."

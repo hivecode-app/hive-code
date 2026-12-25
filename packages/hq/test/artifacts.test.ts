@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { ARTIFACT_LINK_TTL, ARTIFACT_TTL, artifactOrigin, csvRows, type ShowResult } from '../src/artifacts.ts';
+import { ARTIFACT_LINK_TTL, ARTIFACT_TTL, csvRows, type ShowResult } from '../src/artifacts.ts';
+import { artifactOrigin } from '../src/artifact-origin.ts';
 import sharp from 'sharp';
 import { vendorAssets } from '../src/artifact-vendor.ts';
 import { makeEnv, until } from './helpers.ts';
@@ -145,6 +146,17 @@ test('documents get their own origin: art.<host>, or port 8443 on a ts.net name 
   assert.equal(artifactOrigin('https://hq.example.com'),'https://art.hq.example.com');
   assert.equal(artifactOrigin('https://box.tail1.ts.net'),'https://box.tail1.ts.net:8443');
   assert.equal(artifactOrigin(null),'http://art.localhost');
+});
+
+test('a configured document origin wins, but never the app\'s own origin or a broken one',()=>{
+  assert.equal(artifactOrigin('https://hq.example.com','https://art-hq.example.com/'),'https://art-hq.example.com');
+  for(const bad of ['https://hq.example.com/docs','not a url','javascript:alert(1)'])
+    assert.equal(artifactOrigin('https://hq.example.com',bad),'https://art.hq.example.com');
+});
+
+test('hq signs its links on the artifactOrigin of its config',async()=>{
+  const env=await makeEnv({noStart:true,cfg:{artifactOrigin:'https://art-hq.example.com'}});
+  try {assert.equal(env.hq.artifacts.origin,'https://art-hq.example.com');} finally {await env.cleanup();}
 });
 
 test('CSV preserves quoted commas, newlines, escaped quotes and Hebrew cells',()=>{
