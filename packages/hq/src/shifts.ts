@@ -352,8 +352,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       // before it is gone). Stop it and wait, so two hosts never serve one shift.
       if (last?.unit) await this.launcher.kill(last.id, last.unit, last.machine);
       stage = 'launch_failed';
-      // Found dead, so its exit was never folded: a resume replays its log, and a new shift never reads it (#32).
-      if (last?.state === 'dead' && !resume) await this.settleUnread(last);
+      await this.settleDead(identity, resume ? shiftId : null);
       // What an older host left in the dead CLI's queue: no start brings it back, a resume included (#26).
       this.store.db.prepare(`UPDATE messages SET state = 'queued', held_by_cli = 0, shift_id = NULL, resurrected = 0
         WHERE to_identity = ? AND state = 'delivered' AND held_by_cli = 1`).run(identity);
@@ -760,8 +759,16 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       const now = this.get(id);
       if (!now || (now.state !== 'starting' && now.state !== 'live')) return;
       // Not reachable over the socket (still booting, wedged) or never exited: stop the unit so no orphan keeps running.
-      if (row.kind !== 'foreign' && await this.launcher.kill(id, row.unit, row.machine).then(() => true, () => false)) await this.settleUnread(row);
-      this.markEnded(id, 'ended', reason, row.started_at);
+      let killed = true;
+      if (row.kind !== 'foreign') {
+        try { await this.launcher.kill(id, row.unit, row.machine); } catch (e) {
+          killed = false;
+          this.store.emit('shift.kill_failed', row.identity, { shift: id, reason, error: (e as Error).message });
+        }
+        if (killed) await this.settleUnread(row);
+      }
+      // `dead` leaves its unread messages to settleDead, once the unit is really gone.
+      this.markEnded(id, killed ? 'ended' : 'dead', reason, row.started_at);
     } finally {
       this.stopping.delete(id);
       release();
@@ -784,6 +791,22 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       c.on('close', cancel);
     });
     return { done, cancel };
+  }
+
+  /**
+   * Shifts of [identity] whose exit hq never saw: a resume replays its own log, and nobody reads the others' again (#32).
+   * One whose unit still runs may yet read its messages: it waits for the next start.
+   */
+  private async settleDead(identity: string, resumed: string | null): Promise<void> {
+    const rows = this.store.db.prepare(`SELECT * FROM shifts s WHERE identity = ? AND state = 'dead' AND id IS NOT ? AND machine = 'local'
+      AND EXISTS (SELECT 1 FROM messages m WHERE m.shift_id = s.id AND m.state = 'delivered') ORDER BY shift_no`).all(identity, resumed) as ShiftRow[];
+    for (const row of rows) {
+      try { await this.launcher.kill(row.id, row.unit, row.machine); } catch (e) {
+        this.store.emit('shift.kill_failed', identity, { shift: row.id, error: (e as Error).message });
+        continue;
+      }
+      await this.settleUnread(row);
+    }
   }
 
   /**

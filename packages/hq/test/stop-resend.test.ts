@@ -172,6 +172,50 @@ test('#32 a shift found dead, then a new shift and not a resume: the unread mess
   } finally { await env.cleanup(); }
 });
 
+for (const failures of [1, 2]) {
+  test(`#32 the unit's kill fails ${failures === 1 ? 'once' : 'twice'}: the unread message still reaches the shift that starts after it`, async () => {
+    const env = await makeEnv();
+    try {
+      const { hq, launcher } = env;
+      hq.mailbox.tell({ msg_id: 'h-1', to: 'eli', body: 'א' });
+      await until(() => state(env, 'h-1') === 'delivered');
+      for (const s of launcher.hosts.get('eli-1')!.sockets) s.destroy();
+      await until(() => !hq.shifts.connection('eli-1'));
+      const kill = launcher.kill.bind(launcher);
+      let left = failures;
+      launcher.kill = async (id) => { if (left-- > 0) throw new Error('still active'); return kill(id); };
+      const start = () => hq.shifts.request('eli', { reason: 'stuck', forceNew: true });
+      if (failures === 2) {
+        await assert.rejects(start(), /still active/);
+        assert.equal(state(env, 'h-1'), 'delivered', 'its unit may still run: not sent twice');
+      }
+      const next = await start();
+      await readOnceIn(env, 'h-1', next.id, ['eli-1', next.id]);
+      assert.ok(hq.store.db.prepare(`SELECT 1 FROM events WHERE type = 'shift.kill_failed'`).get());
+    } finally { await env.cleanup(); }
+  });
+}
+
+test('#32 the watchdog leaves a shift that is being stopped alone', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher, clock } = env;
+    hq.mailbox.tell({ msg_id: 'h-1', to: 'eli', body: 'א' });
+    await until(() => state(env, 'h-1') === 'delivered');
+    launcher.hosts.get('eli-1')!.event({ kind: 'text', text: 'מתחיל' });
+    await until(() => hq.shifts.get('eli-1')!.in_turn === 1);
+    hq.watchdog.procCheck = () => hq.shifts.get('eli-1')!.proc_start;
+    clock.advance(20 * 60_000);
+    hq.shifts.setFields('eli-1', { nudged_at: 1, interrupted_at: 1, last_ping_ok_at: clock.now() });
+    const stop = hq.shifts.stop('eli-1', 'owner_stop');
+    await until(() => !!hq.shifts.stopDone('eli-1'));
+    await hq.watchdog.sweep();
+    await stop;
+    assert.equal(launcher.launches.length, 1);
+    assert.equal(hq.shifts.get('eli-1')!.end_reason, 'owner_stop');
+  } finally { await env.cleanup(); }
+});
+
 /** The real shift-host over the fake claude, in process. */
 class RealHosts implements Launcher {
   hosts = new Map<string, ShiftHost>();

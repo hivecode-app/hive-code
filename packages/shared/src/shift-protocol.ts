@@ -177,8 +177,8 @@ export type HqToHost =
   | { t: 'spool_read'; id: string; cursor: string | null; max?: number }
   /** hq has durably stored everything up to and including `cursor`. */
   | { t: 'spool_ack'; id: string; cursor: string }
-  /** End the shift: close stdin, wait `graceMs`, then SIGTERM the group. */
-  /** The reply comes before claude is gone. What it never read follows as `failed` + `resend`, then `exited`: hq listens until then. */
+  /** End the shift: close stdin, wait `graceMs`, then SIGTERM the group. The reply comes first; what claude never read
+   *  follows as `failed` + `resend`, then `exited`. */
   | { t: 'stop'; id: string; reason: string; graceMs?: number }
   | { t: 'ping'; id: string };
 
