@@ -12,6 +12,7 @@ import type { Store } from './store.ts';
 import type { HqConfig } from './config.ts';
 import type { Inbox } from './inbox.ts';
 import type { ShiftManager, ShiftRow } from './shifts.ts';
+import { cacheLeft, turnMiss, type MissReason } from './cache-use.ts';
 import { getIdentity, isStandingWorker, projectLead } from './org.ts';
 import { toDTO, type AttachmentDTO, type Uploads } from './uploads.ts';
 
@@ -61,17 +62,25 @@ export interface MessageRow {
   forwarded_id: string | null;
   /** Who has it now, for the app; null = nobody passed it on, or the copy failed too. */
   forwarded: ForwardedTo | null;
+  /** A worker's reply whose turn wrote its conversation to the prompt cache again (cache-use.ts): why, and how much. */
+  cache_miss: { reason: MissReason; tokens: number } | null;
 }
 
 /** `reply`: the first answer to the copy, in the conversation with `to`. */
 export interface ForwardedTo { to: string; id: string; reply: string | null }
 
-/** A worker whose task is done: what it finished, and who gets what he writes to it (null = nobody). */
-export interface FinishedWorker { task: number; title: string; summary: string | null; at: number; messages_to: string | null }
+/**
+ * A worker whose task is done: what it finished, and who gets what he writes to it: the worker itself while it can still
+ * talk (shifts.ts chatRefusal), else whoever is responsible (null = nobody). `cache`: when it answers itself, how much
+ * its answer loads again once the prompt cache expired, at `until`.
+ */
+export interface FinishedWorker { task: number; title: string; summary: string | null; at: number; messages_to: string | null;
+  cache: { tokens: number; until: number } | null }
 
-type StoredRow = Omit<MessageRow, 'attachments' | 'waiting_on' | 'forwarded'> & { attachments: string | null; waiting_on: string | null };
+type StoredRow = Omit<MessageRow, 'attachments' | 'waiting_on' | 'forwarded' | 'cache_miss'> & { attachments: string | null; waiting_on: string | null; cache_miss: string | null };
 const hydrate = (r: StoredRow): MessageRow => ({ ...r, attachments: r.attachments ? JSON.parse(r.attachments) as AttachmentDTO[] : null,
-  waiting_on: r.waiting_on ? JSON.parse(r.waiting_on) as WaitingOn : null, forwarded: null });
+  waiting_on: r.waiting_on ? JSON.parse(r.waiting_on) as WaitingOn : null, forwarded: null,
+  cache_miss: r.cache_miss ? JSON.parse(r.cache_miss) as MessageRow['cache_miss'] : null });
 
 /** Tools whose output the owner already sees as its own item: a turn that used one has no text reply (chat.md §2.3א). */
 const OWNER_FACING_TOOLS = new Set(['mcp__company__ask', 'mcp__company__request_go']);
@@ -154,19 +163,20 @@ export class Mailbox {
             const timer = setTimeout(() => this.raiseHeld(row.id), this.cfg.timers.retryGraceMs);
             timer.unref();
             this.heldErrors.set(row.id, { timer, identity: row.identity, err });
-          } else this.store.emit('turn.error', row.identity, err);
+          } else this.turnError(row.id, row.identity, err);
         }
-        this.onTurnEnd(row, f.ev);
+        this.onTurnEnd(row, f.ev, f.seq);
         this.turnEndAt.set(row.identity, this.store.now());
       }
     });
-    shifts.on('ended', (row) => {
+    shifts.on('ended', (row, reason) => {
       if (this.leanMessage?.identity === row.identity) {
         const m = this.get(this.leanMessage.id);
         this.leanMessage = null;
         if (m && ['queued', 'delivered'].includes(m.state)) this.fail({ ...m, error: 'משמרת Codex הסתיימה לפני קבלת הפנייה; אפשר לשלוח אותה מחדש' });
       }
       this.raiseHeld(row.id); this.requeueUndelivered(row);
+      if (reason !== 'task_done') this.passOnChat(row);
     });
     shifts.on('unread', (row) => {
       const rows = this.store.db.prepare(`SELECT id FROM messages WHERE shift_id = ? AND state = 'delivered' ORDER BY created_at, rowid`).all(row.id) as { id: string }[];
@@ -185,7 +195,21 @@ export class Mailbox {
     const h = this.heldErrors.get(shift);
     if (!h) return;
     clearTimeout(h.timer); this.heldErrors.delete(shift);
-    this.store.emit('turn.error', h.identity, h.err);
+    this.turnError(shift, h.identity, h.err);
+  }
+
+  private turnError(shift: string, identity: string, err: Record<string, unknown>): void {
+    this.store.emit('turn.error', identity, err);
+    const row = this.shifts.get(shift);
+    if (row) this.passOnChat(row);
+  }
+
+  /** A conversation with a finished worker that broke off: what he wrote in it and got no answer to goes to the one responsible. */
+  private passOnChat(row: ShiftRow): void {
+    if (row.kind !== 'chat') return;
+    for (const m of this.unanswered(row.identity)) {
+      if (m.state === 'queued' || m.shift_id === row.id && (m.state === 'delivered' || m.state === 'seen') && m.delivered_at! >= row.started_at) this.failClosed(m);
+    }
   }
 
   /** hq's own asks (account login): the answer goes straight here, in process: never the store, never the WS. */
@@ -194,6 +218,8 @@ export class Mailbox {
   nodeFallback: ((identity: string) => Promise<boolean>) | null = null;
   /** #224: a stale task brief its worker never took: true = the scheduler took it back (the task starts again). */
   briefStale: ((m: MessageRow) => Promise<boolean>) | null = null;
+  /** The machine is too loaded for one more shift: a finished worker is not brought up to talk. */
+  chatBusy: (() => boolean) | null = null;
   /** #224: a task worker between failed starts: its next start brings it up, so nothing here wakes it. */
   startPending: ((identity: string) => boolean) | null = null;
 
@@ -285,7 +311,7 @@ export class Mailbox {
   }
 
   /** Store then deliver. Idempotent by msg_id: a retried request returns the existing message. */
-  tell(req: TellRequest & { kind?: MessageKind; text_ref?: string; attachments?: string[]; chat?: boolean; fyi?: boolean; alert_hint?: 'fyi' | 'eta' | null }): MessageRow {
+  tell(req: TellRequest & { kind?: MessageKind; text_ref?: string; cache_miss?: MessageRow['cache_miss']; attachments?: string[]; chat?: boolean; fyi?: boolean; alert_hint?: 'fyi' | 'eta' | null }): MessageRow {
     const id = req.msg_id ?? `m-${randomUUID()}`;
     const existing = this.get(id);
     if (existing) return existing;
@@ -335,9 +361,10 @@ export class Mailbox {
     // Nor a reply to what the recipient itself sent: it may be waiting on it (as in gathers()).
     const fyi = req.fyi === true && from !== OWNER && from !== 'hq' && req.to !== OWNER && req.to !== 'hq'
       && (req.kind ?? 'tell') === 'tell' && priority !== 'now' && !(req.ref && this.get(req.ref)?.from_identity === req.to);
-    this.store.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, kind, body, urgency, priority, ref, text_ref, attachments, created_at, fyi, alert_hint)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, from, req.to, req.kind ?? 'tell', req.to === OWNER && req.kind === 'system' ? ownerSystemCopy(req.body ?? '', (id) => this.label(id), this.machineNames()) : req.body ?? '', req.urgency ?? 'normal',
-      priority, req.ref ?? null, req.text_ref ?? null, files.length ? JSON.stringify(files) : null, now, fyi ? 1 : 0, req.to === OWNER && priority !== 'now' ? (req.alert_hint ?? (req.fyi ? 'fyi' : null)) : null);
+    this.store.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, kind, body, urgency, priority, ref, text_ref, attachments, created_at, fyi, alert_hint, cache_miss)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, from, req.to, req.kind ?? 'tell', req.to === OWNER && req.kind === 'system' ? ownerSystemCopy(req.body ?? '', (id) => this.label(id), this.machineNames()) : req.body ?? '', req.urgency ?? 'normal',
+      priority, req.ref ?? null, req.text_ref ?? null, files.length ? JSON.stringify(files) : null, now, fyi ? 1 : 0, req.to === OWNER && priority !== 'now' ? (req.alert_hint ?? (req.fyi ? 'fyi' : null)) : null,
+      req.cache_miss ? JSON.stringify(req.cache_miss) : null);
     const m = this.get(id)!;
     this.store.emit('message.new', req.to, m);
     // A reply that references a message marks that message handled (B.4 `handled`).
@@ -442,6 +469,10 @@ export class Mailbox {
       }
       return;
     }
+    // Up only to talk with him: to everyone else its task is closed. hq's own (an op it refused) goes in.
+    const chat = shift?.kind === 'chat';
+    if (chat && m.from_identity !== OWNER && m.from_identity !== 'hq') { this.failClosed(m); return; }
+    const text = this.envelope(m) + (chat ? this.chatNote(m.to_identity) : '');
     const conn = shift ? this.shifts.connection(shift.id) : undefined;
     if (shift && conn?.isLive) {
       try {
@@ -454,9 +485,9 @@ export class Mailbox {
         const stop = m.from_identity === OWNER && m.kind === 'tell' && isStopRequest(m.body) ? { stopIfSafe: true } : undefined;
         const wire: Priority = stop ? 'now' : m.priority === 'now' ? 'next' : m.priority;
         // Idempotent on msgId in the host: a resend after an hq crash returns the current state instead.
-        let r = await conn.send(id, this.envelope(m), wire, retry, stop);
+        let r = await conn.send(id, text, wire, retry, stop);
         // The host remembers this msgId as never accepted (e.g. its claude restarted): write it again.
-        if (r?.state === 'failed' && !retry && !this.cfg.codexLean) r = await conn.send(id, this.envelope(m), wire, true);
+        if (r?.state === 'failed' && !retry && !this.cfg.codexLean) r = await conn.send(id, text, wire, true);
         if (r?.waitingOn) this.setWaiting(id, r.waitingOn);
         if (r) this.onDelivery(shift, id, r.state);
         // A turn this message starts (or joins) carries what waited for the record: the CLI folds it into the same turn.
@@ -470,7 +501,15 @@ export class Mailbox {
     }
     if (!shift) {
       // A task worker whose task is done is not woken again (it would take a slot as <identity>-2).
-      if (this.taskClosed(m.to_identity)) { this.failClosed(m); return; }
+      if (this.taskClosed(m.to_identity)) {
+        if (m.from_identity !== OWNER || m.kind !== 'tell' || !this.canTalk(m.to_identity)) { this.failClosed(m); return; }
+        // He wrote to it: its last session goes on, to talk only. A start that fails passes the message on (`ended`, or here).
+        try { await this.shifts.request(m.to_identity, { reason: 'message', chat: true }); } catch (e) {
+          this.store.emit('mailbox.chat_failed', m.to_identity, { id, error: (e as Error).message });
+          if (this.get(id)?.state === 'queued') this.failClosed(m);
+        }
+        return;
+      }
       // Its task has not started yet (a worktree being set up, back from a node): its start brings the shift up in the
       // task's worktree, and the flush on `live` delivers this. A wake now would start it in hq's default cwd.
       if (this.waitsForStart(m.to_identity)) return;
@@ -496,8 +535,8 @@ export class Mailbox {
     if (!m.fyi || m.state !== 'queued') return false;
     const cur = this.shifts.current(m.to_identity);
     if (cur?.kind === 'foreign') return false;
-    if (cur && cur.state === 'live' && cur.in_turn && this.shifts.connection(cur.id)?.isLive) return false;
-    if (!cur && this.taskClosed(m.to_identity)) { this.setState(m.id, 'failed', { error: 'לידיעה בלבד, והמשימה נסגרה לפני שנמסרה' }); return true; }
+    if (cur && cur.kind !== 'chat' && cur.state === 'live' && cur.in_turn && this.shifts.connection(cur.id)?.isLive) return false;
+    if ((!cur || cur.kind === 'chat') && this.taskClosed(m.to_identity)) { this.setState(m.id, 'failed', { error: 'לידיעה בלבד, והמשימה נסגרה לפני שנמסרה' }); return true; }
     return true;
   }
 
@@ -618,7 +657,7 @@ export class Mailbox {
    * message left over from an errored turn never turns a later, unrelated turn's text into a reply. Everything
    * comes from the store, so a result replayed after an hq restart still yields exactly one reply (`<msg>-reply`).
    */
-  private onTurnEnd(row: Pick<ShiftRow, 'id' | 'identity'>, ev: { isError: boolean; text?: string }): void {
+  private onTurnEnd(row: Pick<ShiftRow, 'id' | 'identity'>, ev: { isError: boolean; text?: string }, logSeq: number): void {
     const db = this.store.db;
     type Ev = { seq: number; ts: number; data: string };
     const results = (db.prepare(`SELECT seq, ts, data FROM events WHERE identity = ? AND type = 'engine.result' ORDER BY seq DESC LIMIT 50`)
@@ -673,7 +712,7 @@ export class Mailbox {
         // The reply answers the last of his messages read before its last block, not one read after all of it.
         const lastBlock = blocks.at(-1)?.seq ?? cur.seq;
         const to = triggers.filter((t) => seenSeq.get(t.id)! < lastBlock).at(-1) ?? triggers[0]!;
-        this.tell({ msg_id: `${to.id}-reply`, from: row.identity, to: OWNER, body, ref: to.id, text_ref: blocks.at(-1)?.messageId });
+        this.tell({ msg_id: `${to.id}-reply`, from: row.identity, to: OWNER, body, ref: to.id, text_ref: blocks.at(-1)?.messageId, cache_miss: turnMiss(this.store, row.id, logSeq) });
         lastReachSeq = Math.max(lastReachSeq, lastBlock);
       }
     }
@@ -867,15 +906,29 @@ export class Mailbox {
     return null;
   }
 
+  /** What he writes to this finished worker reaches the worker itself; false = whoever is responsible gets it. */
+  private canTalk(identity: string, busy = this.chatBusy): boolean {
+    return this.shifts.chatRefusal(identity) == null && (!!this.shifts.current(identity) || !busy?.());
+  }
+
+  /** What a finished worker is told with each of his messages. Here and not in its system prompt: a change there loses the prompt cache. */
+  private chatNote(identity: string): string {
+    const to = this.responsibleFor(identity);
+    return `\n\n[From hq: your task is closed and this is only a conversation. Your worktree is gone. Answer from what you remember; you can read files, but not edit, run commands, push or merge.${
+      to ? ` If ${this.names.owner.name} asks for a change, pass it with \`tell\` to ${this.label(to)} (\`${to}\`) with the context, and say in your answer that you passed it on.` : ''}]`;
+  }
+
   /** What a task worker whose task is done finished, and who gets what he writes to it. Null while its task is open. */
-  finished(identity: string): FinishedWorker | null {
+  finished(identity: string, busy = this.chatBusy): FinishedWorker | null {
     if (!this.taskClosed(identity)) return null;
     const t = this.store.db.prepare('SELECT id, title, summary, updated_at FROM tasks WHERE identity = ? ORDER BY id DESC LIMIT 1')
       .get(identity) as { id: number; title: string; summary: string | null; updated_at: number };
     // updated_at moves with a label or what it waits for; the event says when it ended. The type list is the index's (events_task_activity).
     const end = this.store.db.prepare(`SELECT ts FROM events WHERE type IN ('task.new','task.state','task.awaiting','task.labels','task.priority')
       AND json_extract(data, '$.id') = ? AND type = 'task.state' AND json_extract(data, '$.state') = 'done' ORDER BY seq DESC LIMIT 1`).get(t.id) as { ts: number } | undefined;
-    return { task: t.id, title: t.title, summary: t.summary, at: end?.ts ?? t.updated_at, messages_to: this.responsibleFor(identity) };
+    return { task: t.id, title: t.title, summary: t.summary, at: end?.ts ?? t.updated_at,
+      ...(this.canTalk(identity, busy) ? { messages_to: identity, cache: cacheLeft(this.store, this.shifts.last(identity)!) }
+        : { messages_to: this.responsibleFor(identity), cache: null }) };
   }
 
   /**

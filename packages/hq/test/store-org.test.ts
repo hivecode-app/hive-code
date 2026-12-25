@@ -19,11 +19,11 @@ test('store: WAL, migrations idempotent across reopen, toggles seeded once', () 
     const path = join(dir, 'hq.db');
     const s1 = new Store(path);
     assert.equal(s1.db.pragma('journal_mode', { simple: true }), 'wal');
-    assert.equal(s1.schemaVersion, 48);
+    assert.equal(s1.schemaVersion, 49);
     s1.setToggle('probes', false);
     s1.close();
     const s2 = new Store(path);
-    assert.equal(s2.schemaVersion, 48);
+    assert.equal(s2.schemaVersion, 49);
 
     assert.equal(s2.toggle('probes'), false, 'manual off survives restart');
     assert.equal(s2.toggle('scheduler'), true);
@@ -336,7 +336,7 @@ test('v24: an inbox with rows from before `links` upgrades, and they have none',
     s.db.pragma('user_version = 23');
     s.db.prepare(`INSERT INTO inbox (kind, title, body, urgency, blocking, created_at) VALUES ('go', 'GO: ישן', '', 'normal', 1, 100)`).run();
     (s as unknown as { migrate(): void }).migrate();
-    assert.equal(s.schemaVersion, 48);
+    assert.equal(s.schemaVersion, 49);
 
     const row = s.db.prepare('SELECT title, links FROM inbox').get() as { title: string; links: string | null };
     assert.deepEqual(row, { title: 'GO: ישן', links: null });
@@ -363,7 +363,7 @@ test('v25 (#331): an ask the manager "answered" with a plain tell goes back to i
     item.run('ask', 'dana', 'ask-explicit', 'resolved', 3);
     item.run('escalation_note', 'yoav', 'ask-explicit', 'open', null);
     (s as unknown as { migrate(): void }).migrate();
-    assert.equal(s.schemaVersion, 48);
+    assert.equal(s.schemaVersion, 49);
 
     const open = s.db.prepare(`SELECT kind, from_identity, ref FROM inbox WHERE state = 'open' ORDER BY ref, kind`).all();
     assert.deepEqual(open, [{ kind: 'escalation_note', from_identity: 'yoav', ref: 'ask-explicit' }, { kind: 'ask', from_identity: 'dana', ref: 'ask-plain' }]);
@@ -377,14 +377,14 @@ test('v48: his old message to a finished worker names the copy that was passed o
   const s = new Store(':memory:');
   try {
     s.db.exec('DROP INDEX messages_forwarded');
-    s.db.exec('ALTER TABLE messages DROP COLUMN forwarded_id');
+    s.db.exec('ALTER TABLE messages DROP COLUMN forwarded_id; ALTER TABLE messages DROP COLUMN cache_miss');
     s.db.pragma('user_version = 47');
     const put = s.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, created_at) VALUES (?, ?, ?, 'x', ?, 1)`);
     put.run('passed', 'owner', 'w', 'failed');
     put.run('passed-fwd', 'owner', 'eli', 'handled');
     put.run('lost', 'owner', 'w', 'failed');
     (s as unknown as { migrate(): void }).migrate();
-    assert.equal(s.schemaVersion, 48);
+    assert.equal(s.schemaVersion, 49);
     assert.deepEqual(s.db.prepare('SELECT id, forwarded_id FROM messages ORDER BY id').all(), [
       { id: 'lost', forwarded_id: null }, { id: 'passed', forwarded_id: 'passed-fwd' }, { id: 'passed-fwd', forwarded_id: null }]);
   } finally { s.close(); }

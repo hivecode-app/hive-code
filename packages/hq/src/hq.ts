@@ -190,6 +190,8 @@ export class Hq {
     this.artifacts = new Artifacts(this.store, cfg.stateDir, this.mailbox, cfg.auth.appUrl, cfg.artifactOrigin);
     this.scheduler = new Scheduler(this.store, cfg, this.shifts, this.mailbox);
     this.scheduler.nodes = this.nodes;
+    this.mailbox.chatBusy = () => this.scheduler.slots().pressure != null;
+    this.shifts.worktreeClosing = (task) => this.scheduler.closing.get(task ?? -1);
     this.scheduler.pollNode = (n) => this.pollNode(n);
     this.night = new Night(this.store, cfg, this.scheduler, this.mailbox, this.inbox, deps.issues);
     this.accounts = new AccountManager(this.store, cfg, this.shifts, this.mailbox, this.inbox, deps.accounts);
@@ -344,8 +346,10 @@ export class Hq {
   clock() { return clockOf(this.timeZone(), this.store.now()); }
 
   board() {
+    let loaded: boolean | undefined; // one reading for all of them
+    const busy = () => (loaded ??= this.mailbox.chatBusy!());
     return board(this.store, this.cfg.timers.livenessMs * 3, this.timeZone(), this.tones())
-      .map((b) => ({ ...b, finished: b.status === 'done' ? this.mailbox.finished(b.id) : null }));
+      .map((b) => ({ ...b, finished: b.status === 'done' ? this.mailbox.finished(b.id, busy) : null }));
   }
 
   /** org.yaml's tones, read at most once a minute: the board is asked for on every refresh. */

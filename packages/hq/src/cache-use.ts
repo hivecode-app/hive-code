@@ -55,6 +55,18 @@ export function recordTurn(store: Store, row: ShiftRow, seq: number, ts: number,
     .run(row.id, seq, row.identity, row.task_id, row.account, ts, input, read, write, context, miss, num(u, 'output_tokens'));
 }
 
+/** What a turn wrote to the cache again, for the mark on its reply; null = no miss. A session's first turn is not one to him. */
+export function turnMiss(store: Store, shift: string, seq: number): { reason: MissReason; tokens: number } | null {
+  return store.db.prepare(`SELECT miss AS reason, cache_creation_input_tokens AS tokens FROM turn_cache
+    WHERE shift = ? AND seq = ? AND miss IS NOT NULL AND miss != 'start'`).get(shift, seq) as { reason: MissReason; tokens: number } | undefined ?? null;
+}
+
+/** What a shift's next turn reads from the cache, and until when; null = no turn of it was measured. */
+export function cacheLeft(store: Store, row: Pick<ShiftRow, 'id' | 'context_tokens'>): { tokens: number; until: number } | null {
+  const ts = store.db.prepare('SELECT MAX(ts) FROM turn_cache WHERE shift = ?').pluck().get(row.id) as number | null;
+  return ts != null && row.context_tokens != null ? { tokens: row.context_tokens, until: ts + CACHE_TTL_MS } : null;
+}
+
 export interface CacheTotals { turns: number; input_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number;
   hit_pct: number | null; misses: number }
 export interface CacheMiss { shift: string; identity: string; seq: number; ts: number; cache_creation_input_tokens: number; reason: MissReason }

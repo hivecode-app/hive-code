@@ -695,6 +695,9 @@ const MIGRATIONS: string[] = [
    UPDATE messages SET forwarded_id = id || '-fwd' WHERE state = 'failed' AND from_identity = 'owner'
      AND EXISTS (SELECT 1 FROM messages f WHERE f.id = messages.id || '-fwd');
    CREATE INDEX IF NOT EXISTS messages_forwarded ON messages(forwarded_id) WHERE forwarded_id IS NOT NULL;`,
+
+  // v49: a reply whose turn wrote its conversation to the prompt cache again says why and how much (cache-use.ts turnMiss).
+  `ALTER TABLE messages ADD COLUMN cache_miss TEXT;`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */
