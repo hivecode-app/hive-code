@@ -1,10 +1,10 @@
 // Issue #59: a worker's memory limit follows the room on the machine, and one that is throttled anyway hears it once.
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { makeEnv as make } from './helpers.ts';
-import { BASE_MB, CALM_AFTER_MS, NOTICE_AFTER_MS, nextLimit, shiftsSlice, type CgroupMem } from '../src/memory-limit.ts';
+import { BASE_MB, CALM_AFTER_MS, MemoryLimit, NOTICE_AFTER_MS, nextLimit, shiftsSlice, type CgroupMem } from '../src/memory-limit.ts';
 import { shiftUnit } from '../src/shifts.ts';
 
 const envs: Awaited<ReturnType<typeof make>>[] = [];
@@ -47,28 +47,38 @@ test('only the installed hq manages the shifts: a test or a dev run finds no sli
   assert.equal(shiftsSlice(() => { throw new Error('no /proc'); }), null);
 });
 
-test('nextLimit: part of the room, nothing raised on little room, the base when there is none', () => {
+test('nextLimit: part of the room, no growth without room, and down to the base with what is freed', () => {
   const m = (usedMb: number, over: Partial<CgroupMem> = {}): CgroupMem => ({ usedMb, currentMb: usedMb, limitMb: BASE_MB, psi60: 0, ...over });
   assert.equal(nextLimit(m(500), 9000, 4500), BASE_MB);
   assert.equal(nextLimit(m(4000), 9000, 4500), 8500);
-  assert.equal(nextLimit(m(4000), 900, 450), null);
-  assert.equal(nextLimit(m(9000), 0, 0), BASE_MB);
+  assert.equal(nextLimit(m(4000), 900, 450), BASE_MB);
+  // No room: it holds what it has and grows no more, and the limit follows what it frees.
+  assert.equal(nextLimit(m(9000, { limitMb: 11_000 }), 0, 0), 9064);
+  assert.equal(nextLimit(m(9100, { limitMb: 9064 }), 0, 0), 9064);
+  assert.equal(nextLimit(m(5000, { limitMb: 9064 }), -500, -250), 5064);
+  assert.equal(nextLimit(m(3500, { limitMb: 5064 }), 0, 0), BASE_MB);
+  // Little room: a limit raised earlier does not keep more headroom than there is.
+  assert.equal(nextLimit(m(6000, { limitMb: 9000 }), 900, 300), 6300);
   // Page cache at the limit: raised only when it stalls, and kept while the cache is still over the base.
   assert.equal(nextLimit(m(2500, { currentMb: 4090 }), 9000, 4500), BASE_MB);
   assert.equal(nextLimit(m(2500, { currentMb: 4090, psi60: 40 }), 9000, 4500), 7000);
   assert.equal(nextLimit(m(2500, { currentMb: 6000, limitMb: 7000 }), 9000, 4500), 7000);
 });
 
-test('room on the server: the limit goes up; the server fills: back to 4GB; a small worker is not touched', async () => {
+test('room on the server: the limit goes up; the server fills: no more growth, and back to 4GB; a small worker is not touched', async () => {
   const t = await setup();
   t.put(t.dir, { used: 500, limit: BASE_MB });
   await t.hq.memoryLimit.sweep();
   assert.equal(t.high(), BASE_MB);
   t.put(t.dir, { used: 4000, limit: BASE_MB });
   await t.hq.memoryLimit.sweep();
-  assert.equal(t.high(), 4000 + (13_000 - t.cfg.capacity.reserveMb) / 2);
-  t.put(t.dir, { used: 7000, limit: 8452 });
+  assert.equal(t.high(), 4000 + (15_000 * 0.8 - 5000) / 2);
+  t.put(t.slice, { used: 8000, limit: 15_000 });
+  t.put(t.dir, { used: 7000, limit: 7500 });
   t.room(t.cfg.capacity.reserveMb - 1);
+  await t.hq.memoryLimit.sweep();
+  assert.equal(t.high(), 7064);
+  t.put(t.dir, { used: 2000, limit: 7064 });
   await t.hq.memoryLimit.sweep();
   assert.equal(t.high(), BASE_MB);
 });
@@ -84,7 +94,7 @@ test('an 8GB server: a worker at 4GB leaves less than the reserve, so its limit 
 test('the leases and the slice\'s ceiling bound the room; a limit set by hand is left alone', async () => {
   const t = await setup();
   t.put(t.dir, { used: 4000, limit: BASE_MB });
-  t.put(t.slice, { used: 13_000, limit: 15_000 });
+  t.put(t.slice, { used: 10_000, limit: 15_000 });
   await t.hq.memoryLimit.sweep();
   assert.equal(t.high(), 5000);
   t.put(t.dir, { used: 4000, limit: BASE_MB });
@@ -139,4 +149,59 @@ test('a cgroup that is gone closes the incident', async () => {
   rmSync(t.dir, { recursive: true });
   await t.hq.memoryLimit.sweep();
   assert.equal(t.hq.resources.view().throttled.length, 0);
+});
+
+for (const totalMb of [16_000, 24_000]) test(`${totalMb / 1000}GB: one worker that never stops growing leaves the others a fifth of the slice, and hq its reserve`, async () => {
+  const t = await setup();
+  const ceiling = totalMb * 0.65, others = 1500, system = 1500;
+  let used = 3500, limit = BASE_MB;
+  for (let i = 0; i < 100; i++) {
+    t.put(t.slice, { used: used + others, limit: ceiling });
+    t.put(t.dir, { used, limit });
+    t.room(totalMb - system - others - used);
+    await t.hq.memoryLimit.sweep();
+    limit = t.high();
+    used = Math.min(used + 1000, limit);
+  }
+  assert.ok(used > BASE_MB, `grew past the base: ${used}`);
+  assert.ok(ceiling - used - others >= ceiling * 0.2 - 64, `left under the ceiling: ${ceiling - used - others}`);
+  assert.ok(totalMb - system - others - used >= t.cfg.capacity.reserveMb - 64);
+});
+
+test('two short stalls hours apart are not a three hour slowdown', async () => {
+  const t = await setup(500);
+  const step = async (psi: number, ms: number) => { t.put(t.dir, { used: 4090, limit: BASE_MB, psi }); await t.hq.memoryLimit.sweep(); t.clock.t += ms; };
+  await step(30, 10_000);
+  for (let i = 0; i < 36; i++) await step(10, 5 * 60_000);
+  await step(30, 10_000);
+  await step(30, 10_000);
+  assert.equal(t.notices().length, 0);
+  assert.equal(t.hq.resources.view().throttled[0]!.since_min, 0);
+});
+
+test('hq restarts in the middle of an incident: no second message', async () => {
+  const t = await setup(500);
+  const step = async (l: MemoryLimit) => { t.put(t.dir, { used: 4090, limit: BASE_MB, psi: 50 }); await l.sweep(); t.clock.t += NOTICE_AFTER_MS; };
+  await step(t.hq.memoryLimit); await step(t.hq.memoryLimit);
+  const again = new MemoryLimit(t.hq);
+  again.slice = t.slice;
+  await step(again); await step(again);
+  assert.equal(t.notices().length, 1);
+});
+
+test('a failed read forgets nothing, and a failed write is a loop.error (error-watch.ts)', async () => {
+  const t = await setup();
+  t.put(t.dir, { used: 4090, limit: BASE_MB, psi: 50 });
+  t.room(500);
+  await t.hq.memoryLimit.sweep();
+  const stat = join(t.dir, 'memory.stat');
+  rmSync(stat); mkdirSync(stat);
+  await assert.rejects(t.hq.memoryLimit.sweep(), /EISDIR/);
+  assert.equal(t.hq.resources.view().throttled.length, 1);
+  rmSync(stat, { recursive: true });
+  t.put(t.dir, { used: 4090, limit: BASE_MB });
+  t.room(13_000);
+  chmodSync(join(t.dir, 'memory.high'), 0o400);
+  await t.hq.memoryLimit.sweep();
+  assert.equal((t.hq.store.db.prepare(`SELECT COUNT(*) n FROM events WHERE type = 'loop.error'`).get() as { n: number }).n, process.getuid?.() === 0 ? 0 : 1);
 });

@@ -1,7 +1,8 @@
 // The memory limit of each worker on this machine, by the room there is, and no silent slowdown (issue #59). Every shift starts
 // with MemoryHigh=4G (company-shift@.service): past it the kernel throttles the shift, without stopping it or telling anyone.
 // On 25/12 a build beside its own Chrome stood 25 minutes that way, with 13GB free. Now, every 10 seconds:
-//   limit  — a shift that nears 4GB may grow into the memory that is free over hq's reserve; when that is gone, back to 4GB.
+//   limit  — a shift that nears 4GB may grow into the memory that is free over hq's reserve; when that is gone it grows no more,
+//            and its limit follows what it frees back down to 4GB.
 //   notice — a shift that is throttled anyway for NOTICE_AFTER_MS gets one message per incident, and shows in "משאבים".
 // Why not only a higher number in the unit, with the slice's ceiling (65%) over all: measured, one hog that brings the slice to
 // its ceiling throttles every shift in it (a neighbour's 15 seconds of work did not end in 60), so a hog has to meet its own
@@ -18,11 +19,14 @@ export const SWEEP_MS = 10_000;
 export const BASE_MB = 4096;
 /** A shift that uses this much is about to need more than the base. */
 const NEAR_MB = BASE_MB * 0.75;
-/** Less room than this raises nobody; a limit already raised stays until there is none. */
+/** Less room than this raises nobody. */
 const MIN_ROOM_MB = 1024;
+/** Part of the slice's ceiling that raises never hand out: what the other shifts grow into before the ceiling throttles them all. */
+const NEIGHBOURS = 0.2;
+/** Over what a shift holds when it may not grow: its kernel memory, so that holding still is not itself throttled. */
+const SLACK_MB = 64;
 /** `some avg60` of the shift's memory.pressure: part of the last minute something in it waited for memory. */
 const THROTTLED_PCT = 20;
-const CALM_PCT = 5;
 export const NOTICE_AFTER_MS = 60_000;
 /** Calm this long ends the incident: a build that stalls on and off is one incident, not a message each time. */
 export const CALM_AFTER_MS = 5 * 60_000;
@@ -33,7 +37,8 @@ const PREFIX = 'memory_limit.';
 export interface CgroupMem { usedMb: number; currentMb: number; limitMb: number | null; psi60: number | null }
 export interface Throttled { shift: string; name: string; title: string | null; mem_mb: number; limit_mb: number | null; since_min: number }
 
-interface Incident { since: number; calmSince: number | null; told: boolean; usedMb: number; limitMb: number | null }
+/** since: this stretch over THROTTLED_PCT; null = calm now, from calmSince. told: the message of the incident went out. */
+interface Incident { since: number | null; calmSince: number | null; told: boolean; usedMb: number; limitMb: number | null }
 
 /** hq's own unit and the shifts' slice are siblings in app.slice. An hq that runs any other way (tests, a dev run) touches no shift. */
 export function shiftsSlice(self = () => readFileSync('/proc/self/cgroup', 'utf8')): string | null {
@@ -43,7 +48,7 @@ export function shiftsSlice(self = () => readFileSync('/proc/self/cgroup', 'utf8
   } catch { return null; }
 }
 
-/** null = no such cgroup, or no memory controller in it. */
+/** null = no such cgroup (it may go while it is read), or no memory controller in it. Any other failure throws: `loop.error`, and nothing is forgotten. */
 export async function readCgroup(dir: string): Promise<CgroupMem | null> {
   try {
     const [high, current, stat, psi] = await Promise.all([
@@ -53,7 +58,10 @@ export async function readCgroup(dir: string): Promise<CgroupMem | null> {
     const some = /^some .*\bavg60=([\d.]+)/m.exec(psi);
     return { usedMb: (bytes('anon') + bytes('shmem')) / MB, currentMb: Number(current) / MB,
       limitMb: high.trim() === 'max' ? null : Number(high) / MB, psi60: some ? Number(some[1]) : null };
-  } catch { return null; }
+  } catch (e) {
+    if (['ENOENT', 'ENODEV'].includes((e as NodeJS.ErrnoException).code ?? '')) return null;
+    throw e;
+  }
 }
 
 const atLimit = (m: CgroupMem) => m.limitMb != null && m.currentMb >= m.limitMb * 0.95;
@@ -63,13 +71,14 @@ export const wantsMore = (m: CgroupMem): boolean => m.usedMb >= NEAR_MB
   || (m.limitMb != null && m.limitMb > BASE_MB ? m.currentMb > BASE_MB : atLimit(m) && (m.psi60 ?? 0) >= THROTTLED_PCT);
 
 /**
- * What a shift's limit should be; null = leave it. `shareMb` is its part of the room. Every raise hands out only part of the room
- * that is free now, so a shift that keeps growing gets less each time and does not itself use up the reserve.
+ * What a shift's limit should be. `shareMb` is its part of the room, and the shares together are less than the room, so the shifts
+ * cannot use up the reserve between two sweeps. With little room the limit only goes down, to what the shift holds: it cannot
+ * grow, and it is not frozen for memory it already has (4GB at once stalled a 6GB process 90% of the time, its agent with it).
  */
-export function nextLimit(m: CgroupMem, roomMb: number, shareMb: number): number | null {
-  if (!wantsMore(m) || roomMb <= 0) return BASE_MB;
-  if (roomMb < MIN_ROOM_MB) return null;
-  return Math.max(BASE_MB, Math.floor(m.usedMb + shareMb));
+export function nextLimit(m: CgroupMem, roomMb: number, shareMb: number): number {
+  if (!wantsMore(m)) return BASE_MB;
+  if (roomMb >= MIN_ROOM_MB) return Math.max(BASE_MB, Math.floor(m.usedMb + shareMb));
+  return Math.min(m.limitMb ?? BASE_MB, Math.max(BASE_MB, Math.floor(m.usedMb + Math.max(SLACK_MB, shareMb))));
 }
 
 export class MemoryLimit {
@@ -92,13 +101,13 @@ export class MemoryLimit {
   }
 
   /**
-   * Free over hq's reserve and the leases' ceilings, and under the slice's ceiling. Not memPressure's `stalled`: a throttled shift
+   * Free over hq's reserve and the leases' ceilings, and under the slice's ceiling less the neighbours' part. Not memPressure's `stalled`: a throttled shift
    * is itself memory PSI of the whole machine, so it would hold back the very room that frees it.
    */
   private room(slice: CgroupMem | null): number {
     const mem = this.hq.scheduler.memInfo();
     const free = mem.availableMb - memPressure(this.hq.cfg.capacity, mem).reserveMb - this.hq.scheduler.heldMb();
-    return slice?.limitMb == null ? 0 : Math.min(free, slice.limitMb - slice.usedMb);
+    return slice?.limitMb == null ? 0 : Math.min(free, slice.limitMb * (1 - NEIGHBOURS) - slice.usedMb);
   }
 
   private async limits(live: { s: ShiftRow; dir: string; m: CgroupMem }[], roomMb: number): Promise<void> {
@@ -107,11 +116,11 @@ export class MemoryLimit {
       // Under the base or without a limit: someone set it by hand.
       if (m.limitMb == null || m.limitMb < BASE_MB) return;
       const to = nextLimit(m, roomMb, share);
-      if (to == null || (to === BASE_MB ? m.limitMb === BASE_MB : Math.abs(to - m.limitMb) < 64)) return;
+      if ((to === BASE_MB ? m.limitMb === BASE_MB : Math.abs(to - m.limitMb) < SLACK_MB)) return;
       // Straight to the kernel, not `systemctl set-property`: that blocks the user's systemd while the kernel reclaims, and leaves
       // a drop-in behind. Async, for the same reason. A value systemd puts back is seen and raised again by the next sweep.
       try { await writeFile(`${dir}/memory.high`, `${to}M`); } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') this.store.emit('memory_limit.error', s.identity, { shift: s.id, error: (e as Error).message });
+        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') this.store.emit('loop.error', s.identity, { loop: 'memory-limit', shift: s.id, error: (e as Error).message });
         return;
       }
       if ((m.limitMb === BASE_MB) !== (to === BASE_MB)) this.store.emit('memory_limit.changed', s.identity, { shift: s.id, from_mb: m.limitMb, to_mb: to, used_mb: Math.round(m.usedMb) });
@@ -124,11 +133,12 @@ export class MemoryLimit {
     const now = this.store.now();
     const was = this.incident(key);
     const pct = m.psi60 ?? 0;
-    if (!was && pct < THROTTLED_PCT) return;
-    const inc: Incident = { ...(was ?? { since: now, told: false }), calmSince: pct < CALM_PCT ? (was?.calmSince ?? now) : null,
+    const hot = pct >= THROTTLED_PCT;
+    if (!was && !hot) return;
+    const inc: Incident = { told: was?.told ?? false, since: hot ? (was?.since ?? now) : null, calmSince: hot ? null : (was?.calmSince ?? now),
       usedMb: Math.round(m.usedMb), limitMb: m.limitMb == null ? null : Math.round(m.limitMb) };
     if (inc.calmSince != null && now - inc.calmSince >= CALM_AFTER_MS) return this.forget(key);
-    if (!inc.told && pct >= THROTTLED_PCT && now - inc.since >= NOTICE_AFTER_MS) {
+    if (!inc.told && inc.since != null && now - inc.since >= NOTICE_AFTER_MS) {
       inc.told = true;
       this.hq.mailbox.tell({ msg_id: `memory-${s.id}-${inc.since}`, from: 'hq', to: s.identity, kind: 'system', priority: 'next', body: this.body(m, now - inc.since) });
       this.store.emit('memory_limit.throttled', s.identity, { shift: s.id, used_mb: inc.usedMb, limit_mb: inc.limitMb, psi60: pct });
@@ -150,7 +160,7 @@ export class MemoryLimit {
     const now = this.store.now();
     return this.incidents().flatMap(({ key, inc }) => {
       const s = this.hq.shifts.get(key.slice(PREFIX.length));
-      if (!s || inc.calmSince != null) return [];
+      if (!s || inc.since == null) return [];
       const title = s.task_id == null ? null : (this.store.db.prepare('SELECT title FROM tasks WHERE id = ?').get(s.task_id) as { title: string } | undefined)?.title ?? null;
       return [{ shift: s.id, name: this.hq.mailbox.label(s.identity), title, mem_mb: inc.usedMb, limit_mb: inc.limitMb, since_min: Math.round((now - inc.since) / 60_000) }];
     });
