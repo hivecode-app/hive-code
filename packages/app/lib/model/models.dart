@@ -457,7 +457,10 @@ class UserMsg extends ChatItem {
   String text;
   Delivery delivery;
   Priority priority;
-  final Quote? replyTo;
+  Quote? replyTo;
+
+  /// hq's id for it when hq kept it under another one: words sent while a question is open are stored as the answer to it.
+  String? storedId;
 
   /// What it is about, for hq (`task-<id>`): sent from a task's page, it belongs to that task, not to whatever the worker does now.
   final String? ref;

@@ -947,7 +947,7 @@ class HqBackend extends Backend {
       final data = (e['data'] as Map).cast<String, dynamic>();
       if (_buffer(data['to'] as String?, e)) return;
       final chat = d.chats[data['to']];
-      final m = chat?.items.whereType<UserMsg>().where((m) => m.id == data['id']).firstOrNull;
+      final m = chat?.items.whereType<UserMsg>().where((m) => m.id == data['id'] || m.storedId == data['id']).firstOrNull;
       if (m != null) {
         m.delivery = deliveryOf(data);
         m.forwarded = forwardedOf(data);
@@ -1014,6 +1014,12 @@ class HqBackend extends Backend {
         if (m['id'] is String && m['body'] is String && m['created_at'] is int) {
           chat.refs[m['id'] as String] = RefMessage(from: from, to: to, body: m['body'] as String, ts: DateTime.fromMillisecondsSinceEpoch(m['created_at'] as int), textRef: m['text_ref'] as String?);
         }
+        final sent = from == 'owner' ? _sentAs(chat, m) : null;
+        if (sent != null) {
+          _keptAs(chat, sent, m);
+          notifyListeners();
+          return;
+        }
         final item = _messageItem(m, d, chat.items);
         if (item != null && !chat.items.any((i) => i.id == item.id)) {
           chat.items.add(item);
@@ -1021,6 +1027,37 @@ class HqBackend extends Backend {
         }
       }
     }
+  }
+
+  /// Messages from this device that hq has not answered for yet: on their way, or tried and waiting to go again.
+  final _unanswered = <String>{};
+
+  static String _bodyOf(UserMsg msg) => msg.replyTo == null || msg.replyTo!.askId != null ? msg.text : '> ${msg.replyTo!.text}\n\n${msg.text}';
+
+  /// The bubble already here for his answer [m], when hq keeps it under an id of its own.
+  UserMsg? _sentAs(Conversation chat, Map<String, dynamic> m) {
+    if (m['kind'] != 'answer') return null;
+    final mine = chat.items.whereType<UserMsg>().where((u) => u.id != m['id']);
+    final known = mine.where((u) => u.storedId == m['id']).firstOrNull;
+    if (known != null) return known;
+    final said = answerText(m['body'] as String).$1;
+    final askId = cardFor(chat.items, m['ref'] as String?)?.askId;
+    bool waits(UserMsg u) => u.replyTo?.askId == null ? _unanswered.contains(u.id) : u.replyTo!.askId == askId && u.delivery != Delivery.failed;
+    return mine.where((u) => u.storedId == null && waits(u) && _bodyOf(u).trim() == said).firstOrNull;
+  }
+
+  /// [msg] is hq's message [m]: one bubble, with hq's state, as the reply to the question it answered.
+  void _keptAs(Conversation chat, UserMsg msg, Map<String, dynamic> m) {
+    final id = m['id'] as String;
+    final others = [for (final i in chat.items) if (!identical(i, msg) && i.id != id) i];
+    final shown = chat.items.whereType<UserMsg>().where((u) => u.id == id && !identical(u, msg)).firstOrNull;
+    final item = shown ?? _messageItem(m, _data!, others); // closes the card with his words too
+    msg.storedId = id;
+    msg.delivery = shown == null ? deliveryOf(m) : furtherDelivery(shown.delivery, deliveryOf(m));
+    msg.forwarded = shown?.forwarded ?? forwardedOf(m);
+    msg.waitingOn = shown?.waitingOn ?? WaitingOn.parse(m['waiting_on']);
+    if (item is UserMsg) msg.replyTo ??= item.replyTo;
+    if (shown != null) chat.items.remove(shown);
   }
 
   /// One stored message as a chat item, the same way whether it came in the history or live.
@@ -1299,7 +1336,7 @@ class HqBackend extends Backend {
       // Answers typed on this device are merged back below: seen here, the server's copy of one is not shown twice.
       final typed = [
         for (final m in (old?.items ?? const <ChatItem>[]).whereType<UserMsg>())
-          if (m.replyTo?.askId != null) m,
+          if (m.replyTo?.askId != null && m.storedId == null) m,
       ];
       for (final m in (res[0]['messages'] as List).cast<Map<String, dynamic>>().reversed) {
         if (m['id'] is String && m['body'] is String && m['created_at'] is int) {
@@ -1323,7 +1360,7 @@ class HqBackend extends Backend {
       // the ones hq doesn't have yet (in the queue, waiting for the link, or failed).
       final mine = {for (final m in chat.items.whereType<UserMsg>()) m.id: m};
       for (final m in (old?.items ?? const <ChatItem>[]).whereType<UserMsg>()) {
-        final there = mine[m.id];
+        final there = mine[m.id] ?? mine[m.storedId];
         if (there != null) {
           there.delivery = furtherDelivery(there.delivery, m.delivery);
           if (there.delivery == Delivery.forwarded) there.forwarded ??= m.forwarded;
@@ -1549,17 +1586,29 @@ class HqBackend extends Backend {
     }
     msg.attachments = up;
     if (msg.cancelled) return const CommandResult.ok();
+    _unanswered.add(msg.id);
     final r = await _send('POST', '/api/messages/tell', {
       'msg_id': msg.id,
       'from': 'owner',
       'to': identityId,
-      'body': msg.replyTo == null ? msg.text : '> ${msg.replyTo!.text}\n\n${msg.text}',
+      'body': _bodyOf(msg),
       'priority': msg.priority.name,
       if (msg.ref != null) 'ref': msg.ref,
       if (msg.passOn) 'pass_on': true,
       if (msg.dictated) 'dictated': true,
       if (up.isNotEmpty) 'attachments': [for (final a in up) a.id],
+    }, (j) {
+      final kept = (j['message'] as Map?)?.cast<String, dynamic>();
+      final open = _data?.chats[identityId];
+      if (kept != null && kept['id'] != msg.id && kept['to_identity'] == identityId && open != null) _keptAs(open, msg, kept);
     });
+    if (!r.transient) _unanswered.remove(msg.id);
+    if (msg.storedId != null) {
+      // hq has it, even when its reply to this request was lost: sent again, it would be a second message.
+      _unanswered.remove(msg.id);
+      notifyListeners();
+      return const CommandResult.ok();
+    }
     if (!r.ok) {
       msg.delivery = r.transient ? Delivery.pendingConnection : Delivery.failed;
     } else if (msg.delivery == Delivery.pendingConnection) {

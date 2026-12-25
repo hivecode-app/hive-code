@@ -709,9 +709,10 @@ class AppStore extends ChangeNotifier {
     if (_disposed) return msg;
     final r = await _try(identityId, msg);
     if (msg.cancelled || _disposed) return msg;
-    if (r.ok) {
+    // hq's own copy of it may have come before the reply to the request (or instead of it): then its state is the one.
+    if (r.ok || msg.storedId != null) {
       _prefs?.remove(_storageKey('media-answer:${msg.id}'));
-      msg.delivery = Delivery.delivered;
+      if (msg.storedId == null) msg.delivery = Delivery.delivered;
       final said = msg.text.isEmpty && msg.attachments.isNotEmpty ? UiCopy.copy.image : msg.text;
       for (final c in chat?.items.whereType<AskCard>() ?? const <AskCard>[]) {
         if (c.askId == askId) {

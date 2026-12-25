@@ -33,10 +33,10 @@ class WordFit extends StatelessWidget {
   final TextStyle? markStyle;
   final int maxLines;
 
-  TextSpan _span(String t) {
+  TextSpan _span(String t, [String? cutLead]) {
     final m = mark == null ? -1 : wordStart(t, mark!);
     return TextSpan(children: [
-      if (lead != null) TextSpan(text: lead, style: leadStyle),
+      if (lead != null) TextSpan(text: cutLead ?? lead, style: leadStyle),
       // The direction of the whole text, not of its first letter: "GO לפרודקשן" is Hebrew.
       TextSpan(text: paragraphDirection(text) == TextDirection.rtl ? kRLI : kLRI),
       if (m < 0)
@@ -57,11 +57,17 @@ class WordFit extends StatelessWidget {
     final dir = Directionality.of(context);
     final scaler = MediaQuery.textScalerOf(context);
     return LayoutBuilder(builder: (context, box) {
-      bool fits(String t) {
-        final tp = TextPainter(text: TextSpan(style: full, children: [_span(t)]), textDirection: dir, textScaler: scaler, maxLines: maxLines)..layout(maxWidth: box.maxWidth);
+      bool fits(String t, [String? cutLead]) {
+        final tp = TextPainter(text: TextSpan(style: full, children: [_span(t, cutLead)]), textDirection: dir, textScaler: scaler, maxLines: maxLines)..layout(maxWidth: box.maxWidth);
         final over = tp.didExceedMaxLines || (maxLines == 1 && tp.width > box.maxWidth);
         tp.dispose();
         return !over;
+      }
+
+      // A lead with no room after it is cut itself, at its end; clipped, a right-to-left line loses its start.
+      if (lead != null && !fits(text.isEmpty ? '' : '…')) {
+        final cut = fitWords(lead!, (l) => fits('', l));
+        return Text.rich(_span('', cut), maxLines: maxLines, softWrap: maxLines > 1, overflow: TextOverflow.clip, style: style);
       }
 
       var words = text.split(' ');
