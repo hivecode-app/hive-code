@@ -420,3 +420,12 @@ test('a `popd` that may not run, and a `pushd` in a subshell', () => {
   for (const c of [`pushd /tmp; cd ${ROOT} || popd; git pull`, `pushd ${ROOT} && git fetch && popd; git pull`, `[ -d ${ROOT} ] && cd ${ROOT} && ([ a ] && cd /tmp) || git pull`]) assert.ok(bash(c, WT), c);
   for (const c of ['(pushd /tmp; pushd /x); popd; git pull', 'f() { pushd /tmp; pushd /x; }; popd; git pull']) assert.ok(bash(c, ROOT), c);
 });
+
+test('after `[ … ] && cd X || <command>` the shell may be in X', () => {
+  const go = `[ -d ${ROOT} ] && cd ${ROOT}`;
+  for (const c of [`${go} || echo no; git pull`, `${go} || true\ngit commit -m x`, `${go} || X=1; git pull`, `${go} || (echo no); git pull`, `${go} || echo a || echo b; git pull`, `${go} || echo no | cat; git pull`,
+    `${go} || echo no && git pull`, `if ${go} || echo no; then git pull; fi`, `while ${go} || echo no; do git pull; done`, `${go} || git fetch; echo hi > a.md`, `${go} || { echo no; }; git pull`, `${go} || { echo no; } | cat; git pull`,
+    `[[ -d ${ROOT} ]] && pushd ${ROOT} || echo no; git pull`, `bash -c '${go} || echo no; git pull'`, `${go} || cd /tmp; git pull`]) assert.ok(bash(c, WT), c);
+  for (const c of [`[ -d ${WT} ] && cd ${WT} || exit 1; git pull`, `[ -d ${WT} ] && cd ${WT} || cd /tmp; git pull`]) assert.equal(bash(c, ROOT), null, c);
+  assert.equal(bash('for pkg in packages/a/src packages/b/src; do echo pkg; cd $pkg; npm test; cd ../../..; done; git commit -m x', WT), null, 'the name as a plain word');
+});

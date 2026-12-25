@@ -230,14 +230,16 @@ export function bashWrite(command: string, cwd0: string | string[], root: string
   let tested = false; // the last command was a test: the `cd` after its `&&` or `||` may not run
   let gone = false; // the last command was an `exit` that always runs: the block does not go on from there
   let stayed = false; // the last command was a `cd` after a test: what follows its `||` runs only where the `cd` did not
+  let rejoin: string[] = []; // where that `cd` led, back in `dirs` after the command that follows the `||`
   let pushed: Pushed;
   const loops = new Map<string, string[]>(); // the variables of the open `for` loops, and their lists
   /** A new command starts: after `||` the left side may have failed on the way, and after `;` both cases go on. */
   const settle = (first?: string): void => {
+    if (rejoin.length) { dirs = either(rejoin, dirs); rejoin = []; }
     if (prev === '&&' || prev === '|' || prev === '|&') return;
     if (prev === '||') passed = dirs;
     else if (first === 'then' || (first === 'do' && blocks.at(-1)?.word === 'while')) return; // runs only when the list passed
-    dirs = prev === '||' && stayed ? skipped : either(dirs, skipped);
+    if (prev === '||' && stayed) { rejoin = dirs; dirs = skipped; } else dirs = either(dirs, skipped);
     skipped = [];
   };
   /** What ran after `op` may have been skipped, which leaves the shell in `at`. */
@@ -271,7 +273,7 @@ export function bashWrite(command: string, cwd0: string | string[], root: string
     const open = (word: string, apart: boolean): void => {
       blocks.push({ word, before: dirs, start: dirs, ends: word === 'if' ? [] : null, otherwise: false, apart: apart || prev === '|' || prev === '|&',
         after: prev, skip: prev === '||' ? passed : dirs, skipped, pushed, left: [] });
-      skipped = [];
+      skipped = []; rejoin = [];
       prev = ';'; // the rest of the segment is the first command inside
     };
     const end = gone ? [] : dirs;
@@ -281,6 +283,7 @@ export function bashWrite(command: string, cwd0: string | string[], root: string
       else if (w === 'for' || w === 'select') {
         open(w, false);
         const name = words[n + 1];
+        loops.delete(name ?? '');
         if (words[n + 2] === 'in' && name && /^\w+$/.test(name)) {
           blocks.at(-1)!.name = name;
           loops.set(name, words.slice(n + 3).map((v) => expandHome(v, home)).map((v) => (/[$`]/.test(v) ? `$${name}` : v)));
@@ -300,7 +303,7 @@ export function bashWrite(command: string, cwd0: string | string[], root: string
         skipped = top.skipped;
         if (top.name) loops.delete(top.name);
         // A function body that may never run, a side of a pipe and a background job leave the shell where it was.
-        if (top.apart || op === '|' || op === '|&' || op === '&') { dirs = top.before; pushed = top.pushed; continue; }
+        if (top.apart || op === '|' || op === '|&' || op === '&') { dirs = top.before; pushed = top.pushed; maybe(top.after, top.skip); continue; }
         dirs = n ? dirs : end;
         if (top.ends) dirs = either(top.otherwise ? top.ends : either(top.ends, top.start), dirs);
         else if (top.word !== '{') dirs = either(either(top.before, top.left), dirs);
@@ -314,7 +317,10 @@ export function bashWrite(command: string, cwd0: string | string[], root: string
   let seg: Tok[] = [];
   const check = (op: string): string | null => {
     if (seg.length || op === '(') settle(seg[0]?.w);
-    if (loops.size) for (const t of seg) loops.delete(/^\w+(?=\+?=|$)/.exec(t.w ?? '')?.[0] ?? ''); // it may get another value here (`d=x`, `read d`)
+    if (loops.size) { // a loop variable may get another value here (`d=x`, `read d`)
+      const sets = seg.some((t) => SETTERS.has(t.w ?? ''));
+      for (const t of seg) loops.delete((sets ? /^\w+/ : /^\w+(?=\+?=)/).exec(t.w ?? '')?.[0] ?? '');
+    }
     const outside = block(seg.map((t) => t.w ?? ''), op);
     const afterTest = tested;
     if (seg.length) tested = false;
@@ -423,7 +429,7 @@ export function bashWrite(command: string, cwd0: string | string[], root: string
       if (r) return r;
       if (seg.length || t.op !== ';') { definition = !seg.length && prev === '(' && t.op === ')'; prev = t.op; } // a line break changes nothing
       seg = [];
-      if (t.op === '(') { stack.push([dirs, skipped, pushed]); skipped = []; }
+      if (t.op === '(') { stack.push([either(rejoin, dirs), skipped, pushed]); skipped = []; rejoin = []; }
       if (t.op === ')' && stack.length) { [dirs, skipped, pushed] = stack.pop()!; stayed = false; }
     } else seg.push(t);
   }
@@ -432,6 +438,8 @@ export function bashWrite(command: string, cwd0: string | string[], root: string
 
 /** What `popd` goes back to, the last first. */
 type Pushed = { dirs: string[]; under: Pushed } | undefined;
+/** Commands that give a value to the variables they name. */
+const SETTERS = new Set(['read', 'mapfile', 'readarray', 'getopts', 'printf', 'unset', 'export', 'local', 'declare', 'typeset', 'readonly']);
 const LOOPS = new Set(['for', 'select', 'while', 'until']);
 const WRITE_REDIRECTS = new Set(['>', '>>', '>|', '&>', '&>>', '>&']);
 const SEPARATORS = new Set(['&&', '||', ';', ';;', '|', '|&', '&', '(', ')']);
