@@ -42,12 +42,13 @@ export const COMPANY_GUARD_REASON = (what: string, root: string): string =>
   + 'and edit only inside `.worktrees/<name>`.';
 
 /** git subcommands that move HEAD or rewrite the working tree. In the main checkout only a deploy may do that (22/10:
- *  a `git pull` there put undeployed code into every new shift). Reading (`log`, `show`, `fetch`, `worktree add`) passes. */
+ *  a `git pull` there put undeployed code into every new shift), and in the company's only hq (company-sync.ts). Reading (`log`, `show`, `fetch`, `worktree add`) passes. */
 export const GIT_HEAD_MOVES = new Set(['pull', 'checkout', 'switch', 'reset', 'merge', 'rebase', 'restore']);
 
 export const GIT_MOVE_REASON = (what: string, root: string, company: boolean): string =>
   `${what} blocked: \`${root}\` is the main checkout ${company ? "of the company, which hq reads the contract and memory from" : 'of agent-company, which hq and shift-host run from'}, `
-  + 'and it moves only in a deploy (`scripts/deploy.sh`). Code that was merged and not yet deployed does not go into it. '
+  + (company ? 'and only hq moves it: it fast-forwards to origin/main by itself after a merge. To ask for it now, or to see what is in the way: `company sync`. '
+    : 'and it moves only in a deploy (`scripts/deploy.sh`). Code that was merged and not yet deployed does not go into it. ')
   + 'To read a file as it is on main: `git fetch origin`, then `git -C <checkout> show origin/main:<path>`. '
   + 'To work on the code: a worktree of your own (`git worktree add -b <branch> .worktrees/<name> origin/main` from inside the repo), where any `git` is allowed.';
 

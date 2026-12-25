@@ -59,6 +59,10 @@ Your company is plain files in `~/company`, versioned with git:
 
 Workers change these files through pull requests, like code. The only exception is short running logs (what is open, what was done), which go in directly.
 
+`hq` reads them from one checkout, `~/company` (`COMPANY_HOME`), and keeps it on the company's `origin/main`: right after a merge it sees a worker make, when it starts, and every five minutes. It only fast-forwards. Uncommitted changes, commits that are not on `origin/main`, or another branch stop the move, nothing is overwritten, and the manager gets a message that says what is in the way. After a move `hq` runs `company check`. If it passes, `hq` loads `org.yaml` and the charters again without a restart, and running sessions go on. If it fails, `hq` keeps the teams and automations it had and tells the manager. Rules reach a session through its system prompt, which is written each time a session starts or restarts. The manager, the monitoring lead and which workers are `resident` are read only when `hq` starts; `hq` says so when one of them changes.
+
+Workers cannot move this checkout themselves (the guard refuses `git pull` there). `company sync` asks `hq` for a round now. The switch `company-sync` turns the automatic rounds off. A company with no `origin` remote is left alone.
+
 ## A task, end to end
 
 1. You write to the manager. The manager opens a task and picks a worker.
@@ -79,4 +83,4 @@ Every shift gets the same kind of system prompt, appended to Claude Code's own (
 
 ## More than one machine
 
-Additional machines can join as worker hosts. They run shifts only; `hq` stays on the main server and sends them work over SSH.
+Additional machines can join as worker hosts. They run shifts only; `hq` stays on the main server and sends them work over SSH. Before each operation on a machine's worktrees, its copy of the company moves to the commit the main server's copy is on, so a rule reaches it with the next task.

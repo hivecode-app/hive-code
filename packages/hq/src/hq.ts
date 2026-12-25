@@ -36,6 +36,7 @@ import { board } from './board.ts';
 import { openedBy, openTasks } from './open-tasks.ts';
 import { Home } from './home.ts';
 import { MemoryFiles, type Run } from './memory-files.ts';
+import { CompanySync, EVERY_MS as COMPANY_SYNC_EVERY_MS, type ContractCheck } from './company-sync.ts';
 import { PressureWatch } from './pressure-watch.ts';
 import { UnidentifiedWatch } from './unidentified-watch.ts';
 import { CodemagicWatch } from './codemagic-watch.ts';
@@ -80,6 +81,8 @@ export interface HqDeps {
   tabBrowser?: TabBrowser;
   /** git/gh runner for the rolling memory PR (memory-files.ts). */
   memoryRun?: Run;
+  /** The contract check after the company's checkout moved (company-sync.ts); tests inject one. */
+  contractCheck?: ContractCheck;
   /** The open-*.md of a project, for stall-watch.ts (default: the company repo). */
   openFiles?: OpenFilesReader;
   /** ssh for the nodes (nodes.ts). */
@@ -143,6 +146,8 @@ export class Hq {
   /** The usage card's events, kept in memory (usage.ts, task 1505): GET /api/home never reads the log. */
   readonly usageFeed: UsageFeed;
   readonly memoryFiles: MemoryFiles;
+  /** The company's checkout follows its origin/main (company-sync.ts). */
+  readonly companySync: CompanySync;
   readonly stallWatch: StallWatch;
   readonly errorWatch: ErrorWatch;
   readonly pressureWatch: PressureWatch;
@@ -207,6 +212,9 @@ export class Hq {
     this.freezeWatch = new FreezeWatch(join(cfg.stateDir, 'freeze.json'));
     this.home = new Home(this);
     this.memoryFiles = new MemoryFiles(this, deps.memoryRun);
+    this.companySync = new CompanySync(this, deps.contractCheck);
+    // Any repo's merge: the event may not name the repo, and a round with nothing new is one fetch.
+    this.store.onEvent((e) => { if (e.type === 'pr.merged') this.store.bg(this.companySync.sync(), 'company-sync'); });
     this.stallWatch = new StallWatch(this, deps.openFiles);
     this.errorWatch = new ErrorWatch(this);
     this.pressureWatch = new PressureWatch(this);
@@ -464,6 +472,9 @@ export class Hq {
       this.store.bg(this.codexQuota.refresh(), 'codex-quota.refresh');
       // #115: `remember` with `file` → the rolling memory PR (memory-files.ts), when enough waits or long enough.
       this.every(10 * 60_000, 'memory-files', () => this.memoryFiles.sweep());
+      // A merged contract change reaches new shifts (company-sync.ts): at start, after a merge hq sees, and every few minutes.
+      this.store.bg(this.companySync.sync(), 'company-sync');
+      this.every(COMPANY_SYNC_EVERY_MS, 'company-sync', () => this.companySync.sync());
       // #153: a project standing still with work open wakes its lead, and then the manager.
       this.every(60_000, 'stall-watch', () => this.stallWatch.sweep());
       // error-catcher: the errors he sees, one item each for him to approve (error-watch.ts).

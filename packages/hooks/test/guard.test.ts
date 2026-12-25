@@ -129,10 +129,15 @@ test('git that moves HEAD in the main checkout is blocked with what to do instea
     assert.match(r!, /worktree/);
     assert.match(r!, /shift-host/);
     assert.ok(bash(`git -C ~/projects/agent-company ${sub}`, '/tmp', e), `should block: git -C ${ROOT} ${sub}`);
-    assert.match(bash(`git -C ${CO} ${sub}`, WT, e)!, /of the company/, `should block: git -C ${CO} ${sub}`);
+    const c = bash(`git -C ${CO} ${sub}`, WT, e);
+    assert.match(c!, /of the company/, `should block: git -C ${CO} ${sub}`);
+    assert.match(c!, /`company sync`/, 'the way that is open');
+    assert.doesNotMatch(c!, /deploy\.sh/);
     assert.equal(bash(`git ${sub}`, WT, e), null, `should pass in a worktree: git ${sub}`);
     assert.equal(bash(`git -C ${CO}/.worktrees/t1 ${sub}`, ROOT, e), null);
   }
+  assert.equal(bash('company sync', CO, e), null, 'hq moves it, by the same rules');
+  assert.ok(bash('company sync && git pull', CO, e));
   assert.ok(bash('git pull', `${ROOT}/packages/hq`, e), 'a subdirectory of the checkout');
   assert.ok(bash(`cd ${ROOT} && git fetch -q && git pull -q`, WT, e));
   assert.ok(bash('git -c pull.rebase=true --no-pager pull', ROOT, e));

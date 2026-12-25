@@ -78,6 +78,7 @@ Then continue with [getting started](getting-started.md).
 | `company update` | Installs a newer release, checks it, restarts safely and rolls back if the check fails |
 | `company doctor` | Writes one file with everything support needs (below) |
 | `company check` | Checks your company's files (`~/company`) for mistakes |
+| `company sync` | Brings `~/company` to the latest merged version now, or says what is in the way. The server also does this by itself after a merge |
 
 If `company` is not found, open a new terminal or run `~/.local/bin/company`.
 

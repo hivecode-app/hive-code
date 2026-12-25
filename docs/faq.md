@@ -42,7 +42,7 @@ The app is in English and Hebrew. The installer's output, the workers' built-in 
 
 ### Can I edit the rules myself?
 
-Yes. Your company is a git repository in `~/company`: roles, rules, project charters and memory are Markdown and YAML files. Edit them directly, or ask the manager to change them. `company check` validates them.
+Yes. Your company is a git repository in `~/company`: roles, rules, project charters and memory are Markdown and YAML files. Ask the manager to change them, or change them yourself. If the company has a GitHub repository, do it in a pull request: once it is merged, `hq` brings `~/company` up to date by itself, and new sessions start with the new rules. An uncommitted edit in `~/company` stops that update, and the manager is told. Without a GitHub repository, edit the files directly and commit. `company check` validates them.
 
 ### How do I update?
 
