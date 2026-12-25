@@ -201,7 +201,7 @@ test('--strict (Codex): a call the guard cannot read is refused; without it, it 
 test('--strict: an error inside a check refuses, and so does a hook that does not finish', async () => {
   const env = { COMPANY_STATE_DIR: tmpState(), COMPANY_SHIFT: 'cx-1' };
   // Deep enough nesting overflows the lexer's stack: a real error inside the checks.
-  const deep = JSON.stringify({ tool_name: 'Bash', tool_input: { command: '[['.repeat(20000) } });
+  const deep = JSON.stringify({ tool_name: 'Bash', tool_input: { command: '$("'.repeat(20000) } });
   assert.match(refusal(await runCli(['hook', 'PreToolUse', '--strict'], deep, env)) ?? '', /an internal error/);
   assert.equal((await runCli(['hook', 'PreToolUse'], deep, env)).stdout, '');
   const stuck = await new Promise<Run>((resolve, reject) => {

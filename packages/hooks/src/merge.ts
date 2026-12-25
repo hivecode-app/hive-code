@@ -33,13 +33,19 @@ const API_MERGE = /^\/?repos\/([^/]+\/[^/]+)\/pulls\/(\d+)\/merge\/?(\?.*)?$/;
 /** Every PR merge the command performs: `gh pr merge` (any flags), and `gh api …/pulls/<n>/merge`. */
 export function detectMerges(command: string, cwd0: string): MergeTarget[] {
   const out: MergeTarget[] = [];
-  const scan = (cmd: string, startCwd: string): void => {
+  const seen = new Set<string>();
+  const scan = (cmd: string, startCwd: string, depth = 0): void => {
+    // The same text is reached twice (as a `$(…)` and as a word), and `[[ a b ]]` is a word of itself: scanned once (#19).
+    const key = `${startCwd}\0${cmd}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    if (depth > 50) throw new Error('the command is nested too deep to check');
     let cwd = startCwd;
     const stack: string[] = [];
     let seg: Tok[] = [];
     const flush = (): void => {
       const words = seg.map((t) => t.w ?? '');
-      for (const t of seg) for (const sub of t.subs ?? []) scan(sub, cwd);
+      for (const t of seg) for (const sub of t.subs ?? []) scan(sub, cwd, depth + 1);
       seg = [];
       let i = 0; let envRepo: string | undefined;
       for (;;) {
@@ -50,9 +56,8 @@ export function detectMerges(command: string, cwd0: string): MergeTarget[] {
         break;
       }
       // `bash -c "…"`, `eval "…"` (a wrapper, so the string is the command word), `xargs -I{} sh -c '…'`
-      // A word that is the whole command (`[[ a b ]]`, `$(…)` on its own) has nothing more to unwrap: scanning it again never ends (#19).
-      if (/\s/.test(words[i] ?? '')) { if (words[i]!.length < cmd.length) scan(words[i]!, cwd); return; }
-      if (SHELLS.has((words[i] ?? '').replace(/^.*\//, ''))) { for (const w of words.slice(i + 1)) if (/\s/.test(w)) scan(w, cwd); return; }
+      if (/\s/.test(words[i] ?? '')) { scan(words[i]!, cwd, depth + 1); return; }
+      if (SHELLS.has((words[i] ?? '').replace(/^.*\//, ''))) { for (const w of words.slice(i + 1)) if (/\s/.test(w)) scan(w, cwd, depth + 1); return; }
       if (words[i] === 'cd' && words[i + 1]) {
         const d = words[i + 1]!;
         cwd = isAbsolute(d) ? resolve(d) : resolve(cwd, d);

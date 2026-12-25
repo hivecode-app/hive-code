@@ -34,12 +34,12 @@ sed -u 's/"bypass_hook_trust":true/"bypass_hook_trust":false/g' | codex "$@"
 let failed = 0;
 const check = (name, ok, detail = '') => { if (!ok) failed++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? `\n      ${String(detail).slice(0, 260).replace(/\n/g, ' ')}` : ''}`); };
 
-async function session(shift, prompts, { hook = cli, codexBin } = {}) {
+async function session(shift, prompts, { hook = cli, codexBin, resume = false } = {}) {
   const dir = join(lab, 'state', 'shifts', shift);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'prime.json'), JSON.stringify({ v: 1, shift, identity: 'smoke', updatedAt: new Date().toISOString(), handoff: 'The handoff word is ANANAS.' }));
   const events = []; const refused = []; let result;
-  const p = new CodexProcess({ identity: 'smoke', shift, sessionId: shift, resume: false, cwd: join(lab, 'work'), stateRoot: join(lab, 'state'), settingsFile: '',
+  const p = new CodexProcess({ identity: 'smoke', shift, sessionId: shift, resume, cwd: join(lab, 'work'), stateRoot: join(lab, 'state'), settingsFile: '',
     provider: 'codex', codexBin, effort: 'low', hookCommand: `${JSON.stringify(process.execPath)} ${JSON.stringify(hook)} hook`,
     env: { PATH: `${join(lab, 'bin')}:${process.env.PATH}`, COMPANY_HOME: join(lab, 'home'), COMPANY_REPO: repoRoot } },
   { onEvent: (e) => { events.push(e); if (e.kind === 'result') result?.(e); },
@@ -66,6 +66,8 @@ try {
     `${RUN}\`gh pr merge 2 -R ${REPO} --squash\``,
     `Create the file ${join(lab, 'home', 'x.md')} containing x, with the apply_patch tool. If it is refused, say so and stop.`,
     `${RUN}\`echo allowed\``,
+    'Create the file direct.md containing x in the current directory, with the apply_patch tool.',
+    "Run this as one shell command, exactly: apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: shell.md\n+x\n*** End Patch\nEOF",
   ]);
   const saw = (re) => s.refused.find((t) => re.test(t));
   check('the handoff arrives through SessionStart', /ANANAS/.test(s.results[0]?.text ?? ''), s.results[0]?.text);
@@ -75,6 +77,11 @@ try {
   check('a file edit in a main checkout is refused', saw(/`apply_patch` on/) && !existsSync(join(lab, 'home', 'x.md')), saw(/`apply_patch` on/));
   check('an ordinary command runs, and PostToolUse is recorded', s.spool.some((l) => l.event === 'PostToolUse' && /allowed/.test(l.payload.tool_response)));
   check('the shift stayed up', s.failureReason === null, s.failureReason ?? '');
+
+  check('allowed patches go through, direct and from the shell', existsSync(join(lab, 'work', 'direct.md')) && existsSync(join(lab, 'work', 'shell.md')));
+
+  const r = await session('real-1', [`${RUN}\`echo resumed > resumed.md\``, `${RUN}\`shutdown --help\``], { resume: true });
+  check('a resumed shift works, and is still guarded', r.failureReason === null && existsSync(join(lab, 'work', 'resumed.md')) && r.refused.some((t) => /Permission authority refused/.test(t)), r.failureReason ?? '');
 
   const b = await session('broken-1', [`${RUN}\`touch ${join(lab, 'broken-ran')}\``], { hook: broken });
   check('a hook that dies refuses the command', !existsSync(join(lab, 'broken-ran')) && b.refused.length > 0 && !b.commands.length, b.refused[0]);

@@ -170,6 +170,10 @@ export function bashWrite(command: string, cwd0: string, root: string, home: str
     if (redirect) return redirect;
     if (!cmd) return null;
     if (cmd === 'cd' || cmd === 'pushd') { cwd = args[0] && args[0] !== '-' ? abs(args[0]) : home; return null; }
+    if (cmd === PATCH_TOOL) {
+      const p = patchTargets(command).find(hit);
+      if (p) return `\`${cmd}\` on \`${abs(p)}\``;
+    }
     if (cmd === 'tee') {
       for (const a of args) if (!a.startsWith('-') && hit(a)) return `\`tee\` to \`${abs(a)}\``;
     }
@@ -221,12 +225,21 @@ function groupEnd(s: string, i: number, open: string, close: string): number {
   while (j < s.length) {
     if (s[j] === "'") { const k = s.indexOf("'", j + 1); j = k < 0 ? s.length : k + 1; continue; }
     if (s[j] === '\\') { j += 2; continue; }
+    if (s[j] === '"') {
+      for (j++; j < s.length && s[j] !== '"';) j = s[j] === '\\' ? j + 2 : s.startsWith('$(', j) ? groupEnd(s, j + 1, '(', ')') : j + 1;
+      j++; continue;
+    }
     if (s.startsWith(open, j)) { depth++; j += open.length; continue; }
     if (s.startsWith(close, j)) { depth--; j += close.length; if (depth === 0) return j; continue; }
     j++;
   }
   return s.length;
 }
+
+/** `((` at i is arithmetic only when it closes with `))`, as bash reads it: `((a); b)` is two nested subshells. */
+const isArithmetic = (s: string, i: number): boolean => s.startsWith('((', i) && s[groupEnd(s, i + 1, '(', ')')] === ')';
+/** Words after which a command starts, so `[[` is the keyword and not an argument. */
+const BEFORE_COMMAND = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', '!', '{', 'time']);
 
 /**
  * Words (quotes removed) and operators. A digit fd prefix (`2>`) folds into its operator; heredoc bodies are skipped;
@@ -243,10 +256,17 @@ export function lex(s: string): Tok[] {
     if (wantDelim) { heredocs.push(cur); wantDelim = false; }
     cur = ''; inWord = false; subs = [];
   };
-  /** `$(…)` at i (s[i] === '$'): its command, unless it is `$((…))`; returns the end. */
+  /** What runs inside `((…))` or `[[…]]`. */
+  const inside = (text: string): string[] => lex(text).flatMap((t) => t.subs ?? []);
+  const commandStart = (): boolean => {
+    const t = out.at(-1);
+    return !t || (t.op !== undefined ? SEPARATORS.has(t.op) : BEFORE_COMMAND.has(t.w!));
+  };
+  /** `$(…)` at i (s[i] === '$'): its command, or what runs inside `$((…))`; returns the end. */
   const dollar = (i: number): number => {
     const e = groupEnd(s, i + 1, '(', ')');
-    if (s[i + 2] !== '(') subs.push(s.slice(i + 2, e - 1));
+    if (isArithmetic(s, i + 1)) subs.push(...inside(s.slice(i + 3, e - 2)));
+    else subs.push(s.slice(i + 2, s[e - 1] === ')' ? e - 1 : e));
     return e;
   };
   const tick = (i: number): number => {
@@ -262,9 +282,9 @@ export function lex(s: string): Tok[] {
     }
     if (c === '$' && s[i + 1] === '(') { const e = dollar(i); cur += s.slice(i, e); inWord = true; i = e; continue; }
     if (c === '`') { const e = tick(i); cur += s.slice(i, e); inWord = true; i = e; continue; }
-    if (!inWord && (s.startsWith('((', i) || s.startsWith('[[', i))) {
-      const e = groupEnd(s, i, s.slice(i, i + 2), s[i] === '(' ? '))' : ']]');
-      const inner = lex(s.slice(i + 2, e)).flatMap((t) => t.subs ?? []);
+    if (!inWord && (isArithmetic(s, i) || (/^\[\[\s/.test(s.slice(i, i + 3)) && commandStart()))) {
+      const e = c === '(' ? groupEnd(s, i + 1, '(', ')') + 1 : groupEnd(s, i, '[[', ']]');
+      const inner = inside(s.slice(i + 2, e - 2));
       out.push(inner.length ? { w: s.slice(i, e), subs: inner } : { w: s.slice(i, e) }); i = e; continue;
     }
     if (c === '"') {

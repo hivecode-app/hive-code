@@ -231,3 +231,19 @@ test('apply_patch (Codex): a patch that touches the main checkout is blocked, by
   assert.equal(patch('*** Add File: memory/x.md\n+x'), null);
   assert.equal(patch(`*** Add File: a.md\n+*** Add File: ${ROOT}/x.md`), null, 'file content, not a header');
 });
+
+test('apply_patch run from the shell: the Bash check reads its files too, after cd', () => {
+  const sh = (command: string) => checkToolUse({ tool_name: 'Bash', tool_input: { command }, cwd: WT }, env);
+  const patch = (file: string) => `apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: ${file}\n+x\n*** End Patch\nEOF`;
+  assert.match(sh(`true; ${patch(`${ROOT}/x.md`)}`)!, /apply_patch/);
+  assert.ok(sh(`cd ${ROOT} && ${patch('x.md')}`));
+  assert.equal(sh(patch('x.md')), null);
+  assert.equal(sh(`cat <<'EOF'\n*** Add File: ${ROOT}/x.md\nEOF`), null, 'text, not a patch');
+});
+
+test('`((a); b)` is nested subshells, not arithmetic: what it runs is checked', () => {
+  const sh = (command: string) => checkToolUse({ tool_name: 'Bash', tool_input: { command }, cwd: WT }, env);
+  assert.ok(sh(`((echo x > ${ROOT}/x.md); ls)`));
+  assert.ok(sh(`echo $((echo x > ${ROOT}/x.md); ls)`));
+  assert.equal(sh(`(( 5 > 3 )) && echo $(( 5 > 3 ))`), null);
+});

@@ -126,7 +126,7 @@ Five details that will cost time if forgotten:
 - **Our hook hides its own failures.** `packages/hooks/src/cli.ts` exits 0 after an internal error, on unreadable input and after 3 seconds, and the engine reads that as "allowed". Only the merge gate refuses on its own errors. So `onFailure: "block"` alone does not make the guard fail closed. Since step 1, `--strict` refuses in all three cases, and Codex runs it that way.
 - **Trust.** Untrusted hooks are skipped with no error to the client. The `--dangerously-bypass-hook-trust` flag had no effect on `app-server`. What worked is `bypass_hook_trust: true` in the `config` of `thread/start` and `thread/resume`. We did not find it documented, so it needs a canary.
 - **Spelling.** It is `onFailure`. With `on_failure` the hook ran, but a crash let the command through, with no warning.
-- **`apply_patch`.** File edits arrive as `tool_name: "apply_patch"` with the patch as text. `guard.ts` did not know it, so a write into a protected checkout passed. Fixed in step 1. A patch run from the shell reaches the hook as `apply_patch` too.
+- **`apply_patch`.** File edits arrive as `tool_name: "apply_patch"` with the patch as text. `guard.ts` did not know it, so a write into a protected checkout passed. Fixed in step 1. A patch run from the shell reached the hook as `apply_patch` too in the form we tried (a heredoc). The edit then carries the id of the shell command, so the check of the shell command reads the patch's files as well, and does not depend on it.
 - **`PostCompact`** carries no summary, so there is no compaction handoff from it.
 
 Measured in step 1:

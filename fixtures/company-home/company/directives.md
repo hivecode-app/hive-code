@@ -15,7 +15,7 @@ Workers run without permission prompts on every agent engine (`bypassPermissions
 
 ## The complete list of what is forbidden
 
-Hive Code's hook checks every command before it runs and enforces the list, the same on every agent engine. This is the whole list:
+Hive Code's hook checks a command before it starts and enforces the list, the same on every agent engine. This is the whole list:
 
 1. Recursive deletion of the system root or of the home directory (`rm -rf /`, `/home`, `/etc`, `~`, …)
 2. Formatting a filesystem (`mkfs*`)

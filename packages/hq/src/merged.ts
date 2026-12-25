@@ -9,19 +9,21 @@ export interface PrMerged { repo: string | null; number: number; title: string |
 
 const ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=\S*$/;
 
-/** What the command merged: `gh pr merge [N|url|branch] [-R repo]`, or `gh api repos/o/r/pulls/N/merge`. */
-function target(command: string): { repo: string | null; ref: string | null } | null {
-  const api = /\bgh\s+api\b[^\n;&|]*?\/?repos\/([^/\s]+\/[^/\s]+)\/pulls\/(\d+)\/merge/.exec(command);
-  if (api) return { repo: api[1]!, ref: api[2]! };
-  const m = /\bgh\s+pr\s+merge\b([^\n;&|]*)/.exec(command);
-  if (!m) return null;
-  const words = m[1]!.trim().split(/\s+/).filter((w) => w && !ASSIGN.test(w));
+/** Flags of `gh pr merge` and `gh pr view` that take a value, which is not the PR. */
+const VALUED = /^(?:--json|--jq|-q|--template|-t|--subject|-b|--body|-F|--body-file|-A|--author-email|--match-head-commit)$/;
+
+interface Target { repo: string | null; ref: string | null }
+
+/** The PR in the arguments of `gh pr merge|view [N|url|branch] [-R repo]`. */
+function prArg(args: string): Target {
+  const words = args.trim().split(/\s+/).filter((w) => w && !ASSIGN.test(w));
   let repo: string | null = null;
   let ref: string | null = null;
   for (let i = 0; i < words.length; i++) {
     const w = words[i]!;
     const flag = /^(?:--repo|-R)(?:=(.+))?$/.exec(w);
     if (flag) { repo = flag[1] ?? words[++i] ?? null; continue; }
+    if (VALUED.test(w)) { i++; continue; }
     if (w.startsWith('-')) continue;
     const url = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/pull\/(\d+)/.exec(w);
     if (url) { repo = url[1]!; ref = url[2]!; } else ref ??= w;
@@ -29,10 +31,20 @@ function target(command: string): { repo: string | null; ref: string | null } | 
   return { repo, ref };
 }
 
-/** The PR number whose state the same command read after the merge (`gh pr view <n> --json state…`), or null. */
-function viewed(command: string): string | null {
-  const after = command.slice(command.search(/\bgh\s+pr\s+merge\b/));
-  return /\bgh\s+pr\s+view\s+(\d+)\b[^\n;&|]*--json[ =]\S*\bstate\b/.exec(after)?.[1] ?? null;
+/** What the command merged: `gh pr merge`, or `gh api repos/o/r/pulls/N/merge`. */
+function target(command: string): Target | null {
+  const api = /\bgh\s+api\b[^\n;&|]*?\/?repos\/([^/\s]+\/[^/\s]+)\/pulls\/(\d+)\/merge/.exec(command);
+  if (api) return { repo: api[1]!, ref: api[2]! };
+  const m = /\bgh\s+pr\s+merge\b([^\n;&|]*)/.exec(command);
+  return m ? prArg(m[1]!) : null;
+}
+
+/** The command merged one PR and then read the state of that same PR, and of no other: a `MERGED` in its output is about it. */
+function readsBack(command: string, t: Target): boolean {
+  const calls = [...command.matchAll(/\bgh\s+pr\s+(merge|view)\b([^\n;&|]*)/g)];
+  if (calls.length !== 2 || calls[0]![1] !== 'merge' || calls[1]![1] !== 'view') return false;
+  const v = prArg(calls[1]![2]!);
+  return /--json[ =]\S*\bstate\b/.test(calls[1]![2]!) && /^\d+$/.test(t.ref ?? '') && v.ref === t.ref && v.repo === t.repo;
 }
 
 /** The text of a tool's answer, whichever shape the hook payload carries it in. */
@@ -55,9 +67,9 @@ export function prMergedFrom(payload: unknown): Omit<PrMerged, 'project' | 'by'>
   const said = /\bmerged pull request (?:([^\s#]+\/[^\s#]+))?#(\d+)(?:\s+\((.*)\))?/i.exec(out);
   const api = /"merged"\s*:\s*true/.test(out);
   const ref = /^\d+$/.test(t.ref ?? '') ? t.ref : null;
-  const seen = !said && !api && /^MERGED\b|"state"\s*:\s*"MERGED"/m.test(out) ? viewed(command) : null;
-  if (!said && !api && (!seen || (ref && ref !== seen))) return null;
-  const number = said ? Number(said[2]) : Number(ref ?? seen ?? NaN);
+  const state = /^MERGED\b|"state"\s*:\s*"MERGED"/m.test(out) && readsBack(command, t);
+  if (!said && !api && !state) return null;
+  const number = said ? Number(said[2]) : Number(ref ?? NaN);
   if (!Number.isInteger(number) || number <= 0) return null;
   // Without --repo, the repo is the checkout's: a task worktree is <repo>/.worktrees/<task>.
   const cwd = typeof p.cwd === 'string' ? /([^/]+)\/\.worktrees\//.exec(p.cwd)?.[1] : undefined;
