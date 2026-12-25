@@ -280,6 +280,26 @@ test('live dictation: a refusal of a valid login turns it off and is told once, 
       assert.equal(await e.dictate().closed, 503, 'not knocked on again');
     } finally { await e.cleanup(); await s.close(); }
   }
+  // No speech, and then 1008: the dictation is over for the phone, and the refusal still counts.
+  {
+    let refuse = (): void => {};
+    const s = await service({ on: (ws, f) => {
+      if (typeof f !== 'string') return;
+      refuse = () => ws.close(1008, 'policy');
+      ws.send(JSON.stringify({ type: 'TranscriptStreamEnd', outcome: 'empty', complete: true }));
+    } });
+    const e = await env();
+    try {
+      liveService.codeMs = 60_000;
+      const d = e.dictate();
+      await d.opened;
+      d.ws.send(JSON.stringify({ type: 'end' }));
+      assert.equal(await d.closed, 1000);
+      assert.equal(e.hq.store.toggle(LIVE_TOGGLE), true);
+      refuse();
+      await until(() => !e.hq.store.toggle(LIVE_TOGGLE));
+    } finally { await e.cleanup(); await s.close(); }
+  }
   // An error with no code after it: hq closes the connection itself, and nothing is turned off.
   let gone = false;
   const q = await service({ on: (ws) => { ws.on('close', () => { gone = true; }); ws.send(JSON.stringify({ type: 'TranscriptError' })); } });

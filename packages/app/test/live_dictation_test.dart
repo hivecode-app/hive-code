@@ -220,6 +220,56 @@ void main() {
     await tester.pump(const Duration(seconds: 10));
   });
 
+  testWidgets('another try never overwrites his own words: a part inside a word, twice, or in a draft written after it was sent', (tester) async {
+    await open(tester);
+    Future<void> check(String part, List<String> drafts, String draft, String then) async {
+      hq = _Hq();
+      await start(tester);
+      hq.noFallback();
+      hq.text(part, '');
+      await settle(tester);
+      hq.drop();
+      await stop(tester);
+      expect(field(tester), part);
+      for (final d in [...drafts, draft]) {
+        await tester.enterText(find.byType(TextField), d);
+      }
+      hq = _Hq();
+      await tester.tap(find.text('לנסות שוב'));
+      await settle(tester);
+      hq.done('NEW');
+      await settle(tester);
+      expect(field(tester), then);
+      await tester.enterText(find.byType(TextField), '');
+      await settle(tester);
+    }
+
+    await check('the', [], 'Ask the other team', 'Ask NEW other team');
+    await check('the', [], 'Ask other team', 'Ask other team NEW');
+    await check('שלום', [], 'שלומית', 'שלומית NEW');
+    await check('the', [], 'the one or the other', 'the one or the other NEW');
+    await check('the', [''], 'Ask the team', 'Ask the team NEW');
+    await tester.pump(const Duration(seconds: 10));
+  });
+
+  test('another try that hears nothing keeps a recording that had words in it, also after a restart', () async {
+    final client = DictateClient(baseUrl: 'https://d.example', token: 't', client: MockClient((_) async => http.Response('{"text":""}', 200)));
+    final jobs = DictationJobs(files);
+    final job = await jobs.add('ido', Uint8List(kDictateRate * 2));
+    job.placed = 'חצי משפט';
+    await expectLater(jobs.run(job, client), throwsA(same(kPartial)));
+    final live = LiveDictation(hq.connect);
+    hq
+      ..noFallback()
+      ..done('');
+    await expectLater(jobs.run(job, client, live: live, again: true), throwsA(same(kPartial)));
+    final reopened = DictationJobs(files);
+    await reopened.load();
+    expect(reopened.take('ido'), isEmpty);
+    expect(reopened.pending.single.placed, 'חצי משפט');
+    expect(files.audio, isNotEmpty);
+  });
+
   testWidgets('no speech: he is told, and no recording is kept', (tester) async {
     final store = await open(tester);
     await start(tester);

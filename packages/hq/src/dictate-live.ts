@@ -103,8 +103,8 @@ export function liveDictation(hq: Hq): ((phone: WebSocket) => void) | null {
       headers: { authorization: `Bearer ${login.token}`, 'user-agent': USER_AGENT }, handshakeTimeout: liveService.connectMs, perMessageDeflate: false });
 
     /**
-     * The one way out. `why`: for the log, never a text of the service's. `code`: the service said it failed, and the
-     * code it closes with says whether that is a refusal. The phone does not wait for it.
+     * The one way out. `why`: for the log, never a text of the service's. `code`: the service said something else than
+     * a whole text, and the code it closes with says whether that is a refusal. The phone does not wait for it.
      */
     const finish = (why: string | null, code = false): void => {
       if (over) return;
@@ -157,9 +157,9 @@ export function liveDictation(hq: Hq): ((phone: WebSocket) => void) | null {
         // `empty`: it listened to the end and heard no speech (silence, a short press). Not a fault, unless words came before it.
         const whole = m.complete !== false && (m.outcome === 'ok' || (m.outcome === 'empty' && !text.text));
         const outcome = typeof m.outcome === 'string' && /^[a-z_-]{1,32}$/i.test(m.outcome) ? m.outcome : 'unknown';
-        const why = !ended ? 'the service ended the stream early' : whole ? null
-          : `the text is not whole: outcome ${outcome}, complete ${typeof m.complete === 'boolean' ? m.complete : 'unknown'}`;
-        return finish(why, why !== null);
+        const why = ended && whole ? null : `${ended ? 'the text is not whole' : 'the service ended the stream early'}: `
+          + `outcome ${outcome}, complete ${typeof m.complete === 'boolean' ? m.complete : 'unknown'}`;
+        return finish(why, why !== null || m.outcome !== 'ok');
       }
       if (m.type === 'TranscriptError') return finish('the service reported an error', true);
       if (text.take(m)) phone.send(JSON.stringify({ type: 'text', ...text.parts }));

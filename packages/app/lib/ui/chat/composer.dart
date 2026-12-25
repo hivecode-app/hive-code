@@ -384,11 +384,15 @@ class _ComposerState extends State<Composer> {
     });
   }
 
-  /// What stays before and after a dictated text: it goes in at the cursor (or the end), or where [instead] is, if it is still there.
+  /// What stays before and after a dictated text: it goes in at the cursor (or the end), or in place of [instead], when it is still there.
+  /// Still there: once, as whole words, in a draft not emptied since. Anything less certain could overwrite his own words.
   (String, String) _around([String instead = '']) {
     final c = widget.controller;
-    final at = instead.isEmpty ? -1 : c.text.lastIndexOf(instead);
-    final sel = at < 0 ? c.selection : TextSelection(baseOffset: at, extentOffset: at + instead.length);
+    const letter = r'[\p{L}\p{M}\p{N}]';
+    final there = instead.isEmpty || !StoreScope.read(context).isDictated(widget.identityId)
+        ? const <Match>[]
+        : RegExp('(?<!$letter)${RegExp.escape(instead)}(?!$letter)', unicode: true).allMatches(c.text).toList();
+    final sel = there.length == 1 ? TextSelection(baseOffset: there.single.start, extentOffset: there.single.end) : c.selection;
     final before = sel.isValid ? c.text.substring(0, sel.start) : c.text;
     final pad = before.isEmpty || before.endsWith(' ') || before.endsWith('\n') ? '' : ' ';
     return ('$before$pad', sel.isValid ? c.text.substring(sel.end) : '');

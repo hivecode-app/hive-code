@@ -459,10 +459,7 @@ class DictationJobs extends ChangeNotifier {
         await _save(p);
       }
       if (live != null && live.noFallback) {
-        if (live.silent) {
-          await _drop(p);
-          throw kNoSpeech;
-        }
+        if (live.silent) await _noSpeech(p);
         throw p.heard.isNotEmpty || p.placed.isNotEmpty ? kPartial : DictationError.localized(() => UiCopy.copy.recordingCouldNot);
       }
       final parts = splitPcm(await _audio(p));
@@ -482,10 +479,7 @@ class DictationJobs extends ChangeNotifier {
         } catch (_) {}
       }
       if (p.texts.every((t) => t!.isEmpty) && p.heard.isNotEmpty) p.texts[0] = p.heard;
-      if (p.texts.every((t) => t!.isEmpty)) {
-        await _drop(p);
-        throw kNoSpeech;
-      }
+      if (p.texts.every((t) => t!.isEmpty)) await _noSpeech(p);
     } on DictationError catch (e) {
       live?.cancel();
       p
@@ -502,6 +496,17 @@ class DictationJobs extends ChangeNotifier {
         ..live = null;
       notifyListeners();
     }
+  }
+
+  /// Nothing to keep, unless an earlier try did hear words in it: then this answer is the wrong one.
+  Future<Never> _noSpeech(PendingDictation p) async {
+    if (p.placed.isNotEmpty) {
+      p.texts.fillRange(0, p.texts.length, null);
+      await _save(p);
+      throw kPartial;
+    }
+    await _drop(p);
+    throw kNoSpeech;
   }
 
   /// The sound of [p]. Gone from the device: there is nothing to keep either.
