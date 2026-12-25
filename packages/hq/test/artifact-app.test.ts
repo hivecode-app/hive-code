@@ -93,5 +93,7 @@ test('an html attachment opens only on the opaque artifact origin, with network 
 
 test('the link script lands after a doctype, also one behind a comment, so the page stays in standards mode', () => {
   assert.match(withLinksOut('<!-- built --><!doctype html><p>x'),/^<!-- built --><!doctype html><script>/);
+  const comments='<!-- a -->\n'.repeat(40)+'<p>no doctype',started=performance.now();
+  assert.match(withLinksOut(comments),/^<script>/);assert.ok(performance.now()-started<100,'leading comments stay linear');
   assert.match(withLinksOut('<p>no doctype'),/^<script>.*<\/script><p>no doctype$/);
 });
