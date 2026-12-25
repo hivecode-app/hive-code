@@ -124,28 +124,54 @@ function checkRoot(input: GuardInput, env: GuardEnv, root: string, reason: (what
   return null;
 }
 
-/** COMPANY_HOME and COMPANY_REPO, which every shift has in its environment, as the paths they hold. */
+/** COMPANY_HOME and COMPANY_REPO, which every shift has in its environment, as the paths they hold. A command that sets one
+ *  itself (a scratch company) means its own. */
 function withRoots(command: string, env: GuardEnv): string {
   let out = command;
   for (const [name, path] of [['COMPANY_HOME', env.company], ['COMPANY_REPO', env.repo]] as const) {
-    if (path) out = out.replace(new RegExp(`\\$\\{${name}\\}|\\$${name}\\b|\\bprocess\\.env\\.${name}\\b|\\bos\\.environ\\[["']${name}["']\\]`, 'g'), () => path);
+    if (!path || new RegExp(`(?:^|[\\s;&|(])${name}=`).test(command)) continue;
+    const q = `["']${name}["']`;
+    out = out.replace(new RegExp(`\\$\\{${name}\\}|\\$${name}\\b|\\bprocess\\.env(?:\\.${name}\\b|\\[${q}\\])|\\bos\\.(?:environ\\[${q}\\]|environ\\.get\\(${q}\\)|getenv\\(${q}\\))`, 'g'), () => path);
   }
   return out;
 }
 
-const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash']);
-const INTERPRETER = /^(node|nodejs|bun|deno|python[\d.]*|perl|ruby)$/;
-const INLINE_FLAG = /^(-[a-zA-Z]*[ecpE]|--eval|--print|eval)$/;
+const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
+/** The flag that takes inline code, by interpreter. */
+const INLINE: readonly [RegExp, RegExp][] = [
+  [/^python[\d.]*$/, /^-[a-zA-Z]*c$/],
+  [/^(perl|ruby)$/, /^-[a-zA-Z]*[eE]$/],
+  [/^(node|nodejs|bun|deno)$/, /^(-[a-z]*[ep]|--eval|--print|eval)$/],
+];
+const VALUE_OPTION = /^([-+][oOrWX]|--(require|import|loader|input-type|conditions|env-file))$/;
+
+/** The inline code among an interpreter's own options; what comes after a script name (or `-m`) is the script's. */
+function inlineCode(args: string[], flag: RegExp): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (flag.test(a)) return args[i + 1] === '--' ? args[i + 2] : args[i + 1];
+    const eq = /^--(?:eval|print)=([^]*)$/.exec(a);
+    if (eq) return eq[1];
+    if (a === '-m' || !/^[-+]/.test(a)) return undefined;
+    if (VALUE_OPTION.test(a)) i++;
+  }
+  return undefined;
+}
+
+const RUNS = /exec|spawn|subprocess|system|popen|`/i;
+/** `git <sub>` in one string, or as an argument list (`'git', ['-C', dir, 'merge'`). */
+const INLINE_GIT = new RegExp(`(?<![\\w./-])git["'\`]?[\\s,(["'\`]*(?:-[Cc]["'\`]?[\\s,]+(?:[\\w.]+\\((?:[^()]|\\([^()]*\\))*\\)|[^\\s,]+)[\\s,"'\`]+|-[\\w-]+(?:=[^\\s,"'\`]*)?[\\s,"'\`]+)*(commit|${[...GIT_HEAD_MOVES].join('|')})(?![\\w-])`);
 
 /** Inline code (`node -e`, `python -c`) that runs git to move the checkout or commit in it: the subcommand, or null. Read as
- *  text: git, a subcommand as a word, and the checkout, by its path or as the directory it runs in. */
+ *  text: the checkout counts when the code names its root, or runs inside it and names no worktree. */
 function inlineGit(code: string, cwd: string, root: string, home: string): string | null {
-  if (!/\bgit\b/.test(code)) return null;
-  const sub = ['commit', ...GIT_HEAD_MOVES].find((s) => new RegExp(`(?<![\\w.-])${s}(?![\\w-])`).test(code));
+  const sub = RUNS.test(code) ? INLINE_GIT.exec(code)?.[1] : undefined;
   if (!sub) return null;
+  const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const rel = relative(home, root);
-  const tail = (rel.startsWith('..') ? root : `/${rel}`).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return inMainCheckout(cwd, root) || new RegExp(`${tail}(?![\\w.-]|/\\.worktrees/)`).test(code) ? sub : null;
+  const homes = `(?:~|\\$HOME|\\$\\{HOME\\}|homedir\\(\\)|env\\.HOME|expanduser\\(["']~["']\\))["'\`\\s+,})]*/?["'\`]?`;
+  const named = new RegExp(`(?:(?<![\\w.-])${esc(root)}${rel.startsWith('..') ? '' : `|${homes}${esc(rel)}`})(?!/?[\\w.-])`);
+  return named.test(code) || (inMainCheckout(cwd, root) && !code.includes('.worktrees/')) ? sub : null;
 }
 
 /**
@@ -188,12 +214,12 @@ export function bashWrite(command: string, cwd0: string, root: string, home: str
     const base = cmd.replace(/^.*\//, '');
     if (cmd === 'eval') return bashWrite(args.join(' '), cwd, root, home);
     if (SHELLS.has(base)) {
-      const c = args.findIndex((a) => /^-[a-z]*c$/.test(a));
-      return c >= 0 && args[c + 1] ? bashWrite(args[c + 1]!, cwd, root, home) : null;
+      const code = inlineCode(args, /^-[a-z]*c$/);
+      return code ? bashWrite(code, cwd, root, home) : null;
     }
-    if (INTERPRETER.test(base)) {
-      const c = args.findIndex((a) => INLINE_FLAG.test(a) || a.startsWith('--eval='));
-      const code = c < 0 ? undefined : args[c]!.startsWith('--eval=') ? args[c]!.slice(7) : args[c + 1];
+    const flag = INLINE.find(([name]) => name.test(base))?.[1];
+    if (flag) {
+      const code = inlineCode(args, flag);
       const sub = code && inlineGit(code, cwd, root, home);
       return sub ? `\`git ${sub}\` in \`${root}\` through \`${base}\`` : null;
     }

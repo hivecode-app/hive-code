@@ -268,6 +268,10 @@ test('runCheck: the real contract check passes the starter, and gives the errors
     const errors = await runCheck(dir);
     assert.match(errors!, /nowhere\.md/);
     assert.doesNotMatch(errors!, /^warn/m);
-    await assert.rejects(runCheck(join(dir, 'x\0')), 'a check that cannot start is not a verdict');
+    const script = join(dir, 'check.mjs');
+    for (const dies of ["process.kill(process.pid, 'SIGKILL'); setInterval(() => {}, 1000);", "throw new Error('no yaml');"]) {
+      writeFileSync(script, dies);
+      await assert.rejects(runCheck(dir, script), /did not run/, dies);
+    }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

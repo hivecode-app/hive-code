@@ -161,6 +161,25 @@ test('the same git through node -e, sh -c, eval or the environment variable is b
     'git -C "$COMPANY_HOME" merge --ff-only origin/main', 'cd ${COMPANY_HOME} && git pull', `git -C ${CO} merge --ff-only origin/main`,
   ]) assert.match(bash(c, WT, e) ?? 'passed', /`company sync`/, `should block: ${c}`);
   assert.ok(bash(`node -e "require('child_process').execSync('git pull')"`, CO, e), 'run from inside it');
+  for (const c of [`node --eval="require('child_process').execSync('git -C ${CO} pull')"`, `bash -o pipefail -c -- "git -C ${CO} pull"`,
+    `node -r x -e "execFileSync('git', ['-C', path.join(os.homedir(), 'company'), 'merge'])"`,
+    `python3 -E -c "import os,subprocess; subprocess.run(['git', '-C', os.environ.get('COMPANY_HOME'), 'pull'])"`,
+    `node -e "execSync('git -c a=b pull', { cwd: process.env['COMPANY_HOME'] })"`,
+  ]) assert.ok(bash(c, WT, e), `should block: ${c}`);
+  // Ordinary work that only looks like it (review of PR 34).
+  const WTC = `${CO}/.worktrees/t1`;
+  for (const [c, cwd] of [
+    [`node -e "const fs=require('fs'); fs.readFileSync('${WTC}/company/directives.md'); execSync('git commit -am x', { cwd: '${WTC}' })"`, '/tmp'],
+    [`node -e "execSync('git commit -am x', { cwd: '${HOME}/projects/foo/packages/company' })"`, '/tmp'],
+    [`node -e "execSync('git pull https://github.com/acme/company')"`, '/tmp'],
+    [`node -e "const commit = execSync('git log -1 --format=%H', { cwd: '${CO}' })"`, '/tmp'],
+    [`python3 -c "print('git commit')"`, CO],
+    [`python3 -c "import json; json.load(open('.git/x'))['merge']"`, ROOT],
+    [`node -e "execSync('git commit -am x', { cwd: '.worktrees/t1' })"`, CO],
+    ['export COMPANY_HOME=$(mktemp -d); git init "$COMPANY_HOME"; git -C "$COMPANY_HOME" commit --allow-empty -m x', '/tmp'],
+    ['bash scripts/run.sh -c "git commit -m x"', CO],
+    ['python3 -m tool -c "git commit"', CO],
+  ] as const) assert.equal(bash(c, cwd, e), null, `should pass: ${c}`);
   for (const c of [
     `node -e "require('child_process').execSync('git log -3', { cwd: '${CO}' })"`,
     `node -e "require('child_process').execSync('git merge origin/main', { cwd: '${CO}/.worktrees/t1' })"`,

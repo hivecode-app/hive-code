@@ -24,8 +24,8 @@ export interface SyncResult { state: SyncState; head: string | null; from?: stri
 /** The contract's errors, or null when it is valid. Rejects when the check itself did not run: that says nothing of the contract. */
 export type ContractCheck = (home: string) => Promise<string | null>;
 
-export const runCheck: ContractCheck = (home) => new Promise((res, rej) => {
-  execFile(process.execPath, [join(ENGINE_ROOT, 'scripts', 'check-contract.mjs'), home], { timeout: 60_000, maxBuffer: 8 * 1024 * 1024 }, (err, _out, stderr) => {
+export const runCheck = (home: string, script = join(ENGINE_ROOT, 'scripts', 'check-contract.mjs')): Promise<string | null> => new Promise((res, rej) => {
+  execFile(process.execPath, [script, home], { timeout: 60_000, maxBuffer: 8 * 1024 * 1024 }, (err, _out, stderr) => {
     if (!err) return res(null);
     // Warnings go to stderr too.
     const errors = stderr.split('\n').filter((l) => l.startsWith('error ')).map((l) => l.slice(6).trim());
@@ -43,7 +43,7 @@ export class CompanySync {
   private queued: Promise<SyncResult> | null = null;
   private queuedForce = false;
 
-  constructor(hq: Hq, check: ContractCheck = runCheck) {
+  constructor(hq: Hq, check: ContractCheck = (home) => runCheck(home)) {
     this.hq = hq;
     this.check = check;
     this.org = JSON.stringify(orgDefaults(hq.cfg.companyDir));
