@@ -343,7 +343,10 @@ export class Hq {
   /** For the app: the zone and its offset now. */
   clock() { return clockOf(this.timeZone(), this.store.now()); }
 
-  board() { return board(this.store, this.cfg.timers.livenessMs * 3, this.timeZone(), this.tones()); }
+  board() {
+    return board(this.store, this.cfg.timers.livenessMs * 3, this.timeZone(), this.tones())
+      .map((b) => ({ ...b, finished: b.status === 'done' ? this.mailbox.finished(b.id) : null }));
+  }
 
   /** org.yaml's tones, read at most once a minute: the board is asked for on every refresh. */
   private toneCache: { at: number; tones: ReturnType<typeof listTones> } | null = null;

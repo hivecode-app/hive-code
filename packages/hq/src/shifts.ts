@@ -59,7 +59,7 @@ export interface LaunchSpec {
   codexMode?: 'task';
   /** The Claude model that reviews a Codex task's PR: the workers' own (config `engine.model`). */
   reviewModel?: string;
-  /** --model / --effort of a Claude shift (config `engine`). */
+  /** --model (Claude only) and --effort (config `engine`). */
   model?: string | null;
   effort?: string | null;
   /** Claude: who answers PreToolUse (config `engine.hostGuard`); absent = the command hook. */
@@ -145,7 +145,7 @@ export function hostArgs(spec: LaunchSpec, stateDir: string): Record<string, str
     ...(spec.codexMode ? { 'codex-mode': spec.codexMode } : {}),
     ...(spec.reviewModel ? { 'review-model': spec.reviewModel } : {}),
     ...(spec.model && spec.provider !== 'codex' ? { model: spec.model } : {}),
-    ...(spec.effort && spec.provider !== 'codex' ? { effort: spec.effort } : {}),
+    ...(spec.effort ? { effort: spec.effort } : {}),
     ...(spec.guard && spec.provider !== 'codex' ? { guard: spec.guard } : {}),
     ...(spec.companyMcp && spec.provider !== 'codex' ? { 'company-mcp': spec.companyMcp } : {}),
     ...(spec.autoEnvironment ? { 'permission-mode': 'auto', 'auto-environment': spec.autoEnvironment } : {}),
@@ -385,8 +385,9 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       await this.launcher.launch({
         shiftId, identity, shiftNo, sessionId, resume, kind, socketPath, taskId, unit,
         cwd, systemPromptFile, account: acct?.name ?? null, configDir: acct?.configDir ?? null, machine,
-        ...(this.cfg.codexLean ? { provider: 'codex' as const, codexModel: this.cfg.codexModel }
+        ...(this.cfg.codexLean ? { provider: 'codex' as const, codexModel: this.cfg.codexModel, effort: this.engineFor(identity).effort }
           : codexTask ? { provider: 'codex' as const, codexMode: 'task' as const, codexModel: codexTask.model ?? this.cfg.codexModel,
+            effort: this.engineFor(identity).effort,
             ...(this.cfg.engine.model ? { reviewModel: this.cfg.engine.model } : {}) }
           : this.engineFor(identity)),
         ...(auto ? { autoEnvironment: autoEnvironment(project ? readCharter(this.cfg.companyDir, project) : null, cwd, machine) } : {}),
@@ -985,7 +986,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     } catch { /* a merge we cannot read must not hold up the spool */ }
   }
 
-  /** --model, --effort, --guard and --company-mcp of a Claude shift of [identity]: config `engine`, the team's effort over the default. */
+  /** --model, --effort, --guard and --company-mcp of a shift of [identity] (a Codex one takes only the effort): config `engine`, the team's effort over the default. */
   engineFor(identity: string): { model?: string; effort?: string; guard?: 'host'; companyMcp?: 'host' } {
     const e = this.cfg.engine;
     const who = getIdentity(this.store, identity);
@@ -1117,9 +1118,9 @@ function handoffYaml(a: Record<string, unknown>): string {
 }
 
 function exitReason(f: Extract<LoggedFrame, { t: 'lifecycle' }>): string {
-  // A resume of a session that never had a turn (claude wrote no transcript): every resume fails the same way, so the
-  // next run must be a new shift, not another resume.
-  if (/No conversation found with session ID/.test(f.note ?? '')) return 'resume_rejected';
+  // A resume of a session that never had a turn (claude wrote no transcript), or that Codex does not hold in its home
+  // (codex-process.ts codexHome): every resume fails the same way, so the next run must be a new shift, not another resume.
+  if (/No conversation found with session ID|no rollout found for thread id/.test(f.note ?? '')) return 'resume_rejected';
   return f.error ?? (f.exitCode === 0 ? 'exit' : 'crash');
 }
 

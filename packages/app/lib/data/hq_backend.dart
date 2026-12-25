@@ -69,7 +69,7 @@ class HqBackend extends Backend {
     final earlier = <ChatItem>[];
     for (final m in taskRows(j['messages']).reversed) {
       chat.refs[m['id'] as String] = RefMessage(from: m['from_identity'] as String, to: m['to_identity'] as String, body: m['body'] as String,
-        ts: DateTime.fromMillisecondsSinceEpoch(m['created_at'] as int));
+        ts: DateTime.fromMillisecondsSinceEpoch(m['created_at'] as int), textRef: m['text_ref'] as String?);
       if (!chat.items.any((x) => (x.id == m['id'] || x.id == 'msg:${m['id']}'))) {
         final item = _messageItem(m, d, [...chat.items, ...earlier]);
         if (item != null) earlier.add(item);
@@ -575,7 +575,7 @@ class HqBackend extends Backend {
         lastLine: (mine ? UiCopy.copy.you2 : '') + (own?.text ?? lastLineOf(m)),
         time: _hm(m['created_at'] as int),
         at: DateTime.fromMillisecondsSinceEpoch(m['created_at'] as int),
-        delivery: mine ? mapDelivery(m['state'] as String?) : null,
+        delivery: mine ? deliveryOf(m) : null,
         text: own?.text ?? lastLineOf(m),
         msgId: m['id'] as String?,
         lastIsMine: !mine,
@@ -710,6 +710,7 @@ class HqBackend extends Backend {
         if (m['attachments'] != null) 'attachments': m['attachments'],
         'created_at': m['created_at'],
         'state': m['state'],
+        if (m['forwarded'] != null) 'forwarded': m['forwarded'],
       });
     }
     return {'messages': out};
@@ -948,7 +949,8 @@ class HqBackend extends Backend {
       final chat = d.chats[data['to']];
       final m = chat?.items.whereType<UserMsg>().where((m) => m.id == data['id']).firstOrNull;
       if (m != null) {
-        m.delivery = mapDelivery(data['state'] as String?);
+        m.delivery = deliveryOf(data);
+        m.forwarded = forwardedOf(data);
         // Back to queued (its claude died before reading it): the tool it waited for is gone too.
         m.waitingOn = WaitingOn.parse(data['waiting_on']) ?? (m.delivery == Delivery.queued ? null : m.waitingOn);
         notifyListeners();
@@ -957,9 +959,12 @@ class HqBackend extends Backend {
       final i = d.conversations.indexWhere((c) => c.msgId != null && c.msgId == data['id']);
       if (i >= 0 && d.conversations[i].delivery != null) {
         final c = d.conversations[i];
-        d.conversations[i] = c.copyWith(delivery: mapDelivery(data['state'] as String?));
+        d.conversations[i] = c.copyWith(delivery: deliveryOf(data));
         for (final m in (_lastLines?['messages'] as List?)?.cast<Map<String, dynamic>>() ?? const <Map<String, dynamic>>[]) {
-          if (m['id'] == data['id']) m['state'] = data['state'];
+          if (m['id'] == data['id']) {
+            m['state'] = data['state'];
+            m['forwarded'] = data['forwarded'];
+          }
         }
         notifyListeners();
       }
@@ -1005,7 +1010,7 @@ class HqBackend extends Backend {
         final chat = d.chats[chatId];
         if (chat == null) return;
         if (m['id'] is String && m['body'] is String && m['created_at'] is int) {
-          chat.refs[m['id'] as String] = RefMessage(from: from, to: to, body: m['body'] as String, ts: DateTime.fromMillisecondsSinceEpoch(m['created_at'] as int));
+          chat.refs[m['id'] as String] = RefMessage(from: from, to: to, body: m['body'] as String, ts: DateTime.fromMillisecondsSinceEpoch(m['created_at'] as int), textRef: m['text_ref'] as String?);
         }
         final item = _messageItem(m, d, chat.items);
         if (item != null && !chat.items.any((i) => i.id == item.id)) {
@@ -1030,10 +1035,11 @@ class HqBackend extends Backend {
         id: m['id'] as String,
         ts: ts,
         text: body,
-        delivery: mapDelivery(m['state'] as String?),
+        delivery: deliveryOf(m),
         priority: Priority.values.byName((m['priority'] as String?) ?? 'next'),
         attachments: attachmentsOf(m),
         waitingOn: WaitingOn.parse(m['waiting_on']),
+        forwarded: forwardedOf(m),
       );
     }
     if (m['to_identity'] == 'owner') {
@@ -1181,13 +1187,14 @@ class HqBackend extends Backend {
       'attachments': m['attachments'],
       'created_at': ts,
       'state': m['state'],
+      'forwarded': m['forwarded'],
     });
     final c = ConversationSummary(
       identityId: id,
       lastLine: own.tapped ? line : UiCopy.copy.you3(line),
       time: _hm(ts),
       at: DateTime.fromMillisecondsSinceEpoch(ts),
-      delivery: own.tapped ? null : mapDelivery(m['state'] as String?),
+      delivery: own.tapped ? null : deliveryOf(m),
       text: line,
       msgId: m['id'] as String?,
       unread: prev?.unread ?? 0,
@@ -1297,6 +1304,7 @@ class HqBackend extends Backend {
             to: m['to_identity'] as String? ?? '',
             body: m['body'] as String,
             ts: DateTime.fromMillisecondsSinceEpoch(m['created_at'] as int),
+            textRef: m['text_ref'] as String?,
           );
         }
         final item = _messageItem(m, d, chat.items, typed: typed);
@@ -1314,6 +1322,7 @@ class HqBackend extends Backend {
         final there = mine[m.id];
         if (there != null) {
           there.delivery = furtherDelivery(there.delivery, m.delivery);
+          if (there.delivery == Delivery.forwarded) there.forwarded ??= m.forwarded;
         } else if (const {Delivery.queued, Delivery.pendingConnection, Delivery.failed}.contains(m.delivery) || m.replyTo?.askId != null) {
           mine[m.id] = m;
           chat.items.add(m);
@@ -1823,6 +1832,14 @@ Delivery mapDelivery(String? s) => switch (s) {
   _ => Delivery.queued,
 };
 
+ForwardedTo? forwardedOf(Map<String, dynamic> m) => switch (m['forwarded']) {
+  {'to': final String to, 'id': final String id, 'reply': final String? reply} => (to: to, id: id, reply: reply),
+  _ => null,
+};
+
+/// The delivery of a message of his as hq sends it, stored or in a `message.state` event.
+Delivery deliveryOf(Map<String, dynamic> m) => forwardedOf(m) != null ? Delivery.forwarded : mapDelivery(m['state'] as String?);
+
 /// A reply hq stored from the worker's own text (chat.md §2.3א) is the bubble that already streamed in:
 /// `text_ref` is that text's engine messageId. One item, never two.
 bool streamedAlready(List<ChatItem> items, Map<String, dynamic> m) => streamedAs(items, m) != null;
@@ -1995,6 +2012,7 @@ CompanyData mapSnapshot({
       queued: b['queued'] is int ? b['queued'] as int : 0,
       machine: shift?['machine'] as String?,
       stuckSince: b['stuck_since'] is int ? DateTime.fromMillisecondsSinceEpoch(b['stuck_since'] as int) : null,
+      finished: FinishedWork.parse(b['finished']),
     );
   }
 
@@ -2287,8 +2305,10 @@ String lastLineOf(Map<String, dynamic> m) {
 String withoutIds(String s) =>
     s.replaceAll(RegExp(InputCopy.v22), '').replaceAll(RegExp(r'\b[\w.-]+-\d+:[a-z0-9]{6,}-[a-z0-9]{6,}\b'), '').replaceAll(RegExp(r' {2,}'), ' ').trim();
 
-/// The further of two delivery states of the same message (a late copy never moves a tick back).
+/// The further of two delivery states of the same message (a late copy never moves a tick back). [a] is hq's: a copy
+/// that was passed on and then failed is a failure.
 Delivery furtherDelivery(Delivery a, Delivery b) {
+  if (a == Delivery.failed && b == Delivery.forwarded) return a;
   if (a == Delivery.failed || b == Delivery.failed) return a == Delivery.failed ? b : a;
   return a.index >= b.index ? a : b;
 }
@@ -2406,9 +2426,10 @@ ChatItem? answerItem(Map<String, dynamic> m, AskCard card, String author, List<C
     id: m['id'] as String,
     ts: DateTime.fromMillisecondsSinceEpoch(m['created_at'] as int),
     text: text,
-    delivery: mapDelivery(m['state'] as String?),
+    delivery: deliveryOf(m),
     replyTo: Quote(author: author, text: (card.headline ?? card.question).split('\n').first, itemId: card.id, askId: card.askId, go: card is GoCard),
     attachments: attachmentsOf(m),
+    forwarded: forwardedOf(m),
   );
 }
 

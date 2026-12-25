@@ -365,6 +365,7 @@ test('his words and his answer on a GO of a closed worker reach whoever opened i
     hq.store.db.prepare(`UPDATE identities SET active = 0 WHERE id IN ('eli', ?)`).run(hq.cfg.managerId);
     hq.mailbox.tell({ msg_id: 'o-2', to: worker, body: 'ולזה?' });
     await until(() => failures().length === 1, 2000, 'no one to pass it to: a delivery failure');
+    assert.equal(hq.mailbox.get('o-2')!.forwarded, null);
     hq.mailbox.complete(failures()[0]!.id);
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(failures().length, 0);

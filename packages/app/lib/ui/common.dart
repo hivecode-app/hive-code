@@ -70,12 +70,12 @@ String statusIcon(WorkerStatus s) => switch (s) {
       WorkerStatus.done => 'check_circle',
     };
 
-/// The status word (APP-SPEC §6.2). [g] is the worker's grammatical gender, which the ARB words do not split yet.
+/// The status word (APP-SPEC §6.2). [g] is the worker's grammatical gender, which only "סיים" splits yet.
 String statusWord(WorkerStatus s, Gender g) {
   final l = UiCopy.copy;
   return switch (s) { WorkerStatus.working => l.working, WorkerStatus.resting => l.resting,
     WorkerStatus.free => l.available, WorkerStatus.waiting => l.waiting, WorkerStatus.blocked => l.blocked,
-    WorkerStatus.stuck => l.stuck, WorkerStatus.restarting => l.restarting, WorkerStatus.done => l.done };
+    WorkerStatus.stuck => l.stuck, WorkerStatus.restarting => l.restarting, WorkerStatus.done => l.workerFinished(g.name) };
 }
 
 /// Statuses that need the owner read in bold (`.st.b`).

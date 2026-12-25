@@ -267,7 +267,7 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     const rows = hq.store.db.prepare(`SELECT id FROM messages WHERE ((from_identity = ? AND to_identity = ?) OR (to_identity = ? AND from_identity = ?))
       AND kind != 'system' AND created_at <= ? ORDER BY created_at DESC, rowid DESC LIMIT 100`).all(identity, OWNER, identity, OWNER, m.created_at) as { id: string }[];
     const ids = new Set([m.id, ...rows.map((r) => r.id)]);
-    return { identity, target: id, messages: [...ids].map((i) => { const m = hq.mailbox.get(i)!; return { id: m.id, from_identity: m.from_identity, to_identity: m.to_identity, kind: m.kind, body: m.body, state: m.state, priority: m.priority, ref: m.ref, text_ref: m.text_ref, attachments: m.attachments, created_at: m.created_at }; }) };
+    return { identity, target: id, messages: [...ids].map((i) => { const m = hq.mailbox.get(i)!; return { id: m.id, from_identity: m.from_identity, to_identity: m.to_identity, kind: m.kind, body: m.body, state: m.state, priority: m.priority, ref: m.ref, text_ref: m.text_ref, attachments: m.attachments, forwarded: m.forwarded, created_at: m.created_at }; }) };
   });
   route('POST', '/api/messages/tell', async ({ body, caller }) => {
     const b = await body();
