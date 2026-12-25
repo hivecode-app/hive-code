@@ -8,10 +8,10 @@
 // The login is read by AccountManager.accessToken, and never reaches the phone, a log, an event or an error text.
 //
 // Phone → hq: binary frames of 16 kHz mono PCM16, then {"type":"end"}.
-// hq → phone: {"type":"text","settled","interim"} (the whole text so far; `interim` may still change), then {"type":"done","text"}.
+// hq → phone: first {"type":"no-fallback"} when this hq has no dictate-server to send the recording to, then {"type":"text","settled","interim"} (the whole text so far; `interim` may still change), then {"type":"done","text"}.
 // Any close before `done` means: use the recording.
 import { WebSocket, type RawData } from 'ws';
-import { DICTATE_MAX_BYTES } from './dictate.ts';
+import { DICTATE_MAX_BYTES, transcribes } from './dictate.ts';
 import type { Hq } from './hq.ts';
 import { productPreferences } from './i18n.ts';
 
@@ -112,6 +112,7 @@ export function liveDictation(hq: Hq): ((phone: WebSocket) => void) | null {
     const wait = (ms: number, why: string): void => { clearTimeout(timer); timer = setTimeout(() => finish(why), ms); };
     const end = (): void => { up.send(JSON.stringify({ type: 'CloseStream' })); wait(liveService.finishMs, 'no end of the text'); };
 
+    if (!transcribes(hq.cfg.dictate)) phone.send(JSON.stringify({ type: 'no-fallback' }));
     wait(liveService.silentMs, 'no audio from the phone');
     phone.on('message', (data: RawData, binary: boolean) => {
       if (over || ended) return;

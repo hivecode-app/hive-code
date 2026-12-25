@@ -931,6 +931,7 @@
   "attach2": "Attach",
   "send2": "Send",
   "stopRecording": "Stop recording",
+  "liveTextStoppedNoService": "Live text stopped, and this server cannot transcribe the recording. The text so far will go into the message.",
   "liveTextStopped": "Live text stopped. Recording continues, and the full text will appear at the end.",
   "transcribing": "Transcribing",
   "dictation": "Dictation",
@@ -970,6 +971,14 @@
         "type": "Object"
       },
       "p1": {
+        "type": "Object"
+      }
+    }
+  },
+  "noRecordingServiceKept": "This server has no service that transcribes recordings. {p0}",
+  "@noRecordingServiceKept": {
+    "placeholders": {
+      "p0": {
         "type": "Object"
       }
     }
@@ -2435,6 +2444,7 @@
   "noConnectionDictation": "No connection to dictation. The recording was not transcribed. Try again.",
   "thisDeviceDisconnected": "This device is disconnected. Sign in again to transcribe the recording.",
   "dictationServiceDid": "The dictation service did not accept the connection. The recording was not transcribed.",
+  "noRecordingService": "This server has no service that transcribes recordings, so trying again will not help. The recording was kept.",
   "recordingCouldNot": "The recording could not be transcribed. Try again.",
   "dictationServiceReturned": "The dictation service returned an unexpected response. Try again.",
   "noSpeechDetected": "No speech detected. Try again.",

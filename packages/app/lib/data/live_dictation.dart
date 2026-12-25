@@ -60,6 +60,9 @@ class LiveDictation extends ChangeNotifier {
   /// It fell: the text comes from the recording. [text] stays as it was, to be shown until then.
   bool failed = false;
 
+  /// This hq has nothing to transcribe a recording with: when this falls, [text] is all there will be.
+  bool noFallback = false;
+
   LiveLink? _link;
   StreamSubscription<dynamic>? _events;
   final _waiting = <Uint8List>[];
@@ -119,7 +122,9 @@ class LiveDictation extends ChangeNotifier {
       return;
     }
     String word(String key) => m[key] is String ? (m[key] as String).trim() : '';
-    if (m['type'] == 'text') {
+    if (m['type'] == 'no-fallback') {
+      noFallback = true;
+    } else if (m['type'] == 'text') {
       settled = word('settled');
       interim = word('interim');
       notifyListeners();

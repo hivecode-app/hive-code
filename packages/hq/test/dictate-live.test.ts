@@ -41,12 +41,12 @@ async function service(o: { refuse?: number; asked?: () => void; on?: (ws: WebSo
   } };
 }
 
-async function env(o: { account?: string | null; expiresAt?: number } = {}) {
+async function env(o: { account?: string | null; expiresAt?: number; recordings?: boolean } = {}) {
   const e = await makeEnv({ noStart: true,
     // The checks at the start never answer: nothing but the dictation can touch the accounts' rows, which are compared below.
     deps: { accounts: { profile: () => new Promise(() => {}), usage: () => new Promise(() => {}) } }, cfg: {
     accounts: [{ name: 'main', label: 'main', expect: '', managed: false }, { name: 'spare', label: 'spare', expect: 'spare', managed: true }],
-    dictate: { url: null, token: null, live: { account: o.account === undefined ? 'spare' : o.account } } } });
+    dictate: { url: 'http://127.0.0.1:1', token: o.recordings === false ? null : 'made-up', live: { account: o.account === undefined ? 'spare' : o.account } } } });
   const dir = join(e.cfg.stateDir, 'accounts', 'spare');
   mkdirSync(dir, { recursive: true });
   const file = join(dir, '.credentials.json');
@@ -103,6 +103,17 @@ test('live dictation: the words come back while he speaks, the audio arrives who
     assert.match(url!, /encoding=linear16&sample_rate=16000&channels=1&.*forward_interims=typed/);
     assert.deepEqual({ mtime: statSync(e.file).mtimeMs, text: readFileSync(e.file, 'utf8'), rows: e.hq.store.db.prepare('SELECT * FROM accounts').all() }, before);
     assert.ok(!JSON.stringify(d.got).includes(TOKEN));
+  } finally { await e.cleanup(); await s.close(); }
+});
+
+test('live dictation: without a dictate-server the phone hears first that there is nothing to fall back to', async () => {
+  const s = await service();
+  const e = await env({ recordings: false });
+  try {
+    const d = e.dictate();
+    await until(() => d.got.length === 1);
+    assert.deepEqual(d.got, [{ type: 'no-fallback' }]);
+    d.ws.terminate();
   } finally { await e.cleanup(); await s.close(); }
 });
 
