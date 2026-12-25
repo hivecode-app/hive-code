@@ -62,6 +62,7 @@ export interface HqConfig {
     fcmAckMs: number;            // task 1474: an FCM push the phone hasn't acked in 2 min = FCM does not reach him (Telegram may go)
     backupMs: number;            // B.11: hourly
     restAfterMs: number;         // B.2: 20 min idle → rest
+    chatRestMs: number;          // a finished worker he wrote to stays up this long after its last answer
     restBgMaxMs: number;         // #175: background work keeps a shift up, but not past this long without an event
     restWakeMs: number;          // #175: a task whose worker rested is woken this long after ("check what you waited for")
     restOnPressureMs: number;    // #128: a standing shift idle this long rests when a task waits for a slot
@@ -250,6 +251,7 @@ export function loadConfig(overrides: Partial<HqConfig> = {}): HqConfig {
       fcmAckMs: 2 * 60_000,
       backupMs: 60 * 60_000,
       restAfterMs: 20 * 60_000,
+      chatRestMs: 5 * 60_000,
       restBgMaxMs: 3 * 60 * 60_000,
       restWakeMs: 10 * 60_000,
       restOnPressureMs: 5 * 60_000,

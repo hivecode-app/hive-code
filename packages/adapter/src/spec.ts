@@ -66,6 +66,9 @@ export interface SettingsInput {
   extra?: Record<string, unknown>;
   /** The host answers PreToolUse itself (ClaudeProcessHandlers.preToolUse): no command hook for it. */
   preToolUseInHost?: boolean;
+  /** A conversation with a finished worker (ENV.chatOnly): the hook is asked about every tool. The tools themselves stay on
+   *  the command line as they were: taking one away changes the start of the request, and the prompt cache is lost. */
+  chatOnly?: boolean;
 }
 
 type HookEntry = { matcher?: string; hooks: Array<{ type: 'command'; command: string; timeout?: number; onFailure?: 'block' }> };
@@ -82,7 +85,7 @@ export function buildSettings(inp: SettingsInput): Record<string, unknown> {
   // #115: the main-checkout write guard (packages/hooks/src/guard.ts) answers before the tool runs. A call it could not check
   // is refused: `--strict` for an error inside it, onFailure for a hook that crashed, did not start or ran out of time.
   if (!inp.preToolUseInHost) {
-    hooks.PreToolUse = [{ matcher: PRE_TOOL_USE_MATCHER, hooks: [{ type: 'command', command: cmd('PreToolUse --strict'), timeout: 20, onFailure: 'block' }] }];
+    hooks.PreToolUse = [{ matcher: inp.chatOnly ? '*' : PRE_TOOL_USE_MATCHER, hooks: [{ type: 'command', command: cmd('PreToolUse --strict'), timeout: 20, onFailure: 'block' }] }];
   }
   // Not in auto mode: a PermissionRequest hook that allows would run what the classifier blocked.
   if (!inp.autoMode && inp.permissionRequestCommands?.length) {

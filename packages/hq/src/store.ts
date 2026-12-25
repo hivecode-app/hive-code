@@ -34,7 +34,7 @@ const MIGRATIONS: string[] = [
     shift_no INTEGER NOT NULL,
     session_id TEXT,
     state TEXT NOT NULL,            -- starting | live | ended | dead
-    kind TEXT NOT NULL DEFAULT 'work', -- work | resident | foreign
+    kind TEXT NOT NULL DEFAULT 'work', -- work | resident | foreign | chat
     host_pid INTEGER,
     pid INTEGER,                    -- claude pid
     proc_start TEXT,                -- /proc/<pid>/stat starttime: pid + procStart = alive (B.5)

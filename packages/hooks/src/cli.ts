@@ -71,7 +71,8 @@ async function main(): Promise<void> {
     }
     return;
   }
-  if (event !== 'SessionStart') return;
+  // A conversation with a finished worker goes on from where it was: nothing new to open it with.
+  if (event !== 'SessionStart' || process.env[ENV.chatOnly]) return;
   try {
     const prime = readPrimeFile(stateRoot, shift);
     if (!prime) return;

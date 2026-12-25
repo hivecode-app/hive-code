@@ -2,14 +2,14 @@
 // `usage` of engine.result: fresh input, cache reads, cache writes. Hit % = read / (input + read + write).
 // A miss: a turn that wrote to the cache much more than it added to the context, so it wrote what was there before
 // again. The first turn of a session is one by definition (everything after the CLI's own prefix is written). Its
-// cause, when hq can tell: start (a new session), resume (a new run of the same session), compact (a compaction since
-// the last turn), account (another account than the last turn: another cache), idle (an hour or more since the last
-// turn: the 1h cache expired); otherwise unknown. A Codex turn reports other keys (camelCase) and is not recorded.
+// cause, when hq can tell: start (a new session), compact (a compaction since the last turn), account (another account
+// than the last turn: another cache), idle (an hour or more since the last turn: the 1h cache expired, also when the
+// session was resumed after it), resume (a new run of the same session within the hour); otherwise unknown. A Codex turn reports other keys (camelCase) and is not recorded.
 import type { ShiftRow } from './shifts.ts';
 import type { Store } from './store.ts';
 
 export const MISS_TOKENS = 10_000;
-const CACHE_TTL_MS = 60 * 60_000;
+export const CACHE_TTL_MS = 60 * 60_000;
 
 export type MissReason = 'start' | 'resume' | 'compact' | 'account' | 'idle' | 'unknown';
 
@@ -47,8 +47,8 @@ export function recordTurn(store: Store, row: ShiftRow, seq: number, ts: number,
     const newRun = row.run_start_seq != null && prev.seq < row.run_start_seq;
     miss = (prev.account ?? '') !== (row.account ?? '') ? 'account'
       : compacted ? 'compact'
-        : newRun ? 'resume'
-          : ts - (durationMs ?? 0) - prev.ts >= CACHE_TTL_MS ? 'idle' : 'unknown';
+        : ts - (durationMs ?? 0) - prev.ts >= CACHE_TTL_MS ? 'idle'
+          : newRun ? 'resume' : 'unknown';
   } else if (missed) miss = 'unknown';
   db.prepare(`INSERT OR IGNORE INTO turn_cache (shift, seq, identity, task_id, account, ts, input_tokens, cache_read_input_tokens,
       cache_creation_input_tokens, context_tokens, miss, output_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)

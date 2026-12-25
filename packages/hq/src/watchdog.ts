@@ -102,6 +102,11 @@ export class Watchdog {
       await this.unstick(s, now);
       return 'stuck';
     }
+    // A finished worker he wrote to: up for a short while after its last answer, never compacted, then finished again.
+    if (s.kind === 'chat') {
+      if (!s.in_turn && quiet >= this.cfg.timers.chatRestMs && !this.hasPending(s.identity)) await this.shifts.stop(s.id, 'task_done', s.started_at);
+      return quiet < 60_000 ? 'progressing' : 'alive';
+    }
     // Background work still running (CI, a simulator): its end is told only to a live process, so a rest loses it (#175).
     const bg = s.bg_tasks !== '[]' && quiet < this.cfg.timers.restBgMaxMs;
     // A quiet moment with a big context: it compacts now, while the cache is warm (rotation.ts), and rests later if idle.

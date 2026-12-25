@@ -919,6 +919,8 @@ export class Scheduler {
    * sweep() retries them; the task stays done.
    */
   private closeAttemptAt = new Map<number, number>();
+  /** Closes under way: a conversation with the worker waits for it, or its directory goes from under it. */
+  readonly closing = new Map<number, Promise<void>>();
   private closeWorktree(id: number): Promise<void> {
     const t = this.task(id);
     if (!t?.worktree) return Promise.resolve();
@@ -942,7 +944,8 @@ export class Scheduler {
       }
       this.store.emit(r.error && r.error !== 'missing' ? 'task.worktree_close_failed' : 'task.worktree_closed', t.identity, { id, ...r });
     })();
-    this.store.bg(run, 'task.worktree.close');
+    this.closing.set(id, run);
+    this.store.bg(run.finally(() => this.closing.delete(id)), 'task.worktree.close');
     return run;
   }
 
