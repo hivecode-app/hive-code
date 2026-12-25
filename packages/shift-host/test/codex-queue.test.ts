@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { SendReply } from '@company/shared';
+import { CodexProcess } from '@company/adapter';
 import { ShiftHost } from '../src/index.ts';
 
 const FAKE = join(dirname(fileURLToPath(import.meta.url)), '../../adapter/test/fixtures/fake-codex.mjs');
@@ -137,5 +138,30 @@ test('his `now` on Codex: a safe command is stopped, one that is not safe runs o
     await until(() => of('his-2', 'completed').length === 1);
     assert.equal(rpc('turn/interrupt').length, 1, 'the deploy was not cut');
     assert.equal(rpc('turn/steer').length, 1);
+  });
+});
+
+for (const [name, text] of [['refused', 'reject'], ['failed before it read the line', 'fail unread']] as const) test(`a turn that Codex ${name}: the line goes back to hq, never as read`, async () => {
+  await world(async ({ host, of, send, events }) => {
+    const h = await host();
+    send(h, 'm-1', text);
+    await until(() => events('result').length === 1);
+    assert.equal(of('m-1', 'started').length, 0);
+    assert.deepEqual(of('m-1', 'failed').map((f) => f.resend), [true]);
+    send(h, 'm-2', 'hello');
+    await until(() => of('m-2', 'completed').length === 1);
+  });
+});
+
+test('Codex that does not answer turn/start is ended, and the line goes back to hq', async (t) => {
+  const ms = CodexProcess.turnStartMs;
+  t.after(() => { CodexProcess.turnStartMs = ms; });
+  CodexProcess.turnStartMs = 100;
+  await world(async ({ host, of, send }) => {
+    const h = await host();
+    send(h, 'm-1', 'no answer');
+    await h.gone;
+    assert.equal(of('m-1', 'started').length, 0);
+    assert.deepEqual(of('m-1', 'failed').map((f) => f.resend), [true]);
   });
 });

@@ -4,6 +4,7 @@ import { appendFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 const notice = (method, params) => send({ method, params });
+let late = null;   // the process of a command that starts while the turn is being interrupted
 let turn = 0, active = null, primed = false;
 // CODEX_TEST_HOOKS: what this fake leaves out, as Codex does when hooks are untrusted: `no-session`, `no-pre`, `session-failed`.
 const hooks = process.env.CODEX_TEST_HOOKS ?? '';
@@ -34,14 +35,24 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     case 'thread/read': reply({ thread: { id: p.threadId } }); break;
     case 'turn/start': {
       const id = `turn-${++turn}`, text = p.input[0].text;
+      if (text === 'reject') { send({ id: m.id, error: { code: -32600, message: 'turn refused' } }); break; }
+      if (text === 'no answer') break;
       active = id;
       reply({ turn: { id, status: 'inProgress' } });
       notice('turn/started', { threadId: 'thread-test', turn: { id, status: 'inProgress' } });
       if (!primed && hooks !== 'no-session') hook('sessionStart', 'session-start:2:/<session-flags>/config.toml', hooks === 'session-failed' ? 'failed' : 'completed');
       primed = true;
       if (text === 'unread') break;
+      if (text === 'fail unread') { finish('failed'); break; }
       read(p.clientUserMessageId, text);
       if (text === 'hang') break;
+      if (text === 'open text') {
+        notice('item/started', { threadId: 'thread-test', item: { type: 'agentMessage', id, text: '' } });
+        notice('item/started', { threadId: 'thread-test', item: { type: 'mcpToolCall', id: `tool-${id}`, server: 'company', tool: 'recall', arguments: {} } });
+        break;
+      }
+      late = text === 'late command' ? '88' : text === 'stuck command' ? 'stuck' : null;
+      if (late) break;
       // `work <command>`: a command that runs until the turn is steered or cut. `write`: a text that stays open for 150 ms.
       if (text.startsWith('work ')) {
         hook('preToolUse', `pre-tool-use:0:/<session-flags>/config.toml:exec-${id}`);
@@ -87,9 +98,13 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       if (text !== 'more') finish('completed');
       break;
     }
-    case 'thread/backgroundTerminals/terminate': reply({ terminated: true }); break;
+    case 'thread/backgroundTerminals/terminate': if (p.processId === 'stuck') send({ id: m.id, error: { code: -32603, message: 'cannot stop it' } }); else reply({ terminated: true }); break;
     case 'turn/interrupt': {
       reply({});
+      if (late) {
+        hook('preToolUse', 'pre-tool-use:0:/<session-flags>/config.toml:exec-late');
+        notice('item/started', { threadId: 'thread-test', item: { type: 'commandExecution', id: 'exec-late', processId: late, command: "/bin/bash -lc 'npm test'", source: 'unifiedExecStartup' } });
+      }
       if (active) notice('turn/completed', { threadId: 'thread-test', turn: { id: active, status: 'interrupted' } });
       active = null; break;
     }

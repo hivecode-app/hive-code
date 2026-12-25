@@ -158,6 +158,8 @@ export class ShiftHost {
     if (st === 'queued') this.advance(msgId, 'delivered');
     else if (st === 'started') { this.advance(msgId, 'started'); this.setState('busy'); this.turnOpen = true; }
     else if (st === 'completed') this.advance(msgId, 'completed');
+    // Codex: its turn failed before the conversation held the line. hq sends it again, and gives up out loud (sweep).
+    else if (st === 'unread') this.advance(msgId, 'failed', 'the turn failed before it was read', true);
     else if (st === 'cancelled' || st === 'failed' || st === 'discarded') this.advance(msgId, 'failed', `lifecycle ${st}`);
   }
 

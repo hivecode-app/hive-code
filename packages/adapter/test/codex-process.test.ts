@@ -243,3 +243,25 @@ test('Codex wraps a command in a shell; hq gets the bare line, and anything uncl
   for (const odd of ["/bin/bash -lc 'npm test' x", "/bin/bash -lc 'npm test'; rm -rf x", '/bin/bash -lc "npm test $(rm x)"', "/bin/bash -lc 'npm test", '/bin/bash -lc npm test',
     '/bin/bash -lc ', "python -c 'npm test'", "./bash -lc 'npm test'"]) assert.equal(bareCommand(odd), odd);
 });
+
+test('an interrupt also stops a command that started while it was asked, and fails when one does not stop', async () => {
+  await live(async ({ p, states, root, results }) => {
+    p.sendUser('late command', 'next', 'a');
+    await until(() => states.includes('a:started'));
+    await p.interrupt();
+    assert.equal(calls(root).at(-1)!.params.processId, '88');
+    await until(() => results().length === 1);
+    p.sendUser('stuck command', 'next', 'b');
+    await until(() => states.includes('b:started'));
+    await assert.rejects(p.interrupt(), /may still be running: cannot stop it/);
+  });
+});
+
+test('a text that never closes does not hold a line back once a tool runs', async () => {
+  await live(async ({ p, events, states }) => {
+    p.sendUser('open text', 'next', 'a');
+    await until(() => events.some((e) => e.kind === 'tool_use'));
+    p.sendUser('question', 'next', 'b');
+    await until(() => states.includes('b:started'));
+  });
+});

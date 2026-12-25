@@ -17,6 +17,7 @@ const inOrder = (a: Input, b: Input): number => RANK[a.priority] - RANK[b.priori
 class CodexGone extends Error {}
 /** Codex answered with an error: the request was refused, not lost. */
 class CodexRefused extends Error {}
+class CodexTimeout extends Error {}
 
 /** MCP servers a Codex task worker never gets: the live browser of the owner (his bank, Gmail, Cloudflare). A code task has no use for it. */
 export const CODEX_TASK_NO_MCP = ['browser'];
@@ -137,6 +138,8 @@ export class CodexProcess implements WorkerProcess {
   private readonly h: ClaudeProcessHandlers;
   private readonly pending = new Map<number, Pending>();
   private seq = 0;
+  /** How long Codex has to answer `turn/start` (tests shorten it). */
+  static turnStartMs = 90_000;
   private threadId: string | null = null;
   private turnId: string | null = null;
   private model = 'codex';
@@ -154,6 +157,8 @@ export class CodexProcess implements WorkerProcess {
   private cutting = false;
   /** Running commands of this turn, item id -> Codex process id. */
   private readonly commands = new Map<string, string>();
+  /** interrupt() waits here for the turn to end, and gets the commands it left running. */
+  private onTurnEnd: Array<(running: string[]) => void> = [];
   private pumping = false;
   private ready: Promise<void>;
   private lastText = '';
@@ -210,7 +215,7 @@ export class CodexProcess implements WorkerProcess {
   private rpc(method: string, params: unknown = {}, timeoutMs = 30_000): Promise<any> {
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`${method} timed out`)); }, timeoutMs);
+      const timer = setTimeout(() => { this.pending.delete(id); reject(new CodexTimeout(`${method} timed out`)); }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       try { this.write({ id, method, params }); }
       catch (e) { clearTimeout(timer); this.pending.delete(id); reject(e); }
@@ -322,7 +327,9 @@ export class CodexProcess implements WorkerProcess {
   private endTurn(): void {
     this.queue(...this.steered);
     this.steered = []; this.active = null; this.turnId = null;
-    this.activeRead = this.writing = this.cutting = false; this.commands.clear();
+    this.activeRead = this.writing = this.cutting = false;
+    const running = [...this.commands.values()]; this.commands.clear();
+    for (const f of this.onTurnEnd.splice(0)) f(running);
   }
   private async pump(): Promise<void> {
     if (this.pumping || this.active || this.stopping || this.exited) return;
@@ -334,15 +341,20 @@ export class CodexProcess implements WorkerProcess {
       this.active = input; this.lastText = ''; this.startedAt = Date.now();
       this.emit({ kind: 'init', sessionId: this.spec.sessionId, model: this.model, cwd: this.spec.cwd, tools: [], version: 'codex-app-server' });
       const result = await this.rpc('turn/start', { threadId: this.threadId, clientUserMessageId: input.uuid,
-        input: [{ type: 'text', text: input.text }], ...(this.spec.effort ? { effort: this.spec.effort } : {}) }, 90_000);
+        input: [{ type: 'text', text: input.text }], ...(this.spec.effort ? { effort: this.spec.effort } : {}) }, CodexProcess.turnStartMs);
       if (this.active === input) this.turnId = result.turn?.id ?? this.turnId;
-    } catch (e) { if (!(e instanceof CodexGone)) this.failTurn(e); }
+    } catch (e) {
+      // No answer: Codex may still hold the line. End it, and the host settles from the rollout file what was read.
+      if (e instanceof CodexTimeout) { this.stderrTail += `\n${e.message}`; void this.stop(100); }
+      else if (!(e instanceof CodexGone)) this.failTurn(e);
+    }
     finally { this.pumping = false; if (!this.active && this.inputs.length && !this.failureReason) queueMicrotask(() => { void this.pump(); }); }
   }
   private failTurn(error: unknown): void {
     const text = error instanceof Error ? error.message : String(error);
     if (this.active) {
-      this.h.onLifecycle?.({ commandUuid: this.active.uuid, state: 'started' });
+      // With the guard missing, the line is not sent again: whoever opened the task is told (scheduler.ts).
+      this.h.onLifecycle?.({ commandUuid: this.active.uuid, state: this.activeRead || this.failureReason === 'guard_missing' ? 'started' : 'unread' });
       this.emit({ kind: 'result', subtype: 'error_during_execution', isError: true, text, durationMs: Date.now() - this.startedAt });
       this.endTurn();
     }
@@ -385,6 +397,7 @@ export class CodexProcess implements WorkerProcess {
         this.emit({ kind: 'text', text: this.lastText, messageId: item.id });
         this.steer();
       } else if (['commandExecution', 'mcpToolCall', 'fileChange', 'webSearch'].includes(item.type)) {
+        if (!complete) { this.writing = false; this.steer(); }
         // `unifiedExecInteraction` is text typed into a running process: Codex documents that no PreToolUse runs for it.
         const guarded = item.type === 'fileChange' || (item.type === 'commandExecution' && item.source !== 'unifiedExecInteraction');
         if (complete) this.commands.delete(item.id);
@@ -403,7 +416,11 @@ export class CodexProcess implements WorkerProcess {
       const success = turn.status === 'completed', interrupted = turn.status === 'interrupted';
       // An interrupted turn that never read its own line leaves it unread, like a steered one.
       this.cutting = true;
-      if (!this.activeRead) { if (interrupted) this.steered.push(this.active); else this.read(this.active.uuid); }
+      if (!this.activeRead) {
+        if (interrupted) this.steered.push(this.active);
+        else if (success) this.read(this.active.uuid);
+        else this.h.onLifecycle?.({ commandUuid: this.active.uuid, state: 'unread' });
+      }
       this.emit({ kind: 'result', subtype: success ? 'success' : 'error_during_execution', isError: !success,
         ...(interrupted ? { interrupted: true } : {}), text: success ? this.lastText : turn.error?.message ?? turn.status ?? 'Codex turn failed',
         durationMs: Date.now() - this.startedAt, usage: this.tokenUsage?.last, contextWindow: this.tokenUsage?.modelContextWindow });
@@ -415,13 +432,17 @@ export class CodexProcess implements WorkerProcess {
   async interrupt(): Promise<unknown> {
     await this.ready;
     if (!this.turnId) return {};
-    const running = [...this.commands.values()];
+    const ended = new Promise<string[]>((resolve) => { this.onTurnEnd.push(resolve); });
     this.cutting = true;
-    try { await this.rpc('turn/interrupt', { threadId: this.threadId, turnId: this.turnId }, 8000); }
+    // The three waits together stay under the 10 s that shift-host counts on (NOW_HOLD_MS).
+    try { await this.rpc('turn/interrupt', { threadId: this.threadId, turnId: this.turnId }, 5000); }
     catch (e) { this.cutting = false; this.steer(); throw e; }
-    // Codex ends the turn and leaves its commands running; an interrupt stops them on Claude, and here too.
-    await Promise.all(running.map((processId) => this.rpc('thread/backgroundTerminals/terminate', { threadId: this.threadId, processId }, 2000)
-      .catch((e) => { this.stderrTail += `\nthe interrupted command ${processId} was not stopped: ${e.message}`; })));
+    // Codex ends the turn and leaves its commands running, also one that started while we asked. An interrupt stops
+    // them on Claude, and here too.
+    const running = await Promise.race([ended, new Promise<string[]>((r) => { setTimeout(() => r([...this.commands.values()]), 2000).unref(); })]);
+    const failed = (await Promise.all(running.map((processId) => this.rpc('thread/backgroundTerminals/terminate', { threadId: this.threadId, processId }, 2000)
+      .then(() => null, (e: Error) => e.message)))).filter((m) => m !== null);
+    if (failed.length) throw new Error(`the turn was interrupted, but ${failed.length} of its commands may still be running: ${failed.join('; ')}`);
     return {};
   }
   async usage(): Promise<any> {
