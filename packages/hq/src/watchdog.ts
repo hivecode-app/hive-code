@@ -44,6 +44,7 @@ export class Watchdog {
   }
 
   private async check(s: ShiftRow): Promise<Health> {
+    if (this.shifts.stopDone(s.id)) return 'alive';
     const now = this.store.now();
     // Signal 1: the process.
     let procOk: boolean | null = null; // null = not known yet (still starting), or on a node (its pid is there, not here)
@@ -61,7 +62,7 @@ export class Watchdog {
     const hostOk = conn ? await conn.ping(3000) : false;
     // The awaits above can take seconds; another loop may have stopped or resumed this shift meanwhile.
     const fresh = this.shifts.get(s.id);
-    if (!fresh || fresh.started_at !== s.started_at || (fresh.state !== 'starting' && fresh.state !== 'live')) return 'alive';
+    if (!fresh || fresh.started_at !== s.started_at || this.shifts.stopDone(s.id) || (fresh.state !== 'starting' && fresh.state !== 'live')) return 'alive';
     s = fresh;
 
     if (s.state === 'starting' && procOk === null) {

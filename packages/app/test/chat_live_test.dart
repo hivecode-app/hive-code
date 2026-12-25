@@ -227,6 +227,31 @@ void main() {
     expect(furtherDelivery(Delivery.failed, Delivery.delivered), Delivery.delivered);
   });
 
+  test('#33: a message that went back to queued shows it in the chat and in the list, and no longer waits for a tool', () async {
+    final (b, hq) = await up();
+    b.showConversation('yoav');
+    await b.openConversation('yoav');
+    hq.send(msgNew('m-lost', 'owner', 'yoav', 'תבדוק', kind: 'tell', at: 9999999999999));
+    await until(() => ids(b).contains('m-lost'));
+    UserMsg bubble() => b.data!.chats['yoav']!.items.whereType<UserMsg>().singleWhere((m) => m.id == 'm-lost');
+    Delivery? row() => b.data!.conversations.where((c) => c.msgId == 'm-lost').firstOrNull?.delivery;
+    void state(String s, [Map<String, dynamic>? waiting]) => hq.send({
+          'seq': 0, 'type': 'message.state', 'identity': 'yoav',
+          'data': {'id': 'm-lost', 'state': s, 'from': 'owner', 'to': 'yoav', 'waiting_on': ?waiting},
+        });
+    state('queued', {'tool': 'Bash', 'command': 'npm test', 'since': '2026-10-21T06:00:00.000Z'});
+    state('delivered');
+    await until(() => row() == Delivery.delivered);
+    expect((row(), bubble().delivery, bubble().waitingOn?.tool), (Delivery.delivered, Delivery.delivered, 'Bash'));
+    state('queued');
+    await until(() => row() == Delivery.queued);
+    expect((row(), bubble().delivery, bubble().waitingOn), (Delivery.queued, Delivery.queued, null));
+    state('delivered');
+    state('seen');
+    await until(() => row() == Delivery.read);
+    expect((row(), bubble().delivery), (Delivery.read, Delivery.read));
+  }, timeout: const Timeout(Duration(seconds: 20)));
+
   test('a GO is a card in the conversation, headline first, and words typed on it go to its inbox item', () async {
     final (b, hq) = await up();
     b.showConversation('yoav');

@@ -949,14 +949,15 @@ class HqBackend extends Backend {
       final m = chat?.items.whereType<UserMsg>().where((m) => m.id == data['id']).firstOrNull;
       if (m != null) {
         m.delivery = mapDelivery(data['state'] as String?);
-        m.waitingOn = WaitingOn.parse(data['waiting_on']) ?? m.waitingOn;
+        // Back to queued (its claude died before reading it): the tool it waited for is gone too.
+        m.waitingOn = WaitingOn.parse(data['waiting_on']) ?? (m.delivery == Delivery.queued ? null : m.waitingOn);
         notifyListeners();
       }
       // The ticks on his row move with the message (queued, delivered, read).
       final i = d.conversations.indexWhere((c) => c.msgId != null && c.msgId == data['id']);
       if (i >= 0 && d.conversations[i].delivery != null) {
         final c = d.conversations[i];
-        d.conversations[i] = c.copyWith(delivery: furtherDelivery(c.delivery ?? Delivery.queued, mapDelivery(data['state'] as String?)));
+        d.conversations[i] = c.copyWith(delivery: mapDelivery(data['state'] as String?));
         for (final m in (_lastLines?['messages'] as List?)?.cast<Map<String, dynamic>>() ?? const <Map<String, dynamic>>[]) {
           if (m['id'] == data['id']) m['state'] = data['state'];
         }
