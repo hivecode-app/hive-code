@@ -151,6 +151,8 @@ export class LeftoversGc {
         for (const name of readdirSync(wtDir)) {
           const p = join(wtDir, name);
           let st; try { st = lstatSync(p); } catch { continue; }
+          // The empty directory a finished worker's conversation runs in (shifts.ts `chat`) goes when it ends.
+          if (this.hq.shifts.active().some((s) => s.kind === 'chat' && s.cwd === p)) continue;
           if (st.isDirectory() && !known.has(real(p))) res.problems.push({ kind: 'not_worktree', path: p, detail: 'תיקייה ב-worktree_dir שאינה worktree של ה-checkout (clone נפרד? משהו שנשאר מהסרה ידנית?)' });
         }
         for (const w of mine) {

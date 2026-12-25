@@ -2,15 +2,15 @@
 // `usage` of engine.result: fresh input, cache reads, cache writes. Hit % = read / (input + read + write).
 // A miss: a turn that wrote to the cache much more than it added to the context, so it wrote what was there before
 // again. The first turn of a session is one by definition (everything after the CLI's own prefix is written). Its
-// cause, when hq can tell: start (a new session), resume (a new run of the same session), compact (a compaction since
-// the last turn), account (another account than the last turn: another cache), idle (an hour or more since the last
-// turn: the 1h cache expired); otherwise unknown. A Codex turn comes in the same
-// keys (codex-process.ts); Codex reports no cache writes so far, so its turns have a hit % and no misses.
+// cause, when hq can tell: start (a new session), compact (a compaction since the last turn), account (another account
+// than the last turn: another cache), idle (an hour or more since the last turn: the 1h cache expired, also when the
+// session was resumed after it), resume (a new run of the same session within the hour); otherwise unknown. A Codex turn
+// comes in the same keys (codex-process.ts); Codex reports no cache writes so far, so its turns have a hit % and no misses.
 import type { ShiftRow } from './shifts.ts';
 import type { Store } from './store.ts';
 
 export const MISS_TOKENS = 10_000;
-const CACHE_TTL_MS = 60 * 60_000;
+export const CACHE_TTL_MS = 60 * 60_000;
 
 export type MissReason = 'start' | 'resume' | 'compact' | 'account' | 'idle' | 'unknown';
 
@@ -48,12 +48,25 @@ export function recordTurn(store: Store, row: ShiftRow, seq: number, ts: number,
     const newRun = row.run_start_seq != null && prev.seq < row.run_start_seq;
     miss = (prev.account ?? '') !== (row.account ?? '') ? 'account'
       : compacted ? 'compact'
-        : newRun ? 'resume'
-          : ts - (durationMs ?? 0) - prev.ts >= CACHE_TTL_MS ? 'idle' : 'unknown';
+        : ts - (durationMs ?? 0) - prev.ts >= CACHE_TTL_MS ? 'idle'
+          : newRun ? 'resume' : 'unknown';
   } else if (missed) miss = 'unknown';
   db.prepare(`INSERT OR IGNORE INTO turn_cache (shift, seq, identity, task_id, account, ts, input_tokens, cache_read_input_tokens,
       cache_creation_input_tokens, context_tokens, miss, output_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-    .run(row.id, seq, row.identity, row.task_id, row.account, ts, input, read, write, context, miss, num(u, 'output_tokens'));
+    // A conversation after the task closed is not the task's work (permission-mode.ts modeStats).
+    .run(row.id, seq, row.identity, row.kind === 'chat' ? null : row.task_id, row.account, ts, input, read, write, context, miss, num(u, 'output_tokens'));
+}
+
+/** What a turn wrote to the cache again, for the mark on its reply; null = no miss. A session's first turn is not one to him. */
+export function turnMiss(store: Store, shift: string, seq: number): { reason: MissReason; tokens: number } | null {
+  return store.db.prepare(`SELECT miss AS reason, cache_creation_input_tokens AS tokens FROM turn_cache
+    WHERE shift = ? AND seq = ? AND miss IS NOT NULL AND miss != 'start'`).get(shift, seq) as { reason: MissReason; tokens: number } | undefined ?? null;
+}
+
+/** What a shift's next turn reads from the cache, and until when; null = no turn of it was measured. */
+export function cacheLeft(store: Store, row: Pick<ShiftRow, 'id' | 'context_tokens'>): { tokens: number; until: number } | null {
+  const ts = store.db.prepare('SELECT MAX(ts) FROM turn_cache WHERE shift = ?').pluck().get(row.id) as number | null;
+  return ts != null && row.context_tokens != null ? { tokens: row.context_tokens, until: ts + CACHE_TTL_MS } : null;
 }
 
 export interface CacheTotals { turns: number; input_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number;

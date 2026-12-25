@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { shiftCompanyHome, shiftDir, statePaths } from '@company/shared';
+import { ENV, shiftCompanyHome, shiftDir, statePaths } from '@company/shared';
 import { buildEnv, buildMcpConfig, buildSettings, installedBrowserMcp, ownerMcpServers, shiftSessionId, type ShiftSpec } from '@company/adapter';
 import { preToolUse } from '@company/hooks';
 import { ShiftHost } from './host.ts';
@@ -37,6 +37,7 @@ const OPTIONS = {
     'codex-mode': { type: 'string' },
     'review-model': { type: 'string' },         // Codex task: the Claude model of its independent review
     guard: { type: 'string' },                  // Claude: `host` = this process answers PreToolUse; default `command` = the hooks CLI
+    'chat-only': { type: 'boolean' },           // Claude: the task is closed, the worker only reads and answers (ENV.chatOnly)
     'company-mcp': { type: 'string' },          // Claude: `host` = this process answers the company tools; default `stdio` = a server process per shift
     'permission-mode': { type: 'string' },      // Claude: `auto`; default bypassPermissions
     'auto-environment': { type: 'string', multiple: true }, // auto mode: settings autoMode.environment
@@ -73,7 +74,10 @@ function die(msg: string): never { process.stderr.write(`company-shift-host: ${m
 const identity = v.identity ?? die('--identity required');
 if (v.provider && !['claude', 'codex'].includes(v.provider)) die('--provider must be claude or codex');
 if (v.guard && !['host', 'command'].includes(v.guard)) die('--guard must be host or command');
-const guardInHost = v.guard === 'host' && v.provider !== 'codex';
+const chatOnly = v['chat-only'] === true;
+if (chatOnly && v.provider === 'codex') die('--chat-only is for claude');
+// A conversation is guarded on every tool, by the command hook: the host answers only for the guarded ones.
+const guardInHost = v.guard === 'host' && v.provider !== 'codex' && !chatOnly;
 if (v['company-mcp'] && !['host', 'stdio'].includes(v['company-mcp'])) die('--company-mcp must be host or stdio');
 const companyInHost = v['company-mcp'] === 'host' && v.provider !== 'codex';
 if (v['permission-mode'] && !['auto', 'bypassPermissions'].includes(v['permission-mode'])) die('--permission-mode must be auto or bypassPermissions');
@@ -101,6 +105,7 @@ if (!settingsFile) {
     hookCommand: hookCmd,
     permissionRequestCommands: v['permission-hook'] ?? defaultPermissionHooks(),
     preToolUseInHost: guardInHost,
+    chatOnly,
     ...(auto ? { autoMode: { environment: v['auto-environment'] ?? [] } } : {}),
   }), null, 2));
 }
@@ -137,6 +142,7 @@ const spec: ShiftSpec = {
     // COMPANY_HOME from the same hq.config.json hq reads, at every start: a `systemctl restart` of the shift follows a
     // change (the split, a rollback). Not configured: no COMPANY_HOME, and the worker reads the engine repo as before.
     ...(companyHome ? { COMPANY_HOME: companyHome } : {}),
+    ...(chatOnly ? { [ENV.chatOnly]: '1' } : {}),
     COMPANY_MCP: companyInHost ? 'host' : 'stdio',   // verify-prod (company-home-check.mjs) finds the shift by it
   },
 };

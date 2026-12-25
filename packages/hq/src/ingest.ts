@@ -123,6 +123,14 @@ export class Ingest {
 
   op(raw: unknown): OpAck {
     const {entry:e,args,previous}=this.checked(raw);if(previous)return previous;
+    // A conversation with a finished worker (shifts.ts `chat`) only tells. The hook refuses the rest already; what the worker
+    // sent while its task was still open, and arrives late, is not of the conversation.
+    const shift = this.hq.shifts.current(e.identity!);
+    if (shift?.kind === 'chat' && e.op !== 'tell' && Date.parse(String(e.ts)) >= shift.started_at) {
+      const err = new IngestError(403, `${e.op}: the task is closed, this is only a conversation`, `המשימה נסגרה וזו רק שיחה, אז \`${e.op}\` לא זמין. שינוי מעבירים לראש הצוות ב-\`tell\``);
+      this.rejected(e, err);
+      throw err;
+    }
     const db=this.hq.store.db;
     let ack: OpAck;
     try {

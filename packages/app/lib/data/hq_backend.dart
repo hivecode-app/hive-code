@@ -985,10 +985,12 @@ class HqBackend extends Backend {
                 text: m['body'] as String,
                 artifact: (m['artifact'] as Map?)?.cast<String, dynamic>(),
                 attachments: attachmentsOf(m),
+                cacheMiss: cacheMissOf(m),
               ),
             );
-          } else if (streamed.attachments.isEmpty) {
-            streamed.attachments = attachmentsOf(m);
+          } else {
+            if (streamed.attachments.isEmpty) streamed.attachments = attachmentsOf(m);
+            streamed.cacheMiss = cacheMissOf(m);
           }
           // A note is what he already saw stream in a turn he did not start, kept: no unread, no move to the top.
           if (m['kind'] != 'note') {
@@ -1046,10 +1048,11 @@ class HqBackend extends Backend {
       if (m['kind'] == 'system') return EventLine(id: 'msg:${m['id']}', ts: ts, text: m['body'] as String);
       final streamed = streamedAs(existing, m);
       if (streamed == null) {
-        return TextMsg(id: 'msg:${m['id']}', ts: ts, text: m['body'] as String, artifact: (m['artifact'] as Map?)?.cast<String, dynamic>(), attachments: attachmentsOf(m));
+        return TextMsg(id: 'msg:${m['id']}', ts: ts, text: m['body'] as String, artifact: (m['artifact'] as Map?)?.cast<String, dynamic>(), attachments: attachmentsOf(m), cacheMiss: cacheMissOf(m));
       }
-      // The text already streamed in; the images exist only in the stored copy.
+      // The text already streamed in; the images and the mark exist only in the stored copy.
       if (streamed.attachments.isEmpty) streamed.attachments = attachmentsOf(m);
+      streamed.cacheMiss = cacheMissOf(m);
       return null;
     }
     return InternalMsg(
@@ -1834,6 +1837,11 @@ Delivery mapDelivery(String? s) => switch (s) {
 
 ForwardedTo? forwardedOf(Map<String, dynamic> m) => switch (m['forwarded']) {
   {'to': final String to, 'id': final String id, 'reply': final String? reply} => (to: to, id: id, reply: reply),
+  _ => null,
+};
+
+CacheMiss? cacheMissOf(Map<String, dynamic> m) => switch (m['cache_miss']) {
+  {'reason': final String reason, 'tokens': final int tokens} => (reason: reason, tokens: tokens),
   _ => null,
 };
 

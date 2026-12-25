@@ -3,7 +3,7 @@ import type { Store } from '../src/store.ts';
 export function dropProductSchema(store: Store) {
   for (const table of ['live_parts','fcm_tokens','consents','artifact_versions','artifacts','upload_parts','upload_sessions']) store.db.exec(`DROP TABLE IF EXISTS ${table}`);
   store.db.exec('DROP INDEX IF EXISTS messages_forwarded');
-  for (const [table, columns] of Object.entries({messages:['alert_hint','forwarded_id'],tasks:['for_owner','owner_done_at','pr_repo','permission_mode','stuck_reason','stuck_at'],shifts:['denied'],turn_cache:['output_tokens'],uploads:['meta'],conversations:['alert_level','last_sound_at','pending_alert','pending_due']})) {
+  for (const [table, columns] of Object.entries({messages:['alert_hint','forwarded_id','cache_miss'],tasks:['for_owner','owner_done_at','pr_repo','permission_mode','stuck_reason','stuck_at'],shifts:['denied'],turn_cache:['output_tokens'],uploads:['meta'],conversations:['alert_level','last_sound_at','pending_alert','pending_due']})) {
     const have = new Set((store.db.prepare(`PRAGMA table_info(${table})`).all() as {name:string}[]).map(c=>c.name));
     for (const column of columns) if (have.has(column)) store.db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
   }

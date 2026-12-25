@@ -106,4 +106,5 @@ export const ENV = {
   home: 'COMPANY_HOME',            // the company: <home>/company and <home>/memory (company-home.ts)
   hqUrl: 'COMPANY_HQ_URL',
   sessionId: 'COMPANY_SESSION_ID',
+  chatOnly: 'COMPANY_CHAT_ONLY',   // `1`: the task is closed and the owner is talking to its worker; the PreToolUse hook lets it only read and `tell`
 } as const;

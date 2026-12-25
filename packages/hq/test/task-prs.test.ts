@@ -238,7 +238,7 @@ test('a finished worker: the board says what it finished and who gets his words,
     hq.scheduler.setTaskState(t.id, 'done');
     clock.advance(60_000);
     hq.store.db.prepare('UPDATE tasks SET updated_at = ? WHERE id = ?').run(clock.now(), t.id);
-    assert.deepEqual(entry('w1').finished, { task: t.id, title: 'Task of w1', summary: 'Uploads work', at, messages_to: 'eli' });
+    assert.deepEqual(entry('w1').finished, { task: t.id, title: 'Task of w1', summary: 'Uploads work', at, messages_to: 'eli', cache: null });
     assert.equal(entry('eli').finished, null);
 
     const states = () => (hq.store.db.prepare(`SELECT data FROM events WHERE type = 'message.state' ORDER BY seq`).all() as { data: string }[])

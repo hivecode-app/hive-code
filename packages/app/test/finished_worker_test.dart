@@ -19,12 +19,12 @@ import 'product_test.dart' show productApp;
 
 final _at = kDemoNow.subtract(const Duration(hours: 1));
 
-FinishedWork _work({String? to = 'dana'}) =>
-    FinishedWork(task: 3698, title: 'בדיקת מסך התשלום', summary: 'מסך התשלום עובד גם בטלפונים ישנים', at: _at, messagesTo: to);
+FinishedWork _work({String? to = 'dana', ({int tokens, DateTime until})? cache}) =>
+    FinishedWork(task: 3698, title: 'בדיקת מסך התשלום', summary: 'מסך התשלום עובד גם בטלפונים ישנים', at: _at, messagesTo: to, cache: cache);
 
-void _finish(AppStore store, {String? to = 'dana', List<UserMsg> sent = const []}) {
+void _finish(AppStore store, {String? to = 'dana', ({int tokens, DateTime until})? cache, List<ChatItem> sent = const []}) {
   final d = store.data!;
-  d.presence['shira'] = Presence(status: WorkerStatus.done, activity: 'בדיקת מסך התשלום', finished: _work(to: to));
+  d.presence['shira'] = Presence(status: WorkerStatus.done, activity: 'בדיקת מסך התשלום', finished: _work(to: to, cache: cache));
   d.waiting.removeWhere((w) => w.from == 'shira');
   d.chats['shira'] = Conversation(identityId: 'shira', items: [
     TextMsg(id: 's1', ts: _at, text: 'סיימתי. מסך התשלום עובד גם בטלפונים ישנים.'),
@@ -103,6 +103,37 @@ void main() {
     }
   });
 
+  testWidgets('it answers itself: a line only once the cache expired, with the size, and none while it answers', (tester) async {
+    final store = await pumpApp(tester, home: const ChatScreen(identityId: 'shira'));
+    _finish(store, to: 'shira', cache: (tokens: 83400, until: kDemoNow.add(const Duration(minutes: 10))));
+    await tester.pump();
+    expect(findShown('התשובה תטען מחדש'), findsNothing);
+    _finish(store, to: 'shira', cache: (tokens: 83400, until: kDemoNow.subtract(const Duration(minutes: 10))));
+    await tester.pump();
+    expect(findShown('התשובה תטען מחדש את כל השיחה, כ-83 אלף טוקנים'), findsOneWidget);
+    expect(find.text('הודעה לשירה'), findsOneWidget);
+  });
+
+  testWidgets('its answer says when the conversation was loaded again, why and how much; a warm one says nothing', (tester) async {
+    final store = await pumpApp(tester, home: const ChatScreen(identityId: 'shira'));
+    _finish(store, to: 'shira', sent: [TextMsg(id: 't:a', ts: kDemoNow, text: 'כן, גם באייפד.')]);
+    await tester.pump();
+    expect(findShown('נטענה מחדש'), findsNothing);
+    store.data!.chats['shira']!.items.whereType<TextMsg>().last.cacheMiss = (reason: 'idle', tokens: 83700);
+    store.touch();
+    await tester.pump();
+    expect(findShown('השיחה נטענה מחדש, כ-84 אלף טוקנים: עברה יותר משעה'), findsOneWidget);
+    expect(UiCopy.copy.answerReloaded(84, 'something-new'), contains('הסיבה לא ידועה'));
+  });
+
+  test('cache: from hq, and nothing when it is missing', () {
+    final f = {'task': 1, 'title': 'x', 'at': 5, 'messages_to': 'w1'};
+    expect(FinishedWork.parse(f)!.cache, isNull);
+    expect(FinishedWork.parse({...f, 'cache': {'tokens': 80000, 'until': 7}})!.cache, (tokens: 80000, until: DateTime.fromMillisecondsSinceEpoch(7)));
+    expect(cacheMissOf({'cache_miss': {'reason': 'idle', 'tokens': 5}}), (reason: 'idle', tokens: 5));
+    expect(cacheMissOf({'cache_miss': null}), isNull);
+  });
+
   testWidgets('after sending: who has it, neutral, then the way to the answer in that conversation', (tester) async {
     final store = await pumpApp(tester, home: const ChatScreen(identityId: 'shira'));
     _finish(store, sent: [_sent(Delivery.forwarded, forwarded: (to: 'dana', id: 'm1-fwd', reply: null))]);
@@ -155,6 +186,17 @@ void main() {
     // hq's copy first: it was passed on after this device saw it fail; the copy failed after it was passed on.
     expect(furtherDelivery(Delivery.forwarded, Delivery.failed), Delivery.forwarded);
     expect(furtherDelivery(Delivery.failed, Delivery.forwarded), Delivery.failed);
+  });
+
+  testWidgets('golden: it answers itself after the cache expired', (tester) async {
+    final store = await pumpApp(tester, home: const ChatScreen(identityId: 'shira'));
+    _finish(store, to: 'shira', cache: (tokens: 83400, until: kDemoNow.subtract(const Duration(minutes: 10))), sent: [
+      _sent(Delivery.handled),
+      TextMsg(id: 't:a', ts: kDemoNow, text: 'כן, בדקתי גם באייפד.', cacheMiss: (reason: 'idle', tokens: 83700)),
+    ]);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/chat/finished-answers.png'));
   });
 
   for (final dark in [false, true]) {

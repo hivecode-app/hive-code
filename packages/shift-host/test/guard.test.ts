@@ -224,3 +224,29 @@ for (const strict of [true, false]) test(`a hostile command is refused in moment
   assert.equal(await ask('$(case x in a) [[ b ]];; esac) '.repeat(4_000)), null);
   assert.ok(performance.now() - t < 3000, `took ${Math.round(performance.now() - t)} ms`);
 });
+
+test('a conversation with a finished worker: reading and tell pass, everything else is refused, a new tool included', async () => {
+  const root = tmp();
+  const ask = async (tool_name: string, tool_input: unknown = {}) => (await preToolUse({ tool_name, tool_input, cwd: root },
+    { env: { COMPANY_CHAT_ONLY: '1' }, stateRoot: root, shift: 'g-9', strict: true }))?.hookSpecificOutput.permissionDecisionReason ?? null;
+  for (const t of ['Read', 'Grep', 'Glob', 'ToolSearch', 'mcp__company__tell', 'mcp__company__recall']) assert.equal(await ask(t), null, t);
+  for (const t of ['Edit', 'Write', 'NotebookEdit', 'Agent', 'Skill', 'mcp__company__status', 'mcp__company__open_team', 'mcp__browser__browser_click', 'SomeNewTool']) {
+    assert.match(await ask(t) ?? '', /your task is closed.*`tell`/s, t);
+  }
+  assert.match(await ask('Bash', { command: 'git status' }) ?? '', /your task is closed/, 'a command, even one that reads');
+  assert.equal(await preToolUse({ tool_name: 'Bash', tool_input: { command: 'git status' }, cwd: root }, { env: {}, stateRoot: root, shift: 'g-9', strict: true }), null);
+});
+
+test('shift-host --chat-only: the command hook is asked about every tool, also when the project guards in the host', async () => {
+  const root = tmp(); const sock = join(root, 'shifts/g-4.sock');
+  const args = join(root, 'args.json');
+  writeFileSync(args, JSON.stringify({ identity: 't', shift: 'g-4', 'session-id': 'S4', cwd: root, 'state-dir': root, 'claude-bin': FAKE, guard: 'host', 'chat-only': true, 'linger-ms': '20' }));
+  const child = spawn(process.execPath, [join(here, '../src/cli.ts'), '--args-file', args], { stdio: 'ignore' });
+  const { existsSync } = await import('node:fs');
+  while (!existsSync(sock)) await new Promise((r) => setTimeout(r, 20));
+  const [pre] = JSON.parse(readFileSync(join(root, 'shifts/g-4/settings.json'), 'utf8')).hooks.PreToolUse;
+  child.kill('SIGTERM');
+  await new Promise((r) => child.on('exit', r));
+  assert.equal(pre.matcher, '*');
+  assert.match(pre.hooks[0].command, /hook PreToolUse --strict/);
+});

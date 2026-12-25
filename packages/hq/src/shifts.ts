@@ -3,11 +3,12 @@ import { setupMayRun, workSettings } from './onboarding.ts';
 // fold its logged frames into facts on the shift row, reconnect after hq restarts.
 import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
-import { createReadStream, existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve as resolvePath } from 'node:path';
 import { createInterface } from 'node:readline';
 import { statePaths, shiftLogPath, shiftSocketPath, shiftDir, PRIME_BUDGETS, type EngineDelta, type LoggedFrame, type HostInfo, type PrimeFile } from '@company/shared';
+import { projectSlug } from '@company/adapter';
 import { HostClient, type HostConnection } from './host-client.ts';
 import { procStart, sessionIdFor } from './proc.ts';
 import type { Store } from './store.ts';
@@ -23,7 +24,8 @@ import { contextTokens, restRotationDue } from './rotation.ts';
 import { codexOf } from './codex-quota.ts';
 import { autoEnvironment, launchMode, recordDenial } from './permission-mode.ts';
 
-export type ShiftKind = 'work' | 'resident' | 'foreign';
+/** `chat`: the owner talks to a task worker whose task is closed (RequestOpts.chat). */
+export type ShiftKind = 'work' | 'resident' | 'foreign' | 'chat';
 
 /** shifts.machine of this machine (nodes.ts LOCAL; not imported, nodes.ts imports this file). */
 const LOCAL = 'local';
@@ -64,6 +66,8 @@ export interface LaunchSpec {
   effort?: string | null;
   /** Claude: who answers PreToolUse (config `engine.hostGuard`); absent = the command hook. */
   guard?: 'host';
+  /** The task is closed: the worker reads and answers, and the hook refuses the rest (shift-host --chat-only). */
+  chatOnly?: boolean;
   /** Claude: who answers the `company` tools (config `engine.hostMcp`); absent = the stdio server. */
   companyMcp?: 'host';
   /** A task worker in Claude Code's auto mode: what its classifier is told about where it runs. Absent = bypassPermissions. */
@@ -104,6 +108,12 @@ export interface RequestOpts {
   account?: string;
   /** forceNew, but never over a turn in progress or a shift still starting: ShiftBusyError instead. */
   spareTurn?: boolean;
+  /**
+   * The owner wrote to a task worker whose task is closed: its last session goes on, to talk only (chatRefusal says when it
+   * cannot). Everything the request to the model starts with stays as it was (system.md, model, tools, account, directory),
+   * so within the cache's hour the conversation is read from the cache.
+   */
+  chat?: boolean;
 }
 
 /** request({forceNew, spareTurn}) found the identity's current shift in the middle of something. */
@@ -147,6 +157,7 @@ export function hostArgs(spec: LaunchSpec, stateDir: string): Record<string, str
     ...(spec.model && spec.provider !== 'codex' ? { model: spec.model } : {}),
     ...(spec.effort ? { effort: spec.effort } : {}),
     ...(spec.guard && spec.provider !== 'codex' ? { guard: spec.guard } : {}),
+    ...(spec.chatOnly ? { 'chat-only': true } : {}),
     ...(spec.companyMcp && spec.provider !== 'codex' ? { 'company-mcp': spec.companyMcp } : {}),
     ...(spec.autoEnvironment ? { 'permission-mode': 'auto', 'auto-environment': spec.autoEnvironment } : {}),
     ...(spec.systemPromptFile ? { 'append-system-prompt-file': spec.systemPromptFile } : {}),
@@ -315,7 +326,11 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     if (cur && opts.forceNew && opts.spareTurn && this.midTurn(cur)) throw new ShiftBusyError(`${identity} is in the middle of a turn`);
     if (cur && opts.forceNew) await this.stopUnlocked(cur.id, opts.reason);
     // Checked under the identity's lock: a request queued before close_team/status done never launches a closed task.
-    if (opts.reason !== 'manual' && this.taskClosed(identity, opts.taskId)) throw new Error(`task of ${identity} is done: not starting a shift for it`);
+    if (opts.chat) {
+      const why = this.chatRefusal(identity);
+      if (why) throw new Error(`no conversation with ${identity}: ${why}`);
+      await this.worktreeClosing?.(this.last(identity)!.task_id);
+    } else if (opts.reason !== 'manual' && this.taskClosed(identity, opts.taskId)) throw new Error(`task of ${identity} is done: not starting a shift for it`);
 
     const last = this.last(identity);
     // A standing worker woken with no task named (a message, the watchdog) while a task of its is under way works on
@@ -325,9 +340,9 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     const neverRan = !!last && last.host_seq === 0 && last.run_start_seq == null;
     // A lead that rested past its prompt cache with a big context: a resume would write all of it to the cache again (rotation.ts).
     const restRotate = !!last && !opts.forceNew && !neverRan && !cur && restRotationDue(this.cfg, this.store, last, this.store.now());
-    const wouldResume = !!last && (last.account === 'codex') === onCodex && !neverRan && !opts.forceNew && !NEW_SHIFT_REASONS.has(last.end_reason ?? '')
+    const wouldResume = !!opts.chat || !!last && last.kind !== 'chat' && (last.account === 'codex') === onCodex && !neverRan && !opts.forceNew && !NEW_SHIFT_REASONS.has(last.end_reason ?? '')
       && !restRotate && !this.pastTask(identity, last.task_id) && (!ownTask || last.task_id === ownTask.id);
-    let cwd = opts.cwd ?? this.taskCwd(opts.taskId ?? ownTask?.id ?? (wouldResume ? last!.task_id : null), identity) ?? this.projectCwd(identity) ?? this.cfg.defaultCwd;
+    let cwd = (opts.chat ? last!.cwd : null) ?? opts.cwd ?? this.taskCwd(opts.taskId ?? ownTask?.id ?? (wouldResume ? last!.task_id : null), identity) ?? this.projectCwd(identity) ?? this.cfg.defaultCwd;
     // A task placed on a node (nodes.ts) runs there, every run; everything else runs here.
     const taskMachine = this.taskMachine(opts.taskId ?? ownTask?.id ?? (wouldResume ? last!.task_id : null), identity);
     const remoteConversation = !!this.cfg.codexLean && taskMachine !== LOCAL;
@@ -342,7 +357,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     const socketPath = shiftSocketPath(this.paths, shiftId);
     const sessionId = sessionIdFor(identity, shiftNo);
     const now = this.store.now();
-    const kind: ShiftKind = opts.kind ?? last?.kind ?? (this.cfg.capacity.residents.includes(identity) ? 'resident' : 'work');
+    const kind: ShiftKind = opts.chat ? 'chat' : opts.kind ?? (last?.kind === 'chat' ? 'work' : last?.kind) ?? (this.cfg.capacity.residents.includes(identity) ? 'resident' : 'work');
     const taskId = remoteConversation ? null : opts.taskId ?? ownTask?.id ?? (resume ? last!.task_id : null);
     this.store.db.prepare(`INSERT INTO shifts (id, identity, shift_no, session_id, state, kind, socket_path, task_id, started_at, last_event_at, cwd, machine)
         VALUES (?, ?, ?, ?, 'starting', ?, ?, ?, ?, ?, ?, ?)
@@ -372,15 +387,18 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       // What an older host left in the dead CLI's queue: no start brings it back, a resume included (#26).
       this.store.db.prepare(`UPDATE messages SET state = 'queued', held_by_cli = 0, shift_id = NULL, resurrected = 0
         WHERE to_identity = ? AND state = 'delivered' AND held_by_cli = 1`).run(identity);
-      const domain = await this.taskDomain(taskId, identity);
-      this.writePrime(shiftId, identity, !!domain);
+      const domain = opts.chat ? null : await this.taskDomain(taskId, identity);
+      // The worktree is gone, and Claude Code finds a session by its directory: an empty one in its place (markEnded removes it).
+      if (opts.chat) mkdirSync(cwd, { recursive: true });
+      else this.writePrime(shiftId, identity, !!domain);
       if (this.cfg.codexLean) this.writeContinuity(shiftId, identity, taskMachine);
-      const auto = !onCodex && launchMode(this.store, identity, taskId, workSettings(this.store, this.cfg).autoMode) === 'auto';
+      const auto = !onCodex && !opts.chat && launchMode(this.store, identity, taskId, workSettings(this.store, this.cfg).autoMode) === 'auto';
       const project = getIdentity(this.store, identity)?.project;
-      const systemPromptFile = this.writeSystem(shiftId, identity, domain, auto);
+      const before = opts.chat ? this.lastLaunch(shiftId) : null;
+      const systemPromptFile = before?.systemPromptFile ?? this.writeSystem(shiftId, identity, domain, auto);
       // A node runs on its own login (nodes.ts): not one of the accounts here, and never moved between them.
       const acct = onCodex ? { name: 'codex', configDir: null }
-        : machine === LOCAL ? this.chooseAccount?.(identity, opts.account) ?? null : { name: nodeAccount(machine), configDir: null };
+        : machine === LOCAL ? this.chooseAccount?.(identity, opts.account ?? (opts.chat ? last!.account ?? undefined : undefined)) ?? null : { name: nodeAccount(machine), configDir: null };
       this.patch(shiftId, { account: acct?.name ?? null });
       await this.launcher.launch({
         shiftId, identity, shiftNo, sessionId, resume, kind, socketPath, taskId, unit,
@@ -389,7 +407,8 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
           : codexTask ? { provider: 'codex' as const, codexMode: 'task' as const, codexModel: codexTask.model ?? this.cfg.codexModel,
             effort: this.engineFor(identity).effort,
             ...(this.cfg.engine.model ? { reviewModel: this.cfg.engine.model } : {}) }
-          : this.engineFor(identity)),
+          : before ?? this.engineFor(identity)),
+        ...(opts.chat ? { chatOnly: true } : {}),
         ...(auto ? { autoEnvironment: autoEnvironment(project ? readCharter(this.cfg.companyDir, project) : null, cwd, machine) } : {}),
       });
     } catch (e) {
@@ -400,6 +419,35 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     this.store.bg(this.attach(row), 'shift.attach');
     return this.get(shiftId)!;
   }
+
+  /**
+   * Why he cannot talk to this finished worker itself (his message goes to its team lead); null = he can. A worker on Codex
+   * or on a node, or one whose transcript is gone, has no session here to go on from.
+   */
+  chatRefusal(identity: string): string | null {
+    const last = this.last(identity);
+    if (!this.taskClosed(identity) || !last) return 'not a finished task worker';
+    if (this.cfg.codexLean || last.account === 'codex') return 'it ran on Codex';
+    if ((last.machine ?? LOCAL) !== LOCAL) return `it ran on ${last.machine}`;
+    if (!last.cwd || !last.session_id || last.end_reason === 'resume_rejected'
+      || !existsSync(join(this.cfg.claudeHome, 'projects', projectSlug(last.cwd), `${last.session_id}.jsonl`))) return 'its transcript is gone';
+    return null;
+  }
+
+  /** What a shift's last run was launched with: its system prompt file as it is on disk, and the model, effort, permission mode and place of the company tools of host-args.json. */
+  private lastLaunch(shiftId: string): Pick<LaunchSpec, 'systemPromptFile' | 'model' | 'effort' | 'companyMcp' | 'autoEnvironment'> {
+    const dir = shiftDir(this.paths, shiftId);
+    const file = join(dir, 'system.md');
+    let args: Record<string, unknown> = {};
+    try { args = JSON.parse(readFileSync(join(dir, 'host-args.json'), 'utf8')) as Record<string, unknown>; } catch { /* the CLI's defaults */ }
+    return { ...(existsSync(file) ? { systemPromptFile: file } : {}),
+      ...(typeof args.model === 'string' ? { model: args.model } : {}), ...(typeof args.effort === 'string' ? { effort: args.effort } : {}),
+      ...(args['company-mcp'] === 'host' ? { companyMcp: 'host' as const } : {}),
+      ...(Array.isArray(args['auto-environment']) ? { autoEnvironment: args['auto-environment'] as string[] } : {}) };
+  }
+
+  /** The close of a task's worktree, if it is under way (set by hq: scheduler.ts). */
+  worktreeClosing: ((taskId: number | null) => Promise<void> | undefined) | null = null;
 
   /** A standing worker's task that is under way (running, resting, or started and interrupted), if any. */
   private standingTask(identity: string): { id: number } | undefined {
@@ -735,6 +783,8 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     this.conns.get(id)?.close();
     this.conns.delete(id);
     this.compacted.delete(id);
+    // The empty directory a conversation ran in. One with anything in it (a worktree whose close failed) is not removed.
+    if (row.kind === 'chat' && row.cwd) try { rmdirSync(row.cwd); } catch { /* not empty, or gone */ }
     this.store.emit('shift.state', row.identity, { shift: id, state, reason });
     this.emit('ended', this.get(id)!, reason);
     if (row.denied && !['task_done', 'account_switch'].includes(reason)) this.emit('deniedStop', row, row.denied, row.host_seq, reason);

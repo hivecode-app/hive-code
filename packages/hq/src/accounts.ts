@@ -279,6 +279,8 @@ export class AccountManager {
     try {
       const cur = this.shifts.get(row.id);
       if (!cur || cur.state !== 'live' || cur.started_at !== row.started_at) return false;
+      // A conversation with a finished worker is not carried over: what it did not answer goes to its team lead (mailbox.ts).
+      if (cur.kind === 'chat') return false;
       // One lock for stop + resume: nothing can start this identity in between. The task's worktree comes from
       // the shift manager (taskCwd), same as any resume.
       const next = await this.shifts.relaunch(cur.id, 'account_switch', cur.started_at, { reason: 'account_switch', kind: cur.kind,

@@ -585,6 +585,8 @@ class _ComposerState extends State<Composer> {
     final d = store.data!;
     final who = d.who(widget.identityId), goesTo = d.messagesGoTo(widget.identityId);
     final busy = d.chats[widget.identityId]?.live.busy ?? false;
+    final cache = d.presence[widget.identityId]?.finished?.cache;
+    final reloads = cache != null && !busy && CompanyTime.now().isAfter(cache.until);
     final images = store.images(widget.identityId);
     final hasText = widget.controller.text.trim().isNotEmpty || images.isNotEmpty;
     final staging = images.any(store.staging);
@@ -722,16 +724,18 @@ class _ComposerState extends State<Composer> {
                   padding: const EdgeInsets.only(bottom: 6),
                   child: _KeptRecording(job: job, onRetry: transcribing ? null : () => _transcribeOn(StoreScope.read(context), job), onDiscard: () => _discard(job)),
                 ),
-              if (goesTo != null)
+              if (goesTo != null || reloads)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
                   child: Row(
                     children: [
-                      Ic('forward', size: 16, color: p.text2),
+                      Ic(goesTo != null ? 'forward' : 'history', size: 16, color: p.text2),
                       const SizedBox(width: 6),
                       Expanded(
                         child: Text(
-                          UiCopy.copy.messageGoesTo(who.name, who.gender.name, goesTo.name),
+                          goesTo != null
+                              ? UiCopy.copy.messageGoesTo(who.name, who.gender.name, goesTo.name)
+                              : UiCopy.copy.answerReloads((cache!.tokens / 1000).round()),
                           style: T.small.copyWith(color: p.text2),
                         ),
                       ),
