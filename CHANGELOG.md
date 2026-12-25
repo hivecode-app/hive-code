@@ -8,6 +8,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - Domain pages: a task opened with `domain` starts with what earlier workers in that part of the project learned.
 - Releases, with the signed Android app, are built on GitHub Actions ([releasing](docs/releasing.md)).
 - New companies start with the automations that watch the disk, memory, freezes, stalled projects and account quotas.
+- A merged change to the company's rules reaches new sessions by itself: `hq` fast-forwards `~/company` to `origin/main`, checks it and loads it. It never overwrites local changes, and tells the manager when something is in the way. The switch is `company-sync`, and `company sync` does it on request.
 
 ### Changed
 - The merge gate also checks CI: a pull request cannot merge while a check on its latest commit is failing, still running or was cancelled. A repository with no CI still merges on the review alone.
