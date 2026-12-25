@@ -73,6 +73,8 @@ Workers change these files through pull requests, like code. The only exception 
 
 A worker outlives its sessions. When a session ends (the task is done, the context is full, or the machine restarted), the worker writes a handoff, and the next shift starts from it together with the worker's file and the project's memory. `hq` notices sessions that stop responding and restarts them.
 
+Every shift gets the same kind of system prompt, appended to Claude Code's own (`--append-system-prompt-file`). Its parts go from the most shared to the least: `company.md`, `directives.md` and how workers talk (the same for every shift in the company), then the project's charter (the same for the project's workers), then the worker's identity and whom it reports to, and last the page of the task's domain. Claude Code puts nothing that changes between shifts before the appended part (the working directory and git status go in the first message), so the shared part is read from the prompt cache instead of being paid for again by every new shift.
+
 ## More than one machine
 
 Additional machines can join as worker hosts. They run shifts only; `hq` stays on the main server and sends them work over SSH.

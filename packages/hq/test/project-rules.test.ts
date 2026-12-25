@@ -83,21 +83,21 @@ test('task worker prompt: absolute skill paths by default; merge_instructions re
     writeFileSync(join(d, 'projects', 'one.md'), charter('/x', 'merge_instructions: "מיזוג לפי `.claude/skills/ship/SKILL.md` של ה-repo"\n'));
     const w = { id: 'plain-t1', name: 'דנה', title: 'מפתחת', symbol: 'build', team: null, team_kind: 'task', project: 'plain',
       reports_to: 'adi', lifecycle: 'ephemeral', source: 'runtime', active: 1, data: '{}', updated_at: 0 } as IdentityRow;
-    const plain = buildSystemPrompt(d, w, 'yoav').split('\n---\n')[0]!;
+    const plain = buildSystemPrompt(d, w, 'yoav').split('\n\n---\n\n').at(-1)!;
     assert.ok(plain.includes(`\`${join(d, 'skills', 'reviewer', 'SKILL.md')}\``));
     assert.ok(plain.includes(`\`${join(d, 'skills', 'ship', 'SKILL.md')}\``));
     assert.match(plain, /gh pr merge --squash --delete-branch/);
     assert.match(plain, /\(`app`\) is green/);
     assert.match(plain, /^5\. Report/m);
 
-    const own = buildSystemPrompt(d, { ...w, id: 'own-t1', project: 'own' }, 'yoav').split('\n---\n')[0]!;
+    const own = buildSystemPrompt(d, { ...w, id: 'own-t1', project: 'own' }, 'yoav').split('\n\n---\n\n').at(-1)!;
     assert.match(own, /ship-step-4: reviewed <sha>/);
     assert.match(own, /gh api -X PUT/);
     assert.doesNotMatch(own, /gh pr merge|skills\/reviewer|skills\/ship/, 'no second, conflicting set of steps');
     assert.match(own, /^3\. Review and merge by the project's charter.*diff-reviewer/m);
     assert.match(own, /^4\. הערה `ship-step-4/m);
     assert.match(own, /^5\. Report/m);
-    const one = buildSystemPrompt(d, { ...w, id: 'one-t1', project: 'one' }, 'yoav').split('\n---\n')[0]!;
+    const one = buildSystemPrompt(d, { ...w, id: 'one-t1', project: 'one' }, 'yoav').split('\n\n---\n\n').at(-1)!;
     assert.match(one, /^3\. .*\.claude\/skills\/ship/m);
     assert.match(one, /^4\. Report/m);
     assert.doesNotMatch(one, /gh pr merge/);
@@ -115,13 +115,13 @@ test('design_review: a PR in those paths also goes to the designer, before the m
     assert.equal(readCharter(d, 'plain')!.designReview, null);
     const w = { id: 'ui-t1', name: 'דנה', title: 'מפתחת', symbol: 'build', team: null, team_kind: 'task', project: 'ui',
       reports_to: 'adi', lifecycle: 'ephemeral', source: 'runtime', active: 1, data: '{}', updated_at: 0 } as IdentityRow;
-    const ui = buildSystemPrompt(d, w, 'yoav').split('\n---\n')[0]!;
+    const ui = buildSystemPrompt(d, w, 'yoav').split('\n\n---\n\n').at(-1)!;
     assert.match(ui, /^3\. A PR that touches `packages\/app\/lib\/` also gets a design review from `noa`.*`tell` to `noa`.*30 minutes.*under 50 lines.*git diff --numstat origin\/main\.\.\.HEAD -- packages\/app\/lib\//m);
     assert.match(ui, /^4\. An independent review/m);
     assert.match(ui, /^5\. Merge yourself/m);
     assert.match(ui, /push and send it to `noa` again/);
     assert.match(ui, /^6\. Report/m);
-    const plain = buildSystemPrompt(d, { ...w, id: 'plain-t1', project: 'plain' }, 'yoav').split('\n---\n')[0]!;
+    const plain = buildSystemPrompt(d, { ...w, id: 'plain-t1', project: 'plain' }, 'yoav').split('\n\n---\n\n').at(-1)!;
     assert.doesNotMatch(plain, /design review/);
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
