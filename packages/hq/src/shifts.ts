@@ -61,13 +61,15 @@ export interface LaunchSpec {
   codexMode?: 'task';
   /** The Claude model that reviews a Codex task's PR: the workers' own (config `engine.model`). */
   reviewModel?: string;
-  /** --model / --effort of a Claude shift (config `engine`). */
+  /** --model (Claude only) and --effort (config `engine`). */
   model?: string | null;
   effort?: string | null;
   /** Claude: who answers PreToolUse (config `engine.hostGuard`); absent = the command hook. */
   guard?: 'host';
   /** The task is closed: the worker reads and answers, and the hook refuses the rest (shift-host --chat-only). */
   chatOnly?: boolean;
+  /** Claude: who answers the `company` tools (config `engine.hostMcp`); absent = the stdio server. */
+  companyMcp?: 'host';
   /** A task worker in Claude Code's auto mode: what its classifier is told about where it runs. Absent = bypassPermissions. */
   autoEnvironment?: string[];
   shiftId: string; identity: string; shiftNo: number; sessionId: string; resume: boolean;
@@ -153,9 +155,10 @@ export function hostArgs(spec: LaunchSpec, stateDir: string): Record<string, str
     ...(spec.codexMode ? { 'codex-mode': spec.codexMode } : {}),
     ...(spec.reviewModel ? { 'review-model': spec.reviewModel } : {}),
     ...(spec.model && spec.provider !== 'codex' ? { model: spec.model } : {}),
-    ...(spec.effort && spec.provider !== 'codex' ? { effort: spec.effort } : {}),
+    ...(spec.effort ? { effort: spec.effort } : {}),
     ...(spec.guard && spec.provider !== 'codex' ? { guard: spec.guard } : {}),
     ...(spec.chatOnly ? { 'chat-only': true } : {}),
+    ...(spec.companyMcp && spec.provider !== 'codex' ? { 'company-mcp': spec.companyMcp } : {}),
     ...(spec.autoEnvironment ? { 'permission-mode': 'auto', 'auto-environment': spec.autoEnvironment } : {}),
     ...(spec.systemPromptFile ? { 'append-system-prompt-file': spec.systemPromptFile } : {}),
     ...(spec.configDir ? { 'config-dir': spec.configDir } : {}),
@@ -400,8 +403,9 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       await this.launcher.launch({
         shiftId, identity, shiftNo, sessionId, resume, kind, socketPath, taskId, unit,
         cwd, systemPromptFile, account: acct?.name ?? null, configDir: acct?.configDir ?? null, machine,
-        ...(this.cfg.codexLean ? { provider: 'codex' as const, codexModel: this.cfg.codexModel }
+        ...(this.cfg.codexLean ? { provider: 'codex' as const, codexModel: this.cfg.codexModel, effort: this.engineFor(identity).effort }
           : codexTask ? { provider: 'codex' as const, codexMode: 'task' as const, codexModel: codexTask.model ?? this.cfg.codexModel,
+            effort: this.engineFor(identity).effort,
             ...(this.cfg.engine.model ? { reviewModel: this.cfg.engine.model } : {}) }
           : before ?? this.engineFor(identity)),
         ...(opts.chat ? { chatOnly: true } : {}),
@@ -430,14 +434,15 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     return null;
   }
 
-  /** What a shift's last run was launched with: its system prompt file as it is on disk, and the model, effort and permission mode of host-args.json. */
-  private lastLaunch(shiftId: string): Pick<LaunchSpec, 'systemPromptFile' | 'model' | 'effort' | 'autoEnvironment'> {
+  /** What a shift's last run was launched with: its system prompt file as it is on disk, and the model, effort, permission mode and place of the company tools of host-args.json. */
+  private lastLaunch(shiftId: string): Pick<LaunchSpec, 'systemPromptFile' | 'model' | 'effort' | 'companyMcp' | 'autoEnvironment'> {
     const dir = shiftDir(this.paths, shiftId);
     const file = join(dir, 'system.md');
     let args: Record<string, unknown> = {};
     try { args = JSON.parse(readFileSync(join(dir, 'host-args.json'), 'utf8')) as Record<string, unknown>; } catch { /* the CLI's defaults */ }
     return { ...(existsSync(file) ? { systemPromptFile: file } : {}),
       ...(typeof args.model === 'string' ? { model: args.model } : {}), ...(typeof args.effort === 'string' ? { effort: args.effort } : {}),
+      ...(args['company-mcp'] === 'host' ? { companyMcp: 'host' as const } : {}),
       ...(Array.isArray(args['auto-environment']) ? { autoEnvironment: args['auto-environment'] as string[] } : {}) };
   }
 
@@ -1031,13 +1036,14 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     } catch { /* a merge we cannot read must not hold up the spool */ }
   }
 
-  /** --model, --effort and --guard of a Claude shift of [identity]: config `engine`, the team's effort over the default. */
-  engineFor(identity: string): { model?: string; effort?: string; guard?: 'host' } {
+  /** --model, --effort, --guard and --company-mcp of a shift of [identity] (a Codex one takes only the effort): config `engine`, the team's effort over the default. */
+  engineFor(identity: string): { model?: string; effort?: string; guard?: 'host'; companyMcp?: 'host' } {
     const e = this.cfg.engine;
     const who = getIdentity(this.store, identity);
     const effort = (who?.team ? e.effortByTeam[who.team] : undefined) ?? e.effort;
     return { ...(e.model ? { model: e.model } : {}), ...(effort ? { effort } : {}),
-      ...(who?.project && e.hostGuard.includes(who.project) ? { guard: 'host' as const } : {}) };
+      ...(who?.project && e.hostGuard.includes(who.project) ? { guard: 'host' as const } : {}),
+      ...(who?.project && e.hostMcp.includes(who.project) ? { companyMcp: 'host' as const } : {}) };
   }
 
   /** L0 + L1 from the contract, rewritten on every (re)start so a merged contract change applies at the next run. */
@@ -1162,9 +1168,9 @@ function handoffYaml(a: Record<string, unknown>): string {
 }
 
 function exitReason(f: Extract<LoggedFrame, { t: 'lifecycle' }>): string {
-  // A resume of a session that never had a turn (claude wrote no transcript): every resume fails the same way, so the
-  // next run must be a new shift, not another resume.
-  if (/No conversation found with session ID/.test(f.note ?? '')) return 'resume_rejected';
+  // A resume of a session that never had a turn (claude wrote no transcript), or that Codex does not hold in its home
+  // (codex-process.ts codexHome): every resume fails the same way, so the next run must be a new shift, not another resume.
+  if (/No conversation found with session ID|no rollout found for thread id/.test(f.note ?? '')) return 'resume_rejected';
   return f.error ?? (f.exitCode === 0 ? 'exit' : 'crash');
 }
 

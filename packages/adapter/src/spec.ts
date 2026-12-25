@@ -157,8 +157,10 @@ export function buildEnv(spec: ShiftSpec, base: NodeJS.ProcessEnv = process.env)
   return env;
 }
 
-/** --mcp-config content for the per-shift company server (+ optional others; `company` is always ours). */
-export function buildMcpConfig(companyCommand: string[], others: Record<string, unknown> = {}): Record<string, unknown> {
+/** --mcp-config content for the per-shift company server (+ optional others; `company` is always ours).
+ *  null: the host answers `company` itself (ClaudeProcessHandlers.mcpServers). */
+export function buildMcpConfig(companyCommand: string[] | null, others: Record<string, unknown> = {}): Record<string, unknown> {
+  if (!companyCommand) return { mcpServers: others };
   const [command, ...args] = companyCommand;
   return { mcpServers: { ...others, company: { type: 'stdio', command, args } } };
 }

@@ -31,7 +31,7 @@ async function finishedWorker(opts: { transcript?: boolean } = {}) {
   launcher.hosts.get('w1-1')!.event(result(10_000, 70_000, 80_000));
   await until(() => hq.shifts.get('w1-1')!.context_tokens === 80_000, 3000, 'turn recorded');
   const dir = shiftDir(statePaths('', cfg.stateDir), 'w1-1');
-  writeFileSync(join(dir, 'host-args.json'), JSON.stringify({ model: 'the-model-it-ran-on', effort: 'high' }));
+  writeFileSync(join(dir, 'host-args.json'), JSON.stringify({ model: 'the-model-it-ran-on', effort: 'high', 'company-mcp': 'host' }));
   writeFileSync(join(dir, 'system.md'), 'the prompt it started with');
   const transcript = join(cfg.claudeHome, 'projects', projectSlug(cwd), `${s.session_id}.jsonl`);
   if (opts.transcript !== false) { mkdirSync(dirname(transcript), { recursive: true }); writeFileSync(transcript, '{}\n'); }
@@ -67,7 +67,7 @@ test('his message brings the same session up, to talk only and with nothing of i
     assert.equal(launcher.launches.length, 2);
     const spec = launcher.launches[1]!;
     assert.deepEqual([spec.shiftId, spec.sessionId, spec.resume, spec.cwd, spec.account], ['w1-1', before.sessionId, true, cwd, before.account]);
-    assert.deepEqual([spec.model, spec.effort, spec.systemPromptFile], ['the-model-it-ran-on', 'high', join(dir, 'system.md')]);
+    assert.deepEqual([spec.model, spec.effort, spec.companyMcp, spec.systemPromptFile], ['the-model-it-ran-on', 'high', 'host', join(dir, 'system.md')]);
     assert.equal(readFileSync(join(dir, 'system.md'), 'utf8'), 'the prompt it started with');
     assert.equal(hostArgs(spec, env.cfg.stateDir)['chat-only'], true);
     assert.equal(hostArgs(before, env.cfg.stateDir)['chat-only'], undefined);

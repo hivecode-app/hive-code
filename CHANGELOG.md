@@ -13,10 +13,12 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - A worker that finished its task answers the owner itself: a message in its conversation continues its last session, from what it remembers, and the task stays closed. It is only a conversation: the worker can read files, `recall` and `tell`, and passes a request for a change to its team lead. When it cannot answer (its transcript is gone, the server is loaded, the session did not start or broke off), the message goes to the team lead as before.
 - The app says when an answer costs a whole conversation again: before the owner writes to a finished worker whose prompt cache expired, with the approximate size, and on an answer whose turn did load it again, with the reason and the size.
 - `engine.hostGuard` in `hq.config.json`: a list of projects whose Claude workers have every tool call checked inside the worker's own host process, without starting a process per call. Off by default. If the check cannot run, the call is refused.
+- `engine.hostMcp` in `hq.config.json`: a list of projects whose Claude workers have the company tools (`tell`, `recall` and the rest) answered inside the worker's own host process, without a server process per worker. Off by default. If the tools do not connect, the shift stops and whoever opened the task is told.
 
 ### Fixed
 - The merge hook refused some commands that merge nothing, with "internal error in the hook" ([#19](https://github.com/hivecode-app/hive-code/issues/19)).
 - The command guard reads more forms of the commands it already refuses: `git` behind a path or a wrapper such as `env` or `timeout`, `git update-ref` and `git fetch` into `main`, a patch run through `eval` or `bash -c`, and commands after `[[` or inside `case` ([#38](https://github.com/hivecode-app/hive-code/issues/38), [#39](https://github.com/hivecode-app/hive-code/issues/39)).
+- A message with one very long word (100,000 characters and up) no longer hangs the tool that sends it.
 - Merges by workers are recorded again: `gh pr merge` prints nothing without a terminal, so the pull request state that follows it counts too.
 
 ### Changed
@@ -25,6 +27,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - A conversation with a worker that finished says so: when, what it did, and a link to the task. The field says who gets the message before it is sent, and a message that was passed on shows "Forwarded to" with a link to the answer, in place of "Not delivered". Older messages show it too. Red is only for a message nobody received.
 - Workers on Codex (off by default) run under the same guards as Claude workers: forbidden commands, the main checkouts, and no merge without a review and green CI. If the guard does not run, the shift stops and whoever opened the task is told. One limit of Codex: text typed into a process that is already running is not checked.
 - A message to a Codex worker reaches it in the middle of its work, not when its turn ends, and an urgent one from the owner stops a command that is safe to stop.
+- Codex workers report their context size, token use and compactions, run at the configured effort, and compact at 240,000 tokens. A changed contract reaches a Codex worker that continues its conversation. They no longer read the owner's `~/.codex/AGENTS.md`, settings or skills, and still use the same login.
 - The merge gate also checks CI: a pull request cannot merge while a check on its latest commit is failing, still running or was cancelled. A repository with no CI still merges on the review alone.
 - `install.sh` gives the services the engine's CPU and memory limits. Run it again to get them on an existing server.
 - Documents that workers show (`show`) open on every kind of address. With a Cloudflare Tunnel or your own domain, run `install.sh` again and add the public hostname or DNS record it names ([install](docs/install.md)).

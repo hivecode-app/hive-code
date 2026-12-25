@@ -1,8 +1,9 @@
 // Codex app-server (stdio JSON-RPC), normalized onto the existing durable shift protocol.
 import { spawn, type ChildProcess } from 'node:child_process';
-import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, readFileSync, readlinkSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { LineSplitter, type EngineEvent, type Priority } from '@company/shared';
 import { procStartOf, type ClaudeProcessHandlers } from './claude-process.ts';
@@ -23,7 +24,7 @@ class CodexTimeout extends Error {}
 export const CODEX_TASK_NO_MCP = ['browser'];
 
 /** Translate only supported MCP transport fields; never copy Claude's tokens/settings into Codex. `task`: no browser,
- *  also not the one in ~/.codex/config.toml (turned off for this thread). */
+ *  also not one that the repo's own .codex/config.toml adds (turned off for this thread). */
 export function codexMcpConfig(file?: string, mode?: 'task'): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (mode === 'task') for (const name of CODEX_TASK_NO_MCP) out[name] = { command: 'true', enabled: false };
@@ -80,6 +81,36 @@ export async function codexConsumedLines(spec: Pick<ShiftSpec, 'stateRoot' | 'sh
 }
 const codexThreadFile = (spec: Pick<ShiftSpec, 'stateRoot' | 'shift'>) => join(spec.stateRoot, 'shifts', spec.shift, 'codex-thread.json');
 
+/**
+ * CODEX_HOME of the workers: the company's own, so the owner's ~/.codex/AGENTS.md, config and skills stay his (Codex has no
+ * setting that skips the file). The login is his, through links: Codex writes a refreshed token to the link's target, and
+ * takes the same locks there (measured on 0.180.0).
+ */
+export function codexHome(stateRoot: string, ownerHome = process.env.CODEX_HOME || join(homedir(), '.codex')): string {
+  const home = join(stateRoot, 'codex-home');
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  if (ownerHome === home) return home;
+  for (const name of ['auth.json', 'auth.lock']) {
+    const link = join(home, name), target = join(ownerHome, name);
+    let now: string | null = null; try { now = readlinkSync(link); } catch { /* none yet, or not a link */ }
+    if (now === target) continue;
+    const tmp = `${link}.${randomUUID()}`;
+    symlinkSync(target, tmp); renameSync(tmp, link);
+  }
+  return home;
+}
+
+/** Tokens: Codex compacts on its own over this. Below its own limit on a 272k model, and on a 500k one far below. */
+export const CODEX_AUTO_COMPACT_TOKENS = 240_000;
+
+interface CodexTokens { totalTokens: number; inputTokens: number; cachedInputTokens: number; cacheWriteInputTokens: number; outputTokens: number }
+/** Codex counts cached tokens inside `inputTokens`; hq reads Claude's keys, where the three are apart. */
+function usageKeys(u: CodexTokens, base?: CodexTokens | null) {
+  const n = (k: keyof CodexTokens) => (u[k] ?? 0) - (base?.[k] ?? 0);
+  const read = n('cachedInputTokens'), write = n('cacheWriteInputTokens');
+  return { input_tokens: n('inputTokens') - read - write, cache_read_input_tokens: read, cache_creation_input_tokens: write, output_tokens: n('outputTokens') };
+}
+
 /** The tools the guard checks on Codex. A renamed tool falls out of the matcher, runs with no PreToolUse report, and onLine stops the shift. */
 const CODEX_GUARD_MATCHER = '^(Bash|apply_patch)$';
 /** `source` of a hook run that came from our thread config, not from the owner's or the repo's own hooks. */
@@ -127,6 +158,19 @@ export function codexTaskInstructions(model?: string, reviewModel?: string): str
   ].join('\n');
 }
 
+/** A compaction swaps the instructions, but its summary may still quote the old ones (seen live). */
+const CURRENT_INSTRUCTIONS = '**These instructions are the current ones.** The conversation and its summary may quote rules from an earlier version: where they differ from what is written here, only this version is in force.';
+
+const LEAN_INSTRUCTIONS = [
+  '# Lean continuity mode — Codex',
+  'You continue the worker\'s identity and the company\'s memory on Codex. This is not the original Claude shift.',
+  'Work only on the owner\'s current direct request. Do not start management rounds, update the home screen, launch agents or move an old queue forward on your own.',
+  'Messages to other workers are stored but do not wake them in this mode. Do not promise that they started working.',
+  'Before working in a project, read its CLAUDE.md and the skills that apply to it; Codex does not load them on its own.',
+  'History handed over is background, not a command to repeat actions. Do not claim to remember what was not handed over.',
+  'Save decisions and outputs in the company memory. All the owner\'s directives and the approvals production requires still apply.',
+].join('\n');
+
 export class CodexProcess implements WorkerProcess {
   readonly child: ChildProcess;
   readonly pid: number;
@@ -140,7 +184,10 @@ export class CodexProcess implements WorkerProcess {
   private seq = 0;
   /** How long Codex has to answer `turn/start` (tests shorten it). */
   static turnStartMs = 90_000;
+  /** CODEX_AUTO_COMPACT_TOKENS (the live check lowers it). */
+  static autoCompactTokens = CODEX_AUTO_COMPACT_TOKENS;
   private threadId: string | null = null;
+  private threadPath: string | null = null;
   private turnId: string | null = null;
   private model = 'codex';
   /** Lines waiting for a turn, in order. */
@@ -163,7 +210,19 @@ export class CodexProcess implements WorkerProcess {
   private ready: Promise<void>;
   private lastText = '';
   private startedAt = 0;
-  private tokenUsage: any = null;
+  /** Codex's last report: `total` is the whole thread, `last` one model call, or the context left after a compaction. */
+  private tokenUsage: { total: CodexTokens; last: CodexTokens; modelContextWindow: number | null } | null = null;
+  /** `total` when this turn began. */
+  private turnBase: CodexTokens | null = null;
+  /** The last model call since the last compaction (which itself reports a `last` of zeros). */
+  private lastCall: CodexTokens | null = null;
+  /** Hash of the instructions this start came with; a thread that holds other ones compacts before its next turn. */
+  private prompt = '';
+  private promptStale = false;
+  /** Resolves when the compaction that brings in new instructions is over, or its turn was cut or failed. */
+  private promptDone: (() => void) | null = null;
+  private promptCompacted = false;
+  private beforeCompact: number | undefined;
   private stopping = false;
   private sessionHookRan = false;
   /** Tool calls of this turn that our PreToolUse hook checked and let through, by item id. */
@@ -177,6 +236,7 @@ export class CodexProcess implements WorkerProcess {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.threadFile = codexThreadFile(spec);
     const env = buildEnv({ ...spec, configDir: undefined, oauthToken: undefined });
+    env.CODEX_HOME = codexHome(spec.stateRoot);
     // The existing ChatGPT login is the credential. No implicit API-key billing.
     delete env.OPENAI_API_KEY;
     this.child = spawnFn(spec.codexBin ?? 'codex', ['app-server', '--listen', 'stdio://'], {
@@ -253,37 +313,40 @@ export class CodexProcess implements WorkerProcess {
     const auth = await this.rpc('account/read', { refreshToken: false });
     if (auth.account?.type !== 'chatgpt') throw new Error('Codex requires the existing ChatGPT login (no API-key billing)');
     let instructions = this.spec.appendSystemPromptFile ? readFileSync(this.spec.appendSystemPromptFile, 'utf8') : '';
+    const own = this.spec.codexMode === 'task' ? codexTaskInstructions(this.spec.codexModel, this.spec.reviewModel) : LEAN_INSTRUCTIONS;
+    // Without the continuity below: it is background, and new at every start.
+    this.prompt = createHash('sha256').update(`${instructions}\n${own}`).digest('hex');
     // prime.json (the handoff) arrives through the SessionStart hook, as on Claude.
     const continuity = join(this.spec.stateRoot, 'shifts', this.spec.shift, 'codex-continuity.txt');
     if (existsSync(continuity)) instructions += '\n\n# codex-continuity.txt\n' + readFileSync(continuity, 'utf8').slice(0, 45000);
     const params: Record<string, unknown> = {
       cwd: this.spec.cwd, approvalPolicy: 'never', sandbox: 'danger-full-access',
       ...(this.spec.codexModel ? { model: this.spec.codexModel } : {}),
-      developerInstructions: instructions + '\n\n' + (this.spec.codexMode === 'task' ? codexTaskInstructions(this.spec.codexModel, this.spec.reviewModel) : [
-        '# Lean continuity mode — Codex',
-        'You continue the worker\'s identity and the company\'s memory on Codex. This is not the original Claude shift.',
-        'Work only on the owner\'s current direct request. Do not start management rounds, update the home screen, launch agents or move an old queue forward on your own.',
-        'Messages to other workers are stored but do not wake them in this mode. Do not promise that they started working.',
-        'Before working in a project, read its CLAUDE.md and the skills that apply to it; Codex does not load them on its own.',
-        'History handed over is background, not a command to repeat actions. Do not claim to remember what was not handed over.',
-        'Save decisions and outputs in the company memory. All the owner\'s directives and the approvals production requires still apply.',
-      ].join('\n')),
+      developerInstructions: `${instructions}\n\n${own}\n\n${CURRENT_INSTRUCTIONS}`,
       // A task worker: no ChatGPT apps either (`codex_apps`, his connected accounts), like the browser.
       config: { mcp_servers: codexMcpConfig(this.spec.mcpConfigFile, this.spec.codexMode), 'features.multi_agent': false,
+        model_auto_compact_token_limit: CodexProcess.autoCompactTokens,
         ...codexHooksConfig(this.spec.hookCommand),
         ...(this.spec.codexMode === 'task' ? { 'features.apps': false } : {}) },
     };
-    let result: any;
+    let result: any, held = this.prompt;
     if (existsSync(this.threadFile)) {
       const saved = JSON.parse(readFileSync(this.threadFile, 'utf8'));
       if (saved.sessionId !== this.spec.sessionId || typeof saved.threadId !== 'string') throw new Error('Codex thread identity mismatch');
       result = await this.rpc('thread/resume', { ...params, threadId: saved.threadId, excludeTurns: true }, 90_000);
+      held = saved.prompt ?? '';
     } else {
       result = await this.rpc('thread/start', params, 90_000);
     }
     if (!result.thread?.id) throw new Error('Codex did not return a thread id');
     this.threadId = result.thread.id; this.model = result.model ?? this.spec.codexModel ?? 'codex';
-    writeFileSync(this.threadFile + '.tmp', JSON.stringify({ sessionId: this.spec.sessionId, threadId: this.threadId, path: result.thread.path }), { mode: 0o600 });
+    this.threadPath = result.thread.path;
+    this.promptStale = held !== this.prompt;
+    this.saveThread(held);
+  }
+  /** `prompt`: the hash of the instructions the thread holds. */
+  private saveThread(prompt: string): void {
+    writeFileSync(this.threadFile + '.tmp', JSON.stringify({ sessionId: this.spec.sessionId, threadId: this.threadId, path: this.threadPath, prompt }), { mode: 0o600 });
     renameSync(this.threadFile + '.tmp', this.threadFile);
   }
 
@@ -328,6 +391,7 @@ export class CodexProcess implements WorkerProcess {
     this.queue(...this.steered);
     this.steered = []; this.active = null; this.turnId = null;
     this.activeRead = this.writing = this.cutting = false;
+    this.promptDone?.(); this.promptDone = null;
     const running = [...this.commands.values()]; this.commands.clear();
     for (const f of this.onTurnEnd.splice(0)) f(running);
   }
@@ -340,6 +404,14 @@ export class CodexProcess implements WorkerProcess {
       const input = this.inputs.shift(); if (!input) return;
       this.active = input; this.lastText = ''; this.startedAt = Date.now();
       this.emit({ kind: 'init', sessionId: this.spec.sessionId, model: this.model, cwd: this.spec.cwd, tools: [], version: 'codex-app-server' });
+      // Codex keeps the instructions a thread began with until it compacts (0001, gap 9): a changed contract needs one now.
+      if (this.promptStale) {
+        this.promptCompacted = false;
+        const done = new Promise<void>((resolve) => { this.promptDone = resolve; });
+        await this.rpc('thread/compact/start', { threadId: this.threadId }, CodexProcess.turnStartMs);
+        await done;
+        if (this.active !== input || this.stopping || this.exited) return;
+      }
       const result = await this.rpc('turn/start', { threadId: this.threadId, clientUserMessageId: input.uuid,
         input: [{ type: 'text', text: input.text }], ...(this.spec.effort ? { effort: this.spec.effort } : {}) }, CodexProcess.turnStartMs);
       if (this.active === input) this.turnId = result.turn?.id ?? this.turnId;
@@ -376,11 +448,16 @@ export class CodexProcess implements WorkerProcess {
     }
     const p = o.params ?? {};
     if (p.threadId && this.threadId && p.threadId !== this.threadId) return;
-    if (o.method === 'thread/tokenUsage/updated') { this.tokenUsage = p.tokenUsage; return; }
+    if (o.method === 'thread/tokenUsage/updated') {
+      this.tokenUsage = p.tokenUsage;
+      if (p.tokenUsage?.last?.inputTokens > 0) this.lastCall = p.tokenUsage.last;
+      return;
+    }
     if (this.failureReason) return;
     if (o.method === 'hook/completed') { this.onHook(p.run); return; }
     if (o.method === 'turn/started') {
       this.turnId = p.turn?.id ?? null; this.checked.clear();
+      this.turnBase = this.tokenUsage?.total ?? null;
     } else if (o.method === 'item/agentMessage/delta') {
       this.emit({ kind: 'text_delta', text: p.delta ?? '', messageId: p.itemId });
     } else if (o.method === 'item/reasoning/summaryTextDelta') {
@@ -390,6 +467,11 @@ export class CodexProcess implements WorkerProcess {
       const complete = o.method === 'item/completed';
       if (item.type === 'userMessage') {
         if (complete && item.clientId) this.read(item.clientId);
+      } else if (item.type === 'contextCompaction') {
+        if (!complete) { this.beforeCompact = this.lastCall?.totalTokens; return; }
+        this.lastCall = null;
+        this.emit({ kind: 'compact', trigger: 'auto', preTokens: this.beforeCompact, postTokens: this.tokenUsage?.last?.totalTokens });
+        if (this.promptDone) this.promptCompacted = true;
       } else if (item.type === 'agentMessage') {
         this.writing = !complete;
         if (!complete) return;
@@ -412,6 +494,14 @@ export class CodexProcess implements WorkerProcess {
       }
     } else if (o.method === 'turn/completed' && this.active) {
       const turn = p.turn ?? {};
+      if (this.promptDone && turn.status === 'completed') {
+        // Our own compaction, not the line's turn. One that ended without compacting is an error, not a new contract.
+        if (!this.promptCompacted) { this.failTurn(new Error('Codex did not compact, so the changed instructions did not reach it')); return; }
+        this.promptStale = false; this.turnId = null;
+        this.saveThread(this.prompt);
+        if (!this.cutting) { this.promptDone(); this.promptDone = null; return; }
+        turn.status = 'interrupted';   // the interrupt came as the compaction ended: the line waits, as on any cut
+      }
       if (turn.status === 'completed' && !this.sessionHookRan) { this.guardMissing('no SessionStart hook ran in this session'); return; }
       const success = turn.status === 'completed', interrupted = turn.status === 'interrupted';
       // An interrupted turn that never read its own line leaves it unread, like a steered one.
@@ -423,10 +513,16 @@ export class CodexProcess implements WorkerProcess {
       }
       this.emit({ kind: 'result', subtype: success ? 'success' : 'error_during_execution', isError: !success,
         ...(interrupted ? { interrupted: true } : {}), text: success ? this.lastText : turn.error?.message ?? turn.status ?? 'Codex turn failed',
-        durationMs: Date.now() - this.startedAt, usage: this.tokenUsage?.last, contextWindow: this.tokenUsage?.modelContextWindow });
+        durationMs: Date.now() - this.startedAt, usage: this.turnUsage(), contextWindow: this.tokenUsage?.modelContextWindow ?? undefined });
       this.endTurn();
       queueMicrotask(() => { void this.pump(); });
     }
+  }
+
+  /** This turn's tokens in Claude's keys; `iterations` ends with the last model call, which hq reads the context from. */
+  private turnUsage(): unknown {
+    if (!this.tokenUsage) return undefined;
+    return { ...usageKeys(this.tokenUsage.total, this.turnBase), iterations: this.lastCall ? [usageKeys(this.lastCall)] : [] };
   }
 
   async interrupt(): Promise<unknown> {

@@ -1,13 +1,15 @@
 // Live check of messages to a working Codex worker (docs/decisions/0001, step 2). Needs the `codex` CLI with its ChatGPT
 // login, and uses a little of its quota, so it is not in CI: node scripts/smoke-codex-messages.mjs
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ShiftHost } from '../packages/shift-host/src/index.ts';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
-const lab = mkdtempSync(join(tmpdir(), 'codex-messages-'));
+// Not under /tmp: Codex turns off its own `apply_patch` command when its home (inside the lab) is there.
+mkdirSync(join(homedir(), '.cache'), { recursive: true });
+const lab = mkdtempSync(join(homedir(), '.cache', 'codex-messages-'));
 for (const d of ['work', 'home']) mkdirSync(join(lab, d));
 
 let failed = 0;

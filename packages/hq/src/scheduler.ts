@@ -216,7 +216,7 @@ export class Scheduler {
     mailbox.startPending = (identity) => this.retrying(identity);
     // A slot frees the moment a shift ends: fill it now, don't wait for the next sweep.
     shifts.on('ended', (row, reason) => {
-      if (reason === 'guard_missing' || reason === 'auto_mode_missing') this.guardMissing(row, reason);
+      if (reason === 'guard_missing' || reason === 'company_tools_missing' || reason === 'auto_mode_missing') this.guardMissing(row, reason);
       if (row.task_id != null) this.onTaskShiftEnded(row.task_id, reason, row.machine, row);
       // A failed launch frees nothing: refilling on it would spin (start → fail → ended → fill → …).
       if (row.kind === 'work' && !['launch_failed', 'account_switch', 'provider_change'].includes(reason)) this.store.bg(this.fill(), 'scheduler.fill');
@@ -958,22 +958,25 @@ export class Scheduler {
     }
   }
 
-  /** A shift whose guard did not run (adapter codex-process.ts, claude-process.ts) stopped itself. Starting it again would only repeat it, so
+  /** A shift whose guard did not run, or that had no company tools (adapter codex-process.ts, claude-process.ts), stopped itself. Starting it again would only repeat it, so
    *  the task leaves the queue and the opener hears why. A shift with no task (codex/lean): the message it was on fails by itself. */
-  private guardMissing(row: ShiftRow, reason: 'guard_missing' | 'auto_mode_missing'): void {
-    const codex = row.account === 'codex', auto = reason === 'auto_mode_missing';
-    this.store.emit(auto ? 'claude.auto_mode_missing' : codex ? 'codex.guard_missing' : 'claude.guard_missing', row.identity, { shift: row.id, task: row.task_id });
+  private guardMissing(row: ShiftRow, reason: 'guard_missing' | 'company_tools_missing' | 'auto_mode_missing'): void {
+    const codex = row.account === 'codex', auto = reason === 'auto_mode_missing', tools = reason === 'company_tools_missing';
+    this.store.emit(auto || tools ? `claude.${reason}` : codex ? 'codex.guard_missing' : 'claude.guard_missing', row.identity, { shift: row.id, task: row.task_id });
     const t = (row.task_id != null ? this.task(row.task_id)
       : this.store.db.prepare(`SELECT t.* FROM tasks t JOIN identities i ON i.id = t.identity
           WHERE t.identity = ? AND i.team_kind = 'task' ORDER BY t.updated_at DESC LIMIT 1`).get(row.identity)) as TaskRow | undefined;
     const engine = codex ? 'Codex' : 'Claude';
-    const logs = `Check the end of the log of shift \`${row.id}\`, and \`hooks-errors.log\` in the state directory.`;
+    const why = tools ? 'the company tools (`tell`, `status` and the rest) did not connect in its Claude session, so it could not report'
+      : `the company's guard did not run in its ${engine} session, so nothing held it to the rules`;
+    const logs = `Check the end of the log of shift \`${row.id}\`` + (tools ? '. To go back to the separate server, take the project out of `engine.hostMcp` in `hq.config.json`.'
+      : ', and `hooks-errors.log` in the state directory.');
     if (!t || t.state === 'done') {
       const project = getIdentity(this.store, row.identity)?.project;
       const lead = project ? projectLead(this.store, project) : undefined;
       this.mailbox.tell({ msg_id: `shift-${row.id}-guard-missing-${row.started_at}`, from: 'hq', kind: 'system', priority: 'next',
         to: row.identity === this.cfg.managerId ? OWNER : lead && lead !== row.identity ? lead : this.cfg.managerId,
-        body: `The shift of ${this.mailbox.label(row.identity)} was stopped: the company's guard did not run in its ${engine} session, so nothing held it to the rules. ${logs}` });
+        body: `The shift of ${this.mailbox.label(row.identity)} was stopped: ${why}. ${logs}` });
       return;
     }
     const old = JSON.parse(t.labels || '[]') as string[];
@@ -984,7 +987,7 @@ export class Scheduler {
     this.mailbox.tell({ msg_id: `task-${t.id}-guard-missing-${row.started_at}`, from: 'hq', kind: 'system', priority: 'next',
       to: openedBy ?? (t.project ? projectLead(this.store, t.project) : undefined) ?? this.cfg.managerId,
       body: `Task ${t.ref ?? `#${t.id}`} (${t.title}) was stopped: ${auto ? 'it was to run in auto permission mode, and Claude Code did not turn it on (the model or the account may not support it, or Claude Code there is older than ' + AUTO_MODE_MIN_VERSION + '). '
-        : `the company's guard did not run in its ${engine} session, so nothing held it to the rules. `}`
+        : `${why}. `}`
         + `It was marked needs-decision and left the queue${codex ? ', and did not move to Claude' : ''}. Its work stayed in the branch and the worktree. `
         + (auto ? 'To run it without auto mode, close it and open it again with `permission_mode: "bypassPermissions"`.' : logs) });
   }

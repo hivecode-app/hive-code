@@ -15,12 +15,13 @@ import {
   ClaudeProcess, buildSettings, consumedLines, injectForeign, readTranscript, readLiveSession, resolveClaudeBin, PINNED_VERSION,
 } from '../packages/adapter/src/index.ts';
 import { preToolUse } from '../packages/hooks/src/index.ts';
+import { companyServer } from '../packages/mcp-company/src/index.ts';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const { values: opt } = parseArgs({ options: {
   bin: { type: 'string' }, model: { type: 'string', default: 'haiku' }, json: { type: 'boolean', default: false },
   keep: { type: 'boolean', default: false }, expect: { type: 'string' },
-  guard: { type: 'string', default: 'host' },   // host | command: who answers PreToolUse
+  guard: { type: 'string', default: 'host' },   // host | command: who answers PreToolUse (host: the company tools too)
 } });
 const bin = opt.bin ?? resolveClaudeBin();
 const lab = join(homedir(), '.local/state/agent-company/lab/canary');
@@ -79,11 +80,16 @@ const onEvent = (ev) => {
 };
 const next = (pred, ms, what) => withTimeout(new Promise((res) => waiters.push({ pred, res })), ms, what);
 
+// The company tools answered in this process (engine.hostMcp), next to the guard; --guard command stays the default route, with
+// no `initialize`. No hq here: what they write stays in the WAL.
+const company = opt.guard !== 'host' ? null : companyServer({ COMPANY_STATE_DIR: stateRoot, COMPANY_SHIFT: shift, COMPANY_IDENTITY: 'canary', COMPANY_HOME: cwd }, () => {});
+
 const p = new ClaudeProcess({
   identity: 'canary', shift, sessionId, resume: false, cwd, settingsFile, stateRoot, claudeBin: bin, model: opt.model,
 }, {
   onEvent,
   ...(opt.guard === 'host' ? { preToolUse: (input) => preToolUse(input, { env: process.env, stateRoot, shift, strict: true }) } : {}),
+  ...(company ? { mcpServers: { company: company.handle } } : {}),
   onLifecycle: (l) => { const a = lifecycle.get(l.commandUuid) ?? []; a.push(l.state); lifecycle.set(l.commandUuid, a); },
 });
 
@@ -142,6 +148,18 @@ try {
     mark('guard_refuses', tr.isError && /Permission authority refused this/.test(tr.preview), `${opt.guard}: ${tr.preview.slice(0, 80)}`);
   } catch (e) { mark('guard_refuses', false, p.failureReason ?? e.message); }
 
+  // the company tools over the control channel: offered to the model, and a call reaches our server and comes back
+  if (company) try {
+    const evs = [];
+    waiters.push({ pred: (e) => { evs.push(e); return false; }, res: () => {} });
+    p.sendUser('Call the tool mcp__company__status once with state "canary". Then reply DONE.');
+    await next((e) => e.kind === 'result', 60_000, 'company tool turn');
+    const use = evs.find((e) => e.kind === 'tool_use' && e.name === 'mcp__company__status');
+    const tr = evs.find((e) => e.kind === 'tool_result' && e.toolUseId === use?.toolUseId);
+    const kept = company.pending() === 1;
+    mark('host_mcp_tools', !!tr && !tr.isError && /"queued":true/.test(tr.preview) && kept, `${init?.tools?.filter((t) => t.startsWith('mcp__company__')).length} tools, in the WAL=${kept}, "${tr?.preview ?? 'no call'}"`);
+  } catch (e) { mark('host_mcp_tools', false, p.failureReason ?? e.message); }
+
   // a guard that breaks blocks the call: the command hook throws, or the host answers with an error (docs/decisions/0002)
   try {
     const f = join(shiftDirPath, 'settings-broken-guard.json');
@@ -177,6 +195,7 @@ try {
   for (const id of ['init_session_id', 'result_success', 'session_start_context']) mark(id, false, e.message);
 } finally {
   await p.stop(5000);
+  await company?.stop();
 }
 
 // setting sources + transcript (after exit, read-only)

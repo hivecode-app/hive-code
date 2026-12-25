@@ -81,6 +81,7 @@ test('a Codex task launches on Codex in task mode, here; a Claude task next to i
   const e = await env(ON);
   try {
     const { hq, launcher } = e;
+    hq.cfg.engine.effort = 'high';
     const cx = hq.scheduler.addTask({ title: 'משימת Codex', body: 'b', project: 'agent-company', labels: ['opened-by:yoav', 'engine:codex', 'codex-model:gpt-6-astra'] });
     const cl = hq.scheduler.addTask({ title: 'משימת Claude', body: 'b', project: 'agent-company', labels: ['opened-by:yoav'] });
     await hq.scheduler.fill();
@@ -92,10 +93,56 @@ test('a Codex task launches on Codex in task mode, here; a Claude task next to i
     assert.equal(codex.account, 'codex');
     assert.equal(codex.reviewModel, hq.cfg.engine.model, 'its review runs on the model of the Claude workers');
     assert.equal(hostArgs(codex, e.cfg.stateDir)['review-model'], hq.cfg.engine.model);
+    assert.equal(hostArgs(codex, e.cfg.stateDir).effort, 'high');
+    assert.equal(hostArgs(codex, e.cfg.stateDir).model, undefined, 'the Claude model never goes to Codex');
     const claude = launcher.launches.find((l) => l.taskId === cl.id)!;
     assert.equal(claude.provider, undefined);
     assert.notEqual(claude.account, 'codex');
     assert.ok(hq.store.db.prepare('SELECT name FROM identities WHERE id = ?').get(`agent-company-t${cx.id}`));
+  } finally { await e.cleanup(); }
+});
+
+test('a Codex shift has a context and cache rows, and its compaction shows', async () => {
+  const e = await env(ON);
+  try {
+    const { hq, launcher } = e;
+    const t = hq.scheduler.addTask({ title: 'משימת Codex', body: 'b', project: 'agent-company', labels: ['opened-by:yoav', 'engine:codex'] });
+    await hq.scheduler.fill();
+    await until(() => launcher.launches.length === 1);
+    const id = hq.shifts.current(`agent-company-t${t.id}`)!.id;
+    await until(() => hq.shifts.get(id)?.state === 'live');
+    const host = launcher.hosts.get(id)!;
+    // As codex-process.ts reports a turn of two calls.
+    const usage = { input_tokens: 1600, cache_read_input_tokens: 900, cache_creation_input_tokens: 0, output_tokens: 30,
+      iterations: [{ input_tokens: 600, cache_read_input_tokens: 900, cache_creation_input_tokens: 0, output_tokens: 20 }] };
+    host.event({ kind: 'result', subtype: 'success', isError: false, text: 'ok', usage });
+    await until(() => hq.shifts.get(id)?.context_tokens === 1520);
+    assert.deepEqual({ ...hq.store.db.prepare('SELECT input_tokens, cache_read_input_tokens, output_tokens, context_tokens, miss FROM turn_cache WHERE shift = ?').get(id) as object },
+      { input_tokens: 1600, cache_read_input_tokens: 900, output_tokens: 30, context_tokens: 1520, miss: null });
+    host.event({ kind: 'compact', trigger: 'auto', preTokens: 1520, postTokens: 700 });
+    await until(() => hq.shifts.get(id)?.context_tokens === 700);
+    host.event({ kind: 'result', subtype: 'error_during_execution', isError: true, text: 'failed', usage: { ...usage, iterations: [] } });
+    await until(() => (hq.store.db.prepare('SELECT count(*) n FROM turn_cache WHERE shift = ?').get(id) as { n: number }).n === 2);
+    assert.equal(hq.shifts.get(id)?.context_tokens, 700);
+  } finally { await e.cleanup(); }
+});
+
+test('a conversation that Codex does not hold is not resumed again: the next message starts a new shift', async () => {
+  const e = await env(ON);
+  try {
+    const { hq, launcher } = e;
+    const t = hq.scheduler.addTask({ title: 'משימת Codex', body: 'b', project: 'agent-company', labels: ['opened-by:yoav', 'engine:codex'] });
+    await hq.scheduler.fill();
+    await until(() => launcher.launches.length === 1);
+    const identity = `agent-company-t${t.id}`, first = hq.shifts.current(identity)!.id;
+    await until(() => hq.shifts.get(first)?.state === 'live');
+    launcher.hosts.get(first)!.push({ t: 'lifecycle', ts: new Date().toISOString(), state: 'exited', exitCode: null, error: 'spawn_failed',
+      note: 'Codex initialization: no rollout found for thread id 01a2ad1a' } as never);
+    await until(() => hq.shifts.get(first)?.end_reason === 'resume_rejected');
+    const next = await hq.shifts.request(identity, { reason: 'message' });
+    assert.notEqual(next.id, first);
+    assert.equal(launcher.launches.at(-1)!.resume, false);
+    assert.equal(launcher.launches.at(-1)!.provider, 'codex');
   } finally { await e.cleanup(); }
 });
 
@@ -196,10 +243,10 @@ test('the guard did not run in a Claude shift: the opener hears of a task, and t
   try {
     const { hq, launcher } = e;
     const lead = projectLead(hq.store, 'agent-company')!;
-    const fail = async (identity: string) => {
+    const fail = async (identity: string, error = 'guard_missing') => {
       await until(() => hq.shifts.current(identity)?.state === 'live');
       const s = hq.shifts.current(identity)!;
-      launcher.hosts.get(s.id)!.push({ t: 'lifecycle', ts: new Date().toISOString(), state: 'exited', exitCode: 76, error: 'guard_missing' } as never);
+      launcher.hosts.get(s.id)!.push({ t: 'lifecycle', ts: new Date().toISOString(), state: 'exited', exitCode: 76, error } as never);
       await until(() => hq.shifts.get(s.id)?.state === 'ended');
     };
     const told = (like: string) => hq.store.db.prepare('SELECT body, to_identity FROM messages WHERE id LIKE ?').all(like) as { body: string; to_identity: string }[];
@@ -210,6 +257,10 @@ test('the guard did not run in a Claude shift: the opener hears of a task, and t
     assert.equal(m!.to_identity, 'yoav');
     assert.match(m!.body, /did not run in its Claude session/);
     assert.doesNotMatch(m!.body, /did not move to Claude/);
+    const t2 = hq.scheduler.addTask({ title: 'משימה', body: 'b', project: 'agent-company', labels: ['opened-by:yoav'] });
+    await hq.scheduler.fill();
+    await fail(`agent-company-t${t2.id}`, 'company_tools_missing');
+    assert.match(told(`task-${t2.id}-guard-missing-%`)[0]!.body, /company tools .* did not connect .*engine\.hostMcp/);
     await hq.shifts.request(lead, { reason: 'manual' });
     await fail(lead);
     const [w] = told('shift-%-guard-missing-%');

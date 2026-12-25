@@ -411,6 +411,12 @@ test('27/10 eli: every Claude shift starts with --model (a resume never keeps a 
     assert.equal(hostArgs({ ...launcher.launches[0]!, guard: 'host' }, cfg.stateDir).guard, 'host');
     assert.equal(hostArgs({ ...launcher.launches[0]!, guard: 'host', provider: 'codex' }, cfg.stateDir).guard, undefined, 'Codex keeps its hooks');
     cfg.engine.hostGuard = [];
+    assert.equal(args['company-mcp'], undefined, 'the stdio server, until the project is on the list');
+    cfg.engine.hostMcp = [lead.project];
+    assert.deepEqual([hq.shifts.engineFor(lead.id).companyMcp, hq.shifts.engineFor(lead.id).guard, hq.shifts.engineFor('eli').companyMcp], ['host', undefined, undefined], 'its own switch');
+    assert.equal(hostArgs({ ...launcher.launches[0]!, companyMcp: 'host' }, cfg.stateDir)['company-mcp'], 'host');
+    assert.equal(hostArgs({ ...launcher.launches[0]!, companyMcp: 'host', provider: 'codex' }, cfg.stateDir)['company-mcp'], undefined, 'Codex keeps the stdio server');
+    cfg.engine.hostMcp = [];
     (cfg.engine as { effort: string | null }).effort = 'high';
     (cfg.engine as { model: string | null }).model = null;
     assert.deepEqual(hq.shifts.engineFor('yoav'), { effort: 'high' });

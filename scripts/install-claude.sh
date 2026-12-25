@@ -16,7 +16,7 @@ native="$(ls -d "$prefix"/node_modules/@anthropic-ai/claude-code-linux-* 2>/dev/
 ln -sfn "${native#$prefix/}/claude" "$prefix/claude"
 DISABLE_AUTOUPDATER=1 "$prefix/claude" --version
 if [ "${2:-}" = "--activate" ]; then
-  for guard in host command; do   # both ways PreToolUse is answered (engine.hostGuard)
+  for guard in host command; do   # both ways PreToolUse is answered (engine.hostGuard); host: the company tools too (engine.hostMcp)
     node "$(dirname "$0")/canary.mjs" --bin "$prefix/claude" --expect "$ver" --guard "$guard"
   done
   ln -sfn "$ver" "$root/current"

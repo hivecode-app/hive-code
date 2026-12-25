@@ -1,6 +1,6 @@
 # 0002: The Claude Agent SDK inside shift-host
 
-- **Status:** accepted. Step 1 of the plan (the guard) is built, and off until a project is listed in `engine.hostGuard`. Step 3 (a newer pinned binary) is done. The rest is a recommendation from a spike.
+- **Status:** accepted. Step 1 of the plan (the guard) is built, and off until a project is listed in `engine.hostGuard`. Step 2 (the MCP server) is built the same way, behind `engine.hostMcp`. Step 3 (a newer pinned binary) is done. The rest is a recommendation from a spike.
 - **Date:** 2026-12-25
 - **Scope:** `packages/adapter`, `packages/shift-host`, `packages/mcp-company`, `packages/hooks`. The engine interface is defined in [0001](0001-engine-agnostic.md); this document does not change it.
 - **Versions:** Claude Code 2.1.303 (our pinned binary at the time; now 2.1.358), Agent SDK 0.3.303, Node 22.24, model Haiku. Where noted, also Claude Code 2.1.358.
@@ -111,7 +111,7 @@ Each step is one PR, behind a switch, on one project first.
 | Step | What goes in | Done when |
 |---|---|---|
 | **1. Guard** (built, see [below](#step-1-as-built)) | `PreToolUse` answered by `shift-host`, with the heavy-command reminder that the spike left out; contract rows and canary checks | The canary fails if a forbidden command is not refused, and the time per tool call drops |
-| **2. MCP server** | `company` in-process; `recall` checked for blocking | A worker runs a full day with two processes, and `hq` sees every operation |
+| **2. MCP server** (built, see [below](#step-2-as-built)) | `company` in-process; `recall` checked for blocking | A worker runs a full day with two processes, and `hq` sees every operation |
 | **3. Newer pinned binary** (done, see [below](#step-3-as-built)) | `onFailure: "block"` takes effect | A guard that throws on purpose is refused |
 | **4. Other hooks** | `PostToolUse` and the rest, if step 1 shows the time matters | No `node` process per tool call |
 
@@ -133,6 +133,26 @@ Measured with `scripts/smoke-claude-guard.mjs` on 2.1.303 and Haiku: `true` as a
 | 3 | 1,035 ms | 547 ms | 1 → 0 |
 
 What is left includes the `PostToolUse` hook, which still starts a process after every `Bash` (step 4). The same script checks, both ways, that a real session is refused a forbidden command (also in a subagent and after a resume) and a merge with no review, and that a reviewed merge goes through.
+
+### Step 2 as built
+
+- **Switch:** `engine.hostMcp` in `hq.config.json`, a list of projects, separate from `engine.hostGuard`. Empty by default. A shift picks it up at its next start, and removing the project brings the stdio server back. Codex ignores it.
+- **One server, two transports:** `packages/mcp-company/src/embed.ts` holds the server, its write-ahead log and its calls to `hq`. `server.ts` puts stdio around it, `shift-host` answers `mcp_message` with it. The tools, the log file and what `hq` receives are the same, so a shift can change route between starts.
+- **`recall` without `hq` runs in a thread of its own**, on both routes, for that one call. A crash, a timeout (30 s) or a memory overrun there is an error of the call. Everything else a tool does in `shift-host` is short: an `fsync` of one line, or a request to `hq`.
+- **An error in a tool is an error of that call.** The model gets it, and `shift-host` goes on.
+- **No tools, no shift.** Messages wait in `shift-host` until the CLI accepts the server. If it does not, or if the session starts without it, the shift stops with `company_tools_missing` and `hq` tells whoever opened the task, or the project's lead. The CLI itself would go on without the tools and say nothing.
+- **What is left:** a tool that exhausts the heap of `shift-host` itself still ends it, and the session resumes as after any crash. A remote node must run an engine that knows the `--company-mcp` argument before its project is listed.
+
+Measured with `scripts/smoke-company-mcp.mjs` on Haiku: one idle worker after two turns, average of four rounds, the two routes alternating, in MB.
+
+| Claude Code | Route | Processes | RSS | PSS | Private |
+|---|---|---|---|---|---|
+| 2.1.358 | stdio server | 3 | 369 | 263 | 260 |
+| 2.1.358 | In `shift-host` | 2 | 276 | 221 | 219 |
+| 2.1.303 | stdio server | 3 | 458 | 238 | 225 |
+| 2.1.303 | In `shift-host` | 2 | 368 | 199 | 186 |
+
+About 40 MB less per worker, against 34 in the spike. The same script calls every tool through a real `hq`, both ways, and again after a `kill -9` and a resume, and checks that `hq` received each call once, that `recall` answers while `hq` is away, and that what was written meanwhile reaches it when it is back. A full working day of a real worker was not run: that comes when a first project is listed.
 
 ### Step 3 as built
 
