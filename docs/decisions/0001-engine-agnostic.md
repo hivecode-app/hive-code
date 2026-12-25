@@ -54,10 +54,10 @@ The owner asked for Hive Code to be model agnostic: Codex, Antigravity and the r
 | Interrupt | ✓ | ✓ `interrupt()` | ✓ `turn/interrupt` (docs) | ✓ over ACP | ✓ | ✓ over ACP | ? | ✗ |
 | MCP per session | ✓ | ✓, also inside our process | ✓ | ✓ over ACP, ✗ with `-p` | ✓ over ACP | ◐ | ◐ | ✗ |
 | Deny before a tool | ✓ | ✓ callback in our process | ✓ | ✓, also over ACP | ◐ config rules and plugins | ✓ with `-p`, ✗ over ACP ([#30005](https://github.com/google-gemini/gemini-cli/issues/30005)) | ✓, headless not documented | ✗ |
-| When the hook itself fails | allows | allows, or blocks with `onFailure: "block"` | allows, or blocks with `onFailure: "block"` | allows | ? for plugins, blocks for config rules | allows | allows, or blocks with `failClosed` | |
+| When the hook itself fails | allows | a crash allows, or blocks with `onFailure: "block"`; a timeout blocks | allows, or blocks with `onFailure: "block"` | allows | ? for plugins, blocks for config rules | allows | allows, or blocks with `failClosed` | |
 | Our prompt text | ✓ append | ✓ append | ✓ `developerInstructions` | ? | ✓ agent `system`, `instructions` | ◐ full replacement only | ✓ `--rules` | ? |
 | Compaction | ✓ | ✓ reported; on request not checked | ✓ automatic and on request | ✓ `/compact` | ✓ | ✓ automatic | ◐ | ? |
-| Quota readout | ✓ | ? not checked | ✓ | ✓ `agy usage --json` | ✗ usage only | ? | ◐ | ✗ |
+| Quota readout | ✓ | ◐ documented, not tried | ✓ | ✓ `agy usage --json` | ✗ usage only | ? | ◐ | ✗ |
 | Fork | ✓ | ✓ | ✓ | ✓ over ACP | ✓ | ? | ✓ | ✗ |
 | Subagents | ✓ | ✓ | ◐ exist, turned off by us; hooks inside them not tested | ? | ✓ | ✓ | ✓ | ? |
 | Skills | ✓ | ✓ | ◐ its own folders, not `.claude/skills` | ✓ | ✓ reads `.claude/skills` too | ✓ | ✓ | ? |
@@ -78,8 +78,8 @@ The owner asked for Hive Code to be model agnostic: Codex, Antigravity and the r
 This is the biggest non-technical risk, and it differs per vendor. These are readings of public pages, not legal advice.
 
 | Engine | What the vendor says | What we do |
-|---|---|---|---|
-| Claude Agent SDK | "Unless previously approved, Anthropic does not allow third party developers to offer claude.ai login or rate limits for their products, including agents built on the Claude Agent SDK" ([overview](https://code.claude.com/docs/en/agent-sdk/overview)). The pages we read do not say whether an owner may use their own plan on their own server | Open, for decision 0002: Hive Code is also installed by others, so a working login on the owner's server does not settle it |
+|---|---|---|
+| Claude Agent SDK | "Unless previously approved, Anthropic does not allow third party developers to offer claude.ai login or rate limits for their products, including agents built on the Claude Agent SDK" ([overview](https://code.claude.com/docs/en/agent-sdk/overview)). The [legal page](https://code.claude.com/docs/en/legal-and-compliance) tells developers of products to use API keys, also with the SDK, and lets end users sign in to the unmodified Claude Code binary with their own plan. It does not clearly settle an owner running the SDK on their own server | Open, for decision 0002: Hive Code is also installed by others, so a working login on the owner's server does not settle it |
 | Codex | ChatGPT login is supported in the CLI, but for automation API keys are "the recommended default", with access tokens for trusted scripts and private runners ([auth](https://learn.chatgpt.com/docs/auth)). We found nothing on third-party clients of `app-server` | Keep the ChatGPT login, as today. Never switch to API billing by itself |
 | Antigravity | The [terms](https://antigravity.google/terms) and [FAQ](https://antigravity.google/docs/faq) allow the unmodified CLI in headless mode and "as a tool or subagent from another harness", and forbid a "raw model proxy for an external agent loop". A forum reply written on behalf of Antigravity support (the page we read shows no staff badge) says `agy acp` as a backend of an "autonomous harness" is [not permitted on consumer logins](https://discuss.ai.google.dev/t/200200), and to use an API key | Unresolved. The owner decides before that step: an API key, or his plan with a risk of losing Antigravity access |
 | opencode | Offers ChatGPT and Copilot logins. A Claude plan is used by running Claude Code itself ([providers](https://opencode.ai/docs/providers/)) | API keys, for models that no other engine gives us |
