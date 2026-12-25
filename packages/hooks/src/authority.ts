@@ -22,7 +22,27 @@ export const REFUSE = {
   power: 'host power state change: it would kill hq and every running shift',
 } as const;
 
-const FORK_BOMB = /:\(\)\s*\{.*\|.*&.*\}\s*;?\s*:/;
+/** `:(){ :|:& };:`. In steps, not one pattern with several `.*`: on a long line that takes minutes, and this runs inside shift-host. */
+function isForkBomb(s: string): boolean {
+  const start = /:\(\)\s*\{/g;
+  let checked = -1; // up to here: a later start on a line that was checked has less after it, so it cannot match either
+  while (start.exec(s)) {
+    if (start.lastIndex <= checked) continue;
+    const nl = s.indexOf('\n', start.lastIndex);
+    const end = nl < 0 ? s.length : nl;
+    const line = s.slice(start.lastIndex, end);
+    const pipe = line.indexOf('|');
+    const amp = pipe < 0 ? -1 : line.indexOf('&', pipe);
+    if (amp >= 0) {
+      const close = /\}\s*(?:;\s*)?:/g;
+      close.lastIndex = start.lastIndex + amp;
+      const c = close.exec(s);
+      if (c && c.index < end) return true;
+    }
+    checked = end;
+  }
+  return false;
+}
 
 /** `/`, home, `/home/<user>` or a system directory, after ~ and $HOME, with any trailing `/` or `/*`. */
 function isRoot(p: string, home: string): boolean {
@@ -58,7 +78,7 @@ function checkSimple(words: string[], home: string, depth: number): string | nul
 
 function checkLine(command: string, home: string, depth = 0): string | null {
   if (depth > 4) return null;
-  if (FORK_BOMB.test(command)) return REFUSE.fork;
+  if (isForkBomb(command)) return REFUSE.fork;
   const toks: Tok[] = lex(command);
   let words: string[] = [];
   const flush = (): string | null => { const r = checkSimple(words, home, depth); words = []; return r; };

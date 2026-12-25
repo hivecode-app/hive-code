@@ -9,7 +9,7 @@ import {
   type DeliveryState, type EngineEvent, type HostInfo, type HostState, type HostToHq, type HqToHost,
   type LoggedFrame, type ErrorCode, type SendReply,
 } from '@company/shared';
-import { ClaudeProcess, CodexProcess, consumedLines, procStartOf, readTranscript, toContextReply, toUsageReply, projectsDir, type ShiftSpec, type WorkerProcess } from '@company/adapter';
+import { ClaudeProcess, CodexProcess, consumedLines, type ClaudeProcessHandlers, procStartOf, readTranscript, toContextReply, toUsageReply, projectsDir, type ShiftSpec, type WorkerProcess } from '@company/adapter';
 import { DurableLog, type FrameInput } from './log.ts';
 import { SpoolReader } from './spool.ts';
 import { safeToInterrupt } from './safe-tools.ts';
@@ -21,6 +21,8 @@ export interface HostOptions {
   /** Factory for tests (fake claude). */
   makeProcess?: (spec: ShiftSpec, h: ConstructorParameters<typeof ClaudeProcess>[1]) => WorkerProcess;
   onExit?: (code: number) => void;
+  /** Claude: the host answers PreToolUse itself (docs/decisions/0002). Absent = the command hook in the settings file. */
+  preToolUse?: ClaudeProcessHandlers['preToolUse'];
 }
 
 interface Delivery { uuid: string; state: DeliveryState; text?: string }
@@ -106,6 +108,7 @@ export class ShiftHost {
       onEvent: (ev: EngineEvent) => this.onEngineEvent(ev),
       onLifecycle: (l: { commandUuid: string; state: string }) => this.onLifecycle(l.commandUuid, l.state),
       onExit: (code: number | null, signal: string | null) => this.onClaudeExit(code, signal),
+      ...(this.o.preToolUse ? { preToolUse: this.o.preToolUse } : {}),
     };
     this.claude = this.o.makeProcess ? this.o.makeProcess(this.spec, handlers)
       : this.spec.provider === 'codex' ? new CodexProcess(this.spec, handlers) : new ClaudeProcess(this.spec, handlers);

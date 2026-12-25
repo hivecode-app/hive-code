@@ -6,6 +6,7 @@ import { request } from 'node:http';
 import { join } from 'node:path';
 import type { WalEntry } from '@company/shared';
 import { makeEnv, until } from './helpers.ts';
+import { projectLead } from '../src/org.ts';
 import { hostArgs } from '../src/shifts.ts';
 import { appServerLimits, CodexQuota, codexOf, parseLimits, type CodexLimits } from '../src/codex-quota.ts';
 
@@ -188,4 +189,31 @@ test('the quota is read from codex app-server itself (the fake speaks its protoc
     { usedPercent: 2, resetsAt: 1_793_742_669_000, plan: 'prolite' });
   await assert.rejects(appServerLimits('/nonexistent/codex', 2000)());
   assert.equal(new CodexQuota(null as never, { codexTaskMaxPercent: 50 } as never, async () => ({ usedPercent: 0, resetsAt: null, plan: null })).maxPercent, 50);
+});
+
+test('the guard did not run in a Claude shift: the opener hears of a task, and the lead of a worker with none', async () => {
+  const e = await env(OFF);
+  try {
+    const { hq, launcher } = e;
+    const lead = projectLead(hq.store, 'agent-company')!;
+    const fail = async (identity: string) => {
+      await until(() => hq.shifts.current(identity)?.state === 'live');
+      const s = hq.shifts.current(identity)!;
+      launcher.hosts.get(s.id)!.push({ t: 'lifecycle', ts: new Date().toISOString(), state: 'exited', exitCode: 76, error: 'guard_missing' } as never);
+      await until(() => hq.shifts.get(s.id)?.state === 'ended');
+    };
+    const told = (like: string) => hq.store.db.prepare('SELECT body, to_identity FROM messages WHERE id LIKE ?').all(like) as { body: string; to_identity: string }[];
+    const t = hq.scheduler.addTask({ title: 'משימה', body: 'b', project: 'agent-company', labels: ['opened-by:yoav'] });
+    await hq.scheduler.fill();
+    await fail(`agent-company-t${t.id}`);
+    const [m] = told(`task-${t.id}-guard-missing-%`);
+    assert.equal(m!.to_identity, 'yoav');
+    assert.match(m!.body, /did not run in its Claude session/);
+    assert.doesNotMatch(m!.body, /did not move to Claude/);
+    await hq.shifts.request(lead, { reason: 'manual' });
+    await fail(lead);
+    const [w] = told('shift-%-guard-missing-%');
+    assert.equal(w!.to_identity, e.cfg.managerId, 'the lead itself: its manager');
+    assert.match(w!.body, /did not run in its Claude session/);
+  } finally { await e.cleanup(); }
 });

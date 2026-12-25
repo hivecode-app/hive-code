@@ -38,6 +38,7 @@ test('buildArgs/buildSettings follow B.5', () => {
   assert.equal(s.hooks.PostToolUse[0].matcher, 'SendMessage|Bash');
   assert.equal(s.hooks.PreToolUse[0].matcher, 'Write|Edit|NotebookEdit|Bash');
   assert.equal(s.hooks.PreToolUse[0].hooks[0].command, 'node /h/cli.ts hook PreToolUse');
+  assert.equal((buildSettings({ hookCommand: 'x', preToolUseInHost: true }) as any).hooks.PreToolUse, undefined);
   assert.equal(s.hooks.PermissionRequest[0].hooks[0].command, 'node /pa.mjs');
   for (const ev of Object.keys(s.hooks)) for (const h of s.hooks[ev]) for (const x of h.hooks) assert.equal(x.type, 'command');
   assert.throws(() => buildSettings({ hookCommand: 'x', extra: { hooks: { Stop: [{ hooks: [{ type: 'http', url: 'http://hq' }] }] } } }), /only command/);

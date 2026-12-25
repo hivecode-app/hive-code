@@ -59,6 +59,8 @@ export interface LaunchSpec {
   /** --model / --effort of a Claude shift (config `engine`). */
   model?: string | null;
   effort?: string | null;
+  /** Claude: who answers PreToolUse (config `engine.hostGuard`); absent = the command hook. */
+  guard?: 'host';
   shiftId: string; identity: string; shiftNo: number; sessionId: string; resume: boolean;
   kind: ShiftKind; cwd: string; socketPath: string; taskId: number | null;
   /** systemd unit: company-shift@<shift>.service (the template instance). */
@@ -137,6 +139,7 @@ export function hostArgs(spec: LaunchSpec, stateDir: string): Record<string, str
     ...(spec.reviewModel ? { 'review-model': spec.reviewModel } : {}),
     ...(spec.model && spec.provider !== 'codex' ? { model: spec.model } : {}),
     ...(spec.effort && spec.provider !== 'codex' ? { effort: spec.effort } : {}),
+    ...(spec.guard && spec.provider !== 'codex' ? { guard: spec.guard } : {}),
     ...(spec.systemPromptFile ? { 'append-system-prompt-file': spec.systemPromptFile } : {}),
     ...(spec.configDir ? { 'config-dir': spec.configDir } : {}),
   };
@@ -942,12 +945,13 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     } catch { /* a merge we cannot read must not hold up the spool */ }
   }
 
-  /** --model and --effort of a Claude shift of [identity]: config `engine`, the team's effort over the default. */
-  engineFor(identity: string): { model?: string; effort?: string } {
+  /** --model, --effort and --guard of a Claude shift of [identity]: config `engine`, the team's effort over the default. */
+  engineFor(identity: string): { model?: string; effort?: string; guard?: 'host' } {
     const e = this.cfg.engine;
-    const team = getIdentity(this.store, identity)?.team;
-    const effort = (team ? e.effortByTeam[team] : undefined) ?? e.effort;
-    return { ...(e.model ? { model: e.model } : {}), ...(effort ? { effort } : {}) };
+    const who = getIdentity(this.store, identity);
+    const effort = (who?.team ? e.effortByTeam[who.team] : undefined) ?? e.effort;
+    return { ...(e.model ? { model: e.model } : {}), ...(effort ? { effort } : {}),
+      ...(who?.project && e.hostGuard.includes(who.project) ? { guard: 'host' as const } : {}) };
   }
 
   /** L0 + L1 from the contract, rewritten on every (re)start so a merged contract change applies at the next run. */
