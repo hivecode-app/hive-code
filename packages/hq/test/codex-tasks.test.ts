@@ -6,6 +6,7 @@ import { request } from 'node:http';
 import { join } from 'node:path';
 import type { WalEntry } from '@company/shared';
 import { makeEnv, until } from './helpers.ts';
+import { hostArgs } from '../src/shifts.ts';
 import { appServerLimits, CodexQuota, codexOf, parseLimits, type CodexLimits } from '../src/codex-quota.ts';
 
 const ON = '---\nproject: agent-company\nstatus: active\ncodex:\n  tasks: on-request\n  model: gpt-6-astra\n---\n';
@@ -88,6 +89,8 @@ test('a Codex task launches on Codex in task mode, here; a Claude task next to i
     assert.equal(codex.codexMode, 'task');
     assert.equal(codex.codexModel, 'gpt-6-astra');
     assert.equal(codex.account, 'codex');
+    assert.equal(codex.reviewModel, hq.cfg.engine.model, 'its review runs on the model of the Claude workers');
+    assert.equal(hostArgs(codex, e.cfg.stateDir)['review-model'], hq.cfg.engine.model);
     const claude = launcher.launches.find((l) => l.taskId === cl.id)!;
     assert.equal(claude.provider, undefined);
     assert.notEqual(claude.account, 'codex');
@@ -137,6 +140,27 @@ test('out of quota mid-task: the opener hears it once, the task stays on Codex',
     assert.equal((hq.store.db.prepare(`SELECT count(*) n FROM messages WHERE id LIKE ?`).get(`task-${t.id}-codex-limit%`) as { n: number }).n, 1);
     // (yoav's own shift wakes for the message; the task's worker gets no Claude shift.)
     assert.deepEqual(launcher.launches.filter((l) => l.identity === `agent-company-t${t.id}`).map((l) => l.provider), ['codex'], 'no Claude shift instead');
+  } finally { await e.cleanup(); }
+});
+
+test('the guard did not run in a Codex shift: the opener hears it once, and the task is not started again', async () => {
+  const e = await env(ON);
+  try {
+    const { hq, launcher } = e;
+    const t = hq.scheduler.addTask({ title: 'משימת Codex', body: 'b', project: 'agent-company', labels: ['opened-by:yoav', 'engine:codex'] });
+    await hq.scheduler.fill();
+    await until(() => launcher.launches.length === 1);
+    const shift = hq.shifts.current(`agent-company-t${t.id}`)!;
+    await until(() => hq.shifts.get(shift.id)?.state === 'live');
+    launcher.hosts.get(shift.id)!.push({ t: 'lifecycle', ts: new Date().toISOString(), state: 'exited', exitCode: 76, error: 'guard_missing' } as never);
+    await until(() => hq.shifts.get(shift.id)?.state === 'ended');
+    const told = hq.store.db.prepare(`SELECT body, to_identity FROM messages WHERE id LIKE ?`).all(`task-${t.id}-guard-missing-%`) as { body: string; to_identity: string }[];
+    assert.equal(told.length, 1);
+    assert.equal(told[0]!.to_identity, 'yoav');
+    assert.match(told[0]!.body, /the company's guard did not run/);
+    assert.ok(JSON.parse(hq.scheduler.task(t.id)!.labels).includes('needs-decision'));
+    await hq.scheduler.fill();
+    assert.equal(launcher.launches.filter((l) => l.identity === `agent-company-t${t.id}`).length, 1);
   } finally { await e.cleanup(); }
 });
 

@@ -8,7 +8,7 @@ import { ENGINE_ROOT as ENGINE, g, pre } from '@company/shared';
 import type { HqConfig } from './config.ts';
 import type { Store } from './store.ts';
 import { waitingLine, type Mailbox } from './mailbox.ts';
-import { ShiftBusyError, type ShiftManager } from './shifts.ts';
+import { ShiftBusyError, type ShiftManager, type ShiftRow } from './shifts.ts';
 import { ensureRuntimeIdentity, getIdentity, isStandingWorker, projectLead, taskWorkerName } from './org.ts';
 import { HELPER_TEAM, taskSteps } from './system-prompt.ts';
 import { loadInfo, memInfoMb, type MemInfo } from './proc.ts';

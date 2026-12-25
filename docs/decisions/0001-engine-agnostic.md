@@ -1,6 +1,6 @@
 # 0001: More than one agent engine
 
-- **Status:** accepted as the plan. The company contract already allows other engines, with Claude Code as the default (dir-0013, 2026-12-25). Nothing here is built yet.
+- **Status:** accepted as the plan. The company contract already allows other engines, with Claude Code as the default (dir-0013, 2026-12-25). Steps 0 and 1 are built; Codex is still off in every project.
 - **Date:** 2026-12-25
 - **Scope:** `packages/adapter`, `packages/shift-host`, `packages/hooks`, `packages/hq`, the project charter
 - **Versions checked:** Claude Code 2.1.358, Codex CLI 0.180.0. The other CLIs were checked from their public docs only, not run.
@@ -92,7 +92,7 @@ Two modes exist. `codex/lean` moves the whole company to Codex for the owner's d
 
 **Works:** start, resume after a restart, ordered turns, tool and text events, interrupt, the `company` MCP, the weekly quota on the home screen, refusing an API-key login, and stopping with a message to the opener when the quota runs out.
 
-**Missing or broken:**
+**Missing or broken** (when this was written; the last column says which step closes it, and step 1 is in):
 
 | # | Gap | Effect | Evidence | Closed in step |
 |---|---|---|---|---|
@@ -123,11 +123,19 @@ We ran `packages/hooks/src/cli.ts`, unchanged, as Codex hooks:
 
 Five details that will cost time if forgotten:
 
-- **Our hook hides its own failures.** `packages/hooks/src/cli.ts` exits 0 after an internal error, on unreadable input and after 3 seconds, and the engine reads that as "allowed". Only the merge gate refuses on its own errors. So `onFailure: "block"` alone does not make the guard fail closed.
+- **Our hook hides its own failures.** `packages/hooks/src/cli.ts` exits 0 after an internal error, on unreadable input and after 3 seconds, and the engine reads that as "allowed". Only the merge gate refuses on its own errors. So `onFailure: "block"` alone does not make the guard fail closed. Since step 1, `--strict` refuses in all three cases, and Codex runs it that way.
 - **Trust.** Untrusted hooks are skipped with no error to the client. The `--dangerously-bypass-hook-trust` flag had no effect on `app-server`. What worked is `bypass_hook_trust: true` in the `config` of `thread/start` and `thread/resume`. We did not find it documented, so it needs a canary.
 - **Spelling.** It is `onFailure`. With `on_failure` the hook ran, but a crash let the command through, with no warning.
-- **`apply_patch`.** File edits arrive as `tool_name: "apply_patch"` with the patch as text. `guard.ts` does not know it, so a write into a protected checkout passes. Checked: the same path is refused for `Write` and allowed for `apply_patch`.
+- **`apply_patch`.** File edits arrive as `tool_name: "apply_patch"` with the patch as text. `guard.ts` did not know it, so a write into a protected checkout passed. Fixed in step 1. A patch run from the shell reaches the hook as `apply_patch` too.
 - **`PostCompact`** carries no summary, so there is no compaction handoff from it.
+
+Measured in step 1:
+
+- **The run report does name the tool call.** `run.id` ends with the id of the item it checked (`pre-tool-use:0:<config>:exec-…`), so a command is matched to its own check and not by order. `run.source` is `sessionFlags` for our hooks, which tells them apart from the owner's or the repo's.
+- **`SessionStart` runs inside the first turn** after `thread/start` or `thread/resume`, not when the thread opens. So a missing one is only known once a turn starts.
+- **The hook's `cwd` follows the `workdir`** the model gives a command, so relative paths resolve correctly.
+- **Over 2,500 tokens, hook context goes to a file** and the model sees only its start. `additionalContextLimit: 0` turns that off.
+- **`bypass_hook_trust` covers every enabled hook**, also ones in the repo's own `.codex` folder.
 
 Codex documents that text typed into a running process (`write_stdin`) does not go through `PreToolUse` again, and calls tool hooks "a useful guardrail, not a complete enforcement boundary" ([hooks](https://learn.chatgpt.com/docs/hooks)). Our Claude guard has a similar limit: it reads the command, not what a script does.
 
@@ -179,11 +187,11 @@ The first that is set wins:
 | Engine has | Role |
 |---|---|
 | A deny hook that blocks when it fails (`closed`) | Full worker |
-| A deny hook that allows when it fails (`open`) | Full worker, because this is also Claude Code's level today. Codex is here until the strict mode of step 1 |
+| A deny hook that allows when it fails (`open`) | Full worker, because this is also Claude Code's level today. Codex was here until the strict mode of step 1, and is `closed` since |
 | No deny hook | Not a worker |
 
 - **One policy, several wrappers.** `checkAuthority`, `checkToolUse` and `checkMerge` stay the only implementation. An adapter only translates its engine's hook input and output.
-- **Prove it, and keep proving it.** Codex skips untrusted hooks quietly, so configuring them is not evidence. Two checks: a shift fails loudly if our `SessionStart` hook did not run (on Codex it also runs on resume), and `shift-host` interrupts the turn if a command or a file edit (`apply_patch`) starts without a `PreToolUse` run reported before it. The run report carries no tool-call id, so step 1 has to match them by order. The second check matters, because a session hook says nothing about the deny hook. `hooks/list` is only a partial check: with a `threadId` it returns the thread's hooks and matchers, so it can catch a missing hook, but it reports `untrusted` with and without the bypass, so it does not prove they will run. With `cwds` it returned nothing for them. An engine that does not report hook runs, or does not run a session hook on resume, needs its own proof before it is admitted.
+- **Prove it, and keep proving it.** Codex skips untrusted hooks quietly, so configuring them is not evidence. Two checks: a shift fails loudly if our `SessionStart` hook did not run (on Codex it also runs on resume), and the Codex adapter interrupts the turn and ends the shift (`guard_missing`) if a command or a file edit (`apply_patch`) starts without a completed `PreToolUse` run of ours reported for it. hq then takes the task out of the queue and tells its opener. The second check matters, because a session hook says nothing about the deny hook. `hooks/list` is only a partial check: with a `threadId` it returns the thread's hooks and matchers, so it can catch a missing hook, but it reports `untrusted` with and without the bypass, so it does not prove they will run. With `cwds` it returned nothing for them. An engine that does not report hook runs, or does not run a session hook on resume, needs its own proof before it is admitted.
 - **We looked at a `gh` wrapper on `PATH` for engines without hooks, and rejected it.** It covers merges only, an absolute path goes around it, and it leaves the five classes and the checkout guard open.
 - **Worth adding for every engine:** GitHub branch protection that requires the CI check. It holds whatever the engine does. It cannot replace the merge gate, which also reads our review comment.
 
@@ -193,8 +201,8 @@ Each step is one PR and leaves the company working. Claude workers do not change
 
 | Step | What goes in | What the owner gets | Done when |
 |---|---|---|---|
-| **0. Contract** | Done in the company's repo. Left: the same change in `starter/` | New companies start with the same rule | Merged here |
-| **1. Guards on Codex** | Our hooks in the thread config with `onFailure: "block"`; a strict mode in `cli.ts` that refuses on its own errors, used for Codex; `apply_patch` in `guard.ts`; the two hook checks; the handoff through `SessionStart`; merges recorded; the review model from config | A Codex worker cannot merge without a review or run a forbidden command | A real Codex session is refused all three kinds, and a test that breaks the hook on purpose is refused too |
+| **0. Contract** (done, #22) | The company's repo, and the same change in `starter/` | New companies start with the same rule | Merged here |
+| **1. Guards on Codex** (done; live check: `scripts/smoke-codex-guards.mjs`) | Our hooks in the thread config with `onFailure: "block"`; a strict mode in `cli.ts` that refuses on its own errors, used for Codex; `apply_patch` in `guard.ts`; the two hook checks; the handoff through `SessionStart`; merges recorded; the review model from config | A Codex worker cannot merge without a review or run a forbidden command | A real Codex session is refused all three kinds, and a test that breaks the hook on purpose is refused too |
 | **2. Messages to a working Codex worker** | `turn/steer` for `next`; bare command names, so `now` can interrupt safely | A message arrives in the middle of the work, not at its end | A message sent during a long command is answered in the same turn |
 | **3. Context, usage and effort** | Usage mapping, compaction event, automatic compaction limit, effort, ignoring the personal `AGENTS.md`; a resume whose prompt changed starts a new shift from the handoff | Long Codex tasks do not bloat, and the numbers on screen are real | Context and cache rows exist for a Codex shift, and a contract change reaches a rested worker |
 | **4. Canary and pinned version** | Codex rows in `adapter/contract.yaml`, checks in `canary.mjs`, a pinned binary, a login check | A Codex update does not break workers by surprise | The canary fails when hook trust stops working |
@@ -225,12 +233,12 @@ The manager leads the contract. The main change is already in: principle 2 and "
 | Where | Today | Needs to say | When |
 |---|---|---|---|
 | `company.md`, principle 2 | "on the owner's own subscriptions" | Whether API keys are allowed too. It is extra billing, so the owner decides | Before step 9 |
-| `directives.md`, Authority | "Workers run in `bypassPermissions`", and the hook enforces the list | The same list on every engine. The text is compared to the engine's copy, so both change together | Step 1 |
+| `directives.md`, Authority | "Workers run in `bypassPermissions`", and the hook enforces the list | The same list on every engine. The text is compared to the engine's copy, so both change together | Step 1: done in `starter/`; the company's copy follows |
 | `skills/reviewer` | Edit tools "are blocked at the settings level" | How it is blocked on each engine (`apply_patch` on Codex) | Step 8 |
-| `skills/ship` | "open a subagent" for the review | Or a separate process | Step 1 |
+| `skills/ship` | "open a subagent" for the review | Or a separate process | Step 1: done in `starter/`; the company's copy follows |
 | `skills/setup`, `org.yaml` | Checks and reads only Claude logins, quota and memory | Every engine that is turned on | Step 7 |
 | Project charters | `codex: { tasks }` | `engine` and the allowed engines | Step 7 |
-| `starter/` in this repo | The old sentences, "No other AI providers are added" among them | The same changes as the company's contract | Step 0 |
+| `starter/` in this repo | The old sentences, "No other AI providers are added" among them | The same changes as the company's contract | Done (#22) |
 | `README.md`, `docs/faq.md`, `docs/install.md`, `docs/architecture.md`, `SECURITY.md` | "A team of Claude Code agents", "Your subscription" | Engines the user can choose, when it is true for users and not before | Step 7 |
 
 ## Alternatives considered
