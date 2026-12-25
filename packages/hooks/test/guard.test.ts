@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { bashWrite, checkToolUse, companyRoot, companySetupPending, GUARD_MATCHER, protectedRoot } from '../src/index.ts';
+import { bashWrite, bounded, checkToolUse, companyRoot, companySetupPending, GUARD_MATCHER, protectedRoot } from '../src/index.ts';
 
 const HOME = '/home/u';
 const ROOT = `${HOME}/projects/agent-company`;
@@ -364,4 +364,68 @@ test('`--work-tree` alone still moves the repository git runs in; `./install` is
   assert.ok(bash(`git -C ${ROOT} --work-tree=/tmp/x checkout main`, '/tmp'));
   assert.equal(bash(`git -C ${WT} --work-tree=/tmp/x checkout main`, ROOT), null);
   for (const c of ['./install --yes foo', 'bin/install foo']) assert.equal(bash(c, ROOT), null, c);
+});
+
+test('a `cd` after `&&` or `||` may not run: after the list the shell may still be where it was', () => {
+  for (const c of ['[ -d /tmp/x ] && { cd /tmp/x; ls; }; git pull', 'test -f a || { cd /tmp; ls; }; git commit -m x', 'a && if b; then cd /tmp; else cd /x; fi; git pull',
+    '[ -d /tmp/x ] && cd /tmp/x; git pull', '[ -d /tmp/x ] && cd /tmp/x\ngit pull', '[[ -d /tmp/x ]] &&\n cd /tmp/x\ngit pull', 'test -f a || cd /tmp; git pull',
+    'a && { cd /tmp; } || git pull', 'a || { cd /tmp; } && git pull', 'a && { cd /tmp; } && ls; git pull', 'a && { cd /tmp; } && (ls)\ngit pull', 'a && { cd /tmp; } || (git pull)',
+    'if [ -d /tmp/x ] && cd /tmp/x; then ls; else git pull; fi', 'if [ -d /tmp/x ] && cd /tmp/x; then ls; fi; git pull']) assert.ok(bash(c, ROOT), c);
+  for (const c of ['a && { cd /tmp; git pull; }', '[ -d /tmp/x ] && { cd /tmp/x; ls; git pull; }', 'a && { cd /tmp; } && git pull', 'a && { cd /tmp; } && (git pull)', 'a && { cd /tmp; } && echo x | git commit -F -',
+    '[ -d /tmp/x ] && { cd /tmp/x; } || { cd /tmp; }; git pull', '[ -d /tmp/x ] && cd /tmp/x && git pull', 'if [ -d /tmp/x ] && cd /tmp/x; then git pull; fi',
+    '[ -d /tmp/x ] && cd /tmp/x || exit 1; git pull', '[ -d /tmp/x ] && cd /tmp/x || { echo no; exit 1; }; git pull', 'cd /tmp/x || { echo no; exit 1; }; git pull',
+    'mkdir -p /tmp/x && cd /tmp/x; git pull', 'git worktree add -b t1 .worktrees/t1 origin/main && cd .worktrees/t1\ngit commit -m x']) assert.equal(bash(c, ROOT), null, c);
+});
+
+test('a `for` variable in `cd` is read from its list', () => {
+  for (const c of ['for d in packages/a/src packages/b/src; do cd $d; npm test; cd ../../..; done; git commit -m x', 'for d in packages/*/src; do cd "${d}"; npm test; cd ../../..; done; git commit -m x']) assert.equal(bash(c, WT), null, c);
+  assert.equal(bash('for d in /tmp/a /tmp/b; do cd $d; git pull; done', ROOT), null);
+  assert.ok(bash(`for d in /tmp/a ${ROOT}; do cd $d; git pull; done`));
+  for (const c of ['for d in /tmp/a /tmp/b; do ls $d; done; ls packages | while read d; do cd $d; git pull; done', 'for d in /tmp/a /tmp/b; do ls $d; done; d=.; cd $d; git pull',
+    'for d in /tmp/a; do ls $d; done; d=packages/hq; cd "$d" && git commit -m x', 'for d in /tmp/a; do d=packages; cd $d; git pull; done', 'for d in /tmp/a; do for d; do cd $d; git pull; done; done',
+    'for d in $(ls ../../../); do cd $d; git pull; done', 'for d in; do ls; done; cd $d; git pull']) assert.ok(bash(c, ROOT), c);
+  assert.ok(bash('for d in packages/a/src; do cd $d; cd ../../../../..; git pull; done'), 'climbs out of the worktree');
+  for (const c of ['for d in a/b c/d; do cd $d; ls; cd ../..; done; git pull', 'cd .worktrees/$t && npm test; cd ../..; git pull', 'cd ~/projects/$p; cd ../agent-company; git pull']) assert.ok(bash(c, ROOT), c);
+});
+
+test('`popd` goes back, and what follows a block that ends in `exit` does not run from there', () => {
+  for (const c of [`pushd ${ROOT}; git log; popd; git commit -m x`, `if a; then cd ${ROOT}; git log; exit; fi; git commit -m x`, `a && { cd ${ROOT}; git log; exit 0; }; git commit -m x`]) assert.equal(bash(c, WT), null, c);
+  for (const c of [`pushd ${ROOT}; git pull; popd`, `if a; then cd ${ROOT}; b && exit; fi; git commit -m x`]) assert.ok(bash(c, WT), c);
+  for (const c of ['pushd /tmp; popd; git pull', 'pushd /tmp; if a; then popd; fi; git pull', 'a && exit; git pull', 'a || exit; git pull', 'if a; then exit; fi; git pull', '(exit 1); git pull',
+    'case $1 in a) exit;; esac; git pull', 'case $1 in a)\n if b; then exit; else exit; fi\n;; esac; git pull']) assert.ok(bash(c, ROOT), c);
+});
+
+test('the directories of a command count toward the scan limit: the check runs inside shift-host', () => {
+  const dir = 'a'.repeat(38);
+  for (const c of [`git ${`-C ${dir} `.repeat(3000)}pull`, `cd /${'a/'.repeat(30_000)}; ${'echo >x; '.repeat(8000)}`, `for d in ${'a '.repeat(20_000)}; do ${'cd $d; '.repeat(8000)}done`]) {
+    const t0 = performance.now();
+    assert.throws(() => bounded(() => bash(c, '/tmp')), /too complex/);
+    assert.ok(performance.now() - t0 < 3000, c.slice(0, 20));
+  }
+  assert.ok(bounded(() => bash(`git ${'-C . '.repeat(1000)}pull`, ROOT)));
+  assert.equal(bounded(() => bash(`git ${'-C . '.repeat(1000)}pull`, WT)), null);
+});
+
+test('`continue` and `break` leave the loop body, and the place they leave from counts after it', () => {
+  for (const out of ['continue', 'break', '{ echo skip; continue; }', '{ echo skip; break; }']) {
+    assert.equal(bash(`for d in packages/a packages/b; do [ -d $d ] && cd $d || ${out}; npm test; cd ../..; done; git commit -m x`, WT), null, out);
+  }
+  assert.equal(bash('while [ -d /tmp/x ] && cd /tmp/x; do git pull; done', ROOT), null);
+  for (const c of [`for i in 1 2; do if a; then cd ${ROOT}; continue; fi; git commit -m x; done`, `for i in 1 2; do if a; then cd ${ROOT}; break; fi; done; git commit -m x`,
+    `for i in 1 2; do cd ${ROOT}; a && break; cd ${WT}; done; git commit -m x`, `while cd ${ROOT}; [ -d ${WT} ] && cd ${WT}; do ls; done; git commit -m x`]) assert.ok(bash(c, WT), c);
+  for (const c of ['a && continue; git pull', 'for i in 1 2; do a || continue; git pull; done']) assert.ok(bash(c, ROOT), c);
+});
+
+test('a `popd` that may not run, and a `pushd` in a subshell', () => {
+  for (const c of [`pushd /tmp; cd ${ROOT} || popd; git pull`, `pushd ${ROOT} && git fetch && popd; git pull`, `[ -d ${ROOT} ] && cd ${ROOT} && ([ a ] && cd /tmp) || git pull`]) assert.ok(bash(c, WT), c);
+  for (const c of ['(pushd /tmp; pushd /x); popd; git pull', 'f() { pushd /tmp; pushd /x; }; popd; git pull']) assert.ok(bash(c, ROOT), c);
+});
+
+test('after `[ … ] && cd X || <command>` the shell may be in X', () => {
+  const go = `[ -d ${ROOT} ] && cd ${ROOT}`;
+  for (const c of [`${go} || echo no; git pull`, `${go} || true\ngit commit -m x`, `${go} || X=1; git pull`, `${go} || (echo no); git pull`, `${go} || echo a || echo b; git pull`, `${go} || echo no | cat; git pull`,
+    `${go} || echo no && git pull`, `if ${go} || echo no; then git pull; fi`, `while ${go} || echo no; do git pull; done`, `${go} || git fetch; echo hi > a.md`, `${go} || { echo no; }; git pull`, `${go} || { echo no; } | cat; git pull`,
+    `[[ -d ${ROOT} ]] && pushd ${ROOT} || echo no; git pull`, `bash -c '${go} || echo no; git pull'`, `${go} || cd /tmp; git pull`]) assert.ok(bash(c, WT), c);
+  for (const c of [`[ -d ${WT} ] && cd ${WT} || exit 1; git pull`, `[ -d ${WT} ] && cd ${WT} || cd /tmp; git pull`]) assert.equal(bash(c, ROOT), null, c);
+  assert.equal(bash('for pkg in packages/a/src packages/b/src; do echo pkg; cd $pkg; npm test; cd ../../..; done; git commit -m x', WT), null, 'the name as a plain word');
 });
