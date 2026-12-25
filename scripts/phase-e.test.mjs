@@ -35,6 +35,32 @@ test('daily backup restores SQLite, committed history and uncommitted company fi
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('company sync: says what hq did, and fails when the company stayed behind', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phase-e-sync-'));
+  let answer = [200, { state: 'advanced', head: 'abcdef1234567' }];
+  const server = createServer((req, res) => {
+    assert.equal(`${req.method} ${req.url}`, 'POST /api/company/sync');
+    res.writeHead(answer[0], { 'content-type': 'application/json' });
+    res.end(JSON.stringify(answer[1]));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    writeFileSync(join(dir, 'hq.config.json'), JSON.stringify({ port: server.address().port }));
+    writeFileSync(join(dir, 'api-token'), 'secret-token');
+    const run = () => new Promise(resolve => {
+      const p = spawn('bash', ['scripts/company', 'sync'], { env: { ...process.env, AGENT_COMPANY_STATE: dir } });
+      let output = ''; p.stdout.on('data', c => output += c); p.stderr.on('data', c => output += c);
+      p.on('close', code => resolve({ code, output }));
+    });
+    assert.deepEqual(await run(), { code: 0, output: 'Company: moved to abcdef123, checked and loaded\n' });
+    answer = [200, { state: 'blocked', head: 'abcdef1234567', reason: 'local changes' }];
+    assert.deepEqual(await run(), { code: 1, output: 'Company: stays at abcdef123: local changes\n' });
+    answer = [502, { error: 'git fetch: no network' }];
+    const failed = await run();
+    assert.equal(failed.code, 1); assert.match(failed.output, /no network/);
+  } finally { server.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('company status and pair use the local API, show QR, and explain a stopped server', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'phase-e-cli-'));
   const server = createServer((req, res) => {

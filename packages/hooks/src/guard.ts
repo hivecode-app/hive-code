@@ -3,7 +3,7 @@
 // `remember` with `file` (hq folds them into a PR). Pure and synchronous: it runs before every tool call.
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, resolve, sep } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 export const GUARDED_TOOLS = ['Write', 'Edit', 'NotebookEdit', 'Bash'] as const;
 /** Codex's file edit: the patch is text, in `tool_input.command`. A patch run from the shell reaches the hook under this name too. */
@@ -44,12 +44,13 @@ export const COMPANY_GUARD_REASON = (what: string, root: string): string =>
   + 'and edit only inside `.worktrees/<name>`.';
 
 /** git subcommands that move HEAD or rewrite the working tree. In the main checkout only a deploy may do that (22/10:
- *  a `git pull` there put undeployed code into every new shift). Reading (`log`, `show`, `fetch`, `worktree add`) passes. */
+ *  a `git pull` there put undeployed code into every new shift), and in the company's only hq (company-sync.ts). Reading (`log`, `show`, `fetch`, `worktree add`) passes. */
 export const GIT_HEAD_MOVES = new Set(['pull', 'checkout', 'switch', 'reset', 'merge', 'rebase', 'restore']);
 
 export const GIT_MOVE_REASON = (what: string, root: string, company: boolean): string =>
   `${what} blocked: \`${root}\` is the main checkout ${company ? "of the company, which hq reads the contract and memory from" : 'of agent-company, which hq and shift-host run from'}, `
-  + 'and it moves only in a deploy (`scripts/deploy.sh`). Code that was merged and not yet deployed does not go into it. '
+  + (company ? 'and only hq moves it: it fast-forwards to origin/main by itself after a merge. To ask for it now, or to see what is in the way: `company sync`. '
+    : 'and it moves only in a deploy (`scripts/deploy.sh`). Code that was merged and not yet deployed does not go into it. ')
   + 'To read a file as it is on main: `git fetch origin`, then `git -C <checkout> show origin/main:<path>`. '
   + 'To work on the code: a worktree of your own (`git worktree add -b <branch> .worktrees/<name> origin/main` from inside the repo), where any `git` is allowed.';
 
@@ -121,7 +122,7 @@ function checkRoot(input: GuardInput, env: GuardEnv, root: string, reason: (what
     return target ? reason(`\`${tool}\` on \`${target}\``, root) : null;
   }
   if (tool === 'Bash' && typeof ti.command === 'string') {
-    const hit = bashWrite(ti.command, cwd, root, home, deployer);
+    const hit = bashWrite(withRoots(ti.command, env), cwd, root, home, deployer);
     if (!hit) return null;
     const move = /^`git (\w+)`/.exec(hit);
     return move && GIT_HEAD_MOVES.has(move[1]!) ? GIT_MOVE_REASON(hit, root, reason === COMPANY_GUARD_REASON) : reason(`\`Bash\` (${hit})`, root);
@@ -134,11 +135,62 @@ export function patchTargets(patch: string): string[] {
   return [...patch.matchAll(/^[ \t]*\*\*\* (?:Add File|Update File|Delete File|Move to):[ \t]*(.+?)[ \t\r]*$/gm)].map((m) => m[1]!);
 }
 
+/** COMPANY_HOME and COMPANY_REPO, which every shift has in its environment, as the paths they hold. A command that sets one
+ *  itself (a scratch company) means its own. */
+function withRoots(command: string, env: GuardEnv): string {
+  let out = command;
+  for (const [name, path] of [['COMPANY_HOME', env.company], ['COMPANY_REPO', env.repo]] as const) {
+    if (!path || new RegExp(`(?:^|[\\s;&|(])${name}=`).test(command)) continue;
+    const q = `["']${name}["']`;
+    out = out.replace(new RegExp(`\\$\\{${name}\\}|\\$${name}\\b|\\bprocess\\.env(?:\\.${name}\\b|\\[${q}\\])|\\bos\\.(?:environ\\[${q}\\]|environ\\.get\\(${q}\\)|getenv\\(${q}\\))`, 'g'), () => path);
+  }
+  return out;
+}
+
+const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
+/** The flag that takes inline code, by interpreter. */
+const INLINE: readonly [RegExp, RegExp][] = [
+  [/^python[\d.]*$/, /^-[a-zA-Z]*c$/],
+  [/^(perl|ruby)$/, /^-[a-zA-Z]*[eE]$/],
+  [/^(node|nodejs|bun|deno)$/, /^(-[a-z]*[ep]|--eval|--print|eval)$/],
+];
+const VALUE_OPTION = /^([-+][oOrWX]|--(require|import|loader|input-type|conditions|env-file))$/;
+
+/** The inline code among an interpreter's own options; what comes after a script name (or `-m`) is the script's. */
+function inlineCode(args: string[], flag: RegExp): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (flag.test(a)) return args[i + 1] === '--' ? args[i + 2] : args[i + 1];
+    const eq = /^--(?:eval|print)=([^]*)$/.exec(a);
+    if (eq) return eq[1];
+    if (a === '-m' || !/^[-+]/.test(a)) return undefined;
+    if (VALUE_OPTION.test(a)) i++;
+  }
+  return undefined;
+}
+
+const RUNS = /exec|spawn|subprocess|system|popen|`/i;
+/** `git <sub>` in one string, or as an argument list (`'git', ['-C', dir, 'merge'`). */
+const INLINE_GIT = new RegExp(`(?<![\\w./-])git["'\`]?[\\s,(["'\`]*(?:-[Cc]["'\`]?[\\s,]+(?:[\\w.]+\\((?:[^()]|\\([^()]*\\))*\\)|[^\\s,]+)[\\s,"'\`]+|-[\\w-]+(?:=[^\\s,"'\`]*)?[\\s,"'\`]+)*(commit|${[...GIT_HEAD_MOVES].join('|')})(?![\\w-])`);
+
+/** Inline code (`node -e`, `python -c`) that runs git to move the checkout or commit in it: the subcommand, or null. Read as
+ *  text: the checkout counts when the code names its root, or runs inside it and names no worktree. */
+function inlineGit(code: string, cwd: string, root: string, home: string): string | null {
+  const sub = RUNS.test(code) ? INLINE_GIT.exec(code)?.[1] : undefined;
+  if (!sub) return null;
+  const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const rel = relative(home, root);
+  const homes = `(?:~|\\$HOME|\\$\\{HOME\\}|homedir\\(\\)|env\\.HOME|expanduser\\(["']~["']\\))["'\`\\s+,})]*/?["'\`]?`;
+  const named = new RegExp(`(?:(?<![\\w.-])${esc(root)}${rel.startsWith('..') ? '' : `|${homes}${esc(rel)}`})(?!/?[\\w.-])`);
+  return named.test(code) || (inMainCheckout(cwd, root) && !code.includes('.worktrees/')) ? sub : null;
+}
+
 /**
  * Simple detection, not a shell: `>`/`>>` redirections, `tee`, `sed -i`, `cp`/`mv`/`install`, `git commit` and the
  * `GIT_HEAD_MOVES` subcommands, with `cd`
  * tracked across `&&`/`;` (and undone when a subshell ends). Quotes, heredoc bodies, `$(…)`, `((…))` and `[[…]]` are not
- * commands, and a target hidden in a variable is not guessed at. `deployer`: the command that runs `scripts/deploy.sh`
+ * commands, and a target hidden in a variable is not guessed at. `sh -c` and `eval` strings are read as commands, and
+ * `node -e` and the like by inlineGit; a script file or a heredoc fed to an interpreter is not read. `deployer`: the command that runs `scripts/deploy.sh`
  * passes (only that one, not the rest of the line). Returns what wrote into the main checkout, or null.
  */
 export function bashWrite(command: string, cwd0: string, root: string, home: string, deployer = false): string | null {
@@ -173,6 +225,18 @@ export function bashWrite(command: string, cwd0: string, root: string, home: str
     if (/(^|\/)apply_?patch$/.test(cmd)) { // Codex runs a patch under both names
       const p = patchTargets(command).find(hit);
       if (p) return `\`${cmd}\` on \`${abs(p)}\``;
+    }
+    const base = cmd.replace(/^.*\//, '');
+    if (cmd === 'eval') return bashWrite(args.join(' '), cwd, root, home);
+    if (SHELLS.has(base)) {
+      const code = inlineCode(args, /^-[a-z]*c$/);
+      return code ? bashWrite(code, cwd, root, home) : null;
+    }
+    const flag = INLINE.find(([name]) => name.test(base))?.[1];
+    if (flag) {
+      const code = inlineCode(args, flag);
+      const sub = code && inlineGit(code, cwd, root, home);
+      return sub ? `\`git ${sub}\` in \`${root}\` through \`${base}\`` : null;
     }
     if (cmd === 'tee') {
       for (const a of args) if (!a.startsWith('-') && hit(a)) return `\`tee\` to \`${abs(a)}\``;

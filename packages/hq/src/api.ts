@@ -411,6 +411,11 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
       project: str(b.project, 'project', false) ?? null, by: str(b.by, 'by', false) ?? null }) };
   });
 
+  // `company sync` (scripts/company-client.mjs): a round of company-sync.ts now, for whoever does not want to wait for the timer.
+  route('POST', '/api/company/sync', async () => {
+    try { return await hq.companySync.sync(true); } catch (e) { throw new HttpError(502, (e as Error).message); }
+  });
+
   route('GET', '/api/tasks', async () => ({ tasks: forApp(hq.scheduler.tasks()), queue: hq.scheduler.queue().map((t) => ({ id: t.id, bucket: t.bucket })), ...await catalog.list() }));
   const taskFor = (id: string | undefined) => {
     const t = /^\d+$/.test(id ?? '') ? hq.scheduler.task(Number(id)) : undefined;

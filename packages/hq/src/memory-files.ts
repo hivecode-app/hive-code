@@ -172,6 +172,12 @@ export class MemoryFiles {
     return this.fetching;
   }
 
+  /** A fetch that starts after the call: one already in flight may have read main before what the caller waits for. */
+  async fetchFresh(): Promise<string> {
+    await this.fetching?.catch(() => {});
+    return this.fetch();
+  }
+
   notifyOwner(key: string, body: string, priority: 'now' | 'next' = 'next'): void {
     const owner = this.owner();
     if (owner) this.hq.mailbox.tell({ msg_id: `memory-files-${key}`, from: 'hq', to: owner, kind: 'system', priority, body });
