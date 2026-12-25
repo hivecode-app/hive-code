@@ -8,7 +8,7 @@ import { ENGINE_ROOT as ENGINE, g, pre } from '@company/shared';
 import type { HqConfig } from './config.ts';
 import type { Store } from './store.ts';
 import { waitingLine, type Mailbox } from './mailbox.ts';
-import { ShiftBusyError, type ShiftManager } from './shifts.ts';
+import { ShiftBusyError, type ShiftManager, type ShiftRow } from './shifts.ts';
 import { ensureRuntimeIdentity, getIdentity, isStandingWorker, projectLead, taskWorkerName } from './org.ts';
 import { HELPER_TEAM, taskSteps } from './system-prompt.ts';
 import { loadInfo, memInfoMb, type MemInfo } from './proc.ts';
@@ -212,6 +212,7 @@ export class Scheduler {
     mailbox.startPending = (identity) => this.retrying(identity);
     // A slot frees the moment a shift ends: fill it now, don't wait for the next sweep.
     shifts.on('ended', (row, reason) => {
+      if (reason === 'guard_missing') this.guardMissing(row);
       if (row.task_id != null) this.onTaskShiftEnded(row.task_id, reason, row.machine, row);
       // A failed launch frees nothing: refilling on it would spin (start → fail → ended → fill → …).
       if (row.kind === 'work' && !['launch_failed', 'account_switch', 'provider_change'].includes(reason)) this.store.bg(this.fill(), 'scheduler.fill');
@@ -948,6 +949,25 @@ export class Scheduler {
       if (this.store.now() - (this.closeAttemptAt.get(id) ?? -Infinity) < 10 * 60_000) continue;
       await this.closeWorktree(id).catch(() => {});
     }
+  }
+
+  /** A Codex shift whose hooks did not run (adapter codex-process.ts) stopped itself. Starting it again would only repeat it, so
+   *  the task leaves the queue and the opener hears why. A shift with no task (codex/lean): the message it was on fails by itself. */
+  private guardMissing(row: ShiftRow): void {
+    this.store.emit('codex.guard_missing', row.identity, { shift: row.id, task: row.task_id });
+    const t = (row.task_id != null ? this.task(row.task_id)
+      : this.store.db.prepare(`SELECT t.* FROM tasks t JOIN identities i ON i.id = t.identity
+          WHERE t.identity = ? AND i.team_kind = 'task' ORDER BY t.updated_at DESC LIMIT 1`).get(row.identity)) as TaskRow | undefined;
+    if (!t || t.state === 'done') return;
+    const old = JSON.parse(t.labels || '[]') as string[];
+    this.store.db.prepare('UPDATE tasks SET labels = ?, updated_at = ? WHERE id = ?').run(JSON.stringify([...new Set([...old, 'needs-decision'])]), this.store.now(), t.id);
+    this.onTaskFrozen?.(t.id, 'hq');
+    const openedBy = old.find((l) => l.startsWith('opened-by:'))?.slice('opened-by:'.length);
+    this.mailbox.tell({ msg_id: `task-${t.id}-guard-missing-${row.started_at}`, from: 'hq', kind: 'system', priority: 'next',
+      to: openedBy ?? (t.project ? projectLead(this.store, t.project) : undefined) ?? this.cfg.managerId,
+      body: `Task ${t.ref ?? `#${t.id}`} (${t.title}) was stopped: the company's guard did not run in its Codex session, so nothing held it to the rules. `
+        + 'It was marked needs-decision and left the queue, and did not move to Claude. Its work stayed in the branch and the worktree. '
+        + `Check the end of the log of shift \`${row.id}\`, and \`hooks-errors.log\` in the state directory.` });
   }
 
   private onTaskShiftEnded(taskId: number, reason: string, machine: string = LOCAL, row?: { id: string; started_at: number }): void {

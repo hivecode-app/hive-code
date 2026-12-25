@@ -263,3 +263,33 @@ test('a new company: while org.yaml says setup: pending, the setup writes and co
   assert.equal(companySetupPending(join(dir, 'nothing')), false);
   assert.equal(companySetupPending(undefined), false);
 });
+
+test('apply_patch (Codex): a patch that touches the main checkout is blocked, by any of its headers', () => {
+  const patch = (body: string, cwd = WT) => checkToolUse({ tool_name: 'apply_patch', tool_input: { command: `*** Begin Patch\n${body}\n*** End Patch` }, cwd }, env);
+  assert.match(patch(`*** Add File: ${ROOT}/x.md\n+x`)!, /`apply_patch` on `.*x\.md`/);
+  assert.ok(patch(`*** Update File: ${ROOT}/README.md\n@@\n-a\n+b`));
+  assert.ok(patch(`*** Delete File: ${ROOT}/README.md`));
+  assert.ok(patch(`*** Add File: ok.md\n+x\n*** Update File: b.md\n*** Move to: ${ROOT}/b.md\n@@\n-a\n+b`), 'every file counts, not only the first');
+  assert.ok(patch('*** Add File: memory/x.md\n+x', ROOT), 'relative to the cwd of the call');
+  assert.ok(patch('*** Add File: ../../x.md\r\n+x'), 'out of the worktree, with CRLF');
+  assert.equal(patch('*** Add File: memory/x.md\n+x'), null);
+  assert.equal(patch(`*** Add File: a.md\n+*** Add File: ${ROOT}/x.md`), null, 'file content, not a header');
+});
+
+test('apply_patch run from the shell: the Bash check reads its files too, after cd', () => {
+  const sh = (command: string) => checkToolUse({ tool_name: 'Bash', tool_input: { command }, cwd: WT }, env);
+  const patch = (file: string) => `apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: ${file}\n+x\n*** End Patch\nEOF`;
+  assert.match(sh(`true; ${patch(`${ROOT}/x.md`)}`)!, /apply_patch/);
+  assert.ok(sh(`cd ${ROOT} && ${patch('x.md')}`));
+  assert.ok(sh(patch(`${ROOT}/x.md`).replace('apply_patch', 'applypatch')), 'the other name Codex takes');
+  assert.ok(sh(`bash -lc "${patch(`${ROOT}/x.md`)}"`), 'inside a shell of its own');
+  assert.equal(sh(patch('x.md')), null);
+  assert.equal(sh(`cat <<'EOF'\n*** Add File: ${ROOT}/x.md\nEOF`), null, 'text, not a patch');
+});
+
+test('`((a); b)` is nested subshells, not arithmetic: what it runs is checked', () => {
+  const sh = (command: string) => checkToolUse({ tool_name: 'Bash', tool_input: { command }, cwd: WT }, env);
+  assert.ok(sh(`((echo x > ${ROOT}/x.md); ls)`));
+  assert.ok(sh(`echo $((echo x > ${ROOT}/x.md); ls)`));
+  assert.equal(sh(`(( 5 > 3 )) && echo $(( 5 > 3 ))`), null);
+});

@@ -26,6 +26,20 @@ test('prMergedFrom: only a merge that happened, with the PR it merged', () => {
   assert.equal(prMergedFrom(bash('gh pr merge 7 --auto --squash', '✓ Pull request #7 will be automatically merged when all requirements are met')), null, 'auto: not merged yet');
   assert.equal(prMergedFrom(bash('gh pr merge 7', 'X Pull request #7 is not mergeable')), null);
   assert.equal(prMergedFrom(bash('gh pr view 7', 'merged pull request #7')), null);
+  // Without a terminal gh prints nothing on a merge: the state read right after it is the proof (a Codex answer is a bare string).
+  const quiet = 'gh pr merge 7 --squash --delete-branch 2>&1 | tail -2; gh pr view 7 --json state --jq .state';
+  assert.deepEqual(prMergedFrom(bash(quiet, 'MERGED')), { repo: 'agent-company', number: 7, title: null });
+  assert.deepEqual(prMergedFrom({ ...bash(quiet, ''), tool_response: 'MERGED\n' }), { repo: 'agent-company', number: 7, title: null });
+  const json = '{"mergeCommit":{"oid":"a"},"state":"MERGED"}';
+  for (const v of ['7 --json state,mergeCommit', '--json state,mergeCommit 7'])
+    assert.equal(prMergedFrom(bash(`gh pr merge 7 --squash; gh pr view ${v}`, json))!.number, 7, v);
+  assert.equal(prMergedFrom(bash('gh pr merge 7 -R o/r; gh pr view https://github.com/o/r/pull/7 --json state', json))!.repo, 'o/r');
+  for (const c of ['gh pr merge 7; gh pr view 7 --json state --jq .state; gh pr view 8 --json state --jq .state', 'gh pr merge my-branch; gh pr view 8 --json state --jq .state',
+    'gh pr merge --squash; gh pr view 8 --json state --jq .state', 'gh pr merge 7 -R o/r; gh pr view 7 -R o/other --json state --jq .state'])
+    assert.equal(prMergedFrom(bash(c, 'OPEN\nMERGED')), null, c);
+  assert.equal(prMergedFrom(bash(quiet, 'GraphQL: Pull Request has merge conflicts (mergePullRequest)\nOPEN')), null);
+  assert.equal(prMergedFrom(bash('gh pr merge 7 --squash; gh pr view 8 --json state --jq .state', 'MERGED')), null, 'the state of another PR');
+  assert.equal(prMergedFrom(bash('gh pr view 7 --json state --jq .state; gh pr merge 7 --squash', 'MERGED')), null, 'read before the merge');
   assert.equal(prMergedFrom({ tool_name: 'Read', tool_input: {}, tool_response: '' }), null);
 });
 

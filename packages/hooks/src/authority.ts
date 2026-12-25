@@ -87,8 +87,7 @@ function checkSimple(words: string[], home: string, depth: number): string | nul
 function checkLine(command: string, home: string, depth = 0): string | null {
   if (depth > 4) return null;
   if (FORK_BOMB.test(command)) return REFUSE.fork;
-  let toks: Tok[];
-  try { toks = lex(command); } catch { return null; }
+  const toks: Tok[] = lex(command);
   let words: string[] = [];
   const flush = (): string | null => { const r = checkSimple(words, home, depth); words = []; return r; };
   for (let i = 0; i < toks.length; i++) {

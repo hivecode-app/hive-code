@@ -22,7 +22,7 @@ Per the default charter in `company/company.md`. If the project has a deviation 
 
 ## 3. Independent review
 
-- `request_review(pr)` opens a reviewer in a clean context ([reviewer](../reviewer/SKILL.md)). If the tool does not exist yet, open a subagent in a clean context with the reviewer skill, without edit tools.
+- `request_review(pr)` opens a reviewer in a clean context ([reviewer](../reviewer/SKILL.md)). If the tool does not exist yet, open a subagent in a clean context with the reviewer skill, without edit tools, or a separate process on an engine that has no subagents.
 - **One round, fixes, and one narrow round** ([reviewer](../reviewer/SKILL.md#rounds-one-full-one-narrow)).
 - **changes in the full review:** fix. A high or medium finding is fixed with a test that fails before the fix. Push, and ask for one narrow review on the diff of the fixes only.
 - **A `### For a ticket` finding in the narrow review** (new, and not coming from the fixes): does not block. Open a ticket for it and link it in the PR.

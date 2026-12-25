@@ -208,7 +208,7 @@ export type HostToHq =
       exitCode?: number | null; signal?: string | null; note?: string;
       /** On `starting`: the session this claude runs (auto-resume only matches its own). */
       sessionId?: string; resume?: boolean;
-      /** Machine-readable failure: session_id_in_use | spawn_failed | no_result | crashed */
+      /** Machine-readable failure: session_id_in_use | spawn_failed | guard_missing | no_result | crashed */
       error?: string;
       /** Tools in flight when claude died. A resume may re-run them
        *  (CLAUDE_CODE_RESUME_INTERRUPTED_TURN, bet 3): side-effect tools need an

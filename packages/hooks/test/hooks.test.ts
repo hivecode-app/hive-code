@@ -178,3 +178,38 @@ test('Stop: an English reply is not blocked, only spooled (owner, 07/11: the blo
   assert.equal(r.stdout, '');
   assert.ok(spoolLines(root, 'dana-1').every((l) => l.event === 'Stop'));
 });
+
+const refusal = (r: Run): string | undefined =>
+  r.stdout ? (JSON.parse(r.stdout) as { hookSpecificOutput: { permissionDecision?: string; permissionDecisionReason?: string } }).hookSpecificOutput.permissionDecisionReason : undefined;
+
+test('--strict (Codex): a call the guard cannot read is refused; without it, it passes as before', async () => {
+  const env = { COMPANY_STATE_DIR: tmpState(), COMPANY_SHIFT: 'cx-1' };
+  const unreadable = ['not json{', '', '[]', '{"tool_input":{"command":"ls"}}', '{"tool_name":"Bash","tool_input":{"cmd":"ls"}}', '{"tool_name":"Bash","tool_input":null}',
+    '{"tool_name":"apply_patch","tool_input":{"command":"*** Some Future Header: x"}}'];
+  for (const input of unreadable) {
+    const r = await runCli(['hook', 'PreToolUse', '--strict'], input, env);
+    assert.equal(r.code, 0);
+    assert.match(refusal(r) ?? '', /could not check this call/, input);
+    assert.equal((await runCli(['hook', 'PreToolUse'], input, env)).stdout, '', input);
+  }
+  for (const input of [{ tool_name: 'Bash', tool_input: { command: 'echo hi' } }, { tool_name: 'apply_patch', tool_input: { command: '*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch' }, cwd: '/tmp' }]) {
+    assert.equal((await runCli(['hook', 'PreToolUse', '--strict'], JSON.stringify(input), env)).stdout, '');
+  }
+  assert.match(refusal(await runCli(['hook', 'PreToolUse', '--strict'], JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'shutdown now' } }), env)) ?? '', /Permission authority refused this/);
+});
+
+test('--strict: an error inside a check refuses, and so does a hook that does not finish', async () => {
+  const env = { COMPANY_STATE_DIR: tmpState(), COMPANY_SHIFT: 'cx-1' };
+  // Deep enough nesting overflows the lexer's stack: a real error inside the checks.
+  const deep = JSON.stringify({ tool_name: 'Bash', tool_input: { command: '$("'.repeat(20000) } });
+  assert.match(refusal(await runCli(['hook', 'PreToolUse', '--strict'], deep, env)) ?? '', /an internal error/);
+  assert.equal((await runCli(['hook', 'PreToolUse'], deep, env)).stdout, '');
+  const stuck = await new Promise<Run>((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI, 'hook', 'PreToolUse', '--strict'], { env: { PATH: process.env.PATH ?? '', HOME: tmpdir(), ...env }, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code, stdout, stderr: '', ms: 0 })); // stdin stays open
+  });
+  assert.match(refusal(stuck) ?? '', /did not finish in time/);
+});

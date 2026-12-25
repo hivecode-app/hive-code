@@ -32,6 +32,25 @@ test('detectMerges: other commands are not merges', () => {
     assert.deepEqual(detectMerges(c, '/w'), [], c);
 });
 
+test('a word that is the whole command ends the scan, and what runs inside it still counts (#19)', () => {
+  for (const c of ['[[ -n "$x" ]] && gh pr view 5', '(( a + 1 )); gh pr view 5', '$(gh pr view 5)', '`gh pr view 5`', 'if [[ $a == b ]]; then gh pr view 5; fi', 'z=$(f "$1"); case "$z" in yes) $(gh auth status);; esac'])
+    assert.deepEqual(detectMerges(c, '/w'), [], c);
+  for (const c of ['$(gh pr merge 5)', '[[ $(gh pr merge 5) ]]', '[[ -n "$(gh pr merge 5)" ]] && ls', '(( $(gh pr merge 5) ))', '[[ a == b ]] || gh pr merge 5',
+    '((gh pr merge 5); ls)', 'ls; ((gh pr merge 5); ls)', '$((gh pr merge 5); ls)', '$(( $(gh pr merge 5) ))', 'echo "$(( 1 + $(gh pr merge 5) ))"',
+    '$(echo ")"; gh pr merge 5)', '((echo "))"; gh pr merge 5); ls)', 'echo [[ ; gh pr merge 5', '[[x; gh pr merge 5'])
+    assert.ok(detectMerges(c, '/w').some((m) => m.ref === '5'), c);
+});
+
+test('nesting costs no more than its length, and too much of it is refused, not passed', () => {
+  const nest = (n: number) => `${'echo $('.repeat(n)}gh pr merge 5${')'.repeat(n)}`;
+  const spaced = (n: number) => `${' $('.repeat(n)}gh pr merge 5${' )'.repeat(n)}`;
+  const t0 = Date.now();
+  assert.equal(detectMerges(nest(40), '/w').length, 1);
+  assert.equal(detectMerges(spaced(40), '/w').length, 1);
+  assert.ok(Date.now() - t0 < 1000);
+  assert.throws(() => detectMerges(nest(80), '/w'), /nested too deep/);
+});
+
 test('approve on the head sha passes; a prefix sha too', async () => {
   assert.equal(await checkMerge('gh pr merge 5', W, gh(view([{ body: approve(SHA), createdAt: '1' }]))), null);
   assert.equal(await checkMerge('gh pr merge 5', W, gh(view([{ body: approve(SHA.slice(0, 8)), createdAt: '1' }]))), null);

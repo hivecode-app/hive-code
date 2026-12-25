@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CodexProcess, codexMcpConfig } from '../src/codex-process.ts';
+import { CodexProcess, codexHooksConfig, codexMcpConfig, codexTaskInstructions } from '../src/codex-process.ts';
 import type { ShiftSpec } from '../src/spec.ts';
 import type { EngineEvent } from '@company/shared';
 
@@ -16,7 +16,7 @@ async function until(fn: () => boolean) {
 function setup() {
   const root = mkdtempSync(join(tmpdir(), 'company-codex-'));
   const spec: ShiftSpec = { identity: 'tester', shift: 'tester-1', sessionId: 'company-session', resume: false,
-    cwd: root, stateRoot: root, settingsFile: '', provider: 'codex', codexBin: fake, env: { CODEX_TEST_LOG: join(root, 'rpc.log') } };
+    cwd: root, stateRoot: root, settingsFile: '', provider: 'codex', codexBin: fake, hookCommand: 'node /h/cli.ts hook', env: { CODEX_TEST_LOG: join(root, 'rpc.log') } };
   return { root, spec };
 }
 
@@ -93,4 +93,68 @@ test('a task worker on Codex: task instructions, no browser (also not the one in
   } finally { await p.stop(100); rmSync(root, { recursive: true, force: true }); }
   // The continuity mode keeps what it had.
   assert.equal(codexMcpConfig(undefined).browser, undefined);
+});
+
+test('our hooks go into the thread config on start and on resume; the handoff is theirs to deliver', async () => {
+  const { root, spec } = setup(); const events: EngineEvent[] = [];
+  mkdirSync(join(root, 'shifts', spec.shift), { recursive: true });
+  writeFileSync(join(root, 'shifts', spec.shift, 'prime.json'), JSON.stringify({ handoff: 'HANDOFF-TEXT' }));
+  let p = new CodexProcess(spec, { onEvent: (e) => events.push(e) });
+  try {
+    p.sendUser('command'); p.sendUser('edit');
+    await until(() => events.filter((e) => e.kind === 'result').length === 2);
+    assert.ok(events.every((e) => e.kind !== 'result' || !e.isError), 'a checked command and a checked edit pass');
+    await p.stop(100);
+    p = new CodexProcess({ ...spec, resume: true }, { onEvent: (e) => events.push(e) });
+    p.sendUser('שלוש');
+    await until(() => events.filter((e) => e.kind === 'result').length === 3);
+    const calls = readFileSync(join(root, 'rpc.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((x) => /^thread\/(start|resume)$/.test(x.method));
+    assert.deepEqual(calls.map((c) => c.method), ['thread/start', 'thread/resume']);
+    for (const { params } of calls) {
+      assert.equal(params.config.bypass_hook_trust, true);
+      const pre = params.config.hooks.PreToolUse[0];
+      assert.equal(pre.hooks[0].command, 'node /h/cli.ts hook PreToolUse --strict');
+      assert.equal(pre.hooks[0].onFailure, 'block', 'this spelling: Codex ignores on_failure without a warning');
+      assert.ok(['Bash', 'apply_patch'].every((t) => new RegExp(pre.matcher).test(t)));
+      assert.equal(params.config.hooks.SessionStart[0].hooks[0].onFailure, 'block');
+      assert.doesNotMatch(params.developerInstructions, /HANDOFF-TEXT/);
+    }
+    assert.deepEqual(calls[0].params.config.hooks, codexHooksConfig(spec.hookCommand!).hooks);
+  } finally { await p.stop(100); rmSync(root, { recursive: true, force: true }); }
+});
+
+for (const [name, hooks, text, why] of [
+  ['a command with no PreToolUse of ours', 'no-pre', 'command', /a command started with no PreToolUse check/],
+  ['a file edit with no PreToolUse of ours', 'no-pre', 'edit', /a file edit started with no PreToolUse check/],
+  ['no SessionStart hook', 'no-session', 'שלום', /no SessionStart hook ran/],
+  ['a SessionStart hook that failed', 'session-failed', 'שלום', /SessionStart hook ended as failed/],
+] as const) test(`${name}: the turn is cut and the shift ends as guard_missing`, async () => {
+  const { root, spec } = setup(); const events: EngineEvent[] = [];
+  const p = new CodexProcess({ ...spec, env: { ...spec.env, CODEX_TEST_HOOKS: hooks } }, { onEvent: (e) => events.push(e) });
+  try {
+    p.sendUser(text);
+    await until(() => p.exited);
+    assert.equal(p.failureReason, 'guard_missing');
+    const results = events.filter((e) => e.kind === 'result');
+    assert.equal(results.length, 1);
+    assert.equal(results[0]!.isError, true);
+    assert.match(results[0]!.text ?? '', why);
+    assert.match(p.stderrTail, why);
+    if (hooks !== 'no-session') assert.match(readFileSync(join(root, 'rpc.log'), 'utf8'), /turn\/interrupt/);
+    assert.throws(() => p.sendUser('עוד'), /not running/);
+  } finally { await p.stop(100); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('without the hooks command Codex does not start', async () => {
+  const { root, spec } = setup();
+  const p = new CodexProcess({ ...spec, hookCommand: undefined });
+  try {
+    await until(() => p.exited);
+    assert.match(p.stderrTail, /does not start without the company hooks/);
+  } finally { await p.stop(100); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('the review runs on the model from the config, or on the CLI default', () => {
+  assert.match(codexTaskInstructions('gpt-x', 'claude-from-config'), /claude -p "<prompt>" --model claude-from-config --permission-mode/);
+  assert.match(codexTaskInstructions('gpt-x'), /claude -p "<prompt>" --permission-mode/);
 });
