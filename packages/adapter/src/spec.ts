@@ -60,6 +60,8 @@ export interface SettingsInput {
    *  --setting-sources project,local (canary setting_sources, 2.1.303). */
   claudeMdExcludes?: string[];
   extra?: Record<string, unknown>;
+  /** The host answers PreToolUse itself (ClaudeProcessHandlers.preToolUse): no command hook for it. */
+  preToolUseInHost?: boolean;
 }
 
 type HookEntry = { matcher?: string; hooks: Array<{ type: 'command'; command: string; timeout?: number }> };
@@ -74,7 +76,7 @@ export function buildSettings(inp: SettingsInput): Record<string, unknown> {
     hooks[ev] = [entry];
   }
   // #115: the main-checkout write guard (packages/hooks/src/guard.ts) answers before the tool runs.
-  hooks.PreToolUse = [{ matcher: PRE_TOOL_USE_MATCHER, hooks: [{ type: 'command', command: cmd('PreToolUse'), timeout: 10 }] }];
+  if (!inp.preToolUseInHost) hooks.PreToolUse = [{ matcher: PRE_TOOL_USE_MATCHER, hooks: [{ type: 'command', command: cmd('PreToolUse'), timeout: 10 }] }];
   if (inp.permissionRequestCommands?.length) {
     hooks.PermissionRequest = [{ hooks: inp.permissionRequestCommands.map((c) => ({ type: 'command' as const, command: c, timeout: 15 })) }];
   }

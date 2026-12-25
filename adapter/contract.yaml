@@ -332,6 +332,16 @@ rows:
     disables: restore at boot
     evidence: "bet 3: CAN'T-TEST (reboot is a forbidden class); Linger=yes"
 
+  - id: guard_hook_callback
+    internal: "control_request initialize {hooks.PreToolUse: [{matcher, hookCallbackIds, timeout}]}; the CLI then sends control_request hook_callback {callback_id, input, tool_use_id} per tool call and takes a hook's JSON as the answer"
+    use: "PreToolUse answered inside shift-host, with no process per tool call (config engine.hostGuard, docs/decisions/0002)"
+    stability: medium
+    canary: "a forbidden command (`shutdown --help`) comes back refused; also live: scripts/smoke-claude-guard.mjs (subagent, resume, merge)"
+    check: [guard_refuses]
+    fast: true
+    disables: "engine.hostGuard (the command hook stays: canary.mjs --guard command)"
+    evidence: "2.1.303: an error answer lets the call through, no answer blocks after the timeout (docs/decisions/0002); so the adapter always answers, with a deny on an error"
+
   - id: http_hooks_forbidden
     internal: "hook type http"
     use: never used; buildSettings throws on any non-command hook

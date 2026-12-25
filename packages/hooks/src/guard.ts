@@ -221,7 +221,7 @@ export function bashWrite(command: string, cwd0: string, root: string, home: str
     if (deployer && (deploy(cmd) || ((cmd === 'bash' || cmd === 'sh') && deploy(args[0])))) return null;
     if (redirect) return redirect;
     if (!cmd) return null;
-    if (cmd === 'cd' || cmd === 'pushd') { cwd = args[0] && args[0] !== '-' ? abs(args[0]) : home; return null; }
+    if (cmd === 'cd' || cmd === 'pushd') { cwd = args[0] && args[0] !== '-' ? abs(args[0]) : home; scanned(cwd.length); return null; }
     if (/(^|\/)apply_?patch$/.test(cmd)) { // Codex runs a patch under both names
       const p = patchTargets(command).find(hit);
       if (p) return `\`${cmd}\` on \`${abs(p)}\``;
@@ -283,6 +283,20 @@ export interface Tok { w?: string; op?: string; subs?: string[] }
 
 const OPS = /^(&&|\|\||;;|\|&|&>>|&>|>>|>\||>&|<<<|<<-|<<|<&|<>|[;|&<>()])/;
 
+/** How many characters one check may read. Group ends are searched again from every nested `(`, so a hostile command costs
+ *  the square of its length, and shift-host does nothing else meanwhile. An ordinary 128 KB command (the kernel's limit for
+ *  one argument) needs a few hundred thousand. */
+const SCAN_LIMIT = 5_000_000;
+export class TooComplex extends Error { constructor() { super('the command is too complex to check'); } }
+let scanLeft = Infinity;
+export const scanned = (n: number): void => { scanLeft -= n; if (scanLeft < 0) throw new TooComplex(); };
+
+/** Runs a synchronous check, and throws TooComplex when it reads more than SCAN_LIMIT. */
+export function bounded<T>(check: () => T): T {
+  scanLeft = SCAN_LIMIT;
+  try { return check(); } finally { scanLeft = Infinity; }
+}
+
 /** End index (exclusive) of a `$(`, `((` or `[[` group starting at i, nesting and quotes respected. */
 function groupEnd(s: string, i: number, open: string, close: string): number {
   let depth = 0; let j = i;
@@ -294,9 +308,10 @@ function groupEnd(s: string, i: number, open: string, close: string): number {
       j++; continue;
     }
     if (s.startsWith(open, j)) { depth++; j += open.length; continue; }
-    if (s.startsWith(close, j)) { depth--; j += close.length; if (depth === 0) return j; continue; }
+    if (s.startsWith(close, j)) { depth--; j += close.length; if (depth === 0) { scanned(j - i); return j; } continue; }
     j++;
   }
+  scanned(j - i);
   return s.length;
 }
 
@@ -310,6 +325,7 @@ const BEFORE_COMMAND = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'un
  * `$(…)`, backticks, `((…))` and `[[…]]` stay inside one opaque word; what runs inside them is in its `subs`.
  */
 export function lex(s: string): Tok[] {
+  scanned(s.length);
   const out: Tok[] = [];
   const heredocs: string[] = [];
   let cur = ''; let inWord = false; let wantDelim = false; let i = 0;

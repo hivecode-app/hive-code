@@ -1,6 +1,6 @@
 # 0002: The Claude Agent SDK inside shift-host
 
-- **Status:** recommendation from a spike. Nothing here is built into the product yet.
+- **Status:** accepted. Step 1 of the plan (the guard) is built, and off until a project is listed in `engine.hostGuard`. The rest is a recommendation from a spike.
 - **Date:** 2026-12-25
 - **Scope:** `packages/adapter`, `packages/shift-host`, `packages/mcp-company`, `packages/hooks`. The engine interface is defined in [0001](0001-engine-agnostic.md); this document does not change it.
 - **Versions:** Claude Code 2.1.303 (our pinned binary), Agent SDK 0.3.303, Node 22.24, model Haiku. Where noted, also Claude Code 2.1.358.
@@ -110,10 +110,29 @@ Each step is one PR, behind a switch, on one project first.
 
 | Step | What goes in | Done when |
 |---|---|---|
-| **1. Guard** | `PreToolUse` answered by `shift-host`, with the heavy-command reminder that the spike left out; contract rows and canary checks | The canary fails if a forbidden command is not refused, and the time per tool call drops |
+| **1. Guard** (built, see [below](#step-1-as-built)) | `PreToolUse` answered by `shift-host`, with the heavy-command reminder that the spike left out; contract rows and canary checks | The canary fails if a forbidden command is not refused, and the time per tool call drops |
 | **2. MCP server** | `company` in-process; `recall` checked for blocking | A worker runs a full day with two processes, and `hq` sees every operation |
 | **3. Newer pinned binary** | `onFailure: "block"` takes effect | A guard that throws on purpose is refused |
 | **4. Other hooks** | `PostToolUse` and the rest, if step 1 shows the time matters | No `node` process per tool call |
+
+### Step 1 as built
+
+- **Switch:** `engine.hostGuard` in `hq.config.json`, a list of projects, for example `{"engine": {"hostGuard": ["hive-code"]}}`. Empty by default. A shift picks it up at its next start, and removing the project brings the command hook back.
+- **One decision, two callers:** `packages/hooks/src/pre-tool-use.ts` holds the five classes, the checkout guard, the merge gate and the heavy-command reminder. `cli.ts` calls it for the command hook (Codex, and Claude by default), `shift-host` for the callback.
+- **It refuses when it cannot check.** An error in a check is a refusal, and so is a call it cannot read. We always send an answer, because 2.1.303 lets a call through on an error reply.
+- **No guard, no shift.** Messages wait in `shift-host` until the CLI confirms the hook. If it does not, or if a guarded tool call later succeeds without having asked us, the shift stops with `guard_missing` and `hq` tells whoever opened the task, or the project's lead when the shift had none. The second case is found only after that one call ran.
+- **The checks must stay fast on any input**, since they now share an event loop with the worker. The fork bomb pattern took minutes on a long line, and is now a linear scan. A command whose nesting makes the lexer read more than 5 million characters is refused, on every engine, strict or not (40 KB of `(` took 49 s before).
+- **A stop waits for the turn, within its grace.** The answers travel on stdin, so closing it in the middle of a turn would refuse the turn's next call. `stop` closes it when the turn and the lines already sent end, or when the grace runs out.
+
+Measured with `scripts/smoke-claude-guard.mjs` on 2.1.303 and Haiku: `true` as a Bash call, 20 calls per round, from the `tool_use` event to its result, on a busy server (load 12 to 21 on 8 cores). The rounds alternate, because the load moves the numbers.
+
+| Round | Command hook, median | In `shift-host`, median | `node` processes for the guard, per call |
+|---|---|---|---|
+| 1 | 1,973 ms | 675 ms | 1 → 0 |
+| 2 | 1,307 ms | 568 ms | 1 → 0 |
+| 3 | 1,035 ms | 547 ms | 1 → 0 |
+
+What is left includes the `PostToolUse` hook, which still starts a process after every `Bash` (step 4). The same script checks, both ways, that a real session is refused a forbidden command (also in a subagent and after a resume) and a merge with no review, and that a reviewed merge goes through.
 
 This fits [0001](0001-engine-agnostic.md): the change stays inside the Claude adapter, behind `WorkerProcess`. Codex keeps the stdio MCP server and the command hooks, so both must stay in the repo.
 

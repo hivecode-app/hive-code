@@ -4,6 +4,8 @@
 // a time, honoring the queue. FAKE_CLAUDE_TURN_MS slows a turn down.
 // `TOOL {"name":"Bash","input":{...},"ms":N}` runs one tool for N ms first. As measured on 2.1.289, a `now`
 // line queued meanwhile ends the turn right after the tool (before the next step), and an interrupt cuts it.
+// PreToolUse in the host (hook_callback, measured on 2.1.303): `initialize` registers it, and a TOOL then asks before it runs.
+// FAKE_CLAUDE_HOOKS=refuse answers initialize with an error, `silent` never answers it, `skip` takes it and never asks.
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 
@@ -17,6 +19,9 @@ if (process.env.FAKE_CLAUDE_IN_USE) {
 const dieMidTurn = !!process.env.FAKE_CLAUDE_DIE_MIDTURN;
 const out = (o) => process.stdout.write(JSON.stringify({ ...o, session_id: sid }) + '\n');
 const queue = [];
+const hooksMode = process.env.FAKE_CLAUDE_HOOKS;
+let preToolUse = null;
+const asked = new Map();
 let busy = false;
 let inited = false;
 let current = null;
@@ -52,11 +57,19 @@ function runNext() {
     const tool = JSON.parse(content.slice(5));
     const id = 'toolu_' + m.uuid.slice(0, 8);
     out({ type: 'assistant', message: { id: 'msg_t' + m.uuid.slice(0, 8), role: 'assistant', content: [{ type: 'tool_use', id, name: tool.name, input: tool.input }] } });
-    m.timer = setTimeout(() => {
-      out({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok', is_error: false }] }, parent_tool_use_id: null });
-      if (queue[0]?.priority === 'now') return endTurn(m, '');
-      m.timer = setTimeout(() => endTurn(m, text), turnMs);
-    }, tool.ms ?? 50);
+    const run = (answer) => {
+      const denied = answer?.hookSpecificOutput?.permissionDecision === 'deny';
+      m.timer = setTimeout(() => {
+        out({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: denied ? answer.hookSpecificOutput.permissionDecisionReason : 'ok', is_error: denied || !!tool.fail }] }, parent_tool_use_id: null });
+        if (queue[0]?.priority === 'now') return endTurn(m, '');
+        m.timer = setTimeout(() => endTurn(m, text), turnMs);
+      }, denied ? 0 : tool.ms ?? 50);
+    };
+    if (!preToolUse || hooksMode === 'skip' || tool.fail || !new RegExp(`^(?:${preToolUse.matcher})$`).test(tool.name)) return run(null);
+    const rid = randomUUID();
+    asked.set(rid, run);
+    out({ type: 'control_request', request_id: rid, request: { subtype: 'hook_callback', callback_id: preToolUse.hookCallbackIds[0], tool_use_id: id,
+      input: { hook_event_name: 'PreToolUse', cwd: tool.cwd ?? process.cwd(), tool_name: tool.name, tool_input: tool.input, tool_use_id: id } } });
     return;
   }
   // `THINK <ms>`: the model thinks for ms with no tool. As seen on rotem 21/10 (2.1.303), a `now` line meanwhile
@@ -115,6 +128,11 @@ rl.on('line', (line) => {
   } else if (o.type === 'control_request') {
     const st = o.request?.subtype;
     let response = {};
+    if (st === 'initialize') {
+      if (hooksMode === 'silent') return;
+      if (hooksMode === 'refuse') { out({ type: 'control_response', response: { subtype: 'error', request_id: o.request_id, error: 'unsupported initialize' } }); return; }
+      preToolUse = o.request.hooks?.PreToolUse?.[0] ?? null;
+    }
     if (st === 'get_usage') response = { rate_limits: { five_hour: { utilization: 12, resets_at: '2026-10-20T05:00:00Z' }, seven_day: { utilization: 40, resets_at: '2026-10-24T04:00:00Z' } } };
     else if (st === 'get_context_usage') response = { totalTokens: 1234, maxTokens: 200000 };
     else if (st === 'interrupt') {
@@ -127,6 +145,10 @@ rl.on('line', (line) => {
       }
     }
     out({ type: 'control_response', response: { subtype: 'success', request_id: o.request_id, response } });
+  } else if (o.type === 'control_response') {
+    // As the real CLI before 2.1.317: an error answer lets the call through.
+    asked.get(o.response?.request_id)?.(o.response.subtype === 'success' ? o.response.response : null);
+    asked.delete(o.response?.request_id);
   }
 });
 rl.on('close', () => {

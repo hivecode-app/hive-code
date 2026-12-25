@@ -6,7 +6,7 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
-import { lex, type Tok } from './guard.ts';
+import { lex, scanned, type Tok } from './guard.ts';
 
 export interface MergeTarget {
   /** owner/name, or undefined: gh decides from the cwd. */
@@ -59,6 +59,7 @@ export function detectMerges(command: string, cwd0: string): MergeTarget[] {
       if (/\s/.test(words[i] ?? '')) { scan(words[i]!, cwd, depth + 1); return; }
       if (SHELLS.has((words[i] ?? '').replace(/^.*\//, ''))) { for (const w of words.slice(i + 1)) if (/\s/.test(w)) scan(w, cwd, depth + 1); return; }
       if (words[i] === 'cd' && words[i + 1]) {
+        scanned(cwd.length);
         const d = words[i + 1]!;
         cwd = isAbsolute(d) ? resolve(d) : resolve(cwd, d);
         return;

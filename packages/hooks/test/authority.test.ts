@@ -51,3 +51,13 @@ test('#480: the hook CLI denies in PreToolUse, under bypassPermissions too', asy
   assert.equal(j.hookSpecificOutput.permissionDecision, 'deny');
   assert.match(j.hookSpecificOutput.permissionDecisionReason, /recursive delete/);
 });
+
+test('a long line does not hold the check up: it runs inside shift-host, where it would freeze the worker', () => {
+  const start = ':()' + '{ ';
+  for (const command of [start + '|&'.repeat(20_000), start.repeat(20_000), start + '|&' + '}'.repeat(20_000), `gh ${'a '.repeat(50_000)}`]) {
+    const t0 = performance.now();
+    assert.equal(checkAuthority({ tool_name: 'Bash', tool_input: { command } }), null);
+    assert.ok(performance.now() - t0 < 3000, command.slice(0, 20));
+  }
+  assert.match(checkAuthority({ tool_name: 'Bash', tool_input: { command: `echo\n${start}:|:& };:` } })!, /fork bomb/);
+});
