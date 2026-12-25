@@ -147,6 +147,31 @@ test('matchesExpect: full email exact, bare handle = local part', () => {
   assert.ok(!matchesExpect('owner-account@example.com', 'hive-owner'));
   assert.ok(matchesExpect('owner-account@example.com', 'owner-account@example.com'));
   assert.ok(!matchesExpect('owner-account@other.com', 'owner-account@example.com'));
+  assert.ok(matchesExpect('owner-account@example.com', ''));
+  assert.ok(matchesExpect('owner-account@example.com', '  '));
+});
+
+test('an account with no `expect` takes any login, but not one that is already registered', async () => {
+  const f = fakes();
+  const accounts = [{ name: 'claude', label: 'Claude', expect: '', managed: false }, { name: 'extra', label: 'extra', expect: '', managed: true }];
+  const e = await makeEnv({ cfg: { claudeHome: f.claudeHome, accounts }, deps: { accounts: f.deps } });
+  try {
+    const acct = e.hq.accounts;
+    await until(() => acct.get('claude')!.health === 'ok', 2000, 'default account verified');
+    assert.equal(acct.get('claude')!.note, null);
+
+    const { askId } = await acct.startLogin('extra');
+    assert.match(e.hq.mailbox.getAsk(askId)!.question, /ומתחברים\.\n/);
+    acct.cancelLogin('extra', 'test');
+
+    const dir = acct.get('extra')!.config_dir;
+    f.profiles.set(dir, PRIMARY);
+    const dup = await acct.verify('extra');
+    assert.equal(dup.health, 'wrong_account');
+    assert.equal(dup.note, 'זה אותו חשבון כמו Claude. נסה שוב עם חשבון אחר.');
+    f.profiles.set(dir, SECOND);
+    assert.equal((await acct.verify('extra')).health, 'ok');
+  } finally { await e.cleanup(); }
 });
 
 test('readProfile falls back to the CLI cache (~/.claude.json next to ~/.claude) when the API is unreachable', async () => {

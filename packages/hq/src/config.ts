@@ -176,7 +176,7 @@ export interface HqConfig {
 export interface AccountDef {
   name: string;
   label: string;
-  /** Email he asked to connect, or just its local part (verified after every login). */
+  /** Email he asked to connect, or just its local part (verified after every login). Empty = any account. */
   expect: string;
   managed: boolean;
 }
