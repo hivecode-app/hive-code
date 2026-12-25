@@ -1,4 +1,5 @@
 // recall: ask hq (3s budget), else the local L3 index over memory/ (+ extra sources).
+import { Worker } from 'node:worker_threads';
 import type { RecallItem, RecallRequest, RecallResponse } from '@company/shared';
 import { openL3, renderFull, renderSnippet, scopeMatches, TOP_RECORD_BUDGET } from './l3.ts';
 import type { L3Source } from './l3.ts';
@@ -35,7 +36,7 @@ export async function recall(req: RecallQuery, deps: RecallDeps): Promise<Recall
     deps.log?.(`recall: hq failed (${e instanceof Error ? e.message : String(e)}); using local fallback`);
   }
   const opts = { ...(deps.stateRoot ? { stateRoot: deps.stateRoot } : {}), ...(deps.extraSources ? { extraSources: deps.extraSources } : {}) };
-  return { items: localRecall(deps.repo, queries, req.scope, limit, opts), partial: true, note: FALLBACK_NOTE };
+  return { items: await localRecallInThread(deps.repo, queries, req.scope, limit, opts), partial: true, note: FALLBACK_NOTE };
 }
 
 /** memory/company/x.md -> company; memory/projects/lumo/x.md -> project:lumo;
@@ -50,6 +51,20 @@ export function scopeOf(relPath: string): string {
 }
 
 export interface LocalRecallOptions { stateRoot?: string; extraSources?: L3Source[] }
+
+const LOCAL_TIMEOUT_MS = 30_000;
+
+/** localRecall in a thread that lives for this one call: reading and indexing memory/ is synchronous, and in shift-host it
+ *  would hold up the guard and the event log. A crash, a memory overrun or a timeout there is an error of this call only. */
+export function localRecallInThread(...args: Parameters<typeof localRecall>): Promise<RecallItem[]> {
+  return new Promise((resolve, reject) => {
+    const w = new Worker(new URL('./recall-thread.ts', import.meta.url), { workerData: args, resourceLimits: { maxOldGenerationSizeMb: 512 } });
+    const timer = setTimeout(() => { reject(new Error(`local recall took over ${LOCAL_TIMEOUT_MS / 1000}s`)); void w.terminate(); }, LOCAL_TIMEOUT_MS);
+    w.once('message', resolve);
+    w.once('error', reject);
+    w.once('exit', () => { clearTimeout(timer); reject(new Error('local recall ended without an answer')); });
+  });
+}
 
 /** L3 BM25 over <repo>/memory/** + extra sources (COMPANY_L3_EXTRA_SOURCES). The top
  *  item carries the full record (<=1800 chars), the rest a snippet. An exact id wins. */

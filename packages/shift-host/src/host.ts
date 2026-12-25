@@ -10,6 +10,7 @@ import {
   type LoggedFrame, type ErrorCode, type SendReply,
 } from '@company/shared';
 import { ClaudeProcess, CodexProcess, codexConsumedLines, consumedLines, type ClaudeProcessHandlers, procStartOf, readTranscript, toContextReply, toUsageReply, projectsDir, type ShiftSpec, type WorkerProcess } from '@company/adapter';
+import type { CompanyServer } from '@company/mcp-company';
 import { DurableLog, type FrameInput } from './log.ts';
 import { SpoolReader } from './spool.ts';
 import { safeToInterrupt } from './safe-tools.ts';
@@ -23,6 +24,9 @@ export interface HostOptions {
   onExit?: (code: number) => void;
   /** Claude: the host answers PreToolUse itself (docs/decisions/0002). Absent = the command hook in the settings file. */
   preToolUse?: ClaudeProcessHandlers['preToolUse'];
+  /** Claude: the `company` MCP server, answered in this process (docs/decisions/0002). Opened only once this host holds the
+   *  shift's lock, because it owns the shift's WAL. Absent = the stdio server in the mcp config. */
+  openCompany?: () => CompanyServer;
 }
 
 interface Delivery { uuid: string; state: DeliveryState; text?: string }
@@ -59,6 +63,7 @@ export class ShiftHost {
   private claudeVersion: string | null = null;
   private readonly startedAt = new Date().toISOString();
   private readonly o: HostOptions;
+  private company: CompanyServer | null = null;
   private lingerTimer: NodeJS.Timeout | null = null;
   private readonly sockets = new Set<Socket>();
   private lockPath: string;
@@ -104,11 +109,13 @@ export class ShiftHost {
   // ------------------------------------------------------------ claude
 
   private spawnClaude(): void {
+    const company = this.company = this.o.openCompany?.() ?? null;
     const handlers = {
       onEvent: (ev: EngineEvent) => this.onEngineEvent(ev),
       onLifecycle: (l: { commandUuid: string; state: string }) => this.onLifecycle(l.commandUuid, l.state),
       onExit: (code: number | null, signal: string | null) => this.onClaudeExit(code, signal),
       ...(this.o.preToolUse ? { preToolUse: this.o.preToolUse } : {}),
+      ...(company ? { mcpServers: { company: (line: string) => company.handle(line) } } : {}),
     };
     this.claude = this.o.makeProcess ? this.o.makeProcess(this.spec, handlers)
       : this.spec.provider === 'codex' ? new CodexProcess(this.spec, handlers) : new ClaudeProcess(this.spec, handlers);
@@ -522,6 +529,7 @@ export class ShiftHost {
     this.shutDown = true;
     if (this.exitDone) await this.exitDone;   // the exited frame is written before the log closes
     if (this.lingerTimer) clearTimeout(this.lingerTimer);
+    await this.company?.stop();
     this.spool.close();
     this.log.close();
     this.writeHostJson();

@@ -16,14 +16,17 @@ export interface ClaudeProcessHandlers {
   /** Answers PreToolUse in this process, over the control channel, instead of a command hook in --settings
    *  (SettingsInput.preToolUseInHost). null lets the call through; an error refuses it. */
   preToolUse?: (input: unknown) => Promise<object | null>;
-  /** How long the CLI has to confirm the guard (tests). */
-  guardReadyMs?: number;
+  /** MCP servers answered in this process, over the control channel, by server name: a JSON-RPC line in, the reply line
+   *  out (null for a notification). They are not in the --mcp-config file. */
+  mcpServers?: Record<string, (line: string) => Promise<string | null>>;
+  /** How long the CLI has to confirm the guard and the MCP servers (tests). */
+  hostReadyMs?: number;
 }
 
 const GUARD_CALLBACK = 'pre-tool-use';
 const GUARDED = new Set(PRE_TOOL_USE_MATCHER.split('|'));
 /** The CLI answers `initialize` once it is up; on a loaded server that takes a while. */
-const GUARD_READY_MS = 60_000;
+const HOST_READY_MS = 60_000;
 const TURN_EVENTS = new Set(['user_echo', 'text', 'text_delta', 'thinking_delta', 'tool_use', 'tool_result']);
 
 export function procStartOf(pid: number): string | null {
@@ -32,6 +35,11 @@ export function procStartOf(pid: number): string | null {
     return s.slice(s.lastIndexOf(')') + 2).split(' ')[19] ?? null;   // field 22: starttime
   } catch { return null; }
 }
+
+type SelfStop = 'guard_missing' | 'company_tools_missing' | 'auto_mode_missing';
+const STOPPED: Record<SelfStop, string> = {
+  guard_missing: 'the guard is missing', company_tools_missing: 'the company tools are missing', auto_mode_missing: 'auto mode is not on',
+};
 
 interface Pending { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }
 
@@ -59,9 +67,9 @@ export class ClaudeProcess {
   private readonly queue: EngineEvent[] = [];
   private waiters: Array<(r: IteratorResult<EngineEvent>) => void> = [];
   private readonly exitPromise: Promise<void>;
-  /** Why the adapter ended the shift itself: no guard, or not in the auto mode it was started in. */
-  private selfStop: 'guard_missing' | 'auto_mode_missing' | null = null;
-  /** User lines wait here until the CLI confirms the guard; null once they may go straight in. */
+  /** Why the adapter ended the shift itself: no guard, no company tools, or not in the auto mode it was started in. */
+  private selfStop: SelfStop | null = null;
+  /** User lines wait here until the CLI confirms what the host answers; null once they may go straight in. */
   private held: unknown[] | null = null;
   /** Guarded tool calls that have not ended, by id: did the guard answer them? */
   private readonly guardedCalls = new Map<string, boolean>();
@@ -120,7 +128,7 @@ export class ClaudeProcess {
         if (this.pid <= 0) { this.spawnError = e.message; this.stdinDead = true; }
       });
     });
-    if (handlers.preToolUse) this.registerGuard();
+    if (this.hostAnswers) this.registerHost();
   }
 
   private onLine(line: string): void {
@@ -135,6 +143,9 @@ export class ClaudeProcess {
         this.failShift('auto_mode_missing', o.permissionMode !== 'auto' ? `Auto permission mode is not on (the CLI says ${o.permissionMode}).`
           : `Auto permission mode needs Claude Code ${AUTO_MODE_MIN_VERSION} or later (this is ${o.claude_code_version}).`);
       }
+      // `failed`: it answered nothing useful at start. The CLI goes on without the tools, and says nothing.
+      const down = Array.isArray(o.mcp_servers) ? Object.keys(this.h.mcpServers ?? {}).filter((name) => !o.mcp_servers.some((s: any) => s?.name === name && s.status !== 'failed')) : [];
+      if (down.length) this.failShift('company_tools_missing', `The CLI has no working MCP server ${down.join(', ')}.`);
     }
     if (n.control) {
       const p = this.pending.get(n.control.requestId);
@@ -164,18 +175,25 @@ export class ClaudeProcess {
     }
   }
 
-  /** Nothing reaches the model before the CLI confirms the hook: without it, no call would be checked. */
-  private registerGuard(): void {
+  /** The CLI asks this process during a turn: for the guard, for MCP servers, or both. */
+  private get hostAnswers(): boolean { return !!this.h.preToolUse || !!this.h.mcpServers; }
+
+  /** Nothing reaches the model before the CLI confirms: without the hook no call would be checked, and without the company
+   *  tools the worker cannot report. */
+  private registerHost(): void {
     this.held = [];
     this.control('initialize', {
+      ...(this.h.mcpServers ? { sdkMcpServers: Object.keys(this.h.mcpServers) } : {}),
       // A second net: answerGuard always answers, with a deny on an error. onFailure is read from 2.1.317 on.
-      hooks: { PreToolUse: [{ matcher: PRE_TOOL_USE_MATCHER, hookCallbackIds: [GUARD_CALLBACK], timeout: 10, onFailure: 'block' }] },
-    }, this.h.guardReadyMs ?? GUARD_READY_MS).then(() => {
+      ...(this.h.preToolUse ? { hooks: { PreToolUse: [{ matcher: PRE_TOOL_USE_MATCHER, hookCallbackIds: [GUARD_CALLBACK], timeout: 10, onFailure: 'block' }] } } : {}),
+    }, this.h.hostReadyMs ?? HOST_READY_MS).then(() => {
       const lines = this.held ?? [];
       this.held = null;
       for (const l of lines) this.write(l);
     }, (e: Error) => {
-      if (!this.exited && !this.stdinDead) this.guardMissing(`the CLI did not take the hook (${e.message})`);
+      if (this.exited || this.stdinDead) return;
+      if (this.h.preToolUse) this.guardMissing(`the CLI did not take the hook (${e.message})`);
+      else this.failShift('company_tools_missing', `The CLI did not take the company tools (${e.message}).`);
     });
   }
 
@@ -194,7 +212,7 @@ export class ClaudeProcess {
   /** Nothing holds this worker to the rules: end the shift, loudly. */
   private guardMissing(why: string): void { this.failShift('guard_missing', `The company's guard did not run: ${why}.`); }
 
-  private failShift(reason: 'guard_missing' | 'auto_mode_missing', why: string): void {
+  private failShift(reason: SelfStop, why: string): void {
     if (this.selfStop) return;
     this.selfStop = reason;
     this.stderrTail += `\n[adapter] ${why} The shift was stopped.`;
@@ -216,10 +234,26 @@ export class ClaudeProcess {
     this.write({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
   }
 
+  /** Always answers, and never throws: a tool that breaks is an error the model reads, not the end of the host. */
+  private async answerMcp(requestId: string, req: any): Promise<void> {
+    const id = req.message?.id;
+    let reply: unknown;
+    try {
+      const handle = this.h.mcpServers?.[req.server_name];
+      if (!handle) throw new Error(`unknown MCP server ${req.server_name}`);
+      const line = await handle(JSON.stringify(req.message));
+      reply = line === null ? { jsonrpc: '2.0', id: 0, result: {} } : JSON.parse(line);   // the CLI waits for an answer to a notification too
+    } catch (e) {
+      reply = { jsonrpc: '2.0', id: id ?? 0, error: { code: -32603, message: e instanceof Error ? e.message : String(e) } };
+    }
+    this.write({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response: { mcp_response: reply } } });
+  }
+
   /** bypassPermissions should never ask, but if it does, allow (multica "control auto-allow"). In auto mode a question is
    *  an action the classifier blocked: allowing it here would undo the block. */
   private answerInbound(requestId: string, subtype: string, req: any): void {
     if (subtype === 'hook_callback') { void this.answerGuard(requestId, req); return; }
+    if (subtype === 'mcp_message') { void this.answerMcp(requestId, req); return; }
     const response = subtype === 'can_use_tool'
       ? this.spec.permissionMode === 'auto'
         ? { behavior: 'deny', message: 'Blocked by auto mode, and nobody is here to approve it. Do not work around it: report it if it holds up the task.' }
@@ -241,7 +275,7 @@ export class ClaudeProcess {
   /** stdin user line (B.4). Returns the uuid the CLI will echo. Throws if stdin is gone. */
   sendUser(text: string, priority: Priority = 'next', uuid: string = newUuid()): string {
     const line = { type: 'user', uuid, priority, parent_tool_use_id: null, message: { role: 'user', content: text } };
-    if (this.selfStop) throw new Error(`claude stopped: ${this.selfStop === 'guard_missing' ? 'the guard is missing' : 'auto mode is not on'}`);
+    if (this.selfStop) throw new Error(`claude stopped: ${STOPPED[this.selfStop]}`);
     if (this.stopping) throw new Error('claude is stopping');
     if (this.held && !this.exited && !this.stdinDead) this.held.push(line);
     else if (!this.write(line)) throw new Error('claude stdin closed');
@@ -281,10 +315,10 @@ export class ClaudeProcess {
 
   private get busy(): boolean { return this.turnOpen || this.waiting.size > 0; }
 
-  /** The guard answers over stdin. Closed in the middle of a turn, the CLI refuses the turn's next call and tells the model
-   *  that the user stopped it. So stdin closes when the turn and the lines before it end, or at the end of the grace. */
+  /** The guard and the MCP servers answer over stdin. Closed in the middle of a turn, the CLI refuses the turn's next call and
+   *  tells the model that the user stopped it. So stdin closes when the turn and the lines before it end, or at the end of the grace. */
   private async closeAfterTurn(graceMs: number): Promise<void> {
-    if (!this.h.preToolUse || this.selfStop || !this.busy) return;
+    if (!this.hostAnswers || this.selfStop || !this.busy) return;
     let timer: NodeJS.Timeout | undefined;
     await Promise.race([this.exitPromise, new Promise<void>((r) => { this.onIdle = r; timer = setTimeout(r, graceMs); })]);
     clearTimeout(timer);

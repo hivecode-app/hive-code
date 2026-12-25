@@ -11,10 +11,12 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - A merged change to the company's rules reaches new sessions by itself: `hq` fast-forwards `~/company` to `origin/main`, checks it and loads it. It never overwrites local changes, and tells the manager when something is in the way. The switch is `company-sync`, and `company sync` does it on request.
 - Auto permission mode for task workers, off by default: Claude Code checks each action of the worker and can block it. A switch in the app's work settings sets it for new Claude tasks, and `permission_mode` in `open_team` for one task. It needs Claude Code 2.1.358 or later, and is refused with the reason on an older one. A task keeps its mode. The task page shows the mode and the blocked actions, a worker that stops after a block marks the task stuck and its opener is told, and `GET /api/permission-modes` compares the two modes: tasks done and stuck, blocks, time and tokens.
 - `engine.hostGuard` in `hq.config.json`: a list of projects whose Claude workers have every tool call checked inside the worker's own host process, without starting a process per call. Off by default. If the check cannot run, the call is refused.
+- `engine.hostMcp` in `hq.config.json`: a list of projects whose Claude workers have the company tools (`tell`, `recall` and the rest) answered inside the worker's own host process, without a server process per worker. Off by default. If the tools do not connect, the shift stops and whoever opened the task is told.
 
 ### Fixed
 - The merge hook refused some commands that merge nothing, with "internal error in the hook" ([#19](https://github.com/hivecode-app/hive-code/issues/19)).
 - The command guard reads more forms of the commands it already refuses: `git` behind a path or a wrapper such as `env` or `timeout`, `git update-ref` and `git fetch` into `main`, a patch run through `eval` or `bash -c`, and commands after `[[` or inside `case` ([#38](https://github.com/hivecode-app/hive-code/issues/38), [#39](https://github.com/hivecode-app/hive-code/issues/39)).
+- A message with one very long word (100,000 characters and up) no longer hangs the tool that sends it.
 - Merges by workers are recorded again: `gh pr merge` prints nothing without a terminal, so the pull request state that follows it counts too.
 
 ### Changed

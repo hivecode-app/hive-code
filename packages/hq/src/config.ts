@@ -93,6 +93,9 @@ export interface HqConfig {
     /** Projects whose Claude shifts have PreToolUse answered inside shift-host, with no process per tool call
      *  (docs/decisions/0002, step 1). The rest keep the command hook. */
     hostGuard: string[];
+    /** Projects whose Claude shifts have the `company` tools answered inside shift-host, with no server process per worker
+     *  (docs/decisions/0002, step 2). The rest keep the stdio server. */
+    hostMcp: string[];
   };
   /** mailbox.ts heldUntil: a worker's message that can wait is gathered with the others, one wake for all of them. */
   batching: {
@@ -262,7 +265,7 @@ export function loadConfig(overrides: Partial<HqConfig> = {}): HqConfig {
     },
     rotation: { enabled: true, restIdleMs: 60 * 60_000, restContextTokens: 150_000, maxContextTokens: 600_000, handoffWaitMs: 10 * 60_000,
       compactContextTokens: 250_000, compactQuietMs: 2 * 60_000 },
-    engine: { model: 'claude-opus-5-5', effort: null, effortByTeam: { personal: 'medium' }, hostGuard: [] },
+    engine: { model: 'claude-opus-5-5', effort: null, effortByTeam: { personal: 'medium' }, hostGuard: [], hostMcp: [] },
     batching: { enabled: true, gatherMs: 10 * 60_000 },
     capacity: { reserveMb: 4096, rssIdleMb: 400, rssWorkMb: 1300, residents: org.residents.length ? org.residents : [managerId], maxSlots: 8, maxLoad: 1.5,
       psiMaxPct: 10, swapLowMb: 512, swapLowExtraMb: 2048, swapPsiPct: 1 },
