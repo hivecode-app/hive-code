@@ -82,6 +82,12 @@ test('dictate: a rejected server credential, no credential, and a dead service a
     const r = await none.transcribe(none.device, new Uint8Array(4_000_000));
     assert.equal(r.status, 503);
     assert.equal((await r.json() as { code?: string }).code, 'no_dictate_server', 'the app does not offer to try again');
+    none.cfg.dictate.live = { account: 'main' };
+    const again = await none.transcribe(none.device);
+    assert.equal(again.status, 503);
+    assert.equal((await again.json() as { code?: string }).code, undefined, 'the live dictation is on: he can try again');
+    none.hq.store.setToggle('dictation-live', false);
+    assert.equal((await (await none.transcribe(none.device)).json() as { code?: string }).code, 'no_dictate_server');
   } finally { await none.cleanup(); }
 
   const dead = await env({ url: 'http://127.0.0.1:1', token: 'svc-token' });

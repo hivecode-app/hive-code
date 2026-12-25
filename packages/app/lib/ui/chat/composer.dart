@@ -161,11 +161,10 @@ class _ComposerState extends State<Composer> {
 
   void _jobsChanged() {
     if (!mounted) return;
-    // A recording of this chat that is all text goes into the field, wherever it was recorded from.
-    final text = _jobs.take(widget.identityId);
-    if (text != null && text.isNotEmpty) _insert(text);
-    final heard = _jobs.takeHeard(widget.identityId);
-    if (heard != null) _insert(heard);
+    // The text of this chat's recordings goes into the field, wherever they were recorded from.
+    for (final (:text, :instead) in _jobs.take(widget.identityId)) {
+      _insert(text, instead: instead);
+    }
     if (transcribing && _tick == null) {
       _elapsed = CompanyTime.now().difference(_running!.startedAt ?? CompanyTime.now()).inSeconds;
       _tick = Timer.periodic(const Duration(seconds: 1), (_) => setState(() => _elapsed++));
@@ -324,12 +323,14 @@ class _ComposerState extends State<Composer> {
     await done;
   }
 
-  /// Sends a kept recording; a failure keeps it, with "לנסות שוב" above the field.
-  Future<void> _transcribeOn(AppStore store, PendingDictation job, {LiveDictation? live}) async {
+  /// Sends a kept recording; a failure keeps it, with "לנסות שוב" above the field. [again]: that was tapped, and the
+  /// recording goes out once more, on a new live connection when there is one.
+  Future<void> _transcribeOn(AppStore store, PendingDictation job, {LiveDictation? live, bool again = false}) async {
     final client = Dictation.instance.client;
     if (client == null || job.running) return live?.cancel();
+    if (again) live = Dictation.instance.live?.call();
     try {
-      await _jobs.run(job, client, live: live);
+      await _jobs.run(job, client, live: live, again: again);
     } on DictationError catch (e) {
       _failOn(store, e.message, fault: e.fault);
     }
@@ -383,18 +384,23 @@ class _ComposerState extends State<Composer> {
     });
   }
 
-  /// What stays before and after a dictated text: it goes in at the cursor (or the end).
-  (String, String) _around() {
+  /// What stays before and after a dictated text: it goes in at the cursor (or the end), or in place of [instead], when it is still there.
+  /// Still there: once, as whole words, in a draft not emptied since. Anything less certain could overwrite his own words.
+  (String, String) _around([String instead = '']) {
     final c = widget.controller;
-    final sel = c.selection;
+    const letter = r'[\p{L}\p{M}\p{N}]';
+    final there = instead.isEmpty || !StoreScope.read(context).isDictated(widget.identityId)
+        ? const <Match>[]
+        : RegExp('(?<!$letter)${RegExp.escape(instead)}(?!$letter)', unicode: true).allMatches(c.text).toList();
+    final sel = there.length == 1 ? TextSelection(baseOffset: there.single.start, extentOffset: there.single.end) : c.selection;
     final before = sel.isValid ? c.text.substring(0, sel.start) : c.text;
     final pad = before.isEmpty || before.endsWith(' ') || before.endsWith('\n') ? '' : ' ';
     return ('$before$pad', sel.isValid ? c.text.substring(sel.end) : '');
   }
 
   /// Puts the dictated text in, ready for editing. The message it becomes is marked as dictated for the worker.
-  void _insert(String text) {
-    final (before, after) = _around();
+  void _insert(String text, {String instead = ''}) {
+    final (before, after) = _around(instead);
     widget.controller.value = TextEditingValue(
       text: '$before$text$after',
       selection: TextSelection.collapsed(offset: before.length + text.length),
@@ -410,7 +416,7 @@ class _ComposerState extends State<Composer> {
       listenable: live,
       builder: (context, _) {
         if (live.text.isEmpty) return bar;
-        final (before, after) = _around();
+        final (before, after) = _around(_running?.placed ?? '');
         return Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -811,7 +817,7 @@ class _ComposerState extends State<Composer> {
               for (final job in _pending.where((j) => !j.running && !j.done))
                 Padding(
                   padding: const EdgeInsets.only(bottom: 6),
-                  child: _KeptRecording(job: job, onRetry: transcribing ? null : () => _transcribeOn(StoreScope.read(context), job), onDiscard: () => _discard(job)),
+                  child: _KeptRecording(job: job, onRetry: transcribing || recording || _live != null ? null : () => _transcribeOn(StoreScope.read(context), job, again: true), onDiscard: () => _discard(job)),
                 ),
               if (goesTo != null || warmUntil != null)
                 Padding(
@@ -1016,7 +1022,7 @@ class _KeptRecording extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      UiCopy.copy.recordingFromWas(at, _clock(job.seconds)),
+                      job.placed.isEmpty ? UiCopy.copy.recordingFromWas(at, _clock(job.seconds)) : UiCopy.copy.recordingFromPartial(at, _clock(job.seconds)),
                       style: T.body.copyWith(color: p.text, fontWeight: FontWeight.w500).merge(tab),
                     ),
                     Text(job.noService ? UiCopy.copy.noRecordingServiceKept(kept) : UiCopy.copy.tryAgainDelete(kept), style: T.secondary.copyWith(color: p.text2)),
