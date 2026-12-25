@@ -3,10 +3,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { artifactOrigin } from '../packages/hq/src/artifact-origin.ts';
 
 const script = join(dirname(fileURLToPath(import.meta.url)), 'install.sh');
 
@@ -114,4 +115,81 @@ test('the units it writes hold the shifts back like the engine\'s own: hq first 
   assert.deepEqual(limits(written('agent-company-hq.service')), hq);
   assert.deepEqual(limits(written('company-shift@.service')), shift);
   assert.match(text, /write_unit app-shifts\.slice "\$MARK\n\$\(cat "\$ENGINE\/packages\/shift-host\/systemd\/app-shifts\.slice"\)"/);
+});
+
+/** Runs the installer's own step 6 (the address and the Caddyfile) and the hq.config.json of step 7, in a temporary home,
+ *  with stand-ins for what reaches outside: Caddy, tailscale, getcap and the DNS answer. */
+function configure({ address, domain = '', zoneTop = 'no' }) {
+  const home = mkdtempSync(join(tmpdir(), 'install-address-'));
+  try {
+    const src = readFileSync(script, 'utf8');
+    const between = (from, to) => {
+      const a = src.indexOf(from), b = src.indexOf(to, a);
+      assert.ok(a >= 0 && b > a, `${from} … ${to}`);
+      return src.slice(a, b);
+    };
+    const bin = join(home, 'bin');
+    mkdirSync(bin);
+    const fake = (path, body) => { writeFileSync(path, `#!/bin/sh\n${body}\n`); chmodSync(path, 0o755); };
+    fake(join(bin, 'getcap'), 'echo cap_net_bind_service');
+    fake(join(bin, 'tailscale'), `echo '{"BackendState":"Running","Self":{"DNSName":"box.tail1.ts.net."}}'`);
+    fake(join(home, 'fake-caddy'), 'exit 0');
+    const run = [
+      'set -euo pipefail',
+      between("MARK='", '# Versioned copy shared'),
+      'step() { :; }; say() { printf "%s\\n" "$*"; }; done_() { :; }; die() { printf "%s\\n" "$@" >&2; exit 1; }',
+      'record_get() { :; }; record_set() { :; }',
+      'dns_zone_top() { printf %s "$ZONE_TOP"; }',
+      'arch=amd64; address="$1"; domain="$2"; company_home="$HOME/company"',
+      'mkdir -p "$BIN" "$ENGINE" "$STATE"; mv "$HOME/fake-caddy" "$BIN/caddy-$CADDY_VERSION"',
+      between('# ── 6. the public address', '# ── the browser'),
+      between('cfg_changed="$(node - ', 'done_ "hq.config.json:'),
+    ].join('\n');
+    const r = spawnSync('bash', ['-c', run, 'install', address, domain], {
+      encoding: 'utf8', env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, XDG_CONFIG_HOME: '', ZONE_TOP: zoneTop },
+    });
+    if (r.status !== 0) return { status: r.status, stderr: r.stderr };
+    return {
+      status: 0, stdout: r.stdout,
+      caddyfile: readFileSync(join(home, '.config/agent-company/Caddyfile'), 'utf8'),
+      cfg: JSON.parse(readFileSync(join(home, '.local/state/agent-company/hq.config.json'), 'utf8')),
+    };
+  } finally { rmSync(home, { recursive: true, force: true }); }
+}
+
+/** The documents' site: signed paths to hq, everything else refused. The same body as deploy/caddy's, which
+ *  packages/hq/test/artifacts.test.ts runs in a real Caddy. */
+const documentsBody = () => {
+  const site = readFileSync(join(dirname(script), '../deploy/caddy/agent-company.caddy'), 'utf8');
+  return site.slice(site.indexOf('art.hq.example.com {') + 'art.hq.example.com {'.length).trimEnd();
+};
+
+const modes = [
+  { name: 'funnel', args: { address: 'funnel' }, app: 'https://box.tail1.ts.net', art: 'https://box.tail1.ts.net:8443', site: 'http://:7481', local: true },
+  { name: 'domain', args: { address: 'domain', domain: 'HQ.example.com' }, app: 'https://hq.example.com', art: 'https://art.hq.example.com', site: 'art.hq.example.com' },
+  { name: 'domain, app.', args: { address: 'domain', domain: 'app.example.com' }, app: 'https://app.example.com', art: 'https://art.example.com', site: 'art.example.com' },
+  { name: 'tunnel, inside a zone', args: { address: 'tunnel', domain: 'hq.example.com' }, app: 'https://hq.example.com', art: 'https://art-hq.example.com', site: 'http://art-hq.example.com:7480', local: true },
+  { name: 'tunnel, app.', args: { address: 'tunnel', domain: 'app.example.com' }, app: 'https://app.example.com', art: 'https://art.example.com', site: 'http://art.example.com:7480', local: true },
+  { name: 'tunnel, the top of a zone', args: { address: 'tunnel', domain: 'example.co.il', zoneTop: 'yes' }, app: 'https://example.co.il', art: 'https://art.example.co.il', site: 'http://art.example.co.il:7480', local: true },
+  { name: 'local', args: { address: 'local' }, app: 'http://localhost:7480', art: 'http://art.localhost:7480', site: 'http://art.localhost:7480', local: true },
+];
+for (const m of modes) {
+  test(`documents (${m.name}): hq signs links on ${m.art}, and Caddy answers there with signed paths only`, () => {
+    const r = configure(m.args);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.cfg.auth.appUrl, m.app);
+    assert.equal(r.cfg.artifactOrigin, m.art);
+    assert.equal(artifactOrigin(r.cfg.auth.appUrl, r.cfg.artifactOrigin), m.art);
+    assert.notEqual(new URL(m.art).origin, new URL(m.app).origin);
+    const sites = r.caddyfile.split(`\n${m.site} {`);
+    assert.equal(sites.length, 2, r.caddyfile);
+    assert.equal(sites[1].trimEnd(), `${m.local ? '\n\tbind 127.0.0.1' : ''}${documentsBody()}`);
+    assert.equal(r.caddyfile.includes('auto_https off'), m.args.address !== 'domain');
+  });
+}
+
+test('a tunnel whose DNS zone cannot be read stops, rather than guess a name that may belong to someone else', () => {
+  const r = configure({ address: 'tunnel', domain: 'example.co.il', zoneTop: 'unknown' });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /example\.co\.il/);
 });

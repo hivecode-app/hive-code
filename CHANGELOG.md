@@ -11,6 +11,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 ### Changed
 - The merge gate also checks CI: a pull request cannot merge while a check on its latest commit is failing, still running or was cancelled. A repository with no CI still merges on the review alone.
 - `install.sh` gives the services the engine's CPU and memory limits. Run it again to get them on an existing server.
+- Documents that workers show (`show`) open on every kind of address. With a Cloudflare Tunnel or your own domain, run `install.sh` again and add the public hostname or DNS record it names ([install](docs/install.md)).
 - On servers set up with `install.sh`, `disk-watch` cleans only the company's own files (`diskClean`).
 
 ### Security

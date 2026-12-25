@@ -132,6 +132,8 @@ export interface HqConfig {
   };
   /** hq's public URL (api.hq behind Caddy): deploy and verify-prod check it from the outside. null = local only. */
   apiUrl: string | null;
+  /** The origin of the `show` documents (artifact-origin.ts), never the app's own. null = derived from auth.appUrl. */
+  artifactOrigin: string | null;
   /** VAPID subject for web push (a mailto: or https: URL), used only when vapid.json is first created. */
   pushContact: string;
   /** Optional import of the owner's own Claude memory dirs into L3 (the bet-9 corpus). Read-only. */
@@ -280,6 +282,7 @@ export function loadConfig(overrides: Partial<HqConfig> = {}): HqConfig {
     tab: { listen: '127.0.0.1:7422', baseUrl: 'http://127.0.0.1:7422', cdpUrl: 'http://127.0.0.1:9222', ttlMin: 10, passkeys: true },
     appReleaseDir: '/var/www/hq-app/current',
     apiUrl: null,
+    artifactOrigin: null,
     pushContact: 'mailto:owner@localhost',
     memoryImport: [],
     nodes: [],
