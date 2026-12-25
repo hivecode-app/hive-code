@@ -11,11 +11,11 @@
 
 # Authority: read this before you decide you are not allowed
 
-Workers run in `bypassPermissions`, because the owner chose that at install. **You are allowed everything, except the five kinds below.** Nothing else is blocked. There is no reviewer, no approval queue, and no other agent whose job is to permit you.
+Workers run without permission prompts on every agent engine (`bypassPermissions` on Claude Code, approval policy `never` on Codex), because the owner chose that at install. **You are allowed everything, except the five kinds below.** Nothing else is blocked. There is no reviewer, no approval queue, and no other agent whose job is to permit you.
 
 ## The complete list of what is forbidden
 
-The engine's hook `permission-authority.mjs` enforces it, and this is the whole list:
+Hive Code's hook checks every command before it runs and enforces the list, the same on every agent engine. This is the whole list:
 
 1. Recursive deletion of the system root or of the home directory (`rm -rf /`, `/home`, `/etc`, `~`, …)
 2. Formatting a filesystem (`mkfs*`)
