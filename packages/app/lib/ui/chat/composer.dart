@@ -1038,7 +1038,7 @@ class _ComposerState extends State<Composer> {
                       Expanded(
                         child: Text(
                           goesTo != null
-                              ? UiCopy.copy.messageGoesTo(who.name, who.gender.name, goesTo.name)
+                              ? UiCopy.copy.messageGoesTo(who.name, who.gender.name, d.presence[widget.identityId]?.finished?.why ?? '', goesTo.name)
                               : UiCopy.copy.remembersUntil(who.gender.name, hm(warmUntil!)),
                           style: T.small.copyWith(color: p.text2),
                         ),

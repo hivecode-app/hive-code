@@ -358,10 +358,8 @@ export class Hq {
   clock() { return clockOf(this.timeZone(), this.store.now()); }
 
   board() {
-    let loaded: boolean | undefined; // one reading for all of them
-    const busy = () => (loaded ??= this.mailbox.chatBusy!());
     return board(this.store, this.cfg.timers.livenessMs * 3, this.timeZone(), this.tones())
-      .map((b) => ({ ...b, finished: b.status === 'done' ? this.mailbox.finished(b.id, busy) : null }));
+      .map((b) => ({ ...b, finished: b.status === 'done' ? this.mailbox.finished(b.id) : null }));
   }
 
   /** org.yaml's tones, read at most once a minute: the board is asked for on every refresh. */
