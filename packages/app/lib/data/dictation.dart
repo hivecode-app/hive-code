@@ -12,11 +12,12 @@ import 'package:agent_company/l10n/ui_copy.dart';
 // While he speaks, the text comes through live_dictation.dart when it is on; this is what it falls back to.
 // The text lands in the composer for editing; nothing here sends a message.
 //
-// A recording is never lost to a failed transcription (DictationJobs): it is saved on the device
+// A recording is not lost to a failed transcription (DictationJobs): it is saved on the device
 // before anything goes out, and goes in pieces of about a minute, each its own request. On a phone
 // the upload is the slow part: 109 s of PCM once took over two minutes to leave the phone, past the
 // single 45 s timeout this used to have, and the text came back to nobody. A piece that fails keeps
-// the recording, and "נסה שוב" sends only what was not transcribed yet.
+// the recording, and "לנסות שוב" sends only what was not transcribed yet. It is not kept for ever: after
+// DictationJobs.maxTries failed taps, or DictationJobs.keepFor from the recording, it is deleted, and he is told.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
@@ -30,6 +31,7 @@ import '../model/company_time.dart';
 import 'auth_client.dart';
 import 'backend_select.dart';
 import 'dictation_files.dart';
+import 'error_report.dart';
 import 'live_dictation.dart';
 
 const kDictateUrl = String.fromEnvironment('DICTATE_URL');
@@ -40,15 +42,16 @@ String get kMicFailed => UiCopy.copy.microphoneRecordingFailed;
 /// A failure already worded for the owner. [fault]: ours or the service's, so it goes to hq
 /// (error_report.dart); not so for one that is his to fix (a permission, a recording too short).
 class DictationError implements Exception {
-  const DictationError(String message, {this.fault = true, this.noService = false}) : _message = message, _copy = null; // ignore: prefer_initializing_formals
-  const DictationError.localized(String Function() copy, {this.fault = true, this.noService = false}) : _copy = copy, _message = null; // ignore: prefer_initializing_formals
+  const DictationError(String message, {this.fault = true}) : _message = message, _copy = null, reason = null; // ignore: prefer_initializing_formals
+  const DictationError.localized(String Function() copy, {this.fault = true}) : _copy = copy, _message = null, reason = null; // ignore: prefer_initializing_formals
+  DictationError.of(DictationReason this.reason, {bool? fault}) : _copy = null, _message = null, fault = fault ?? reason.fault;
   final String? _message;
   final String Function()? _copy;
-  String get message => _copy?.call() ?? _message!;
-  final bool fault;
 
-  /// This hq has no dictate-server and no live dictation: trying again gives the same answer.
-  final bool noService;
+  /// Why a recording was not transcribed: shown by the composer as a [DictationNotice].
+  final DictationReason? reason;
+  String get message => reason?.message ?? _copy?.call() ?? _message!;
+  final bool fault;
   @override
   String toString() => message;
 }
@@ -181,16 +184,17 @@ class DictateClient {
     final get = _session;
     if (get == null) return (baseUrl, token);
     final s = await get();
-    if (s == null) throw DictationError.localized(() => UiCopy.copy.signBeforeUsing, fault: false);
+    if (s == null) throw DictationError.of(DictationReason.signedOut);
     final hq = s.baseUrl.endsWith('/') ? s.baseUrl.substring(0, s.baseUrl.length - 1) : s.baseUrl;
     return ('$hq/api/dictate', s.token);
   }
 
   /// No upload progress for this long: the connection is gone.
-  static const stallTimeout = Duration(seconds: 30);
+  static const stallTimeout = Duration(seconds: 20);
 
-  /// From the last byte sent to the answer: dictate-server takes a few seconds for a minute of audio.
-  static const answerTimeout = Duration(seconds: 90);
+  /// From the last byte sent to the answer: dictate-server takes a few seconds for a minute of audio, and hq gives up on it
+  /// after 30 s (dictate.ts `TIMEOUT_MS`). A browser does not say when the bytes left, so there it is also the upload.
+  static const answerTimeout = Duration(seconds: kIsWeb ? 90 : 35);
 
   /// Sends the WAV and returns the Hebrew text. Throws [DictationError].
   Future<String> transcribe(Uint8List wav, {void Function(double sent)? onProgress}) async {
@@ -207,6 +211,7 @@ class DictateClient {
     final uri = Uri.parse('$base/transcribe');
     final abort = Completer<void>();
     Timer? timer;
+    var sentAll = false;
     void arm(Duration d) {
       timer?.cancel();
       timer = Timer(d, () {
@@ -222,6 +227,7 @@ class DictateClient {
       final body = await form.finalize().toBytes();
       final req = _Upload(uri, body, abort.future, (sent) {
         onProgress?.call(body.isEmpty ? 1 : sent / body.length);
+        sentAll = sent >= body.length;
         arm(sent < body.length ? stallTimeout : answerTimeout);
       })
         ..headers.addAll(form.headers)
@@ -229,34 +235,38 @@ class DictateClient {
       arm(stallTimeout);
       r = await http.Response.fromStream(await _http.send(req));
     } catch (_) {
+      final late = abort.isCompleted && sentAll;
       if (!abort.isCompleted) abort.complete();
-      throw DictationError.localized(() => UiCopy.copy.noConnectionDictation);
+      throw DictationError.of(late ? DictationReason.noAnswer : DictationReason.noConnection);
     } finally {
       timer?.cancel();
     }
-    if (r.statusCode == 401 && _session != null) throw DictationError.localized(() => UiCopy.copy.thisDeviceDisconnected);
-    if (r.statusCode == 401) throw DictationError.localized(() => UiCopy.copy.dictationServiceDid);
-    if (r.statusCode == 503 && _noService(r)) throw kNoService;
-    if (r.statusCode != 200) throw DictationError.localized(() => UiCopy.copy.recordingCouldNot);
+    if (r.statusCode == 401 && _session != null) throw DictationError.of(DictationReason.signedOut);
+    if (r.statusCode == 401 || r.statusCode == 403) throw DictationError.of(DictationReason.refused);
+    if (r.statusCode != 200) {
+      throw DictationError.of(switch (_code(r)) {
+        'no_dictate_server' => DictationReason.noService,
+        'dictate_refused' => DictationReason.refused,
+        _ => DictationReason.service,
+      });
+    }
     try {
       return ((jsonDecode(utf8.decode(r.bodyBytes)) as Map)['text'] as String? ?? '').trim();
     } catch (_) {
-      throw DictationError.localized(() => UiCopy.copy.dictationServiceReturned);
+      throw DictationError.of(DictationReason.service);
     }
   }
 }
 
-/// hq's own answer (dictate.ts NO_SERVICE), not a 503 of dictate-server passed on.
-bool _noService(http.Response r) {
+/// hq's own word for what went wrong (dictate.ts NO_SERVICE, REFUSED), not an error of dictate-server passed on.
+Object? _code(http.Response r) {
   try {
-    return (jsonDecode(utf8.decode(r.bodyBytes)) as Map)['code'] == 'no_dictate_server';
+    return (jsonDecode(utf8.decode(r.bodyBytes)) as Map)['code'];
   } catch (_) {
-    return false;
+    return null;
   }
 }
 
-final kNoService = DictationError.localized(() => UiCopy.copy.noRecordingService, fault: false, noService: true);
-final kPartial = DictationError.localized(() => UiCopy.copy.dictationEndMissing, fault: false);
 final kNoSpeech = DictationError.localized(() => UiCopy.copy.noSpeechDetected, fault: false);
 
 /// The multipart body handed to the socket a slice at a time, so [_sent] tracks what has left the
@@ -327,7 +337,7 @@ List<Uint8List> splitPcm(Uint8List pcm, {int seconds = kPieceSeconds, int rate =
 /// A recording kept on the device until all of it is transcribed. [texts]: one per piece, null
 /// while that piece is not done.
 class PendingDictation {
-  PendingDictation({required this.id, required this.identityId, required this.at, required this.seconds, required this.texts, this.pcm, this.heard = '', this.placed = ''});
+  PendingDictation({required this.id, required this.identityId, required this.at, required this.seconds, required this.texts, this.pcm, this.heard = '', this.placed = '', this.heardTo = 0, this.offset = 0});
   final String id;
   final String identityId;
   final DateTime at;
@@ -340,8 +350,25 @@ class PendingDictation {
   /// The part of the text that is already in the field, and may lack its end. The whole text takes its place.
   String placed;
 
-  /// The last try found nothing on this hq that transcribes.
-  bool noService = false;
+  /// About how many seconds of it are in the field or in [heard]; null: not known.
+  int? heardTo;
+
+  /// Where it starts, in seconds, in a dictation so long that it was cut.
+  final int offset;
+
+  /// Why the last try failed; null before the first and while it runs.
+  DictationReason? reason;
+
+  /// How many times he tapped "try again" and it failed.
+  int tries = 0;
+
+  /// It had its one try of [DictationJobs.recover] before [DictationJobs.keepFor].
+  bool recovered = false;
+
+  /// Left by an earlier run of the app, and not tried by itself since.
+  bool get left => _loaded && !recovered;
+  bool _loaded = false;
+
   Uint8List? pcm;
 
   /// Being saved: not a recording that failed yet.
@@ -352,9 +379,6 @@ class PendingDictation {
 
   /// While the end of what he just dictated is on its way; done when it is in the field, or will not come.
   Future<void>? finishing;
-
-  /// Saved in the app's storage, so it outlives the app; false on the web, or when saving failed.
-  bool onDisk = false;
 
   /// Every piece is text: it waits only for the composer of its chat to take it ([DictationJobs.take]).
   bool get done => texts.every((t) => t != null);
@@ -368,41 +392,71 @@ class PendingDictation {
   /// Its live text while it goes out: the end of it is waited for first, and it stays on screen until the text is in.
   LiveDictation? live;
 
-  /// The last failure, worded for the owner; null before the first try and while running.
-  String? error;
-
   int get pieces => texts.length;
 
-  String toJson() => jsonEncode({'identity': identityId, 'at': at.millisecondsSinceEpoch, 'seconds': seconds, 'texts': texts, if (heard.isNotEmpty) 'heard': heard, if (placed.isNotEmpty) 'placed': placed});
+  String toJson() => jsonEncode({
+        'identity': identityId, 'at': at.millisecondsSinceEpoch, 'seconds': seconds, 'texts': texts,
+        if (heard.isNotEmpty) 'heard': heard, if (placed.isNotEmpty) 'placed': placed, 'heard_to': ?heardTo, if (offset > 0) 'offset': offset,
+        if (reason != null) 'reason': reason!.name, if (tries > 0) 'tries': tries, if (recovered) 'recovered': true,
+      });
 
   static PendingDictation? fromJson(String id, String raw) {
     try {
       final m = jsonDecode(raw) as Map;
+      final heard = m['heard'] as String? ?? '', placed = m['placed'] as String? ?? '';
       return PendingDictation(
         id: id,
         identityId: m['identity'] as String,
         at: DateTime.fromMillisecondsSinceEpoch(m['at'] as int),
         seconds: m['seconds'] as int,
         texts: [for (final t in m['texts'] as List) t as String?],
-        heard: m['heard'] as String? ?? '',
-        placed: m['placed'] as String? ?? '',
-      )..onDisk = true;
+        heard: heard,
+        placed: placed,
+        heardTo: m['heard_to'] as int? ?? (heard.isEmpty && placed.isEmpty ? 0 : null),
+        offset: m['offset'] as int? ?? 0,
+      )
+        ..reason = DictationReason.values.asNameMap()[m['reason']]
+        ..tries = m['tries'] as int? ?? 0
+        .._loaded = true
+        ..recovered = m['recovered'] == true;
     } catch (_) {
       return null;
     }
   }
 }
 
+/// One failure to tell him about.
+class DictationNotice {
+  DictationNotice(this.job, {required this.deleted}) : reason = job.reason ?? DictationReason.unknown;
+  final PendingDictation job;
+  final DictationReason reason;
+
+  /// The recording is gone from the device: nothing to try again.
+  final bool deleted;
+}
+
 /// Every recording not yet in a composer, here and on disk. The composer shows the ones of its chat:
-/// progress while one runs, "לנסות שוב" when it is not running, also after the app was closed and
-/// opened. A recording is deleted only when the composer of its own chat takes its text ([take]), so
-/// leaving the chat, switching chats or closing the app before then loses nothing.
+/// progress while one runs, and [notices] when one failed, with "לנסות שוב" when that may help. A recording is deleted when the
+/// composer of its own chat takes its text ([take]), so leaving the chat, switching chats or closing the app before then loses
+/// nothing. One that cannot be transcribed is deleted after [maxTries] or [keepFor]; the words that did come stay.
 class DictationJobs extends ChangeNotifier {
   DictationJobs(this.files);
   final DictationFiles files;
   final List<PendingDictation> pending = [];
   Future<void>? _loaded;
+  Future<void>? _recovering;
   var _seq = 0;
+
+  /// So many taps on "try again" that failed, and the recording is deleted.
+  static const maxTries = 3;
+
+  /// How long after it was recorded a failure deletes it. A recording older than that gets one more try by itself.
+  static const keepFor = Duration(hours: 24);
+
+  /// Failures no composer showed yet.
+  final notices = <DictationNotice>[];
+
+  bool _old(PendingDictation p) => CompanyTime.now().difference(p.at).abs() >= keepFor;
 
   /// Reads what an earlier run of the app left. Safe to call from every composer.
   Future<void> load() => _loaded ??= () async {
@@ -411,6 +465,7 @@ class DictationJobs extends ChangeNotifier {
             final p = PendingDictation.fromJson(key, value);
             if (p != null && !pending.any((q) => q.id == key)) pending.add(p);
           }
+          await files.sweep((id) => pending.any((p) => p.id == id));
         } catch (_) {
           // No storage (tests, a broken directory): what this run records still waits in memory.
         }
@@ -420,8 +475,45 @@ class DictationJobs extends ChangeNotifier {
 
   List<PendingDictation> of(String identityId) => [for (final p in pending) if (p.identityId == identityId) p];
 
-  /// Keeps [pcm] before anything is sent. [heard]: its live text so far, for the field at once.
-  Future<PendingDictation> add(String identityId, Uint8List pcm, {String heard = ''}) async {
+  /// The failed ones of this chat that he can still try again: said again when he comes back to it.
+  List<DictationNotice> kept(String identityId) => [
+        for (final p in of(identityId))
+          if (!p.running && !p.adding && !p.done && !p.left && !_old(p) && (p.reason ?? DictationReason.unknown).again) DictationNotice(p, deleted: false),
+      ];
+
+  /// What to say on the screen of this chat: its own failures, and a recording of any chat that was deleted.
+  List<DictationNotice> takeNotices(String identityId) {
+    bool here(DictationNotice n) => n.deleted || n.job.identityId == identityId;
+    final out = notices.where(here).toList();
+    notices.removeWhere(here);
+    return out;
+  }
+
+  /// One try, by itself, for each recording that an earlier run of the app left, and for each that is past [keepFor].
+  /// Called when the app opens and when a chat does.
+  Future<void> recover(DictateClient client, {LiveDictation Function()? live}) =>
+      _recovering ??= _recover(client, live).whenComplete(() => _recovering = null);
+
+  Future<void> _recover(DictateClient client, LiveDictation Function()? live) async {
+    await load();
+    for (final p in [...pending]) {
+      if (!pending.contains(p) || p.running || p.adding || p.done || !(p.left || _old(p))) continue;
+      p.recovered = true;
+      await _save(p); // before the try, so that a crash in it does not try for ever
+      if (p.running || !pending.contains(p)) continue;
+      try {
+        await run(p, client, live: live?.call(), again: true, auto: true);
+      } on DictationError catch (e) {
+        if (!identical(e, kNoSpeech)) continue;
+        p.reason = DictationReason.noText;
+        _tell(p, deleted: true);
+      }
+    }
+  }
+
+  /// Keeps [pcm] before anything is sent. [live]: its text so far is for the field at once. [offset]: [PendingDictation.offset].
+  Future<PendingDictation> add(String identityId, Uint8List pcm, {LiveDictation? live, int offset = 0}) async {
+    final heard = live?.text ?? '';
     final now = CompanyTime.now();
     final p = PendingDictation(
       id: '${now.millisecondsSinceEpoch}-${_seq++}',
@@ -431,15 +523,16 @@ class DictationJobs extends ChangeNotifier {
       texts: List.filled(splitPcm(pcm).length, null),
       pcm: pcm,
       heard: heard,
+      heardTo: heard.isEmpty ? 0 : live?.heardTo,
+      offset: offset,
     )..adding = true;
     pending.add(p);
     if (heard.isNotEmpty) notifyListeners();
     final meta = p.toJson();
     try {
       await files.write(p.id, meta, pcm: pcm);
-      p.onDisk = files is! MemoryDictationFiles;
     } catch (_) {
-      // Not on disk, still in memory: a retry works until the app closes, and the strip says so.
+      // Not on disk, still in memory: a retry works until the app closes.
     }
     p.adding = false;
     if (p.toJson() != meta) await _save(p);
@@ -447,48 +540,58 @@ class DictationJobs extends ChangeNotifier {
     return p;
   }
 
-  /// Transcribes the pieces not done yet; then the text waits for [take]. On a failure the recording
-  /// stays, with what was done so far, and the [DictationError] is rethrown. [live]: when it brings the
+  /// Transcribes the pieces not done yet; then the text waits for [take]. On a failure the words that did come are for the
+  /// field, a [DictationNotice] says what is missing, and the [DictationError] is rethrown. [live]: when it brings the
   /// whole text there is nothing to send; otherwise the recording goes out as if it had not been.
-  /// [again]: he tapped "try again", and [live] is a new connection that gets the kept recording first.
+  /// [again]: he tapped "try again", or [recover] does it ([auto]), and [live] is a new connection that gets the kept recording first.
   /// [idle]: the microphone turned off by itself, and when the service says too that nothing was said, that is the end of it.
-  Future<void> run(PendingDictation p, DictateClient client, {LiveDictation? live, bool again = false, bool idle = false}) async {
+  Future<void> run(PendingDictation p, DictateClient client, {LiveDictation? live, bool again = false, bool auto = false, bool idle = false}) async {
     if (p.running) throw StateError('already running');
     final over = Completer<void>();
     if (live != null && !again) p.finishing = over.future;
     p
       ..running = true
       ..again = again
-      ..error = null
-      ..noService = false
+      ..reason = null
       ..startedAt = CompanyTime.now()
       ..live = live
       ..sent = 0;
     notifyListeners();
+    var doneTo = 0; // the seconds whose pieces are done
+    Future<void> failed(DictationError e) {
+      live?.cancel();
+      return _failed(p, e, doneTo, tapped: again && !auto);
+    }
+
     try {
       if (again && live != null) live.replay(await _audio(p));
       if (await live?.finish() case final text?) {
         p.texts
           ..fillRange(0, p.texts.length, '')
           ..[0] = text;
-        try {
-          await files.write(p.id, p.toJson());
-        } catch (_) {}
-        return;
+        return await _dropSound(p);
       }
       if (idle && live != null && live.silent) return await _drop(p);
       // Another try that fell earlier than the one before it has nothing to add to the field.
       if (live != null && live.text.length > p.placed.length && live.text.length > p.heard.length) {
-        p.heard = live.text;
+        p
+          ..heard = live.text
+          ..heardTo = live.heardTo;
         await _save(p);
       }
       if (live != null && live.noFallback) {
         if (live.silent) await _noSpeech(p);
-        throw p.heard.isNotEmpty || p.placed.isNotEmpty ? kPartial : DictationError.localized(() => UiCopy.copy.recordingCouldNot);
+        final reason = live.why ?? DictationReason.service;
+        throw DictationError.of(reason, fault: reason.fault && p.heard.isEmpty && p.placed.isEmpty);
       }
       final parts = splitPcm(await _audio(p));
+      var bytes = 0;
       for (var i = 0; i < parts.length; i++) {
-        if (i < p.texts.length && p.texts[i] != null) continue;
+        bytes += parts[i].length;
+        if (i < p.texts.length && p.texts[i] != null) {
+          doneTo = bytes ~/ (kDictateRate * 2);
+          continue;
+        }
         p
           ..piece = i
           ..sent = 0;
@@ -498,22 +601,21 @@ class DictationJobs extends ChangeNotifier {
           notifyListeners();
         });
         p.texts[i] = text;
+        doneTo = bytes ~/ (kDictateRate * 2);
         try {
           await files.write(p.id, p.toJson());
         } catch (_) {}
       }
       if (p.texts.every((t) => t!.isEmpty) && p.heard.isNotEmpty) p.texts[0] = p.heard;
       if (p.texts.every((t) => t!.isEmpty)) await _noSpeech(p);
+      await _dropSound(p);
     } on DictationError catch (e) {
-      live?.cancel();
-      p
-        ..error = e.message
-        ..noService = e.noService;
+      await failed(e);
       rethrow;
     } catch (_) {
-      live?.cancel();
-      p.error = UiCopy.copy.recordingWasNot;
-      throw DictationError.localized(() => UiCopy.copy.recordingWasNotTranscribed);
+      final e = DictationError.of(DictationReason.unknown);
+      await failed(e);
+      throw e;
     } finally {
       p
         ..running = false
@@ -524,12 +626,56 @@ class DictationJobs extends ChangeNotifier {
     }
   }
 
+  /// It is all text: only the text waits for its chat, however long that takes.
+  Future<void> _dropSound(PendingDictation p) async {
+    p.pcm = null;
+    try {
+      await files.write(p.id, p.toJson());
+      await files.write(p.id, p.toJson(), pcm: Uint8List(0));
+    } catch (_) {}
+  }
+
+  /// What did come goes into the field. The recording stays for another try, or is deleted when it had enough.
+  Future<void> _failed(PendingDictation p, DictationError e, int doneTo, {required bool tapped}) async {
+    if (!pending.contains(p) || p.done) return; // deleted on the way here
+    final words = p.texts.takeWhile((t) => t != null).whereType<String>().where((t) => t.isNotEmpty).join(' ');
+    if (words.length > p.heard.length && words.length > p.placed.length) {
+      p
+        ..heard = words
+        ..heardTo = doneTo;
+    } else if (p.heard.isEmpty && p.placed.isEmpty) {
+      p.heardTo = doneTo;
+    }
+    p.reason = e.reason ?? DictationReason.unknown;
+    if (tapped) p.tries++;
+    final deleted = p.tries >= maxTries || _old(p);
+    _tell(p, deleted: deleted);
+    if (e.fault) reportShown('bar', e.message);
+    await (deleted ? _delete(p) : _save(p));
+  }
+
+  /// The recording goes; words that no composer took yet wait for theirs.
+  Future<void> _delete(PendingDictation p) async {
+    if (p.heard.isEmpty) return _drop(p);
+    p.texts
+      ..fillRange(0, p.texts.length, '')
+      ..[0] = p.heard;
+    await _dropSound(p);
+  }
+
+  void _tell(PendingDictation p, {required bool deleted}) {
+    notices
+      ..removeWhere((n) => identical(n.job, p))
+      ..add(DictationNotice(p, deleted: deleted));
+    notifyListeners();
+  }
+
   /// Nothing to keep, unless an earlier try did hear words in it: then this answer is the wrong one.
   Future<Never> _noSpeech(PendingDictation p) async {
-    if (p.placed.isNotEmpty) {
+    if (p.placed.isNotEmpty || p.heard.isNotEmpty) {
       p.texts.fillRange(0, p.texts.length, null);
       await _save(p);
-      throw kPartial;
+      throw DictationError.of(DictationReason.noText);
     }
     await _drop(p);
     throw kNoSpeech;
@@ -539,8 +685,10 @@ class DictationJobs extends ChangeNotifier {
   Future<Uint8List> _audio(PendingDictation p) async {
     final pcm = p.pcm ??= await files.pcm(p.id);
     if (pcm != null) return pcm;
-    await _drop(p);
-    throw DictationError.localized(() => UiCopy.copy.thisRecordingNo, fault: false);
+    p.reason = DictationReason.missing;
+    _tell(p, deleted: true);
+    await _delete(p);
+    throw DictationError.of(DictationReason.missing);
   }
 
   /// What this chat's recordings have for the field, oldest first, each once. A finished one is deleted; one that brought
@@ -570,9 +718,6 @@ class DictationJobs extends ChangeNotifier {
       await files.write(p.id, p.toJson());
     } catch (_) {}
   }
-
-  /// Deletes it (his choice).
-  Future<void> discard(PendingDictation p) => _drop(p);
 
   Future<void> _drop(PendingDictation p) async {
     pending.remove(p);
@@ -621,6 +766,10 @@ class Dictation {
   /// Opens the live text of one dictation; null: this build has no hq to bring it.
   final LiveDictation Function()? live;
   final DictationJobs jobs;
+
+  Future<void> recover() async {
+    if (client case final c?) await jobs.recover(c, live: live);
+  }
 
   static Dictation? _instance;
   static Dictation get instance => _instance ??= Dictation(recorder: MicRecorder(), client: DictateClient.configured(), live: kDictateUrl.isEmpty ? LiveDictation.new : null, jobs: DictationJobs(DictationFiles.device()));

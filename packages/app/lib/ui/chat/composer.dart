@@ -67,6 +67,50 @@ class _ComposerState extends State<Composer> {
   Timer? _tick; // the elapsed time while a recording goes out
   int _elapsed = 0;
   final _jobs = Dictation.instance.jobs;
+  int _cutAt = 0; // the seconds of this dictation that went into recordings of their own (_cut)
+
+  /// Dictation that failed: one at a time over the chat, above the field, and it goes away by itself. While the recording is
+  /// kept, it comes back with the conversation.
+  final _toast = OverlayPortalController();
+  final _failures = <DictationNotice>[];
+  Timer? _toastEnd;
+  bool? _onScreen;
+
+  static const toastTime = Duration(seconds: 10);
+  static const toastTimeForReader = Duration(seconds: 30);
+
+  void _opened() {
+    final id = widget.identityId;
+    unawaited(Dictation.instance.recover());
+    unawaited(_jobs.load().then((_) {
+      if (mounted && widget.identityId == id) _tell(_jobs.kept(id));
+    }));
+  }
+
+  void _tell(List<DictationNotice> failures) {
+    if (failures.isEmpty) return;
+    _failures
+      ..removeWhere((n) => failures.any((f) => identical(f.job, n.job)))
+      ..insertAll(0, failures);
+    _showFailure();
+  }
+
+  void _showFailure() {
+    _toastEnd?.cancel();
+    if (_failures.isEmpty) return _toast.hide();
+    _toast.show();
+    _toastEnd = Timer(MediaQuery.accessibleNavigationOf(context) ? toastTimeForReader : toastTime, () {
+      _failures.removeAt(0);
+      _showFailure();
+    });
+  }
+
+  /// Another conversation: what can be tried again waits here, and a deletion that was not shown yet is said there.
+  void _leaveFailures() {
+    _toastEnd?.cancel();
+    _jobs.notices.addAll(_failures.skip(1).where((n) => n.deleted));
+    _failures.clear();
+  }
 
   /// The finished worker whose messages he sends to its lead instead, until he taps back or leaves the conversation.
   String? _toLead;
@@ -110,6 +154,9 @@ class _ComposerState extends State<Composer> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final onScreen = ModalRoute.isCurrentOf(context) ?? true;
+    if (_onScreen == false && onScreen) WidgetsBinding.instance.addPostFrameCallback((_) => _back());
+    _onScreen = onScreen;
     if (ModalRoute.isCurrentOf(context) == false) {
       _stopPaste?.call();
       _stopPaste = null;
@@ -117,6 +164,13 @@ class _ComposerState extends State<Composer> {
     } else {
       _bindPaste();
     }
+  }
+
+  /// This conversation is on the screen, again or for the first time.
+  void _back() {
+    if (!mounted) return;
+    _opened();
+    _jobsChanged();
   }
 
   void _bindPaste() {
@@ -149,8 +203,7 @@ class _ComposerState extends State<Composer> {
     _open[widget.identityId] = this;
     widget.controller.addListener(_changed);
     _jobs.addListener(_jobsChanged);
-    _jobs.load();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _jobsChanged());
+    WidgetsBinding.instance.addPostFrameCallback((_) => _back());
   }
 
   @override
@@ -165,7 +218,11 @@ class _ComposerState extends State<Composer> {
       _wentIdle = false;
       _tick?.cancel();
       _tick = null;
-      WidgetsBinding.instance.addPostFrameCallback((_) => _jobsChanged());
+      _leaveFailures();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _showFailure();
+        _back();
+      });
     }
   }
 
@@ -175,6 +232,12 @@ class _ComposerState extends State<Composer> {
     for (final (:text, :instead) in _jobs.take(widget.identityId)) {
       _insert(text, instead: instead);
     }
+    if (_failures.isNotEmpty) {
+      final first = _failures.first;
+      _failures.removeWhere((n) => !n.deleted && (n.job.running || !_jobs.pending.contains(n.job)));
+      if (!identical(_failures.firstOrNull, first)) _showFailure();
+    }
+    if (_onScreen != false) _tell(_jobs.takeNotices(widget.identityId));
     if (transcribing && _tick == null) {
       _elapsed = CompanyTime.now().difference(_running!.startedAt ?? CompanyTime.now()).inSeconds;
       _tick = Timer.periodic(const Duration(seconds: 1), (_) => setState(() => _elapsed++));
@@ -193,6 +256,7 @@ class _ComposerState extends State<Composer> {
     _rec?.cancel();
     _tick?.cancel();
     _cacheEnd?.cancel();
+    _leaveFailures();
     _jobs.removeListener(_jobsChanged);
     if (recording) {
       Dictation.instance.recorder.cancel();
@@ -329,7 +393,7 @@ class _ComposerState extends State<Composer> {
       recording = true;
       _wentIdle = false;
       _live = live;
-      recSeconds = _partSeconds = 0;
+      recSeconds = _partSeconds = _cutAt = 0;
     });
     _rec = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
@@ -357,11 +421,12 @@ class _ComposerState extends State<Composer> {
     _partSeconds = 0;
     _live = dict.live?.call();
     unawaited(_keep(StoreScope.read(context), widget.identityId, pcm, live));
+    _cutAt += pcm.length ~/ (kDictateRate * 2);
   }
 
   /// The recording is kept, its live text so far is in the field at once, and the rest comes when it is there.
   Future<void> _keep(AppStore store, String id, Uint8List pcm, LiveDictation? live, {bool idle = false}) async {
-    final adding = _jobs.add(id, pcm, heard: live?.text ?? '');
+    final adding = _jobs.add(id, pcm, live: live, offset: _cutAt);
     if (mounted) setState(() => _saving = false);
     await _transcribeOn(store, await adding, live: live, idle: idle);
   }
@@ -400,7 +465,7 @@ class _ComposerState extends State<Composer> {
     await _keep(store, id, pcm, live, idle: idle);
   }
 
-  /// Sends a kept recording; a failure keeps it, with "לנסות שוב" above the field. [again]: that was tapped, and the
+  /// Sends a kept recording; when it fails the jobs have a notice for [_tell]. [again]: "try again" was tapped, and the
   /// recording goes out once more, on a new live connection when there is one.
   Future<void> _transcribeOn(AppStore store, PendingDictation job, {LiveDictation? live, bool again = false, bool idle = false}) async {
     final client = Dictation.instance.client;
@@ -409,7 +474,7 @@ class _ComposerState extends State<Composer> {
     try {
       await _jobs.run(job, client, live: live, again: again, idle: idle);
     } on DictationError catch (e) {
-      if (idle && identical(e, kNoSpeech)) return; // the line above the field said it
+      if (e.reason != null || idle) return; // a notice, or the line above the field said it
       _failOn(store, e.message, fault: e.fault);
     }
   }
@@ -421,35 +486,6 @@ class _ComposerState extends State<Composer> {
       s.notice(message);
     }
     s.touch();
-  }
-
-  Future<void> _discard(PendingDictation job) async {
-    final p = context.p;
-    final yes = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: p.surface,
-        title: Text(
-          UiCopy.copy.deleteThisRecording,
-          style: T.body.copyWith(color: p.text, fontWeight: FontWeight.w700),
-        ),
-        content: Text(UiCopy.copy.hasNotBeen, style: T.body.copyWith(color: p.text2)),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: Text(UiCopy.copy.cancel, style: T.secondary.copyWith(color: p.accent)),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: Text(
-              UiCopy.copy.delete,
-              style: T.secondary.copyWith(color: p.accent, fontWeight: FontWeight.w700),
-            ),
-          ),
-        ],
-      ),
-    );
-    if (yes == true) await _jobs.discard(job);
   }
 
   void _cancelRecording() {
@@ -923,6 +959,36 @@ class _ComposerState extends State<Composer> {
       child: Stack(
         clipBehavior: Clip.none,
         children: [
+          // The failure floats over the chat from here, so the field stays where it is and in sight. Not around the whole
+          // box: a portal joins what is in it for a screen reader, the clock with the stop button.
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            height: 0,
+            child: OverlayPortal.overlayChildLayoutBuilder(
+              controller: _toast,
+              overlayChildBuilder: (_, at) {
+                if (_failures.isEmpty) return const SizedBox.shrink();
+                final corner = MatrixUtils.transformPoint(at.childPaintTransform, Offset.zero), notice = _failures.first;
+                return Stack(
+                  children: [
+                    Positioned(
+                      left: corner.dx,
+                      width: at.childSize.width,
+                      bottom: at.overlaySize.height - corner.dy + 8,
+                      child: _DictationFailed(
+                        key: ObjectKey(notice),
+                        notice: notice,
+                        onRetry: transcribing || dictating ? null : () => _transcribeOn(StoreScope.read(this.context), notice.job, again: true),
+                      ),
+                    ),
+                  ],
+                );
+              },
+              child: const SizedBox.expand(),
+            ),
+          ),
           Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -939,11 +1005,6 @@ class _ComposerState extends State<Composer> {
                     decoration: BoxDecoration(color: p.surface, borderRadius: BorderRadius.circular(12), boxShadow: p.hairShadow),
                     child: _Transcribing(job: job, elapsed: _elapsed),
                   ),
-                ),
-              for (final job in _pending.where((j) => !j.running && !j.done && !j.adding))
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 6),
-                  child: _KeptRecording(job: job, onRetry: transcribing || dictating ? null : () => _transcribeOn(StoreScope.read(context), job, again: true), onDiscard: () => _discard(job)),
                 ),
               if (_wentIdle)
                 Padding(
@@ -1129,74 +1190,82 @@ class _Transcribing extends StatelessWidget {
   }
 }
 
-/// A recording that did not make it to text, kept: what happened, try again, delete. The text has
-/// the whole width and the buttons a row of their own under it, at the end (WhatsApp's unsent message).
-class _KeptRecording extends StatelessWidget {
-  const _KeptRecording({required this.job, required this.onRetry, required this.onDiscard});
-  final PendingDictation job;
+/// Dictation that failed: what is missing from the text, why, and "try again" while the recording is kept and that may help.
+class _DictationFailed extends StatelessWidget {
+  const _DictationFailed({super.key, required this.notice, required this.onRetry});
+  final DictationNotice notice;
   final VoidCallback? onRetry;
-  final VoidCallback onDiscard;
+
+  String get _missing {
+    final job = notice.job, copy = UiCopy.copy;
+    final end = _clock(job.offset + job.seconds), from = job.heardTo;
+    if (from == 0) return copy.dictationMissingAll(_clock(job.offset), end);
+    if (from == null || from >= job.seconds) return copy.dictationMissingEnd(_clock(job.seconds));
+    return copy.dictationMissingPart(_clock(job.offset + from), end);
+  }
+
+  /// When it was recorded, unless that was just now.
+  String? get _when {
+    final at = notice.job.at, now = CompanyTime.now(), ago = daysAgo(at, now);
+    if (now.difference(at) < const Duration(minutes: 5)) return null;
+    return UiCopy.copy.dictationRecordedAt(ago == 0 ? hm(at) : (ago == 1 ? UiCopy.copy.yesterday3(hm(at)) : '${dm(at)}, ${hm(at)}'));
+  }
+
   @override
   Widget build(BuildContext context) {
     UiCopy.watch(context);
     final p = context.p;
-    final now = CompanyTime.now();
-    final ago = daysAgo(job.at, now);
-    final at = ago == 0 ? '-${hm(job.at)}' : (ago == 1 ? UiCopy.copy.yesterday3(hm(job.at)) : '-${dm(job.at)}, ${hm(job.at)}');
-    final kept = job.onDisk ? UiCopy.copy.savedThisDevice : UiCopy.copy.savedUntilApp;
-    const tab = TextStyle(fontFeatures: [FontFeature.tabularFigures()]);
-    return Container(
-      decoration: BoxDecoration(color: p.surface, borderRadius: BorderRadius.circular(12), boxShadow: p.hairShadow),
-      padding: const EdgeInsetsDirectional.fromSTEB(12, 10, 12, 2),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Padding(
-                padding: const EdgeInsets.only(top: 2),
-                child: Ic('mic', size: 20, color: p.text2),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      job.placed.isEmpty ? UiCopy.copy.recordingFromWas(at, _clock(job.seconds)) : UiCopy.copy.recordingFromPartial(at, _clock(job.seconds)),
-                      style: T.body.copyWith(color: p.text, fontWeight: FontWeight.w500).merge(tab),
-                    ),
-                    Text(job.noService ? UiCopy.copy.noRecordingServiceKept(kept) : UiCopy.copy.tryAgainDelete(kept), style: T.secondary.copyWith(color: p.text2)),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          Align(
-            alignment: AlignmentDirectional.centerEnd,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
+    final small = T.secondary.copyWith(color: p.text2, fontFeatures: const [FontFeature.tabularFigures()]);
+    final retry = !notice.deleted && notice.reason.again;
+    return Material(
+      color: p.surface2,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12), side: BorderSide(color: p.text3)),
+      child: Padding(
+        padding: EdgeInsetsDirectional.fromSTEB(12, 10, 12, retry ? 2 : 10),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                TextButton(
-                  onPressed: onDiscard,
-                  style: TextButton.styleFrom(foregroundColor: p.text2, textStyle: T.secondary),
-                  child: Text(UiCopy.copy.delete),
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Ic('mic_off', size: 20, color: p.text2),
                 ),
-                if (!job.noService)
-                  TextButton(
-                    onPressed: onRetry,
-                    style: TextButton.styleFrom(
-                      foregroundColor: p.accent,
-                      disabledForegroundColor: p.text3,
-                      textStyle: T.secondary.copyWith(fontWeight: FontWeight.w700),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: MergeSemantics(
+                    child: Semantics(
+                      liveRegion: true,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(_missing, style: T.body.copyWith(color: p.text, fontWeight: FontWeight.w500, fontFeatures: const [FontFeature.tabularFigures()])),
+                          Text([notice.reason.message, if (notice.deleted && notice.reason != DictationReason.missing) UiCopy.copy.dictationDeleted].join(' '), style: small),
+                          if (_when case final at?) Text(at, style: small),
+                        ],
+                      ),
                     ),
-                    child: Text(UiCopy.copy.tryAgain),
                   ),
+                ),
               ],
             ),
-          ),
-        ],
+            if (retry)
+              Align(
+                alignment: AlignmentDirectional.centerEnd,
+                child: TextButton(
+                  onPressed: onRetry,
+                  style: TextButton.styleFrom(
+                    foregroundColor: p.accent,
+                    disabledForegroundColor: p.text3,
+                    textStyle: T.secondary.copyWith(fontWeight: FontWeight.w700),
+                  ),
+                  child: Text(UiCopy.copy.tryAgain),
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }

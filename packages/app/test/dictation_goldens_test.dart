@@ -1,5 +1,5 @@
-// The composer's dictation states on the phone (342 px), light, dark and text at 130%: a recording kept after
-// a failure (from today and from yesterday, with "לנסות שוב" and "מחיקה"), one on its way ("חלק 2 מתוך 5 · שולח 40%"),
+// The composer's dictation states on the phone (342 px), light, dark and text at 130%: a dictation that failed
+// (with "לנסות שוב"), an old one that was deleted, one on its way ("חלק 2 מתוך 5 · שולח 40%"),
 // and the live text while he speaks: as it comes, and after its connection fell.
 import 'dart:async';
 import 'dart:convert';
@@ -22,16 +22,29 @@ PendingDictation _job(String id, DateTime at, int seconds, int pieces) =>
 
 void main() {
   for (final (look, dark, scale) in [('light', false, 1.0), ('dark', true, 1.0), ('text13', false, 1.3)]) {
-    testWidgets('kept recordings ($look)', (tester) async {
+    testWidgets('dictation that failed: the end is missing, with another try; and an old one that was deleted ($look)', (tester) async {
       final jobs = DictationJobs(MemoryDictationFiles());
-      jobs.pending.addAll([
-        _job('a', kDemoNow.subtract(const Duration(days: 1, hours: 2)), 109, 2)..onDisk = true,
-        _job('b', kDemoNow.subtract(const Duration(minutes: 20)), 312, 6)..onDisk = true,
-      ]);
       Dictation.instance = Dictation(recorder: _NoMic(), jobs: jobs, client: DictateClient(baseUrl: 'https://d.example', token: 't', client: MockClient((_) async => http.Response('', 500))));
       await pumpApp(tester, dark: dark, textScale: scale, home: const ChatScreen(identityId: 'ido'));
       await tester.pumpAndSettle();
-      await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/dictation/kept-$look.png'));
+      final cut = _job('b', kDemoNow, 75, 2)
+        ..placed = 'x'
+        ..heardTo = 40
+        ..reason = DictationReason.noConnection;
+      jobs.pending.add(cut);
+      await tester.enterText(find.byType(TextField), 'תבדוק למה ה-build של Android נופל מאז אתמול.');
+      Future<void> shot(DictationNotice n, String name) async {
+        jobs.notices.add(n);
+        // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
+        jobs.notifyListeners();
+        await tester.pump();
+        await tester.pump();
+        await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/dictation/$name-$look.png'));
+      }
+
+      await shot(DictationNotice(cut, deleted: false), 'failed');
+      final old = _job('a', kDemoNow.subtract(const Duration(days: 1, hours: 2)), 109, 2)..reason = DictationReason.noService;
+      await shot(DictationNotice(old, deleted: true), 'deleted');
     });
 
     testWidgets('on its way: piece 2 of 5, 40% sent ($look)', (tester) async {

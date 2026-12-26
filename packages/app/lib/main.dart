@@ -13,6 +13,7 @@ import 'data/app_preferences.dart';
 import 'data/auth_client.dart';
 import 'data/backend.dart';
 import 'data/backend_select.dart';
+import 'data/dictation.dart';
 import 'data/error_report.dart';
 import 'data/hq_backend.dart';
 import 'data/store.dart';
@@ -122,6 +123,7 @@ class _AuthGateState extends State<AuthGate> {
     final s = AppStore(b);
     b.addListener(_watch);
     store = s;
+    unawaited(Dictation.instance.recover());
     _startStore(s);
   }
 

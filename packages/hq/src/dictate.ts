@@ -16,12 +16,16 @@ export interface DictateConfig {
 
 /** The limit Caddy had before hq took this over: about 13 minutes of 16 kHz mono PCM16. */
 export const DICTATE_MAX_BYTES = 25 * 1024 * 1024;
-const TIMEOUT_MS = 60_000;
+/** Nothing moves to or from dictate-server for this long: a minute of audio takes it a few seconds. The app waits a little longer
+ *  (dictation.dart `answerTimeout`), so it hears why. */
+const TIMEOUT_MS = 30_000;
 
 /** Is there a dictate-server to send a recording to? Without it, and with no live dictation to try again on, a 503 carries
  *  `code: NO_SERVICE`, and the app does not offer to try again. */
 export const transcribes = (cfg: DictateConfig): boolean => !!cfg.url && !!cfg.token;
 export const NO_SERVICE = 'no_dictate_server';
+/** dictate-server does not accept hq's credential: trying again gives the same answer. */
+export const REFUSED = 'dictate_refused';
 
 /** `live`: the live dictation is on, so a kept recording has a way to text also with no dictate-server. */
 export function proxyDictate(cfg: DictateConfig, live: boolean, req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -43,7 +47,7 @@ export function proxyDictate(cfg: DictateConfig, live: boolean, req: IncomingMes
     if (req.headers['content-length']) headers['content-length'] = req.headers['content-length'];
     const up = request(new URL('/transcribe', cfg.url), { method: 'POST', headers, timeout: TIMEOUT_MS }, (r) => {
       // A 401 from dictate-server is about hq's credential, not the device: the app must not read it as "sign in again".
-      if (r.statusCode === 401) { r.resume(); return fail(502, 'dictate-server rejected the credential of hq'); }
+      if (r.statusCode === 401) { r.resume(); return fail(502, 'dictate-server rejected the credential of hq', REFUSED); }
       if (settled) return void r.resume();
       settled = true;
       res.writeHead(r.statusCode ?? 502, { 'content-type': r.headers['content-type'] ?? 'application/json', 'cache-control': 'no-store' });

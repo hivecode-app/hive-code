@@ -18,6 +18,10 @@ abstract class DictationFiles {
   Future<Uint8List?> pcm(String id);
 
   Future<void> delete(String id);
+
+  /// Deletes what belongs to no recording: sound or a half-written file that a crash left. [keep]: asked right before each
+  /// delete, as a new recording may be on its way in.
+  Future<void> sweep(bool Function(String id) keep);
 }
 
 class MemoryDictationFiles implements DictationFiles {
@@ -40,5 +44,11 @@ class MemoryDictationFiles implements DictationFiles {
   Future<void> delete(String id) async {
     meta.remove(id);
     audio.remove(id);
+  }
+
+  @override
+  Future<void> sweep(bool Function(String id) keep) async {
+    meta.removeWhere((id, _) => !keep(id));
+    audio.removeWhere((id, _) => !keep(id));
   }
 }

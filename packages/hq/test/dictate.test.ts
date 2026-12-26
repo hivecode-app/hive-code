@@ -75,6 +75,7 @@ test('dictate: a rejected server credential, no credential, and a dead service a
   try {
     const r = await wrong.transcribe(wrong.device);
     assert.equal(r.status, 502, 'a 401 from dictate-server must not look like a signed-out device');
+    assert.equal((await r.json() as { code?: string }).code, 'dictate_refused', 'the app does not offer to try again');
   } finally { await wrong.cleanup(); }
 
   const none = await env({ url: d.url, token: null });
