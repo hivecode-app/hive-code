@@ -50,6 +50,8 @@ test('open_team without a source opens the task and says what is missing; a whol
     assert.match(wrong.warning!, /no message of the owner with the id m-404\./);
     assert.match(e.open({ source_kind: 'quote', source: 'תכבו אותן', source_ref: 'm-1', goal: 'y' }).warning!, /not word for word in m-1/);
     assert.equal(e.open({ source_kind: 'quote', source: 'תשתיקו... בלילה!', source_ref: 'm-1', goal: 'y' }).warning, undefined, 'a shortened quote');
+    assert.equal(e.open({ source_kind: 'quote', source: '...אותן בלילה...', source_ref: 'm-1', goal: 'y' }).warning, undefined, 'cut at its ends');
+    assert.equal(e.open({ proposal: true }).warning, undefined, 'a proposal has no source by nature');
     assert.match((await e.page(wrong.task))!, /The owner, as whoever opened the task quoted \(not verified\): «x»/);
   } finally { await e.cleanup(); }
 });
@@ -62,6 +64,13 @@ test('the same ticket opened again keeps the source it has, and gets no warning 
     assert.equal(b.task, a.task);
     assert.equal(b.warning, undefined);
     assert.equal(sourceOf(e.hq.store, a.task)!.text, 'first');
+    e.open({ ref: 'o/r#1', source_kind: 'goal', source: 'second', goal: 'other' });
+    assert.deepEqual([sourceOf(e.hq.store, a.task)!.text, sourceOf(e.hq.store, a.task)!.goal], ['first', 'g']);
+
+    const half = e.open({ ref: 'o/r#2', goal: 'g' });
+    assert.match(half.warning!, /`source`/);
+    assert.equal(e.open({ ref: 'o/r#2', source_kind: 'rule', source: 'the rule' }).warning, undefined, 'the missing part is filled in');
+    assert.match((await e.page(half.task))!, /- Goal: g\n- A standing rule: the rule/);
   } finally { await e.cleanup(); }
 });
 
@@ -98,6 +107,26 @@ test('the page: purpose, why, related decisions and the tasks beside it, last in
     assert.match(page, new RegExp(`- t${closed} · \\d{4}-\\d\\d-\\d\\d · התראה כפולה: כל התראה מגיעה פעם אחת`));
     assert.ok(!page.includes('בוטלה') && !page.includes('ישנה'));
     assert.ok(!page.includes(`- t${id} ·`), 'not itself');
+  } finally { await e.cleanup(); }
+});
+
+test('an answer to a question: the words of the question are not the owner\'s', async () => {
+  const e = await env();
+  try {
+    const ask = e.op('ask', { question: 'לכבות הכול?', headline: 'כיבוי ההתראות', options: ['רק בלילה'] }).ref!;
+    e.hq.mailbox.answer(ask, 'רק בלילה', 'owner');
+    const from = (source: string) => e.open({ source_kind: 'quote', source, source_ref: `${ask}-answer`, goal: 'y' }).warning;
+    assert.equal(from('רק בלילה'), undefined);
+    assert.match(from('כיבוי ההתראות')!, /not word for word/);
+  } finally { await e.cleanup(); }
+});
+
+test('common words do not make a decision related', async () => {
+  const e = await env();
+  try {
+    e.decide('The colour of the button for the login');
+    const id = e.open({ name: 'Backups for the server and the disk' }).task;
+    assert.ok(!(await e.page(id))!.includes('colour'));
   } finally { await e.cleanup(); }
 });
 

@@ -31,14 +31,18 @@ const plain = (text: string): string => ` ${text.toLowerCase().replace(/[^\p{L}\
 /** The owner's words are looked up in the messages they are said to be from. Parts joined with "..." are looked up one by one. */
 function unverified(store: Store, quote: string, ref: string): string | null {
   const ids = ref.split(/[\s,]+/).filter(Boolean);
-  const bodies = ids.map((id) => (store.db.prepare('SELECT body FROM messages WHERE id = ? AND from_identity = ?').get(id, OWNER) as { body: string } | undefined)?.body);
+  // The message of an answered ask repeats the worker's question: only the answer itself is the owner's words.
+  const bodies = ids.map((id) => (store.db.prepare(`SELECT COALESCE(a.answer, m.body) AS body FROM messages m LEFT JOIN asks a ON m.id = a.id || '-answer'
+    WHERE m.id = ? AND m.from_identity = ?`).get(id, OWNER) as { body: string } | undefined)?.body);
   const gone = ids.filter((_, i) => bodies[i] === undefined);
   if (gone.length) return `there is no message of the owner with the id ${gone.join(', ')}`;
   const said = bodies.map((b) => plain(b!));
-  return quote.split(/\.{3}|…/).map(plain).every((p) => said.some((b) => b.includes(p))) ? null : `the quote is not word for word in ${ids.join(', ')}`;
+  return quote.split(/\.{3}|…/).map(plain).filter((p) => p.trim()).every((p) => said.some((b) => b.includes(p))) ? null : `the quote is not word for word in ${ids.join(', ')}`;
 }
 
-/** Keeps the source of a task that has none yet. Returns what is missing in it, for whoever opened the task; null = nothing. */
+const whole = (s: TaskSource): boolean => !!s.text && !!s.kind && (s.kind !== 'quote' || !!s.ref) && !s.unverified;
+
+/** Keeps the source of a task; a ticket opened again fills in what was missing and changes nothing else. Returns what is missing in it, for whoever opened the task; null = nothing. */
 export function recordSource(store: Store, id: number, a: Record<string, unknown>): string | null {
   const ref = line(a.source_ref, 200) || null;
   const kind = KINDS.find((k) => k === a.source_kind) ?? null;
@@ -46,8 +50,11 @@ export function recordSource(store: Store, id: number, a: Record<string, unknown
     kind, ref, text: line(a.source, 600).replace(/^«([^«»]*)»$/, '$1') || null, goal: line(a.goal, 300) || null,
     unverified: kind === 'quote' && ref && typeof a.source === 'string' ? unverified(store, a.source, ref) : null,
   };
-  if (!store.getMeta(metaKey(id)) && (given.text || given.goal)) store.setMeta(metaKey(id), JSON.stringify(given));
-  const s = sourceOf(store, id) ?? given;
+  const had = sourceOf(store, id);
+  const s: TaskSource = had ? { ...(whole(had) || !given.text ? had : given), goal: had.goal ?? given.goal } : given;
+  if (s.text || s.goal) store.setMeta(metaKey(id), JSON.stringify(s));
+  // A proposal waits for the owner anyway: having no source is what it is.
+  if (a.proposal === true && !s.text) return null;
   const missing = [
     !s.kind || !s.text ? '`source_kind` and `source` (a quote of the owner, a goal the owner approved, or a standing rule)' : '',
     s.kind === 'quote' && !s.ref ? '`source_ref` (the id of the owner\'s message)' : '',
@@ -73,7 +80,9 @@ function projectPurpose(companyDir: string, project: string): string {
   return line(/^##\s+(?:What the project is|מה הפרויקט)[^\n]*\n+([\s\S]*?)(?:\n\s*\n|\n#|$(?![\s\S]))/m.exec(text)?.[1], 400);
 }
 
-const wordsOf = (text: string): string[] => [...new Set(text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2))];
+/** Words that say nothing about the subject. */
+const COMMON = new Set('the and for with from that this not are was when into its their של את עם על לא או גם כל זה זו אם כי בלי לפי אחרי לפני כש רק יש אין הוא היא'.split(' '));
+const wordsOf = (text: string): string[] => [...new Set(text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2 && !COMMON.has(w)))];
 const shared = (words: string[], text: string): number => { const l = text.toLowerCase(); return words.filter((w) => l.includes(w)).length; };
 
 export interface TaskContextDeps {
