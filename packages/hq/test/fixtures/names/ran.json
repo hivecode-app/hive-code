@@ -239,7 +239,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Reformulations: at least one Hebrew and one English"
+            "description": "Reformulations: at least one Hebrew and one English, up to 8, short"
           },
           "scope": {
             "type": "string",
