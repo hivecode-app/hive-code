@@ -39,32 +39,63 @@ test('a worker reads memory from COMPANY_HOME, else COMPANY_REPO, else its cwd (
   assert.equal(readerHome({}, null), null);
 });
 
-test('liveReaders: a shift in an install test container on the same host (another mount namespace) is not counted', () => {
+const server = `node packages${sep}mcp-company${sep}src${sep}server.ts`;
+const SHIFTS = '0::/user.slice/user-1001.slice/user@1001.service/app.slice/app-shifts.slice';
+const unit = (shift) => `${SHIFTS}/company-shift@${shift}.service\n`;
+
+/** A fake /proc: pid(n, { env, cmd, ns, cgroup, ppid }) adds a process; no cgroup = its cgroup cannot be read. */
+function fakeProc(t) {
   const proc = mkdtempSync(join(tmpdir(), 'proc-'));
-  const server = `node packages${sep}mcp-company${sep}src${sep}server.ts`;
-  const pid = (n, ns, env, cmd = server) => {
+  t.after(() => rmSync(proc, { recursive: true, force: true }));
+  mkdirSync(join(proc, 'self', 'ns'), { recursive: true });
+  symlinkSync('mnt:[1]', join(proc, 'self', 'ns', 'mnt'));
+  const pid = (n, { env = {}, cmd = server, ns = 'mnt:[1]', cgroup, ppid }) => {
     mkdirSync(join(proc, n, 'ns'), { recursive: true });
     writeFileSync(join(proc, n, 'cmdline'), cmd.replaceAll(' ', '\0'));
     writeFileSync(join(proc, n, 'environ'), Object.entries(env).map(([k, v]) => `${k}=${v}`).join('\0'));
     symlinkSync(ns, join(proc, n, 'ns', 'mnt'));
     symlinkSync('/somewhere', join(proc, n, 'cwd'));
+    if (cgroup) writeFileSync(join(proc, n, 'cgroup'), cgroup);
+    if (ppid) writeFileSync(join(proc, n, 'status'), `Name:\tx\nPPid:\t${ppid}\n`);
   };
-  try {
-    mkdirSync(join(proc, 'self', 'ns'), { recursive: true });
-    symlinkSync('mnt:[1]', join(proc, 'self', 'ns', 'mnt'));
-    pid('10', 'mnt:[1]', { COMPANY_SHIFT: 'adi-1', COMPANY_HOME: '/home/ran/company' });
-    pid('11', 'mnt:[2]', { COMPANY_SHIFT: 'manager-1', COMPANY_HOME: '/home/tester/company' });
-    pid('12', 'mnt:[1]', { COMPANY_SHIFT: 'x-1' }, 'node something-else.js');
-    pid('13', 'mnt:[1]', { PATH: '/bin' });
-    // engine.hostMcp: no server process. The claude under the host counts once, and a command it runs does not.
-    pid('20', 'mnt:[1]', {}, `node packages${sep}shift-host${sep}src${sep}cli.ts`);
-    const inHost = { COMPANY_SHIFT: 'ido-4', COMPANY_HOME: '/home/ran/company', COMPANY_MCP: 'host' };
-    pid('21', 'mnt:[1]', inHost, 'claude -p');
-    pid('22', 'mnt:[1]', { ...inHost, COMPANY_HOME: '/tmp/a-test' }, 'node a-test.js');
-    writeFileSync(join(proc, '21', 'status'), 'Name:\tclaude\nPPid:\t20\n');
-    writeFileSync(join(proc, '22', 'status'), 'Name:\tnode\nPPid:\t21\n');
-    assert.deepEqual(liveReaders(proc), [{ shift: 'adi-1', home: '/home/ran/company' }, { shift: 'ido-4', home: '/home/ran/company' }]);
-  } finally { rmSync(proc, { recursive: true, force: true }); }
+  return { proc, pid };
+}
+
+test('liveReaders: a shift in an install test container on the same host (another mount namespace) is not counted', (t) => {
+  const { proc, pid } = fakeProc(t);
+  pid('10', { cgroup: unit('adi-1'), env: { COMPANY_SHIFT: 'adi-1', COMPANY_HOME: '/home/ran/company' } });
+  pid('11', { cgroup: unit('manager-1'), ns: 'mnt:[2]', env: { COMPANY_SHIFT: 'manager-1', COMPANY_HOME: '/home/tester/company' } });
+  pid('12', { cgroup: unit('x-1'), env: { COMPANY_SHIFT: 'x-1' }, cmd: 'node something-else.js' });
+  pid('13', { cgroup: unit('x-1'), env: { PATH: '/bin' } });
+  // engine.hostMcp: no server process. The claude under the host counts once, and a command it runs does not.
+  pid('20', { cgroup: unit('ido-4'), cmd: `node packages${sep}shift-host${sep}src${sep}cli.ts` });
+  const inHost = { COMPANY_SHIFT: 'ido-4', COMPANY_HOME: '/home/ran/company', COMPANY_MCP: 'host' };
+  pid('21', { cgroup: unit('ido-4'), env: inHost, cmd: 'claude -p', ppid: 20 });
+  pid('22', { cgroup: unit('ido-4'), env: { ...inHost, COMPANY_HOME: '/tmp/a-test' }, cmd: 'node a-test.js', ppid: 21 });
+  assert.deepEqual(liveReaders(proc), [{ shift: 'adi-1', home: '/home/ran/company' }, { shift: 'ido-4', home: '/home/ran/company' }]);
+});
+
+test('liveReaders: the company-mcp a test starts under a made-up shift is not a live worker', (t) => {
+  const { proc, pid } = fakeProc(t);
+  const made = { COMPANY_SHIFT: 'rotem-1', COMPANY_HOME: '/tmp/mcp-home-NlZ6SE' };
+  pid('10', { cgroup: unit('dana-2'), env: { COMPANY_SHIFT: 'dana-2', COMPANY_HOME: HOME } });
+  pid('11', { cgroup: unit('dana-2'), env: made });
+  pid('12', { cgroup: '0::/user.slice/user-1001.slice/user@1001.service/app.slice/company-run-lease-7.scope\n', env: made });
+  pid('13', { cgroup: unit('rotem-10'), env: made });
+  assert.deepEqual(liveReaders(proc), [{ shift: 'dana-2', home: HOME }]);
+});
+
+test('liveReaders: a real shift that reads from the wrong place still fails, and so does one whose unit is unknown', (t) => {
+  const { proc, pid } = fakeProc(t);
+  pid('10', { cgroup: unit('eli-2'), env: { COMPANY_SHIFT: 'eli-2', COMPANY_HOME: ENGINE } });
+  pid('11', { env: { COMPANY_SHIFT: 'noa-1', COMPANY_HOME: ENGINE } });
+  pid('12', { cgroup: '0::/\n', env: { COMPANY_SHIFT: 'gal-1', COMPANY_HOME: ENGINE } });
+  const readers = liveReaders(proc);
+  assert.deepEqual(readers, [{ shift: 'eli-2', home: ENGINE }, { shift: 'noa-1', home: ENGINE, unattributed: true },
+    { shift: 'gal-1', home: ENGINE, unattributed: true }]);
+  const [line, ...rest] = fails(companyHomeFindings({ home: HOME, engineRoot: ENGINE, hqHome: HOME, exists: () => true, readers }));
+  assert.equal(rest.length, 0);
+  assert.match(line, /^3 משמרות.*eli-2 \([^,)]*\), noa-1 \([^)]*לא ידוע לאיזו יחידה.*gal-1 \([^)]*לא ידוע לאיזו יחידה/);
 });
 
 test('liveReaders on the real /proc: no throw, and every reader has a shift', () => {
