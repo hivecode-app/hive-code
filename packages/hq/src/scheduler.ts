@@ -1055,12 +1055,17 @@ export class Scheduler {
     this.store.emit('task.state', identity, { id: t.id, state: 'running', shift: row.id });
     // One prompt per run of the shift: a resumed run gets the task again (the old prompt id would be a no-op).
     // After a safeguards' stop it went on without the brief, which may be what was stopped (fresh-conversation.ts): not again here either, nor what quotes it: the conditions for the end, and why the task exists.
-    const stopped = this.store.db.prepare('SELECT 1 FROM shifts WHERE task_id = ? AND end_reason = ? LIMIT 1').get(t.id, MODEL_FRESH) != null;
+    const stopped = this.briefHeld(t.id);
     this.mailbox.tell({ msg_id: `task-${t.id}-${row.id}-${row.started_at}`, from: openedBy ?? lead ?? 'hq', to: identity, priority: 'next',
       body: [stopped ? `משימה ${t.id} ממשיכה מה-\`handoff\`. ההנחיה המקורית לא מצורפת בכוונה: מנגנון הבטיחות עצר בקשה בשיחה קודמת שלה. מה שנעצר נשאר סגור, ואם חסר משהו להמשך, שואלים את מי שפתח את המשימה.`
         : `Task ${t.ref ?? `#${t.id}`}: ${t.title}`, ws?.note, assigned ? this.standingNote(t, openedBy ?? lead) : null, stopped ? null : t.body, checksNote(this.store, t.id, { words: !stopped }), this.promptNote(), stopped ? null : context]
         .filter(Boolean).join('\n\n') });
     return true;
+  }
+
+  /** A safeguards' stop took the task out of its conversation: what its brief says, and what quotes it, is not sent to the worker again. */
+  briefHeld(id: number): boolean {
+    return this.store.db.prepare('SELECT 1 FROM shifts WHERE task_id = ? AND end_reason = ? LIMIT 1').get(id, MODEL_FRESH) != null;
   }
 
   /** A standing worker has no task-worker prompt: how this task is done and closed comes with the task. */

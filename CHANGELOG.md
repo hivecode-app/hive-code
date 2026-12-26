@@ -86,7 +86,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - Effort set for a team (`engine.effortByTeam`) also holds for its task workers.
 
 ### Security
-- The address of a page passed to the owner's phone is stored without its query and fragment, where a sign-in may leave a code or a token. Addresses kept by earlier versions are cut at the first start.
+- The address of a page passed to the owner's phone is kept with its handoff without the query and the fragment, where a sign-in may leave a code or a token. Addresses kept by earlier versions are cut at the first start.
 - Only a paired device can answer or write as the owner. The server's `api-token` cannot.
 - `ws` and `semver` updated to versions without known vulnerabilities (`ws` 8.23.4).
 

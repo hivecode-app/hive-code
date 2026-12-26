@@ -79,10 +79,12 @@ test('handoff: link in "מחכה לך" (login, pushes), one live login per site'
     await until(() => env.telegrams.length > 0, 'telegram');
     assert.ok(env.telegrams[0]!.includes(r.json.link));
 
+    env.hq.tab!.noteUrl(r.json.handoff.id, 'https://github.com/cb?code=sekret');
     const other = await env.call('POST', '/v1/handoffs', { identity: 'eli', url: 'https://gist.github.com/', what: 'x' });
     assert.equal(other.status, 409);
     assert.equal(other.json.busy.from, 'amit');
     assert.equal(other.json.busy.domain, 'github.com');
+    assert.equal(other.json.busy.final_url, 'https://github.com/cb', 'the whole address is only for the one who asked');
     const again = await env.call('POST', '/v1/handoffs', { identity: 'amit', url: 'https://github.com/login', what: 'x' });
     assert.equal(again.status, 409, 'no second link for the same login');
     assert.equal(again.json.busy.id, r.json.handoff.id);
@@ -364,8 +366,10 @@ test('addresses an earlier version kept whole are cut when hq starts', async () 
   try {
     const { hq } = env;
     hq.store.db.prepare(`INSERT INTO tab_handoffs (id, token_hash, target_id, url, final_url, domain, state, created_at, expires_at)
-      VALUES ('h-old', 'x', 't', 'https://app.example/login?next=sekret', 'https://app.example/home#sekret', 'app.example', 'done', 1, 2)`).run();
+      VALUES ('h-old', 'x', 't', 'https://app.example/login?next=sekret', 'https://app.example/home#sekret', 'app.example', 'done', 1, 2),
+        ('h-old2', 'x2', 't', ?, NULL, 'app.example', 'done', 1, 2)`).run(Object.assign(new URL('https://app.example/a'), { username: 'u', password: 'sekret' }).href);
     new TabHandoffs(hq.store, hq.inbox, hq.mailbox, { baseUrl: '', ttlMin: 1 } as never, {} as never);
     assert.deepEqual(hq.store.db.prepare(`SELECT url, final_url FROM tab_handoffs WHERE id = 'h-old'`).get(), { url: 'https://app.example/login', final_url: 'https://app.example/home' });
+    assert.equal((hq.store.db.prepare(`SELECT url FROM tab_handoffs WHERE id = 'h-old2'`).get() as { url: string }).url, 'https://app.example/a');
   } finally { await env.cleanup(); }
 });

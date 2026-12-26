@@ -98,7 +98,12 @@ test('a task that a safeguards\' stop took out of its conversation starts again 
     await until(() => sent().some((b) => !before.has(b)), 5000, 'the message of the next run');
     const again = sent().find((b) => !before.has(b))!;
     assert.doesNotMatch(again, /THE BRIEF|THE END|THE SOURCE|THE GOAL|תמונות בצ/);
-    assert.match(again, /No code in this task/, 'how it closes, it still hears');
+    assert.match(again, /No code in this task[\s\S]*1 condition\(s\) are recorded[\s\S]*ask whoever opened the task/, 'how it closes, it still hears');
+    await until(() => e.hq.scheduler.task(t.id)!.state === 'running', 5000, 'it runs again');
+    const back = await t.done({});
+    assert.match(back, /was not closed[\s\S]*1\. \(text left out\)[\s\S]*ask whoever opened the task/);
+    assert.doesNotMatch(back, /THE END/, 'nor does the refusal to close quote it');
+    assert.equal(await t.done({ proof: [{ proven: true, how: 'x' }] }), 'done');
   } finally { await e.cleanup(); }
 });
 

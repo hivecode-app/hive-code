@@ -44,6 +44,12 @@ test('the task view reads a review as the merge gate does: `reviewed:` in backti
   j.comments = [{ body: `reviewed: ${pr.head}\nno decision line` }];
   assert.equal(prEvidence(j, 1, null).review, 'changes', 'a review of the head without a decision blocks the gate');
   j.comments = [
+    { body: `## Owner review · Tamar\nreviewed: ${pr.head}\n\n**Decision: changes**`, createdAt: '2026-11-01T09:00:00Z' },
+    { body: `## Owner review · תמר\nreviewed: ${pr.head}\n\n**Decision: approve**`, createdAt: '2026-11-01T09:10:00Z' },
+    { body: `reviewed: ${pr.head}\n**Decision: approve**`, createdAt: '2026-11-01T09:20:00Z' },
+  ] as any;
+  assert.equal(prEvidence(j, 1, null, () => 'tamar').review, 'approved', 'an owner by any of their names, as in the gate');
+  j.comments = [
     { body: `## Narrow review · x\nreviewed: ${'b'.repeat(40)}\n\n**Decision: changes**`, createdAt: '2026-11-01T10:00:00Z' },
     { body: `fixed-after-narrow: ${pr.head}`, createdAt: '2026-11-01T10:30:00Z' },
   ] as any;

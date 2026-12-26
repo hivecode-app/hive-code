@@ -86,6 +86,9 @@ test('`changes` on the head blocks after an approve, however its lines are writt
     ...['**Decision: needs changes**', '**Decision: not approved**', '**Decision: ❌ changes**', '**Verdict: changes**', '**Decision: not yet**', '### Decision\n\nchanges']
       .map((d) => `reviewed: ${HEAD} (second look)\n\n${d}`),
     `reviewed: ${BEFORE}..${HEAD}\n\n**Decision: changes**`,
+    ...[`\`${BEFORE}\`..\`${HEAD}\``, `${BEFORE} .. ${HEAD}`, `${BEFORE} → ${HEAD}`, `commit ${HEAD}`].map((r) => `reviewed: ${r}\n\n**Decision: changes**`),
+    `Reviewed at ${HEAD}\n\nNeeds work.`,
+    `reviewed: ${HEAD}\n\nDecision: approve? no, changes needed`,
   ]) {
     const late = `## Independent review · Bob\n${lines}\n`;
     const v = reviewVerdict(on(approved, late));
@@ -130,5 +133,9 @@ test('what does not block: an earlier commit, a sentence, a quote, a code block;
     'Decision: changes to the docs come later',
     `Fixed what the last review asked.\nReviewed ${HEAD} again myself.`,
     `## Narrow review · Bob\nreviewed: ${HEAD}..${BEFORE}\n\n**Decision: changes**\n`,
+    `## Narrow review · Bob\nreviewed: ${HEAD} → ${BEFORE}\n\n**Decision: changes**\n`,
+    `## After the review\n- Reviewed ${HEAD} myself, all green\n`,
+    `${approved}\nVerdict: changes from the first round are all closed\n`,
+    `${approved}\n### Decision\n\nChanges asked for in round one are in.\n`,
   ]) assert.equal(reviewVerdict(on(approved, body))?.verdict, 'approve', body);
 });

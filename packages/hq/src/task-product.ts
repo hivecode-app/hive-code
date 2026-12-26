@@ -1,6 +1,6 @@
 // Phase C: task progress, worker presence and owner requests are separate facts.
 import { run } from './spawner.ts';
-import { OWNER, reviewDecision, reviewVerdict } from '@company/shared';
+import { OWNER, ownerReviewsOfRepo, reviewDecision, reviewOwner, reviewVerdict } from '@company/shared';
 import type { Hq } from './hq.ts';
 import type { TaskRow } from './scheduler.ts';
 import { projectLead } from './org.ts';
@@ -154,12 +154,12 @@ export function reviewQuote(body: string | null | undefined): string | null {
 // review-format.ts).
 const said = (body: string | undefined, word: 'approve' | 'changes'): boolean => reviewDecision(body) === word;
 
-export function prEvidence(j: Record<string, any>, now: number, requiredCheck: string | null): PrEvidence {
+export function prEvidence(j: Record<string, any>, now: number, requiredCheck: string | null, ownerOf?: (body: string) => string | null): PrEvidence {
   const comments = (j.comments ?? []) as { body: string; createdAt?: string }[];
   // The review of the head, read by the merge hook's own parser (review-format.ts, task 2337): a `reviewed:` line of
   // its own (backticks and a short sha too) outside a code block, the decision after it, `fixed-after-narrow`, comments
   // and review bodies alike, and not an owner's or the designer's. A GitHub review's state alone does not pass the gate.
-  const ofHead = reviewVerdict(j);
+  const ofHead = reviewVerdict(j, ownerOf);
   const current = ofHead?.item.body;
   const review = ofHead?.verdict === 'changes' ? 'changes' : ofHead?.verdict === 'approve' ? 'approved' : 'pending';
   const checks = (j.statusCheckRollup ?? []).filter((c: any) => !requiredCheck || c.name === requiredCheck || c.context === requiredCheck);
@@ -253,7 +253,10 @@ export class TaskCatalog {
   // Read-only GitHub lookup, independent of scheduler/board. No writes to GitHub, tasks or worker state.
   readPr = async (url: string, check: string | null): Promise<PrEvidence> => {
     const { stdout } = await exec('gh', ['pr', 'view', url, '--json', 'url,number,createdAt,state,isDraft,headRefOid,mergedAt,reviews,comments,statusCheckRollup'], { timeout: 4000, maxBuffer: 1024 * 1024 });
-    return prEvidence(JSON.parse(stdout), this.hq.store.now(), check);
+    // An owner is known here by all their names, as in the merge gate.
+    const repo = /github\.com\/([\w.-]+\/[\w.-]+)\/pull\//.exec(url)?.[1];
+    const { aliases } = repo ? ownerReviewsOfRepo(this.hq.cfg.companyDir, repo) : { aliases: {} };
+    return prEvidence(JSON.parse(stdout), this.hq.store.now(), check, (body) => reviewOwner(body, aliases));
   };
   private known(url: string, check: string | null): PrEvidence | undefined {
     const key = `${url}:${check ?? ''}`;

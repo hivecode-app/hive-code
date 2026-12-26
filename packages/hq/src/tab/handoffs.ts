@@ -66,8 +66,9 @@ export function siteOf(url: string): string {
   return parts.slice(-n).join('.');
 }
 
-/** An address as the store keeps it, without its query and fragment: a page after a sign-in often carries a code or a token
- *  there, and hq.db goes into backups. The worker still hears the whole of the last one, from memory (`last`). */
+/** An address as the store keeps it, without its query, fragment and sign-in details: a page after a sign-in often carries a code or a token
+ *  there, and hq.db goes into backups. The worker that waits on the handoff, or ends it, still hears the whole of the last one,
+ *  from memory (`last`); one that is told by mail gets it as the store has it. */
 export function bare(url: string): string {
   try { const u = new URL(url); return u.origin === 'null' ? `${u.protocol}${u.pathname}` : `${u.origin}${u.pathname}`; } catch { return url.split(/[?#]/)[0]!; }
 }
@@ -101,7 +102,7 @@ export class TabHandoffs {
     this.cfg = cfg;
     this.browser = browser;
     // Rows an earlier version wrote with the whole address.
-    for (const r of store.db.prepare(`SELECT id, url, final_url FROM tab_handoffs WHERE url GLOB '*[?#]*' OR final_url GLOB '*[?#]*'`).all() as Pick<HandoffRow, 'id' | 'url' | 'final_url'>[]) {
+    for (const r of store.db.prepare(`SELECT id, url, final_url FROM tab_handoffs WHERE url GLOB '*[?#@]*' OR final_url GLOB '*[?#@]*'`).all() as Pick<HandoffRow, 'id' | 'url' | 'final_url'>[]) {
       store.db.prepare('UPDATE tab_handoffs SET url = ?, final_url = ? WHERE id = ?').run(bare(r.url), r.final_url && bare(r.final_url), r.id);
     }
     browser.onTargetGone = (targetId) => {
@@ -122,10 +123,11 @@ export class TabHandoffs {
   }
 
   private busy(holder: HandoffRow, from: string | null): HandoffError {
-    // Not a second link even for the same worker: the first one may already be open on his phone.
+    // Not a second link even for the same worker: the first one may already be open on his phone. The address as the store
+    // has it: the whole one is only for the worker that waits on it.
     return new HandoffError(409, holder.from_identity === from
       ? `you already have a live handoff for ${holder.domain}`
-      : `${holder.from_identity ?? 'someone'} is already signing in to ${holder.domain}`, this.view(holder));
+      : `${holder.from_identity ?? 'someone'} is already signing in to ${holder.domain}`, { ...this.view(holder), final_url: holder.final_url });
   }
 
   private row(id: string): HandoffRow | undefined {

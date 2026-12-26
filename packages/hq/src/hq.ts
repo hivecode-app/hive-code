@@ -371,6 +371,7 @@ export class Hq {
     this.scheduler.missingProof = async (task) => {
       try {
         return await missingProof({ store: this.store, retryMs: deps.ghApi ? 0 : undefined, gh: deps.ghApi ?? ghApi,
+          held: (t) => this.scheduler.briefHeld(t.id),
           git: async (t, args) => {
             if (!t.machine || t.machine === LOCAL) return runGit(t.worktree!, args);
             const node = this.nodes.get(t.machine);

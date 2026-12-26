@@ -110,17 +110,18 @@ export function reviewItems(view: { comments?: ReviewItem[]; reviews?: ReviewIte
 // people write it (bold, a list mark, a heading, words after it, a range that ends there), asks for changes unless it says
 // approve: the wordings of "no" have no end, and those of approve do. Text that mentions a review is still not one.
 const LEAD = '^[ \\t]*(?:(?:[-+*]|#{1,6}|\\d+[.)])[ \\t]+)?[*_`]*';
-const LOOSE_REVIEWED = new RegExp(`${LEAD}reviewed(?:[ \\t]+(?:commit|head|sha))?[*_\`]*[ \\t]*:?[ \\t*_\`(<[]*([0-9a-f]{7,40})(?:\\.{2,3}([0-9a-f]{7,40}))?(?![0-9a-z])`, 'gim');
+const LOOSE_REVIEWED = new RegExp(`${LEAD}reviewed(?:[ \\t]+(?:commit|head|sha|at))*[*_\`]*[ \\t]*:?[ \\t*_\`(<[]*(?:(?:commit|head|sha|at)[ \\t]*:?[ \\t*_\`(<[]*)?([0-9a-f]{7,40})(?:\\.{2,3}([0-9a-f]{7,40}))?(?![0-9a-z])`, 'gim');
+const RANGE_END = /^[ \t*_`>\])]*(?:\.{2,3}|…|→|->|–|—|-|to\b)[ \t*_`<([]*([0-9a-f]{7,40})(?![0-9a-z])/i;
 const OPENS_REVIEWED = /^\s*[*_`]*reviewed[*_`]*:/i;
 /** A decision line, also with the word on the next line (`### Decision`), and what it says. */
 const LOOSE_DECISION = new RegExp(`${LEAD}(?:(?:final|my)[ \\t]+)?(?:decision|verdict|החלטה)(?![\\p{L}\\p{N}])[^\\p{L}\\p{N}]*`
-  + '(?:(approved?|אישור)|changes|(?:needs?|requires?|requests?|requested|requesting)[- ]changes|not approved?|rejected|שינויים|לא מאושר)(?![\\p{L}\\p{N}])', 'gimu');
+  + '(?:(approved?|אישור)(?![ \\t]*\\?)|changes(?![ \\t]+(?:from|asked|since|made)\\b)|(?:needs?|requires?|requests?|requested|requesting)[- ]changes|not approved?|rejected|שינויים|לא מאושר)(?![\\p{L}\\p{N}])', 'gimu');
 /** What the decision lines of `text` say: approve only when none of them asks for changes. */
 const looseDecision = (text: string): ReviewDecision | null => {
   const all = [...text.matchAll(LOOSE_DECISION)];
   return !all.length ? null : all.every((m) => m[1]) ? 'approve' : 'changes';
 };
-const REVIEW_HEADING = /^##(?!#).*(?:review\b|סקיר)/i;
+const REVIEW_HEADING = /^##(?!#)(?![ \t]*(?:after|before|since)\b).*(?:review\b|סקיר)/i;
 
 /** Who a review speaks for: the independent one (full and narrow), the design review, or an owner: by `ownerOf` (the
  *  charter's names for them), else by the first word of their name in the heading. Each kind answers only for itself. */
@@ -141,7 +142,10 @@ function looseVerdict(body: string, oid: string): ReviewDecision | 'unnamed' | n
   let named = false;
   let out: ReviewDecision | null = null;
   marks.forEach((m, i) => {
-    if (!oid.startsWith((m[2] ?? m[1]!).toLowerCase())) return;
+    const to = (m[2] ?? m[1]!).toLowerCase();
+    // A range written with spaces or marks (`old`..`head`, old → head) ends at the last sha.
+    const end = RANGE_END.exec(body.slice(m.index + m[0].length))?.[1]?.toLowerCase();
+    if (!oid.startsWith(end ?? to)) return;
     named = true;
     out = looseDecision(body.slice(m.index + m[0].length, marks[i + 1]?.index)) ?? out;
   });
