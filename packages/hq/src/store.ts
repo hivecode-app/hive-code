@@ -929,6 +929,9 @@ const ADDITIONS: { name: string; sql: string }[] = [
        WHERE type = 'engine.result' AND cost IS NOT NULL)
      UPDATE turn_cache SET cost_total = steps.cost, cost_usd = CASE WHEN steps.cost >= steps.prev THEN steps.cost - steps.prev ELSE steps.cost END
        FROM steps WHERE steps.shift = turn_cache.shift AND steps.turn = turn_cache.seq;` },
+  // The records that replace or restore another (memory-replaced.ts replacedBy), which every recall reads: only they are walked.
+  { name: 'replaced-records', sql: `CREATE INDEX IF NOT EXISTS ops_replaces ON ops(received_at)
+     WHERE op = 'remember' AND (json_extract(args, '$.replaces') IS NOT NULL OR json_extract(args, '$.restores') IS NOT NULL);` },
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */

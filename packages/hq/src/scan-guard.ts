@@ -30,6 +30,8 @@ export const ALLOWED: { sql: string; why: string }[] = [
     why: 'drainPendingTickets, once at start: walks only ops_open_ticket, the tickets ever opened (180 pages on 19/11)' },
   { sql: `SELECT rowid, id, json_extract(ack, '$.result.task') AS task FROM ops WHERE op = 'open_team' AND +rowid > ?`,
     why: 'the task list (task-product.ts openOps): walks only ops_open_team, which holds the task too, so no row is read (2,537 calls, 11 ms on a cold disk on 24/11)' },
+  { sql: `SELECT id, args FROM ops INDEXED BY ops_replaces`,
+    why: 'which memory records were replaced (memory-replaced.ts): walks only ops_replaces, the records that replace or restore another' },
 ];
 
 /**
