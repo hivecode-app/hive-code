@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
+import { AUTOMATION as COST } from '../src/cost-watch.ts';
 import { AUTOMATION as CPU } from '../src/cpu-priority.ts';
 import { AUTOMATION as DISK } from '../src/disk-watch.ts';
 import { AUTOMATION as FREEZE } from '../src/freeze-watch.ts';
@@ -18,7 +19,7 @@ test('a new company starts with the safety automations on, held by its manager',
   const env = await makeEnv({ noStart: true });
   try {
     syncOrg(env.hq.store, STARTER, ['manager'], 'manager');
-    for (const id of [CPU, DISK, FREEZE, LOAD, PRESSURE, STALL, UNRESERVED, 'accounts']) {
+    for (const id of [COST, CPU, DISK, FREEZE, LOAD, PRESSURE, STALL, UNRESERVED, 'accounts']) {
       assert.equal(env.hq.store.toggle(`manager/${id}`), true, id);
     }
     assert.equal(env.hq.store.toggle(`manager/${LEFTOVERS}`), false, 'it deletes git-ignored files, so the owner turns it on');

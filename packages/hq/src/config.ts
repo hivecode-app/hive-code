@@ -130,6 +130,8 @@ export interface HqConfig {
     cpuSharePct?: number;
     /** … but not for longer than this: after it the lease is granted anyway, held to its CPUQuota. A p0 never waits for CPU. */
     cpuMaxWaitMin?: number };
+  /** cost-watch.ts: a task's lead hears when it cost this many times the usual task (over 1; 3 by default). */
+  costWatch?: { times?: number };
   /** WebAuthn and device pairing (auth.ts). */
   auth: {
     rpId: string;                // passkeys are bound to this host (and its subdomains)
