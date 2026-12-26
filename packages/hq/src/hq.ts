@@ -47,6 +47,7 @@ import { CodemagicWatch } from './codemagic-watch.ts';
 import { DiskWatch } from './disk-watch.ts';
 import { LeftoversGc } from './leftovers-gc.ts';
 import { Resources, SAMPLE_EVERY_MS } from './resources.ts';
+import { SpinWatch } from './spin-watch.ts';
 import { StallWatch, type OpenFilesReader } from './stall-watch.ts';
 import { ErrorWatch } from './error-watch.ts';
 import { startApi, loadOrCreateToken, health, type ApiServer } from './api.ts';
@@ -154,6 +155,7 @@ export class Hq {
   /** The company's checkout follows its origin/main (company-sync.ts). */
   readonly companySync: CompanySync;
   readonly stallWatch: StallWatch;
+  readonly spinWatch: SpinWatch;
   readonly errorWatch: ErrorWatch;
   readonly pressureWatch: PressureWatch;
   readonly memoryLimit: MemoryLimit;
@@ -227,6 +229,7 @@ export class Hq {
     // Any repo's merge: the event may not name the repo, and a round with nothing new is one fetch.
     this.store.onEvent((e) => { if (e.type === 'pr.merged') this.store.bg(this.companySync.sync(), 'company-sync'); });
     this.stallWatch = new StallWatch(this, deps.openFiles);
+    this.spinWatch = new SpinWatch(this);
     this.errorWatch = new ErrorWatch(this);
     this.pressureWatch = new PressureWatch(this);
     this.memoryLimit = new MemoryLimit(this);
