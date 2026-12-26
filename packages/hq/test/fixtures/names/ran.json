@@ -476,6 +476,27 @@
             "type": "string",
             "description": "One line in his words: what the task will change for him, no internal terms like GO, PR, CI. e.g. \"A notification when a driver does not confirm a ride within 5 minutes\". This is what he sees on the task page. The purpose is for the worker and is not shown to him"
           },
+          "source_kind": {
+            "type": "string",
+            "enum": [
+              "quote",
+              "goal",
+              "rule"
+            ],
+            "description": "Where the task comes from: quote = the owner asked for it, goal = a goal the owner approved, rule = a standing rule. A task with none of them is a proposal (proposal: true)"
+          },
+          "source": {
+            "type": "string",
+            "description": "The source itself: with quote, his words as they are and not a retelling; with goal or rule, the goal or the rule in one line. Without a source the task opens and you get a warning"
+          },
+          "source_ref": {
+            "type": "string",
+            "description": "Where the source is: with quote, the msg_id of his message (several: separated by commas); with goal or rule, e.g. dir-0014 or a memory ref"
+          },
+          "goal": {
+            "type": "string",
+            "description": "Why the task exists, one line in the owner's language: what should be better when it is done. The worker gets it with the source, the related decisions and the tasks beside it, after the purpose"
+          },
           "proposal": {
             "type": "boolean",
             "description": "true for a proposal: the task does not start until רן presses \"Start\" in the tasks tab. For an idea he did not ask for, not for a task he asked for"

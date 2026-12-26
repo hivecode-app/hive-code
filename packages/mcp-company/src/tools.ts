@@ -145,6 +145,10 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       purpose: s('What exactly to do and how you know it is done'),
       about: s('One line in ' + his + ' words: what the task will change for ' + him + ',' + NO_TERMS + 'e.g. "A notification when a driver does not confirm a ride within 5 minutes". '
         + 'This is what ' + he + ' sees on the task page. The purpose is for the worker and is not shown to ' + him),
+      source_kind: oneOf(['quote', 'goal', 'rule'], 'Where the task comes from: quote = the owner asked for it, goal = a goal the owner approved, rule = a standing rule. A task with none of them is a proposal (proposal: true)'),
+      source: s('The source itself: with quote, ' + his + ' words as they are and not a retelling; with goal or rule, the goal or the rule in one line. Without a source the task opens and you get a warning'),
+      source_ref: s('Where the source is: with quote, the msg_id of ' + his + ' message (several: separated by commas); with goal or rule, e.g. dir-0014 or a memory ref'),
+      goal: s('Why the task exists, one line in the owner\'s language: what should be better when it is done. The worker gets it with the source, the related decisions and the tasks beside it, after the purpose'),
       proposal: { type: 'boolean', description: 'true for a proposal: the task does not start until ' + O + ' presses "Start" in the tasks tab. For an idea ' + he + ' did not ask for, not for a task ' + he + ' asked for' },
       priority: { type: 'integer', minimum: 0, maximum: 3, description: 'Priority 0-3, 0 most urgent, default 2. Overrides a p0/p1 title prefix' },
       project: s('The project, e.g. agent-company (default: yours)'),
@@ -291,7 +295,7 @@ export function validateArgs(def: ToolDef, args: unknown): string | null {
 /** Everything a person reads goes out in the owner's language (dir-0002, #51): message text by line, titles whole.
  *  `open_ticket` is not here: an issue is written to GitHub, and that is English. */
 const PERSON_TEXT: Partial<Record<ToolDef['name'], string[]>> = {
-  show: ['note'], tell: ['body'], ask: ['question'], withdraw_ask: ['note'], withdraw_go: ['note'], request_go: ['what'], open_team: ['purpose'], request_access: ['why'], reserve: ['note'],
+  show: ['note'], tell: ['body'], ask: ['question'], withdraw_ask: ['note'], withdraw_go: ['note'], request_go: ['what'], open_team: ['purpose', 'goal'], request_access: ['why'], reserve: ['note'],
 };
 const PERSON_TITLE: Partial<Record<ToolDef['name'], string[]>> = {
   show: ['title'], open_team: ['name'], ask: ['headline'], request_go: ['headline'],
