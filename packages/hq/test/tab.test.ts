@@ -7,7 +7,7 @@ import { request } from 'node:http';
 import WebSocket from 'ws';
 import { makeEnv, until } from './helpers.ts';
 import { Hq } from '../src/hq.ts';
-import { bare, siteOf } from '../src/tab/handoffs.ts';
+import { bare, siteOf, TabHandoffs } from '../src/tab/handoffs.ts';
 import { OWNER } from '@company/shared';
 
 async function tabEnv() {
@@ -239,13 +239,17 @@ test('handoff: expires after its TTL (410, out of "מחכה לך"); the worker\'
     const end = await env.call('POST', `/v1/handoffs/${b.json.handoff.id}/end`, { state: 'done', final_url: 'https://pay.example.com/home?session=sekret#sekret' });
     assert.equal(end.json.handoff.state, 'done');
     assert.equal(end.json.handoff.ended_by, 'worker');
-    assert.equal(end.json.handoff.final_url, 'https://pay.example.com/home');
+    assert.equal(end.json.handoff.final_url, 'https://pay.example.com/home?session=sekret#sekret', 'the worker hears all of it');
+    const kept = () => JSON.stringify(env.hq.store.db.prepare('SELECT * FROM tab_handoffs').all());
+    assert.match(kept(), /pay\.example\.com\/home/);
+    assert.doesNotMatch(kept(), /sekret/, 'the store does not');
     assert.equal(env.hq.mailbox.list('eli').filter((m) => m.from_identity === OWNER).length, 0, 'it saw it itself');
     env.clock.advance(11 * 60_000);
     await env.hq.tab.sweep();
     assert.equal(env.hq.tab.get(a.json.handoff.id)!.state, 'expired');
     assert.equal(env.hq.inbox.get(a.json.inbox_id)!.state, 'dismissed');
     assert.equal((await get(env.pub + env.phonePath(a.json.link), { headers: phoneUa })).status, 410);
+    assert.equal((await env.call('GET', `/v1/handoffs/${b.json.handoff.id}`)).json.handoff.final_url, 'https://pay.example.com/home', 'and memory lets go of it');
     assert.equal((await env.call('GET', '/v1/handoffs/h-00000000')).status, 404);
   } finally { await env.cleanup(); }
 });
@@ -353,4 +357,15 @@ test('a handoff keeps an address without its query and fragment, where a sign-in
   assert.equal(bare(signedIn), 'https://app.example/a');
   assert.equal(bare('about:blank#sekret'), 'about:blank');
   assert.equal(bare('not an address?sekret'), 'not an address');
+});
+
+test('addresses an earlier version kept whole are cut when hq starts', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    hq.store.db.prepare(`INSERT INTO tab_handoffs (id, token_hash, target_id, url, final_url, domain, state, created_at, expires_at)
+      VALUES ('h-old', 'x', 't', 'https://app.example/login?next=sekret', 'https://app.example/home#sekret', 'app.example', 'done', 1, 2)`).run();
+    new TabHandoffs(hq.store, hq.inbox, hq.mailbox, { baseUrl: '', ttlMin: 1 } as never, {} as never);
+    assert.deepEqual(hq.store.db.prepare(`SELECT url, final_url FROM tab_handoffs WHERE id = 'h-old'`).get(), { url: 'https://app.example/login', final_url: 'https://app.example/home' });
+  } finally { await env.cleanup(); }
 });

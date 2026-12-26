@@ -81,12 +81,12 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - A changed manager, monitoring lead or `resident` in `org.yaml` takes effect without a restart of `hq`.
 - Worker instructions leave out the charter's `monitoring` and `live` settings, which only `hq` reads. In a long charter they were a third of the instructions.
 - The automatic cleaning starts when a disk is 80% full. With `"diskClean": "machine"` it also removes the containers and leftovers of closed tasks in `/tmp`, old build caches, and, except on a portable machine, unused anonymous docker volumes older than a day.
-- A task's temporary directory (`/tmp/t<N>`) goes when the task closes, and only when `hq` created it for that task: it carries a mark with the task's worktree. A directory with that name that was there before is left alone.
+- A task's temporary directory (`/tmp/t<N>`) goes when the task closes, and only when `hq` created it for that task: it carries a mark with the task's worktree. A directory with that name that was there before is left alone. The cleaning of the whole machine (`"diskClean": "machine"`) still goes by the name, a day after the task closed.
 - Engine events are kept for a week, not a month.
 - Effort set for a team (`engine.effortByTeam`) also holds for its task workers.
 
 ### Security
-- The address of a page passed to the owner's phone is stored without its query and fragment, where a sign-in may leave a code or a token.
+- The address of a page passed to the owner's phone is stored without its query and fragment, where a sign-in may leave a code or a token. Addresses kept by earlier versions are cut at the first start.
 - Only a paired device can answer or write as the owner. The server's `api-token` cannot.
 - `ws` and `semver` updated to versions without known vulnerabilities (`ws` 8.23.4).
 

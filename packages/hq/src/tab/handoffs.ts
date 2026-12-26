@@ -67,7 +67,7 @@ export function siteOf(url: string): string {
 }
 
 /** An address as the store keeps it, without its query and fragment: a page after a sign-in often carries a code or a token
- *  there, and hq.db goes into backups. The worker that needs the whole of it has the tab. */
+ *  there, and hq.db goes into backups. The worker still hears the whole of the last one, from memory (`last`). */
 export function bare(url: string): string {
   try { const u = new URL(url); return u.origin === 'null' ? `${u.protocol}${u.pathname}` : `${u.origin}${u.pathname}`; } catch { return url.split(/[?#]/)[0]!; }
 }
@@ -77,12 +77,16 @@ export function isBlank(url: string): boolean {
   return !url || /^(about:blank|about:newtab|chrome:\/\/new-tab-page|chrome:\/\/newtab)([#?/]|$)/i.test(url);
 }
 
+const KEEP_MS = 10 * 60_000;
+
 export class TabHandoffs {
   private store: Store;
   private inbox: Inbox;
   private mailbox: Mailbox;
   private cfg: TabConfig;
   readonly browser: TabBrowser;
+  /** The last address of a handoff as it was, for the worker that asked: in memory only, until KEEP_MS after it ended. */
+  private last = new Map<string, string>();
   private waiters = new Map<string, Set<(v: HandoffView) => void>>();
   /** The long-poll's own end, after `ms`; returns its cancel. A test replaces it (task 2292): its long-poll ends with the handoff. */
   after = (fn: () => void, ms: number): (() => void) => { const t = setTimeout(fn, ms); return () => clearTimeout(t); };
@@ -96,6 +100,10 @@ export class TabHandoffs {
     this.mailbox = mailbox;
     this.cfg = cfg;
     this.browser = browser;
+    // Rows an earlier version wrote with the whole address.
+    for (const r of store.db.prepare(`SELECT id, url, final_url FROM tab_handoffs WHERE url GLOB '*[?#]*' OR final_url GLOB '*[?#]*'`).all() as Pick<HandoffRow, 'id' | 'url' | 'final_url'>[]) {
+      store.db.prepare('UPDATE tab_handoffs SET url = ?, final_url = ? WHERE id = ?').run(bare(r.url), r.final_url && bare(r.final_url), r.id);
+    }
     browser.onTargetGone = (targetId) => {
       for (const r of this.live().filter((x) => x.target_id === targetId)) this.end(r.id, 'closed', 'tab-closed');
     };
@@ -134,7 +142,7 @@ export class TabHandoffs {
   }
 
   view(r: HandoffRow): HandoffView {
-    return { id: r.id, state: r.state, domain: r.domain, from: r.from_identity, expires_at: r.expires_at, final_url: r.final_url, ended_by: r.ended_by };
+    return { id: r.id, state: r.state, domain: r.domain, from: r.from_identity, expires_at: r.expires_at, final_url: this.last.get(r.id) ?? r.final_url, ended_by: r.ended_by };
   }
 
   get(id: string): HandoffView | undefined {
@@ -216,7 +224,7 @@ export class TabHandoffs {
   }
 
   noteUrl(id: string, url: string): void {
-    if (url) this.store.db.prepare(`UPDATE tab_handoffs SET final_url = ? WHERE id = ? AND state = 'live'`).run(bare(url), id);
+    if (url && this.store.db.prepare(`UPDATE tab_handoffs SET final_url = ? WHERE id = ? AND state = 'live'`).run(bare(url), id).changes) this.last.set(id, url);
   }
 
   /**
@@ -255,6 +263,7 @@ export class TabHandoffs {
     const changed = this.store.db.prepare(`UPDATE tab_handoffs SET state = ?, ended_at = ?, ended_by = ?, final_url = COALESCE(?, final_url)
       WHERE id = ? AND state = 'live'`).run(state, now, by, finalUrl ? bare(finalUrl) : null, id).changes;
     if (!changed) return this.get(id);
+    if (finalUrl) this.last.set(id, finalUrl);
     const v = this.get(id)!;
     // The worker hears it first; Chrome is cleaned up after, in the background (a slow or hung Chrome must
     // never delay "סיימתי" or the expiry sweep).
@@ -285,7 +294,7 @@ export class TabHandoffs {
   private mailRequester(r: HandoffRow, v: HandoffView, closer?: string): void {
     const itemId = r.inbox_id!;
     if (v.state === 'done') {
-      this.mailbox.complete(itemId, { note: v.final_url ? `הדף עכשיו: ${v.final_url}` : undefined, by: closer });
+      this.mailbox.complete(itemId, { note: v.final_url ? `הדף עכשיו: ${bare(v.final_url)}` : undefined, by: closer });
     } else if (v.state === 'cancelled') {
       this.mailbox.complete(itemId, { declined: true, by: closer });
     } else {
@@ -311,6 +320,7 @@ export class TabHandoffs {
   async sweep(): Promise<void> {
     const now = this.store.now();
     for (const r of this.live()) if (r.expires_at <= now) this.end(r.id, 'expired', 'ttl');
+    for (const id of this.last.keys()) { const r = this.row(id); if (!r || (r.ended_at ?? now) < now - KEEP_MS) this.last.delete(id); }
   }
 
   /** After a restart no view is attached, but a phone viewport can still sit on a tab (it survives the socket). */
