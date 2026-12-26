@@ -47,7 +47,7 @@ async function env() {
     const commit = () => { writeFileSync(join(t.worktree!, 'a.txt'), `${++n}`); git(t.worktree!, 'add', '.'); git(t.worktree!, 'commit', '--quiet', '-m', 'work'); };
     return { id, worker, dir: t.worktree!, done, commit, proof: () => taskProof(e.hq.store, id), state: () => e.hq.scheduler.task(id)!.state };
   };
-  return { ...e, open, start, op, github, asked, cleanup: async () => { await e.cleanup(); r.cleanup(); } };
+  return { ...e, checkout: r.checkout, open, start, op, github, asked, cleanup: async () => { await e.cleanup(); r.cleanup(); } };
 }
 
 test('open_team: no end is a warning and not a block; more than three keep the first three', async () => {
@@ -123,7 +123,9 @@ test('a reported PR has to be merged', async () => {
     e.github.set(path, new Error('gh: Not Found (HTTP 404)'));
     assert.match(await t.done({ pr: '#7' }), /does not exist: https:\/\/github\.com\/hive-owner\/proj\/pull\/7/, 'a bare number is in the project\'s repo');
     e.github.set(path, { merged: true, state: 'closed' });
+    e.github.set('commit', [{ url: PR, merged: true, state: 'closed' }]);
     assert.equal(await t.done({ pr: PR }), 'done');
+    assert.equal(t.proof(), null, 'verified, so there is nothing to tell him');
   } finally { await e.cleanup(); }
 });
 
@@ -135,6 +137,32 @@ test('commits made after the reported PR was merged hold the task too', async ()
     e.github.set('repos/hive-owner/proj/pulls/7', { merged: true, state: 'closed' });
     e.github.set('commit', new Error('gh: No commit found for SHA (HTTP 422)'));
     assert.match(await t.done({ pr: PR }), /last commit is in no PR/);
+  } finally { await e.cleanup(); }
+});
+
+test('main taken in after a squash merge does not hold the task; work beyond main does', async () => {
+  const e = await env();
+  try {
+    const t = await e.start();
+    const main = (file: string, text: string) => {
+      writeFileSync(join(e.checkout, file), text); git(e.checkout, 'add', '.'); git(e.checkout, 'commit', '--quiet', '-m', 'main'); git(e.checkout, 'push', '--quiet', 'origin', 'HEAD:main');
+    };
+    const takeMain = () => { git(t.dir, 'fetch', '--quiet', 'origin'); git(t.dir, 'merge', '--quiet', '--no-edit', 'origin/main'); };
+    t.commit();
+    e.github.set('repos/hive-owner/proj/pulls/7', { merged: true, state: 'closed' });
+    e.github.set('commit', new Error('gh: No commit found for SHA (HTTP 422)'));
+    main('b.txt', 'of others');
+    takeMain();
+    assert.match(await t.done({ pr: PR }), /last commit is in no PR[\s\S]*merge `origin\/main`/, 'its own work is not in main');
+    main('a.txt', readFileSync(join(t.dir, 'a.txt'), 'utf8'));
+    takeMain();
+    main('b.txt', 'main moved on');
+    git(t.dir, 'fetch', '--quiet', 'origin');
+    writeFileSync(join(t.dir, 'left.txt'), 'x');
+    assert.match(await t.done({ pr: PR }), /1 uncommitted file/);
+    rmSync(join(t.dir, 'left.txt'));
+    assert.equal(await t.done({ pr: PR }), 'done');
+    assert.equal(t.proof(), null);
   } finally { await e.cleanup(); }
 });
 
@@ -159,6 +187,44 @@ test('a condition that came later is named in the proof, and never dropped silen
     assert.match(await t.done({ proof: [{ proven: false, how: 'אין מכשיר' }] }), /1 item\(s\) in `proof`[\s\S]*"check"/);
     assert.equal(await t.done({ proof: [{ check: 'תמונה מופיעה', proven: false, how: 'אין מכשיר' }] }), 'done');
     assert.deepEqual(t.proof()!.checks, [{ text: 'תמונה מופיעה', proven: false, how: 'אין מכשיר' }]);
+  } finally { await e.cleanup(); }
+});
+
+test('an item answers the condition its `check` names, not the one in its place', async () => {
+  const e = await env();
+  try {
+    const t = await e.start({ done_when: ['תמונה מופיעה', 'גם בלי קליטה'] });
+    const later = { check: 'גם בווידאו', proven: true, how: 'שלחתי סרטון' }, second = { check: 'גם בלי קליטה', proven: false, how: 'אין מכשיר' };
+    const back = await t.done({ proof: [later] });
+    assert.match(back, /1\. תמונה מופיעה\n {2}2\. גם בלי קליטה\n/);
+    assert.equal(await t.done({ proof: [later, second, { proven: true, how: 'שלחתי תמונה' }] }), 'done');
+    assert.deepEqual(t.proof()!.checks, [{ text: 'תמונה מופיעה', proven: true, how: 'שלחתי תמונה' },
+      { text: 'גם בלי קליטה', proven: false, how: 'אין מכשיר' }, { text: 'גם בווידאו', proven: true, how: 'שלחתי סרטון' }]);
+    const copied = await e.start({ done_when: ['תמונה מופיעה', 'גם בלי קליטה.'] });
+    assert.match(e.hq.mailbox.list(copied.worker).find((m) => m.id.startsWith(`task-${copied.id}-`))!.body, /exact text in `check`/);
+    assert.equal(await copied.done({ proof: [{ ...second, check: '2. גם בלי קליטה' }, { check: '1. תמונה מופיעה.', proven: true, how: 'שלחתי תמונה' }] }), 'done', 'copied with its number');
+    assert.deepEqual(copied.proof()!.checks, [{ text: 'תמונה מופיעה', proven: true, how: 'שלחתי תמונה' }, { text: 'גם בלי קליטה.', proven: false, how: 'אין מכשיר' }]);
+  } finally { await e.cleanup(); }
+});
+
+test('an item without `check` is not lost when the lead closes the held task', async () => {
+  const e = await env();
+  try {
+    const t = await e.start();
+    assert.match(await t.done({ proof: [{ proven: false, how: 'אין מכשיר' }] }), /Name it/);
+    e.op('yoav', 'close_team', { team: `t${t.id}` });
+    await until(() => t.state() === 'done', 5000, 'closed by the lead');
+    assert.deepEqual(t.proof()!.checks, [{ text: 'אין מכשיר', proven: false, how: null }]);
+  } finally { await e.cleanup(); }
+});
+
+test('a named item that is proven with no word on how is asked for the how, not for a name', async () => {
+  const e = await env();
+  try {
+    const t = await e.start();
+    const back = await t.done({ proof: [{ check: 'תמונה מופיעה', proven: true }] });
+    assert.match(back, /whether it was proven and how:\n {2}"תמונה מופיעה"\n/);
+    assert.ok(!back.includes('Name it'));
   } finally { await e.cleanup(); }
 });
 

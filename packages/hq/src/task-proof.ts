@@ -12,12 +12,12 @@ const RETRY_MS = 3000;
 
 type Meta = Pick<Store, 'getMeta' | 'setMeta'>;
 interface Checks { checks: string[]; no_code: boolean }
-/** `check` names a condition that open_team did not record. */
-interface Said { check: string; proven: boolean; how: string }
+/** An item of `proof` as it was sent; `check` is empty when the item does not name its condition. */
+interface Said { check: string; proven: boolean | null; how: string }
 /** What hq could not check itself: whether the change is in the code, whether uncommitted work was left. */
 export type Unverified = 'pr' | 'files';
 /** The worker's last `status` done, as it was sent; `unverified` and `unmet` (what kept the task open) are hq's, written by missingProof. */
-interface Claim { op: string; pr: string | null; proof: (Said | null)[]; not_checked: string[]; stopped: string | null; unverified: Unverified[]; unmet: Unverified[] }
+interface Claim { op: string; pr: string | null; proof: Said[]; not_checked: string[]; stopped: string | null; unverified: Unverified[]; unmet: Unverified[] }
 
 /** What the owner sees when the task closed. `proven` null: the worker did not say. */
 export interface TaskProof {
@@ -56,7 +56,7 @@ export function checksNote(store: Pick<Store, 'getMeta'>, id: number): string | 
   const parts = [
     no_code ? '**No code in this task** (research, design): no PR, code review or merge, so skip those steps. The result is what you report.' : '',
     checks.length ? ['**Done when:**', ...checks.map((c, i) => `${i + 1}. ${c}`), '',
-      'When you close with `status` done, say for each one in `proof`, in this order, whether it was proven and how, and list in `not_checked` what you did not check. "Not proven" is a good answer when it is the truth: the owner sees it.'].join('\n') : '',
+      'When you close with `status` done, say for each one in `proof`, in this order or with its exact text in `check`, whether it was proven and how, and list in `not_checked` what you did not check. "Not proven" is a good answer when it is the truth: the owner sees it.'].join('\n') : '',
   ].filter(Boolean);
   return parts.length ? parts.join('\n\n') : null;
 }
@@ -68,18 +68,34 @@ export function recordClaim(store: Meta, id: number, op: string, a: Record<strin
     proof: (Array.isArray(a.proof) ? a.proof as unknown[] : []).map((x) => {
       const p = (x && typeof x === 'object' ? x : {}) as Record<string, unknown>, how = line(p.how);
       // "Proven" with no word on how is not an answer; "not proven" may stand alone.
-      return typeof p.proven === 'boolean' && (how || !p.proven) ? { check: line(p.check), proven: p.proven, how } : null;
+      return { check: line(p.check), proven: typeof p.proven === 'boolean' && (how || !p.proven) ? p.proven : null, how };
     }),
   };
   store.setMeta(claimKey(id), JSON.stringify(claim));
 }
 
+/** The conditions are shown to the worker with a number, and it may copy that too, or close the line with a period. */
+const bare = (t: string): string => t.replace(/^\d+[.)]\s+/, '').replace(/\s*\.$/, '');
+/**
+ * Which item answers which recorded condition: by its text in `check`, then the items without `check` in order. An item that names
+ * another condition is never read as the answer to a recorded one: it is in `rest`, with the items that were left over.
+ */
+function match(checks: string[], proof: Said[]): { answers: (Said | null)[]; rest: Said[] } {
+  const answers: (Said | null)[] = checks.map(() => null), left = new Set(proof);
+  const take = (i: number, x: Said | undefined) => { if (x) { answers[i] = x; left.delete(x); } };
+  checks.forEach((c, i) => take(i, [...left].find((x) => x.check && bare(x.check) === bare(c))));
+  checks.forEach((_, i) => { if (!answers[i]) take(i, [...left].find((x) => !x.check)); });
+  return { answers, rest: [...left] };
+}
+
 /** What the owner sees about a task that closed; null = nothing to say. */
 export function taskProof(store: Pick<Store, 'getMeta'>, id: number): TaskProof | null {
   const { checks } = checksOf(store, id), c = read<Claim>(store, claimKey(id));
-  const named = (c?.proof ?? []).slice(checks.length).flatMap((x) => (x?.check ? [{ text: x.check, proven: x.proven, how: x.how || null }] : []));
+  const { answers, rest } = match(checks, c?.proof ?? []);
+  // An item that never got its name (the lead closed the task) is shown by what the worker wrote in it.
+  const more = rest.flatMap((x) => (x.check ? [{ text: x.check, proven: x.proven, how: x.how || null }] : x.how ? [{ text: x.how, proven: x.proven, how: null }] : []));
   const out: TaskProof = {
-    checks: [...checks.map((text, i) => ({ text, proven: c?.proof[i]?.proven ?? null, how: c?.proof[i]?.how || null })), ...named],
+    checks: [...checks.map((text, i) => ({ text, proven: answers[i]?.proven ?? null, how: answers[i]?.how || null })), ...more],
     not_checked: c?.not_checked ?? [], stopped: c?.stopped ?? null, unverified: c?.unverified ?? [], unmet: c?.unmet ?? [],
   };
   return out.checks.length || out.not_checked.length || out.stopped || out.unverified.length || out.unmet.length ? out : null;
@@ -145,6 +161,8 @@ async function commitsInPr(d: ProofDeps, t: TaskRow): Promise<string | null> {
   const { repo, branch } = d.base(t);
   const ahead = Number((await d.git(t, ['rev-list', '--count', `origin/${branch}..HEAD`])).trim());
   if (!ahead) return null;
+  // A branch that took `main` in after its PR was squash-merged has a merge commit that is in no PR, and nothing that `main` does not have.
+  if (!(await d.git(t, ['diff', '--name-only', `origin/${branch}...HEAD`])).trim()) return null;
   if (!repo) throw new Error('the repo of the worktree is not known');
   const head = (await d.git(t, ['rev-parse', 'HEAD'])).trim();
   let prs: Pr[];
@@ -155,7 +173,7 @@ async function commitsInPr(d: ProofDeps, t: TaskRow): Promise<string | null> {
   }
   if (prs.some((p) => p.merged)) return null;
   return prs.length ? `The PR of your work is not merged (it is ${prs[0]!.state}): ${prs[0]!.url}.`
-    : `Your branch has ${ahead} commit(s) that are not in \`${branch}\`, and your last commit is in no PR. Report the merged PR in \`pr\`.`;
+    : `Your branch has ${ahead} commit(s) that are not in \`${branch}\`, and your last commit is in no PR. Report the merged PR in \`pr\`. If all of it is merged already, run \`git fetch origin\` and merge \`origin/${branch}\` into your branch.`;
 }
 
 async function uncommitted(d: ProofDeps, t: TaskRow): Promise<string | null> {
@@ -189,12 +207,14 @@ export async function missingProof(d: ProofDeps, t: TaskRow): Promise<string | n
     if (t.worktree && !no_code) await check('files', () => uncommitted(d, t));
     // A merged PR says nothing about commits made after it, so the worktree's own are looked up too.
     await check('pr', async () => (c.pr ? await reportedPr(d, t, c.pr) : null) ?? (t.worktree && !no_code ? await commitsInPr(d, t) : null));
-    const silent = checks.flatMap((text, i) => (c.proof[i] ? [] : [`  ${i + 1}. ${text}`]));
+    const { answers, rest } = match(checks, c.proof);
+    const silent = checks.flatMap((text, i) => (typeof answers[i]?.proven === 'boolean' ? [] : [`  ${i + 1}. ${text}`]));
     if (silent.length) {
-      missing.push(`\`proof\` does not say about:\n${silent.join('\n')}\nGive one item for each of the ${checks.length}, in order: \`{"proven": true, "how": "..."}\`, or \`{"proven": false, "how": "why not"}\`.`);
+      missing.push(`\`proof\` does not say about:\n${silent.join('\n')}\nGive one item for each of the ${checks.length}, in order or with its exact text in \`check\`: \`{"proven": true, "how": "..."}\`, or \`{"proven": false, "how": "why not"}\`.`);
     }
-    const extra = c.proof.slice(checks.length).filter((x) => !x?.check).length;
-    if (extra) missing.push(`${extra} item(s) in \`proof\` are about a condition that is not recorded in the task. Name it: \`{"check": "what had to be true", "proven": true, "how": "..."}\`.`);
+    const unnamed = rest.filter((x) => !x.check).length, unsaid = rest.filter((x) => x.check && x.proven === null);
+    if (unnamed) missing.push(`${unnamed} item(s) in \`proof\` are about a condition that is not recorded in the task. Name it: \`{"check": "what had to be true", "proven": true, "how": "..."}\`.`);
+    if (unsaid.length) missing.push(`These items in \`proof\` do not say whether it was proven and how:\n${unsaid.map((x) => `  "${x.check}"`).join('\n')}\nAdd \`"proven": true\` with \`how\`, or \`"proven": false\`.`);
     // A newer status done came in meanwhile: that one is checked.
     if (read<Claim>(d.store, claimKey(t.id))?.op !== c.op) continue;
     d.store.setMeta(claimKey(t.id), JSON.stringify({ ...c, unverified, unmet }));
