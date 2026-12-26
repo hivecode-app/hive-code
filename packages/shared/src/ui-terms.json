@@ -2,7 +2,7 @@
   "about": "The one dictionary of internal terms that never reach the interface, and the user's word for each (CONTRIBUTING.md, Text in the app). Read by the app's copy test (ARB), by hq's test of its fixed interface text, and by the MCP tool descriptions. `re` is a regular expression for JavaScript (flag u) and Dart (unicode: true); `i` makes it case-insensitive; `lang` limits it to one catalogue. Placeholders ({p0}, {title}) are removed before matching.",
   "terms": [
     { "term": "GO", "he": "אישור", "en": "approval", "match": [{ "re": "\\bGO\\b" }, { "re": "(?<!\\p{L})ה?גו(?!\\p{L})" }] },
-    { "term": "PR", "he": "שינוי בקוד", "en": "code change", "match": [{ "re": "\\bPRs?\\b" }, { "re": "\\bpull requests?\\b", "i": true }, { "re": "בקשו?ת מיזוג" }] },
+    { "term": "PR", "he": "שינוי בקוד", "en": "code change", "match": [{ "re": "\\bPRs?\\b(?!\\s*#)" }, { "re": "\\bpull requests?\\b", "i": true }, { "re": "בקשו?ת מיזוג" }] },
     { "term": "CI", "he": "בדיקות", "en": "tests", "match": [{ "re": "\\bCI\\b" }] },
     { "term": "p0–p3", "he": "דחוף, גבוה, רגיל, נמוך", "en": "urgent, high, normal, low", "match": [{ "re": "\\b[pP][0-3]\\b" }] },
     { "term": "awaiting", "he": "מחכה לך", "en": "needs you", "match": [{ "re": "\\bawaiting\\b", "i": true }] },

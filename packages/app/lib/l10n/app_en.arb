@@ -3812,5 +3812,29 @@
   "talkSending": "Sending",
   "talkSent": "Sent",
   "talkKept": "This was not sent. What was recorded waits in the conversation",
-  "talkBusy": "Another recording is still on. Finish it first"
+  "talkBusy": "Another recording is still on. Finish it first",
+  "tasksPutOff": "Put off",
+  "tasksUndecided": "Waiting for a decision",
+  "tasksQueuePlace": "{place, plural, =1{First in line} other{Number {place} in line}}",
+  "@tasksQueuePlace": {
+    "placeholders": {
+      "place": {
+        "type": "int"
+      }
+    }
+  },
+  "tasksReadyToRelease": "Ready for release",
+  "tasksReleaseStuck": "In the code, waiting for release for over a week",
+  "tasksCode": "PR #{number}",
+  "@tasksCode": {
+    "placeholders": {
+      "number": {
+        "type": "String"
+      }
+    }
+  },
+  "tasksShowBoard": "Show as a board",
+  "tasksShowList": "Show as a list",
+  "tasksFinishedWeek": "Finished this week",
+  "tasksColumnEmpty": "Empty"
 }
