@@ -13,8 +13,9 @@
 #   4. installs the Claude Code version the new engine is pinned to (scripts/install-claude.sh, with its canary);
 #      where Codex is installed too (codex/current), its pinned version the same way (scripts/install-codex.sh). Codex is
 #      optional, so if its canary fails the previous Codex stays and the update goes on;
-#   5. switches engine/current, restarts hq safely (live shifts survive, scripts/lib/hq-restart.sh), and verifies
-#      production end to end (scripts/verify-prod.mjs);
+#   5. switches engine/current, restarts hq safely (live shifts survive, scripts/lib/hq-restart.sh), restarts
+#      the installer's Caddy and waits until it passes requests to hq, and verifies production end to end
+#      (scripts/verify-prod.mjs);
 #   6. anything failing after the switch puts the previous engine, Claude Code and Codex back and restarts hq on them.
 #      hq.db stays as the new hq migrated it: migrations only add (packages/hq/src/store.ts), and an older hq reads a
 #      newer schema. The backup from step 3 is kept and named in the summary.
@@ -98,7 +99,7 @@ rollback() {
   if ((hq_restarted)); then
     if systemctl --user restart agent-company-hq && wait_health; then say "hq הופעל מחדש על $cur"
     else say "hq לא חזר אחרי החזרה. journalctl --user -u agent-company-hq"; fi
-    systemctl --user try-restart agent-company-web.service || say "agent-company-web לא עלה מחדש על $cur"
+    web_safe_restart || say "אחרי החזרה ל-$cur: $WEB_RESTART_MSG"
   fi
   if [[ -n "$backup" ]]; then say "גיבוי hq.db מלפני העדכון: $backup"; fi
 }
@@ -253,8 +254,8 @@ hq_restarted=1
 source "$ENGINES/current/scripts/lib/hq-restart.sh"
 hq_safe_restart || fail "$HQ_RESTART_MSG"
 say "hq הופעל מחדש על $tag; $HQ_RESTART_MSG"
-# The installer's web unit (Caddy for the app) serves from engine/current too; try-restart: nothing when there is none.
-systemctl --user try-restart agent-company-web.service || fail "agent-company-web לא עלה מחדש"
+# The installer's web unit (Caddy for the app) serves from engine/current too.
+web_safe_restart || fail "$WEB_RESTART_MSG"
 
 step "אימות מקצה לקצה"
 if COMPANY_STATE="$STATE" node "$new/scripts/verify-prod.mjs" | tee "$USTATE/last-verify.txt"; then
