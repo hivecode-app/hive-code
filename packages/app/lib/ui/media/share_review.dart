@@ -18,8 +18,9 @@ class _ShareReviewState extends State<ShareReview> {
   @override
   void initState() {
     super.initState();
-    final ids = widget.store.data!.conversations.where((c) => widget.store.data!.canChat(c.identityId)).map((c) => c.identityId);
-    _to = ids.contains(widget.payload.identityId) ? widget.payload.identityId : ids.firstOrNull;
+    final d = widget.store.data!, asked = widget.payload.identityId;
+    final to = asked == null ? null : d.talksThrough(asked)?.id ?? asked;
+    _to = d.writable.contains(to) ? to : d.writable.firstOrNull;
   }
 
   @override
@@ -37,7 +38,7 @@ class _ShareReviewState extends State<ShareReview> {
             DropdownButtonFormField<String>(
               initialValue: _to,
               isExpanded: true,
-              items: [for (final c in d.conversations.where((c) => d.canChat(c.identityId))) DropdownMenuItem(value: c.identityId, child: Text(d.who(c.identityId).name))],
+              items: [for (final id in d.writable) DropdownMenuItem(value: id, child: Text(d.who(id).name))],
               onChanged: (v) => setState(() => _to = v),
             ),
             if (_to != null) Padding(padding: const EdgeInsets.symmetric(vertical: 12), child: Text('${d.who(_to!).name} · ${d.roleLine(_to!)}')),

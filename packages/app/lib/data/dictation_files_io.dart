@@ -27,7 +27,7 @@ class _DirFiles implements DictationFiles {
       try {
         out[name.substring(0, name.length - 5)] = await f.readAsString();
       } catch (_) {
-        // A half-written file from a crash: the next write replaces it.
+        // Broken: [sweep] deletes it.
       }
     }
     return out;
@@ -52,6 +52,16 @@ class _DirFiles implements DictationFiles {
     for (final ext in ['json', 'pcm']) {
       try {
         await (await _file(id, ext)).delete();
+      } catch (_) {}
+    }
+  }
+
+  @override
+  Future<void> sweep(bool Function(String id) keep) async {
+    await for (final f in (await _root).list()) {
+      if (f is! File || keep(f.uri.pathSegments.last.split('.').first)) continue;
+      try {
+        await f.delete();
       } catch (_) {}
     }
   }

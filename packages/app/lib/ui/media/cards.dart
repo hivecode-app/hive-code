@@ -369,8 +369,8 @@ Future<void> runFileAction(BuildContext context, Attachment a, String key) async
           child: ListView(
             shrinkWrap: true,
             children: [
-              for (final c in store.data!.conversations.where((c) => store.data!.canChat(c.identityId)))
-                ListTile(title: Text(store.data!.who(c.identityId).name), subtitle: Text(store.data!.roleLine(c.identityId)), onTap: () => Navigator.pop(ctx, c.identityId)),
+              for (final id in store.data!.writable)
+                ListTile(title: Text(store.data!.who(id).name), subtitle: Text(store.data!.roleLine(id)), onTap: () => Navigator.pop(ctx, id)),
             ],
           ),
         ),

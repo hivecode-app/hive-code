@@ -160,4 +160,8 @@ const Map<String, IconData> kIcons = {
   'arrow_upward': Symbols.arrow_upward_rounded,
   'add_task': Symbols.add_task_rounded,
   'merge': Symbols.merge_rounded,
+  'hourglass_empty': Symbols.hourglass_empty_rounded,
+  'science': Symbols.science_rounded,
+  'flag': Symbols.flag_rounded,
+  'menu_book': Symbols.menu_book_rounded,
 };

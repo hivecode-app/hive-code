@@ -343,7 +343,7 @@ class ProductDirectory extends StatelessWidget {
   static List<(String, List<Identity>)> teamGroups(CompanyData d, List<Team> standing) {
     final placed = <String>{};
     List<Identity> take(bool Function(Identity who) member) => [
-      for (final who in d.identities.values)
+      for (final who in d.people)
         if (d.canChat(who.id) && !placed.contains(who.id) && member(who)) who,
     ]..forEach((who) => placed.add(who.id));
     final groups = <(String, List<Identity>)>[

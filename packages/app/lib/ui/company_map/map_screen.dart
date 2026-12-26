@@ -7,6 +7,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 
+import '../../data/backend.dart';
 import '../../data/store.dart';
 import '../../model/map_day.dart';
 import '../../theme/motion.dart';
@@ -34,8 +35,13 @@ class CompanyMapPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     UiCopy.watch(context);
-    final backend = StoreScope.read(context).backend;
-    return CompanyMapScreen(load: backend.companyDay, loadBody: backend.companyMessage, refresh: kMapRefresh);
+    final store = StoreScope.read(context), backend = store.backend;
+    Future<MapDay?> load(String date) async {
+      final day = await backend.companyDay(date), d = store.data;
+      return d != null && d.switchOn(CompanyData.kNamesManagersOnly) ? day?.named((id) => d.who(id).name) : day;
+    }
+
+    return CompanyMapScreen(load: load, loadBody: backend.companyMessage, refresh: kMapRefresh);
   }
 }
 

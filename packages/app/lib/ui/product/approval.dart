@@ -68,7 +68,7 @@ class ApprovalSheet extends StatelessWidget {
                 Navigator.pop(context);
                 Nav.chat(context, item.from, focus: true);
               },
-              child: Text(l.askPerson(d.who(item.from).name)),
+              child: Text(l.askPerson((d.talksThrough(item.from) ?? d.who(item.from)).name)),
             ),
           ],
         ),

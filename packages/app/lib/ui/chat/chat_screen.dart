@@ -23,6 +23,7 @@ import 'conversation_tasks.dart';
 import 'items.dart';
 import '../media/files_screen.dart';
 import 'markdown.dart';
+import 'talk_through.dart';
 
 class ChatScreen extends StatefulWidget {
   const ChatScreen({super.key, required this.identityId, this.embedded = false});
@@ -574,7 +575,8 @@ class _ChatScreenState extends State<ChatScreen> {
           ]),
         ),
       ),
-      Composer(
+      if (d.talksThrough(widget.identityId) case final lead? when quote?.askId == null) TalkThrough(lead: lead)
+      else Composer(
         identityId: widget.identityId,
         controller: controller,
         focus: focus,

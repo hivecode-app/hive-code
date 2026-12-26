@@ -104,6 +104,10 @@ class HqBackend extends Backend {
       ..home = previous.home
       ..recent = previous.recent
       ..estimates = previous.estimates;
+    // A switch he just moved is newer than the snapshot.
+    for (final a in _data!.automations) {
+      a.enabled = previous.automations.where((x) => x.key == a.key).firstOrNull?.enabled ?? a.enabled;
+    }
     if (_lastLines != null) _applyLastLines(_data!, _lastLines!);
     notifyListeners();
   }

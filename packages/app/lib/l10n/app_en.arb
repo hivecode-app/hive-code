@@ -914,8 +914,6 @@
   "jumpLatest": "Jump to latest",
   "dictationUnavailableThis": "Dictation is unavailable in this version. You can use your keyboard microphone.",
   "recordingTooShort": "The recording is too short. Tap, speak, then tap again.",
-  "deleteThisRecording": "Delete this recording?",
-  "hasNotBeen": "It has not been transcribed. Deleting it cannot be undone.",
   "delete": "Delete",
   "camera": "Camera",
   "keyboardDidNot": "The keyboard did not provide the image. Add it from your gallery.",
@@ -966,46 +964,6 @@
   },
   "yesterday3": "Yesterday · {p0}",
   "@yesterday3": {
-    "placeholders": {
-      "p0": {
-        "type": "Object"
-      }
-    }
-  },
-  "savedThisDevice": "Saved on this device.",
-  "savedUntilApp": "Saved until the app closes.",
-  "recordingFromWas": "Recording from {p0} ({p1}) was not transcribed",
-  "@recordingFromWas": {
-    "placeholders": {
-      "p0": {
-        "type": "Object"
-      },
-      "p1": {
-        "type": "Object"
-      }
-    }
-  },
-  "recordingFromPartial": "The end of the recording from {p0} ({p1}) may be missing",
-  "@recordingFromPartial": {
-    "placeholders": {
-      "p0": {
-        "type": "Object"
-      },
-      "p1": {
-        "type": "Object"
-      }
-    }
-  },
-  "noRecordingServiceKept": "This server has no transcription service. {p0}",
-  "@noRecordingServiceKept": {
-    "placeholders": {
-      "p0": {
-        "type": "Object"
-      }
-    }
-  },
-  "tryAgainDelete": "{p0} Try again or delete it.",
-  "@tryAgainDelete": {
     "placeholders": {
       "p0": {
         "type": "Object"
@@ -2461,18 +2419,55 @@
   "mutingUnavailableHere": "Muting is unavailable here.",
   "microphoneRecordingFailed": "Microphone recording failed. You can use your keyboard microphone.",
   "microphoneAccessOff": "Microphone access is off. Enable it in device settings and try again.",
-  "signBeforeUsing": "Sign in before using dictation.",
-  "noConnectionDictation": "No connection to dictation. The recording was not transcribed. Try again.",
-  "thisDeviceDisconnected": "This device is disconnected. Sign in again to transcribe the recording.",
-  "dictationServiceDid": "The dictation service did not accept the connection. The recording was not transcribed.",
-  "noRecordingService": "This server has no transcription service. The recording was kept.",
-  "recordingCouldNot": "The recording could not be transcribed. Try again.",
-  "dictationServiceReturned": "The dictation service returned an unexpected response. Try again.",
-  "dictationEndMissing": "The end of the text may be missing. The recording was kept, and you can try again.",
+  "thisDeviceDisconnected": "This device is not signed in. Sign in again to dictate.",
+  "dictationMissingAll": "The recording was not transcribed: {from} to {to}",
+  "@dictationMissingAll": {
+    "placeholders": {
+      "from": {
+        "type": "String"
+      },
+      "to": {
+        "type": "String"
+      }
+    }
+  },
+  "dictationMissingPart": "Part of the recording was not transcribed: about {from} to {to}",
+  "@dictationMissingPart": {
+    "placeholders": {
+      "from": {
+        "type": "String"
+      },
+      "to": {
+        "type": "String"
+      }
+    }
+  },
+  "dictationMissingEnd": "The end of the text may be missing. The recording is {length} long",
+  "@dictationMissingEnd": {
+    "placeholders": {
+      "length": {
+        "type": "String"
+      }
+    }
+  },
+  "dictationRecordedAt": "Recorded: {at}",
+  "@dictationRecordedAt": {
+    "placeholders": {
+      "at": {
+        "type": "String"
+      }
+    }
+  },
+  "dictationDeleted": "The recording was deleted.",
+  "dictationNoConnection": "No connection to the dictation service.",
+  "dictationNoAnswer": "The dictation service did not answer in time.",
+  "dictationServiceError": "The dictation service returned an error.",
+  "dictationNoText": "The dictation service heard no words in it.",
+  "dictationRefused": "The dictation service refused the request.",
+  "dictationUnknownFault": "Something went wrong while transcribing.",
+  "noRecordingService": "This server has no transcription service.",
   "noSpeechDetected": "No speech detected.",
   "thisRecordingNo": "This recording is no longer saved on this device.",
-  "recordingWasNot": "The recording was not transcribed.",
-  "recordingWasNotTranscribed": "The recording was not transcribed and is saved on this device. Try again.",
   "theyWillTry": "They will try",
   "theyWillTry2": "They will try",
   "workEndedError": "Work ended with an error. {p0} again with the next message.",
@@ -3579,5 +3574,85 @@
   "toLead": "To {name}",
   "@toLead": {"placeholders": {"name": {"type": "String"}}},
   "answerReloaded": "The conversation was loaded again, about {thousands}k tokens: {reason, select, idle{more than an hour passed} resume{the session restarted} compact{the conversation was shortened} account{the account changed} other{the reason is unknown}}",
-  "@answerReloaded": {"placeholders": {"thousands": {"type": "int"}, "reason": {"type": "String"}}}
+  "@answerReloaded": {"placeholders": {"thousands": {"type": "int"}, "reason": {"type": "String"}}},
+  "teamMember": "Team member",
+  "talkThroughHint": "You talk about this work with {lead}.",
+  "@talkThroughHint": {
+    "placeholders": {
+      "lead": {
+        "type": "String"
+      }
+    }
+  },
+  "talkTo": "Talk to {name}",
+  "@talkTo": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "kitState": "{state, select, work{Working} wait{Waiting} stuck{Stuck} you{Waiting for you} other{Done}}",
+  "@kitState": {
+    "placeholders": {
+      "state": {
+        "type": "String"
+      },
+      "gender": {
+        "type": "String"
+      }
+    }
+  },
+  "kitStage": "{stage, select, research{Research} design{Design} development{Development} review{Review} testing{Testing} other{Release}}",
+  "@kitStage": {
+    "placeholders": {
+      "stage": {
+        "type": "String"
+      }
+    }
+  },
+  "kitStageAt": "{stage, select, research{In research} design{In design} development{In development} review{In review} testing{In testing} other{In release}}",
+  "@kitStageAt": {
+    "placeholders": {
+      "stage": {
+        "type": "String"
+      }
+    }
+  },
+  "kitStepOf": "Step {step} of {count}",
+  "@kitStepOf": {
+    "placeholders": {
+      "step": {
+        "type": "int"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "kitNothingHere": "Nothing here right now",
+  "kitLoading": "Loading",
+  "kitNextStep": "Next step",
+  "kitWaitingCount": "{count} waiting for you",
+  "@kitWaitingCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "kitOn": "On",
+  "kitOff": "Off",
+  "kitGoal": "Goal",
+  "kitNoGoal": "No goal yet",
+  "kitFixGoal": "Correct the goal",
+  "kitQuoted": "“{text}”",
+  "@kitQuoted": {
+    "placeholders": {
+      "text": {
+        "type": "String"
+      }
+    }
+  },
+  "kitTakeOff": "Remove"
 }
