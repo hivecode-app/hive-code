@@ -11,7 +11,7 @@ const inside = (p, root) => p === root || p.startsWith(root + sep);
 
 /**
  * home: the COMPANY_HOME production resolves; engineRoot: this checkout; hqHome: where hq reads it (its config, its env);
- * readers: [{ shift, home }] per live company-mcp. Returns [{ ok, line }] in Hebrew.
+ * readers: [{ shift, home, unattributed? }] per live company-mcp. Returns [{ ok, line }] in Hebrew.
  */
 export function companyHomeFindings({ home, engineRoot, hqHome, readers, exists = existsSync }) {
   const out = [];
@@ -27,7 +27,7 @@ export function companyHomeFindings({ home, engineRoot, hqHome, readers, exists 
   const wrong = readers.filter((r) => r.home !== home);
   if (!readers.length) add(true, 'אין משמרות חיות: אין עובד לבדוק מאיפה הוא קורא זיכרון');
   else add(!wrong.length, `כל ${readers.length} המשמרות החיות קוראות זיכרון מ-${home}`,
-    `${wrong.length} משמרות קוראות זיכרון לא מ-${home}: ${wrong.map((r) => `${r.shift} (${r.home ?? 'לא ידוע'})`).join(', ')}. `
+    `${wrong.length} משמרות קוראות זיכרון לא מ-${home}: ${wrong.map((r) => `${r.shift} (${r.home ?? 'לא ידוע'}${r.unattributed ? ', לא ידוע לאיזו יחידה התהליך שייך' : ''})`).join(', ')}. `
     + 'הפעלה מחדש של המשמרת מתקנת (systemctl --user restart company-shift@<shift>)');
   return out;
 }
@@ -40,10 +40,20 @@ function inHostReader(pid, env, proc) {
   return !!ppid && readFileSync(`${proc}/${ppid}/cmdline`, 'utf8').includes(`shift-host${sep}src${sep}cli.ts`);
 }
 
+/** Whether a process runs in the unit of the shift it names: true, false (its cgroup is another unit's), or null when its
+ *  cgroup cannot be read or names no unit. */
+function inShiftUnit(pid, shift, proc) {
+  let units;
+  try { units = readFileSync(`${proc}/${pid}/cgroup`, 'utf8').split(/[/\n]/).filter((s) => /\.(service|scope)$/.test(s)); } catch { return null; }
+  return units.length ? units.includes(`company-shift@${shift}.service`) : null;
+}
+
 /** Who reads the company for each live worker of this user, its company-mcp process or its shift-host: the shift and where it
  *  reads memory from. Linux /proc.
  *  Only processes in this one's mount namespace: an install test's container on the same host (its own
- *  manager-1, its own COMPANY_HOME) shows up in /proc too, and is not a shift of this company. */
+ *  manager-1, its own COMPANY_HOME) shows up in /proc too, and is not a shift of this company.
+ *  And only processes in the unit of the shift they name: a test a worker runs starts a company-mcp under a made-up shift, in
+ *  the worker's own unit or in company-run's scope. One whose unit is unknown still counts, marked unattributed. */
 export function liveReaders(proc = '/proc') {
   const out = [];
   let pids = [];
@@ -57,9 +67,12 @@ export function liveReaders(proc = '/proc') {
       if (!env.COMPANY_SHIFT) continue;
       if (!cmd.includes(`mcp-company${sep}src${sep}server.ts`) && !inHostReader(pid, env, proc)) continue;
       if (mine && readlinkSync(`${proc}/${pid}/ns/mnt`) !== mine) continue;
+      const inUnit = inShiftUnit(pid, env.COMPANY_SHIFT, proc);
+      if (inUnit === false) continue;
       let cwd = null;
       try { cwd = readlinkSync(`${proc}/${pid}/cwd`); } catch { /* gone */ }
-      out.push({ shift: env.COMPANY_SHIFT, home: readerHome(env, cwd) });
+      if (!existsSync(`${proc}/${pid}`)) continue; // exited while it was being read
+      out.push({ shift: env.COMPANY_SHIFT, home: readerHome(env, cwd), ...(inUnit === null ? { unattributed: true } : {}) });
     } catch { /* not ours, or gone */ }
   }
   return out;

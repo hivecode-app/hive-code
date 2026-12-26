@@ -161,8 +161,17 @@ class CompanyData {
 
   /// Who he writes to about [id]'s work under [kTalkManagersOnly]: its project's lead, else its team's, else the
   /// company's manager. Null: to [id] itself (the switch is off, it is a manager, or there is no manager to name).
-  Identity? talksThrough(String id) {
-    if (!switchOn(kTalkManagersOnly) || id == kSystemId || isManager(id)) return null;
+  Identity? talksThrough(String id) => switchOn(kTalkManagersOnly) ? _managerFor(id) : null;
+
+  /// [talksThrough] for the Android layer, which answers from a notification without Flutter: worker -> manager (a
+  /// manager -> itself), and under '' the manager of a worker that is not here yet.
+  Map<String, String> get replyManagers => {
+    for (final id in identities.keys) id: _managerFor(id)?.id ?? id,
+    '': ?_managerFor('')?.id,
+  };
+
+  Identity? _managerFor(String id) {
+    if (id == kSystemId || isManager(id)) return null;
     final project = projectOf(id), known = identities[id];
     final teamIds = [if (project != null) ...[projects.where((p) => p.id == project).firstOrNull?.teamId, project], known?.teamId, known?.host];
     final lead = teamIds.map((t) => teams[t]?.leadId).nonNulls.firstOrNull ?? (managerId.isEmpty ? null : managerId);

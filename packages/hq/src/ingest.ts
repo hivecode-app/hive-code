@@ -38,6 +38,7 @@ import { UploadError } from './uploads.ts';
 import { autoModeRefusal, markStuck, PERMISSION_MODES, workerTask, type PermissionMode } from './permission-mode.ts';
 import { CODEX_LABEL, CODEX_MODEL_LABEL } from './codex-quota.ts';
 import { recordSource } from './task-context.ts';
+import { recordChecks, recordClaim } from './task-proof.ts';
 import { needsToLabels } from './nodes.ts';
 
 const OPS: ReadonlySet<OpName> = new Set(['show', 'tell', 'ask', 'remember', 'handoff', 'status', 'open_team', 'close_team', 'request_go', 'open_ticket', 'compose_home', 'withdraw_ask', 'withdraw_go']);
@@ -260,6 +261,7 @@ export class Ingest {
           const t = this.hq.store.db.prepare(`SELECT id FROM tasks WHERE identity = ? AND state IN ('running','resting') ORDER BY updated_at DESC LIMIT 1`)
             .get(e.identity) as { id: number } | undefined;
           if (t && taskSummary(a.summary)) this.hq.store.db.prepare('UPDATE tasks SET summary = ? WHERE id = ?').run(taskSummary(a.summary), t.id);
+          if (t) recordClaim(this.hq.store, t.id, e.id, a);
           // After its turn ends, and only if he isn't waiting for an answer from it (#118): else it stays open and hears why.
           if (t) this.hq.store.bg(this.hq.scheduler.finishByWorker(t.id, e.identity, e.id, () => { this.hq.awaiting.mark(t.id, a, e.identity); this.hq.estimates.close(e.identity, { all: true }); }), 'task.complete');
           if (!t) {
@@ -386,8 +388,8 @@ export class Ingest {
         // What the task changes for him, in his words: the task page shows it instead of the brief, which is for the worker.
         const about = taskSummary(a.about);
         if (about && !this.hq.store.getMeta(`task-about:${task.id}`)) this.hq.store.setMeta(`task-about:${task.id}`, about);
-        // A missing source is only a warning for now, not a rejection.
-        const warning = recordSource(this.hq.store, task.id, a);
+        // A missing source or a missing end is only a warning for now, not a rejection.
+        const warning = [recordSource(this.hq.store, task.id, a), recordChecks(this.hq.store, task.id, a)].filter(Boolean).join(' ');
         return { ok: true, id: e.id, ref: `task-${task.id}`, result: { task: task.id, state: task.state, ...(warning ? { warning } : {}) } };
       }
       case 'close_team': {
@@ -584,7 +586,8 @@ export class Ingest {
     let n = 0;
     for (const r of rows) {
       const a = JSON.parse(r.args) as Record<string, unknown>;
-      if ((a.state !== 'done' && a.state !== 'task_done') || this.hq.mailbox.get(`${r.id}-waiting`)) continue;
+      if ((a.state !== 'done' && a.state !== 'task_done') || this.hq.mailbox.get(`${r.id}-waiting`) || this.hq.mailbox.get(`${r.id}-unproven`)) continue;
+      recordClaim(this.hq.store, r.task, r.id, a);
       this.hq.store.bg(this.hq.scheduler.finishByWorker(r.task, r.identity, r.id, () => this.hq.awaiting.mark(r.task, a, r.identity)), 'task.complete');
       n++;
     }

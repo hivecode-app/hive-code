@@ -9,6 +9,8 @@ export type DB = Database.Database;
 
 // hq.db is deployed (hq-host, since 19/10): every change is a new migration appended below — never an edit
 // of a shipped one.
+// Until #65 (engine-sync) is merged, do not append here: its v52 to v69 already run on a live server. A new change goes to
+// ADDITIONS below.
 const MIGRATIONS: string[] = [
   // 1 — phase 1 schema
   `
@@ -706,6 +708,24 @@ const MIGRATIONS: string[] = [
   `ALTER TABLE messages ADD COLUMN dictated INTEGER NOT NULL DEFAULT 0;`,
 ];
 
+// Additions that belong to a name, not to a number: each runs once, after the numbered ones, whatever the version is, and is
+// recorded in `meta` as `addition:<name>`. Never rename or edit a shipped one.
+const ADDITIONS: { name: string; sql: string }[] = [
+  // What each turn cost at API prices (cache-use.ts turnCost), for cost-watch.ts. cost_total is the CLI's running total of
+  // the run as it reported it, cost_usd this turn's step of it. Turns from before are filled from the log, once.
+  { name: 'turn-cost', sql: `ALTER TABLE turn_cache ADD COLUMN cost_total REAL;
+     ALTER TABLE turn_cache ADD COLUMN cost_usd REAL;
+     CREATE INDEX IF NOT EXISTS turn_cache_task ON turn_cache(task_id, cost_usd);
+     WITH log AS (SELECT seq, type, json_extract(data, '$.shift') shift, json_extract(data, '$.seq') turn, json_extract(data, '$.ev.costUsd') cost,
+         type = 'shift.state' AND json_extract(data, '$.state') = 'starting' started
+       FROM events WHERE type IN ('engine.result', 'shift.state')),
+     runs AS (SELECT *, SUM(started) OVER (PARTITION BY shift ORDER BY seq) run FROM log),
+     steps AS (SELECT shift, turn, cost, LAG(cost) OVER (PARTITION BY shift, run ORDER BY seq) prev FROM runs
+       WHERE type = 'engine.result' AND cost IS NOT NULL)
+     UPDATE turn_cache SET cost_total = steps.cost, cost_usd = CASE WHEN steps.cost >= steps.prev THEN steps.cost - steps.prev ELSE steps.cost END
+       FROM steps WHERE steps.shift = turn_cache.shift AND steps.turn = turn_cache.seq;` },
+];
+
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */
 export const defaultToggles = (manager: string): { key: string; enabled: boolean; description: string }[] => [
   { key: 'scheduler', enabled: true, description: 'המתזמן ממלא משבצות פנויות מהתור' },
@@ -745,6 +765,7 @@ export class Store {
   }
 
   private migrate(): void {
+    this.adoptTurnCostV52();
     const current = this.db.pragma('user_version', { simple: true }) as number;
     for (let v = current; v < MIGRATIONS.length; v++) {
       this.db.transaction(() => {
@@ -752,6 +773,27 @@ export class Store {
         this.db.pragma(`user_version = ${v + 1}`);
       })();
     }
+    for (const { name, sql } of ADDITIONS) {
+      if (this.getMeta(`addition:${name}`) !== undefined) continue;
+      this.db.transaction(() => {
+        this.db.exec(sql);
+        this.setMeta(`addition:${name}`, String(this.now()));
+      })();
+    }
+  }
+
+  /** #92 was on main for a short while as v52, a number that is #65's. A store that ran it has the columns and no record of
+   *  the addition: it goes back to 51 with its data, so the real v52 is not skipped. */
+  private adoptTurnCostV52(): void {
+    const has = this.db.prepare(`SELECT 1 FROM pragma_table_info('turn_cache') WHERE name = 'cost_usd'`).get();
+    if (!has || this.getMeta('addition:turn-cost') !== undefined) return;
+    if (this.schemaVersion !== 52) {
+      throw new Error(`hq.db is at schema ${this.schemaVersion} with the cost columns of an unreleased build (#92), so migration 52 may have been skipped. Restore a backup from before that build.`);
+    }
+    this.db.transaction(() => {
+      this.setMeta('addition:turn-cost', String(this.now()));
+      this.db.pragma('user_version = 51');
+    })();
   }
 
   get schemaVersion(): number {

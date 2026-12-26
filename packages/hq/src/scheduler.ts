@@ -17,6 +17,7 @@ import { dirname, join } from 'node:path';
 import { BaseFetchFailed, noWorkers, readCharter, Workspaces, type CloseResult } from './workspace.ts';
 import { codexOf } from './codex-quota.ts';
 import { markStuck, type PermissionMode } from './permission-mode.ts';
+import { checksNote } from './task-proof.ts';
 import { LOCAL, NEEDS_LOCAL, NodeUnreachable, nodeCanHost, PORTABLE_AWAY_MS, nodeToggle, RemoteWorkspaces, type Nodes, type RemoteNode } from './nodes.ts';
 
 export interface TaskRow {
@@ -180,7 +181,12 @@ export class Scheduler {
   promptNote: () => string | null = () => null;
   /** What is around the task (task-context.ts), wired by hq: the last part of its message. */
   taskContext: (t: TaskRow) => Promise<string | null> = async () => null;
+  /** What keeps a task from closing on its worker's word (task-proof.ts), wired by hq; null = nothing. */
+  missingProof: (t: TaskRow) => Promise<string | null> = async () => null;
   afterFill: () => void = () => {};
+  /** spin-watch.ts: a run that took its task ended; and a worker whose task is parked, which nothing wakes until its lead writes. */
+  onTaskRunEnded: ((t: TaskRow, reason: string, next: string, row?: { id: string; started_at: number }) => void) | null = null;
+  parked: ((identity: string) => boolean) | null = null;
   /** Worktrees per task in the project's checkout (B.5). Tests swap in one over a temp repo. */
   workspaces = new Workspaces();
   /** Other machines that take task shifts (nodes.ts, set by hq); null = none. */
@@ -443,8 +449,10 @@ export class Scheduler {
 
   /** A task worker between failed starts (#224): its start brings it up, nothing else wakes it (mailbox). */
   retrying(identity: string): boolean {
+    const taskWorker = getIdentity(this.store, identity)?.team_kind === 'task';
+    if ((taskWorker || this.standing(identity)) && this.parked?.(identity)) return !this.shifts.current(identity);
     // A standing worker is more than its task: a message to it wakes it as always.
-    if (getIdentity(this.store, identity)?.team_kind !== 'task') return false;
+    if (!taskWorker) return false;
     // Moving to the main server (moveLocal, fallbackLocal): its start here brings it up, not a wake there.
     const last = this.store.db.prepare('SELECT id FROM tasks WHERE identity = ? ORDER BY id DESC LIMIT 1').get(identity) as { id: number } | undefined;
     if (last && (this.movingLocal.has(last.id) || this.fallingBack.has(last.id)) && !this.shifts.current(identity)) return true;
@@ -835,7 +843,7 @@ export class Scheduler {
     this.store.emit('task.state', identity, { id: t.id, state: 'running', shift: row.id });
     // One prompt per run of the shift: a resumed run gets the task again (the old prompt id would be a no-op).
     this.mailbox.tell({ msg_id: `task-${t.id}-${row.id}-${row.started_at}`, from: openedBy ?? lead ?? 'hq', to: identity, priority: 'next',
-      body: [`Task ${t.ref ?? `#${t.id}`}: ${t.title}`, ws?.note, assigned ? this.standingNote(t, openedBy ?? lead) : null, t.body, this.promptNote(), context]
+      body: [`Task ${t.ref ?? `#${t.id}`}: ${t.title}`, ws?.note, assigned ? this.standingNote(t, openedBy ?? lead) : null, t.body, checksNote(this.store, t.id), this.promptNote(), context]
         .filter(Boolean).join('\n\n') });
     return true;
   }
@@ -1014,10 +1022,12 @@ export class Scheduler {
     // #224: this run's brief: never taken (claude died or never came up) is a failed start, not his business; taken
     // ends a run of failures.
     const brief = t && row ? this.mailbox.get(this.briefId(taskId, row)) : undefined;
+    let taken = true;
     if (brief && brief.to_identity === t?.identity) {
       if (brief.state === 'queued' && !['task_done', 'rest', 'account_switch', 'resurrect', BRIEF_FAILED].includes(reason)) {
         this.mailbox.dropTaskPrompts(brief.to_identity, taskId, `brief not taken (${reason}): the task starts again`, `task-${taskId}-${brief.to_identity}-`);
         this.startFailed(taskId, brief.error ?? reason);
+        taken = false;
       } else if (['delivered', 'seen', 'handled'].includes(brief.state)) this.briefFails.delete(taskId);
     }
     if (!t || t.state !== 'running') return;
@@ -1028,6 +1038,7 @@ export class Scheduler {
     const next = reason === 'task_done' ? 'done' : reason === 'rest' ? 'resting' : t.worktree ? 'interrupted' : 'queued';
     this.store.db.prepare('UPDATE tasks SET state = ?, updated_at = ? WHERE id = ?').run(next, this.store.now(), taskId);
     this.store.emit('task.state', t.identity, { id: taskId, state: next, reason });
+    if (taken) this.onTaskRunEnded?.(t, reason, next, row);
     if (next === 'done') { this.closeWorktree(taskId); this.handOverOpenGos(t); this.onTaskDone?.(taskId); }
   }
 
@@ -1208,6 +1219,9 @@ export class Scheduler {
       for (let asked = false; ; asked = true) {
         const cur = this.shifts.current(identity);
         if (cur && cur.kind !== 'foreign') await this.shifts.waitTurnEnd(cur.id, this.cfg.timers.turnEndWaitMs);
+        // Read first: it asks GitHub, and what he wrote meanwhile is seen below.
+        const before = this.task(id);
+        const missing = before && before.state !== 'done' ? await this.missingProof(before) : null;
         const t = this.task(id);
         if (!t || t.state === 'done') return 'skipped';
         const waiting = this.mailbox.unanswered(identity, t.started_at ?? t.created_at);
@@ -1225,6 +1239,11 @@ export class Scheduler {
             body: `The task was not closed: the GO request "${gos[0]!.headline ?? gos[0]!.title}" (inbox ${gos[0]!.id}) is still open with ${this.mailbox.names.owner.name}. `
               + `Wait for the answer (it reaches you as a message), act on it, then \`status\` with \`state: "done"\` again.` });
           this.store.emit('task.close_waiting', identity, { id, go: gos.map((x) => x!.id) });
+          return 'waiting';
+        }
+        if (missing) {
+          this.mailbox.tell({ msg_id: `${last.opId}-unproven`, from: 'hq', to: identity, kind: 'system', priority: 'now', body: missing });
+          this.store.emit('task.close_unproven', identity, { id, missing });
           return 'waiting';
         }
         if (asked || !await this.askLastHandoff(id, identity, opId)) break;

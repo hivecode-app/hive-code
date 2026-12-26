@@ -1,4 +1,4 @@
-import { dropProductSchema } from './product-schema.ts';
+import { dropAdditions, dropProductSchema } from './product-schema.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
@@ -378,6 +378,7 @@ test('v48: his old message to a finished worker names the copy that was passed o
   try {
     s.db.exec('DROP INDEX messages_forwarded');
     s.db.exec('ALTER TABLE messages DROP COLUMN forwarded_id; ALTER TABLE messages DROP COLUMN cache_miss; ALTER TABLE messages DROP COLUMN dictated; ALTER TABLE turn_cache DROP COLUMN ttl_ms');
+    dropAdditions(s);
     s.db.pragma('user_version = 47');
     const put = s.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, created_at) VALUES (?, ?, ?, 'x', ?, 1)`);
     put.run('passed', 'owner', 'w', 'failed');

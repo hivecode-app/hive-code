@@ -2,6 +2,7 @@ import { OWNER } from '@company/shared';
 import type { Store } from './store.ts';
 import type { Mailbox } from './mailbox.ts';
 import type { TaskRow } from './scheduler.ts';
+import { proofLines, taskProof } from './task-proof.ts';
 
 /** Give the opener ten minutes to report; a fixed message id makes retries and duplicate closes harmless. */
 export function ownerCompletions(store: Store, mailbox: Mailbox): void {
@@ -16,6 +17,6 @@ export function ownerCompletions(store: Store, mailbox: Mailbox): void {
     const reported = byRef.get(`task-${task.id}`, OWNER) ?? byOpener.get(opener, OWNER, task.owner_done_at!, task.owner_done_at! + 10 * 60_000);
     if (reported) continue;
     mailbox.tell({ msg_id: `task-${task.id}-owner-complete`, from: opener, to: OWNER,
-      ref: `task-${task.id}`, body: `הסתיים: ${task.summary}` });
+      ref: `task-${task.id}`, body: `הסתיים: ${task.summary}${proofLines(taskProof(store, task.id))}` });
   }
 }

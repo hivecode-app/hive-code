@@ -728,7 +728,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
         if (ctx != null && !compacted) fields.context_tokens = ctx;
         try {
           const at = Date.parse(f.ts);
-          recordTurn(this.store, row, f.seq, Number.isFinite(at) ? at : now, ev.durationMs, ev.usage, compacted ? null : ctx);
+          recordTurn(this.store, row, f.seq, Number.isFinite(at) ? at : now, ev.durationMs, ev.usage, compacted ? null : ctx, ev.costUsd);
         } catch (e) {
           this.store.emit('cache.error', row.identity, { shift: id, seq: f.seq, error: (e as Error).message });
         }

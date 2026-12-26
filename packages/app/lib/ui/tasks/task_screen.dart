@@ -241,6 +241,7 @@ class _ProductTaskScreenState extends State<ProductTaskScreen> with WidgetsBindi
               ProductContentText(t.title, style: (wide ? T.big : T.bar).copyWith(color: p.text)),
               for (final w in words)
                 Padding(padding: const EdgeInsets.only(top: 8), child: ProductContentText(w, style: T.secondary.copyWith(color: p.text2))),
+              if (t.proof != null) _Proof(t.proof!),
               if (t.stage == null && t.outcome == null)
                 Padding(padding: const EdgeInsets.only(top: 8), child: StatusWord(icon: 'progress_activity', word: l.progressUnknown)),
               if (t.outcome == 'cancelled')
@@ -339,6 +340,61 @@ class _ProductTaskScreenState extends State<ProductTaskScreen> with WidgetsBindi
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// How a finished task ended: what was proven and how, and what was not checked.
+class _Proof extends StatelessWidget {
+  const _Proof(this.proof);
+  final TaskProof proof;
+  @override
+  Widget build(BuildContext context) {
+    final l = AppLocalizations.of(context), p = context.p;
+    Widget row(String icon, String text, [String? under]) => Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(padding: const EdgeInsets.only(top: 2), child: Ic(icon, size: 18, color: p.text2)),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ProductContentText(text, style: T.secondary.copyWith(color: p.text)),
+                if (under != null) ProductContentText(under, style: T.secondary.copyWith(color: p.text2)),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+    return Padding(
+      key: const Key('task-proof'),
+      padding: const EdgeInsets.only(top: 20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (proof.stopped != null) row('stop_circle', l.taskStopped, proof.stopped),
+          if (proof.checks.isNotEmpty) _Section(l.taskProof),
+          for (final c in proof.checks)
+            row(
+              switch (c.proven) { true => 'check', false => 'close', null => 'help' },
+              c.text,
+              [switch (c.proven) { true => l.taskProven, false => l.taskNotProven, null => l.taskProofUnsaid }, ?c.how].join(' · '),
+            ),
+          if (proof.notChecked.isNotEmpty) ...[
+            if (proof.checks.isNotEmpty) const SizedBox(height: 6),
+            _Section(l.taskNotChecked),
+            for (final n in proof.notChecked) row('remove', n),
+          ],
+          if (proof.unmet.contains('pr')) row('close', l.taskMergeUnmet),
+          if (proof.unmet.contains('files')) row('close', l.taskFilesUnmet),
+          if (proof.unverified.contains('pr')) row('help', l.taskMergeUnverified),
+          if (proof.unverified.contains('files')) row('help', l.taskFilesUnverified),
+        ],
       ),
     );
   }
