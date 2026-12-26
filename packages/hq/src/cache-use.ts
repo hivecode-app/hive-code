@@ -18,7 +18,7 @@ export const CACHE_MARGIN_MS = 60_000;
 
 export type MissReason = 'start' | 'resume' | 'compact' | 'account' | 'idle' | 'unknown';
 
-interface Prev { seq: number; ts: number; account: string | null; context_tokens: number | null; ttl_ms: number | null }
+interface Prev { seq: number; ts: number; account: string | null; context_tokens: number | null; ttl_ms: number | null; cost_total: number | null }
 
 const num = (u: Record<string, unknown>, k: string) => (typeof u[k] === 'number' ? u[k] as number : 0);
 
@@ -38,7 +38,7 @@ export function ttlOf(u: Record<string, unknown>): number | null {
  * ended by the host's clock (a replay after an hq restart keeps it), `durationMs` how long it ran.
  */
 export function recordTurn(store: Store, row: ShiftRow, seq: number, ts: number, durationMs: number | undefined, usage: unknown,
-  context: number | null): void {
+  context: number | null, costTotal?: number): void {
   if (!usage || typeof usage !== 'object') return;
   const u = usage as Record<string, unknown>;
   const input = num(u, 'input_tokens');
@@ -46,7 +46,7 @@ export function recordTurn(store: Store, row: ShiftRow, seq: number, ts: number,
   const write = num(u, 'cache_creation_input_tokens');
   if (input + read + write === 0) return;
   const db = store.db;
-  const [prev, before] = db.prepare(`SELECT seq, ts, account, context_tokens, ttl_ms FROM turn_cache WHERE shift = ? AND seq < ? ORDER BY seq DESC LIMIT 2`)
+  const [prev, before] = db.prepare(`SELECT seq, ts, account, context_tokens, ttl_ms, cost_total FROM turn_cache WHERE shift = ? AND seq < ? ORDER BY seq DESC LIMIT 2`)
     .all(row.id, seq) as Prev[];
   // No turn recorded and no context: the session's first turn. A shift from before v46 has a context and no turn here.
   const first = !prev && row.context_tokens == null;
@@ -67,11 +67,17 @@ export function recordTurn(store: Store, row: ShiftRow, seq: number, ts: number,
           : newRun ? 'resume' : 'unknown';
   } else if (missed) miss = 'unknown';
   db.prepare(`INSERT OR IGNORE INTO turn_cache (shift, seq, identity, task_id, account, ts, input_tokens, cache_read_input_tokens,
-      cache_creation_input_tokens, context_tokens, miss, output_tokens, ttl_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      cache_creation_input_tokens, context_tokens, miss, output_tokens, ttl_ms, cost_total, cost_usd) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
     // A conversation after the task closed is not the task's work (permission-mode.ts modeStats). A task worker that a
     // message woke into a fresh shift works on its task, though that shift does not name it (#56).
     .run(row.id, seq, row.identity, row.kind === 'chat' ? null : row.task_id ?? workerTask(store, row.identity, null)?.id ?? null,
-      row.account, ts, input, read, write, context, miss, num(u, 'output_tokens'), ttlOf(u) ?? prev?.ttl_ms ?? null);
+      row.account, ts, input, read, write, context, miss, num(u, 'output_tokens'), ttlOf(u) ?? prev?.ttl_ms ?? null,
+      costTotal ?? null, costTotal == null ? null : turnCost(costTotal, prev && (row.run_start_seq == null || prev.seq >= row.run_start_seq) ? prev.cost_total : null));
+}
+
+/** costUsd is the run's running total: a turn costs the step from the run's previous turn. A new run counts from zero again. */
+function turnCost(total: number, before: number | null): number {
+  return before != null && total >= before ? total - before : total;
 }
 
 /** What a turn wrote to the cache again, for the mark on its reply; null = no miss. A session's first turn is not one to him. */

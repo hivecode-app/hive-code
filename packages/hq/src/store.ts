@@ -704,6 +704,20 @@ const MIGRATIONS: string[] = [
 
   // v51: the owner spoke this message and a transcription wrote it. The worker is told that words may be misheard (mailbox.ts envelope).
   `ALTER TABLE messages ADD COLUMN dictated INTEGER NOT NULL DEFAULT 0;`,
+
+  // v52: what each turn cost at API prices (cache-use.ts turnCost), for cost-watch.ts. cost_total is the CLI's running total of
+  // the run as it reported it, cost_usd this turn's step of it. Turns from before are filled from the log, once.
+  `ALTER TABLE turn_cache ADD COLUMN cost_total REAL;
+   ALTER TABLE turn_cache ADD COLUMN cost_usd REAL;
+   CREATE INDEX IF NOT EXISTS turn_cache_task ON turn_cache(task_id, cost_usd);
+   WITH log AS (SELECT seq, type, json_extract(data, '$.shift') shift, json_extract(data, '$.seq') turn, json_extract(data, '$.ev.costUsd') cost,
+       type = 'shift.state' AND json_extract(data, '$.state') = 'starting' started
+     FROM events WHERE type IN ('engine.result', 'shift.state')),
+   runs AS (SELECT *, SUM(started) OVER (PARTITION BY shift ORDER BY seq) run FROM log),
+   steps AS (SELECT shift, turn, cost, LAG(cost) OVER (PARTITION BY shift, run ORDER BY seq) prev FROM runs
+     WHERE type = 'engine.result' AND cost IS NOT NULL)
+   UPDATE turn_cache SET cost_total = steps.cost, cost_usd = CASE WHEN steps.cost >= steps.prev THEN steps.cost - steps.prev ELSE steps.cost END
+     FROM steps WHERE steps.shift = turn_cache.shift AND steps.turn = turn_cache.seq;`,
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */
