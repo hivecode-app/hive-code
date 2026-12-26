@@ -10,6 +10,7 @@ import '../chat/chat_screen.dart';
 import '../common.dart';
 import '../product/product_theme.dart';
 import 'task_screen.dart';
+import '../workspace/manager_button.dart';
 
 /// The phone opens the whole team in one tap. Wide conversations show the same tree beside them.
 class ConversationHierarchy extends StatefulWidget {
@@ -224,7 +225,7 @@ class _ConversationHierarchyState extends State<ConversationHierarchy>
                 Navigator.push(
                   context,
                   MaterialPageRoute<void>(
-                    builder: (_) => Scaffold(
+                    builder: (_) => WithManager.page(child: Scaffold(
                       backgroundColor: p.bg,
                       appBar: AppBar(
                         leading: IBtn(
@@ -234,11 +235,13 @@ class _ConversationHierarchyState extends State<ConversationHierarchy>
                         ),
                         title: Text(l.progressTeamOf(contextRoot.name)),
                       ),
-                      body: ConversationHierarchy(
-                        identity: widget.identity,
-                        sidebar: true,
+                      body: AboveManager(
+                        child: ConversationHierarchy(
+                          identity: widget.identity,
+                          sidebar: true,
+                        ),
                       ),
-                    ),
+                    )),
                   ),
                 );
               },

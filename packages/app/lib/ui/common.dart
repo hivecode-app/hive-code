@@ -12,7 +12,7 @@ import '../data/backend.dart';
 import '../data/error_report.dart';
 import '../model/models.dart';
 import '../native/open_url.dart';
-import '../theme/icons.dart';
+import '../theme/icon_set.dart';
 import '../theme/motion.dart';
 import '../theme/tokens.dart';
 import 'bidi.dart';
@@ -40,13 +40,13 @@ class Ic extends StatelessWidget {
   Widget build(BuildContext context) {
     UiCopy.watch(context);
     // Unknown names (e.g. a team symbol from org.yaml the app does not ship) fall back quietly.
-    final data = kIcons[name];
+    final data = IconSet.find(context, name);
     // Glyphs are drawn as-is like the mockup's font (no automatic RTL mirroring): the back arrow
     // points right in RTL, and the send arrow is mirrored explicitly where the mockup does it.
     return Directionality(
       textDirection: TextDirection.ltr,
       child: Icon(
-      data ?? kIcons['help']!,
+      data ?? IconSet.find(context, 'help')!,
       size: size,
       fill: fill ? 1 : 0,
       weight: weight,

@@ -139,7 +139,7 @@ class CompanyData {
 
   /// The switches of the new design (hq's `toggles`). Each is read where it applies, so turning one off brings back
   /// today's screens with no data to convert.
-  static const kWorkspaceTerm = 'workspace-term', kNamesManagersOnly = 'names-managers-only', kTalkManagersOnly = 'talk-managers-only';
+  static const kWorkspaceTerm = 'workspace-term', kNamesManagersOnly = 'names-managers-only', kTalkManagersOnly = 'talk-managers-only', kNewDesign = 'new-design';
 
   bool switchOn(String key) => automations.any((a) => a.key == key && a.enabled);
 

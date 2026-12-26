@@ -738,6 +738,7 @@ export const defaultToggles = (manager: string): { key: string; enabled: boolean
   { key: 'workspace-term', enabled: false, description: 'לכתוב "מרחב עבודה" במקום "חברה"' },
   { key: 'names-managers-only', enabled: false, description: 'שם רק למנהלים. לאחרים מופיע התפקיד' },
   { key: 'talk-managers-only', enabled: false, description: 'שיחה רק עם מנהלים. תשובה על שאלה מגיעה למי ששאל' },
+  { key: 'new-design', enabled: true, description: 'העיצוב החדש: ניווט ומסך בית חדשים. מסך שעוד לא נבנה נפתח כמו היום' },
   { key: 'focus', enabled: false, description: 'מצב פוקוס: רק תקלה דחופה בשירות מתריעה' },
   { key: 'night', enabled: false, description: 'מצב לילה' },
 ];

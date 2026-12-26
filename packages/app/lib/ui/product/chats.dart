@@ -15,6 +15,7 @@ import '../common.dart';
 import '../convs/conversations_screen.dart' show newChat, pickMute, pickConvSort, sortConversations, whenV2;
 import '../nav.dart';
 import '../system_bar.dart';
+import '../workspace/manager_button.dart';
 import 'product_theme.dart';
 import 'search_screen.dart';
 
@@ -167,7 +168,7 @@ class _ProductChatsState extends State<ProductChats> {
                     child: Text(l.noChats, style: T.secondary.copyWith(color: p.text2)),
                   )
                 : ListView.separated(
-                    padding: EdgeInsets.zero,
+                    padding: EdgeInsets.only(bottom: widget.compact ? 0 : managerGap(context)),
                     itemCount: list.length,
                     separatorBuilder: (_, _) => Padding(
                       padding: const EdgeInsetsDirectional.only(start: 68),

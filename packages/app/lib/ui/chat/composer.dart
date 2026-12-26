@@ -265,6 +265,7 @@ class _ComposerState extends State<Composer> {
     _leaveFailures();
     _jobs.removeListener(_jobsChanged);
     if (recording) {
+      Dictation.instance.release(this);
       Dictation.instance.recorder.cancel();
       _live?.cancel();
     }
@@ -286,7 +287,7 @@ class _ComposerState extends State<Composer> {
     if (_sending) return;
     if (_wentIdle) setState(() => _wentIdle = false);
     final id = widget.identityId, quote = widget.quote;
-    final ending = [for (final j in _pending) if (j.live case LiveDictation(reconnecting: false, failed: false)) ?j.finishing];
+    final ending = [for (final j in _pending) if (!j.toSend) if (j.live case LiveDictation(reconnecting: false, failed: false)) ?j.finishing];
     if (ending.isNotEmpty) {
       final store = StoreScope.read(context), passOnThen = _toLead == id && _leadChoice(store.data!) != null;
       setState(() => _sending = _awaitingWords = true);
@@ -377,6 +378,7 @@ class _ComposerState extends State<Composer> {
     final dict = Dictation.instance;
     if (recording) return _stopAndTranscribe();
     if (dict.client == null) return _fail(UiCopy.copy.dictationUnavailableThis, fault: false);
+    if (!dict.hold(this)) return _fail(UiCopy.copy.talkBusy, fault: false);
     // Starting waits on the permission prompt; taps meanwhile must not start a second recording.
     _starting = true;
     LiveDictation? live;
@@ -385,15 +387,20 @@ class _ComposerState extends State<Composer> {
       // After the permission prompt; the first chunk comes later than this line.
       if (mounted) live = dict.live?.call();
     } on DictationError catch (e) {
+      dict.release(this);
       if (mounted) _fail(e.message, fault: e.fault);
       return;
     } catch (_) {
+      dict.release(this);
       if (mounted) _fail(kMicFailed);
       return;
     } finally {
       _starting = false;
     }
-    if (!mounted) return dict.recorder.cancel();
+    if (!mounted) {
+      dict.release(this);
+      return dict.recorder.cancel();
+    }
     _rec?.cancel();
     setState(() {
       recording = true;
@@ -466,6 +473,8 @@ class _ComposerState extends State<Composer> {
         if (widget.identityId == id && live != null && live.text.isNotEmpty) _insert(live.text);
       }
       return e is DictationError ? _failOn(store, e.message, fault: e.fault) : _failOn(store, kMicFailed);
+    } finally {
+      dict.release(this);
     }
     _live = null;
     await _keep(store, id, pcm, live, idle: idle);
@@ -496,6 +505,7 @@ class _ComposerState extends State<Composer> {
 
   void _cancelRecording() {
     _rec?.cancel();
+    Dictation.instance.release(this);
     Dictation.instance.recorder.cancel();
     _live?.cancel();
     setState(() {

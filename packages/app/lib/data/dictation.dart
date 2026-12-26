@@ -383,6 +383,10 @@ class PendingDictation {
   /// It goes out because he asked again, whatever he dictated since.
   bool again = false;
 
+  /// Its text goes out as a message by itself (manager_talk.dart), so no field takes it. Not saved: after the app was
+  /// closed in the middle, it waits in the field.
+  bool toSend = false;
+
   /// While the end of what he just dictated is on its way; done when it is in the field, or will not come.
   Future<void>? finishing;
 
@@ -518,7 +522,7 @@ class DictationJobs extends ChangeNotifier {
   }
 
   /// Keeps [pcm] before anything is sent. [live]: its text so far is for the field at once. [offset]: [PendingDictation.offset].
-  Future<PendingDictation> add(String identityId, Uint8List pcm, {LiveDictation? live, int offset = 0}) async {
+  Future<PendingDictation> add(String identityId, Uint8List pcm, {LiveDictation? live, int offset = 0, bool toSend = false}) async {
     final heard = live?.text ?? '';
     final now = CompanyTime.now();
     final p = PendingDictation(
@@ -531,7 +535,9 @@ class DictationJobs extends ChangeNotifier {
       heard: heard,
       heardTo: heard.isEmpty ? 0 : live?.heardTo,
       offset: offset,
-    )..adding = true;
+    )
+      ..adding = true
+      ..toSend = toSend;
     pending.add(p);
     if (heard.isNotEmpty) notifyListeners();
     final meta = p.toJson();
@@ -540,6 +546,15 @@ class DictationJobs extends ChangeNotifier {
     if (p.toJson() != meta) await _save(p);
     notifyListeners();
     return p;
+  }
+
+  /// Words whose recording is gone: they wait for the field of their chat ([take]).
+  void addText(String identityId, String text) {
+    final now = CompanyTime.now();
+    final p = PendingDictation(id: '${now.millisecondsSinceEpoch}-${_seq++}', identityId: identityId, at: now, seconds: 0, texts: [text]);
+    pending.add(p);
+    unawaited(_write(p));
+    notifyListeners();
   }
 
   /// Transcribes the pieces not done yet; then the text waits for [take]. On a failure the words that did come are for the
@@ -698,9 +713,10 @@ class DictationJobs extends ChangeNotifier {
   List<({String text, String instead})> take(String identityId) {
     final out = <({String text, String instead})>[];
     for (final p in of(identityId)) {
+      if (p.toSend) continue;
       if (!p.again && p.placed.isEmpty && p.heard.isEmpty && (p.adding || (p.running && p.live?.failed != false))) break;
       if (p.done && !p.running) {
-        out.add((text: p.texts.whereType<String>().where((t) => t.isNotEmpty).join(' '), instead: p.placed));
+        out.add((text: _whole(p), instead: p.placed));
         unawaited(_drop(p));
       } else if (p.heard.isNotEmpty) {
         out.add((text: p.heard, instead: p.placed));
@@ -712,6 +728,20 @@ class DictationJobs extends ChangeNotifier {
     }
     return out;
   }
+
+  /// The text of a [PendingDictation.toSend] one that is [PendingDictation.done]; it is no longer kept here.
+  String takeWhole(PendingDictation p) {
+    unawaited(_drop(p));
+    return _whole(p);
+  }
+
+  /// It will not be sent by itself after all: what there is of it is for the field.
+  void toField(PendingDictation p) {
+    p.toSend = false;
+    notifyListeners();
+  }
+
+  static String _whole(PendingDictation p) => p.texts.whereType<String>().where((t) => t.isNotEmpty).join(' ');
 
   Future<void> _save(PendingDictation p) async {
     if (p.adding) return; // [add] saves it as it is by then
@@ -776,6 +806,18 @@ class Dictation {
   /// Opens the live text of one dictation; null: this build has no hq to bring it.
   final LiveDictation Function()? live;
   final DictationJobs jobs;
+
+  /// The one recording on the microphone: a second one would erase it.
+  Object? _holder;
+  bool hold(Object who) {
+    if (_holder != null && !identical(_holder, who)) return false;
+    _holder = who;
+    return true;
+  }
+
+  void release(Object who) {
+    if (identical(_holder, who)) _holder = null;
+  }
 
   Future<void> recover({bool opened = false}) async {
     if (client case final c?) await jobs.recover(c, live: live, opened: opened);

@@ -9,6 +9,7 @@ import 'cards.dart';
 import 'artifact.dart';
 import 'viewer.dart';
 import '../common.dart';
+import '../workspace/manager_button.dart';
 
 /// Both entry points preserve scope while filters change. Stage C can open this with a task id.
 class FilesScreen extends StatefulWidget {
@@ -45,12 +46,12 @@ class _FilesScreenState extends State<FilesScreen> {
           if (widget.chat != null || widget.task != null)
             IconButton(
               tooltip: l.mediaAllFiles,
-              onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const FilesScreen())),
+              onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const WithManager.page(child: FilesScreen()))),
               icon: const Ic('folder'),
             ),
         ],
       ),
-      body: Column(
+      body: AboveManager(child: Column(
         children: [
           if (widget.chat != null)
             Padding(
@@ -258,7 +259,7 @@ class _FilesScreenState extends State<FilesScreen> {
             ),
           ),
         ],
-      ),
+      )),
     );
   }
 }

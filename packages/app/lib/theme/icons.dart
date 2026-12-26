@@ -164,4 +164,5 @@ const Map<String, IconData> kIcons = {
   'science': Symbols.science_rounded,
   'flag': Symbols.flag_rounded,
   'menu_book': Symbols.menu_book_rounded,
+  'space_dashboard': Symbols.space_dashboard_rounded,
 };

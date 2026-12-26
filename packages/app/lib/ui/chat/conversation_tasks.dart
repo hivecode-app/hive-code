@@ -19,6 +19,7 @@ import '../tasks/organization.dart';
 import '../tasks/task_copy.dart';
 import '../tasks/task_screen.dart';
 import 'chat_screen.dart';
+import '../workspace/manager_button.dart';
 
 /// A list from hq shared by every conversation widget on screen: one read at a time, however many of them ask,
 /// and nothing of another company (sign-out, the demo, a test) stays in it.
@@ -159,11 +160,11 @@ List<TaskProgress> conversationTasks(List<TaskProgress> all, String identityId) 
 void openTeam(BuildContext context, String identityId, OrgPerson root) {
   final l = AppLocalizations.of(context), p = context.p;
   Navigator.of(context).push(MaterialPageRoute<void>(
-    builder: (ctx) => Scaffold(
+    builder: (ctx) => WithManager.page(child: Scaffold(
       backgroundColor: p.bg,
       appBar: AppBar(leading: IBtn(backIcon(ctx), tip: l.back, onTap: () => Navigator.maybePop(ctx)), title: Text(l.progressTeamOf(root.name))),
-      body: ConversationHierarchy(identity: identityId, sidebar: true),
-    ),
+      body: AboveManager(child: ConversationHierarchy(identity: identityId, sidebar: true)),
+    )),
   ));
 }
 

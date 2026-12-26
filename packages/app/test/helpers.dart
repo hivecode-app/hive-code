@@ -26,6 +26,7 @@ Future<void> loadFonts() async {
 
   await family('Heebo', ['assets/fonts/Heebo-400.ttf', 'assets/fonts/Heebo-500.ttf', 'assets/fonts/Heebo-600.ttf', 'assets/fonts/Heebo-700.ttf']);
   await family('Rubik', ['assets/fonts/Rubik-400.ttf', 'assets/fonts/Rubik-600.ttf']);
+  await family('HiveIcons', ['assets/fonts/HiveIcons.ttf']);
   await family('JetBrainsMono', ['assets/fonts/JetBrainsMono-400.ttf', 'assets/fonts/JetBrainsMono-700.ttf']);
   await family('packages/material_symbols_icons/MaterialSymbolsRounded', ['packages/material_symbols_icons/lib/fonts/MaterialSymbolsRounded.ttf']);
 }

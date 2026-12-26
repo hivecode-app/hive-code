@@ -13,6 +13,7 @@ import '../convs/head.dart' show HeadData;
 import '../nav.dart';
 import '../product/approval.dart' show showApproval;
 import '../product/product_theme.dart';
+import '../workspace/manager_button.dart';
 import 'task_copy.dart';
 import 'task_screen.dart';
 
@@ -295,7 +296,7 @@ class _ProductTasksState extends State<ProductTasks> with WidgetsBindingObserver
                 )
               : ListView(
                   key: const PageStorageKey('task-list'),
-                  padding: const EdgeInsets.only(bottom: 24),
+                  padding: EdgeInsets.only(bottom: 24 + managerGap(context)),
                   children: [
                     // What waits for him: his requests first, then tasks that wait on him with no request of their own.
                     if (asks.isNotEmpty || waiting.isNotEmpty) ...[

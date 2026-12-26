@@ -22,6 +22,7 @@ import '../resources/resources_screen.dart';
 import '../settings/devices_screen.dart';
 import '../settings/settings_screen.dart' show AccountSwitch, AutomationsScreen, kVersion;
 import '../status/status_screen.dart';
+import '../workspace/manager_button.dart';
 import 'notifications_settings.dart';
 import 'work_settings.dart';
 
@@ -131,10 +132,10 @@ class _ProductSettingsState extends State<ProductSettings> {
           title,
           for (final g in groups)
             if (g.length == 1 && (g.first is Section || g.first is SizedBox)) g.first else if (g.isNotEmpty) ListBlock(inset: 56, children: g),
-          const SizedBox(height: 24),
+          SizedBox(height: 24 + managerGap(context)),
         ]);
       }
-      return Scaffold(backgroundColor: p.bg, body: SafeArea(child: body));
+      return Scaffold(backgroundColor: p.bg, body: SafeArea(child: WithManager(child: body)));
     });
   }
 }
@@ -240,7 +241,7 @@ class SettingsPageView extends StatelessWidget {
   Widget _build(BuildContext context) {
     final store = StoreScope.of(context), l = AppLocalizations.of(context), p = context.p;
     final prefs = store.preferences, d = store.data;
-    void push(Widget w) => Navigator.push(context, MaterialPageRoute<void>(builder: (_) => w));
+    void push(Widget w) => Navigator.push(context, MaterialPageRoute<void>(builder: (_) => WithManager.page(child: w)));
     Widget text(String s) => Padding(padding: const EdgeInsets.fromLTRB(16, 0, 16, 14), child: Text(s, style: T.body.copyWith(color: p.text)));
     Widget pick<V>(V current, List<(V, String)> values, ValueChanged<V> onPick) => ListBlock(inset: 16, children: [
           for (final (value, label) in values)
@@ -304,7 +305,7 @@ class SettingsPageView extends StatelessWidget {
           null,
           [
             ListBlock(inset: 56, children: [
-              _Row(icon: 'home', title: l.companyOverview, onTap: () => push(Scaffold(appBar: AppBar(leading: IBtn(backIcon(context), tip: l.back, onTap: () => Navigator.pop(context)), title: Text(l.companyOverview)), body: const HomeV2Page()))),
+              _Row(icon: 'home', title: l.companyOverview, onTap: () => push(Scaffold(appBar: AppBar(leading: IBtn(backIcon(context), tip: l.back, onTap: () => Navigator.pop(context)), title: Text(l.companyOverview)), body: const AboveManager(child: HomeV2Page())))),
               _Row(icon: 'hub', title: l.companyMap, onTap: () => push(const CompanyMapPage())),
               _Row(icon: 'memory', title: l.resources, onTap: () => push(const ResourcesPage())),
               _Row(icon: 'tune', title: l.automations, onTap: () => push(const AutomationsScreen())),
@@ -314,7 +315,7 @@ class SettingsPageView extends StatelessWidget {
         ),
     };
 
-    final list = ListView(padding: EdgeInsets.only(top: inline ? 32 : 0, bottom: 32), children: [
+    final list = ListView(padding: EdgeInsets.only(top: inline ? 32 : 0, bottom: 32 + managerGap(context)), children: [
       if (!inline) Padding(padding: const EdgeInsets.fromLTRB(8, 4, 8, 4), child: Align(alignment: AlignmentDirectional.centerStart, child: IBtn(backIcon(context), tip: l.back, onTap: () => Navigator.pop(context)))),
       Padding(
         padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
@@ -326,7 +327,7 @@ class SettingsPageView extends StatelessWidget {
       ...children,
     ]);
     if (inline) return Align(alignment: AlignmentDirectional.topStart, child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 720), child: Padding(padding: const EdgeInsets.symmetric(horizontal: 24), child: list)));
-    return Scaffold(backgroundColor: p.bg, body: SafeArea(child: list));
+    return Scaffold(backgroundColor: p.bg, body: SafeArea(child: WithManager(child: list)));
   }
 }
 

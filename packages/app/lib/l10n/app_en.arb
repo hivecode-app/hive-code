@@ -3664,5 +3664,153 @@
       }
     }
   },
-  "kitTakeOff": "Remove"
+  "kitTakeOff": "Remove",
+  "navChats": "Chats",
+  "navUnread": "{count, plural, =1{One unread message} other{{count} unread messages}}",
+  "@navUnread": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "homeAll": "All",
+  "homeInProgress": "{count, plural, =0{No tasks in progress} =1{One task in progress} other{{count} tasks in progress}}",
+  "@homeInProgress": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "homeInProjects": "{count, plural, =1{in one project} other{in {count} projects}}",
+  "@homeInProjects": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "homeInProgressTitle": "In progress",
+  "homeCalm": "Nothing waits for you",
+  "homeCalmIn": "Nothing waits for you in {project}",
+  "@homeCalmIn": {
+    "placeholders": {
+      "project": {
+        "type": "String"
+      }
+    }
+  },
+  "homeAlsoIn": "Also waiting for you in {project}: {title}",
+  "@homeAlsoIn": {
+    "placeholders": {
+      "project": {
+        "type": "String"
+      },
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "homeTasks": "{count, plural, =1{one task} other{{count} tasks}}",
+  "@homeTasks": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "homeWaits": "{count, plural, =1{one thing waits for you} other{{count} things wait for you}}",
+  "@homeWaits": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "homeStuck": "{count, plural, =1{one stuck} other{{count} stuck}}",
+  "@homeStuck": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "homeQueued": "{count} in the queue",
+  "@homeQueued": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "homeQuiet": "quiet, no open work",
+  "homeUndecided": "{count, plural, =1{one waits for a decision} other{{count} wait for a decision}}",
+  "@homeUndecided": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "homeAlso": "Also waiting for you: {title}",
+  "@homeAlso": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "homeNoProjects": "No projects yet",
+  "homeOtherTasks": "Other tasks",
+  "homeProjectPage": "To the page of {project}",
+  "@homeProjectPage": {
+    "placeholders": {
+      "project": {
+        "type": "String"
+      }
+    }
+  },
+  "homeAway": "While you were away",
+  "homeAwayCount": "{count, plural, =0{Nothing} =1{One thing} other{{count} things}} since {time}",
+  "@homeAwayCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "homeSince": "since {time}",
+  "@homeSince": {
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "homeAt": "at {time}",
+  "@homeAt": {
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "homeYesterday": "yesterday",
+  "homeFinished": "Finished",
+  "homeFinishedToday": "Finished today",
+  "homeNoneFinished": "Nothing has finished today yet",
+  "homeCheckRelease": "Check and release",
+  "homeCheckApprove": "Check and approve",
+  "talkSpeak": "Go ahead, speak",
+  "talkSlideCancel": "Slide to cancel",
+  "talkLocked": "Recording is locked",
+  "talkDrop": "Cancel the recording",
+  "talkSending": "Sending",
+  "talkSent": "Sent",
+  "talkKept": "This was not sent. What was recorded waits in the conversation",
+  "talkBusy": "Another recording is still on. Finish it first"
 }

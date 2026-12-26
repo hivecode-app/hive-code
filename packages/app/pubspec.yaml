@@ -63,6 +63,10 @@ flutter:
           weight: 400
         - asset: assets/fonts/Rubik-600.ttf
           weight: 600
+    # Built by tool/gen_new_icons.py from Hugeicons, see assets/fonts/HiveIcons-LICENSE.txt.
+    - family: HiveIcons
+      fonts:
+        - asset: assets/fonts/HiveIcons.ttf
     - family: JetBrainsMono
       fonts:
         - asset: assets/fonts/JetBrainsMono-400.ttf

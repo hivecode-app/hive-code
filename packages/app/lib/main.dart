@@ -288,6 +288,7 @@ class CompanyApp extends StatefulWidget {
 
 class _CompanyAppState extends State<CompanyApp> {
   final nav = AppNav();
+  bool get _newDesign => widget.store.data?.switchOn(CompanyData.kNewDesign) ?? false;
   final navigatorKey = GlobalKey<NavigatorState>();
   late final glue = NativeGlue(widget.store, navigatorKey);
 
@@ -305,7 +306,7 @@ class _CompanyAppState extends State<CompanyApp> {
     ErrorReports.instance.screenOf = () {
       if (!nav.wide) {
         final l = lookupAppLocalizations(widget.store.preferences.locale);
-        return switch (nav.tab) { AppTab.chats => l.chats, AppTab.tasks => l.tasks, AppTab.status => l.team };
+        return switch (nav.tab) { AppTab.chats => l.chats, AppTab.tasks => l.tasks, AppTab.status => _newDesign ? l.company2 : l.team };
       }
       final id = widget.store.selectedConversation;
       final name = id == null || widget.store.data?.identities.containsKey(id) != true ? null : widget.store.nameOf(id);

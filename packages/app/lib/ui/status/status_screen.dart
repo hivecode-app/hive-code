@@ -13,6 +13,7 @@ import '../common.dart';
 import '../company_map/map_screen.dart';
 import '../entity_link.dart';
 import '../nav.dart';
+import '../workspace/manager_button.dart';
 import '../resources/resources_screen.dart';
 import '../system_bar.dart';
 
@@ -35,8 +36,8 @@ class StatusScreen extends StatelessWidget {
     final done = [for (final t in d.tickets) if (t.doneAt != null && t.assigneeId != null && t.doneAt!.isAfter(since)) t]..sort((a, b) => b.doneAt!.compareTo(a.doneAt!));
     return Column(children: [
       TopBar(title: UiCopy.copy.status2, showLink: true, actions: [
-        IBtn('dns', tip: UiCopy.copy.resources2, onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const ResourcesPage()))),
-        IBtn('hub', tip: UiCopy.copy.companyMap2, onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const CompanyMapPage()))),
+        IBtn('dns', tip: UiCopy.copy.resources2, onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const WithManager.page(child: ResourcesPage())))),
+        IBtn('hub', tip: UiCopy.copy.companyMap2, onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const WithManager.page(child: CompanyMapPage())))),
       ]),
       const SystemBar(),
       Expanded(
