@@ -22,24 +22,28 @@ export function wireQueries(query: unknown, queries: unknown): WireQueries {
   };
 }
 
-export interface Scorer {
-  /** 0 = no word of any query is in the text. */
-  score(text: string): number;
-  /** Whether a word of any query is in the line. */
-  hits(line: string): boolean;
+export interface Matcher {
+  /** The words of the queries that are in the text; empty = not a result. */
+  found(text: string): string[];
+  /** The score of each result, given what was found in it and how many texts were looked at. */
+  scores(results: readonly string[][], searched: number): number[];
 }
 
-/** The scores of the queries add up, as in l3.ts: one point for each word of each query that is in the text. */
-export function scorer(queries: readonly string[]): Scorer {
+/**
+ * One query alone scores the number of its words that are in the text (a word said twice counts twice). Several add up, and
+ * there a rare word weighs more than a common one, as in l3.ts: else the everyday words of a long first phrasing fill the
+ * whole answer, and what only a later phrasing found is pushed out.
+ */
+export function matcher(queries: readonly string[]): Matcher {
   const words = new Map<string, number>();
   for (const q of queries) for (const t of q.toLowerCase().split(/\s+/)) if (t.length > 1) words.set(t, (words.get(t) ?? 0) + 1);
   return {
-    score(text) {
-      const lower = text.toLowerCase();
-      let n = 0;
-      for (const [w, times] of words) if (lower.includes(w)) n += times;
-      return n;
+    found(text) { const lower = text.toLowerCase(); return [...words.keys()].filter((w) => lower.includes(w)); },
+    scores(results, searched) {
+      const inTexts = new Map<string, number>();
+      for (const r of results) for (const w of r) inTexts.set(w, (inTexts.get(w) ?? 0) + 1);
+      const weight = (w: string) => { const n = inTexts.get(w)!; return queries.length > 1 ? Math.log(1 + (searched - n + 0.5) / (n + 0.5)) : 1; };
+      return results.map((r) => Math.round(r.reduce((sum, w) => sum + words.get(w)! * weight(w), 0) * 1000) / 1000);
     },
-    hits(line) { const lower = line.toLowerCase(); return [...words.keys()].some((w) => lower.includes(w)); },
   };
 }

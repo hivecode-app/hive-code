@@ -27,7 +27,7 @@ import { HomeError } from './home.ts';
 import { GoCloseError, isBareAck, waitingLine } from './mailbox.ts';
 import { FILE_MODES, memoryFilePath } from './memory-files.ts';
 import { blobSha, MAX_TEXT_BYTES, secretIn } from './memory-registry.ts';
-import { scorer, wireQueries } from './recall-queries.ts';
+import { matcher, wireQueries } from './recall-queries.ts';
 import { checkReplaces, marksOf, recordsById, replacedBy, ReplaceError, reviewNote } from './memory-replaced.ts';
 import { guarded, requestUrl } from './http-guard.ts';
 import { EstimateError, longEtaWarning, parseEta } from './estimates.ts';
@@ -631,18 +631,22 @@ export class Ingest {
   }
 
   private search(queries: readonly string[], limit: number, scope: string): RecallItem[] {
-    const { score, hits } = scorer(queries);
+    const { found, scores } = matcher(queries);
     const items: RecallItem[] = [];
+    const words: string[][] = [];
+    let searched = 0;
     const memDir = join(this.hq.cfg.companyHome, 'memory');
     for (const file of walk(memDir)) {
       const rel = relative(join(memDir, '..'), file);
       if (scope.startsWith('project:') && !rel.includes(`projects/${scope.slice(8)}`)) continue;
       if (scope.startsWith('personal:') && !rel.includes(`personal/${scope.slice(9)}`)) continue;
       const text = readFileSync(file, 'utf8');
-      const sc = score(text);
-      if (!sc) continue;
-      const line = text.split('\n').find(hits) ?? text.slice(0, 200);
-      items.push({ ref: rel, scope: rel.split('/')[1] ?? 'company', title: text.match(/^#\s+(.+)$/m)?.[1], text: line.slice(0, 400), score: sc });
+      searched++;
+      const w = found(text);
+      if (!w.length) continue;
+      words.push(w);
+      const line = text.split('\n').find((l) => found(l).length) ?? text.slice(0, 200);
+      items.push({ ref: rel, scope: rel.split('/')[1] ?? 'company', title: text.match(/^#\s+(.+)$/m)?.[1], text: line.slice(0, 400) });
     }
     const ops = this.hq.store.db.prepare(`SELECT id, identity, op, args FROM ops WHERE op IN ('remember','handoff') ORDER BY received_at DESC LIMIT 2000`).all() as
       { id: string; identity: string; op: string; args: string }[];
@@ -650,11 +654,15 @@ export class Ingest {
     const args = new Map(ops.map((o) => [o.id, o.args]));
     for (const o of ops) {
       if (replaced.has(o.id)) continue;
-      const sc = score(o.args);
-      if (sc) items.push({ ref: o.id, scope: o.op === 'handoff' ? 'archive' : 'store', title: `${o.op} · ${o.identity}`, text: o.args.slice(0, 400), score: sc });
+      searched++;
+      const w = found(o.args);
+      if (!w.length) continue;
+      words.push(w);
+      items.push({ ref: o.id, scope: o.op === 'handoff' ? 'archive' : 'store', title: `${o.op} · ${o.identity}`, text: o.args.slice(0, 400) });
     }
-    items.sort((x, y) => (y.score ?? 0) - (x.score ?? 0));
-    return items.slice(0, limit).map((i) => (args.has(i.ref) ? { ...i, ...marksOf(i.ref, args.get(i.ref)!, replaced, this.hq.store.now()) } : i));
+    const sc = scores(words, searched);
+    return items.map((i, n) => ({ ...i, score: sc[n]! })).sort((x, y) => y.score - x.score).slice(0, limit)
+      .map((i) => (args.has(i.ref) ? { ...i, ...marksOf(i.ref, args.get(i.ref)!, replaced, this.hq.store.now()) } : i));
   }
 
   /**

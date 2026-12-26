@@ -4,7 +4,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { RecallResponse } from '@company/shared';
 import { makeEnv } from './helpers.ts';
-import { MAX_QUERIES, MAX_QUERY_CHARS, scorer, wireQueries } from '../src/recall-queries.ts';
+import { MAX_QUERIES, MAX_QUERY_CHARS, matcher, wireQueries } from '../src/recall-queries.ts';
 
 async function withMemory(fn: (recall: (req: Record<string, unknown>) => Promise<RecallResponse>, env: Awaited<ReturnType<typeof makeEnv>>) => Promise<void>) {
   const env = await makeEnv({ noStart: true });
@@ -65,7 +65,19 @@ test('wireQueries: trims, drops repeats and what is not text; a long query is cu
   assert.equal(wireQueries('x'.repeat(5000), null).queries[0]!.length, MAX_QUERY_CHARS, 'one long word');
 });
 
-test('scorer: a word counts once for each query that has it', () => {
-  assert.equal(scorer(['red kite', 'kite wind']).score('A KITE in the wind'), 3);
-  assert.equal(scorer(['a']).score('a'), 0, 'one letter is not searched');
+test('what only a later query found stays in when the first query has several common words in many records', async () => {
+  await withMemory(async (recall) => {
+    const r = await recall({ query: 'harbour log noise', queries: ['harbour log noise', 'העפיפון'], limit: 3 });
+    assert.equal(r.items.length, 3);
+    assert.equal(r.items[0]!.ref, 'memory/projects/lumo/kite.md', 'one rare word of the second beats three common ones of the first');
+  });
+});
+
+test('matcher: one query counts its words, several weigh them by how rare they are', () => {
+  const one = matcher(['red kite kite']);
+  assert.deepEqual(one.scores([one.found('A KITE in the wind'), one.found('red')], 5), [2, 1]);
+  assert.deepEqual(matcher(['a']).found('a'), [], 'one letter is not searched');
+  const two = matcher(['common', 'rare']);
+  const [common, rare] = two.scores([['common'], ['rare'], ['common'], ['common']], 5);
+  assert.ok(rare! > common!);
 });
