@@ -216,17 +216,46 @@ test("a person's tab (VNC new tab, and what he opens from it, also from a tab no
   assert.deepEqual(e.cdp.closed, ['PHONE']);
 });
 
-test('switched off: owners are recorded and nothing is closed', async () => {
+/** Everything the store holds, as text: what a backup of hq.db would carry. */
+const dump = (store: Store) => (store.db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all() as { name: string }[])
+  .map(({ name }) => JSON.stringify(store.db.prepare(`SELECT * FROM "${name}"`).all())).join('\n');
+
+test('switched off: nothing of the browser is read, kept or closed; turning it off removes what was kept', async () => {
   const e = setup({ on: false });
+  let read = 0;
+  const pages = e.cdp.pages.bind(e.cdp);
+  e.cdp.pages = () => { read++; return pages(); };
+  const rows = () => (e.store.db.prepare('SELECT count(*) AS n FROM browser_tabs').get() as { n: number }).n;
+  e.cdp.open('HIS', 'https://bank.example/reset?token=sekret');
   await e.tabs.sweep();
-  call(e, 's1', 100, 'yoav-7', () => e.cdp.open('T1'));
-  e.live.delete('yoav-7');
-  e.advance(IDLE_MS * 2);
+  call(e, 's1', 100, 'yoav-7', () => e.cdp.open('T1', 'https://mail.example/?code=sekret'));
+  e.cdp.go('T1', 'https://mail.example/in?session=sekret');
   await e.tabs.sweep();
+  assert.equal(read, 0, 'the tabs were not asked for');
+  assert.equal(rows(), 0);
   assert.deepEqual(e.cdp.closed, []);
   e.switchTo(true);
   await e.tabs.sweep();
-  assert.deepEqual(e.cdp.closed, ['T1']);
+  assert.equal(rows(), 3);
+  e.switchTo(false);
+  await e.tabs.sweep();
+  assert.equal(rows(), 0);
+  assert.deepEqual(e.cdp.closed, []);
+});
+
+test('an address is never kept as it is, on or off, and a row written before that is sealed at start', async () => {
+  const e = setup();
+  e.cdp.open('HIS', 'https://bank.example/reset/sekret-path?token=sekret-query#sekret-hash');
+  await e.tabs.sweep();
+  call(e, 's1', 100, 'yoav-7', () => e.cdp.open('T1', 'https://mail.example/?code=sekret'));
+  e.cdp.go('T1', 'https://mail.example/in?session=sekret');
+  await e.tabs.sweep();
+  assert.equal(e.kind('T1'), 'agent');
+  assert.doesNotMatch(dump(e.store), /sekret|bank\.example|mail\.example/);
+
+  e.store.db.prepare(`UPDATE browser_tabs SET url = 'https://old.example/?token=sekret' WHERE target = 'T1'`).run();
+  new BrowserTabs({ store: e.store, cdp: e.cdp, enabled: () => true, shiftLive: () => true, held: () => new Set(), procStart: () => null });
+  assert.doesNotMatch(dump(e.store), /sekret|old\.example/);
 });
 
 test('Chrome restarted and restored its tabs: each takes the kind of the tab it was; a stranger stays', async () => {
@@ -270,6 +299,7 @@ test('the last page of Chrome stays, even with no owner: Chrome would exit with 
 test('POST /v1/browser: the gateway reports its calls; a wrong body is a 400', async () => {
   const fake = new FakeCdp();
   const env = await makeEnv({ deps: { tabsCdp: fake } });
+  env.hq.store.db.prepare(`INSERT INTO toggles (key, enabled, updated_at) VALUES ('adi/browser-tabs', 1, 0)`).run();
   await env.hq.browserTabs.sweep();
   assert.deepEqual(env.hq.ingest.browser({ op: 'begin', session: 's1', pid: process.pid, identity: 'yoav', shift: 'yoav-1' }), { ok: true });
   fake.open('T1');

@@ -66,6 +66,12 @@ export function siteOf(url: string): string {
   return parts.slice(-n).join('.');
 }
 
+/** An address as the store keeps it, without its query and fragment: a page after a sign-in often carries a code or a token
+ *  there, and hq.db goes into backups. The worker that needs the whole of it has the tab. */
+export function bare(url: string): string {
+  try { const u = new URL(url); return u.origin === 'null' ? `${u.protocol}${u.pathname}` : `${u.origin}${u.pathname}`; } catch { return url.split(/[?#]/)[0]!; }
+}
+
 /** A tab with nothing on it to act on: a new tab, or browser-memory's own about:blank#browser-memory-… marker. */
 export function isBlank(url: string): boolean {
   return !url || /^(about:blank|about:newtab|chrome:\/\/new-tab-page|chrome:\/\/newtab)([#?/]|$)/i.test(url);
@@ -174,7 +180,7 @@ export class TabHandoffs {
     const token = randomBytes(24).toString('base64url'); // 192 bit
     const link = `${this.cfg.baseUrl.replace(/\/$/, '')}/h/${token}`;
     this.store.db.prepare(`INSERT INTO tab_handoffs (id, token_hash, from_identity, target_id, own_window, url, domain, what, need, created_at, expires_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, sha(token), n.from, target, ownWindow, url, domain, n.what ?? '', n.need ?? null, now, now + ttl);
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, sha(token), n.from, target, ownWindow, bare(url), domain, n.what ?? '', n.need ?? null, now, now + ttl);
     // Title is the site: the app shows it as the domain chip (APP-SPEC §9.1).
     const item = this.inbox.add({
       kind: 'login', title: domain || 'בקשה בדפדפן', body: n.what ?? '', from_identity: n.from, blocking: true,
@@ -210,7 +216,7 @@ export class TabHandoffs {
   }
 
   noteUrl(id: string, url: string): void {
-    if (url) this.store.db.prepare(`UPDATE tab_handoffs SET final_url = ? WHERE id = ? AND state = 'live'`).run(url, id);
+    if (url) this.store.db.prepare(`UPDATE tab_handoffs SET final_url = ? WHERE id = ? AND state = 'live'`).run(bare(url), id);
   }
 
   /**
@@ -247,7 +253,7 @@ export class TabHandoffs {
     const r = this.row(id);
     if (!r) return undefined;
     const changed = this.store.db.prepare(`UPDATE tab_handoffs SET state = ?, ended_at = ?, ended_by = ?, final_url = COALESCE(?, final_url)
-      WHERE id = ? AND state = 'live'`).run(state, now, by, finalUrl || null, id).changes;
+      WHERE id = ? AND state = 'live'`).run(state, now, by, finalUrl ? bare(finalUrl) : null, id).changes;
     if (!changed) return this.get(id);
     const v = this.get(id)!;
     // The worker hears it first; Chrome is cleaned up after, in the background (a slow or hung Chrome must

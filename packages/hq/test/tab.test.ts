@@ -7,7 +7,7 @@ import { request } from 'node:http';
 import WebSocket from 'ws';
 import { makeEnv, until } from './helpers.ts';
 import { Hq } from '../src/hq.ts';
-import { siteOf } from '../src/tab/handoffs.ts';
+import { bare, siteOf } from '../src/tab/handoffs.ts';
 import { OWNER } from '@company/shared';
 
 async function tabEnv() {
@@ -236,9 +236,10 @@ test('handoff: expires after its TTL (410, out of "מחכה לך"); the worker\'
   try {
     const a = await env.call('POST', '/v1/handoffs', { identity: 'amit', target: 'agent-tab', url: 'https://github.com/login' });
     const b = await env.call('POST', '/v1/handoffs', { identity: 'eli', url: 'https://pay.example.com/login' });
-    const end = await env.call('POST', `/v1/handoffs/${b.json.handoff.id}/end`, { state: 'done', final_url: 'https://pay.example.com/home' });
+    const end = await env.call('POST', `/v1/handoffs/${b.json.handoff.id}/end`, { state: 'done', final_url: 'https://pay.example.com/home?session=sekret#sekret' });
     assert.equal(end.json.handoff.state, 'done');
     assert.equal(end.json.handoff.ended_by, 'worker');
+    assert.equal(end.json.handoff.final_url, 'https://pay.example.com/home');
     assert.equal(env.hq.mailbox.list('eli').filter((m) => m.from_identity === OWNER).length, 0, 'it saw it itself');
     env.clock.advance(11 * 60_000);
     await env.hq.tab.sweep();
@@ -344,4 +345,12 @@ test('handoff: after a reconnect, a live handoff whose tab is gone ends, and the
     assert.equal(env.hq.tab.get(a.json.handoff.id)!.ended_by, 'tab-gone');
     assert.ok(env.hq.mailbox.list('amit').some((m) => m.from_identity === 'hq' && /נסגר/.test(m.body)));
   } finally { await env.cleanup(); }
+});
+
+test('a handoff keeps an address without its query and fragment, where a sign-in leaves its code', () => {
+  assert.equal(bare('https://app.example/oauth/callback?code=sekret&state=x#id_token=sekret'), 'https://app.example/oauth/callback');
+  const signedIn = Object.assign(new URL('https://app.example/a'), { username: 'u', password: 'sekret' }).href;
+  assert.equal(bare(signedIn), 'https://app.example/a');
+  assert.equal(bare('about:blank#sekret'), 'about:blank');
+  assert.equal(bare('not an address?sekret'), 'not an address');
 });

@@ -19,7 +19,11 @@
 // - Chrome restarted (and restored its last session): the tabs are new targets. One whose url a tab that just went away had takes
 //   that tab's kind (a person's stays his, an agent's is an orphan now); an about:blank marker of the gateway is an orphan; the rest
 //   are unknown.
-// The switch is the automation `browser-tabs` (org.yaml): off = owners are still recorded, nothing is closed.
+// The switch is the automation `browser-tabs` (org.yaml): off = nothing is read from Chrome, nothing is kept and nothing is closed.
+//
+// An address may hold a sign-in token (in its query, its fragment or its path), and hq.db goes into backups. The table needs an
+// address only to tell whether it changed and whether a tab is the one that was there before, so it keeps a hash of it (seal).
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { Store } from '../store.ts';
 import type { TargetInfo } from './cdp.ts';
@@ -79,6 +83,8 @@ export function procStart(pid: number): string | null {
   } catch { return null; }
 }
 
+/** What the table keeps of an address: the same for the same address, and nothing can be read from it. */
+export const seal = (url: string): string => (url ? `sha256:${createHash('sha256').update(url).digest('hex')}` : '');
 const isNewTab = (url: string) => /^chrome:\/\/(newtab|new-tab-page)\b/.test(url);
 const MARKER = /^about:blank#browser-memory-/;
 const OWNED_BY = `EXISTS (SELECT 1 FROM json_each(owners) WHERE json_extract(value, '$.session') = ?)`;
@@ -93,6 +99,10 @@ export class BrowserTabs {
 
   constructor(deps: TabsDeps) {
     this.d = deps;
+    // Rows an earlier version wrote with the address itself.
+    for (const r of this.db.prepare(`SELECT target, url FROM browser_tabs WHERE url != '' AND url NOT LIKE 'sha256:%'`).all() as Pick<Row, 'target' | 'url'>[]) {
+      this.db.prepare('UPDATE browser_tabs SET url = ? WHERE target = ?').run(seal(r.url), r.target);
+    }
     this.log = deps.log ?? (() => {});
     const { cdp } = deps;
     cdp.onTargetInfo = (info, kind) => this.onInfo(info, kind);
@@ -110,7 +120,7 @@ export class BrowserTabs {
     const now = this.now();
     this.db.prepare(`INSERT INTO browser_tabs (target, kind, owners, url, created_at, touched_at) VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(target) DO UPDATE SET kind = excluded.kind, owners = excluded.owners, url = excluded.url, created_at = excluded.created_at,
-        touched_at = excluded.touched_at, gone_at = NULL, closed = NULL, told = 0`).run(target, kind, JSON.stringify(owners), url, now, now);
+        touched_at = excluded.touched_at, gone_at = NULL, closed = NULL, told = 0`).run(target, kind, JSON.stringify(owners), seal(url), now, now);
   }
 
   /** Sessions with a call in flight (not one whose end was lost), or one that just ended. */
@@ -131,13 +141,13 @@ export class BrowserTabs {
 
   /** A tab that was there before hq saw it open: Chrome restored it, or hq or its connection restarted with no record of it. */
   private classifyExisting(info: TargetInfo): TabKind {
-    const was = this.db.prepare(`SELECT kind FROM browser_tabs WHERE url = ? AND gone_at IS NOT NULL ORDER BY gone_at DESC LIMIT 1`).get(info.url) as { kind: TabKind } | undefined;
+    const was = this.db.prepare(`SELECT kind FROM browser_tabs WHERE url = ? AND gone_at IS NOT NULL ORDER BY gone_at DESC LIMIT 1`).get(seal(info.url)) as { kind: TabKind } | undefined;
     if (was) return was.kind === 'person' ? 'person' : was.kind === 'unknown' ? 'unknown' : 'orphan';
     return MARKER.test(info.url) ? 'orphan' : 'unknown';
   }
 
   private onInfo(info: TargetInfo, kind: 'created' | 'changed'): void {
-    if (!this.ready) return;
+    if (!this.ready || !this.d.enabled()) return;
     const row = this.row(info.targetId);
     if (kind === 'created') {
       if (row) return;
@@ -145,9 +155,9 @@ export class BrowserTabs {
       this.insert(info.targetId, c.kind, c.owners, info.url);
       return;
     }
-    if (row && row.url !== info.url) {
+    if (row && row.url !== seal(info.url)) {
       // A person's new tab that went somewhere is still his.
-      this.db.prepare('UPDATE browser_tabs SET url = ?, touched_at = ? WHERE target = ?').run(info.url, this.now(), info.targetId);
+      this.db.prepare('UPDATE browser_tabs SET url = ?, touched_at = ? WHERE target = ?').run(seal(info.url), this.now(), info.targetId);
     }
   }
 
@@ -157,6 +167,8 @@ export class BrowserTabs {
    * names is gone; without a name, hq closed a tab of this session while it lived.
    */
   activity(a: TabActivity): { ok: true; lost?: true } {
+    // Off: the sessions are not followed either, so nothing written before it is turned on again says who owns what now.
+    if (!this.d.enabled()) { this.off(); return { ok: true }; }
     const now = this.now();
     let s = this.sessions.get(a.session);
     if (!s) {
@@ -224,7 +236,15 @@ export class BrowserTabs {
     return this.sweeping;
   }
 
+  /** Turned off: what was kept is not kept on. On again, the tabs are read as they are then. */
+  private off(): void {
+    this.sessions.clear();
+    if (this.ready || this.db.prepare('SELECT 1 FROM browser_tabs LIMIT 1').get()) this.db.prepare('DELETE FROM browser_tabs').run();
+    this.ready = false;
+  }
+
   private async sweepNow(): Promise<void> {
+    if (!this.d.enabled()) { this.off(); return; }
     let pages: TargetInfo[];
     try {
       pages = await this.d.cdp.pages();
@@ -263,7 +283,7 @@ export class BrowserTabs {
       } else if (r.kind === 'orphan' && idle > ORPHAN_MS) close.push({ row: r, why: 'orphan' });
       else if (r.kind === 'unknown' && idle > UNKNOWN_MS) close.push({ row: r, why: 'unknown' });
     }
-    if (!close.length || !this.d.enabled()) return;
+    if (!close.length) return;
     // Chrome exits with its last page: one stays (the most recently touched of these, the list is oldest first).
     if (close.length >= pages.length) close.length = pages.length - 1;
     const closed: Partial<Record<Why, number>> = {};
