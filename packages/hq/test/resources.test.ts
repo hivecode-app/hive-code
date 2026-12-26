@@ -90,6 +90,61 @@ test('ייחוס: משמרת→משימה→פרויקט, ci-slice, docker, וכ
   assert.deepEqual(unread.filter((r) => /docker-0123/.test(r.name)).map((r) => r.project), [null]);
 });
 
+test('slices של CI: שם מקוצר לפי מילים של id אחד, slice מקונן לפי הפנימי שיש לו בעלים, ולא ידוע נשאר לא מזוהה (משימה 3273)', () => {
+  const MBc = 1024 ** 2;
+  const raw = { unmeasured: [], cgroups: [
+    { path: 'ci.slice/ci-small.slice', memBytes: 5700 * MBc, cpuUsec: null },
+    { path: 'ci.slice/ci-small.slice/gha-runner-ci-host2-small.service', memBytes: 5700 * MBc, cpuUsec: null },
+    { path: 'ci.slice/ci-company.slice', memBytes: 800 * MBc, cpuUsec: null },
+    { path: 'ci.slice/ci-lumo.slice', memBytes: 3050 * MBc, cpuUsec: null },
+    { path: 'ci.slice/ci-lumo.slice/gha-runner-ci-host@a.service', memBytes: 1000 * MBc, cpuUsec: null },
+    { path: 'ci.slice/ci-lumo.slice/ci-lumo-bot.slice', memBytes: 2000 * MBc, cpuUsec: null },
+    { path: 'ci.slice/ci-lumo.slice/ci-lumo-bot.slice/actions.runner.x.service', memBytes: 2000 * MBc, cpuUsec: null },
+    { path: 'ci.slice/ci-voice.slice', memBytes: 1500 * MBc, cpuUsec: null },
+    { path: 'ci.slice/ci-voice.slice/ci-voice-bot.slice', memBytes: 1500 * MBc, cpuUsec: null },
+    { path: 'ci.slice/ci-bot.slice', memBytes: 300 * MBc, cpuUsec: null }, // a word of two projects: not guessed
+    { path: 'ci.slice/ci-mystery.slice', memBytes: 400 * MBc, cpuUsec: null },
+    { path: 'ci.slice/ci-mystery.slice/ci-mystery-x.slice', memBytes: 100 * MBc, cpuUsec: null },
+    { path: 'ci.slice/ci-lumo.slice/ci-lumo-x.slice', memBytes: 50 * MBc, cpuUsec: null }, // no owner inside lumo's: lumo's
+  ] };
+  const projects = new Set(['agent-company', 'small-apps', 'lumo', 'lumo-bot', 'voice-bot', 'tiki-bot-go']);
+  const rows = attribute(raw, ctx({ projects }), new Map(), 'ci-host', 1);
+  assert.deepEqual(rows.map((r) => [r.kind, r.project, r.memMb]).sort(), [
+    ['ci', 'agent-company', 800], ['ci', 'small-apps', 5700], ['ci', 'lumo', 1050], ['ci', 'lumo-bot', 2000], ['ci', 'voice-bot', 1500],
+    ['ci', null, 300], ['ci', null, 400],
+  ].sort());
+  assert.ok(rows.some((r) => r.project === null && r.name === 'ci.slice/ci-mystery.slice'));
+  // nothing counted twice: the rows add up to what the outer slices hold
+  assert.equal(rows.reduce((n, r) => n + r.memMb, 0), 5700 + 800 + 3050 + 1500 + 300 + 400);
+});
+
+test('slice מקונן: המעבד של ה-slice הפנימי לא נספר שוב על החיצוני, והחיצוני נשאר כשהוא עמוס במעבד על מעט זיכרון (משימה 3273)', () => {
+  const MBc = 1024 ** 2;
+  const at = (outer: number, inner: number) => ({ unmeasured: [], cgroups: [
+    { path: 'ci.slice/ci-lumo.slice', memBytes: 2010 * MBc, cpuUsec: outer },
+    { path: 'ci.slice/ci-lumo.slice/ci-lumo-bot.slice', memBytes: 2000 * MBc, cpuUsec: inner },
+  ] });
+  const projects = new Set(['lumo', 'lumo-bot']);
+  const prev = new Map();
+  attribute(at(0, 0), ctx({ projects }), prev, 'ci-host', 1000);
+  // in one second: lumo-bot used 1 core, lumo's own runner 2 cores (the outer slice counts 3)
+  const rows = attribute(at(3_000_000, 1_000_000), ctx({ projects }), prev, 'ci-host', 2000);
+  assert.deepEqual(rows.map((r) => [r.project, r.memMb, r.cpuPct]).sort(), [['lumo', 10, 200], ['lumo-bot', 2000, 100]]);
+  // the inner slice is gone, or started again: what it used stays in the outer's counter, and that is not the outer's CPU
+  const big = (outer: number, inner: number | null) => ({ unmeasured: [], cgroups: [
+    { path: 'ci.slice/ci-lumo.slice', memBytes: 2100 * MBc, cpuUsec: outer },
+    ...(inner == null ? [] : [{ path: 'ci.slice/ci-lumo.slice/ci-lumo-bot.slice', memBytes: 2000 * MBc, cpuUsec: inner }]),
+  ] });
+  const p2 = new Map();
+  attribute(big(3_000_000, 1_000_000), ctx({ projects }), p2, 'ci-host', 1000);
+  const gone = attribute(big(3_100_000, null), ctx({ projects }), p2, 'ci-host', 2000);
+  assert.equal(gone.find((r) => r.project === 'lumo')!.cpuPct, null); // not 110%
+  const p3 = new Map();
+  attribute(big(3_000_000, 1_000_000), ctx({ projects }), p3, 'ci-host', 1000);
+  const again = attribute(big(3_150_000, 50_000), ctx({ projects }), p3, 'ci-host', 2000);
+  assert.equal(again.find((r) => r.project === 'lumo')!.cpuPct, null); // not 110%
+});
+
 test('משמרות כיחידות user: user@1000.service נספר רק על מה שנשאר בו, לא כפול', () => {
   const MBc = 1024 ** 2;
   const raw = { unmeasured: [], cgroups: [
@@ -102,6 +157,23 @@ test('משמרות כיחידות user: user@1000.service נספר רק על מ�
   assert.equal(rows.reduce((n, r) => n + r.memMb, 0), 9000 + 2000);
   assert.deepEqual(rows.find((r) => r.kind === 'other')!.memMb, 5000);
   assert.equal(rows.filter((r) => r.kind === 'shift').length, 1);
+});
+
+test('company-run: ה-scope שלו נספר לפי ה-lease, למשימה ולפרויקט שלה, ולא כחלק מ-user@1001.service (משימה 2477)', () => {
+  const MBc = 1024 ** 2;
+  const raw = { unmeasured: [], cgroups: [
+    { path: 'user.slice/user-1001.slice/user@1001.service', memBytes: 4000 * MBc, cpuUsec: null },
+    { path: 'user.slice/user-1001.slice/user@1001.service/app.slice/company-run-lease-2817.scope', memBytes: 2400 * MBc, cpuUsec: null },
+    { path: 'user.slice/user-1001.slice/user@1001.service/app.slice/company-run-lease-9.scope', memBytes: 100 * MBc, cpuUsec: null },
+  ] };
+  const lease = (id: number) => (id === 2817 ? { task: 2468, project: 'small-apps', title: 'החידון', class: 'build' } : null);
+  const rows = attribute(raw, ctx({ map: { 'user@1001.service': 'agent-company' }, lease }), new Map(), 'local', 1);
+  assert.deepEqual(rows.filter((r) => r.kind === 'shift').map((r) => [r.project, r.task, r.memMb, r.name]), [
+    ['small-apps', 2468, 2400, 'build של עבודה על החידון'],
+    [null, null, 100, 'user.slice/user-1001.slice/user@1001.service/app.slice/company-run-lease-9.scope'],
+  ]);
+  // the user manager keeps only what is its own
+  assert.deepEqual(rows.filter((r) => r.kind === 'other').map((r) => [r.project, r.memMb]), [['agent-company', 1500]]);
 });
 
 test('סקריפט הקריאה רץ באמת: זיכרון, דיסק ו-cgroups נקראים כאן, לא רק פלט מוכן', () => {
@@ -297,6 +369,22 @@ test('מסך המשאבים: הזמנות פעילות ותור, ומשימה ש
   await env.cleanup();
 });
 
+test('הכלי resources: ליבות פנויות לכל מכונה, והזמנה שמחכה למעבד אומרת זאת (task 2278)', async () => {
+  const env = await makeEnv({ org: ORG, noStart: false, cfg: { heavy: { classes: DEFAULT_HEAVY, budgetPct: 65, machines: { local: { memMb: 10_000 } }, liveSharePct: 50 } } });
+  const { hq, clock } = env;
+  hq.resources.machines = () => [{ name: 'local', run: async (s) => (s.includes('docker-ps') ? DOCKER_OUT : FAST_OUT) }];
+  await hq.resources.sample();
+  assert.doesNotMatch(hq.resources.text(), /פנויות/, 'CPU not known: no figure');
+  hq.leases.cpuNow = () => ({ idlePct: 5, cpus: 8 });
+  hq.store.db.prepare(`INSERT INTO leases (identity, shift, task, project, class, machine, note, priority, mem_mb, cpu, exclusive, timeout_ms, state, created_at, polled_at)
+    VALUES ('eli', 'c-1', 7, 'agent-company', 'build', 'local', NULL, 2, 2048, 4, NULL, 1800000, 'queued', ?, ?)`).run(clock.t - 3 * 60_000, clock.t);
+  assert.equal(hq.resources.view().machines[0]!.cpu_free, 0.4);
+  const text = hq.resources.text();
+  assert.match(text, /עומס [\d.]+ על \d+ ליבות, פנויות 0\.4 בדקה האחרונה/);
+  assert.match(text, /הזמנות בתור: lease-\d+ build ב-\S+ \(3 דקות, מחכה ל: המעבד ב-local עמוס/);
+  await env.cleanup();
+});
+
 test('ברירת מחדל: claude-remote ומשמרת בלי משימה מזוהים; יחידות של המכונה (user@1001, דפדפן, gha-deploy) מ-map; השאר נשאר "לא מזוהה"', () => {
   const MBc = 1024 ** 2;
   const raw = { unmeasured: [], cgroups: [
@@ -318,21 +406,24 @@ test('docker-df שלא נשאל בסבב הזה אינו "לא נמדד"', () =>
   assert.deepEqual(parseRaw(FAST_OUT, `##docker-ps\n##rc docker-ps 0\n##docker\n##rc docker 0\n`).unmeasured, []);
 });
 
-test('company-run: ה-scope שלו נספר לפי ה-lease, למשימה ולפרויקט שלה, ולא כחלק מ-user@1001.service (משימה 2477)', () => {
-  const MBc = 1024 ** 2;
-  const raw = { unmeasured: [], cgroups: [
-    { path: 'user.slice/user-1001.slice/user@1001.service', memBytes: 4000 * MBc, cpuUsec: null },
-    { path: 'user.slice/user-1001.slice/user@1001.service/app.slice/company-run-lease-2817.scope', memBytes: 2400 * MBc, cpuUsec: null },
-    { path: 'user.slice/user-1001.slice/user@1001.service/app.slice/company-run-lease-9.scope', memBytes: 100 * MBc, cpuUsec: null },
-  ] };
-  const lease = (id: number) => (id === 2817 ? { task: 2468, project: 'small-apps', title: 'החידון', class: 'build' } : null);
-  const rows = attribute(raw, ctx({ map: { 'user@1001.service': 'agent-company' }, lease }), new Map(), 'local', 1);
-  assert.deepEqual(rows.filter((r) => r.kind === 'shift').map((r) => [r.project, r.task, r.memMb, r.name]), [
-    ['small-apps', 2468, 2400, 'build של עבודה על החידון'],
-    [null, null, 100, 'user.slice/user-1001.slice/user@1001.service/app.slice/company-run-lease-9.scope'],
-  ]);
-  // the user manager keeps only what is its own
-  assert.deepEqual(rows.filter((r) => r.kind === 'other').map((r) => [r.project, r.memMb]), [['agent-company', 1500]]);
+test('הדפדפן הוא שורה משלו, עם מספר הלשוניות לפי בעלים (task 2223)', async () => {
+  const tabsCdp = {
+    tabs: [{ targetId: 'A', type: 'page', url: 'about:blank' }, { targetId: 'B', type: 'page', url: 'https://x.example/' }],
+    onTargetInfo: () => {}, onTargetGone: () => {}, onConnect: () => {}, onDisconnect: () => {},
+    async send() { return {}; }, async pages() { return this.tabs; }, close() {},
+  };
+  const env = await makeEnv({ org: ORG, noStart: false, cfg: { resources: { map: { 'chrome-personal.service': 'browser' } } }, deps: { tabsCdp } });
+  const { hq } = env;
+  const out = FAST_OUT.replace('##rc cgroups 0', 'system.slice/chrome-personal.service\t2147483648\t1\n##rc cgroups 0');
+  hq.resources.machines = () => [{ name: 'local', run: async (s) => (s.includes('docker-ps') ? DOCKER_OUT : out) }];
+  await hq.resources.sample();
+  assert.ok(hq.resources.view().machines[0]!.holders.some((h) => h.project === 'browser' && h.name === 'הדפדפן' && h.mem_mb === 2048));
+  await hq.browserTabs.sweep();
+  assert.match(hq.resources.text(), /  הדפדפן: 2\.0GB \(1 other\)\n/, 'with browser-tabs off no tab is read');
+  hq.store.db.prepare(`INSERT INTO toggles (key, enabled, updated_at) VALUES ('adi/browser-tabs', 1, 0)`).run();
+  await hq.browserTabs.sweep();
+  assert.match(hq.resources.text(), /  הדפדפן: 2\.0GB \(1 other\), 2 לשוניות: 2 לא ידועות\n/);
+  await env.cleanup();
 });
 
 test('threads that were not read are not a missing part of the resources screen', async () => {

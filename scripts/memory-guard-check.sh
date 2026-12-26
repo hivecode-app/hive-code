@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # After `scripts/deploy.sh hq` (task 1547): what of hq's protection is really in force, read from the kernel, not from the units.
-#   scripts/memory-guard-check.sh          hq's CPU weight and OOM score, the shifts' slice and each live shift
+#   scripts/memory-guard-check.sh          hq's CPU weight, OOM score and swap limit, the shifts' slice and each live shift
 #   scripts/memory-guard-check.sh --hog    and the 07:12 case in small: a process in the shifts' slice that wants 800MB
 #                                          under a 300M MemoryHigh, while hq's /health is timed every second
 # Read-only, except --hog's own transient unit (stopped at the end, 40 seconds at most).
@@ -11,7 +11,7 @@ val() { cat "$CG$1/$2" 2>/dev/null || echo '?'; }
 
 hq="$(cg agent-company-hq.service)"
 pid="$(systemctl --user show agent-company-hq.service -p MainPID --value)"
-echo "hq: cpu.weight=$(val "$hq" cpu.weight) (want 1000) · oom_score_adj=$(cat "/proc/$pid/oom_score_adj" 2>/dev/null || echo '?') (want 100)"
+echo "hq: cpu.weight=$(val "$hq" cpu.weight) (want 1000) · oom_score_adj=$(cat "/proc/$pid/oom_score_adj" 2>/dev/null || echo '?') (want 100) · memory.swap.max=$(val "$hq" memory.swap.max) (want 0) memory.swap.current=$(val "$hq" memory.swap.current)"
 sl="$(cg app-shifts.slice)"
 echo "app-shifts.slice: memory.high=$(val "$sl" memory.high) memory.max=$(val "$sl" memory.max) cpu.weight=$(val "$sl" cpu.weight)"
 for u in $(systemctl --user list-units 'company-shift@*' --state=active --no-legend --plain | awk '{print $1}'); do

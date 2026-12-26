@@ -2,12 +2,16 @@
 // a machine; hq creates one worktree per task there (`git worktree add -b`), runs the shift in it, and
 // on close preserves anything uncommitted under refs/company/preserved/<task> before removing the
 // worktree without --force.
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { execFile } from './spawner.ts';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, hostname, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { parse } from 'yaml';
+import { parseOwnerReviews, type OwnerReview } from '@company/shared';
+import { parsedFile } from './file-cache.ts';
 import { parseHeavy, type HeavyClass } from './heavy.ts';
+import { parseServices, type ServiceDecl } from './services.ts';
 
 export interface Checkout {
   name: string;
@@ -23,6 +27,9 @@ export interface Checkout {
  */
 export interface DesignReview { reviewer: string; paths: string[]; waitMinutes: number; smallLines: number }
 
+/** `owner_reviews` in a charter: the type and its parser live in @company/shared (owner-reviews.ts), read by the merge hook too. */
+export type { OwnerReview } from '@company/shared';
+
 /** Never `default` (yet): a task goes to Codex only when whoever opens it asks (task 836). */
 export interface CodexCharter { tasks: 'off' | 'on-request'; model: string | null }
 
@@ -31,11 +38,18 @@ export interface CodexCharter { tasks: 'off' | 'on-request'; model: string | nul
  * `sha` is a shell command (from $HOME, with COMPANY_DIR set: the long ones are scripts in company/live/<project>/)
  * that prints the commit(s) the part runs now, one per line (every instance of a fleet: a
  * PR is live only when all of them contain it). `paths`: a PR needs this part only when it touches one of them
- * (prefixes); none = every file of the repo. hq clears "מחכה לפריסה" by itself once every part a PR needs runs it.
+ * (prefixes; `*` inside one component); none = every file of the repo. An entry that starts with `!` sets a file
+ * aside (`'!user-flow-worker/release-*.json'`, quoted in YAML; written after the build): a PR of only such files has nothing to deploy
+ * (live.ts partFile). hq clears "מחכה לפריסה" by itself once every part a PR needs runs it.
  * `sha: report` (sha null here): no command can tell (a store release); the part runs what the last deploy report with
  * `target` = its name said, and is unknown until one comes.
+ * `sha: none` (none: true, sha null): its paths are tooling nothing deploys (scripts/, docs/, .github/): never read, and
+ * a PR of only such files is live once merged (live.ts asideFor). Needs paths: with none it would take every file.
  */
-export interface LivePart { part: string; repo: string; paths: string[] | null; sha: string | null }
+/** each: the command prints every commit production carries (not the newest it runs), and a PR is live when its merge
+ * commit is one of them: for a part whose commits each carry their own change, so the newest one carried says nothing
+ * about the ones before it (lumo's dev pins, when prod runs a hotfix that took one pin's change and not another's). */
+export interface LivePart { part: string; repo: string; paths: string[] | null; sha: string | null; each?: boolean; none?: true }
 
 export interface AccessGrant { resource: string; verbs: ('read' | 'write' | 'exec')[]; quote: string; date: string }
 
@@ -49,6 +63,7 @@ export interface Charter {
   ciCheck: string | null;
   mergeInstructions: string[] | null; // merge_instructions (a string, or one string per step): replaces the default review + merge steps in a task worker's prompt
   designReview: DesignReview | null;  // design_review: a second review, by a designer, for a PR that touches these paths
+  ownerReviews: OwnerReview[];        // owner_reviews: the approval of an area's owner, for a PR that touches its files
   /** `access:` — his past words on request_access: a resource, the verb classes, his quote and the date (A.7). A prod read runs without it and a prod write asks with it; a matching one only records `auto:grant` and the quote. */
   access: AccessGrant[];
   /** `heavy:` — what is heavy in this project (reserve): classes that replace the company's of the same name (heavy.ts). */
@@ -57,6 +72,8 @@ export interface Charter {
   codex: CodexCharter;
   /** `live:` — what runs in production and how to read it (LivePart). Empty: hq can't tell, only a deploy report clears. */
   live: LivePart[];
+  /** `services:` — containers the project keeps running on purpose (services.ts): not left over, and its own in the resources picture. */
+  services: ServiceDecl[];
   paused: string | null;  // paused: he put the project on hold (the reason, or "מושהה"). Workers still run; hq doesn't wake it (stall-watch.ts)
   error?: string;         // status "invalid": why the charter could not be read
 }
@@ -79,20 +96,27 @@ export function repoOfWorktree(ch: Charter | null, worktree: string | null | und
   return ch.checkouts.length === 1 ? ch.checkouts[0]!.repo : null;
 }
 
-/** The charter's frontmatter, or null when the project has no charter. Read fresh on every call. */
+/** A charter's frontmatter, parsed (file-cache.ts keeps it per version of the file). */
+function frontmatter(text: string): Record<string, unknown> {
+  const m = text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/);
+  return ((m ? parse(m[1]!) : {}) ?? {}) as Record<string, unknown>;
+}
+
+/** The charter's frontmatter, or null when the project has no charter. Fresh on every call: parsed again only when
+ *  the file changed (file-cache.ts). */
 export function readCharter(companyDir: string, project: string): Charter | null {
   if (!SLUG.test(project)) return null;
   const file = join(companyDir, 'projects', `${project}.md`);
-  if (!existsSync(file)) return null;
   let fm: Record<string, unknown>;
   // A broken charter must not throw into the scheduler or ingest (a 5xx there is retried forever).
   // check:contract keeps it valid in CI; here it reads as status "invalid": no workers, and the
   // scheduler reports it (charter.invalid).
   try {
-    const m = readFileSync(file, 'utf8').match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/);
-    fm = ((m ? parse(m[1]!) : {}) ?? {}) as Record<string, unknown>;
+    const parsed = parsedFile(file, frontmatter);
+    if (!parsed) return null;
+    fm = parsed;
   } catch (e) {
-    return { project, status: 'invalid', machine: null, checkouts: [], worktreeDir: '.worktrees', commands: {}, ciCheck: null, mergeInstructions: null, designReview: null, access: [], heavy: [], codex: { tasks: 'off', model: null }, live: [], paused: null, error: (e as Error).message };
+    return { project, status: 'invalid', machine: null, checkouts: [], worktreeDir: '.worktrees', commands: {}, ciCheck: null, mergeInstructions: null, designReview: null, ownerReviews: [], access: [], heavy: [], codex: { tasks: 'off', model: null }, live: [], services: [], paused: null, error: (e as Error).message };
   }
   const s = (v: unknown) => (typeof v === 'string' && v ? v : null);
   const checkouts: Checkout[] = [];
@@ -108,8 +132,8 @@ export function readCharter(companyDir: string, project: string): Charter | null
   return {
     project, status: s(fm.status) ?? 'active', machine: s(fm.machine), checkouts,
     worktreeDir: s(fm.worktree_dir) ?? '.worktrees', commands, ciCheck: s(fm.ci_check),
-    mergeInstructions: steps(fm.merge_instructions), designReview: designReview(fm.design_review), access: accessGrants(fm.access), heavy: parseHeavy(fm.heavy),
-    codex: codexCharter(fm.codex), live: liveParts(fm.live, checkouts[0]?.repo ?? s(fm.repo)),
+    mergeInstructions: steps(fm.merge_instructions), designReview: designReview(fm.design_review), ownerReviews: parseOwnerReviews(fm.owner_reviews), access: accessGrants(fm.access), heavy: parseHeavy(fm.heavy),
+    codex: codexCharter(fm.codex), live: liveParts(fm.live, checkouts[0]?.repo ?? s(fm.repo)), services: parseServices(fm.services),
     paused: fm.paused === true ? 'מושהה' : s(fm.paused),
   };
 }
@@ -135,7 +159,8 @@ export function liveParts(v: unknown, repo: string | null): LivePart[] {
     const part = s(o.part), sha = s(o.sha), r = s(o.repo) ?? repo;
     if (!part || !sha || !r) return [];
     const paths = (Array.isArray(o.paths) ? o.paths : []).map(s).filter((p): p is string => !!p);
-    return [{ part, repo: r, paths: paths.length ? paths : null, sha: sha === 'report' ? null : sha }];
+    if (sha === 'none') return paths.some((p) => !p.startsWith('!')) ? [{ part, repo: r, paths, sha: null, none: true }] : [];
+    return [{ part, repo: r, paths: paths.length ? paths : null, sha: sha === 'report' ? null : sha, ...(o.each === true ? { each: true } : {}) }];
   });
 }
 
@@ -152,6 +177,7 @@ function designReview(v: unknown): DesignReview | null {
   const n = (x: unknown, d: number) => (typeof x === 'number' && x > 0 ? x : d);
   return { reviewer: o.reviewer, paths, waitMinutes: n(o.wait_minutes, 30), smallLines: n(o.small_lines, 50) };
 }
+
 
 /** A string or a list of strings → non-empty steps, or null. */
 function steps(v: unknown): string[] | null {
@@ -196,6 +222,35 @@ export const runSetup: Setup = (cwd, command, checkout, timeoutMs = 15 * 60_000)
     else fail(code != null ? `exit ${code}` : `signal ${signal}`);
   });
 });
+
+/**
+ * The reason a task's worktree can't be used (worktreeOk, task 1730): its directory is gone and so are its branch and its
+ * refs/company/preserved/<task>, or it is there and is not a linked worktree of the checkout. A shift is never spawned
+ * there (claude would die on "spawn ENOENT"), and the message that woke it fails at once with this reason.
+ */
+export const WORKTREE_MISSING = 'worktree_missing';
+export class WorktreeMissing extends Error {
+  override name = 'WorktreeMissing';
+  constructor(why: string) { super(`${WORKTREE_MISSING}: ${why}`); }
+}
+
+/**
+ * The reason on hq's `git worktree lock` of a task's worktree (task 1730). On 29/10 and 08/11 workers cleaning a disk
+ * removed four open tasks' worktrees by hand (`git worktree remove`, then `prune`): a locked one refuses both. Only
+ * close() lifts it, and only this lock of hq's, never one a person put.
+ */
+export const HQ_LOCK = 'company task: hq removes it when the task is done';
+
+/** The start of close()'s and ensure()'s refusal of a directory that is not a linked worktree. */
+export const NOT_LINKED = 'not a linked worktree';
+
+/** The worktrees area's invariants page: its owner_reviews entry in the engine's charter names who hears of its failures. */
+export const WORKTREES_DOC = 'docs/invariants/worktrees.md';
+
+/** The reviewer of the area whose invariants page is `doc`, in the engine's charter (agent-company); null = none there. */
+export function areaOwnerOf(companyDir: string, doc: string): string | null {
+  return readCharter(companyDir, 'agent-company')?.ownerReviews.find((o) => o.doc === doc)?.reviewer ?? null;
+}
 
 /** The start of BaseFetchFailed's message: a node's workspace-cli sends only the message back (RemoteWorkspaces.op). */
 export const FETCH_FAILED = 'base fetch failed:';
@@ -301,6 +356,7 @@ export class Workspaces {
       if (!taken) {
         await this.git(c.path, ['worktree', 'add', '--quiet', '-b', branch, path, base]);
         await this.runSetup(ch, c, path, false);
+        await this.lock(path);
         return { path, branch, checkout: c.path, base };
       }
       if (i >= 5) throw new Error(`no free worktree name for ${task} in ${c.path}`);
@@ -356,26 +412,54 @@ export class Workspaces {
   }
 
   /**
-   * A worktree that went missing (removed by hand) comes back on its branch, if the branch is still there.
+   * A worktree that went missing (removed by hand, 09/11: lumo-t972 and three more) comes back on its branch, if the
+   * branch is still there, else as that branch again from refs/company/preserved/<task> (a close that kept the work).
    * `checkout` is the repository it belongs to (from the charter); without it, <checkout>/<dir>/<task> is assumed.
    * With the charter, a worktree brought back gets its commands.worktree_setup again; if that fails, the
    * tree goes again (the branch stays) and it throws, so a later try runs the setup again.
+   * A directory that is there and is not a linked worktree throws (NOT_LINKED): nothing is spawned or added there.
+   * 'restored' when it was brought back now (a node before task 1730 says true for that too).
    */
-  async ensure(path: string, checkout?: string, ch?: Charter): Promise<boolean> {
+  async ensure(path: string, checkout?: string, ch?: Charter): Promise<boolean | 'restored'> {
     if (existsSync(path)) {
-      if (!(await this.isLinkedWorktree(path))) throw new Error(`${path} is not a linked worktree (a main checkout?)`);
+      if (!(await this.isLinkedWorktree(path))) throw new Error(`${path} is ${NOT_LINKED} (a main checkout?)`);
+      await this.lock(path); // one from before the lock gets it on its next start
       return true;
     }
     const repo = checkout ?? dirname(dirname(path));
     if (!existsSync(join(repo, '.git'))) return false;
     const branch = path.split('/').pop()!;
-    const has = await this.git(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).then(() => true, () => false);
-    if (!has) return false;
+    const has = (ref: string) => this.git(repo, ['rev-parse', '--verify', '--quiet', ref]).then(() => true, () => false);
+    const fromBranch = await has(`refs/heads/${branch}`);
+    if (!fromBranch && !(await has(`refs/company/preserved/${branch}`))) return false;
+    // Its directory went with `rm -rf`, and hq's lock kept git's record of it: the record goes, then it comes back.
+    await this.git(repo, ['worktree', 'unlock', path]).catch(() => {});
     await this.git(repo, ['worktree', 'prune']);
-    await this.git(repo, ['worktree', 'add', '--quiet', path, branch]);
+    await this.git(repo, ['worktree', 'add', '--quiet', ...(fromBranch ? [path, branch] : ['-b', branch, path, `refs/company/preserved/${branch}`])]);
     const c = ch?.checkouts.find((x) => x.path === repo);
     if (ch && c) await this.runSetup(ch, c, path, true);
-    return true;
+    await this.lock(path);
+    return 'restored';
+  }
+
+  /** git's admin dir of a linked worktree (from its `.git` file), or null. */
+  private adminDir(path: string): string | null {
+    try {
+      const m = /^gitdir: (.+)$/m.exec(readFileSync(join(path, '.git'), 'utf8'));
+      return m ? resolve(path, m[1]!.trim()) : null;
+    } catch { return null; }
+  }
+
+  /** The reason of a worktree's lock: null = not locked. */
+  lockReason(path: string): string | null {
+    const admin = this.adminDir(path);
+    try { return admin ? readFileSync(join(admin, 'locked'), 'utf8').trim() : null; } catch { return null; }
+  }
+
+  /** hq's lock on a task's worktree (HQ_LOCK). Already locked (by hq or a person): left as it is. */
+  async lock(path: string): Promise<void> {
+    if (this.lockReason(path) != null) return;
+    await this.git(path, ['worktree', 'lock', '--reason', HQ_LOCK, path]);
   }
 
   /**
@@ -393,7 +477,7 @@ export class Workspaces {
     const out: CloseResult = { path, preserved: null, removed: false, branchDeleted: false, ignored: [] };
     if (!existsSync(path)) return { ...out, error: 'missing' };
     if (repaired || await this.repairGitFile(path)) out.repaired = true;
-    if (!(await this.isLinkedWorktree(path))) return { ...out, error: 'not a linked worktree: refusing to reset, clean or remove it' };
+    if (!(await this.isLinkedWorktree(path))) return { ...out, error: `${NOT_LINKED}: refusing to reset, clean or remove it` };
     const task = path.split('/').pop()!;
     const ref = `refs/company/preserved/${task}`;
     try {
@@ -440,6 +524,8 @@ export class Workspaces {
       }
       // A ref left by an earlier close that was cut off holds work too: callers (a node's close) fetch it.
       if (old) out.preserved = ref;
+      // hq's own lock goes (HQ_LOCK); one a person put stays, and the remove below refuses it.
+      if (this.lockReason(path) === HQ_LOCK) await this.git(repo, ['worktree', 'unlock', path]);
       await this.git(repo, ['worktree', 'remove', path]);
       out.removed = true;
       // The worktree dir itself (e.g. .worktrees/) goes too when this was its last worktree.

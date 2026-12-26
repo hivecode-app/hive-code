@@ -21,8 +21,8 @@ void main() {
     expect(m(load: 1.0).cpu!.word, 'שקט');
     expect(m(load: 2.0).cpu!.word, 'עמוס');
     expect(m(load: 4.0).cpu!.word, 'עמוס מאוד');
-    expect(m(disk: 80).disk!.warn, isFalse);
-    expect(m(disk: 88).disk!.word, 'מתמלא');
+    expect(m(disk: 79).disk!.warn, isFalse);
+    expect(m(disk: 80).disk!.word, 'מתמלא');
     expect(m(disk: 95).disk!.word, 'כמעט מלא');
     expect(m().memory, isNull, reason: 'not read is not a word');
   });

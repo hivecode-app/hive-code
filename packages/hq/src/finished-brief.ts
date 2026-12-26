@@ -16,16 +16,19 @@ const when = (ts: number) => `${new Date(ts).toISOString().slice(0, 16).replace(
 const quote = (s: string) => s.trim().split('\n').map((l) => `> ${l}`).join('\n');
 
 export function handoffYaml(a: Record<string, unknown>): string {
-  return Object.entries(a).filter(([, v]) => v != null && v !== '' && !(Array.isArray(v) && !v.length))
+  // `new_conversation` started this very conversation: not an instruction to it.
+  return Object.entries(a).filter(([k, v]) => k !== 'new_conversation' && v != null && v !== '' && !(Array.isArray(v) && !v.length))
     .map(([k, v]) => Array.isArray(v) ? `${k}:\n${v.map((x) => `  - ${String(x)}`).join('\n')}` : `${k}: ${String(v)}`).join('\n');
 }
 
 /** When a task ended. updated_at moves with a label or what it waits for; the type list is the index's (events_task_activity). */
 export function closedAt(store: Store, task: { id: number; updated_at: number }): number {
-  const end = store.db.prepare(`SELECT ts FROM events WHERE type IN ('task.new','task.state','task.awaiting','task.labels','task.priority')
-    AND json_extract(data, '$.id') = ? AND type = 'task.state' AND json_extract(data, '$.state') = 'done' ORDER BY seq DESC LIMIT 1`).get(task.id) as { ts: number } | undefined;
-  return end?.ts ?? task.updated_at;
+  return (store.db.prepare(`SELECT ${closedTs('?')}`).pluck().get(task.id) as number | null) ?? task.updated_at;
 }
+/** When a task was last closed, as SQL (null = no event says): `id` is the task's id there. By
+ *  events_task_activity, which a bare column would rule out (its affinity): `+t.id`, or a bound `?`. */
+export const closedTs = (id: string) => `(SELECT ts FROM events WHERE type IN ('task.new','task.state','task.awaiting','task.labels','task.priority')
+    AND json_extract(data, '$.id') = ${id} AND type = 'task.state' AND json_extract(data, '$.state') = 'done' ORDER BY seq DESC LIMIT 1)`;
 
 interface Handoff { args: string; received_at: number }
 

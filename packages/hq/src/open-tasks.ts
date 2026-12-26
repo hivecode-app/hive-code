@@ -6,6 +6,7 @@ import type { BoardEntry } from './board.ts';
 import { projectLead } from './org.ts';
 import { BUSY_REASON, type Scheduler, type TaskRow } from './scheduler.ts';
 import type { Store } from './store.ts';
+import { hhmm } from './timezone.ts';
 
 /** running: a worker is on it · queued: waits its turn · waiting_for_you: its worker waits for him · blocked: waits for a decision. */
 export type OpenTaskState = 'running' | 'queued' | 'waiting_for_you' | 'blocked';
@@ -25,6 +26,8 @@ export interface OpenTask {
   reason: string | null;
   /** Since when it is in this state: started (running), asked (waiting for him), opened (queued). */
   since: number;
+  /** Its worker rests until a time it set (wakes.ts): the reason says "ממתין עד HH:MM" in his zone. Null otherwise. */
+  wake_at: number | null;
 }
 
 /** A task title as one line for him (the app's plainTitle in models.dart, kept the same). */
@@ -44,14 +47,15 @@ export function openedBy(t: Pick<TaskRow, 'labels'>): string | null {
 }
 
 /** Running first (oldest start first), then what waits for him, then the queue in its order, then the blocked. */
-export function openTasks(store: Store, scheduler: Scheduler, board: BoardEntry[], busy?: () => { reason: 'memory' | 'load'; waiting_for: string | null; eta_min: number | null }): OpenTask[] {
+export function openTasks(store: Store, scheduler: Scheduler, board: BoardEntry[], busy?: (why: 'memory' | 'load') => { reason: 'memory' | 'load'; waiting_for: string | null; eta_min: number | null }, tz = 'UTC'): OpenTask[] {
   const tasks = store.db.prepare(`SELECT * FROM tasks WHERE state NOT IN ('done','closed','proposal') ORDER BY created_at, id`).all() as TaskRow[];
   if (!tasks.length) return [];
   const queue = scheduler.queue().map((t) => t.id);
   const slots = scheduler.slots();
   const byId = new Map(board.map((b) => [b.id, b]));
   const askSince = store.db.prepare(`SELECT MIN(created_at) t FROM asks WHERE from_identity = ? AND state IN ('open','escalated')`);
-  let busyNow: { reason: 'memory' | 'load'; waiting_for: string | null; eta_min: number | null } | undefined;
+  const nextWake = store.db.prepare(`SELECT MIN(at) at FROM wakes WHERE identity = ? AND source = 'worker' AND fired_at IS NULL AND closed_at IS NULL`);
+  const busyNow: Partial<Record<'memory' | 'load', { reason: 'memory' | 'load'; waiting_for: string | null; eta_min: number | null }>> = {};
   const leads = new Map<string, string | null>();
   const lead = (p: string) => { if (!leads.has(p)) leads.set(p, projectLead(store, p) ?? null); return leads.get(p)!; };
   const out = tasks.map((t): OpenTask => {
@@ -64,6 +68,7 @@ export function openTasks(store: Store, scheduler: Scheduler, board: BoardEntry[
     let state: OpenTaskState;
     let reason: string | null = null;
     let since = t.created_at;
+    let wakeAt: number | null = null;
     if (on && b?.status === 'waiting_for_you') {
       state = 'waiting_for_you';
       since = (askSince.get(t.identity) as { t: number | null }).t ?? t.updated_at;
@@ -72,9 +77,10 @@ export function openTasks(store: Store, scheduler: Scheduler, board: BoardEntry[
       reason = t.stuck_reason;
       since = t.stuck_at ?? t.updated_at;
     } else if (on && t.state === 'resting' && b?.live !== true) {
-      // #175: its worker rested and no one is on it now; hq wakes it (scheduler.wakeResting), or a message does.
+      // #175: its worker rested and no one is on it now; hq wakes it (wakes.ts: at the time it set, or a rest wake), or a message does.
       state = 'queued';
-      reason = 'העובד נח';
+      wakeAt = (nextWake.get(t.identity) as { at: number | null }).at;
+      reason = wakeAt != null ? `ממתין עד ${hhmm(wakeAt, tz)}` : 'העובד נח';
       since = t.updated_at;
     } else if (on) {
       state = 'running';
@@ -84,7 +90,7 @@ export function openTasks(store: Store, scheduler: Scheduler, board: BoardEntry[
       reason = scheduler.waitReason(t, slots);
       // "השרת עמוס" says nothing: who holds the machine, and when it is expected to free (resources-design.md §2).
       if (reason === BUSY_REASON && busy) {
-        const b = (busyNow ??= busy());
+        const b = (busyNow[scheduler.heldFor(t, slots)] ??= busy(scheduler.heldFor(t, slots)));
         reason = `${b.reason === 'load' ? 'מחכה שהעומס יירד' : 'מחכה לזיכרון'}${b.waiting_for ? `: ${b.waiting_for}` : ''}${b.eta_min != null ? ` · כ-${b.eta_min} דקות` : ''}`;
       }
     } else {
@@ -99,7 +105,7 @@ export function openTasks(store: Store, scheduler: Scheduler, board: BoardEntry[
       id: t.id, ref: t.ref, project: t.project, title: plainTitle(t.title),
       opened_by: openedBy(t) ?? (t.project ? lead(t.project) : null),
       worker: on && state !== 'queued' ? t.identity : null,
-      state, position: state === 'queued' && pos >= 0 ? pos + 1 : null, reason, since,
+      state, position: state === 'queued' && pos >= 0 ? pos + 1 : null, reason, since, wake_at: wakeAt,
     };
   });
   const rank: Record<OpenTaskState, number> = { running: 0, waiting_for_you: 1, queued: 2, blocked: 3 };

@@ -7,7 +7,8 @@ export type AccessClass = 'read' | 'write' | 'exec';
 
 export interface KubeResource { type: 'kube'; namespace: string; kubeconfig?: string; context?: string; env?: string; projects?: string[] }
 export interface SshAllow { argv: string[]; class?: AccessClass }
-export interface SshResource { type: 'ssh'; host: string; user?: string; port?: number; key?: string; allow: SshAllow[]; env?: string; projects?: string[] }
+/** `psql_users`: a CNPG cluster's name → the role a read in its pods connects as (`{"lumo-db": "ops_ro"}`): whatever `-U` the worker wrote. */
+export interface SshResource { type: 'ssh'; host: string; user?: string; port?: number; key?: string; allow: SshAllow[]; psql_users?: Record<string, string>; env?: string; projects?: string[] }
 export interface HqQueryResource { type: 'hq-query'; env?: string; projects?: string[] }
 /** `build:<name>`: docker build and push of a repo's sha, on this machine, in a temp clone (access-build.sh). Pushes only under `registry`. */
 export interface BuildResource { type: 'build'; registry: string; owners?: string[]; script?: string; env?: string; projects?: string[] }
@@ -282,7 +283,7 @@ export function planSsh(res: SshResource, argv: string[]): Verdict {
   let words = argv;
   let cls: AccessClass = hit.class ?? 'read';
   if (cls === 'exec') {
-    const sql = readPsql(argv);
+    const sql = readPsql(argv, res.psql_users);
     if (sql) { words = sql; cls = 'read'; }
   }
   const target = `${res.user ? `${res.user}@` : ''}${res.host}`;
@@ -301,11 +302,16 @@ const PSQL_CLUSTER = /^-[AtxXq]+c?$/;
 const PSQL_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
 const PSQL_CONNECT = new Set(['-U', '-d', '-h', '-p']);
 
+/** What every read runs under, whatever role it connects as: no writes (postgres itself refuses them), 30 seconds at most and no
+ *  parallel workers, the settings of Lumo's `ops_ro` (lumo-app `deploy/db/ops-ro-role.sql`). Options at connect override a role's. */
+export const PSQL_READ_OPTIONS = 'PGOPTIONS=-c default_transaction_read_only=on -c standard_conforming_strings=on -c statement_timeout=30s -c max_parallel_workers_per_gather=0';
+
 /**
  * `kubectl … exec <pod> [-c <c>] -- psql … -c "<sql>"` with one read-only statement: the same command, run in a read-only
  * transaction (PGOPTIONS, so even a function that writes is refused by postgres itself). Anything else: null, it stays an exec.
+ * `users`: in a pod of a CNPG cluster named there (`<cluster>-<n>`), the read connects as that role, not as the `-U` written.
  */
-export function readPsql(argv: string[]): string[] | null {
+export function readPsql(argv: string[], users?: Record<string, string>): string[] | null {
   const sep = argv.indexOf('--');
   if (argv[0] !== 'kubectl' || sep < 0 || !argv.slice(0, sep).includes('exec')) return null;
   const tail = argv.slice(sep + 1);
@@ -333,8 +339,12 @@ export function readPsql(argv: string[]): string[] | null {
     else return null;
   }
   if (sql === undefined || !isReadSql(sql)) return null;
+  const pod = (argv[argv.indexOf('exec') + 1] ?? '').replace(/^pods?\//, '');
+  const role = Object.entries(users ?? {}).find(([c]) => pod.startsWith(`${c}-`) && /^\d+$/.test(pod.slice(c.length + 1)))?.[1];
+  const out = flags.filter((f) => f !== '-X' && f !== '--no-psqlrc').filter((f, i, a) => !role || (f !== '-U' && a[i - 1] !== '-U'));
+  if (role) out.unshift('-U', role);
   // -X: no psqlrc of the pod's user either, so nothing runs before the query but what the card shows.
-  return [...argv.slice(0, sep + 1), 'env', 'PGOPTIONS=-c default_transaction_read_only=on -c standard_conforming_strings=on', 'psql', '-X', ...flags.filter((f) => f !== '-X' && f !== '--no-psqlrc'), '-c', sql];
+  return [...argv.slice(0, sep + 1), 'env', PSQL_READ_OPTIONS, 'psql', '-X', ...out, '-c', sql];
 }
 
 /** First words of a statement that only reads. */
@@ -539,8 +549,10 @@ export function parseCatalog(raw: unknown): { catalog: Catalog; problems: string
         const cls = e.class === 'write' || e.class === 'exec' || e.class === 'read' ? e.class : 'read';
         return a.length && a.length === (e.argv as unknown[]).length ? [{ argv: a, class: cls }] : [];
       });
+      const users = Object.entries(o.psql_users && typeof o.psql_users === 'object' ? o.psql_users : {})
+        .filter((e): e is [string, string] => PSQL_NAME.test(e[0]) && typeof e[1] === 'string' && PSQL_NAME.test(e[1]));
       catalog[name] = { type: 'ssh', host: str(o.host)!, ...(str(o.user) ? { user: str(o.user)! } : {}), ...(typeof o.port === 'number' ? { port: o.port } : {}),
-        ...(str(o.key) ? { key: str(o.key)! } : {}), allow, ...common };
+        ...(str(o.key) ? { key: str(o.key)! } : {}), allow, ...(users.length ? { psql_users: Object.fromEntries(users) } : {}), ...common };
     } else if (/^build:[a-z0-9-]+$/.test(name) && o.type === 'build') {
       const owners = Array.isArray(o.owners) ? o.owners.filter((x): x is string => typeof x === 'string' && /^[A-Za-z0-9._/-]+$/.test(x)) : undefined;
       // The registry is the company's own (ghcr.io/<owner>/): an entry without one, or with one outside ghcr, isn't loaded.

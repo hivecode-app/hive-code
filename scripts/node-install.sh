@@ -2,9 +2,8 @@
 # Set up (or update) a node: another machine that takes task shifts over ssh (packages/hq/src/nodes.ts).
 #   scripts/node-install.sh <node>            full setup, idempotent: tools, checkouts, claude, gh, the shift unit
 #   scripts/node-install.sh <node> --update   the engine there to this checkout's commit (scripts/deploy.sh hq runs it)
-#   scripts/node-install.sh <node> --token <file>   the node's Claude token (claude setup-token), to its own file there
 #   scripts/node-install.sh <node> --projects  only the toolchains and the projects' checkouts (after adding a project)
-#   scripts/node-install.sh <node> --keys      what a task needs beyond code: ssh to the clusters, the registry login, the projects' keys (below)
+#   scripts/node-install.sh <node> --keys      what a task needs beyond code: ssh to the clusters, to this machine and to the other nodes, the registry login, the projects' keys (below)
 # <node> is a name in hq.config.json `nodes`. The node mirrors this machine's paths: $HOME is this machine's $HOME there too (a
 # directory, not a user: the shifts run as the node's existing user, root when there is no other), so worktrees,
 # sockets and shift dirs are the same paths on both sides. Nothing there is touched beyond those paths, /usr/local
@@ -12,11 +11,13 @@
 # A node with `ownLogin` (a machine with a user of its own: a laptop, a second server) is set up as that user, and only under
 # ~/.local/share/agent-company, ~/.local/state/agent-company, ~/.config/systemd/user and the checkouts: its packages,
 # ~/.claude (its login, CLAUDE.md), git identity and gh login stay as they are, and what is missing is only reported.
+# No Claude login is set up on a node: every shift there runs on the token of the account hq chose, which hq writes there
+# for each launch (nodes.ts RemoteLauncher, #398). Tokens go into hq: `company account-token <account> <file>`.
 # Its ~/flutter only follows this machine's version, as a fast-forward of its own channel (below).
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/.." && pwd)"
-name="${1:?usage: node-install.sh <node> [--update | --token <file>]}"
+name="${1:?usage: node-install.sh <node> [--update | --projects | --keys]}"
 mode="${2:-install}"
 STATE="${AGENT_COMPANY_STATE:-$HOME/.local/state/agent-company}"
 CONFIG="$STATE/hq.config.json"
@@ -39,10 +40,8 @@ on() { ssh "${ssh_args[@]}" "$ssh_target" "export HOME=$H PATH=$BIN:/usr/local/b
 say() { echo "• $name: $*"; }
 
 if [[ "$mode" == "--token" ]]; then
-  file="${3:?--token <file>}"
-  on "install -d -m700 $NSTATE && umask 077 && cat > $NSTATE/node-oauth-token.tmp && mv -f $NSTATE/node-oauth-token.tmp $NSTATE/node-oauth-token" <"$file"
-  say "הטוקן נכתב ל-$NSTATE/node-oauth-token (600)"
-  exit 0
+  echo "node-install.sh --token הוסר (#398): טוקן של חשבון נכנס ל-hq, \`company account-token <חשבון> <קובץ>\`, ו-hq כותב אותו בשרת בכל הפעלה." >&2
+  exit 2
 fi
 
 sha="$(git -C "$repo" rev-parse HEAD)"
@@ -53,6 +52,15 @@ current="$(readlink "$HOME/.local/share/agent-company/claude/current" 2>/dev/nul
 # A checkout node-install cloned carries this mark. On a machine with a user of its own, the engine and the company are
 # moved (checkout --detach, npm ci) only when they carry it: a checkout of his at that path is his, and stays as it is.
 MARK=.git/agent-company-node
+leftover_token() { # node-oauth-token* from before #398: read only while no account here has a token; reported, not deleted
+  local left rc=0
+  left=$(on "ls -1 $NSTATE/node-oauth-token* 2>/dev/null || true" </dev/null) || rc=$?
+  ((rc != 255)) || { echo "node-install: $name does not answer (ssh)" >&2; exit 1; }
+  [[ -z "$left" ]] || say "יש שם node-oauth-token מלפני #398, בשימוש רק כל עוד לאף חשבון ב-hq אין טוקן (company account-token), ואחרי זה אפשר למחוק: $(echo $left)"
+}
+peers() { # ssh between this node, the other nodes and this machine, both ways (task 3704): a lease on one for a shift on another
+  bash "$here/node-peers.sh" "$name"
+}
 ours() { # <path>: dies when it is there and is not ours (ownLogin only)
   [[ "$own" == 1 ]] || return 0
   local rc=0
@@ -66,6 +74,12 @@ update_engine() {
   on "set -e; cd $ENGINE; git fetch --quiet origin; before=\$(git rev-parse HEAD); git checkout --quiet --detach $sha
       if [ ! -d node_modules ] || ! git diff --quiet \$before $sha -- package-lock.json; then npm ci --no-audit --no-fund >/dev/null; fi"
   # `company-run` (reserve, resources-design.md): on the PATH of a shift here, which is /usr/local/bin and not ~/.local/bin.
+  # A node there that does not run TypeScript runs it from the build (scripts/lib/mcp-entry.sh, agent-company#650), built
+  # here after every checkout; tsc -b is incremental. A failed build is said, not fatal: a node that runs TypeScript needs none,
+  # and the build of before goes, so no node runs an old company-run against a new engine (it says what to run instead).
+  on "cd $ENGINE && node node_modules/typescript/bin/tsc -b packages/shared/tsconfig.json packages/mcp-company/tsconfig.json" </dev/null \
+    || { on "rm -rf $ENGINE/packages/mcp-company/dist $ENGINE/packages/mcp-company/tsconfig.tsbuildinfo" </dev/null || true
+         say "ה-build של company-run נכשל שם: הוא ירוץ רק אם ה-node שם מריץ TypeScript, ואחרת יגיד מה לבנות"; }
   on "install -d $BIN; if [ \"\$(id -u)\" = 0 ]; then ln -sfn $ENGINE/scripts/company-run /usr/local/bin/company-run; else ln -sfn $ENGINE/scripts/company-run $BIN/company-run; fi"
   # The pinned Claude Code, same version as here.
   on "set -e; [ -x $H/.local/share/agent-company/claude/$current/claude ] || bash $ENGINE/scripts/install-claude.sh $current >/dev/null
@@ -78,8 +92,9 @@ if [[ "$mode" == "--update" ]]; then update_engine; exit 0; fi
 # ── --keys: a task on the node runs end to end (build, push an image, deploy to dev, read the clusters) like here
 #    (task 1596, 08/11/2026: 70% of the tasks were kept on the main server, most for a key the node did not have).
 #    The node gets ssh keys of its own, made there and authorized on the hosts (revoke: the line `node-<name>-*` in
-#    the host's authorized_keys); everything else is a copy of the file here, at the same path. Run again after
-#    a file here changes. Production stays as it is (dir-0006): a node is as trusted as the main server. ──
+#    the host's authorized_keys), and to the other machines of shifts, this one included (node-peers.sh); everything else
+#    is a copy of the file here, at the same path. Run again after a file here changes. Production stays as it is (dir-0006): a node
+#    is as trusted as the main server. ──
 if [[ "$mode" == "--keys" ]]; then
   # What to give comes from the company config (hq.config.json `nodeKeys`), not from here: the hosts the projects'
   # scripts reach as root with ~/.ssh/<key> (the key name is theirs: deploy.sh, node-logs.sh, remote-build.sh), and the
@@ -106,6 +121,8 @@ if [[ "$mode" == "--keys" ]]; then
     done
     say "$key: ${ok[*]:-אף שרת}"
   done <<<"$keys_json"
+  # The other machines shifts run on, this one (the main server) included, as the user of the shifts there.
+  peers || failed=1
   have=(); missing=()
   while read -r kind f _; do [[ "$kind" == file ]] || continue; if [[ -e "$HOME/$f" ]]; then have+=("$f"); else missing+=("$f"); fi; done <<<"$keys_json"
   ((${#missing[@]} == 0)) || { say "אין כאן, ולכן לא הועתקו: ${missing[*]}"; failed=1; }
@@ -333,8 +350,9 @@ TimeoutStopSec=20
 WantedBy=default.target
 UNIT
 say "company-shift@.service (systemd --user, linger)"
-on "[ -s $H/.claude/.credentials.json ]" && say "המשמרות רצות על ההתחברות של Claude שם" \
-  || say "אין שם התחברות של Claude: claude auth login שם, כמשתמש שלו"
+say "המשמרות רצות על הטוקן של החשבון ש-hq בוחר, וה-~/.claude שם לא משמש להתחברות"
+peers || say "לא כל ה-ssh בינו לשאר השרתים עובד (למעלה): להריץ שוב scripts/node-peers.sh $name"
+leftover_token
 exit 0
 fi
 
@@ -368,5 +386,5 @@ WantedBy=multi-user.target
 EOF
 say "company-shift@.service"
 
-on "[ -s $NSTATE/node-oauth-token ]" && say "יש טוקן" \
-  || say "אין עדיין טוקן: claude setup-token לחשבון, ואז scripts/node-install.sh $name --token <file>"
+peers || say "לא כל ה-ssh בינו לשאר השרתים עובד (למעלה): להריץ שוב scripts/node-peers.sh $name"
+leftover_token

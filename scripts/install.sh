@@ -353,6 +353,12 @@ if [ -f "$ENGINE/scripts/company-run" ]; then
   mkdir -p "$HOME/.local/bin"
   ln -sfn "$ENGINE/scripts/company-run" "$HOME/.local/bin/company-run"
 fi
+# `company-claude`: claude on an account hq chooses, for a unit or a script outside a shift (task 2470). A shift's own
+# `claude` is the same file, first on its PATH (adapter spec.ts buildEnv).
+if [ -f "$ENGINE/packages/adapter/bin/claude" ]; then
+  mkdir -p "$HOME/.local/bin"
+  ln -sfn "$ENGINE/packages/adapter/bin/claude" "$HOME/.local/bin/company-claude"
+fi
 
 # ── 4. Claude Code ───────────────────────────────────────────────────────────
 step 4 "Claude Code ו-GitHub"
@@ -774,6 +780,7 @@ RestartSec=2
 # hq first when the machine runs out: the reasons are in deploy/agent-company-hq.service.
 CPUWeight=1000
 OOMScoreAdjust=100
+MemorySwapMax=0
 TimeoutStopSec=20
 KillMode=mixed
 
@@ -829,7 +836,7 @@ c.artifactOrigin = artifactOrigin;
 c.appReleaseDir = appReleaseDir;
 c.shiftTemplate = shiftTemplate;
 c.defaultCwd ??= home;
-// At 85% disk, clean only the company's own files, like the daily timer: never the machine's docker or /tmp.
+// At 80% disk, clean only the company's own files, like the daily timer: never the machine's docker or /tmp.
 c.diskClean ??= 'company';
 c.auth = { ...(c.auth ?? {}) };
 // A new address means a new rpId: passkeys made for the old one stop working there (pairing still does).

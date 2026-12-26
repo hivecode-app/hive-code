@@ -28,7 +28,14 @@ RestartSec=2
 #  - Memory: not MemoryLow here. Protection holds only as far as every parent has it, and user@1001.service has none (that
 #    needs root), so it would read as protection and do nothing. hq is kept by the ceiling on the shifts' slice instead.
 #  - IO: no IOWeight. The io controller is not given to user units here, and the disk has no scheduler (`none`) for ioprio.
+#  - Swap: MemorySwapMax=0 (task 3808), so hq's heap never waits for the disk to come back (file pages, like node's code
+#    and the db cache, still can). A limit, unlike MemoryLow, holds without the parents.
+#    Measured 24/12/2026 on hq-host: two 120MB trial units, asked to give back 60MB: without it 60MB went to swap, with it 0.
+#    No likelier OOM: oom_score counts swap like RAM (the same 736 in both), there is no
+#    MemoryMax here, and hq is 0.5GB anon (the 9.0GB peak is probably mostly file cache, still reclaimed). The price is up to
+#    about 0.2GB more RAM: the highest swap peak in December was 235.5MB. Not proven to be what froze hq on 24/12 at 14:18.
 CPUWeight=1000
+MemorySwapMax=0
 OOMScoreAdjust=100
 TimeoutStopSec=20
 KillMode=mixed

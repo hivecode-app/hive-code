@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../../data/foreground.dart';
 import '../../data/store.dart';
 import '../../data/backend.dart' show CompanyData;
 import '../../l10n/app_localizations.dart';
@@ -25,7 +26,7 @@ class ProductTasks extends StatefulWidget {
   State<ProductTasks> createState() => _ProductTasksState();
 }
 
-class _ProductTasksState extends State<ProductTasks> with WidgetsBindingObserver {
+class _ProductTasksState extends State<ProductTasks> {
   List<TaskProgress>? tasks;
   bool busy = false, failed = false;
   /// The released column shows the latest few; the rest open on request, like the list's "including finished".
@@ -33,25 +34,19 @@ class _ProductTasksState extends State<ProductTasks> with WidgetsBindingObserver
   /// "מחכות לשחרור" opens on request: merged work waits for the lead's GO and the deploy, not for him.
   bool releasingOpen = false;
   final starting = <int>{};
-  Timer? refresh;
+  /// Every 30 s while the app is in front, and once on coming back.
+  ForegroundTimer? refresh;
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) => load());
-    refresh = Timer.periodic(const Duration(seconds: 30), (_) => load());
+    refresh = ForegroundTimer(const Duration(seconds: 30), load);
   }
 
   @override
   void dispose() {
     refresh?.cancel();
-    WidgetsBinding.instance.removeObserver(this);
     super.dispose();
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState s) {
-    if (s == AppLifecycleState.resumed) load();
   }
 
   Future<void> load() async {

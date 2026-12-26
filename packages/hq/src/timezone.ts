@@ -35,10 +35,17 @@ export function readTimeZone(companyDir: string): string {
   }
 }
 
+const formats = new Map<string, Intl.DateTimeFormat>();
+
 /** Offset of `tz` from UTC at `ts`, in ms (DST-aware, through Intl). */
 export function tzOffsetMs(ts: number, tz: string): number {
-  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit',
-    day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(ts).map((x) => [x.type, x.value]));
+  let f = formats.get(tz);
+  if (!f) {
+    f = new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit',
+      day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    formats.set(tz, f);
+  }
+  const p = Object.fromEntries(f.formatToParts(ts).map((x) => [x.type, x.value]));
   return Date.UTC(+p.year!, +p.month! - 1, +p.day!, +p.hour!, +p.minute!, +p.second!) - Math.floor(ts / 1000) * 1000;
 }
 
@@ -75,7 +82,41 @@ export function whenLocal(ts: number, now: number, tz: string): string {
   return `יום ${WEEKDAYS[l.getUTCDay()]} ${l.getUTCDate()}/${l.getUTCMonth() + 1} ${at}`;
 }
 
-/** What the app gets in /api/org and /api/board: the zone, and its offset now (the app has no tz database). */
-export function clockOf(tz: string, now: number): { name: string; offset_min: number } {
-  return { name: tz, offset_min: Math.round(tzOffsetMs(now, tz) / 60_000) };
+/** One stretch of a zone's offset: `offset_min` from `from` (ms) until the next stretch. */
+export interface OffsetFrom { from: number; offset_min: number }
+
+/** Years of offsets the app gets around now, each way: every timestamp it shows (a chat from last winter, a wake next
+ *  summer) falls inside. One before the window takes the first stretch's offset. */
+const OFFSET_YEARS = 3;
+/** The scan's step: no zone changes its offset twice within a week, so a week finds every change (a day costs 7×).
+ *  Two changes inside one week would show as one, at the first, with the offset after the second. */
+const STEP_MS = 7 * 86_400_000;
+const offsetsCache = new Map<string, OffsetFrom[]>();
+
+/** The offsets of `tz` from 1 January, OFFSET_YEARS before the year of `now`, to OFFSET_YEARS after it: the first stretch
+ *  starts at the window, then one per change (daylight saving, or the zone's own history), to the second. */
+export function offsetsAround(tz: string, now: number): OffsetFrom[] {
+  const year = new Date(now).getUTCFullYear();
+  const key = `${tz}:${year}`;
+  const hit = offsetsCache.get(key);
+  if (hit) return hit;
+  const start = Date.UTC(year - OFFSET_YEARS, 0, 1), end = Date.UTC(year + OFFSET_YEARS, 0, 1);
+  const min = (ms: number) => Math.round(ms / 60_000);
+  const out: OffsetFrom[] = [{ from: start, offset_min: min(tzOffsetMs(start, tz)) }];
+  for (let t = start; t < end; t += STEP_MS) {
+    const a = tzOffsetMs(t, tz), b = tzOffsetMs(t + STEP_MS, tz);
+    if (a === b) continue;
+    // A change inside this week: the first second with the new offset.
+    let lo = t, hi = t + STEP_MS;
+    while (hi - lo > 1000) { const mid = lo + Math.floor((hi - lo) / 2000) * 1000; if (tzOffsetMs(mid, tz) === a) lo = mid; else hi = mid; }
+    out.push({ from: hi, offset_min: min(b) });
+  }
+  offsetsCache.set(key, out);
+  return out;
+}
+
+/** What the app gets in /api/org and /api/board: the zone, its offset now, and its offsets around now (the app has no
+ *  tz database, and a time from before a daylight-saving change has another offset than now). */
+export function clockOf(tz: string, now: number): { name: string; offset_min: number; offsets: OffsetFrom[] } {
+  return { name: tz, offset_min: Math.round(tzOffsetMs(now, tz) / 60_000), offsets: offsetsAround(tz, now) };
 }

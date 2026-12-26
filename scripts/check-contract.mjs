@@ -13,9 +13,10 @@ import { join, dirname, resolve, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { parse as yamlParse } from 'yaml';
+import { parseDocument } from 'yaml';
 import { resolveCompanyHome } from '../packages/shared/src/company-home.ts';
-import { TONES } from '../packages/shared/src/index.ts';
+import { readServersData, serversDirOf, TONES } from '../packages/shared/src/index.ts';
+import { PRESSED_AT } from './disk-clean.mjs';
 
 const engineRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -28,119 +29,22 @@ const err = (m) => errors.push(m);
 const warn = (m) => warnings.push(m);
 const rel = (p) => relative(root, p);
 
-// ---------------------------------------------------------------------------
-// Minimal YAML subset parser: block mappings, block sequences (of scalars or
-// mappings), flow sequences of scalars ([a, b], []), empty flow map ({}),
-// quoted and plain scalars, comments. Enough for org.yaml and frontmatter;
-// anything outside the subset is a parse error, not a silent misread.
-// ---------------------------------------------------------------------------
-export function parseYaml(src, file = '<yaml>') {
-  const lines = [];
-  src.split(/\r?\n/).forEach((raw, n) => {
-    if (/^\s*#/.test(raw) || raw.trim() === '') return;
-    if (/\t/.test(raw.match(/^\s*/)[0])) throw new Error(`${file}:${n + 1}: tab indentation`);
-    lines.push({ indent: raw.match(/^ */)[0].length, text: stripComment(raw.trim()), n: n + 1 });
-  });
-  let i = 0;
-
-  function stripComment(t) {
-    let q = null;
-    for (let k = 0; k < t.length; k++) {
-      const c = t[k];
-      if (q) { if (c === q && t[k - 1] !== '\\') q = null; continue; }
-      if (c === '"' || c === "'") { if (k === 0 || /[\s:\[,{-]/.test(t[k - 1])) q = c; continue; }
-      if (c === '#' && k > 0 && /\s/.test(t[k - 1])) return t.slice(0, k).trimEnd();
-    }
-    return t;
-  }
-
-  function scalar(v, n) {
-    if (v === '' || v === '~' || v === 'null') return null;
-    if (v === 'true') return true;
-    if (v === 'false') return false;
-    if (/^-?\d+(\.\d+)?$/.test(v)) return Number(v);
-    if (v.startsWith('"')) {
-      if (!v.endsWith('"') || v.length < 2) throw new Error(`${file}:${n}: unterminated string`);
-      return JSON.parse(v);
-    }
-    if (v.startsWith("'")) {
-      if (!v.endsWith("'") || v.length < 2) throw new Error(`${file}:${n}: unterminated string`);
-      return v.slice(1, -1).replace(/''/g, "'");
-    }
-    if (v.startsWith('[')) {
-      if (!v.endsWith(']')) throw new Error(`${file}:${n}: unterminated flow sequence`);
-      const inner = v.slice(1, -1).trim();
-      if (inner === '') return [];
-      if (/[\[\]{}]/.test(inner)) throw new Error(`${file}:${n}: nested flow collections are outside the subset`);
-      return inner.split(',').map((s) => scalar(s.trim(), n));
-    }
-    if (v === '{}') return {};
-    if (v.startsWith('{')) throw new Error(`${file}:${n}: flow mappings are outside the subset; use block style`);
-    return v;
-  }
-
-  const KEY = /^([A-Za-z0-9_\-]+):(?:\s+(.*))?$/;
-
-  function parseBlock(indent) {
-    const first = lines[i];
-    if (!first || first.indent < indent) return null;
-    return first.text === '-' || first.text.startsWith('- ') ? parseSeq(first.indent) : parseMap(first.indent);
-  }
-
-  function parseSeq(indent) {
-    const out = [];
-    while (i < lines.length && lines[i].indent === indent && (lines[i].text === '-' || lines[i].text.startsWith('- '))) {
-      const line = lines[i];
-      const rest = line.text === '-' ? '' : line.text.slice(2).trim();
-      if (rest === '') { i++; out.push(parseBlock(indent + 1)); continue; }
-      if (KEY.test(rest)) {
-        // "- key: value" starts a mapping whose keys sit at indent + 2.
-        lines[i] = { indent: indent + 2, text: rest, n: line.n };
-        out.push(parseMap(indent + 2));
-      } else {
-        i++;
-        out.push(scalar(rest, line.n));
-      }
-    }
-    if (i < lines.length && lines[i].indent > indent) throw new Error(`${file}:${lines[i].n}: unexpected indentation`);
-    return out;
-  }
-
-  function parseMap(indent) {
-    const out = {};
-    while (i < lines.length && lines[i].indent === indent) {
-      const line = lines[i];
-      if (line.text.startsWith('- ')) break;
-      const m = line.text.match(KEY);
-      if (!m) throw new Error(`${file}:${line.n}: expected "key: value", got "${line.text}"`);
-      const [, key, val = ''] = m;
-      if (Object.hasOwn(out, key)) throw new Error(`${file}:${line.n}: duplicate key "${key}"`);
-      i++;
-      if (val.trim() !== '') { out[key] = scalar(val.trim(), line.n); continue; }
-      const next = lines[i];
-      if (next && next.indent > indent) out[key] = parseBlock(next.indent);
-      else if (next && next.indent === indent && next.text.startsWith('- ')) out[key] = parseSeq(indent);
-      else out[key] = null;
-    }
-    if (i < lines.length && lines[i].indent > indent) throw new Error(`${file}:${lines[i].n}: unexpected indentation`);
-    return out;
-  }
-
-  const doc = parseBlock(0);
-  if (i < lines.length) throw new Error(`${file}:${lines[i].n}: could not parse "${lines[i].text}"`);
-  return doc;
-}
-
 // hq reads org.yaml and charters with the `yaml` package, and marks a file it cannot
-// parse invalid. Parse with it too, so the contract never passes what hq would reject.
+// parse invalid. The contract reads them with the same package and checks the value it returns, so it never passes
+// what hq would reject, nor rejects what hq reads (a flow list over two lines, lumo-bot #335).
 // firstLine: the file line where src starts (2 for frontmatter, after the opening ---).
+// A warning counts too: an unquoted `!x` is an unresolved tag, which hq reads as "" (a `!` entry in live paths that
+// vanishes in silence).
 export function strictYaml(src, file, firstLine = 1) {
-  try { yamlParse(src); } catch (e) {
+  const doc = parseDocument(src);
+  const e = doc.errors[0] ?? doc.warnings[0];
+  if (e) {
     const line = e.linePos?.[0]?.line;
     const msg = String(e.message).split('\n')[0].replace(/ at line \d+, column \d+:?$/, '');
-    throw new Error(`${file}:${line ? line + firstLine - 1 : '?'}: invalid YAML: ${msg}`);
+    const hint = e.code === 'TAG_RESOLVE_FAILED' ? ' (a value that starts with "!" needs quotes)' : '';
+    throw new Error(`${file}:${line ? line + firstLine - 1 : '?'}: invalid YAML: ${msg}${hint}`);
   }
-  return parseYaml(src, file);
+  return doc.toJS();
 }
 
 function frontmatter(path) {
@@ -455,6 +359,11 @@ export function main() {
       if (fm.project !== pr.id) err(`${rel(charter)}: frontmatter project "${fm.project}" does not match "${pr.id}"`);
       if (fm.status !== pr.status) err(`${rel(charter)}: status "${fm.status}" differs from org.yaml "${pr.status}"`);
       for (const f of ['deviations', 'monitoring', 'grants']) if (!Array.isArray(fm[f])) err(`${rel(charter)}: "${f}" must be a list`);
+      // Task 3356: hq cleans its own disk from PRESSED_AT (disk-watch.ts), so a probe on that disk warns only above it, when the
+      // cleaning did not hold. At the same number it warned every time the cleaning started (80/81% back and forth on 16-17/12).
+      for (const m of Array.isArray(fm.monitoring) ? fm.monitoring : []) {
+        if (typeof m?.disk === 'string' && m.disk.startsWith('local:') && Number(m.max_percent) <= PRESSED_AT) warn(`${rel(charter)}: monitoring "${m.id}" warns at ${m.max_percent}%, where hq's own disk cleaning starts (${PRESSED_AT}%, PRESSED_AT in scripts/disk-clean.mjs). Set max_percent above it`);
+      }
       for (const g of Array.isArray(fm.grants) ? fm.grants : []) for (const f of ['team', 'action', 'quote', 'date']) if (!g?.[f]) err(`${rel(charter)}: grant is missing "${f}"`);
       // request_access (hq access.ts): a standing approval for a resource names the verbs, and carries his quote and a date, like every grant (A.7).
       if (fm.access != null) {
@@ -497,6 +406,21 @@ export function main() {
         if (!isObj(dr) || !Array.isArray(dr.paths) || !dr.paths.length || !dr.paths.every((v) => typeof v === 'string' && v)) err(`${rel(charter)}: design_review needs "paths", a list of paths`);
         for (const k of ['wait_minutes', 'small_lines']) if (isObj(dr) && dr[k] != null && !(Number.isInteger(dr[k]) && dr[k] > 0)) err(`${rel(charter)}: design_review "${k}" must be a positive whole number`);
       }
+      // owner_reviews: an area's owner approves a PR in its files (packages/hq/src/workspace.ts, task 1724). One hq would drop is an error.
+      if (fm.owner_reviews != null) {
+        if (!Array.isArray(fm.owner_reviews)) err(`${rel(charter)}: "owner_reviews" must be a list`);
+        const str = (x) => typeof x === 'string' && !!x.trim();
+        const strs = (v) => Array.isArray(v) && v.every(str);
+        for (const r of Array.isArray(fm.owner_reviews) ? fm.owner_reviews : []) {
+          const at = isObj(r) && str(r.area) ? `owner_reviews "${r.area}"` : 'owner_reviews';
+          if (!isObj(r) || !identityIds.has(r.reviewer)) err(`${rel(charter)}: ${at} needs "reviewer", an identity`);
+          if (!isObj(r) || !str(r.area)) err(`${rel(charter)}: ${at} needs "area", what the owner owns`);
+          if (!isObj(r) || !strs(r.paths) || !r.paths.length) err(`${rel(charter)}: ${at} needs "paths", a list of paths`);
+          if (isObj(r) && r.regions != null && !strs(r.regions)) err(`${rel(charter)}: ${at} "regions" must be a list of strings`);
+          if (isObj(r) && r.doc != null && !str(r.doc)) err(`${rel(charter)}: ${at} "doc" must be a path`);
+          if (isObj(r) && r.wait_minutes != null && !(Number.isInteger(r.wait_minutes) && r.wait_minutes > 0)) err(`${rel(charter)}: ${at} "wait_minutes" must be a positive whole number`);
+        }
+      }
       // live: what runs in production and how hq reads it (packages/hq/src/live.ts, task 1476). A part hq would drop is an error.
       if (fm.live != null) {
         if (!Array.isArray(fm.live)) err(`${rel(charter)}: "live" must be a list of parts`);
@@ -507,10 +431,16 @@ export function main() {
           if (seen.has(name)) err(`${rel(charter)}: live part "${name}" appears twice`);
           seen.add(name);
           if (!(typeof p.sha === 'string' && p.sha.trim())) err(`${rel(charter)}: live part "${name}" needs "sha", a command that prints the commit it runs`);
+          // sha: none = tooling nothing deploys (live.ts asideFor). With no paths it would set aside every file of the repo.
+          else if (p.sha.trim() === 'none' && !(Array.isArray(p.paths) && p.paths.some((v) => typeof v === 'string' && v && !v.startsWith('!'))))
+            err(`${rel(charter)}: live part "${name}" has "sha: none" (paths nothing deploys) and needs "paths", the paths it names`);
+          else if (p.sha.trim() === 'none' && p.each === true) err(`${rel(charter)}: live part "${name}" has "sha: none": "each" means nothing there`);
           if (p.repo != null ? !(typeof p.repo === 'string' && /^[\w.-]+\/[\w.-]+$/.test(p.repo)) : !(typeof fm.repo === 'string' && fm.repo))
             err(`${rel(charter)}: live part "${name}" needs "repo" (owner/name), or the charter's repo`);
           if (p.paths != null && !(Array.isArray(p.paths) && p.paths.length && p.paths.every((v) => typeof v === 'string' && v)))
             err(`${rel(charter)}: live part "${name}" "paths" must be a list of paths`);
+          else if (Array.isArray(p.paths) && p.paths.some((v) => typeof v === 'string' && /^!\/*$/.test(v)))
+            err(`${rel(charter)}: live part "${name}" "paths": "!" needs a path after it (a file set aside, like !dir/release-*.json)`);
         }
       }
       // codex: Codex as a task worker (packages/hq/src/workspace.ts codexCharter). No `default`: a task goes to Codex only when its opener asks.
@@ -527,6 +457,23 @@ export function main() {
           else if (!/^\s*\d+(\.\d+)?\s*(kb|mb|gb|tb|k|m|g|t)?\s*$/i.test(String(h.mem))) err(`${rel(charter)}: heavy "${h.class}" needs "mem", a size (8GB, 512MB)`);
           else if (h.cpu != null && !(typeof h.cpu === 'number' && h.cpu > 0)) err(`${rel(charter)}: heavy "${h.class}" "cpu" must be a positive number`);
           else if (h.timeout != null && !/^\s*\d+(\.\d+)?\s*[smh]?\s*$/i.test(String(h.timeout))) err(`${rel(charter)}: heavy "${h.class}" "timeout" must be a duration (30m, 90s, 2h)`);
+        }
+      }
+      // services: containers the project keeps running on purpose (packages/hq/src/services.ts). hq drops an entry it cannot read,
+      // and then warns on it as left over: a typo is caught here.
+      if (fm.services != null) {
+        if (!Array.isArray(fm.services)) err(`${rel(charter)}: "services" must be a list of containers`);
+        else {
+          const seen = new Set();
+          for (const [i, s] of fm.services.entries()) {
+            if (!isObj(s) || typeof s.name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(s.name.trim())) { err(`${rel(charter)}: services[${i}] needs "name", the container's name`); continue; }
+            const key = `${s.machine ?? ''}\0${s.name.trim()}`;
+            if (seen.has(key)) err(`${rel(charter)}: service "${s.name}" appears twice`);
+            seen.add(key);
+            if (s.machine != null && !(typeof s.machine === 'string' && s.machine.trim())) err(`${rel(charter)}: service "${s.name}" "machine" must be a machine name`);
+            if (s.port != null && !(Number.isInteger(s.port) && s.port > 0 && s.port < 65536)) err(`${rel(charter)}: service "${s.name}" "port" must be a port number`);
+            if (!(typeof s.what === 'string' && s.what.trim())) err(`${rel(charter)}: service "${s.name}" needs "what", one line on what it is`);
+          }
         }
       }
       // paused: he put the project on hold. hq does not wake it when it stands with work open (stall-watch).
@@ -621,6 +568,15 @@ export function main() {
     walkMemory(memoryDir);
   }
 
+  // The server and fault lists are information: a broken row is skipped by whoever reads it, so it is
+  // a warning here and never stops the contract from loading.
+  if (existsSync(serversDirOf(root))) {
+    const d = readServersData(root);
+    for (const p of d.problems) warn(`memory/company/servers: ${p}`);
+    const names = new Set(d.servers.map((s) => s.name));
+    for (const f of d.faults) for (const s of f.servers) if (!names.has(s)) warn(`memory/company/servers: faults.yaml: ${f.id}: server "${s}" is not in servers.yaml`);
+  }
+
   // Links in every markdown file of the contract and the memory.
   for (const dir of [companyDir, memoryDir]) if (existsSync(dir)) for (const f of listMarkdown(dir)) checkLinks(f);
 
@@ -634,5 +590,5 @@ export function main() {
   console.log(`check:contract ok (${warnings.length} warning(s))`);
 }
 
-// Run only when executed directly, so tests can import parseYaml.
+// Run only when executed directly, so tests can import strictYaml.
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();

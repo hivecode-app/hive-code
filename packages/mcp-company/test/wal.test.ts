@@ -11,6 +11,24 @@ import type { OpTransport } from '../src/index.ts';
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'mcp-wal-'));
 const noSleep = () => Promise.resolve();
+const never = () => new Promise<void>(() => {});
+
+// No wait here has a deadline of its own (task 2292): on a loaded machine a step takes longer. HANG_MS only turns a wait
+// that will never end into a failure that says what it waited for.
+const HANG_MS = 60_000;
+async function until(cond: () => boolean, what: string): Promise<void> {
+  const t0 = Date.now();
+  while (!cond()) {
+    if (Date.now() - t0 > HANG_MS) throw new Error(`never happened: ${what} (${HANG_MS / 1000}s)`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+/** `p`, or a failure naming `what` if it never settles. */
+function settles<T>(p: Promise<T>, what: string): Promise<T> {
+  let t: NodeJS.Timeout | undefined;
+  const hang = new Promise<never>((_, rej) => { t = setTimeout(() => rej(new Error(`never settled: ${what} (${HANG_MS / 1000}s)`)), HANG_MS); });
+  return Promise.race([p, hang]).finally(() => clearTimeout(t));
+}
 
 let n = 0;
 function entry(op: WalEntry['op'] = 'tell'): WalEntry {
@@ -63,15 +81,17 @@ test('acks are recorded in order while something is still pending', async () => 
   const dir = tmp();
   let release: () => void = () => {};
   const gate = new Promise<void>((r) => { release = r; });
+  let holding = false;
   const transport: OpTransport = async (e) => {
-    if (e.args.body === 'hold') await gate;
+    if (e.args.body === 'hold') { holding = true; await gate; }
     return { status: 200 };
   };
   const wal = new Wal({ dir, transport, sleep: noSleep });
   const a = entry(); const b = { ...entry(), args: { to: 'x', body: 'hold' } };
   wal.append(a); wal.append(b);
   wal.start();
-  await new Promise((r) => setTimeout(r, 20));
+  // b is on the wire and held: a was sent and settled before it.
+  await until(() => holding, 'b sent');
   assert.deepEqual(lines(wal.ackFile), [{ ack: a.id }]);
   release();
   await wal.whenIdle();
@@ -99,14 +119,16 @@ test('4xx marks the entry failed and is not retried', async () => {
   const dir = tmp();
   const sent: string[] = [];
   const a = entry('ask'); const b = entry(); const c = entry('status');
-  // c keeps failing with 503 so the files are not compacted and can be inspected.
+  // c keeps failing with 503 so the files are not compacted and can be inspected. It is retried a few times, then the
+  // backoff never ends and stop() interrupts it: what was sent does not depend on how fast the machine is.
+  const cSent = () => sent.filter((id) => id === c.id).length;
   const wal = new Wal({
-    dir, sleep: () => new Promise((r) => setTimeout(r, 5)),
+    dir, sleep: () => (cSent() < 3 ? Promise.resolve() : never()),
     transport: async (e) => { sent.push(e.id); return { status: e.id === c.id ? 503 : e.op === 'ask' ? 422 : 200 }; },
   });
   wal.append(a); wal.append(b); wal.append(c);
   wal.start();
-  await new Promise((r) => setTimeout(r, 40));
+  await until(() => cSent() >= 3, 'c retried');
   await wal.stop();
   assert.deepEqual(sent.slice(0, 3), [a.id, b.id, c.id]);
   assert.equal(sent.filter((id) => id === a.id).length, 1);
@@ -154,17 +176,17 @@ test('waitSettled: the caller sees hq\'s verdict and body; timeout or stop() res
   });
   wal.start();
   wal.append(bad);
-  const r1 = await wal.waitSettled(bad.id, 2000);
+  const r1 = await wal.waitSettled(bad.id, HANG_MS);
   assert.deepEqual(r1, { outcome: 'fail', status: 400, body: { ok: false, error: 'dormant', reason: 'הפרויקט רדום' } });
   wal.append(good);
-  const r2 = await wal.waitSettled(good.id, 2000);
+  const r2 = await wal.waitSettled(good.id, HANG_MS);
   assert.equal(r2?.outcome, 'ack');
   assert.deepEqual((r2?.body as { result: unknown }).result, { task: 7 });
-  assert.equal(await wal.waitSettled('not-pending', 2000), null);
+  assert.equal(await wal.waitSettled('not-pending', HANG_MS), null);
   wal.append(slow);
   assert.equal(await wal.waitSettled(slow.id, 30), null, 'timeout: the entry stays in the WAL');
   assert.deepEqual(wal.pending().map((e) => e.id), [slow.id]);
-  const waiting = wal.waitSettled(slow.id, 60_000);
+  const waiting = wal.waitSettled(slow.id, HANG_MS);
   release();
   assert.equal((await waiting)?.outcome, 'ack');
   await wal.stop();
@@ -172,13 +194,16 @@ test('waitSettled: the caller sees hq\'s verdict and body; timeout or stop() res
 
 test('stop() interrupts a long backoff sleep', async () => {
   const dir = tmp();
-  const wal = new Wal({ dir, transport: async () => { throw new Error('down'); }, baseDelayMs: 60_000 });
+  // A backoff that never ends on its own: stop() returning at all is the interrupt, however loaded the machine is.
+  const slept: number[] = [];
+  const wal = new Wal({ dir, transport: async () => { throw new Error('down'); }, baseDelayMs: 60_000,
+    sleep: (ms) => { slept.push(ms); return never(); } });
   wal.append(entry());
   wal.start();
-  await new Promise((r) => setTimeout(r, 20));
-  const t0 = Date.now();
-  await wal.stop();
-  assert.ok(Date.now() - t0 < 1000);
+  await until(() => slept.length === 1, 'in its backoff');
+  assert.ok(slept[0]! >= 15_000, `a long backoff, capped at maxDelayMs with jitter (${slept[0]}ms)`);
+  await settles(wal.stop(), 'stop() during the backoff');
+  assert.equal(slept.length, 1, 'not sent again');
   assert.equal(wal.pending().length, 1);
 });
 
@@ -234,9 +259,11 @@ test('recall falls back to memory/ when hq never answers', async () => {
   const { server, sock } = await listenUnix(() => { /* never answer */ });
   try {
     const req: RecallRequest = { identity: 'yoav', shift: 'yoav-3', query: 'deploy CI' };
-    const t0 = Date.now();
-    const res = await recall(req, { transport: (r, ms) => postJson({ socketPath: sock }, '/v1/recall', r, ms), repo, timeoutMs: 100 });
-    assert.ok(Date.now() - t0 < 1000);
+    // hq never answers: recall's own timeout ends it, not this test (HANG_MS only names a recall that never returns).
+    let asked = 0;
+    const res = await settles(recall(req, { transport: (r, ms) => { asked = ms; return postJson({ socketPath: sock }, '/v1/recall', r, ms); }, repo, timeoutMs: 100 }),
+      'recall with hq silent');
+    assert.equal(asked, 100, 'the transport was given the timeout');
     assert.equal(res.partial, true);
     assert.match(res.note ?? '', /hq/);
     assert.deepEqual(res.items.map((i) => i.ref), ['company/deploy', 'projects/lumo/bridge']);
@@ -288,7 +315,7 @@ test('ack write failure keeps the entry and retries; flusher never rejects', asy
   const e1 = entry();
   wal.append(e1);
   wal.start();
-  for (let i = 0; i < 100 && sends < 3; i++) await new Promise((r) => setTimeout(r, 5));
+  await until(() => sends >= 3, 'three sends');
   assert.ok(sends >= 3);
   assert.equal(wal.pending().length, 1);
   assert.ok(logs.some((l) => l.includes(`recording ack for ${e1.id} failed`)));

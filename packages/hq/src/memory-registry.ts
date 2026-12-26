@@ -13,7 +13,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
 import type { Hq } from './hq.ts';
-import { applyUpdate, type FileMode, type Run } from './memory-files.ts';
+import { applyUpdate, PENDING_MEMORY_OPS, type FileMode, type Run } from './memory-files.ts';
 
 /** The closed list: `memory/projects/<project>/…`. Group 1 is the project. */
 export const REGISTRY_PATTERNS: readonly RegExp[] = [
@@ -153,8 +153,7 @@ export class MemoryRegistry {
 
   pending(): RegistryOp[] {
     const rows = this.db.prepare(`SELECT o.id, o.identity, o.args, o.received_at FROM ops o
-      WHERE o.op = 'remember' AND json_extract(o.args, '$.registry') = 1 AND json_extract(o.args, '$.file') IS NOT NULL
-        AND NOT EXISTS (SELECT 1 FROM memory_file_ops f WHERE f.op_id = o.id)
+      WHERE o.rowid IN (${PENDING_MEMORY_OPS}) AND json_extract(o.args, '$.registry') = 1
       ORDER BY o.received_at, o.rowid`).all() as PendingRow[];
     return rows.map((r) => {
       const a = JSON.parse(r.args) as Record<string, unknown>;

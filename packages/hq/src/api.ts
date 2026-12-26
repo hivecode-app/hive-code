@@ -13,13 +13,14 @@ import { productPreferences } from './i18n.ts';
 // GET /api/app/latest and /api/app/apk/:code: the in-app update of the Android app (app-release.ts).
 import { ETA_KINDS } from './estimates.ts';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { outliveProxy } from './keep-alive.ts';
 import { timingSafeEqual, randomBytes } from 'node:crypto';
 import { createReadStream, statSync, existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join, resolve, sep, basename } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { Hq } from './hq.ts';
-import type { AwaitingOutcome } from './awaiting.ts';
+import { deployReportOf, DeployReportError, taskIds, type AwaitingOutcome } from './awaiting.ts';
 import { AuthError, type Caller } from './auth.ts';
 import { proxyDictate } from './dictate.ts';
 import { LIVE_PATH, liveAccount, liveDictation } from './dictate-live.ts';
@@ -32,14 +33,15 @@ import { EntryLimiter, guarded, guardedUpgrade, rejectUpgrade, requestUrl } from
 import { normalizePath } from './error-watch.ts';
 import { companyDay, dateOf, isDate, messageBody } from './company-day.ts';
 import { recordPrMerged } from './merged.ts';
+import { LABEL as LOWER_MODEL } from './model-switch.ts';
 import { isCancelled, type TaskRow } from './scheduler.ts';
 import { replyTimes, replyTimesByWorker } from './reply-times.ts';
 import { cacheUse } from './cache-use.ts';
 import { modeStats } from './permission-mode.ts';
 
-export function loadOrCreateToken(stateDir: string): string {
-  if (process.env.HQ_TOKEN) return process.env.HQ_TOKEN;
-  const file = join(stateDir, 'api-token');
+export function loadOrCreateToken(stateDir: string, name = 'api-token'): string {
+  if (name === 'api-token' && process.env.HQ_TOKEN) return process.env.HQ_TOKEN;
+  const file = join(stateDir, name);
   if (existsSync(file)) return readFileSync(file, 'utf8').trim();
   mkdirSync(stateDir, { recursive: true });
   const t = randomBytes(32).toString('base64url');
@@ -56,6 +58,15 @@ class HttpError extends Error {
 }
 
 type Handler = (ctx: { req: IncomingMessage; url: URL; params: string[]; body: () => Promise<Record<string, unknown>>; caller: Caller }) => unknown | Promise<unknown>;
+
+/**
+ * The key a run outside a shift holds instead of api-token (`state/accounts-key`, `hq accounts-key`): these two routes and
+ * nothing else (invariant 19). It keeps the rest of hq from what the service holds, not from code that runs as hq's own
+ * user: that reads api-token and hq.sock anyway.
+ */
+export const ACCOUNTS_KEY_FILE = 'accounts-key';
+const ACCOUNTS_KEY_ROUTES = [/^\/api\/accounts\/choose$/, /^\/api\/accounts\/[^/]+\/refused$/];
+export const accountsKeyAllows = (method: string | undefined, path: string) => method === 'POST' && ACCOUNTS_KEY_ROUTES.some((re) => re.test(path));
 
 function tokenOk(given: string | null | undefined, expected: string): boolean {
   if (!given) return false;
@@ -113,7 +124,7 @@ export const CLIENT_ERRORS_MAX = 30;
 const CLIENT_ERRORS_PER_MS = 60_000;
 
 /** The app shows `done` as finished by us and hides `closed` ("nobody works on it"): a task cancelled before it started goes out as the latter. */
-export function forApp(tasks: TaskRow[]): TaskRow[] {
+export function forApp<T extends Pick<TaskRow, 'state' | 'labels'>>(tasks: T[]): T[] {
   return tasks.map((t) => (t.state === 'done' && isCancelled(t) ? { ...t, state: 'closed' } : t));
 }
 
@@ -208,7 +219,7 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     const key = str(b.msg_id, 'msg_id', false);
     return { item: hq.inbox.add({ kind, from_identity: from, title: str(b.title, 'title')!, body: str(b.body, 'body', false),
       urgency: oneOf(b.urgency, URGENCIES, 'urgency'), blocking: b.blocking !== false, ref: str(b.ref, 'ref', false),
-      headline: str(b.headline, 'headline', false), dedupe_key: key ? `api:${key}` : null }) };
+      headline: str(b.headline, 'headline', false), tasks: kind === 'go' ? taskIds(b.tasks) : null, dedupe_key: key ? `api:${key}` : null }) };
   });
   // Only a device (the app) is him (#208). hq's admin token is a worker or a script: it closes in the name it gives
   // in `from`, or as hq, and its words never reach the requester as his.
@@ -278,6 +289,7 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
       msg_id: str(b.msg_id, 'msg_id', false), from: str(b.from, 'from', false), to: str(b.to, 'to')!, body: str(b.body, 'body', !hasFiles(b)) ?? '',
       urgency: oneOf(b.urgency, URGENCIES, 'urgency'), priority: oneOf(b.priority, PRIORITIES, 'priority'), ref: str(b.ref, 'ref', false),
       attachments: strings(b.attachments, 'attachments'), chat: true, pass_on: b.pass_on === true, dictated: b.dictated === true,
+      quote: str(b.quote, 'quote', false),
     }) };
   });
   // His message to a finished worker, kept while the server is busy: wait for the worker, or send it to the lead now.
@@ -343,7 +355,7 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     } catch (e) { throw new HttpError(/no ask/.test((e as Error).message) ? 404 : /must be/.test((e as Error).message) ? 400 : 409, (e as Error).message); }
   });
 
-  route('GET', '/api/shifts', () => ({ shifts: hq.shifts.active() }));
+  route('GET', '/api/shifts', () => ({ shifts: hq.shifts.active(), cli: hq.modelSwitch.cli() }));
   route('POST', '/api/shifts/start', async ({ body }) => {
     const b = await body();
     const identity = str(b.identity, 'identity')!;
@@ -473,7 +485,7 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     catch (e) { throw new HttpError(400, (e as Error).message); }
   });
 
-  const HQ_LABELS = ['opened-by:', 'repo:', 'closing-at:'];
+  const HQ_LABELS = ['opened-by:', 'repo:', 'closing-at:', LOWER_MODEL];
   // Priority (p0..p3, B.16 queue order) and labels (e.g. `needs-local`, task-235) without editing hq.db by hand.
   // `labels` are added and `remove_labels` removed; the rest of the task's labels stay as they are.
   route('PATCH', '/api/tasks/:id', async ({ params, body }) => {
@@ -482,7 +494,7 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     const list = (v: unknown, name: string): string[] | undefined => {
       if (v === undefined) return undefined;
       if (!Array.isArray(v) || v.length === 0 || !v.every((l) => typeof l === 'string' && l.trim() !== '')) throw new HttpError(400, `${name} must be a non-empty array of non-empty strings`);
-      // hq writes these itself (who opened it, which checkout, when it closes). `needs-local` (fallbackLocal) is hq's too,
+      // hq writes these itself (who opened it, which checkout, when it closes, a lower model). `needs-local` (fallbackLocal) is hq's too,
       // but taking it off is a lead's call: the task may go back to the node. `company:night` is a lead's to set.
       const own = v.find((l: string) => HQ_LABELS.some((p) => l.trim().startsWith(p)));
       if (own) throw new HttpError(400, `${name}: ${own} is hq's own`);
@@ -528,15 +540,11 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
   // A deploy reports what it put in production (scripts/deploy.sh; any project's deploy may call it): the
   // tasks it includes leave "מה לבדוק" if they waited for a deploy. By task id, or by PR number in the project.
   route('POST', '/api/deploys', async ({ body }) => {
-    const b = await body();
-    const tasks = b.tasks == null ? [] : b.tasks;
-    if (!Array.isArray(tasks) || tasks.some((t) => !Number.isInteger(t))) throw new HttpError(400, 'tasks must be an array of task ids');
-    const prs = b.prs == null ? [] : b.prs;
-    if (!Array.isArray(prs) || prs.some((p) => typeof p !== 'string' && !Number.isInteger(p))) throw new HttpError(400, 'prs must be an array of PR numbers');
-    const deploy = hq.awaiting.deployed({ project: str(b.project, 'project')!, sha: str(b.sha, 'sha')!, target: str(b.target, 'target', false),
-      repo: str(b.repo, 'repo', false), tasks: tasks as number[], prs: (prs as (string | number)[]).map(String) });
+    let report;
+    try { report = deployReportOf(await body()); } catch (e) { throw e instanceof DeployReportError ? new HttpError(400, e.message) : e; }
+    const deploy = hq.awaiting.deployed(report);
     // A `sha: report` part (a store release) is what this report says: what waits on it may clear now.
-    hq.store.bg(hq.live.refresh(str(b.project, 'project')!), 'live.refresh');
+    hq.store.bg(hq.live.refresh(report.project), 'live.refresh');
     return { deploy };
   });
 
@@ -605,7 +613,41 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     if (!hq.accounts.get(decodeURIComponent(params[0]!))) throw new HttpError(404, 'no such account');
     return { account: await hq.accounts.verify(decodeURIComponent(params[0]!)) };
   });
+  // Task 2470: a `claude` outside a shift (a systemd unit, a script by hand) runs on an account as a shift does
+  // (packages/adapter/bin/claude), never on ~/.claude. The token's path only, never the token.
+  // `{ skip: [names] }`: accounts this run was just refused on, left out of this choice only (invariant 21).
+  route('POST', '/api/accounts/choose', async ({ body }) => {
+    const b = await body();
+    if (b.skip != null && !(Array.isArray(b.skip) && b.skip.every((n: unknown) => typeof n === 'string'))) throw new HttpError(400, 'skip: a list of account names');
+    const c = hq.accounts.choose(undefined, (b.skip as string[] | undefined) ?? []);
+    if (!c) throw new HttpError(503, 'no account to run on');
+    // An account that never had a token runs on its login, as its shifts do: the config dir (null: ~/.claude).
+    return c.tokenFile ? { name: c.name, token_file: c.tokenFile } : { name: c.name, token_file: null, login: true, config_dir: c.configDir };
+  });
+  // A run outside a shift that Claude refused (rate_limit, or 401 on the token): the account it got from choose is marked
+  // as a shift's rejection would mark it, so the next choose skips it (invariant 20).
+  route('POST', '/api/accounts/:name/refused', async ({ params, body }) => {
+    const name = decodeURIComponent(params[0]!);
+    if (!hq.accounts.get(name)) throw new HttpError(404, 'no such account');
+    const b = await body();
+    if (b.why !== 'rate_limit' && b.why !== 'auth') throw new HttpError(400, 'why: rate_limit | auth');
+    const until = b.until == null ? undefined : Number(b.until);
+    if (until != null && !Number.isFinite(until)) throw new HttpError(400, 'until: a time (s or ms since epoch)');
+    return hq.accounts.refused(name, b.why, until);
+  });
   route('POST', '/api/accounts/refresh', async () => { await hq.accounts.refresh(); return hq.accounts.view(); });
+  // #398: the token an account's shifts run on, on every machine (`company account-token`). Never echoed back.
+  route('PUT', '/api/accounts/:name/token', async ({ params, body }) => {
+    const name = decodeURIComponent(params[0]!);
+    if (!hq.accounts.get(name)) throw new HttpError(404, 'no such account');
+    const b = await body();
+    const expiresAt = b.expires_at == null ? undefined : Number(b.expires_at);
+    if (expiresAt != null && !Number.isFinite(expiresAt)) throw new HttpError(400, 'expires_at: ms since epoch');
+    try {
+      const r = await hq.accounts.setToken(name, str(b.token, 'token')!, { expiresAt, estimated: b.estimated === true });
+      return { account: hq.accounts.view().accounts.find((a) => a.name === r.name) };
+    } catch (e) { throw e instanceof HttpError ? e : new HttpError(400, (e as Error).message); }
+  });
 
   // Devices and passkeys (settings → devices). The caller's own device is marked `current`.
   // The in-app update (app-release.ts): the newest APK deploy put out, or null.
@@ -645,7 +687,7 @@ export function buildAuthRoutes(hq: Hq): [string, RegExp, Handler][] {
 
 export interface ApiServer { server: Server; wss: WebSocketServer; port: number; close(): Promise<void> }
 
-export async function startApi(hq: Hq, token: string, host: string, port: number): Promise<ApiServer> {
+export async function startApi(hq: Hq, token: string, host: string, port: number, accountsKey?: string): Promise<ApiServer> {
   const entryLimiter = new EntryLimiter(hq.store.now);
   const routes = buildRoutes(hq);
   const authRoutes = buildAuthRoutes(hq);
@@ -654,7 +696,7 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
     res.end(JSON.stringify(v));
   };
   const who = (given: string | null | undefined): Caller | null =>
-    tokenOk(given, token) ? { kind: 'admin' } : hq.auth.deviceFor(given);
+    tokenOk(given, token) ? { kind: 'admin' } : accountsKey && tokenOk(given, accountsKey) ? { kind: 'accounts' } : hq.auth.deviceFor(given);
   // Bearer header for HTTP. `?token=` only on the WS upgrade (browsers can't set headers there), so the
   // token doesn't end up in proxy logs for ordinary requests.
   const caller = (req: IncomingMessage, url: URL, allowQuery = false): Caller | null => {
@@ -726,6 +768,7 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
       }
       const c = caller(req, url);
       if (!c) return json(res, 401, { error: 'unauthorized' });
+      if (c.kind === 'accounts' && !accountsKeyAllows(req.method, url.pathname)) return json(res, 403, { error: 'the accounts key opens choose and refused only' });
       const artifactThumb = req.method === 'GET' ? /^\/api\/artifacts\/([^/]+)\/thumb$/.exec(url.pathname) : null;
       if (artifactThumb) {
         const path = hq.artifacts.get(artifactThumb[1]!)?.thumb;
@@ -879,6 +922,7 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
     // The live dictation takes the device token only as a protocol or a header: never in the path a proxy logs.
     const c = url.pathname === '/ws' ? (caller(req, url, true) ?? who(protoToken)) : live ? (caller(req, url) ?? who(protoToken)) : null;
     if (!c) return rejectUpgrade(socket, 401, 'Unauthorized');
+    if (c.kind === 'accounts') return rejectUpgrade(socket, 403, 'Forbidden');
     if (live && c.kind !== 'device') return rejectUpgrade(socket, 403, 'Forbidden');
     const dictation = live ? liveDictation(hq) : null;
     if (live && !dictation) return rejectUpgrade(socket, 503, 'Service Unavailable');
@@ -902,6 +946,7 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
     });
   }));
 
+  outliveProxy(server);
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, () => resolve());
@@ -923,8 +968,18 @@ function lastSeq(hq: Hq): number {
   return (hq.store.db.prepare('SELECT COALESCE(MAX(seq), 0) s FROM events').get() as { s: number }).s;
 }
 
-/** How often /ws says `{type:'ping'}` when nothing else is said (a test shortens it). */
-export const wsPing = { ms: 20_000 };
+/**
+ * How often /ws says `{type:'ping'}` when nothing else is said, and the timer that does it. A test replaces `every` with
+ * a tick it drives itself (task 2292): a real short interval raced the client's pong on a loaded machine.
+ */
+export const wsPing = {
+  ms: 20_000,
+  every(fn: () => void, ms: number): () => void {
+    const t = setInterval(fn, ms);
+    t.unref?.();
+    return () => clearInterval(t);
+  },
+};
 const PING = JSON.stringify({ type: 'ping', seq: 0 });
 
 function streamEvents(hq: Hq, ws: WebSocket, url: URL): void {
@@ -936,8 +991,9 @@ function streamEvents(hq: Hq, ws: WebSocket, url: URL): void {
   let replaying = true;
   const off = hq.store.onEvent((e) => {
     if (identity && e.identity !== identity) return;
-    if (e.seq === 0) { if (!replaying) ws.send(JSON.stringify(e)); return; } // live-only (deltas)
+    // Live-only events (deltas, seq 0) wait in the buffer too while the replay runs; see the drain below.
     if (replaying) buffered.push(e);
+    else if (e.seq === 0) ws.send(JSON.stringify(e));
     else if (e.seq > cursor) { cursor = e.seq; ws.send(JSON.stringify(e)); }
   });
   // A word every 20 s even when nothing happens: a phone whose socket died in its sleep (no close, no
@@ -946,24 +1002,48 @@ function streamEvents(hq: Hq, ws: WebSocket, url: URL): void {
   // away does not keep counting as "the app is connected" (push.ts sends Telegram only when it is not).
   let alive = true;
   ws.on('pong', () => { alive = true; });
-  const ping = setInterval(() => {
+  const stopPing = wsPing.every(() => {
     if (ws.readyState !== ws.OPEN) return;
     if (!alive) { ws.terminate(); return; }
     alive = false;
     ws.ping();
     ws.send(PING);
   }, wsPing.ms);
-  ping.unref?.();
-  const stop = (): void => { off(); clearInterval(ping); };
+  const stop = (): void => { off(); stopPing(); };
   ws.on('close', stop);
   ws.on('error', stop);
-  // Replay from the log, then hand over to the live listener without gaps or duplicates.
-  for (;;) {
-    const batch = hq.store.eventsAfter(cursor, 1000, identity);
-    for (const e of batch) { ws.send(JSON.stringify(e)); cursor = e.seq; }
-    if (batch.length < 1000) break;
-  }
-  replaying = false;
-  for (const e of buffered as { seq: number }[]) if (e.seq > cursor) { cursor = e.seq; ws.send(JSON.stringify(e)); }
-  ws.send(JSON.stringify({ type: 'live', seq: cursor }));
+  // Replay from the log, then hand over to the live listener without gaps or duplicates. One batch per turn of the loop
+  // (task 2309): a phone 30k events behind was 3.8 seconds of a frozen hq in one go, and after a restart every app
+  // reconnects at once. What hq writes meanwhile waits in `buffered`, and goes out after the replay, once and in order.
+  // A batch runs outside the upgrade's try (guardedUpgrade): its own catch closes this socket, never hq.
+  const done = hq.loopWatch.begin('WS /ws replay');
+  const step = (): void => {
+    let more = false;
+    try {
+      if (ws.readyState !== ws.OPEN) return;
+      const batch = hq.store.eventsAfter(cursor, REPLAY_BATCH, identity);
+      for (const e of batch) { ws.send(JSON.stringify(e)); cursor = e.seq; }
+      if (batch.length === REPLAY_BATCH) { more = true; setImmediate(step); return; }
+      replaying = false;
+      // A delta is sent only when it came after every buffered event the replay already sent: one before them would
+      // land after its own final text (engine.text), and the app would open a second, half-written message.
+      const evs = buffered as { seq: number }[];
+      let sentUpTo = -1;
+      evs.forEach((e, i) => { if (e.seq > 0 && e.seq <= cursor) sentUpTo = i; });
+      evs.forEach((e, i) => {
+        if (e.seq === 0) { if (i > sentUpTo) ws.send(JSON.stringify(e)); }
+        else if (e.seq > cursor) { cursor = e.seq; ws.send(JSON.stringify(e)); }
+      });
+      buffered.length = 0;
+      ws.send(JSON.stringify({ type: 'live', seq: cursor }));
+    } catch (e) {
+      console.error(`api: ws replay ${url.pathname} failed: ${(e as Error)?.stack ?? e}`);
+      ws.close(1011, 'internal error');
+    } finally { if (!more) done(); }
+  };
+  step();
 }
+
+/** Events per turn of the loop in a WebSocket's replay. Measured on 19/11 against hq.db: 1,000 events in 90 ms warm
+ *  and 660 ms cold, so a batch is a few tens of ms, and N apps reconnecting together are N of those per turn. */
+export const REPLAY_BATCH = 250;

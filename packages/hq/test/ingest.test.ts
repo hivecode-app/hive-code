@@ -1,10 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { request } from 'node:http';
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { uiTermHits, type WalEntry } from '@company/shared';
 import { makeEnv, until } from './helpers.ts';
+import { quiet } from './quiet.ts';
 import { forApp } from '../src/api.ts';
 import { isCancelled } from '../src/scheduler.ts';
 
@@ -66,14 +67,14 @@ test('ingest socket: 0600, ops are idempotent on id, tell/ask/request_go land wh
     await post(sock, '/v1/ops', entry('request_go', { headline: 'עוד אחד', what: 'פרטים', pr: 'https://github.com/hivecode-app/hive-code/pull/13', report: 'https://example.com/report' }, 'ac-ceo-1:02', 'ac-ceo'));
     assert.deepEqual(hq.inbox.open().find((i) => i.headline === 'עוד אחד')!.links,
       [{ kind: 'report', url: 'https://example.com/report' }, { kind: 'pr', url: 'https://github.com/hivecode-app/hive-code/pull/13' }]);
-    await until(() => env.telegrams.some((x) => /^⏸ עדכון לאפליקציה\n/.test(x) && !/GO|inbox #/.test(x)), 2000, 'the request pushed in his words (telegram fallback)');
+    await until(() => env.telegrams.some((x) => /^⏸ עדכון לאפליקציה\n/.test(x) && !/GO|inbox #/.test(x)), 'the request pushed in his words (telegram fallback)');
 
     assert.equal((await post(sock, '/v1/ops', { ...entry('tell', {}, 'x'), v: 2 })).status, 400);
     assert.equal((await post(sock, '/v1/ops', entry('tell', { to: 'rotem' }, 'eli-1:03'))).status, 400, 'missing body = permanent reject');
     assert.equal((await post(sock, '/v1/ops', { ...entry('tell', {}, 'eli-1:04'), op: 'rm_rf' })).status, 400);
     assert.equal((await post(sock, '/v1/ops', entry('tell', { to: 'יואב', body: 'שם במקום id' }, 'eli-1:05'))).status, 400, 'unknown identity = permanent reject');
     assert.equal((await post(sock, '/v1/ops', entry('tell', { to: 'owner', body: 'לרן' }, 'eli-1:06'))).status, 200);
-    await until(() => !!hq.mailbox.get('eli-1:05-rejected'), 2000, 'the sender hears its tell was rejected');
+    await until(() => !!hq.mailbox.get('eli-1:05-rejected'), 'the sender hears its tell was rejected');
     assert.equal(hq.mailbox.get('eli-1:05-rejected')!.to_identity, 'eli');
     assert.match(hq.mailbox.get('eli-1:05-rejected')!.body, /^`tell` נדחה ב-hq: ההודעה ל-"יואב" לא נשלחה/);
     assert.match(hq.mailbox.get('eli-1:03-rejected')!.body, /^`tell` נדחה ב-hq: חסר השדה `body`/);
@@ -98,9 +99,12 @@ test('handoff feeds prime.json of the next shift; open_ticket reports back; reca
     await until(() => launcher.launches.length === 1);
     const prime = JSON.parse(readFileSync(join(env.cfg.stateDir, 'shifts', 'eli-1', 'prime.json'), 'utf8'));
     assert.equal(prime.v, 1);
+    // SessionStart reads it after a compact too: his language comes back with the fresh context.
+    assert.equal(prime.language, '(Reminder: reply to רן in English, every text in this turn, also after tools.)');
     assert.match(prime.handoff, /state: תיקון ה-race מוזג/);
     assert.match(prime.handoff, /- להסיר retry מהלקוח/);
-    assert.match(prime.inbox, /p-1/);
+    // p-1 is its first prompt on stdin: not listed in the prime too (invariant 6).
+    assert.ok(!(prime.inbox ?? '').includes('p-1'));
     // topRecord: the body of the single most relevant memory record (bet 9).
     hq.mailbox.tell({ msg_id: 'p-2', to: 'rotem', body: 'בדקי rollout kubectl של לומו' });
     await until(() => launcher.launches.some((l) => l.identity === 'rotem'));
@@ -110,7 +114,7 @@ test('handoff feeds prime.json of the next shift; open_ticket reports back; reca
     assert.ok(total <= 10_000);
 
     await post(sock, '/v1/ops', entry('open_ticket', { repo: 'hive-owner/lumo', title: 'תשלומים נכשלים', body: '...' }, 'eli-1:11'));
-    await until(() => !!hq.mailbox.get('eli-1:11-ticket'), 2000, 'ticket reply');
+    await until(() => !!hq.mailbox.get('eli-1:11-ticket'), 'ticket reply');
     assert.match(hq.mailbox.get('eli-1:11-ticket')!.body, /github.com\/hive-owner\/lumo\/issues\/1/);
 
     const r = await post(sock, '/v1/recall', { identity: 'eli', shift: 'eli-1', query: 'rollout kubectl', scope: 'project:lumo' });
@@ -210,7 +214,7 @@ test('open_team opens a task: queued under the project, the worker hears the tas
       .get(id) as { n: number }).n;
     assert.equal(rejectedEvents('yoav-1:04b'), 1, 'a resend of the same rejected op is not reported twice');
     await hq.scheduler.fill();
-    await until(() => launcher.launches.some((l) => l.identity === `agent-company-t${id}`), 2000, 'task worker launched');
+    await until(() => launcher.launches.some((l) => l.identity === `agent-company-t${id}`), 'task worker launched');
     const first = hq.mailbox.list(`agent-company-t${id}`).find((m) => m.to_identity === `agent-company-t${id}`)!;
     assert.equal(first.from_identity, 'yoav', 'the opener sends the task, so the report comes back to him');
     assert.match(first.body, /תיקון typo ב-README/);
@@ -231,7 +235,7 @@ test('close_team closes the task for real: reason first, shift stopped, task don
     const id = r.json.result.task as number;
     const worker = `agent-company-t${id}`;
     await hq.scheduler.fill();
-    await until(() => hq.shifts.current(worker)?.state === 'live', 15_000, 'task worker live');
+    await until(() => hq.shifts.current(worker)?.state === 'live', 'task worker live');
 
     // Not found / not allowed: 4xx with the reason, never `stored`, and the caller hears why.
     const missing = await post(sock, '/v1/ops', entry('close_team', { team: 't9999' }, 'eli-1:31'));
@@ -239,7 +243,7 @@ test('close_team closes the task for real: reason first, shift stopped, task don
     assert.match(missing.json.error, /no team/);
     const foreign = await post(sock, '/v1/ops', entry('close_team', { team: `t${id}` }, 'rotem-1:01', 'rotem'));
     assert.equal(foreign.status, 403, 'rotem neither opened it nor manages its opener');
-    await until(() => hq.mailbox.get('rotem-1:01-rejected')?.to_identity === 'rotem', 15_000, 'rejected caller is told');
+    await until(() => hq.mailbox.get('rotem-1:01-rejected')?.to_identity === 'rotem', 'rejected caller is told');
     assert.equal(hq.scheduler.task(id)!.state, 'running');
     assert.equal((hq.store.db.prepare(`SELECT COUNT(*) n FROM ops WHERE op = 'close_team'`).get() as { n: number }).n, 0, 'a reject is not stored');
 
@@ -247,7 +251,7 @@ test('close_team closes the task for real: reason first, shift stopped, task don
     const ok = await post(sock, '/v1/ops', entry('close_team', { team: worker, reason: 'רן ביטל' }, 'eli-1:32'));
     assert.equal(ok.status, 200);
     assert.equal(ok.json.result.task, id);
-    await until(() => hq.scheduler.task(id)!.state === 'done', 15_000, 'task done');
+    await until(() => hq.scheduler.task(id)!.state === 'done', 'task done');
     const shift = hq.shifts.get(`${worker}-1`)!;
     assert.notEqual(shift.state, 'live');
     assert.equal(shift.end_reason, 'task_done');
@@ -261,7 +265,7 @@ test('close_team closes the task for real: reason first, shift stopped, task don
     const launches = workerLaunches();
     await hq.scheduler.sweep();
     hq.mailbox.tell({ msg_id: 'late-1', from: 'eli', to: worker, body: 'עוד משהו?' });
-    await until(() => hq.mailbox.get('late-1')!.state === 'failed', 15_000, 'message to a closed task fails');
+    await until(() => hq.mailbox.get('late-1')!.state === 'failed', 'message to a closed task fails');
     assert.match(hq.mailbox.get('late-1')!.error ?? '', /המשימה כבר נסגרה/);
     assert.match(hq.mailbox.get('late-1-failed')!.body, /the task is already closed/, 'the sender hears it is closed');
     clock.advance(hq.cfg.timers.deliveryTimeoutMs * 3);
@@ -284,7 +288,7 @@ test('delivery sweep never resurrects a worker whose task closed while its shift
     const t = hq.scheduler.addTask({ title: 'תקוע', project: 'agent-company', labels: ['opened-by:eli'] });
     const worker = `agent-company-t${t.id}`;
     await hq.scheduler.fill();
-    await until(() => hq.shifts.current(worker)?.state === 'live', 3000, 'task worker live');
+    await until(() => hq.shifts.current(worker)?.state === 'live', 'task worker live');
     // A message stuck in a live shift, and the task closes underneath (the race close_team ↔ sweep).
     hq.store.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, kind, body, urgency, priority, state, attempts, last_attempt_at, created_at)
       VALUES ('stuck-1', 'eli', ?, 'tell', 'תקוע?', 'normal', 'next', 'queued', 1, ?, ?)`).run(worker, clock.now(), clock.now());
@@ -292,7 +296,7 @@ test('delivery sweep never resurrects a worker whose task closed while its shift
     const before = launcher.launches.filter((l) => l.identity === worker).length;
     clock.advance(hq.cfg.timers.deliveryTimeoutMs * 2);
     await hq.mailbox.sweep();
-    await until(() => !hq.shifts.current(worker), 3000, 'the closed worker\'s shift stops');
+    await until(() => !hq.shifts.current(worker), 'the closed worker\'s shift stops');
     assert.equal(launcher.launches.filter((l) => l.identity === worker).length, before, 'no resurrect for a closed task');
     assert.equal(hq.mailbox.get('stuck-1')!.state, 'failed');
     assert.match(hq.mailbox.get('stuck-1-failed')!.body, /the task is already closed/);
@@ -306,14 +310,14 @@ test('sweep and completeTask racing: the closed task stays done and no shift com
     const t = hq.scheduler.addTask({ title: 'מרוץ', project: 'agent-company', labels: ['opened-by:eli'] });
     const worker = `agent-company-t${t.id}`;
     await hq.scheduler.fill();
-    await until(() => hq.shifts.current(worker)?.state === 'live', 3000, 'task worker live');
+    await until(() => hq.shifts.current(worker)?.state === 'live', 'task worker live');
     hq.store.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, kind, body, urgency, priority, state, attempts, last_attempt_at, created_at)
       VALUES ('race-1', 'eli', ?, 'tell', 'תקוע?', 'normal', 'next', 'queued', 1, ?, ?)`).run(worker, clock.now(), clock.now());
     clock.advance(hq.cfg.timers.deliveryTimeoutMs * 2);
     const before = launcher.launches.filter((l) => l.identity === worker).length;
     await Promise.all([hq.mailbox.sweep(), hq.scheduler.completeTask(t.id)]);
     await hq.scheduler.fill();
-    await new Promise((r) => setTimeout(r, 200));
+    await quiet(env);
     assert.equal(hq.scheduler.task(t.id)!.state, 'done');
     assert.equal(hq.shifts.current(worker), undefined, 'no live shift for the closed task');
     assert.equal(launcher.launches.filter((l) => l.identity === worker).length, before, 'never relaunched');
@@ -334,7 +338,7 @@ test('his words and his answer on a GO of a closed worker reach whoever opened i
 
     // He writes to the closed worker: it is passed to the opener, with why, and he gets no failure card.
     hq.mailbox.tell({ msg_id: 'o-1', to: worker, body: 'עוד משהו?' });
-    await until(() => hq.mailbox.get('o-1')!.state === 'failed', 2000, 'message to a closed task fails');
+    await until(() => hq.mailbox.get('o-1')!.state === 'failed', 'message to a closed task fails');
     const fwd = hq.mailbox.get('o-1-fwd')!;
     assert.equal(fwd.to_identity, 'eli');
     assert.equal(fwd.from_identity, 'owner');
@@ -352,7 +356,7 @@ test('his words and his answer on a GO of a closed worker reach whoever opened i
 
     // The system's own "סיימתי" lost on a closed task is not a new item for him.
     hq.mailbox.tell({ msg_id: 'inbox-900-done', from: 'owner', to: worker, kind: 'answer', body: 'רן סיים: x' });
-    await until(() => hq.mailbox.get('inbox-900-done')!.state === 'failed', 2000, 'fails on the closed task');
+    await until(() => hq.mailbox.get('inbox-900-done')!.state === 'failed', 'fails on the closed task');
     hq.store.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, kind, body, urgency, priority, state, attempts, resurrected, last_attempt_at, created_at)
       VALUES ('inbox-901-done', 'owner', 'amit', 'answer', 'רן סיים: y', 'normal', 'now', 'queued', 2, 1, ?, ?)`).run(clock.now(), clock.now());
     clock.advance(hq.cfg.timers.deliveryTimeoutMs * 2);
@@ -364,10 +368,10 @@ test('his words and his answer on a GO of a closed worker reach whoever opened i
     hq.store.db.prepare('UPDATE tasks SET labels = ?, project = NULL WHERE id = ?').run('[]', t.id);
     hq.store.db.prepare(`UPDATE identities SET active = 0 WHERE id IN ('eli', ?)`).run(hq.cfg.managerId);
     hq.mailbox.tell({ msg_id: 'o-2', to: worker, body: 'ולזה?' });
-    await until(() => failures().length === 1, 2000, 'no one to pass it to: a delivery failure');
+    await until(() => failures().length === 1, 'no one to pass it to: a delivery failure');
     assert.equal(hq.mailbox.get('o-2')!.forwarded, null);
     hq.mailbox.complete(failures()[0]!.id);
-    await new Promise((r) => setTimeout(r, 100));
+    await quiet(env);
     assert.equal(failures().length, 0);
   } finally { await env.cleanup(); }
 });
@@ -383,7 +387,7 @@ test('close_team by display name; an ambiguous name is rejected', async () => {
     const r = await post(sock, '/v1/ops', entry('close_team', { team: 'דנה' }, 'eli-1:40'));
     assert.equal(r.status, 200);
     assert.equal(r.json.result.task, a.id);
-    await until(() => hq.scheduler.task(a.id)!.state === 'done', 2000, 'closed by name');
+    await until(() => hq.scheduler.task(a.id)!.state === 'done', 'closed by name');
     const b = hq.scheduler.addTask({ title: 'ב', project: 'agent-company', labels: ['opened-by:eli'] });
     const c = hq.scheduler.addTask({ title: 'ג', project: 'agent-company', labels: ['opened-by:eli'] });
     for (const t of [b, c]) {
@@ -417,9 +421,9 @@ test('delivery states from the host: delivered → started = seen; deltas stream
     await until(() => hq.mailbox.get('d-1')!.state === 'delivered');
     const host = launcher.hosts.get('eli-1')!;
     host.deliveryState('d-1', 'started');
-    await until(() => hq.mailbox.get('d-1')!.state === 'seen', 2000, 'started → seen');
+    await until(() => hq.mailbox.get('d-1')!.state === 'seen', 'started → seen');
     host.live({ t: 'delta', ev: { kind: 'text_delta', text: 'של' } });
-    await until(() => live.some((e) => e.type === 'engine.delta'), 2000, 'delta published');
+    await until(() => live.some((e) => e.type === 'engine.delta'), 'delta published');
     assert.equal(live.find((e) => e.type === 'engine.delta')!.seq, 0);
     assert.equal(hq.store.db.prepare(`SELECT 1 FROM events WHERE type = 'engine.delta'`).get(), undefined, 'not persisted');
 
@@ -439,14 +443,14 @@ test('#53: a task\'s summary comes from status done, and close_team\'s overrides
     const id = r.json.result.task as number;
     const worker = `agent-company-t${id}`;
     await hq.scheduler.fill();
-    await until(() => hq.shifts.current(worker)?.state === 'live', 3000, 'task worker live');
+    await until(() => hq.shifts.current(worker)?.state === 'live', 'task worker live');
     // needs-local from a worker here (not on a node): nothing moves, the task keeps running (task-235).
     const stay = await post(sock, '/v1/ops', entry('status', { state: 'needs-local', note: 'kubectl' }, `${worker}-1:00`, worker));
     assert.equal(stay.json.result.moving, null);
     assert.equal(hq.scheduler.task(id)!.state, 'running');
     const done = await post(sock, '/v1/ops', entry('status', { state: 'done', summary: '  התמונות עלו\nPR #12 מוזג' }, `${worker}-1:01`, worker));
     assert.equal(done.status, 200);
-    await until(() => hq.scheduler.task(id)!.state === 'done', 3000, 'task done');
+    await until(() => hq.scheduler.task(id)!.state === 'done', 'task done');
     assert.equal(hq.scheduler.task(id)!.summary, 'התמונות עלו', 'the first line, trimmed');
     assert.equal((hq.scheduler.tasks().find((t) => t.id === id) as { summary?: string }).summary, 'התמונות עלו', 'the board carries it');
     await post(sock, '/v1/ops', entry('close_team', { team: `t${id}`, summary: 'התמונות בצ\'אט עולות גם מהטלפון' }, 'eli-1:51'));
@@ -464,10 +468,10 @@ test('#108: status done marks what the task still waits for; close_team override
     const id = r.json.result.task as number;
     const worker = `agent-company-t${id}`;
     await hq.scheduler.fill();
-    await until(() => hq.shifts.current(worker)?.state === 'live', 3000, 'task worker live');
+    await until(() => hq.shifts.current(worker)?.state === 'live', 'task worker live');
     await post(sock, '/v1/ops', entry('status', { state: 'done', summary: 'התמונות עולות', awaiting: 'deploy',
       awaiting_note: 'מחכה ל-GO\nשורה שנייה', pr: 'https://github.com/hivecode-app/hive-code/pull/77' }, `${worker}-1:01`, worker));
-    await until(() => hq.scheduler.task(id)!.state === 'done', 3000, 'task done');
+    await until(() => hq.scheduler.task(id)!.state === 'done', 'task done');
     let t = hq.scheduler.task(id)!;
     assert.equal(t.awaiting, 'deploy');
     assert.equal(t.awaiting_note, 'מחכה ל-GO', 'one line');
@@ -484,6 +488,13 @@ test('#108: status done marks what the task still waits for; close_team override
     await post(sock, '/v1/ops', entry('close_team', { team: `t${id}`, awaiting: 'none' }, 'eli-1:63'));
     assert.equal(hq.scheduler.task(id)!.awaiting, null);
     assert.equal(hq.awaiting.list().length, 0);
+
+    // Task 3020: the project's lead clears it on a done task eli opened (lumo 2987: dana, on a task tamar ran).
+    await post(sock, '/v1/ops', entry('close_team', { team: `t${id}`, awaiting: 'deploy' }, 'eli-1:64'));
+    const lead = await post(sock, '/v1/ops', entry('close_team', { team: `t${id}`, awaiting: 'none' }, 'ac-ceo-1:01', 'ac-ceo'));
+    assert.equal(lead.status, 200, JSON.stringify(lead.json));
+    assert.equal(hq.scheduler.task(id)!.awaiting, null, 'the lead cleared it');
+    assert.equal((await post(sock, '/v1/ops', entry('close_team', { team: `t${id}`, awaiting: 'check' }, 'rotem-1:02', 'rotem'))).status, 403, 'not anyone');
   } finally { await env.cleanup(); }
 });
 
@@ -495,12 +506,12 @@ test('a task with an open GO is not closed: status done waits, close_team is ref
     const id = r.json.result.task as number;
     const worker = `agent-company-t${id}`;
     await hq.scheduler.fill();
-    await until(() => hq.shifts.current(worker)?.state === 'live', 3000, 'task worker live');
+    await until(() => hq.shifts.current(worker)?.state === 'live', 'task worker live');
     await post(sock, '/v1/ops', entry('request_go', { what: 'לפרוס את הקורא מסך', headline: 'קורא מסך' }, `${worker}-1:01`, worker));
     const go = hq.inbox.open().find((i) => i.kind === 'go' && i.from_identity === worker)!;
 
     await post(sock, '/v1/ops', entry('status', { state: 'done', summary: 'x' }, `${worker}-1:02`, worker));
-    await until(() => !!hq.mailbox.get(`${worker}-1:02-go-open`), 3000, 'the worker hears why the task stays');
+    await until(() => !!hq.mailbox.get(`${worker}-1:02-go-open`), 'the worker hears why the task stays');
     assert.match(hq.mailbox.get(`${worker}-1:02-go-open`)!.body, /קורא מסך/);
     assert.equal(hq.scheduler.task(id)!.state, 'running');
 
@@ -509,8 +520,8 @@ test('a task with an open GO is not closed: status done waits, close_team is ref
     assert.equal(hq.scheduler.task(id)!.state, 'running');
 
     await post(sock, '/v1/ops', entry('close_team', { team: `t${id}`, force: true }, 'eli-1:62'));
-    await until(() => hq.scheduler.task(id)!.state === 'done', 3000, 'closed with force');
-    await until(() => !!hq.mailbox.get(`task-${id}-go-handover`), 3000, 'handover');
+    await until(() => hq.scheduler.task(id)!.state === 'done', 'closed with force');
+    await until(() => !!hq.mailbox.get(`task-${id}-go-handover`), 'handover');
     const handover = hq.mailbox.get(`task-${id}-go-handover`)!;
     assert.equal(handover.to_identity, 'eli');
     assert.match(handover.body, /קורא מסך/);
@@ -528,27 +539,27 @@ test('status done from a standing worker with no task rests its shift now; a mes
     hq.store.setToggle('scheduler', false);
     await hq.scheduler.ensureResidents();
     hq.mailbox.tell({ msg_id: 'rd-1', to: 'eli', body: 'שלום' });
-    await until(() => hq.mailbox.get('rd-1')!.state === 'delivered', 5000, 'eli up');
+    await until(() => hq.mailbox.get('rd-1')!.state === 'delivered', 'eli up');
     hq.mailbox.markHandled('rd-1');
-    await until(() => !hq.shifts.get('eli-1')!.in_turn, 5000, 'eli idle');
+    await until(() => !hq.shifts.get('eli-1')!.in_turn, 'eli idle');
     const r = await post(sock, '/v1/ops', entry('status', { state: 'done', summary: 'סיימתי' }, 'eli-1:60'));
     assert.equal(r.json.result.task_done, null);
-    await until(() => hq.shifts.get('eli-1')!.state === 'ended', 5000, 'eli rested');
+    await until(() => hq.shifts.get('eli-1')!.state === 'ended', 'eli rested');
     assert.equal(hq.shifts.get('eli-1')!.end_reason, 'rest');
 
     // The manager is a resident: done does not rest it.
     await post(sock, '/v1/ops', entry('status', { state: 'done' }, 'yoav-1:60', 'yoav'));
-    await new Promise((res) => setTimeout(res, 300));
+    await quiet(env);
     assert.equal(hq.shifts.get('yoav-1')!.state, 'live');
 
     // Mail on the way: it stays up (the message is its work).
     hq.mailbox.tell({ msg_id: 'rd-2', to: 'ac-ceo', body: 'שלום' });
-    await until(() => hq.mailbox.get('rd-2')!.state === 'delivered', 5000, 'ac-ceo up');
+    await until(() => hq.mailbox.get('rd-2')!.state === 'delivered', 'ac-ceo up');
     hq.mailbox.markHandled('rd-2');
-    await until(() => !hq.shifts.get('ac-ceo-1')!.in_turn, 5000, 'ac-ceo idle');
+    await until(() => !hq.shifts.get('ac-ceo-1')!.in_turn, 'ac-ceo idle');
     hq.mailbox.tell({ msg_id: 'rd-3', to: 'ac-ceo', body: 'עוד משהו' });
     await post(sock, '/v1/ops', entry('status', { state: 'done' }, 'ac-ceo-1:60', 'ac-ceo'));
-    await new Promise((res) => setTimeout(res, 300));
+    await quiet(env);
     assert.equal(hq.shifts.get('ac-ceo-1')!.state, 'live');
   } finally { await env.cleanup(); }
 });
@@ -560,9 +571,9 @@ test('restIdle does not cut a turn that started while it waited', async () => {
     hq.store.setToggle('scheduler', false);
     await hq.scheduler.ensureResidents();
     hq.mailbox.tell({ msg_id: 'ri-1', to: 'eli', body: 'שלום' });
-    await until(() => hq.mailbox.get('ri-1')!.state === 'delivered', 5000, 'eli up');
+    await until(() => hq.mailbox.get('ri-1')!.state === 'delivered', 'eli up');
     hq.mailbox.markHandled('ri-1');
-    await until(() => !hq.shifts.get('eli-1')!.in_turn, 5000, 'eli idle');
+    await until(() => !hq.shifts.get('eli-1')!.in_turn, 'eli idle');
     // A message arrives during the wait and the worker starts answering it.
     const wait = hq.shifts.waitTurnEnd.bind(hq.shifts);
     hq.shifts.waitTurnEnd = async (...a: Parameters<typeof wait>) => {
@@ -583,7 +594,7 @@ test('close_team on a task that never started marks it cancelled; one that ran i
     assert.equal(waiting.started_at, null);
     const r = await post(sock, '/v1/ops', entry('close_team', { team: `t${waiting.id}`, reason: 'הועברה לעובד אחר' }, 'eli-1:61'));
     assert.equal(r.status, 200);
-    await until(() => hq.scheduler.task(waiting.id)!.state === 'done', 3000, 'closed');
+    await until(() => hq.scheduler.task(waiting.id)!.state === 'done', 'closed');
     const row = hq.scheduler.task(waiting.id)!;
     assert.ok(isCancelled(row));
     assert.deepEqual(forApp([row]).map((t) => t.state), ['closed'], 'the app hides it instead of showing it finished');
@@ -592,7 +603,7 @@ test('close_team on a task that never started marks it cancelled; one that ran i
     const ran = hq.scheduler.addTask({ title: 'רצה', project: 'agent-company', labels: ['opened-by:eli'] });
     hq.store.db.prepare(`UPDATE tasks SET started_at = ?, state = 'running' WHERE id = ?`).run(hq.store.now(), ran.id);
     await post(sock, '/v1/ops', entry('close_team', { team: `t${ran.id}` }, 'eli-1:62'));
-    await until(() => hq.scheduler.task(ran.id)!.state === 'done', 3000, 'closed');
+    await until(() => hq.scheduler.task(ran.id)!.state === 'done', 'closed');
     const done = hq.scheduler.task(ran.id)!;
     assert.ok(!isCancelled(done));
     assert.deepEqual(forApp([done]).map((t) => t.state), ['done']);
@@ -609,7 +620,7 @@ test('close_team on a task that ran and went back to the queue is finished, not 
     hq.store.emit('task.state', 'eli', { id: t.id, state: 'running' });
     assert.equal(hq.scheduler.task(t.id)!.started_at, null);
     await post(sock, '/v1/ops', entry('close_team', { team: `t${t.id}` }, 'eli-1:63'));
-    await until(() => hq.scheduler.task(t.id)!.state === 'done', 3000, 'closed');
+    await until(() => hq.scheduler.task(t.id)!.state === 'done', 'closed');
     assert.ok(!isCancelled(hq.scheduler.task(t.id)!));
   } finally { await env.cleanup(); }
 });
@@ -658,7 +669,66 @@ test('owner alert hints: FYI delivers normally, ETA is silent, completion and no
         assert.equal(env.hq.conversations.get('eli').unread, 1);
         assert.equal(env.hq.conversations.get('eli').alert_at, null);
       }
-      await until(() => env.hq.mailbox.get(m.id)!.state === 'delivered', 1000, 'delivered to owner');
+      await until(() => env.hq.mailbox.get(m.id)!.state === 'delivered', 'delivered to owner');
     }
+  } finally { await env.cleanup(); }
+});
+
+test('POST /v1/deploys on hq.sock: a deploy on a node reports with no token, as /api/deploys does (task 3515)', async () => {
+  const env = await ingestEnv();
+  try {
+    const { hq, sock } = env;
+    const mk = (project: string) => {
+      const t = hq.scheduler.addTask({ title: 'x', project });
+      hq.scheduler.setTaskState(t.id, 'done');
+      return t.id;
+    };
+    const a = mk('agent-company'), b = mk('agent-company'), c = mk('agent-company');
+    hq.awaiting.mark(a, { awaiting: 'deploy' }, 'w');
+    hq.awaiting.mark(b, { awaiting: 'deploy', pr: '#41' }, 'w');
+    hq.awaiting.mark(c, { awaiting: 'check', pr: '42' }, 'w');
+
+    assert.equal((await post(sock, '/v1/deploys', { sha: 'abc' })).status, 400, 'project is required');
+    assert.equal((await post(sock, '/v1/deploys', { project: 'agent-company', sha: 'abc', tasks: ['x'] })).status, 400);
+    assert.equal((await post(sock, '/v1/deploys', [])).status, 400);
+    const r = await post(sock, '/v1/deploys', { project: 'agent-company', sha: 'abc123', target: 'hq', tasks: [a], prs: [41, '42'] });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.json.deploy.cleared.sort(), [a, b].sort(), 'by id and by PR; check stays');
+    const row = hq.store.db.prepare('SELECT * FROM deploys WHERE id = ?').get(r.json.deploy.id) as any;
+    assert.equal(row.sha, 'abc123');
+    assert.equal(row.target, 'hq');
+    assert.deepEqual(JSON.parse(row.prs), ['41', '42']);
+  } finally { await env.cleanup(); }
+});
+
+test('request_go: what already happened goes first on the card and back to the worker; no match, no list and a broken list change nothing (task 3770)', async () => {
+  const env = await ingestEnv();
+  try {
+    const { hq, sock } = env;
+    const dir = join(env.cfg.companyHome, 'memory', 'company', 'servers');
+    const go = async (id: string, what: string) => (await post(sock, '/v1/ops', entry('request_go', { headline: 'להחליט אם להעביר', what }, id))).json;
+    const body = (ref: string) => hq.inbox.open().find((i) => `inbox-${i.id}` === ref)!.body;
+    const move = 'להעביר את web-1 מ-box-1 ל-box-2';
+    const plain = await go('eli-1:g1', move);
+    assert.equal(plain.ok, true);
+    assert.equal(plain.result, undefined);
+    assert.equal(body(plain.ref), move);
+
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'servers.yaml'), 'servers: [{name: box-1}, {name: box-2}]');
+    writeFileSync(join(dir, 'faults.yaml'), 'faults: [{id: a, date: 2026-12-04, what: "ניסינו ב-04/12, הוחזר באותו יום", enforced: code, servers: [box-2], components: [web-1], actions: [העביר]}]');
+    const hit = await go('eli-1:g2', move);
+    assert.equal(hit.result.past, '**מה קרה כאן בעבר**\n- 04/12/2026: ניסינו ב-04/12, הוחזר באותו יום.');
+    assert.equal(body(hit.ref), `${hit.result.past}\n\n${move}`);
+    assert.deepEqual((await go('eli-1:g2', move)), hit, 'replay → same ack');
+    const miss = await go('eli-1:g3', 'לשחרר גרסה ל-box-1');
+    assert.equal(miss.result, undefined);
+    assert.equal(body(miss.ref), 'לשחרר גרסה ל-box-1', 'nothing is said when nothing matches');
+
+    writeFileSync(join(dir, 'faults.yaml'), 'faults: [');
+    assert.equal((await go('eli-1:g4', move)).ok, true);
+    rmSync(dir, { recursive: true });
+    const gone = await go('eli-1:g5', move);
+    assert.equal(body(gone.ref), move);
   } finally { await env.cleanup(); }
 });

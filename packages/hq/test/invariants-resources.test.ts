@@ -8,7 +8,7 @@ import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { makeEnv, type TestEnv } from './helpers.ts';
 import type { Machine } from '../src/resources.ts';
-import { CALM_MS, ESCALATE_MS, LOW_WEIGHT, SUSTAIN_MS } from '../src/unreserved-watch.ts';
+import { CALM_MS, ESCALATE_MS, LEFTOVER_MS, LOW_WEIGHT, SUSTAIN_MS } from '../src/unreserved-watch.ts';
 
 const ORG = `
 version: 1
@@ -43,6 +43,21 @@ interface Unit { path: string; memMb?: number; cores?: number; threads?: number;
 /** The machine's load1 in a reading, on 8 cpus. */
 let loadNow = 5;
 
+/** Task 2588: a running container as `docker ps` / `docker stats` show it; labels as company-run's docker puts them. */
+interface Ctr { id: string; name: string; lease?: string; task?: number; identity?: string; labels?: string; mounts?: string; memMb?: number }
+let dockerNow: (() => Ctr[] | null) | null = null;
+
+/** The docker part of a reading: null = docker did not answer; no containers callback = docker not installed. */
+function dockerOut(): string {
+  const cs = dockerNow?.();
+  if (!dockerNow) return '##docker-ps\n##rc docker-ps 127\n##docker\n##rc docker 127\n';
+  if (!cs) return '##docker-ps\n##rc docker-ps 124\n##docker\n##rc docker 124\n';
+  const ps = cs.map((c) => [c.id.padEnd(64, '0'), '', c.lease ?? '', c.task ?? '', c.identity ?? '', c.labels ?? '', c.mounts ?? ''].join('\t'));
+  const st = cs.map((c) => [c.id.slice(0, 12), c.name, `${c.memMb ?? 500}MiB / 23GiB`, '12.50%'].join('\t'));
+  return `##docker-ps\n${ps.join('\n')}\n##rc docker-ps 0\n##docker\n${st.join('\n')}\n##rc docker 0\n`;
+}
+
+
 /** A machine whose units use `cores` each between two readings; `exec` records every script that is not a reading. */
 function fakeMachine(env: TestEnv, units: () => Unit[], name = 'local', fails: (script: string) => boolean = () => false) {
   const usec = new Map<string, number>();
@@ -51,7 +66,7 @@ function fakeMachine(env: TestEnv, units: () => Unit[], name = 'local', fails: (
   const machine: Machine = {
     name,
     run: async (s) => {
-      if (s.includes('docker-ps')) return '##docker-ps\n##rc docker-ps 127\n##docker\n##rc docker 127\n';
+      if (s.includes('docker-ps')) return dockerOut();
       if (!s.includes('##rc')) { execs.push(s); if (fails(s)) throw new Error('Failed to connect to bus'); return ''; }
       const dt = env.clock.t - last;
       last = env.clock.t;
@@ -69,7 +84,8 @@ function fakeMachine(env: TestEnv, units: () => Unit[], name = 'local', fails: (
   return { machine, execs };
 }
 
-async function setup(units: () => Unit[], org = ORG, fails?: (script: string) => boolean, machine = 'local') {
+async function setup(units: () => Unit[], org = ORG, fails?: (script: string) => boolean, machine = 'local', containers?: () => Ctr[] | null) {
+  dockerNow = containers ?? null;
   loadNow = 5;
   const env = await makeEnv({ org, noStart: false });
   const { hq } = env;
@@ -405,5 +421,131 @@ test('a lowering that failed may still have changed the weight: it is put back w
   await readFor(tick, CALM_MS + 30_000);
   assert.equal(execs.length, 2);
   assert.match(execs[1]!, /CPUWeight=100$/);
+  await env.cleanup();
+});
+
+// ── Containers after the lease (task 2588) ────────────────────────────────────────────────────────────────────────────
+
+/** A lease row of eli on a machine; returns its number. */
+function lease(hq: TestEnv['hq'], at: number, o: { machine?: string; state?: string; task?: number | null; identity?: string } = {}): number {
+  const r = hq.store.db.prepare(`INSERT INTO leases (identity, shift, task, project, class, machine, note, priority, mem_mb, cpu, exclusive, timeout_ms, state, created_at, polled_at, granted_at, released_at, release_reason)
+    VALUES (?, 'eli-1', ?, NULL, 'docker', ?, NULL, 2, 2048, 2, NULL, 900000, ?, ?, ?, ?, ?, ?)`).run(o.identity ?? 'eli', o.task ?? null, o.machine ?? 'local', o.state ?? 'released', at, at, at,
+    (o.state ?? 'released') === 'released' ? at : null, (o.state ?? 'released') === 'released' ? 'exited' : null);
+  return Number(r.lastInsertRowid);
+}
+
+test('a container whose lease ended is told once, after five minutes, to whoever started it; nothing is stopped', async () => {
+  let ctrs: Ctr[] = [];
+  const { env, hq, tick, told, execs } = await setup(() => [], ORG, undefined, 'ci-host', () => ctrs);
+  const n = lease(hq, env.clock.t, { machine: 'ci-host' });
+  ctrs = [{ id: 'acf87fa957a5', name: 'chaos-s3', lease: `lease-${n}`, identity: 'eli', memMb: 900 },
+    { id: '02f0ffc4fb64', name: 'chaos-k3s-c', lease: `lease-${n}`, identity: 'eli' }];
+  await readFor(tick, LEFTOVER_MS - 30_000);
+  assert.deepEqual(told('eli'), [], 'a docker rm right after the run is not a leftover');
+  await readFor(tick, 60_000);
+  assert.equal(told('eli').length, 1, 'one message for both');
+  assert.match(told('eli')[0]!, /2 קונטיינרים רצים ב-ci-host בלי הזמנה פעילה/);
+  assert.match(told('eli')[0]!, new RegExp(`chaos-s3.*ההזמנה lease-${n} הסתיימה לפני \\d+ דקות.*900MB`));
+  assert.match(told('eli')[0]!, /chaos-k3s-c/);
+  assert.match(told('eli')[0]!, /docker rm -f/);
+  assert.match(told('eli')[0]!, /machine: "ci-host"/);
+  await readFor(tick, 30 * 60_000);
+  assert.equal(told('eli').length, 1, 'once per container');
+  assert.deepEqual(execs, [], 'hq stops no container');
+  // gone: the incident is over, and nothing is left behind
+  ctrs = [];
+  await tick(30_000);
+  assert.equal((hq.store.db.prepare(`SELECT COUNT(*) n FROM meta WHERE key LIKE 'unreserved_ctr.%'`).get() as { n: number }).n, 0);
+  await env.cleanup();
+});
+
+test('a container under its lease, or under another lease its task holds on that machine, is not told', async () => {
+  let ctrs: Ctr[] = [];
+  const { env, hq, tick, told } = await setup(() => [], ORG, undefined, 'local', () => ctrs);
+  hq.store.db.prepare(`INSERT INTO tasks (id, project, title, state, identity, created_at, updated_at) VALUES (2587, 'agent-company', 'chaos', 'running', 'eli', 1, 1)`).run();
+  const live = lease(hq, env.clock.t, { state: 'granted', task: 2587 });
+  const ended = lease(hq, env.clock.t, { task: 2587 });
+  ctrs = [{ id: 'aaaaaaaaaaaa', name: 'k3s-under', lease: `lease-${live}` }, { id: 'bbbbbbbbbbbb', name: 'k3s-before', lease: `lease-${ended}`, task: 2587 }];
+  await readFor(tick, LEFTOVER_MS + 60_000);
+  assert.deepEqual(told('eli'), [], 'the task reserved again: its old container is covered by the new lease');
+  // its lease ends; one the task holds on another machine does not cover it
+  hq.store.db.prepare(`UPDATE leases SET state = 'released', released_at = ?, release_reason = 'exited' WHERE id = ?`).run(env.clock.t, live);
+  lease(hq, env.clock.t, { state: 'granted', task: 2587, machine: 'ci-host' });
+  await readFor(tick, LEFTOVER_MS + 30_000);
+  assert.equal(told('eli').length, 1);
+  assert.match(told('eli')[0]!, /k3s-under/);
+  assert.match(told('eli')[0]!, /k3s-before.*\(משימה 2587\)/);
+  await env.cleanup();
+});
+
+test('a container with no label from a task (its compose dir or another label, a mount, its name) is that task\'s; a closed task\'s goes to its project lead; one with no trace is nobody\'s', async () => {
+  let ctrs: Ctr[] = [];
+  const { env, hq, tick, told } = await setup(() => [], ORG, undefined, 'local', () => ctrs);
+  hq.store.db.prepare(`INSERT INTO identities (id, name, team_kind, project, lifecycle, updated_at) VALUES ('dana', 'דנה', 'project', 'lumo', 'lead', 1)`).run();
+  hq.store.db.prepare(`INSERT INTO tasks (id, project, title, state, identity, created_at, updated_at) VALUES (2256, 'lumo', 'spike', 'done', 'lumo-t2256', 1, 1), (2220, 'lumo', 'redroid', 'running', 'eli', 1, 1),
+    (2587, 'lumo', 'chaos', 'running', 'eli', 1, 1)`).run();
+  ctrs = [
+    { id: '59f82162b730', name: 'lumo-company-t2256-tinode-1', labels: 'com.docker.compose.project=lumo-company-t2256,com.docker.compose.project.working_dir=/home/owner/new-lumo-application/.worktrees/company-t2256/spike' },
+    { id: '6a29cf630d1d', name: 't2220-redroid', mounts: 't2220-data11' },
+    // the incident of 25/11: started outside company-run, the project's own label names the worktree (no slash after it)
+    { id: '43e8c6d1b8bb', name: 'chaos-k3s-a', labels: 'org.opencontainers.image.title=k3s,lumo.tree=/home/owner/new-lumo-application/.worktrees/company-t2587,a=b' },
+    { id: '7656ef5d9518', name: 'puzzle-dev-opponent-1', labels: 'com.docker.compose.project.working_dir=/home/owner/puzzle-dev/deploy/dev' },
+    { id: '1234567890ab', name: 'gone-t9999' },
+  ];
+  await readFor(tick, LEFTOVER_MS + 30_000);
+  assert.equal(told('dana').length, 1);
+  assert.match(told('dana')[0]!, /קונטיינר רץ.*\n- `lumo-company-t2256-tinode-1`.*בלי הזמנה, מהתיקייה של משימה 2256/);
+  assert.equal(told('eli').length, 1, 'one message for both of eli\'s tasks');
+  assert.match(told('eli')[0]!, /`t2220-redroid`.*בשם של משימה 2220/);
+  assert.match(told('eli')[0]!, /`chaos-k3s-a`.*בלי הזמנה, מהתיקייה של משימה 2587/);
+  assert.ok(![...told('dana'), ...told('eli'), ...told('rotem')].some((b) => /puzzle|gone-t9999/.test(b)), 'no trace of a task, or a task hq does not know: nobody\'s');
+  await env.cleanup();
+});
+
+test('a standing service of a charter is not left over, counts as its project\'s, and the picture says whether it runs', async () => {
+  let ctrs: Ctr[] | null = [];
+  const org = `${ORG}projects:\n  - {id: demo, name: הדמו}\n`;
+  const { env, hq, tick, told } = await setup(() => [], org, undefined, 'local', () => ctrs);
+  // named by the machine's host name, as a charter writes it (`machine: hq-host`), and by default the charter's machine
+  writeFileSync(join(hq.cfg.companyDir, 'projects', 'demo.md'), `---\nproject: demo\nstatus: active\nmachine: ${hostname()}\nservices:\n`
+    + `  - {name: sim, port: 5820, what: הסימולטור}\n  - {name: down, what: שירות שלא רץ}\n  - {name: elsewhere, machine: ci-host, what: במכונה אחרת}\n---\n`);
+  const n = lease(hq, env.clock.t);
+  ctrs = [{ id: 'dddddddddddd', name: 'sim', lease: `lease-${n}`, memMb: 300 }, { id: 'eeeeeeeeeeee', name: 'elsewhere', lease: `lease-${n}` },
+    { id: 'ffffffffffff', name: 'left', lease: `lease-${n}` }];
+  await readFor(tick, LEFTOVER_MS + 30_000);
+  assert.equal(told('eli').length, 1);
+  assert.match(told('eli')[0]!, /`elsewhere`/, 'a service of another machine is not this one\'s');
+  assert.match(told('eli')[0]!, /`left`/);
+  assert.match(told('eli')[0]!, /`services:` באמנה/, 'the alert says how to declare one kept on purpose');
+  assert.doesNotMatch(told('eli')[0]!, /`sim`/, 'the standing service is not left over, though its lease ended');
+  const m = hq.resources.view().machines.find((x) => x.name === 'local')!;
+  assert.deepEqual(m.services.map((x) => [x.name, x.running, x.mem_mb]), [['sim', true, 300], ['down', false, null]]);
+  assert.ok(m.holders.some((h) => h.project === 'demo' && h.mem_mb === 300), 'its memory is its project\'s');
+  assert.ok(!m.unidentified.some((u) => u.name === 'sim'));
+  assert.match(hq.resources.text(), /שירות קבוע · sim של הדמו, פורט 5820 \(הסימולטור\): רץ, 0\.3GB/);
+  assert.match(hq.resources.text(), /שירות קבוע · down של הדמו \(שירות שלא רץ\): לא רץ/);
+  ctrs = null; // docker did not answer: whether it runs is not known, never "down"
+  await tick(30_000);
+  assert.deepEqual(hq.resources.view().machines.find((x) => x.name === 'local')!.services.map((x) => x.running), [null, null]);
+  assert.match(hq.resources.text(), /sim של הדמו.*: לא נמדד/);
+  await env.cleanup();
+});
+
+test('docker not read moves no container clock; off keeps none', async () => {
+  let ctrs: Ctr[] | null = [];
+  const { env, hq, tick, told } = await setup(() => [], ORG, undefined, 'local', () => ctrs);
+  const n = lease(hq, env.clock.t);
+  ctrs = [{ id: 'cccccccccccc', name: 'left', lease: `lease-${n}` }];
+  await readFor(tick, LEFTOVER_MS - 60_000);
+  ctrs = null; // docker stopped answering: the clock stays, the incident stays
+  await readFor(tick, 10 * 60_000);
+  assert.deepEqual(told('eli'), []);
+  assert.equal((hq.store.db.prepare(`SELECT COUNT(*) n FROM meta WHERE key LIKE 'unreserved_ctr.%'`).get() as { n: number }).n, 1);
+  ctrs = [{ id: 'cccccccccccc', name: 'left', lease: `lease-${n}` }];
+  await readFor(tick, 60_000);
+  assert.equal(told('eli').length, 1);
+  hq.store.setToggle('yoav/unreserved-watch', false);
+  await tick(30_000);
+  assert.equal((hq.store.db.prepare(`SELECT COUNT(*) n FROM meta WHERE key LIKE 'unreserved_ctr.%'`).get() as { n: number }).n, 0);
   await env.cleanup();
 });

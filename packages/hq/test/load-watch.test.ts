@@ -37,7 +37,7 @@ async function setup(rows: Usage[]) {
   const { hq, clock } = env;
   hq.store.db.prepare(`INSERT INTO shifts (id, identity, shift_no, state, started_at) VALUES ('eli-1', 'eli', 1, 'live', 1)`).run();
   const box = { load: 20, rows };
-  hq.resources.units = () => ({ at: clock.t, load1: box.load, cpus: 8, rows: box.rows, paths: new Set() });
+  hq.resources.units = () => ({ at: clock.t, load1: box.load, cpus: 8, rows: box.rows, paths: new Set(), containers: [] });
   hq.loadWatch.procs = async () => [
     { cgroup: 'app/company-shift@eli-1.service', pct: 190, argv: ['/usr/bin/node', '/w/node_modules/.bin/jest', '--token', 'hunter2'] },
     { cgroup: 'app/company-shift@eli-1.service/sub', pct: 90, argv: ['npm run build'] },

@@ -9,6 +9,7 @@
 // Sources: --bet9 = the bet-9 corpus (owner's Claude memory dirs, `memoryImport` in
 // <state>/hq.config.json); else
 // <home>/memory (--repo, else COMPANY_HOME: env, hq.config.json's companyHome, the engine repo) + COMPANY_L3_EXTRA_SOURCES.
+import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -32,7 +33,8 @@ const { values: opt } = parseArgs({
 });
 
 const HOME = homedir();
-const CLAUDE = join(HOME, '.local/share/agent-company/claude/current/claude');
+// On an account of the company, never on ~/.claude (accounts invariant 18): bin/claude, from the engine this script is in.
+const CLAUDE = fileURLToPath(new URL('../packages/adapter/bin/claude', import.meta.url));
 const LAB = join(HOME, '.local/state/agent-company/lab/keywords');
 const stateRoot = opt.state ?? defaultStateRoot();
 const cachePath = keywordCachePath(stateRoot);

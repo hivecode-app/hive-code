@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -12,6 +12,11 @@ import {
 import { createServer } from 'node:net';
 
 const FAKE = join(dirname(fileURLToPath(import.meta.url)), 'fixtures/fake-claude.mjs');
+// No deadline of its own (task 2292): a loaded machine takes longer. The 60 s only names a wait that never ends.
+async function until(cond: () => boolean, what: string) {
+  const end = Date.now() + 60_000;
+  while (!cond()) { if (Date.now() > end) throw new Error(`never happened: ${what}`); await new Promise((r) => setTimeout(r, 10)); }
+}
 chmodSync(FAKE, 0o755);
 
 test('uuidv5 matches RFC 4122 reference vector', () => {
@@ -31,12 +36,19 @@ test('buildArgs/buildSettings follow B.5', () => {
   assert.equal(a[a.indexOf('--setting-sources') + 1], 'project,local');
   assert.equal(a[a.indexOf('--disallowedTools') + 1], 'AskUserQuestion');
   assert.ok(buildArgs({ ...spec, resume: true }).includes('--resume'));
+  // The reviewer runs on the configured model by name: a subagent inherits the conversation's, maybe a lower one (task 3708).
+  const reviewer = (x: typeof spec | Omit<typeof spec, 'model'>) => { const b = buildArgs(x); return JSON.parse(b[b.indexOf('--agents') + 1]!).reviewer; };
+  assert.equal(reviewer(spec).model, 'opus');
+  assert.deepEqual(reviewer(spec).disallowedTools, ['Edit', 'Write', 'NotebookEdit']);
+  const { model: _, ...noModel } = spec;
+  assert.equal('model' in reviewer(noModel), false, 'no model set: the conversation\'s');
   const s = buildSettings({ hookCommand: 'node /h/cli.ts hook', permissionRequestCommands: ['node /pa.mjs'] }) as any;
   assert.equal(s.crossSessionInbound, 'accept');
   assert.equal(s.autoMemoryEnabled, false);
+  assert.equal(s.switchModelsOnFlag, true, 'a stopped request goes on on the official fallback model');
   assert.equal(s.hooks.SessionStart[0].hooks[0].command, 'node /h/cli.ts hook SessionStart');
   assert.equal(s.hooks.PostToolUse[0].matcher, 'SendMessage|Bash');
-  assert.equal(s.hooks.PreToolUse[0].matcher, 'Write|Edit|NotebookEdit|Bash');
+  assert.equal(s.hooks.PreToolUse[0].matcher, 'Write|Edit|NotebookEdit|Bash|CronCreate|ScheduleWakeup|mcp__company__tell|mcp__company__ask|mcp__company__open_team|mcp__company__request_access');
   assert.deepEqual(s.hooks.PreToolUse[0].hooks, [{ type: 'command', command: 'node /h/cli.ts hook PreToolUse --strict', timeout: 20, onFailure: 'block' }], 'a guard that fails blocks');
   assert.equal((buildSettings({ hookCommand: 'x', preToolUseInHost: true }) as any).hooks.PreToolUse, undefined);
   assert.equal(s.hooks.PermissionRequest[0].hooks[0].command, 'node /pa.mjs');
@@ -56,7 +68,7 @@ test('auto mode: the flag, the environment, and no hook that could allow', () =>
   const on = buildSettings({ ...base, autoMode: { environment: ['Repo: github.com/o/r'] } }) as any;
   assert.deepEqual(on.autoMode, { environment: ['$defaults', 'Repo: github.com/o/r'] });
   assert.equal(on.hooks.PermissionRequest, undefined);
-  assert.equal(on.hooks.PreToolUse[0].matcher, 'Write|Edit|NotebookEdit|Bash', 'the guard stays');
+  assert.equal(on.hooks.PreToolUse[0].matcher, off.hooks.PreToolUse[0].matcher, 'the guard stays');
 });
 
 test('auto mode: a permission question is refused (bypass allows it), and a CLI that did not turn auto on, or is too old for it, ends the shift', async () => {
@@ -95,7 +107,18 @@ test('buildEnv strips parent session identity and sets COMPANY_*', () => {
   assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, 'tok');
   assert.equal(env.COMPANY_SHIFT, 'a-1');
   assert.equal(env.DISABLE_AUTOUPDATER, '1');
-  assert.equal(env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG, '1', 'an account switch resumes the same session');
+  // A parent's CLAUDE_CODE_* is dropped, this one is set after it: hq resumes a session on another account.
+  assert.equal(env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG, '1');
+});
+
+test('buildEnv: the shift\'s Bash gets its account\'s token file and bin/claude first on the PATH', async () => {
+  const { SHIFT_CLAUDE_DIR } = await import('../src/spec.ts');
+  const spec = { identity: 'a', shift: 'a-1', sessionId: 'S', resume: false, cwd: '/', settingsFile: '', stateRoot: '/st', oauthToken: 'tok' };
+  const env = buildEnv({ ...spec, oauthTokenFile: '/st/accounts/x/oauth-token' }, { PATH: `/bin:${SHIFT_CLAUDE_DIR}:/usr/bin` });
+  assert.equal(env.COMPANY_OAUTH_TOKEN_FILE, '/st/accounts/x/oauth-token');
+  assert.equal(env.PATH, `${SHIFT_CLAUDE_DIR}:/bin:/usr/bin`, 'first, once');
+  // No token file of its own: a parent's never rides along.
+  assert.equal(buildEnv(spec, { COMPANY_OAUTH_TOKEN_FILE: '/other' }).COMPANY_OAUTH_TOKEN_FILE, undefined);
 });
 
 test('buildEnv: a bus address Chromium refuses and systemd reads, so a browser stays in the shift', () => {
@@ -136,6 +159,12 @@ test('normalize: wire shapes observed on 2.1.303', () => {
   assert.equal(normalize({ type: 'brand_new_thing' }).events[0]!.kind, 'other');
   const res = normalize({ type: 'result', subtype: 'success', is_error: false, result: 'OK', modelUsage: { m: { contextWindow: 1000000 } } }).events[0] as any;
   assert.equal(res.contextWindow, 1000000);
+  // A resumed session reports the models it ran on before too, and a subagent's: the window is the main conversation's (task 3691).
+  const main = {};
+  normalize({ type: 'system', subtype: 'init', session_id: 's', model: 'claude-b[1m]', cwd: '/' }, main);
+  const windows = (modelUsage: object) => { const r = normalize({ type: 'result', subtype: 'success', modelUsage }, main).events[0] as any; return [r.model, r.contextWindow]; };
+  assert.deepEqual(windows({ 'claude-a': { contextWindow: 200000 }, 'claude-b': { contextWindow: 200000 }, 'claude-b[1m]': { contextWindow: 1000000 } }), ['claude-b[1m]', 1000000]);
+  assert.deepEqual(windows({ 'claude-a': { contextWindow: 200000 } }), ['claude-b[1m]', undefined], 'not reported: unknown, never another model\'s');
   assert.equal(toUsageReply({ rate_limits: { five_hour: { utilization: 18 }, seven_day: { utilization: 50 } } }).sevenDay, 50);
 });
 
@@ -187,12 +216,52 @@ test('ClaudeProcess over a fake CLI: echo, lifecycle, control, stop', async () =
   for await (const ev of p.events()) { if (ev.kind === 'result') { resultText = ev.text ?? ''; break; } }
   assert.equal(resultText, 'ECHO:ping');
   assert.ok(kinds.includes('user_echo') && kinds.includes('text_delta') && kinds.includes('init'));
-  await new Promise((r) => setTimeout(r, 50));
+  await until(() => life.includes('completed'), 'the completed lifecycle');
   assert.deepEqual(life, ['queued', 'started', 'completed']);
   assert.ok(uuid);
   await p.stop(2000);
-  assert.equal(p.exited, true);
+  // stop() escalates on timers of its own (TERM, KILL); the process is gone once its exit is seen, however loaded.
+  await until(() => p.exited, 'claude exited after stop');
   await assert.rejects(p.usage(), /stdin closed|exited/);
+});
+
+test('a quota read waits 90 seconds for a loaded server, and then gives up (task 3857)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cp-'));
+  const silent = join(dir, 'silent-claude');
+  writeFileSync(silent, '#!/bin/sh\nexec cat >/dev/null\n', { mode: 0o755 });
+  const p = new ClaudeProcess({ identity: 't', shift: 't-1', sessionId: 'S1', resume: false, cwd: dir, settingsFile: '', stateRoot: dir, claudeBin: silent }, {});
+  let failed: Error | null = null;
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const read = p.usage().catch((e: Error) => { failed = e; });
+    mock.timers.tick(89_000);
+    await Promise.resolve();
+    assert.equal(failed, null, 'still waiting at 89 seconds');
+    mock.timers.tick(1_000);
+    await read;
+    assert.match(String(failed), /get_usage timed out/);
+  } finally { mock.timers.reset(); await p.stop(2000); }
+});
+
+test('a safeguards stop: the result is the model the turn went on on, a subagent\'s changes nothing (task 3708)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cp-'));
+  const p = new ClaudeProcess({ identity: 't', shift: 't-1', sessionId: 'S1', resume: false, cwd: dir, settingsFile: '', stateRoot: dir, claudeBin: FAKE }, {});
+  const events = p.events()[Symbol.asyncIterator]();
+  const turn = async (text: string) => {
+    p.sendUser(text);
+    let stop: any, result: any;
+    while (!result) { const ev = (await events.next()).value as any; if (ev.kind === 'other') stop = ev; if (ev.kind === 'result') result = ev; }
+    return { stop, result };
+  };
+  const local = await turn('REFUSE local');
+  assert.deepEqual([local.stop.subtype, local.stop.raw.fallback_model], ['model_refusal_fallback', 'fake-lower']);
+  assert.deepEqual([local.result.model, local.result.contextWindow], ['fake-haiku', 200000]);
+  const none = await turn('REFUSE none');
+  assert.deepEqual([none.stop.subtype, none.result.isError, none.result.model], ['model_refusal_no_fallback', true, 'fake-haiku']);
+  const session = await turn('REFUSE session');
+  assert.deepEqual([session.result.model, session.result.contextWindow], ['fake-lower', 1000000], 'from here the conversation is on it');
+  assert.equal((await turn('ping')).result.model, 'fake-lower', 'and stays');
+  await p.stop(2000);
 });
 
 test('injectForeign writes auth-less envelope line to the socket', async () => {
@@ -202,7 +271,7 @@ test('injectForeign writes auth-less envelope line to the socket', async () => {
   const srv = createServer((s) => { s.on('data', (d) => { got += d; }); });
   await new Promise<void>((r) => srv.listen(sockPath, r));
   await injectForeign(1, 'BODY', { socketPath: sockPath, fromName: 'yoav' });
-  await new Promise((r) => setTimeout(r, 50));
+  await until(() => got.endsWith('\n'), 'the whole line on the socket');
   srv.close();
   const line = JSON.parse(got.trim());
   assert.equal(line.type, 'user');
@@ -254,8 +323,34 @@ test('every shift gets the owner\'s global MCP servers (browser), and company st
 });
 
 test('buildEnv: the CLI compacts on its own near AUTO_COMPACT_WINDOW, not near a 1M window; spec.env overrides it', async () => {
-  const { buildEnv, AUTO_COMPACT_WINDOW } = await import('../src/spec.ts');
+  const { buildEnv } = await import('../src/spec.ts');
+  const { AUTO_COMPACT_WINDOW } = await import('@company/shared');
   const base = { identity: 'eli', shift: 'eli-1', sessionId: 's', cwd: '/tmp', stateRoot: '/tmp' } as Parameters<typeof buildEnv>[0];
   assert.equal(buildEnv(base, { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '900000' }).CLAUDE_CODE_AUTO_COMPACT_WINDOW, String(AUTO_COMPACT_WINDOW));
   assert.equal(buildEnv({ ...base, env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '400000' } }, {}).CLAUDE_CODE_AUTO_COMPACT_WINDOW, '400000');
+});
+
+test('accountTokenIfAny (canary): the account\'s token, else nothing with why, never a throw (task 2470)', async () => {
+  const { accountTokenIfAny } = await import('../bin/account-token-file.mjs');
+  const { createServer } = await import('node:http');
+  const { mkdtempSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'canary-login-'));
+  writeFileSync(join(dir, 'tok'), 'sk-ant-oat01-x\n');
+  assert.deepEqual(await accountTokenIfAny({ COMPANY_OAUTH_TOKEN_FILE: join(dir, 'tok') }), { token: 'sk-ant-oat01-x', why: null });
+  // A new install: no hq yet.
+  const none = await accountTokenIfAny({ COMPANY_STATE_DIR: join(dir, 'nothing') });
+  assert.equal(none.token, undefined);
+  assert.match(none.why!, /no hq/);
+  // `company update` against an hq from before /api/accounts/choose: 404.
+  const old = createServer((_q, r) => { r.statusCode = 404; r.end('{"error":"not found"}'); });
+  await new Promise<void>((res) => old.listen(0, '127.0.0.1', res));
+  try {
+    writeFileSync(join(dir, 'hq.config.json'), JSON.stringify({ port: (old.address() as { port: number }).port }));
+    writeFileSync(join(dir, 'api-token'), 'k');
+    const r = await accountTokenIfAny({ COMPANY_STATE_DIR: dir });
+    assert.equal(r.token, undefined);
+    assert.match(r.why!, /hq chose no account: not found/);
+  } finally { old.close(); }
 });

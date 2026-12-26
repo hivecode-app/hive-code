@@ -41,7 +41,7 @@ test('simulated night: one hour, 3 tasks on 2 slots, < 5% empty, correct morning
     const { hq } = env;
     hq.inbox.add({ kind: 'go', title: 'פריסת hq', from_identity: 'ac-ceo' });
     hq.mailbox.tell({ msg_id: 'n-1', to: 'yoav', body: 'לילה' });
-    await until(() => byRef(env, 1)?.state === 'running' && byRef(env, 2)?.state === 'running', 3000, 'two night tasks running');
+    await until(() => byRef(env, 1)?.state === 'running' && byRef(env, 2)?.state === 'running', 'two night tasks running');
     assert.equal(hq.store.toggle('night'), true);
     assert.equal(byRef(env, 3)!.state, 'queued', 'two slots only');
     assert.equal(byRef(env, 4)!.state, 'queued');
@@ -55,7 +55,7 @@ test('simulated night: one hour, 3 tasks on 2 slots, < 5% empty, correct morning
         await hq.scheduler.completeTask(byRef(env, n)!.id);
         open.delete(n);
       };
-      if (m === 20) { await finish(1); await until(() => byRef(env, 3)!.state === 'running', 3000, 'slot refilled at once'); }
+      if (m === 20) { await finish(1); await until(() => byRef(env, 3)!.state === 'running', 'slot refilled at once'); }
       if (m === 35) await finish(2);
       if (m === 50) await finish(3);
     }
@@ -127,7 +127,7 @@ test('switches: night-scheduler off pulls nothing from GitHub, morning-summary o
   try {
     const { hq } = env;
     hq.store.setToggle('night', true);
-    await until(() => !!hq.night.current(), 3000, 'night from the board switch');
+    await until(() => !!hq.night.current(), 'night from the board switch');
     await minute(env);
     assert.deepEqual(calls, []);
     assert.equal(byRef(env, 1), undefined);
@@ -218,10 +218,10 @@ test('a GitHub refresh that returns after the night ended queues nothing into th
     hq.night.issues = async () => { await new Promise<void>((r) => { release = r; }); return [issue(1, 'א'), issue(9, 'חדש')]; };
     env.clock.advance(hq.night.refreshMs);
     await hq.night.sweep();
-    await until(() => !!release, 1000, 'refresh in flight');
+    await until(() => !!release, 'refresh in flight');
     hq.night.end('owner');
     release();
-    await new Promise((r) => setTimeout(r, 30));
+    await hq.store.idle(); // the refresh ran to its end
     assert.equal(byRef(env, 1)!.state, 'night_wait');
     assert.equal(byRef(env, 9), undefined);
     assert.equal(hq.scheduler.queue().length, 0);

@@ -66,10 +66,19 @@ export function siteOf(url: string): string {
   return parts.slice(-n).join('.');
 }
 
+/** An address as the store keeps it, without its query, fragment and sign-in details: a page after a sign-in often carries a code or a token
+ *  there, and hq.db goes into backups. The worker that waits on the handoff, or ends it, still hears the whole of the last one,
+ *  from memory (`last`); one that is told by mail gets it as the store has it. */
+export function bare(url: string): string {
+  try { const u = new URL(url); return u.origin === 'null' ? `${u.protocol}${u.pathname}` : `${u.origin}${u.pathname}`; } catch { return url.split(/[?#]/)[0]!; }
+}
+
 /** A tab with nothing on it to act on: a new tab, or browser-memory's own about:blank#browser-memory-… marker. */
 export function isBlank(url: string): boolean {
   return !url || /^(about:blank|about:newtab|chrome:\/\/new-tab-page|chrome:\/\/newtab)([#?/]|$)/i.test(url);
 }
+
+const KEEP_MS = 10 * 60_000;
 
 export class TabHandoffs {
   private store: Store;
@@ -77,7 +86,14 @@ export class TabHandoffs {
   private mailbox: Mailbox;
   private cfg: TabConfig;
   readonly browser: TabBrowser;
+  /** The last address of a handoff as it was, for the worker that asked: in memory only, until KEEP_MS after it ended. */
+  private last = new Map<string, string>();
   private waiters = new Map<string, Set<(v: HandoffView) => void>>();
+  /** The long-poll's own end, after `ms`; returns its cancel. A test replaces it (task 2292): its long-poll ends with the handoff. */
+  after = (fn: () => void, ms: number): (() => void) => { const t = setTimeout(fn, ms); return () => clearTimeout(t); };
+
+  /** How many long-polls wait on this handoff now. */
+  waiting(id: string): number { return this.waiters.get(id)?.size ?? 0; }
 
   constructor(store: Store, inbox: Inbox, mailbox: Mailbox, cfg: TabConfig, browser: TabBrowser) {
     this.store = store;
@@ -85,6 +101,10 @@ export class TabHandoffs {
     this.mailbox = mailbox;
     this.cfg = cfg;
     this.browser = browser;
+    // Rows an earlier version wrote with the whole address.
+    for (const r of store.db.prepare(`SELECT id, url, final_url FROM tab_handoffs WHERE url GLOB '*[?#@]*' OR final_url GLOB '*[?#@]*'`).all() as Pick<HandoffRow, 'id' | 'url' | 'final_url'>[]) {
+      store.db.prepare('UPDATE tab_handoffs SET url = ?, final_url = ? WHERE id = ?').run(bare(r.url), r.final_url && bare(r.final_url), r.id);
+    }
     browser.onTargetGone = (targetId) => {
       for (const r of this.live().filter((x) => x.target_id === targetId)) this.end(r.id, 'closed', 'tab-closed');
     };
@@ -103,10 +123,11 @@ export class TabHandoffs {
   }
 
   private busy(holder: HandoffRow, from: string | null): HandoffError {
-    // Not a second link even for the same worker: the first one may already be open on his phone.
+    // Not a second link even for the same worker: the first one may already be open on his phone. The address as the store
+    // has it: the whole one is only for the worker that waits on it.
     return new HandoffError(409, holder.from_identity === from
       ? `you already have a live handoff for ${holder.domain}`
-      : `${holder.from_identity ?? 'someone'} is already signing in to ${holder.domain}`, this.view(holder));
+      : `${holder.from_identity ?? 'someone'} is already signing in to ${holder.domain}`, { ...this.view(holder), final_url: holder.final_url });
   }
 
   private row(id: string): HandoffRow | undefined {
@@ -123,7 +144,7 @@ export class TabHandoffs {
   }
 
   view(r: HandoffRow): HandoffView {
-    return { id: r.id, state: r.state, domain: r.domain, from: r.from_identity, expires_at: r.expires_at, final_url: r.final_url, ended_by: r.ended_by };
+    return { id: r.id, state: r.state, domain: r.domain, from: r.from_identity, expires_at: r.expires_at, final_url: this.last.get(r.id) ?? r.final_url, ended_by: r.ended_by };
   }
 
   get(id: string): HandoffView | undefined {
@@ -169,7 +190,7 @@ export class TabHandoffs {
     const token = randomBytes(24).toString('base64url'); // 192 bit
     const link = `${this.cfg.baseUrl.replace(/\/$/, '')}/h/${token}`;
     this.store.db.prepare(`INSERT INTO tab_handoffs (id, token_hash, from_identity, target_id, own_window, url, domain, what, need, created_at, expires_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, sha(token), n.from, target, ownWindow, url, domain, n.what ?? '', n.need ?? null, now, now + ttl);
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, sha(token), n.from, target, ownWindow, bare(url), domain, n.what ?? '', n.need ?? null, now, now + ttl);
     // Title is the site: the app shows it as the domain chip (APP-SPEC §9.1).
     const item = this.inbox.add({
       kind: 'login', title: domain || 'בקשה בדפדפן', body: n.what ?? '', from_identity: n.from, blocking: true,
@@ -205,7 +226,7 @@ export class TabHandoffs {
   }
 
   noteUrl(id: string, url: string): void {
-    if (url) this.store.db.prepare(`UPDATE tab_handoffs SET final_url = ? WHERE id = ? AND state = 'live'`).run(url, id);
+    if (url && this.store.db.prepare(`UPDATE tab_handoffs SET final_url = ? WHERE id = ? AND state = 'live'`).run(bare(url), id).changes) this.last.set(id, url);
   }
 
   /**
@@ -219,14 +240,14 @@ export class TabHandoffs {
       const set = this.waiters.get(id) ?? new Set();
       this.waiters.set(id, set);
       const done = (v: HandoffView) => {
-        clearTimeout(timer);
+        cancel();
         signal?.removeEventListener('abort', gone);
         set.delete(done);
         if (!set.size) this.waiters.delete(id);
         resolve(v);
       };
       const gone = () => done(this.get(id)!);
-      const timer = setTimeout(gone, Math.max(0, Math.min(ms, 60_000)));
+      const cancel = this.after(gone, Math.max(0, Math.min(ms, 60_000)));
       set.add(done);
       signal?.addEventListener('abort', gone, { once: true });
       if (signal?.aborted) gone();
@@ -242,8 +263,9 @@ export class TabHandoffs {
     const r = this.row(id);
     if (!r) return undefined;
     const changed = this.store.db.prepare(`UPDATE tab_handoffs SET state = ?, ended_at = ?, ended_by = ?, final_url = COALESCE(?, final_url)
-      WHERE id = ? AND state = 'live'`).run(state, now, by, finalUrl || null, id).changes;
+      WHERE id = ? AND state = 'live'`).run(state, now, by, finalUrl ? bare(finalUrl) : null, id).changes;
     if (!changed) return this.get(id);
+    if (finalUrl) this.last.set(id, finalUrl);
     const v = this.get(id)!;
     // The worker hears it first; Chrome is cleaned up after, in the background (a slow or hung Chrome must
     // never delay "סיימתי" or the expiry sweep).
@@ -274,7 +296,7 @@ export class TabHandoffs {
   private mailRequester(r: HandoffRow, v: HandoffView, closer?: string): void {
     const itemId = r.inbox_id!;
     if (v.state === 'done') {
-      this.mailbox.complete(itemId, { note: v.final_url ? `הדף עכשיו: ${v.final_url}` : undefined, by: closer });
+      this.mailbox.complete(itemId, { note: v.final_url ? `הדף עכשיו: ${bare(v.final_url)}` : undefined, by: closer });
     } else if (v.state === 'cancelled') {
       this.mailbox.complete(itemId, { declined: true, by: closer });
     } else {
@@ -300,6 +322,7 @@ export class TabHandoffs {
   async sweep(): Promise<void> {
     const now = this.store.now();
     for (const r of this.live()) if (r.expires_at <= now) this.end(r.id, 'expired', 'ttl');
+    for (const id of this.last.keys()) { const r = this.row(id); if (!r || (r.ended_at ?? now) < now - KEEP_MS) this.last.delete(id); }
   }
 
   /** After a restart no view is attached, but a phone viewport can still sit on a tab (it survives the socket). */

@@ -8,6 +8,7 @@ import { charter, git, makeEnv, repo, until } from './helpers.ts';
 import { ownerCompletions } from '../src/owner-completions.ts';
 import { TaskCatalog } from '../src/task-product.ts';
 import { proofLines, taskProof } from '../src/task-proof.ts';
+import { MODEL_FRESH } from '../src/shifts.ts';
 import { buildTools, languageProblem, validateArgs } from '../../mcp-company/src/tools.ts';
 
 const PR = 'https://github.com/hive-owner/proj/pull/7';
@@ -77,6 +78,32 @@ test('the end is in the task\'s message and never in the system prompt', async (
     assert.match(body, /THE BRIEF[\s\S]*\*\*Done when:\*\*\n1\. תמונה מהטלפון מופיעה\n/);
     assert.ok(!body.includes('No code in this task'));
     assert.ok(!readFileSync(l.systemPromptFile!, 'utf8').includes('תמונה מהטלפון'));
+  } finally { await e.cleanup(); }
+});
+
+test('a task that a safeguards\' stop took out of its conversation starts again without its brief, nor what quotes it', async () => {
+  const e = await env();
+  try {
+    const t = await e.start({ done_when: ['THE END'], source_kind: 'goal', source: 'THE SOURCE', goal: 'THE GOAL', no_code: true });
+    const sent = () => e.hq.mailbox.list(t.worker).filter((m) => m.id.startsWith(`task-${t.id}-`)).map((m) => m.body);
+    assert.match(sent().join(), /THE BRIEF[\s\S]*THE END[\s\S]*THE SOURCE/, 'the first time it has all of it');
+    const before = new Set(sent());
+    await e.hq.shifts.stop(e.hq.scheduler.task(t.id)!.shift_id!, 'rest');
+    await until(() => e.hq.scheduler.task(t.id)!.state !== 'running', 5000, 'its run is over');
+    // The conversation that was stopped: a shift of the task that ended for that (fresh-conversation.ts).
+    e.hq.store.db.prepare(`INSERT INTO shifts (id, identity, shift_no, task_id, state, kind, end_reason, started_at) VALUES (?, ?, 0, ?, 'ended', 'work', ?, 1)`).run(`${t.worker}-0`, t.worker, t.id, MODEL_FRESH);
+    e.hq.store.db.prepare(`UPDATE tasks SET state = 'queued' WHERE id = ?`).run(t.id);
+    e.clock.advance(3600_000); // past the backoff of a restart
+    await e.hq.scheduler.fill();
+    await until(() => sent().some((b) => !before.has(b)), 5000, 'the message of the next run');
+    const again = sent().find((b) => !before.has(b))!;
+    assert.doesNotMatch(again, /THE BRIEF|THE END|THE SOURCE|THE GOAL|תמונות בצ/);
+    assert.match(again, /No code in this task[\s\S]*1 condition\(s\) are recorded[\s\S]*ask whoever opened the task/, 'how it closes, it still hears');
+    await until(() => e.hq.scheduler.task(t.id)!.state === 'running', 5000, 'it runs again');
+    const back = await t.done({});
+    assert.match(back, /was not closed[\s\S]*1\. \(text left out\)[\s\S]*ask whoever opened the task/);
+    assert.doesNotMatch(back, /THE END/, 'nor does the refusal to close quote it');
+    assert.equal(await t.done({ proof: [{ proven: true, how: 'x' }] }), 'done');
   } finally { await e.cleanup(); }
 });
 

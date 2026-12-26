@@ -107,6 +107,8 @@ export class Uploads {
     if (this.running < 2) this.running++; else await new Promise<void>(r=>this.waiting.push(r));
     try { await work(); } finally { const next=this.waiting.shift(); if(next) next(); else this.running--; }
   }
+  /** Conversions waiting for one of the two helpers to free up. */
+  get waitingJobs(): number { return this.waiting.length; }
   async drain(): Promise<void> { await Promise.allSettled([...this.imports,...this.completing.values()]); await Promise.allSettled(this.jobs.values()); }
   private async derive(id: string): Promise<void> {
     const u = this.get(id);
@@ -159,7 +161,7 @@ export class Uploads {
   }
   private async assemble(id: string, expectedSha256?: string): Promise<AttachmentDTO> {
     const session=this.status(id);
-    if(session.upload){await this.prepare(session.upload.id);return toDTO(this.get(session.upload.id)!);}
+    if(session.upload)return this.ready(session.upload.id);
     if(session.parts.length!==Math.ceil(session.bytes/UPLOAD_PART_BYTES))throw new UploadError(409,'upload has missing parts');
     const uid=`u-${randomUUID()}`,tmp=join(this.dir,`${uid}.tmp`),hash=createHash('sha256');
     let first:Buffer=Buffer.alloc(0),path:string|undefined;
@@ -175,15 +177,19 @@ export class Uploads {
       const kind=sniffFile(first,session.name);path=join(this.dir,`${uid}.${kind.ext}`);await rename(tmp,path);
       this.store.db.transaction(()=>{this.record(uid,path!,session.name,kind.mime,session.bytes);this.store.db.prepare('UPDATE upload_sessions SET upload_id=?,updated_at=? WHERE id=?').run(uid,this.store.now(),id);})();
     }catch(err){rmSync(tmp,{force:true});if(path)rmSync(path,{force:true});throw err;}
-    rmSync(join(this.dir,id),{recursive:true,force:true});await this.prepare(uid);return toDTO(this.get(uid)!);
+    rmSync(join(this.dir,id),{recursive:true,force:true});return this.ready(uid);
   }
+  /** The file is here: say so now and prepare it behind, as save() does. The app gives up on an answer after 90 seconds, and a
+   *  long recording can take longer; `upload.ready` brings the rest, and delivery to a worker waits for prepare (mailbox.ts). */
+  private ready(id: string): AttachmentDTO { this.store.bg(this.prepare(id),'upload.prepare'); return toDTO(this.get(id)!); }
 
-  importFiles(identity: string, files: string[], ref?: string): Promise<string[]> {
-    const job=this.copyFiles(identity,files,ref).finally(()=>this.imports.delete(job));this.imports.add(job);return job;
+  /** `staged`: what remote-files.ts pulled from the worker's node, already checked there. */
+  importFiles(identity: string, files: string[], ref?: string, staged?: string): Promise<string[]> {
+    const job=this.copyFiles(identity,files,ref,staged).finally(()=>this.imports.delete(job));this.imports.add(job);return job;
   }
-  private async copyFiles(identity: string, files: string[], ref?: string): Promise<string[]> {
+  private async copyFiles(identity: string, files: string[], ref?: string, staged?: string): Promise<string[]> {
     if(files.length>20)throw new UploadError(400,'at most 20 files per message');
-    const paths=files.map(p=>workerPath(this.store,join(this.dir,'..'),identity,p,ref));
+    const paths=files.map(p=>workerPath(this.store,join(this.dir,'..'),identity,p,ref,staged));
     for(const p of paths)if(!statSync(p).isFile()||statSync(p).size>UPLOAD_MAX_BYTES)throw new UploadError(400,'file must be regular and at most 200MB');
     mkdirSync(this.dir,{recursive:true,mode:0o700});const ids:string[]=[];
     try {
@@ -192,7 +198,7 @@ export class Uploads {
         try {
           const input=await openFile(source,constants.O_RDONLY|constants.O_NOFOLLOW);
           try {
-            workerPath(this.store,join(this.dir,'..'),identity,`/proc/self/fd/${input.fd}`,ref);
+            workerPath(this.store,join(this.dir,'..'),identity,`/proc/self/fd/${input.fd}`,ref,staged);
             await pipeline(input.createReadStream({autoClose:false}),new Transform({transform(chunk:Buffer,_encoding,done){bytes+=chunk.length;if(!first.length)first=chunk.subarray(0,8192);done(bytes>UPLOAD_MAX_BYTES?new UploadError(413,'file too large'):null,chunk);}}),createWriteStream(tmp,{flags:'wx',mode:0o600})); } finally { await input.close(); }
           const kind=sniffFile(first,basename(source));path=join(this.dir,`${id}.${kind.ext}`);await rename(tmp,path);this.record(id,path,basename(source),kind.mime,bytes);ids.push(id);
         }catch(err){rmSync(tmp,{force:true});if(path)rmSync(path,{force:true});throw err;}
@@ -226,6 +232,8 @@ export class Uploads {
     if (meta?.duration) details.push(`${meta.duration} שניות`);
     if (meta?.files) details.push(`${meta.files} קבצים`);
     if (meta?.readable?.length) details.push(`גרסה קריאה: ${meta.readable.join(', ')}`);
+    if (meta?.transcript_error) details.push(meta.transcript ? `התמליל חלקי: ${meta.transcript_error}` : `התמלול נכשל, אין תמליל: ${meta.transcript_error}`);
+    if (meta?.no_speech) details.push('אין דיבור לתמלול');
     if (meta?.error) details.push(`הכנת תצוגה נכשלה: ${meta.error}`);
     details.push(u.mime.startsWith('image/') ? 'פותחים ב-Read' : u.mime === 'application/pdf' ? 'קוראים ב-Read עם pages' : 'קוראים ב-Read או Bash');
     return `[קובץ מצורף: ${details.join(' · ')}]`;

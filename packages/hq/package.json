@@ -11,7 +11,7 @@
   "types": "src/index.ts",
   "scripts": {
     "start": "node src/main.ts",
-    "test": "node --test 'test/**/*.test.ts'",
+    "test": "HQ_SCAN_GUARD=1 node --import ../../scripts/lib/test-tmp.mjs --test 'test/**/*.test.ts'",
     "typecheck": "tsc -p . --noEmit"
   },
   "dependencies": {

@@ -10,13 +10,15 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-function fakeCdp(slow: Record<string, number> = {}) {
+/** `slow`: a method's call waits that long. `hold`: it waits for that promise, so a test knows it is still running. */
+function fakeCdp(slow: Record<string, number> = {}, hold: Record<string, Promise<unknown>> = {}) {
   const calls: { method: string; params: any }[] = [];
   let listener: (m: string, p: any) => void = () => {};
   const cdp: CdpLike = {
     send: async (method: string, params: any = {}) => {
       calls.push({ method, params });
       if (slow[method]) await new Promise((r) => setTimeout(r, slow[method]));
+      if (method in hold) await hold[method];
       if (method === 'Runtime.evaluate') return { result: { value: String(params.expression).includes('activeElement') ? { editable: true, type: 'text' } : 'https://www.namecheap.com/myaccount/login/' } };
       return {};
     },
@@ -75,19 +77,22 @@ test('phone view: input runs in order (text after a tap waits for it), a move af
 });
 
 test('phone view: a slow touch never holds up "סיימתי" or frame acks, and waiting moves collapse to the newest', async () => {
-  const f = fakeCdp({ 'Input.dispatchTouchEvent': 200 });
-  let done = 0;
+  // The touches hang until the test lets them go (task 2292: a 200 ms touch against a 100 ms bound raced a loaded machine).
+  let letGo!: () => void;
+  const f = fakeCdp({}, { 'Input.dispatchTouchEvent': new Promise<void>((r) => { letGo = r; }) });
+  let done = false;
   const b = new CdpTabBrowser('http://unused', () => {}, f.cdp);
   const phone = new Phone();
-  await b.attachPhone('T1', phone as any, size, { onDone() { done = Date.now(); }, onUrl() {} });
+  await b.attachPhone('T1', phone as any, size, { onDone() { done = true; }, onUrl() {} });
   f.calls.length = 0;
-  const t0 = Date.now();
   phone.in({ t: 'touch', type: 'touchStart', pts: [[10, 10, 1]] });
   for (let i = 1; i <= 10; i++) phone.in({ t: 'touch', type: 'touchMove', pts: [[10, 10 + i, 1]] });
   phone.in({ t: 'done' });
-  assert.ok(done && done - t0 < 100, '"סיימתי" did not wait for the touches');
+  await until(() => f.calls.some((c) => c.method === 'Input.dispatchTouchEvent'), 'the first touch running');
+  assert.ok(done, '"סיימתי" did not wait for the touches: the first one is still running');
   phone.in({ t: 'touch', type: 'touchEnd', tap: false });
-  await until(() => f.calls.some((c) => c.method === 'Input.dispatchTouchEvent' && c.params.type === 'touchEnd'), 5000);
+  letGo();
+  await until(() => f.calls.some((c) => c.method === 'Input.dispatchTouchEvent' && c.params.type === 'touchEnd'));
   const touches = f.calls.filter((c) => c.method === 'Input.dispatchTouchEvent');
   assert.deepEqual(touches.map((c) => c.params.type), ['touchStart', 'touchMove', 'touchEnd'], 'one move, the newest');
   assert.equal(touches[1]!.params.touchPoints[0].y, 20);

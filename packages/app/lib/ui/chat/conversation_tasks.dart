@@ -5,6 +5,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../data/backend.dart';
+import '../../data/foreground.dart';
 import '../../data/store.dart';
 import '../../l10n/app_localizations.dart';
 import '../../model/models.dart';
@@ -66,12 +67,13 @@ class ChatTaskFeed {
   static ValueNotifier<bool> get orgFailed => _org.failed;
   static Future<void> load(Backend backend) => Future.wait([_tasks.load(backend), _org.load(backend)]);
 
-  // One 30-second refresh for every builder on screen (the chat and its panel), not one each.
+  // One 30-second refresh for every builder on screen (the chat and its panel), not one each; only while the app is
+  // in front, and once on coming back.
   static final _watching = <Object, Backend Function()>{};
-  static Timer? _timer;
+  static ForegroundTimer? _timer;
   static void _watch(Object who, Backend Function() backend) {
     _watching[who] = backend;
-    _timer ??= Timer.periodic(const Duration(seconds: 30), (_) {
+    _timer ??= ForegroundTimer(const Duration(seconds: 30), () {
       if (_watching.isNotEmpty) load(_watching.values.last());
     });
   }
@@ -93,11 +95,10 @@ class ChatTasksBuilder extends StatefulWidget {
   State<ChatTasksBuilder> createState() => _ChatTasksBuilderState();
 }
 
-class _ChatTasksBuilderState extends State<ChatTasksBuilder> with WidgetsBindingObserver {
+class _ChatTasksBuilderState extends State<ChatTasksBuilder> {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       ChatTaskFeed._watch(this, () => StoreScope.read(context).backend);
@@ -110,14 +111,8 @@ class _ChatTasksBuilderState extends State<ChatTasksBuilder> with WidgetsBinding
   }
 
   @override
-  void didChangeAppLifecycleState(AppLifecycleState s) {
-    if (s == AppLifecycleState.resumed) _load();
-  }
-
-  @override
   void dispose() {
     ChatTaskFeed._unwatch(this);
-    WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 

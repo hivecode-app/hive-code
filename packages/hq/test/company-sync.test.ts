@@ -46,17 +46,17 @@ test('a directive merged to the company repo is in the prompt of the next shift,
   const e = await env();
   try {
     e.hq.mailbox.tell({ to: 'yoav', body: 'hi' });
-    await until(() => e.launcher.launches.length > 0, 5000, 'the manager to run');
+    await until(() => e.launcher.launches.length > 0, 'the manager to run');
     const live = e.launcher.launches[0]!;
     const sha = e.merge('company/directives.md', '# Directives\n\n## dir-0012 · A task that is already done\n');
     recordPrMerged(e.hq.store, { repo: 'company', number: 2, title: 'dir-0012', project: null, by: 'yoav' });
-    await until(() => e.head() === sha, 5000, 'the checkout to move');
+    await until(() => e.head() === sha, 'the checkout to move');
     await e.hq.companySync.sync();
 
     e.hq.ingest.op({ id: 'y:1', v: 1, ts: new Date().toISOString(), identity: 'yoav', shift: 'yoav-1', sessionId: null, op: 'open_team',
       args: { name: 'New', purpose: 'y', project: 'agent-company' } } as WalEntry);
     await e.hq.scheduler.fill();
-    await until(() => e.launcher.launches.some((l) => l.taskId != null), 5000, 'launch');
+    await until(() => e.launcher.launches.some((l) => l.taskId != null), 'launch');
     const l = e.launcher.launches.find((x) => x.taskId != null)!;
     assert.match(readFileSync(l.systemPromptFile!, 'utf8'), /dir-0012/);
     assert.deepEqual(e.told(), []);
@@ -72,23 +72,10 @@ test('org.yaml that changed is loaded without a restart, after the check; a memo
     assert.equal(e.hq.identityExists('dana'), false);
     const r = await e.hq.companySync.sync();
     assert.equal(r.state, 'advanced');
-    assert.equal(r.restart, undefined);
     assert.deepEqual(checked, [sha]);
     assert.equal(e.hq.identityExists('dana'), true);
     assert.equal((await e.hq.companySync.sync()).state, 'current');
     assert.equal(checked.length, 1, 'the same commit is not checked every round');
-  } finally { await e.cleanup(); }
-});
-
-test('org.yaml values hq reads only at start: the manager hears that hq needs a restart, once', async () => {
-  const e = await env();
-  try {
-    e.merge('company/org.yaml', ORG_YAML.replace('monitoring_lead: rotem', 'monitoring_lead: eli'));
-    assert.equal((await e.hq.companySync.sync()).restart, true);
-    e.merge('memory/a.md', 'a\n');
-    await e.hq.companySync.sync();
-    assert.equal(e.told().length, 1);
-    assert.match(e.told()[0]!.body, /systemctl --user restart agent-company-hq/);
   } finally { await e.cleanup(); }
 });
 

@@ -100,6 +100,7 @@ test('inbox quiet modes preserve emergencies and keep ordinary GO silent', () =>
   for (const [focus, night] of [[true, false], [false, true], [true, true], [false, false]]) {
     assert.equal(pushWorthy({ kind: 'go', blocking: true, urgency: 'urgent' }, focus!, 'yoav', night), !focus && !night);
     assert.equal(pushWorthy({ kind: 'incident', ref: 'accounts-all-full', blocking: true, urgency: 'urgent' }, focus!, 'yoav', night), true);
+    assert.equal(pushWorthy({ kind: 'incident', ref: 'owner-when-full:shop/api', blocking: false, urgency: 'urgent' }, focus!, 'yoav', night), true);
     assert.equal(pushWorthy({ kind: 'shift_failure', from_identity: 'yoav', blocking: true, urgency: 'urgent' }, focus!, 'yoav', night), true);
   }
 });
@@ -214,7 +215,7 @@ test('a previously pushed GO waits quietly on Telegram until focus ends', async 
   try {
     const {hq,clock}=env;hq.auth.link('phone',1);
     const item=hq.inbox.add({kind:'go',from_identity:'eli',title:'שחרור',blocking:true});
-    await new Promise(r=>setTimeout(r,20));assert.ok(hq.inbox.get(item.id)!.pushed_at);
+    await hq.store.idle();assert.ok(hq.inbox.get(item.id)!.pushed_at); // its push ran (task 2292: not a 20 ms sleep)
     hq.store.setToggle('focus',true);hq.auth.link('phone',-1);clock.advance(20*60_000);
     await hq.pusher.sweepUnacked();assert.equal(env.telegrams.length,0);
     hq.store.setToggle('focus',false);await hq.pusher.sweepUnacked();assert.equal(env.telegrams.length,1);

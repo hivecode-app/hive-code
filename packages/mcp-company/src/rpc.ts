@@ -1,7 +1,7 @@
 // Minimal MCP (JSON-RPC 2.0, newline-delimited over stdio) for the `company`
 // server. Transport-free: feed it lines, it returns reply lines.
 import { randomBytes } from 'node:crypto';
-import { COMPANY_API_VERSION } from '@company/shared';
+import { COMPANY_API_VERSION, OWNER } from '@company/shared';
 import type { OpName, OwnerLanguage, WalEntry } from '@company/shared';
 import type { RecallQuery, RecallResult } from './recall.ts';
 import { languageProblem, TOOL_BY_NAME, TOOLS, validateArgs } from './tools.ts';
@@ -9,7 +9,9 @@ import type { ToolDef } from './tools.ts';
 import type { Settled } from './wal.ts';
 
 /** Ops answered with hq's verdict instead of {queued:true}: their rejection must reach the caller in the same turn (#69). */
-const SYNC_OPS: ReadonlySet<OpName> = new Set(['open_team', 'compose_home', 'show']);
+const SYNC_OPS: ReadonlySet<OpName> = new Set(['open_team', 'compose_home', 'show', 'request_go']);
+/** request_go waits only for what hq knows about earlier faults: with no answer it is queued, as always. */
+const GO_WAIT_MS = 3000;
 
 export const SERVER_NAME = 'company';
 export const SERVER_VERSION = '0.1.0';
@@ -33,6 +35,11 @@ export interface ServerDeps {
   access?: (req: Record<string, unknown>) => Promise<unknown>;
   /** resources: hq's read-only picture of the machines, as text. */
   resources?: () => Promise<string>;
+  /**
+   * tell: asks hq whether the recipient is a closed task's worker before the op is written, so the refusal comes back in
+   * this call and not as a bounce that wakes the sender for another turn. Null (hq slow or away): the tell goes on as usual.
+   */
+  reach?: (to: string, ref?: string) => Promise<{ refused: boolean; reason?: string } | null>;
   /** reserve / release: hq answers in the same call (reserve may wait for a place, up to ~100s). */
   lease?: (req: Record<string, unknown>) => Promise<unknown>;
   now?: () => Date;
@@ -110,6 +117,11 @@ export function createServer(deps: ServerDeps) {
       }
     }
 
+    if (def.name === 'tell' && deps.reach && typeof args.to === 'string' && args.to !== OWNER && args.to !== 'hq') {
+      const r = await deps.reach(args.to, typeof args.ref === 'string' ? args.ref : undefined).catch(() => null);
+      if (r?.refused) return text(r.reason ?? 'The message was not sent: this task is already closed. To go on with it, open a new team (`open_team`).', true);
+    }
+
     const t = now();
     const entry: WalEntry = {
       id: newEntryId(deps.ctx.shift, t), v: COMPANY_API_VERSION, ts: t.toISOString(),
@@ -126,7 +138,7 @@ export function createServer(deps: ServerDeps) {
     // A wrong id in `replaces` leaves the old record in force, so the worker hears it now.
     const checked = entry.op === 'remember' && (args.replaces ?? args.restores ?? args.review_at) != null;
     if ((SYNC_OPS.has(entry.op) || files || checked) && deps.waitSettled) {
-      const r = await deps.waitSettled(entry.id, deps.syncTimeoutMs ?? (files || entry.op === 'show' ? 60_000 : 5000));
+      const r = await deps.waitSettled(entry.id, deps.syncTimeoutMs ?? (files || entry.op === 'show' ? 60_000 : entry.op === 'request_go' ? GO_WAIT_MS : 5000));
       if (r?.outcome === 'fail') {
         const b = (r.body ?? {}) as { reason?: unknown; error?: unknown };
         const why = typeof b.reason === 'string' ? b.reason : typeof b.error === 'string' ? b.error : `HTTP ${r.status}`;

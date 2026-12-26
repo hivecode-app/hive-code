@@ -831,6 +831,9 @@ class _ShownErrorState extends State<ShownError> {
 
 /// A screen still loading after [after] is an error he is shown (error-catcher): it goes to hq once,
 /// and "נשלח לטיפול" shows under what is loading. [child] is the spinner and its word.
+/// Only time on screen counts: hidden or paused no frame runs, so a load that already ended (a request cut
+/// at 30s) still shows its spinner. Hiding the app stops the count, showing it again starts it over, and the
+/// verdict waits for the next frame, so a load that ended in the same moment removes the watch first.
 class LoadingWatch extends StatefulWidget {
   const LoadingWatch({super.key, required this.screen, required this.child, this.after = const Duration(seconds: 15)});
   final String screen;
@@ -843,20 +846,41 @@ class LoadingWatch extends StatefulWidget {
 
 class _LoadingWatchState extends State<LoadingWatch> {
   Timer? _timer;
+  AppLifecycleListener? _life;
   bool stuck = false;
+
+  /// Inactive still draws frames and is seen (split screen out of focus, a permission dialog): it counts.
+  static bool get _onScreen => switch (WidgetsBinding.instance.lifecycleState) {
+        null || AppLifecycleState.resumed || AppLifecycleState.inactive => true,
+        _ => false,
+      };
+
+  void _count() {
+    _timer?.cancel();
+    _timer = null;
+    if (stuck || !_onScreen) return;
+    _timer = Timer(widget.after, () async {
+      _timer = null;
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted || stuck || !_onScreen || _timer != null) return;
+      reportShown('stuck', UiCopy.copy.thisScreenHas(widget.after.inSeconds), screen: widget.screen);
+      setState(() => stuck = true);
+    });
+  }
 
   @override
   void initState() {
     super.initState();
-    _timer = Timer(widget.after, () {
-      reportShown('stuck', UiCopy.copy.thisScreenHas(widget.after.inSeconds), screen: widget.screen);
-      if (mounted) setState(() => stuck = true);
+    _life = AppLifecycleListener(onStateChange: (_) {
+      if (!_onScreen || _timer == null) _count();
     });
+    _count();
   }
 
   @override
   void dispose() {
     _timer?.cancel();
+    _life?.dispose();
     super.dispose();
   }
 

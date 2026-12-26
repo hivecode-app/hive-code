@@ -2,40 +2,41 @@ import { setupMayRun, workSettings } from './onboarding.ts';
 // Shift lifecycle in hq (B.2, B.5): request (new or resume), connect to the shift-host socket,
 // fold its logged frames into facts on the shift row, reconnect after hq restarts.
 import { EventEmitter } from 'node:events';
-import { spawn } from 'node:child_process';
+import { execFile as spawnerExec } from './spawner.ts';
 import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve as resolvePath } from 'node:path';
 import { createInterface } from 'node:readline';
-import { statePaths, shiftLogPath, shiftSocketPath, shiftDir, PRIME_BUDGETS, type EngineDelta, type LoggedFrame, type HostInfo, type PrimeFile } from '@company/shared';
+import { statePaths, WAKE_HOOK_EVENT, shiftLogPath, shiftSocketPath, shiftDir, PRIME_BUDGETS, loadNames, ownerLanguageReminder, type EngineDelta, type LoggedFrame, type HostInfo, type PrimeFile } from '@company/shared';
 import { projectSlug } from '@company/adapter';
 import { HostClient, type HostConnection } from './host-client.ts';
 import { procStart, sessionIdFor } from './proc.ts';
 import type { Store } from './store.ts';
 import type { HqConfig } from './config.ts';
-import { getIdentity, isStandingWorker, type IdentityRow } from './org.ts';
+import { getIdentity, isStandingWorker, teamOf, type IdentityRow } from './org.ts';
 import { domainOf } from './domains.ts';
 import { buildSystemPrompt, writeSystemPrompt, type TaskDomain } from './system-prompt.ts';
 import { createdPrFrom, createsPr, recordTaskPr } from './task-prs.ts';
 import { prMergedFrom, recordPrMerged } from './merged.ts';
-import { noWorkers, readCharter, Workspaces } from './workspace.ts';
+import { noWorkers, readCharter, Workspaces, WorktreeMissing } from './workspace.ts';
 import { cacheLeft, recordTurn } from './cache-use.ts';
 import { finishedBrief, handoffYaml, writeWorkLog } from './finished-brief.ts';
 import { contextTokens, restRotationDue } from './rotation.ts';
+import { lowerModel } from './model-switch.ts';
 import { codexOf } from './codex-quota.ts';
 import { autoEnvironment, launchMode, recordDenial } from './permission-mode.ts';
+import type { PrimeMemory } from './recall.ts';
 
 /** `chat`: the owner talks to a task worker whose task is closed (RequestOpts.chat). */
 export type ShiftKind = 'work' | 'resident' | 'foreign' | 'chat';
 
 /** shifts.machine of this machine (nodes.ts LOCAL; not imported, nodes.ts imports this file). */
 const LOCAL = 'local';
-
+/** The account of a shift that runs on its node's own login: no row of `accounts`, so its quota is not counted as ours. */
+const nodeAccount = (machine: string) => `node:${machine}`;
+export const onNodeLogin = (account: string | null | undefined): boolean => !!account?.startsWith('node:');
 /** How long a stop waits for the host's `exited` frame. The adapter gives claude up to 10 s (stdin, SIGTERM, SIGKILL). */
 const STOP_WAIT_MS = 15_000;
-
-/** The account a node's shift is recorded on: its own login there, none of the accounts here. */
-export const nodeAccount = (machine: string) => `node:${machine}`;
 
 export interface ShiftRow {
   id: string; identity: string; shift_no: number; session_id: string | null; state: string; kind: ShiftKind;
@@ -53,6 +54,10 @@ export interface ShiftRow {
   rest_handoff_at: number | null;
   /** Auto mode: the last blocked action, until the worker reports it or its turn ends (permission-mode.ts). */
   denied: string | null;
+  /** The model this run fell to after a safeguards' stop (model-switch.ts); null = on the one hq started it with. */
+  lower_model: string | null;
+  /** The Claude Code this run is on (its host's hello, then every init); null = not known yet. */
+  cli_version: string | null;
 }
 
 export interface LaunchSpec {
@@ -79,8 +84,13 @@ export interface LaunchSpec {
   unit: string;
   /** L0 + L1 (B.3), passed as --append-system-prompt-file. */
   systemPromptFile?: string;
-  /** Account the shift runs on (B.7); configDir absent = the CLI's own ~/.claude login. */
+  /** Account the shift runs on (B.7, #398): a row of `accounts`, on every machine. */
   account?: string | null;
+  /** The account's token here (accounts.ts setToken), and its sha256: the shift runs on it (CLAUDE_CODE_OAUTH_TOKEN). A
+   *  node gets it written there for every launch (nodes.ts RemoteLauncher). Absent: Codex, or an account on its login. */
+  oauthTokenFile?: string | null;
+  tokenSha?: string | null;
+  /** An account on its login: its config dir here; null = the CLI's own ~/.claude. A node runs on its own login instead. */
   configDir?: string | null;
   /** Where it runs: 'local' (this machine) or a node's name (nodes.ts). */
   machine?: string;
@@ -117,16 +127,70 @@ export interface RequestOpts {
   chat?: boolean;
 }
 
+/** Task 2287: a hook's payload as the log keeps it. A tool's whole output (a file read, a diff, a build log) went into
+ *  every hook.PostToolUse row, 1.2GB of hq.db, and nothing reads it back: each long text keeps its head and its length,
+ *  a long list its first items, and a payload still over HOOK_PAYLOAD_MAX (many short texts) only its top-level
+ *  scalars (tool_name, session_id…). What acts on a hook (noteMerge, the wake hook) gets the payload whole. */
+export const HOOK_TEXT_MAX = 2000;
+export const HOOK_LIST_MAX = 50;
+export const HOOK_PAYLOAD_MAX = 32_000;
+export function forLog(v: unknown): unknown {
+  const out = trimmed(v);
+  const size = JSON.stringify(out)?.length ?? 0;
+  if (size <= HOOK_PAYLOAD_MAX || !out || typeof out !== 'object' || Array.isArray(out)) return out;
+  const top = Object.fromEntries(Object.entries(out).filter(([, x]) => x === null || typeof x !== 'object'));
+  return { ...top, _trimmed: size };
+}
+function trimmed(v: unknown): unknown {
+  if (typeof v === 'string') return v.length > HOOK_TEXT_MAX ? `${v.slice(0, HOOK_TEXT_MAX)}… [${v.length} תווים]` : v;
+  if (Array.isArray(v)) return v.length > HOOK_LIST_MAX ? [...v.slice(0, HOOK_LIST_MAX).map(trimmed), `… [${v.length} פריטים]`] : v.map(trimmed);
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, trimmed(x)]));
+  return v;
+}
 /** Why he cannot talk to a finished worker itself, whatever the load (ShiftManager.chatRefusal). */
 export type ChatRefusal = 'not_finished' | 'never_ran' | 'codex' | 'codex_only' | 'other_machine';
 
 /** request({forceNew, spareTurn}) found the identity's current shift in the middle of something. */
 export class ShiftBusyError extends Error {}
+/**
+ * Every Claude account is blocked (accounts.ts parkedUntil, invariant 17): no run starts until one reopens. A ShiftBusyError,
+ * so the scheduler waits with no backoff; a message keeps its place (mailbox QUOTA_PARKED).
+ */
+export class QuotaParked extends ShiftBusyError {}
 
-/** The account a new run goes to (B.7). configDir null = the CLI's own ~/.claude login (dir-0016). */
-export interface AccountChoice { name: string; configDir: string | null }
+/** The account a new run goes to (B.7, #398): its token, on whatever machine it runs. */
+export interface AccountChoice { name: string; tokenFile: string | null; tokenSha: string | null;
+  /** Without a token: the managed config dir its login is in; null = the CLI's own ~/.claude. */
+  configDir: string | null }
 
-const NEW_SHIFT_REASONS = new Set(['rotation', 'task_done', 'role_change', 'machine_move', 'resume_rejected', 'stuck']);
+/** The token a node holds for a shift is not the one hq sent (nodes.ts RemoteLauncher): drift, the accounts' owner hears it. */
+export class TokenDrift extends Error {
+  readonly account: string;
+  readonly machine: string;
+  constructor(account: string, machine: string, msg: string) { super(msg); this.account = account; this.machine = machine; }
+}
+
+/**
+ * A run's machine is no longer a node of hq.config.json (#562): not one that does not answer now (nodes.ts NodeUnreachable,
+ * which is waited for), one that is gone. Nothing there can be stopped or reached again, so its run counts as dead.
+ */
+export class NodeGone extends Error {
+  override name = 'NodeGone';
+  readonly machine: string;
+  constructor(machine: string) { super(`no node ${machine} in hq.config.json`); this.machine = machine; }
+}
+
+/** A conversation that was stopped by the safeguards ends, and a new one goes on from its handoff (fresh-conversation.ts). */
+export const MODEL_FRESH = 'model_fresh';
+
+const NEW_SHIFT_REASONS = new Set([MODEL_FRESH, 'rotation', 'task_done', 'role_change', 'machine_move', 'resume_rejected', 'stuck']);
+
+/**
+ * SQL on `messages`: read in a conversation that ended for MODEL_FRESH, or before it. It may be what the safeguards stopped, so
+ * its text does not go into the prime of a later conversation. Not one that a later conversation took in.
+ */
+const STOPPED_BEFORE = `(state = 'seen' AND EXISTS (SELECT 1 FROM shifts f WHERE f.identity = messages.to_identity AND f.end_reason = '${MODEL_FRESH}'
+  AND messages.created_at <= f.ended_at AND NOT EXISTS (SELECT 1 FROM shifts l WHERE l.id = messages.shift_id AND l.shift_no > f.shift_no)))`;
 
 /** `systemctl --user` needs the user bus; a shell started outside the session may lack XDG_RUNTIME_DIR. */
 function userBusEnv(): NodeJS.ProcessEnv {
@@ -134,13 +198,15 @@ function userBusEnv(): NodeJS.ProcessEnv {
   return process.env.XDG_RUNTIME_DIR || uid == null ? process.env : { ...process.env, XDG_RUNTIME_DIR: `/run/user/${uid}` };
 }
 
+/** Through the spawner (spawner.ts), not a fork of hq: four at a shift's start, two at its stop. */
 function systemctl(args: string[]): Promise<{ code: number | null; err: string }> {
   return new Promise((resolve) => {
-    const p = spawn('systemctl', ['--user', ...args], { stdio: ['ignore', 'ignore', 'pipe'], env: userBusEnv() });
-    let err = '';
-    p.stderr.on('data', (d) => { err += String(d); });
-    p.on('error', (e) => resolve({ code: -1, err: e.message }));
-    p.on('exit', (code) => resolve({ code, err: err.trim() }));
+    spawnerExec('systemctl', ['--user', ...args], { env: userBusEnv() }, (e, _out, stderr) => {
+      if (!e) return resolve({ code: 0, err: stderr.trim() });
+      if (typeof e.code === 'number') return resolve({ code: e.code, err: stderr.trim() });
+      // Killed by a signal: no exit code. A spawn error (ENOENT…): -1 with its message, as before.
+      resolve(e.signal || e.killed ? { code: null, err: stderr.trim() || e.message } : { code: -1, err: e.message });
+    });
   });
 }
 
@@ -165,7 +231,8 @@ export function hostArgs(spec: LaunchSpec, stateDir: string): Record<string, str
     ...(spec.companyMcp && spec.provider !== 'codex' ? { 'company-mcp': spec.companyMcp } : {}),
     ...(spec.autoEnvironment ? { 'permission-mode': 'auto', 'auto-environment': spec.autoEnvironment } : {}),
     ...(spec.systemPromptFile ? { 'append-system-prompt-file': spec.systemPromptFile } : {}),
-    ...(spec.configDir ? { 'config-dir': spec.configDir } : {}),
+    ...(spec.oauthTokenFile ? { 'oauth-token-file': spec.oauthTokenFile } : {}),
+    ...(spec.configDir && !spec.oauthTokenFile ? { 'config-dir': spec.configDir } : {}),
   };
 }
 
@@ -224,11 +291,13 @@ export interface ShiftEvents {
   live: [ShiftRow];
   delta: [ShiftRow, EngineDelta];
   frame: [ShiftRow, LoggedFrame, boolean]; // live=false: replayed after a reconnect
-  ended: [ShiftRow, string];
+  ended: [ShiftRow, string, string]; // the row, why, the state it ended from (`starting`: it never came up)
   unread: [ShiftRow]; // its process is gone and nothing more comes from it: what is still `delivered` there was never read
   launchFailed: [string, string, Error]; // identity, shiftId, error
+  tokenDrift: [ShiftRow, TokenDrift];
   codexLimit: [ShiftRow, string]; // a Codex task worker's turn hit the usage limit: the error text
   deniedStop: [ShiftRow, string, number, string | null]; // auto mode: the turn ended after a block nobody heard of, or the process did (its end reason); the last seq
+  wakeHook: [ShiftRow, Record<string, unknown>]; // a CronCreate/ScheduleWakeup the hook turned into a wake (WAKE_HOOK_EVENT)
 }
 
 export class ShiftManager extends EventEmitter<ShiftEvents> {
@@ -299,13 +368,13 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     return this.locked(identity, () => this.requestUnlocked(identity, opts));
   }
 
-  /** A task worker (team_kind task) whose task is done: no shift starts for it again except by hand. */
+  /** A task worker (team_kind task) whose task ended (as in mailbox.ts taskClosed): no shift starts for it again except by hand. */
   private taskClosed(identity: string, taskId?: number | null): boolean {
     const r = (taskId != null
       ? this.store.db.prepare('SELECT state FROM tasks WHERE id = ?').get(taskId)
       : this.store.db.prepare(`SELECT t.state FROM tasks t JOIN identities i ON i.id = t.identity
           WHERE t.identity = ? AND i.team_kind = 'task' ORDER BY t.id DESC LIMIT 1`).get(identity)) as { state: string } | undefined;
-    return r?.state === 'done';
+    return r?.state === 'done' || r?.state === 'closed';
   }
 
   private async requestUnlocked(identity: string, opts: RequestOpts): Promise<ShiftRow> {
@@ -328,6 +397,14 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       return cur;
     }
     if (cur && opts.forceNew && opts.spareTurn && this.midTurn(cur)) throw new ShiftBusyError(`${identity} is in the middle of a turn`);
+    // Every account blocked: nothing starts, and a running shift is not stopped for a start that would only fail.
+    const parked = onCodex ? null : this.quotaParked?.() ?? null;
+    if (parked) throw new QuotaParked(parked);
+    // A worktree that is lost does not cost the running shift: the check comes before the stop.
+    if (cur && opts.forceNew && !opts.cwd) {
+      const pre = this.taskCwd(opts.taskId ?? null, identity);
+      if (pre) await this.checkTaskCwd(pre);
+    }
     if (cur && opts.forceNew) await this.stopUnlocked(cur.id, opts.reason);
     // Checked under the identity's lock: a request queued before close_team/status done never launches a closed task.
     if (opts.chat) {
@@ -343,7 +420,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     // A shift number whose session never ran (launch/stop failed before any frame) is reused as new.
     const neverRan = !!last && last.host_seq === 0 && last.run_start_seq == null;
     // A lead that rested past its prompt cache with a big context: a resume would write all of it to the cache again (rotation.ts).
-    const restRotate = !!last && !opts.forceNew && !neverRan && !cur && restRotationDue(this.cfg, this.store, last, this.store.now());
+    const restRotate = !!last && !opts.forceNew && !neverRan && !cur && !this.keepConversation?.(identity) && restRotationDue(this.cfg, this.store, last, this.store.now());
     // A conversation goes on in the full session only while its prompt cache is warm; else a new one starts from the summary.
     const wouldResume = opts.chat ? !!this.chatCache(last!) : !!last && last.kind !== 'chat' && (last.account === 'codex') === onCodex && !neverRan && !opts.forceNew && !NEW_SHIFT_REASONS.has(last.end_reason ?? '')
       && !restRotate && !this.pastTask(identity, last.task_id) && (!ownTask || last.task_id === ownTask.id);
@@ -353,6 +430,9 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     const remoteConversation = !!this.cfg.codexLean && taskMachine !== LOCAL;
     const machine = remoteConversation ? LOCAL : taskMachine;
     if (remoteConversation) cwd = this.cfg.defaultCwd; // Never silently edit another machine's worktree here.
+    // An open task's worktree, through worktreeOk before anything is spawned in it (task 1730). The scheduler's start passes
+    // a cwd it has just checked (prepareWorktree).
+    if (!opts.cwd && !remoteConversation) await this.checkTaskCwd(cwd);
     // The session lives where it ran (Claude Code keeps sessions per cwd, per machine): elsewhere, a new shift. Rows
     // from before v7 have no cwd and resume as before (on hq-host defaultCwd is the agent-company checkout itself).
     const moved = (!!last?.cwd && last.cwd !== cwd) || (!!last && (last.machine ?? LOCAL) !== machine);
@@ -370,7 +450,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
         end_reason=NULL, last_event_at=excluded.last_event_at, in_turn=0, long_tool=0, stuck_since=NULL, nudged_at=NULL,
         interrupted_at=NULL, dead_signals=0, pid=NULL, host_pid=NULL, proc_start=NULL, last_ping_ok_at=NULL,
         unit_released_at=NULL, run_start_seq=NULL, bg_tasks='[]', task_id=excluded.task_id, cwd=excluded.cwd, machine=excluded.machine,
-        context_tokens=CASE WHEN ? THEN shifts.context_tokens END, rest_handoff_at=NULL`)
+        context_tokens=CASE WHEN ? THEN shifts.context_tokens END, rest_handoff_at=NULL, lower_model=NULL, cli_version=NULL`)
       .run(shiftId, identity, shiftNo, sessionId, kind, socketPath, taskId, now, now, cwd, machine, resume ? 1 : 0);
     const row = this.get(shiftId)!;
     if (restRotate) {
@@ -386,7 +466,8 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     try {
       // The previous run's host may still be up (it lingers 10 min after claude exits, and answers `stop`
       // before it is gone). Stop it and wait, so two hosts never serve one shift.
-      if (last?.unit) await this.launcher.kill(last.id, last.unit, last.machine);
+      // A run on a node gone from the config is dead (#562): nothing there to stop, and the launch goes on.
+      if (last?.unit) await this.launcher.kill(last.id, last.unit, last.machine).catch((e: Error) => { if (e instanceof NodeGone) this.releaseGone(last, e); else throw e; });
       stage = 'launch_failed';
       await this.settleDead(identity, resume ? shiftId : null);
       // What an older host left in the dead CLI's queue: no start brings it back, a resume included (#26).
@@ -395,19 +476,24 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       const domain = opts.chat ? null : await this.taskDomain(taskId, identity);
       // The worktree is gone, and Claude Code finds a session by its directory: an empty one in its place (markEnded removes it).
       if (opts.chat) mkdirSync(cwd, { recursive: true });
-      else this.writePrime(shiftId, identity, !!domain);
+      else await this.writePrime(shiftId, identity, !!domain);
       if (this.cfg.codexLean) this.writeContinuity(shiftId, identity, taskMachine);
       const auto = !onCodex && !opts.chat && launchMode(this.store, identity, taskId, workSettings(this.store, this.cfg).autoMode) === 'auto';
       const project = getIdentity(this.store, identity)?.project;
       const before = opts.chat && resume ? this.lastLaunch(shiftId, identity) : null;
       const systemPromptFile = before?.systemPromptFile ?? this.writeSystem(shiftId, identity, domain, auto, opts.chat ? await this.chatBrief(shiftId, identity) : undefined);
-      // A node runs on its own login (nodes.ts): not one of the accounts here, and never moved between them.
-      const acct = onCodex ? { name: 'codex', configDir: null }
-        : machine === LOCAL ? this.chooseAccount?.(identity, opts.account ?? (opts.chat ? last!.account ?? undefined : undefined)) ?? null : { name: nodeAccount(machine), configDir: null };
-      this.patch(shiftId, { account: acct?.name ?? null });
+      // Every machine the same: the account with room, and its token, here or on a node. An account that never had a token
+      // runs on its login here; on a node, on the node's own (nodeAccount: not this account's quota). A chat with a
+      // finished worker stays on the account whose prompt cache it is in.
+      const acct: AccountChoice | null = onCodex ? { name: 'codex', tokenFile: null, tokenSha: null, configDir: null }
+        : this.chooseAccount ? this.chooseAccount(identity, opts.account ?? (opts.chat ? last!.account ?? undefined : undefined)) : null;
+      if (!acct && this.chooseAccount) throw new Error('אין חשבון Claude עם טוקן מוכן להפעלה');
+      const nodeLogin = !!acct && !onCodex && !acct.tokenFile && machine !== LOCAL;
+      this.patch(shiftId, { account: nodeLogin ? nodeAccount(machine) : acct?.name ?? null });
       await this.launcher.launch({
         shiftId, identity, shiftNo, sessionId, resume, kind, socketPath, taskId, unit,
-        cwd, systemPromptFile, account: acct?.name ?? null, configDir: acct?.configDir ?? null, machine,
+        cwd, systemPromptFile, account: nodeLogin ? nodeAccount(machine) : acct?.name ?? null, oauthTokenFile: acct?.tokenFile ?? null,
+        tokenSha: acct?.tokenSha ?? null, configDir: nodeLogin ? null : acct?.configDir ?? null, machine,
         ...(this.cfg.codexLean ? { provider: 'codex' as const, codexModel: this.cfg.codexModel, effort: this.engineFor(identity).effort }
           : codexTask ? { provider: 'codex' as const, codexMode: 'task' as const, codexModel: codexTask.model ?? this.cfg.codexModel,
             effort: this.engineFor(identity).effort,
@@ -418,6 +504,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       });
     } catch (e) {
       this.markEnded(shiftId, 'dead', stage);
+      if (e instanceof TokenDrift) this.emit('tokenDrift', this.get(shiftId)!, e);
       this.emit('launchFailed', identity, shiftId, e as Error);
       throw e;
     }
@@ -430,9 +517,14 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
    * or on a node would need an engine or a login that is not its own here.
    */
   chatRefusal(identity: string): ChatRefusal | null {
-    const last = this.last(identity);
     if (!this.taskClosed(identity)) return 'not_finished';
-    if (!last || !this.store.db.prepare('SELECT 1 FROM shifts WHERE identity = ? AND context_tokens IS NOT NULL LIMIT 1').get(identity)) return 'never_ran';
+    const last = this.last(identity);
+    return this.chatRefused(last ?? null, !!last && !!this.store.db.prepare('SELECT 1 FROM shifts WHERE identity = ? AND context_tokens IS NOT NULL LIMIT 1').get(identity));
+  }
+
+  /** The same, for a finished task worker whose last shift and whether it ever ran a turn were read already (mailbox.ts finished). */
+  chatRefused(last: { account: string | null; machine: string | null } | null, ran: boolean): ChatRefusal | null {
+    if (!last || !ran) return 'never_ran';
     if (last.account === 'codex') return 'codex';
     if (this.cfg.codexLean) return 'codex_only';
     if ((last.machine ?? LOCAL) !== LOCAL) return 'other_machine';
@@ -484,6 +576,11 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     if (!isStandingWorker(getIdentity(this.store, identity), this.cfg.managerId)) return undefined;
     return this.store.db.prepare(`SELECT id FROM tasks WHERE identity = ? AND (state IN ('running','resting')
       OR (state IN ('open','interrupted') AND started_at IS NOT NULL)) ORDER BY updated_at DESC LIMIT 1`).get(identity) as { id: number } | undefined;
+  }
+
+  /** Its worker read it in a conversation the safeguards stopped (STOPPED_BEFORE): hq does not quote it to the one after. */
+  closedByStop(msgId: string): boolean {
+    return this.store.db.prepare(`SELECT 1 FROM messages WHERE id = ? AND ${STOPPED_BEFORE}`).get(msgId) != null;
   }
 
   /** In a turn or still starting (a message just woke it): stopping it now would cut an answer. */
@@ -623,6 +720,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
         host_pid: info.hostPid, pid: info.claudePid, host_log_id: info.logId,
         proc_start: info.claudeProcStart ?? (info.claudePid ? procStart(info.claudePid) : null),
         in_turn: info.state === 'busy' ? 1 : 0, long_tool: info.activeTools?.length ? 1 : 0,
+        ...(info.claudeVersion ? { cli_version: info.claudeVersion } : {}),
       };
       // A different durable log (new host process) or one shorter than ours: the host replays from 0,
       // and we dedupe by (logId, seq) from scratch.
@@ -752,6 +850,11 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
         if (bg) fields.bg_tasks = JSON.stringify(bg);
         if (ev.subtype === 'permission_denied') fields.denied = recordDenial(this.store, row, f.ts, ev.raw as Record<string, unknown>);
       }
+      if (row.run_start_seq == null || f.seq >= row.run_start_seq) {
+        const lower = lowerModel(row.lower_model, ev);
+        if (lower !== undefined) fields.lower_model = lower;
+        if (ev.kind === 'init' && ev.version) fields.cli_version = ev.version;
+      }
       // Deltas are live-only (never persisted by hq); everything else is a fact in the event log.
       if (ev.kind === 'text_delta' || ev.kind === 'thinking_delta') this.emit('delta', row, ev);
       else this.store.emit(`engine.${ev.kind}`, row.identity, { shift: id, seq: f.seq, ev });
@@ -759,12 +862,14 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       // A shift keeps one log across runs (resume, systemd restart, boot). The latest `starting` is the
       // current run; frames before it belong to older runs. Clock-independent.
       if (f.state === 'starting' && (row.run_start_seq == null || f.seq > row.run_start_seq)) fields.run_start_seq = f.seq;
+      // Again from the same run when the whole log is replayed: what follows it in the log puts its own deliveries back.
       const runSeq = fields.run_start_seq ?? row.run_start_seq;
       const ours = runSeq == null || f.seq >= runSeq;
       if (ours && f.state === 'busy') fields.in_turn = 1;
       if (ours && f.state === 'idle') fields.in_turn = 0;
-      // A new run (resume, restart) or an exit: the old process's background work died with it.
+      // A new run (resume, restart) or an exit: the old process's background work died with it. A new one is on hq's model.
       if (fields.run_start_seq != null || (ours && f.state === 'exited')) fields.bg_tasks = '[]';
+      if (fields.run_start_seq != null) { fields.lower_model = null; fields.cli_version = null; }
       this.noteTurnStart(row, fields);
       this.patch(id, fields);
       // Only from a host older than `resend` (shift-protocol.ts): sent again at the next start.
@@ -816,7 +921,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     // The empty directory a conversation ran in. One with anything in it (a worktree whose close failed) is not removed.
     if (row.kind === 'chat' && row.cwd) try { rmdirSync(row.cwd); } catch { /* not empty, or gone */ }
     this.store.emit('shift.state', row.identity, { shift: id, state, reason });
-    this.emit('ended', this.get(id)!, reason);
+    this.emit('ended', this.get(id)!, reason, row.state);
     if (row.denied && !['task_done', 'account_switch'].includes(reason)) this.emit('deniedStop', row, row.denied, row.host_seq, reason);
   }
 
@@ -827,6 +932,13 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     return this.locked(row.identity, async () => {
       const cur = this.get(id);
       if (!cur || cur.state !== 'live' || cur.started_at !== startedAt) return null;
+      // The worktree it resumes in is known good before the stop, waiting for a look in progress (a node's, one being
+      // brought back): the start after the stop must not find it `restoring` and leave the task with no shift. Lost, or
+      // the look past relaunchWaitMs: it throws here, and the running shift stays (the next sweep's rebalance tries again).
+      const pre = opts.cwd ? undefined : cur.cwd ?? this.taskCwd(opts.taskId ?? null, row.identity);
+      if (pre) await this.checkTaskCwd(pre, true);
+      const now = this.get(id);
+      if (now?.started_at !== startedAt || now.state !== 'live' || (opts.spareTurn && this.midTurn(now))) return null;
       await this.stopUnlocked(id, reason, startedAt);
       return this.requestUnlocked(row.identity, opts);
     });
@@ -921,6 +1033,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     return { done, cancel };
   }
 
+  private killFailed = new Set<string>();
   /**
    * Shifts of [identity] whose exit hq never saw: a resume replays its own log, and nobody reads the others' again (#32).
    * One whose unit still runs may yet read its messages: it waits for the next start.
@@ -930,11 +1043,23 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       AND EXISTS (SELECT 1 FROM messages m WHERE m.shift_id = s.id AND m.state = 'delivered') ORDER BY shift_no`).all(identity, resumed) as ShiftRow[];
     for (const row of rows) {
       try { await this.launcher.kill(row.id, row.unit, row.machine); } catch (e) {
-        this.store.emit('shift.kill_failed', identity, { shift: row.id, error: (e as Error).message });
+        // Tried again on every sweep, for up to a day: said once.
+        if (!this.killFailed.has(row.id)) this.store.emit('shift.kill_failed', identity, { shift: row.id, error: (e as Error).message });
+        this.killFailed.add(row.id);
         continue;
       }
       await this.settleUnread(row);
     }
+  }
+
+  /**
+   * The same for a worker nobody starts again: its shift died before [before] with messages in it, and nothing of it is up.
+   * They go back to waiting, and the mailbox's sweep wakes it for them. Within a day: an older one is long told.
+   */
+  async sortDead(before: number): Promise<void> {
+    const ids = this.store.db.prepare(`SELECT DISTINCT identity FROM shifts s WHERE state = 'dead' AND machine = 'local' AND ended_at <= ? AND ended_at > ?
+      AND EXISTS (SELECT 1 FROM messages m WHERE m.shift_id = s.id AND m.state = 'delivered')`).pluck().all(before, before - 86_400_000) as string[];
+    for (const id of ids) await this.locked(id, async () => { if (!this.current(id)) await this.settleDead(id, null); });
   }
 
   /**
@@ -1031,8 +1156,9 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
         const r = await c.readSpool(cursor);
         this.store.db.transaction(() => {
           for (const e of r.entries) {
-            this.store.emit(`hook.${e.event}`, row.identity, { shift: id, ts: e.ts, payload: e.payload });
+            this.store.emit(`hook.${e.event}`, row.identity, { shift: id, ts: e.ts, payload: forLog(e.payload) });
             if (e.event === 'PostToolUse') this.noteMerge(row, e.payload);
+            if (e.event === WAKE_HOOK_EVENT && e.payload && typeof e.payload === 'object') this.emit('wakeHook', row, e.payload as Record<string, unknown>);
           }
           if (r.cursor && r.cursor !== cursor) this.patch(id, { spool_cursor: r.cursor });
         })();
@@ -1066,12 +1192,16 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     } catch { /* a merge we cannot read must not hold up the spool */ }
   }
 
-  /** --model, --effort, --guard and --company-mcp of a shift of [identity] (a Codex one takes only the effort): config `engine`, the team's effort over the default. */
+  /** --model, --effort, --guard and --company-mcp of a shift of [identity] (a Codex one takes only the effort): config
+   *  `engine`, the worker's own model and the team's effort over the defaults. A task worker takes its project's team
+   *  (teamOf), not its own id. */
   engineFor(identity: string): { model?: string; effort?: string; guard?: 'host'; companyMcp?: 'host' } {
     const e = this.cfg.engine;
     const who = getIdentity(this.store, identity);
-    const effort = (who?.team ? e.effortByTeam[who.team] : undefined) ?? e.effort;
-    return { ...(e.model ? { model: e.model } : {}), ...(effort ? { effort } : {}),
+    const team = who ? teamOf(this.store, who) : null;
+    const effort = (team ? e.effortByTeam[team] : undefined) ?? e.effort;
+    const model = e.modelByIdentity[identity] ?? e.model;
+    return { ...(model ? { model } : {}), ...(effort ? { effort } : {}),
       ...(who?.project && e.hostGuard.includes(who.project) ? { guard: 'host' as const } : {}),
       ...(who?.project && e.hostMcp.includes(who.project) ? { companyMcp: 'host' as const } : {}) };
   }
@@ -1101,42 +1231,77 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     writeFileSync(join(shiftDir(this.paths, shiftId), 'codex-continuity.txt'), text.slice(0, 32000), { mode: 0o600 });
   }
 
-  /** B.7: which account a run goes to (set by hq's AccountManager); null = the CLI's own login. */
+  /** The scheduler's worktreeForSpawn (set by hq): a task's worktree is checked, and brought back, before a shift spawns in it. */
+  worktreeOk: ((taskId: number, opts?: { wait?: boolean }) => Promise<{ state: string; error?: string }>) | null = null;
+  /** How long an account switch waits for a look at the worktree under the identity's lock: past it, no switch now. */
+  relaunchWaitMs = 3 * 60_000;
+
+  /**
+   * cwd is an open task's worktree: gone with nothing to bring it back from (or not a worktree, or its setup failed on
+   * the way back), the wake fails with worktree_missing, not "spawn claude ENOENT". Being brought back in the background:
+   * not now (ShiftBusyError), its messages wait and are delivered again when it is done. wait: until that is done.
+   */
+  private async checkTaskCwd(cwd: string, wait = false): Promise<void> {
+    if (!this.worktreeOk) return;
+    const held = this.store.db.prepare(`SELECT id FROM tasks WHERE worktree = ? AND state NOT IN ('done','closed') ORDER BY id DESC LIMIT 1`).get(cwd) as { id: number } | undefined;
+    if (!held) return;
+    let timer: NodeJS.Timeout | undefined;
+    const ok = await (wait
+      ? Promise.race([this.worktreeOk(held.id, { wait }), new Promise<{ state: string; error?: string }>((r) => { timer = setTimeout(() => r({ state: 'restoring' }), this.relaunchWaitMs); })])
+        .finally(() => clearTimeout(timer))
+      : this.worktreeOk(held.id));
+    if (['missing', 'not_worktree', 'not_restored'].includes(ok.state)) throw new WorktreeMissing(ok.error ?? cwd);
+    if (ok.state === 'restoring') throw new ShiftBusyError(`the worktree ${cwd} is being brought back`);
+  }
+
+  /** B.7: which account a run goes to (set by hq's AccountManager); it returning null stops a Claude launch (#398). */
   chooseAccount: ((identity: string, want?: string) => AccountChoice | null) | null = null;
+  /** Why no Claude run can start now (every account blocked), or null (accounts.ts). */
+  quotaParked: (() => string | null) | null = null;
+
+  /** It is about to write the handoff of a clean conversation (fresh-conversation.ts): hq does not replace its conversation on its own meanwhile. */
+  keepConversation: ((identity: string) => boolean) | null = null;
 
   /** A domain's page (set by hq: memory-files.ts). */
   domainPage: ((project: string, domain: string) => Promise<string | null>) | null = null;
 
   /** Memory lookup for prime.json (set by hq: ingest recall over memory/). */
-  primeRecall: ((identity: string, query: string) => { top?: { ref: string; body: string }; others: string[] }) | null = null;
+  primeRecall: ((identity: string, query: string) => Promise<PrimeMemory>) | null = null;
 
   /**
    * B.3.3: the SessionStart hook reads shiftDir/prime.json; hq writes it before every (re)start.
    * Sections and budgets per company-api.ts PRIME_BUDGETS (sum 10,000). topRecord = body of the single
    * most relevant L3 record (bet 9); left out when the task's domain page is in the prompt.
    */
-  writePrime(shiftId: string, identity: string, hasDomain = false): void {
+  async writePrime(shiftId: string, identity: string, hasDomain = false): Promise<void> {
     const dir = shiftDir(this.paths, shiftId);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const handoffRow = this.store.db.prepare(`SELECT args FROM ops WHERE identity = ? AND op = 'handoff' ORDER BY received_at DESC LIMIT 1`)
       .get(identity) as { args: string } | undefined;
-    // An image sent alone has no text: the summary still says something is there.
-    const pending = this.store.db.prepare(`SELECT id, from_identity, dictated,
-      CASE WHEN body = '' AND attachments IS NOT NULL THEN '(attached image)' ELSE body END AS body FROM messages WHERE to_identity = ?
-      AND state IN ('queued','delivered','seen') ORDER BY created_at LIMIT 20`).all(identity) as { id: string; from_identity: string; dictated: number; body: string }[];
+    // Everything open for it picks the memory to load. The prime lists only what it read and has not handled yet
+    // (`seen`): what waits (`queued`) the flush on `live` sends on stdin.
+    // Each is shown once (invariant 6). An image sent alone has no text: the summary still says so.
+    const msgs = (states: string) => this.store.db.prepare(`SELECT id, from_identity, dictated,
+      CASE WHEN ${STOPPED_BEFORE} THEN '' WHEN body = '' AND attachments IS NOT NULL THEN '(attached image)' ELSE body END AS body, ${STOPPED_BEFORE} AS closed FROM messages WHERE to_identity = ?
+      AND state IN (${states}) ORDER BY created_at LIMIT 20`).all(identity) as { id: string; from_identity: string; dictated: number; body: string; closed: number }[];
+    const open = msgs(`'queued','delivered','seen'`);
     const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
     const handoffArgs = handoffRow ? (JSON.parse(handoffRow.args) as Record<string, unknown>) : null;
     const project = (this.store.db.prepare('SELECT project FROM identities WHERE id = ?').get(identity) as { project: string | null } | undefined)?.project;
-    const query = [project, ...pending.map((m) => m.body.slice(0, 200)), ...(Array.isArray(handoffArgs?.next) ? handoffArgs!.next as string[] : [])]
+    const query = [project, ...open.map((m) => m.body.slice(0, 200)), ...(Array.isArray(handoffArgs?.next) ? handoffArgs!.next as string[] : [])]
       .filter(Boolean).join(' ');
-    let mem: { top?: { ref: string; body: string }; others: string[] } = { others: [] };
-    try { if (query && this.primeRecall) mem = this.primeRecall(identity, query); } catch { /* prime still gets written */ }
+    let mem: PrimeMemory = { others: [] };
+    try { if (query && this.primeRecall) mem = await this.primeRecall(identity, query); } catch { /* prime still gets written */ }
+    const pending = msgs(`'seen'`); // after the wait above: as they are when it is written
+    const names = loadNames(this.cfg.companyDir, this.cfg.managerId);
     const prime: PrimeFile = {
       v: 1, shift: shiftId, identity, updatedAt: new Date(this.store.now()).toISOString(),
+      // SessionStart reads it on startup, resume and compact: after a compact his language is in the fresh context.
+      language: ownerLanguageReminder(names.language, names.owner.name),
       ...(handoffArgs ? { handoff: cut(handoffYaml(handoffArgs), PRIME_BUDGETS.handoff) } : {}),
       ...(mem.top && !hasDomain ? { topRecord: cut(`[${mem.top.ref}]\n${mem.top.body}`, PRIME_BUDGETS.topRecord) } : {}),
       ...(mem.others.length ? { memoryIndex: cut(mem.others.map((r) => `- ${r}`).join('\n'), PRIME_BUDGETS.memoryIndex) } : {}),
-      ...(pending.length ? { inbox: cut(pending.map((m) => `- ${m.id} from ${m.from_identity}${m.dictated ? ' (dictated)' : ''}: ${m.body.replace(/\s+/g, ' ').slice(0, 200)}`).join('\n'), PRIME_BUDGETS.inbox) } : {}),
+      ...(pending.length ? { inbox: cut(pending.map((m) => `- ${m.id} from ${m.from_identity}${m.dictated ? ' (dictated)' : ''}: ${m.closed ? '(read in the previous conversation, which the safeguards stopped: its text is not repeated here, go by the handoff)' : m.body.replace(/\s+/g, ' ').slice(0, 200)}`).join('\n'), PRIME_BUDGETS.inbox) } : {}),
       ...(mem.others.length ? { pointers: 'To read a record in the index: `recall` with its ref.' } : {}),
     };
     const file = `${dir}/prime.json`;
@@ -1156,7 +1321,11 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
         await this.locked(r.identity, async () => {
           const now = this.get(r.id);
           if (!now || (now.state !== 'ended' && now.state !== 'dead') || now.started_at !== r.started_at) return;
-          await this.launcher.kill(r.id, r.unit, r.machine);
+          try { await this.launcher.kill(r.id, r.unit, r.machine); } catch (e) {
+            if (!(e instanceof NodeGone)) throw e;
+            this.releaseGone(now, e);
+            return;
+          }
           this.patch(r.id, { unit_released_at: this.store.now() });
         });
       } catch (e) {
@@ -1165,6 +1334,19 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
         if ((e as Error).name !== 'NodeUnreachable') this.store.emit('shift.release_failed', r.identity, { shift: r.id, error: (e as Error).message });
       }
     }
+  }
+
+  /**
+   * #562: a run whose node left hq.config.json. Its unit is released here (releaseEnded does not try it every sweep, and
+   * the next launch does not wait on it), once, with an event that says what it means: what was not pushed there is lost.
+   */
+  private releaseGone(r: ShiftRow, e: NodeGone): void {
+    if (r.unit_released_at != null) return;
+    const now = this.get(r.id);
+    // The same run still (not a relaunch of the same shift id over it): only then is its row released.
+    if (now && now.started_at === r.started_at) this.patch(r.id, { unit_released_at: this.store.now() });
+    this.store.emit('shift.node_gone', r.identity, { shift: r.id, machine: e.machine, state: r.state, task: r.task_id,
+      lost: `the node ${e.machine} is no longer in hq.config.json: whatever this run did not commit and push there is lost` });
   }
 
   setFields(id: string, fields: Partial<ShiftRow>): void {

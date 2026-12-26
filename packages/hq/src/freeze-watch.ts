@@ -36,19 +36,23 @@ const WORKER = `
 // getBuiltinModule, not require: an eval worker is CommonJS or ESM by its parent's flags (--input-type).
 const { workerData } = process.getBuiltinModule('node:worker_threads');
 const fs = process.getBuiltinModule('node:fs');
-const { sab, file, freezeMs, checkMs, pid } = workerData;
-const mono = () => Number(process.hrtime.bigint() / 1000000n);
+const { sab, file, freezeMs, checkMs, pid, clock, checks } = workerData;
+const clk = clock ? new Float64Array(clock) : null;
+const mono = () => clk ? clk[0] : Number(process.hrtime.bigint() / 1000000n);
+const done = new Int32Array(checks);
 const i32 = new Int32Array(sab, 0, 2);
 const f64 = new Float64Array(sab, 8, 2);
 const mark = new Uint8Array(sab, 24);
 const read = (p) => { try { return fs.readFileSync(p, 'utf8'); } catch { return ''; } };
 const kb = (txt, k) => { const m = new RegExp('^' + k + ':\\\\s+(\\\\d+)', 'm').exec(txt); return m ? Math.round(Number(m[1]) / 1024) : null; };
 const avg10 = (txt) => { const m = /^some avg10=([\\d.]+)/m.exec(txt); return m ? Number(m[1]) : null; };
+// Counts every check it made and wakes whoever waits on the count (a test, task 2292).
+const checked = () => { Atomics.add(done, 0, 1); Atomics.notify(done, 0); };
 setInterval(() => {
-  if (Atomics.load(i32, 0) !== 1) return;
+  if (Atomics.load(i32, 0) !== 1) return checked();
   const beat = f64[0];
   const silent = mono() - beat;
-  if (!beat || silent < freezeMs) return;
+  if (!beat || silent < freezeMs) return checked();
   const len = Atomics.load(i32, 1);
   const mem = read('/proc/meminfo');
   const load = Number(read('/proc/loadavg').split(' ')[0]);
@@ -59,7 +63,8 @@ setInterval(() => {
       psi: { memory: avg10(read('/proc/pressure/memory')), io: avg10(read('/proc/pressure/io')), cpu: avg10(read('/proc/pressure/cpu')) } },
   };
   try { fs.writeFileSync(file + '.tmp', JSON.stringify(report), { mode: 0o600 }); fs.renameSync(file + '.tmp', file); } catch {}
-  process.kill(pid, 'SIGKILL');
+  try { process.kill(pid, 'SIGKILL'); } catch {}
+  checked();
 }, checkMs);
 `;
 
@@ -74,12 +79,23 @@ export class FreezeWatch {
   private readonly freezeMs: number;
   private readonly checkMs: number;
   private readonly beatMs: number;
+  private readonly pid: number;
+  /** A monotonic clock in shared memory (Float64 [0], ms) instead of hrtime, read by both threads: a test sets it. */
+  private readonly clock: SharedArrayBuffer | null;
+  /** Int32 [0]: the checks the worker made. A test waits on it (Atomics.wait) to know a check ran. */
+  readonly checks = new SharedArrayBuffer(4);
 
-  constructor(file: string, opts: { freezeMs?: number; checkMs?: number; beatMs?: number } = {}) {
+  constructor(file: string, opts: { freezeMs?: number; checkMs?: number; beatMs?: number; clock?: SharedArrayBuffer; pid?: number } = {}) {
     this.file = file;
     this.freezeMs = opts.freezeMs ?? FREEZE_MS;
     this.checkMs = opts.checkMs ?? CHECK_MS;
     this.beatMs = opts.beatMs ?? BEAT_MS;
+    this.clock = opts.clock ?? null;
+    this.pid = opts.pid ?? process.pid;
+  }
+
+  private mono(): number {
+    return this.clock ? new Float64Array(this.clock)[0]! : Number(process.hrtime.bigint() / 1_000_000n);
   }
 
   /** Starts beating and watching. `armed()` is asked on every beat: the toggle, read on the main thread. */
@@ -88,7 +104,7 @@ export class FreezeWatch {
     this.beat(armed);
     this.worker = new Worker(WORKER, {
       eval: true,
-      workerData: { sab: this.sab, file: this.file, freezeMs: this.freezeMs, checkMs: this.checkMs, pid: process.pid },
+      workerData: { sab: this.sab, file: this.file, freezeMs: this.freezeMs, checkMs: this.checkMs, pid: this.pid, clock: this.clock, checks: this.checks },
     });
     this.worker.unref();
     this.timer = setInterval(() => this.beat(armed), this.beatMs);
@@ -98,7 +114,7 @@ export class FreezeWatch {
   private beat(armed: () => boolean): void {
     let on = false;
     try { on = armed(); } catch { /* store closed: not armed */ }
-    this.f64[0] = Number(process.hrtime.bigint() / 1_000_000n);
+    this.f64[0] = this.mono();
     Atomics.store(this.i32, 0, on ? 1 : 0);
   }
 

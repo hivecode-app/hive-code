@@ -49,7 +49,8 @@ export class Artifacts {
   get(id: string): Artifact | undefined { return this.store.db.prepare('SELECT * FROM artifacts WHERE id = ?').get(id) as Artifact | undefined; }
   version(id: string, n: number): Version | undefined { return this.store.db.prepare('SELECT * FROM artifact_versions WHERE artifact = ? AND version = ?').get(id,n) as Version | undefined; }
 
-  stage(identity: string, args: ShowArgs, opId: string): ShowResult {
+  /** `staged`: the directory remote-files.ts pulled `args.path` into from the worker's node (args.path is the copy in it). */
+  stage(identity: string, args: ShowArgs, opId: string, staged?: string): ShowResult {
     const old = this.store.db.prepare('SELECT artifact, version FROM artifact_versions WHERE op_id = ?').get(opId) as { artifact: string; version: number } | undefined;
     if (old) return this.link(old.artifact, old.version);
     if (typeof args.title !== 'string' || (args.path != null && typeof args.path !== 'string') || (args.html != null && typeof args.html !== 'string') || (args.id != null && typeof args.id !== 'string') || (args.note != null && typeof args.note !== 'string') || (args.network != null && typeof args.network !== 'boolean') || !args.title.trim() || (!!args.path === (args.html != null))) throw new UploadError(400, 'pass title and exactly one of path or html');
@@ -70,7 +71,7 @@ export class Artifacts {
     };
     const copy = (from: string, to: string, root: string) => {
       if (lstatSync(from).isSymbolicLink()) throw new UploadError(403, 'artifact symlinks are refused');
-      const real = workerPath(this.store, this.stateDir, identity, from);
+      const real = workerPath(this.store, this.stateDir, identity, from, undefined, staged);
       if (real !== root && !real.startsWith(root + sep)) throw new UploadError(403, 'artifact symlink leaves its root');
       if (statSync(real).isDirectory()) for (const name of readdirSync(real)) copy(join(real,name), join(to,name), root);
       else {
@@ -81,7 +82,7 @@ export class Artifacts {
     try {
       if (args.html != null) write(join(path,'index.html'), Buffer.from(args.html));
       else {
-        const source = workerPath(this.store, this.stateDir, identity, args.path!);
+        const source = workerPath(this.store, this.stateDir, identity, args.path!, undefined, staged);
         if (statSync(source).isDirectory()) {
           copy(source, path, source);
           if (!existsSync(join(path,'index.html'))) throw new UploadError(400, 'artifact directory needs index.html');

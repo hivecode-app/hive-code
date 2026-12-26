@@ -6,6 +6,7 @@ import { homedir } from 'node:os';
 import { ENV, shiftDir, statePaths } from '@company/shared';
 import { writeCompactHandoff } from './compact.ts';
 import { denyOutput, preToolUse, UNCHECKED } from './pre-tool-use.ts';
+import { forgetCards } from './server-card.ts';
 import { appendSpool, logHookError, UNKNOWN_SHIFT } from './spool.ts';
 import { buildAdditionalContext, readPrimeFile } from './prime.ts';
 
@@ -55,7 +56,9 @@ async function main(): Promise<void> {
   const event = argEvent || (typeof p?.hook_event_name === 'string' ? p.hook_event_name : 'unknown');
 
   if (event === 'PreToolUse') {
-    const answer = await preToolUse(payload, { env: process.env, stateRoot, shift, strict, onMerge: () => clearTimeout(guardTimer) });
+    const answer = await preToolUse(payload, { env: process.env, stateRoot, shift, strict, onMerge: () => clearTimeout(guardTimer),
+      // The deny is written by then: end a second later, rather than wait for a `gh` past the hook's own timeout.
+      onLate: () => { setTimeout(() => process.exit(), 1000).unref(); } });
     if (answer) process.stdout.write(JSON.stringify(answer));
     return;
   }
@@ -63,6 +66,11 @@ async function main(): Promise<void> {
   try {
     appendSpool(stateRoot, shift, { ts: new Date().toISOString(), event, pid: process.pid, payload });
   } catch (e) { logError('spool', e); }
+
+  // A compaction drops the cards its conversation was shown, a subagent's too.
+  if (event === 'PostCompact') {
+    try { forgetCards(shiftDir(statePaths('', stateRoot), shift), (payload as { agent_id?: unknown } | null)?.agent_id); } catch (e) { logError('server-card', e); }
+  }
 
   // Claude Code fires PostCompact and SessionStart for a compaction inside a subagent too: neither the worker's handoff nor its opening context.
   if (typeof p?.agent_id === 'string' && p.agent_id) return;

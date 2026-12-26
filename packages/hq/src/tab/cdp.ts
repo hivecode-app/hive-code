@@ -3,6 +3,7 @@
 // and every session that lived on it is reported gone so its owner re-attaches.
 import { WebSocket } from 'ws';
 
+export interface TargetInfo { targetId: string; type: string; url: string; openerId?: string }
 type Pending = { resolve: (v: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout };
 export type SessionListener = (method: string, params: any) => void;
 
@@ -17,6 +18,8 @@ export class Cdp {
   private closed = false;
   /** A new page target appeared (a tab or window opened). */
   onTargetCreated: (targetId: string) => void = () => {};
+  /** A page target appeared or changed (its url): who opened it and where it is now (tab/tabs.ts). */
+  onTargetInfo: (info: TargetInfo, kind: 'created' | 'changed') => void = () => {};
   /** A page target closed or detached (the agent closed its tab, Chrome restarted). */
   onTargetGone: (targetId: string) => void = () => {};
   /** The browser connection dropped: every session id is now invalid. */
@@ -63,7 +66,11 @@ export class Cdp {
       else p.resolve(msg.result);
     } else if (msg.method) {
       if (msg.sessionId) this.sessions.get(msg.sessionId)?.(msg.method, msg.params);
-      if (msg.method === 'Target.targetCreated' && msg.params.targetInfo?.type === 'page') this.onTargetCreated(msg.params.targetInfo.targetId);
+      if (msg.method === 'Target.targetCreated' && msg.params.targetInfo?.type === 'page') {
+        this.onTargetCreated(msg.params.targetInfo.targetId);
+        this.onTargetInfo(msg.params.targetInfo, 'created');
+      }
+      if (msg.method === 'Target.targetInfoChanged' && msg.params.targetInfo?.type === 'page') this.onTargetInfo(msg.params.targetInfo, 'changed');
       if (msg.method === 'Target.targetDestroyed') this.onTargetGone(msg.params.targetId);
       // Detached by Chrome, not by us (detach() forgets the session first): the tab is no longer drivable.
       if (msg.method === 'Target.detachedFromTarget' && msg.params.targetId && this.sessions.delete(msg.params.sessionId)) {
@@ -100,9 +107,9 @@ export class Cdp {
   }
 
   /** Page targets that exist now. */
-  async pages(): Promise<{ targetId: string; url: string }[]> {
+  async pages(): Promise<TargetInfo[]> {
     const { targetInfos } = await this.send('Target.getTargets');
-    return (targetInfos as { targetId: string; type: string; url: string }[]).filter((t) => t.type === 'page');
+    return (targetInfos as TargetInfo[]).filter((t) => t.type === 'page');
   }
 
   close(): void {

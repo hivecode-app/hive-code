@@ -78,7 +78,8 @@ test('Workspaces: create from origin/main, preserve dirty work on close, remove 
     // ensure() brings a hand-removed worktree back on its branch.
     const w3 = await ws.create(ch, c, 'company-t3');
     rmSync(w3.path, { recursive: true, force: true });
-    assert.equal(await ws.ensure(w3.path), true);
+    assert.equal(await ws.ensure(w3.path), 'restored');
+    assert.equal(await ws.ensure(w3.path), true, 'there now: nothing to bring back');
     assert.equal((await ws.inspect(w3.path)).branch, 'company-t3');
 
     assert.throws(() => new Workspaces(undefined, 'elsewhere').checkout(ch), /runs on/);
@@ -91,7 +92,7 @@ test('scheduler: a task runs in its own worktree (shift cwd), resumes there, and
   try {
     const { hq, launcher } = env;
     const t = hq.scheduler.addTask({ title: 'משימה', project: 'proj' });
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 5000, 'running');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running');
     const wt = join(r.checkout, '.worktrees', `company-t${t.id}`);
     assert.equal(hq.scheduler.task(t.id)!.worktree, wt);
     assert.equal(launcher.launches.at(-1)!.cwd, wt, 'the shift runs in the task worktree');
@@ -107,9 +108,9 @@ test('scheduler: a task runs in its own worktree (shift cwd), resumes there, and
 
     writeFileSync(join(wt, 'wip.txt'), 'half done\n');
     await hq.scheduler.completeTask(t.id);
-    await until(() => !existsSync(wt), 5000, 'worktree removed');
+    await until(() => !existsSync(wt), 'worktree removed');
     assert.equal(git(r.checkout, 'show', `refs/company/preserved/company-t${t.id}:wip.txt`), 'half done');
-    await until(() => hq.scheduler.task(t.id)!.worktree === null, 2000, 'worktree cleared on the task');
+    await until(() => hq.scheduler.task(t.id)!.worktree === null, 'worktree cleared on the task');
   } finally { await env.cleanup(); r.cleanup(); }
 });
 
@@ -176,7 +177,7 @@ test('scheduler: tasks from before worktrees, standing identities and broken che
     const far = hq.scheduler.addTask({ title: 'רחוקה', project: 'far' });
     hq.store.setToggle('scheduler', true);
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(old.id)!.state === 'running' && hq.scheduler.task(own.id)!.state === 'running', 5000, 'running');
+    await until(() => hq.scheduler.task(old.id)!.state === 'running' && hq.scheduler.task(own.id)!.state === 'running', 'running');
     assert.equal(hq.scheduler.task(old.id)!.worktree, null);
     assert.equal(launcher.launches.find((l) => l.identity === `proj-t${old.id}`)!.cwd, cfg.defaultCwd);
     assert.equal(hq.scheduler.task(own.id)!.worktree, null);
@@ -418,7 +419,7 @@ test('scheduler: a base that cannot be fetched → the task waits and retries (n
     hq.scheduler.workspaces = ws;
     await hq.start({ listen: false, timers: false });
     const t = hq.scheduler.addTask({ title: 'משימה', project: 'proj' });
-    await until(() => hq.store.eventsAfter(0, 5000).some((e) => e.type === 'task.base_fetch_failed'), 5000, 'recorded');
+    await until(() => hq.store.eventsAfter(0, 5000).some((e) => e.type === 'task.base_fetch_failed'), 'recorded');
     const row = hq.scheduler.task(t.id)!;
     assert.equal(row.worktree, null, 'no worktree from the local main');
     assert.ok(!JSON.parse(row.labels).includes('needs-decision'), 'not out of the queue');
@@ -429,7 +430,7 @@ test('scheduler: a base that cannot be fetched → the task waits and retries (n
     fail = false;
     (hq.scheduler as unknown as { lastStartAt: Map<number, number> }).lastStartAt.delete(t.id);
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 5000, 'running once the fetch works');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running once the fetch works');
     assert.equal(hq.scheduler.task(t.id)!.worktree, join(r.checkout, '.worktrees', `company-t${t.id}`));
   } finally { await env.cleanup(); r.cleanup(); }
 });

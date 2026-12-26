@@ -53,7 +53,7 @@ test('recall says what it left out: too many queries, or one too long', async ()
 
 test('a shift start searches with all that is open for it, past the limit of a query', async () => {
   await withMemory(async (_, env) => {
-    const r = env.hq.ingest.primeRecall('eli', `${'filler '.repeat(MAX_QUERY_WORDS)} העפיפון`);
+    const r = await env.hq.ingest.primeRecall('eli', `${'filler '.repeat(MAX_QUERY_WORDS)} העפיפון`);
     assert.equal(r.top?.ref, 'memory/projects/lumo/kite.md');
   });
 });

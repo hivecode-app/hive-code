@@ -1,11 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { request } from 'node:http';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeEnv, ORG_YAML, until, type TestEnv } from './helpers.ts';
 import { DEFAULT_HEAVY } from '../src/heavy.ts';
 import { writeCatalog, type JobRunner, type JobSpec } from '../src/access.ts';
+import type { NodeDef } from '../src/nodes.ts';
 
 /** A runner that "runs" at once: the output is a canned text per command, written the way the real script writes it. */
 class FakeRunner implements JobRunner {
@@ -43,10 +44,10 @@ const CATALOG = {
   },
 };
 
-async function setup(access = '', listen = false) {
+async function setup(access = '', listen = false, nodes: NodeDef[] = []) {
   const runner = new FakeRunner();
   const env = await makeEnv({ noStart: true, deps: { accessRunner: runner }, projects: { 'agent-company': CHARTER(access) },
-    cfg: { heavy: { classes: DEFAULT_HEAVY, budgetPct: 65, machines: { local: { memMb: 10_000 } }, liveSharePct: 50 } } });
+    cfg: { nodes, heavy: { classes: DEFAULT_HEAVY, budgetPct: 65, machines: { local: { memMb: 10_000 } }, liveSharePct: 50 } } });
   await env.hq.start({ listen, timers: false });
   writeCatalog(env.cfg.stateDir, CATALOG);
   const t = env.hq.scheduler.addTask({ title: 'משימה', project: 'agent-company' });
@@ -292,6 +293,8 @@ test('access: two calls with the same request after his yes run the command once
     assert.deepEqual([a.status, b.status].sort(), ['done', 'done']);
     // a cancel that came in while another call waited is not undone by it
     const w = await ask({ resource: 'kube:lumo-prod', argv: ['scale', 'deploy/api', '--replicas=2'], wait: 0 }) as any;
+    // The wait's own clock stands still (task 2292): it ends by the cancel, never by its 3 s.
+    env.hq.access.wall = { now: () => 0, sleep: () => new Promise<void>((r) => setImmediate(r)) };
     const waiting = ask({ request: w.request, wait: 3 });
     await ask({ cancel: w.request });
     assert.equal(((await waiting) as any).status, 'cancelled');
@@ -357,6 +360,20 @@ test('access: a build asks for a docker place, runs under company-run in the wor
   } finally { await env.cleanup(); }
 });
 
+test('access: a build of a worker on a node runs here by hq: no ssh from the node is asked for (task 3704)', async () => {
+  const { env, runner, ask } = await setup('', false, [{ name: 'n2', ssh: 'dev@n2.invalid', projects: [], maxSlots: 1, maxLoad: 1 }]);
+  try {
+    const node = env.hq.nodes.get('n2');
+    const asked: string[] = [];
+    node!.exec = async (cmd) => { asked.push(cmd); return 'Permission denied (publickey).\nrc=255\n'; };
+    env.hq.store.db.prepare(`UPDATE shifts SET machine = ? WHERE id = 'ac-ceo-1'`).run('n2');
+    const r = await ask({ resource: 'build:hq-host', argv: BUILD }) as any;
+    assert.equal(r.status, 'done', r.output ?? r.message);
+    assert.equal(runner.started.length, 1);
+    assert.deepEqual(asked, []);
+  } finally { await env.cleanup(); }
+});
+
 test('access: a build with no room waits with its place, and runs when the place is free', async () => {
   const { env, runner, ask } = await setup('');
   try {
@@ -401,5 +418,21 @@ test('access: an ssh resource in prod: its read patterns run at once with no gra
     assert.equal(((await ask({ resource: 'ssh:prod-box', argv: ['docker', 'exec', 'app', 'ls'], wait: 0 })) as any).status, 'pending');
     assert.equal(runner.started.length, 2);
     assert.equal(env.hq.inbox.open().filter((i) => i.kind === 'go').length, 2);
+  } finally { await env.cleanup(); }
+});
+
+test('access: a write in prod says what already happened there, on the card and in the answer; a read says nothing (task 3770)', async () => {
+  const { env, ask, events } = await setup('');
+  try {
+    const dir = join(env.cfg.companyHome, 'memory', 'company', 'servers');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'servers.yaml'), 'servers: []');
+    writeFileSync(join(dir, 'faults.yaml'), 'faults: [{id: a, date: 2026-12-04, what: הוחזר באותו יום, enforced: "no", components: [api], actions: [restart]}]');
+    const w = await ask({ resource: 'kube:lumo-prod', argv: ['rollout', 'restart', 'deploy/api'], wait: 0 }) as any;
+    assert.equal(w.status, 'pending');
+    assert.match(w.past, /04\/12\/2026: הוחזר באותו יום/);
+    assert.ok(env.hq.inbox.open().find((i) => i.ref === w.request)!.body.startsWith(w.past));
+    assert.deepEqual(events('go.past'), [{ ref: w.request, faults: ['a'] }]);
+    assert.equal((await ask({ resource: 'kube:lumo-prod', argv: ['get', 'pods'] }) as any).past, undefined);
   } finally { await env.cleanup(); }
 });

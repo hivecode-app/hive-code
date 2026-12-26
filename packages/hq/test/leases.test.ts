@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { makeEnv } from './helpers.ts';
-import { ABANDONED_MS, BEAT_LOST_MS, LeaseError, UNCLAIMED_MS } from '../src/leases.ts';
-import { DEFAULT_HEAVY, parseDurationMs, parseHeavy, parseSizeMb, scopeProps } from '../src/heavy.ts';
+import { makeEnv, until } from './helpers.ts';
 import { CpuMeter, parseCpuStat } from '../src/proc.ts';
+import { RemoteNode } from '../src/nodes.ts';
+import { ABANDONED_MS, BEAT_LOST_MS, LeaseError, RUN_PATH, UNCLAIMED_MS } from '../src/leases.ts';
+import { DEFAULT_HEAVY, parseDurationMs, parseHeavy, parseSizeMb, scopeProps } from '../src/heavy.ts';
 
 const CHARTER = (heavy = '') => `---
 project: agent-company
@@ -45,6 +46,7 @@ test('heavy: sizes, durations and a class that is not whole', () => {
   assert.equal(cs[0]!.timeoutMs, 1_200_000);
   assert.deepEqual(cs[0]!.env, { GRADLE_OPTS: '-x' });
   assert.deepEqual(scopeProps({ memMb: 8192, cpu: 4 }), { memoryMax: '8192M', cpuWeight: 4, cpuQuota: '400%' });
+  assert.equal(scopeProps({ memMb: 512, cpu: 0.5 }).cpuQuota, '50%');
   const defaults = parseHeavy(DEFAULT_HEAVY);
   assert.equal(defaults.find((c) => c.name === 'build')!.env.GRADLE_OPTS, '-Dorg.gradle.daemon=false');
   assert.equal(defaults.find((c) => c.name === 'test-full')!.exclusive, 'flutter-test');
@@ -106,6 +108,139 @@ test('reserve: more than the machine can ever hold is unavailable, with another 
   } finally { await env.cleanup(); }
 });
 
+test('reserve: a worker on a node names this server by its host name, and runs here through ssh and company-run (task 2477)', async () => {
+  const { env, b, db } = await setup();
+  try {
+    env.hq.leases.host = 'hq-host';
+    db.prepare(`UPDATE shifts SET machine = 'ci-host' WHERE id = 'b-1'`).run();
+    const r = await b({ class: 'build', machine: 'hq-host', note: 'APK' });
+    assert.equal(r.status, 'granted');
+    assert.equal(r.machine, 'local');
+    // a non-interactive ssh reads no profile: the full path, and the scope is made on this side
+    assert.equal(r.run, `ssh hq-host '${RUN_PATH} --lease ${r.lease} -- <הפקודה>'`);
+    assert.ok(r.message.includes(r.run));
+    // a shift here keeps the short line
+    const { env: env2, a } = await setup();
+    try {
+      const here = await a({ class: 'build', machine: env2.hq.leases.host });
+      assert.equal(here.machine, 'local');
+      assert.equal(here.run, `company-run --lease ${here.lease} -- <הפקודה>`);
+    } finally { await env2.cleanup(); }
+  } finally { await env.cleanup(); }
+});
+
+test('reserve: a lease on another machine than the worker\'s runs there, through ssh and company-run (agent-company#650)', async () => {
+  const env = await makeEnv({
+    noStart: true, projects: { 'agent-company': CHARTER('') },
+    cfg: {
+      nodes: [{ name: 'laptop', ssh: 'x@laptop.invalid', identityFile: '/tmp/none/laptop_ed25519', projects: [], maxSlots: 1, maxLoad: 1 }],
+      heavy: { classes: DEFAULT_HEAVY, budgetPct: 65, machines: { local: { memMb: 10_000 }, laptop: { memMb: 10_000 } }, liveSharePct: 50 },
+    },
+  });
+  try {
+    await env.hq.start({ listen: false, timers: false });
+    env.hq.store.db.prepare(`INSERT INTO shifts (id, identity, shift_no, state, started_at) VALUES ('a-1', 'ac-ceo', 1, 'live', ?)`).run(env.clock.now());
+    const r = await env.hq.leases.request({ identity: 'ac-ceo', shift: 'a-1', wait: 0, class: 'smoke', machine: 'laptop', note: 'אמולטור' }) as any;
+    assert.equal(r.status, 'granted', r.message);
+    // `company-run -- ssh laptop emulator` would make the scope here, and the emulator there would have no lease
+    assert.equal(r.run, `ssh -i /tmp/none/laptop_ed25519 x@laptop.invalid '${RUN_PATH} --lease ${r.lease} -- <הפקודה>'`);
+    assert.ok(r.message.includes(r.run));
+  } finally { await env.cleanup(); }
+});
+
+/** Two nodes, and a worker on n3. `ssh`: what `ssh <name> 'id -un'` says on n3 (its output, with `rc=`); 'down' = n3 does not answer hq. */
+async function onNode(ssh: string) {
+  const env = await makeEnv({
+    noStart: true, projects: { 'agent-company': CHARTER('') },
+    cfg: {
+      nodes: ['n2', 'n3'].map((name) => ({ name, ssh: `dev@${name}.invalid`, identityFile: `/tmp/none/${name}_ed25519`, projects: [], maxSlots: 1, maxLoad: 1 })),
+      heavy: { classes: DEFAULT_HEAVY, budgetPct: 65, machines: { local: { memMb: 10_000 }, n2: { memMb: 10_000 }, n3: { memMb: 10_000 } }, liveSharePct: 50 },
+    },
+  });
+  await env.hq.start({ listen: false, timers: false });
+  const asked: string[] = [];
+  env.hq.nodes.get('n2')!.exec = async (cmd) => { assert.equal(cmd, 'id -un'); return 'dev\n'; };
+  env.hq.nodes.get('n3')!.exec = async (cmd) => {
+    asked.push(cmd);
+    if (ssh === 'down') throw new Error('n3: Connection refused');
+    return ssh;
+  };
+  env.hq.store.db.prepare(`INSERT INTO shifts (id, identity, shift_no, state, machine, started_at) VALUES ('b-1', 'amit', 1, 'live', 'n3', ?)`).run(env.clock.now());
+  const reserve = (machine?: string, wait = 0) => env.hq.leases.request({ identity: 'amit', shift: 'b-1', wait, class: 'smoke', ...(machine ? { machine } : {}) }) as Promise<any>;
+  return { env, asked, reserve };
+}
+
+test('reserve: from a node to another node the line has the name there, not the key and address of this server (task 3704)', async () => {
+  const { env, asked, reserve } = await onNode('dev\nrc=0\n');
+  try {
+    const r = await reserve('n2');
+    assert.equal(r.status, 'granted', r.message);
+    assert.equal(r.run, `ssh n2 '${RUN_PATH} --lease ${r.lease} -- <הפקודה>'`);
+    assert.ok(r.message.includes(r.run));
+    assert.equal(asked.length, 1);
+    assert.match(asked[0]!, / n2 'id -un'/, 'tried from the node of the worker, with the same name');
+    // The same lease again, and one on its own machine: nothing to try.
+    assert.equal((await reserve('n2')).lease, r.lease);
+    assert.equal((await reserve()).run, 'company-run --lease lease-2 -- <הפקודה>');
+    assert.equal(asked.length, 1);
+  } finally { await env.cleanup(); }
+});
+
+test('reserve: no way from the worker\'s node to the machine → unavailable with the reason, and no lease (task 3704)', async () => {
+  for (const [ssh, why] of [
+    ['dev@n2.invalid: Permission denied (publickey).\nrc=255\n', /Permission denied \(publickey\)/],
+    ['root\nrc=0\n', /כ-root ולא כ-dev/], // it gets in, as the wrong user: its files there break whoever comes next
+    ['rc=124\n', /אין תשובה בזמן/],
+  ] as const) {
+    const { env, reserve } = await onNode(ssh);
+    try {
+      const r = await reserve('n2');
+      assert.equal(r.status, 'unavailable');
+      assert.match(r.message, why);
+      assert.match(r.message, /node-peers\.sh n3/);
+      assert.match(r.alternative, /n3/);
+      assert.equal(r.run, undefined);
+      assert.equal(env.hq.leases.list().length, 0);
+    } finally { await env.cleanup(); }
+  }
+  // To this server too, by its host name.
+  const { env, asked, reserve } = await onNode('ssh: Could not resolve hostname hq-host\nrc=255\n');
+  try {
+    env.hq.leases.host = 'hq-host';
+    assert.equal((await reserve('hq-host')).status, 'unavailable');
+    assert.match(asked[0]!, / hq-host 'id -un'/);
+  } finally { await env.cleanup(); }
+});
+
+test('reserve: a target hq does not reach goes by what the worker\'s node says (task 3704)', async () => {
+  for (const [ssh, status] of [['ssh: connect to host n2: Connection timed out\nrc=255\n', 'unavailable'], ['dev\nrc=0\n', 'granted']] as const) {
+    const { env, reserve } = await onNode(ssh);
+    env.hq.nodes.get('n2')!.exec = async () => { throw new Error('n2: Connection timed out'); };
+    try { assert.equal((await reserve('n2')).status, status); } finally { await env.cleanup(); }
+  }
+});
+
+test('reserve: the time the way took is part of the wait (task 3704)', async () => {
+  const { env, reserve } = await onNode('dev\nrc=0\n');
+  try {
+    env.hq.store.db.prepare(`INSERT INTO shifts (id, identity, shift_no, state, started_at) VALUES ('a-1', 'ac-ceo', 1, 'live', ?)`).run(env.clock.now());
+    const held = await env.hq.leases.request({ identity: 'ac-ceo', shift: 'a-1', wait: 0, class: 'smoke', machine: 'n2' }) as any;
+    assert.equal(held.status, 'granted');
+    env.hq.store.db.prepare('UPDATE leases SET mem_mb = 10000 WHERE id = 1').run();
+    let t = 0;
+    env.hq.leases.wall = { now: () => t, sleep: async (ms: number) => { t += ms; } };
+    const n3 = env.hq.nodes.get('n3')!, exec = n3.exec;
+    n3.exec = async (cmd) => { t += 15_000; return exec(cmd); };
+    assert.equal((await reserve('n2', 20)).status, 'queued');
+    assert.equal(t, 20_000);
+  } finally { await env.cleanup(); }
+});
+
+test('reserve: when hq cannot ask the worker\'s node, the lease is given as before (task 3704)', async () => {
+  const { env, reserve } = await onNode('down');
+  try { assert.equal((await reserve('n2')).status, 'granted'); } finally { await env.cleanup(); }
+});
+
 test('reserve: no place → queued with the holder, the place in the queue and an estimate; the next call goes on from the same place', async () => {
   const { env, a, b } = await setup();
   try {
@@ -134,12 +269,15 @@ test('reserve: a wait inside the call ends the moment the place frees', async ()
   const { env, a, b } = await setup();
   try {
     const first = await a({ class: 'build' });
-    const waiting = b({ class: 'build', wait: 5 });
-    setTimeout(() => { void a({ op: 'release', lease: first.lease }); }, 150);
-    const t0 = Date.now();
+    // The wait's own clock stands still (task 2292): the call can only end by the place freeing, never by its 5 s.
+    env.hq.leases.wall = { now: () => 0, sleep: () => new Promise<void>((r) => setImmediate(r)) };
+    let ended = false;
+    const waiting = b({ class: 'build', wait: 5 }).finally(() => { ended = true; });
+    await until(() => (env.hq.store.db.prepare(`SELECT COUNT(*) n FROM leases WHERE state = 'queued'`).get() as { n: number }).n === 1, 'queued');
+    assert.equal(ended, false, 'it waits');
+    await a({ op: 'release', lease: first.lease });
     const r = await waiting;
     assert.equal(r.status, 'granted');
-    assert.ok(Date.now() - t0 < 3000);
   } finally { await env.cleanup(); }
 });
 
@@ -208,8 +346,9 @@ test('company-run: attach gives the ceiling and the environment, finish releases
     const plan = await env.hq.leases.request({ op: 'attach', lease: r.lease }) as any;
     assert.equal(plan.memoryMax, '8192M');
     assert.equal(plan.cpuWeight, 4);
+    assert.equal(plan.cpuQuota, '400%', 'a ceiling of the class\'s cpus, not only a weight (task 2278)');
     assert.equal(plan.env.GRADLE_OPTS, '-Dorg.gradle.daemon=false');
-    assert.equal(plan.remainingMs, 30 * 60_000);
+    assert.equal(plan.remainingMs, 60 * 60_000, 'company-run\'s ceiling is the upper one: a running lease is renewed up to it (task 2482), an hour for a class that sets none (task 2484)');
     const beat = await env.hq.leases.request({ op: 'beat', lease: r.lease }) as any;
     assert.equal(beat.state, 'granted');
     await env.hq.leases.request({ op: 'finish', lease: r.lease, exit_code: 3 });
@@ -232,28 +371,31 @@ test('company-run: a lease that waits or ended is refused', async () => {
   } finally { await env.cleanup(); }
 });
 
-test('auto release: the ceiling of the class, with a message to the worker, and the next in the queue is served', async () => {
+test('auto release: past the class\'s timeout a running lease is renewed; at its upper ceiling it goes, with a message, and the next in the queue is served', async () => {
   const { env, a, b, db } = await setup();
   try {
     const held = await a({ class: 'build' });
     await env.hq.leases.request({ op: 'attach', lease: held.lease });
     const q = await b({ class: 'build' });
-    env.clock.advance(29 * 60_000);
-    await env.hq.leases.request({ op: 'beat', lease: held.lease });
-    await b({ lease: q.lease }); // still asking
-    env.hq.leases.sweep();
-    assert.equal(env.hq.leases.row(Number(held.lease.slice(6)))!.state, 'granted');
-    env.clock.advance(2 * 60_000);
-    await env.hq.leases.request({ op: 'beat', lease: held.lease });
-    await b({ lease: q.lease });
-    env.hq.leases.sweep();
-    const row = env.hq.leases.row(Number(held.lease.slice(6)))!;
+    const id = Number(held.lease.slice(6));
+    // Every few minutes company-run beats and whoever waits asks again, up to past the class's 30 minutes.
+    const step = async (ms: number) => {
+      env.clock.advance(ms);
+      await env.hq.leases.request({ op: 'beat', lease: held.lease });
+      await b({ lease: q.lease });
+      env.hq.leases.sweep();
+    };
+    for (let t = 0; t < 31; t += 1) await step(60_000);
+    assert.equal(env.hq.leases.row(id)!.state, 'granted', 'renewed: its company-run still beats');
+    for (let t = 31; t < 60; t += 4) await step(4 * 60_000);
+    await step(2 * 60_000);
+    const row = env.hq.leases.row(id)!;
     assert.equal(row.state, 'released');
     assert.equal(row.release_reason, 'timeout');
     assert.equal(env.hq.leases.row(Number(q.lease.slice(6)))!.state, 'granted');
     const msg = db.prepare(`SELECT to_identity, body FROM messages WHERE id = ?`).get(`${held.lease}-timeout`) as { to_identity: string; body: string };
     assert.equal(msg.to_identity, 'ac-ceo');
-    assert.match(msg.body, /30 דקות/);
+    assert.match(msg.body, /60 דקות/);
     // company-run hears it with its next beat.
     const beat = await env.hq.leases.request({ op: 'beat', lease: held.lease }) as any;
     assert.deepEqual([beat.state, beat.reason], ['released', 'timeout']);
@@ -459,4 +601,31 @@ test('cpu meter: idle share over the last minute from /proc/stat, steal as busy,
   assert.equal(m.idlePct(), 1.7, 'from 30s: 100 of 6000');
   m.add(110_000, { idle: 10, total: 20 }); // a reboot
   assert.equal(m.idlePct(), null);
+});
+
+test('cpu gate: a node\'s CPU comes from its poll', async () => {
+  const node = new RemoteNode({ name: 'n2', ssh: 'x@n2', projects: [], maxSlots: 2, maxLoad: 0.85, identityFile: null }, '/tmp/none');
+  let stat = 'cpu  100 0 100 800 0 0 0 0 0 0';
+  node.exec = async () => `MemTotal: 1024000 kB\nMemAvailable: 512000 kB\n6.5\n8\nac:\n${stat}\n`;
+  const first = await node.poll(0);
+  assert.equal(first.load1, 6.5, 'the stat line does not shift load and cpus');
+  assert.equal(first.cpus, 8);
+  assert.equal(first.cpuIdlePct, null);
+  stat = 'cpu  1000 0 1000 1000 0 0 0 0 0 0';
+  assert.equal((await node.poll(30_000)).cpuIdlePct, 10, '200 idle of 2000');
+});
+
+test('cpu gate: the head of the queue that waits for CPU is not overtaken by a smaller lease behind it', async () => {
+  const { env, a, b } = await setup('', 20_000); // memory for both: only the CPU orders them
+  try {
+    const box = cpu(env, 15); // 1.2 cpus idle: a build (needs 2) waits, a smoke alone (needs 1) would fit
+    const head = await a({ class: 'build' });
+    assert.equal(head.status, 'queued');
+    const small = await b({ class: 'smoke' });
+    assert.equal(small.status, 'queued', 'FIFO, as for memory');
+    assert.equal(small.position, 2);
+    box.idle = 60;
+    assert.equal((await a({ lease: head.lease })).status, 'granted');
+    assert.equal((await b({ lease: small.lease })).status, 'granted');
+  } finally { await env.cleanup(); }
 });

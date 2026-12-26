@@ -7,18 +7,22 @@ import { setupMayRun } from './onboarding.ts';
 import { AUTO_MODE_MIN_VERSION, ENGINE_ROOT as ENGINE, g, OWNER, pre } from '@company/shared';
 import type { HqConfig } from './config.ts';
 import type { Store } from './store.ts';
-import { waitingLine, type Mailbox } from './mailbox.ts';
+import { pendingFor, waitingLine, type Mailbox } from './mailbox.ts';
 import { lastHandoff } from './finished-brief.ts';
-import { ShiftBusyError, type ShiftManager, type ShiftRow } from './shifts.ts';
+import { MODEL_FRESH, ShiftBusyError, type ShiftManager, type ShiftRow } from './shifts.ts';
 import { ensureRuntimeIdentity, getIdentity, isStandingWorker, projectLead, taskWorkerName } from './org.ts';
 import { HELPER_TEAM, LAST_HANDOFF, taskSteps } from './system-prompt.ts';
 import { loadInfo, memInfoMb, type MemInfo } from './proc.ts';
-import { dirname, join } from 'node:path';
-import { BaseFetchFailed, noWorkers, readCharter, Workspaces, type CloseResult } from './workspace.ts';
+import { existsSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import { areaOwnerOf, BaseFetchFailed, NOT_LINKED, WORKTREE_MISSING, noWorkers, readCharter, Workspaces, WORKTREES_DOC, type CloseResult } from './workspace.ts';
 import { codexOf } from './codex-quota.ts';
 import { markStuck, type PermissionMode } from './permission-mode.ts';
 import { checksNote } from './task-proof.ts';
-import { LOCAL, NEEDS_LOCAL, NodeUnreachable, nodeCanHost, PORTABLE_AWAY_MS, nodeToggle, RemoteWorkspaces, type Nodes, type RemoteNode } from './nodes.ts';
+import { LOCAL, NEEDS_LOCAL, NodeUnreachable, TASK_TMP_TIMEOUT_MS, nodeCanHost, PORTABLE_AWAY_MS, nodeToggle, RemoteWorkspaces, type Nodes, type RemoteNode } from './nodes.ts';
+import type { TaskTmpResult } from '../../../scripts/disk-clean.mjs';
+import { execFile } from './spawner.ts';
+import { fileURLToPath } from 'node:url';
 
 export interface TaskRow {
   id: number; ref: string | null; project: string | null; title: string; body: string; source: string; state: string;
@@ -33,6 +37,10 @@ export interface TaskRow {
   /** Of a Claude task worker, from its first launch (permission-mode.ts). */
   permission_mode?: PermissionMode | null; stuck_reason?: string | null; stuck_at?: number | null;
 }
+
+/** Every column of tasks but `body`. */
+const TASK_LIST_COLUMNS = `id, ref, project, title, source, state, labels, priority, night_weight, worktree, carried_over, identity, shift_id,
+  created_at, updated_at, started_at, summary, awaiting, awaiting_note, awaiting_at, pr, machine, for_owner, owner_done_at, pr_repo`;
 
 export interface NewTask {
   ref?: string; project?: string; title: string; body?: string; source?: 'store' | 'github'; state?: string;
@@ -112,17 +120,6 @@ const STANDING_TASK = `(i.source = 'org' AND i.active = 1 AND i.team_kind != 'ta
 const STANDING_SHIFT = `(i.source = 'org' AND i.active = 1 AND COALESCE(i.team_kind, '') != 'task' AND i.lifecycle != 'resident' AND i.id != @mgr)`;
 
 /**
- * SQL over shifts s: a message to its identity not yet handled. A `delivered` one counts only while this shift has not
- * moved on since it took it in: one left `delivered` by an earlier shift (closed before it saw it) is not work waiting
- * here, and would keep an idle standing worker up for good.
- */
-const PENDING = `SELECT 1 FROM messages m WHERE m.to_identity = s.identity AND ((m.state = 'queued' AND m.fyi = 0)
-  OR (m.state = 'delivered' AND m.shift_id = s.id AND m.delivered_at >= COALESCE(s.last_event_at, s.started_at)))`;
-
-/** #175: how many times hq wakes one task whose worker rested before it leaves it for a message. */
-const REST_WAKES = 6;
-
-/**
  * Label on a task closed before it started (close_team on one still waiting): its state is `done` like any closed
  * task, so every query that skips done tasks keeps working, but it was cancelled or handed over, not finished.
  */
@@ -162,11 +159,67 @@ const UNPIN_CLOSE_MS = 90_000;
 /** #408: a p0 that never started: nothing of it is its standing worker's yet, so it does not wait for that worker. */
 const p0NotStarted = (t: Pick<TaskRow, 'priority' | 'started_at' | 'worktree'>): boolean => t.priority === 0 && t.started_at == null && !t.worktree;
 
+/**
+ * Task 3602: a p0 that never started does not wait for a machine's load (on 22/12 task 3600 waited 32 minutes at load 17–34
+ * on 8 cpus with memory free): a new shift is mostly waiting for the network. Memory, maxSlots and the rest still hold it, and
+ * over the load they start one at a time (urgentRoom). Unlike p0NotStarted, one whose launch failed after its worktree was made counts.
+ */
+const p0PastLoad = (t: Pick<TaskRow, 'priority' | 'started_at'>): boolean => t.priority === 0 && t.started_at == null;
+
+/** A machine over its load: the room for a p0 that has not started, 1 or 0, and what holds it at 0 (`turn`: another p0 has just started there). */
+export interface UrgentRoom { urgentFree: number; urgentHeld: 'memory' | 'slots' | 'turn' | null }
+
+/** A task's own view of slots(): what waitReason needs of it. */
+type SlotsView = { free: number; pressure?: 'load' | 'memory' | null } & Partial<UrgentRoom>;
+
 /** A task's worktree is gone and its branch too (prepareWorktree). */
 class WorktreeGone extends Error { override name = 'WorktreeGone'; }
 
+/** A task that moved to another machine while its start made its worktree (prepareWorktree): that start stops. */
+class TaskMoved extends Error { override name = 'TaskMoved'; }
+
+/**
+ * What worktreeOk found (task 1730). ok · restored: brought back from its branch or preserved ref now · none: the task
+ * has no worktree · missing: gone, and nothing to bring it back from · not_worktree: there, and not a linked worktree ·
+ * not_restored: brought back, and its worktree_setup failed (the tree went again) · restoring: a look in the background
+ * (worktreeForSpawn) · unknown: could not tell (a node that did not answer, a charter that does not read): the caller goes
+ * on as before, and `cause` is what was thrown.
+ */
+export interface WorktreeCheck {
+  state: 'ok' | 'restored' | 'none' | 'missing' | 'not_worktree' | 'not_restored' | 'restoring' | 'unknown';
+  path: string | null; error?: string; cause?: Error;
+}
+
+const TASK_TMP_SCRIPT = fileURLToPath(new URL('../../../scripts/task-tmp-clean.mjs', import.meta.url));
+/** retryCloses: a done task's worktree that does not close is tried this many times in all, then left to its owner. */
+export const CLOSE_TRIES = 6;
+/** The wait before the next try after the n-th failure: 10 minutes, doubling (10, 20, 40, 80, 160). */
+export const closeBackoffMs = (n: number) => 10 * 60_000 * 2 ** Math.max(0, n - 1);
+const CLOSE_META = (id: number) => `worktree_close.${id}`;
+/** How often the open tasks' worktrees are looked at (checkOpenWorktrees). */
+export const OPEN_CHECK_MS = 60 * 60_000;
+/** worktreeForSpawn: a node's worktree checked this recently is not checked again; a lost one fails wakes this long with no new look. */
+const CHECKED_FRESH_MS = 2 * 60_000;
+const LOST_FRESH_MS = 10 * 60_000;
+/** A task that ended: done, or closed (cancelled). Only its worktree is ever removed. */
+const ended = (state: string) => state === 'done' || state === 'closed';
+
+/** Task 1605: a task stopped mid-way that has not started again this long after is told of (stoppedTasks). */
+export const STOPPED_NOTIFY_MS = 5 * 60_000;
+const STOPPED_META = (id: number) => `task_stopped.${id}`;
+/** Why a shift was stopped, in words for whoever is told (shifts' end reasons). */
+const STOP_WORDS: Record<string, string> = {
+  unresponsive: 'the watchdog stopped it, claude did not answer (often a server short of memory, or the shift at its own memory ceiling)',
+  stuck: 'the watchdog stopped it, 10 minutes mid-turn with no progress',
+  launch_failed: 'its shift failed to launch',
+};
+
 /** What the board and the queue say when the machine is too loaded to start a shift (#224). */
 export const BUSY_REASON = 'השרת עמוס';
+
+/** Over the load the p0s start one at a time (task 3602): this one waits for the one before it. */
+export const TURN_REASON = 'השרת עמוס, ומשימה דחופה אחרת עולה עכשיו';
+const turnReason = (machine: string): string => machine === LOCAL ? TURN_REASON : `${machine} עמוס, ומשימה דחופה אחרת עולה שם עכשיו`;
 
 export class Scheduler {
   /** Memory the company-run leases hold on this machine (hq sets it from the leases). */
@@ -191,10 +244,10 @@ export class Scheduler {
   workspaces = new Workspaces();
   /** Other machines that take task shifts (nodes.ts, set by hq); null = none. */
   nodes: Nodes | null = null;
-  private remoteWs = new Map<string, Pick<Workspaces, 'checkout' | 'create' | 'ensure' | 'close'>>();
+  private remoteWs = new Map<string, Pick<Workspaces, 'checkout' | 'create' | 'ensure' | 'close'> & { removeTaskTmp?: (task: number, worktree: string) => Promise<TaskTmpResult> }>();
 
   /** The worktrees of a machine: here, or a node's (the same Workspaces, run there). */
-  workspacesFor(machine: string | null | undefined): Pick<Workspaces, 'checkout' | 'create' | 'ensure' | 'close'> {
+  workspacesFor(machine: string | null | undefined): Pick<Workspaces, 'checkout' | 'create' | 'ensure' | 'close'> & { removeTaskTmp?: (task: number, worktree: string) => Promise<TaskTmpResult> } {
     if (!machine || machine === LOCAL) return this.workspaces;
     let w = this.remoteWs.get(machine);
     if (!w) {
@@ -222,20 +275,21 @@ export class Scheduler {
       return t ? this.fallbackLocal(t.id, 'not accepted') : false;
     };
     mailbox.briefStale = (m) => this.briefStale(m);
-    mailbox.startPending = (identity) => this.retrying(identity);
+    mailbox.startPending = (identity) => this.retrying(identity) || this.restoringFor(identity);
     // A slot frees the moment a shift ends: fill it now, don't wait for the next sweep.
     shifts.on('ended', (row, reason) => {
       if (reason === 'guard_missing' || reason === 'company_tools_missing' || reason === 'auto_mode_missing') this.guardMissing(row, reason);
       if (row.task_id != null) this.onTaskShiftEnded(row.task_id, reason, row.machine, row);
       // A failed launch frees nothing: refilling on it would spin (start → fail → ended → fill → …).
-      if (row.kind === 'work' && !['launch_failed', 'account_switch', 'provider_change'].includes(reason)) this.store.bg(this.fill(), 'scheduler.fill');
+      if (row.kind === 'work' && !['launch_failed', 'account_switch', MODEL_FRESH, 'provider_change'].includes(reason)) this.store.bg(this.fill(), 'scheduler.fill');
     });
-    // A resting task worker woken by a message is working on its task again.
+    // A resting task worker woken by a message is working on its task again. So is one whose shift was stopped (interrupted)
+    // and came back on its task: a standing worker bound by shifts.request, or a task worker woken by a message (#521: on 08/11
+    // task 1602 ran 10 minutes as `interrupted`, still in the queue, and pressure-watch told yoav it was waiting).
     shifts.on('live', (row) => {
       if (row.task_id == null) return;
       const t = this.task(row.task_id);
-      // A standing worker woken on its interrupted task (shifts.request binds it) is back on it too.
-      if (t && (t.state === 'resting' || (t.state === 'interrupted' && this.standing(row.identity)))) this.setTaskState(t.id, 'running');
+      if (t && (t.state === 'resting' || t.state === 'interrupted')) this.setTaskState(t.id, 'running');
     });
   }
 
@@ -261,25 +315,38 @@ export class Scheduler {
     return this.store.db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as TaskRow | undefined;
   }
 
-  tasks(): TaskRow[] {
-    return this.store.db.prepare(`SELECT * FROM tasks ORDER BY CASE WHEN state IN ('done') THEN 1 ELSE 0 END, updated_at DESC LIMIT 500`).all() as TaskRow[];
+  /** The list /api/board and /api/tasks send: without `body` (task 2331), which no client reads from it and which was
+   *  most of its 0.9MB, read and serialized on the loop on every refresh. A task's own page reads it (task()). */
+  tasks(): Omit<TaskRow, 'body'>[] {
+    return this.store.db.prepare(`SELECT ${TASK_LIST_COLUMNS} FROM tasks ORDER BY CASE WHEN state IN ('done') THEN 1 ELSE 0 END, updated_at DESC LIMIT 500`).all() as Omit<TaskRow, 'body'>[];
   }
 
-  /** Runs at the end of every sweep (estimates.ts remind: no timer of its own per estimate). */
+  /** Runs at the end of every sweep (estimates.ts remind, wakes.ts sweep: no timer of their own, the state is in hq.db). */
   onSweep?: () => void;
 
   /** A task that ends (any way) cancels the estimates still open on it; the ones its worker closed with status done are already closed. */
   onTaskDone?: (id: number) => void;
   /** A task parked or marked needs-decision freezes the estimates open on it (estimates.ts freezeForTask); `by` = who did it. */
   onTaskFrozen?: (id: number, by: string) => void;
+  /** The wakes' pass (wakes.ts sweep), first in every sweep and in its own try. */
+  onWakes?: () => void;
+  /** A task whose worker rested, with no one on it now: hq wakes it later (wakes.ts onRest). */
+  onTaskRested?: (id: number) => void;
   /** Why a Codex task can't start now (codex-quota.ts blocked), wired by hq. */
   codexBlocked?: () => string | null;
 
   setTaskState(id: number, state: string, by = 'hq'): void {
     this.store.db.prepare('UPDATE tasks SET state = ?, updated_at = ? WHERE id = ?').run(state, this.store.now(), id);
     this.store.emit('task.state', null, { id, state });
-    if (state === 'done' || state === 'closed') this.onTaskDone?.(id);
+    if (state === 'done' || state === 'closed') this.taskEnded(id);
     if (state === 'parked' || state === 'needs_decision') this.onTaskFrozen?.(id, by);
+  }
+
+  /** Every way a task ends comes here (close_team, status done, its shift's end, its issue closed): a new one must too. */
+  private taskEnded(id: number): void {
+    this.handOverOpenGos(this.task(id)!);
+    this.mailbox.handOverAsks();
+    this.onTaskDone?.(id);
   }
 
   queue(): (TaskRow & { bucket: number })[] {
@@ -326,18 +393,38 @@ export class Scheduler {
     const mp = memPressure(this.cfg.capacity, mem);
     const shortMem = c.free === 0 && tasks + active < this.cfg.capacity.maxSlots && (mp.stalled || mem.availableMb - held - mp.reserveMb < this.cfg.capacity.rssWorkMb);
     const pressure: 'load' | 'memory' | null = overLoad ? 'load' : shortMem ? 'memory' : null;
-    // Why memory is short, for the queue's words (pressure-watch): stalling, swap gone, or just not enough free.
-    const memWhy: 'stalled' | 'swap' | null = pressure !== 'memory' ? null : mp.stalled ? 'stalled' : mp.swapLow ? 'swap' : null;
+    // Why memory is short, for the queue's words (pressure-watch): stalling, swap gone, or just not enough free. Over the load too: a p0 waits for it.
+    const memWhy: 'stalled' | 'swap' | null = !shortMem ? null : mp.stalled ? 'stalled' : mp.swapLow ? 'swap' : null;
     return { ...c, free: overLoad ? 0 : c.free, pressure, load, availableMb: Math.round(mem.availableMb), tasks, leads: { active, idle, resting },
+      ...(overLoad ? this.urgentRoom(LOCAL, c.free, shortMem) : {}),
       ...(memWhy ? { memWhy, psi: mem.psiSome10 ?? null, swapFreeMb: mem.swapFreeMb != null ? Math.round(mem.swapFreeMb) : null } : {}) };
+  }
+
+  /**
+   * Task 3602: the room a machine over its load has for a p0 that has not started (p0PastLoad). `free` is its slots by memory
+   * and maxSlots. One at a time: none while a p0 starts there, or tried to or began in the last RAMP_MS, so the load of one shows before the next.
+   */
+  private urgentRoom(machine: string, free: number, shortMem: boolean): UrgentRoom {
+    if (free <= 0) return { urgentFree: 0, urgentHeld: shortMem ? 'memory' : 'slots' };
+    const since = this.store.now() - RAMP_MS;
+    const young = (this.p0Tried.get(machine)?.at ?? 0) > since || [...this.starting].some(([id, m]) => m === machine && this.task(id)?.priority === 0)
+      || !!this.store.db.prepare(`SELECT 1 FROM shifts s JOIN tasks t ON t.id = s.task_id WHERE s.state IN ('starting','live')
+        AND s.machine = ? AND t.priority = 0 AND t.started_at > ? LIMIT 1`).get(machine, since);
+    return { urgentFree: young ? 0 : 1, urgentHeld: young ? 'turn' : null };
+  }
+
+  /** What holds back a task that waits for the main server: its memory, or its load. Over the load a p0 that has not started waits only for memory. */
+  heldFor(t: TaskRow, slots: SlotsView): 'load' | 'memory' {
+    return slots.pressure === 'load' && !(p0PastLoad(t) && slots.urgentHeld === 'memory') ? 'load' : 'memory';
   }
 
   /**
    * Task slots on each node (nodes.ts): the same memory formula as here (B.5, no residents there), capped by the
    * node's maxSlots, and none while its load per CPU is over maxLoad or it is down. The switch (`enabled`) stops new
    * tasks going there (placeFor); a task already there keeps its slots, its worktree and session are there.
+   * Over maxLoad a p0 that has not started has room as here (urgentRoom), but not on battery or with the load unknown.
    */
-  nodeSlots(): { name: string; enabled: boolean; up: boolean; error: string | null; load: number | null; total: number; running: number; free: number; busy: boolean }[] {
+  nodeSlots(): ({ name: string; enabled: boolean; up: boolean; error: string | null; load: number | null; total: number; running: number; free: number; busy: boolean } & Partial<UrgentRoom>)[] {
     return (this.nodes?.list ?? []).map((n) => {
       const name = n.def.name;
       const running = (this.store.db.prepare(`SELECT COUNT(*) n FROM shifts WHERE state IN ('starting','live') AND machine = ?`).get(name) as { n: number }).n
@@ -349,10 +436,13 @@ export class Scheduler {
       const reserveMb = n.def.reserveMb ?? this.cfg.capacity.reserveMb;
       const c = capacity({ ...this.cfg, capacity: { ...this.cfg.capacity, maxSlots: n.def.maxSlots, reserveMb } }, st, running);
       // A laptop on battery is about to close its lid: what runs there goes on, nothing new starts.
-      const overLoad = load == null || load > n.def.maxLoad || (!!n.def.portable && st.onBattery === true);
+      const closed = load == null || (!!n.def.portable && st.onBattery === true);
+      const overLoad = closed || load > n.def.maxLoad;
       const free = overLoad ? 0 : c.free;
-      const busy = overLoad || (running < n.def.maxSlots && st.availableMb - reserveMb < this.cfg.capacity.rssWorkMb);
-      return { name, enabled, up: true, error: null, load, total: c.total, running, free, busy };
+      const shortMem = running < n.def.maxSlots && st.availableMb - reserveMb < this.cfg.capacity.rssWorkMb;
+      const busy = overLoad || shortMem;
+      return { name, enabled, up: true, error: null, load, total: c.total, running, free, busy,
+        ...(overLoad && !closed ? this.urgentRoom(name, c.free, shortMem) : {}) };
     });
   }
 
@@ -406,22 +496,22 @@ export class Scheduler {
     const slots = this.slots();
     const { free, total } = slots;
     // At the maxSlots cap a rested lead frees no slot: it would only wake slower. Over the load, resting one frees no
-    // CPU; short of memory it does.
-    if (free > 0 || total >= this.cfg.capacity.maxSlots || slots.pressure === 'load') return [];
-    if (!this.queue().some((t) => ['מחכה למשבצת', BUSY_REASON].includes(this.waitReason(t, slots)))) return [];
+    // CPU; short of memory it does (heldFor: over the load, only a p0 waits for memory).
+    if (free > 0 || total >= this.cfg.capacity.maxSlots) return [];
+    if (!this.queue().some((t) => this.heldFor(t, slots) === 'memory' && ['מחכה למשבצת', BUSY_REASON].includes(this.waitReason(t, slots)))) return [];
     const cutoff = this.store.now() - this.cfg.timers.restOnPressureMs;
     const rows = this.store.db.prepare(`SELECT s.id, s.identity, s.started_at FROM shifts s JOIN identities i ON i.id = s.identity
       WHERE s.state = 'live' AND s.kind = 'work' AND s.task_id IS NULL AND s.in_turn = 0 AND ${STANDING_SHIFT}
         AND (s.bg_tasks = '[]' OR COALESCE(s.last_event_at, s.started_at) <= @bgCutoff)
         AND COALESCE(s.last_event_at, s.started_at) <= @cutoff
-        AND NOT EXISTS (${PENDING})
+        AND NOT ${pendingFor('s.identity')}
       ORDER BY COALESCE(s.last_event_at, s.started_at)`).all({ mgr: this.cfg.managerId, cutoff, bgCutoff: this.store.now() - this.cfg.timers.restBgMaxMs }) as { id: string; identity: string; started_at: number }[];
     const rested: string[] = [];
     for (const r of rows) {
       // A message may have come in, or started a turn, since the read (the stops before this one await): never cut one.
       const cur = this.shifts.get(r.id);
       if (!cur || cur.started_at !== r.started_at || cur.state !== 'live' || cur.in_turn || cur.task_id != null) continue;
-      if (this.store.db.prepare(`SELECT 1 FROM shifts s WHERE s.id = ? AND EXISTS (${PENDING})`).get(r.id)) continue;
+      if (this.store.db.prepare(`SELECT 1 FROM shifts s WHERE s.id = ? AND ${pendingFor('s.identity')}`).get(r.id)) continue;
       await this.shifts.stop(r.id, 'rest', r.started_at);
       this.store.emit('scheduler.rest_on_pressure', r.identity, { shift: r.id });
       rested.push(r.id);
@@ -439,12 +529,18 @@ export class Scheduler {
    * #224: briefs of a task its worker never took (claude died or never came up) and launches that failed, in a row.
    * Each one after the first doubles the task's backoff (taskRetryMs, ×2, ×4… up to ×16); the BRIEF_FAILS-th tells the monitoring lead once. A brief taken resets it.
    */
-  private briefFails = new Map<number, { n: number; since: number }>();
+  private briefFails = new Map<number, { n: number; since: number; why: string; same: number }>();
 
   /** A task that just started (and crashed or failed to launch) waits taskRetryMs before the next try, longer after failures in a row. */
   inBackoff(id: number): boolean {
     const wait = this.cfg.timers.taskRetryMs * Math.min(16, 2 ** Math.max(0, (this.briefFails.get(id)?.n ?? 0) - 1));
     return this.store.now() - (this.lastStartAt.get(id) ?? -Infinity) < wait;
+  }
+
+  /** The error a task's start keeps failing with (BRIEF_FAILS in a row, the same one), else null (#562). */
+  failingWith(id: number): string | null {
+    const f = this.briefFails.get(id);
+    return f && f.same >= BRIEF_FAILS ? f.why.slice(0, 200) : null;
   }
 
   /** A task worker between failed starts (#224): its start brings it up, nothing else wakes it (mailbox). */
@@ -470,7 +566,7 @@ export class Scheduler {
     if (!t || t.state === 'done') return;
     const now = this.store.now();
     const prev = this.briefFails.get(taskId);
-    const f = { n: (prev?.n ?? 0) + 1, since: prev?.since ?? now };
+    const f = { n: (prev?.n ?? 0) + 1, since: prev?.since ?? now, why, same: prev?.why === why ? prev.same + 1 : 1 };
     this.briefFails.set(taskId, f);
     this.lastStartAt.set(taskId, now);
     this.store.emit('task.start_not_taken', t.identity, { id: taskId, n: f.n, why });
@@ -511,6 +607,10 @@ export class Scheduler {
    * overlaps the new shift row briefly: never too many, and the pass after the starts settle fills what it hid.
    */
   private starting = new Map<number, string>(); // task → the machine it starts on
+  /** Starts still making (or looking at) the task's worktree, before the launch: the task does not move machines now (task 2218). */
+  private preparing = new Set<number>();
+  /** The p0 that last went to start on a machine and when, also one whose start failed (urgentRoom). */
+  private p0Tried = new Map<string, { id: number; at: number }>();
   /** A task placed on a portable node: since when that node has had no room for it (fill). */
   private noRoomSince = new Map<number, number>();
 
@@ -536,11 +636,21 @@ export class Scheduler {
       this.refreshNodes();
       do {
         this.refill = false;
-        let free = this.slots().free;
-        const nodeFree = new Map(this.nodeSlots().map((n) => [n.name, n.free]));
+        const here = this.slots();
+        const nodes = this.nodeSlots();
+        let free = here.free;
+        const nodeFree = new Map(nodes.map((n) => [n.name, n.free]));
+        // Task 3602: a machine over its load, for a p0 that has not started: 1 or 0 (urgentRoom).
+        const urgentFree = new Map([[LOCAL, here.urgentFree ?? 0], ...nodes.map((n): [string, number] => [n.name, n.urgentFree ?? 0])]);
+        const room = (t: TaskRow, m: string) => Math.max(m === LOCAL ? free : nodeFree.get(m) ?? 0, p0PastLoad(t) ? urgentFree.get(m) ?? 0 : 0);
         // A standing worker takes one task at a time: one starting in this fill holds it too.
         const busy = new Set([...this.starting.keys()].map((id) => this.task(id)?.identity).filter((x): x is string => !!x));
-        const queue = this.queue();
+        let queue = this.queue();
+        // One turn at a time over the load: a p0 that has not tried goes before one whose start failed, which would take every turn.
+        if ([...urgentFree.values()].some((n) => n > 0)) {
+          const tried = (t: TaskRow) => (p0PastLoad(t) ? this.lastStartAt.get(t.id) ?? 0 : 0);
+          queue = [...queue.filter((t) => t.priority === 0).sort((a, b) => tried(a) - tried(b)), ...queue.filter((t) => t.priority !== 0)];
+        }
         // A wait that is not in the queue now (closed, started, out of it) is over: back in it, it waits from the start.
         const queued = new Set(queue.map((t) => t.id));
         for (const id of this.noRoomSince.keys()) if (!queued.has(id)) this.noRoomSince.delete(id);
@@ -554,7 +664,7 @@ export class Scheduler {
           // A laptop with no room for it (asleep, away, on battery, its memory his, or every slot taken by our other shifts)
           // past PORTABLE_AWAY_MS: it runs elsewhere, with its work fetched back from there (unpin) when the laptop answers.
           const portable = t.machine && t.machine !== LOCAL && this.nodes?.get(t.machine)?.def.portable;
-          if (portable && (nodeFree.get(t.machine!) ?? 0) <= 0 && !(t.identity && this.shifts.current(t.identity))) {
+          if (portable && room(t, t.machine!) <= 0 && !(t.identity && this.shifts.current(t.identity))) {
             const since = this.noRoomSince.get(t.id) ?? this.store.now();
             this.noRoomSince.set(t.id, since);
             if (this.store.now() - since >= PORTABLE_AWAY_MS) {
@@ -565,9 +675,12 @@ export class Scheduler {
           }
           this.noRoomSince.delete(t.id);
           if (this.reading.size && [...this.reading.keys()].some((n) => this.couldGoTo(t, n))) continue;
-          if (free <= 0 && ![...nodeFree.values()].some((n) => n > 0)) break;
-          const machine = this.placeFor(t, nodeFree);
-          if ((machine === LOCAL ? free : nodeFree.get(machine) ?? 0) <= 0) continue;
+          // The queue is in the order of priority: past the p0s, the room over the load is nobody's.
+          if (free <= 0 && ![...nodeFree.values()].some((n) => n > 0) && !(t.priority === 0 && [...urgentFree.values()].some((n) => n > 0))) break;
+          let machine = this.placeFor(t, nodeFree);
+          // No room here even past the load (memory, slots): a node that is only over its load takes it.
+          if (machine === LOCAL && p0PastLoad(t) && room(t, LOCAL) <= 0) machine = this.placeFor(t, urgentFree);
+          if (room(t, machine) <= 0) continue;
           try {
             // Its next task waits in its own queue; the slot goes on to the next task in line.
             const standing = !!t.identity && this.standing(t.identity);
@@ -591,9 +704,12 @@ export class Scheduler {
           }
           this.lastStartAt.set(t.id, this.store.now());
           this.starting.set(t.id, machine);
-          if (machine === LOCAL) free--; else nodeFree.set(machine, nodeFree.get(machine)! - 1);
+          if (t.priority === 0) this.p0Tried.set(machine, { id: t.id, at: this.store.now() });
+          if ((machine === LOCAL ? free : nodeFree.get(machine) ?? 0) <= 0) urgentFree.set(machine, 0);
+          else if (machine === LOCAL) free--; else nodeFree.set(machine, nodeFree.get(machine)! - 1);
           starts.push(this.start(t, machine).then((ok) => {
             if (ok) started.push(t.id); else failed = true; // closed during setup: its slot is free again
+            if (!ok && this.p0Tried.get(machine)?.id === t.id) this.p0Tried.delete(machine); // nothing launched: the turn too
             this.lastStartError = null;
           }, (e: Error) => {
             failed = true;
@@ -623,8 +739,11 @@ export class Scheduler {
    * Why a task in the queue has not started, in his words (#128): what fill() would skip it for, else that every
    * slot is taken, or that the machine is too loaded (#224). `slots` is slots(), read once by the caller for the whole list.
    */
-  waitReason(t: TaskRow, slots: { free: number; pressure?: 'load' | 'memory' | null }): string {
+  waitReason(t: TaskRow, slots: SlotsView): string {
     const { free } = slots;
+    const p0 = p0PastLoad(t);
+    // The turn over the load is taken by its own failed start: it waits for no other p0.
+    const turn = (m: string) => (this.p0Tried.get(m)?.id === t.id ? 'ניסיון חוזר בעוד רגע' : turnReason(m));
     if (!this.store.toggle('scheduler')) return 'התור עצור';
     if (this.starting.has(t.id)) return 'מתחילה עכשיו';
     if (this.fallingBack.has(t.id) && t.machine && t.machine !== LOCAL) return `חוזרת מ-${t.machine}`;
@@ -632,6 +751,9 @@ export class Scheduler {
     if (t.identity && this.standing(t.identity) && this.workerBusy(t.identity, t.id) && !p0NotStarted(t)) {
       return `מחכה ${pre('ש', getIdentity(this.store, t.identity)?.name ?? t.identity)} יתפנה`;
     }
+    // #562: the same failure BRIEF_FAILS times in a row is not "a moment": it is the reason, until a start takes.
+    const failing = this.failingWith(t.id);
+    if (failing) return `ההפעלה נכשלת שוב ושוב: ${failing}`;
     if (this.inBackoff(t.id)) return 'ניסיון חוזר בעוד רגע';
     const node = this.nodeCandidate(t);
     const there = node ? this.nodeSlots().find((n) => n.name === node.def.name) : undefined;
@@ -641,11 +763,37 @@ export class Scheduler {
         return t.identity && this.shifts.current(t.identity) ? `${t.machine} כבוי` : 'מתחילה עכשיו';
       }
       if (!there?.up) return `מחכה ל-${t.machine}, שלא עונה`;
-      if (there.free > 0) return 'מתחילה עכשיו';
-      return there.busy ? `${t.machine} עמוס` : `מחכה למשבצת ב-${t.machine}`;
+      if (there.free > 0 || (p0 && there.urgentFree)) return 'מתחילה עכשיו';
+      if (p0 && there.urgentHeld === 'turn') return turn(t.machine);
+      return there.busy && !(p0 && there.urgentHeld === 'slots') ? `${t.machine} עמוס` : `מחכה למשבצת ב-${t.machine}`;
     }
-    if (free > 0 || (there?.free ?? 0) > 0) return 'מתחילה עכשיו';
-    return slots.pressure ? BUSY_REASON : 'מחכה למשבצת';
+    if (free > 0 || (there?.free ?? 0) > 0 || (p0 && (slots.urgentFree || there?.urgentFree))) return 'מתחילה עכשיו';
+    if (p0 && slots.urgentHeld === 'turn') return turn(LOCAL);
+    return slots.pressure && !(p0 && slots.urgentHeld === 'slots') ? BUSY_REASON : 'מחכה למשבצת';
+  }
+
+  /**
+   * Task 3367: the machine a queued task waits for (leases.ts gates on it for a p0), and whether it is ready to start there:
+   *  - held: its load or memory holds it back (waitReason: BUSY_REASON here, `<node> עמוס` on the node it is placed on), or it
+   *    is over its load and another p0 starts there first (`turn`: it needs nobody's room);
+   *  - ready: there is room and its start is under way or due in the next fill ("מתחילה עכשיו"). The room must still wait
+   *    for it: a lease granted in between takes it back, and the task is held again.
+   * Null when something else holds it (its worker, a retry, the queue stopped), or it waits for a slot, not the machine.
+   */
+  waitsForMachine(t: TaskRow, slots: SlotsView): { machine: string; ready: boolean; turn?: boolean } | null {
+    const why = this.waitReason(t, slots);
+    if (why === BUSY_REASON) return { machine: LOCAL, ready: false };
+    if (why === turnReason(t.machine ?? LOCAL)) return { machine: t.machine ?? LOCAL, ready: false, turn: true };
+    if (t.machine && t.machine !== LOCAL && why === `${t.machine} עמוס`) return { machine: t.machine, ready: false };
+    if (why !== 'מתחילה עכשיו') return null;
+    const at = this.starting.get(t.id);
+    if (at) return { machine: at, ready: true };
+    if (t.machine) return { machine: t.machine, ready: true };
+    const node = this.nodeCandidate(t);
+    const there = node ? this.nodeSlots().find((n) => n.name === node.def.name) : undefined;
+    // In fill()'s order: a node with room, here, here past the load, a node past its load.
+    const onNode = there && (there.free > 0 || (slots.free <= 0 && !slots.urgentFree && !!there.urgentFree));
+    return { machine: onNode ? there.name : LOCAL, ready: true };
   }
 
   /** Who opened a task (`opened-by:`), and the lead it escalates to: its project's lead, else the standing worker's, else the manager. */
@@ -718,6 +866,53 @@ export class Scheduler {
     return told;
   }
 
+  /**
+   * Task 1605: a task whose shift was stopped mid-way (on 08/11 the watchdog stopped task 1599's as `unresponsive` while the
+   * machine choked) goes back to the head of the queue and starts again by itself (fill). When it has not, STOPPED_NOTIFY_MS
+   * later, its opener and the manager hear it once: which task, why it stopped, and why it is not up (waitReason). 1599 waited
+   * 24 minutes in silence until yoav woke it by hand. And a task back on its feet (its shift live on it) that still reads
+   * `interrupted` is running (#521; an hq restart can miss the `live`). Returns the tasks told of.
+   */
+  stoppedTasks(): number[] {
+    const told: number[] = [];
+    const now = this.store.now();
+    const rows = this.store.db.prepare(`SELECT key, value FROM meta WHERE key LIKE 'task_stopped.%'`).all() as { key: string; value: string }[];
+    const known = new Set(rows.map((r) => Number(r.key.slice('task_stopped.'.length))));
+    for (const t of this.store.db.prepare(`SELECT * FROM tasks WHERE state = 'interrupted'`).all() as TaskRow[]) {
+      const cur = t.identity ? this.shifts.current(t.identity) : undefined;
+      if (cur && cur.task_id === t.id && cur.state === 'live') this.setTaskState(t.id, 'running');
+      // Interrupted before this was deployed: its clock starts now (no burst of old notices at deploy), the reason unknown.
+      else if (!known.has(t.id)) { this.store.setMeta(STOPPED_META(t.id), JSON.stringify({ at: now, reason: null })); known.add(t.id); }
+    }
+    let slots: ReturnType<Scheduler['slots']> | undefined;
+    // The queue switched off on purpose: nothing starts, and that is not news (its clocks keep, and tell once it is on).
+    const quiet = !this.store.toggle('scheduler');
+    // Out of the queue on purpose (needs-decision) or out of tonight's scope is not waiting: no notice for it.
+    const queued = new Set(this.queue().map((q) => q.id));
+    for (const r of this.store.db.prepare(`SELECT key, value FROM meta WHERE key LIKE 'task_stopped.%'`).all() as { key: string; value: string }[]) {
+      const id = Number(r.key.slice('task_stopped.'.length));
+      const t = this.task(id);
+      // Started again (running, resting, done) or out of the queue on purpose: the stop is over.
+      if (!t || !['interrupted', 'queued'].includes(t.state)) { this.store.db.prepare('DELETE FROM meta WHERE key = ?').run(r.key); continue; }
+      let s: { at: number; reason: string | null; told?: boolean };
+      try { s = JSON.parse(r.value); } catch { this.store.db.prepare('DELETE FROM meta WHERE key = ?').run(r.key); continue; }
+      if (quiet || s.told || now - s.at < STOPPED_NOTIFY_MS || this.starting.has(id) || !queued.has(id)) continue;
+      slots ??= this.slots();
+      const { opener, lead } = this.openerAndLead(t, t.identity);
+      const to = [...new Set([opener, this.cfg.managerId, lead].filter((x): x is string => !!x && x !== t.identity))];
+      const mins = Math.round((now - s.at) / 60_000);
+      const why = !s.reason ? 'its shift ended' : STOP_WORDS[s.reason] ?? (s.reason.startsWith('crash:') ? `its process died (${s.reason.slice(6).trim()})` : `its shift ended (\`${s.reason}\`)`);
+      const body = [`Task ${t.ref ?? `#${t.id}`} (${t.title}), worker \`${t.identity ?? '—'}\`, stopped ${mins} minutes ago and has not started again. Why it stopped: ${why}.`,
+        `Why it is not up: ${this.waitReason(t, slots)}.`,
+        'hq starts it again by itself once it can. If it cannot wait: wake its worker with a `tell`, or free what holds the server.'].join('\n');
+      for (const id2 of to) this.mailbox.tell({ msg_id: `task-${t.id}-stopped-${s.at}-${id2}`, from: 'hq', to: id2, kind: 'system', priority: 'next', body });
+      this.store.setMeta(r.key, JSON.stringify({ ...s, told: true }));
+      this.store.emit('task.stopped_not_resumed', t.identity, { id: t.id, minutes: mins, reason: s.reason, to });
+      told.push(t.id);
+    }
+    return told;
+  }
+
   private standing(identity: string): boolean {
     return isStandingWorker(getIdentity(this.store, identity), this.cfg.managerId);
   }
@@ -767,51 +962,68 @@ export class Scheduler {
     const assigned = !!t.identity && this.standing(identity);
     const taskIdentity = !t.identity || assigned || (getIdentity(this.store, identity)?.team_kind === 'task');
     let ws: { path: string; note: string } | null = null;
-    if (taskIdentity) {
-      // Placed now, before the worktree: the worktree and every shift of the task follow it (shifts.taskMachine).
-      if (!t.machine && machine !== LOCAL) {
-        this.store.db.prepare('UPDATE tasks SET machine = ? WHERE id = ? AND machine IS NULL').run(machine, t.id);
-        t = { ...t, machine };
-      }
-      try {
-        ws = await this.prepareWorktree(t);
-      } catch (e) {
-        // The node could not be reached: not a fault of the task. It goes back unplaced, and tries again (here, or
-        // on a node that answers) after the backoff.
-        if (e instanceof NodeUnreachable) {
-          if (!t.worktree) this.store.db.prepare('UPDATE tasks SET machine = NULL WHERE id = ? AND worktree IS NULL').run(t.id);
+    // Its worktree is being made (or looked at) where it was placed: it does not move to another machine now
+    // (fallbackLocal, moveLocal; task 2218). Over before the launch, so a launch that fails there still moves it here.
+    this.preparing.add(t.id);
+    try {
+      if (taskIdentity) {
+        // Placed now, before the worktree: the worktree and every shift of the task follow it (shifts.taskMachine).
+        if (!t.machine && machine !== LOCAL) {
+          this.store.db.prepare('UPDATE tasks SET machine = ? WHERE id = ? AND machine IS NULL').run(machine, t.id);
+          t = { ...t, machine };
+        }
+        try {
+          ws = await this.prepareWorktree(t);
+        } catch (e) {
+          // Moved meanwhile: its start where it is now is the queue's (fill), not this one's.
+          if (e instanceof TaskMoved) return false;
+          // The node could not be reached: not a fault of the task. It goes back unplaced, and tries again (here, or
+          // on a node that answers) after the backoff.
+          if (e instanceof NodeUnreachable) {
+            if (!t.worktree) this.store.db.prepare('UPDATE tasks SET machine = NULL WHERE id = ? AND worktree IS NULL').run(t.id);
+            throw e;
+          }
+          // The base could not be fetched (origin/<default>): the task does not start from a local branch that may be
+          // weeks behind. It waits and tries again after the backoff, unplaced (another machine may fetch), and
+          // monitoring hears of it when it keeps failing.
+          if (e instanceof BaseFetchFailed) {
+            if (!t.worktree) this.store.db.prepare('UPDATE tasks SET machine = NULL WHERE id = ? AND worktree IS NULL').run(t.id);
+            this.store.emit('task.base_fetch_failed', t.identity, { id: t.id, machine: t.machine ?? LOCAL, why: e.message.slice(0, 400) });
+            this.startFailed(t.id, `fetch: ${e.message}`, `The worktree was not created: the \`git fetch\` of the main branch failed, and hq does not start a task from the local branch, which may be behind. hq keeps trying with a longer wait. Check the remote and the GitHub login on \`${t.machine ?? LOCAL}\`.`);
+            throw e;
+          }
+          // #224: on a node, its worktree there is gone and its branch too: nothing there to go back to. It goes back to
+          // the queue unplaced, not out of it. Any other failure there is what it is for a task here (below).
+          if (e instanceof WorktreeGone && t.machine && t.machine !== LOCAL) {
+            const cur = this.task(t.id);
+            if (cur && await this.unpin(cur, e.message, false)) return false;
+          }
+          // Wrong machine, no repository, worktree and branch gone: retrying will not help. Out of the
+          // queue (needs-decision) and the opener hears why.
+          const labels = [...new Set([...(JSON.parse(t.labels || '[]') as string[]), 'needs-decision'])];
+          this.store.db.prepare('UPDATE tasks SET labels = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(labels), this.store.now(), t.id);
+          this.onTaskFrozen?.(t.id, 'hq');
+          this.mailbox.tell({ msg_id: `task-${t.id}-worktree-failed-${this.store.now()}`, from: 'hq', to: openedBy ?? lead ?? this.cfg.managerId, priority: 'next',
+            body: `Task ${t.ref ?? `#${t.id}`} (${t.title}) did not start: ${(e as Error).message}. It was marked needs-decision and left the queue.` });
           throw e;
         }
-        // The base could not be fetched (origin/<default>): the task does not start from a local branch that may be
-        // weeks behind. It waits and tries again after the backoff, unplaced (another machine may fetch), and
-        // monitoring hears of it when it keeps failing.
-        if (e instanceof BaseFetchFailed) {
-          if (!t.worktree) this.store.db.prepare('UPDATE tasks SET machine = NULL WHERE id = ? AND worktree IS NULL').run(t.id);
-          this.store.emit('task.base_fetch_failed', t.identity, { id: t.id, machine: t.machine ?? LOCAL, why: e.message.slice(0, 400) });
-          this.startFailed(t.id, `fetch: ${e.message}`, `The worktree was not created: the \`git fetch\` of the main branch failed, and hq does not start a task from the local branch, which may be behind. hq keeps trying with a longer wait. Check the remote and the GitHub login on \`${t.machine ?? LOCAL}\`.`);
-          throw e;
+        // Closed (done, closed on GitHub…) during a long worktree_setup: no worker, and the worktree goes. Only a done
+        // or closed task's: one that is not startable now for another reason keeps it (an open task's worktree is never removed).
+        const now = this.task(t.id);
+        if (!now || !['queued', 'open', 'interrupted'].includes(now.state)) {
+          if (now && ended(now.state) && now.worktree) await this.closeWorktree(t.id);
+          return false;
         }
-        // #224: on a node, its worktree there is gone and its branch too: nothing there to go back to. It goes back to
-        // the queue unplaced, not out of it. Any other failure there is what it is for a task here (below).
-        if (e instanceof WorktreeGone && t.machine && t.machine !== LOCAL) {
-          const cur = this.task(t.id);
-          if (cur && await this.unpin(cur, e.message, false)) return false;
+        // Moved to another machine while its worktree was made or looked at there: its shift never spawns on the
+        // machine it left, in a path that exists only there. Nothing moves a task while it is preparing (fallbackLocal,
+        // moveLocal; fill skips a starting task): a guard for whatever path may yet.
+        if ((now.machine ?? LOCAL) !== (t.machine ?? LOCAL) || (ws && now.worktree !== ws.path)) {
+          this.store.emit('task.start_moved', t.identity ?? null, { id: t.id, machine: t.machine ?? LOCAL, now: now.machine ?? LOCAL });
+          return false;
         }
-        // Wrong machine, no repository, worktree and branch gone: retrying will not help. Out of the
-        // queue (needs-decision) and the opener hears why.
-        const labels = [...new Set([...(JSON.parse(t.labels || '[]') as string[]), 'needs-decision'])];
-        this.store.db.prepare('UPDATE tasks SET labels = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(labels), this.store.now(), t.id);
-        this.onTaskFrozen?.(t.id, 'hq');
-        this.mailbox.tell({ msg_id: `task-${t.id}-worktree-failed-${this.store.now()}`, from: 'hq', to: openedBy ?? lead ?? this.cfg.managerId, priority: 'next',
-          body: `Task ${t.ref ?? `#${t.id}`} (${t.title}) did not start: ${(e as Error).message}. It was marked needs-decision and left the queue.` });
-        throw e;
       }
-      // Closed (done, closed on GitHub…) during a long worktree_setup: no worker, and the worktree goes.
-      const now = this.task(t.id);
-      if (!now || !['queued', 'open', 'interrupted'].includes(now.state)) {
-        if (now?.worktree) await this.closeWorktree(t.id);
-        return false;
-      }
+    } finally {
+      this.preparing.delete(t.id);
     }
     // A standing worker starts each task clean: a new session, not its previous task's or a conversation's. A
     // restart of this same task (crash, stuck) follows the usual resume rules.
@@ -842,10 +1054,18 @@ export class Scheduler {
     }
     this.store.emit('task.state', identity, { id: t.id, state: 'running', shift: row.id });
     // One prompt per run of the shift: a resumed run gets the task again (the old prompt id would be a no-op).
+    // After a safeguards' stop it went on without the brief, which may be what was stopped (fresh-conversation.ts): not again here either, nor what quotes it: the conditions for the end, and why the task exists.
+    const stopped = this.briefHeld(t.id);
     this.mailbox.tell({ msg_id: `task-${t.id}-${row.id}-${row.started_at}`, from: openedBy ?? lead ?? 'hq', to: identity, priority: 'next',
-      body: [`Task ${t.ref ?? `#${t.id}`}: ${t.title}`, ws?.note, assigned ? this.standingNote(t, openedBy ?? lead) : null, t.body, checksNote(this.store, t.id), this.promptNote(), context]
+      body: [stopped ? `משימה ${t.id} ממשיכה מה-\`handoff\`. ההנחיה המקורית לא מצורפת בכוונה: מנגנון הבטיחות עצר בקשה בשיחה קודמת שלה. מה שנעצר נשאר סגור, ואם חסר משהו להמשך, שואלים את מי שפתח את המשימה.`
+        : `Task ${t.ref ?? `#${t.id}`}: ${t.title}`, ws?.note, assigned ? this.standingNote(t, openedBy ?? lead) : null, stopped ? null : t.body, checksNote(this.store, t.id, { words: !stopped }), this.promptNote(), stopped ? null : context]
         .filter(Boolean).join('\n\n') });
     return true;
+  }
+
+  /** A safeguards' stop took the task out of its conversation: what its brief says, and what quotes it, is not sent to the worker again. */
+  briefHeld(id: number): boolean {
+    return this.store.db.prepare('SELECT 1 FROM shifts WHERE task_id = ? AND end_reason = ? LIMIT 1').get(id, MODEL_FRESH) != null;
   }
 
   /** A standing worker has no task-worker prompt: how this task is done and closed comes with the task. */
@@ -880,8 +1100,10 @@ export class Scheduler {
     const ch = t.project ? readCharter(this.cfg.companyDir, t.project) : null;
     const ws = this.workspacesFor(t.machine);
     if (t.worktree) {
-      const { c } = this.checkoutOf(t);
-      if (!(await ws.ensure(t.worktree, c?.path, ch ?? undefined))) throw new WorktreeGone(`task ${t.id}: worktree ${t.worktree} is gone and its branch too`);
+      const ok = await this.checkWorktree(t, true);
+      if (ok.state === 'missing') throw new WorktreeGone(`task ${t.id}: ${ok.error}`);
+      if (ok.state === 'not_worktree') throw new Error(ok.error);
+      if (ok.cause) throw ok.cause;
       return { path: t.worktree, note: worktreeNote(t.worktree, ch) + nodeNote(t.machine, this.mailbox.names.owner.name, !!(t.machine && this.nodes?.get(t.machine)?.def.keys)) + this.charterNote(t) };
     }
     // Started before hq made worktrees: its session and work live where it ran (hq's default cwd and
@@ -892,9 +1114,178 @@ export class Scheduler {
     const c = ws.checkout(ch, repoLabel);
     if (!c) return null;
     const w = await ws.create(ch, c, `company-t${t.id}`);
-    this.store.db.prepare('UPDATE tasks SET worktree = ?, updated_at = ? WHERE id = ?').run(w.path, this.store.now(), t.id);
+    // Recorded only while the task is still where it was made: one that moved meanwhile (another machine, or another
+    // worktree already) does not get a path that does not exist where it runs now. The one made here is no task's: it
+    // closes here like any (preserved first), and the start stops (task 2218).
+    const set = this.store.db.prepare(`UPDATE tasks SET worktree = ?, updated_at = ? WHERE id = ? AND worktree IS NULL AND COALESCE(machine, ?) = ?`)
+      .run(w.path, this.store.now(), t.id, LOCAL, t.machine ?? LOCAL);
+    if (!set.changes) {
+      const now = this.task(t.id);
+      this.store.emit('task.worktree_dropped', t.identity ?? null, { id: t.id, path: w.path, machine: t.machine ?? LOCAL, now: now?.machine ?? LOCAL });
+      this.store.bg(ws.close(w.path, c.defaultBranch).then((r) => {
+        if (r.error && r.error !== 'missing') this.store.emit('task.worktree_close_failed', t.identity ?? null, { id: t.id, path: w.path, machine: t.machine ?? LOCAL, error: r.error });
+      }, (e: Error) => this.store.emit('task.worktree_close_failed', t.identity ?? null, { id: t.id, path: w.path, machine: t.machine ?? LOCAL, error: e.message })), 'task.worktree_dropped.close');
+      throw new TaskMoved(`task ${t.id} moved from ${t.machine ?? LOCAL} while its worktree there was made`);
+    }
     this.store.emit('task.worktree', null, { id: t.id, path: w.path, branch: w.branch, base: w.base });
     return { path: w.path, note: worktreeNote(w.path, ch, w.branch, w.base) + nodeNote(t.machine, this.mailbox.names.owner.name, !!(t.machine && this.nodes?.get(t.machine)?.def.keys)) + staleNote(w.stale) + this.charterNote(t) + movedNote(t) };
+  }
+
+  /**
+   * The one check of a task's worktree (task 1730), before a shift is spawned in it and before it is closed. A
+   * directory that is there and is a linked worktree of the checkout is fine. One that is gone comes back from its
+   * branch, else from refs/company/preserved/<task> (restore; never for a close), and the task goes on. Nothing to
+   * bring it back from: `missing`, and the caller fails with WORKTREE_MISSING, not with "claude not found".
+   * On a node the same runs there (RemoteWorkspaces.ensure); a close there is refused by close() itself (NOT_LINKED).
+   */
+  async worktreeOk(id: number, opts: { restore?: boolean } = {}): Promise<WorktreeCheck> {
+    const t = this.task(id);
+    if (!t?.worktree) return { state: 'none', path: null };
+    const ok = await this.checkWorktree(t, opts.restore ?? true);
+    this.afterCheck(t, ok, opts.restore ?? true);
+    return ok;
+  }
+
+  /** What a check leaves behind: a lost worktree told of once, a good one clears an old close count (a task reopened). */
+  private afterCheck(t: TaskRow, ok: WorktreeCheck, restore: boolean): void {
+    if (!restore || ended(t.state)) return;
+    // The wake that waits for this takes it as it is, not another look (no loop of looks on a node that does not answer).
+    this.lastCheck.set(t.id, { path: t.worktree!, at: this.store.now(), check: ok });
+    if (ok.state === 'missing' || ok.state === 'not_worktree') this.worktreeLost(t, ok);
+    if (ok.state === 'ok' || ok.state === 'restored') this.closeTriesReset(t.id);
+  }
+
+  /** Restores in flight, one per task: a wake, a start and the hourly look all wait for the same one, never two side by side. */
+  private restoring = new Map<number, { identity: string | null; p: Promise<WorktreeCheck> }>();
+  /** The last look per task: a spawn soon after takes it (CHECKED_FRESH_MS; a lost one LOST_FRESH_MS), with no ssh round per wake. */
+  private lastCheck = new Map<number, { path: string; at: number; check: WorktreeCheck }>();
+
+  /** A worktree of this identity's task is being brought back: its messages wait (mailbox.waitsForStart), not expire. */
+  restoringFor(identity: string): boolean {
+    for (const r of this.restoring.values()) if (r.identity === identity) return true;
+    return false;
+  }
+
+  /**
+   * Before a shift spawns in a task's worktree (shifts.ts). Here and there: answered at once (`ok`, or the lost check).
+   * Anything that needs git work (a directory that is gone here, or any look on a node) runs in the background, and
+   * this says `restoring`: the shift does not start now (ShiftBusyError), the message waits, and when the look is over
+   * the task's queued messages are delivered again (a wake then finds it there, or lost and fails at once).
+   * wait: the caller would rather wait for that look than not start (an account switch, whose shift is still running).
+   */
+  async worktreeForSpawn(id: number, opts: { wait?: boolean } = {}): Promise<WorktreeCheck> {
+    const t = this.task(id);
+    if (!t?.worktree) return { state: 'none', path: null };
+    const local = !t.machine || t.machine === LOCAL;
+    const now = this.store.now();
+    if (!this.restoring.has(id)) {
+      if (local && existsSync(t.worktree)) return this.worktreeOk(id);
+      const last = this.lastCheck.get(id);
+      const lost = !!last && ['missing', 'not_worktree', 'not_restored'].includes(last.check.state);
+      if (last && last.path === t.worktree && now - last.at < (lost ? LOST_FRESH_MS : CHECKED_FRESH_MS)) return last.check;
+    }
+    const p = this.checkWorktree(t, true);
+    this.store.bg(p.then(async (ok) => {
+      this.afterCheck(t, ok, true);
+      if (!t.identity) return;
+      const queued = this.store.db.prepare(`SELECT id FROM messages WHERE to_identity = ? AND state = 'queued' ORDER BY created_at`).all(t.identity) as { id: string }[];
+      for (const m of queued) await this.mailbox.deliver(m.id, true).catch(() => {});
+    }), 'scheduler.worktree_restore');
+    return opts.wait ? p : { state: 'restoring', path: t.worktree };
+  }
+
+  /** An open task whose worktree can't be brought back: an event and one message to the worktrees' owner, once per path. */
+  private worktreeLost(t: TaskRow, ok: WorktreeCheck): void {
+    const key = `worktree_missing.${t.id}`;
+    if (this.store.getMeta(key) === t.worktree) return;
+    this.store.setMeta(key, t.worktree!);
+    this.store.emit('task.worktree_missing', t.identity, { id: t.id, path: t.worktree, state: ok.state, machine: t.machine ?? LOCAL, error: `${WORKTREE_MISSING}: ${ok.error}` });
+    const why = ok.state === 'missing'
+      ? `נמחק, יחד עם הענף \`${basename(t.worktree!)}\` ועם \`refs/company/preserved/${basename(t.worktree!)}\`, ואין ממה לשחזר אותו`
+      : 'קיים, אבל אינו worktree מקושר של ה-checkout, ו-hq לא מריץ בו עובד';
+    this.mailbox.tell({ msg_id: `task-${t.id}-worktree-missing-${this.store.now()}`, from: 'hq', to: this.worktreesOwner(), kind: 'system', priority: 'next',
+      body: `משימה ${t.ref ?? `#${t.id}`} (${t.title}) פתוחה, וה-worktree שלה \`${t.worktree}\`${t.machine && t.machine !== LOCAL ? ` ב-\`${t.machine}\`` : ''} ${why}. `
+        + 'הודעה שתעיר את העובד שלה תיכשל מיד עם `worktree_missing`. צריך להחליט: לסגור את המשימה, או לפתוח אותה מחדש.' });
+  }
+
+  /** restore: through `restoring`, one at a time per task. A close only looks (lookWorktree). */
+  private checkWorktree(t: Pick<TaskRow, 'id' | 'project' | 'worktree'> & { identity?: string | null; machine?: string | null }, restore: boolean): Promise<WorktreeCheck> {
+    if (!restore) return this.lookWorktree(t);
+    const cur = this.restoring.get(t.id);
+    if (cur) return cur.p;
+    const p = this.restoreWorktree(t).finally(() => this.restoring.delete(t.id));
+    this.restoring.set(t.id, { identity: t.identity ?? null, p });
+    return p;
+  }
+
+  /** Before a close, here only: is it there, and a linked worktree (after repairGitFile). On a node, close() refuses one itself. */
+  private async lookWorktree(t: Pick<TaskRow, 'project' | 'worktree'> & { machine?: string | null }): Promise<WorktreeCheck> {
+    const path = t.worktree!;
+    const { c } = this.checkoutOf(t);
+    if (t.machine && t.machine !== LOCAL) return { state: 'unknown', path };
+    if (!existsSync(path)) return { state: 'missing', path };
+    const ws = this.workspaces;
+    if (await ws.isLinkedWorktree(path) || (await ws.repairGitFile(path) && await ws.isLinkedWorktree(path))) return { state: 'ok', path };
+    return { state: 'not_worktree', path, error: `${path} is ${NOT_LINKED}${c ? ` of ${c.path}` : ''}` };
+  }
+
+  private async restoreWorktree(t: Pick<TaskRow, 'id' | 'project' | 'worktree'> & { identity?: string | null; machine?: string | null }): Promise<WorktreeCheck> {
+    const path = t.worktree!;
+    const local = !t.machine || t.machine === LOCAL;
+    const { ch, c } = this.checkoutOf(t);
+    // An unreadable charter may be a passing typo: no verdict now.
+    if (ch?.status === 'invalid') return { state: 'unknown', path };
+    // A path put on the task by hand, outside every charter checkout's worktree_dir, that is there: not hq's to judge.
+    if (!c && local && existsSync(path)) return { state: 'ok', path };
+    try {
+      // Not under a charter checkout's worktree_dir (a path put on the task by hand): <checkout>/<dir>/<task> is assumed, as always.
+      const r = await this.workspacesFor(t.machine).ensure(path, c?.path, ch ?? undefined);
+      if (!r) {
+        return { state: 'missing', path, error: `the worktree ${path} is gone, and so are its branch ${basename(path)} and refs/company/preserved/${basename(path)}` };
+      }
+      if (r === 'restored') {
+        this.store.emit('task.worktree_restored', t.identity ?? null, { id: t.id, path, machine: t.machine ?? LOCAL });
+        this.store.db.prepare('DELETE FROM meta WHERE key = ?').run(`worktree_missing.${t.id}`);
+        return { state: 'restored', path };
+      }
+      return { state: 'ok', path };
+    } catch (e) {
+      const error = (e as Error).message;
+      if (error.includes(NOT_LINKED)) return { state: 'not_worktree', path, error };
+      // Brought back and its worktree_setup failed (the tree went again, the branch stays): nothing to spawn in now.
+      if (/worktree_setup failed/.test(error) || (local && !existsSync(path))) return { state: 'not_restored', path, error, cause: e as Error };
+      return { state: 'unknown', path, error, cause: e as Error };
+    }
+  }
+
+  /**
+   * Every open task's worktree here, once an hour (task 1730): one that went missing comes back now, not when a message
+   * finds it gone, and one that is there is locked (HQ_LOCK) if it is not yet. One with nothing to bring it back from is
+   * told to the worktrees' owner, once per task. Tasks on a node are checked when a shift starts there (worktreeForSpawn).
+   */
+  async checkOpenWorktrees(): Promise<{ restored: number[]; missing: number[] }> {
+    const out = { restored: [] as number[], missing: [] as number[] };
+    const rows = this.store.db.prepare(`SELECT * FROM tasks WHERE state NOT IN ('done','closed') AND worktree IS NOT NULL AND (machine IS NULL OR machine = ?)`).all(LOCAL) as TaskRow[];
+    for (const t of rows) {
+      if (this.starting.has(t.id)) continue;
+      if (existsSync(t.worktree!) && !this.restoring.has(t.id)) {
+        // One from before the lock (task 1730) gets it here, not only on its next start.
+        if (this.workspaces.lockReason(t.worktree!) == null && await this.workspaces.isLinkedWorktree(t.worktree!)) {
+          await this.workspaces.lock(t.worktree!).catch(() => {});
+        }
+        continue;
+      }
+      const ok = await this.checkWorktree(t, true);
+      this.afterCheck(t, ok, true);
+      if (ok.state === 'restored') out.restored.push(t.id);
+      if (ok.state === 'missing') out.missing.push(t.id);
+    }
+    return out;
+  }
+
+  /** Who hears of the worktrees' failures: the area's owner in the engine's charter, else the manager. */
+  private worktreesOwner(): string {
+    return areaOwnerOf(this.cfg.companyDir, WORKTREES_DOC) ?? this.cfg.managerId;
   }
 
   /**
@@ -936,7 +1327,8 @@ export class Scheduler {
   readonly closing = new Map<number, Promise<void>>();
   private closeWorktree(id: number): Promise<void> {
     const t = this.task(id);
-    if (!t?.worktree) return Promise.resolve();
+    // Only an ended task's (done or closed): an open task's worktree is never removed.
+    if (!t?.worktree || !ended(t.state)) return Promise.resolve();
     this.closeAttemptAt.set(id, this.store.now());
     const { ch, c } = this.checkoutOf(t);
     // An unreadable charter may be a passing typo: keep the path, retryCloses tries again later.
@@ -950,11 +1342,26 @@ export class Scheduler {
       // The worker may still be exiting: let its unit go first.
       const live = t.identity ? this.shifts.current(t.identity) : undefined;
       if (live && live.task_id === id) return;
-      const r: CloseResult = await this.workspacesFor(t.machine).close(t.worktree!, c.defaultBranch);
+      this.closeTaskTmp(t);
+      // Through worktreeOk: a directory that is not a linked worktree is never handed to `git worktree remove`.
+      const ok = await this.checkWorktree(t, false);
+      if (ok.state === 'not_worktree') return this.notLinked(t, ok.error!);
+      let r: CloseResult;
+      try {
+        r = await this.workspacesFor(t.machine).close(t.worktree!, c.defaultBranch);
+      } catch (e) {
+        // A node that is gone from the config, did not answer or timed out: a failed try like any, counted.
+        const error = (e as Error).message;
+        this.closeFailed(t, error);
+        this.store.emit('task.worktree_close_failed', t.identity, { id, path: t.worktree, machine: t.machine ?? LOCAL, error });
+        return;
+      }
+      if (r.error?.includes(NOT_LINKED)) return this.notLinked(t, r.error); // on a node: close() there refused it
       if (r.removed || r.error === 'missing') {
         this.store.db.prepare('UPDATE tasks SET worktree = NULL WHERE id = ? AND worktree = ?').run(id, t.worktree);
         this.closeAttemptAt.delete(id);
-      }
+        this.closeTriesReset(id);
+      } else this.closeFailed(t, r.error ?? 'not removed');
       this.store.emit(r.error && r.error !== 'missing' ? 'task.worktree_close_failed' : 'task.worktree_closed', t.identity, { id, ...r });
     })();
     this.closing.set(id, run);
@@ -962,11 +1369,106 @@ export class Scheduler {
     return run;
   }
 
-  /** Done tasks whose worktree is still there (a close failed, or hq restarted mid-close): try again every 10 min. */
+  /**
+   * The task's TMPDIR (/tmp/t<N>, the number in its worktree's name, as shift-host tmp-dir.ts gave it) goes with its
+   * worktree, on the machine it ran on (task 3209): before, it waited for disk-clean, hours to a day after close. Only
+   * that directory, only when hq made it for this task (its mark), and only when nothing holds it (cleanTaskTmp in
+   * scripts/disk-clean.mjs); otherwise it stays, and the event
+   * names who holds it: disk-clean is the net for it, where the config lets it clean the whole machine. Always scripts/task-tmp-clean.mjs in a child process, here as on a
+   * node, with a timeout: the /proc scan, du and rm of gigabytes never block hq. In the background, beside the worktree's
+   * close, so a node that hangs does not hold up the closes after it. Once per task (a close may be retried); one that
+   * threw, again with the next try.
+   */
+  private tmpTried = new Set<number>();
+  private tmpRunning = new Set<number>();
+  private closeTaskTmp(t: TaskRow): void {
+    const n = Number(/\/company-t(\d+)(?:-[^/]*)?$/.exec(t.worktree ?? '')?.[1]);
+    if (!n || this.tmpTried.has(t.id) || this.tmpRunning.has(t.id)) return;
+    const machine = t.machine ?? LOCAL;
+    const run = async () => {
+      let r: TaskTmpResult;
+      try {
+        if (machine === LOCAL) r = await this.taskTmpHere(n, t.worktree!);
+        else {
+          const ws = this.workspacesFor(machine);
+          if (!ws.removeTaskTmp) return;
+          r = await ws.removeTaskTmp(n, t.worktree!);
+        }
+      } catch (e) {
+        this.store.emit('task.tmp_remove_failed', t.identity, { id: t.id, machine, error: (e as Error).message.slice(0, 300) });
+        return;
+      }
+      this.tmpTried.add(t.id);
+      if (r.removed) this.store.emit('task.tmp_removed', t.identity, { id: t.id, machine, path: r.path, freed: r.freed });
+      else if (r.held) this.store.emit('task.tmp_kept', t.identity, { id: t.id, machine, path: r.path, held: r.held });
+      else if (r.error) this.store.emit('task.tmp_remove_failed', t.identity, { id: t.id, machine, path: r.path, error: r.error });
+    };
+    this.tmpRunning.add(t.id);
+    this.store.bg(run().finally(() => this.tmpRunning.delete(t.id)), 'task.tmp.close');
+  }
+
+  /** scripts/task-tmp-clean.mjs here, in a child process (closeTaskTmp). */
+  private taskTmpHere(n: number, worktree: string): Promise<TaskTmpResult> {
+    const o = this.cfg.taskTmp ?? { dir: '/tmp' };
+    const args = [TASK_TMP_SCRIPT, String(n), '--worktree', worktree, '--tmp', o.dir, ...(o.dockerBin ? ['--docker', o.dockerBin] : [])];
+    return new Promise((res, rej) => execFile(process.execPath, args, { timeout: TASK_TMP_TIMEOUT_MS, maxBuffer: 1 << 20 }, (e, out) => {
+      if (e) return rej(e);
+      try { res(JSON.parse(String(out).trim().split('\n').pop() ?? '') as TaskTmpResult); } catch { rej(new Error(`task-tmp-clean: ${String(out).slice(-400)}`)); }
+    }));
+  }
+
+  /**
+   * A done task's directory that is not a linked worktree (577, 619 and 750: 856 failures in three loops): marked, and
+   * not tried again. The task lets go of the path (`task.worktree_not_linked` keeps it); here, leftovers-gc reports the
+   * directory (not_worktree). One on a node is told to the worktrees' owner, since nothing sweeps the node's.
+   */
+  private notLinked(t: TaskRow, error: string): void {
+    this.store.db.prepare('UPDATE tasks SET worktree = NULL WHERE id = ? AND worktree = ?').run(t.id, t.worktree);
+    this.closeAttemptAt.delete(t.id);
+    this.closeTriesReset(t.id);
+    this.store.emit('task.worktree_not_linked', t.identity, { id: t.id, path: t.worktree, machine: t.machine ?? LOCAL, error });
+    if (t.machine && t.machine !== LOCAL) {
+      this.mailbox.tell({ msg_id: `task-${t.id}-worktree-not-linked-${this.store.now()}`, from: 'hq', to: this.worktreesOwner(), kind: 'system', priority: 'next',
+        body: `משימה ${t.ref ?? `#${t.id}`} נסגרה, והתיקייה שלה ב-\`${t.machine}\`, \`${t.worktree}\`, אינה worktree מקושר של ה-checkout. hq לא מסיר אותה ולא ינסה שוב. צריך לבדוק אותה שם ולהסיר ביד.` });
+    }
+  }
+
+  private closeTriesReset(id: number): void {
+    this.store.db.prepare('DELETE FROM meta WHERE key = ?').run(CLOSE_META(id));
+  }
+
+  /** A close that failed: counted (CLOSE_TRIES), and at the last one the worktrees' owner hears once, with the error. */
+  private closeFailed(t: TaskRow, error: string): void {
+    const prev = JSON.parse(this.store.getMeta(CLOSE_META(t.id)) ?? '{"n":0}') as { n: number; path?: string };
+    const n = (prev.path && prev.path !== t.worktree ? 0 : prev.n) + 1; // another worktree than the one that failed: from 1
+    this.store.setMeta(CLOSE_META(t.id), JSON.stringify({ n, at: this.store.now(), path: t.worktree }));
+    if (n !== CLOSE_TRIES) return;
+    this.store.emit('task.worktree_close_gave_up', t.identity, { id: t.id, path: t.worktree, machine: t.machine ?? LOCAL, tries: n, error });
+    this.mailbox.tell({ msg_id: `task-${t.id}-worktree-close-gave-up-${this.store.now()}`, from: 'hq', to: this.worktreesOwner(), kind: 'system', priority: 'next',
+      body: `ה-worktree של משימה ${t.ref ?? `#${t.id}`} שנסגרה, \`${t.worktree}\`${t.machine && t.machine !== LOCAL ? ` ב-\`${t.machine}\`` : ''}, לא הוסר אחרי ${n} ניסיונות, ו-hq הפסיק לנסות. `
+        + `השגיאה האחרונה: ${error.slice(0, 300)}\nצריך לבדוק ולהסיר ביד (העבודה שלא קומטה נשמרת ב-\`refs/company/preserved/${basename(t.worktree!)}\` לפני הסרה).` });
+  }
+
+  /**
+   * Done tasks whose worktree is still there (a close failed, or hq restarted mid-close): tried again with a growing
+   * wait (closeBackoffMs), CLOSE_TRIES times in all, then left alone: the owner was told once, and no event is written
+   * every round. One that gave up here and is gone since lets go of its path.
+   */
   async retryCloses(): Promise<void> {
-    const rows = this.store.db.prepare(`SELECT id FROM tasks WHERE state = 'done' AND worktree IS NOT NULL`).all() as { id: number }[];
-    for (const { id } of rows) {
-      if (this.store.now() - (this.closeAttemptAt.get(id) ?? -Infinity) < 10 * 60_000) continue;
+    const rows = this.store.db.prepare(`SELECT id, worktree, machine FROM tasks WHERE state = 'done' AND worktree IS NOT NULL`).all() as { id: number; worktree: string; machine: string | null }[];
+    const now = this.store.now();
+    for (const { id, worktree, machine } of rows) {
+      if (now - (this.closeAttemptAt.get(id) ?? -Infinity) < 10 * 60_000) continue;
+      const st = JSON.parse(this.store.getMeta(CLOSE_META(id)) ?? '{"n":0}') as { n: number; at?: number; path?: string };
+      if (st.path && st.path !== worktree) st.n = 0; // another worktree than the one that failed
+      if (st.n >= CLOSE_TRIES) {
+        if ((!machine || machine === LOCAL) && !existsSync(worktree)) {
+          this.store.db.prepare('UPDATE tasks SET worktree = NULL WHERE id = ? AND worktree = ?').run(id, worktree);
+          this.closeTriesReset(id);
+        }
+        continue;
+      }
+      if (st.n && now - (st.at ?? 0) < closeBackoffMs(st.n)) continue;
       await this.closeWorktree(id).catch(() => {});
     }
   }
@@ -1005,17 +1507,17 @@ export class Scheduler {
         + (auto ? 'To run it without auto mode, close it and open it again with `permission_mode: "bypassPermissions"`.' : logs) });
   }
 
-  private onTaskShiftEnded(taskId: number, reason: string, machine: string = LOCAL, row?: { id: string; started_at: number }): void {
+  private onTaskShiftEnded(taskId: number, reason: string, machine: string = LOCAL, row?: { id: string; identity: string; started_at: number; account: string | null }): void {
     const t = this.task(taskId);
     // A deliberate provider switch parks work in place, including an unaccepted brief on a remote node.
     // It must not trigger failed-start retries, worktree cleanup or automatic node fallback.
     if (reason === 'provider_change') {
-      if (t?.state === 'running') this.setTaskState(taskId, 'resting');
+      if (t?.state === 'running') { this.setTaskState(taskId, 'resting'); this.onTaskRested?.(taskId); }
       return;
     }
     // On a node and its worker never took the task (did not come up, exited before accepting): it runs here instead.
     if (reason === NODE_FALLBACK) return; // fallbackLocal sets the task itself
-    if (t && (machine ?? LOCAL) !== LOCAL && !['task_done', 'rest', 'account_switch'].includes(reason) && this.neverTook(t)) {
+    if (t && (machine ?? LOCAL) !== LOCAL && !['task_done', 'rest', 'account_switch', MODEL_FRESH].includes(reason) && this.neverTook(t)) {
       this.store.bg(this.fallbackLocal(taskId, reason), 'scheduler.node_fallback');
       return;
     }
@@ -1024,27 +1526,38 @@ export class Scheduler {
     const brief = t && row ? this.mailbox.get(this.briefId(taskId, row)) : undefined;
     let taken = true;
     if (brief && brief.to_identity === t?.identity) {
-      if (brief.state === 'queued' && !['task_done', 'rest', 'account_switch', 'resurrect', BRIEF_FAILED].includes(reason)) {
+      if (brief.state === 'queued' && !['task_done', 'rest', 'account_switch', MODEL_FRESH, 'resurrect', BRIEF_FAILED].includes(reason)) {
         this.mailbox.dropTaskPrompts(brief.to_identity, taskId, `brief not taken (${reason}): the task starts again`, `task-${taskId}-${brief.to_identity}-`);
         this.startFailed(taskId, brief.error ?? reason);
         taken = false;
       } else if (['delivered', 'seen', 'handled'].includes(brief.state)) this.briefFails.delete(taskId);
+      // Taken in, never begun (invariant 3). A run that goes on in the same session (a rest, an account switch) gets no
+      // brief of its own: this one is sorted like any other message. Any other end starts a run with a brief of its own.
+      if (brief.state === 'delivered') {
+        if (['rest', 'account_switch', MODEL_FRESH].includes(reason)) this.mailbox.settleBrief(row!, brief.id);
+        else this.mailbox.dropBrief(brief.id, `the run ended (${reason}) before the worker began on its brief`);
+      }
     }
     if (!t || t.state !== 'running') return;
     // B.7: the account manager resumes this same shift on another account right away; the task keeps running.
-    if (reason === 'account_switch') return;
+    // A new conversation after a safeguards' stop: it goes on from the handoff, with no brief (fresh-conversation.ts).
+    if (reason === 'account_switch' || reason === MODEL_FRESH) return;
     // done: closed by the worker. rest: idle worker released its process, the task waits for its next
     // message (not re-queued, or it would restart forever). Anything else: back to the head of the queue.
     const next = reason === 'task_done' ? 'done' : reason === 'rest' ? 'resting' : t.worktree ? 'interrupted' : 'queued';
     this.store.db.prepare('UPDATE tasks SET state = ?, updated_at = ? WHERE id = ?').run(next, this.store.now(), taskId);
     this.store.emit('task.state', t.identity, { id: taskId, state: next, reason });
     if (taken) this.onTaskRunEnded?.(t, reason, next, row);
-    if (next === 'done') { this.closeWorktree(taskId); this.handOverOpenGos(t); this.onTaskDone?.(taskId); }
+    // #175: no one is on it now; whatever it waited for told a process that is gone. hq wakes it (wakes.ts onRest).
+    if (next === 'resting') this.onTaskRested?.(taskId);
+    // Stopped mid-way (the watchdog, a crash): it goes back to the head of the queue, and stoppedTasks() tells if it does not come back.
+    if (next === 'interrupted' || next === 'queued') this.store.setMeta(STOPPED_META(taskId), JSON.stringify({ at: this.store.now(), reason }));
+    if (next === 'done') { this.closeWorktree(taskId); this.taskEnded(taskId); }
   }
 
   /** No message to the task's worker since the task was opened was accepted by its CLI: it never started on the task (a standing worker has older messages from before). */
   private neverTook(t: TaskRow): boolean {
-    return !t.identity || !this.store.db.prepare(`SELECT 1 FROM messages WHERE to_identity = ? AND state IN ('delivered','seen','handled') AND created_at >= ? LIMIT 1`).get(t.identity, t.created_at);
+    return !t.identity || !this.store.db.prepare(`SELECT 1 FROM messages WHERE to_identity = ? AND state IN ('delivered','seen','handled') AND created_at >= ? AND created_at > 0 LIMIT 1`).get(t.identity, t.created_at);
   }
 
   private fallingBack = new Set<number>();
@@ -1058,7 +1571,10 @@ export class Scheduler {
   async fallbackLocal(taskId: number, why: string): Promise<boolean> {
     const t = this.task(taskId);
     if (!t || !t.machine || t.machine === LOCAL || t.state === 'done' || !this.neverTook(t)) return false;
-    if (this.fallingBack.has(taskId)) return true;
+    // Its start there is still making its worktree (and repo-sync), before the launch: it has not had the chance to take
+    // anything. A launch that fails there is past this, and moves it as before. Its messages wait for that start, which delivers them; moving it now would leave the start spawning
+    // here in the worktree it is making there (task 2218: nws 2214 and 2215, 18/11).
+    if (this.fallingBack.has(taskId) || this.preparing.has(taskId)) return true;
     this.fallingBack.add(taskId);
     try {
       const db = this.store.db;
@@ -1088,7 +1604,8 @@ export class Scheduler {
    */
   async moveLocal(taskId: number, why: string): Promise<boolean> {
     const t = this.task(taskId);
-    if (!t || !t.machine || t.machine === LOCAL || t.state === 'done' || this.fallingBack.has(taskId) || this.movingLocal.has(taskId)) return false;
+    if (!t || !t.machine || t.machine === LOCAL || t.state === 'done' || this.fallingBack.has(taskId) || this.movingLocal.has(taskId)
+      || this.preparing.has(taskId)) return false;
     this.movingLocal.add(taskId);
     let moved = false;
     try {
@@ -1204,16 +1721,17 @@ export class Scheduler {
   }
 
   /** Tasks whose worker's status done waits for its turn: the latest call's op and onClose win. */
-  private finishing = new Map<number, { opId: string; onClose?: () => void }>();
+  private finishing = new Map<number, { opId: string; doneAt: number; onClose?: () => void }>();
 
   /**
    * status done from the worker (#118). Its turn ends first: the text it is still writing may be his reply, and a stop
    * mid-turn loses it. Then, if he is still waiting for an answer from it, the task stays open and the worker hears
-   * so; otherwise its handoff is written, [onClose] runs and the task completes. Returns what happened.
+   * so; otherwise its handoff is written, [onClose] runs and the task completes. [doneAt]: when the worker said done (its
+   * call, not when hq read it). Returns what happened.
    */
-  async finishByWorker(id: number, identity: string, opId: string, onClose?: () => void): Promise<'done' | 'waiting' | 'skipped'> {
+  async finishByWorker(id: number, identity: string, opId: string, onClose?: () => void, doneAt = this.store.now()): Promise<'done' | 'waiting' | 'skipped'> {
     const again = this.finishing.has(id);
-    this.finishing.set(id, { opId, onClose });
+    this.finishing.set(id, { opId, doneAt, onClose });
     if (again) return 'skipped';
     try {
       for (let asked = false; ; asked = true) {
@@ -1228,7 +1746,7 @@ export class Scheduler {
         const last = this.finishing.get(id)!;
         if (waiting.length) {
           this.mailbox.tell({ msg_id: `${last.opId}-waiting`, from: 'hq', to: identity, kind: 'system', priority: 'now', ref: waiting.at(-1)!.id,
-            body: `The task was not closed: ${waitingLine(waiting, this.mailbox.names.owner.name, true)}. Answer ${g(this.mailbox.names.owner, 'him', 'her')} with \`tell\` to \`owner\`, then \`status\` with \`state: "done"\` again.` });
+            body: `The task was not closed: ${waitingLine(waiting.map((m) => (this.shifts.closedByStop(m.id) ? { body: m.id } : m)), this.mailbox.names.owner.name, true)}. Answer ${g(this.mailbox.names.owner, 'him', 'her')} with \`tell\` to \`owner\`, then \`status\` with \`state: "done"\` again.` });
           this.store.emit('task.close_waiting', identity, { id, messages: waiting.map((m) => m.id) });
           return 'waiting';
         }
@@ -1244,6 +1762,17 @@ export class Scheduler {
         if (missing) {
           this.mailbox.tell({ msg_id: `${last.opId}-unproven`, from: 'hq', to: identity, kind: 'system', priority: 'now', body: missing });
           this.store.emit('task.close_unproven', identity, { id, missing });
+          return 'waiting';
+        }
+        // Mail that reached it after it said done (his answer to its GO, a question): the worker never saw it when it chose
+        // to close, and the CLI starts a turn on it as this one ends. Closing now would kill that turn, and the message with
+        // it (24/11, task 2527: his GO came 3 seconds after its done and reached no one).
+        const after = this.mailbox.sinceDone(identity, last.doneAt);
+        if (after.length) {
+          this.mailbox.tell({ msg_id: `${last.opId}-mail-after`, from: 'hq', to: identity, kind: 'system', priority: 'next', ref: after.at(-1)!.id,
+            body: `The task was not closed: ${after.length === 1 ? `a message (${after[0]!.id}) reached you` : `${after.length} messages (${after.map((m) => m.id).join(', ')}) reached you`} after your \`status\` done. `
+              + 'Act on it, then `status` with `state: "done"` again.' });
+          this.store.emit('task.close_waiting', identity, { id, after: after.map((m) => m.id) });
           return 'waiting';
         }
         if (asked || !await this.askLastHandoff(id, identity, opId)) break;
@@ -1276,12 +1805,58 @@ export class Scheduler {
     return true;
   }
 
+  /**
+   * task-1676: `status` with `task` from the worker the task is assigned to: it works on it in this shift, so the task
+   * is bound to it (running, shift_id, shift.task_id) and fill() never opens another session for it. On 09/11 a
+   * worker ran task-1672 in its standing session while hq still had it queued, and when a slot freed hq started it again
+   * in a new one, which stopped the first mid-rollout. Only an explicit call binds: nothing is inferred from text or a path.
+   * Returns the reason, in Hebrew, when it is refused.
+   */
+  claimTask(id: number, identity: string, shiftId: string | null | undefined): { ok: true; already?: boolean } | { ok: false; he: string } {
+    const t = this.task(id);
+    if (!t) return { ok: false, he: `אין משימה ${id}.` };
+    if (t.identity !== identity) return { ok: false, he: `המשימה ${t.ref ?? `#${id}`} לא הוקצתה לך${t.identity ? ` אלא ל-\`${t.identity}\`` : ''}.` };
+    if (t.state === 'done') return { ok: false, he: `המשימה ${t.ref ?? `#${id}`} כבר סגורה.` };
+    // Held back on purpose (a proposal waiting for his start, needs-decision, parked): not the worker's to take.
+    if (!['queued', 'open', 'interrupted', 'resting', 'running'].includes(t.state) || (JSON.parse(t.labels || '[]') as string[]).includes('needs-decision')) {
+      return { ok: false, he: `המשימה ${t.ref ?? `#${id}`} מחכה להחלטה (${t.state}). מי שפתח אותה מחליט מתי היא מתחילה.` };
+    }
+    const shift = shiftId ? this.shifts.get(shiftId) : undefined;
+    if (!shift || shift.identity !== identity || shift.kind === 'foreign' || !['starting', 'live'].includes(shift.state)) {
+      return { ok: false, he: 'לא נמצאה משמרת חיה שלך לקשר אליה את המשימה.' };
+    }
+    if (t.shift_id === shift.id && shift.task_id === id && t.state === 'running') return { ok: true, already: true };
+    if (this.starting.has(id)) return { ok: false, he: `hq כבר פותח את המשימה ${t.ref ?? `#${id}`} בסשן חדש. היא תגיע אלייך שם.` };
+    // Another task of its is starting: that start opens a new session (forceNew) and would stop this one, task and all.
+    const other = [...this.starting.keys()].map((k) => this.task(k)).find((x) => x && x.id !== id && x.identity === identity);
+    if (other) return { ok: false, he: `hq כבר פותח לך את המשימה ${other.ref ?? `#${other.id}`} בסשן חדש. ${t.ref ?? `#${id}`} מחכה בתור אחריה.` };
+    if (shift.task_id != null && shift.task_id !== id) {
+      const other = this.task(shift.task_id);
+      if (other && other.state !== 'done') {
+        return { ok: false, he: `המשמרת הזו כבר על משימה ${other.ref ?? `#${other.id}`}. קודם סוגרים אותה (\`status\` עם \`state: "done"\`), ואז לוקחים את ${t.ref ?? `#${id}`}.` };
+      }
+    }
+    const now = this.store.now();
+    // Its later shifts (a message after a rest) follow the machine this one runs on, unless hq already placed its worktree.
+    const machine = (shift.machine ?? LOCAL) === LOCAL ? null : shift.machine;
+    const r = this.store.db.prepare(`UPDATE tasks SET state = 'running', shift_id = ?, started_at = COALESCE(started_at, ?), updated_at = ?,
+      machine = CASE WHEN worktree IS NULL THEN ? ELSE machine END WHERE id = ? AND identity = ? AND state != 'done'`).run(shift.id, now, now, machine, id, identity);
+    if (!r.changes) return { ok: false, he: `המשימה ${t.ref ?? `#${id}`} לא נלקחה.` };
+    this.shifts.setFields(shift.id, { task_id: id });
+    this.store.db.prepare('DELETE FROM meta WHERE key = ?').run(STOPPED_META(id));
+    this.store.emit('task.state', identity, { id, state: 'running', shift: shift.id, reason: 'claimed' });
+    return { ok: true };
+  }
+
   /** close_team on a task that never started: it ends as `done` with the `cancelled` label, so the board and the feed say "בוטלה". */
   markCancelled(id: number): void {
     const t = this.task(id);
     if (!t || t.state === 'done' || t.started_at != null) return;
-    // started_at is cleared when a task goes back to the queue (moved between machines): ask the history instead.
-    if (this.store.db.prepare(`SELECT 1 FROM events WHERE type = 'task.state' AND json_extract(data, '$.id') = ? AND json_extract(data, '$.state') = 'running' LIMIT 1`).get(id)
+    // started_at is cleared when a task goes back to the queue (moved between machines): ask the history instead. By the
+    // task's own events (events_task_activity, which only a query naming its `type IN` uses): by `type` alone it read every
+    // task.state there was, 23.7 seconds from disk on 19/11 (task 2335).
+    if (this.store.db.prepare(`SELECT 1 FROM events WHERE type IN ('task.new','task.state','task.awaiting','task.labels','task.priority')
+      AND json_extract(data, '$.id') = ? AND type = 'task.state' AND json_extract(data, '$.state') = 'running' LIMIT 1`).get(id)
       || this.store.db.prepare('SELECT 1 FROM shifts WHERE task_id = ? LIMIT 1').get(id)) return;
     const labels = JSON.parse(t.labels || '[]') as string[];
     if (labels.includes(CANCELLED)) return;
@@ -1302,7 +1877,7 @@ export class Scheduler {
     await this.shifts.waitTurnEnd(cur.id, this.cfg.timers.turnEndWaitMs);
     const now = this.shifts.get(cur.id);
     if (!now || now.state !== 'live' || now.in_turn || now.started_at !== cur.started_at || now.task_id != null || this.taskOf(identity)) return false;
-    if (this.store.db.prepare(`SELECT 1 FROM shifts s WHERE s.id = ? AND EXISTS (${PENDING})`).get(cur.id)) return false;
+    if (this.store.db.prepare(`SELECT 1 FROM shifts s WHERE s.id = ? AND ${pendingFor('s.identity')}`).get(cur.id)) return false;
     await this.shifts.stop(cur.id, 'rest', cur.started_at);
     this.store.emit('scheduler.rest_on_done', identity, { shift: cur.id });
     return true;
@@ -1318,6 +1893,7 @@ export class Scheduler {
   async completeTask(id: number): Promise<TaskRow | undefined> {
     const t = this.task(id);
     if (!t || t.state === 'done') return t;
+    const since = this.store.now();
     // A task worker's identity exists only for its task: any shift of it goes (also one a message woke, task_id null).
     const owns = (s: { task_id: number | null }) => s.task_id === id || (s.task_id == null && getIdentity(this.store, t.identity!)?.team_kind === 'task');
     const cur = t.identity ? this.shifts.current(t.identity) : undefined;
@@ -1330,8 +1906,9 @@ export class Scheduler {
     if (this.task(id)!.state !== 'done') {
       this.setTaskState(id, 'done');
       this.closeWorktree(id);
-      this.handOverOpenGos(t);
     }
+    // What reached it while its shift was stopping, or what its CLI still held: the worker never acts on it now.
+    if (t.identity) this.mailbox.passOnUntaken(t.identity, since);
     // A standing worker's next task may be waiting for this one.
     queueMicrotask(() => this.store.bg(this.fill(), 'scheduler.fill'));
     return this.task(id);
@@ -1371,39 +1948,6 @@ export class Scheduler {
     return true;
   }
 
-  /**
-   * #175: a task whose worker rested (idle, no message waiting) is left with no one on it: whatever it waited for (CI, a
-   * simulator) told its end to a process that is gone. restWakeMs after the rest hq wakes it once with a note; the id is
-   * fixed per rest (updated_at), so a sweep or a restart never sends it twice. A worker waiting for his answer, or with
-   * mail on the way, is woken by that. At most REST_WAKES per task: past that it waits for a message (stall-watch sees
-   * the project standing). Returns the tasks it woke.
-   */
-  wakeResting(): number[] {
-    if (!this.store.toggle('scheduler')) return [];
-    const cutoff = this.store.now() - this.cfg.timers.restWakeMs;
-    const rows = this.store.db.prepare(`SELECT t.id, t.identity, t.updated_at FROM tasks t WHERE t.state = 'resting' AND t.identity IS NOT NULL
-        AND t.updated_at <= ?
-        AND NOT EXISTS (SELECT 1 FROM shifts s WHERE s.identity = t.identity AND s.state IN ('starting','live'))
-        AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.to_identity = t.identity AND m.state IN ('queued','delivered')
-          AND NOT (m.state = 'queued' AND m.fyi = 1))
-        AND NOT EXISTS (SELECT 1 FROM asks a WHERE a.from_identity = t.identity AND a.state IN ('open','escalated'))`)
-      .all(cutoff) as { id: number; identity: string; updated_at: number }[];
-    const woke: number[] = [];
-    for (const t of rows) {
-      const msgId = `task-${t.id}-rest-wake-${t.updated_at}`;
-      if (this.mailbox.get(msgId)) continue;
-      const n = (this.store.db.prepare(`SELECT COUNT(*) n FROM messages WHERE id LIKE ?`).get(`task-${t.id}-rest-wake-%`) as { n: number }).n;
-      if (n >= REST_WAKES) continue;
-      this.mailbox.tell({ msg_id: msgId, from: 'hq', to: t.identity, kind: 'system', priority: 'next',
-        body: [`You rested in the middle of the task for ${Math.round(this.cfg.timers.restWakeMs / 60_000)} minutes, and no one worked on it. Check what you were waiting for and carry on.`,
-          'Work you ran in the background before you rested is no longer running, and the notice that it finished will not come: check the result yourself (for example `gh pr checks`), or run it again.',
-          'If the task is finished, close it with `status`. If you are waiting for someone, write to them with `tell` or `ask`.'].join('\n') });
-      this.store.emit('scheduler.rest_wake', t.identity, { task: t.id, msg: msgId });
-      woke.push(t.id);
-    }
-    return woke;
-  }
-
   /** Tasks close_team is closing whose grace is over: closed now. */
   async closeOverdue(): Promise<void> {
     const rows = this.store.db.prepare(`SELECT id, labels FROM tasks WHERE state != 'done' AND labels LIKE '%"${CLOSING}%'`).all() as { id: number; labels: string }[];
@@ -1434,15 +1978,20 @@ export class Scheduler {
     return rows[0] ? { task: rows[0] } : {};
   }
 
-  /** Who may close a task team: whoever opened it, that opener's manager, the worker's manager, or the company manager. */
+  /**
+   * Who may close a task team: the worker it is assigned to (task-1676: yael's own done task was refused), whoever
+   * opened it, that opener's manager, the worker's manager, or the company manager. The project's lead too when no one
+   * opened it, and on a task already done (task 3020): closing it again only sets what it waits for (awaiting, summary),
+   * and a lead cleaning "מחכה לפריסה" on a task another worker opened was refused.
+   */
   canCloseTeam(t: TaskRow, by: string): boolean {
-    if (by === this.cfg.managerId) return true;
+    if (by === this.cfg.managerId || (!!t.identity && by === t.identity)) return true;
     const openedBy = (JSON.parse(t.labels || '[]') as string[]).find((l) => l.startsWith('opened-by:'))?.slice('opened-by:'.length);
     const allowed = new Set<string>();
     if (openedBy) { allowed.add(openedBy); const m = getIdentity(this.store, openedBy)?.reports_to; if (m) allowed.add(m); }
     const workerMgr = t.identity ? getIdentity(this.store, t.identity)?.reports_to : undefined;
     if (workerMgr) allowed.add(workerMgr);
-    if (!openedBy && t.project) { const lead = projectLead(this.store, t.project); if (lead) allowed.add(lead); }
+    if ((!openedBy || t.state === 'done') && t.project) { const lead = projectLead(this.store, t.project); if (lead) allowed.add(lead); }
     return allowed.has(by);
   }
 
@@ -1532,15 +2081,21 @@ export class Scheduler {
     if (!setupMayRun(this.store, this.cfg.companyDir)) { this.store.setMeta('last_sweep_at', String(this.store.now())); return; }
     if (this.cfg.codexLean) { this.store.setMeta('last_sweep_at', String(this.store.now())); return; }
     const now = this.store.now();
+    try { this.onWakes?.(); } catch (e) { this.store.emit('loop.error', null, { loop: 'wakes', error: (e as Error).message }); }
     this.escalateAsks();
     await this.ensureResidents();
     await this.closeOverdue();
-    this.wakeResting();
     await this.restOnPressure();
     await this.fill();
     this.lateStarts();
+    this.stoppedTasks();
     // Empty-slot measurement (metric.empty_slot) is night.ts: per interval, with its reason.
     await this.retryCloses();
+    if (now - Number(this.store.getMeta('open_worktrees_at') ?? 0) >= OPEN_CHECK_MS) {
+      this.store.setMeta('open_worktrees_at', String(now));
+      // In the background: a restore runs worktree_setup (minutes), and the sweep (fill) does not wait for it.
+      this.store.bg(this.checkOpenWorktrees(), 'scheduler.open_worktrees');
+    }
     this.onSweep?.();
     this.store.setMeta('last_sweep_at', String(now));
   }

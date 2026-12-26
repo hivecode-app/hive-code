@@ -4,7 +4,8 @@
 // `every()` and the API routes that began before it ended and had not finished before it began).
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 
-type IntervalHistogram = ReturnType<typeof monitorEventLoopDelay>;
+/** What check() reads: monitorEventLoopDelay's histogram (max in ns), or a test's (task 2292). */
+type Delays = Pick<ReturnType<typeof monitorEventLoopDelay>, 'max' | 'reset'>;
 
 /** A freeze this long is a stall: one second, well past a GC pause or a slow query, short of a 5s host timeout. */
 export const STALL_MS = 1000;
@@ -13,6 +14,29 @@ const CHECK_MS = 500;
 /** What ran, kept for the report: enough for every loop and a burst of API calls. */
 const RECENT_MAX = 64;
 const SHOWN = 6;
+
+/** Task 2287: the goal is no freeze over this, and a stall event starts at a second. The summary says how close we are. */
+export const TARGET_MS = 200;
+/** How often the summary (`hq.event_loop`) is written: a few rows an hour, not one per freeze. */
+const SUMMARY_MS = 10 * 60_000;
+
+/** A tick to time the freezes by: a freeze is how late it came. */
+const TICK_MS = 50;
+
+/** The loop over a window, ms: its worst delay, the 99th and 99.9th percentiles of the histogram's samples, the share
+ *  of samples at TARGET_MS or more (`over_target_samples_pct`: one 26s freeze is one sample), and the time the loop
+ *  was frozen past TARGET_MS, as ms and as a share of the window (`over_target_ms`, `over_target_time_pct`). */
+export interface LoopSummary { window_ms: number; max: number; p99: number; p999: number; over_target_samples_pct: number; over_target_ms: number; over_target_time_pct: number }
+
+/** From a histogram: the share (percent) of samples at TARGET_MS or more, read off its percentile map. */
+export function overTargetPct(percentiles: Map<number, number>, targetNs = TARGET_MS * 1e6): number {
+  let below = 0;
+  for (const [p, v] of [...percentiles].sort((a, b) => a[0] - b[0])) {
+    if (v >= targetNs) return Math.round((100 - below) * 1000) / 1000;
+    below = p;
+  }
+  return 0;
+}
 
 interface Activity { what: string; start: number; end: number | null }
 export interface StallReport {
@@ -25,16 +49,29 @@ export interface StallReport {
 }
 
 export class LoopWatch {
-  private h: IntervalHistogram | null = null;
+  private h: Delays | null = null;
+  private real: ReturnType<typeof monitorEventLoopDelay> | null = null;
   private timer: NodeJS.Timeout | null = null;
   private recent: Activity[] = [];
   private readonly report: (r: StallReport) => void;
   private readonly stallMs: number;
   private readonly checkMs: number;
   private readonly onBegin: ((what: string) => void) | null;
+  private readonly now: () => number;
+  private win: ReturnType<typeof monitorEventLoopDelay> | null = null;
+  private winTimer: NodeJS.Timeout | null = null;
+  private winStart = 0;
+  private tick: NodeJS.Timeout | null = null;
+  private frozenMs = 0;
+  private readonly summary: ((s: LoopSummary) => void) | null;
 
-  constructor(report: (r: StallReport) => void, opts: { stallMs?: number; checkMs?: number; onBegin?: (what: string) => void } = {}) {
+  /** `delays` and `now` replace the event loop's histogram and performance.now(): a test sets the stall, and calls check(). */
+  constructor(report: (r: StallReport) => void, opts: { stallMs?: number; checkMs?: number; onBegin?: (what: string) => void;
+    summary?: (s: LoopSummary) => void; delays?: Delays; now?: () => number } = {}) {
     this.report = report;
+    this.summary = opts.summary ?? null;
+    this.h = opts.delays ?? null;
+    this.now = opts.now ?? (() => performance.now());
     this.onBegin = opts.onBegin ?? null;
     this.stallMs = opts.stallMs ?? STALL_MS;
     this.checkMs = opts.checkMs ?? CHECK_MS;
@@ -42,7 +79,7 @@ export class LoopWatch {
 
   /** Marks the start of `what`; call the returned function when it ends. Cheap enough for every API call. */
   begin(what: string): () => void {
-    const a: Activity = { what, start: performance.now(), end: null };
+    const a: Activity = { what, start: this.now(), end: null };
     this.onBegin?.(what);
     this.recent.push(a);
     if (this.recent.length > RECENT_MAX) {
@@ -50,25 +87,67 @@ export class LoopWatch {
       const i = this.recent.findIndex((x) => x.end !== null);
       this.recent.splice(i < 0 ? 0 : i, 1);
     }
-    return () => { a.end = performance.now(); };
+    return () => { a.end = this.now(); };
   }
 
   start(): void {
-    if (this.h) return;
-    this.h = monitorEventLoopDelay({ resolution: 20 });
-    this.h.enable();
+    if (this.timer) return;
+    if (!this.h) {
+      this.real = monitorEventLoopDelay({ resolution: 20 });
+      this.real.enable();
+      this.h = this.real;
+    }
     this.timer = setInterval(() => this.check(), this.checkMs);
     this.timer.unref();
+    if (this.summary) {
+      this.win = monitorEventLoopDelay({ resolution: 20 });
+      this.win.enable();
+      this.winStart = performance.now();
+      this.winTimer = setInterval(() => this.summarize(), SUMMARY_MS);
+      this.winTimer.unref();
+      let last = performance.now();
+      this.tick = setInterval(() => {
+        const now = performance.now();
+        const late = now - last - TICK_MS;
+        last = now;
+        if (late >= TARGET_MS) this.frozenMs += late;
+      }, TICK_MS);
+      this.tick.unref();
+    }
+  }
+
+  /** The window's summary, then a new window. */
+  summarize(): void {
+    const h = this.win;
+    if (!h || !h.count) return;
+    const ms = (ns: number) => Math.round(ns / 1e6);
+    const window = performance.now() - this.winStart;
+    const s: LoopSummary = { window_ms: Math.round(window), max: ms(h.max), p99: ms(h.percentile(99)), p999: ms(h.percentile(99.9)),
+      over_target_samples_pct: overTargetPct(h.percentiles), over_target_ms: Math.round(this.frozenMs),
+      over_target_time_pct: Math.round((this.frozenMs / window) * 100_000) / 1000 };
+    h.reset();
+    this.frozenMs = 0;
+    this.winStart = performance.now();
+    try { this.summary?.(s); } catch { /* store closed (hq stopping) */ }
   }
 
   stop(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
-    this.h?.disable();
-    this.h = null;
+    if (this.winTimer) clearInterval(this.winTimer);
+    this.winTimer = null;
+    if (this.tick) clearInterval(this.tick);
+    this.tick = null;
+    this.win?.disable();
+    this.win = null;
+    if (this.real) { this.real.disable(); this.real = null; this.h = null; }
   }
 
-  private check(): void {
+  /** How many delays the real histogram has measured: it measures none in its first interval, so a block then is lost. */
+  get samples(): number { return this.real?.count ?? 0; }
+
+  /** Reads the delays once: a stall of stallMs or more is reported. Runs every checkMs once started. */
+  check(): void {
     const h = this.h;
     if (!h) return;
     const ms = Math.round(h.max / 1e6);
@@ -76,7 +155,7 @@ export class LoopWatch {
     // Only after a stall: a reset also forgets when the histogram's own timer last ran, so the delay it measures next
     // (a stall that ends right then) is not recorded. Resetting on every check lost every stall the check ran just before.
     h.reset();
-    const now = performance.now();
+    const now = this.now();
     const from = now - ms - this.checkMs; // the stall ended before this check, at most one interval ago
     const to = now - this.checkMs; // the stall's end, at the earliest: what began after it is not a suspect
     const ran = this.recent

@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
-import type { IdentityId, ShiftId } from '@company/shared';
+import { delimiter, join } from 'node:path';
+import { AUTO_COMPACT_WINDOW, type IdentityId, type ShiftId } from '@company/shared';
 
 export interface ShiftSpec {
   identity: IdentityId;
@@ -21,6 +21,9 @@ export interface ShiftSpec {
   settingsFile: string;
   /** Account token (B.7); absent = the CLI's own login. */
   oauthToken?: string;
+  /** The file it came from (shift-host --oauth-token-file): COMPANY_OAUTH_TOKEN_FILE, for a `claude` the shift runs
+   *  itself (bin/claude, task 2470). */
+  oauthTokenFile?: string;
   /** Managed config dir of a second account (B.7, issue #25); absent = the CLI's own ~/.claude login. */
   configDir?: string;
   /** Extra env for the child (COMPANY_* is filled in by the adapter). */
@@ -47,8 +50,9 @@ export const SPOOLED_HOOK_EVENTS = [
   'PostToolUse',
 ] as const;
 
-/** Tools the PreToolUse guard checks (hooks guard.ts GUARD_MATCHER; kept here so the adapter needs no hooks import). */
-export const PRE_TOOL_USE_MATCHER = 'Write|Edit|NotebookEdit|Bash';
+/** Tools the PreToolUse hook sees: the guard's (hooks guard.ts GUARD_MATCHER) and the in-session timers it turns into a
+ *  wake in hq (hooks wake.ts WAKE_TOOLS), and the messages that may name a server (hooks server-card.ts CARD_TOOLS). Kept here so the adapter needs no hooks import. */
+export const PRE_TOOL_USE_MATCHER = 'Write|Edit|NotebookEdit|Bash|CronCreate|ScheduleWakeup|mcp__company__tell|mcp__company__ask|mcp__company__open_team|mcp__company__request_access';
 
 export interface SettingsInput {
   /** Command prefix that runs the hooks CLI, e.g. `node /abs/packages/hooks/src/cli.ts`. */
@@ -94,6 +98,9 @@ export function buildSettings(inp: SettingsInput): Record<string, unknown> {
   const out: Record<string, unknown> = {
     crossSessionInbound: 'accept',
     autoMemoryEnabled: false,
+    // A model whose safeguards stop a request: the CLI goes on with it on the fallback model Claude Code has for that
+    // kind of stop, instead of ending the turn. Its default today; written so that an update cannot turn it off quietly.
+    switchModelsOnFlag: true,
     claudeMdExcludes: inp.claudeMdExcludes ?? [join(homedir(), '.claude', 'CLAUDE.md')],
     env: { DISABLE_AUTOUPDATER: '1' },
     hooks,
@@ -110,6 +117,20 @@ export function buildSettings(inp: SettingsInput): Record<string, unknown> {
   return out;
 }
 
+/**
+ * The reviewer of a PR (company skills/reviewer): it can't edit, and it runs on the shift's configured model by name. A
+ * subagent inherits the conversation's model, and that one may be lower since a safeguards' stop (hq model-switch.ts).
+ */
+export function reviewerAgent(model?: string): Record<string, unknown> {
+  return { reviewer: {
+    description: 'The independent reviewer of a PR, in a clean context and with no edit tools. Use it for every independent, narrow or owner review of a PR.',
+    prompt: 'You are an independent reviewer: you did not write this code. Follow the review instructions you are given (the reviewer skill and the charter). '
+      + 'You do not edit files: you check, run what the instructions allow, and report the findings and the decision.',
+    disallowedTools: ['Edit', 'Write', 'NotebookEdit'],
+    ...(model ? { model } : {}),
+  } };
+}
+
 /** argv for one shift (B.5). */
 export function buildArgs(spec: ShiftSpec): string[] {
   const a = [
@@ -121,6 +142,7 @@ export function buildArgs(spec: ShiftSpec): string[] {
     '--permission-mode', spec.permissionMode ?? 'bypassPermissions',
     '--disallowedTools', 'AskUserQuestion',
     '--strict-mcp-config',
+    '--agents', JSON.stringify(reviewerAgent(spec.model)),
   ];
   if (spec.mcpConfigFile) a.push('--mcp-config', spec.mcpConfigFile);
   if (spec.appendSystemPromptFile) a.push('--append-system-prompt-file', spec.appendSystemPromptFile);
@@ -130,8 +152,8 @@ export function buildArgs(spec: ShiftSpec): string[] {
   return a;
 }
 
-/** Tokens: the CLI compacts on its own as the context nears this (CLAUDE_CODE_AUTO_COMPACT_WINDOW, 100k-1M). */
-export const AUTO_COMPACT_WINDOW = 300_000;
+/** bin/claude: first on a shift's PATH, it runs a `claude` from the shift's Bash on the shift's account (task 2470). */
+export const SHIFT_CLAUDE_DIR = join(import.meta.dirname, '..', 'bin');
 
 /**
  * Chromium asks systemd over the session bus for a scope of its own (`app-org.chromium.Chromium-<pid>.scope`) and leaves the
@@ -150,8 +172,11 @@ export function buildEnv(spec: ShiftSpec, base: NodeJS.ProcessEnv = process.env)
   const env: NodeJS.ProcessEnv = { ...base };
   // Never let a parent session's identity leak into a worker.
   for (const k of Object.keys(env)) {
-    if (k.startsWith('CLAUDE_CODE_') || k === 'CLAUDECODE' || k === 'CLAUDE_CONFIG_DIR') delete env[k];
+    if (k.startsWith('CLAUDE_CODE_') || k === 'CLAUDECODE' || k === 'CLAUDE_CONFIG_DIR' || k === 'COMPANY_OAUTH_TOKEN_FILE' || k === 'COMPANY_ACCOUNT_LOGIN') delete env[k];
   }
+  // The CLI drops CLAUDE_CODE_* from its Bash, so a `claude -p` there fell to ~/.claude, an empty login on hq-host and
+  // ci-host (22/11). COMPANY_* reaches it: the path of the account's token, read by bin/claude, first on the PATH.
+  env.PATH = [SHIFT_CLAUDE_DIR, ...(env.PATH ?? '').split(delimiter).filter((d) => d && d !== SHIFT_CLAUDE_DIR)].join(delimiter);
   const bus = workerBusAddress(base);
   Object.assign(env, {
     ...(bus ? { DBUS_SESSION_BUS_ADDRESS: bus } : {}),
@@ -168,7 +193,10 @@ export function buildEnv(spec: ShiftSpec, base: NodeJS.ProcessEnv = process.env)
     COMPANY_STATE_DIR: spec.stateRoot,
   }, spec.env ?? {});
   if (spec.oauthToken) env.CLAUDE_CODE_OAUTH_TOKEN = spec.oauthToken;
+  if (spec.oauthTokenFile) env.COMPANY_OAUTH_TOKEN_FILE = spec.oauthTokenFile;
   if (spec.configDir) env.CLAUDE_CONFIG_DIR = spec.configDir;
+  // An account that never had a token: a `claude` in the shift's Bash runs on the login the shift itself runs on.
+  if (!spec.oauthToken && !spec.oauthTokenFile) env.COMPANY_ACCOUNT_LOGIN = spec.configDir ?? 'default';
   return env;
 }
 

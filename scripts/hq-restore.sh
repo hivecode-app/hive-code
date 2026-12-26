@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Puts a backup of hq.db live (docs/RUNBOOK.md, "שחזור hq.db"):
+# Puts a backup of hq.db live:
 #   scripts/hq-restore.sh ~/.local/state/agent-company/backups/hq-2026-10-25T101046Z.db.zst
 # Restores it to a new file and checks it (main.ts restore) while hq still runs, then stops hq, moves the current
 # hq.db (with its -wal/-shm) aside to hq.db.before-restore-<stamp>, puts the restored one in its place and starts hq
