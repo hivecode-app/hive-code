@@ -27,6 +27,8 @@ import { HomeError } from './home.ts';
 import { GoCloseError, isBareAck, waitingLine } from './mailbox.ts';
 import { FILE_MODES, memoryFilePath } from './memory-files.ts';
 import { blobSha, MAX_TEXT_BYTES, secretIn } from './memory-registry.ts';
+import { matcher, wireQueries } from './recall-queries.ts';
+import { checkReplaces, marksOf, recordsById, replacedBy, ReplaceError, reviewNote } from './memory-replaced.ts';
 import { guarded, requestUrl } from './http-guard.ts';
 import { EstimateError, longEtaWarning, parseEta } from './estimates.ts';
 import { AccessError } from './access.ts';
@@ -35,6 +37,7 @@ import type { ShowArgs, ShowResult } from './artifacts.ts';
 import { UploadError } from './uploads.ts';
 import { autoModeRefusal, markStuck, PERMISSION_MODES, workerTask, type PermissionMode } from './permission-mode.ts';
 import { CODEX_LABEL, CODEX_MODEL_LABEL } from './codex-quota.ts';
+import { recordSource } from './task-context.ts';
 import { needsToLabels } from './nodes.ts';
 
 const OPS: ReadonlySet<OpName> = new Set(['show', 'tell', 'ask', 'remember', 'handoff', 'status', 'open_team', 'close_team', 'request_go', 'open_ticket', 'compose_home', 'withdraw_ask', 'withdraw_go']);
@@ -383,7 +386,9 @@ export class Ingest {
         // What the task changes for him, in his words: the task page shows it instead of the brief, which is for the worker.
         const about = taskSummary(a.about);
         if (about && !this.hq.store.getMeta(`task-about:${task.id}`)) this.hq.store.setMeta(`task-about:${task.id}`, about);
-        return { ok: true, id: e.id, ref: `task-${task.id}`, result: { task: task.id, state: task.state } };
+        // A missing source is only a warning for now, not a rejection.
+        const warning = recordSource(this.hq.store, task.id, a);
+        return { ok: true, id: e.id, ref: `task-${task.id}`, result: { task: task.id, state: task.state, ...(warning ? { warning } : {}) } };
       }
       case 'close_team': {
         // Closing = completing the task: its shift stops (task_done), the worktree is preserved and removed, and
@@ -460,6 +465,10 @@ export class Ingest {
         // #115: `file` updates a memory file through hq (memory-files.ts), never by editing the main checkout.
         // Routed here and only here: a `registry` the client sent is never trusted.
         delete a.registry;
+        try { checkReplaces(this.hq.store.db, a); } catch (err) {
+          if (err instanceof ReplaceError) throw new IngestError(400, err.message, err.he);
+          throw err;
+        }
         if (a.file === undefined) return { ok: true, id: e.id, result: { stored: true } };
         const file = memoryFilePath(a.file);
         if (!file) throw new IngestError(400, `remember: file must be memory/<path>.md, got ${String(a.file)}`,
@@ -617,30 +626,46 @@ export class Ingest {
   recall(raw: unknown): RecallResponse {
     const r = raw as Partial<RecallRequest>;
     if (!r || !s(r.query)) throw new IngestError(400, 'query is required');
-    const terms = r.query!.toLowerCase().split(/\s+/).filter((t) => t.length > 1);
+    const { queries, note } = wireQueries(r.query, r.queries);
     const limit = Math.min(50, Math.max(1, Number(r.limit ?? 8)));
+    const asked = recordsById(this.hq.store.db, queries, this.hq.store.now());
+    const items = [...asked, ...this.search(queries, limit, r.scope ?? '').filter((i) => !asked.some((x) => x.ref === i.ref))].slice(0, Math.max(limit, asked.length));
+    return { items, ...(note ? { note } : {}) };
+  }
+
+  private search(queries: readonly string[], limit: number, scope: string): RecallItem[] {
+    const { found, scores } = matcher(queries);
     const items: RecallItem[] = [];
-    const score = (text: string) => { const l = text.toLowerCase(); return terms.reduce((n, t) => n + (l.includes(t) ? 1 : 0), 0); };
-    const scope = r.scope ?? '';
+    const words: string[][] = [];
+    let searched = 0;
     const memDir = join(this.hq.cfg.companyHome, 'memory');
     for (const file of walk(memDir)) {
       const rel = relative(join(memDir, '..'), file);
       if (scope.startsWith('project:') && !rel.includes(`projects/${scope.slice(8)}`)) continue;
       if (scope.startsWith('personal:') && !rel.includes(`personal/${scope.slice(9)}`)) continue;
       const text = readFileSync(file, 'utf8');
-      const sc = score(text);
-      if (!sc) continue;
-      const line = text.split('\n').find((l) => terms.some((t) => l.toLowerCase().includes(t))) ?? text.slice(0, 200);
-      items.push({ ref: rel, scope: rel.split('/')[1] ?? 'company', title: text.match(/^#\s+(.+)$/m)?.[1], text: line.slice(0, 400), score: sc });
+      searched++;
+      const w = found(text);
+      if (!w.length) continue;
+      words.push(w);
+      items.push({ ref: rel, scope: rel.split('/')[1] ?? 'company', title: text.match(/^#\s+(.+)$/m)?.[1], text });
     }
     const ops = this.hq.store.db.prepare(`SELECT id, identity, op, args FROM ops WHERE op IN ('remember','handoff') ORDER BY received_at DESC LIMIT 2000`).all() as
       { id: string; identity: string; op: string; args: string }[];
+    const replaced = replacedBy(this.hq.store.db);
+    const args = new Map(ops.map((o) => [o.id, o.args]));
     for (const o of ops) {
-      const sc = score(o.args);
-      if (sc) items.push({ ref: o.id, scope: o.op === 'handoff' ? 'archive' : 'store', title: `${o.op} · ${o.identity}`, text: o.args.slice(0, 400), score: sc });
+      if (replaced.has(o.id)) continue;
+      searched++;
+      const w = found(o.args);
+      if (!w.length) continue;
+      words.push(w);
+      items.push({ ref: o.id, scope: o.op === 'handoff' ? 'archive' : 'store', title: `${o.op} · ${o.identity}`, text: o.args.slice(0, 400) });
     }
-    items.sort((x, y) => (y.score ?? 0) - (x.score ?? 0));
-    return { items: items.slice(0, limit) };
+    const sc = scores(words, searched);
+    return items.map((i, n) => ({ ...i, score: sc[n]! })).sort((x, y) => y.score - x.score).slice(0, limit)
+      .map((i) => (args.has(i.ref) ? { ...i, ...marksOf(i.ref, args.get(i.ref)!, replaced, this.hq.store.now()) }
+        : { ...i, text: (i.text.split('\n').find((l) => found(l).length) ?? i.text.slice(0, 200)).slice(0, 400) }));
   }
 
   /**
@@ -649,7 +674,7 @@ export class Ingest {
    */
   async recallWithFiles(raw: unknown): Promise<RecallResponse> {
     const res = this.recall(raw);
-    const r = raw as Partial<RecallRequest> & { queries?: unknown };
+    const r = raw as Partial<RecallRequest>;
     const file = [r.query, ...strList(r.queries)].map(memoryFilePath).find((f): f is string => !!f);
     if (!file) return res;
     const text = await this.hq.memoryFiles.current(file);
@@ -662,13 +687,14 @@ export class Ingest {
   /** For prime.json: the top record's full body (bet 9) plus the next refs as an index. */
   primeRecall(identity: string, query: string): { top?: { ref: string; body: string }; others: string[] } {
     const project = (this.hq.store.db.prepare('SELECT project FROM identities WHERE id = ?').get(identity) as { project: string | null } | undefined)?.project;
-    let { items } = this.recall({ identity, shift: '', query, limit: 8 });
+    let items = this.search([query], 8, '');
     if (project) items = [...items.filter((i) => i.ref.includes(`projects/${project}/`)), ...items.filter((i) => !i.ref.includes(`projects/${project}/`))];
     if (!items.length) return { others: [] };
     const [first, ...rest] = items;
     const memRoot = this.hq.cfg.companyHome;
     const body = first!.ref.startsWith('memory/') ? readFileSync(join(memRoot, first!.ref), 'utf8') : first!.text;
-    return { top: { ref: first!.ref, body }, others: rest.map((i) => i.ref) };
+    const note = reviewNote(first!);
+    return { top: { ref: first!.ref, body: note ? `(${note})\n${body}` : body }, others: rest.map((i) => (i.review_due ? `${i.ref} (${reviewNote(i)})` : i.ref)) };
   }
 
   /** B.9: browser-memory's browser_ask_user creates a handoff and waits on it here. */

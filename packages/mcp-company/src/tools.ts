@@ -79,12 +79,17 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       options: strs('Suggested answers'),
       ref: s('Context: a related message or task id'),
     }, ['headline', 'question']),
-    tool('remember', 'Store knowledge in company memory.', {
+    tool('remember', 'Store knowledge in company memory. When it changes or cancels something already recorded (a decision that was reversed, a fact that is no longer true, "waiting for X" once X is done), '
+      + 'first find the old record with recall and name it in replaces: otherwise the next worker gets both and cannot tell which holds. A decision is replaced by whoever may decide it, and what ' + O + ' decided only on ' + his + ' word (put it in quote).', {
       scope: oneOf(['company', 'project', 'personal'], 'Scope'),
       kind: oneOf(['directive', 'lesson', 'decision', 'fact', 'trap', 'command'], 'Kind'),
       text: s('The knowledge itself'),
       quote: s('Verbatim source quote'),
       source: s('Source reference, e.g. m-8812'),
+      replaces: strs('Ids of records this one replaces, the ref recall returned (e.g. "noa-1:example-id"). The whole old record leaves recall and the start of a shift, so repeat in text whatever in it still holds. '
+        + 'It is kept: recall with its id shows it and what replaced it. Not for memory files (use file) or dir-… directives (a PR to the contract)'),
+      restores: strs('Undo: ids of replaced records that are in force again; text says why. If the record that replaced them is wrong, name it in replaces in the same call'),
+      review_at: s('YYYY-MM-DD: when to check this again, for what is true only for now (a version, a workaround, "waiting for X"). From that day recall marks the record with review_due; it is not hidden'),
       project: s('Project, when scope=project'),
       domain: s('Domain, when scope=personal'),
       file: s('Update a memory file: a relative path under memory/, e.g. memory/projects/lumo-bot/open-ron.md. Your project\'s registries '
@@ -95,9 +100,10 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
     }, ['scope', 'kind', 'text']),
     tool('recall', 'Search company memory. In ONE call pass both a Hebrew and an English phrasing of the same question in `queries` (memory is written in both languages) '
       + '(e.g. ["מספר החירום של ביטוח הבריאות", "health insurance emergency number"]); do not retry with another language. '
-      + 'The first item comes with the full record, the rest as snippets.', {
+      + 'The first item comes with the full record, the rest as snippets. Records that were replaced do not come up; the id of one (replaces) returns it whole, with replaced_by. '
+      + 'review_due: its review date passed, so check it before you rely on it, then remember what you found with replaces.', {
       query: s('Search terms or a record id'),
-      queries: strs('Reformulations: at least one Hebrew and one English'),
+      queries: strs('Reformulations: at least one Hebrew and one English, up to 8, short'),
       scope: s('company | project:<p> | personal:<domain> | archive'),
       limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Max results (default 8)' },
     }, []),
@@ -139,6 +145,10 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       purpose: s('What exactly to do and how you know it is done'),
       about: s('One line in ' + his + ' words: what the task will change for ' + him + ',' + NO_TERMS + 'e.g. "A notification when a driver does not confirm a ride within 5 minutes". '
         + 'This is what ' + he + ' sees on the task page. The purpose is for the worker and is not shown to ' + him),
+      source_kind: oneOf(['quote', 'goal', 'rule'], 'Where the task comes from: quote = the owner asked for it, goal = a goal the owner approved, rule = a standing rule. A task with none of them is a proposal (proposal: true)'),
+      source: s('The source itself: with quote, ' + his + ' words as they are and not a retelling; with goal or rule, the goal or the rule in one line. Without a source the task opens and you get a warning'),
+      source_ref: s('Where the source is: with quote, the msg_id of ' + his + ' message (several: separated by commas); with goal or rule, e.g. dir-0014 or a memory ref'),
+      goal: s('Why the task exists, one line in the owner\'s language: what should be better when it is done. The worker gets it with the source, the related decisions and the tasks beside it, after the purpose'),
       proposal: { type: 'boolean', description: 'true for a proposal: the task does not start until ' + O + ' presses "Start" in the tasks tab. For an idea ' + he + ' did not ask for, not for a task ' + he + ' asked for' },
       priority: { type: 'integer', minimum: 0, maximum: 3, description: 'Priority 0-3, 0 most urgent, default 2. Overrides a p0/p1 title prefix' },
       project: s('The project, e.g. agent-company (default: yours)'),
@@ -285,7 +295,7 @@ export function validateArgs(def: ToolDef, args: unknown): string | null {
 /** Everything a person reads goes out in the owner's language (dir-0002, #51): message text by line, titles whole.
  *  `open_ticket` is not here: an issue is written to GitHub, and that is English. */
 const PERSON_TEXT: Partial<Record<ToolDef['name'], string[]>> = {
-  show: ['note'], tell: ['body'], ask: ['question'], withdraw_ask: ['note'], withdraw_go: ['note'], request_go: ['what'], open_team: ['purpose'], request_access: ['why'], reserve: ['note'],
+  show: ['note'], tell: ['body'], ask: ['question'], withdraw_ask: ['note'], withdraw_go: ['note'], request_go: ['what'], open_team: ['purpose', 'goal'], request_access: ['why'], reserve: ['note'],
 };
 const PERSON_TITLE: Partial<Record<ToolDef['name'], string[]>> = {
   show: ['title'], open_team: ['name'], ask: ['headline'], request_go: ['headline'],

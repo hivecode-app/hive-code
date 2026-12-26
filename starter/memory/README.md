@@ -29,6 +29,8 @@ A task opened with `domain` (`open_team`) starts with that domain's page in its 
 
 - **Every directory has an `INDEX.md`**: a line per file, with a one-line summary. `company check` fails if a link points to a file that does not exist. A file not listed in the index gets a warning.
 - **Facts only.** Every fact has a date ("as of …"). A fact that went stale is marked, not deleted silently.
+- **A new decision replaces the old one.** Before you record a change, find the old record with `recall` and name it in `replaces`. It leaves the search and the start of a shift, and stays in the history: `recall` with its id shows it and what replaced it. The whole record is replaced, so repeat what in it still holds. `restores` undoes it.
+- **True only for now?** Give the record a `review_at` date. From that day it is marked, not hidden: whoever meets it checks it and records what they found.
 - **No secrets.** No passwords, tokens, keys, ID numbers or bank accounts. Write where they are, not the value.
 - **Write only through `remember`** or a PR.
 - **A directive** of the owner is not memory. It goes into `company/directives.md`.

@@ -8,12 +8,11 @@ export const RECALL_TIMEOUT_MS = 3000;
 export const DEFAULT_RECALL_LIMIT = 8;
 export const FALLBACK_NOTE = 'hq לא זמין; התוצאות מאינדקס מקומי של memory/ ועשויות להיות חלקיות (hq unreachable, local fallback).';
 
-/** RecallRequest plus he/en reformulations; hq gets every query, `query` stays the first one. */
-export interface RecallQuery extends RecallRequest { queries?: string[] }
+export type RecallQuery = RecallRequest;
 
 export type RecallTransport = (req: RecallQuery, timeoutMs: number) => Promise<{ status: number; body: unknown }>;
 
-export interface RecallResult extends RecallResponse { note?: string }
+export type RecallResult = RecallResponse;
 
 export interface RecallDeps {
   transport: RecallTransport;
