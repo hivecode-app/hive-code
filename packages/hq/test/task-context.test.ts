@@ -51,6 +51,7 @@ test('open_team without a source opens the task and says what is missing; a whol
     assert.match(e.open({ source_kind: 'quote', source: 'תכבו אותן', source_ref: 'm-1', goal: 'y' }).warning!, /not word for word in m-1/);
     assert.equal(e.open({ source_kind: 'quote', source: 'תשתיקו... בלילה!', source_ref: 'm-1', goal: 'y' }).warning, undefined, 'a shortened quote');
     assert.equal(e.open({ source_kind: 'quote', source: '...אותן בלילה...', source_ref: 'm-1', goal: 'y' }).warning, undefined, 'cut at its ends');
+    assert.match(e.open({ source_kind: 'quote', source: '...', source_ref: 'm-1', goal: 'y' }).warning!, /not verified/, 'a quote with no words');
     assert.equal(e.open({ proposal: true }).warning, undefined, 'a proposal has no source by nature');
     assert.match((await e.page(wrong.task))!, /The owner, as whoever opened the task quoted \(not verified\): «x»/);
   } finally { await e.cleanup(); }
@@ -117,6 +118,8 @@ test('an answer to a question: the words of the question are not the owner\'s', 
     e.hq.mailbox.answer(ask, 'רק בלילה', 'owner');
     const from = (source: string) => e.open({ source_kind: 'quote', source, source_ref: `${ask}-answer`, goal: 'y' }).warning;
     assert.equal(from('רק בלילה'), undefined);
+    e.hq.mailbox.answer(ask, 'בעצם תמיד', 'owner');
+    assert.equal(from('רק בלילה'), undefined, 'also after a second answer');
     assert.match(from('כיבוי ההתראות')!, /not word for word/);
   } finally { await e.cleanup(); }
 });

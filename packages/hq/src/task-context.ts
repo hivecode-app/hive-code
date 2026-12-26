@@ -31,13 +31,12 @@ const plain = (text: string): string => ` ${text.toLowerCase().replace(/[^\p{L}\
 /** The owner's words are looked up in the messages they are said to be from. Parts joined with "..." are looked up one by one. */
 function unverified(store: Store, quote: string, ref: string): string | null {
   const ids = ref.split(/[\s,]+/).filter(Boolean);
-  // The message of an answered ask repeats the worker's question: only the answer itself is the owner's words.
-  const bodies = ids.map((id) => (store.db.prepare(`SELECT COALESCE(a.answer, m.body) AS body FROM messages m LEFT JOIN asks a ON m.id = a.id || '-answer'
-    WHERE m.id = ? AND m.from_identity = ?`).get(id, OWNER) as { body: string } | undefined)?.body);
+  const bodies = ids.map((id) => (store.db.prepare('SELECT body FROM messages WHERE id = ? AND from_identity = ?').get(id, OWNER) as { body: string } | undefined)?.body);
   const gone = ids.filter((_, i) => bodies[i] === undefined);
   if (gone.length) return `there is no message of the owner with the id ${gone.join(', ')}`;
   const said = bodies.map((b) => plain(b!));
-  return quote.split(/\.{3}|…/).map(plain).filter((p) => p.trim()).every((p) => said.some((b) => b.includes(p))) ? null : `the quote is not word for word in ${ids.join(', ')}`;
+  const parts = quote.split(/\.{3}|…/).map(plain).filter((p) => p.trim());
+  return parts.length && parts.every((p) => said.some((b) => b.includes(p))) ? null : `the quote is not word for word in ${ids.join(', ')}`;
 }
 
 const whole = (s: TaskSource): boolean => !!s.text && !!s.kind && (s.kind !== 'quote' || !!s.ref) && !s.unverified;
