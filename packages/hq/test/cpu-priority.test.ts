@@ -1,8 +1,7 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { ENV } from '@company/shared';
+import { dirname, join } from 'node:path';
 import { makeEnv } from './helpers.ts';
 import { LEAD, STRAY, YIELD } from '../src/cpu-priority.ts';
 import { scopeProps } from '../src/heavy.ts';
@@ -25,7 +24,13 @@ async function setup() {
   const dirs: Record<string, string> = { 'user.slice': join(root, 'user.slice'), [lead]: join(app, 'app-shifts.slice', lead), [STRAY_SCOPE]: join(app, STRAY_SCOPE), [SHARED_SCOPE]: join(app, SHARED_SCOPE) };
   for (const d of Object.values(dirs)) mkdirSync(d, { recursive: true });
   for (const u of ['user.slice', STRAY_SCOPE, SHARED_SCOPE]) writeFileSync(join(dirs[u]!, 'cpu.weight'), '100\n');
-  for (const [pid, e] of [['41', `A=1\0${ENV.shift}=x-1\0`], ['42', 'A=1\0']] as const) { mkdirSync(join(proc, pid), { recursive: true }); writeFileSync(join(proc, pid, 'environ'), e); }
+  // As measured on a real Chromium: the main process is in its own scope with no environment left, its zygotes stay where it was opened.
+  const file = (p: string, text: string) => { mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, text); };
+  for (const [pid, child, unit] of [['41', '51', 'app-shifts.slice/company-shift@x-1.service'], ['42', '52', 'agent-company-chrome.service']] as const) {
+    file(join(proc, pid, 'environ'), '/opt/chrome --headless=new\0\0');
+    file(join(proc, pid, 'task', pid, 'children'), `${child} `);
+    file(join(proc, child, 'cgroup'), `0::/user.slice/user-1.slice/user@1.service/app.slice/${unit}\n`);
+  }
   const calls: string[] = [];
   Object.assign(hq.cpuPriority, { app, proc, set: async (unit: string, w: number) => { calls.push(unit); writeFileSync(join(dirs[unit]!, 'cpu.weight'), `${w}\n`); } });
   const weight = (u: string) => { const f = join(dirs[u]!, 'cpu.weight'); return existsSync(f) ? Number(readFileSync(f, 'utf8')) : null; };
@@ -85,7 +90,9 @@ test('one unit that fails does not hold the others, and is reported; one that en
   await hq.cpuPriority.sweep();
 });
 
-test('the biggest build weighs less than all the shifts together', () => {
-  assert.equal(scopeProps({ memMb: 1, cpu: 4 }).cpuWeight, 20);
-  assert.equal(scopeProps({ memMb: 1, cpu: 64 }).cpuWeight, 50);
+test('with ten shifts busy, two of them leads, a worker still outweighs a build, the containers and a stray browser', () => {
+  const worker = 100 * 100 / (2 * LEAD + 8 * 100);
+  for (const w of [scopeProps({ memMb: 1, cpu: 4 }).cpuWeight, YIELD, STRAY]) assert.ok(w < worker, `${w} < ${worker.toFixed(1)}`);
+  assert.equal(scopeProps({ memMb: 1, cpu: 64 }).cpuWeight, 10);
+  assert.equal(scopeProps({ memMb: 1, cpu: 0.2 }).cpuWeight, 1);
 });

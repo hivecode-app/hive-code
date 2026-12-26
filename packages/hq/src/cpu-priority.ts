@@ -12,7 +12,6 @@ import { execFile } from 'node:child_process';
 import { readdir, readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { ENV } from '@company/shared';
 import type { Hq } from './hq.ts';
 import { shiftsSlice } from './memory-limit.ts';
 import { LOCAL } from './nodes.ts';
@@ -23,8 +22,9 @@ export const AUTOMATION = 'cpu-priority';
 export const SWEEP_MS = 30_000;
 const DEFAULT = 100;
 export const LEAD = 500;
-export const YIELD = 20;
-export const STRAY = 10;
+/** Against the 100 that all the shifts share: with ten of them busy a worker's shift still weighs more than these or a build. */
+export const YIELD = 5;
+export const STRAY = 2;
 
 /**
  * systemd, not the cgroup file: the shifts' slice has no cpu controller until a unit in it asks for a weight. Back to the default
@@ -48,14 +48,9 @@ export class CpuPriority {
     this.app = shifts && dirname(shifts);
   }
 
-  private enabled(): boolean {
-    const r = this.hq.store.db.prepare(`SELECT key FROM toggles WHERE key LIKE ? ORDER BY key LIMIT 1`).get(`%/${AUTOMATION}`) as { key: string } | undefined;
-    return !!r && this.hq.store.toggle(r.key);
-  }
-
   async sweep(): Promise<void> {
     if (!this.app) return;
-    const on = this.enabled();
+    const on = this.hq.store.automationOn(AUTOMATION);
     const targets = [{ dir: join(dirname(this.app), 'user.slice'), unit: 'user.slice', weight: YIELD }, ...this.leads(this.app), ...await this.strayBrowsers(this.app)];
     const failed: string[] = [];
     let shiftSet = false;
@@ -81,11 +76,18 @@ export class CpuPriority {
     });
   }
 
-  /** `app-org.chromium.Chromium-<pid>.scope`, when that process carries a shift's environment. The shared browser and the owner's own do not. */
+  /**
+   * `app-org.chromium.Chromium-<pid>.scope`, when a child of that process is still in a shift's cgroup or in a `company-run` scope:
+   * only the main process moves, and its zygotes stay where the browser was opened. Its environment says nothing: Chromium writes
+   * its command line over it. The shared browser and the owner's own have their children elsewhere.
+   */
   private async strayBrowsers(app: string): Promise<{ dir: string; unit: string; weight: number }[]> {
     const scopes = (await readdir(app)).flatMap((unit) => { const m = /^app-.*(?:chrom|brave|edge).*-(\d+)\.scope$/i.exec(unit); return m ? [{ unit, pid: m[1]! }] : []; });
-    const mine = await Promise.all(scopes.map(({ pid }) => readFile(join(this.proc, pid, 'environ'), 'utf8')
-      .then((env) => env.split('\0').some((v) => v.startsWith(`${ENV.shift}=`)), () => false)));
+    const read = (...p: string[]) => readFile(join(this.proc, ...p), 'utf8').catch(() => '');
+    const mine = await Promise.all(scopes.map(async ({ pid }) => {
+      const children = (await read(pid, 'task', pid, 'children')).split(' ').filter(Boolean);
+      return (await Promise.all(children.map((c) => read(c, 'cgroup')))).some((g) => /\/(company-shift@[^/]+\.service|company-run-[^/]+\.scope)(\/|$)/m.test(g));
+    }));
     return scopes.filter((_, i) => mine[i]).map(({ unit }) => ({ dir: join(app, unit), unit, weight: STRAY }));
   }
 }
