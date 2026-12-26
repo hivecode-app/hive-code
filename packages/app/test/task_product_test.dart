@@ -35,6 +35,18 @@ class DeniedBackend extends TaskBackend {
   });
 }
 
+class ProofBackend extends TaskBackend {
+  ProofBackend(this.proof, {super.he});
+  final Map<String, dynamic>? proof;
+  @override
+  Future<TaskProgress?> taskDetail(int id) async => TaskProgress.fromJson({
+    'id': id, 'state': 'done', 'stage': 'released', 'outcome': 'completed', 'project': 'voice', 'worker': 'maya',
+    'title': he ? 'העלאת תמונה מהטלפון' : 'Upload a photo from the phone',
+    'summary': he ? 'תמונות בשיחה עולות גם מהטלפון' : 'Photos in a chat upload from the phone too',
+    'proof': proof,
+  });
+}
+
 class TaskBackend extends FakeBackend {
   TaskBackend({this.he = false}) : super(simulate: false, now: kDemoNow);
   final bool he;
@@ -484,6 +496,49 @@ void main() {
       );
     },
   );
+
+  testWidgets('a finished task says what was proven and how, and what was not checked', (tester) async {
+    await productApp(tester, backend: ProofBackend({
+      'checks': [
+        {'text': 'A photo shows up in the chat', 'proven': true, 'how': 'Sent one from a phone'},
+        {'text': 'It works offline', 'proven': false, 'how': null},
+        {'text': 'Large photos upload', 'proven': null, 'how': null},
+      ],
+      'not_checked': ['An old Android phone'],
+      'stopped': 'The library was dropped',
+      'unverified': ['pr', 'files'],
+      'unmet': ['pr', 'files'],
+    }), home: const ProductTaskScreen(id: 9));
+    for (final text in [
+      'What was proven', 'A photo shows up in the chat', 'Proven · Sent one from a phone', 'Not proven', 'The worker did not say whether this was proven',
+      'Not checked', 'An old Android phone', 'The work was stopped on purpose', 'The library was dropped',
+      'When the worker finished, the change was not in the code yet', 'When the worker finished, unsaved work was left',
+      'The server could not confirm that the change is in the code', 'The server could not confirm that no unsaved work was left',
+    ]) {
+      expect(find.text(text), findsOneWidget, reason: text);
+    }
+  });
+
+  testWidgets('a finished task with nothing to say about proof has no such section', (tester) async {
+    await productApp(tester, backend: ProofBackend(null), home: const ProductTaskScreen(id: 9));
+    expect(find.text('Photos in a chat upload from the phone too'), findsOneWidget);
+    expect(find.byKey(const Key('task-proof')), findsNothing);
+  });
+
+  for (final dark in [false, true]) {
+    testWidgets('task proof golden $dark', (tester) async {
+      await productApp(tester, language: 'he', dark: dark, backend: ProofBackend({
+        'checks': [
+          {'text': 'תמונה שנשלחת מהטלפון מופיעה בשיחה', 'proven': true, 'how': 'שלחתי תמונה מטלפון וראיתי אותה בשיחה'},
+          {'text': 'העלאה ממשיכה אחרי ניתוק', 'proven': false, 'how': 'לא היה איך לנתק את הרשת בבדיקה'},
+        ],
+        'not_checked': ['טלפון ישן עם Android 9'],
+        'stopped': null,
+        'unverified': [],
+      }, he: true), home: const ProductTaskScreen(id: 9));
+      await expectLater(find.byType(MaterialApp), matchesGoldenFile('golden/tasks/proof-he-$dark.png'));
+    });
+  }
 
   testWidgets('a task in auto permission mode shows the mode, how many actions were blocked, and which', (tester) async {
     for (final he in [false, true]) {

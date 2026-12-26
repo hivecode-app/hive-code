@@ -28,11 +28,35 @@ const day = (ms: number): string => new Date(ms).toISOString().slice(0, 10);
 
 const plain = (text: string): string => ` ${text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()} `;
 
+/**
+ * What the owner wrote in a message sent in his name, without what hq wrote around it: the title of the card he answered, or the note
+ * that it was passed on. The wording is mailbox.ts's (answer, reply, complete, forwardToResponsible); a wrapper that is not found leaves nothing.
+ */
+function ownWords(store: Store, id: string): string | null {
+  const m = store.db.prepare('SELECT body, kind, ref FROM messages WHERE id = ? AND from_identity = ?').get(id, OWNER) as { body: string; kind: string; ref: string | null } | undefined;
+  if (!m) return null;
+  if (id.endsWith('-fwd')) return ownWords(store, id.slice(0, -4)) ?? '';
+  const after = (mark: string): string => { const at = m.body.indexOf(mark); return at < 0 ? '' : m.body.slice(at + mark.length); };
+  const card = /^inbox-(\d+)-(reply|note|done|declined|failed|irrelevant)(?:-|$)/.exec(id);
+  if (card) {
+    const item = store.db.prepare('SELECT title, body, headline FROM inbox WHERE id = ?').get(Number(card[1])) as { title: string; body: string; headline: string | null } | undefined;
+    const name = item?.headline ?? item?.title;
+    if (!item) return '';
+    if (card[2] === 'reply') return after(`"${name}": `);
+    if (card[2] === 'note') return after(`"${name}" (עדיין פתוחה, לא אושרה ולא נדחתה): `);
+    if (card[2] === 'done') return after(`: ${item.title}\n`);
+    // A question closed without an answer names the question itself.
+    if (card[2] === 'declined') return after(`: ${item.title}\n`) || after(`: ${item.headline ?? item.body}\n`);
+    return '';
+  }
+  return m.kind === 'answer' ? after(`תשובה לשאלה ${m.ref}: `) : m.body;
+}
+
 /** The owner's words are looked up in the messages they are said to be from. Parts joined with "..." are looked up one by one. */
 function unverified(store: Store, quote: string, ref: string): string | null {
   const ids = ref.split(/[\s,]+/).filter(Boolean);
-  const bodies = ids.map((id) => (store.db.prepare('SELECT body FROM messages WHERE id = ? AND from_identity = ?').get(id, OWNER) as { body: string } | undefined)?.body);
-  const gone = ids.filter((_, i) => bodies[i] === undefined);
+  const bodies = ids.map((id) => ownWords(store, id));
+  const gone = ids.filter((_, i) => bodies[i] === null);
   if (gone.length) return `there is no message of the owner with the id ${gone.join(', ')}`;
   const said = bodies.map((b) => plain(b!));
   const parts = quote.split(/\.{3}|…/).map(plain).filter((p) => p.trim());

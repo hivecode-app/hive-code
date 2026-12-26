@@ -58,6 +58,33 @@ class TaskPr {
 
 DateTime? _ms(dynamic v) => v is int ? DateTime.fromMillisecondsSinceEpoch(v) : null;
 
+/// What was proven when the task closed, and what was not checked (hq `proof`).
+class TaskProof {
+  const TaskProof({this.checks = const [], this.notChecked = const [], this.stopped, this.unverified = const [], this.unmet = const []});
+
+  /// What had to be true at the end; [proven] is null when the worker did not say.
+  final List<({String text, bool? proven, String? how})> checks;
+  final List<String> notChecked;
+
+  /// Why the work ended on purpose before it was finished.
+  final String? stopped;
+
+  /// What hq could not check itself: `pr`, `files`.
+  final List<String> unverified;
+
+  /// What was missing when the worker finished, in a task its lead closed: `pr`, `files`.
+  final List<String> unmet;
+  static TaskProof? fromJson(dynamic j) => j is! Map
+      ? null
+      : TaskProof(
+          checks: [for (final c in taskRows(j['checks'])) (text: c['text'] as String? ?? '', proven: c['proven'] as bool?, how: c['how'] as String?)],
+          notChecked: [...(j['not_checked'] as List? ?? const []).whereType<String>()],
+          stopped: j['stopped'] as String?,
+          unverified: [...(j['unverified'] as List? ?? const []).whereType<String>()],
+          unmet: [...(j['unmet'] as List? ?? const []).whereType<String>()],
+        );
+}
+
 class TaskProgress {
   const TaskProgress({
     required this.id,
@@ -78,6 +105,7 @@ class TaskProgress {
     this.prs = const [],
     this.op,
     this.about,
+    this.proof,
     this.permissionMode,
     this.denialCount = 0,
     this.denials = const [],
@@ -100,6 +128,9 @@ class TaskProgress {
 
   /// What the task changes for him, in his words (open_team `about`); null on tasks opened without one.
   final String? about;
+
+  /// Only on a finished task whose worker or hq had something to say.
+  final TaskProof? proof;
   final DateTime? createdAt, startedAt, updatedAt;
 
   /// The permission mode its worker runs in: `auto` or `bypassPermissions`; null when it has none (Codex, a permanent worker).
@@ -140,6 +171,7 @@ class TaskProgress {
     prs: taskRows(j['prs']).map(TaskPr.fromJson).toList(),
     op: j['op'] as String?,
     about: j['about'] as String?,
+    proof: TaskProof.fromJson(j['proof']),
     permissionMode: j['permission_mode'] as String?,
     denialCount: (j['denials'] as Map?)?['count'] as int? ?? 0,
     denials: [

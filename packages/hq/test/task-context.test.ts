@@ -15,7 +15,7 @@ async function env(charter = CHARTER) {
   await e.hq.start({ listen: false, timers: false });
   const op = (name: string, args: Record<string, unknown>) => e.hq.ingest.op({ id: `c:${++n}`, v: 1, ts: new Date().toISOString(), identity: 'yoav', shift: 'yoav-1',
     sessionId: null, op: name, args } as WalEntry);
-  const open = (args: Record<string, unknown> = {}) => op('open_team', { name: 'שעות שקט בהתראות', purpose: 'THE BRIEF', project: 'agent-company', ...args }).result as { task: number; warning?: string };
+  const open = (args: Record<string, unknown> = {}) => op('open_team', { name: 'שעות שקט בהתראות', purpose: 'THE BRIEF', project: 'agent-company', done_when: ['אין צליל בלילה'], ...args }).result as { task: number; warning?: string };
   const decide = (text: string, extra: Record<string, unknown> = {}) => op('remember', { scope: 'project', project: 'agent-company', kind: 'decision', text, ...extra });
   const add = (title: string, state: string, extra: { project?: string; labels?: string[]; summary?: string } = {}) => {
     const t = e.hq.scheduler.addTask({ title, state, project: extra.project ?? 'agent-company', labels: extra.labels ?? [] });
@@ -116,11 +116,44 @@ test('an answer to a question: the words of the question are not the owner\'s', 
   try {
     const ask = e.op('ask', { question: 'לכבות הכול?', headline: 'כיבוי ההתראות', options: ['רק בלילה'] }).ref!;
     e.hq.mailbox.answer(ask, 'רק בלילה', 'owner');
-    const from = (source: string) => e.open({ source_kind: 'quote', source, source_ref: `${ask}-answer`, goal: 'y' }).warning;
+    const from = (source: string, n = '') => e.open({ source_kind: 'quote', source, source_ref: `${ask}-answer${n}`, goal: 'y' }).warning;
     assert.equal(from('רק בלילה'), undefined);
+    // Put back and answered again: the second answer has an id of its own.
+    e.hq.store.db.prepare(`UPDATE asks SET state = 'open' WHERE id = ?`).run(ask);
     e.hq.mailbox.answer(ask, 'בעצם תמיד', 'owner');
-    assert.equal(from('רק בלילה'), undefined, 'also after a second answer');
+    assert.equal(from('בעצם תמיד', '-2'), undefined);
+    assert.match(from('רק בלילה', '-2')!, /not word for word/, 'the first answer is not in the second');
+    assert.equal(from('רק בלילה'), undefined, 'the first one stays');
     assert.match(from('כיבוי ההתראות')!, /not word for word/);
+  } finally { await e.cleanup(); }
+});
+
+test('the title of a card he answered is not his words; what he wrote on it is', async () => {
+  const e = await env();
+  try {
+    const go = (headline: string) => Number(e.op('request_go', { what: 'הכול', headline }).ref!.slice('inbox-'.length));
+    const from = (source: string, ref: string) => e.open({ source_kind: 'quote', source, source_ref: ref, goal: 'y' }).warning;
+    const title = 'לשחרר לשרת: "הכתבה": מהר';
+
+    const no = e.hq.mailbox.reply(go(title), 'לא, עוד מוקדם').message!.id;
+    assert.match(from('לשחרר לשרת', no)!, /not word for word/);
+    assert.match(from('מהר', no)!, /not word for word/, 'also the end of a title with quotes and colons');
+    const free = e.hq.mailbox.reply(go(title), 'קודם תבדקו בטלפון, ואז נדבר').message!.id;
+    assert.match(from('לשחרר לשרת', free)!, /not word for word/);
+    assert.equal(from('קודם תבדקו בטלפון', free), undefined);
+
+    const id = go(title);
+    const done = e.hq.mailbox.complete(id, { note: 'GO, אבל רק לשרת' }).message!.id;
+    assert.match(from('לשחרר לשרת', done)!, /not word for word/);
+    assert.equal(from('אבל רק לשרת', done), undefined);
+    const bare = e.hq.mailbox.complete(go(title)).message!.id;
+    assert.match(from('לשחרר לשרת', bare)!, /not word for word/);
+
+    // Passed on to whoever answers for a closed worker: the note around it is hq's, the words are still his.
+    e.hq.store.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, kind, body, created_at) VALUES ('m-7', 'owner', 'yoav', 'tell', 'תכבו בלילה', 1),
+      ('m-7-fwd', 'owner', 'yoav', 'tell', 'רן כתב ל-עובד, שכבר נסגר (המשימה הסתיימה), ולכן זה מגיע אליך:\nתכבו בלילה', 1)`).run();
+    assert.match(from('המשימה הסתיימה', 'm-7-fwd')!, /not word for word/);
+    assert.equal(from('תכבו בלילה', 'm-7-fwd'), undefined);
   } finally { await e.cleanup(); }
 });
 
