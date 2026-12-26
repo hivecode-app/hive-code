@@ -115,7 +115,7 @@ object PendingSends {
                 if (!(isRetry && e.code == 409)) throw e
             }
             Op.GO -> hq.inboxDone(call.itemId, note = "GO")
-            Op.REPLY_TELL -> hq.tell(call.identityId, call.answer.orEmpty(), priority = "next", msgId = call.msgId)
+            Op.REPLY_TELL -> hq.tell(call.recipient, call.message, priority = "next", msgId = call.msgId)
             Op.STOP -> hq.interrupt(hq.liveShiftId(call.identityId) ?: throw HqError(Wording.ERR_NO_SHIFT))
             Op.HANDLED -> hq.inboxDone(call.itemId)
             Op.SNOOZE, Op.OPEN -> Unit

@@ -75,6 +75,8 @@ data class Snapshot(
     val quiet: Boolean,
     /** The owner's conversations (unread, mute). Empty from an hq without them. */
     val convs: List<ConvState> = emptyList(),
+    /** Who a reply goes to while he talks only with managers (Prefs.replyManagersJson); empty while the switch is off. */
+    val replyManagers: Map<String, String> = emptyMap(),
 ) {
     companion object {
         val EMPTY = Snapshot(emptyList(), emptyMap(), emptyMap(), false)
@@ -83,6 +85,9 @@ data class Snapshot(
 
 /** The id hq uses for items it raises itself (no from_identity). */
 const val SYSTEM_IDENTITY = "hq"
+
+/** The switch "he talks only with managers" (CompanyData.kTalkManagersOnly in the app). */
+const val TALK_MANAGERS_ONLY = "talk-managers-only"
 
 object HqJson {
     fun inbox(json: String): List<InboxItem> {
@@ -156,6 +161,20 @@ object HqJson {
     fun toggles(json: String): Map<String, Boolean> {
         val arr = JSONObject(json).optJSONArray("toggles") ?: return emptyMap()
         return arr.objects().associate { it.getString("key") to it.optBoolean("enabled") }
+    }
+
+    /** The cached /api/toggles answer with [key] set to [on]. */
+    fun withToggle(json: String?, key: String, on: Boolean): String {
+        val others = json?.let { runCatching { JSONObject(it).optJSONArray("toggles") }.getOrNull() }?.objects().orEmpty()
+            .filter { it.optString("key") != key }
+        return JSONObject().put("toggles", JSONArray(others + JSONObject().put("key", key).put("enabled", on))).toString()
+    }
+
+    /** Snapshot.replyManagers: nothing while the switch is off, or before the app handed its list over. */
+    fun replyManagers(json: String?, toggles: Map<String, Boolean>): Map<String, String> {
+        if (toggles[TALK_MANAGERS_ONLY] != true) return emptyMap()
+        val o = json?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return emptyMap()
+        return o.keys().asSequence().associateWith { o.getString(it) }
     }
 
     private fun JSONArray.objects(): List<JSONObject> = (0 until length()).mapNotNull { optJSONObject(it) }

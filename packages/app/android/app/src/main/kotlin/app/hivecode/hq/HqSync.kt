@@ -82,13 +82,14 @@ object HqSync {
     fun snapshot(context: Context): Snapshot {
         val prefs = Prefs(context)
         return if (prefs.isConfigured) {
+            val toggles = prefs.togglesJson?.let { runCatching { HqJson.toggles(it) }.getOrNull() } ?: emptyMap()
             Snapshot(
                 items = prefs.inboxJson?.let { runCatching { HqJson.inbox(it) }.getOrNull() } ?: emptyList(),
                 asks = prefs.asksJson?.let { runCatching { HqJson.asks(it) }.getOrNull() } ?: emptyMap(),
                 identities = prefs.boardJson?.let { runCatching { HqJson.board(it) }.getOrNull() } ?: emptyMap(),
-                quiet = prefs.togglesJson?.let { runCatching { HqJson.toggles(it) }.getOrNull() }
-                    ?.let { it["focus"] == true || it["night"] == true } ?: false,
+                quiet = toggles["focus"] == true || toggles["night"] == true,
                 convs = prefs.conversationsJson?.let { runCatching { HqJson.conversations(it) }.getOrNull() } ?: emptyList(),
+                replyManagers = HqJson.replyManagers(prefs.replyManagersJson, toggles),
             )
         } else Snapshot.EMPTY
     }

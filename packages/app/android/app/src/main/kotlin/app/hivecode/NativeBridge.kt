@@ -24,13 +24,16 @@ import androidx.core.content.IntentCompat
 import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.net.toUri
 import app.hivecode.hq.HqClient
+import app.hivecode.hq.HqJson
 import app.hivecode.hq.PushRegistration
 import app.hivecode.hq.HqSync
 import app.hivecode.hq.Prefs
+import app.hivecode.hq.TALK_MANAGERS_ONLY
 import app.hivecode.update.AppUpdater
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import org.json.JSONObject
 import java.io.File
 import kotlin.concurrent.thread
 
@@ -144,6 +147,14 @@ class NativeBridge(private val activity: Activity, messenger: BinaryMessenger) :
             }
             "setWaitingCount" -> {
                 HqSync.setWaitingCount(ctx, call.argument<Int>("count") ?: 0)
+                result.success(null)
+            }
+            "setReplyManagers" -> {
+                val prefs = Prefs(ctx)
+                prefs.replyManagersJson = JSONObject(call.argument<Map<String, String>>("managers") ?: emptyMap<String, String>()).toString()
+                // The app knows the switch before the next fetch does; from then on hq's own list says.
+                prefs.togglesJson = HqJson.withToggle(prefs.togglesJson, TALK_MANAGERS_ONLY, call.argument<Boolean>("on") == true)
+                HqSync.refresh(ctx, fetch = false)
                 result.success(null)
             }
             // A tab handoff link (B.9): the phone page opens in the browser, as the bet6 spike had it.
