@@ -43,7 +43,7 @@ test('heavy: sizes, durations and a class that is not whole', () => {
   assert.deepEqual(cs.map((c) => c.name), ['build']);
   assert.equal(cs[0]!.timeoutMs, 1_200_000);
   assert.deepEqual(cs[0]!.env, { GRADLE_OPTS: '-x' });
-  assert.deepEqual(scopeProps({ memMb: 8192, cpu: 4 }), { memoryMax: '8192M', cpuWeight: 100 });
+  assert.deepEqual(scopeProps({ memMb: 8192, cpu: 4 }), { memoryMax: '8192M', cpuWeight: 4 });
   const defaults = parseHeavy(DEFAULT_HEAVY);
   assert.equal(defaults.find((c) => c.name === 'build')!.env.GRADLE_OPTS, '-Dorg.gradle.daemon=false');
   assert.equal(defaults.find((c) => c.name === 'test-full')!.exclusive, 'flutter-test');
@@ -206,7 +206,7 @@ test('company-run: attach gives the ceiling and the environment, finish releases
     const r = await a({ class: 'build' });
     const plan = await env.hq.leases.request({ op: 'attach', lease: r.lease }) as any;
     assert.equal(plan.memoryMax, '8192M');
-    assert.equal(plan.cpuWeight, 100);
+    assert.equal(plan.cpuWeight, 4);
     assert.equal(plan.env.GRADLE_OPTS, '-Dorg.gradle.daemon=false');
     assert.equal(plan.remainingMs, 30 * 60_000);
     const beat = await env.hq.leases.request({ op: 'beat', lease: r.lease }) as any;
