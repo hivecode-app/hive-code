@@ -19,6 +19,7 @@ import '../media/upload_strip.dart';
 import '../../data/backend.dart';
 import '../../data/dictation.dart';
 import '../../data/live_dictation.dart';
+import '../../data/manager_talk.dart';
 import '../../data/store.dart';
 import '../../model/models.dart';
 import '../../native/paste.dart';
@@ -376,6 +377,7 @@ class _ComposerState extends State<Composer> {
     if (_starting || _saving) return;
     final dict = Dictation.instance;
     if (recording) return _stopAndTranscribe();
+    if (ManagerTalk.instance.recording) return;
     if (dict.client == null) return _fail(UiCopy.copy.dictationUnavailableThis, fault: false);
     // Starting waits on the permission prompt; taps meanwhile must not start a second recording.
     _starting = true;

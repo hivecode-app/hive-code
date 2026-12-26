@@ -1,8 +1,13 @@
-// The main manager, one tap away: a button that floats over every page of the new design that has no conversation of
-// its own on it.
+// The main manager from anywhere: a button that floats over every page of the new design that has no conversation of
+// its own on it, and records straight to them.
+import 'dart:async';
+
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../data/backend.dart';
+import '../../data/manager_talk.dart';
 import '../../data/store.dart';
 import '../../l10n/app_localizations.dart';
 import '../common.dart';
@@ -30,36 +35,335 @@ class WithManager extends StatelessWidget {
   ]);
 }
 
-class ManagerButton extends StatelessWidget {
+/// Hold it and speak, and letting go sends it to the main manager. Sideways cancels, up goes on without the finger, and
+/// so does a tap. What he says shows in [_Talk], over whatever page he is on.
+class ManagerButton extends StatefulWidget {
   const ManagerButton(this.id, {super.key});
   final String id;
 
+  static const size = 60.0;
+
+  @override
+  State<ManagerButton> createState() => _ManagerButtonState();
+}
+
+class _ManagerButtonState extends State<ManagerButton> {
+  static const _tap = Duration(milliseconds: 300);
+  static const _aside = 96.0, _up = 72.0;
+  static OverlayEntry? _shown;
+
+  final _talk = ManagerTalk.instance;
+  int? _finger;
+  Offset _from = Offset.zero;
+  Duration _downAt = Duration.zero;
+
+  @override
+  void dispose() {
+    // The page went away under his finger.
+    if (_finger != null) WidgetsBinding.instance.addPostFrameCallback((_) => _talk.lock());
+    super.dispose();
+  }
+
+  void _start({bool locked = false}) {
+    if (_talk.recording || _talk.phase == TalkPhase.sending) return;
+    final box = context.findRenderObject()! as RenderBox, overlay = Overlay.of(context, rootOverlay: true);
+    final screen = overlay.context.findRenderObject()! as RenderBox;
+    final at = box.localToGlobal(Offset.zero, ancestor: screen);
+    final rtl = Directionality.of(context) == TextDirection.rtl;
+    final end = rtl ? at.dx : screen.size.width - at.dx - box.size.width, bottom = screen.size.height - at.dy - box.size.height;
+    unawaited(_talk.start(StoreScope.read(context), widget.id, locked: locked));
+    if (_talk.phase == TalkPhase.off) return;
+    _shown?.remove();
+    final entry = _shown = OverlayEntry(builder: (_) => _Talk(end: end, bottom: bottom));
+    overlay.insert(entry);
+    void gone() {
+      if (_talk.phase != TalkPhase.off) return;
+      _talk.removeListener(gone);
+      if (identical(_shown, entry)) {
+        entry.remove();
+        _shown = null;
+      }
+    }
+
+    _talk.addListener(gone);
+    HapticFeedback.mediumImpact();
+  }
+
+  void _down(PointerDownEvent e) {
+    if (_finger != null || e.buttons != kPrimaryButton) return;
+    _finger = e.pointer;
+    _from = e.position;
+    _downAt = e.timeStamp;
+    _Talk.drag.value = (0, 0);
+    _start();
+  }
+
+  void _move(PointerMoveEvent e) {
+    if (e.pointer != _finger || _talk.phase != TalkPhase.held) return;
+    final d = e.position - _from, inward = Directionality.of(context) == TextDirection.rtl ? d.dx : -d.dx;
+    final aside = (inward / _aside).clamp(0.0, 1.0), up = (-d.dy / _up).clamp(0.0, 1.0);
+    _Talk.drag.value = aside >= up ? (aside, 0) : (0, up);
+    if (aside < 1 && up < 1) return;
+    _finger = null;
+    HapticFeedback.selectionClick();
+    aside == 1 ? _talk.cancel() : _talk.lock();
+  }
+
+  void _release(PointerEvent e) {
+    if (e.pointer != _finger) return;
+    _finger = null;
+    if (_talk.phase != TalkPhase.held) return;
+    if (e is PointerCancelEvent) return _talk.cancel();
+    e.timeStamp - _downAt < _tap ? _talk.lock() : _talk.send();
+  }
+
   @override
   Widget build(BuildContext context) {
-    final l = AppLocalizations.of(context), k = Kit.of(context), name = StoreScope.of(context).data!.who(id).name;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(99),
-        boxShadow: const [BoxShadow(color: Color(0x33101820), offset: Offset(0, 4), blurRadius: 14)],
+    final l = AppLocalizations.of(context);
+    return Semantics(
+      button: true,
+      label: l.talkTo(StoreScope.of(context).data!.who(widget.id).name),
+      onTap: () => _start(locked: true),
+      child: Listener(
+        behavior: HitTestBehavior.opaque,
+        onPointerDown: _down,
+        onPointerMove: _move,
+        onPointerUp: _release,
+        onPointerCancel: _release,
+        child: ListenableBuilder(listenable: _talk, builder: (_, mark) => Opacity(opacity: _talk.phase == TalkPhase.locked ? 0 : 1, child: mark), child: const _Mark()),
       ),
+    );
+  }
+}
+
+/// The microphone under a crown: the main manager, without a name.
+class _Mark extends StatelessWidget {
+  const _Mark();
+
+  @override
+  Widget build(BuildContext context) {
+    final k = Kit.of(context);
+    return Container(
+      width: ManagerButton.size,
+      height: ManagerButton.size,
+      decoration: BoxDecoration(shape: BoxShape.circle, color: k.ink, boxShadow: _lift),
+      child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+        Ic('crown', size: 17, color: k.onInk),
+        Ic('mic', size: 25, color: k.onInk),
+      ]),
+    );
+  }
+}
+
+const _lift = [BoxShadow(color: Color(0x33101820), offset: Offset(0, 4), blurRadius: 14)];
+
+/// The bubble with what he says, and what he can do meanwhile. It stands where the button is, in the overlay, so it
+/// stays when he moves to another page.
+class _Talk extends StatelessWidget {
+  const _Talk({required this.end, required this.bottom});
+  final double end, bottom;
+
+  /// How far the finger went to cancel, and to lock, 0..1.
+  static final drag = ValueNotifier<(double, double)>((0, 0));
+
+  @override
+  Widget build(BuildContext context) {
+    final talk = ManagerTalk.instance, screen = MediaQuery.of(context);
+    final width = (screen.size.width - end - 16).clamp(0.0, 420.0);
+    return PositionedDirectional(
+      end: end,
+      bottom: bottom < screen.viewInsets.bottom + 16 ? screen.viewInsets.bottom + 16 : bottom,
+      width: width,
       child: Material(
-        color: k.ink,
-        borderRadius: BorderRadius.circular(99),
-        child: KitTap(
-          radius: 99,
-          minHeight: 52,
-          button: true,
-          label: l.talkTo(name),
-          onTap: () => Nav.chat(context, id, focus: true),
-          child: Padding(
-            padding: const EdgeInsetsDirectional.fromSTEB(16, 0, 20, 0),
-            child: Row(mainAxisSize: MainAxisSize.min, spacing: 8, children: [
-              Ic('mic', size: 22, color: k.onInk),
-              ExcludeSemantics(child: Text(isolateLtr(l.toLead(name)), style: Kt.strong.copyWith(color: k.onInk))),
-            ]),
+        type: MaterialType.transparency,
+        child: ListenableBuilder(
+          listenable: Listenable.merge([talk, drag]),
+          builder: (context, _) => ListenableBuilder(
+            listenable: talk.live ?? drag,
+            builder: (context, _) => switch (talk.phase) {
+              TalkPhase.off => const SizedBox.shrink(),
+              TalkPhase.held => _held(context, talk),
+              TalkPhase.locked => _locked(context, talk),
+              // Above the button, which is free for the next one.
+              _ => Padding(padding: const EdgeInsets.only(bottom: ManagerButton.size + 10), child: _after(context, talk)),
+            },
           ),
         ),
       ),
     );
   }
+
+  Widget _held(BuildContext context, ManagerTalk talk) {
+    final k = Kit.of(context), l = AppLocalizations.of(context);
+    final (aside, up) = drag.value;
+    final leaving = Color.lerp(k.muted, k.red, aside)!;
+    return Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Row(crossAxisAlignment: CrossAxisAlignment.end, spacing: 10, children: [
+        Expanded(child: _Bubble(child: _Words(talk))),
+        Container(
+          width: ManagerButton.size - 12,
+          margin: const EdgeInsetsDirectional.only(end: 6),
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          decoration: BoxDecoration(borderRadius: BorderRadius.circular(99), color: Color.lerp(k.surface, k.tonal, up), boxShadow: _lift),
+          child: Column(spacing: 6, children: [
+            Ic('lock', size: 20, color: k.text),
+            Transform.translate(offset: Offset(0, -6 * up), child: Ic('arrow_upward', size: 18, color: k.muted)),
+          ]),
+        ),
+      ]),
+      const SizedBox(height: 10),
+      Row(spacing: 10, children: [
+        Expanded(
+          child: _Bubble(
+            round: true,
+            child: Row(children: [
+              _Time(talk),
+              const Spacer(),
+              Ic('close', size: 18, color: leaving),
+              const SizedBox(width: 6),
+              Text(l.talkSlideCancel, style: Kt.sub.copyWith(color: leaving)),
+            ]),
+          ),
+        ),
+        Transform.scale(scale: 1.12, child: const _Mark()),
+      ]),
+    ]);
+  }
+
+  Widget _locked(BuildContext context, ManagerTalk talk) {
+    final k = Kit.of(context), l = AppLocalizations.of(context);
+    return _Bubble(
+      child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        _Words(talk),
+        const SizedBox(height: 12),
+        Row(children: [
+          _Round('close', label: l.talkDrop, color: k.tonal, ink: k.text, onTap: talk.cancel),
+          const SizedBox(width: 14),
+          _Time(talk),
+          const SizedBox(width: 10),
+          Ic('lock', size: 16, color: k.muted, semantic: l.talkLocked),
+          const Spacer(),
+          _Round('send', label: l.send, color: k.ink, ink: k.onInk, onTap: talk.ready ? talk.send : null),
+        ]),
+      ]),
+    );
+  }
+
+  Widget _after(BuildContext context, ManagerTalk talk) {
+    final k = Kit.of(context), l = AppLocalizations.of(context), sending = talk.phase == TalkPhase.sending;
+    final said = talk.sentText.isNotEmpty ? talk.sentText : talk.live?.text ?? '';
+    return _Bubble(
+      child: KitTap(
+        minHeight: 0,
+        onTap: sending
+            ? null
+            : () {
+                talk.hide();
+                Nav.chat(context, talk.to);
+              },
+        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, spacing: 6, children: [
+          if (said.isNotEmpty && talk.phase != TalkPhase.nothing) Text(said, maxLines: 3, overflow: TextOverflow.ellipsis, textDirection: firstStrongDirection(said), style: Kt.body.copyWith(color: k.text)),
+          Semantics(
+            liveRegion: true,
+            child: Row(spacing: 6, children: [
+              if (sending)
+                SizedBox.square(dimension: 14, child: CircularProgressIndicator(strokeWidth: 2, color: k.muted))
+              else
+                Ic(switch (talk.phase) { TalkPhase.sent => 'check', TalkPhase.waiting => 'schedule', _ => 'error' }, size: 16, color: k.muted),
+              Expanded(
+                child: Text(
+                  switch (talk.phase) {
+                    TalkPhase.sending => l.talkSending,
+                    TalkPhase.sent => l.talkSent,
+                    TalkPhase.waiting => l.waitingConnection,
+                    TalkPhase.nothing => l.noSpeechDetected,
+                    _ => l.talkKept,
+                  },
+                  style: Kt.sub.copyWith(color: k.muted),
+                ),
+              ),
+            ]),
+          ),
+        ]),
+      ),
+    );
+  }
+}
+
+class _Bubble extends StatelessWidget {
+  const _Bubble({required this.child, this.round = false});
+  final Widget child;
+  final bool round;
+
+  @override
+  Widget build(BuildContext context) {
+    final k = Kit.of(context);
+    return Container(
+      constraints: BoxConstraints(minHeight: round ? 48 : 0),
+      padding: round ? const EdgeInsets.symmetric(horizontal: 18, vertical: 10) : const EdgeInsets.all(16),
+      decoration: BoxDecoration(color: k.surface, borderRadius: BorderRadius.circular(round ? 99 : 22), border: Border.all(color: k.line), boxShadow: _lift),
+      child: child,
+    );
+  }
+}
+
+/// What was heard so far; the words that may still change are lighter, and the last ones are always in sight.
+class _Words extends StatelessWidget {
+  const _Words(this.talk);
+  final ManagerTalk talk;
+
+  @override
+  Widget build(BuildContext context) {
+    final k = Kit.of(context), l = AppLocalizations.of(context), live = talk.live, style = Kt.body.copyWith(fontSize: 16, color: k.text);
+    final broken = live != null && (live.failed || live.reconnecting);
+    return Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, spacing: 6, children: [
+      if (live == null || live.text.isEmpty)
+        Text(l.talkSpeak, style: style.copyWith(color: k.muted))
+      else
+        ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.textScalerOf(context).scale(16) * 1.45 * 6),
+          child: SingleChildScrollView(
+            reverse: true,
+            child: Text.rich(
+              TextSpan(children: [
+                TextSpan(text: live.settled),
+                if (live.settled.isNotEmpty && live.interim.isNotEmpty) const TextSpan(text: ' '),
+                TextSpan(text: live.interim, style: TextStyle(color: k.muted)),
+              ]),
+              style: style,
+              textDirection: firstStrongDirection(live.text),
+            ),
+          ),
+        ),
+      if (broken) Text(live.reconnecting ? l.liveTextReconnecting : l.liveTextStopped, style: Kt.small.copyWith(color: k.muted)),
+    ]);
+  }
+}
+
+class _Time extends StatelessWidget {
+  const _Time(this.talk);
+  final ManagerTalk talk;
+
+  @override
+  Widget build(BuildContext context) {
+    final k = Kit.of(context);
+    return Row(mainAxisSize: MainAxisSize.min, spacing: 8, children: [
+      Container(width: 10, height: 10, decoration: BoxDecoration(shape: BoxShape.circle, color: talk.ready ? k.red : k.tonal)),
+      Text('${talk.seconds ~/ 60}:${(talk.seconds % 60).toString().padLeft(2, '0')}', style: Kt.strong.copyWith(color: k.text, fontFeatures: const [FontFeature.tabularFigures()])),
+    ]);
+  }
+}
+
+class _Round extends StatelessWidget {
+  const _Round(this.icon, {required this.label, required this.color, required this.ink, required this.onTap});
+  final String icon, label;
+  final Color color, ink;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) => Material(
+    color: color,
+    shape: const CircleBorder(),
+    child: KitTap(radius: 99, minHeight: 48, button: true, label: label, onTap: onTap, child: SizedBox.square(dimension: 48, child: Center(child: Ic(icon, size: 22, color: ink)))),
+  );
 }

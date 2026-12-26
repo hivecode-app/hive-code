@@ -3794,5 +3794,12 @@
   "homeFinishedToday": "Finished today",
   "homeNoneFinished": "Nothing has finished today yet",
   "homeCheckRelease": "Check and release",
-  "homeCheckApprove": "Check and approve"
+  "homeCheckApprove": "Check and approve",
+  "talkSpeak": "Go ahead, speak",
+  "talkSlideCancel": "Slide to cancel",
+  "talkLocked": "Recording is locked",
+  "talkDrop": "Cancel the recording",
+  "talkSending": "Sending",
+  "talkSent": "Sent",
+  "talkKept": "This was not sent. What was recorded waits in the conversation"
 }

@@ -1707,5 +1707,12 @@
   "homeFinishedToday": "הסתיים היום",
   "homeNoneFinished": "היום עוד לא הסתיים כלום",
   "homeCheckRelease": "לבדוק ולשחרר",
-  "homeCheckApprove": "לבדוק ולאשר"
+  "homeCheckApprove": "לבדוק ולאשר",
+  "talkSpeak": "אפשר לדבר",
+  "talkSlideCancel": "גרירה לביטול",
+  "talkLocked": "ההקלטה נעולה",
+  "talkDrop": "ביטול ההקלטה",
+  "talkSending": "בשליחה",
+  "talkSent": "נשלח",
+  "talkKept": "זה לא נשלח. מה שנקלט מחכה בשיחה"
 }
