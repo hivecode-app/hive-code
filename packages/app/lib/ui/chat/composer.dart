@@ -76,6 +76,9 @@ class _ComposerState extends State<Composer> {
   Timer? _toastEnd;
   bool? _onScreen;
 
+  /// Its time runs only while the app is on the screen.
+  late final _appShown = AppLifecycleListener(onHide: () => _toastEnd?.cancel(), onShow: _showFailure);
+
   static const toastTime = Duration(seconds: 10);
   static const toastTimeForReader = Duration(seconds: 30);
 
@@ -99,16 +102,17 @@ class _ComposerState extends State<Composer> {
     _toastEnd?.cancel();
     if (_failures.isEmpty) return _toast.hide();
     _toast.show();
+    if (WidgetsBinding.instance.lifecycleState case AppLifecycleState.hidden || AppLifecycleState.paused) return;
     _toastEnd = Timer(MediaQuery.accessibleNavigationOf(context) ? toastTimeForReader : toastTime, () {
       _failures.removeAt(0);
       _showFailure();
     });
   }
 
-  /// Another conversation: what can be tried again waits here, and a deletion that was not shown yet is said there.
+  /// Another conversation: what can be tried again waits here ([DictationJobs.kept]), and the rest that was not shown yet is said later.
   void _leaveFailures() {
     _toastEnd?.cancel();
-    _jobs.notices.addAll(_failures.skip(1).where((n) => n.deleted));
+    _jobs.notices.addAll(_failures.skip(1).where((n) => n.deleted || !n.reason.again));
     _failures.clear();
   }
 
@@ -155,7 +159,7 @@ class _ComposerState extends State<Composer> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     final onScreen = ModalRoute.isCurrentOf(context) ?? true;
-    if (_onScreen == false && onScreen) WidgetsBinding.instance.addPostFrameCallback((_) => _back());
+    if (_onScreen == false && onScreen) WidgetsBinding.instance.addPostFrameCallback((_) => _jobsChanged());
     _onScreen = onScreen;
     if (ModalRoute.isCurrentOf(context) == false) {
       _stopPaste?.call();
@@ -166,7 +170,7 @@ class _ComposerState extends State<Composer> {
     }
   }
 
-  /// This conversation is on the screen, again or for the first time.
+  /// He opened this conversation.
   void _back() {
     if (!mounted) return;
     _opened();
@@ -203,6 +207,7 @@ class _ComposerState extends State<Composer> {
     _open[widget.identityId] = this;
     widget.controller.addListener(_changed);
     _jobs.addListener(_jobsChanged);
+    _appShown;
     WidgetsBinding.instance.addPostFrameCallback((_) => _back());
   }
 
@@ -256,6 +261,7 @@ class _ComposerState extends State<Composer> {
     _rec?.cancel();
     _tick?.cancel();
     _cacheEnd?.cancel();
+    _appShown.dispose();
     _leaveFailures();
     _jobs.removeListener(_jobsChanged);
     if (recording) {

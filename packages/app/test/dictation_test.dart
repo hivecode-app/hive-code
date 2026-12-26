@@ -107,6 +107,7 @@ void main() {
       expect(await err(client((_) => http.Response('bad token', 401))), 'שירות ההכתבה סירב לבקשה.');
       expect(await err(client((_) => http.Response('no', 403))), 'שירות ההכתבה סירב לבקשה.');
       expect(await err(client((_) => http.Response('{"error":"x","code":"dictate_refused"}', 502))), 'שירות ההכתבה סירב לבקשה.');
+      expect(await err(client((_) => http.Response('{"error":"x","code":"dictate_timeout"}', 504))), 'שירות ההכתבה לא ענה בזמן.');
       expect(await err(client((_) => http.Response('{"error":"x","code":"no_dictate_server"}', 503))), 'אין בשרת הזה שירות תמלול.');
       expect(await err(client((_) => http.Response('openai 500', 502))), 'שירות ההכתבה החזיר שגיאה.');
       expect(await err(client((_) => http.Response('{"text":"  "}', 200))), contains('לא נשמע דיבור'));
@@ -137,6 +138,14 @@ void main() {
       expect(await err(revoked), contains('להתחבר מחדש'));
     });
   });
+
+  Future<void> record(WidgetTester tester) async {
+    await tester.tap(find.bySemanticsLabel('הכתבה'));
+    await tester.pump();
+    await tester.tap(find.bySemanticsLabel('עצירת ההקלטה'));
+    await tester.pump();
+    await tester.pump();
+  }
 
   group('composer mic', () {
     testWidgets('record, stop: the text lands in the field and is not sent', (tester) async {
@@ -467,6 +476,95 @@ void main() {
       }
     });
 
+    test('deleted while its last words are being saved: nothing of it is left on the device', () async {
+      final files = _SlowFiles();
+      var n = 0;
+      final (c, _) = service(() => ++n == 2 ? null : 'חלק $n');
+      final job = PendingDictation(id: '1-0', identityId: 'ido', at: DateTime(2026), seconds: 130, texts: [null, null, null]);
+      await files.write('1-0', job.toJson(), pcm: Uint8List(kDictateRate * 2 * 130));
+      final jobs = DictationJobs(files);
+      final words = <String>[];
+      jobs.addListener(() => words.addAll([for (final t in jobs.take('ido')) t.text])); // a composer
+      await jobs.recover(c);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(words, ['חלק 1']);
+      expect(jobs.notices.single.deleted, isTrue);
+      expect([...files.meta.keys, ...files.audio.keys, ...jobs.pending], isEmpty);
+    });
+
+    test('signed out, or no service: tried again each time the app opens or signs in, and not with each conversation', () async {
+      for (final why in ['no_dictate_server', 'signed out']) {
+        final files = await leftBehind(DateTime.now().subtract(const Duration(hours: 2)));
+        var calls = 0, works = false;
+        final c = DictateClient.viaHq(() async {
+          calls++;
+          return why == 'signed out' && !works ? null : const Session('https://app.example', 't');
+        }, client: MockClient((_) async => works
+            ? http.Response('{"text":"הגיע"}', 200, headers: {'content-type': 'application/json; charset=utf-8'})
+            : http.Response('{"code":"$why"}', 503)));
+        var jobs = DictationJobs(files);
+        await jobs.recover(c, opened: true);
+        await jobs.recover(c);
+        expect(calls, 1);
+        jobs = DictationJobs(files);
+        await jobs.recover(c, opened: true);
+        expect(calls, 2);
+        works = true;
+        await jobs.recover(c, opened: true);
+        expect(jobs.take('ido').single.text, 'הגיע');
+      }
+    });
+
+    testWidgets('a sheet over the chat does not bring back a message that went away', (tester) async {
+      final (c, _) = service(() => null);
+      Dictation.instance = Dictation(recorder: FakeRecorder(), client: c);
+      await pumpApp(tester, size: const Size(342, 1500), home: const ChatScreen(identityId: 'ido'));
+      await record(tester);
+      await settle(tester);
+      expect(find.text('לנסות שוב'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 11));
+      final context = tester.element(find.byType(ChatScreen));
+      unawaited(showModalBottomSheet<void>(context: context, builder: (_) => const SizedBox(height: 100)));
+      await tester.pumpAndSettle();
+      Navigator.of(context).pop();
+      await tester.pumpAndSettle();
+      expect(find.text('לנסות שוב'), findsNothing);
+    });
+
+    testWidgets('while the app is in the background the time of the message does not run', (tester) async {
+      final (c, _) = service(() => null);
+      Dictation.instance = Dictation(recorder: FakeRecorder(), client: c);
+      await pumpApp(tester, size: const Size(342, 1500), home: const ChatScreen(identityId: 'ido'));
+      await record(tester);
+      await settle(tester);
+      for (final s in [AppLifecycleState.inactive, AppLifecycleState.hidden, AppLifecycleState.paused]) {
+        tester.binding.handleAppLifecycleStateChanged(s);
+      }
+      await tester.pump(const Duration(minutes: 5));
+      for (final s in [AppLifecycleState.hidden, AppLifecycleState.inactive, AppLifecycleState.resumed]) {
+        tester.binding.handleAppLifecycleStateChanged(s);
+      }
+      await tester.pump(const Duration(seconds: 9));
+      expect(find.text('לנסות שוב'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 2));
+      expect(find.text('לנסות שוב'), findsNothing);
+    });
+
+    testWidgets('two with no "לנסות שוב": the one not shown yet is said when he comes back', (tester) async {
+      Dictation.instance = Dictation(recorder: FakeRecorder(), client: client((_) => http.Response('', 401)));
+      final shown = ValueNotifier<int?>(0);
+      await pumpApp(tester, size: const Size(342, 1500), home: _Host(shown, id: 'ido'));
+      for (var i = 0; i < 2; i++) {
+        await record(tester);
+        await settle(tester);
+      }
+      shown.value = 1;
+      await settle(tester);
+      expect(find.text('שירות ההכתבה סירב לבקשה.'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 11));
+      expect(find.text('שירות ההכתבה סירב לבקשה.'), findsNothing);
+    });
+
     test('what a crash left with no recording to it is deleted', () async {
       final files = MemoryDictationFiles();
       files.audio['1-0'] = Uint8List(2);
@@ -537,13 +635,6 @@ void main() {
 
     http.Response ok(String text) => http.Response('{"text":"$text"}', 200, headers: {'content-type': 'application/json; charset=utf-8'});
 
-    Future<void> record(WidgetTester tester) async {
-      await tester.tap(find.bySemanticsLabel('הכתבה'));
-      await tester.pump();
-      await tester.tap(find.bySemanticsLabel('עצירת ההקלטה'));
-      await tester.pump();
-      await tester.pump();
-    }
 
     testWidgets('he leaves the chat while it goes out and comes back: the text is in the field, also after typing', (tester) async {
       final (d, answers) = gated();
@@ -779,6 +870,21 @@ class _Host extends StatelessWidget {
         valueListenable: shown,
         builder: (_, k, _) => k == null ? const Scaffold() : ChatScreen(key: ValueKey(k), identityId: id),
       );
+}
+
+/// Like a real disk: each write and delete takes a moment.
+class _SlowFiles extends MemoryDictationFiles {
+  @override
+  Future<void> write(String id, String meta, {Uint8List? pcm}) async {
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    await super.write(id, meta, pcm: pcm);
+  }
+
+  @override
+  Future<void> delete(String id) async {
+    await Future<void>.delayed(const Duration(milliseconds: 1));
+    await super.delete(id);
+  }
 }
 
 /// The desktop: one ChatScreen, its chat changed in place (desktop.dart builds it without a key).

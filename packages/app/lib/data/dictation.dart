@@ -193,7 +193,7 @@ class DictateClient {
   static const stallTimeout = Duration(seconds: 20);
 
   /// From the last byte sent to the answer: dictate-server takes a few seconds for a minute of audio, and hq gives up on it
-  /// after 30 s (dictate.ts `TIMEOUT_MS`). A browser does not say when the bytes left, so there it is also the upload.
+  /// after 30 s (dictate.ts `timeoutMs`). A browser does not say when the bytes left, so there it is also the upload.
   static const answerTimeout = Duration(seconds: kIsWeb ? 90 : 35);
 
   /// Sends the WAV and returns the Hebrew text. Throws [DictationError].
@@ -247,6 +247,7 @@ class DictateClient {
       throw DictationError.of(switch (_code(r)) {
         'no_dictate_server' => DictationReason.noService,
         'dictate_refused' => DictationReason.refused,
+        'dictate_timeout' => DictationReason.noAnswer,
         _ => DictationReason.service,
       });
     }
@@ -258,7 +259,7 @@ class DictateClient {
   }
 }
 
-/// hq's own word for what went wrong (dictate.ts NO_SERVICE, REFUSED), not an error of dictate-server passed on.
+/// hq's own word for what went wrong (dictate.ts NO_SERVICE, REFUSED, TIMED_OUT), not an error of dictate-server passed on.
 Object? _code(http.Response r) {
   try {
     return (jsonDecode(utf8.decode(r.bodyBytes)) as Map)['code'];
@@ -300,8 +301,7 @@ class _Upload extends http.BaseRequest implements http.Abortable {
   }
 }
 
-/// About a minute a piece: each is its own request, well inside every timeout on the way (hq and
-/// dictate-server wait 60 s on dictate-server and on OpenAI), and a failure costs one piece, not the lot.
+/// About a minute a piece: each is its own request, which takes dictate-server a few seconds (hq waits 30 s for it), and a failure costs one piece, not the lot.
 const kPieceSeconds = 60;
 
 /// Cuts PCM16 mono into pieces of at most [seconds], each cut at the quietest 100 ms in the last
@@ -369,7 +369,13 @@ class PendingDictation {
   bool get left => _loaded && !recovered;
   bool _loaded = false;
 
+  /// It failed on something that he, or whoever runs the server, can set right: worth a try when the app opens or signs in again.
+  bool get waits => reason == DictationReason.signedOut || reason == DictationReason.noService;
+
   Uint8List? pcm;
+
+  /// What is written and deleted for it on the device, one after the other.
+  Future<void> _disk = Future.value();
 
   /// Being saved: not a recording that failed yet.
   bool adding = false;
@@ -486,18 +492,18 @@ class DictationJobs extends ChangeNotifier {
     bool here(DictationNotice n) => n.deleted || n.job.identityId == identityId;
     final out = notices.where(here).toList();
     notices.removeWhere(here);
-    return out;
+    return [for (final n in out) if (n.deleted || pending.contains(n.job)) n];
   }
 
   /// One try, by itself, for each recording that an earlier run of the app left, and for each that is past [keepFor].
-  /// Called when the app opens and when a chat does.
-  Future<void> recover(DictateClient client, {LiveDictation Function()? live}) =>
-      _recovering ??= _recover(client, live).whenComplete(() => _recovering = null);
+  /// Called when a chat opens, and when the app opens or signs in ([opened]): then also for each that [PendingDictation.waits].
+  Future<void> recover(DictateClient client, {LiveDictation Function()? live, bool opened = false}) =>
+      _recovering ??= _recover(client, live, opened).whenComplete(() => _recovering = null);
 
-  Future<void> _recover(DictateClient client, LiveDictation Function()? live) async {
+  Future<void> _recover(DictateClient client, LiveDictation Function()? live, bool opened) async {
     await load();
     for (final p in [...pending]) {
-      if (!pending.contains(p) || p.running || p.adding || p.done || !(p.left || _old(p))) continue;
+      if (!pending.contains(p) || p.running || p.adding || p.done || !(p.left || _old(p) || (opened && p.waits))) continue;
       p.recovered = true;
       await _save(p); // before the try, so that a crash in it does not try for ever
       if (p.running || !pending.contains(p)) continue;
@@ -529,11 +535,7 @@ class DictationJobs extends ChangeNotifier {
     pending.add(p);
     if (heard.isNotEmpty) notifyListeners();
     final meta = p.toJson();
-    try {
-      await files.write(p.id, meta, pcm: pcm);
-    } catch (_) {
-      // Not on disk, still in memory: a retry works until the app closes.
-    }
+    await _write(p, pcm: pcm);
     p.adding = false;
     if (p.toJson() != meta) await _save(p);
     notifyListeners();
@@ -602,9 +604,7 @@ class DictationJobs extends ChangeNotifier {
         });
         p.texts[i] = text;
         doneTo = bytes ~/ (kDictateRate * 2);
-        try {
-          await files.write(p.id, p.toJson());
-        } catch (_) {}
+        await _write(p);
       }
       if (p.texts.every((t) => t!.isEmpty) && p.heard.isNotEmpty) p.texts[0] = p.heard;
       if (p.texts.every((t) => t!.isEmpty)) await _noSpeech(p);
@@ -629,10 +629,8 @@ class DictationJobs extends ChangeNotifier {
   /// It is all text: only the text waits for its chat, however long that takes.
   Future<void> _dropSound(PendingDictation p) async {
     p.pcm = null;
-    try {
-      await files.write(p.id, p.toJson());
-      await files.write(p.id, p.toJson(), pcm: Uint8List(0));
-    } catch (_) {}
+    await _write(p);
+    await _write(p, pcm: Uint8List(0));
   }
 
   /// What did come goes into the field. The recording stays for another try, or is deleted when it had enough.
@@ -714,17 +712,26 @@ class DictationJobs extends ChangeNotifier {
 
   Future<void> _save(PendingDictation p) async {
     if (p.adding) return; // [add] saves it as it is by then
-    try {
-      await files.write(p.id, p.toJson());
-    } catch (_) {}
+    await _write(p);
   }
+
+  /// Saves it as it is when its turn comes. One that was dropped by then is not written again.
+  Future<void> _write(PendingDictation p, {Uint8List? pcm}) => _inTurn(p, () async {
+        if (pending.contains(p)) await files.write(p.id, p.toJson(), pcm: pcm);
+      });
+
+  Future<void> _inTurn(PendingDictation p, Future<void> Function() work) => p._disk = p._disk.then((_) async {
+        try {
+          await work();
+        } catch (_) {
+          // Not on disk, still in memory: a retry works until the app closes.
+        }
+      });
 
   Future<void> _drop(PendingDictation p) async {
     pending.remove(p);
     notifyListeners();
-    try {
-      await files.delete(p.id);
-    } catch (_) {}
+    await _inTurn(p, () => files.delete(p.id));
   }
 }
 
@@ -767,8 +774,8 @@ class Dictation {
   final LiveDictation Function()? live;
   final DictationJobs jobs;
 
-  Future<void> recover() async {
-    if (client case final c?) await jobs.recover(c, live: live);
+  Future<void> recover({bool opened = false}) async {
+    if (client case final c?) await jobs.recover(c, live: live, opened: opened);
   }
 
   static Dictation? _instance;

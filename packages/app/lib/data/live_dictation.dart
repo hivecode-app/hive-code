@@ -198,7 +198,6 @@ class LiveDictation extends ChangeNotifier {
     _wordsAt = _bytes;
     _burst = _bytes;
     _last = '';
-    _said = null;
     _events = link.events.listen(_heard, onError: (_) => _fell(), onDone: _fell);
     _sound.forEach(link.send);
     if (_ending) _end();
@@ -261,6 +260,7 @@ class LiveDictation extends ChangeNotifier {
     if (_result.isCompleted) return;
     _drop();
     why = _said ?? reason;
+    _said = null;
     if (sure || _once || _opens == 0 || _opens >= maxOpens || (_ending && (!noFallback || _misses >= maxMisses || _opens > _opensAtEnd))) return _over(null);
     reconnecting = true;
     _timer = Timer(pause(_ending ? 0 : _opens - 1 + _misses), _open);

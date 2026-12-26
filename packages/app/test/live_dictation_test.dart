@@ -674,6 +674,19 @@ void main() {
     expect(find.text('שירות ההכתבה החזיר שגיאה.'), findsOneWidget);
   });
 
+  testWidgets('the reason is the one of the last connection, not of one before it', (tester) async {
+    await dictate(tester);
+    hq.failed('service');
+    hq.refuse = const LiveRefused(DictationReason.signedOut);
+    hq.drop();
+    await tester.pump(LiveDictation.pause(0));
+    await settle(tester);
+    await stop(tester);
+    expect(hq.opened, 2);
+    expect(find.text('שירות ההכתבה החזיר שגיאה.'), findsNothing);
+    expect(find.text('לנסות שוב'), findsNothing);
+  });
+
   testWidgets('a slow end that goes on is not a failure, however long', (tester) async {
     await dictate(tester);
     await stop(tester);
@@ -858,11 +871,13 @@ void main() {
     await expectLater(first.run(job, client, live: live), throwsA(isA<DictationError>()));
     expect(first.take('ido'), [(text: 'חצי משפט', instead: '')]);
     expect(first.take('ido'), isEmpty);
+    await pumpEventQueue(); // saved
 
     final reopened = DictationJobs(files);
     await reopened.load();
     await reopened.run(reopened.pending.single, client);
     expect(reopened.take('ido'), [(text: 'a whole sentence', instead: 'חצי משפט')]);
+    await pumpEventQueue(); // deleted
     expect(files.audio, isEmpty);
   });
 

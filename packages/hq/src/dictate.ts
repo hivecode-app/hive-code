@@ -18,7 +18,7 @@ export interface DictateConfig {
 export const DICTATE_MAX_BYTES = 25 * 1024 * 1024;
 /** Nothing moves to or from dictate-server for this long: a minute of audio takes it a few seconds. The app waits a little longer
  *  (dictation.dart `answerTimeout`), so it hears why. */
-const TIMEOUT_MS = 30_000;
+export const dictateService = { timeoutMs: 30_000 };
 
 /** Is there a dictate-server to send a recording to? Without it, and with no live dictation to try again on, a 503 carries
  *  `code: NO_SERVICE`, and the app does not offer to try again. */
@@ -26,6 +26,8 @@ export const transcribes = (cfg: DictateConfig): boolean => !!cfg.url && !!cfg.t
 export const NO_SERVICE = 'no_dictate_server';
 /** dictate-server does not accept hq's credential: trying again gives the same answer. */
 export const REFUSED = 'dictate_refused';
+/** dictate-server took too long. */
+export const TIMED_OUT = 'dictate_timeout';
 
 /** `live`: the live dictation is on, so a kept recording has a way to text also with no dictate-server. */
 export function proxyDictate(cfg: DictateConfig, live: boolean, req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -45,7 +47,7 @@ export function proxyDictate(cfg: DictateConfig, live: boolean, req: IncomingMes
     const headers: Record<string, string> = { authorization: `Bearer ${cfg.token}` };
     if (req.headers['content-type']) headers['content-type'] = req.headers['content-type'];
     if (req.headers['content-length']) headers['content-length'] = req.headers['content-length'];
-    const up = request(new URL('/transcribe', cfg.url), { method: 'POST', headers, timeout: TIMEOUT_MS }, (r) => {
+    const up = request(new URL('/transcribe', cfg.url), { method: 'POST', headers, timeout: dictateService.timeoutMs }, (r) => {
       // A 401 from dictate-server is about hq's credential, not the device: the app must not read it as "sign in again".
       if (r.statusCode === 401) { r.resume(); return fail(502, 'dictate-server rejected the credential of hq', REFUSED); }
       if (settled) return void r.resume();
@@ -55,7 +57,7 @@ export function proxyDictate(cfg: DictateConfig, live: boolean, req: IncomingMes
       r.on('end', () => resolve());
       r.on('error', () => { res.destroy(); resolve(); });
     });
-    up.on('timeout', () => up.destroy(new Error('timeout')));
+    up.on('timeout', () => { fail(504, 'dictate-server did not answer in time', TIMED_OUT); up.destroy(); });
     // The phone gave up (app closed, network gone): stop the upstream call too.
     req.on('aborted', () => { up.destroy(); settled = true; resolve(); });
     res.on('close', () => { if (!res.writableFinished) up.destroy(); });

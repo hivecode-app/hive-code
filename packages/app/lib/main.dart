@@ -123,7 +123,7 @@ class _AuthGateState extends State<AuthGate> {
     final s = AppStore(b);
     b.addListener(_watch);
     store = s;
-    unawaited(Dictation.instance.recover());
+    unawaited(Dictation.instance.recover(opened: true));
     _startStore(s);
   }
 
