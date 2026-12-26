@@ -63,6 +63,7 @@ class ManagerTalk extends ChangeNotifier {
     words = live = dict.live?.call();
     _ready = true;
     _clock = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (store.isDisposed) return cancel(); // he signed out
       seconds++;
       if (live?.idle ?? false) {
         unawaited(_finish(idle: true));

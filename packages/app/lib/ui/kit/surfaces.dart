@@ -295,18 +295,20 @@ class KitNeedsYou extends StatelessWidget {
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         KitTap(
           onTap: onOpen,
-          child: Row(children: [
-            Expanded(
-              child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text(isolateLtr(title), style: Kt.h2.copyWith(color: k.text)),
-                if (sub != null) Text(sub!, style: Kt.sub.copyWith(color: k.muted)),
-              ]),
-            ),
-            if (onOpen != null) Ic(chevronIcon(context), size: 22, color: k.muted),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Row(children: [
+              Expanded(
+                child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(isolateLtr(title), style: Kt.h2.copyWith(color: k.text)),
+                  if (sub != null) Text(sub!, style: Kt.sub.copyWith(color: k.muted)),
+                ]),
+              ),
+              if (onOpen != null) Ic(chevronIcon(context), size: 22, color: k.muted),
+            ]),
+            if (question != null) Padding(padding: const EdgeInsets.only(top: 8), child: Text(isolateLtr(question!), style: Kt.h2.copyWith(color: k.text))),
+            if (body != null) Padding(padding: EdgeInsets.only(top: question == null ? 8 : 2), child: Text(isolateLtr(body!), maxLines: bodyLines, overflow: bodyLines == null ? null : TextOverflow.ellipsis, style: Kt.body.copyWith(color: question == null ? k.text : k.muted))),
           ]),
         ),
-        if (question != null) Padding(padding: const EdgeInsets.only(top: 8), child: Text(isolateLtr(question!), style: Kt.h2.copyWith(color: k.text))),
-        if (body != null) Padding(padding: EdgeInsets.only(top: question == null ? 8 : 2), child: Text(isolateLtr(body!), maxLines: bodyLines, overflow: bodyLines == null ? null : TextOverflow.ellipsis, style: Kt.body.copyWith(color: question == null ? k.text : k.muted))),
         KitActions(actions, answers: true),
       ]),
     );

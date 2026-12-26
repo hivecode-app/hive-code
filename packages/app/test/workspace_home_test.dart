@@ -8,7 +8,6 @@ import 'package:agent_company/l10n/app_localizations.dart';
 import 'package:agent_company/model/models.dart';
 import 'package:agent_company/model/task_progress.dart';
 import 'package:agent_company/ui/chat/chat_screen.dart';
-import 'package:agent_company/ui/home/wait_item_screen.dart';
 import 'package:agent_company/ui/kit/kit.dart';
 import 'package:agent_company/ui/nav.dart';
 import 'package:agent_company/ui/product/approval.dart';
@@ -19,6 +18,7 @@ import 'package:agent_company/ui/product/team.dart';
 import 'package:agent_company/ui/projects/project_screen.dart';
 import 'package:agent_company/ui/tasks/task_screen.dart';
 import 'package:agent_company/ui/tasks/tasks_screen.dart';
+import 'package:agent_company/ui/workspace/manager_button.dart';
 import 'package:agent_company/ui/workspace/workspace_home.dart';
 import 'package:agent_company/ui/workspace/workspace_nav.dart';
 import 'package:flutter/material.dart';
@@ -196,7 +196,7 @@ void main() {
   });
 
   group('the way around', () {
-    testWidgets('three places and the manager; what waits for him is counted on the home', (tester) async {
+    testWidgets('three places, the home first; what waits for him is counted on it', (tester) async {
       await _open(tester);
       final bar = find.byType(WorkspaceBar);
       expect(find.descendant(of: bar, matching: find.text('שיחות')), findsOneWidget);
@@ -204,9 +204,10 @@ void main() {
       expect(find.descendant(of: bar, matching: find.text('החברה')), findsOneWidget);
       expect(tester.widget<KitCount>(find.descendant(of: find.byKey(const ValueKey(AppTab.status)), matching: find.byType(KitCount))).count, 2);
       expect(find.bySemanticsLabel(RegExp('2 הודעות שלא נקראו')), findsOneWidget);
-      await tester.tap(find.descendant(of: bar, matching: find.text('למיקה')));
-      await tester.pumpAndSettle();
-      expect(tester.widget<ChatScreen>(find.byType(ChatScreen)).identityId, 'mika');
+      double x(String s) => tester.getCenter(find.descendant(of: bar, matching: find.text(s))).dx;
+      expect(x('החברה'), greaterThan(x('שיחות')));
+      expect(x('שיחות'), greaterThan(x('משימות')));
+      expect(find.byType(WorkspaceHome), findsOneWidget);
     });
 
     testWidgets('the home goes by the word the workspace switch chose', (tester) async {
@@ -215,37 +216,29 @@ void main() {
       expect(find.text('החברה'), findsNothing);
     });
 
-    testWidgets('filtered by a project, he talks to its manager; back goes to the chats', (tester) async {
+    testWidgets('back leads to the home, and from there out', (tester) async {
       await _open(tester);
-      await tester.tap(find.byKey(const ValueKey('filter:field')));
+      await tester.tap(find.byKey(const ValueKey(AppTab.tasks)));
       await tester.pumpAndSettle();
-      expect(find.descendant(of: find.byType(WorkspaceBar), matching: find.text('לתמר')), findsOneWidget);
       expect(await tester.binding.handlePopRoute(), isTrue);
       await tester.pumpAndSettle();
-      expect(find.byType(ProductChats), findsOneWidget);
+      expect(find.byType(WorkspaceHome), findsOneWidget);
     });
 
-    for (final size in [_phone, _desktop]) {
-      testWidgets('filtered on the tasks screen, the talk button follows at once: ${size.width.round()}', (tester) async {
-        await _open(tester, size: size);
-        final nav = find.byType(size == _phone ? WorkspaceBar : WorkspaceRail);
-        await tester.tap(find.byKey(const ValueKey(AppTab.tasks)));
+    testWidgets('the button to the main manager is on every page but a conversation', (tester) async {
+      await _open(tester);
+      final button = find.byType(ManagerButton);
+      expect(button, findsOneWidget);
+      expect(find.text('למיקה'), findsNothing);
+      for (final tab in [AppTab.tasks, AppTab.chats]) {
+        await tester.tap(find.byKey(ValueKey(tab)));
         await tester.pumpAndSettle();
-        expect(find.descendant(of: nav, matching: find.text('למיקה')), findsOneWidget);
-        await tester.tap(find.byKey(const Key('task-project')).first);
-        await tester.pumpAndSettle();
-        await tester.tap(find.widgetWithText(PopupMenuItem<String>, 'יומן שטח'));
-        await tester.pumpAndSettle();
-        expect(find.descendant(of: nav, matching: find.text('לתמר')), findsOneWidget);
-      });
-    }
-
-    testWidgets('on a desktop the talk button opens the chat beside the list', (tester) async {
-      await _open(tester, size: _desktop);
-      await tester.tap(find.descendant(of: find.byType(WorkspaceRail), matching: find.text('למיקה')));
+        expect(button, findsOneWidget);
+      }
+      Nav.chat(tester.element(find.byType(ProductChats)), 'gal');
       await tester.pumpAndSettle();
-      expect(tester.widget<ChatScreen>(find.byType(ChatScreen)).embedded, isTrue);
-      expect(find.byType(WorkspaceRail), findsOneWidget);
+      expect(find.byType(ChatScreen), findsOneWidget);
+      expect(button, findsNothing);
     });
   });
 
@@ -319,7 +312,7 @@ void main() {
       expect(find.byType(KitNeedsYou), findsOneWidget);
     });
 
-    testWidgets('a release is checked before it is approved; a card opens its page', (tester) async {
+    testWidgets('a release is checked before it is approved; its card opens the conversation it was asked in', (tester) async {
       final (_, backend) = await _open(tester);
       await tester.tap(find.widgetWithText(KitButton, 'לבדוק ולשחרר'));
       await tester.pumpAndSettle();
@@ -329,7 +322,17 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(findShown('תזכורת שקטה בבוקר').first);
       await tester.pumpAndSettle();
-      expect(find.byType(WaitItemScreen), findsOneWidget);
+      expect(tester.widget<ChatScreen>(find.byType(ChatScreen)).identityId, 'gal');
+    });
+
+    testWidgets('a question opens the conversation with whoever asked, its buttons do not', (tester) async {
+      final (_, backend) = await _open(tester);
+      final title = findShown('לחפש גם ברשומות ישנות?');
+      await tester.ensureVisible(title);
+      await tester.tap(title);
+      await tester.pumpAndSettle();
+      expect(tester.widget<ChatScreen>(find.byType(ChatScreen)).identityId, 'tamar');
+      expect(backend.went, isEmpty);
     });
 
     testWidgets('once the first card is out of sight, its next step floats', (tester) async {
@@ -401,7 +404,9 @@ void main() {
       backend.data.waiting
         ..clear()
         ..add(WaitItem(id: 'm', kind: WaitKind.blockingAsk, from: 'mika', askId: 'ask-2', time: '13:00', createdAt: _at(13, 0), kicker: '', headline: 'לאיזה פרויקט קודם?', body: '', options: const [AskOption(id: 'a', label: 'Orchard')]));
-      store.taskProject = 'reader';
+      store
+        ..taskProject = 'reader'
+        ..touch();
       await tester.pumpAndSettle();
       expect(findShown('מחכה לך גם: לאיזה פרויקט קודם?'), findsOneWidget);
       await tester.tap(find.byKey(const Key('home-elsewhere')));

@@ -20,17 +20,17 @@ from picosvg.svg import SVG
 SOURCE = "https://registry.npmjs.org/@iconify-json/hugeicons/-/hugeicons-1.2.37.tgz"
 APP = Path(__file__).resolve().parent.parent
 ICONS = dict(pair.split("=") for pair in """
-web=browser screenshot=screen-rotation movie=film-01 audio_file=file-audio table_chart=table folder_zip=folder-zip
+web=globe-02 screenshot=maximize-screen movie=film-01 audio_file=file-audio table_chart=table folder_zip=folder-zip
 play_circle=play-circle videocam=video-01 download=download-01 zoom_in=zoom-in zoom_out=zoom-out pause=pause
 search=search-01 do_not_disturb_on=minus-sign-circle more_vert=more-vertical more_horiz=more-horizontal warning=alert-02
-home=home-01 chat=bubble-chat view_kanban=kanban account_tree=hierarchy-square-01 local_shipping=delivery-truck-01
+home=home-03 chat=bubble-chat view_kanban=kanban account_tree=hierarchy-square-01 local_shipping=delivery-truck-01
 smart_toy=robot-01 directions_car=car-01 build=wrench-01 graphic_eq=audio-wave-01 explore=compass-01 shield=shield-01
 folder_shared=folder-shared-01 radio_button_unchecked=circle front_hand=hand progress_activity=loading-03
 block=unavailable autorenew=refresh bedtime=moon-02 play_arrow=play check=tick-02 check_circle=checkmark-circle-02
 expand_more=arrow-down-01 history=clock-04 edit_square=pencil-edit-02 arrow_forward=arrow-right-02
-done_all=tick-double-02 schedule=clock-01 error=alert-circle description=file-01 edit=pencil-edit-01
-open_in_new=link-square-02 call_merge=git-merge checklist=check-list content_copy=copy-01 content_paste=clipboard
-forward=forward-01 attach_file=attachment-01 photo_camera=camera-01 mic=mic-01 mic_off=mic-off-01 send=sent
+done_all=tick-double-02 schedule=clock-01 error=alert-circle description=file-02 edit=pencil-edit-01
+open_in_new=link-square-02 call_merge=git-merge checklist=check-list content_copy=copy-01 content_paste=clipboard-paste
+forward=arrow-turn-forward attach_file=attachment-01 photo_camera=camera-01 mic=mic-01 mic_off=mic-off-01 send=sent
 stop_circle=stop-circle add=plus-sign dns=server-stack-01 close=cancel-01 lock=square-lock-01 sms=message-01
 dark_mode=moon-02 light_mode=sun-03 settings=settings-01 sync=refresh wifi_off=wifi-off-01
 notifications_off=notification-off-01 cloud_off=cloud-off image=image-01 picture_as_pdf=pdf-01 draft=file-edit
@@ -45,7 +45,7 @@ sort=sorting-05 folder=folder-01 push_pin=pin chevron_right=arrow-right-01 task_
 list=left-to-right-list-bullet pending=more-horizontal-circle-01 lightbulb=idea-01 call=call campaign=megaphone-01
 dashboard=dashboard-square-02 fact_check=task-done-01 forum=bubble-chat hub=share-knowledge lan=hierarchy
 psychology=brain-02 receipt_long=invoice-01 record_voice_over=voice rocket_launch=rocket-01 route=route-01
-smartphone=smart-phone-01 animation=loading-04 done=tick-02 hourglass_bottom=hourglass running_with_errors=alert-circle
+smartphone=smart-phone-01 animation=sparkles done=tick-02 hourglass_bottom=hourglass running_with_errors=alert-circle
 forward_to_inbox=mail-send-01 arrow_back=arrow-left-02 data_usage=pie-chart bookmark_add=bookmark-add-01
 manage_search=file-search group_add=user-add-01 account_circle=user-circle notifications=notification-01
 notifications_active=notification-01 translate=translate contrast=contrast key=key-01 rule=task-01 memory=cpu
