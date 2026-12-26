@@ -13,6 +13,7 @@ import 'package:agent_company/data/manager_talk.dart';
 import 'package:agent_company/data/store.dart';
 import 'package:agent_company/data/upload_files.dart';
 import 'package:agent_company/model/models.dart';
+import 'package:agent_company/model/task_progress.dart';
 import 'package:agent_company/ui/chat/chat_screen.dart';
 import 'package:agent_company/ui/home/wait_item_screen.dart';
 import 'package:agent_company/ui/nav.dart';
@@ -27,6 +28,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
+import 'helpers.dart' show kDemoNow;
 import 'product_test.dart' show productApp;
 
 class _Mic implements Recorder {
@@ -52,6 +54,13 @@ class _Mic implements Recorder {
   Uint8List take() => Uint8List(0);
   @override
   Future<void> cancel() async => cancels++;
+}
+
+class _OneTask extends FakeBackend {
+  _OneTask({this.worker}) : super(simulate: false, now: kDemoNow);
+  final String? worker;
+  @override
+  Future<TaskProgress?> taskDetail(int id) async => TaskProgress(id: id, title: 'A task', project: 'lumo', worker: worker, stage: TaskStage.development, state: 'running');
 }
 
 void main() {
@@ -83,8 +92,8 @@ void main() {
     }
   }
 
-  Future<AppStore> open(WidgetTester tester, {String language = 'en', Size size = const Size(390, 844)}) async {
-    final store = await productApp(tester, language: language, size: size);
+  Future<AppStore> open(WidgetTester tester, {String language = 'en', Size size = const Size(390, 844), FakeBackend? backend}) async {
+    final store = await productApp(tester, language: language, size: size, backend: backend);
     store.data!.automations.add(Automation(key: CompanyData.kNewDesign, team: '', sentence: '', meta: '', enabled: true));
     store.touch();
     await tester.pumpAndSettle();
@@ -285,6 +294,76 @@ void main() {
     expect(talk.phase, TalkPhase.off);
     expect(mic.cancels, 1);
   });
+
+  for (final (how, gesture) in [('taken by the prompt', (TestGesture g) => g.cancel()), ('lifted for the prompt', (TestGesture g) => g.up(timeStamp: const Duration(seconds: 3)))]) {
+    ours('the first permission prompt is refused, the touch $how: it says why', (tester) async {
+      await open(tester);
+      mic.permission = Completer();
+      mic.refuse = DictationError('No microphone', fault: false);
+      final g = await hold(tester);
+      await gesture(g);
+      await settle(tester);
+      expect(talk.phase, TalkPhase.off);
+      mic.permission!.complete();
+      await settle(tester);
+      expect(talk.phase, TalkPhase.failed);
+      expect(find.text('No microphone'), findsOneWidget);
+      await tester.pump(ManagerTalk.shown);
+      await settle(tester);
+      expect(find.text('No microphone'), findsNothing);
+      mic
+        ..permission = null
+        ..refuse = null;
+      await tester.tap(find.byType(ManagerButton));
+      await settle(tester);
+      expect(talk.phase, TalkPhase.locked);
+    });
+  }
+
+  for (final (composer, task) in [(true, 'with a composer'), (false, 'without one')]) {
+    ours('on a task $task the button stands right above what is under it, and the end of the page is clear of it', (tester) async {
+      await open(tester, backend: _OneTask(worker: composer ? 'ido' : null));
+      tester.view.padding = const FakeViewPadding(bottom: 48);
+      tester.view.viewPadding = const FakeViewPadding(bottom: 48);
+      unawaited(tester.state<NavigatorState>(find.byType(Navigator).first).push(MaterialPageRoute<void>(builder: (_) => const ProductTaskScreen(id: 7))));
+      await tester.pumpAndSettle();
+      final button = find.byType(ManagerButton).hitTestable(), field = find.byKey(const Key('task-message'));
+      expect(field, composer ? findsOneWidget : findsNothing);
+      final under = composer ? tester.getTopLeft(find.byType(ComposerSpace)).dy : 844.0 - 48;
+      expect(tester.getBottomLeft(button).dy, under - 16);
+      final page = find.byKey(const PageStorageKey('task-detail-7'));
+      final end = tester.getBottomLeft(page).dy - (tester.widget<SingleChildScrollView>(page).padding! as EdgeInsets).bottom;
+      expect(end, lessThanOrEqualTo(tester.getTopLeft(button).dy));
+    });
+  }
+
+  for (final size in const [Size(390, 844), Size(1280, 800)]) {
+    ours('locked, the bubble leaves the composer of a conversation free, also with the keyboard: ${size.width.toInt()}', (tester) async {
+      final store = await open(tester, size: size);
+      await tester.tap(find.byType(ManagerButton));
+      await settle(tester);
+      hears('one two three');
+      await settle(tester);
+      Nav.chat(tester.element(find.byType(ManagerButton)), store.data!.managerId);
+      await settle(tester);
+      await settle(tester);
+      final bubble = find.bySemanticsLabel('Cancel the recording'), field = find.descendant(of: find.byType(ComposerSpace), matching: find.byType(EditableText));
+      double gap() => tester.getTopLeft(find.byType(ComposerSpace)).dy - tester.getBottomLeft(bubble).dy;
+      expect(gap(), greaterThan(0));
+      await tester.enterText(field, 'a line\nand another\nand a third');
+      await settle(tester);
+      expect(gap(), greaterThan(0), reason: 'it grew');
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+      await settle(tester);
+      expect(gap(), greaterThan(0), reason: 'the keyboard is open');
+      expect(field.hitTestable(), findsOneWidget);
+      expect(talk.phase, TalkPhase.locked);
+      tester.view.viewInsets = FakeViewPadding.zero;
+      await tester.tap(bubble);
+      await settle(tester);
+      expect(talk.phase, TalkPhase.off);
+    });
+  }
 
   ours('a dictation in a chat under this page is not erased, and the button works once it ends', (tester) async {
     final store = await open(tester);

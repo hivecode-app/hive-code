@@ -5,6 +5,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
 import '../../data/backend.dart';
@@ -33,16 +34,21 @@ class AboveManager extends StatelessWidget {
 }
 
 class WithManager extends StatelessWidget {
-  const WithManager({super.key, required this.child}) : _page = false;
+  const WithManager({super.key, required this.child, this.aboveComposer = false}) : _page = false;
 
   /// Around a whole page that leaves no room for the button by itself: its safe area ends above it.
-  const WithManager.page({super.key, required this.child}) : _page = true;
+  const WithManager.page({super.key, required this.child}) : _page = true, aboveComposer = false;
   final Widget child;
   final bool _page;
 
+  /// A composer stands under [child], and keeps clear of the screen's edge by itself.
+  final bool aboveComposer;
+
   @override
   Widget build(BuildContext context) {
-    final id = _manager(context), media = MediaQuery.of(context), safe = media.padding.bottom;
+    final id = _manager(context), media = MediaQuery.of(context), safe = aboveComposer ? 0.0 : media.padding.bottom;
+    // The room a list leaves is counted from the screen's edge, so the list has to end where the button does.
+    if (id != null && !_page && safe > 0) return SafeArea(left: false, top: false, right: false, child: WithManager(child: child));
     return Stack(fit: StackFit.expand, children: [
       _page ? MediaQuery(data: media.copyWith(padding: media.padding.copyWith(bottom: safe + managerGap(context))), child: child) : child,
       if (id != null) PositionedDirectional(end: 16, bottom: 16 + math.max(safe, media.viewInsets.bottom), child: ManagerButton(id)),
@@ -86,8 +92,15 @@ class _ManagerButtonState extends State<ManagerButton> {
     final at = box.localToGlobal(Offset.zero, ancestor: screen);
     final rtl = Directionality.of(context) == TextDirection.rtl;
     final end = rtl ? at.dx : screen.size.width - at.dx - box.size.width, bottom = screen.size.height - at.dy - box.size.height;
-    unawaited(_talk.start(StoreScope.read(context), widget.id, locked: locked));
+    final started = _talk.start(StoreScope.read(context), widget.id, locked: locked);
+    // A refusal comes after the permission prompt ended the press, and the bubble with it.
+    unawaited(started.then((_) => _talk.phase == TalkPhase.failed && _shown == null && overlay.mounted ? _show(overlay, end, bottom) : null));
     if (_talk.phase == TalkPhase.off) return;
+    _show(overlay, end, bottom);
+    HapticFeedback.mediumImpact();
+  }
+
+  void _show(OverlayState overlay, double end, double bottom) {
     _shown?.remove();
     final entry = _shown = OverlayEntry(builder: (_) => _Talk(end: end, bottom: bottom));
     overlay.insert(entry);
@@ -101,7 +114,6 @@ class _ManagerButtonState extends State<ManagerButton> {
     }
 
     _talk.addListener(gone);
-    HapticFeedback.mediumImpact();
   }
 
   void _down(PointerDownEvent e) {
@@ -199,6 +211,74 @@ class _Cell extends OutlinedBorder {
 
 const _lift = [BoxShadow(color: Color(0x33101820), offset: Offset(0, 4), blurRadius: 14)];
 
+/// Around a composer at the bottom of a page: the bubble stays above it, so he can still write while it is locked.
+class ComposerSpace extends StatefulWidget {
+  const ComposerSpace({super.key, required this.child});
+  final Widget child;
+
+  static final _height = ValueNotifier(0.0);
+  static final _all = <_ComposerSpaceState>[];
+
+  static void _look() => WidgetsBinding.instance.addPostFrameCallback((_) {
+    _height.value = _all.where((s) => s._onTop).lastOrNull?._size ?? 0;
+  });
+
+  @override
+  State<ComposerSpace> createState() => _ComposerSpaceState();
+}
+
+class _ComposerSpaceState extends State<ComposerSpace> {
+  bool _onTop = true;
+  double _size = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    ComposerSpace._all.add(this);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _onTop = ModalRoute.isCurrentOf(context) ?? true;
+    ComposerSpace._look();
+  }
+
+  @override
+  void dispose() {
+    ComposerSpace._all.remove(this);
+    ComposerSpace._look();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => _Measured((height) {
+    _size = height;
+    ComposerSpace._look();
+  }, child: widget.child);
+}
+
+class _Measured extends SingleChildRenderObjectWidget {
+  const _Measured(this.onHeight, {super.child});
+  final ValueChanged<double> onHeight;
+
+  @override
+  _RenderMeasured createRenderObject(BuildContext context) => _RenderMeasured(onHeight);
+  @override
+  void updateRenderObject(BuildContext context, _RenderMeasured box) => box.onHeight = onHeight;
+}
+
+class _RenderMeasured extends RenderProxyBox {
+  _RenderMeasured(this.onHeight);
+  ValueChanged<double> onHeight;
+
+  @override
+  void performLayout() {
+    super.performLayout();
+    onHeight(size.height);
+  }
+}
+
 /// The bubble with what he says, and what he can do meanwhile. It stands where the button is, in the overlay, so it
 /// stays when he moves to another page.
 class _Talk extends StatelessWidget {
@@ -212,10 +292,14 @@ class _Talk extends StatelessWidget {
   Widget build(BuildContext context) {
     final talk = ManagerTalk.instance, screen = MediaQuery.of(context);
     final width = (screen.size.width - end - 16).clamp(0.0, 420.0);
-    return PositionedDirectional(
-      end: end,
-      bottom: bottom < screen.viewInsets.bottom + 16 ? screen.viewInsets.bottom + 16 : bottom,
-      width: width,
+    return ValueListenableBuilder(
+      valueListenable: ComposerSpace._height,
+      builder: (context, composer, child) => PositionedDirectional(
+        end: end,
+        bottom: [bottom, screen.viewInsets.bottom + 16, if (composer > 0) math.max(screen.viewInsets.bottom, screen.padding.bottom) + composer + 10].reduce(math.max),
+        width: width,
+        child: child!,
+      ),
       child: Material(
         type: MaterialType.transparency,
         child: ListenableBuilder(

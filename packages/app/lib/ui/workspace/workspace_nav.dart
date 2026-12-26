@@ -60,7 +60,7 @@ class WorkspaceRail extends StatelessWidget {
 }
 
 Widget _tab(BuildContext context, AppTab tab) {
-  final l = AppLocalizations.of(context), nav = NavScope.of(context), d = StoreScope.of(context).data!, k = Kit.of(context);
+  final l = AppLocalizations.of(context), nav = NavScope.of(context), d = StoreScope.of(context).data!;
   final (icon, label) = switch (tab) {
     AppTab.chats => ('forum', l.navChats),
     AppTab.tasks => ('checklist', l.tasks),
@@ -74,21 +74,32 @@ Widget _tab(BuildContext context, AppTab tab) {
     selected: nav.tab == tab,
     badge: switch (tab) {
       AppTab.status when d.waitingCount > 0 => KitCount(d.waitingCount),
-      // Not yellow: yellow is only for what waits for him.
-      AppTab.chats when unread > 0 => Semantics(
-        label: l.navUnread(unread),
-        excludeSemantics: true,
-        child: Container(
-          constraints: const BoxConstraints(minWidth: 18),
-          padding: const EdgeInsets.symmetric(horizontal: 5),
-          decoration: BoxDecoration(color: k.ink, borderRadius: BorderRadius.circular(99)),
-          child: Text('$unread', textAlign: TextAlign.center, style: Kt.small.copyWith(fontWeight: FontWeight.w600, color: k.onInk)),
-        ),
-      ),
+      AppTab.chats when unread > 0 => UnreadCount(unread),
       _ => null,
     },
     onTap: () => nav.go(tab),
   );
+}
+
+/// Messages he has not read. Not yellow: yellow is only for what waits for him.
+class UnreadCount extends StatelessWidget {
+  const UnreadCount(this.count, {super.key});
+  final int count;
+
+  @override
+  Widget build(BuildContext context) {
+    final k = Kit.of(context);
+    return Semantics(
+      label: AppLocalizations.of(context).navUnread(count),
+      excludeSemantics: true,
+      child: Container(
+        constraints: const BoxConstraints(minWidth: 18),
+        padding: const EdgeInsets.symmetric(horizontal: 5),
+        decoration: BoxDecoration(color: k.ink, borderRadius: BorderRadius.circular(99)),
+        child: Text('$count', textAlign: TextAlign.center, style: Kt.small.copyWith(fontWeight: FontWeight.w600, color: k.onInk)),
+      ),
+    );
+  }
 }
 
 class _Item extends StatelessWidget {
