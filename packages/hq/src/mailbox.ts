@@ -73,9 +73,10 @@ const DICTATED_NOTE = '(Dictated by voice: some words may be misheard. Read for 
 
 /**
  * His message to a finished worker, kept while the server is too busy to bring the worker up. `choose`: he has not said yet
- * whether it waits or goes to `lead` (null = nobody else can take it). `wait`: he chose to wait.
+ * whether it waits or goes to `lead` (null = nobody else can take it). `wait`: he chose to wait. `starting`: there is room,
+ * and the worker is coming up. `failed`: it did not come up; he chooses again, and nothing tries before that.
  */
-export interface ServerBusy { busy: 'choose' | 'wait'; lead: string | null }
+export interface ServerBusy { busy: 'choose' | 'wait' | 'starting' | 'failed'; lead: string | null }
 const serverBusy = (m: Pick<MessageRow, 'state' | 'waiting_on'>): ServerBusy | null =>
   m.state === 'queued' && m.waiting_on && 'busy' in m.waiting_on ? m.waiting_on : null;
 
@@ -225,7 +226,7 @@ export class Mailbox {
    */
   private passOnChat(row: ShiftRow, reason: string): void {
     for (const m of this.unanswered(row.identity)) {
-      if (m.state === 'queued' ? reason !== 'task_done' : m.shift_id === row.id && (m.state === 'delivered' || m.state === 'seen') && m.delivered_at! >= row.started_at) this.failClosed(m);
+      if (m.state === 'queued' ? reason !== 'task_done' : m.shift_id === row.id && (m.state === 'delivered' || m.state === 'seen') && m.delivered_at! >= row.started_at) this.notStarted(m);
     }
   }
 
@@ -321,8 +322,8 @@ export class Mailbox {
   }
 
   /** What his message waits for, to the app on the same `message.state` stream (the state itself is unchanged). */
-  private setWaiting(id: string, w: WaitingOn | ServerBusy | null): void {
-    this.store.db.prepare('UPDATE messages SET waiting_on = ? WHERE id = ?').run(w && JSON.stringify(w), id);
+  private setWaiting(id: string, w: WaitingOn | ServerBusy): void {
+    this.store.db.prepare('UPDATE messages SET waiting_on = ? WHERE id = ?').run(JSON.stringify(w), id);
     const m = this.get(id)!;
     this.store.emit('message.state', m.to_identity, { id, state: m.state, from: m.from_identity, to: m.to_identity, waiting_on: w });
   }
@@ -527,7 +528,8 @@ export class Mailbox {
         // He wrote to it: it comes up to talk only. A start that fails passes the message on (`ended`, or here).
         try { await this.shifts.request(m.to_identity, { reason: 'message', chat: true }); } catch (e) {
           this.store.emit('mailbox.chat_failed', m.to_identity, { id, error: (e as Error).message });
-          if (this.get(id)?.state === 'queued') this.failClosed(m);
+          const now = this.get(id);
+          if (now?.state === 'queued') this.notStarted(now);
         }
         return;
       }
@@ -555,23 +557,38 @@ export class Mailbox {
     const held = serverBusy(m);
     if (m.from_identity === OWNER && m.kind === 'tell' && !this.shifts.current(m.to_identity) && this.taskClosed(m.to_identity)
       && this.shifts.chatRefusal(m.to_identity) == null && this.chatBusy?.()) {
-      if (held) return true;
+      if (held && held.busy !== 'starting') return true;
       // He already waits for this worker: what he adds waits too, without asking again.
       const waits = this.store.db.prepare(`SELECT 1 FROM messages WHERE to_identity = ? AND state = 'queued' AND json_extract(waiting_on, '$.busy') = 'wait' LIMIT 1`).get(m.to_identity);
       this.store.db.prepare('UPDATE messages SET last_attempt_at = NULL WHERE id = ?').run(m.id);
       this.setWaiting(m.id, { busy: waits ? 'wait' : 'choose', lead: this.responsibleFor(m.to_identity) });
       return true;
     }
+    // It did not come up: only his tap tries again, or another message that brought it up.
+    if (held?.busy === 'failed' && !this.shifts.current(m.to_identity) && this.shifts.chatRefusal(m.to_identity) == null) return true;
     // On its way, so no longer his to send elsewhere (chooseBusy).
-    if (held) this.setWaiting(m.id, null);
+    if (held && held.busy !== 'starting') this.setWaiting(m.id, { ...held, busy: 'starting' });
     return false;
+  }
+
+  /** The conversation did not start, or broke off: a message the busy server kept is his to decide on, any other goes to the lead. */
+  private notStarted(m: MessageRow): void {
+    const held = serverBusy(m);
+    if (!held) { this.failClosed(m); return; }
+    if (held.busy !== 'starting') return;
+    this.store.db.prepare('UPDATE messages SET last_attempt_at = NULL WHERE id = ?').run(m.id);
+    this.setWaiting(m.id, { ...held, busy: 'failed' });
   }
 
   /** His choice for a message holdBusy keeps. False: it is no longer kept (it went on), or nobody else can take it. */
   chooseBusy(id: string, to: 'worker' | 'lead'): boolean {
     const m = this.get(id), held = m && serverBusy(m);
-    if (!held) return false;
-    if (to === 'worker') { this.setWaiting(id, { ...held, busy: 'wait' }); return true; }
+    if (!held || held.busy === 'starting') return false;
+    if (to === 'worker') {
+      this.setWaiting(id, { ...held, busy: 'wait' });
+      this.store.bg(this.deliver(id), 'mailbox.deliver'); // there may be room by now
+      return true;
+    }
     if (!this.responsibleFor(m.to_identity)) return false;
     this.failClosed(m);
     return true;
@@ -866,7 +883,14 @@ export class Mailbox {
     // What was gathered and is due now (or rides with a turn that began): never attempted yet, so not stale either.
     const held = this.store.db.prepare(`SELECT id FROM messages WHERE state = 'queued' AND last_attempt_at IS NULL ORDER BY created_at, rowid`)
       .all() as { id: string }[];
-    for (const r of held) await this.deliver(r.id);
+    // One kept conversation per sweep: the load of one that just came up shows only later.
+    let started = false;
+    for (const r of held) {
+      const m = this.get(r.id), down = m && serverBusy(m) && !this.shifts.current(m.to_identity);
+      if (down && started) continue;
+      await this.deliver(r.id);
+      if (down && this.shifts.current(m.to_identity)) started = true;
+    }
     const cutoff = this.store.now() - this.cfg.timers.deliveryTimeoutMs;
     let stale = (this.store.db.prepare(`SELECT * FROM messages WHERE state = 'queued' AND last_attempt_at IS NOT NULL AND last_attempt_at <= ?
       ORDER BY created_at, rowid`).all(cutoff) as StoredRow[]).map(r=>this.currentAttachments(hydrate(r)));
@@ -886,7 +910,7 @@ export class Mailbox {
     }
     stale = stale.filter((m) => !taken.has(m.id) && this.get(m.id)?.state === 'queued' && !this.waitsForStart(m.to_identity));
     // A task worker whose task closed meanwhile is not resurrected: its messages close as failed, with why.
-    for (const m of stale.filter((x) => !this.shifts.current(x.to_identity) && this.taskClosed(x.to_identity))) this.failClosed(m);
+    for (const m of stale.filter((x) => !this.shifts.current(x.to_identity) && this.taskClosed(x.to_identity))) this.notStarted(m);
     for (const m of stale) { const b = this.boundTask(m); if (b != null && this.taskDone(b)) this.failBound(m); }
     for (const m of stale.filter((x) => x.resurrected && this.get(x.id)!.state === 'queued')) this.fail(m);
     // One resurrection per identity, however many of its messages are stale.
@@ -902,7 +926,7 @@ export class Mailbox {
           await this.shifts.stop(cur.id, 'task_done', cur.started_at)
             .catch((e: Error) => this.store.emit('mailbox.stop_failed', identity, { shift: cur.id, error: e.message }));
         }
-        for (const m of msgs) if (this.get(m.id)!.state === 'queued') this.failClosed(m);
+        for (const m of msgs.map((x) => this.get(x.id)!)) if (m.state === 'queued') this.notStarted(m);
         continue;
       }
       try {

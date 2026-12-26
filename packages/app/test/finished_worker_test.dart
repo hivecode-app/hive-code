@@ -107,6 +107,7 @@ void main() {
     final store = await pumpApp(tester, home: const ChatScreen(identityId: 'shira'));
     for (final (why, said) in [
       ('codex', 'שירה סיימה. השיחה התנהלה ב-Codex ואי אפשר להמשיך אותה. ההודעה תגיע לדנה'),
+      ('codex_only', 'שירה סיימה. כרגע עובדים רק עם Codex. ההודעה תגיע לדנה'),
       ('other_machine', 'שירה סיימה. השיחה התנהלה על מחשב אחר ואי אפשר להמשיך אותה. ההודעה תגיע לדנה'),
       ('never_ran', 'שירה סיימה. המשימה נסגרה לפני שהתחילה בה עבודה. ההודעה תגיע לדנה'),
       ('something-new', 'שירה סיימה. ההודעה תגיע לדנה'),
@@ -119,7 +120,7 @@ void main() {
 
   testWidgets('the server is busy: he chooses to wait, and can still send it to the lead', (tester) async {
     final store = await pumpApp(tester, home: const ChatScreen(identityId: 'shira'));
-    _finish(store, to: 'shira', lead: 'dana', sent: [_sent(Delivery.queued, busy: (chosen: false, lead: 'dana'))]);
+    _finish(store, to: 'shira', lead: 'dana', sent: [_sent(Delivery.queued, busy: (state: BusyState.choose, lead: 'dana'))]);
     await tester.pump();
     expect(findShown('השרת עמוס כרגע'), findsOneWidget);
     expect(find.text('שליחה לדנה'), findsOneWidget);
@@ -135,18 +136,33 @@ void main() {
 
   testWidgets('the server is busy and nobody else can take it: it waits, with no choice', (tester) async {
     final store = await pumpApp(tester, home: const ChatScreen(identityId: 'shira'));
-    _finish(store, to: 'shira', sent: [_sent(Delivery.queued, busy: (chosen: false, lead: null))]);
+    _finish(store, to: 'shira', sent: [_sent(Delivery.queued, busy: (state: BusyState.choose, lead: null))]);
     await tester.pump();
     expect(findShown('השרת עמוס. ההודעה מחכה לשירה'), findsOneWidget);
     expect(find.byType(OutlinedButton), findsNothing);
   });
 
+  testWidgets('the worker did not come up: another try, or the lead when there is one', (tester) async {
+    final store = await pumpApp(tester, home: const ChatScreen(identityId: 'shira'));
+    for (final lead in ['dana', null]) {
+      _finish(store, to: 'shira', lead: lead, sent: [_sent(Delivery.queued, busy: (state: BusyState.failed, lead: lead))]);
+      await tester.pump();
+      expect(findShown('לא הצלחנו להפעיל את שירה'), findsOneWidget);
+      expect(find.byKey(const Key('busy-lead')), lead == null ? findsNothing : findsOneWidget);
+    }
+    await tester.tap(find.byKey(const Key('busy-wait')));
+    await tester.pumpAndSettle();
+    expect(findShown('השרת עמוס. ההודעה מחכה לשירה'), findsOneWidget);
+  });
+
   test('server busy: from hq, only while the message waits', () {
     const w = {'busy': 'choose', 'lead': 'dana'};
-    expect(serverBusyOf({'state': 'queued', 'waiting_on': w}), (chosen: false, lead: 'dana'));
-    expect(serverBusyOf({'state': 'queued', 'waiting_on': {'busy': 'wait', 'lead': null}}), (chosen: true, lead: null));
+    expect(serverBusyOf({'state': 'queued', 'waiting_on': w}), (state: BusyState.choose, lead: 'dana'));
+    expect(serverBusyOf({'state': 'queued', 'waiting_on': {'busy': 'wait', 'lead': null}}), (state: BusyState.wait, lead: null));
     expect(serverBusyOf({'state': 'failed', 'waiting_on': w}), isNull);
     expect(serverBusyOf({'state': 'queued', 'waiting_on': {'tool': 'Bash', 'since': 'x'}}), isNull);
+    expect(serverBusyOf({'state': 'queued', 'waiting_on': {'busy': 'failed', 'lead': null}}), (state: BusyState.failed, lead: null));
+    expect(serverBusyOf({'state': 'queued', 'waiting_on': {'busy': 'starting', 'lead': 'dana'}}), isNull);
     expect(serverBusyOf({'state': 'queued'}), isNull);
     expect(WaitingOn.parse(w), isNull);
   });
@@ -289,8 +305,8 @@ void main() {
     testWidgets('golden: the server is busy${dark ? ', dark' : ''}', (tester) async {
       final store = await pumpApp(tester, dark: dark, home: const ChatScreen(identityId: 'shira'));
       _finish(store, to: 'shira', lead: 'dana', sent: [
-        _sent(Delivery.queued, busy: (chosen: true, lead: 'dana')),
-        UserMsg(id: 'm2', ts: kDemoNow, text: 'ומה עם אנדרואיד?', delivery: Delivery.queued, serverBusy: (chosen: false, lead: 'dana')),
+        _sent(Delivery.queued, busy: (state: BusyState.wait, lead: 'dana')),
+        UserMsg(id: 'm2', ts: kDemoNow, text: 'ומה עם אנדרואיד?', delivery: Delivery.queued, serverBusy: (state: BusyState.choose, lead: 'dana')),
       ]);
       await tester.pump();
       await tester.pump(const Duration(seconds: 1));

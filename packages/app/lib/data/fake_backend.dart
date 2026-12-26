@@ -199,7 +199,7 @@ class FakeBackend extends Backend {
   Future<CommandResult> chooseBusy(String identityId, UserMsg msg, {required bool toLead}) async {
     final busy = msg.serverBusy, lead = busy?.lead;
     if (busy == null || toLead && lead == null) return const CommandResult.fail(null);
-    msg.serverBusy = toLead ? null : (chosen: true, lead: lead);
+    msg.serverBusy = toLead ? null : (state: BusyState.wait, lead: lead);
     if (toLead) {
       msg.delivery = Delivery.forwarded;
       msg.forwarded = (to: lead!, id: '${msg.id}-fwd', reply: null);

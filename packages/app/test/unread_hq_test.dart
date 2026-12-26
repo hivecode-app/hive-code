@@ -155,11 +155,11 @@ void main() {
     await until(() => hq.status.state == LinkState.online);
     await hq.openConversation('agent-company-t1');
     UserMsg msg() => hq.data!.chats['agent-company-t1']!.items.whereType<UserMsg>().single;
-    expect(msg().serverBusy, (chosen: false, lead: 'yoav'));
+    expect(msg().serverBusy, (state: BusyState.choose, lead: 'yoav'));
     void state(int seq, String state, Object? waiting) => fake.send({'seq': seq, 'type': 'message.state', 'identity': 'agent-company-t1', 'data': {
       'id': 'b1', 'state': state, 'from': 'owner', 'to': 'agent-company-t1', 'waiting_on': ?waiting}});
     state(101, 'queued', {'busy': 'wait', 'lead': 'yoav'});
-    await until(() => msg().serverBusy?.chosen == true);
+    await until(() => msg().serverBusy?.state == BusyState.wait);
     state(102, 'delivered', null);
     await until(() => msg().delivery == Delivery.delivered);
     expect(msg().serverBusy, isNull);

@@ -118,7 +118,7 @@ export interface RequestOpts {
 }
 
 /** Why he cannot talk to a finished worker itself, whatever the load (ShiftManager.chatRefusal). */
-export type ChatRefusal = 'not_finished' | 'never_ran' | 'codex' | 'other_machine';
+export type ChatRefusal = 'not_finished' | 'never_ran' | 'codex' | 'codex_only' | 'other_machine';
 
 /** request({forceNew, spareTurn}) found the identity's current shift in the middle of something. */
 export class ShiftBusyError extends Error {}
@@ -433,7 +433,8 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     const last = this.last(identity);
     if (!this.taskClosed(identity)) return 'not_finished';
     if (!last || !this.store.db.prepare('SELECT 1 FROM shifts WHERE identity = ? AND context_tokens IS NOT NULL LIMIT 1').get(identity)) return 'never_ran';
-    if (this.cfg.codexLean || last.account === 'codex') return 'codex';
+    if (last.account === 'codex') return 'codex';
+    if (this.cfg.codexLean) return 'codex_only';
     if ((last.machine ?? LOCAL) !== LOCAL) return 'other_machine';
     return null;
   }

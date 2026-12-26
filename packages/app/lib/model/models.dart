@@ -425,9 +425,12 @@ enum Delivery { pendingConnection, queued, delivered, read, handled, forwarded, 
 /// answer to it there (hq `forwarded`).
 typedef ForwardedTo = ({String to, String id, String? reply});
 
-/// [chosen]: he said it waits for the worker; until then hq asks him. [lead]: who can take it instead, null = nobody
+/// `choose`: hq asks him. `wait`: he said it waits for the worker. `failed`: there was room, but the worker did not come up.
+enum BusyState { choose, wait, failed }
+
+/// [lead]: who can take it instead, null = nobody
 /// (hq `waiting_on.busy`).
-typedef ServerBusy = ({bool chosen, String? lead});
+typedef ServerBusy = ({BusyState state, String? lead});
 
 enum Priority { now, next, later }
 

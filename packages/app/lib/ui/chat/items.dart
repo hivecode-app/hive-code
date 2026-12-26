@@ -293,8 +293,8 @@ class _WaitLineState extends State<WaitLine> {
   }
 }
 
-/// Under his message to a finished worker while the server is too busy for it to answer: the choice, and after he chose to
-/// wait, the way out of it.
+/// Under his message to a finished worker while the server is too busy for it to answer: the choice, after he chose to wait
+/// the way out of it, and the choice again when the worker did not come up.
 class _BusyLine extends StatefulWidget {
   const _BusyLine({required this.busy, required this.worker, this.onChoose});
   final ServerBusy busy;
@@ -316,7 +316,8 @@ class _BusyLineState extends State<_BusyLine> {
   @override
   Widget build(BuildContext context) {
     UiCopy.watch(context);
-    final p = context.p, lead = widget.busy.lead, chosen = widget.busy.chosen || lead == null;
+    final p = context.p, lead = widget.busy.lead, failed = widget.busy.state == BusyState.failed;
+    final waits = widget.busy.state == BusyState.wait || !failed && lead == null;
     Widget button(String key, String label, bool toLead) => OutlinedButton(
       key: Key(key),
       style: OutlinedButton.styleFrom(minimumSize: const Size(0, 48), side: BorderSide(color: p.line), foregroundColor: p.text),
@@ -332,18 +333,18 @@ class _BusyLineState extends State<_BusyLine> {
           mainAxisSize: MainAxisSize.min,
           children: [
             Text(
-              chosen ? UiCopy.copy.serverBusyWaiting(widget.worker) : UiCopy.copy.serverBusy,
+              failed ? UiCopy.copy.workerDidNotStart(widget.worker) : waits ? UiCopy.copy.serverBusyWaiting(widget.worker) : UiCopy.copy.serverBusy,
               style: TextStyle(fontFamily: kFont, fontSize: 12, height: 1.5, color: p.text2),
             ),
-            if (lead != null)
+            if (lead != null || !waits)
               Padding(
                 padding: const EdgeInsets.only(top: 4),
                 child: Wrap(
                   alignment: WrapAlignment.end,
                   spacing: 8,
                   children: [
-                    if (!chosen) button('busy-wait', UiCopy.copy.waitFor(widget.worker), false),
-                    button('busy-lead', UiCopy.copy.sendToLead(StoreScope.of(context).data!.who(lead).name), true),
+                    if (!waits) button('busy-wait', failed ? UiCopy.copy.tryAgain2 : UiCopy.copy.waitFor(widget.worker), false),
+                    if (lead != null) button('busy-lead', UiCopy.copy.sendToLead(StoreScope.of(context).data!.who(lead).name), true),
                   ],
                 ),
               ),

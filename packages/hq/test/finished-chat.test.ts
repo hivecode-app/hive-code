@@ -374,7 +374,6 @@ for (const why of ['cpu', 'memory'] as const) {
       await hq.mailbox.sweep();
       const host = await read(env, 'm1', env.hq.shifts.current('w1')!.id);
       await until(() => hq.mailbox.get('m2')!.state === 'delivered', 3000, 'm2 delivered');
-      assert.equal(hq.mailbox.get('m1')!.waiting_on, null);
       assert.equal(hq.mailbox.chooseBusy('m1', 'lead'), false, 'it is on its way: too late to send it elsewhere');
       await hq.mailbox.sweep();
       assert.deepEqual(host.sent.map((m) => m.msgId), ['m1', 'm2']);
@@ -414,6 +413,75 @@ test('room again before he chose: the worker he wrote to gets it, not the lead',
     await env.hq.mailbox.sweep();
     await read(env, 'm1');
     assert.equal(env.hq.mailbox.get('m1')!.forwarded, null);
+  } finally { await env.cleanup(); }
+});
+
+test('room again, and the worker does not come up: nothing goes to the lead by itself, he chooses again, and only his tap tries', async () => {
+  const { env } = await finishedWorker();
+  const { hq, clock } = env;
+  try {
+    BUSY.cpu(env);
+    write(env, 'm1');
+    write(env, 'm2', 'ועוד');
+    hq.mailbox.chooseBusy('m1', 'worker');
+    const launch = env.launcher.launch.bind(env.launcher);
+    let tries = 0;
+    env.launcher.launch = async (spec) => { if (spec.identity === 'w1') { tries++; throw new Error('systemd-run failed (test)'); } return launch(spec); };
+    calm(env);
+    for (let i = 0; i < 4; i++) { await hq.mailbox.sweep(); clock.advance(env.cfg.timers.deliveryTimeoutMs + 1); }
+    for (const id of ['m1', 'm2']) assert.deepEqual(waiting(env, id), ['queued', { busy: 'failed', lead: 'eli' }, null]);
+    assert.equal(tries, 2, 'once for each message, not on every sweep');
+
+    env.launcher.launch = launch;
+    assert.equal(hq.mailbox.chooseBusy('m2', 'lead'), true);
+    await wentToLead(env, 'm2');
+    assert.equal(hq.mailbox.chooseBusy('m1', 'worker'), true);
+    await hq.mailbox.sweep();
+    const host = await read(env, 'm1', hq.shifts.current('w1')!.id);
+    assert.deepEqual(host.sent.map((m) => m.msgId), ['m1']);
+  } finally { await env.cleanup(); }
+});
+
+test('room again and the worker comes up but never answers the line: he chooses again', async () => {
+  const { env } = await finishedWorker();
+  const { hq, clock } = env;
+  try {
+    BUSY.cpu(env);
+    write(env, 'm1');
+    calm(env);
+    env.launcher.mode = 'mute' as typeof env.launcher.mode;
+    await hq.mailbox.sweep();
+    await until(() => hq.shifts.current('w1')?.state === 'live', 3000, 'up');
+    clock.advance(env.cfg.timers.deliveryTimeoutMs + 1);
+    await hq.mailbox.sweep();
+    assert.deepEqual(waiting(env, 'm1'), ['queued', { busy: 'failed', lead: 'eli' }, null]);
+  } finally { await env.cleanup(); }
+});
+
+test('room again with several finished workers waited for: one comes up per sweep', async () => {
+  const { env } = await finishedWorker();
+  const { hq } = env;
+  try {
+    for (const id of ['w2', 'w3']) {
+      ensureRuntimeIdentity(hq.store, { id, name: id, title: 'Developer', project: 'agent-company', reports_to: 'eli' });
+      const t = hq.scheduler.addTask({ title: id, state: 'running', identity: id, labels: ['opened-by:eli'] });
+      const cwd = join(env.dir, 'worktrees', id);
+      mkdirSync(cwd, { recursive: true });
+      await hq.shifts.request(id, { reason: 'task', taskId: t.id, cwd });
+      await until(() => hq.shifts.get(`${id}-1`)!.state === 'live', 3000, 'live');
+      env.launcher.hosts.get(`${id}-1`)!.event(result(10_000, 70_000, 80_000));
+      await until(() => hq.shifts.get(`${id}-1`)!.context_tokens === 80_000, 3000, 'turn recorded');
+      hq.scheduler.setTaskState(t.id, 'done');
+      await hq.shifts.stop(`${id}-1`, 'task_done');
+    }
+    BUSY.cpu(env);
+    for (const id of ['w1', 'w2', 'w3']) hq.mailbox.tell({ msg_id: `to-${id}`, from: 'owner', to: id, body: 'שאלה', chat: true });
+    calm(env);
+    const up = () => ['w1', 'w2', 'w3'].filter((id) => hq.shifts.current(id));
+    await hq.mailbox.sweep();
+    assert.deepEqual(up(), ['w1']);
+    await hq.mailbox.sweep();
+    assert.deepEqual(up(), ['w1', 'w2']);
   } finally { await env.cleanup(); }
 });
 

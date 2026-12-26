@@ -1922,7 +1922,10 @@ ForwardedTo? forwardedOf(Map<String, dynamic> m) => switch (m['forwarded']) {
 };
 
 ServerBusy? serverBusyOf(Map<String, dynamic> m) => switch (m['waiting_on']) {
-  {'busy': final String busy, 'lead': final String? lead} when m['state'] == 'queued' => (chosen: busy == 'wait', lead: lead),
+  {'busy': final String busy, 'lead': final String? lead} when m['state'] == 'queued' => switch (BusyState.values.asNameMap()[busy]) {
+    final state? => (state: state, lead: lead),
+    null => null, // `starting`: the worker is coming up
+  },
   _ => null,
 };
 
