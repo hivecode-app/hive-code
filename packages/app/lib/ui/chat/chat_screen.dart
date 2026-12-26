@@ -576,8 +576,8 @@ class _ChatScreenState extends State<ChatScreen> {
           ]),
         ),
       ),
-      if (d.talksThrough(widget.identityId) case final lead? when quote?.askId == null) TalkThrough(lead: lead)
-      else Composer(
+      if (d.talksThrough(widget.identityId) case final lead? when quote?.askId == null) ComposerSpace(child: TalkThrough(lead: lead))
+      else ComposerSpace(child: Composer(
         identityId: widget.identityId,
         controller: controller,
         focus: focus,
@@ -587,7 +587,7 @@ class _ChatScreenState extends State<ChatScreen> {
           seenCount = chat.items.length;
           if (scroll.hasClients) _toBottom();
         },
-      ),
+      )),
     ];
 
     // The phone: the title, the chips of what the conversation is about (a-he-chat), the conversation.

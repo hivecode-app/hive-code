@@ -3674,6 +3674,17 @@
       }
     }
   },
+  "chatsManagers": "Managers",
+  "chatsWorking": "Working now",
+  "chatsOther": "Other conversations",
+  "chatsMore": "{count} more",
+  "@chatsMore": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "homeAll": "All",
   "homeInProgress": "{count, plural, =0{No tasks in progress} =1{One task in progress} other{{count} tasks in progress}}",
   "@homeInProgress": {

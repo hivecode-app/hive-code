@@ -60,7 +60,8 @@ class ManagerTalk extends ChangeNotifier {
       await dict.recorder.start(onAudio: (pcm) => words?.add(pcm));
     } catch (e) {
       dict.release(this);
-      return turn == _turn ? _fail(e) : _report(e);
+      // Also when the press already ended: the permission prompt took the touch, and he refused.
+      return store.isDisposed ? null : _fail(e);
     } finally {
       _starting = false;
     }
