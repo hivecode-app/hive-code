@@ -319,7 +319,6 @@ class _CompanyAppState extends State<CompanyApp> {
     void sync() {
       final now = windowFocused();
       if (shown && !now && (nav.wide || nav.tab == AppTab.chats)) widget.store.markChatsSeen(CompanyTime.now());
-      if (shown && !now && _newDesign && nav.tab == AppTab.status) widget.store.markStatusSeen();
       shown = now;
       widget.backend.setVisible(now);
     }

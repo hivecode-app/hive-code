@@ -64,7 +64,6 @@ class _WorkspaceHomeState extends State<WorkspaceHome> {
 
   void _filter(AppStore store, String? project) {
     store.taskProject = project;
-    store.touch();
     if (_scroll.hasClients) _scroll.jumpTo(0);
   }
 
@@ -112,12 +111,12 @@ class _WorkspaceHomeState extends State<WorkspaceHome> {
               padding: EdgeInsets.symmetric(horizontal: side),
               child: KitTap(
                 key: const Key('home-elsewhere'),
-                onTap: () => _filter(store, elsewhere.project),
+                onTap: () => _filter(store, h.d.project(elsewhere.project)?.id),
                 child: Row(children: [
                   Ic('front_hand', size: 18, color: k.youInk),
                   const SizedBox(width: 8),
                   Flexible(
-                    child: Text(isolateLtr(l.homeAlsoIn(h.d.projectName(elsewhere.project!), _title(elsewhere))), maxLines: 2, overflow: TextOverflow.ellipsis, style: Kt.sub.copyWith(fontWeight: FontWeight.w600, color: k.youInk)),
+                    child: Text(isolateLtr(elsewhere.project == null ? l.homeAlso(_title(elsewhere)) : l.homeAlsoIn(h.d.projectName(elsewhere.project!), _title(elsewhere))), maxLines: 2, overflow: TextOverflow.ellipsis, style: Kt.sub.copyWith(fontWeight: FontWeight.w600, color: k.youInk)),
                   ),
                   const SizedBox(width: 4),
                   Ic(chevronIcon(context), size: 20, color: k.youInk),
@@ -176,7 +175,7 @@ class _WorkspaceHomeState extends State<WorkspaceHome> {
     final l = AppLocalizations.of(context), d = h.d;
     return [
       if (h.waits.isEmpty)
-        KitNotice(title: h.project == null ? l.homeCalm : l.homeCalmIn(d.projectName(h.project!)))
+        KitNotice(title: d.activeProjects.isEmpty ? l.homeNoProjects : h.project == null ? l.homeCalm : l.homeCalmIn(d.projectName(h.project!)))
       else
         KitSection(
           title: l.needsYou,
@@ -205,7 +204,7 @@ class _WorkspaceHomeState extends State<WorkspaceHome> {
       else
         KitSection(
           title: l.projects,
-          count: d.activeProjects.length,
+          count: d.activeProjects.isEmpty ? null : d.activeProjects.length,
           child: KitList(children: [
             for (final p in d.activeProjects)
               KitFold(
@@ -218,9 +217,9 @@ class _WorkspaceHomeState extends State<WorkspaceHome> {
             if (h.homeless.isNotEmpty)
               KitFold(
                 leading: const KitMark('checklist'),
-                title: l.homeNoProject,
+                title: l.homeOtherTasks,
                 sub: l.homeTasks(h.homeless.length),
-                children: [for (final t in h.homeless) _TaskRow(h: h, task: t)],
+                children: [for (final t in h.homeless) _TaskRow(h: h, task: t, project: true)],
               ),
             KitRow(leading: const KitMark('group'), title: l.team, onTap: () => _openTeam(context)),
           ]),
@@ -441,12 +440,13 @@ String _projectIcon(CompanyData d, ProjectInfo p) {
 
 String _projectLine(AppLocalizations l, HomeData h, ProjectInfo p) {
   final lead = h.d.teams[p.teamId ?? p.id]?.leadId;
-  final active = h.activeOf(p.id).length, waits = h.waitsOf(p.id).length, stuck = h.stuckOf(p.id).length, queued = h.queuedOf(p.id);
+  final active = h.activeOf(p.id).length, waits = h.waitsOf(p.id).length, stuck = h.stuckOf(p.id).length, queued = h.queuedOf(p.id), undecided = h.undecidedOf(p.id);
   final facts = [
     if (active > 0) l.homeTasks(active),
     if (waits > 0) l.homeWaits(waits),
     if (stuck > 0) l.homeStuck(stuck),
     if (queued > 0) l.homeQueued(queued),
+    if (undecided > 0) l.homeUndecided(undecided),
   ];
   return kitLine([if (lead != null) h.d.who(lead).name, facts.isEmpty ? l.homeQuiet : facts.join(', ')]);
 }

@@ -229,6 +229,21 @@ void main() {
       expect(find.byType(ProductChats), findsOneWidget);
     });
 
+    for (final size in [_phone, _desktop]) {
+      testWidgets('filtered on the tasks screen, the talk button follows at once: ${size.width.round()}', (tester) async {
+        await _open(tester, size: size);
+        final nav = find.byType(size == _phone ? WorkspaceBar : WorkspaceRail);
+        await tester.tap(find.byKey(const ValueKey(AppTab.tasks)));
+        await tester.pumpAndSettle();
+        expect(find.descendant(of: nav, matching: find.text('למיקה')), findsOneWidget);
+        await tester.tap(find.byKey(const Key('task-project')).first);
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(PopupMenuItem<String>, 'יומן שטח'));
+        await tester.pumpAndSettle();
+        expect(find.descendant(of: nav, matching: find.text('לתמר')), findsOneWidget);
+      });
+    }
+
     testWidgets('on a desktop the talk button opens the chat beside the list', (tester) async {
       await _open(tester, size: _desktop);
       await tester.tap(find.descendant(of: find.byType(WorkspaceRail), matching: find.text('למיקה')));
@@ -365,6 +380,48 @@ void main() {
       await tester.tap(findShown('התראה כשמשימה נתקעת'));
       await tester.pumpAndSettle();
       expect(find.byType(ProductTaskScreen), findsOneWidget);
+    });
+
+    testWidgets('a task no one is on is not in progress, and one of a project that is not active says whose it is', (tester) async {
+      final (store, backend) = await _open(tester);
+      backend.data.projects.add(const ProjectInfo(id: 'old', name: 'Old site', active: false));
+      backend.data.openTasks = [
+        ...backend.data.openTasks,
+        OpenTask(id: 6, title: 'בצד', project: 'orchard', state: OpenTaskState.blocked, since: _at(9, 0)),
+        OpenTask(id: 7, title: 'כתובת חדשה', project: 'old', worker: 'w1', state: OpenTaskState.running, since: _at(9, 0)),
+      ];
+      store.touch();
+      await tester.pumpAndSettle();
+      expect(findShown('5 משימות בתהליך ב-2 פרויקטים'), findsOneWidget);
+      expect(findShown('גל · משימה אחת, דבר אחד מחכה לך, 1 בתור, אחת מחכה להחלטה'), findsOneWidget);
+      await tester.ensureVisible(findShown('משימות אחרות'));
+      await tester.tap(findShown('משימות אחרות'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Old site', findRichText: true), findsOneWidget);
+    });
+
+    testWidgets('a question of no project still shows under a filter, and leads back to all', (tester) async {
+      final (store, backend) = await _open(tester);
+      backend.data.waiting
+        ..clear()
+        ..add(WaitItem(id: 'm', kind: WaitKind.blockingAsk, from: 'mika', askId: 'ask-2', time: '13:00', createdAt: _at(13, 0), kicker: '', headline: 'לאיזה פרויקט קודם?', body: '', options: const [AskOption(id: 'a', label: 'Orchard')]));
+      store.taskProject = 'reader';
+      await tester.pumpAndSettle();
+      expect(findShown('מחכה לך גם: לאיזה פרויקט קודם?'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('home-elsewhere')));
+      await tester.pumpAndSettle();
+      expect(store.taskProject, isNull);
+      expect(find.byType(KitNeedsYou), findsOneWidget);
+    });
+
+    testWidgets('before the first project it says so', (tester) async {
+      final (store, backend) = await _open(tester, quiet: true);
+      backend.data.projects.clear();
+      backend.data.openTasks = [];
+      store.touch();
+      await tester.pumpAndSettle();
+      expect(findShown('עוד אין פרויקטים'), findsOneWidget);
+      expect(findShown('שום דבר לא מחכה לך'), findsNothing);
     });
 
     testWidgets('names only for managers holds here too', (tester) async {

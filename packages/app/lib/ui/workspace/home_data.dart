@@ -28,8 +28,8 @@ class HomeData {
   List<HomeWait> waitsOf(String? project) => project == null ? allWaits : [for (final w in allWaits) if (w.project == project) w];
   late final List<HomeWait> waits = waitsOf(project);
 
-  /// The first thing that waits for him in another project than the one he filters by.
-  HomeWait? get elsewhere => project == null ? null : allWaits.where((w) => w.project != project && d.project(w.project) != null).firstOrNull;
+  /// The first thing that waits for him outside the project he filters by.
+  HomeWait? get elsewhere => project == null ? null : allWaits.where((w) => w.project != project).firstOrNull;
 
   HomeWait _wait(WaitItem w) {
     final asked = w.inboxId == null ? null : pipeline.where((t) => t.requests.any((r) => r.id == w.inboxId)).firstOrNull;
@@ -39,13 +39,15 @@ class HomeData {
 
   static String? _known(String? project) => project == null || project.isEmpty ? null : project;
 
-  /// Every task someone has started. One still in the queue is not in progress.
-  late final List<OpenTask> _active = [for (final t in d.openTasks) if (t.state != OpenTaskState.queued || t.worker != null) t];
+  /// Every task someone is on. One in the queue, or put aside until a decision, has no worker.
+  late final List<OpenTask> _active = [for (final t in d.openTasks) if (t.worker != null) t];
   List<OpenTask> activeOf(String? project) => project == null ? _active : [for (final t in _active) if (t.project == project) t];
   late final List<OpenTask> active = activeOf(project);
-  int queuedOf(String project) => d.openTasks.where((t) => t.project == project).length - activeOf(project).length;
+  int queuedOf(String project) => _idle(project, OpenTaskState.queued);
+  int undecidedOf(String project) => _idle(project, OpenTaskState.blocked);
+  int _idle(String project, OpenTaskState state) => d.openTasks.where((t) => t.project == project && t.worker == null && t.state == state).length;
 
-  /// Started tasks that belong to no project on the list.
+  /// Started tasks of no project on the list: of none at all, or of one that is not active.
   late final List<OpenTask> homeless = [for (final t in _active) if (d.project(t.project) == null) t];
 
   int get projectsInProgress => {for (final t in _active) if (d.project(t.project) != null) t.project}.length;

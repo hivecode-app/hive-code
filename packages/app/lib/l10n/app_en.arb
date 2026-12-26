@@ -3731,7 +3731,24 @@
     }
   },
   "homeQuiet": "quiet, no open work",
-  "homeNoProject": "No project",
+  "homeUndecided": "{count, plural, =1{one waits for a decision} other{{count} wait for a decision}}",
+  "@homeUndecided": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "homeAlso": "Also waiting for you: {title}",
+  "@homeAlso": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "homeNoProjects": "No projects yet",
+  "homeOtherTasks": "Other tasks",
   "homeProjectPage": "To the page of {project}",
   "@homeProjectPage": {
     "placeholders": {
