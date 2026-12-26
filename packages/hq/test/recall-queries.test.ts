@@ -4,7 +4,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { RecallResponse } from '@company/shared';
 import { makeEnv } from './helpers.ts';
-import { MAX_QUERIES, MAX_QUERY_CHARS, matcher, wireQueries } from '../src/recall-queries.ts';
+import { MAX_QUERIES, MAX_QUERY_WORDS, matcher, wireQueries } from '../src/recall-queries.ts';
 
 async function withMemory(fn: (recall: (req: Record<string, unknown>) => Promise<RecallResponse>, env: Awaited<ReturnType<typeof makeEnv>>) => Promise<void>) {
   const env = await makeEnv({ noStart: true });
@@ -47,22 +47,20 @@ test('recall says what it left out: too many queries, or one too long', async ()
     const many = await recall({ query: 'q0', queries: [...Array(MAX_QUERIES)].map((_, i) => `q${i}`).concat('העפיפון') });
     assert.deepEqual(many.items, []);
     assert.match(many.note!, /only the first 8 of 9 queries/);
-    assert.match((await recall({ query: `העפיפון ${'x'.repeat(MAX_QUERY_CHARS)}` })).note!, /over 1000 characters/);
+    assert.match((await recall({ query: `${'filler '.repeat(MAX_QUERY_WORDS)}העפיפון` })).note!, /only the first 25 words/);
   });
 });
 
 test('a shift start searches with all that is open for it, past the limit of a query', async () => {
   await withMemory(async (_, env) => {
-    const r = env.hq.ingest.primeRecall('eli', `${'filler '.repeat(MAX_QUERY_CHARS)} העפיפון`);
+    const r = env.hq.ingest.primeRecall('eli', `${'filler '.repeat(MAX_QUERY_WORDS)} העפיפון`);
     assert.equal(r.top?.ref, 'memory/projects/lumo/kite.md');
   });
 });
 
-test('wireQueries: trims, drops repeats and what is not text; a long query is cut between words', () => {
+test('wireQueries: trims, drops repeats and what is not text; a long query is cut after its first words', () => {
   assert.deepEqual(wireQueries(' a b ', ['a b', '', 7, 'c']), { queries: ['a b', 'c'] });
-  const cut = wireQueries('word '.repeat(300), undefined).queries[0]!;
-  assert.ok(cut.length <= MAX_QUERY_CHARS && cut.endsWith('word'));
-  assert.equal(wireQueries('x'.repeat(5000), null).queries[0]!.length, MAX_QUERY_CHARS, 'one long word');
+  assert.equal(wireQueries('word '.repeat(300), undefined).queries[0], 'word '.repeat(MAX_QUERY_WORDS).trim());
 });
 
 test('what only a later query found stays in when the first query has several common words in many records', async () => {

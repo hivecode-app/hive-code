@@ -2,8 +2,11 @@
 // (`queries`, Hebrew and English) with the first one also in `query`; an older client sends only `query`.
 
 export const MAX_QUERIES = 8;
-/** Of each phrasing. A shift's start searches with everything open for it and does not come through here (primeRecall). */
-export const MAX_QUERY_CHARS = 1000;
+/**
+ * Of each phrasing. Every word is looked for in every text while hq waits, and the client gives up after 3 seconds: 8 phrasings
+ * of 25 words over 8MB take 1 to 2. A shift's start searches with everything open for it and does not come through here (primeRecall).
+ */
+export const MAX_QUERY_WORDS = 25;
 
 export interface WireQueries { queries: string[]; note?: string }
 
@@ -11,15 +14,12 @@ export interface WireQueries { queries: string[]; note?: string }
 export function wireQueries(query: unknown, queries: unknown): WireQueries {
   const all = [...new Set([query, ...(Array.isArray(queries) ? queries : [])]
     .filter((q): q is string => typeof q === 'string').map((q) => q.trim()).filter(Boolean))];
-  const long = all.slice(0, MAX_QUERIES).some((q) => q.length > MAX_QUERY_CHARS);
+  const words = all.slice(0, MAX_QUERIES).map((q) => q.split(/\s+/));
   const notes = [
     ...(all.length > MAX_QUERIES ? [`only the first ${MAX_QUERIES} of ${all.length} queries were searched`] : []),
-    ...(long ? [`a query over ${MAX_QUERY_CHARS} characters was searched by its start`] : []),
+    ...(words.some((w) => w.length > MAX_QUERY_WORDS) ? [`only the first ${MAX_QUERY_WORDS} words of a longer query were searched`] : []),
   ];
-  return {
-    queries: all.slice(0, MAX_QUERIES).map((q) => (q.length > MAX_QUERY_CHARS ? q.slice(0, MAX_QUERY_CHARS).replace(/\S+$/, '').trim() || q.slice(0, MAX_QUERY_CHARS) : q)),
-    ...(notes.length ? { note: notes.join('; ') } : {}),
-  };
+  return { queries: words.map((w) => w.slice(0, MAX_QUERY_WORDS).join(' ')), ...(notes.length ? { note: notes.join('; ') } : {}) };
 }
 
 export interface Matcher {
