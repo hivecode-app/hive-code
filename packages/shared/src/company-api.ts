@@ -46,6 +46,8 @@ export interface RecallRequest {
   identity: IdentityId;
   shift: ShiftId;
   query: string;
+  /** The same question in other phrasings (Hebrew and English); all are searched. `query` is the first of them. */
+  queries?: string[];
   scope?: string;          // company | project:<p> | personal:<domain> | archive
   limit?: number;
 }
@@ -63,6 +65,8 @@ export interface RecallItem {
 export interface RecallResponse {
   items: RecallItem[];
   partial?: boolean;
+  /** What the answer does not cover, e.g. queries over the limit. */
+  note?: string;
 }
 
 /** Prime file the shift-host/hq writes before (re)starting a shift; read by

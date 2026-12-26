@@ -27,6 +27,7 @@ import { HomeError } from './home.ts';
 import { GoCloseError, isBareAck, waitingLine } from './mailbox.ts';
 import { FILE_MODES, memoryFilePath } from './memory-files.ts';
 import { blobSha, MAX_TEXT_BYTES, secretIn } from './memory-registry.ts';
+import { scorer, wireQueries } from './recall-queries.ts';
 import { guarded, requestUrl } from './http-guard.ts';
 import { EstimateError, longEtaWarning, parseEta } from './estimates.ts';
 import { AccessError } from './access.ts';
@@ -617,11 +618,14 @@ export class Ingest {
   recall(raw: unknown): RecallResponse {
     const r = raw as Partial<RecallRequest>;
     if (!r || !s(r.query)) throw new IngestError(400, 'query is required');
-    const terms = r.query!.toLowerCase().split(/\s+/).filter((t) => t.length > 1);
-    const limit = Math.min(50, Math.max(1, Number(r.limit ?? 8)));
+    const { queries, note } = wireQueries(r.query, r.queries);
+    const items = this.search(queries, Math.min(50, Math.max(1, Number(r.limit ?? 8))), r.scope ?? '');
+    return { items, ...(note ? { note } : {}) };
+  }
+
+  private search(queries: readonly string[], limit: number, scope: string): RecallItem[] {
+    const { score, hits } = scorer(queries);
     const items: RecallItem[] = [];
-    const score = (text: string) => { const l = text.toLowerCase(); return terms.reduce((n, t) => n + (l.includes(t) ? 1 : 0), 0); };
-    const scope = r.scope ?? '';
     const memDir = join(this.hq.cfg.companyHome, 'memory');
     for (const file of walk(memDir)) {
       const rel = relative(join(memDir, '..'), file);
@@ -630,7 +634,7 @@ export class Ingest {
       const text = readFileSync(file, 'utf8');
       const sc = score(text);
       if (!sc) continue;
-      const line = text.split('\n').find((l) => terms.some((t) => l.toLowerCase().includes(t))) ?? text.slice(0, 200);
+      const line = text.split('\n').find(hits) ?? text.slice(0, 200);
       items.push({ ref: rel, scope: rel.split('/')[1] ?? 'company', title: text.match(/^#\s+(.+)$/m)?.[1], text: line.slice(0, 400), score: sc });
     }
     const ops = this.hq.store.db.prepare(`SELECT id, identity, op, args FROM ops WHERE op IN ('remember','handoff') ORDER BY received_at DESC LIMIT 2000`).all() as
@@ -640,7 +644,7 @@ export class Ingest {
       if (sc) items.push({ ref: o.id, scope: o.op === 'handoff' ? 'archive' : 'store', title: `${o.op} · ${o.identity}`, text: o.args.slice(0, 400), score: sc });
     }
     items.sort((x, y) => (y.score ?? 0) - (x.score ?? 0));
-    return { items: items.slice(0, limit) };
+    return items.slice(0, limit);
   }
 
   /**
@@ -649,7 +653,7 @@ export class Ingest {
    */
   async recallWithFiles(raw: unknown): Promise<RecallResponse> {
     const res = this.recall(raw);
-    const r = raw as Partial<RecallRequest> & { queries?: unknown };
+    const r = raw as Partial<RecallRequest>;
     const file = [r.query, ...strList(r.queries)].map(memoryFilePath).find((f): f is string => !!f);
     if (!file) return res;
     const text = await this.hq.memoryFiles.current(file);
@@ -662,7 +666,7 @@ export class Ingest {
   /** For prime.json: the top record's full body (bet 9) plus the next refs as an index. */
   primeRecall(identity: string, query: string): { top?: { ref: string; body: string }; others: string[] } {
     const project = (this.hq.store.db.prepare('SELECT project FROM identities WHERE id = ?').get(identity) as { project: string | null } | undefined)?.project;
-    let { items } = this.recall({ identity, shift: '', query, limit: 8 });
+    let items = this.search([query], 8, '');
     if (project) items = [...items.filter((i) => i.ref.includes(`projects/${project}/`)), ...items.filter((i) => !i.ref.includes(`projects/${project}/`))];
     if (!items.length) return { others: [] };
     const [first, ...rest] = items;

@@ -97,7 +97,7 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       + '(e.g. ["מספר החירום של ביטוח הבריאות", "health insurance emergency number"]); do not retry with another language. '
       + 'The first item comes with the full record, the rest as snippets.', {
       query: s('Search terms or a record id'),
-      queries: strs('Reformulations: at least one Hebrew and one English'),
+      queries: strs('Reformulations: at least one Hebrew and one English, up to 8, short'),
       scope: s('company | project:<p> | personal:<domain> | archive'),
       limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Max results (default 8)' },
     }, []),
