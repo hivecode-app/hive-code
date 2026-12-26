@@ -76,6 +76,7 @@ async function setup(units: () => Unit[], org = ORG, fails?: (script: string) =>
   hq.store.db.prepare(`INSERT INTO shifts (id, identity, shift_no, state, started_at) VALUES ('eli-1', 'eli', 1, 'live', ?)`).run(env.clock.t);
   const fake = fakeMachine(env, units, machine, fails);
   hq.resources.machines = () => [fake.machine];
+  hq.unreservedWatch.installed = true;
   const tick = async (ms: number) => { env.clock.t += ms; await hq.resources.sample(); await hq.unreservedWatch.sweep(); };
   const told = (to: string) => (hq.store.db.prepare(`SELECT body FROM messages WHERE to_identity = ? AND from_identity = 'hq' AND id LIKE 'unreserved-%' ORDER BY created_at`).all(to) as { body: string }[]).map((r) => r.body);
   await tick(0);
@@ -381,5 +382,28 @@ test('a weight hq cannot put back is tried again, and after three failures the o
   assert.equal((hq.store.db.prepare(`SELECT COUNT(*) n FROM meta WHERE key LIKE 'unreserved_watch.%'`).get() as { n: number }).n, 0);
   await tick(30_000);
   assert.equal(execs.length, 4, 'given up: no fourth try');
+  await env.cleanup();
+});
+
+test('a shift this hq does not know, or an hq that is not the installed one, is never slowed down', async () => {
+  const a = await setup(() => [{ path: `${SHIFTS}/company-shift@other-1.service`, cores: 6 }]);
+  await readFor(a.tick, SUSTAIN_MS + ESCALATE_MS + 60_000);
+  assert.deepEqual([a.execs, a.told('rotem')], [[], []]);
+  await a.env.cleanup();
+  const b = await setup(() => [{ path: SHIFT, cores: 6 }]);
+  b.hq.unreservedWatch.installed = false;
+  await readFor(b.tick, SUSTAIN_MS + ESCALATE_MS + 60_000);
+  assert.deepEqual([b.execs, b.told('eli')], [[], []]);
+  await b.env.cleanup();
+});
+
+test('a lowering that failed may still have changed the weight: it is put back when the shift is calm', async () => {
+  let cores = 4;
+  const { env, tick, execs } = await setup(() => [{ path: SHIFT, cores }], ORG, (script) => /CPUWeight=10;/.test(script));
+  await readFor(tick, SUSTAIN_MS + ESCALATE_MS + 30_000);
+  cores = 0;
+  await readFor(tick, CALM_MS + 30_000);
+  assert.equal(execs.length, 2);
+  assert.match(execs[1]!, /CPUWeight=100$/);
   await env.cleanup();
 });

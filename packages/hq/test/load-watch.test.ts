@@ -122,6 +122,18 @@ test('time with no readings is not time under load', async () => {
   } finally { await env.cleanup(); }
 });
 
+test('hq that was down after the lead heard does not count that time against them', async () => {
+  const { env, clock, run, told } = await setup(BUSY);
+  try {
+    await run(LOADED_MS + TICK);
+    clock.advance(3 * 60 * 60_000);
+    await run(SOLVE_MS - TICK);
+    assert.deepEqual(told('owner'), []);
+    await run(2 * TICK);
+    assert.match(told('owner')[0]!, /כבר 2\d דקות.*לפני 15 דקות/);
+  } finally { await env.cleanup(); }
+});
+
 test('no project explains the load: the monitoring lead hears', async () => {
   const { env, run, told } = await setup([row({ project: null, name: 'x', cpuPct: 700 })]);
   try {
@@ -139,10 +151,14 @@ test('safeCommand shows the program and plain words, never a value', () => {
     [['bash', '-c', 'export KEY=abc'], 'bash'],
     [['curl', 'https://user:pw@host/x'], 'curl'],
     [['env', 'TOKEN=abc', 'x'], 'env'],
-    [['tool', 'login', 'hunter'], 'tool login'],
+    [['tool', 'login', 'hunter'], 'tool'],
     [['mysql', '-phunter2'], 'mysql'],
     [['tool', 'AbC123xyz'], 'tool'],
-    [['postgres: ran lumo [local]'], 'postgres ran lumo'],
+    [['postgres: ran lumo [local]'], 'postgres'],
+    [['sqlplus', 'scott/tiger@orcl'], 'sqlplus'],
+    [['smbclient', '//srv/share', 'hunter'], 'smbclient'],
+    [['curl', 'hooks.slack.com/services/T0/B0/abcdef'], 'curl'],
+    [['tool', 'run', 'hunter'], 'tool run'],
     [[], ''],
   ];
   for (const [argv, want] of cases) assert.equal(safeCommand(argv), want);

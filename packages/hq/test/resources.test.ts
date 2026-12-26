@@ -334,3 +334,12 @@ test('company-run: ה-scope שלו נספר לפי ה-lease, למשימה ולפ
   // the user manager keeps only what is its own
   assert.deepEqual(rows.filter((r) => r.kind === 'other').map((r) => [r.project, r.memMb]), [['agent-company', 1500]]);
 });
+
+test('threads that were not read are not a missing part of the resources screen', async () => {
+  const env = await makeEnv({ org: ORG });
+  const { hq } = env;
+  hq.resources.machines = () => [{ name: 'local', run: async (s) => (s.includes('docker-ps') ? DOCKER_OUT : FAST_OUT.replace('##rc threads 0', '##rc threads 124')) }];
+  await hq.resources.sample();
+  assert.deepEqual(hq.resources.view().machines[0]!.unmeasured, []);
+  await env.cleanup();
+});

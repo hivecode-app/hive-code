@@ -75,8 +75,13 @@ export class LoadWatch {
     let st = this.load();
     if (st?.last === r.at) return;
     const over = r.load1 / r.cpus > cfg.capacity.maxLoad;
-    // Readings that stopped for a while (hq was down) prove nothing about the time between them.
-    if (st && !st.told && r.at - st.last > 3 * SAMPLE_EVERY_MS) st = null;
+    // Readings that stopped for a while (hq was down) prove nothing about the time between them: the clocks skip it.
+    const gap = st ? r.at - st.last : 0;
+    if (st && gap > 3 * SAMPLE_EVERY_MS) {
+      st.since += gap;
+      if (st.told) st.told += gap;
+      if (st.calm) st.calm += gap;
+    }
     if (!over) {
       if (!st) return;
       st.calm ??= r.at;

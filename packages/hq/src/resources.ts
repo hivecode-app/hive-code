@@ -457,7 +457,8 @@ export class Resources {
         { at: number; error: string | null; mem_total_mb: number | null; mem_avail_mb: number | null; load1: number | null; cpus: number | null;
           disk_pct: number | null; disk_free_mb: number | null; unmeasured: string; docker_df: string | null } | undefined;
       if (!r) return { name, label, measured: false, at: null, error: 'עוד לא נקרא (אין קריאה אחת שנשמרה)', unmeasured: ['memory', 'disk', 'cgroups', 'docker'], mem: null, load1: null, cpus: null, disk: null, docker_df: null, holders: [], unidentified: [] };
-      const unmeasured = JSON.parse(r.unmeasured) as Part[];
+      // threads: only the unreserved watch reads them, and the app shows no figure that would be missing
+      const unmeasured = (JSON.parse(r.unmeasured) as Part[]).filter((p) => p !== 'threads');
       const stale = now - r.at > 3 * SAMPLE_EVERY_MS;
       const rows = db.prepare(`SELECT kind, project, name, mem_mb, cpu_pct FROM resource_usage WHERE machine = ? AND at = ?`).all(name, r.at) as
         { kind: Kind; project: string | null; name: string; mem_mb: number; cpu_pct: number | null }[];

@@ -91,10 +91,14 @@ export class CpuMeter {
   }
 }
 
+/** Words of build and test tools that say what runs. Anything else on a command line may be a password, and is not shown. */
+const SAFE_WORDS = new Set(['run', 'test', 'build', 'install', 'ci', 'exec', 'check', 'lint', 'analyze', 'compile', 'compose', 'up', 'pub', 'get', 'apk',
+  'start', 'dev', 'serve', 'watch', 'pytest', 'jest', 'vitest', 'tsc', 'eslint', 'bundle', 'assemble', 'typecheck']);
+const SCRIPT = /^[\w-]+(\.[\w-]+)*\.(m?[jt]s|cjs|tsx|py|sh|dart|jar|rb|php|snapshot)$/;
+
 /**
- * A command as it may be shown to a person: the program, and up to three words after it that cannot hold a secret (a plain
- * lowercase word such as a subcommand, or the last part of a path). It stops at the first argument that is anything else (a
- * flag, whose value may follow it, an assignment, a URL) and after a word that announces a secret. Empty = nothing to show.
+ * A command as it may be shown to a person: the program, and after it only what is known not to hold a secret: a word of
+ * SAFE_WORDS, the name of an npm script, the file name of a script, a program under node_modules. It stops at anything else.
  */
 export function safeCommand(argv: string[]): string {
   const parts = argv.length === 1 ? argv[0]!.trim().split(/\s+/) : argv;
@@ -104,10 +108,11 @@ export function safeCommand(argv: string[]): string {
   let rest = parts.slice(1);
   if (/^node(js)?$/.test(program)) while (/^--[a-z-]+(=.*)?$/.test(rest[0] ?? '') && !/^--(eval|print|env)/.test(rest[0]!)) rest = rest.slice(1);
   for (const a of rest.slice(0, 3)) {
-    const word = /^[a-z][a-z:-]{0,19}$/.test(a) ? a : /^[\w./@+-]+$/.test(a) && a.includes('/') || /^[\w-]+(\.[\w-]+)*\.[a-z]{1,5}$/.test(a) ? a.split('/').pop()! : '';
-    if (!word || a.startsWith('-') || word.length > 40) break;
-    out.push(word);
-    if (/login|auth|token|pass|secret|key|cred/i.test(a)) break;
+    const base = a.split('/').pop()!;
+    const script = /^(npm|pnpm|yarn|bun)$/.test(program) && out[1] === 'run' && out.length === 2 && /^[a-z][a-z:-]{0,30}$/.test(a);
+    if (SAFE_WORDS.has(a) || script) out.push(a);
+    else if (!a.includes('://') && base.length <= 60 && (SCRIPT.test(base) || (/(^|\/)node_modules\//.test(a) && /^[\w-]+$/.test(base)))) out.push(base);
+    else break;
   }
   return out.join(' ');
 }

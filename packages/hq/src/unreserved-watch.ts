@@ -18,6 +18,7 @@
 import { createHash } from 'node:crypto';
 import type { Hq } from './hq.ts';
 import { BROWSER, OWNER_SESSIONS, type Usage } from './resources.ts';
+import { shiftsSlice } from './memory-limit.ts';
 import { projectLead } from './org.ts';
 import { LOCAL, q } from './nodes.ts';
 import { safeCommand } from './proc.ts';
@@ -73,6 +74,8 @@ export class UnreservedWatch {
   private hq: Hq;
   private busy = false;
   private seen = new Map<string, number>();
+  /** Only the installed hq: a dev run or a test sees the same units and must not touch them. Replaced in tests. */
+  installed = shiftsSlice() !== null;
   constructor(hq: Hq) { this.hq = hq; }
 
   async sweep(): Promise<void> {
@@ -82,6 +85,7 @@ export class UnreservedWatch {
   }
 
   private async run(): Promise<void> {
+    if (!this.installed) return;
     const { store, resources } = this.hq;
     const states = this.load();
     // Off: what hq lowered goes back, and no clocks are kept, so turning it on never warns on a run that began before.
@@ -140,7 +144,7 @@ export class UnreservedWatch {
   /** A shift, or a scope that is no unit's part; not company-run's scope, CI, docker, the owner's sessions or the browser. */
   private watched(u: Usage): boolean {
     if (u.lease != null) return false;
-    if (u.kind === 'shift') return !!u.shift;
+    if (u.kind === 'shift') return !!u.shift && this.hq.shifts.active().some((s) => s.id === u.shift && s.kind !== 'foreign');
     // An ssh with a terminal (`sshd: ran@pts/3`) is a person's; workers' ssh has none (`@notty`).
     return u.kind === 'other' && /\.scope$/.test(u.unit!) && !/(^|\/)docker-/.test(u.unit!) && u.project !== OWNER_SESSIONS && u.project !== BROWSER
       && !/sshd: \S+@pts\//.test(u.cmd ?? '');
@@ -231,7 +235,7 @@ ${cpu && !u.shift ? 'שום דבר לא נהרג ולא מואט: hq לא הפע
    * tries again; after RESTORE_TRIES in a row the owner and the monitoring lead hear how to put it back by hand.
    */
   private async restore(key: string, st: State): Promise<boolean> {
-    if (!st.lowered || st.lowerError) return true;
+    if (!st.lowered) return true; // also after a failed lowering: one that timed out may have changed the weight
     const [machine, path] = key.split('\0') as [string, string];
     const cmd = `systemctl --user set-property --runtime ${q(unitName(path))} CPUWeight=${st.orig || 100}`; // an empty CPUWeight= leaves the kernel's old weight (cpu-priority.ts)
     try {
@@ -244,7 +248,7 @@ ${cpu && !u.shift ? 'שום דבר לא נהרג ולא מואט: hq לא הפע
       st.restoreTries = (st.restoreTries ?? 0) + 1;
       this.hq.store.emit('unreserved.restore_failed', st.to, { machine, unit: path, error, tries: st.restoreTries });
       if (st.restoreTries < RESTORE_TRIES) { this.save(key, st); return false; }
-      const body = `לא הצלחתי להחזיר את עדיפות המעבד של \`${unitName(path)}\` ב-${this.hq.resources.labelOf(machine)} אחרי ${RESTORE_TRIES} ניסיונות (${error}). היא נשארה \`CPUWeight=${LOW_WEIGHT}\`. להחזיר ביד:\n\`${cmd}\``;
+      const body = `לא הצלחתי להחזיר את עדיפות המעבד של \`${unitName(path)}\` ב-${this.hq.resources.labelOf(machine)} אחרי ${RESTORE_TRIES} ניסיונות (${error}). ייתכן שהיא נשארה \`CPUWeight=${LOW_WEIGHT}\`. להחזיר ביד:\n\`${cmd}\``;
       for (const to of new Set([st.to, this.hq.cfg.monitoringLeadId])) {
         if (to) this.hq.mailbox.tell({ msg_id: `unreserved-${createHash('sha1').update(key).digest('hex').slice(0, 10)}-${st.lowered}-stuck-${to}`, from: 'hq', to, kind: 'system', priority: 'next', body });
       }
