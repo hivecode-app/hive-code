@@ -90,16 +90,17 @@ export const consumersCmd = (paths: string[] = []) => paths.length
   : CONSUMERS_CMD;
 
 export type CleanScope = 'machine' | 'company';
-/** `volumes`: unused anonymous docker volumes go too. They are the whole machine's, so never with --company-only. */
+/** `volumes`: unused anonymous docker volumes go too. They are the whole machine's, so never with --company-only. Only a scope
+ *  that says `machine` reaches past the company's files: a value that is missing or misspelled does not. */
 export const cleanArgs = (closed: number[], scope: CleanScope, volumes = false): string[] =>
-  ['--json', ...(volumes && scope === 'machine' ? ['--volumes'] : []), '--closed-tasks', closed.join(','), ...(scope === 'company' ? ['--company-only'] : [])];
+  ['--json', ...(volumes && scope === 'machine' ? ['--volumes'] : []), '--closed-tasks', closed.join(','), ...(scope === 'machine' ? [] : ['--company-only'])];
 /** The last line the script prints; --company-only answers with the names it removed and no sizes. */
 export function cleanResult(out: string): CleanResult {
   const r = JSON.parse(out.trim().split('\n').pop()!) as CleanResult & { removed?: string[] };
   return r.removed ? { freed: 0, steps: [{ name: 'company', freed: 0, note: r.removed.join(' ') }] } : r;
 }
 
-export function localMachine(path: string, extra: () => string[] = () => [], scope: CleanScope = 'machine'): Machine {
+export function localMachine(path: string, extra: () => string[] = () => [], scope: CleanScope = 'company'): Machine {
   return {
     name: 'local',
     async usage() {
@@ -122,7 +123,7 @@ type Exec = (cmd: string, input?: string, timeoutMs?: number) => Promise<string>
  * A node mirrors this machine's $HOME and checkouts (nodes.ts), so the same script is at the same path there.
  * `volumes`: may the cleaning remove unused anonymous docker volumes there. Not on a portable node, the owner's laptop (task 3730).
  */
-export function remoteMachine(name: string, exec: Exec, scope: CleanScope = 'machine', volumes = false): Machine {
+export function remoteMachine(name: string, exec: Exec, scope: CleanScope = 'company', volumes = false): Machine {
   return {
     name,
     async usage() {

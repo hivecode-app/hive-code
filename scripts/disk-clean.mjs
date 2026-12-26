@@ -4,7 +4,7 @@
 // finished tasks. Run daily by deploy/agent-company-disk-clean.timer, and by hq (disk-watch.ts) when the disk passes PRESSED_AT (80%),
 // here and, over ssh, on the nodes.
 //
-//   node scripts/disk-clean.mjs [--dry-run] [--json] [--volumes] [--closed-tasks 3,7,12]
+//   node scripts/disk-clean.mjs [--dry-run] [--json] [--volumes] [--closed-tasks 3,7,12] [--as-configured | --company-only]
 //
 // It prunes docker build cache (6h) and unused images (24h), cuts to 0 a running container's log over 1GB, verifies the npm cache, trims the user journal to 300MB,
 // removes entries of the user's Go build cache unused for 24 hours and of the Dart analyzer's cache unused for 7 days,
@@ -865,6 +865,11 @@ export async function clean(opts = {}) {
   return result;
 }
 
+/** `--as-configured` (the daily timer): may it clean the whole machine? Only when hq.config.json says so, as in hq (config.ts diskClean). */
+export function wholeMachine(stateDir) {
+  try { return JSON.parse(readFileSync(join(stateDir, 'hq.config.json'), 'utf8')).diskClean === 'machine'; } catch { return false; }
+}
+
 /** New installs clean only incomplete daily snapshots left by their own dead backup process. */
 export function cleanCompany(stateDir, now = Date.now()) {
   const root = join(stateDir, 'daily-backups');
@@ -885,8 +890,9 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   const argv = process.argv.slice(2);
   const ki = argv.indexOf('--closed-tasks');
   const closedTasks = ki >= 0 ? (argv[ki + 1] ?? '').split(',').filter(Boolean).map(Number) : undefined;
-  if (argv.includes('--company-only')) {
-    console.log(JSON.stringify(cleanCompany(process.env.AGENT_COMPANY_STATE || join(homedir(), '.local/state/agent-company'))));
+  const stateDir = process.env.AGENT_COMPANY_STATE || join(homedir(), '.local/state/agent-company');
+  if (argv.includes('--company-only') || (argv.includes('--as-configured') && !wholeMachine(stateDir))) {
+    console.log(JSON.stringify(cleanCompany(stateDir)));
     process.exit(0);
   }
   const r = await clean({ dryRun: argv.includes('--dry-run'), volumes: argv.includes('--volumes'), closedTasks });

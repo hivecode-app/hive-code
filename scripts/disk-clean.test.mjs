@@ -5,7 +5,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pickTmp, byName, heldUnder, parseBytes, clean, cleanTaskTmp, TMP_MARK, taskOf, taskIn, rootCache } from './disk-clean.mjs';
+import { pickTmp, byName, heldUnder, parseBytes, clean, cleanTaskTmp, wholeMachine, TMP_MARK, taskOf, taskIn, rootCache } from './disk-clean.mjs';
 
 const made = [];
 const mkdtemp = (prefix) => { const d = mkdtempSync(prefix); made.push(d); return d; };
@@ -734,4 +734,14 @@ test('cleanTaskTmp: a directory hq did not make for this task stays, whatever is
   assert.equal(existsSync(join(tmp, 't6', 'work.txt')), true);
 
   assert.equal((await run(6, '/other/.worktrees/company-t6-2')).removed, true, 'its own, after a move');
+});
+
+test('--as-configured: the whole machine only when hq.config.json says so', () => {
+  const dir = mkdtemp(join(tmpdir(), 'dcs-'));
+  const says = (text) => { writeFileSync(join(dir, 'hq.config.json'), text); return wholeMachine(dir); };
+  assert.equal(wholeMachine(dir), false, 'no config');
+  assert.equal(says('{}'), false);
+  assert.equal(says('{"diskClean":"company"}'), false);
+  assert.equal(says('{ broken'), false);
+  assert.equal(says('{"diskClean":"machine"}'), true);
 });

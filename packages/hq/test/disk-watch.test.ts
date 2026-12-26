@@ -173,10 +173,19 @@ test('disk_clean "company": the cleaning is told to stay inside the company, and
   assert.match(cmds[0]!, /--company-only/);
 });
 
-test('a machine set up by hand keeps the full cleaning; the installer asks for the company one', async () => {
+test('the whole machine is cleaned only where hq.config.json says so: not by default, and not on a value nobody knows', async () => {
   const { readFileSync } = await import('node:fs');
   const e = await makeEnv({ noStart: true });
-  assert.equal(e.hq.cfg.diskClean, 'machine');
+  assert.equal(e.hq.cfg.diskClean, 'company');
+  const { cleanArgs, remoteMachine } = await import('../src/disk-watch.ts');
+  assert.ok(cleanArgs([3], undefined as never).includes('--company-only'));
+  assert.ok(cleanArgs([3], 'Machine' as never, true).includes('--company-only'), 'a typing mistake cleans less, not more');
+  assert.ok(!cleanArgs([3], 'company', true).includes('--volumes'));
+  const cmds: string[] = [];
+  await remoteMachine('n2', async (c) => { cmds.push(c); return '{"removed":[]}\n'; }).clean([3]);
+  assert.match(cmds[0]!, /--company-only/, 'a node, with nothing said');
+  // The daily timer runs the script itself, without hq.
+  assert.match(readFileSync(new URL('../../../deploy/agent-company-disk-clean.service', import.meta.url), 'utf8'), /^ExecStart=.*disk-clean\.mjs .*--as-configured/m);
   assert.match(readFileSync(new URL('../../../scripts/install.sh', import.meta.url), 'utf8'), /^c\.diskClean \?\?= 'company';$/m);
 });
 
@@ -184,7 +193,7 @@ test('docker volumes נמחקים בשרת, ולא בלפטופ (node שהוא p
   const { DiskWatch } = await import('../src/disk-watch.ts');
   const cmds: Record<string, string> = {};
   const node = (name: string, portable?: boolean) => ({ def: { name, portable }, exec: async (c: string) => { cmds[name] = c; return '{"freed":0,"steps":[]}'; } });
-  const hq = { cfg: { stateDir: '/tmp', companyDir: '/tmp' }, nodes: { list: [node('ci-host2'), node('laptop', true)] } } as unknown as ConstructorParameters<typeof DiskWatch>[0];
+  const hq = { cfg: { stateDir: '/tmp', companyDir: '/tmp', diskClean: 'machine' }, nodes: { list: [node('ci-host2'), node('laptop', true)] } } as unknown as ConstructorParameters<typeof DiskWatch>[0];
   for (const m of new DiskWatch(hq).machines().filter((x) => x.name !== 'local')) await m.clean([3]);
   assert.match(cmds['ci-host2']!, / --volumes /);
   assert.doesNotMatch(cmds.laptop!, /--volumes/);
