@@ -1054,11 +1054,11 @@ export class Scheduler {
     }
     this.store.emit('task.state', identity, { id: t.id, state: 'running', shift: row.id });
     // One prompt per run of the shift: a resumed run gets the task again (the old prompt id would be a no-op).
-    // After a safeguards' stop it went on without the brief, which may be what was stopped (fresh-conversation.ts): not again here either.
+    // After a safeguards' stop it went on without the brief, which may be what was stopped (fresh-conversation.ts): not again here either, nor what quotes it: the conditions for the end, and why the task exists.
     const stopped = this.store.db.prepare('SELECT 1 FROM shifts WHERE task_id = ? AND end_reason = ? LIMIT 1').get(t.id, MODEL_FRESH) != null;
     this.mailbox.tell({ msg_id: `task-${t.id}-${row.id}-${row.started_at}`, from: openedBy ?? lead ?? 'hq', to: identity, priority: 'next',
       body: [stopped ? `משימה ${t.id} ממשיכה מה-\`handoff\`. ההנחיה המקורית לא מצורפת בכוונה: מנגנון הבטיחות עצר בקשה בשיחה קודמת שלה. מה שנעצר נשאר סגור, ואם חסר משהו להמשך, שואלים את מי שפתח את המשימה.`
-        : `Task ${t.ref ?? `#${t.id}`}: ${t.title}`, ws?.note, assigned ? this.standingNote(t, openedBy ?? lead) : null, stopped ? null : t.body, checksNote(this.store, t.id), this.promptNote(), context]
+        : `Task ${t.ref ?? `#${t.id}`}: ${t.title}`, ws?.note, assigned ? this.standingNote(t, openedBy ?? lead) : null, stopped ? null : t.body, checksNote(this.store, t.id, { words: !stopped }), this.promptNote(), stopped ? null : context]
         .filter(Boolean).join('\n\n') });
     return true;
   }
@@ -1369,7 +1369,7 @@ export class Scheduler {
    * worktree, on the machine it ran on (task 3209): before, it waited for disk-clean, hours to a day after close. Only
    * that directory, only when hq made it for this task (its mark), and only when nothing holds it (cleanTaskTmp in
    * scripts/disk-clean.mjs); otherwise it stays, and the event
-   * names who holds it: disk-clean is the net for it. Always scripts/task-tmp-clean.mjs in a child process, here as on a
+   * names who holds it: disk-clean is the net for it, where the config lets it clean the whole machine. Always scripts/task-tmp-clean.mjs in a child process, here as on a
    * node, with a timeout: the /proc scan, du and rm of gigabytes never block hq. In the background, beside the worktree's
    * close, so a node that hangs does not hold up the closes after it. Once per task (a close may be retried); one that
    * threw, again with the next try.

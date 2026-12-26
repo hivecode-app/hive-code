@@ -50,12 +50,13 @@ export function recordChecks(store: Meta, id: number, a: Record<string, unknown>
     : 'The task was opened without `done_when` (what must be true at the end), so closing it will not show what was proven. One line is enough: send it to the worker with `tell`, and it names it in `proof` as `check`.';
 }
 
-/** The part of the task's message about how it closes; null when there is nothing special about it. */
-export function checksNote(store: Pick<Store, 'getMeta'>, id: number): string | null {
+/** The part of the task's message about how it closes; null when there is nothing special about it. `words: false`: without
+ *  the conditions themselves, for a task whose brief is held back (scheduler.ts, after a safeguards' stop). */
+export function checksNote(store: Pick<Store, 'getMeta'>, id: number, o: { words?: boolean } = {}): string | null {
   const { checks, no_code } = checksOf(store, id);
   const parts = [
     no_code ? '**No code in this task** (research, design): no PR, code review or merge, so skip those steps. The result is what you report.' : '',
-    checks.length ? ['**Done when:**', ...checks.map((c, i) => `${i + 1}. ${c}`), '',
+    checks.length && o.words !== false ? ['**Done when:**', ...checks.map((c, i) => `${i + 1}. ${c}`), '',
       'When you close with `status` done, say for each one in `proof`, in this order or with its exact text in `check`, whether it was proven and how, and list in `not_checked` what you did not check. "Not proven" is a good answer when it is the truth: the owner sees it.'].join('\n') : '',
   ].filter(Boolean);
   return parts.length ? parts.join('\n\n') : null;

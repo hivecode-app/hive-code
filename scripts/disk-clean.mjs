@@ -604,7 +604,8 @@ function tmpMark(path) {
  * the mark shift-host left when it made the directory for this task's worktree (TMP_MARK): `/tmp/t<N>` is a name any tool may
  * use, and what is in another's may be work no one can bring back. Then
  * ours or root's, a directory and never a symlink, and nothing holding it (a process or a mount we can see, a running
- * container's mount). Not marked, held, or who holds what unknown: it stays, named with why, and clean() is the net for it later.
+ * container's mount). Not marked, held, or who holds what unknown: it stays, named with why. clean() is the net for it
+ * later, where it runs (diskClean 'machine'); elsewhere it waits for the machine's own cleaning of /tmp.
  * `opts.worktree`: the task's. → { path, removed, freed, missing?, held?, error? }
  */
 export async function cleanTaskTmp(task, opts = {}) {
