@@ -12,6 +12,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../model/company_time.dart' as company_time;
 import '../model/models.dart';
 import '../model/task_progress.dart';
+import '../theme/icon_set.dart';
 import 'backend.dart';
 import 'error_report.dart';
 import 'uploads.dart';
@@ -1157,7 +1158,11 @@ class _StoreHostState extends State<StoreHost> {
   }
 
   @override
-  Widget build(BuildContext context) => StoreScope(store: widget.store, version: _version, child: widget.child);
+  Widget build(BuildContext context) => StoreScope(
+    store: widget.store,
+    version: _version,
+    child: IconSet(fresh: widget.store.data?.switchOn(CompanyData.kNewDesign) ?? false, child: widget.child),
+  );
 }
 
 /// Holds store updates back from a part of the screen nobody can see: a tab that is not showing,
