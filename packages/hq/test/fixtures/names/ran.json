@@ -405,7 +405,7 @@
             "items": {
               "type": "object"
             },
-            "description": "With done, when the task has \"Done when\": one item for each, in the same order: {proven: true, how: \"how you know\"} or {proven: false, how: \"why not\"}. A condition you got later, not in that list, comes after them with its text in check. In his words, one line each: he sees it"
+            "description": "With done, when the task has \"Done when\": one item for each, in the same order or with its exact text in check: {proven: true, how: \"how you know\"} or {proven: false, how: \"why not\"}. A condition you got later, not in that list, also goes with its text in check. In his words, one line each: he sees it"
           },
           "not_checked": {
             "type": "array",
