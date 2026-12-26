@@ -178,6 +178,8 @@ export class Scheduler {
   /** Night mode (night.ts) plugs in here: the scope filter, a note for every task prompt, and a look after each fill. */
   scope: () => string[] | null = () => null;
   promptNote: () => string | null = () => null;
+  /** What is around the task (task-context.ts), wired by hq: the last part of its message. */
+  taskContext: (t: TaskRow) => Promise<string | null> = async () => null;
   afterFill: () => void = () => {};
   /** Worktrees per task in the project's checkout (B.5). Tests swap in one over a temp repo. */
   workspaces = new Workspaces();
@@ -806,6 +808,8 @@ export class Scheduler {
     // A standing worker starts each task clean: a new session, not its previous task's or a conversation's. A
     // restart of this same task (crash, stuck) follows the usual resume rules.
     const fresh = assigned && this.shifts.last(identity)?.task_id !== t.id;
+    // Composed before the launch: between the running state and the message there is nothing to wait for.
+    const context = await this.taskContext(t);
     let row;
     try {
       // spareTurn: a message may have started a turn during the worktree setup. The task waits for it, no backoff.
@@ -831,7 +835,7 @@ export class Scheduler {
     this.store.emit('task.state', identity, { id: t.id, state: 'running', shift: row.id });
     // One prompt per run of the shift: a resumed run gets the task again (the old prompt id would be a no-op).
     this.mailbox.tell({ msg_id: `task-${t.id}-${row.id}-${row.started_at}`, from: openedBy ?? lead ?? 'hq', to: identity, priority: 'next',
-      body: [`Task ${t.ref ?? `#${t.id}`}: ${t.title}`, ws?.note, assigned ? this.standingNote(t, openedBy ?? lead) : null, t.body, this.promptNote()]
+      body: [`Task ${t.ref ?? `#${t.id}`}: ${t.title}`, ws?.note, assigned ? this.standingNote(t, openedBy ?? lead) : null, t.body, this.promptNote(), context]
         .filter(Boolean).join('\n\n') });
     return true;
   }

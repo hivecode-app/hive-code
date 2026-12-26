@@ -35,6 +35,7 @@ import type { ShowArgs, ShowResult } from './artifacts.ts';
 import { UploadError } from './uploads.ts';
 import { autoModeRefusal, markStuck, PERMISSION_MODES, workerTask, type PermissionMode } from './permission-mode.ts';
 import { CODEX_LABEL, CODEX_MODEL_LABEL } from './codex-quota.ts';
+import { recordSource } from './task-context.ts';
 import { needsToLabels } from './nodes.ts';
 
 const OPS: ReadonlySet<OpName> = new Set(['show', 'tell', 'ask', 'remember', 'handoff', 'status', 'open_team', 'close_team', 'request_go', 'open_ticket', 'compose_home', 'withdraw_ask', 'withdraw_go']);
@@ -383,7 +384,9 @@ export class Ingest {
         // What the task changes for him, in his words: the task page shows it instead of the brief, which is for the worker.
         const about = taskSummary(a.about);
         if (about && !this.hq.store.getMeta(`task-about:${task.id}`)) this.hq.store.setMeta(`task-about:${task.id}`, about);
-        return { ok: true, id: e.id, ref: `task-${task.id}`, result: { task: task.id, state: task.state } };
+        // A missing source is only a warning for now, not a rejection.
+        const warning = recordSource(this.hq.store, task.id, a);
+        return { ok: true, id: e.id, ref: `task-${task.id}`, result: { task: task.id, state: task.state, ...(warning ? { warning } : {}) } };
       }
       case 'close_team': {
         // Closing = completing the task: its shift stops (task_done), the worktree is preserved and removed, and

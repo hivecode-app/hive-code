@@ -24,6 +24,7 @@ import { Mailbox, noForeignInjector, type ForeignInjector } from './mailbox.ts';
 import { Uploads } from './uploads.ts';
 import { AppReleases } from './app-release.ts';
 import { Scheduler } from './scheduler.ts';
+import { taskContext } from './task-context.ts';
 import { Night, type IssueSource } from './night.ts';
 import { Watchdog } from './watchdog.ts';
 import { Rotator } from './rotation.ts';
@@ -240,6 +241,16 @@ export class Hq {
     this.resources = new Resources(this);
     this.shifts.primeRecall = (identity, query) => this.ingest.primeRecall(identity, query);
     this.shifts.domainPage = (project, domain) => this.memoryFiles.domainPage(project, domain);
+    this.scheduler.taskContext = async (t) => {
+      try {
+        return await taskContext({ store: this.store, companyDir: cfg.companyDir,
+          recall: (query) => this.ingest.recall({ identity: t.identity ?? 'hq', shift: '', query, limit: 50 }) }, t);
+      } catch (e) {
+        // Background only: the task starts without it, and the event says so.
+        this.store.emit('task.context_failed', t.identity, { id: t.id, error: (e as Error).message });
+        return null;
+      }
+    };
     this.inbox.setNotifier((item) => this.store.bg(this.pusher.notify(item), 'push.notify'));
     // task 986: a fault of the system (an incident, a failed delivery or shift) is the manager's, the moment it comes in.
     // He hears from the manager only what is blocked on him. A fault the error-catcher caught goes there as an ask (mailbox.ask).
