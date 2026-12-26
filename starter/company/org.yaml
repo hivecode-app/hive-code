@@ -78,6 +78,10 @@ identities:
         what: Tells the owner when an urgent task cannot start because the machine is short of memory
         when: after 10 minutes of waiting
         enabled: true
+      - id: spin-watch
+        what: Stops starting a task again after its shift fell 3 times in a row, and tells the team lead why. Also tells the team lead when a worker repeats the same action with the same result 4 times in a row; that worker is not stopped
+        when: when it happens
+        enabled: true
       - id: stall-watch
         what: Reminds the team lead when a project stands still with work open
         when: every minute
