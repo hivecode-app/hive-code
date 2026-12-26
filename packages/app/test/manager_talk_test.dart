@@ -20,7 +20,7 @@ import 'package:agent_company/ui/product/search_screen.dart';
 import 'package:agent_company/ui/product/settings.dart';
 import 'package:agent_company/ui/product/shell.dart';
 import 'package:agent_company/ui/tasks/task_screen.dart';
-import 'package:agent_company/ui/tasks/tasks_screen.dart';
+import 'package:agent_company/ui/tasks/tasks_home.dart';
 import 'package:agent_company/ui/workspace/manager_button.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -157,7 +157,7 @@ void main() {
     expect(talk.phase, TalkPhase.locked);
     NavScope.read(tester.element(find.byType(ManagerButton))).go(AppTab.tasks);
     await settle(tester);
-    expect(find.byType(ProductTasks), findsOneWidget);
+    expect(find.byType(TasksHome), findsOneWidget);
     await tester.tap(find.bySemanticsLabel('Cancel the recording'));
     await settle(tester);
     expect(talk.phase, TalkPhase.off);

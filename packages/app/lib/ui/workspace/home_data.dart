@@ -24,14 +24,14 @@ class HomeData {
   late final Map<int, TaskProgress> _progress = {for (final t in pipeline) t.id: t};
   TaskProgress? progress(int id) => _progress[id];
 
-  late final List<HomeWait> allWaits = [for (final w in d.needsYou) _wait(w)];
+  late final List<HomeWait> allWaits = [for (final w in d.needsYou) waitOf(w)];
   List<HomeWait> waitsOf(String? project) => project == null ? allWaits : [for (final w in allWaits) if (w.project == project) w];
   late final List<HomeWait> waits = waitsOf(project);
 
   /// The first thing that waits for him outside the project he filters by.
   HomeWait? get elsewhere => project == null ? null : allWaits.where((w) => w.project != project).firstOrNull;
 
-  HomeWait _wait(WaitItem w) {
+  HomeWait waitOf(WaitItem w) {
     final asked = w.inboxId == null ? null : pipeline.where((t) => t.requests.any((r) => r.id == w.inboxId)).firstOrNull;
     final open = asked != null ? null : d.openTasks.where((t) => t.worker == w.from && t.state == OpenTaskState.waitingForYou).firstOrNull;
     return (item: w, task: asked == null ? open?.title : plainTitle(asked.title), project: _known(asked?.project ?? open?.project) ?? d.projectOf(w.from));

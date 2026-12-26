@@ -1725,5 +1725,15 @@
   "talkSending": "בשליחה",
   "talkSent": "נשלח",
   "talkKept": "זה לא נשלח. מה שנקלט מחכה בשיחה",
-  "talkBusy": "יש הקלטה אחרת שעוד פועלת. קודם מסיימים אותה"
+  "talkBusy": "יש הקלטה אחרת שעוד פועלת. קודם מסיימים אותה",
+  "tasksPutOff": "נדחו",
+  "tasksUndecided": "מחכות להחלטה",
+  "tasksQueuePlace": "{place, plural, =1{ראשונה בתור} other{מקום {place} בתור}}",
+  "tasksReadyToRelease": "מוכן לשחרור",
+  "tasksReleaseStuck": "נכנסה לקוד, ומחכה לשחרור יותר משבוע",
+  "tasksCode": "PR #{number}",
+  "tasksShowBoard": "להציג כלוח",
+  "tasksShowList": "להציג כרשימה",
+  "tasksFinishedWeek": "הסתיים השבוע",
+  "tasksColumnEmpty": "ריק"
 }
