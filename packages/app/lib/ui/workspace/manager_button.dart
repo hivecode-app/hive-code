@@ -1,6 +1,7 @@
 // The main manager from anywhere: a button that floats over every page of the new design that has no conversation of
 // its own on it, and records straight to them.
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -20,7 +21,7 @@ String? _manager(BuildContext context) {
 }
 
 /// The room a list leaves at its end, so its last row can scroll clear of the button.
-double managerGap(BuildContext context) => _manager(context) == null ? 0 : 84;
+double managerGap(BuildContext context) => _manager(context) == null ? 0 : 92;
 
 class WithManager extends StatelessWidget {
   const WithManager({super.key, required this.child, this.show = true});
@@ -41,7 +42,7 @@ class ManagerButton extends StatefulWidget {
   const ManagerButton(this.id, {super.key});
   final String id;
 
-  static const size = 60.0;
+  static const size = 70.0;
 
   @override
   State<ManagerButton> createState() => _ManagerButtonState();
@@ -136,23 +137,49 @@ class _ManagerButtonState extends State<ManagerButton> {
   }
 }
 
-/// The microphone under a crown: the main manager, without a name.
+/// The microphone in a cell of the hive: the main manager, without a name.
 class _Mark extends StatelessWidget {
   const _Mark();
 
   @override
   Widget build(BuildContext context) {
     final k = Kit.of(context);
-    return Container(
-      width: ManagerButton.size,
-      height: ManagerButton.size,
-      decoration: BoxDecoration(shape: BoxShape.circle, color: k.ink, boxShadow: _lift),
-      child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-        Ic('crown', size: 17, color: k.onInk),
-        Ic('mic', size: 25, color: k.onInk),
-      ]),
+    return SizedBox.square(
+      dimension: ManagerButton.size,
+      child: DecoratedBox(
+        decoration: ShapeDecoration(color: k.ink, shape: const _Cell(), shadows: _lift),
+        child: Center(child: Ic('mic', size: 29, color: k.onInk)),
+      ),
     );
   }
+}
+
+/// A cell of a honeycomb, standing on its point, with soft corners.
+class _Cell extends OutlinedBorder {
+  const _Cell();
+
+  @override
+  Path getOuterPath(Rect rect, {TextDirection? textDirection}) {
+    const round = .14;
+    final r = rect.height / 2;
+    final corners = [for (var i = 0; i < 6; i++) rect.center + Offset.fromDirection(math.pi / 3 * i - math.pi / 2, r)];
+    final path = Path();
+    for (var i = 0; i < 6; i++) {
+      final at = corners[i], into = Offset.lerp(at, corners[(i + 5) % 6], round)!, out = Offset.lerp(at, corners[(i + 1) % 6], round)!;
+      i == 0 ? path.moveTo(into.dx, into.dy) : path.lineTo(into.dx, into.dy);
+      path.quadraticBezierTo(at.dx, at.dy, out.dx, out.dy);
+    }
+    return path..close();
+  }
+
+  @override
+  Path getInnerPath(Rect rect, {TextDirection? textDirection}) => getOuterPath(rect);
+  @override
+  void paint(Canvas canvas, Rect rect, {TextDirection? textDirection}) {}
+  @override
+  OutlinedBorder copyWith({BorderSide? side}) => this;
+  @override
+  ShapeBorder scale(double t) => this;
 }
 
 const _lift = [BoxShadow(color: Color(0x33101820), offset: Offset(0, 4), blurRadius: 14)];
@@ -201,8 +228,8 @@ class _Talk extends StatelessWidget {
       Row(crossAxisAlignment: CrossAxisAlignment.end, spacing: 10, children: [
         Expanded(child: _Bubble(child: _Words(talk))),
         Container(
-          width: ManagerButton.size - 12,
-          margin: const EdgeInsetsDirectional.only(end: 6),
+          width: 48,
+          margin: const EdgeInsetsDirectional.only(end: (ManagerButton.size - 48) / 2),
           padding: const EdgeInsets.symmetric(vertical: 10),
           decoration: BoxDecoration(borderRadius: BorderRadius.circular(99), color: Color.lerp(k.surface, k.tonal, up), boxShadow: _lift),
           child: Column(spacing: 6, children: [

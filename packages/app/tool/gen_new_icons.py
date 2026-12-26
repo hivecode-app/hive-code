@@ -51,8 +51,13 @@ manage_search=file-search group_add=user-add-01 account_circle=user-circle notif
 notifications_active=notification-01 translate=translate contrast=contrast key=key-01 rule=task-01 memory=cpu
 radio_button_checked=radio-button rate_review=comment-01 contact_support=bubble-chat-question hourglass_top=hourglass
 arrow_upward=arrow-up-02 add_task=task-add-01 merge=git-merge hourglass_empty=hourglass science=test-tube-01
-flag=flag-02 menu_book=book-open-01 space_dashboard=dashboard-square-01 crown=crown
+flag=flag-02 menu_book=book-open-01 space_dashboard=dashboard-square-01 hive=hive
 """.split())
+
+
+# The logo (make_icons.mjs has its shape), in the 24 units of the others.
+HIVE = """<g transform="translate(-1 -1) scale(.26)"><path stroke-width="5" stroke-linejoin="round" stroke="#000" d="M38.5,14.64 L38.5,37.5
+L61.5,37.5 L61.5,14.64 L86.373,29 L86.373,71 L61.5,85.36 L61.5,62.5 L38.5,62.5 L38.5,85.36 L13.627,71 L13.627,29 Z"/></g>"""
 
 
 def glyph(svg: str):
@@ -68,6 +73,7 @@ def main():
     assert set(names) <= set(ICONS), f"no new icon for {sorted(set(names) - set(ICONS))}"
     archive = tarfile.open(fileobj=io.BytesIO(urllib.request.urlopen(SOURCE).read()))
     data = json.load(archive.extractfile("package/icons.json"))
+    data["icons"]["hive"] = {"body": HIVE}
     missing = {n: s for n, s in ICONS.items() if s not in data["icons"] and s not in data.get("aliases", {})}
     assert not missing, missing
     glyphs, cmap = {".notdef": TTGlyphPen(None).glyph()}, {}
