@@ -436,7 +436,7 @@ test('room again, and the worker does not come up: nothing goes to the lead by i
     assert.equal(hq.mailbox.chooseBusy('m2', 'lead'), true);
     await wentToLead(env, 'm2');
     assert.equal(hq.mailbox.chooseBusy('m1', 'worker'), true);
-    await hq.mailbox.sweep();
+    await until(() => !!hq.shifts.current('w1'), 3000, 'the tap tries at once');
     const host = await read(env, 'm1', hq.shifts.current('w1')!.id);
     assert.deepEqual(host.sent.map((m) => m.msgId), ['m1']);
   } finally { await env.cleanup(); }
