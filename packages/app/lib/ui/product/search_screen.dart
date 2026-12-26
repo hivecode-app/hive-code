@@ -15,6 +15,7 @@ import '../../theme/tokens.dart';
 import '../../model/models.dart';
 import '../common.dart';
 import '../nav.dart';
+import '../workspace/manager_button.dart';
 import 'product_theme.dart';
 
 /// Search opens over the desktop as a dialog, and on the phone as a screen of its own (mockup a-he-search).
@@ -23,9 +24,11 @@ Future<void> openProductSearch(BuildContext context) {
   if (size.width < 840) {
     return Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (context) => Scaffold(
-          backgroundColor: context.p.bg,
-          body: const SafeArea(child: ProductSearch(fullScreen: true)),
+        builder: (context) => WithManager.page(
+          child: Scaffold(
+            backgroundColor: context.p.bg,
+            body: const SafeArea(child: ProductSearch(fullScreen: true)),
+          ),
         ),
       ),
     );

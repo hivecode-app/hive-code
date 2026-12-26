@@ -23,17 +23,31 @@ String? _manager(BuildContext context) {
 /// The room a list leaves at its end, so its last row can scroll clear of the button.
 double managerGap(BuildContext context) => _manager(context) == null ? 0 : 92;
 
-class WithManager extends StatelessWidget {
-  const WithManager({super.key, required this.child, this.show = true});
+/// Ends [child] above the button, on a page inside [WithManager.page] that has no safe area of its own.
+class AboveManager extends StatelessWidget {
+  const AboveManager({super.key, required this.child});
   final Widget child;
-  final bool show;
 
   @override
-  Widget build(BuildContext context) => Stack(fit: StackFit.expand, children: [
-    child,
-    if (show)
-      if (_manager(context) case final id?) PositionedDirectional(end: 16, bottom: 16, child: ManagerButton(id)),
-  ]);
+  Widget build(BuildContext context) => SafeArea(left: false, top: false, right: false, bottom: _manager(context) != null, child: child);
+}
+
+class WithManager extends StatelessWidget {
+  const WithManager({super.key, required this.child}) : _page = false;
+
+  /// Around a whole page that leaves no room for the button by itself: its safe area ends above it.
+  const WithManager.page({super.key, required this.child}) : _page = true;
+  final Widget child;
+  final bool _page;
+
+  @override
+  Widget build(BuildContext context) {
+    final id = _manager(context), media = MediaQuery.of(context), safe = media.padding.bottom;
+    return Stack(fit: StackFit.expand, children: [
+      _page ? MediaQuery(data: media.copyWith(padding: media.padding.copyWith(bottom: safe + managerGap(context))), child: child) : child,
+      if (id != null) PositionedDirectional(end: 16, bottom: 16 + math.max(safe, media.viewInsets.bottom), child: ManagerButton(id)),
+    ]);
+  }
 }
 
 /// Hold it and speak, and letting go sends it to the main manager. Sideways cancels, up goes on without the finger, and
@@ -114,7 +128,8 @@ class _ManagerButtonState extends State<ManagerButton> {
     if (e.pointer != _finger) return;
     _finger = null;
     if (_talk.phase != TalkPhase.held) return;
-    if (e is PointerCancelEvent) return _talk.cancel();
+    // The system took the touch away; before the microphone is on, that is its permission prompt.
+    if (e is PointerCancelEvent) return _talk.ready ? _talk.lock() : _talk.cancel();
     e.timeStamp - _downAt < _tap ? _talk.lock() : _talk.send();
   }
 
@@ -285,8 +300,9 @@ class _Talk extends StatelessWidget {
         onTap: sending
             ? null
             : () {
+                final failed = talk.phase == TalkPhase.failed;
                 talk.hide();
-                Nav.chat(context, talk.to);
+                if (!failed) Nav.chat(context, talk.to);
               },
         child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, spacing: 6, children: [
           if (said.isNotEmpty && talk.phase != TalkPhase.nothing) Text(said, maxLines: 3, overflow: TextOverflow.ellipsis, textDirection: firstStrongDirection(said), style: Kt.body.copyWith(color: k.text)),
@@ -304,6 +320,7 @@ class _Talk extends StatelessWidget {
                     TalkPhase.sent => l.talkSent,
                     TalkPhase.waiting => l.waitingConnection,
                     TalkPhase.nothing => l.noSpeechDetected,
+                    TalkPhase.failed => talk.problem,
                     _ => l.talkKept,
                   },
                   style: Kt.sub.copyWith(color: k.muted),

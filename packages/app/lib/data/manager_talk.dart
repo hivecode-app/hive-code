@@ -8,11 +8,12 @@ import 'package:flutter/foundation.dart';
 import '../l10n/ui_copy.dart';
 import '../model/models.dart';
 import 'dictation.dart';
+import 'error_report.dart';
 import 'live_dictation.dart';
 import 'store.dart';
 
 /// [held] while his finger is down, [locked] when it goes on without it; [sending] until the message is out.
-enum TalkPhase { off, held, locked, sending, sent, waiting, kept, nothing }
+enum TalkPhase { off, held, locked, sending, sent, waiting, kept, nothing, failed }
 
 class ManagerTalk extends ChangeNotifier {
   static final instance = ManagerTalk();
@@ -25,6 +26,9 @@ class ManagerTalk extends ChangeNotifier {
   LiveDictation? live;
   int seconds = 0;
   String sentText = '';
+
+  /// Why it is [TalkPhase.failed]. In the bubble: the store's bar is only on the first page.
+  String problem = '';
   String to = '';
   AppStore? _store;
   Timer? _clock, _hide;
@@ -39,7 +43,8 @@ class ManagerTalk extends ChangeNotifier {
   Future<void> start(AppStore store, String managerId, {bool locked = false}) async {
     if (_starting || recording || phase == TalkPhase.sending) return;
     final dict = Dictation.instance;
-    if (dict.client == null) return _say(store, UiCopy.copy.dictationUnavailableThis);
+    if (dict.client == null) return _fail(DictationError(UiCopy.copy.dictationUnavailableThis, fault: false));
+    if (!dict.hold(this)) return _fail(DictationError(UiCopy.copy.talkBusy, fault: false));
     final turn = ++_turn;
     _hide?.cancel();
     _store = store;
@@ -54,12 +59,15 @@ class ManagerTalk extends ChangeNotifier {
     try {
       await dict.recorder.start(onAudio: (pcm) => words?.add(pcm));
     } catch (e) {
-      if (turn == _turn) _set(TalkPhase.off);
-      return _say(store, e is DictationError ? e.message : kMicFailed, fault: e is! DictationError || e.fault);
+      dict.release(this);
+      return turn == _turn ? _fail(e) : _report(e);
     } finally {
       _starting = false;
     }
-    if (turn != _turn || !recording) return dict.recorder.cancel();
+    if (turn != _turn || !recording) {
+      dict.release(this);
+      return dict.recorder.cancel();
+    }
     words = live = dict.live?.call();
     _ready = true;
     _clock = Timer.periodic(const Duration(seconds: 1), (_) {
@@ -68,7 +76,8 @@ class ManagerTalk extends ChangeNotifier {
       if (live?.idle ?? false) {
         unawaited(_finish(idle: true));
       } else if (seconds >= maxSeconds) {
-        unawaited(_finish());
+        // Without live text nothing could tell that he forgot it.
+        unawaited(_finish(idle: live?.failed ?? true));
       } else {
         notifyListeners();
       }
@@ -87,7 +96,11 @@ class ManagerTalk extends ChangeNotifier {
     if (!recording) return;
     _turn++;
     _clock?.cancel();
-    if (_ready) unawaited(Dictation.instance.recorder.cancel());
+    if (_ready) {
+      _ready = false;
+      Dictation.instance.release(this);
+      unawaited(Dictation.instance.recorder.cancel());
+    }
     live?.cancel();
     live = null;
     _set(TalkPhase.off);
@@ -114,16 +127,19 @@ class ManagerTalk extends ChangeNotifier {
     } catch (e) {
       final said = words?.text ?? '';
       words?.cancel();
-      if (said.isNotEmpty) _toDraft(store, id, said);
-      _say(store, e is DictationError ? e.message : kMicFailed, fault: e is! DictationError || e.fault);
-      return _end(said.isEmpty ? TalkPhase.off : TalkPhase.kept);
+      if (said.isNotEmpty) dict.jobs.addText(id, said);
+      if (said.isEmpty) return _fail(e);
+      _report(e);
+      return _end(TalkPhase.kept);
+    } finally {
+      dict.release(this);
     }
     final job = await dict.jobs.add(id, pcm, live: words, toSend: !idle);
     try {
       await dict.jobs.run(job, dict.client!, live: words, idle: idle);
     } on DictationError catch (e) {
       dict.jobs.toField(job);
-      if (e.reason == null && !idle) return _end(TalkPhase.nothing);
+      if (e.reason == null) return _end(TalkPhase.nothing);
       return _end(TalkPhase.kept);
     }
     if (idle) return _end(dict.jobs.pending.contains(job) || words?.silent != true ? TalkPhase.kept : TalkPhase.nothing);
@@ -131,13 +147,6 @@ class ManagerTalk extends ChangeNotifier {
     sentText = dict.jobs.takeWhole(job);
     final msg = await store.send(id, sentText, Priority.now, dictated: true, clearDraft: false);
     _end(switch (msg.delivery) { Delivery.pendingConnection => TalkPhase.waiting, Delivery.failed => TalkPhase.kept, _ => TalkPhase.sent });
-  }
-
-  void _toDraft(AppStore store, String id, String said) {
-    final had = store.data?.chats[id]?.draft ?? '';
-    store
-      ..setDraft(id, had.isEmpty ? said : '$had $said')
-      ..markDictated(id);
   }
 
   void _end(TalkPhase p) {
@@ -150,9 +159,17 @@ class ManagerTalk extends ChangeNotifier {
     notifyListeners();
   }
 
-  void _say(AppStore store, String message, {bool fault = false}) {
-    if (store.isDisposed) return;
-    fault ? store.error = message : store.notice(message);
-    store.touch();
+  void _fail(Object e) {
+    problem = e is DictationError ? e.message : kMicFailed;
+    _report(e);
+    _hide?.cancel();
+    live = null;
+    sentText = '';
+    _end(TalkPhase.failed);
+  }
+
+  void _report(Object e) {
+    if (e is! DictationError) return reportShown('bar', kMicFailed);
+    if (e.fault) reportShown('bar', e.message);
   }
 }

@@ -13,9 +13,16 @@ import 'package:agent_company/data/manager_talk.dart';
 import 'package:agent_company/data/store.dart';
 import 'package:agent_company/data/upload_files.dart';
 import 'package:agent_company/model/models.dart';
+import 'package:agent_company/ui/chat/chat_screen.dart';
+import 'package:agent_company/ui/home/wait_item_screen.dart';
 import 'package:agent_company/ui/nav.dart';
+import 'package:agent_company/ui/product/search_screen.dart';
+import 'package:agent_company/ui/product/settings.dart';
+import 'package:agent_company/ui/product/shell.dart';
+import 'package:agent_company/ui/tasks/task_screen.dart';
 import 'package:agent_company/ui/tasks/tasks_screen.dart';
 import 'package:agent_company/ui/workspace/manager_button.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -24,7 +31,7 @@ import 'product_test.dart' show productApp;
 
 class _Mic implements Recorder {
   Completer<void>? permission;
-  Object? refuse;
+  Object? refuse, breaks;
   int starts = 0, cancels = 0, seconds = 3;
   void Function(Uint8List)? onAudio;
   @override
@@ -36,7 +43,11 @@ class _Mic implements Recorder {
   }
 
   @override
-  Future<Uint8List> stop() async => Uint8List(kDictateRate * 2 * seconds);
+  Future<Uint8List> stop() async {
+    if (breaks != null) throw breaks!;
+    return Uint8List(kDictateRate * 2 * seconds);
+  }
+
   @override
   Uint8List take() => Uint8List(0);
   @override
@@ -72,8 +83,8 @@ void main() {
     }
   }
 
-  Future<AppStore> open(WidgetTester tester, {String language = 'en'}) async {
-    final store = await productApp(tester, language: language);
+  Future<AppStore> open(WidgetTester tester, {String language = 'en', Size size = const Size(390, 844)}) async {
+    final store = await productApp(tester, language: language, size: size);
     store.data!.automations.add(Automation(key: CompanyData.kNewDesign, team: '', sentence: '', meta: '', enabled: true));
     store.touch();
     await tester.pumpAndSettle();
@@ -182,13 +193,16 @@ void main() {
   });
 
   ours('no microphone: said, and the button is ready again', (tester) async {
-    final store = await open(tester);
+    await open(tester);
     mic.refuse = DictationError('No microphone', fault: false);
     final g = await hold(tester);
-    expect(talk.phase, TalkPhase.off);
-    expect(store.error, 'No microphone');
+    expect(find.text('No microphone'), findsOneWidget);
     await letGo(tester, g);
-    expect(talk.phase, TalkPhase.off);
+    expect(talk.phase, TalkPhase.failed);
+    mic.refuse = null;
+    await tester.tap(find.byType(ManagerButton));
+    await settle(tester);
+    expect(talk.phase, TalkPhase.locked);
   });
 
   ours('the live text fell: the recording brings it, and it is sent', (tester) async {
@@ -248,4 +262,117 @@ void main() {
     expect(talk.phase, TalkPhase.off);
     expect(mic.cancels, 1);
   });
+
+  ours('the system takes the touch away: what he said stays, locked', (tester) async {
+    await open(tester);
+    final g = await hold(tester);
+    hears('do not lose');
+    await settle(tester);
+    await g.cancel();
+    await settle(tester);
+    expect(talk.phase, TalkPhase.locked);
+    expect(mic.cancels, 0);
+    expect(find.text('do not lose', findRichText: true), findsOneWidget);
+  });
+
+  ours('the touch is taken before the microphone is on: nothing is recorded', (tester) async {
+    await open(tester);
+    mic.permission = Completer();
+    final g = await hold(tester);
+    await g.cancel();
+    mic.permission!.complete();
+    await settle(tester);
+    expect(talk.phase, TalkPhase.off);
+    expect(mic.cancels, 1);
+  });
+
+  ours('a dictation in a chat under this page is not erased, and the button works once it ends', (tester) async {
+    final store = await open(tester);
+    final nav = tester.state<NavigatorState>(find.byType(Navigator).first);
+    unawaited(nav.push(MaterialPageRoute<void>(builder: (_) => ChatScreen(identityId: store.data!.managerId))));
+    await tester.pumpAndSettle();
+    await tester.tap(find.bySemanticsLabel('Dictation'));
+    await settle(tester);
+    expect(mic.starts, 1);
+    unawaited(nav.push(MaterialPageRoute<void>(builder: (_) => ProductTaskScreen(id: store.data!.openTasks.first.id))));
+    await settle(tester);
+    await settle(tester);
+    final g = await hold(tester);
+    await letGo(tester, g);
+    expect(mic.starts, 1);
+    expect(mic.cancels, 0);
+    expect(find.textContaining('Another recording is still on'), findsOneWidget);
+    nav.popUntil((r) => r.isFirst);
+    await tester.pumpAndSettle();
+    expect(mic.cancels, 1);
+    await tester.pump(ManagerTalk.shown);
+    await settle(tester);
+    await tester.tap(find.byType(ManagerButton));
+    await settle(tester);
+    expect(talk.phase, TalkPhase.locked);
+  });
+
+  ours('while it is on, a chat does not start another', (tester) async {
+    final store = await open(tester);
+    await tester.tap(find.byType(ManagerButton));
+    await settle(tester);
+    // Another chat: the bubble covers part of the page, so its microphone is called and not tapped.
+    unawaited(tester.state<NavigatorState>(find.byType(Navigator).first).push(MaterialPageRoute<void>(builder: (_) => ChatScreen(identityId: store.data!.managerId))));
+    await settle(tester);
+    await settle(tester);
+    tester.semantics.tap(find.semantics.byLabel('Dictation'));
+    await settle(tester);
+    expect(mic.starts, 1);
+    expect(talk.phase, TalkPhase.locked);
+  });
+
+  ours('the microphone broke at the end: the words are for the field of the conversation', (tester) async {
+    final store = await open(tester);
+    mic.breaks = DictationError('Broken', fault: false);
+    final g = await hold(tester);
+    hears('still here');
+    await settle(tester);
+    await letGo(tester, g);
+    expect(talk.phase, TalkPhase.kept);
+    expect(jobs.take(store.data!.managerId).single.text, 'still here');
+  });
+
+  ours('13 minutes without live text: not sent by itself, it waits in the conversation', (tester) async {
+    final store = await open(tester);
+    final before = mine(store).length;
+    Dictation.instance = Dictation(recorder: mic, jobs: jobs, client: Dictation.instance.client);
+    await tester.tap(find.byType(ManagerButton));
+    await settle(tester);
+    talk.seconds = ManagerTalk.maxSeconds - 1;
+    await tester.pump(const Duration(seconds: 1));
+    await settle(tester);
+    expect(mine(store).length, before);
+    expect(jobs.take(store.data!.managerId).single.text, 'from the recording');
+  });
+
+  for (final size in const [Size(390, 844), Size(1280, 800)]) {
+    ours('the button is on the pages over the main one: ${size.width.toInt()}', (tester) async {
+      await open(tester, size: size);
+      final nav = tester.state<NavigatorState>(find.byType(Navigator).first);
+      BuildContext at() => tester.element(find.byType(ManagerButton).hitTestable());
+      Future<void> has(Type page) async {
+        await tester.pumpAndSettle();
+        expect(find.byType(page), findsOneWidget);
+        expect(find.byType(ManagerButton).hitTestable(), findsOneWidget, reason: '$page');
+        nav.pop();
+        await tester.pumpAndSettle();
+      }
+
+      Nav.settings(at());
+      await has(ProductSettings);
+      Nav.projects(at());
+      await has(ProductDirectory);
+      Nav.waitItem(at(), StoreScope.read(at()).data!.waiting.first);
+      await has(WaitItemScreen);
+      if (size.width < 840) {
+        unawaited(openProductSearch(at()));
+        await has(ProductSearch);
+      }
+    });
+  }
 }

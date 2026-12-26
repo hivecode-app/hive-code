@@ -144,7 +144,7 @@ class _ProductTaskScreenState extends State<ProductTaskScreen> with WidgetsBindi
     }
   }
 
-  void files() => Navigator.push(context, MaterialPageRoute<void>(builder: (_) => FilesScreen(task: widget.id)));
+  void files() => Navigator.push(context, MaterialPageRoute<void>(builder: (_) => WithManager.page(child: FilesScreen(task: widget.id))));
 
   @override
   Widget build(BuildContext context) {

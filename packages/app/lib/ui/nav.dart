@@ -10,6 +10,7 @@ import '../native/open_url.dart';
 import 'handoff/handoff_screen.dart';
 import 'home/wait_item_screen.dart';
 import 'projects/project_screen.dart';
+import 'workspace/manager_button.dart';
 
 /// The three tabs (mockup a-he-home): chats, tasks and the team, in that order. Settings open from his account (the
 /// icon atop the chats on the phone, the foot of the sidebar on a desktop); projects live in the sidebar and the chips.
@@ -88,7 +89,7 @@ class Nav {
   }
 
   static void waitItem(BuildContext context, WaitItem item) =>
-      Navigator.of(context).push(MaterialPageRoute(builder: (_) => WaitItemScreen(item: item)));
+      Navigator.of(context).push(MaterialPageRoute(builder: (_) => WithManager.page(child: WaitItemScreen(item: item))));
 
   static void project(BuildContext context, String projectId) =>
       Navigator.of(context).push(MaterialPageRoute(builder: (_) => ProjectScreen(projectId: projectId)));
@@ -97,7 +98,7 @@ class Nav {
 
   /// Every project and standing team, as a page: the folded desktop sidebar has no room for the list.
   static void projects(BuildContext context) => Navigator.of(context).push(
-    MaterialPageRoute(builder: (_) => Scaffold(appBar: AppBar(), body: const SafeArea(top: false, child: ProductDirectory()))),
+    MaterialPageRoute(builder: (_) => WithManager.page(child: Scaffold(appBar: AppBar(), body: const SafeArea(top: false, child: ProductDirectory())))),
   );
 
   static void settings(BuildContext context) => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const ProductSettings()));

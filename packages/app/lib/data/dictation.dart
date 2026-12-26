@@ -548,6 +548,15 @@ class DictationJobs extends ChangeNotifier {
     return p;
   }
 
+  /// Words whose recording is gone: they wait for the field of their chat ([take]).
+  void addText(String identityId, String text) {
+    final now = CompanyTime.now();
+    final p = PendingDictation(id: '${now.millisecondsSinceEpoch}-${_seq++}', identityId: identityId, at: now, seconds: 0, texts: [text]);
+    pending.add(p);
+    unawaited(_write(p));
+    notifyListeners();
+  }
+
   /// Transcribes the pieces not done yet; then the text waits for [take]. On a failure the words that did come are for the
   /// field, a [DictationNotice] says what is missing, and the [DictationError] is rethrown. [live]: when it brings the
   /// whole text there is nothing to send; otherwise the recording goes out as if it had not been.
@@ -797,6 +806,18 @@ class Dictation {
   /// Opens the live text of one dictation; null: this build has no hq to bring it.
   final LiveDictation Function()? live;
   final DictationJobs jobs;
+
+  /// The one recording on the microphone: a second one would erase it.
+  Object? _holder;
+  bool hold(Object who) {
+    if (_holder != null && !identical(_holder, who)) return false;
+    _holder = who;
+    return true;
+  }
+
+  void release(Object who) {
+    if (identical(_holder, who)) _holder = null;
+  }
 
   Future<void> recover({bool opened = false}) async {
     if (client case final c?) await jobs.recover(c, live: live, opened: opened);
