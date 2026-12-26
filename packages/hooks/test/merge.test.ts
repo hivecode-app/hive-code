@@ -469,6 +469,12 @@ test('the owner is named by id, by name, or on an `area:` line; the latest of th
   assert.match((await merge(pr(changesLast)))!, /latest review on this commit is `changes` \(Owner review · Tamar\)/);
 });
 
+test('an owner clears their own `changes` under any of their names', async () => {
+  const no = { body: `## Owner review · Tamar\nreviewed: ${SHA}\n\n**Decision: changes**\n`, createdAt: '1' };
+  assert.ok(await merge(pr([no, narrowOk])));
+  assert.equal(await merge(pr([no, { body: ownerOk('תמר', SHA), createdAt: '2' }, narrowOk])), null);
+});
+
 test('an owner review without `reviewed:` does not say which version it approved', async () => {
   const r = await merge(pr([{ body: '## Owner review · Lior\n\n**Decision: approve**\n', createdAt: '1' }, narrowOk]));
   assert.match(r!, /`lior`.*no `reviewed: <sha>` line/);

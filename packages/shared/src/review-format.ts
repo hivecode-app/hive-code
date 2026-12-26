@@ -106,36 +106,47 @@ export function reviewItems(view: { comments?: ReviewItem[]; reviews?: ReviewIte
 
 // Approving is strict and asking for changes is not: a line in another shape must never approve a commit, and must never
 // hide a review that asked for changes (the public review of the engine-sync branch: `reviewed: <sha> (second look)` after
-// an approve on the same head was skipped, and so was a design review). So `changes` is read from any line that opens with
-// the word, whatever is around it: bold, a list mark, a heading, words after it. Text that mentions it is still not one.
+// an approve on the same head was skipped, and so was a design review). So a review that names the head, in any of the ways
+// people write it (bold, a list mark, a heading, words after it, a range that ends there), asks for changes unless it says
+// approve: the wordings of "no" have no end, and those of approve do. Text that mentions a review is still not one.
 const LEAD = '^[ \\t]*(?:(?:[-+*]|#{1,6}|\\d+[.)])[ \\t]+)?[*_`]*';
-const LOOSE_REVIEWED = new RegExp(`${LEAD}reviewed(?:[ \\t]+(?:commit|head|sha))?[*_\`]*[ \\t]*:?[ \\t*_\`(<[]*([0-9a-f]{7,40})(?![0-9a-z])`, 'gim');
-const LOOSE_DECISION = new RegExp(`${LEAD}(?:decision|החלטה)[*_\`]*[ \\t]*[:=-]?[ \\t*_\`]*(approved?|changes|request(?:ed|s)?[- ]changes|אישור|שינויים)(?![\\p{L}\\p{N}])`, 'imu');
+const LOOSE_REVIEWED = new RegExp(`${LEAD}reviewed(?:[ \\t]+(?:commit|head|sha))?[*_\`]*[ \\t]*:?[ \\t*_\`(<[]*([0-9a-f]{7,40})(?:\\.{2,3}([0-9a-f]{7,40}))?(?![0-9a-z])`, 'gim');
+const OPENS_REVIEWED = /^\s*[*_`]*reviewed[*_`]*:/i;
+/** A decision line, also with the word on the next line (`### Decision`), and what it says. */
+const LOOSE_DECISION = new RegExp(`${LEAD}(?:(?:final|my)[ \\t]+)?(?:decision|verdict|החלטה)(?![\\p{L}\\p{N}])[^\\p{L}\\p{N}]*`
+  + '(?:(approved?|אישור)|changes|(?:needs?|requires?|requests?|requested|requesting)[- ]changes|not approved?|rejected|שינויים|לא מאושר)(?![\\p{L}\\p{N}])', 'gimu');
+/** What the decision lines of `text` say: approve only when none of them asks for changes. */
 const looseDecision = (text: string): ReviewDecision | null => {
-  const m = LOOSE_DECISION.exec(text);
-  return m ? (/^(?:approve|אישור)/i.test(m[1]!) ? 'approve' : 'changes') : null;
+  const all = [...text.matchAll(LOOSE_DECISION)];
+  return !all.length ? null : all.every((m) => m[1]) ? 'approve' : 'changes';
 };
 const REVIEW_HEADING = /^##(?!#).*(?:review\b|סקיר)/i;
 
-/** Who a review speaks for: the independent one (full and narrow), the design review, or an owner by the first word of
- *  their name in the heading. Each kind answers only for itself. */
-function reviewerOf(body: string): string {
+/** Who a review speaks for: the independent one (full and narrow), the design review, or an owner: by `ownerOf` (the
+ *  charter's names for them), else by the first word of their name in the heading. Each kind answers only for itself. */
+function reviewerOf(body: string, ownerOf?: (body: string) => string | null): string {
   const h = headings(body).find((x) => OTHER_HEADING.test(x));
   if (!h) return 'independent';
-  return OWNER_HEADING.test(h) ? `owner:${/[\p{L}\p{N}_-]*[\p{L}\p{N}]/u.exec(h.replace(OWNER_HEADING, ''))?.[0].toLowerCase() ?? ''}` : 'design';
+  return OWNER_HEADING.test(h) ? `owner:${ownerOf?.(body) ?? /[\p{L}\p{N}_-]*[\p{L}\p{N}]/u.exec(h.replace(OWNER_HEADING, ''))?.[0].toLowerCase() ?? ''}` : 'design';
 }
 
-/** What a comment says of the head, for `changes` only: its last loose `reviewed:` line that names the head and has a
- *  decision after it. `unnamed`: a review that asks for changes and names no commit that can be read. */
+/** What a comment says of the head, for `changes` only. A review (a review heading, or a comment that opens with its
+ *  `reviewed:` line) that names the head: the decision after the last line that names it, else the one anywhere in it (some
+ *  write the decision first), else `changes`, as a strict line with no decision counts. `unnamed`: a review that asks for
+ *  changes and names no commit that can be read. */
 function looseVerdict(body: string, oid: string): ReviewDecision | 'unnamed' | null {
-  let out: ReviewDecision | null = null;
+  const review = headings(body).some((h) => REVIEW_HEADING.test(h));
   const marks = [...body.matchAll(LOOSE_REVIEWED)];
+  if (!marks.length) return review && looseDecision(body) === 'changes' ? 'unnamed' : null;
+  let named = false;
+  let out: ReviewDecision | null = null;
   marks.forEach((m, i) => {
-    if (!oid.startsWith(m[1]!.toLowerCase())) return;
+    if (!oid.startsWith((m[2] ?? m[1]!).toLowerCase())) return;
+    named = true;
     out = looseDecision(body.slice(m.index + m[0].length, marks[i + 1]?.index)) ?? out;
   });
-  if (out || marks.length) return out;
-  return headings(body).some((h) => REVIEW_HEADING.test(h)) && looseDecision(body) === 'changes' ? 'unnamed' : null;
+  if (!named || out) return out;
+  return review || OPENS_REVIEWED.test(body) ? looseDecision(body) ?? 'changes' : null;
 }
 
 /** The independent review of a PR's head, read once for the merge hook and the task view (task 2337): the latest
@@ -145,7 +156,7 @@ function looseVerdict(body: string, oid: string): ReviewDecision | 'unnamed' | n
  * `item` is the comment that decided.
  * `changes` on the head blocks whoever wrote it and however its lines are written (looseVerdict), until the same kind of
  * review approves the head in the strict form. One that names no commit counts when it came after the head was approved. */
-export function reviewVerdict(view: { headRefOid?: string; comments?: ReviewItem[]; reviews?: ReviewItem[] }):
+export function reviewVerdict(view: { headRefOid?: string; comments?: ReviewItem[]; reviews?: ReviewItem[] }, ownerOf?: (body: string) => string | null):
   { verdict: ReviewDecision; item: { body: string; t: string } } | null {
   const oid = (view.headRefOid ?? '').toLowerCase();
   if (!oid) return null;
@@ -153,7 +164,7 @@ export function reviewVerdict(view: { headRefOid?: string; comments?: ReviewItem
   let narrow = false; // a narrow review was posted before this item
   const against = new Map<string, { body: string; t: string }>(); // who asks for changes on the head now
   for (const it of reviewItems(view)) {
-    const who = reviewerOf(it.body);
+    const who = reviewerOf(it.body, ownerOf);
     const said = it.requested === oid ? 'changes' : looseVerdict(it.body, oid); // requested: GitHub's own "Request changes"
     if (said === 'changes' || (said === 'unnamed' && out?.verdict === 'approve')) against.set(who, it);
     if (isSideReview(it.body)) {

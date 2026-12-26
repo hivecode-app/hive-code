@@ -292,13 +292,13 @@ export async function checkMerge(command: string, cwd: string, run: GhRun = defa
       return `Merge of ${what} blocked: the review and CI check did not run (${e instanceof Error ? e.message.split('\n')[0] : String(e)}), and there is no merge without it passing. `
         + 'Check that `gh` is logged in and the network is up, and try again.';
     }
-    const review = reviewVerdict(view);
+    const repo = PR_URL.exec(view.url ?? '')?.[1];
+    const gate = repo && owners ? owners(repo) : null;
+    const review = reviewVerdict(view, gate ? (body) => reviewOwner(body, gate.aliases) : undefined);
     const v = review?.verdict ?? null;
     const ci = Array.isArray(view.statusCheckRollup) ? ciReason(ciState(view.statusCheckRollup), t.ref)
       : '`gh` did not return the CI checks of the latest commit, and there is no merge without them. Update `gh` and try again.';
     if (v === 'approve') {
-      const repo = PR_URL.exec(view.url ?? '')?.[1];
-      const gate = !ci && repo && owners ? owners(repo) : null;
       const why = ci
         ?? (gate?.rules.length ? await ownersProblem(view, gate, run, runCwd, t.env ? { GH_REPO: t.env } : undefined) : null)
         ?? (repo && contract && view.headRefOid ? await contract(repo, view.headRefOid) : null);

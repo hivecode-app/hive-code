@@ -80,6 +80,12 @@ test('`changes` on the head blocks after an approve, however its lines are writt
     `- reviewed: ${HEAD}\n- Decision: request changes`,
     `### reviewed: ${HEAD.slice(0, 12)}, again\n### Decision: Changes requested`.replace('Changes requested', 'requested changes'),
     `reviewed commit: ${HEAD}\n**החלטה: שינויים**`,
+    // The decision before the line, none at all, in words nobody listed, on the next line, and a range that ends at the head.
+    `**Decision: changes**\n\nreviewed: ${HEAD} (second look)`,
+    `reviewed: ${HEAD} (second look)\n\n1. [severe] a.ts:3 loses the row`,
+    ...['**Decision: needs changes**', '**Decision: not approved**', '**Decision: ❌ changes**', '**Verdict: changes**', '**Decision: not yet**', '### Decision\n\nchanges']
+      .map((d) => `reviewed: ${HEAD} (second look)\n\n${d}`),
+    `reviewed: ${BEFORE}..${HEAD}\n\n**Decision: changes**`,
   ]) {
     const late = `## Independent review · Bob\n${lines}\n`;
     const v = reviewVerdict(on(approved, late));
@@ -92,6 +98,9 @@ test('`changes` of the design review or of an area owner blocks too, until the s
   for (const [who, other] of [['Design review · Noa', 'Owner review · Tamar'], ['Owner review · Tamar', 'Owner review · Lior'], ['סקירת עיצוב · נועה', 'Owner review · Tamar']]) {
     const says = (heading: string, decision: string, tail = '') => `## ${heading}\nreviewed: ${HEAD}${tail}\n\n**Decision: ${decision}**\n`;
     assert.equal(reviewVerdict(on(approved, says(who!, 'changes')))?.verdict, 'changes', who);
+    assert.equal(reviewVerdict(on(approved, `## ${who}\n**Decision: changes**\n\nreviewed: ${HEAD}\n`))?.verdict, 'changes', `${who}: the decision first`);
+    assert.equal(reviewVerdict(on(approved, `## ${who}\nreviewed: ${HEAD}\n\n1. The button is cut.\n`))?.verdict, 'changes', `${who}: findings and no decision`);
+    assert.equal(reviewVerdict(on(approved, `## ${who}\n**Decision: approve**\n\nreviewed: ${HEAD}\n`))?.verdict, 'approve', `${who}: approve first`);
     assert.equal(reviewVerdict(on(says(who!, 'changes'), approved))?.verdict, 'changes', `${who}: an independent approve does not answer for it`);
     assert.equal(reviewVerdict(on(approved, says(who!, 'changes'), says(other!, 'approve')))?.verdict, 'changes', `${who}: nor does ${other}`);
     assert.equal(reviewVerdict(on(approved, says(who!, 'changes'), says(who!, 'approve', ' (second look)')))?.verdict, 'changes', 'approving is strict');
@@ -119,5 +128,7 @@ test('what does not block: an earlier commit, a sentence, a quote, a code block;
     `> reviewed: ${HEAD}\n> **Decision: changes**`,
     `\`\`\`\nreviewed: ${HEAD}\n**Decision: changes**\n\`\`\``,
     'Decision: changes to the docs come later',
+    `Fixed what the last review asked.\nReviewed ${HEAD} again myself.`,
+    `## Narrow review · Bob\nreviewed: ${HEAD}..${BEFORE}\n\n**Decision: changes**\n`,
   ]) assert.equal(reviewVerdict(on(approved, body))?.verdict, 'approve', body);
 });
