@@ -82,7 +82,7 @@ class _ConversationHierarchyState extends State<ConversationHierarchy>
     final l = AppLocalizations.of(context), p = context.p;
     final content = Builder(
       builder: (context) {
-        final list = people;
+        final list = people == null ? null : [for (final x in people!) StoreScope.of(context).data!.shown(x)];
         final explanation = people == null
             ? l.progressTeamFailed
             : l.progressTeamStale;
@@ -356,7 +356,7 @@ class _ConversationHierarchyState extends State<ConversationHierarchy>
       subtitle: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _content(
+          if (person.title.isNotEmpty) _content(
             context,
             person.title,
             style: T.meta.copyWith(color: context.p.text2),

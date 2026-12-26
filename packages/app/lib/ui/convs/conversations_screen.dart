@@ -30,7 +30,8 @@ void newChat(BuildContext context, CompanyData d) {
         builder: (_, sc) => ListView(controller: sc, children: [
           Padding(padding: const EdgeInsets.fromLTRB(16, 0, 16, 10), child: Text(UiCopy.copy.selectPersonTeam, style: T.small.copyWith(color: p.text2))),
           ListBlock(children: [
-            for (final who in d.identities.values)
+            for (final who in d.people)
+              if (d.talksThrough(who.id) == null)
               InkWell(
                 onTap: () {
                   Navigator.pop(ctx);

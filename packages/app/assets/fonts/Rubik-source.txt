@@ -1,0 +1,4 @@
+Rubik Regular (400) and SemiBold (600), instantiated and subset with fontTools from the Google Fonts variable font:
+https://github.com/google/fonts/tree/main/ofl/rubik
+License: SIL Open Font License, see Rubik-OFL.txt.
+Used by the components in lib/ui/kit.

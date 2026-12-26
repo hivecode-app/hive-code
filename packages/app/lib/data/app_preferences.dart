@@ -11,11 +11,20 @@ String startLanguage(SharedPreferences? prefs, {String? device}) {
   return v == 'he' ? 'he' : 'en';
 }
 
+/// "Workspace" in place of "company": the same language, in the word set of `app_<language>_XW.arb`. XW is a
+/// user-assigned region (ISO 3166), so no real locale resolves to it by itself.
+Locale wordLocale(String language, {required bool workspace}) => Locale(language, workspace ? 'XW' : null);
+
+/// The locale before there is a session: [startLanguage], in the word set the server had last time.
+Locale startLocale(SharedPreferences? prefs) => wordLocale(startLanguage(prefs), workspace: prefs?.getBool('workspace_term') ?? false);
+
 /// Device choices win over server defaults. The server sets the initial owner language,
 /// so Ran's Hebrew installation and a new English installation use the same build.
 class AppPreferences extends ChangeNotifier {
   SharedPreferences? _prefs;
   String language = 'en';
+  bool workspace = false;
+  Locale get locale => wordLocale(language, workspace: workspace);
   ThemeMode themeMode = ThemeMode.system;
   bool _languageChosen = false;
 
@@ -23,6 +32,7 @@ class AppPreferences extends ChangeNotifier {
     _prefs = prefs;
     _languageChosen = prefs?.containsKey('language') ?? false;
     language = startLanguage(prefs);
+    workspace = prefs?.getBool('workspace_term') ?? false;
     // The old interface and its switch are gone; forget the choice a device may still hold.
     if (prefs?.containsKey('new_interface') ?? false) await prefs!.remove('new_interface');
     themeMode = ThemeMode.values.asNameMap()[prefs?.getString('appearance')] ?? ThemeMode.system;
@@ -37,6 +47,14 @@ class AppPreferences extends ChangeNotifier {
       this.language = l;
       notifyListeners();
     }
+  }
+
+  /// The server's switch for the word set. Kept, so the first frame and the sign-in screen use it too.
+  void setWorkspace(bool value) {
+    if (workspace == value) return;
+    workspace = value;
+    _prefs?.setBool('workspace_term', value);
+    notifyListeners();
   }
 
   Future<void> setLanguage(String value) async {

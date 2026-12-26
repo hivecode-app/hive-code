@@ -56,15 +56,22 @@ class AppStore extends ChangeNotifier {
     preferences.addListener(_languageChanged);
   }
 
-  String? _lastLanguage;
+  Locale? _lastLocale;
   void _languageChanged() {
-    final current = preferences.language;
-    if (_lastLanguage != current) {
-      _lastLanguage = current;
+    final current = preferences.locale;
+    if (_lastLocale != current) {
+      _lastLocale = current;
       UiCopy.configure(current);
       backend.relocalize();
     }
     notifyListeners();
+  }
+
+  void _serverDefaults() {
+    final d = data;
+    if (d == null) return;
+    preferences.defaults(d.ownerLanguage);
+    preferences.setWorkspace(d.switchOn(CompanyData.kWorkspaceTerm));
   }
 
   bool _wasOnline = false;
@@ -74,7 +81,7 @@ class AppStore extends ChangeNotifier {
   /// outbox was never flushed and a message stayed "ממתינה לחיבור" for good (#55).
   void _onBackend() {
     if (_disposed) return;
-    if (data case final d?) preferences.defaults(d.ownerLanguage);
+    _serverDefaults();
     final on = _online;
     if (on && !_wasOnline && !_restoring) unawaited(flushOutbox());
     _wasOnline = on;
@@ -271,9 +278,9 @@ class AppStore extends ChangeNotifier {
     final chats = _prefs?.getInt(kChatsSeenKey);
     _chatsSeenLocal ??= chats == null ? null : DateTime.fromMillisecondsSinceEpoch(chats);
     await preferences.load(_prefs);
-    UiCopy.configure(preferences.language);
+    UiCopy.configure(preferences.locale);
     await backend.start();
-    if (data case final d?) preferences.defaults(d.ownerLanguage);
+    _serverDefaults();
     await uploads.load(_prefs);
     for (final key in _prefs?.getKeys().where((k) => k.startsWith(_storageKey('media-draft:'))) ?? <String>{}) {
       _images[key.substring(_storageKey('media-draft:').length)] = [
@@ -852,7 +859,11 @@ class AppStore extends ChangeNotifier {
     notifyListeners();
     final r = await backend.setAutomation(a.key, on);
     if (!r.ok) {
-      a.enabled = !on;
+      // The list may have been read again while waiting.
+      for (final x in {a, ...?data?.automations.where((x) => x.key == a.key)}) {
+        x.enabled = !on;
+      }
+      _serverDefaults();
       _failed(r);
       notifyListeners();
     }

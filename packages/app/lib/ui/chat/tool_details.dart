@@ -363,7 +363,7 @@ String memoryWhere(CompanyData d, Map<String, dynamic> i) {
     final base = parts.last.replaceAll(RegExp(r'\.md$'), '');
     final open = RegExp(r'^open-(.+)$').firstMatch(base);
     final what = open != null
-        ? UiCopy.copy.openWork2(d.identities[open.group(1)]?.name ?? open.group(1)!)
+        ? UiCopy.copy.openWork2(d.who(open.group(1)!).name)
         : _files[base] ?? (base.endsWith('-actions') ? UiCopy.copy.actions : base);
     if (parts.length >= 3 && parts[1] == 'projects') return '${projectName(parts[2])} · $what';
     if (parts.length >= 4 && parts[1] == 'company') return '${_teams[parts[2]] ?? UiCopy.copy.companyMemory} · $what';

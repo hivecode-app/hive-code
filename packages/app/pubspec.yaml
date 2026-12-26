@@ -57,6 +57,12 @@ flutter:
           weight: 600
         - asset: assets/fonts/Heebo-700.ttf
           weight: 700
+    - family: Rubik
+      fonts:
+        - asset: assets/fonts/Rubik-400.ttf
+          weight: 400
+        - asset: assets/fonts/Rubik-600.ttf
+          weight: 600
     - family: JetBrainsMono
       fonts:
         - asset: assets/fonts/JetBrainsMono-400.ttf
