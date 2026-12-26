@@ -63,3 +63,61 @@ test('blank lines between and after the headings count for nothing; a narrow rev
   assert.equal(hasFixedAfterNarrow({ headRefOid: head, comments: items('**Decision: approve**') }), true);
   assert.equal(hasFixedAfterNarrow({ headRefOid: sha, comments: items('') }), false);
 });
+
+const HEAD = 'd'.repeat(40);
+const BEFORE = 'e'.repeat(40);
+/** Bodies as the comments of one PR, a minute apart. */
+const on = (...bodies: string[]) => ({ headRefOid: HEAD, comments: bodies.map((body, i) => ({ body, createdAt: `2026-01-01T10:0${i}` })) });
+const approved = `## Independent review · Ada\nreviewed: ${HEAD}\n\n**Decision: approve**\n`;
+
+test('`changes` on the head blocks after an approve, however its lines are written', () => {
+  assert.equal(reviewVerdict(on(approved))?.verdict, 'approve');
+  for (const lines of [
+    `reviewed: ${HEAD} (second look)\n\n**Decision: changes**`,
+    `**reviewed: ${HEAD}**\n\n**Decision: changes**`,
+    `**reviewed:** \`${HEAD}\`\n\n**Decision:** changes, see the two notes`,
+    `Reviewed ${HEAD.slice(0, 7)}\nDecision: changes`,
+    `- reviewed: ${HEAD}\n- Decision: request changes`,
+    `### reviewed: ${HEAD.slice(0, 12)}, again\n### Decision: Changes requested`.replace('Changes requested', 'requested changes'),
+    `reviewed commit: ${HEAD}\n**החלטה: שינויים**`,
+  ]) {
+    const late = `## Independent review · Bob\n${lines}\n`;
+    const v = reviewVerdict(on(approved, late));
+    assert.equal(v?.verdict, 'changes', lines);
+    assert.equal(v?.item.body.trim(), late.trim(), 'the one that blocks is the one named');
+  }
+});
+
+test('`changes` of the design review or of an area owner blocks too, until the same one approves the head', () => {
+  for (const [who, other] of [['Design review · Noa', 'Owner review · Tamar'], ['Owner review · Tamar', 'Owner review · Lior'], ['סקירת עיצוב · נועה', 'Owner review · Tamar']]) {
+    const says = (heading: string, decision: string, tail = '') => `## ${heading}\nreviewed: ${HEAD}${tail}\n\n**Decision: ${decision}**\n`;
+    assert.equal(reviewVerdict(on(approved, says(who!, 'changes')))?.verdict, 'changes', who);
+    assert.equal(reviewVerdict(on(says(who!, 'changes'), approved))?.verdict, 'changes', `${who}: an independent approve does not answer for it`);
+    assert.equal(reviewVerdict(on(approved, says(who!, 'changes'), says(other!, 'approve')))?.verdict, 'changes', `${who}: nor does ${other}`);
+    assert.equal(reviewVerdict(on(approved, says(who!, 'changes'), says(who!, 'approve', ' (second look)')))?.verdict, 'changes', 'approving is strict');
+    assert.equal(reviewVerdict(on(approved, says(who!, 'changes'), says(who!, 'approve')))?.verdict, 'approve', who);
+  }
+  assert.equal(reviewVerdict(on(`## Design review · Noa\nreviewed: ${HEAD}\n\n**Decision: approve**\n`)), null, 'it never approves a PR by itself');
+});
+
+test('`changes` that names no commit, and GitHub\'s own "Request changes", block as well', () => {
+  const unnamed = '## Independent review · Bob\n\n**Decision: changes**\n';
+  assert.equal(reviewVerdict(on(approved, unnamed))?.verdict, 'changes');
+  assert.equal(reviewVerdict(on(unnamed, approved))?.verdict, 'approve', 'before the approve: about an earlier commit');
+  const pressed = (oid: string) => ({ ...on(approved), reviews: [{ body: 'Two things to fix.', submittedAt: '2026-01-01T11:00', state: 'CHANGES_REQUESTED', commit: { oid } }] });
+  assert.equal(reviewVerdict(pressed(HEAD))?.verdict, 'changes');
+  assert.equal(reviewVerdict(pressed(BEFORE))?.verdict, 'approve');
+});
+
+test('what does not block: an earlier commit, a sentence, a quote, a code block; a strict approve after it clears', () => {
+  const late = `## Independent review · Bob\nreviewed: ${HEAD} (second look)\n\n**Decision: changes**\n`;
+  assert.equal(reviewVerdict(on(approved, late, approved))?.verdict, 'approve');
+  assert.equal(reviewVerdict(on(approved, late, approved.replace(`reviewed: ${HEAD}`, `**reviewed: ${HEAD}**`)))?.verdict, 'changes', 'approving stays strict');
+  for (const body of [
+    `## Independent review · Bob\nreviewed: ${BEFORE} (second look)\n\n**Decision: changes**\n`,
+    `The one that says reviewed: ${HEAD} had Decision: changes, and it is fixed.`,
+    `> reviewed: ${HEAD}\n> **Decision: changes**`,
+    `\`\`\`\nreviewed: ${HEAD}\n**Decision: changes**\n\`\`\``,
+    'Decision: changes to the docs come later',
+  ]) assert.equal(reviewVerdict(on(approved, body))?.verdict, 'approve', body);
+});

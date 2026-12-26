@@ -85,7 +85,8 @@ export function reviewedSha(body: string | null | undefined): string | null {
   return REVIEWED_LINE.exec(withoutCodeBlocks(body))?.[1]?.toLowerCase() ?? null;
 }
 
-export interface ReviewItem { body?: string; createdAt?: string; submittedAt?: string }
+/** `state` and `commit` are GitHub's own, on a review submitted there. */
+export interface ReviewItem { body?: string; createdAt?: string; submittedAt?: string; state?: string; commit?: { oid?: string } | null }
 
 // lumo's mark is a whole line of its own too: a sentence that mentions an earlier `reviewed:` is not a review of that
 // commit, and must not turn it into `changes` (task 2336).
@@ -96,24 +97,69 @@ const MARKER = new RegExp(`${REVIEWED_LINE.source}|^[ \\t]*\`?ship-step-4:[ \\t]
 const FIXED = /^[ \t]*`?fixed-after-narrow:[ \t]*([0-9a-f]{7,40})`?[ \t]*$/gim;
 
 /** Comments and reviews, oldest first. A marker inside a code block (a quoted template, an example) counts for nothing. */
-export function reviewItems(view: { comments?: ReviewItem[]; reviews?: ReviewItem[] }): Array<{ body: string; t: string }> {
+export function reviewItems(view: { comments?: ReviewItem[]; reviews?: ReviewItem[] }): Array<{ body: string; t: string; requested?: string }> {
   return [...(view.comments ?? []), ...(view.reviews ?? [])]
-    .map((x, n) => ({ body: withoutCodeBlocks(x.body), t: x.createdAt ?? x.submittedAt ?? '', n }))
+    .map((x, n) => ({ body: withoutCodeBlocks(x.body), t: x.createdAt ?? x.submittedAt ?? '', n,
+      ...(x.state === 'CHANGES_REQUESTED' && x.commit?.oid ? { requested: x.commit.oid.toLowerCase() } : {}) }))
     .sort((a, b) => (a.t < b.t ? -1 : a.t > b.t ? 1 : a.n - b.n));
+}
+
+// Approving is strict and asking for changes is not: a line in another shape must never approve a commit, and must never
+// hide a review that asked for changes (the public review of the engine-sync branch: `reviewed: <sha> (second look)` after
+// an approve on the same head was skipped, and so was a design review). So `changes` is read from any line that opens with
+// the word, whatever is around it: bold, a list mark, a heading, words after it. Text that mentions it is still not one.
+const LEAD = '^[ \\t]*(?:(?:[-+*]|#{1,6}|\\d+[.)])[ \\t]+)?[*_`]*';
+const LOOSE_REVIEWED = new RegExp(`${LEAD}reviewed(?:[ \\t]+(?:commit|head|sha))?[*_\`]*[ \\t]*:?[ \\t*_\`(<[]*([0-9a-f]{7,40})(?![0-9a-z])`, 'gim');
+const LOOSE_DECISION = new RegExp(`${LEAD}(?:decision|החלטה)[*_\`]*[ \\t]*[:=-]?[ \\t*_\`]*(approved?|changes|request(?:ed|s)?[- ]changes|אישור|שינויים)(?![\\p{L}\\p{N}])`, 'imu');
+const looseDecision = (text: string): ReviewDecision | null => {
+  const m = LOOSE_DECISION.exec(text);
+  return m ? (/^(?:approve|אישור)/i.test(m[1]!) ? 'approve' : 'changes') : null;
+};
+const REVIEW_HEADING = /^##(?!#).*(?:review\b|סקיר)/i;
+
+/** Who a review speaks for: the independent one (full and narrow), the design review, or an owner by the first word of
+ *  their name in the heading. Each kind answers only for itself. */
+function reviewerOf(body: string): string {
+  const h = headings(body).find((x) => OTHER_HEADING.test(x));
+  if (!h) return 'independent';
+  return OWNER_HEADING.test(h) ? `owner:${/[\p{L}\p{N}_-]*[\p{L}\p{N}]/u.exec(h.replace(OWNER_HEADING, ''))?.[0].toLowerCase() ?? ''}` : 'design';
+}
+
+/** What a comment says of the head, for `changes` only: its last loose `reviewed:` line that names the head and has a
+ *  decision after it. `unnamed`: a review that asks for changes and names no commit that can be read. */
+function looseVerdict(body: string, oid: string): ReviewDecision | 'unnamed' | null {
+  let out: ReviewDecision | null = null;
+  const marks = [...body.matchAll(LOOSE_REVIEWED)];
+  marks.forEach((m, i) => {
+    if (!oid.startsWith(m[1]!.toLowerCase())) return;
+    out = looseDecision(body.slice(m.index + m[0].length, marks[i + 1]?.index)) ?? out;
+  });
+  if (out || marks.length) return out;
+  return headings(body).some((h) => REVIEW_HEADING.test(h)) && looseDecision(body) === 'changes' ? 'unnamed' : null;
 }
 
 /** The independent review of a PR's head, read once for the merge hook and the task view (task 2337): the latest
  * comment or review body with a `reviewed:` (or lumo's) line naming the head, the full sha or a prefix of 7 or more,
  * and the decision after it (none counts as `changes`); after a narrow review that asked for changes, the author's
- * `fixed-after-narrow: <head>`. An owner's or the designer's review does not count. null when nothing names the head;
- * `item` is the comment that decided. */
+ * `fixed-after-narrow: <head>`. An owner's or the designer's review never approves. null when nothing names the head;
+ * `item` is the comment that decided.
+ * `changes` on the head blocks whoever wrote it and however its lines are written (looseVerdict), until the same kind of
+ * review approves the head in the strict form. One that names no commit counts when it came after the head was approved. */
 export function reviewVerdict(view: { headRefOid?: string; comments?: ReviewItem[]; reviews?: ReviewItem[] }):
   { verdict: ReviewDecision; item: { body: string; t: string } } | null {
   const oid = (view.headRefOid ?? '').toLowerCase();
   if (!oid) return null;
   let out: { verdict: ReviewDecision; item: { body: string; t: string } } | null = null;
   let narrow = false; // a narrow review was posted before this item
-  for (const it of reviewItems(view).filter((x) => !isSideReview(x.body))) {
+  const against = new Map<string, { body: string; t: string }>(); // who asks for changes on the head now
+  for (const it of reviewItems(view)) {
+    const who = reviewerOf(it.body);
+    const said = it.requested === oid ? 'changes' : looseVerdict(it.body, oid); // requested: GitHub's own "Request changes"
+    if (said === 'changes' || (said === 'unnamed' && out?.verdict === 'approve')) against.set(who, it);
+    if (isSideReview(it.body)) {
+      if (said === 'approve' && oid.startsWith(reviewedSha(it.body) ?? '-') && reviewDecision(it.body) === 'approve') against.delete(who);
+      continue;
+    }
     for (const m of it.body.matchAll(MARKER)) {
       const sha = (m[1] ?? m[2] ?? '').toLowerCase();
       if (!oid.startsWith(sha)) continue;
@@ -125,8 +171,10 @@ export function reviewVerdict(view: { headRefOid?: string; comments?: ReviewItem
     if (narrow) for (const m of body.matchAll(FIXED)) if (oid.startsWith(m[1]!.toLowerCase())) out = { verdict: 'approve', item: it };
     // A narrow review without an approve line asked for changes, as a full review without one does.
     if (isNarrowReview(body) && reviewDecision(body) !== 'approve') narrow = true;
+    if (out?.verdict === 'approve' && out.item === it && said !== 'changes') against.delete(who);
   }
-  return out;
+  const blocking = [...against.values()].at(-1);
+  return blocking ? { verdict: 'changes', item: blocking } : out;
 }
 
 /** A `fixed-after-narrow: <head>` line on the PR, counted or not: the merge gate says why it did not count when no

@@ -466,7 +466,7 @@ test('the owner is named by id, by name, or on an `area:` line; the latest of th
   const later = [{ body: ownerOk('Tamar', OLD), createdAt: '1' }, { body: ownerOk('Tamar', SHA), createdAt: '2' }, narrowOk];
   assert.equal(await merge(pr(later, ['packages/hq/src/nodes.ts'])), null);
   const changesLast = [{ body: ownerOk('Tamar', SHA), createdAt: '1' }, { body: `## Owner review · Tamar\nreviewed: ${SHA}\n\n**Decision: changes**\n`, createdAt: '2' }, narrowOk];
-  assert.match((await merge(pr(changesLast)))!, /latest owner review of `tamar`.*`changes`/);
+  assert.match((await merge(pr(changesLast)))!, /latest review on this commit is `changes` \(Owner review · Tamar\)/);
 });
 
 test('an owner review without `reviewed:` does not say which version it approved', async () => {
