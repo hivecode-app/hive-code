@@ -19,7 +19,7 @@ class Prefs(context: Context) {
     fun configure(baseUrl: String, token: String) = p.edit {
         // A different server means a different event log: start the cursor over.
         if (baseUrl.trimEnd('/') != this@Prefs.baseUrl) {
-            remove(K_SEQ); remove(K_FCM); remove(K_FCM_AT); remove(K_INBOX); remove(K_ASKS); remove(K_BOARD); remove(K_TOGGLES); remove(K_CONVS)
+            remove(K_SEQ); remove(K_FCM); remove(K_FCM_AT); remove(K_INBOX); remove(K_ASKS); remove(K_BOARD); remove(K_TOGGLES); remove(K_CONVS); remove(K_REPLY_MANAGERS)
             remove(K_DISMISSED); remove(K_ALERTED); remove(K_SNOOZE)
         }
         putString(K_BASE, baseUrl.trimEnd('/'))
@@ -28,7 +28,7 @@ class Prefs(context: Context) {
 
     fun clearConfig() = p.edit {
         remove(K_BASE); remove(K_TOKEN); remove(K_SEQ); remove(K_FCM); remove(K_FCM_AT)
-        remove(K_INBOX); remove(K_ASKS); remove(K_BOARD); remove(K_TOGGLES); remove(K_CONVS)
+        remove(K_INBOX); remove(K_ASKS); remove(K_BOARD); remove(K_TOGGLES); remove(K_CONVS); remove(K_REPLY_MANAGERS)
     }
 
     /**
@@ -52,6 +52,8 @@ class Prefs(context: Context) {
     var boardJson: String? by string(K_BOARD)
     var togglesJson: String? by string(K_TOGGLES)
     var conversationsJson: String? by string(K_CONVS)
+    /** The app's CompanyData.replyManagers: worker -> manager, and "" for a worker it has not seen. */
+    var replyManagersJson: String? by string(K_REPLY_MANAGERS)
 
     /** identity -> the alertAt that already made a sound: a re-post of the same message is silent. */
     var msgAlerted: Map<String, Long>
@@ -133,6 +135,7 @@ class Prefs(context: Context) {
         const val K_BOARD = "board_json"
         const val K_TOGGLES = "toggles_json"
         const val K_CONVS = "conversations_json"
+        const val K_REPLY_MANAGERS = "reply_managers_json"
         const val K_MSG_ALERTED = "msg_alerted"
         const val K_MSG_POSTED = "msg_posted_ids"
         const val K_MSG_DISMISSED = "msg_dismissed"

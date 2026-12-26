@@ -26,7 +26,18 @@ data class ActionCall(
     val body: String = "",
     /** Idempotency key for a tell, created once when the send starts and reused by "ניסיון נוסף". */
     val msgId: String? = null,
+    /** REPLY_TELL while he talks only with managers: the manager it goes to instead of [identityId]. */
+    val through: String? = null,
+    val throughName: String? = null,
 ) {
+    val recipient: String get() = through ?: identityId
+    val recipientName: String get() = throughName ?: name
+
+    /** What REPLY_TELL sends. A manager also gets which worker's message it answers, quoted as the app quotes. */
+    val message: String
+        get() = if (through == null) answer.orEmpty()
+        else "> $name ($identityId): ${title.ifBlank { body }.lineSequence().first()}\n\n${answer.orEmpty()}"
+
     /** What the countdown and result lines show: "GO לפרודקשן: לומו 1.1.20", the option, the typed text. */
     val subject: String get() = Bidi.display(ActionPlanner.subject(op, label, answer, title, body))
 
@@ -38,6 +49,8 @@ data class ActionCall(
             askId?.let { put("askId", it) }
             answer?.let { put("answer", it) }
             msgId?.let { put("msgId", it) }
+            through?.let { put("through", it) }
+            throughName?.let { put("throughName", it) }
         }
         .toString()
 
@@ -61,6 +74,8 @@ data class ActionCall(
                 title = o.optString("title"),
                 body = o.optString("body"),
                 msgId = opt("msgId"),
+                through = opt("through"),
+                throughName = opt("throughName"),
             )
         }
     }

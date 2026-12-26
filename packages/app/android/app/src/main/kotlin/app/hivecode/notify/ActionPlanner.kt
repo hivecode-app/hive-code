@@ -109,6 +109,15 @@ object ActionPlanner {
         return kind != "ask" || blocking
     }
 
+    /**
+     * Who a typed message about [identityId]'s item goes to instead of [identityId], or null. [managers] is
+     * Snapshot.replyManagers. A question is always answered to whoever asked, also when its ask is already gone.
+     */
+    fun replyThrough(op: Op, kind: String, identityId: String, managers: Map<String, String>): String? {
+        if (op != Op.REPLY_TELL || kind == "ask") return null
+        return (managers[identityId] ?: managers[""])?.takeIf { it != identityId }
+    }
+
     const val ALL_FULL_REF = "accounts-all-full"
 
     /** The button table of APP-SPEC §5.3, plus the per-worker fallback (reply, stop, handled). */
