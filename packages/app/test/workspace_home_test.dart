@@ -138,7 +138,7 @@ Finder _card(String text) => find.ancestor(of: findShown(text), matching: find.b
 
 void main() {
   group('the switch', () {
-    test('is off in an hq without it, and off by default', () {
+    test('is off in an hq without it, and once turned off', () {
       final d = _Company('he').data;
       expect(d.switchOn(CompanyData.kNewDesign), isFalse);
       _switch(d, CompanyData.kNewDesign, on: false);
