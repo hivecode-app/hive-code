@@ -181,6 +181,9 @@ export class Scheduler {
   /** What is around the task (task-context.ts), wired by hq: the last part of its message. */
   taskContext: (t: TaskRow) => Promise<string | null> = async () => null;
   afterFill: () => void = () => {};
+  /** spin-watch.ts: a run that took its task ended; and a worker whose task is parked, which nothing wakes until its lead writes. */
+  onTaskRunEnded: ((t: TaskRow, reason: string, next: string, row?: { id: string; started_at: number }) => void) | null = null;
+  parked: ((identity: string) => boolean) | null = null;
   /** Worktrees per task in the project's checkout (B.5). Tests swap in one over a temp repo. */
   workspaces = new Workspaces();
   /** Other machines that take task shifts (nodes.ts, set by hq); null = none. */
@@ -443,8 +446,10 @@ export class Scheduler {
 
   /** A task worker between failed starts (#224): its start brings it up, nothing else wakes it (mailbox). */
   retrying(identity: string): boolean {
+    const taskWorker = getIdentity(this.store, identity)?.team_kind === 'task';
+    if ((taskWorker || this.standing(identity)) && this.parked?.(identity)) return !this.shifts.current(identity);
     // A standing worker is more than its task: a message to it wakes it as always.
-    if (getIdentity(this.store, identity)?.team_kind !== 'task') return false;
+    if (!taskWorker) return false;
     // Moving to the main server (moveLocal, fallbackLocal): its start here brings it up, not a wake there.
     const last = this.store.db.prepare('SELECT id FROM tasks WHERE identity = ? ORDER BY id DESC LIMIT 1').get(identity) as { id: number } | undefined;
     if (last && (this.movingLocal.has(last.id) || this.fallingBack.has(last.id)) && !this.shifts.current(identity)) return true;
@@ -1014,10 +1019,12 @@ export class Scheduler {
     // #224: this run's brief: never taken (claude died or never came up) is a failed start, not his business; taken
     // ends a run of failures.
     const brief = t && row ? this.mailbox.get(this.briefId(taskId, row)) : undefined;
+    let taken = true;
     if (brief && brief.to_identity === t?.identity) {
       if (brief.state === 'queued' && !['task_done', 'rest', 'account_switch', 'resurrect', BRIEF_FAILED].includes(reason)) {
         this.mailbox.dropTaskPrompts(brief.to_identity, taskId, `brief not taken (${reason}): the task starts again`, `task-${taskId}-${brief.to_identity}-`);
         this.startFailed(taskId, brief.error ?? reason);
+        taken = false;
       } else if (['delivered', 'seen', 'handled'].includes(brief.state)) this.briefFails.delete(taskId);
     }
     if (!t || t.state !== 'running') return;
@@ -1028,6 +1035,7 @@ export class Scheduler {
     const next = reason === 'task_done' ? 'done' : reason === 'rest' ? 'resting' : t.worktree ? 'interrupted' : 'queued';
     this.store.db.prepare('UPDATE tasks SET state = ?, updated_at = ? WHERE id = ?').run(next, this.store.now(), taskId);
     this.store.emit('task.state', t.identity, { id: taskId, state: next, reason });
+    if (taken) this.onTaskRunEnded?.(t, reason, next, row);
     if (next === 'done') { this.closeWorktree(taskId); this.handOverOpenGos(t); this.onTaskDone?.(taskId); }
   }
 
