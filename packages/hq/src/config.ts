@@ -125,7 +125,11 @@ export interface HqConfig {
    *  the memory the leases of one machine may hold together: `machines.<name>.memMb` (`local` = this one), else `budgetPct` of its total. */
   heavy: { classes: unknown[]; budgetPct: number; machines: Record<string, { memMb?: number }>;
     /** Task 1547: a lease here also needs this share of its ceiling free now, over the reserve (leases.ts blockedBy). */
-    liveSharePct: number };
+    liveSharePct: number;
+    /** Task 2278: a lease also needs this share of its class's cpus idle on its machine now (leases.ts cpuShort) … */
+    cpuSharePct?: number;
+    /** … but not for longer than this: after it the lease is granted anyway, held to its CPUQuota. A p0 never waits for CPU. */
+    cpuMaxWaitMin?: number };
   /** WebAuthn and device pairing (auth.ts). */
   auth: {
     rpId: string;                // passkeys are bound to this host (and its subdomains)
@@ -276,7 +280,7 @@ export function loadConfig(overrides: Partial<HqConfig> = {}): HqConfig {
     // back is enough to undo a bad hour; past that, one a day for a week.
     diskClean: 'machine',
     backups: { hourly: 5, daily: 7 },
-    heavy: { classes: DEFAULT_HEAVY, budgetPct: 65, machines: {}, liveSharePct: 50 },
+    heavy: { classes: DEFAULT_HEAVY, budgetPct: 65, machines: {}, liveSharePct: 50, cpuSharePct: 50, cpuMaxWaitMin: 20 },
     auth: {
       rpId: 'localhost',
       rpName: 'החברה',

@@ -794,6 +794,12 @@ class AppStore extends ChangeNotifier {
     return text;
   }
 
+  Future<void> chooseBusy(String identityId, UserMsg msg, {required bool toLead}) async {
+    final r = await backend.chooseBusy(identityId, msg, toLead: toLead);
+    if (!r.ok) _failed(r);
+    notifyListeners();
+  }
+
   Future<String?> retract(String identityId, UserMsg msg) async {
     if (msg.attachments.isNotEmpty && msg.submitted && msg.delivery == Delivery.pendingConnection) {
       notice(UiCopy.copy.thisMessageAlready);

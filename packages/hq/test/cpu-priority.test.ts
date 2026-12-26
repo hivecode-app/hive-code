@@ -92,7 +92,6 @@ test('one unit that fails does not hold the others, and is reported; one that en
 
 test('with ten shifts busy, two of them leads, a worker still outweighs a build, the containers and a stray browser', () => {
   const worker = 100 * 100 / (2 * LEAD + 8 * 100);
-  for (const w of [scopeProps({ memMb: 1, cpu: 4 }).cpuWeight, YIELD, STRAY]) assert.ok(w < worker, `${w} < ${worker.toFixed(1)}`);
-  assert.equal(scopeProps({ memMb: 1, cpu: 64 }).cpuWeight, 10);
+  for (const w of [scopeProps({ memMb: 1, cpu: 64 }).cpuWeight, YIELD, STRAY]) assert.ok(w < worker, `${w} < ${worker.toFixed(1)}`);
   assert.equal(scopeProps({ memMb: 1, cpu: 0.2 }).cpuWeight, 1);
 });

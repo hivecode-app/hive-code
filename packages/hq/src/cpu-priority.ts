@@ -3,7 +3,8 @@
 // browser and the shifts' slice (100 each) stay as their units say. Below them:
 //   a lead's or the manager's shift: LEAD against 100 of each other shift, inside the shifts' slice: the owner talks to them;
 //   containers (rootless podman runs them all in the user manager's user.slice): YIELD, all of them together;
-//   a browser a worker opened that moved itself to a scope of its own, out of its shift: STRAY.
+//   a browser a worker opened that moved itself to a scope of its own, out of its shift: STRAY. New shifts keep theirs inside
+//   (adapter workerBusAddress); this is for shifts that started before that, and for a browser given another bus address.
 // A `company-run` build is lower from its start (heavy.ts scopeProps). A weight only matters while the CPU is full: nothing is
 // capped or stopped. A weight that is neither the default nor the one set here belongs to someone else, and stays.
 // The automation is `cpu-priority` in org.yaml; without it, or switched off, what was set here goes back to the default.

@@ -26,6 +26,12 @@ test('company-run: the scope carries the ceiling of the class and a unit of its 
   assert.deepEqual(a.slice(a.indexOf('--') + 1), ['./gradlew', 'build']);
 });
 
+test('company-run: a CPUQuota from hq goes on the scope; an older hq without one gives a weight only', () => {
+  const a = systemdRunArgs('lease-7', { memoryMax: '8192M', cpuWeight: 100, cpuQuota: '400%' }, ['npm', 'test']);
+  assert.deepEqual(a.slice(a.indexOf('CPUQuota=400%') - 1, a.indexOf('CPUQuota=400%') + 1), ['-p', 'CPUQuota=400%']);
+  assert.ok(!systemdRunArgs('lease-7', { memoryMax: '1M', cpuWeight: 10 }, ['x']).some((x) => x.startsWith('CPUQuota')));
+});
+
 test('company-run: the scope ends by itself when the lease does, even if company-run is gone', () => {
   const a = systemdRunArgs('lease-7', { memoryMax: '1M', cpuWeight: 10, remainingMs: 600_000 }, ['x']);
   assert.ok(a.includes('RuntimeMaxSec=660'));

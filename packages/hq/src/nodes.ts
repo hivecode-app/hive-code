@@ -17,6 +17,7 @@ import { dirname, join } from 'node:path';
 import { BaseFetchFailed, FETCH_FAILED, type Charter, type Checkout, type CloseResult, type Worktree } from './workspace.ts';
 import type { Launcher, LaunchSpec } from './shifts.ts';
 import { hostArgs, shiftUnit } from './shifts.ts';
+import { CpuMeter, parseCpuStat } from './proc.ts';
 
 /** A machine in hq.config.json `nodes`. */
 export interface NodeDef {
@@ -101,6 +102,8 @@ export function nodeCanHost(def: Pick<NodeDef, 'has'>, labels: string[]): boolea
 export interface NodeStatus {
   up: boolean; at: number; error: string | null;
   totalMb: number; availableMb: number; load1: number; cpus: number;
+  /** Task 2278: the share of its CPU idle over the last minute (CpuMeter); absent until two reads are far enough apart. */
+  cpuIdlePct?: number | null;
   /** On battery (a laptop unplugged); null = no power supply to read (a server). */
   onBattery?: boolean | null;
 }
@@ -161,6 +164,7 @@ export class RemoteNode {
   status: NodeStatus | null = null;
   private master: ChildProcess | null = null;
   private opening: Promise<void> | null = null;
+  private cpu = new CpuMeter();
   /** The last failed open: within FAIL_FAST_MS everything fails at once, so a down node never stalls a sweep. */
   private failed: { at: number; error: string } | null = null;
   private forwards = new Set<string>();
@@ -261,12 +265,13 @@ export class RemoteNode {
       // ac: 1 when any mains or USB supply is online, 0 when there are such supplies and none is, empty on a server.
       const out = await this.exec(`grep -E '^(MemTotal|MemAvailable):' /proc/meminfo; cut -d' ' -f1 /proc/loadavg; nproc; `
         + `a=; for f in /sys/class/power_supply/*; do case "$(cat "$f/type" 2>/dev/null)" in Mains|USB*) a="$a$(cat "$f/online" 2>/dev/null)";; esac; done; `
-        + `case "$a" in '') echo ac:;; *1*) echo ac:1;; *) echo ac:0;; esac`, undefined, 20_000);
+        + `case "$a" in '') echo ac:;; *1*) echo ac:1;; *) echo ac:0;; esac; head -1 /proc/stat`, undefined, 20_000);
       const kb = (k: string) => Number(new RegExp(`${k}:\\s+(\\d+)`).exec(out)?.[1] ?? NaN);
       const ac = /^ac:([01]?)$/m.exec(out)?.[1];
-      const [load1, cpus] = out.trim().split('\n').filter((l) => !l.startsWith('ac:')).slice(-2).map(Number);
+      this.cpu.add(now, parseCpuStat(out));
+      const [load1, cpus] = out.trim().split('\n').filter((l) => !l.startsWith('ac:') && !l.startsWith('cpu')).slice(-2).map(Number);
       const s = { up: true, at: now, error: null, totalMb: Math.floor(kb('MemTotal') / 1024), availableMb: Math.floor(kb('MemAvailable') / 1024),
-        load1: load1 ?? NaN, cpus: cpus ?? NaN, onBattery: ac ? ac === '0' : null };
+        load1: load1 ?? NaN, cpus: cpus ?? NaN, cpuIdlePct: this.cpu.idlePct(), onBattery: ac ? ac === '0' : null };
       if (![s.totalMb, s.availableMb, s.load1, s.cpus].every(Number.isFinite)) throw new Error(`unreadable health: ${out.slice(0, 200)}`);
       this.status = s;
     } catch (e) {

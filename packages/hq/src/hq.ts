@@ -24,6 +24,7 @@ import { Mailbox, noForeignInjector, type ForeignInjector } from './mailbox.ts';
 import { Uploads } from './uploads.ts';
 import { AppReleases } from './app-release.ts';
 import { Scheduler } from './scheduler.ts';
+import { taskContext } from './task-context.ts';
 import { Night, type IssueSource } from './night.ts';
 import { Watchdog } from './watchdog.ts';
 import { Rotator } from './rotation.ts';
@@ -38,6 +39,8 @@ import { Home } from './home.ts';
 import { MemoryFiles, type Run } from './memory-files.ts';
 import { CompanySync, EVERY_MS as COMPANY_SYNC_EVERY_MS, type ContractCheck } from './company-sync.ts';
 import { PressureWatch } from './pressure-watch.ts';
+import { UnreservedWatch } from './unreserved-watch.ts';
+import { LoadWatch } from './load-watch.ts';
 import { MemoryLimit, SWEEP_MS as MEMORY_LIMIT_EVERY_MS } from './memory-limit.ts';
 import { CpuPriority, SWEEP_MS as CPU_PRIORITY_EVERY_MS } from './cpu-priority.ts';
 import { UnidentifiedWatch } from './unidentified-watch.ts';
@@ -156,6 +159,8 @@ export class Hq {
   readonly pressureWatch: PressureWatch;
   readonly memoryLimit: MemoryLimit;
   readonly cpuPriority: CpuPriority;
+  readonly unreservedWatch: UnreservedWatch;
+  readonly loadWatch: LoadWatch;
   readonly unidentifiedWatch: UnidentifiedWatch;
   readonly codemagicWatch: CodemagicWatch;
   readonly diskWatch: DiskWatch;
@@ -227,6 +232,8 @@ export class Hq {
     this.pressureWatch = new PressureWatch(this);
     this.memoryLimit = new MemoryLimit(this);
     this.cpuPriority = new CpuPriority(this);
+    this.unreservedWatch = new UnreservedWatch(this);
+    this.loadWatch = new LoadWatch(this);
     this.unidentifiedWatch = new UnidentifiedWatch(this);
     this.codemagicWatch = new CodemagicWatch(this);
     this.diskWatch = new DiskWatch(this);
@@ -234,6 +241,16 @@ export class Hq {
     this.resources = new Resources(this);
     this.shifts.primeRecall = (identity, query) => this.ingest.primeRecall(identity, query);
     this.shifts.domainPage = (project, domain) => this.memoryFiles.domainPage(project, domain);
+    this.scheduler.taskContext = async (t) => {
+      try {
+        return await taskContext({ store: this.store, companyDir: cfg.companyDir,
+          recall: (query) => this.ingest.recall({ identity: t.identity ?? 'hq', shift: '', query, limit: 50 }) }, t);
+      } catch (e) {
+        // Background only: the task starts without it, and the event says so.
+        this.store.emit('task.context_failed', t.identity, { id: t.id, error: (e as Error).message });
+        return null;
+      }
+    };
     this.inbox.setNotifier((item) => this.store.bg(this.pusher.notify(item), 'push.notify'));
     // task 986: a fault of the system (an incident, a failed delivery or shift) is the manager's, the moment it comes in.
     // He hears from the manager only what is blocked on him. A fault the error-catcher caught goes there as an ask (mailbox.ask).
@@ -352,10 +369,8 @@ export class Hq {
   clock() { return clockOf(this.timeZone(), this.store.now()); }
 
   board() {
-    let loaded: boolean | undefined; // one reading for all of them
-    const busy = () => (loaded ??= this.mailbox.chatBusy!());
     return board(this.store, this.cfg.timers.livenessMs * 3, this.timeZone(), this.tones())
-      .map((b) => ({ ...b, finished: b.status === 'done' ? this.mailbox.finished(b.id, busy) : null }));
+      .map((b) => ({ ...b, finished: b.status === 'done' ? this.mailbox.finished(b.id) : null }));
   }
 
   /** org.yaml's tones, read at most once a minute: the board is asked for on every refresh. */
@@ -522,6 +537,8 @@ export class Hq {
       this.every(60 * 60_000, 'leftovers-gc', () => this.leftovers.sweep());
       // resources stage 1: disk, memory, cgroups and docker of each machine, by project (reads a node only while its poll says it is up).
       this.every(SAMPLE_EVERY_MS, 'resources', () => this.resources.sample());
+      this.every(SAMPLE_EVERY_MS / 2, 'unreserved-watch', () => this.unreservedWatch.sweep());
+      this.every(SAMPLE_EVERY_MS / 2, 'load-watch', () => this.loadWatch.sweep());
       this.every(T.backupMs, 'backup', async () => {
         // Task 1547: the probe results leave the log whatever the backup does (off, or failing): they are what grew hq.db.
         await this.store.pruneProbeEvents();

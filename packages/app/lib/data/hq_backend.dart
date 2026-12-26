@@ -955,6 +955,7 @@ class HqBackend extends Backend {
       if (m != null) {
         m.delivery = deliveryOf(data);
         m.forwarded = forwardedOf(data);
+        m.serverBusy = serverBusyOf(data);
         // Back to queued (its claude died before reading it): the tool it waited for is gone too.
         m.waitingOn = WaitingOn.parse(data['waiting_on']) ?? (m.delivery == Delivery.queued ? null : m.waitingOn);
         notifyListeners();
@@ -1091,6 +1092,7 @@ class HqBackend extends Backend {
         attachments: attachmentsOf(m),
         waitingOn: WaitingOn.parse(m['waiting_on']),
         forwarded: forwardedOf(m),
+        serverBusy: serverBusyOf(m),
         dictated: m['dictated'] == 1,
       );
     }
@@ -1864,6 +1866,19 @@ class HqBackend extends Backend {
   }
 
   @override
+  Future<CommandResult> chooseBusy(String identityId, UserMsg msg, {required bool toLead}) async {
+    final r = await _send('POST', '/api/messages/${Uri.encodeComponent(msg.storedId ?? msg.id)}/busy', {'to': toLead ? 'lead' : 'worker'}, (j) {
+      if (msg.serverBusy == null) return; // its events came first, and may be further on
+      final m = (j['message'] as Map).cast<String, dynamic>();
+      msg.delivery = deliveryOf(m);
+      msg.forwarded = forwardedOf(m);
+      msg.serverBusy = serverBusyOf(m);
+    });
+    notifyListeners();
+    return r;
+  }
+
+  @override
   Future<CommandResult> retract(String identityId, String msgId) async => CommandResult.localized(() => UiCopy.copy.thisServerDoes);
 
   @override
@@ -1907,6 +1922,14 @@ Delivery mapDelivery(String? s) => switch (s) {
 
 ForwardedTo? forwardedOf(Map<String, dynamic> m) => switch (m['forwarded']) {
   {'to': final String to, 'id': final String id, 'reply': final String? reply} => (to: to, id: id, reply: reply),
+  _ => null,
+};
+
+ServerBusy? serverBusyOf(Map<String, dynamic> m) => switch (m['waiting_on']) {
+  {'busy': final String busy, 'lead': final String? lead} when m['state'] == 'queued' => switch (BusyState.values.asNameMap()[busy]) {
+    final state? => (state: state, lead: lead),
+    null => null, // `starting`: the worker is coming up
+  },
   _ => null,
 };
 
