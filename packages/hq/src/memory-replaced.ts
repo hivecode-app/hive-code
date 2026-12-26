@@ -44,8 +44,8 @@ export function chainOf(by: ReadonlyMap<string, string>, id: string): string[] {
 export function checkReplaces(db: Db, a: Args): void {
   const list = (k: 'replaces' | 'restores'): string[] => {
     const v = a[k];
-    if (v === undefined || v === null) { delete a[k]; return []; }
-    if (!Array.isArray(v) || !v.length || v.length > MAX_IDS || v.some((x) => typeof x !== 'string' || !x.trim())) {
+    if (v === undefined || v === null || (Array.isArray(v) && !v.length)) { delete a[k]; return []; }
+    if (!Array.isArray(v) || v.length > MAX_IDS || v.some((x) => typeof x !== 'string' || !x.trim())) {
       throw new ReplaceError(`remember: ${k} must be a list of 1 to ${MAX_IDS} record ids`, `\`${k}\` הוא רשימה של 1 עד ${MAX_IDS} מזהי רשומות, כמו ה-\`ref\` שחזר ב-\`recall\``);
     }
     return a[k] = [...new Set((v as string[]).map((x) => x.trim()))];
@@ -86,16 +86,18 @@ export function checkReplaces(db: Db, a: Args): void {
 }
 
 /** What a recall says about a record besides its text. A record it replaced and that was restored since is not listed. */
-export function marksOf(id: string, args: string, by: ReadonlyMap<string, string>, now: number): Pick<RecallItem, 'replaces' | 'review_due'> {
+export function marksOf(id: string, args: string, by: ReadonlyMap<string, string>, now: number): Pick<RecallItem, 'replaces' | 'restores' | 'review_due'> {
   const a = JSON.parse(args) as Args;
   const replaces = ids(a.replaces).filter((old) => by.get(old) === id);
+  const restores = ids(a.restores).filter((old) => !by.has(old));
   return {
     ...(replaces.length ? { replaces } : {}),
+    ...(restores.length ? { restores } : {}),
     ...(typeof a.review_at === 'string' && a.review_at <= day(now) ? { review_due: a.review_at } : {}),
   };
 }
 
-/** The records whose ids were asked for, whole. A replaced one says by what, and the one in force comes right after it. */
+/** The records whose ids were asked for, whole. A replaced one says by what, and the one in force comes right after it, with what that one restored. */
 export function recordsById(db: Db, queries: readonly string[], now: number): RecallItem[] {
   const by = replacedBy(db);
   const out = new Map<string, RecallItem>();
@@ -114,7 +116,7 @@ export function recordsById(db: Db, queries: readonly string[], now: number): Re
     }
     return chain;
   };
-  for (const q of queries) { const last = add(q).at(-1); if (last) add(last); }
+  for (const q of queries) { const last = add(q).at(-1); if (last) { add(last); for (const id of out.get(last)?.restores ?? []) add(id); } }
   return [...out.values()];
 }
 

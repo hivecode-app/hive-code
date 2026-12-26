@@ -60,6 +60,8 @@ test('restores brings a record back, and a chain names the one in force', async 
     assert.deepEqual(refs('העוגן'), ['eli-1:b']);
     assert.equal(recall('eli-1:b')[0]!.replaced_by, undefined);
     assert.deepEqual(recall('eli-1:c')[0]!.replaces, undefined, 'what was restored is no longer listed as replaced');
+    assert.deepEqual(refs('eli-1:c'), ['eli-1:c', 'eli-1:d', 'eli-1:b'], 'from the wrong record to the undo, and to what it brought back');
+    assert.deepEqual(recall('eli-1:c')[1]!.restores, ['eli-1:b']);
     remember('eli-1:e', 'העוגן: שוב', { replaces: ['eli-1:b'] });
     assert.deepEqual(refs('העוגן'), ['eli-1:e'], 'the last word counts');
   });
@@ -75,13 +77,14 @@ test('replaces and restores refuse what would leave the old record in force unno
     bad(/no record eli-1:x/, { replaces: ['eli-1:x'] });
     bad(/no record dir-0004/, { replaces: ['dir-0004'] });
     bad(/list of 1 to 20/, { replaces: 'eli-1:a' });
-    bad(/list of 1 to 20/, { replaces: [] });
     bad(/correct the file/, { replaces: ['eli-1:f'] });
     bad(/already replaced, eli-1:b is in force/, { replaces: ['eli-1:a'] });
     bad(/is in force, there is nothing to restore/, { restores: ['eli-1:b'] });
     bad(/both replaces and restores/, { replaces: ['eli-1:a', 'eli-1:b'], restores: ['eli-1:a'] });
     assert.deepEqual(refs('הדגל'), ['eli-1:b'], 'a refused record is not stored');
     assert.match(hq.mailbox.get('eli-1:x-rejected')!.body, /אין רשומת זיכרון `eli-1:zz`/, 'the sender hears why');
+    remember('eli-1:n', 'התורן: גבוה', { replaces: [], restores: [] });
+    assert.deepEqual(refs('התורן'), ['eli-1:n'], 'an empty list is as if it was not sent');
     remember('eli-1:c', 'הדגל: לבן', { replaces: ['eli-1:a', 'eli-1:b'] });
     assert.deepEqual(refs('הדגל'), ['eli-1:c'], 'one record may gather all the earlier ones');
   });

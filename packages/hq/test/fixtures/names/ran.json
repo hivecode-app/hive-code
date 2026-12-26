@@ -196,7 +196,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Ids of records this one replaces, the ref recall returned (e.g. \"yael-1:my3dh50m-07288994a4\"). The whole old record leaves recall and the start of a shift, so repeat in text whatever in it still holds. It is kept: recall with its id shows it and what replaced it. Not for memory files (use file) or dir-… directives (a PR to the contract)"
+            "description": "Ids of records this one replaces, the ref recall returned (e.g. \"noa-1:example-id\"). The whole old record leaves recall and the start of a shift, so repeat in text whatever in it still holds. It is kept: recall with its id shows it and what replaced it. Not for memory files (use file) or dir-… directives (a PR to the contract)"
           },
           "restores": {
             "type": "array",

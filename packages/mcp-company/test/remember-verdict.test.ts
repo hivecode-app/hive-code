@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { WalEntry } from '@company/shared';
 import { createServer } from '../src/rpc.ts';
+import { TOOLS } from '../src/tools.ts';
 
 test('remember with replaces, restores or review_at answers with the verdict of hq; without them it does not wait', async () => {
   const waited: string[] = [];
@@ -21,4 +22,9 @@ test('remember with replaces, restores or review_at answers with the verdict of 
   }
   assert.equal(waited.length, 3);
   assert.equal(sent.length, 4);
+});
+
+test('the example id in the description of replaces cannot be a real record: a worker may copy it', () => {
+  const text = (TOOLS.find((t) => t.name === 'remember')!.inputSchema.properties.replaces as { description: string }).description;
+  assert.deepEqual(text.match(/[\w-]+-\d+:[\w-]+/g), ['noa-1:example-id']);
 });

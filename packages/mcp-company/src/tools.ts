@@ -86,7 +86,7 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       text: s('The knowledge itself'),
       quote: s('Verbatim source quote'),
       source: s('Source reference, e.g. m-8812'),
-      replaces: strs('Ids of records this one replaces, the ref recall returned (e.g. "yael-1:my3dh50m-07288994a4"). The whole old record leaves recall and the start of a shift, so repeat in text whatever in it still holds. '
+      replaces: strs('Ids of records this one replaces, the ref recall returned (e.g. "noa-1:example-id"). The whole old record leaves recall and the start of a shift, so repeat in text whatever in it still holds. '
         + 'It is kept: recall with its id shows it and what replaced it. Not for memory files (use file) or dir-… directives (a PR to the contract)'),
       restores: strs('Undo: ids of replaced records that are in force again; text says why. If the record that replaced them is wrong, name it in replaces in the same call'),
       review_at: s('YYYY-MM-DD: when to check this again, for what is true only for now (a version, a workaround, "waiting for X"). From that day recall marks the record with review_due; it is not hidden'),
