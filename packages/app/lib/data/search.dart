@@ -84,7 +84,7 @@ List<SearchHit> searchLocal(CompanyData? d, String query) {
   bool matches(String s) => s.toLowerCase().contains(q);
   String? projectName(String? team) => team == null ? null : d.teams[team]?.name;
   return [
-    for (final who in d.identities.values)
+    for (final who in d.people)
       if (d.canChat(who.id) && matches('${who.name} ${d.roleLine(who.id)}'))
         SearchHit(
           kind: 'person',

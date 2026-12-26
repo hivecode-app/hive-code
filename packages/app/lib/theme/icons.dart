@@ -60,7 +60,6 @@ const Map<String, IconData> kIcons = {
   'attach_file': Symbols.attach_file_rounded,
   'photo_camera': Symbols.photo_camera_rounded,
   'mic': Symbols.mic_rounded,
-  'mic_off': Symbols.mic_off_rounded,
   'send': Symbols.send_rounded,
   'stop_circle': Symbols.stop_circle_rounded,
   'add': Symbols.add_rounded,
@@ -160,4 +159,8 @@ const Map<String, IconData> kIcons = {
   'arrow_upward': Symbols.arrow_upward_rounded,
   'add_task': Symbols.add_task_rounded,
   'merge': Symbols.merge_rounded,
+  'hourglass_empty': Symbols.hourglass_empty_rounded,
+  'science': Symbols.science_rounded,
+  'flag': Symbols.flag_rounded,
+  'menu_book': Symbols.menu_book_rounded,
 };

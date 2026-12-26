@@ -715,6 +715,9 @@ export const defaultToggles = (manager: string): { key: string; enabled: boolean
   { key: 'backup', enabled: true, description: 'גיבוי של נתוני החברה כל שעה' },
   { key: 'company-sync', enabled: true, description: 'שינוי שאושר בחוקי החברה מגיע לעובדים לבד' },
   { key: 'dictation-live', enabled: true, description: 'הכתבה חיה: הטקסט מופיע תוך כדי דיבור' },
+  { key: 'workspace-term', enabled: false, description: 'לכתוב "מרחב עבודה" במקום "חברה"' },
+  { key: 'names-managers-only', enabled: false, description: 'שם רק למנהלים. לאחרים מופיע התפקיד' },
+  { key: 'talk-managers-only', enabled: false, description: 'שיחה רק עם מנהלים. תשובה על שאלה מגיעה למי ששאל' },
   { key: 'focus', enabled: false, description: 'מצב פוקוס: רק תקלה דחופה בשירות מתריעה' },
   { key: 'night', enabled: false, description: 'מצב לילה' },
 ];

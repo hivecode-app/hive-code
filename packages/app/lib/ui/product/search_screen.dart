@@ -220,7 +220,7 @@ class _ProductSearchState extends State<ProductSearch> {
     final role = h.kind != 'person'
         ? ''
         : [
-            if ((h.role ?? '').isNotEmpty) h.role!,
+            if ((h.role ?? '').isNotEmpty && h.role != d.who(h.identity ?? h.id).name) h.role!,
             if ((h.projectName ?? '').isNotEmpty && !(h.role ?? '').contains(h.projectName!)) h.projectName!,
           ].join(' · ');
     return Material(
@@ -255,7 +255,7 @@ class _ProductSearchState extends State<ProductSearch> {
                       Text.rich(
                         TextSpan(
                           children: [
-                            TextSpan(text: h.title, style: T.name.copyWith(color: p.text)),
+                            TextSpan(text: h.identity == null || !d.identities.containsKey(h.identity) ? h.title : d.who(h.identity!).name, style: T.name.copyWith(color: p.text)),
                             if (role.isNotEmpty) TextSpan(text: '  $role', style: T.small.copyWith(color: p.text3)),
                           ],
                         ),

@@ -18,11 +18,12 @@ import '../nav.dart';
 
 void artifactDraft(BuildContext context, Map<String, dynamic> info, int version, {bool copy = false}) {
   final store = StoreScope.read(context), l = AppLocalizations.of(context);
-  final owner = info['owner'] as String, id = info['id'] as String;
+  final from = info['owner'] as String, id = info['id'] as String;
+  final owner = store.data?.talksThrough(from)?.id ?? from;
   final text = copy ? l.mediaAskCopy(id, '$version') : l.mediaArtifactReply(id, '$version');
   final current = store.data?.chats[owner]?.draft ?? '';
   store.setDraft(owner, current.isEmpty ? text : '$current\n$text');
-  final quote = Quote(author: store.data?.who(owner).name ?? '', text: '${info['title']} · $id · ${l.mediaVersion('$version')}');
+  final quote = Quote(author: store.data?.who(from).name ?? '', text: '${info['title']} · $id · ${l.mediaVersion('$version')}');
   store.touch();
   Nav.chat(context, owner, quote: quote, focus: true, preserveRoute: true);
 }

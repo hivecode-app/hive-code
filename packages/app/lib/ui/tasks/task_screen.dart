@@ -183,9 +183,9 @@ class _ProductTaskScreenState extends State<ProductTaskScreen> with WidgetsBindi
                   padding: const EdgeInsetsDirectional.only(end: 8),
                   child: OutlinedButton.icon(
                     key: const Key('task-message-wide'),
-                    onPressed: () => Nav.chat(context, t.worker!, preserveRoute: true, focus: true),
+                    onPressed: () => Nav.chat(context, d.talksThrough(t.worker!)?.id ?? t.worker!, preserveRoute: true, focus: true),
                     icon: const Ic('chat', size: 18),
-                    label: Text(l.messageTo(d.who(t!.worker!).name)),
+                    label: Text(l.messageTo((d.talksThrough(t!.worker!) ?? d.who(t.worker!)).name)),
                   ),
                 ),
               menu,
@@ -216,7 +216,7 @@ class _ProductTaskScreenState extends State<ProductTaskScreen> with WidgetsBindi
               : Column(
                   children: [
                     Expanded(child: _scroll(context, t, wide: false)),
-                    if (t.worker != null && t.outcome == null) _composer(context, t.worker!),
+                    if (t.worker != null && t.outcome == null) _composer(context, d.talksThrough(t.worker!)?.id ?? t.worker!),
                   ],
                 ),
         );
@@ -399,7 +399,7 @@ class _Facts extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text([d.who(t.worker!).name, d.identities[t.worker!]?.title].whereType<String>().where((s) => s.isNotEmpty).join(', '), style: value),
+                      Text([d.who(t.worker!).name, d.who(t.worker!).title].where((s) => s.isNotEmpty).join(', '), style: value),
                       if (d.presence[t.worker!]?.finished case final work? when work.task == t.id && t.outcome != 'cancelled')
                         StatusWord.of(d.presence[t.worker!]!, d.who(t.worker!).gender, suffix: whenV2(work.at, CompanyTime.now())),
                     ],

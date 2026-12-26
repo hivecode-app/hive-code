@@ -55,9 +55,11 @@ void main() {
     expect(keys(en), keys(he));
     expect(copyViolations(en, 'en'), isEmpty);
     expect(copyViolations(he, 'he'), isEmpty);
-    final args = RegExp(r'\{(\w+)\}');
+    final args = RegExp(r'\{(\w+)\}'), choice = RegExp(r', (select|plural),'), text = RegExp(r'\w\{\w+\}');
+    // "work{Working}" in a select is the text of a case, not a parameter.
+    Set<String?> argsOf(String s) => args.allMatches(choice.hasMatch(s) ? s.replaceAll(text, '') : s).map((m) => m[1]).toSet();
     for (final k in keys(en)) {
-      expect(args.allMatches(en[k] as String).map((m) => m[1]).toSet(), args.allMatches(he[k] as String).map((m) => m[1]).toSet(), reason: k);
+      expect(argsOf(en[k] as String), argsOf(he[k] as String), reason: k);
     }
   });
   test('copy guard rejects each planted prohibited term', () {

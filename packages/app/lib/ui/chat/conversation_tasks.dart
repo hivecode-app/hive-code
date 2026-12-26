@@ -305,7 +305,7 @@ class ConversationChips extends StatelessWidget {
     final d = StoreScope.of(context).data!;
     final project = d.projectOf(identityId);
     final mine = tasks ?? const <TaskProgress>[];
-    final team = conversationTeam(ChatTaskFeed.org.value ?? const [], identityId);
+    final team = conversationTeam([for (final x in ChatTaskFeed.org.value ?? const <OrgPerson>[]) d.shown(x)], identityId);
     final working = [for (final x in team.people) if (x.atWork) x];
     // One at work (or one in all): by name, like the mockup's "איתי, מפתח". More: how many at work; none: "צוות".
     final one = working.length == 1 ? working.first : team.people.length == 1 ? team.people.first : null;
@@ -329,7 +329,7 @@ class ConversationChips extends StatelessWidget {
         _Chip(
           key: const Key('conversation-team'),
           lead: one != null ? ProjectMonogram.person(d, one.id, size: 22) : Ic('group', size: 18, color: p.text2),
-          text: one != null ? '${one.name}, ${one.title}' : working.isEmpty ? l.team : l.chatWorkersCount(working.length),
+          text: one != null ? [one.name, one.title].where((s) => s.isNotEmpty).join(', ') : working.isEmpty ? l.team : l.chatWorkersCount(working.length),
           onTap: () => openTeam(context, identityId, team.root!),
         ),
       if (open > 0)
@@ -739,7 +739,7 @@ class ConversationTasksPanel extends StatelessWidget {
       decoration: BoxDecoration(color: p.surface, border: BorderDirectional(start: BorderSide(color: p.line))),
       child: ChatTasksBuilder(builder: (context, all, failed) {
         final tasks = all == null ? null : conversationTasks(all, identityId);
-        final team = conversationTeam(ChatTaskFeed.org.value ?? const [], identityId);
+        final team = conversationTeam([for (final x in ChatTaskFeed.org.value ?? const <OrgPerson>[]) d.shown(x)], identityId);
         // The ones at work now; the whole tree, with who finished, is a tap away ("העובדים של X").
         final people = [for (final x in team.people) if (x.atWork) x];
         return ListView(

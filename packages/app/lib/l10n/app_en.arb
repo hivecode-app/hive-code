@@ -3570,5 +3570,85 @@
   "toLead": "To {name}",
   "@toLead": {"placeholders": {"name": {"type": "String"}}},
   "answerReloaded": "The conversation was loaded again, about {thousands}k tokens: {reason, select, idle{more than an hour passed} resume{the session restarted} compact{the conversation was shortened} account{the account changed} other{the reason is unknown}}",
-  "@answerReloaded": {"placeholders": {"thousands": {"type": "int"}, "reason": {"type": "String"}}}
+  "@answerReloaded": {"placeholders": {"thousands": {"type": "int"}, "reason": {"type": "String"}}},
+  "teamMember": "Team member",
+  "talkThroughHint": "You talk about this work with {lead}.",
+  "@talkThroughHint": {
+    "placeholders": {
+      "lead": {
+        "type": "String"
+      }
+    }
+  },
+  "talkTo": "Talk to {name}",
+  "@talkTo": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "kitState": "{state, select, work{Working} wait{Waiting} stuck{Stuck} you{Waiting for you} other{Done}}",
+  "@kitState": {
+    "placeholders": {
+      "state": {
+        "type": "String"
+      },
+      "gender": {
+        "type": "String"
+      }
+    }
+  },
+  "kitStage": "{stage, select, research{Research} design{Design} development{Development} review{Review} testing{Testing} other{Release}}",
+  "@kitStage": {
+    "placeholders": {
+      "stage": {
+        "type": "String"
+      }
+    }
+  },
+  "kitStageAt": "{stage, select, research{In research} design{In design} development{In development} review{In review} testing{In testing} other{In release}}",
+  "@kitStageAt": {
+    "placeholders": {
+      "stage": {
+        "type": "String"
+      }
+    }
+  },
+  "kitStepOf": "Step {step} of {count}",
+  "@kitStepOf": {
+    "placeholders": {
+      "step": {
+        "type": "int"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "kitNothingHere": "Nothing here right now",
+  "kitLoading": "Loading",
+  "kitNextStep": "Next step",
+  "kitWaitingCount": "{count} waiting for you",
+  "@kitWaitingCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "kitOn": "On",
+  "kitOff": "Off",
+  "kitGoal": "Goal",
+  "kitNoGoal": "No goal yet",
+  "kitFixGoal": "Correct the goal",
+  "kitQuoted": "“{text}”",
+  "@kitQuoted": {
+    "placeholders": {
+      "text": {
+        "type": "String"
+      }
+    }
+  },
+  "kitTakeOff": "Remove"
 }

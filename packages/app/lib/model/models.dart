@@ -107,6 +107,9 @@ class Identity {
   final String? host;
 
   String get initial => name.characters.first;
+
+  /// The same worker without its name: the role stands in for it.
+  Identity get byRole => Identity(id: id, name: title.isEmpty ? UiCopy.copy.teamMember : title, title: '', teamId: teamId, gender: gender, temp: temp, taskRef: taskRef, project: project, host: host);
 }
 
 extension on String {

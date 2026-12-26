@@ -1,0 +1,22 @@
+{
+  "@@locale": "en_XW",
+  "companyMap": "Workspace map",
+  "approvedCopy78": "Workspace · June",
+  "company2": "Workspace",
+  "companyMemory": "Workspace memory",
+  "companyMemory2": "Workspace memory · {p0}",
+  "companyMap2": "Workspace map",
+  "thisDeviceNot": "This device is not connected to a workspace. No devices are listed.",
+  "companySelectsAccount": "The account with available capacity is selected automatically.",
+  "deviceRevoked": "This device was disconnected from the workspace. You can sign in again.",
+  "companyPasskeyAlready": "A workspace passkey is already saved here. Use it to sign in.",
+  "noCompanyPasskey": "No workspace passkey on this device. Pair it with a code.",
+  "wholeCompany": "Whole workspace",
+  "companyOwner": "Workspace owner",
+  "companyManager": "Main manager",
+  "companyOverview": "Workspace overview",
+  "setupStart": "Set up workspace",
+  "setupLoading": "Checking workspace setup",
+  "toolsHint": "Workspace overview, map, resources, automations and status",
+  "notifFocusBody": "In focus and during night work only an urgent message, the main manager going down, and all accounts being full ring. Everything else is counted and waits for you."
+}

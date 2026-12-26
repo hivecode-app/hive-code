@@ -5,11 +5,11 @@ import 'app_localizations.dart';
 
 class UiCopy {
   static AppLocalizations copy = lookupAppLocalizations(const Locale('he'));
-  static void configure(String language) => copy = lookupAppLocalizations(Locale(language));
+  static void configure(Locale locale) => copy = lookupAppLocalizations(locale);
   static void watch(BuildContext context) {
     final locale = Localizations.maybeLocaleOf(context);
-    if (locale != null && locale.languageCode != copy.localeName) {
-      copy = lookupAppLocalizations(Locale(locale.languageCode == 'he' ? 'he' : 'en'));
+    if (locale != null && '$locale' != copy.localeName) {
+      copy = lookupAppLocalizations(locale);
     }
   }
 }
