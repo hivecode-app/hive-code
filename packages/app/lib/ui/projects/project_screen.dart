@@ -11,6 +11,7 @@ import '../blocks/estimate.dart';
 import '../entity_link.dart';
 import '../nav.dart';
 import '../status/status_screen.dart';
+import '../workspace/manager_button.dart';
 
 class ProjectScreen extends StatefulWidget {
   const ProjectScreen({super.key, this.projectId, this.teamId});
@@ -54,7 +55,7 @@ class _ProjectScreenState extends State<ProjectScreen> {
         child: Column(children: [
           TopBar(title: proj?.name ?? team?.name ?? '', leading: IBtn(backIcon(context), tip: UiCopy.copy.back2, onTap: () => Navigator.of(context).maybePop())),
           Expanded(
-            child: ListView(padding: EdgeInsets.zero, children: [
+            child: WithManager(child: ListView(padding: EdgeInsets.only(bottom: managerGap(context)), children: [
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
                 child: Text(
@@ -83,7 +84,7 @@ class _ProjectScreenState extends State<ProjectScreen> {
                   MoreRow(icon: 'expand_more', bold: UiCopy.copy.more5(done.length - shownDone.length), rest: '', top: false, onTap: () => setState(() => allDone = true)),
               ],
               const SizedBox(height: 24),
-            ]),
+            ])),
           ),
         ]),
       ),

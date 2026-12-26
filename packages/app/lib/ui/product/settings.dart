@@ -22,6 +22,7 @@ import '../resources/resources_screen.dart';
 import '../settings/devices_screen.dart';
 import '../settings/settings_screen.dart' show AccountSwitch, AutomationsScreen, kVersion;
 import '../status/status_screen.dart';
+import '../workspace/manager_button.dart';
 import 'notifications_settings.dart';
 import 'work_settings.dart';
 
@@ -314,7 +315,7 @@ class SettingsPageView extends StatelessWidget {
         ),
     };
 
-    final list = ListView(padding: EdgeInsets.only(top: inline ? 32 : 0, bottom: 32), children: [
+    final list = ListView(padding: EdgeInsets.only(top: inline ? 32 : 0, bottom: 32 + (inline ? 0 : managerGap(context))), children: [
       if (!inline) Padding(padding: const EdgeInsets.fromLTRB(8, 4, 8, 4), child: Align(alignment: AlignmentDirectional.centerStart, child: IBtn(backIcon(context), tip: l.back, onTap: () => Navigator.pop(context)))),
       Padding(
         padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
@@ -326,7 +327,7 @@ class SettingsPageView extends StatelessWidget {
       ...children,
     ]);
     if (inline) return Align(alignment: AlignmentDirectional.topStart, child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 720), child: Padding(padding: const EdgeInsets.symmetric(horizontal: 24), child: list)));
-    return Scaffold(backgroundColor: p.bg, body: SafeArea(child: list));
+    return Scaffold(backgroundColor: p.bg, body: SafeArea(child: WithManager(child: list)));
   }
 }
 

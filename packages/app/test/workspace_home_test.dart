@@ -119,16 +119,12 @@ void _switch(CompanyData d, String key, {bool on = true}) {
 
 const _phone = Size(390, 844), _desktop = Size(1280, 960);
 
-Future<(AppStore, _Company)> _open(WidgetTester tester, {String language = 'he', bool dark = false, Size size = _phone, double scale = 1, bool quiet = false, bool home = true, List<String> also = const []}) async {
+Future<(AppStore, _Company)> _open(WidgetTester tester, {String language = 'he', bool dark = false, Size size = _phone, double scale = 1, bool quiet = false, List<String> also = const []}) async {
   final backend = _Company(language, quiet: quiet);
   for (final key in [CompanyData.kNewDesign, ...also]) {
     _switch(backend.data, key);
   }
   final store = await productApp(tester, language: language, dark: dark, size: size, scale: scale, backend: backend);
-  if (home) {
-    NavScope.read(tester.element(find.byType(ProductChats))).go(AppTab.status);
-    await tester.pumpAndSettle();
-  }
   return (store, backend);
 }
 

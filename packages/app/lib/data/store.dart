@@ -202,16 +202,7 @@ class AppStore extends ChangeNotifier {
 
   /// Desktop: which conversation is open in the main column.
   String? selectedConversation;
-
-  /// The project he filters by, on the home and on the tasks; the talk button follows it too.
-  String? get taskProject => _taskProject;
-  String? _taskProject;
-  set taskProject(String? project) {
-    if (project == _taskProject) return;
-    _taskProject = project;
-    touch();
-  }
-
+  String? taskProject;
   bool taskBoard = false;
   bool taskIncludeCompleted = false;
   int? selectedTask;

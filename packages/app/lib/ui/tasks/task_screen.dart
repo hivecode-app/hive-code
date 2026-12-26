@@ -16,6 +16,7 @@ import '../media/viewer.dart';
 import '../nav.dart';
 import '../product/approval.dart' show showApproval;
 import '../product/product_theme.dart';
+import '../workspace/manager_button.dart';
 import 'task_copy.dart';
 import 'task_timeline.dart';
 
@@ -201,7 +202,7 @@ class _ProductTaskScreenState extends State<ProductTaskScreen> with WidgetsBindi
               ? Row(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Expanded(child: _scroll(context, t, wide: true)),
+                    Expanded(child: WithManager(child: _scroll(context, t, wide: true))),
                     VerticalDivider(width: 1, color: p.line),
                     SizedBox(
                       width: 340,
@@ -215,7 +216,7 @@ class _ProductTaskScreenState extends State<ProductTaskScreen> with WidgetsBindi
               // In the body, not as a bottom bar: the keyboard lifts it with the page instead of covering it.
               : Column(
                   children: [
-                    Expanded(child: _scroll(context, t, wide: false)),
+                    Expanded(child: WithManager(child: _scroll(context, t, wide: false))),
                     if (t.worker != null && t.outcome == null) _composer(context, d.talksThrough(t.worker!)?.id ?? t.worker!),
                   ],
                 ),
@@ -230,7 +231,7 @@ class _ProductTaskScreenState extends State<ProductTaskScreen> with WidgetsBindi
     final words = [t.about, t.summary].whereType<String>().where((s) => s.trim().isNotEmpty).toList();
     return SingleChildScrollView(
       key: PageStorageKey('task-detail-${widget.id}'),
-      padding: EdgeInsets.fromLTRB(wide ? 48 : 20, wide ? 28 : 8, wide ? 48 : 20, 28),
+      padding: EdgeInsets.fromLTRB(wide ? 48 : 20, wide ? 28 : 8, wide ? 48 : 20, 28 + managerGap(context)),
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 820),

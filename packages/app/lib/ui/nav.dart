@@ -17,14 +17,18 @@ import 'projects/project_screen.dart';
 enum AppTab { chats, tasks, status }
 
 class AppNav extends ChangeNotifier {
-  AppTab tab = AppTab.chats;
+  AppTab? _tab;
+
+  /// The tab the app opens on, and "back" returns to. Set by the shell: the chats, or the workspace in the new design.
+  AppTab first = AppTab.chats;
+  AppTab get tab => _tab ?? first;
   bool wide = false;
 
   void go(AppTab t) {
     // Leaving "סטטוס", by any way (a tab, back, a link, a shortcut), is his visit there.
     if (tab == AppTab.status && t != AppTab.status) onLeaveStatus?.call();
     if (tab == AppTab.chats && t != AppTab.chats) onLeaveChats?.call();
-    tab = t;
+    _tab = t;
     notifyListeners();
   }
 

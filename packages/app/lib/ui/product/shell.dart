@@ -11,6 +11,7 @@ import '../chat/chat_screen.dart';
 import '../common.dart';
 import '../kit/kit_theme.dart';
 import '../nav.dart';
+import '../workspace/manager_button.dart';
 import '../workspace/workspace_home.dart';
 import '../workspace/workspace_nav.dart';
 import 'chats.dart';
@@ -51,6 +52,7 @@ class ProductShell extends StatelessWidget {
                 ],
               ),
             );
+            nav.first = newDesign ? AppTab.status : AppTab.chats;
             Widget page() => switch (nav.tab) {
               AppTab.chats => const ProductChats(),
               AppTab.status => newDesign ? const WorkspaceHome() : const ProductTeam(),
@@ -87,12 +89,12 @@ class ProductShell extends StatelessWidget {
                                 ),
                         ),
                       ] else
-                        Expanded(child: page()),
+                        Expanded(child: WithManager(child: page())),
                     ],
                   )
                 : Column(
                     children: [
-                      Expanded(child: page()),
+                      Expanded(child: WithManager(child: page())),
                       if (newDesign)
                         const WorkspaceBar()
                       else
@@ -111,9 +113,9 @@ class ProductShell extends StatelessWidget {
                     ],
                   );
             return PopScope(
-              canPop: nav.wide || nav.tab == AppTab.chats,
+              canPop: nav.wide || nav.tab == nav.first,
               onPopInvokedWithResult: (didPop, _) {
-                if (!didPop) nav.go(AppTab.chats);
+                if (!didPop) nav.go(nav.first);
               },
               child: Scaffold(
                 backgroundColor: newDesign && nav.tab == AppTab.status ? Kit.of(context).bg : p.bg,

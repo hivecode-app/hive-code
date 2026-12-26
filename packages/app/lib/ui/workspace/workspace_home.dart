@@ -9,12 +9,12 @@ import '../../l10n/ui_copy.dart';
 import '../../model/models.dart';
 import '../../model/task_progress.dart';
 import '../../theme/icons.dart';
+import '../chat/chat_screen.dart';
 import '../common.dart';
 import '../decision.dart';
 import '../decisions/decisions_screen.dart' show DecisionText;
 import '../convs/convs_v2.dart' show whenV2;
 import '../convs/head.dart' show decisionKeysOf;
-import '../home/home_screen.dart' show openWait;
 import '../kit/kit.dart';
 import '../nav.dart';
 import '../product/approval.dart' show showApproval;
@@ -23,6 +23,7 @@ import '../product/team.dart';
 import '../system_bar.dart';
 import '../tasks/task_screen.dart';
 import 'home_data.dart';
+import 'manager_button.dart';
 
 class WorkspaceHome extends StatefulWidget {
   const WorkspaceHome({super.key});
@@ -64,6 +65,7 @@ class _WorkspaceHomeState extends State<WorkspaceHome> {
 
   void _filter(AppStore store, String? project) {
     store.taskProject = project;
+    store.touch();
     if (_scroll.hasClients) _scroll.jumpTo(0);
   }
 
@@ -130,7 +132,7 @@ class _WorkspaceHomeState extends State<WorkspaceHome> {
               child: SingleChildScrollView(
                 key: const PageStorageKey('workspace-home'),
                 controller: _scroll,
-                padding: EdgeInsets.fromLTRB(side, 4, side, h.waits.isEmpty ? 24 : 88),
+                padding: EdgeInsets.fromLTRB(side, 4, side, (h.waits.isEmpty ? 0 : 68) + managerGap(context)),
                 child: centered(
                   Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
                     _InProgress(h: h),
@@ -146,7 +148,7 @@ class _WorkspaceHomeState extends State<WorkspaceHome> {
               PositionedDirectional(
                 start: 10,
                 end: 10,
-                bottom: 8,
+                bottom: managerGap(context) - 8,
                 child: ValueListenableBuilder(
                   valueListenable: _away,
                   builder: (context, away, _) => away && _pendingOf(store, h.waits.first.item) == null ? _dock(context, h.waits.first) : const SizedBox.shrink(),
@@ -316,7 +318,7 @@ class _WaitCard extends StatelessWidget {
         question: title == subject ? null : subject,
         body: body.isEmpty ? null : body,
         bodyLines: 4,
-        onOpen: pending != null ? null : () => openWait(context, w),
+        onOpen: pending != null ? null : () => _openTalk(context, w),
         actions: pending != null ? [KitButton(l.cancel, icon: 'undo', onTap: () => store.cancelUndo(pending.key))] : _answers(context, w),
       ),
     );
@@ -326,7 +328,7 @@ class _WaitCard extends StatelessWidget {
     if (w.kind == WaitKind.go) return [_checkButton(context, w, primary: first)];
     KitButtonKind kind(bool primary) => first && primary ? KitButtonKind.primary : KitButtonKind.tonal;
     final keys = decisionKeysOf(context, w);
-    if (keys == null) return [KitButton(UiCopy.copy.open2, kind: kind(true), onTap: () => openWait(context, w))];
+    if (keys == null) return [KitButton(UiCopy.copy.open2, kind: kind(true), onTap: () => _openTalk(context, w))];
     final words = {UiCopy.copy.otherAnswer, UiCopy.copy.answer3};
     return [
       for (final b in keys) KitButton(_plain(b.label), icon: words.contains(b.label) ? 'edit' : null, kind: kind(b.primary || keys.length == 1), onTap: b.onTap),
@@ -470,13 +472,21 @@ Widget _personRow(BuildContext context, HomeData h, String id) {
   );
 }
 
+/// What waits for him opens where it was asked: the conversation, at the question.
+void _openTalk(BuildContext context, WaitItem w) {
+  if (w.kind == WaitKind.login) return Nav.handoff(context, w);
+  if (!StoreScope.read(context).data!.canChat(w.from)) return Nav.waitItem(context, w);
+  if (w.askId case final ask?) ChatScreen.pendingTarget[w.from] = ask;
+  Nav.chat(context, w.from);
+}
+
 void _openTask(BuildContext context, int id, [TaskProgress? initial]) => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => ProductTaskScreen(id: id, initial: initial)));
 
 /// The team is not a tab in the new design; its page is still today's.
-void _openTeam(BuildContext context) => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => Scaffold(appBar: AppBar(), body: const SafeArea(top: false, child: ProductTeam()))));
+void _openTeam(BuildContext context) => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => Scaffold(appBar: AppBar(), body: const SafeArea(top: false, child: WithManager(child: ProductTeam())))));
 
 void _openEvent(BuildContext context, HomeData h, HomeEvent e) {
-  if (e.wait case final wait?) return openWait(context, wait);
+  if (e.wait case final wait?) return _openTalk(context, wait);
   if (e.task case final id?) return _openTask(context, id, h.progress(id) ?? TaskProgress(id: id, title: e.title, project: e.project, worker: e.who));
 }
 

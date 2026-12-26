@@ -1,8 +1,6 @@
-// The way around in the new design: chats, tasks and the workspace, and a way to talk to the manager of what he
-// looks at. A bar at the bottom of a phone, a rail at the side of a desktop.
+// The way around in the new design: the workspace, chats and tasks. A bar at the bottom of a phone, a rail at the side of a desktop.
 import 'package:flutter/material.dart';
 
-import '../../data/backend.dart';
 import '../../data/store.dart';
 import '../../l10n/app_localizations.dart';
 import '../common.dart';
@@ -10,12 +8,8 @@ import '../kit/kit.dart';
 import '../nav.dart';
 import '../product/search_screen.dart';
 
-/// Who "to Dana" talks to: the lead of the project he filters by, else the main manager.
-String? talkTarget(CompanyData d, String? project) {
-  final p = d.project(project);
-  final lead = p == null ? null : d.teams[p.teamId ?? p.id]?.leadId;
-  return [lead, d.managerId].where((id) => id != null && d.identities.containsKey(id)).firstOrNull;
-}
+/// The workspace is first: it is where what waits for him is decided.
+const _tabs = [AppTab.status, AppTab.chats, AppTab.tasks];
 
 class WorkspaceBar extends StatelessWidget {
   const WorkspaceBar({super.key});
@@ -26,8 +20,7 @@ class WorkspaceBar extends StatelessWidget {
     child: Padding(
       padding: const EdgeInsets.fromLTRB(6, 3, 6, 5),
       child: Row(children: [
-        for (final tab in AppTab.values) Expanded(child: _tab(context, tab)),
-        if (_talk(context) case final talk?) Expanded(child: talk),
+        for (final tab in _tabs) Expanded(child: _tab(context, tab)),
       ]),
     ),
   );
@@ -52,9 +45,8 @@ class WorkspaceRail extends StatelessWidget {
                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 18),
                   child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, spacing: 6, children: [
                     _Item(icon: 'search', label: l.search, onTap: () => openProductSearch(context)),
-                    for (final tab in AppTab.values) _tab(context, tab),
+                    for (final tab in _tabs) _tab(context, tab),
                     const Spacer(),
-                    ?_talk(context),
                     _Item(icon: 'settings', label: l.settings, onTap: () => Nav.settings(context)),
                   ]),
                 ),
@@ -99,18 +91,9 @@ Widget _tab(BuildContext context, AppTab tab) {
   );
 }
 
-Widget? _talk(BuildContext context) {
-  final l = AppLocalizations.of(context), store = StoreScope.of(context), d = store.data!;
-  final id = talkTarget(d, store.taskProject);
-  if (id == null) return null;
-  final name = d.who(id).name;
-  return _Item(icon: 'mic', label: l.toLead(name), spoken: l.talkTo(name), onTap: () => Nav.chat(context, id, focus: true));
-}
-
 class _Item extends StatelessWidget {
-  const _Item({super.key, required this.icon, required this.label, required this.onTap, this.spoken, this.selected, this.badge});
+  const _Item({super.key, required this.icon, required this.label, required this.onTap, this.selected, this.badge});
   final String icon, label;
-  final String? spoken;
   final bool? selected;
   final Widget? badge;
   final VoidCallback onTap;
@@ -125,7 +108,7 @@ class _Item extends StatelessWidget {
       radius: 14,
       minHeight: wide ? 62 : 54,
       selected: selected,
-      label: spoken ?? (word ? null : label),
+      label: word ? null : label,
       onTap: onTap,
       child: Column(mainAxisAlignment: MainAxisAlignment.center, mainAxisSize: MainAxisSize.min, spacing: 1, children: [
         Stack(clipBehavior: Clip.none, children: [
@@ -136,7 +119,7 @@ class _Item extends StatelessWidget {
           ),
           if (badge != null) PositionedDirectional(top: -4, start: 37, child: badge!),
         ]),
-        if (word) spoken == null ? text : ExcludeSemantics(child: text),
+        if (word) text,
       ]),
     );
   }
