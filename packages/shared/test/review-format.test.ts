@@ -88,6 +88,7 @@ test('`changes` on the head blocks after an approve, however its lines are writt
     `reviewed: ${BEFORE}..${HEAD}\n\n**Decision: changes**`,
     ...[`\`${BEFORE}\`..\`${HEAD}\``, `${BEFORE} .. ${HEAD}`, `${BEFORE} → ${HEAD}`, `commit ${HEAD}`].map((r) => `reviewed: ${r}\n\n**Decision: changes**`),
     `Reviewed at ${HEAD}\n\nNeeds work.`,
+    `reviewed: ${HEAD} - ${BEFORE} was the one before\n\n**Decision: changes**`,
     `reviewed: ${HEAD}\n\nDecision: approve? no, changes needed`,
   ]) {
     const late = `## Independent review · Bob\n${lines}\n`;

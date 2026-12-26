@@ -111,7 +111,7 @@ export function reviewItems(view: { comments?: ReviewItem[]; reviews?: ReviewIte
 // approve: the wordings of "no" have no end, and those of approve do. Text that mentions a review is still not one.
 const LEAD = '^[ \\t]*(?:(?:[-+*]|#{1,6}|\\d+[.)])[ \\t]+)?[*_`]*';
 const LOOSE_REVIEWED = new RegExp(`${LEAD}reviewed(?:[ \\t]+(?:commit|head|sha|at))*[*_\`]*[ \\t]*:?[ \\t*_\`(<[]*(?:(?:commit|head|sha|at)[ \\t]*:?[ \\t*_\`(<[]*)?([0-9a-f]{7,40})(?:\\.{2,3}([0-9a-f]{7,40}))?(?![0-9a-z])`, 'gim');
-const RANGE_END = /^[ \t*_`>\])]*(?:\.{2,3}|…|→|->|–|—|-|to\b)[ \t*_`<([]*([0-9a-f]{7,40})(?![0-9a-z])/i;
+const RANGE_END = /^[ \t*_`>\])]*(?:\.{2,3}|…|→|->|to\b)[ \t*_`<([]*([0-9a-f]{7,40})(?![0-9a-z])/i;
 const OPENS_REVIEWED = /^\s*[*_`]*reviewed[*_`]*:/i;
 /** A decision line, also with the word on the next line (`### Decision`), and what it says. */
 const LOOSE_DECISION = new RegExp(`${LEAD}(?:(?:final|my)[ \\t]+)?(?:decision|verdict|החלטה)(?![\\p{L}\\p{N}])[^\\p{L}\\p{N}]*`
