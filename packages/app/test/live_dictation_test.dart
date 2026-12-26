@@ -54,6 +54,7 @@ class _Hq {
   }
 
   void noFallback() => _events.add(jsonEncode({'type': 'no-fallback'}));
+  void failed(String why) => _events.add(jsonEncode({'type': 'failed', 'why': why}));
   void drop() => _events.close();
   bool get ended => sent.whereType<String>().any((s) => s.contains('"end"'));
 }
@@ -75,6 +76,8 @@ class _Mic implements Recorder {
   @override
   Future<void> cancel() async {}
 }
+
+Matcher why(DictationReason reason) => isA<DictationError>().having((e) => e.reason, 'reason', reason);
 
 void main() {
   late _Hq hq;
@@ -584,19 +587,18 @@ void main() {
     expect(find.bySemanticsLabel('הכתבה'), findsOneWidget);
     await tester.pump(const Duration(seconds: 1));
     expect(find.text('משלים את סוף ההכתבה'), findsOneWidget);
-    for (var i = 0; i < 4; i++) {
-      await tester.pump(const Duration(seconds: 8));
-    }
+    await tester.pump(const Duration(seconds: 4));
     await settle(tester);
     final looked = hq.opened;
     expect(store.isDictated('ido'), isTrue);
     expect(asked, 0, reason: 'the connection may be gone too, and there is nothing to ask');
     expect(files.audio, isNotEmpty);
-    expect(store.error, 'אולי חסר הסוף של הטקסט. ההקלטה נשמרה, ואפשר לנסות שוב.');
-    expect(find.textContaining('אולי חסר הסוף של ההקלטה'), findsOneWidget);
+    expect(store.error, isNull);
+    expect(find.text('אולי חסר סוף הטקסט. אורך ההקלטה 1:10'), findsOneWidget, reason: 'this hq did not say how much it had: no times are made up');
+    expect(find.text('אין חיבור לשירות ההכתבה.'), findsOneWidget);
     expect(find.textContaining('אין בשרת הזה'), findsNothing);
     expect(find.bySemanticsLabel('שליחה'), findsOneWidget);
-    await tester.pump(const Duration(seconds: 30));
+    await tester.pump(const Duration(seconds: 8));
     expect(hq.opened, looked, reason: 'no other try until he asks');
 
     // One tap, one connection: the whole recording goes out, and its text replaces the part, with what he added around it.
@@ -620,6 +622,114 @@ void main() {
     await tester.pump(const Duration(seconds: 10));
   });
 
+  // A server with no dictate-server, a first connection that confirmed the sound, and 70 s of recording.
+  Future<void> dictate(WidgetTester tester, {int seconds = 40}) async {
+    await open(tester);
+    await start(tester);
+    hq.noFallback();
+    await speak(tester, seconds);
+    hq.text('חצי משפט', '');
+    await settle(tester);
+  }
+
+  testWidgets('a failure the service told of shows at once, with the part that is missing and why; the words stay', (tester) async {
+    for (final (said, text, again) in [('service', 'שירות ההכתבה החזיר שגיאה.', true), ('refused', 'שירות ההכתבה סירב לבקשה.', false), ('timeout', 'שירות ההכתבה לא ענה בזמן.', true)]) {
+      hq = _Hq();
+      await dictate(tester);
+      await stop(tester);
+      hq.failed(said);
+      hq.drop();
+      await settle(tester); // no time passes
+      expect(hq.opened, 1);
+      expect(find.text('חלק מההקלטה לא תומלל: בערך 0:38 עד 1:10'), findsOneWidget);
+      expect(find.text(text), findsOneWidget);
+      expect(find.text('לנסות שוב'), again ? findsOneWidget : findsNothing);
+      expect(field(tester), 'חצי משפט');
+      await tester.pumpWidget(const SizedBox());
+      Dictation.instance = Dictation(recorder: mic, jobs: DictationJobs(files = MemoryDictationFiles()), live: () => LiveDictation(hq.connect), client: Dictation.instance.client);
+    }
+  });
+
+  testWidgets('refused while he records: not asked again, and said as soon as he stops', (tester) async {
+    await dictate(tester);
+    hq.failed('refused');
+    hq.drop();
+    await speak(tester, 30, confirmed: false);
+    expect(hq.opened, 1);
+    expect(on(), findsOneWidget);
+    await stop(tester);
+    expect(find.text('שירות ההכתבה סירב לבקשה.'), findsOneWidget);
+    expect(hq.opened, 1);
+  });
+
+  testWidgets('hq says no to the next connection: that is an answer, and no other one is opened', (tester) async {
+    await dictate(tester);
+    hq.refuse = const LiveRefused(DictationReason.service);
+    hq.drop();
+    await settle(tester);
+    await stop(tester);
+    await tester.pump(LiveDictation.pause(0));
+    await settle(tester);
+    expect(hq.opened, 2);
+    expect(find.text('שירות ההכתבה החזיר שגיאה.'), findsOneWidget);
+  });
+
+  testWidgets('the reason is the one of the last connection, not of one before it', (tester) async {
+    await dictate(tester);
+    hq.failed('service');
+    hq.refuse = const LiveRefused(DictationReason.signedOut);
+    hq.drop();
+    await tester.pump(LiveDictation.pause(0));
+    await settle(tester);
+    await stop(tester);
+    expect(hq.opened, 2);
+    expect(find.text('שירות ההכתבה החזיר שגיאה.'), findsNothing);
+    expect(find.text('לנסות שוב'), findsNothing);
+  });
+
+  testWidgets('a slow end that goes on is not a failure, however long', (tester) async {
+    await dictate(tester);
+    await stop(tester);
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(LiveDictation.patience(0) - const Duration(seconds: 1));
+      i.isEven ? hq.received() : hq.text('חצי משפט ועוד $i', '');
+      await settle(tester);
+    }
+    expect(find.text('לנסות שוב'), findsNothing);
+    hq.done('חצי משפט ועוד הסוף');
+    await settle(tester);
+    expect(field(tester), 'חצי משפט ועוד הסוף');
+    expect(files.audio, isEmpty);
+  });
+
+  testWidgets('the longest wait after the stop, with nothing from hq: one more connection, and then it is said', (tester) async {
+    await dictate(tester);
+    await stop(tester);
+    await tester.pump(LiveDictation.patience(0));
+    await tester.pump(LiveDictation.pause(0));
+    await settle(tester);
+    expect(hq.opened, 2);
+    expect(files.audio, isNotEmpty);
+    expect(find.text('לנסות שוב'), findsNothing);
+    await tester.pump(LiveDictation.patience(kDictateRate * 2 * 40));
+    await settle(tester);
+    expect(hq.opened, 2);
+    expect(find.text('לנסות שוב'), findsOneWidget);
+    expect(field(tester), 'חצי משפט');
+  });
+
+  testWidgets('a part of a dictation that was cut at 13 minutes: the times are of the whole dictation', (tester) async {
+    final answers = [http.Response('{"text":"a"}', 200), http.Response('', 500)];
+    Dictation.instance = Dictation(recorder: mic, jobs: DictationJobs(files),
+        client: DictateClient(baseUrl: 'https://d.example', token: 't', client: MockClient((_) async => answers.removeAt(0))));
+    await open(tester);
+    await start(tester);
+    await tester.pump(const Duration(seconds: 13 * 60));
+    await settle(tester);
+    await stop(tester); // the microphone here gives a second for the first part, and 70 for the second
+    expect(find.text('ההקלטה לא תומללה: 0:01 עד 1:11'), findsOneWidget);
+  });
+
   testWidgets('another try never overwrites his own words: a part inside a word, twice, or in a draft written after it was sent', (tester) async {
     await open(tester);
     Future<void> check(String part, List<String> drafts, String draft, String then) async {
@@ -631,9 +741,8 @@ void main() {
       hq.refuse = StateError('offline');
       hq.drop();
       await stop(tester);
-      for (var i = 0; i < 4; i++) {
-        await tester.pump(const Duration(seconds: 8));
-      }
+      await tester.pump(const Duration(seconds: 5));
+      await settle(tester);
       expect(field(tester), part);
       for (final d in [...drafts, draft]) {
         await tester.enterText(find.byType(TextField), d);
@@ -661,12 +770,12 @@ void main() {
     final jobs = DictationJobs(files);
     final job = await jobs.add('ido', Uint8List(kDictateRate * 2));
     job.placed = 'חצי משפט';
-    await expectLater(jobs.run(job, client), throwsA(same(kPartial)));
+    await expectLater(jobs.run(job, client), throwsA(why(DictationReason.noText)));
     final live = LiveDictation(hq.connect);
     hq
       ..noFallback()
       ..done('');
-    await expectLater(jobs.run(job, client, live: live, again: true), throwsA(same(kPartial)));
+    await expectLater(jobs.run(job, client, live: live, again: true), throwsA(why(DictationReason.noText)));
     final reopened = DictationJobs(files);
     await reopened.load();
     expect(reopened.take('ido'), isEmpty);
@@ -693,24 +802,22 @@ void main() {
     final client = DictateClient(baseUrl: 'https://d.example', token: 't', client: MockClient((_) async => answers.removeAt(0)));
     final jobs = DictationJobs(files);
     final job = await jobs.add('ido', Uint8List(kDictateRate * 2));
-    Future<void> again(_Hq to, void Function() then) async {
-      final run = jobs.run(job, client, live: LiveDictation(to.connect), again: true)..ignore();
+    Future<void> again(_Hq to, void Function() then, {bool auto = false}) async {
+      final run = jobs.run(job, client, live: LiveDictation(to.connect), again: true, auto: auto)..ignore();
       await Future<void>.delayed(Duration.zero);
       then();
       await run;
     }
 
-    Matcher fails({required bool noService}) => throwsA(isA<DictationError>().having((e) => e.noService, 'noService', noService));
-
     final first = _Hq(), second = _Hq();
-    await expectLater(again(first, () => first..noFallback()..text('חצי משפט ועוד', '')..drop()), throwsA(same(kPartial)));
+    await expectLater(again(first, () => first..noFallback()..text('חצי משפט ועוד', '')..drop()), throwsA(why(DictationReason.noConnection)));
     expect(jobs.take('ido'), [(text: 'חצי משפט ועוד', instead: '')]);
-    await expectLater(again(second, () => second..noFallback()..text('חצי', '')..drop()), throwsA(same(kPartial)));
+    await expectLater(again(second, () => second..noFallback()..text('חצי', '')..drop()), throwsA(why(DictationReason.noConnection)));
     expect(jobs.take('ido'), isEmpty);
     expect(job.placed, 'חצי משפט ועוד');
     final off = _Hq()..refuse = StateError('503');
-    await expectLater(again(off, () {}), fails(noService: false));
-    await expectLater(again(off, () {}), fails(noService: true));
+    await expectLater(again(off, () {}, auto: true), throwsA(why(DictationReason.service)));
+    await expectLater(again(off, () {}, auto: true), throwsA(why(DictationReason.noService)));
     expect((first.opened, second.opened, off.opened), (1, 1, 2));
     expect(files.audio, isNotEmpty);
   });
@@ -764,11 +871,13 @@ void main() {
     await expectLater(first.run(job, client, live: live), throwsA(isA<DictationError>()));
     expect(first.take('ido'), [(text: 'חצי משפט', instead: '')]);
     expect(first.take('ido'), isEmpty);
+    await pumpEventQueue(); // saved
 
     final reopened = DictationJobs(files);
     await reopened.load();
     await reopened.run(reopened.pending.single, client);
     expect(reopened.take('ido'), [(text: 'a whole sentence', instead: 'חצי משפט')]);
+    await pumpEventQueue(); // deleted
     expect(files.audio, isEmpty);
   });
 
