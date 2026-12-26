@@ -9,7 +9,10 @@ import '../../theme/tokens.dart';
 import '../../model/models.dart';
 import '../chat/chat_screen.dart';
 import '../common.dart';
+import '../kit/kit_theme.dart';
 import '../nav.dart';
+import '../workspace/workspace_home.dart';
+import '../workspace/workspace_nav.dart';
 import 'chats.dart';
 import 'product_theme.dart';
 import 'search_screen.dart';
@@ -34,6 +37,7 @@ class ProductShell extends StatelessWidget {
           builder: (context, constraints) {
             nav.wide = constraints.maxWidth >= 840 && (constraints.maxHeight >= 560 || constraints.maxWidth >= 1100);
             if (nav.wide) store.homeOpen = false;
+            final newDesign = store.data?.switchOn(CompanyData.kNewDesign) ?? false;
             final selectedChat = store.selectedConversation ?? (store.data?.conversations.isNotEmpty == true ? store.currentConversation : null);
             Widget chatIcon(bool selected) => SizedBox(
               width: 32,
@@ -49,7 +53,7 @@ class ProductShell extends StatelessWidget {
             );
             Widget page() => switch (nav.tab) {
               AppTab.chats => const ProductChats(),
-              AppTab.status => const ProductTeam(),
+              AppTab.status => newDesign ? const WorkspaceHome() : const ProductTeam(),
               AppTab.tasks => const ProductTasks(),
             };
             final body = store.data == null
@@ -60,10 +64,13 @@ class ProductShell extends StatelessWidget {
                 ? Row(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      SizedBox(
-                        width: constraints.maxWidth >= 1100 ? 248 : 72,
-                        child: _Sidebar(expanded: constraints.maxWidth >= 1100),
-                      ),
+                      if (newDesign)
+                        const WorkspaceRail()
+                      else
+                        SizedBox(
+                          width: constraints.maxWidth >= 1100 ? 248 : 72,
+                          child: _Sidebar(expanded: constraints.maxWidth >= 1100),
+                        ),
                       if (nav.tab == AppTab.chats) ...[
                         Container(
                           width: constraints.maxWidth >= 1100 ? 340 : 300,
@@ -86,18 +93,21 @@ class ProductShell extends StatelessWidget {
                 : Column(
                     children: [
                       Expanded(child: page()),
-                      NavigationBar(
-                        height: 72,
-                        backgroundColor: p.surface,
-                        indicatorColor: Colors.transparent,
-                        selectedIndex: nav.tab.index,
-                        onDestinationSelected: (i) => nav.go(AppTab.values[i]),
-                        destinations: [
-                          NavigationDestination(icon: chatIcon(false), selectedIcon: chatIcon(true), label: l.chats),
-                          NavigationDestination(icon: const Ic('view_kanban'), selectedIcon: const Ic('view_kanban', fill: true), label: l.tasks),
-                          NavigationDestination(icon: const Ic('group'), selectedIcon: const Ic('group', fill: true), label: l.team),
-                        ],
-                      ),
+                      if (newDesign)
+                        const WorkspaceBar()
+                      else
+                        NavigationBar(
+                          height: 72,
+                          backgroundColor: p.surface,
+                          indicatorColor: Colors.transparent,
+                          selectedIndex: nav.tab.index,
+                          onDestinationSelected: (i) => nav.go(AppTab.values[i]),
+                          destinations: [
+                            NavigationDestination(icon: chatIcon(false), selectedIcon: chatIcon(true), label: l.chats),
+                            NavigationDestination(icon: const Ic('view_kanban'), selectedIcon: const Ic('view_kanban', fill: true), label: l.tasks),
+                            NavigationDestination(icon: const Ic('group'), selectedIcon: const Ic('group', fill: true), label: l.team),
+                          ],
+                        ),
                     ],
                   );
             return PopScope(
@@ -106,7 +116,7 @@ class ProductShell extends StatelessWidget {
                 if (!didPop) nav.go(AppTab.chats);
               },
               child: Scaffold(
-                backgroundColor: p.bg,
+                backgroundColor: newDesign && nav.tab == AppTab.status ? Kit.of(context).bg : p.bg,
                 body: SafeArea(
                   child: Column(
                     children: [

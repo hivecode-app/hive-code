@@ -51,9 +51,9 @@ test('system copy, notification titles, the home sentence and the switches say i
   for (const t of defaultToggles('יואב')) clean(`toggle ${t.key}`, t.description, 'he');
 });
 
-test('the three switches of the new design are separate, start off, and turn on one at a time', () => {
+test('the four switches of the new design are separate, start off, and turn on one at a time', () => {
   const store = new Store(':memory:');
-  const design = ['workspace-term', 'names-managers-only', 'talk-managers-only'];
+  const design = ['workspace-term', 'names-managers-only', 'talk-managers-only', 'new-design'];
   const on = () => store.toggles().filter((t) => design.includes(t.key) && t.enabled).map((t) => t.key);
   assert.deepEqual(on(), []);
   for (const key of design) {

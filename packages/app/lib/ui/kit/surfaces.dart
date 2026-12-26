@@ -279,9 +279,12 @@ class KitMeter extends StatelessWidget {
 
 /// What waits for him: the subject, the question, and the answers. The first card on a screen has the yellow button.
 class KitNeedsYou extends StatelessWidget {
-  const KitNeedsYou({super.key, required this.title, required this.actions, this.sub, this.question, this.body, this.onOpen});
+  const KitNeedsYou({super.key, required this.title, required this.actions, this.sub, this.question, this.body, this.bodyLines, this.onOpen});
   final String title;
   final String? sub, question, body;
+
+  /// At most this many lines of [body]; the rest is on the page [onOpen] leads to.
+  final int? bodyLines;
   final List<Widget> actions;
   final VoidCallback? onOpen;
 
@@ -303,7 +306,7 @@ class KitNeedsYou extends StatelessWidget {
           ]),
         ),
         if (question != null) Padding(padding: const EdgeInsets.only(top: 8), child: Text(isolateLtr(question!), style: Kt.h2.copyWith(color: k.text))),
-        if (body != null) Padding(padding: EdgeInsets.only(top: question == null ? 8 : 2), child: Text(isolateLtr(body!), style: Kt.body.copyWith(color: question == null ? k.text : k.muted))),
+        if (body != null) Padding(padding: EdgeInsets.only(top: question == null ? 8 : 2), child: Text(isolateLtr(body!), maxLines: bodyLines, overflow: bodyLines == null ? null : TextOverflow.ellipsis, style: Kt.body.copyWith(color: question == null ? k.text : k.muted))),
         KitActions(actions, answers: true),
       ]),
     );
