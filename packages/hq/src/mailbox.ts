@@ -576,7 +576,7 @@ export class Mailbox {
     const held = serverBusy(m);
     if (!held) { this.failClosed(m); return; }
     if (held.busy !== 'starting') return;
-    this.store.db.prepare('UPDATE messages SET last_attempt_at = NULL WHERE id = ?').run(m.id);
+    this.store.db.prepare('UPDATE messages SET last_attempt_at = NULL, resurrected = 0 WHERE id = ?').run(m.id);
     this.setWaiting(m.id, { ...held, busy: 'failed' });
   }
 

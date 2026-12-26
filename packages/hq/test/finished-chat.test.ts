@@ -451,10 +451,14 @@ test('room again and the worker comes up but never answers the line: he chooses 
     calm(env);
     env.launcher.mode = 'mute' as typeof env.launcher.mode;
     await hq.mailbox.sweep();
-    await until(() => hq.shifts.current('w1')?.state === 'live', 3000, 'up');
-    clock.advance(env.cfg.timers.deliveryTimeoutMs + 1);
-    await hq.mailbox.sweep();
-    assert.deepEqual(waiting(env, 'm1'), ['queued', { busy: 'failed', lead: 'eli' }, null]);
+    for (const again of [true, false]) {
+      await until(() => hq.shifts.current('w1')?.state === 'live', 3000, 'up');
+      clock.advance(env.cfg.timers.deliveryTimeoutMs + 1);
+      await hq.mailbox.sweep();
+      assert.deepEqual(waiting(env, 'm1'), ['queued', { busy: 'failed', lead: 'eli' }, null]);
+      assert.equal(hq.shifts.current('w1'), undefined);
+      if (again) hq.mailbox.chooseBusy('m1', 'worker');
+    }
   } finally { await env.cleanup(); }
 });
 
