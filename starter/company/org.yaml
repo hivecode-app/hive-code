@@ -66,6 +66,10 @@ identities:
         what: Closes worktrees that no task holds and nothing changed for 24 hours. Uncommitted work is kept in git, but files git ignores (.env, a local database) are deleted
         when: every hour
         enabled: false
+      - id: load-watch
+        what: When the machine stays overloaded for 5 minutes, tells the team lead of the project that uses the most processor, with the workers and what they run. Tells the owner once if it is still so 15 minutes later
+        when: every 15 seconds
+        enabled: true
       - id: memory-files
         what: Writes what workers added to the memory files (the domain pages too) into the company's repo, in one PR the manager reviews and merges. Needs a GitHub repo for the company
         when: when 5 updates wait, or after an hour
@@ -77,6 +81,10 @@ identities:
       - id: stall-watch
         what: Reminds the team lead when a project stands still with work open
         when: every minute
+        enabled: true
+      - id: unreserved-watch
+        what: Tells a worker that runs heavy work without a reservation, and 2 minutes later gives it less processor until it calms down. Nothing is stopped
+        when: every 15 seconds
         enabled: true
 
 projects: []

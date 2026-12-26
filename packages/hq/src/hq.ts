@@ -38,6 +38,8 @@ import { Home } from './home.ts';
 import { MemoryFiles, type Run } from './memory-files.ts';
 import { CompanySync, EVERY_MS as COMPANY_SYNC_EVERY_MS, type ContractCheck } from './company-sync.ts';
 import { PressureWatch } from './pressure-watch.ts';
+import { UnreservedWatch } from './unreserved-watch.ts';
+import { LoadWatch } from './load-watch.ts';
 import { MemoryLimit, SWEEP_MS as MEMORY_LIMIT_EVERY_MS } from './memory-limit.ts';
 import { CpuPriority, SWEEP_MS as CPU_PRIORITY_EVERY_MS } from './cpu-priority.ts';
 import { UnidentifiedWatch } from './unidentified-watch.ts';
@@ -156,6 +158,8 @@ export class Hq {
   readonly pressureWatch: PressureWatch;
   readonly memoryLimit: MemoryLimit;
   readonly cpuPriority: CpuPriority;
+  readonly unreservedWatch: UnreservedWatch;
+  readonly loadWatch: LoadWatch;
   readonly unidentifiedWatch: UnidentifiedWatch;
   readonly codemagicWatch: CodemagicWatch;
   readonly diskWatch: DiskWatch;
@@ -227,6 +231,8 @@ export class Hq {
     this.pressureWatch = new PressureWatch(this);
     this.memoryLimit = new MemoryLimit(this);
     this.cpuPriority = new CpuPriority(this);
+    this.unreservedWatch = new UnreservedWatch(this);
+    this.loadWatch = new LoadWatch(this);
     this.unidentifiedWatch = new UnidentifiedWatch(this);
     this.codemagicWatch = new CodemagicWatch(this);
     this.diskWatch = new DiskWatch(this);
@@ -522,6 +528,8 @@ export class Hq {
       this.every(60 * 60_000, 'leftovers-gc', () => this.leftovers.sweep());
       // resources stage 1: disk, memory, cgroups and docker of each machine, by project (reads a node only while its poll says it is up).
       this.every(SAMPLE_EVERY_MS, 'resources', () => this.resources.sample());
+      this.every(SAMPLE_EVERY_MS / 2, 'unreserved-watch', () => this.unreservedWatch.sweep());
+      this.every(SAMPLE_EVERY_MS / 2, 'load-watch', () => this.loadWatch.sweep());
       this.every(T.backupMs, 'backup', async () => {
         // Task 1547: the probe results leave the log whatever the backup does (off, or failing): they are what grew hq.db.
         await this.store.pruneProbeEvents();

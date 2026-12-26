@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { makeEnv } from './helpers.ts';
 import { ABANDONED_MS, BEAT_LOST_MS, LeaseError, UNCLAIMED_MS } from '../src/leases.ts';
 import { DEFAULT_HEAVY, parseDurationMs, parseHeavy, parseSizeMb, scopeProps } from '../src/heavy.ts';
+import { CpuMeter, parseCpuStat } from '../src/proc.ts';
 
 const CHARTER = (heavy = '') => `---
 project: agent-company
@@ -43,7 +44,7 @@ test('heavy: sizes, durations and a class that is not whole', () => {
   assert.deepEqual(cs.map((c) => c.name), ['build']);
   assert.equal(cs[0]!.timeoutMs, 1_200_000);
   assert.deepEqual(cs[0]!.env, { GRADLE_OPTS: '-x' });
-  assert.deepEqual(scopeProps({ memMb: 8192, cpu: 4 }), { memoryMax: '8192M', cpuWeight: 4 });
+  assert.deepEqual(scopeProps({ memMb: 8192, cpu: 4 }), { memoryMax: '8192M', cpuWeight: 4, cpuQuota: '400%' });
   const defaults = parseHeavy(DEFAULT_HEAVY);
   assert.equal(defaults.find((c) => c.name === 'build')!.env.GRADLE_OPTS, '-Dorg.gradle.daemon=false');
   assert.equal(defaults.find((c) => c.name === 'test-full')!.exclusive, 'flutter-test');
@@ -376,4 +377,86 @@ test('company-run: a lease of another identity is not found', async () => {
     }
     assert.equal(((await env.hq.leases.request({ op: 'attach', lease: r.lease, identity: 'ac-ceo' })) as any).class, 'build');
   } finally { await env.cleanup(); }
+});
+
+// ── Task 2278: the CPU gate ─────────────────────────────────────────────────────────────────────────────────────────
+
+/** The machine's CPU as the gate reads it: `idle` percent of 8 cpus, changeable mid-test. */
+function cpu(env: Awaited<ReturnType<typeof setup>>['env'], idle: number) {
+  const box = { idle };
+  env.hq.leases.cpuNow = () => ({ idlePct: box.idle, cpus: 8 });
+  return box;
+}
+
+test('cpu gate: a full CPU holds a lease, says why and until when; a CPU that frees grants it', async () => {
+  const { env, a, events } = await setup();
+  try {
+    const box = cpu(env, 5); // 0.4 of 8 cpus idle; a build (4 cpus) needs half of its 4
+    const r = await a({ class: 'build' });
+    assert.equal(r.status, 'queued');
+    assert.match(r.message, /המעבד ב-local עמוס: בדקה האחרונה היו פנויות בממוצע 0\.4 ליבות מתוך 8/);
+    assert.match(r.message, /לכל המאוחר בעוד כ-20 דקות/);
+    assert.equal(r.eta_min, 20);
+    const view = env.hq.leases.active()[0]!;
+    assert.match(view.waiting_for ?? '', /המעבד ב-local עמוס/);
+    box.idle = 30; // 2.4 idle ≥ 2
+    const again = await a({ lease: r.lease });
+    assert.equal(again.status, 'granted');
+    assert.match(again.message, /4 ליבות/);
+    assert.equal(events('lease.granted').length, 1);
+  } finally { await env.cleanup(); }
+});
+
+test('cpu gate: a p0 does not wait for CPU, and nobody waits for it past the ceiling', async () => {
+  const { env, a, c } = await setup();
+  try {
+    cpu(env, 0);
+    assert.equal((await c({ class: 'smoke' })).status, 'granted', 'p0');
+    const r = await a({ class: 'smoke' });
+    assert.equal(r.status, 'queued');
+    env.clock.advance(19 * 60_000);
+    assert.equal((await a({ lease: r.lease })).status, 'queued');
+    env.clock.advance(60_000);
+    const late = await a({ lease: r.lease });
+    assert.equal(late.status, 'granted', 'cpuMaxWaitMin: it runs, held to its CPUQuota');
+  } finally { await env.cleanup(); }
+});
+
+test('cpu gate: leases granted in the last two minutes count as taking their share; an unknown CPU does not hold', async () => {
+  const { env, a, b } = await setup();
+  try {
+    const box = cpu(env, 25); // 2 cpus idle; a smoke (2 cpus) needs 1
+    assert.equal((await a({ class: 'smoke' })).status, 'granted');
+    const second = await b({ class: 'smoke' });
+    assert.equal(second.status, 'granted', '2 − 1 young ≥ 1');
+    const third = await a({ class: 'docker' });
+    assert.equal(third.status, 'queued', '2 − 2 young < 1');
+    env.clock.advance(2 * 60_000 + 1000); // they have grown: the idle reading is the whole truth now
+    assert.equal((await a({ lease: third.lease })).status, 'granted');
+    box.idle = 0;
+    await b({ op: 'release', lease: second.lease }); // else the same request is the same lease
+    const last = await b({ class: 'smoke' });
+    assert.equal(last.status, 'queued');
+    env.hq.leases.cpuNow = () => null;
+    assert.equal((await b({ lease: last.lease })).status, 'granted', 'not known: memory alone, as before');
+  } finally { await env.cleanup(); }
+});
+
+test('cpu meter: idle share over the last minute from /proc/stat, steal as busy, a counter that went back starts over', () => {
+  assert.deepEqual(parseCpuStat('cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 1 2 3'), { idle: 850, total: 1000 });
+  assert.deepEqual(parseCpuStat('cpu  100 0 50 700 50 0 0 100 0 0'), { idle: 750, total: 1000 }, 'steal is in the total, not idle');
+  assert.equal(parseCpuStat('nothing'), null);
+  const m = new CpuMeter(60_000, 5_000);
+  m.add(0, { idle: 0, total: 0 });
+  assert.equal(m.idlePct(), null, 'one reading');
+  m.add(2_000, { idle: 100, total: 200 });
+  assert.equal(m.idlePct(), null, 'two seconds apart: too short to say');
+  m.add(30_000, { idle: 1500, total: 3000 });
+  assert.equal(m.idlePct(), 50, 'the oldest one at least 5s back');
+  m.add(70_000, { idle: 1500, total: 7000 }); // a busy last 40s
+  assert.equal(m.idlePct(), 20.6, 'the newest one a minute back, from 2s: 1400 of 6800');
+  m.add(100_000, { idle: 1600, total: 9000 });
+  assert.equal(m.idlePct(), 1.7, 'from 30s: 100 of 6000');
+  m.add(110_000, { idle: 10, total: 20 }); // a reboot
+  assert.equal(m.idlePct(), null);
 });

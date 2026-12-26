@@ -347,6 +347,8 @@ export async function makeEnv(opts: { cfg?: Partial<HqConfig>; deps?: HqDeps; pr
   });
   hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 19_000 });
   hq.scheduler.loadInfo = () => ({ load1: 0.5, cpus: 8 });
+  // Task 2278: the CPU gate of reserve reads /proc/stat; a test gives it a machine whose CPU it does not know, unless it sets one.
+  hq.leases.cpuNow = () => null;
   if (!opts.noStart) await hq.start({ listen: false, timers: false });
   return {
     hq, cfg, clock, launcher, dir, telegrams, webPushes, tabBrowser,

@@ -26,10 +26,11 @@ const MB = 1024 ** 2;
 
 export type Kind = 'shift' | 'ci' | 'docker' | 'other';
 /** Parts of a machine's reading that can be missing. */
-export type Part = 'disk' | 'memory' | 'cgroups' | 'docker' | 'docker-df';
+export type Part = 'disk' | 'memory' | 'cgroups' | 'docker' | 'docker-df' | 'threads';
 
-/** cmd: a scope's first command lines, " ;; " between them (only a .scope of 32MB and more); matched by `cmd:` keys of resources.map. */
-export interface RawCgroup { path: string; memBytes: number; cpuUsec: number | null; cmd?: string }
+/** cmd: a scope's first command lines, " ;; " between them (an outer .scope only); matched by `cmd:` keys of resources.map. */
+/** weight: its cpu.weight, absent when its parent does not share CPU by weight; cwd: the working directories of those commands. */
+export interface RawCgroup { path: string; memBytes: number; cpuUsec: number | null; cmd?: string; weight?: number; cwd?: string }
 export interface RawContainer { id: string; name: string; memBytes: number; cpuPct: number; compose: string | null }
 export interface Raw {
   mem?: { totalMb: number; availMb: number; load1: number; cpus: number };
@@ -37,11 +38,18 @@ export interface Raw {
   cgroups?: RawCgroup[];
   containers?: RawContainer[];
   dockerDf?: { type: string; sizeMb: number; reclaimableMb: number }[];
+  /** task 2479: threads running or in D, by the cgroup they are in (not its parents) */
+  threads?: { path: string; n: number }[];
   /** parts that ran and failed (rc other than "not installed"), or whose output was unreadable */
   unmeasured: Part[];
 }
 
-export interface Usage { kind: Kind; project: string | null; task: number | null; name: string; memMb: number; cpuPct: number | null }
+export interface Usage {
+  kind: Kind; project: string | null; task: number | null; name: string; memMb: number; cpuPct: number | null;
+  /** Task 2479, not stored: what the unreserved watch acts on. unit: the cgroup; shift / lease: whose unit it is; running: its
+   *  threads running or in D now (null = not read); weight: its cpu.weight; cwd: where a scope's commands stand. */
+  unit?: string; shift?: string; lease?: number; running?: number | null; weight?: number | null; cwd?: string; cmd?: string;
+}
 
 // ── The reading script: sections, each with its own timeout, so one slow part costs only itself ──────────────────────────
 
@@ -59,17 +67,31 @@ cgroups() {
     while read -r k v; do [ "$k" = usage_usec ] && c=$v; done < "$d/cpu.stat" 2>/dev/null
     # a scope (an ssh or desktop session) has no name of its own: its first commands say whose it is (resources.map "cmd:").
     # Only an outer one: inside a unit it is never counted on its own.
-    x=''
-    case $d in */docker-*|*.service/*|*.scope/*) ;; *.scope) if [ -n "$m" ] && [ "$m" -ge 33554432 ]; then
-      n=0; while [ $n -lt 12 ] && read -r p; do n=$((n + 1)); l=$(head -c 300 "/proc/$p/cmdline" 2>/dev/null | tr '\0\t\n' '   '); [ -n "$l" ] && x="$x$l ;; "; done < "$d/cgroup.procs" 2>/dev/null
+    x=''; w=''; wd=''
+    { read -r w < "$d/cpu.weight"; } 2>/dev/null # no file: the parent does not share CPU by weight (app-shifts.slice)
+    # Task 2479: every outer scope with processes, whatever its memory (a load test can hold the machine on little), and where
+    # they stand: a worktree in the path says whose task it is, for a session that came in over ssh.
+    case $d in */docker-*|*.service/*|*.scope/*) ;; *.scope) if [ -n "$m" ]; then
+      n=0; while [ $n -lt 12 ] && read -r p; do n=$((n + 1)); l=$(head -c 300 "/proc/$p/cmdline" 2>/dev/null | tr '\0\t\n' '   '); [ -n "$l" ] && x="$x$l ;; "
+        cw=$(readlink "/proc/$p/cwd" 2>/dev/null); case " ;; $wd" in *" ;; $cw ;; "*) ;; *) [ -n "$cw" ] && wd="$wd$cw ;; ";; esac; done < "$d/cgroup.procs" 2>/dev/null
     fi;; esac
-    printf '%s\t%s\t%s\t%s\n' "\${d#./}" "$m" "$c" "$x"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "\${d#./}" "$m" "$c" "$x" "$w" "$wd"
   done
 }
-export -f meminfo cgroups
+# Task 2479: the threads running or in D now, by cgroup. That is what the load is: on 22/11 a load test in a shift held the
+# load at 600 on 8 cpus for 16 minutes while its cgroup used one or two cores. grep -s: a thread that ends midway is not an error.
+threads() {
+  grep -s -H '' /proc/[0-9]*/cgroup /proc/[0-9]*/task/[0-9]*/stat | awk '
+    { i = index($0, ":"); f = substr($0, 1, i - 1); l = substr($0, i + 1); split(f, a, "/") }
+    f ~ /\/cgroup$/ { if (l ~ /^0::\//) cg[a[3]] = substr(l, 5); next }
+    { s = l; sub(/^.*\) /, "", s); st = substr(s, 1, 1); if ((st == "R" || st == "D") && (a[3] in cg)) n[cg[a[3]]]++ }
+    END { for (k in n) printf "%s\t%d\n", k, n[k] }'
+}
+export -f meminfo cgroups threads
 run memory 5 bash -c meminfo
 run disk 5 df -Pk /
 run cgroups 12 bash -c cgroups
+run threads 10 bash -c threads
 `.replace(/\\\$/g, '$');
 
 /** `docker system df` walks images and volumes: heavy on a big disk, so it is asked every DF_EVERY_MS, not every sample. */
@@ -104,7 +126,7 @@ const NOT_INSTALLED = 127;
 export function parseRaw(fast: string | null, docker: string | null): Raw {
   const raw: Raw = { unmeasured: [] };
   const bad = (p: Part) => { if (!raw.unmeasured.includes(p)) raw.unmeasured.push(p); };
-  if (fast == null) raw.unmeasured.push('memory', 'disk', 'cgroups');
+  if (fast == null) raw.unmeasured.push('memory', 'disk', 'cgroups', 'threads');
   else {
     const s = sections(fast);
     const mem = s.get('memory');
@@ -122,10 +144,18 @@ export function parseRaw(fast: string | null, docker: string | null): Raw {
     const cg = s.get('cgroups');
     if (cg?.rc === 0 || (cg?.rc === 1 && cg.body.trim())) { // `while read … continue` may leave rc 1 on the last unreadable cgroup
       raw.cgroups = cg.body.split('\n').flatMap((l) => {
-        const [path, m, c, x] = l.split('\t');
-        return path && /^\d+$/.test(m ?? '') ? [{ path, memBytes: Number(m), cpuUsec: /^\d+$/.test(c ?? '') ? Number(c) : null, ...(x?.trim() ? { cmd: x.trim() } : {}) }] : [];
+        const [path, m, c, x, w, wd] = l.split('\t');
+        return path && /^\d+$/.test(m ?? '') ? [{ path, memBytes: Number(m), cpuUsec: /^\d+$/.test(c ?? '') ? Number(c) : null, ...(x?.trim() ? { cmd: x.trim() } : {}),
+          ...(/^\d+$/.test(w ?? '') ? { weight: Number(w) } : {}), ...(wd?.trim() ? { cwd: wd.trim() } : {}) }] : [];
       });
     } else bad('cgroups');
+    const th = s.get('threads');
+    if (th?.rc === 0) {
+      raw.threads = th.body.split('\n').flatMap((l) => {
+        const [path, n] = l.split('\t');
+        return path && /^\d+$/.test(n ?? '') ? [{ path, n: Number(n) }] : [];
+      });
+    } else bad('threads');
   }
   if (docker != null) {
     const s = sections(docker);
@@ -166,10 +196,15 @@ export interface AttrCtx {
   map: Readonly<Record<string, string>>;
   /** docker was read: its containers are counted from `docker stats`, so their scopes in the cgroup tree are not counted again */
   dockerRead: boolean;
+  /** lease number → its task and project: company-run's scope (`company-run-lease-N.scope`) is the work of that task */
+  lease?: (id: number) => { task: number | null; project: string | null; title?: string | null; class: string } | null;
 }
 
 /** Pseudo-project for what is not a project of org.yaml but is known: the owner's own Claude sessions. */
 export const OWNER_SESSIONS = 'owner-sessions';
+/** Pseudo-project for the shared browser (Chrome, its Playwright and its screen): a row of its own, not "the company" (task 2223).
+ *  Its units are named per machine in `resources.map` (`"chrome-personal.service": "browser"`). */
+export const BROWSER = 'browser';
 /** What the company runs on a machine by the unit's own name (hq's user, the browser, a deploy runner) is per machine:
  *  `resources.map` in hq.config.json. The default knows only the owner's remote sessions. */
 const DEFAULT_PATTERNS: [RegExp, string][] = [[/^claude-remote@.+\.service$/, OWNER_SESSIONS]];
@@ -211,7 +246,13 @@ export function attribute(raw: Raw, ctx: AttrCtx, prev: Map<string, { usec: numb
   };
   // A unit that holds shifts or CI slices (hq runs shifts as user units: user@1000.service/app.slice/company-shift@X.service) already
   // contains their memory: only its remainder is its own, never the whole again.
-  const counted = (raw.cgroups ?? []).filter((c) => /(^|\/)(company-shift@.+\.service|ci-.+\.slice)$/.test(c.path));
+  // Task 2477: company-run's scope sits beside the shift, not inside it (user@1001.service/app.slice/company-run-lease-N.scope),
+  // and with it what the command started (a Gradle daemon): the lease says whose it is.
+  const counted = (raw.cgroups ?? []).filter((c) => /(^|\/)(company-shift@.+\.service|company-run-lease-\d+\.scope|ci-.+\.slice)$/.test(c.path));
+  // Task 2479: a unit's running threads are those in it and below it, less what is counted on its own inside it.
+  const running = (path: string, inside: RawCgroup[] = []): number | null => (raw.threads ? raw.threads.reduce((n, t) =>
+    n + ((t.path === path || t.path.startsWith(`${path}/`)) && !inside.some((x) => t.path === x.path || t.path.startsWith(`${x.path}/`)) ? t.n : 0), 0) : null);
+  const act = (c: RawCgroup, inside?: RawCgroup[]) => ({ unit: c.path, running: running(c.path, inside), weight: c.weight ?? null, ...(c.cwd ? { cwd: c.cwd } : {}), ...(c.cmd ? { cmd: c.cmd } : {}) });
   for (const c of raw.cgroups ?? []) {
     const seg = c.path.split('/');
     const last = seg[seg.length - 1]!;
@@ -219,16 +260,22 @@ export function attribute(raw: Raw, ctx: AttrCtx, prev: Map<string, { usec: numb
     const shiftAt = seg.findIndex((s) => /^company-shift@.+\.service$/.test(s));
     const ciAt = seg.findIndex((s) => /^ci-.+\.slice$/.test(s));
     const dockerAt = seg.findIndex((s) => /^docker-[0-9a-f]{12,}\.scope$/.test(s));
-    if (shiftAt >= 0) {
+    const leaseAt = seg.findIndex((s) => /^company-run-lease-\d+\.scope$/.test(s));
+    if (leaseAt >= 0 && shiftAt < 0) {
+      if (leaseAt !== seg.length - 1) continue;
+      const lease = Number(/(\d+)\.scope$/.exec(last)![1]);
+      const hit = ctx.lease?.(lease);
+      out.push({ kind: 'shift', project: hit ? (hit.project ?? COMPANY) : null, task: hit?.task ?? null, name: hit ? `${hit.class} של ${hit.title ? `עבודה על ${hit.title}` : 'עבודה'}` : c.path, memMb, cpuPct: cpuOf(c.path, c.cpuUsec), ...act(c), lease });
+    } else if (shiftAt >= 0) {
       if (shiftAt !== seg.length - 1) continue;
       const id = /^company-shift@(.+)\.service$/.exec(last)![1]!;
       const hit = ctx.shift(id);
-      out.push({ kind: 'shift', project: hit ? (hit.project ?? COMPANY) : null, task: hit?.task ?? null, name: hit ? (hit.title ? `עבודה על ${hit.title}` : 'עבודה') : c.path, memMb, cpuPct: cpuOf(c.path, c.cpuUsec) });
+      out.push({ kind: 'shift', project: hit ? (hit.project ?? COMPANY) : null, task: hit?.task ?? null, name: hit ? (hit.title ? `עבודה על ${hit.title}` : 'עבודה') : c.path, memMb, cpuPct: cpuOf(c.path, c.cpuUsec), ...act(c), shift: id });
     } else if (ciAt >= 0) {
       if (ciAt !== seg.length - 1) continue;
       const slug = last.slice(3, -'.slice'.length);
       const project = mapped([last, slug]) ?? (ctx.projects.has(slug) ? slug : null);
-      out.push({ kind: 'ci', project, task: null, name: project ? `בדיקות של ${project}` : c.path, memMb, cpuPct: cpuOf(c.path, c.cpuUsec) });
+      out.push({ kind: 'ci', project, task: null, name: project ? `בדיקות של ${project}` : c.path, memMb, cpuPct: cpuOf(c.path, c.cpuUsec), ...act(c) });
     } else if (dockerAt >= 0) {
       if (ctx.dockerRead) continue;
       if (dockerAt === seg.length - 1) out.push({ kind: 'docker', project: null, task: null, name: c.path, memMb, cpuPct: cpuOf(c.path, c.cpuUsec) });
@@ -236,7 +283,11 @@ export function attribute(raw: Raw, ctx: AttrCtx, prev: Map<string, { usec: numb
       const project = mapped([last, c.path], c.cmd);
       const inside = counted.filter((x) => x.path.startsWith(`${c.path}/`) && !counted.some((y) => y !== x && x.path.startsWith(`${y.path}/`)));
       const own = Math.max(0, memMb - Math.round((inside.reduce((n, x) => n + x.memBytes, 0) / MB) * 10) / 10);
-      if (project || own >= MIN_OTHER_MB) out.push({ kind: 'other', project, task: null, name: inside.length ? `${c.path} (בלי העבודות והבדיקות שבתוכו)` : c.path, memMb: own, cpuPct: cpuOf(c.path, c.cpuUsec) });
+      // A scope's CPU is read whatever its memory (task 2479): a load test can hold the machine on little memory.
+      const cpuPct = cpuOf(c.path, c.cpuUsec);
+      const a = act(c, inside);
+      const busy = !inside.length && ((cpuPct ?? 0) >= 100 || (a.running ?? 0) >= 8);
+      if (project || own >= MIN_OTHER_MB || busy) out.push({ kind: 'other', project, task: null, name: inside.length ? `${c.path} (בלי העבודות והבדיקות שבתוכו)` : c.path, memMb: own, cpuPct, ...a });
     }
   }
   for (const k of raw.containers ?? []) {
@@ -300,18 +351,21 @@ export class Resources {
   private prev = new Map<string, { usec: number; at: number }>();
   private dfAt = new Map<string, number>();
   private label: string;
+  /** Task 2479: each machine's newest reading as read, with what is not stored (the unit, its threads); the unreserved watch's. */
+  private latest = new Map<string, { at: number; load1: number | null; cpus: number | null; rows: Usage[]; paths: Set<string> }>();
 
   constructor(hq: Hq, machines?: () => Machine[]) {
     this.hq = hq;
     this.label = hostname();
     this.machines = machines ?? (() => {
       const w = hq.cfg.probeWitness;
-      return [
-        { name: 'local', run: localRun },
-        ...hq.nodes.list.map((n): Machine => (n.status?.up ? { name: n.def.name, run: (s, t) => n.exec(`bash -c ${q(s)}`, undefined, t) }
-          : { name: n.def.name, run: null, why: n.status?.error ?? 'כבוי או שלא נבדק' })),
-        ...(w ? [{ name: w.name ?? 'witness', run: sshRun(w.ssh, w.identityFile) }] : []),
-      ];
+      const nodes = hq.nodes.list.map((n): Machine => (n.status?.up ? { name: n.def.name, run: (s, t) => n.exec(`bash -c ${q(s)}`, undefined, t) }
+        : { name: n.def.name, run: null, why: n.status?.error ?? 'כבוי או שלא נבדק' }));
+      // Task 2479: the witness is ci-host, and so is a node. Read twice under one name, two readings a second apart became each
+      // other's CPU baseline (a shift there "used" 47,000%). The node's reading is the machine's; the witness only stands in
+      // while the node is down.
+      const witness = w && !nodes.some((n) => n.name === (w.name ?? 'witness') && n.run) ? [{ name: w.name ?? 'witness', run: sshRun(w.ssh, w.identityFile) }] : [];
+      return [{ name: 'local', run: localRun }, ...nodes.filter((n) => !witness.some((x) => x.name === n.name)), ...witness];
     });
   }
 
@@ -319,21 +373,24 @@ export class Resources {
     const { db } = this.hq.store;
     const q1 = db.prepare(`SELECT s.task_id AS task, COALESCE(t.project, i.project) AS project, t.title AS title FROM shifts s
       LEFT JOIN tasks t ON t.id = s.task_id LEFT JOIN identities i ON i.id = s.identity WHERE s.id = ?`);
+    const q2 = db.prepare(`SELECT l.task AS task, COALESCE(l.project, t.project) AS project, t.title AS title, l.class AS class FROM leases l
+      LEFT JOIN tasks t ON t.id = l.task WHERE l.id = ?`);
     return {
       shift: (id) => (q1.get(id) as { task: number | null; project: string | null; title: string | null } | undefined) ?? null,
       projects: new Set(this.hq.projects().map((p) => p.id)),
       map: this.hq.cfg.resources.map,
       dockerRead,
+      lease: (id) => (q2.get(id) as { task: number | null; project: string | null; title: string | null; class: string } | undefined) ?? null,
     };
   }
 
   /** One reading of every machine, in parallel. Never throws: a machine that fails is stored as not measured. */
   async sample(): Promise<void> {
-    await Promise.all(this.machines().map((m) => this.sampleOne(m).catch((e: Error) => this.store(m.name, { unmeasured: ['memory', 'disk', 'cgroups', 'docker'] }, [], e.message))));
+    await Promise.all(this.machines().map((m) => this.sampleOne(m).catch((e: Error) => (this.latest.delete(m.name), this.store(m.name, { unmeasured: ['memory', 'disk', 'cgroups', 'docker'] }, [], e.message)))));
   }
 
   private async sampleOne(m: Machine): Promise<void> {
-    if (!m.run) return this.store(m.name, { unmeasured: ['memory', 'disk', 'cgroups', 'docker'] }, [], m.why ?? 'לא נקרא');
+    if (!m.run) { this.latest.delete(m.name); return this.store(m.name, { unmeasured: ['memory', 'disk', 'cgroups', 'docker'] }, [], m.why ?? 'לא נקרא'); }
     const now0 = this.hq.store.now();
     const withDf = now0 - (this.dfAt.get(m.name) ?? 0) >= DF_EVERY_MS;
     if (withDf) this.dfAt.set(m.name, now0);
@@ -349,7 +406,26 @@ export class Resources {
     for (const k of this.prev.keys()) if (k.startsWith(`${m.name}\0`) && !live.has(k)) this.prev.delete(k);
     if (!withDf && !raw.dockerDf) raw.dockerDf = this.lastDf(m.name); // not asked this time: the last answer stays
     this.store(m.name, raw, rows, error);
+    if (!error && raw.cgroups) this.latest.set(m.name, { at, load1: raw.mem?.load1 ?? null, cpus: raw.mem?.cpus ?? null, rows, paths: new Set(raw.cgroups.map((c) => c.path)) });
+    else this.latest.delete(m.name);
   }
+
+  /** The newest reading of a machine's units, if it was read whole (cgroups) in the last 3 samples; null = not known now.
+   *  paths: every cgroup that exists, also those too small or quiet for a row. */
+  units(machine: string): { at: number; load1: number | null; cpus: number | null; rows: Usage[]; paths: Set<string> } | null {
+    const r = this.latest.get(machine);
+    return r && this.hq.store.now() - r.at <= 3 * SAMPLE_EVERY_MS ? r : null;
+  }
+
+  /** Runs a short script on a machine hq reads (here, a node, the witness): the unreserved watch's priority change. */
+  async exec(machine: string, script: string, timeoutMs = 15_000): Promise<string> {
+    const m = this.machines().find((x) => x.name === machine);
+    if (!m?.run) throw new Error(m ? (m.why ?? 'לא נקרא') : `אין מכונה ${machine}`);
+    return m.run(script, timeoutMs);
+  }
+
+  /** The label of a machine, as the app shows it. */
+  labelOf(machine: string): string { return machine === 'local' ? this.label : machine; }
 
   private lastDf(machine: string): Raw['dockerDf'] {
     const r = this.hq.store.db.prepare(`SELECT docker_df FROM resource_machine WHERE machine = ? ORDER BY at DESC LIMIT 1`).get(machine) as { docker_df: string | null } | undefined;
@@ -381,7 +457,8 @@ export class Resources {
         { at: number; error: string | null; mem_total_mb: number | null; mem_avail_mb: number | null; load1: number | null; cpus: number | null;
           disk_pct: number | null; disk_free_mb: number | null; unmeasured: string; docker_df: string | null } | undefined;
       if (!r) return { name, label, measured: false, at: null, error: 'עוד לא נקרא (אין קריאה אחת שנשמרה)', unmeasured: ['memory', 'disk', 'cgroups', 'docker'], mem: null, load1: null, cpus: null, disk: null, docker_df: null, holders: [], unidentified: [] };
-      const unmeasured = JSON.parse(r.unmeasured) as Part[];
+      // threads: only the unreserved watch reads them, and the app shows no figure that would be missing
+      const unmeasured = (JSON.parse(r.unmeasured) as Part[]).filter((p) => p !== 'threads');
       const stale = now - r.at > 3 * SAMPLE_EVERY_MS;
       const rows = db.prepare(`SELECT kind, project, name, mem_mb, cpu_pct FROM resource_usage WHERE machine = ? AND at = ?`).all(name, r.at) as
         { kind: Kind; project: string | null; name: string; mem_mb: number; cpu_pct: number | null }[];
