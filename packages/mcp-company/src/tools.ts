@@ -79,12 +79,17 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       options: strs('Suggested answers'),
       ref: s('Context: a related message or task id'),
     }, ['headline', 'question']),
-    tool('remember', 'Store knowledge in company memory.', {
+    tool('remember', 'Store knowledge in company memory. When it changes or cancels something already recorded (a decision that was reversed, a fact that is no longer true, "waiting for X" once X is done), '
+      + 'first find the old record with recall and name it in replaces: otherwise the next worker gets both and cannot tell which holds. A decision is replaced by whoever may decide it, and what ' + O + ' decided only on ' + his + ' word (put it in quote).', {
       scope: oneOf(['company', 'project', 'personal'], 'Scope'),
       kind: oneOf(['directive', 'lesson', 'decision', 'fact', 'trap', 'command'], 'Kind'),
       text: s('The knowledge itself'),
       quote: s('Verbatim source quote'),
       source: s('Source reference, e.g. m-8812'),
+      replaces: strs('Ids of records this one replaces, the ref recall returned (e.g. "yael-1:my3dh50m-07288994a4"). The whole old record leaves recall and the start of a shift, so repeat in text whatever in it still holds. '
+        + 'It is kept: recall with its id shows it and what replaced it. Not for memory files (use file) or dir-… directives (a PR to the contract)'),
+      restores: strs('Undo: ids of replaced records that are in force again; text says why. If the record that replaced them is wrong, name it in replaces in the same call'),
+      review_at: s('YYYY-MM-DD: when to check this again, for what is true only for now (a version, a workaround, "waiting for X"). From that day recall marks the record with review_due; it is not hidden'),
       project: s('Project, when scope=project'),
       domain: s('Domain, when scope=personal'),
       file: s('Update a memory file: a relative path under memory/, e.g. memory/projects/lumo-bot/open-ron.md. Your project\'s registries '
@@ -95,7 +100,8 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
     }, ['scope', 'kind', 'text']),
     tool('recall', 'Search company memory. In ONE call pass both a Hebrew and an English phrasing of the same question in `queries` (memory is written in both languages) '
       + '(e.g. ["מספר החירום של ביטוח הבריאות", "health insurance emergency number"]); do not retry with another language. '
-      + 'The first item comes with the full record, the rest as snippets.', {
+      + 'The first item comes with the full record, the rest as snippets. Records that were replaced do not come up; the id of one (replaces) returns it whole, with replaced_by. '
+      + 'review_due: its review date passed, so check it before you rely on it, then remember what you found with replaces.', {
       query: s('Search terms or a record id'),
       queries: strs('Reformulations: at least one Hebrew and one English, up to 8, short'),
       scope: s('company | project:<p> | personal:<domain> | archive'),

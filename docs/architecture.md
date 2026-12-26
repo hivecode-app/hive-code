@@ -55,7 +55,7 @@ Your company is plain files in `~/company`, versioned with git:
 - `company/identities/`: one file per permanent role, with its personality and responsibilities.
 - `company/projects/`: one charter per project: the repository, the commands to install, test and build, the CI check that must pass, and any exceptions to the defaults.
 - `company/skills/`: shared procedures, such as how to review a pull request and how to ship.
-- `memory/`: decisions, lessons and facts that every worker can recall. A page in `memory/projects/<project>/domains/` is about one part of a project, and a task opened with that `domain` starts with the page in its prompt.
+- `memory/`: decisions, lessons and facts that every worker can recall. What workers save with `remember` is also kept in `hq.db`, and there a new record can name the ones it `replaces`: they no longer come up in `recall` or at the start of a shift, but stay readable by their id, with what replaced them, and `restores` brings them back. A record whose `review_at` date passed is marked, not hidden. A page in `memory/projects/<project>/domains/` is about one part of a project, and a task opened with that `domain` starts with the page in its prompt.
 
 Workers change these files through pull requests, like code. The only exception is short running logs (what is open, what was done), which go in directly.
 
