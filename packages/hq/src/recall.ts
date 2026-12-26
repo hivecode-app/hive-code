@@ -7,7 +7,7 @@ import { Worker } from 'node:worker_threads';
 import type Database from 'better-sqlite3';
 import type { RecallItem } from '@company/shared';
 import { matcher } from './recall-queries.ts';
-import { marksOf, replacedBy, reviewNote } from './memory-replaced.ts';
+import { marksOf, recordsById, replacedBy, reviewNote } from './memory-replaced.ts';
 import type { Store } from './store.ts';
 
 /** `now`: hq's clock, for the records whose review date passed. */
@@ -71,7 +71,10 @@ function prime(db: Database.Database, companyHome: string, query: string, projec
 
 /** One job, where it is called: the worker's side, and a store in memory (tests), which no second connection can open. */
 export function answer(db: Database.Database, companyHome: string, job: RecallJob): RecallItem[] | PrimeMemory {
-  return 'search' in job ? search(db, companyHome, job.search) : prime(db, companyHome, job.prime.query, job.prime.project, job.prime.now);
+  if (!('search' in job)) return prime(db, companyHome, job.prime.query, job.prime.project, job.prime.now);
+  // A record asked for by its id comes first, whole.
+  const { queries, limit, now } = job.search, asked = recordsById(db, queries, now);
+  return [...asked, ...search(db, companyHome, job.search).filter((i) => !asked.some((x) => x.ref === i.ref))].slice(0, Math.max(limit, asked.length));
 }
 
 export class Recaller {

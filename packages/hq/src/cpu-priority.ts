@@ -9,7 +9,6 @@
 // capped or stopped. A weight that is neither the default nor the one set here belongs to someone else, and stays.
 // The automation is `cpu-priority` in org.yaml; without it, or switched off, what was set here goes back to the default.
 // Containers of a system docker are under root's cgroup, out of a user's reach.
-import { execFile } from 'node:child_process';
 import { readdir, readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -18,6 +17,7 @@ import { shiftsSlice } from './memory-limit.ts';
 import { LOCAL } from './nodes.ts';
 import { getIdentity } from './org.ts';
 import { shiftUnit } from './shifts.ts';
+import { execFile } from './spawner.ts';
 
 export const AUTOMATION = 'cpu-priority';
 export const SWEEP_MS = 30_000;

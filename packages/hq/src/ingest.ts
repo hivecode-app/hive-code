@@ -34,7 +34,7 @@ import { CardCloseError, isBareAck, waitingLine } from './mailbox.ts';
 import { FILE_MODES, memoryFilePath } from './memory-files.ts';
 import { blobSha, MAX_TEXT_BYTES, secretIn } from './memory-registry.ts';
 import { wireQueries } from './recall-queries.ts';
-import { checkReplaces, recordsById, ReplaceError } from './memory-replaced.ts';
+import { checkReplaces, ReplaceError } from './memory-replaced.ts';
 import { guarded, requestUrl } from './http-guard.ts';
 import { EstimateError, longEtaWarning, parseEta, parseWhen } from './estimates.ts';
 import { hhmm } from './timezone.ts';
@@ -736,9 +736,7 @@ export class Ingest {
     const { queries, note } = wireQueries(r.query, r.queries);
     const limit = Math.min(50, Math.max(1, Number(r.limit ?? 8)));
     const now = this.hq.store.now();
-    const asked = recordsById(this.hq.store.db, queries, now);
-    const found = await this.recaller.search({ queries, limit, scope: r.scope ?? '', now });
-    const items = [...asked, ...found.filter((i) => !asked.some((x) => x.ref === i.ref))].slice(0, Math.max(limit, asked.length));
+    const items = await this.recaller.search({ queries, limit, scope: r.scope ?? '', now });
     return { items, ...(note ? { note } : {}) };
   }
 

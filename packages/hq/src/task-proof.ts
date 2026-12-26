@@ -1,10 +1,10 @@
 // "Done" with proof: what must be true at the end of a task (open_team `done_when`), what its worker says was proven and what was
 // not checked (status `proof`, `not_checked`, `stopped`), and what hq checks itself before the task closes: no uncommitted work in
 // its worktree, and a merged PR. The scheduler calls missingProof once, from finishByWorker.
-import { execFile } from 'node:child_process';
 import { prNumber, prRepo } from './awaiting.ts';
 import type { Store } from './store.ts';
 import type { TaskRow } from './scheduler.ts';
+import { execFile } from './spawner.ts';
 
 export const MAX_CHECKS = 3;
 const CHECK_CHARS = 200, FILES_SHOWN = 10;
