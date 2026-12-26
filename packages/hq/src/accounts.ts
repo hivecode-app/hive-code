@@ -121,8 +121,10 @@ function windowFull(u: UsageReply): boolean {
   return Math.max(u.fiveHour ?? 0, u.sevenDay ?? 0, ...limits.filter((l) => l.kind === 'weekly_scoped').map((l) => l.percent ?? 0)) >= 100;
 }
 
+/** An empty `expect` (the default account) asks for no particular account: any login matches. */
 export function matchesExpect(email: string, expect: string): boolean {
   const e = email.trim().toLowerCase(), x = expect.trim().toLowerCase();
+  if (!x) return true;
   return x.includes('@') ? e === x : e.split('@')[0] === x;
 }
 
@@ -953,7 +955,7 @@ export class AccountManager {
     if (!matchesExpect(p.email, r.expect)) {
       this.set(name, { ...base, health: 'wrong_account', note: `התחברת כ-${p.email}, ביקשת ${r.expect}. נסה שוב.` });
     } else if (dup) {
-      this.set(name, { ...base, health: 'wrong_account', note: `זה אותו חשבון כמו ${dup.label}. נסה שוב עם ${r.expect}.` });
+      this.set(name, { ...base, health: 'wrong_account', note: `זה אותו חשבון כמו ${dup.label}. נסה שוב עם ${r.expect || 'חשבון אחר'}.` });
     } else if (!this.hasToken(r) && !this.onLogin(r)) {
       // #398: read here, but nothing to run on. Its owner hears it once, when it turns so.
       const why = r.expires_at != null && r.expires_at <= this.store.now() ? 'הטוקן פג' : r.note?.includes('צריך להכניס טוקן מחדש') ? r.note : 'אין טוקן להפעלה';
@@ -1009,7 +1011,7 @@ export class AccountManager {
     this.set(name, { note: why ?? 'מחכה להתחברות' });
     this.mailbox.ask({ msg_id: askId, from: 'hq', blocking: false, question: [
       why ?? `חיבור החשבון ${d.label} לחברה, מתי שנוח לך.`,
-      `1. פותחים את הקישור (רצוי בחלון פרטי, כדי לא להתחבר בטעות כ-${this.get(this.primary)?.email ?? this.primary}) ומתחברים כ-${d.expect}.`,
+      `1. פותחים את הקישור (רצוי בחלון פרטי, כדי לא להתחבר בטעות כ-${this.get(this.primary)?.email ?? this.primary}) ומתחברים${d.expect ? ` כ-${d.expect}` : ''}.`,
       '2. בסוף מופיע קוד. מדביקים אותו כאן כתשובה.',
       url,
     ].join('\n') });

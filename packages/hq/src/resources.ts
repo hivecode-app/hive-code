@@ -535,7 +535,8 @@ export class Resources {
         return { name: s.name, project: s.project, port: s.port, what: s.what, running: known ? !!row : null, mem_mb: row?.mem_mb ?? null };
       });
       if (!r) return { name, label, measured: false, at: null, error: 'עוד לא נקרא (אין קריאה אחת שנשמרה)', unmeasured: ['memory', 'disk', 'cgroups', 'docker'], mem: null, load1: null, cpus: null, cpu_free: null, disk: null, docker_df: null, holders: [], unidentified: [], services: services(false, []) };
-      const unmeasured = JSON.parse(r.unmeasured) as Part[];
+      // threads: only the unreserved watch reads them, and the app shows no figure that would be missing
+      const unmeasured = (JSON.parse(r.unmeasured) as Part[]).filter((p) => p !== 'threads');
       const stale = now - r.at > 3 * SAMPLE_EVERY_MS;
       const rows = db.prepare(`SELECT kind, project, name, mem_mb, cpu_pct FROM resource_usage WHERE machine = ? AND at = ?`).all(name, r.at) as
         { kind: Kind; project: string | null; name: string; mem_mb: number; cpu_pct: number | null }[];

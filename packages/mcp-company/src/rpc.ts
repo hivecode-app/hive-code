@@ -135,7 +135,9 @@ export function createServer(deps: ServerDeps) {
       return text(`לא נשמר: כתיבה ל-WAL נכשלה (WAL write failed): ${e instanceof Error ? e.message : String(e)}`, true);
     }
     const files = entry.op === 'tell' && Array.isArray(args.files) && args.files.length > 0;
-    if ((SYNC_OPS.has(entry.op) || files) && deps.waitSettled) {
+    // A wrong id in `replaces` leaves the old record in force, so the worker hears it now.
+    const checked = entry.op === 'remember' && (args.replaces ?? args.restores ?? args.review_at) != null;
+    if ((SYNC_OPS.has(entry.op) || files || checked) && deps.waitSettled) {
       const r = await deps.waitSettled(entry.id, deps.syncTimeoutMs ?? (files || entry.op === 'show' ? 60_000 : entry.op === 'request_go' ? GO_WAIT_MS : 5000));
       if (r?.outcome === 'fail') {
         const b = (r.body ?? {}) as { reason?: unknown; error?: unknown };

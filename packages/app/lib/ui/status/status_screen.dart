@@ -13,6 +13,7 @@ import '../common.dart';
 import '../company_map/map_screen.dart';
 import '../entity_link.dart';
 import '../nav.dart';
+import '../workspace/manager_button.dart';
 import '../resources/resources_screen.dart';
 import '../system_bar.dart';
 
@@ -35,8 +36,8 @@ class StatusScreen extends StatelessWidget {
     final done = [for (final t in d.tickets) if (t.doneAt != null && t.assigneeId != null && t.doneAt!.isAfter(since)) t]..sort((a, b) => b.doneAt!.compareTo(a.doneAt!));
     return Column(children: [
       TopBar(title: UiCopy.copy.status2, showLink: true, actions: [
-        IBtn('dns', tip: UiCopy.copy.resources2, onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const ResourcesPage()))),
-        IBtn('hub', tip: UiCopy.copy.companyMap2, onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const CompanyMapPage()))),
+        IBtn('dns', tip: UiCopy.copy.resources2, onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const WithManager.page(child: ResourcesPage())))),
+        IBtn('hub', tip: UiCopy.copy.companyMap2, onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const WithManager.page(child: CompanyMapPage())))),
       ]),
       const SystemBar(),
       Expanded(
@@ -178,7 +179,7 @@ class _DoneLine extends StatelessWidget {
           Expanded(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Rich(t.doneLine, auto: true, maxLines: 2, style: T.row2.copyWith(color: p.text)),
-              Text([if (t.projectName.isNotEmpty) t.projectName, if (t.assignee.isNotEmpty) t.assignee, hm(t.doneAt!)].join(' · '), style: T.small.copyWith(color: p.text2)),
+              Text([if (t.projectName.isNotEmpty) t.projectName, if (t.assignee.isNotEmpty) _assignee(d, t), hm(t.doneAt!)].join(' · '), style: T.small.copyWith(color: p.text2)),
             ]),
           ),
         ]),
@@ -229,7 +230,7 @@ class _ProjectNow extends StatelessWidget {
                     Ic(statusLoud(t.status) ? statusIcon(t.status) : 'play_arrow', size: 17, fill: true, color: p.text),
                     const SizedBox(width: 4),
                     Expanded(
-                      child: Rich('${t.assignee}: ${plainTitle(t.title)}', auto: true, maxLines: 1, style: T.secondary.copyWith(color: p.text)),
+                      child: Rich('${_assignee(d, t)}: ${plainTitle(t.title)}', auto: true, maxLines: 1, style: T.secondary.copyWith(color: p.text)),
                     ),
                   ]),
                 ),
@@ -245,3 +246,5 @@ List<Ticket> runningIn(CompanyData d, String projectId) => [
       for (final t in d.tickets)
         if (t.project == projectId && t.group != TicketGroup.queued && t.group != TicketGroup.doneToday) t,
     ]..sort((a, b) => (a.startedAt ?? DateTime(0)).compareTo(b.startedAt ?? DateTime(0)));
+
+String _assignee(CompanyData d, Ticket t) => t.assigneeId == null ? t.assignee : d.who(t.assigneeId!).name;

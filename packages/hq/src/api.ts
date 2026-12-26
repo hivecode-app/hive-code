@@ -23,7 +23,7 @@ import type { Hq } from './hq.ts';
 import { deployReportOf, DeployReportError, taskIds, type AwaitingOutcome } from './awaiting.ts';
 import { AuthError, type Caller } from './auth.ts';
 import { proxyDictate } from './dictate.ts';
-import { LIVE_PATH, liveDictation } from './dictate-live.ts';
+import { LIVE_PATH, liveAccount, liveDictation } from './dictate-live.ts';
 import { MUTE_FOR } from './conversations.ts';
 import { readRaw, UPLOAD_PART_BYTES, toDTO, UploadError } from './uploads.ts';
 import { OWNER } from '@company/shared';
@@ -291,6 +291,16 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
       attachments: strings(b.attachments, 'attachments'), chat: true, pass_on: b.pass_on === true, dictated: b.dictated === true,
       quote: str(b.quote, 'quote', false),
     }) };
+  });
+  // His message to a finished worker, kept while the server is busy: wait for the worker, or send it to the lead now.
+  route('POST', '/api/messages/:id/busy', async ({ params, body, caller }) => {
+    ownerOnly(caller);
+    const to = oneOf((await body()).to, ['worker', 'lead'] as const, 'to');
+    if (!to) throw new HttpError(400, 'to is required');
+    const id = decodeURIComponent(params[0]!);
+    if (!hq.mailbox.get(id)) throw new HttpError(404, 'message not found');
+    if (!hq.mailbox.chooseBusy(id, to)) throw new HttpError(409, 'the message is not waiting for the server');
+    return { message: hq.mailbox.get(id) };
   });
   route('POST', '/api/messages/:id/handled', ({ params }) => ({ ok: hq.mailbox.markHandled(decodeURIComponent(params[0]!)) }));
 
@@ -787,7 +797,7 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
       }
       const artifactKeep = req.method === 'POST' ? /^\/api\/artifacts\/([^/]+)\/keep$/.exec(url.pathname) : null;
       if (artifactKeep) { const body = await readBody(req); hq.artifacts.keep(artifactKeep[1]!, body.keep !== false); return json(res,200,{ok:true}); }
-      if (req.method === 'POST' && url.pathname === '/api/dictate/transcribe') return await proxyDictate(hq.cfg.dictate, req, res);
+      if (req.method === 'POST' && url.pathname === '/api/dictate/transcribe') return await proxyDictate(hq.cfg.dictate, !!liveAccount(hq), req, res);
       // Attached images (uploads.ts): raw bytes in, raw bytes out, so these two skip the JSON routes.
       if (req.method === 'POST' && url.pathname === '/api/uploads') {
         if (String(req.headers['content-type']).includes('application/json') && !req.headers['x-file-name']) {

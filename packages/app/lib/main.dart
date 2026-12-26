@@ -13,6 +13,7 @@ import 'data/app_preferences.dart';
 import 'data/auth_client.dart';
 import 'data/backend.dart';
 import 'data/backend_select.dart';
+import 'data/dictation.dart';
 import 'data/error_report.dart';
 import 'data/foreground.dart';
 import 'data/hq_backend.dart';
@@ -37,7 +38,7 @@ Future<void> main() async {
   var locale = const Locale('en');
   try {
     final prefs = await SharedPreferences.getInstance();
-    locale = Locale(startLanguage(prefs));
+    locale = startLocale(prefs);
   } catch (_) { /* A first start can continue with English defaults. */ }
   runApp(AuthGate(locale: locale, initial: await selectBackend(), hqUrl: await initialServer(), pairLink: await NativeBridge.instance.getPairLink()));
 }
@@ -72,7 +73,7 @@ class AuthGate extends StatefulWidget {
 class _AuthGateState extends State<AuthGate> {
   late final client = widget.client ?? AuthClient(widget.hqUrl);
   AppStore? store;
-  late String _language = widget.locale.languageCode;
+  late Locale _locale = widget.locale;
   String? note;
 
   /// Shown instead of the app while switching servers; the session of [store] stays meanwhile.
@@ -123,6 +124,7 @@ class _AuthGateState extends State<AuthGate> {
     final s = AppStore(b);
     b.addListener(_watch);
     store = s;
+    unawaited(Dictation.instance.recover(opened: true));
     _startStore(s);
   }
 
@@ -133,7 +135,7 @@ class _AuthGateState extends State<AuthGate> {
       if (mounted && identical(store, s)) startupFailed = true;
     }).whenComplete(() {
       if (mounted && identical(store, s)) {
-        setState(() { starting = false; _language = s.preferences.language; });
+        setState(() { starting = false; _locale = s.preferences.locale; });
       }
     }));
   }
@@ -154,11 +156,11 @@ class _AuthGateState extends State<AuthGate> {
 
   Future<void> _signOut([String? note]) async {
     final s = store!;
-    _language = s.preferences.language;
+    _locale = s.preferences.locale;
     setState(() {
       store = null;
       switching = false;
-      this.note = note ?? lookupAppLocalizations(Locale(_language)).deviceRevoked;
+      this.note = note ?? lookupAppLocalizations(_locale).deviceRevoked;
     });
     _close(s);
     await clearSession();
@@ -222,16 +224,16 @@ class _AuthGateState extends State<AuthGate> {
   Widget build(BuildContext context) {
     final s = store;
     if (s != null && !switching && startupFailed) {
-      return _Frame(locale: Locale(s.preferences.language),
+      return _Frame(locale: s.preferences.locale,
         home: Scaffold(body: Center(child: Builder(builder: (context) => Column(mainAxisSize: MainAxisSize.min, children: [
           Padding(padding: const EdgeInsets.all(24), child: Text(UiCopy.copy.noConnectionServerAction)),
           FilledButton(onPressed: () => setState(() => _startStore(s)), child: Text(AppLocalizations.of(context).retry)),
         ])))));
     }
     if (s != null && !switching && !starting) return CompanyApp(key: ObjectKey(s), store: s);
-    if (s != null && !switching && starting) return _Frame(locale: Locale(_language), home: const Scaffold(body: Center(child: CircularProgressIndicator())));
+    if (s != null && !switching && starting) return _Frame(locale: _locale, home: const Scaffold(body: Center(child: CircularProgressIndicator())));
     return _Frame(
-      locale: Locale(s?.preferences.language ?? _language),
+      locale: s?.preferences.locale ?? _locale,
       home: SignInScreen(
         key: ValueKey(_screen),
         client: client,
@@ -266,7 +268,7 @@ class _Frame extends StatelessWidget {
           GlobalWidgetsLocalizations.delegate,
           GlobalCupertinoLocalizations.delegate,
         ],
-        builder: (context, child) { UiCopy.configure(locale.languageCode); return child!; },
+        builder: (context, child) { UiCopy.configure(locale); return child!; },
         home: home,
       );
 }
@@ -287,6 +289,7 @@ class CompanyApp extends StatefulWidget {
 
 class _CompanyAppState extends State<CompanyApp> {
   final nav = AppNav();
+  bool get _newDesign => widget.store.data?.switchOn(CompanyData.kNewDesign) ?? false;
   final navigatorKey = GlobalKey<NavigatorState>();
   late final glue = NativeGlue(widget.store, navigatorKey);
 
@@ -304,11 +307,11 @@ class _CompanyAppState extends State<CompanyApp> {
     // In his words: hq writes it on the card ("שגיאה באפליקציה במסך שיחות").
     ErrorReports.instance.screenOf = () {
       if (!nav.wide) {
-        final l = lookupAppLocalizations(Locale(widget.store.preferences.language));
-        return switch (nav.tab) { AppTab.chats => l.chats, AppTab.tasks => l.tasks, AppTab.status => l.team };
+        final l = lookupAppLocalizations(widget.store.preferences.locale);
+        return switch (nav.tab) { AppTab.chats => l.chats, AppTab.tasks => l.tasks, AppTab.status => _newDesign ? l.company2 : l.team };
       }
       final id = widget.store.selectedConversation;
-      final name = id == null ? null : widget.store.data?.identities[id]?.name;
+      final name = id == null || widget.store.data?.identities.containsKey(id) != true ? null : widget.store.nameOf(id);
       return widget.store.homeOpen || name == null ? UiCopy.copy.home : UiCopy.copy.chat2(name);
     };
     // An open conversation is read, and doesn't alert, only while the app is in front and has focus: a desktop
@@ -365,7 +368,7 @@ class _CompanyAppState extends State<CompanyApp> {
           theme: buildTheme(productPalette(Brightness.light), product: true),
           darkTheme: buildTheme(productPalette(Brightness.dark), product: true),
           themeMode: widget.themeMode == ThemeMode.system ? widget.store.preferences.themeMode : widget.themeMode,
-          locale: Locale(widget.store.preferences.language),
+          locale: widget.store.preferences.locale,
           supportedLocales: AppLocalizations.supportedLocales,
           localizationsDelegates: const [
           AppLocalizations.delegate,
@@ -374,7 +377,7 @@ class _CompanyAppState extends State<CompanyApp> {
             GlobalCupertinoLocalizations.delegate,
           ],
           builder: (context, child) {
-            UiCopy.configure(widget.store.preferences.language);
+            UiCopy.configure(widget.store.preferences.locale);
             final app = child!;
             // v2: the background a screen fades through between two screens (lib/theme/motion.dart).
             return kDesignV2 ? ColoredBox(color: Theme.of(context).scaffoldBackgroundColor, child: app) : app;

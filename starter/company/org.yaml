@@ -50,6 +50,14 @@ identities:
         what: Reads the quota of the Claude accounts and says when all of them are full. Moves workers between accounts only if that is on in the work settings
         when: every 10 minutes
         enabled: true
+      - id: cost-watch
+        what: Tells the team lead once when a task costs far more than the usual one, with what its worker does now. Nothing is stopped
+        when: every minute; at 3 times the median task (costWatch.times in hq.config.json)
+        enabled: true
+      - id: cpu-priority
+        what: When the processor is full, the team leads and the manager get it before the other workers, and builds, containers and browsers that workers opened come last. Nothing is stopped
+        when: every 30 seconds
+        enabled: true
       - id: disk-watch
         what: Removes the company's own old backups when the disk reaches 80%, and tells the owner at 92% what takes the space
         when: every 5 minutes
@@ -62,6 +70,10 @@ identities:
         what: Closes worktrees that no task holds and nothing changed for 24 hours. Uncommitted work is kept in git, but files git ignores (.env, a local database) are deleted
         when: every hour
         enabled: false
+      - id: load-watch
+        what: When the machine stays overloaded for 5 minutes, tells the team lead of the project that uses the most processor, with the workers and what they run. Tells the owner once if it is still so 15 minutes later
+        when: every 15 seconds
+        enabled: true
       - id: memory-files
         what: Writes what workers added to the memory files (the domain pages too) into the company's repo, in one PR the manager reviews and merges. Needs a GitHub repo for the company
         when: when 5 updates wait, or after an hour
@@ -70,10 +82,6 @@ identities:
         what: Tells the owner when an urgent task cannot start because the machine is short of memory
         when: after 10 minutes of waiting
         enabled: true
-      - id: unreserved-watch
-        what: Finds heavy work that runs without a reservation, tells the worker, and lowers its CPU share if it goes on
-        when: every minute
-        enabled: false
       - id: model-switch
         what: After a safety stop moved a worker to a fallback model, tells the manager, asks the owner when it fell to the lowest one, and moves the worker back to its regular model
         when: when it happens
@@ -82,9 +90,17 @@ identities:
         what: Opens each site in browserSessions.sites (hq.config.json) in the shared browser, so its sign-in lasts, and says when one is lost
         when: once a day
         enabled: false
+      - id: spin-watch
+        what: Stops starting a task again after its shift fell 3 times in a row, and tells the team lead why. Also tells the team lead when a worker repeats the same action with the same result 4 times in a row; that worker is not stopped
+        when: when it happens
+        enabled: true
       - id: stall-watch
         what: Reminds the team lead when a project stands still with work open
         when: every minute
+        enabled: true
+      - id: unreserved-watch
+        what: Tells a worker that runs heavy work without a reservation, and 2 minutes later gives it less processor until it calms down. Nothing is stopped
+        when: every 15 seconds
         enabled: true
 
 projects: []

@@ -13,6 +13,8 @@
 // are below. The automation is `unreserved-watch` in org.yaml.
 // Task 3608: on a machine over its maxLoad (the scheduler's gate) the CPU limit is LOADED_CPU_PCT. On 22/12 hq-host stood at a
 // load of 34 on 8 cpus from many runs together, each under CPU_PCT, and nobody heard. The steps are the same; only the limit is.
+// Only a shift is slowed down: hq started it. A scope is someone's session, and whoever is responsible for it only hears.
+// What is shown of a command never holds its arguments' values (safeCommand).
 // Task 2588: a container outlives the command that started it (`docker run -d`, `compose up -d` under company-run), and its
 // lease is released when the command returns. A running container whose lease ended, or that has no lease label and was
 // started from a task's worktree, LEFTOVER_MS in a row with no lease of that task on the machine: whoever started it hears,
@@ -22,8 +24,10 @@ import { createHash } from 'node:crypto';
 import type { Hq } from './hq.ts';
 import { BROWSER, OWNER_SESSIONS, type RawContainer, type Usage } from './resources.ts';
 import { leaseName } from './leases.ts';
+import { shiftsSlice } from './memory-limit.ts';
 import { projectLead } from './org.ts';
-import { q } from './nodes.ts';
+import { LOCAL, q } from './nodes.ts';
+import { safeCommand } from './proc.ts';
 
 export const AUTOMATION = 'unreserved-watch';
 /** 3 cores. In 6 hours of readings on hq-host (22/11) a shift went over this for more than 30 s 4 times, each an unreserved run. */
@@ -42,6 +46,7 @@ export const LOW_WEIGHT = 10;
 /** A unit already at this weight or below, that hq did not lower, gives way already (hq's backup child: 20). */
 const YIELDS = 20;
 const PREFIX = 'unreserved_watch.';
+
 /** Task 2588: a container with no lease of its task on the machine this long is left over (company-run stopping, a `docker rm` right after, are not). */
 export const LEFTOVER_MS = 5 * 60_000;
 const CTR = 'unreserved_ctr.';
@@ -75,34 +80,21 @@ export function taskOfPath(text: string | undefined): number | null {
   return m ? Number(m[1]) : null;
 }
 
+const unitName = (path: string) => path.split('/').pop()!;
+
 /** A task's number in a container's name (`t2220-redroid`, `lumo-company-t2256-postgres-1`): compose names it by the worktree. */
 export function taskOfName(name: string): number | null {
   const m = /(?:^|[-_])t(\d{3,})(?=[-_.]|$)/.exec(name);
   return m ? Number(m[1]) : null;
 }
 
-/** The systemctl that holds a unit: a user unit is its user manager's, any other the system's (sudo). */
-function systemctl(path: string): string {
-  return /(^|\/)user@\d+\.service\//.test(path) ? 'systemctl --user' : 'sudo -n systemctl';
-}
-const unitName = (path: string) => path.split('/').pop()!;
-
 export class UnreservedWatch {
   private hq: Hq;
   private busy = false;
   private seen = new Map<string, number>();
+  /** Only the installed hq: a dev run or a test sees the same units and must not touch them. Replaced in tests. */
+  installed = shiftsSlice() !== null;
   constructor(hq: Hq) { this.hq = hq; }
-
-  /** The identity whose org.yaml automations hold `unreserved-watch`; null = no such automation. */
-  owner(): string | null {
-    const r = this.hq.store.db.prepare(`SELECT key FROM toggles WHERE key LIKE ? ORDER BY key LIMIT 1`).get(`%/${AUTOMATION}`) as { key: string } | undefined;
-    return r ? r.key.slice(0, -(AUTOMATION.length + 1)) : null;
-  }
-
-  enabled(): boolean {
-    const o = this.owner();
-    return !!o && this.hq.store.toggle(`${o}/${AUTOMATION}`);
-  }
 
   async sweep(): Promise<void> {
     if (this.busy) return;
@@ -111,10 +103,11 @@ export class UnreservedWatch {
   }
 
   private async run(): Promise<void> {
+    if (!this.installed) return;
     const { store, resources } = this.hq;
     const states = this.load();
     // Off: what hq lowered goes back, and no clocks are kept, so turning it on never warns on a run that began before.
-    if (!this.enabled()) {
+    if (!this.hq.store.automationOn(AUTOMATION)) {
       for (const [key, st] of states) if (await this.restore(key, st)) this.drop(key);
       this.hq.store.db.prepare(`DELETE FROM meta WHERE key LIKE ?`).run(`${CTR}%`);
       return;
@@ -146,7 +139,7 @@ export class UnreservedWatch {
         delete st.calm;
         if (!st.warned) {
           if (r.at - st.since >= SUSTAIN_MS) this.warn(machine, u, st, r.at, who.label, over.cpu);
-        } else if (!st.lowered && over.cpu && r.at - st.warned >= ESCALATE_MS) {
+        } else if (u.shift && !st.lowered && over.cpu && r.at - st.warned >= ESCALATE_MS) {
           await this.lower(machine, u, st, r.at);
         }
         this.save(key, st);
@@ -171,7 +164,7 @@ export class UnreservedWatch {
   /** A shift, or a scope that is no unit's part; not company-run's scope, CI, docker, the owner's sessions or the browser. */
   private watched(u: Usage): boolean {
     if (u.lease != null) return false;
-    if (u.kind === 'shift') return !!u.shift;
+    if (u.kind === 'shift') return !!u.shift && this.hq.shifts.active().some((s) => s.id === u.shift && s.kind !== 'foreign');
     // An ssh with a terminal (`sshd: ran@pts/3`) is a person's; workers' ssh has none (`@notty`).
     return u.kind === 'other' && /\.scope$/.test(u.unit!) && !/(^|\/)docker-/.test(u.unit!) && u.project !== OWNER_SESSIONS && u.project !== BROWSER
       && !/sshd: \S+@pts\//.test(u.cmd ?? '');
@@ -298,18 +291,20 @@ ${lines.join('\n')}
     st.label = label;
     const where = this.hq.resources.labelOf(machine);
     const secs = Math.round((at - st.since) / 1000);
-    const cmd = u.cmd ? `\nהפקודות שם: ${u.cmd.slice(0, 300)}` : '';
+    const cmds = [...new Set((u.cmd ?? '').split(' ;; ').map((c) => safeCommand(c.trim().split(/\s+/))).filter(Boolean))];
+    const cmd = cmds.length ? `\nהפקודות שם: \`${cmds.slice(0, 5).join('\`, \`')}\`` : '';
     this.tell(st, `${st.label} ב-${where}: ${st.reasons.join(', ')} כבר ${secs} שניות, בלי הזמנה (\`reserve\`). השרת משותף לכל המשמרות, ועומס כזה תוקע את כולן ואת hq.${st.loaded ? ` השרת עמוס עכשיו (עומס ${st.loaded}), ולכן הסף ירד מ-${CPU_PCT / 100} ליבות ל-${LOADED_CPU_PCT / 100}. אם זו ריצה ממוקדת שמסתיימת בדקה הקרובה, אפשר להמשיך. אחרת:` : ''}
 לעצור את הפקודה ולהריץ אותה דרך \`reserve\` ואז \`company-run --lease <lease> -- <command>\`${machine === 'local' ? '' : ` (ב-${where}: \`reserve\` עם \`machine: "${machine}"\`)`}.
-${cpu ? `אם זה נמשך עוד ${ESCALATE_MS / 60_000} דקות, hq מוריד ל-\`${unitName(u.unit!)}\` עדיפות מעבד (\`CPUWeight=${LOW_WEIGHT}\`). שום דבר לא נהרג.` : 'שום דבר לא נהרג ולא מואט: הזיכרון הוא של כל המשמרות, ומה שמחזיק אותו צריך לעבור להזמנה.'}${cmd}`, 'warn');
+${cpu && !u.shift ? 'שום דבר לא נהרג ולא מואט: hq לא הפעיל את זה.' : cpu ? `אם זה נמשך עוד ${ESCALATE_MS / 60_000} דקות, hq מוריד ל-\`${unitName(u.unit!)}\` עדיפות מעבד (\`CPUWeight=${LOW_WEIGHT}\`). שום דבר לא נהרג.` : 'שום דבר לא נהרג ולא מואט: הזיכרון הוא של כל המשמרות, ומה שמחזיק אותו צריך לעבור להזמנה.'}${cmd}`, 'warn');
     this.hq.store.emit('unreserved.warn', st.to, { machine, unit: u.unit, shift: u.shift ?? null, reasons: st.reasons, since: st.since });
   }
 
   private async lower(machine: string, u: Usage, st: State, at: number): Promise<void> {
     st.lowered = at;
-    const sc = systemctl(u.unit!), unit = q(unitName(u.unit!));
+    const sc = 'systemctl --user', unit = q(unitName(u.unit!));
     try {
       const out = await this.hq.resources.exec(machine, `set -e; o=$(${sc} show -p CPUWeight --value ${unit}); ${sc} set-property --runtime ${unit} CPUWeight=${LOW_WEIGHT}; printf '%s' "$o"`);
+      await this.keepMemory(machine);
       st.orig = /^\d+$/.test(out.trim()) ? out.trim() : '';
     } catch (e) {
       st.lowerError = (e as Error).message.slice(0, 200);
@@ -334,11 +329,12 @@ ${cpu ? `אם זה נמשך עוד ${ESCALATE_MS / 60_000} דקות, hq מורי
    * tries again; after RESTORE_TRIES in a row the owner and the monitoring lead hear how to put it back by hand.
    */
   private async restore(key: string, st: State): Promise<boolean> {
-    if (!st.lowered || st.lowerError) return true;
+    if (!st.lowered) return true; // also after a failed lowering: one that timed out may have changed the weight
     const [machine, path] = key.split('\0') as [string, string];
-    const cmd = `${systemctl(path)} set-property --runtime ${q(unitName(path))} CPUWeight=${st.orig ?? ''}`;
+    const cmd = `systemctl --user set-property --runtime ${q(unitName(path))} CPUWeight=${st.orig || 100}`; // an empty CPUWeight= leaves the kernel's old weight (cpu-priority.ts)
     try {
       await this.hq.resources.exec(machine, cmd);
+      await this.keepMemory(machine);
       this.hq.store.emit('unreserved.restored', st.to, { machine, unit: path, weight: st.orig || null });
       return true;
     } catch (e) {
@@ -346,12 +342,18 @@ ${cpu ? `אם זה נמשך עוד ${ESCALATE_MS / 60_000} דקות, hq מורי
       st.restoreTries = (st.restoreTries ?? 0) + 1;
       this.hq.store.emit('unreserved.restore_failed', st.to, { machine, unit: path, error, tries: st.restoreTries });
       if (st.restoreTries < RESTORE_TRIES) { this.save(key, st); return false; }
-      const body = `לא הצלחתי להחזיר את עדיפות המעבד של \`${unitName(path)}\` ב-${this.hq.resources.labelOf(machine)} אחרי ${RESTORE_TRIES} ניסיונות (${error}). היא נשארה \`CPUWeight=${LOW_WEIGHT}\`. להחזיר ביד:\n\`${cmd}\``;
+      const body = `לא הצלחתי להחזיר את עדיפות המעבד של \`${unitName(path)}\` ב-${this.hq.resources.labelOf(machine)} אחרי ${RESTORE_TRIES} ניסיונות (${error}). ייתכן שהיא נשארה \`CPUWeight=${LOW_WEIGHT}\`. להחזיר ביד:\n\`${cmd}\``;
       for (const to of new Set([st.to, this.hq.cfg.monitoringLeadId])) {
         if (to) this.hq.mailbox.tell({ msg_id: `unreserved-${createHash('sha1').update(key).digest('hex').slice(0, 10)}-${st.lowered}-stuck-${to}`, from: 'hq', to, kind: 'system', priority: 'next', body });
       }
       return true;
     }
+  }
+
+  /** A weight set on a shift makes systemd rewrite the memory.high of the shifts beside it (cpu-priority.ts): what hq raised is raised again now. */
+  private async keepMemory(machine: string): Promise<void> {
+    // Its own sweep, seconds later, reports a failure; here one must not look like a weight that was not set.
+    if (machine === LOCAL) await this.hq.memoryLimit.sweep().catch(() => {});
   }
 
   private tell(st: State, body: string, step: 'warn' | 'lower'): void {

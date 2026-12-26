@@ -12,6 +12,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../model/company_time.dart' as company_time;
 import '../model/models.dart';
 import '../model/task_progress.dart';
+import '../theme/icon_set.dart';
 import 'backend.dart';
 import 'error_report.dart';
 import 'uploads.dart';
@@ -56,15 +57,22 @@ class AppStore extends ChangeNotifier {
     preferences.addListener(_languageChanged);
   }
 
-  String? _lastLanguage;
+  Locale? _lastLocale;
   void _languageChanged() {
-    final current = preferences.language;
-    if (_lastLanguage != current) {
-      _lastLanguage = current;
+    final current = preferences.locale;
+    if (_lastLocale != current) {
+      _lastLocale = current;
       UiCopy.configure(current);
       backend.relocalize();
     }
     notifyListeners();
+  }
+
+  void _serverDefaults() {
+    final d = data;
+    if (d == null) return;
+    preferences.defaults(d.ownerLanguage);
+    preferences.setWorkspace(d.switchOn(CompanyData.kWorkspaceTerm));
   }
 
   bool _wasOnline = false;
@@ -74,7 +82,7 @@ class AppStore extends ChangeNotifier {
   /// outbox was never flushed and a message stayed "ממתינה לחיבור" for good (#55).
   void _onBackend() {
     if (_disposed) return;
-    if (data case final d?) preferences.defaults(d.ownerLanguage);
+    _serverDefaults();
     final on = _online;
     if (on && !_wasOnline && !_restoring) unawaited(flushOutbox());
     _wasOnline = on;
@@ -271,9 +279,9 @@ class AppStore extends ChangeNotifier {
     final chats = _prefs?.getInt(kChatsSeenKey);
     _chatsSeenLocal ??= chats == null ? null : DateTime.fromMillisecondsSinceEpoch(chats);
     await preferences.load(_prefs);
-    UiCopy.configure(preferences.language);
+    UiCopy.configure(preferences.locale);
     await backend.start();
-    if (data case final d?) preferences.defaults(d.ownerLanguage);
+    _serverDefaults();
     await uploads.load(_prefs);
     for (final key in _prefs?.getKeys().where((k) => k.startsWith(_storageKey('media-draft:'))) ?? <String>{}) {
       _images[key.substring(_storageKey('media-draft:').length)] = [
@@ -616,6 +624,7 @@ class AppStore extends ChangeNotifier {
   Future<UserMsg> resend(String identityId, UserMsg msg) async {
     if (_inFlight.contains(msg.id)) return msg;
     msg.delivery = Delivery.queued;
+    msg.storedId = null; // a new try: its own result counts, not the copy that failed
     if (msg.replyTo?.askId == null && msg.attachments.any((a) => a.id == null)) _wait(identityId, msg);
     if (msg.replyTo?.askId != null) return _answer(identityId, msg, msg.replyTo!.askId!);
     return _deliver(identityId, msg);
@@ -709,9 +718,10 @@ class AppStore extends ChangeNotifier {
     if (_disposed) return msg;
     final r = await _try(identityId, msg);
     if (msg.cancelled || _disposed) return msg;
-    if (r.ok) {
+    // hq's own copy of it may have come before the reply to the request (or instead of it): then its state is the one.
+    if (r.ok || msg.storedId != null) {
       _prefs?.remove(_storageKey('media-answer:${msg.id}'));
-      msg.delivery = Delivery.delivered;
+      if (msg.storedId == null) msg.delivery = Delivery.delivered;
       final said = msg.text.isEmpty && msg.attachments.isNotEmpty ? UiCopy.copy.image : msg.text;
       for (final c in chat?.items.whereType<AskCard>() ?? const <AskCard>[]) {
         if (c.askId == askId) {
@@ -784,6 +794,12 @@ class AppStore extends ChangeNotifier {
     return text;
   }
 
+  Future<void> chooseBusy(String identityId, UserMsg msg, {required bool toLead}) async {
+    final r = await backend.chooseBusy(identityId, msg, toLead: toLead);
+    if (!r.ok) _failed(r);
+    notifyListeners();
+  }
+
   Future<String?> retract(String identityId, UserMsg msg) async {
     if (msg.attachments.isNotEmpty && msg.submitted && msg.delivery == Delivery.pendingConnection) {
       notice(UiCopy.copy.thisMessageAlready);
@@ -850,7 +866,11 @@ class AppStore extends ChangeNotifier {
     notifyListeners();
     final r = await backend.setAutomation(a.key, on);
     if (!r.ok) {
-      a.enabled = !on;
+      // The list may have been read again while waiting.
+      for (final x in {a, ...?data?.automations.where((x) => x.key == a.key)}) {
+        x.enabled = !on;
+      }
+      _serverDefaults();
       _failed(r);
       notifyListeners();
     }
@@ -1144,7 +1164,11 @@ class _StoreHostState extends State<StoreHost> {
   }
 
   @override
-  Widget build(BuildContext context) => StoreScope(store: widget.store, version: _version, child: widget.child);
+  Widget build(BuildContext context) => StoreScope(
+    store: widget.store,
+    version: _version,
+    child: IconSet(fresh: widget.store.data?.switchOn(CompanyData.kNewDesign) ?? false, child: widget.child),
+  );
 }
 
 /// Holds store updates back from a part of the screen nobody can see: a tab that is not showing,

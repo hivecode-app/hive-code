@@ -137,11 +137,53 @@ class CompanyData {
 
   ConversationSummary? conversation(String identityId) => conversations.where((c) => c.identityId == identityId).firstOrNull;
 
-  Identity who(String id) => identities[id] ?? (id == kSystemId ? kSystem : Identity(id: id, name: id, title: '', teamId: ''));
+  /// The switches of the new design (hq's `toggles`). Each is read where it applies, so turning one off brings back
+  /// today's screens with no data to convert.
+  static const kWorkspaceTerm = 'workspace-term', kNamesManagersOnly = 'names-managers-only', kTalkManagersOnly = 'talk-managers-only', kNewDesign = 'new-design';
+
+  bool switchOn(String key) => automations.any((a) => a.key == key && a.enabled);
+
+  /// The company's manager and every team's lead.
+  bool isManager(String id) => id == managerId || teams.values.any((t) => t.leadId == id);
+
+  /// A worker as it is shown: under [kNamesManagersOnly], whoever is not a manager goes by the role alone.
+  Identity who(String id) {
+    final known = identities[id] ?? (id == kSystemId ? kSystem : Identity(id: id, name: id, title: '', teamId: ''));
+    return id == kSystemId || id == 'owner' || !switchOn(kNamesManagersOnly) || isManager(id) ? known : known.byRole;
+  }
+
+  /// [who] for a row of the organization tree, which has its own names.
+  OrgPerson shown(OrgPerson p) => !switchOn(kNamesManagersOnly) || isManager(p.id)
+      ? p
+      : OrgPerson(id: p.id, name: p.title.isEmpty ? UiCopy.copy.teamMember : p.title, title: '', manager: p.manager, project: p.project, active: p.active, tasks: p.tasks);
+
+  Iterable<Identity> get people => identities.keys.map(who);
+
+  /// Who he writes to about [id]'s work under [kTalkManagersOnly]: its project's lead, else its team's, else the
+  /// company's manager. Null: to [id] itself (the switch is off, it is a manager, or there is no manager to name).
+  Identity? talksThrough(String id) => switchOn(kTalkManagersOnly) ? _managerFor(id) : null;
+
+  /// [talksThrough] for the Android layer, which answers from a notification without Flutter: worker -> manager (a
+  /// manager -> itself), and under '' the manager of a worker that is not here yet.
+  Map<String, String> get replyManagers => {
+    for (final id in identities.keys) id: _managerFor(id)?.id ?? id,
+    '': ?_managerFor('')?.id,
+  };
+
+  Identity? _managerFor(String id) {
+    if (id == kSystemId || isManager(id)) return null;
+    final project = projectOf(id), known = identities[id];
+    final teamIds = [if (project != null) ...[projects.where((p) => p.id == project).firstOrNull?.teamId, project], known?.teamId, known?.host];
+    final lead = teamIds.map((t) => teams[t]?.leadId).nonNulls.firstOrNull ?? (managerId.isEmpty ? null : managerId);
+    return lead == null || !identities.containsKey(lead) ? null : who(lead);
+  }
 
   /// A worker the owner can talk to. hq itself (the accounts manager, pairing, failures) is not:
   /// it has no conversation, and a message to it reaches no one (#55).
   bool canChat(String id) => id != kSystemId;
+
+  /// The conversations he can add something new to: not one that goes through a manager.
+  List<String> get writable => [for (final c in conversations) if (canChat(c.identityId) && talksThrough(c.identityId) == null) c.identityId];
   Team? teamOf(String identityId) => teams[identities[identityId]?.teamId];
 
   /// "מפתחת · voice-bot": the title, then the team or project the worker belongs to, wherever a worker is
@@ -337,6 +379,9 @@ abstract class Backend extends ChangeNotifier {
   Future<Uint8List?> attachmentThumb(String id) => attachmentData(id);
   Future<Attachment?> uploadAttachment(Attachment a, {Future<void> Function()? changed}) async => a.uploaded('demo-${a.name}');
   Future<List<Map<String, dynamic>>> files({String? chat, int? task, String? kind}) async => [];
+
+  /// His choice for a message the busy server keeps ([UserMsg.serverBusy]): to wait for the worker, or to send it to the lead now.
+  Future<CommandResult> chooseBusy(String identityId, UserMsg msg, {required bool toLead}) async => const CommandResult.fail(null);
 
   Future<CommandResult> retract(String identityId, String msgId);
   Future<CommandResult> stop(String identityId);

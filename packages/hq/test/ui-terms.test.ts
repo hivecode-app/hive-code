@@ -26,6 +26,7 @@ test('the dictionary: every pattern compiles in u mode, and each term catches wh
   }
   assert.deepEqual(uiTermHits('בתור · {p0} · release · פורסם'), [], 'a placeholder, "release" and "פורסם" are not terms');
   assert.deepEqual(uiTermHits('Sign in with a passkey', 'en'), []);
+  assert.deepEqual(uiTermHits('הטיקט בבדיקה', 'he'), [], 'allowed in the design approved on 26/12/2026');
   assert.deepEqual(uiTermHits('כניסה עם passkey', 'he'), ['passkey']);
 });
 
@@ -48,6 +49,24 @@ test('system copy, notification titles, the home sentence and the switches say i
   ];
   for (const f of facts) clean(`sentence ${JSON.stringify(f)}`, sentence({ ...base, ...f }), 'he');
   for (const t of defaultToggles('יואב')) clean(`toggle ${t.key}`, t.description, 'he');
+});
+
+test('the new design starts on and stays off once turned off; its three other switches start off and turn on one at a time', () => {
+  const store = new Store(':memory:');
+  const design = ['workspace-term', 'names-managers-only', 'talk-managers-only'];
+  const isOn = (key: string) => store.toggles().find((t) => t.key === key)?.enabled;
+  assert.equal(isOn('new-design'), true);
+  store.setToggle('new-design', false);
+  assert.equal(isOn('new-design'), false);
+  const on = () => store.toggles().filter((t) => design.includes(t.key) && t.enabled).map((t) => t.key);
+  assert.deepEqual(on(), []);
+  for (const key of design) {
+    store.setToggle(key, true);
+    assert.deepEqual(on(), [key]);
+    store.setToggle(key, false);
+    assert.deepEqual(on(), []);
+  }
+  store.db.close();
 });
 
 test('the Android notification text (Wording.kt, Channels.kt) is in his words too', () => {

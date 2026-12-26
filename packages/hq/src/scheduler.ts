@@ -18,6 +18,7 @@ import { basename, dirname, join } from 'node:path';
 import { areaOwnerOf, BaseFetchFailed, NOT_LINKED, WORKTREE_MISSING, noWorkers, readCharter, Workspaces, WORKTREES_DOC, type CloseResult } from './workspace.ts';
 import { codexOf } from './codex-quota.ts';
 import { markStuck, type PermissionMode } from './permission-mode.ts';
+import { checksNote } from './task-proof.ts';
 import { LOCAL, NEEDS_LOCAL, NodeUnreachable, TASK_TMP_TIMEOUT_MS, nodeCanHost, PORTABLE_AWAY_MS, nodeToggle, RemoteWorkspaces, type Nodes, type RemoteNode } from './nodes.ts';
 import type { TaskTmpResult } from '../../../scripts/disk-clean.mjs';
 import { execFile } from './spawner.ts';
@@ -231,7 +232,14 @@ export class Scheduler {
   /** Night mode (night.ts) plugs in here: the scope filter, a note for every task prompt, and a look after each fill. */
   scope: () => string[] | null = () => null;
   promptNote: () => string | null = () => null;
+  /** What is around the task (task-context.ts), wired by hq: the last part of its message. */
+  taskContext: (t: TaskRow) => Promise<string | null> = async () => null;
+  /** What keeps a task from closing on its worker's word (task-proof.ts), wired by hq; null = nothing. */
+  missingProof: (t: TaskRow) => Promise<string | null> = async () => null;
   afterFill: () => void = () => {};
+  /** spin-watch.ts: a run that took its task ended; and a worker whose task is parked, which nothing wakes until its lead writes. */
+  onTaskRunEnded: ((t: TaskRow, reason: string, next: string, row?: { id: string; started_at: number }) => void) | null = null;
+  parked: ((identity: string) => boolean) | null = null;
   /** Worktrees per task in the project's checkout (B.5). Tests swap in one over a temp repo. */
   workspaces = new Workspaces();
   /** Other machines that take task shifts (nodes.ts, set by hq); null = none. */
@@ -537,8 +545,10 @@ export class Scheduler {
 
   /** A task worker between failed starts (#224): its start brings it up, nothing else wakes it (mailbox). */
   retrying(identity: string): boolean {
+    const taskWorker = getIdentity(this.store, identity)?.team_kind === 'task';
+    if ((taskWorker || this.standing(identity)) && this.parked?.(identity)) return !this.shifts.current(identity);
     // A standing worker is more than its task: a message to it wakes it as always.
-    if (getIdentity(this.store, identity)?.team_kind !== 'task') return false;
+    if (!taskWorker) return false;
     // Moving to the main server (moveLocal, fallbackLocal): its start here brings it up, not a wake there.
     const last = this.store.db.prepare('SELECT id FROM tasks WHERE identity = ? ORDER BY id DESC LIMIT 1').get(identity) as { id: number } | undefined;
     if (last && (this.movingLocal.has(last.id) || this.fallingBack.has(last.id)) && !this.shifts.current(identity)) return true;
@@ -1018,6 +1028,8 @@ export class Scheduler {
     // A standing worker starts each task clean: a new session, not its previous task's or a conversation's. A
     // restart of this same task (crash, stuck) follows the usual resume rules.
     const fresh = assigned && this.shifts.last(identity)?.task_id !== t.id;
+    // Composed before the launch: between the running state and the message there is nothing to wait for.
+    const context = await this.taskContext(t);
     let row;
     try {
       // spareTurn: a message may have started a turn during the worktree setup. The task waits for it, no backoff.
@@ -1046,7 +1058,7 @@ export class Scheduler {
     const stopped = this.store.db.prepare('SELECT 1 FROM shifts WHERE task_id = ? AND end_reason = ? LIMIT 1').get(t.id, MODEL_FRESH) != null;
     this.mailbox.tell({ msg_id: `task-${t.id}-${row.id}-${row.started_at}`, from: openedBy ?? lead ?? 'hq', to: identity, priority: 'next',
       body: [stopped ? `משימה ${t.id} ממשיכה מה-\`handoff\`. ההנחיה המקורית לא מצורפת בכוונה: מנגנון הבטיחות עצר בקשה בשיחה קודמת שלה. מה שנעצר נשאר סגור, ואם חסר משהו להמשך, שואלים את מי שפתח את המשימה.`
-        : `Task ${t.ref ?? `#${t.id}`}: ${t.title}`, ws?.note, assigned ? this.standingNote(t, openedBy ?? lead) : null, stopped ? null : t.body, this.promptNote()]
+        : `Task ${t.ref ?? `#${t.id}`}: ${t.title}`, ws?.note, assigned ? this.standingNote(t, openedBy ?? lead) : null, stopped ? null : t.body, checksNote(this.store, t.id), this.promptNote(), context]
         .filter(Boolean).join('\n\n') });
     return true;
   }
@@ -1506,10 +1518,12 @@ export class Scheduler {
     // #224: this run's brief: never taken (claude died or never came up) is a failed start, not his business; taken
     // ends a run of failures.
     const brief = t && row ? this.mailbox.get(this.briefId(taskId, row)) : undefined;
+    let taken = true;
     if (brief && brief.to_identity === t?.identity) {
       if (brief.state === 'queued' && !['task_done', 'rest', 'account_switch', MODEL_FRESH, 'resurrect', BRIEF_FAILED].includes(reason)) {
         this.mailbox.dropTaskPrompts(brief.to_identity, taskId, `brief not taken (${reason}): the task starts again`, `task-${taskId}-${brief.to_identity}-`);
         this.startFailed(taskId, brief.error ?? reason);
+        taken = false;
       } else if (['delivered', 'seen', 'handled'].includes(brief.state)) this.briefFails.delete(taskId);
       // Taken in, never begun (invariant 3). A run that goes on in the same session (a rest, an account switch) gets no
       // brief of its own: this one is sorted like any other message. Any other end starts a run with a brief of its own.
@@ -1527,6 +1541,7 @@ export class Scheduler {
     const next = reason === 'task_done' ? 'done' : reason === 'rest' ? 'resting' : t.worktree ? 'interrupted' : 'queued';
     this.store.db.prepare('UPDATE tasks SET state = ?, updated_at = ? WHERE id = ?').run(next, this.store.now(), taskId);
     this.store.emit('task.state', t.identity, { id: taskId, state: next, reason });
+    if (taken) this.onTaskRunEnded?.(t, reason, next, row);
     // #175: no one is on it now; whatever it waited for told a process that is gone. hq wakes it (wakes.ts onRest).
     if (next === 'resting') this.onTaskRested?.(taskId);
     // Stopped mid-way (the watchdog, a crash): it goes back to the head of the queue, and stoppedTasks() tells if it does not come back.
@@ -1716,6 +1731,9 @@ export class Scheduler {
       for (let asked = false; ; asked = true) {
         const cur = this.shifts.current(identity);
         if (cur && cur.kind !== 'foreign') await this.shifts.waitTurnEnd(cur.id, this.cfg.timers.turnEndWaitMs);
+        // Read first: it asks GitHub, and what he wrote meanwhile is seen below.
+        const before = this.task(id);
+        const missing = before && before.state !== 'done' ? await this.missingProof(before) : null;
         const t = this.task(id);
         if (!t || t.state === 'done') return 'skipped';
         const waiting = this.mailbox.unanswered(identity, t.started_at ?? t.created_at);
@@ -1733,6 +1751,11 @@ export class Scheduler {
             body: `The task was not closed: the GO request "${gos[0]!.headline ?? gos[0]!.title}" (inbox ${gos[0]!.id}) is still open with ${this.mailbox.names.owner.name}. `
               + `Wait for the answer (it reaches you as a message), act on it, then \`status\` with \`state: "done"\` again.` });
           this.store.emit('task.close_waiting', identity, { id, go: gos.map((x) => x!.id) });
+          return 'waiting';
+        }
+        if (missing) {
+          this.mailbox.tell({ msg_id: `${last.opId}-unproven`, from: 'hq', to: identity, kind: 'system', priority: 'now', body: missing });
+          this.store.emit('task.close_unproven', identity, { id, missing });
           return 'waiting';
         }
         // Mail that reached it after it said done (his answer to its GO, a question): the worker never saw it when it chose

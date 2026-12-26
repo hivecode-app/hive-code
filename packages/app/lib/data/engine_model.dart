@@ -346,7 +346,7 @@ String toolDetail(String name, Map<String, dynamic> input) {
 }
 
 /// A tool's own description is shown only when it has Hebrew (dir-0002); otherwise the caller falls back to a generic Hebrew line.
-String hebrewOrEmpty(String d) => (UiCopy.copy.localeName == 'en' && RegExp(r'[A-Za-z]').hasMatch(d)) ? d : RegExp(InputCopy.v5).hasMatch(d) ? d : '';
+String hebrewOrEmpty(String d) => (UiCopy.copy.localeName.startsWith('en') && RegExp(r'[A-Za-z]').hasMatch(d)) ? d : RegExp(InputCopy.v5).hasMatch(d) ? d : '';
 
 /// What the live tool row says while it runs: "מריץ בדיקות".
 String liveLabel(String name, Map<String, dynamic> input, Gender g) {

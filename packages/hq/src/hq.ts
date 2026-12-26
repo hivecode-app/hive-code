@@ -7,7 +7,7 @@ import { createServer, type Server } from 'node:http';
 import { join } from 'node:path';
 import { followOrg, orgDefaults, type HqConfig, type OrgDefaults } from './config.ts';
 import { Store } from './store.ts';
-import { readCharter, repoOfWorktree } from './workspace.ts';
+import { readCharter, repoOfWorktree, runGit } from './workspace.ts';
 import { onSpawnerDown } from './spawner.ts';
 import { syncOrg, getIdentity, listIdentities, listProjects, listTones, projectLead, renameTaskWorkers, type IdentityRow } from './org.ts';
 import { Inbox } from './inbox.ts';
@@ -29,6 +29,8 @@ import { Uploads } from './uploads.ts';
 import { RemoteFiles } from './remote-files.ts';
 import { AppReleases } from './app-release.ts';
 import { Scheduler } from './scheduler.ts';
+import { taskContext } from './task-context.ts';
+import { ghApi, markUnverified, missingProof } from './task-proof.ts';
 import { Night, type IssueSource } from './night.ts';
 import { Watchdog } from './watchdog.ts';
 import { Rotator } from './rotation.ts';
@@ -46,13 +48,17 @@ import { probeKindsDir } from './company-installed.ts';
 import { MemoryFiles, type Run } from './memory-files.ts';
 import { CompanySync, EVERY_MS as COMPANY_SYNC_EVERY_MS, type ContractCheck } from './company-sync.ts';
 import { PressureWatch } from './pressure-watch.ts';
-import { MemoryLimit, SWEEP_MS as MEMORY_LIMIT_EVERY_MS } from './memory-limit.ts';
-import { UnidentifiedWatch } from './unidentified-watch.ts';
+import { CostWatch } from './cost-watch.ts';
 import { UnreservedWatch } from './unreserved-watch.ts';
+import { LoadWatch } from './load-watch.ts';
+import { MemoryLimit, SWEEP_MS as MEMORY_LIMIT_EVERY_MS } from './memory-limit.ts';
+import { CpuPriority, SWEEP_MS as CPU_PRIORITY_EVERY_MS } from './cpu-priority.ts';
+import { UnidentifiedWatch } from './unidentified-watch.ts';
 import { CodemagicWatch } from './codemagic-watch.ts';
 import { DiskWatch } from './disk-watch.ts';
 import { LeftoversGc } from './leftovers-gc.ts';
 import { Resources, SAMPLE_EVERY_MS } from './resources.ts';
+import { SpinWatch } from './spin-watch.ts';
 import { StallWatch, type OpenFilesReader } from './stall-watch.ts';
 import { ErrorWatch } from './error-watch.ts';
 import { ModelSwitch } from './model-switch.ts';
@@ -75,7 +81,7 @@ import { Checkpointer } from './checkpoint.ts';
 import { AUTOMATION as FREEZE_AUTOMATION, FREEZE_COUNT, FREEZE_REF, FreezeWatch, freezeItem } from './freeze-watch.ts';
 import { markStuck, workerTask } from './permission-mode.ts';
 import { CodexQuota, type CodexLimitsReader } from './codex-quota.ts';
-import { LOCAL, NODE_AWAY_MS, Nodes, RoutingLauncher, nodeToggle, type RemoteNode, type SshRun } from './nodes.ts';
+import { LOCAL, NODE_AWAY_MS, Nodes, RoutingLauncher, nodeToggle, q, type RemoteNode, type SshRun } from './nodes.ts';
 
 /** A broken key file turns FCM off (the old socket and Telegram still work) rather than keeping hq down. */
 function fcmOrOff(file: string): FcmSend | null {
@@ -117,6 +123,8 @@ export interface HqDeps {
   /** What production runs (live.ts): GitHub, and the charters' `live:` commands. */
   liveGit?: LiveGit;
   liveRun?: LiveRun;
+  /** `gh api <args>`, for the PR check before a task closes (task-proof.ts). */
+  ghApi?: (args: string[]) => Promise<string>;
   now?: () => number;
 }
 
@@ -181,13 +189,17 @@ export class Hq {
   /** The company's checkout follows its origin/main (company-sync.ts). */
   readonly companySync: CompanySync;
   readonly stallWatch: StallWatch;
+  readonly spinWatch: SpinWatch;
   readonly errorWatch: ErrorWatch;
   readonly modelSwitch: ModelSwitch;
   readonly freshConversation: FreshConversation;
   readonly pressureWatch: PressureWatch;
   readonly memoryLimit: MemoryLimit;
-  readonly unidentifiedWatch: UnidentifiedWatch;
+  readonly cpuPriority: CpuPriority;
   readonly unreservedWatch: UnreservedWatch;
+  readonly loadWatch: LoadWatch;
+  readonly costWatch: CostWatch;
+  readonly unidentifiedWatch: UnidentifiedWatch;
   readonly codemagicWatch: CodemagicWatch;
   readonly diskWatch: DiskWatch;
   readonly leftovers: LeftoversGc;
@@ -306,20 +318,34 @@ export class Hq {
     // Any repo's merge: the event may not name the repo, and a round with nothing new is one fetch.
     this.store.onEvent((e) => { if (e.type === 'pr.merged') this.store.bg(this.companySync.sync(), 'company-sync'); });
     this.stallWatch = new StallWatch(this, deps.openFiles);
+    this.spinWatch = new SpinWatch(this);
     this.errorWatch = new ErrorWatch(this);
     this.modelSwitch = new ModelSwitch(this, deps.claudeVersion);
     this.watchdog.modelSwitch = this.modelSwitch;
     this.freshConversation = new FreshConversation(this);
     this.pressureWatch = new PressureWatch(this);
     this.memoryLimit = new MemoryLimit(this);
-    this.unidentifiedWatch = new UnidentifiedWatch(this);
+    this.cpuPriority = new CpuPriority(this);
     this.unreservedWatch = new UnreservedWatch(this);
+    this.loadWatch = new LoadWatch(this);
+    this.costWatch = new CostWatch(this);
+    this.unidentifiedWatch = new UnidentifiedWatch(this);
     this.codemagicWatch = new CodemagicWatch(this);
     this.diskWatch = new DiskWatch(this);
     this.leftovers = new LeftoversGc(this);
     this.resources = new Resources(this);
     this.shifts.primeRecall = (identity, query) => this.ingest.primeRecall(identity, query);
     this.shifts.domainPage = (project, domain) => this.memoryFiles.domainPage(project, domain);
+    this.scheduler.taskContext = async (t) => {
+      try {
+        return await taskContext({ store: this.store, companyDir: cfg.companyDir,
+          recall: (query) => this.ingest.recall({ identity: t.identity ?? 'hq', shift: '', query, limit: 50 }) }, t);
+      } catch (e) {
+        // Background only: the task starts without it, and the event says so.
+        this.store.emit('task.context_failed', t.identity, { id: t.id, error: (e as Error).message });
+        return null;
+      }
+    };
     this.inbox.setNotifier((item) => this.store.bg(this.pusher.notify(item), 'push.notify'));
     // task 986: a fault of the system (an incident, a failed delivery or shift) is the manager's, the moment it comes in.
     // He hears from the manager only what is blocked on him. A fault the error-catcher caught goes there as an ask (mailbox.ask).
@@ -341,6 +367,27 @@ export class Hq {
     this.awaiting.defaultRepoOf = (project) => readCharter(this.cfg.companyDir, project)?.checkouts[0]?.repo ?? null;
     this.awaiting.checkoutsOf = (project) => (readCharter(this.cfg.companyDir, project)?.checkouts ?? []).map((c) => ({ name: c.name, repo: c.repo }));
     this.awaiting.prLinksOf = (id) => recordedTaskPrs(this.store, id);
+    this.scheduler.missingProof = async (task) => {
+      try {
+        return await missingProof({ store: this.store, retryMs: deps.ghApi ? 0 : undefined, gh: deps.ghApi ?? ghApi,
+          git: async (t, args) => {
+            if (!t.machine || t.machine === LOCAL) return runGit(t.worktree!, args);
+            const node = this.nodes.get(t.machine);
+            if (!node) throw new Error(`no node ${t.machine}`);
+            return node.exec(['git', '-C', t.worktree!, ...args].map(q).join(' '), undefined, 30_000);
+          },
+          prRepo: (t, pr) => this.awaiting.resolvePrRepo(t.id, pr),
+          base: (t) => {
+            const ch = t.project ? readCharter(this.cfg.companyDir, t.project) : null, repo = repoOfWorktree(ch, t.worktree);
+            return { repo, branch: (ch?.checkouts.find((c) => c.repo === repo) ?? ch?.checkouts[0])?.defaultBranch ?? 'main' };
+          } }, task);
+      } catch (e) {
+        // A fault in the check itself never keeps a task open; he sees that it was not verified.
+        markUnverified(this.store, task.id);
+        this.store.emit('task.proof_failed', task.identity, { id: task.id, error: (e as Error).message });
+        return null;
+      }
+    };
     this.live = new LiveWatch(this.store, this.awaiting, (project) => readCharter(this.cfg.companyDir, project)?.live ?? [],
       { git: deps.liveGit, run: deps.liveRun, companyDir: this.cfg.companyDir });
     this.awaiting.openerOf = (t) => [openedBy(t), t.project ? projectLead(this.store, t.project) : null, this.cfg.managerId]
@@ -455,10 +502,8 @@ export class Hq {
 
   board() {
     return this.memo('board', () => {
-      let loaded: boolean | undefined; // one reading for all of them
-      const busy = () => (loaded ??= this.mailbox.chatBusy!());
       const all = board(this.store, this.cfg.timers.livenessMs * 3, this.timeZone(), this.tones());
-      const finished = this.mailbox.finished(all.filter((b) => b.status === 'done').map((b) => b.id), busy);
+      const finished = this.mailbox.finished(all.filter((b) => b.status === 'done').map((b) => b.id));
       return all.map((b) => ({ ...b, finished: finished.get(b.id) ?? null }));
     });
   }
@@ -657,6 +702,8 @@ export class Hq {
       this.every(30_000, 'pressure-watch', () => this.pressureWatch.sweep());
       // #59: a worker's memory limit follows the room on this machine; one that is throttled anyway hears it.
       this.every(MEMORY_LIMIT_EVERY_MS, 'memory-limit', () => this.memoryLimit.sweep());
+      // task-82: the leads' shifts before the other shifts, and builds, containers and workers' stray browsers after them all.
+      this.every(CPU_PRIORITY_EVERY_MS, 'cpu-priority', () => this.cpuPriority.sweep());
       // resources stage 3: a consumer no project owns holding a lot of memory for an hour → one item for him.
       this.every(60_000, 'unidentified-watch', () => this.unidentifiedWatch.sweep());
       // task-1192: Codemagic's macOS minutes this month, once a day; past 400, 800 and 1,500 → one message to him.
@@ -670,6 +717,8 @@ export class Hq {
       // task-2479: a shift or a scope with no lease over 3 cores (1.5 on a machine over its maxLoad), 16 running threads or 4GB for a minute → it hears; 2 minutes
       // more on CPU → its CPU weight goes down; 5 calm minutes → back. Twice a reading, so none is missed (unreserved-watch.ts).
       this.every(SAMPLE_EVERY_MS / 2, 'unreserved-watch', () => this.unreservedWatch.sweep());
+      this.every(SAMPLE_EVERY_MS / 2, 'load-watch', () => this.loadWatch.sweep());
+      this.every(60_000, 'cost-watch', () => this.costWatch.sweep());
       this.every(T.backupMs, 'backup', async () => {
         // Task 1547: the probe results leave the log whatever the backup does (off, or failing): they are what grew hq.db.
         // Task 2287: so do the tools' hooks and everything past the month, which waited on a backup that succeeded.

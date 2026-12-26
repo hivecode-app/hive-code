@@ -170,6 +170,32 @@ export class CpuMeter {
   }
 }
 
+/** Words of build and test tools that say what runs. Anything else on a command line may be a password, and is not shown. */
+const SAFE_WORDS = new Set(['run', 'test', 'build', 'install', 'ci', 'exec', 'check', 'lint', 'analyze', 'compile', 'compose', 'up', 'pub', 'get', 'apk',
+  'start', 'dev', 'serve', 'watch', 'pytest', 'jest', 'vitest', 'tsc', 'eslint', 'bundle', 'assemble', 'typecheck']);
+const SCRIPT = /^[\w-]+(\.[\w-]+)*\.(m?[jt]s|cjs|tsx|py|sh|dart|jar|rb|php|snapshot)$/;
+
+/**
+ * A command as it may be shown to a person: the program, and after it only what is known not to hold a secret: a word of
+ * SAFE_WORDS, the name of an npm script, the file name of a script, a program under node_modules. It stops at anything else.
+ */
+export function safeCommand(argv: string[]): string {
+  const parts = argv.length === 1 ? argv[0]!.trim().split(/\s+/) : argv;
+  const program = (parts[0] ?? '').split('/').pop()!.replace(/^-|:$/g, '');
+  if (!/^[\w.+-]{1,40}$/.test(program)) return '';
+  const out = [program];
+  let rest = parts.slice(1);
+  if (/^node(js)?$/.test(program)) while (/^--[a-z-]+(=.*)?$/.test(rest[0] ?? '') && !/^--(eval|print|env)/.test(rest[0]!)) rest = rest.slice(1);
+  for (const a of rest.slice(0, 3)) {
+    const base = a.split('/').pop()!;
+    const script = /^(npm|pnpm|yarn|bun)$/.test(program) && out[1] === 'run' && out.length === 2 && /^[a-z][a-z:-]{0,30}$/.test(a);
+    if (SAFE_WORDS.has(a) || script) out.push(a);
+    else if (!a.includes('://') && base.length <= 60 && (SCRIPT.test(base) || (/(^|\/)node_modules\//.test(a) && /^[\w-]+$/.test(base)))) out.push(base);
+    else break;
+  }
+  return out.join(' ');
+}
+
 /** Namespace for shift session ids (B.2): uuidv5(NS, `${identity}:${shift_no}`).
  *  Must equal adapter/src/ids.ts SHIFT_NAMESPACE — the shift-host derives the same id. */
 export const SHIFT_NAMESPACE = 'b7c0a3e4-5d1f-5e2a-9c6b-1f0d2e3a4c5b';

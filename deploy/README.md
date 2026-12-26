@@ -23,7 +23,7 @@ The runbook: [docs/RUNBOOK.md](../docs/RUNBOOK.md).
 4. **End-to-end verification** (`scripts/verify-prod.mjs`), from outside, like a phone:
    - `/health` answers.
    - Without a token, `/api/board`, the WS and dictation are blocked.
-   - A pairing code becomes a device token. With it `/api/board` answers 200, the WS opens, and dictation goes through hq. At the end the test device is revoked, and its token is blocked.
+   - A pairing code becomes a device token. With it `/api/board` answers 200, the WS opens, and dictation goes through hq. When `dictate.live.account` is set, its switch is on and the account's login is not over, the live dictation WS opens too (closed at once, no audio sent). At the end the test device is revoked, and its token is blocked.
    - The app loads at the root, assetlinks is served, and the APK downloads, at a reasonable size and signed with a key hq knows.
    - `tab.hq` reaches hq's tab handoff (`127.0.0.1:7422`), and only `/h/` and `/ws/`.
 5. **Rollback.** Any failure reverts what this run changed: Caddy from the copy in `~/.local/state/agent-company/deploy/caddy-prev/`, the app to the previous release, and the checkout to the previous commit, with an hq restart. The exit code is non-zero.

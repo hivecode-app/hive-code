@@ -188,7 +188,7 @@ class _HandoffScreenState extends State<HandoffScreen> {
                 })),
                 if (store.data!.canChat(who.id)) ...[
                   const SizedBox(width: 8),
-                  Expanded(child: Btn(UiCopy.copy.message(who.name), hpad: 8, onTap: () {
+                  Expanded(child: Btn(UiCopy.copy.message((store.data!.talksThrough(who.id) ?? who).name), hpad: 8, onTap: () {
                     Navigator.of(context).maybePop();
                     Nav.chat(context, who.id, focus: true);
                   })),

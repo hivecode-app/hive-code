@@ -23,6 +23,8 @@ import 'conversation_tasks.dart';
 import 'items.dart';
 import '../media/files_screen.dart';
 import 'markdown.dart';
+import 'talk_through.dart';
+import '../workspace/manager_button.dart';
 
 class ChatScreen extends StatefulWidget {
   const ChatScreen({super.key, required this.identityId, this.embedded = false});
@@ -486,7 +488,7 @@ class _ChatScreenState extends State<ChatScreen> {
                         _tab = 0;
                       });
                     case 'files':
-                      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => FilesScreen(chat: widget.identityId)));
+                      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => WithManager.page(child: FilesScreen(chat: widget.identityId))));
                     case 'stop':
                       _stop(chat, who);
                     case 'mute':
@@ -574,7 +576,8 @@ class _ChatScreenState extends State<ChatScreen> {
           ]),
         ),
       ),
-      Composer(
+      if (d.talksThrough(widget.identityId) case final lead? when quote?.askId == null) TalkThrough(lead: lead)
+      else Composer(
         identityId: widget.identityId,
         controller: controller,
         focus: focus,
@@ -741,7 +744,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Object? _rowSig(ChatItem it, String? hitId) => switch (it) {
         TextMsg() => (it.text, it.streaming, it.author, it.attachments.length, it.cacheMiss, selected == it.id, hitId == it.id, _flash == it.id, Object.hashAll([for (final t in _taskCards[it.id] ?? const <TaskProgress>[]) (t.id, t.title, t.stage)])),
-        UserMsg() => (it.text, it.delivery, it.priority, it.waitingOn, it.forwarded, it.replyTo?.text, selected == it.id, hitId == it.id, _flash == it.id),
+        UserMsg() => (it.text, it.delivery, it.priority, it.waitingOn, it.forwarded, it.serverBusy, it.replyTo?.text, selected == it.id, hitId == it.id, _flash == it.id),
         _ => null,
       };
 
@@ -836,6 +839,7 @@ class _ChatScreenState extends State<ChatScreen> {
           },
           onStopNow: () => _stop(chat, d.who(widget.identityId)),
           onRetry: () => store.resend(widget.identityId, it),
+          onBusy: (toLead) => store.chooseBusy(widget.identityId, it, toLead: toLead),
         ),
       TextMsg() => TextBubble(msg: it, from: widget.identityId, footer: [for (final t in _taskCards[it.id] ?? const <TaskProgress>[]) TaskRefCard(task: t)]),
       ToolGroup() when _taskCards[it.id] != null => Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [

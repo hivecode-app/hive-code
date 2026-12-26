@@ -423,3 +423,12 @@ test('הדפדפן הוא שורה משלו, עם מספר הלשוניות לפ
   assert.match(hq.resources.text(), /  הדפדפן: 2\.0GB \(1 other\), 2 לשוניות: 2 לא ידועות\n/);
   await env.cleanup();
 });
+
+test('threads that were not read are not a missing part of the resources screen', async () => {
+  const env = await makeEnv({ org: ORG });
+  const { hq } = env;
+  hq.resources.machines = () => [{ name: 'local', run: async (s) => (s.includes('docker-ps') ? DOCKER_OUT : FAST_OUT.replace('##rc threads 0', '##rc threads 124')) }];
+  await hq.resources.sample();
+  assert.deepEqual(hq.resources.view().machines[0]!.unmeasured, []);
+  await env.cleanup();
+});

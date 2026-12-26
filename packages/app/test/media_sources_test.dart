@@ -1,3 +1,4 @@
+import 'package:agent_company/l10n/ui_copy.dart';
 import 'package:agent_company/ui/chat/composer_field.dart';
 import 'package:agent_company/ui/chat/chat_screen.dart';
 import 'package:agent_company/native/native_bridge.dart';
@@ -104,7 +105,10 @@ void main() {
     final store = await productApp(tester, home: const ChatScreen(identityId: 'dana'));
     await tester.enterText(find.byType(TextField), 'Keep this draft');
     await tester.pump();
-    await tester.tap(find.byTooltip('Camera'));
+    expect(find.byTooltip('Camera'), findsNothing, reason: 'with a draft its place is the microphone');
+    await tester.tap(find.byTooltip(UiCopy.copy.attach2));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Camera'));
     await tester.pumpAndSettle();
     expect(store.error, contains('Camera'));
     expect(store.error, contains('device settings'));

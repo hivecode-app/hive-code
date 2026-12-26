@@ -85,9 +85,10 @@ export function classesFor(defaults: unknown, charter: HeavyClass[]): Map<string
 }
 
 /**
- * What company-run gives the scope: the memory ceiling, a CPU weight (100 = a shift's share) by the cpus the class asks, and
- * (task 2278) a CPU ceiling of those cpus: a weight only shares a full machine, and jest under a lease still ran a worker per core.
+ * What company-run gives the scope: the memory ceiling, a CPU weight by the cpus the class asks, so low that one shift of ten
+ * busy ones, which share 100, still comes first (cpu-priority.ts), and (task 2278) a CPU ceiling of those cpus: a weight only
+ * shares a full machine, and jest under a lease still ran a worker per core.
  */
 export function scopeProps(c: Pick<HeavyClass, 'memMb' | 'cpu'>): { memoryMax: string; cpuWeight: number; cpuQuota: string } {
-  return { memoryMax: `${c.memMb}M`, cpuWeight: Math.min(1000, Math.max(10, Math.round(c.cpu * 25))), cpuQuota: `${Math.max(10, Math.round(c.cpu * 100))}%` };
+  return { memoryMax: `${c.memMb}M`, cpuWeight: Math.min(5, Math.max(1, Math.round(c.cpu))), cpuQuota: `${Math.max(10, Math.round(c.cpu * 100))}%` };
 }

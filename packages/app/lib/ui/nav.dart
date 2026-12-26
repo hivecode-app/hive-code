@@ -10,6 +10,7 @@ import '../native/open_url.dart';
 import 'handoff/handoff_screen.dart';
 import 'home/wait_item_screen.dart';
 import 'projects/project_screen.dart';
+import 'workspace/manager_button.dart';
 
 /// The three tabs (mockup a-he-home): chats, tasks and the team, in that order. Settings open from his account (the
 /// icon atop the chats on the phone, the foot of the sidebar on a desktop); projects live in the sidebar and the chips.
@@ -17,14 +18,18 @@ import 'projects/project_screen.dart';
 enum AppTab { chats, tasks, status }
 
 class AppNav extends ChangeNotifier {
-  AppTab tab = AppTab.chats;
+  AppTab? _tab;
+
+  /// The tab the app opens on, and "back" returns to. Set by the shell: the chats, or the workspace in the new design.
+  AppTab first = AppTab.chats;
+  AppTab get tab => _tab ?? first;
   bool wide = false;
 
   void go(AppTab t) {
     // Leaving "סטטוס", by any way (a tab, back, a link, a shortcut), is his visit there.
     if (tab == AppTab.status && t != AppTab.status) onLeaveStatus?.call();
     if (tab == AppTab.chats && t != AppTab.chats) onLeaveChats?.call();
-    tab = t;
+    _tab = t;
     notifyListeners();
   }
 
@@ -49,6 +54,8 @@ class Nav {
     final nav = NavScope.read(context);
     final store = StoreScope.read(context);
     final navigator = Navigator.of(context);
+    // To write goes to whoever he talks to; the answer to a question goes to whoever asked it.
+    if ((quote != null || focus) && quote?.askId == null) identityId = store.data?.talksThrough(identityId)?.id ?? identityId;
     if (closeSheet) navigator.pop();
     if (message != null) {
       ChatScreen.pendingTarget[identityId] = message.id ?? 'text:${message.text}';
@@ -82,7 +89,7 @@ class Nav {
   }
 
   static void waitItem(BuildContext context, WaitItem item) =>
-      Navigator.of(context).push(MaterialPageRoute(builder: (_) => WaitItemScreen(item: item)));
+      Navigator.of(context).push(MaterialPageRoute(builder: (_) => WithManager.page(child: WaitItemScreen(item: item))));
 
   static void project(BuildContext context, String projectId) =>
       Navigator.of(context).push(MaterialPageRoute(builder: (_) => ProjectScreen(projectId: projectId)));
@@ -91,7 +98,7 @@ class Nav {
 
   /// Every project and standing team, as a page: the folded desktop sidebar has no room for the list.
   static void projects(BuildContext context) => Navigator.of(context).push(
-    MaterialPageRoute(builder: (_) => Scaffold(appBar: AppBar(), body: const SafeArea(top: false, child: ProductDirectory()))),
+    MaterialPageRoute(builder: (_) => WithManager.page(child: Scaffold(appBar: AppBar(), body: const SafeArea(top: false, child: ProductDirectory())))),
   );
 
   static void settings(BuildContext context) => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const ProductSettings()));

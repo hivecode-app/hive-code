@@ -133,6 +133,8 @@ export interface HqConfig {
     cpuSharePct?: number;
     /** … but not for longer than this: after it the lease is granted anyway, held to its CPUQuota. A p0 never waits for CPU. */
     cpuMaxWaitMin?: number };
+  /** cost-watch.ts: a task's lead hears when it cost this many times the usual task (over 1; 3 by default). */
+  costWatch?: { times?: number };
   /** WebAuthn and device pairing (auth.ts). */
   auth: {
     rpId: string;                // passkeys are bound to this host (and its subdomains)
@@ -186,7 +188,7 @@ export interface HqConfig {
 export interface AccountDef {
   name: string;
   label: string;
-  /** Email he asked to connect, or just its local part (verified after every login). */
+  /** Email he asked to connect, or just its local part (verified after every login). Empty = any account. */
   expect: string;
   managed: boolean;
 }
@@ -345,6 +347,10 @@ export function loadConfig(overrides: Partial<HqConfig> = {}): HqConfig {
   cfg.companyHome = companyHome;
   cfg.companyDir = companyDir;
   if (!overrides.dbPath && !fromFile.dbPath) cfg.dbPath = join(cfg.stateDir, 'hq.db');
+  if (cfg.costWatch?.times !== undefined && !(Number(cfg.costWatch.times) > 1)) {
+    console.warn(`[hq] costWatch.times ${JSON.stringify(cfg.costWatch.times)} is not a number over 1; using the default`);
+    delete cfg.costWatch.times;
+  }
   if (process.env.HQ_PORT) cfg.port = Number(process.env.HQ_PORT);
   if (process.env.HQ_HOST) cfg.host = process.env.HQ_HOST;
   return cfg;

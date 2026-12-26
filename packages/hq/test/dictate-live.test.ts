@@ -2,12 +2,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage } from 'node:http';
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
+import { loadConfig } from '../src/config.ts';
 import { ensureRuntimeIdentity } from '../src/org.ts';
 import { makeEnv } from './helpers.ts';
-import { LIVE_TOGGLE, Transcript, liveService } from '../src/dictate-live.ts';
+import { LIVE_TOGGLE, Transcript, liveDictation, liveService } from '../src/dictate-live.ts';
 
 const TOKEN = 'made-up-login-token';
 const words = (type: string, data: string) => JSON.stringify({ type, data });
@@ -60,7 +62,7 @@ async function env(o: { account?: string | null; expiresAt?: number; recordings?
   const { token: device } = await post('/api/auth/pair', { code, name: 'phone' }) as { token: string };
   /** The app's side: what came back, and how it closed (a refused handshake is its status). */
   const dictate = (token: string | null = device) => {
-    const got: { type: string; settled?: string; interim?: string; text?: string }[] = [];
+    const got: { type: string; settled?: string; interim?: string; text?: string; why?: string }[] = [];
     const ws = new WebSocket(`ws://${base}/api/dictate/live`, token ? ['dictation', `token.${token}`] : ['dictation']);
     const closed = new Promise<number>((r) => {
       ws.on('unexpected-response', (_q, res) => { res.resume(); r(res.statusCode!); });
@@ -106,6 +108,19 @@ test('live dictation: the words come back while he speaks, the audio arrives who
   } finally { await e.cleanup(); await s.close(); }
 });
 
+test('live dictation: opens on the default account of an install that lists none, once its login is checked', async () => {
+  const claudeHome = mkdtempSync(join(tmpdir(), 'claude-home-'));
+  writeFileSync(join(claudeHome, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: TOKEN, expiresAt: Date.now() + 3600_000 } }));
+  const accounts = loadConfig({ stateDir: claudeHome }).accounts;
+  const e = await makeEnv({ cfg: { claudeHome, accounts, dictate: { url: null, token: null, live: { account: 'claude' } } },
+    deps: { accounts: { profile: async () => ({ email: 'someone@example.com', accountUuid: 'u', org: null, plan: null }), usage: () => new Promise(() => {}) } } });
+  try {
+    await until(() => e.hq.accounts.get('claude')!.verified_at !== null);
+    assert.equal(e.hq.accounts.get('claude')!.health, 'ok');
+    assert.ok(liveDictation(e.hq));
+  } finally { await e.cleanup(); }
+});
+
 test('live dictation: without a dictate-server the phone hears first that there is nothing to fall back to', async () => {
   const s = await service();
   const e = await env({ recordings: false });
@@ -145,7 +160,97 @@ test('live dictation: a connection that falls in the middle, or a text that is n
     await d.opened;
     d.ws.send(JSON.stringify({ type: 'end' }));
     assert.equal(await d.closed, 1011, 'a service that never ends is not waited for');
+    assert.deepEqual(d.got.at(-1), { type: 'failed', why: 'timeout' });
   } finally { await mute.close(); await e.cleanup(); }
+});
+
+test('live dictation: no speech is a dictation with no text; a text that is not whole says why in the log, with no words', async () => {
+  const e = await env({ recordings: false });
+  const logs: string[] = [];
+  const error = console.error;
+  console.error = (...a: unknown[]) => { logs.push(a.map(String).join(' ')); };
+  const end = async (o: object, said?: string) => {
+    logs.length = 0;
+    const s = await service({ on: (ws, f) => {
+      if (typeof f !== 'string') return;
+      if (said) ws.send(words('TranscriptText', said));
+      ws.send(JSON.stringify({ type: 'TranscriptStreamEnd', ...o }));
+    } });
+    try {
+      const d = e.dictate();
+      await d.opened;
+      d.ws.send(Buffer.alloc(48_000));
+      d.ws.send(JSON.stringify({ type: 'end' }));
+      return { code: await d.closed, last: d.got.filter((m) => m.type !== 'failed').at(-1), failed: d.got.find((m) => m.type === 'failed')?.why, log: logs.filter((l) => l.startsWith('dictate-live')).map((l) => l.replace(/\d+\.\d s after/, 'after')) };
+    } finally { await s.close(); }
+  };
+  try {
+    assert.deepEqual(await end({ outcome: 'empty', complete: true }), { code: 1000, last: { type: 'done', text: '' }, failed: undefined, log: ['dictate-live: no speech (1.5 s of audio, after its end)'] });
+    const text = { type: 'text', settled: 'חצי משפט', interim: '' };
+    assert.deepEqual(await end({ outcome: 'ok', complete: false }, 'חצי משפט'),
+      { code: 1011, last: text, failed: 'service', log: ['dictate-live: the text is not whole: outcome ok, complete false (1.5 s of audio, after its end)'] });
+    assert.deepEqual(await end({ outcome: 'empty', complete: true }, 'חצי משפט'),
+      { code: 1011, last: text, failed: 'service', log: ['dictate-live: the text is not whole: outcome empty, complete true (1.5 s of audio, after its end)'] });
+    assert.deepEqual((await end({ outcome: 'heard: חצי משפט' })).log,
+      ['dictate-live: the text is not whole: outcome unknown, complete unknown (1.5 s of audio, after its end)']);
+  } finally { console.error = error; await e.cleanup(); }
+});
+
+test('live dictation: a saved recording sent at once arrives whole, the phone hears that it does, and its text gets more time', async () => {
+  const s = await service({ on: (ws, f) => {
+    if (typeof f !== 'string') return;
+    setTimeout(() => {
+      ws.send(words('TranscriptText', 'הכול'));
+      ws.send(JSON.stringify({ type: 'TranscriptStreamEnd', outcome: 'ok', complete: true }));
+    }, 300);
+  } });
+  liveService.finishMs = 50;
+  const e = await env();
+  try {
+    const d = e.dictate();
+    await d.opened;
+    const minute = Buffer.alloc(32_000 * 60, 7);
+    for (let at = 0; at < minute.length; at += 32 * 1024) d.ws.send(minute.subarray(at, at + 32 * 1024));
+    d.ws.send(JSON.stringify({ type: 'end' }));
+    assert.equal(await d.closed, 1000);
+    assert.deepEqual(d.got.at(-1), { type: 'done', text: 'הכול' });
+    assert.equal(d.got.filter((m) => m.type === 'received').length, Math.floor(minute.length / (64 * 1024)));
+    assert.ok(Buffer.concat(s.seen[0]!.audio).equals(minute));
+    assert.equal(s.seen.length, 1);
+  } finally { await e.cleanup(); await s.close(); }
+});
+
+test('live dictation: words that go on coming after the end are waited for, and live sound gets no extra time for its length', async () => {
+  const s = await service({ on: (ws, f) => {
+    if (typeof f !== 'string') return;
+    let n = 0;
+    const more = setInterval(() => {
+      if (++n < 6) return ws.send(words('TranscriptInterim', `${n}`));
+      clearInterval(more);
+      ws.send(JSON.stringify({ type: 'TranscriptStreamEnd', outcome: 'ok', complete: true }));
+    }, 100);
+  } });
+  const mute = await env();
+  Object.assign(liveService, { finishMs: 300, finishMsPerMinute: 60_000 });
+  try {
+    const d = mute.dictate();
+    await d.opened;
+    d.ws.send(JSON.stringify({ type: 'end' }));
+    assert.equal(await d.closed, 1000, 'over 300 ms in all, and never 300 ms without a word');
+  } finally { await s.close(); }
+
+  const silent = await service();
+  Object.assign(liveService, { finishMs: 50, finishMsPerMinute: 600_000 });
+  try {
+    const d = mute.dictate();
+    await d.opened;
+    await new Promise((r) => setTimeout(r, 1000));
+    d.ws.send(Buffer.alloc(32_000)); // a second of sound, a second after it opened: as it was spoken
+    const at = performance.now();
+    d.ws.send(JSON.stringify({ type: 'end' }));
+    assert.equal(await d.closed, 1011);
+    assert.ok(performance.now() - at < 3000, 'by its length alone it would be 10 s');
+  } finally { await mute.cleanup(); await silent.close(); }
 });
 
 test('live dictation: only a paired device, and only while the config and the switch are on', async () => {
@@ -180,6 +285,7 @@ test('live dictation: a refusal of a valid login turns it off and is told once, 
       const [a, b] = [e.dictate(), e.dictate()];
       if (status === 1008) for (const d of [a, b]) { await d.opened; d.ws.send(Buffer.alloc(320)); }
       assert.deepEqual(await Promise.all([a.closed, b.closed]), [1011, 1011]);
+      assert.deepEqual(a.got, [{ type: 'failed', why: 'refused' }]);
       assert.equal(e.hq.store.toggle(LIVE_TOGGLE), false);
       assert.equal(await e.dictate().closed, 503, 'not knocked on again');
       const told = e.hq.store.db.prepare("SELECT to_identity, body FROM messages WHERE body LIKE 'Live dictation is off now%'").all() as { to_identity: string; body: string }[];
@@ -207,6 +313,26 @@ test('live dictation: a refusal of a valid login turns it off and is told once, 
       const told = e.hq.store.db.prepare("SELECT COUNT(*) AS n FROM messages WHERE body LIKE 'Live dictation is off now%'").get() as { n: number };
       assert.equal(told.n, 1);
       assert.equal(await e.dictate().closed, 503, 'not knocked on again');
+    } finally { await e.cleanup(); await s.close(); }
+  }
+  // No speech, and then 1008: the dictation is over for the phone, and the refusal still counts.
+  {
+    let refuse = (): void => {};
+    const s = await service({ on: (ws, f) => {
+      if (typeof f !== 'string') return;
+      refuse = () => ws.close(1008, 'policy');
+      ws.send(JSON.stringify({ type: 'TranscriptStreamEnd', outcome: 'empty', complete: true }));
+    } });
+    const e = await env();
+    try {
+      liveService.codeMs = 60_000;
+      const d = e.dictate();
+      await d.opened;
+      d.ws.send(JSON.stringify({ type: 'end' }));
+      assert.equal(await d.closed, 1000);
+      assert.equal(e.hq.store.toggle(LIVE_TOGGLE), true);
+      refuse();
+      await until(() => !e.hq.store.toggle(LIVE_TOGGLE));
     } finally { await e.cleanup(); await s.close(); }
   }
   // An error with no code after it: hq closes the connection itself, and nothing is turned off.

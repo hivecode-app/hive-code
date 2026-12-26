@@ -41,9 +41,17 @@ echo "systemctl $*" >>"${log}"
 if [[ "$*" == *ActiveEnterTimestamp* ]]; then if [[ "$*" == *--timestamp=unix* ]]; then cat "${t}/shift-start" 2>/dev/null; else echo 'Tue 2026-10-20 23:36:43 IDT'; fi; exit 0; fi
 if [[ "$*" == *list-units* && -n "$FAKE_LIST_FAIL" ]]; then exit 1; fi
 if [[ "$*" == *list-units* ]]; then if [[ -f "${t}/restarted" && -f "${t}/shifts-after" ]]; then cat "${t}/shifts-after"; else cat "${t}/shifts"; fi; fi
+if [[ "$*" == *is-active* ]]; then echo "\${FAKE_WEB_STATE:-active}"; [[ "\${FAKE_WEB_STATE:-active}" == active ]]; exit; fi
+if [[ "$*" == *try-restart* ]]; then [[ "\${FAKE_WEB_STATE:-active}" == active ]] || exit 5; rm -f "${t}/web-up" "${t}/web-tries"; fi
 if [[ "$*" == *restart* ]]; then touch "${t}/restarted"; fi
 exit 0`);
+  // curl: Caddy (:7480) refuses the first $FAKE_WEB_REFUSED requests after its restart, then leaves $T/web-up.
   writeFileSync(join(bin, 'curl'), `#!/usr/bin/env bash
+if [[ "$*" == *:7480/hq/health* ]]; then
+  echo "curl web" >>"${log}"; echo x >>"${t}/web-tries"
+  if (($(wc -l <"${t}/web-tries") <= \${FAKE_WEB_REFUSED:-0})); then echo 000; exit 7; fi
+  touch "${t}/web-up"
+fi
 if [[ "$*" == *http_code* ]]; then echo 200; else echo '{"live_shifts":1}'; fi`);
   writeFileSync(join(bin, 'npm'), '#!/usr/bin/env bash\nexit 0');
   for (const f of ['systemctl', 'curl', 'npm']) chmodSync(join(bin, f), 0o755);
@@ -56,7 +64,9 @@ if [[ "$*" == *http_code* ]]; then echo 200; else echo '{"live_shifts":1}'; fi`)
   writeFileSync(join(origin, 'scripts/engine.mjs'), ENGINE_STUB);
   writeFileSync(join(origin, 'scripts/company-home.mjs'), 'console.log(process.env.COMPANY_HOME)\n');
   writeFileSync(join(origin, 'scripts/check-contract.mjs'), 'process.exit(process.env.FAKE_CHECK_FAIL ? 1 : 0)\n');
-  writeFileSync(join(origin, 'scripts/verify-prod.mjs'), `if (process.env.FAKE_VERIFY_FAIL) { console.log('✗ api'); process.exit(1) } console.log('✓ api'); console.log('כל הבדיקות עברו.')\n`);
+  writeFileSync(join(origin, 'scripts/verify-prod.mjs'), `import { existsSync, appendFileSync } from 'node:fs';
+appendFileSync('${log}', 'verify\\n');
+if (process.env.FAKE_VERIFY_FAIL || (process.env.FAKE_WEB_REFUSED && !existsSync('${t}/web-up'))) { console.log('✗ api'); process.exit(1) } console.log('✓ api'); console.log('כל הבדיקות עברו.')\n`);
   writeFileSync(join(origin, 'scripts/install-claude.sh'), `#!/usr/bin/env bash
 set -e; root="$AGENT_COMPANY_DATA/claude"; mkdir -p "$root/$1"; ln -sfn "$1" "$root/current"`);
   chmodSync(join(origin, 'scripts/install-claude.sh'), 0o755);
@@ -126,6 +136,39 @@ test('update: verify fails after the switch, so engine and Claude go back and hq
     assert.equal(readlinkSync(join(f.data, 'claude/current')), '2.1.303');
     assert.equal(f.calls().match(/restart agent-company-hq/g).length, 2);
     assert.match(r.stdout, /engine\/current חזר ל-v1\.0\.0/);
+  } finally { f.done(); }
+});
+
+test('update: Caddy that starts listening late is waited for, and only then verified', () => {
+  const f = fixture();
+  try {
+    const r = f.run([], { FAKE_WEB_REFUSED: '2', HQ_HEALTH_TRIES: '5' });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.equal(readlinkSync(join(f.engines, 'current')), 'v1.1.0');
+    assert.match(f.calls(), /try-restart agent-company-web\.service\n(curl web\n){3}verify\n/);
+  } finally { f.done(); }
+});
+
+test('update: Caddy that never comes up fails with its own message, before verify, and rolls back', () => {
+  const f = fixture();
+  try {
+    const r = f.run([], { FAKE_WEB_REFUSED: '99' });
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.equal(readlinkSync(join(f.engines, 'current')), 'v1.0.0');
+    assert.doesNotMatch(f.calls(), /verify/);
+    const summary = readFileSync(join(f.state, 'update/last-summary.txt'), 'utf8');
+    assert.match(summary, /נכשל: האתר לא עלה בזמן.*127\.0\.0\.1:7480\/hq\/health.*agent-company-web/);
+    assert.match(summary, /אחרי החזרה ל-v1\.0\.0: האתר לא עלה בזמן/);
+  } finally { f.done(); }
+});
+
+test('update: an install without a local Caddy waits for none', () => {
+  const f = fixture();
+  try {
+    const r = f.run([], { FAKE_WEB_STATE: 'inactive' });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.doesNotMatch(f.calls(), /curl web/);
+    assert.match(f.calls(), /verify/);
   } finally { f.done(); }
 });
 

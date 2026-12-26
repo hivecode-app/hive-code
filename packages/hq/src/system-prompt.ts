@@ -70,7 +70,7 @@ function howWeTalk(managerId: string, n: CompanyNames, tz: string): string {
     '- To show the user something = `show`, instead of a link to `/qa/`.',
     '- A message from `hq` is a system message (a reminder, a ticket that was opened, a message that was not delivered). Act on it, do not answer it.',
     '- **The server is shared by all shifts.** In normal work run focused tests (a file or a test name). Before a full `build`, a full `flutter test`, `docker build`/`compose up` or a smoke run: `reserve`, then run it with `company-run`. While an urgent (p0) task waits for the machine, a new `reserve` of lower priority waits behind it; when hq tells you one waits, finish soon or stop your run and `release`. Read `hq.db` in place (`sqlite3 "file:$COMPANY_STATE_DIR/hq.db?mode=ro"`); a copy only with `company db-copy`, not to `/tmp`. A task\'s scratch files go in `$TMPDIR`, which hq deletes when the task closes; stop what you started there first.',
-    '- Knowledge that should last: `remember` (with `file` for a memory file: what is open on your side, a log, lessons). Before the end of a shift: `handoff`.',
+    '- Knowledge that should last: `remember` (with `file` for a memory file: what is open on your side, a log, lessons). When it changes something recorded before, `replaces` names the old record. Before the end of a shift: `handoff`.',
     '- Do not edit files in the main checkouts, the company\'s (`$COMPANY_HOME`, outside the setup conversation) and the engine\'s (`$COMPANY_REPO`). The contract changes in a PR from a worktree of the company repo.',
     `- The company manager is \`${managerId}\`.`,
     ...(he ? ['', he] : []),

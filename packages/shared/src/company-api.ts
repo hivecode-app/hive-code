@@ -46,6 +46,8 @@ export interface RecallRequest {
   identity: IdentityId;
   shift: ShiftId;
   query: string;
+  /** The same question in other phrasings (Hebrew and English); all are searched. `query` is the first of them. */
+  queries?: string[];
   scope?: string;          // company | project:<p> | personal:<domain> | archive
   limit?: number;
 }
@@ -58,11 +60,21 @@ export interface RecallItem {
   score?: number;
   /** A memory registry read by its path: what `remember` with `mode: replace` sends back as `base_sha`. */
   base_sha?: string;
+  /** Records this one replaced: they no longer come up in a search, and are read by their id. */
+  replaces?: string[];
+  /** Replaced records this one brought back, which are in force. */
+  restores?: string[];
+  /** Only on a replaced record read by its id: what replaced it, then what replaced that. The last one is in force. */
+  replaced_by?: string[];
+  /** The record's review date (YYYY-MM-DD) when it has passed: it may still be right, check before relying on it. */
+  review_due?: string;
 }
 
 export interface RecallResponse {
   items: RecallItem[];
   partial?: boolean;
+  /** What the answer does not cover, e.g. queries over the limit. */
+  note?: string;
 }
 
 /** Prime file the shift-host/hq writes before (re)starting a shift; read by

@@ -16,6 +16,7 @@ import '../media/viewer.dart';
 import '../nav.dart';
 import '../product/approval.dart' show showApproval;
 import '../product/product_theme.dart';
+import '../workspace/manager_button.dart';
 import 'task_copy.dart';
 import 'task_timeline.dart';
 
@@ -143,7 +144,7 @@ class _ProductTaskScreenState extends State<ProductTaskScreen> with WidgetsBindi
     }
   }
 
-  void files() => Navigator.push(context, MaterialPageRoute<void>(builder: (_) => FilesScreen(task: widget.id)));
+  void files() => Navigator.push(context, MaterialPageRoute<void>(builder: (_) => WithManager.page(child: FilesScreen(task: widget.id))));
 
   @override
   Widget build(BuildContext context) {
@@ -183,9 +184,9 @@ class _ProductTaskScreenState extends State<ProductTaskScreen> with WidgetsBindi
                   padding: const EdgeInsetsDirectional.only(end: 8),
                   child: OutlinedButton.icon(
                     key: const Key('task-message-wide'),
-                    onPressed: () => Nav.chat(context, t.worker!, preserveRoute: true, focus: true),
+                    onPressed: () => Nav.chat(context, d.talksThrough(t.worker!)?.id ?? t.worker!, preserveRoute: true, focus: true),
                     icon: const Ic('chat', size: 18),
-                    label: Text(l.messageTo(d.who(t!.worker!).name)),
+                    label: Text(l.messageTo((d.talksThrough(t!.worker!) ?? d.who(t.worker!)).name)),
                   ),
                 ),
               menu,
@@ -201,7 +202,7 @@ class _ProductTaskScreenState extends State<ProductTaskScreen> with WidgetsBindi
               ? Row(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Expanded(child: _scroll(context, t, wide: true)),
+                    Expanded(child: WithManager(child: _scroll(context, t, wide: true))),
                     VerticalDivider(width: 1, color: p.line),
                     SizedBox(
                       width: 340,
@@ -215,8 +216,8 @@ class _ProductTaskScreenState extends State<ProductTaskScreen> with WidgetsBindi
               // In the body, not as a bottom bar: the keyboard lifts it with the page instead of covering it.
               : Column(
                   children: [
-                    Expanded(child: _scroll(context, t, wide: false)),
-                    if (t.worker != null && t.outcome == null) _composer(context, t.worker!),
+                    Expanded(child: WithManager(child: _scroll(context, t, wide: false))),
+                    if (t.worker != null && t.outcome == null) _composer(context, d.talksThrough(t.worker!)?.id ?? t.worker!),
                   ],
                 ),
         );
@@ -230,7 +231,7 @@ class _ProductTaskScreenState extends State<ProductTaskScreen> with WidgetsBindi
     final words = [t.about, t.summary].whereType<String>().where((s) => s.trim().isNotEmpty).toList();
     return SingleChildScrollView(
       key: PageStorageKey('task-detail-${widget.id}'),
-      padding: EdgeInsets.fromLTRB(wide ? 48 : 20, wide ? 28 : 8, wide ? 48 : 20, 28),
+      padding: EdgeInsets.fromLTRB(wide ? 48 : 20, wide ? 28 : 8, wide ? 48 : 20, 28 + managerGap(context)),
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 820),
@@ -240,6 +241,7 @@ class _ProductTaskScreenState extends State<ProductTaskScreen> with WidgetsBindi
               ProductContentText(t.title, style: (wide ? T.big : T.bar).copyWith(color: p.text)),
               for (final w in words)
                 Padding(padding: const EdgeInsets.only(top: 8), child: ProductContentText(w, style: T.secondary.copyWith(color: p.text2))),
+              if (t.proof != null) _Proof(t.proof!),
               if (t.stage == null && t.outcome == null)
                 Padding(padding: const EdgeInsets.only(top: 8), child: StatusWord(icon: 'progress_activity', word: l.progressUnknown)),
               if (t.outcome == 'cancelled')
@@ -343,6 +345,61 @@ class _ProductTaskScreenState extends State<ProductTaskScreen> with WidgetsBindi
   }
 }
 
+/// How a finished task ended: what was proven and how, and what was not checked.
+class _Proof extends StatelessWidget {
+  const _Proof(this.proof);
+  final TaskProof proof;
+  @override
+  Widget build(BuildContext context) {
+    final l = AppLocalizations.of(context), p = context.p;
+    Widget row(String icon, String text, [String? under]) => Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(padding: const EdgeInsets.only(top: 2), child: Ic(icon, size: 18, color: p.text2)),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ProductContentText(text, style: T.secondary.copyWith(color: p.text)),
+                if (under != null) ProductContentText(under, style: T.secondary.copyWith(color: p.text2)),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+    return Padding(
+      key: const Key('task-proof'),
+      padding: const EdgeInsets.only(top: 20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (proof.stopped != null) row('stop_circle', l.taskStopped, proof.stopped),
+          if (proof.checks.isNotEmpty) _Section(l.taskProof),
+          for (final c in proof.checks)
+            row(
+              switch (c.proven) { true => 'check', false => 'close', null => 'help' },
+              c.text,
+              [switch (c.proven) { true => l.taskProven, false => l.taskNotProven, null => l.taskProofUnsaid }, ?c.how].join(' · '),
+            ),
+          if (proof.notChecked.isNotEmpty) ...[
+            if (proof.checks.isNotEmpty) const SizedBox(height: 6),
+            _Section(l.taskNotChecked),
+            for (final n in proof.notChecked) row('remove', n),
+          ],
+          if (proof.unmet.contains('pr')) row('close', l.taskMergeUnmet),
+          if (proof.unmet.contains('files')) row('close', l.taskFilesUnmet),
+          if (proof.unverified.contains('pr')) row('help', l.taskMergeUnverified),
+          if (proof.unverified.contains('files')) row('help', l.taskFilesUnverified),
+        ],
+      ),
+    );
+  }
+}
+
 class _Section extends StatelessWidget {
   const _Section(this.label);
   final String label;
@@ -399,7 +456,7 @@ class _Facts extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text([d.who(t.worker!).name, d.identities[t.worker!]?.title].whereType<String>().where((s) => s.isNotEmpty).join(', '), style: value),
+                      Text([d.who(t.worker!).name, d.who(t.worker!).title].where((s) => s.isNotEmpty).join(', '), style: value),
                       if (d.presence[t.worker!]?.finished case final work? when work.task == t.id && t.outcome != 'cancelled')
                         StatusWord.of(d.presence[t.worker!]!, d.who(t.worker!).gender, suffix: whenV2(work.at, CompanyTime.now())),
                     ],

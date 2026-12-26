@@ -3,6 +3,7 @@ import { OWN_WORDS } from './inbox.ts';
 import type { Store } from './store.ts';
 import type { Mailbox } from './mailbox.ts';
 import type { TaskRow } from './scheduler.ts';
+import { proofLines, taskProof } from './task-proof.ts';
 
 /** Of each store: the tasks he already heard about, by the time they were done (one that is done again is a new report). */
 const reportedBy = new WeakMap<Store, Map<number, number>>();
@@ -27,6 +28,6 @@ export function ownerCompletions(store: Store, mailbox: Mailbox): void {
     const reported = byRef.get(`task-${task.id}`, OWNER) ?? byOpener.get(opener, OWNER, task.owner_done_at!, task.owner_done_at! + 10 * 60_000);
     if (reported) { settled.set(d.id, d.owner_done_at); continue; }
     mailbox.tell({ msg_id: `task-${task.id}-owner-complete`, from: opener, to: OWNER,
-      ref: `task-${task.id}`, body: `הסתיים: ${task.summary}` });
+      ref: `task-${task.id}`, body: `הסתיים: ${task.summary}${proofLines(taskProof(store, task.id))}` });
   }
 }

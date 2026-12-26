@@ -11,6 +11,7 @@ import '../chat/chat_screen.dart';
 import '../common.dart';
 import '../product/product_theme.dart';
 import 'task_screen.dart';
+import '../workspace/manager_button.dart';
 
 /// The phone opens the whole team in one tap. Wide conversations show the same tree beside them.
 class ConversationHierarchy extends StatefulWidget {
@@ -76,7 +77,7 @@ class _ConversationHierarchyState extends State<ConversationHierarchy> {
     final l = AppLocalizations.of(context), p = context.p;
     final content = Builder(
       builder: (context) {
-        final list = people;
+        final list = people == null ? null : [for (final x in people!) StoreScope.of(context).data!.shown(x)];
         final explanation = people == null
             ? l.progressTeamFailed
             : l.progressTeamStale;
@@ -218,7 +219,7 @@ class _ConversationHierarchyState extends State<ConversationHierarchy> {
                 Navigator.push(
                   context,
                   MaterialPageRoute<void>(
-                    builder: (_) => Scaffold(
+                    builder: (_) => WithManager.page(child: Scaffold(
                       backgroundColor: p.bg,
                       appBar: AppBar(
                         leading: IBtn(
@@ -228,11 +229,13 @@ class _ConversationHierarchyState extends State<ConversationHierarchy> {
                         ),
                         title: Text(l.progressTeamOf(contextRoot.name)),
                       ),
-                      body: ConversationHierarchy(
-                        identity: widget.identity,
-                        sidebar: true,
+                      body: AboveManager(
+                        child: ConversationHierarchy(
+                          identity: widget.identity,
+                          sidebar: true,
+                        ),
                       ),
-                    ),
+                    )),
                   ),
                 );
               },
@@ -350,7 +353,7 @@ class _ConversationHierarchyState extends State<ConversationHierarchy> {
       subtitle: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _content(
+          if (person.title.isNotEmpty) _content(
             context,
             person.title,
             style: T.meta.copyWith(color: context.p.text2),

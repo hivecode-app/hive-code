@@ -195,11 +195,13 @@ object NotificationPoster {
             }
         }
         actions.forEachIndexed { i, a ->
+            val through = ActionPlanner.replyThrough(a.op, primary.kind, who.id, snap.replyManagers)
             val call = ActionCall(
                 op = a.op, label = a.label, notifId = notifId(who.id), itemId = primary.id, identityId = who.id,
                 name = who.name, convTitle = convTitle, channel = channel, symbol = who.symbol,
                 ephemeral = who.lifecycle == "ephemeral", askId = ask?.id, answer = a.answer,
                 title = primary.title, body = primary.body,
+                through = through, throughName = through?.let { identity(snap, it).name },
             )
             b.addAction(action(context, a, call, i))
         }
@@ -298,7 +300,7 @@ object NotificationPoster {
             .setOnlyAlertOnce(true)
             .setContentIntent(openApp(context, ActionPlanner.chatRoute(call.identityId), null))
         when (state) {
-            is UndoState.Counting -> b.setContentTitle(Wording.countdown(call.name, state.secondsLeft))
+            is UndoState.Counting -> b.setContentTitle(Wording.countdown(call.recipientName, state.secondsLeft))
                 .setContentText(call.subject)
                 .setOngoing(true)
                 .addAction(NotificationCompat.Action.Builder(0, Wording.CANCEL, ActionReceiver.cancelIntent(context, call.notifId)).build())
@@ -306,7 +308,7 @@ object NotificationPoster {
                 .setContentText(Wording.SENDING)
                 .setProgress(0, 0, true)
                 .setOngoing(true)
-            UndoState.Sent -> b.setContentTitle(Wording.sent(call.name))
+            UndoState.Sent -> b.setContentTitle(Wording.sent(call.recipientName))
                 .setContentText(call.subject)
                 // Safety net if the process dies before PendingSends removes it.
                 .setTimeoutAfter(UndoMachine.SENT_VISIBLE_MS + 1000)

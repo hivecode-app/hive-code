@@ -604,10 +604,10 @@ test("recall searches on its own thread: hq's loop reads no memory file and none
     await assert.rejects(find('alpha'), /the worker ended/);
     assert.equal((await find('alpha')).length, 2, 'a new worker');
     const mute = new Recaller(hq.store, env.cfg.companyHome, { silentMs: 1 });
-    await assert.rejects(mute.search({ query: 'alpha', limit: 8, scope: '' }), /no answer in/);
+    await assert.rejects(mute.search({ queries: ['alpha'], limit: 8, scope: '', now: clock.t }), /no answer in/);
     // One question has a limit of its own, also when others are answered; the worker stays for the next.
     const queued = new Recaller(hq.store, env.cfg.companyHome, { askMs: 1 });
-    await assert.rejects(queued.search({ query: 'alpha', limit: 8, scope: '' }), /to this question/);
+    await assert.rejects(queued.search({ queries: ['alpha'], limit: 8, scope: '', now: clock.t }), /to this question/);
     assert.ok((queued as unknown as { worker: unknown }).worker);
     await queued.stop();
   } finally { await env.cleanup(); }

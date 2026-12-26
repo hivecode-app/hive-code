@@ -155,6 +155,19 @@ export function buildArgs(spec: ShiftSpec): string[] {
 /** bin/claude: first on a shift's PATH, it runs a `claude` from the shift's Bash on the shift's account (task 2470). */
 export const SHIFT_CLAUDE_DIR = join(import.meta.dirname, '..', 'bin');
 
+/**
+ * Chromium asks systemd over the session bus for a scope of its own (`app-org.chromium.Chromium-<pid>.scope`) and leaves the
+ * shift's cgroup: it outlives the shift, and its memory is not counted. It has no switch for that. It reads the bus address with
+ * libdbus, which refuses a list with an entry that has no colon; systemd, podman and GLib skip that entry and use the next one.
+ * So a worker's browser stays in the shift, and `company-run`, `systemctl --user` and podman work as before.
+ */
+export const NO_LIBDBUS = 'not-for-chromium;';
+
+export function workerBusAddress(base: NodeJS.ProcessEnv): string | undefined {
+  const bus = base.DBUS_SESSION_BUS_ADDRESS || (base.XDG_RUNTIME_DIR && `unix:path=${base.XDG_RUNTIME_DIR}/bus`);
+  return !bus || bus.startsWith(NO_LIBDBUS) ? bus || undefined : NO_LIBDBUS + bus;
+}
+
 export function buildEnv(spec: ShiftSpec, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
   // Never let a parent session's identity leak into a worker.
@@ -164,7 +177,9 @@ export function buildEnv(spec: ShiftSpec, base: NodeJS.ProcessEnv = process.env)
   // The CLI drops CLAUDE_CODE_* from its Bash, so a `claude -p` there fell to ~/.claude, an empty login on hq-host and
   // ci-host (22/11). COMPANY_* reaches it: the path of the account's token, read by bin/claude, first on the PATH.
   env.PATH = [SHIFT_CLAUDE_DIR, ...(env.PATH ?? '').split(delimiter).filter((d) => d && d !== SHIFT_CLAUDE_DIR)].join(delimiter);
+  const bus = workerBusAddress(base);
   Object.assign(env, {
+    ...(bus ? { DBUS_SESSION_BUS_ADDRESS: bus } : {}),
     DISABLE_AUTOUPDATER: '1',
     // An account switch (B.7) resumes the same session on another account; from 2.1.341 on, `-p` stops there without this.
     CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: '1',

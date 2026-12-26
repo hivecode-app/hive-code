@@ -279,8 +279,8 @@ export class RemoteNode {
         + `case "$a" in '') echo ac:;; *1*) echo ac:1;; *) echo ac:0;; esac; head -1 /proc/stat`, undefined, 20_000);
       const kb = (k: string) => Number(new RegExp(`${k}:\\s+(\\d+)`).exec(out)?.[1] ?? NaN);
       const ac = /^ac:([01]?)$/m.exec(out)?.[1];
-      const [load1, cpus] = out.trim().split('\n').filter((l) => !l.startsWith('ac:') && !l.startsWith('cpu')).slice(-2).map(Number);
       this.cpu.add(now, parseCpuStat(out));
+      const [load1, cpus] = out.trim().split('\n').filter((l) => !l.startsWith('ac:') && !l.startsWith('cpu')).slice(-2).map(Number);
       const s = { up: true, at: now, error: null, totalMb: Math.floor(kb('MemTotal') / 1024), availableMb: Math.floor(kb('MemAvailable') / 1024),
         load1: load1 ?? NaN, cpus: cpus ?? NaN, cpuIdlePct: this.cpu.idlePct(), onBattery: ac ? ac === '0' : null };
       if (![s.totalMb, s.availableMb, s.load1, s.cpus].every(Number.isFinite)) throw new Error(`unreadable health: ${out.slice(0, 200)}`);

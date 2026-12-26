@@ -158,7 +158,7 @@ export class AwaitingBoard {
    * in the checkout hq opened it in, the one its `repo:` label names or the first. Null when it can't be told: no
    * guess between two repos (a standing worker's task ran wherever that worker works).
    */
-  private resolvePrRepo(taskId: number, pr: string): string | null {
+  resolvePrRepo(taskId: number, pr: string): string | null {
     const repos = new Set(this.prLinksOf(taskId).filter((u) => prNumber(u) === pr).map(prRepo).filter((r): r is string => !!r));
     if (repos.size === 1) return [...repos][0]!;
     if (repos.size > 1) return null;

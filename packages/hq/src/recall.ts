@@ -6,11 +6,14 @@ import { join, relative } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import type Database from 'better-sqlite3';
 import type { RecallItem } from '@company/shared';
+import { matcher } from './recall-queries.ts';
+import { marksOf, replacedBy, reviewNote } from './memory-replaced.ts';
 import type { Store } from './store.ts';
 
-export interface Search { query: string; limit: number; scope: string }
+/** `now`: hq's clock, for the records whose review date passed. */
+export interface Search { queries: string[]; limit: number; scope: string; now: number }
 export interface PrimeMemory { top?: { ref: string; body: string }; others: string[] }
-export type RecallJob = { search: Search } | { prime: { query: string; project: string | null } };
+export type RecallJob = { search: Search } | { prime: { query: string; project: string | null; now: number } };
 
 /** No answer to anything for this long: the worker is replaced, and what waited fails (a shift starts without the record). */
 const SILENT_MS = 20_000;
@@ -27,47 +30,48 @@ function* walk(dir: string): Generator<string> {
   }
 }
 
-function search(db: Database.Database, companyHome: string, { query, limit, scope }: Search): RecallItem[] {
-  // A word said twice counts twice, and is looked for once.
-  const terms = new Map<string, number>();
-  for (const t of query.toLowerCase().split(/\s+/)) if (t.length > 1) terms.set(t, (terms.get(t) ?? 0) + 1);
-  const score = (lower: string) => { let n = 0; for (const [t, w] of terms) if (lower.includes(t)) n += w; return n; };
-  const items: { score: number; item: () => RecallItem }[] = [];
+function search(db: Database.Database, companyHome: string, { queries, limit, scope, now }: Search): RecallItem[] {
+  const { found, scores } = matcher(queries);
+  const hits: { words: string[]; item: () => Omit<RecallItem, 'score'> }[] = [];
+  let searched = 0;
   const memDir = join(companyHome, 'memory');
   for (const file of walk(memDir)) {
     const rel = relative(join(memDir, '..'), file);
     if (scope.startsWith('project:') && !rel.includes(`projects/${scope.slice(8)}`)) continue;
     if (scope.startsWith('personal:') && !rel.includes(`personal/${scope.slice(9)}`)) continue;
     const text = readFileSync(file, 'utf8');
-    const sc = score(text.toLowerCase());
-    if (!sc) continue;
-    items.push({ score: sc, item: () => {
-      const words = [...terms.keys()];
-      const line = text.split('\n').find((l) => { const low = l.toLowerCase(); return words.some((t) => low.includes(t)); }) ?? text.slice(0, 200);
-      return { ref: rel, scope: rel.split('/')[1] ?? 'company', title: text.match(/^#\s+(.+)$/m)?.[1], text: line.slice(0, 400), score: sc };
-    } });
+    searched++;
+    const words = found(text);
+    if (!words.length) continue;
+    hits.push({ words, item: () => ({ ref: rel, scope: rel.split('/')[1] ?? 'company', title: text.match(/^#\s+(.+)$/m)?.[1],
+      text: (text.split('\n').find((l) => found(l).length) ?? text.slice(0, 200)).slice(0, 400) }) });
   }
   const ops = db.prepare(`SELECT id, identity, op, args FROM ops WHERE op IN ('remember','handoff') ORDER BY received_at DESC LIMIT 2000`).all() as
     { id: string; identity: string; op: string; args: string }[];
+  const replaced = replacedBy(db);
   for (const o of ops) {
-    const sc = score(o.args.toLowerCase());
-    if (sc) items.push({ score: sc, item: () => ({ ref: o.id, scope: o.op === 'handoff' ? 'archive' : 'store', title: `${o.op} · ${o.identity}`, text: o.args.slice(0, 400), score: sc }) });
+    if (replaced.has(o.id)) continue;
+    searched++;
+    const words = found(o.args);
+    if (words.length) hits.push({ words, item: () => ({ ref: o.id, scope: o.op === 'handoff' ? 'archive' : 'store', title: `${o.op} · ${o.identity}`, text: o.args.slice(0, 400), ...marksOf(o.id, o.args, replaced, now) }) });
   }
-  return items.sort((x, y) => y.score - x.score).slice(0, limit).map((i) => i.item());
+  const sc = scores(hits.map((h) => h.words), searched);
+  return hits.map((h, n) => ({ h, score: sc[n]! })).sort((x, y) => y.score - x.score).slice(0, limit).map(({ h, score }) => ({ ...h.item(), score }));
 }
 
-function prime(db: Database.Database, companyHome: string, query: string, project: string | null): PrimeMemory {
-  let items = search(db, companyHome, { query, limit: 8, scope: '' });
+function prime(db: Database.Database, companyHome: string, query: string, project: string | null, now: number): PrimeMemory {
+  let items = search(db, companyHome, { queries: [query], limit: 8, scope: '', now });
   if (project) items = [...items.filter((i) => i.ref.includes(`projects/${project}/`)), ...items.filter((i) => !i.ref.includes(`projects/${project}/`))];
   if (!items.length) return { others: [] };
   const [first, ...rest] = items;
   const body = first!.ref.startsWith('memory/') ? readFileSync(join(companyHome, first!.ref), 'utf8') : first!.text;
-  return { top: { ref: first!.ref, body }, others: rest.map((i) => i.ref) };
+  const note = reviewNote(first!);
+  return { top: { ref: first!.ref, body: note ? `(${note})\n${body}` : body }, others: rest.map((i) => (i.review_due ? `${i.ref} (${reviewNote(i)})` : i.ref)) };
 }
 
 /** One job, where it is called: the worker's side, and a store in memory (tests), which no second connection can open. */
 export function answer(db: Database.Database, companyHome: string, job: RecallJob): RecallItem[] | PrimeMemory {
-  return 'search' in job ? search(db, companyHome, job.search) : prime(db, companyHome, job.prime.query, job.prime.project);
+  return 'search' in job ? search(db, companyHome, job.search) : prime(db, companyHome, job.prime.query, job.prime.project, job.prime.now);
 }
 
 export class Recaller {
@@ -89,7 +93,7 @@ export class Recaller {
   }
 
   search(s: Search): Promise<RecallItem[]> { return this.ask({ search: s }) as Promise<RecallItem[]>; }
-  prime(p: { query: string; project: string | null }): Promise<PrimeMemory> { return this.ask({ prime: p }) as Promise<PrimeMemory>; }
+  prime(p: { query: string; project: string | null; now: number }): Promise<PrimeMemory> { return this.ask({ prime: p }) as Promise<PrimeMemory>; }
 
   private async ask(job: RecallJob): Promise<unknown> {
     if (this.store.db.memory) return answer(this.store.db, this.companyHome, job);

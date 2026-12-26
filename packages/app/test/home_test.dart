@@ -19,7 +19,7 @@ void main() {
     expect(find.text('מחכה לך'), findsWidgets);
     await tester.tap(find.text('ניסיון נוסף אחרי 24 שעות').first);
     await tester.pump();
-    expect(findShown('ענית: ניסיון נוסף אחרי 24 שעות · 14:06'), findsOneWidget);
+    expect(findShown('ענית: ניסיון נוסף אחרי 24…'), findsOneWidget, reason: 'too long beside "ביטול": cut at its end');
     expect(find.text('ביטול'), findsOneWidget);
     await tester.pump(const Duration(seconds: 4));
     expect(find.text('ביטול'), findsOneWidget);

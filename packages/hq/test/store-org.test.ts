@@ -1,4 +1,4 @@
-import { dropProductSchema } from './product-schema.ts';
+import { dropAdditions, dropProductSchema } from './product-schema.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
@@ -399,6 +399,7 @@ test('v48: his old message to a finished worker names the copy that was passed o
     s.db.exec('ALTER TABLE shifts DROP COLUMN lower_model'); // v65
     s.db.exec('ALTER TABLE shifts DROP COLUMN cli_version'); // v67
     s.db.exec('DROP TABLE answered_by_message'); // v68
+    dropAdditions(s);
     s.db.pragma('user_version = 47');
     const put = s.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, created_at) VALUES (?, ?, ?, 'x', ?, 1)`);
     put.run('passed', 'owner', 'w', 'failed');

@@ -104,6 +104,10 @@ class HqBackend extends Backend {
       ..home = previous.home
       ..recent = previous.recent
       ..estimates = previous.estimates;
+    // A switch he just moved is newer than the snapshot.
+    for (final a in _data!.automations) {
+      a.enabled = previous.automations.where((x) => x.key == a.key).firstOrNull?.enabled ?? a.enabled;
+    }
     if (_lastLines != null) _applyLastLines(_data!, _lastLines!);
     notifyListeners();
   }
@@ -946,10 +950,11 @@ class HqBackend extends Backend {
       final data = (e['data'] as Map).cast<String, dynamic>();
       if (_buffer(data['to'] as String?, e)) return;
       final chat = d.chats[data['to']];
-      final m = chat?.items.whereType<UserMsg>().where((m) => m.id == data['id']).firstOrNull;
+      final m = chat?.items.whereType<UserMsg>().where((m) => m.id == data['id'] || m.storedId == data['id']).firstOrNull;
       if (m != null) {
         m.delivery = deliveryOf(data);
         m.forwarded = forwardedOf(data);
+        m.serverBusy = serverBusyOf(data);
         // Back to queued (its claude died before reading it): the tool it waited for is gone too.
         m.waitingOn = WaitingOn.parse(data['waiting_on']) ?? (m.delivery == Delivery.queued ? null : m.waitingOn);
         notifyListeners();
@@ -1013,6 +1018,12 @@ class HqBackend extends Backend {
         if (m['id'] is String && m['body'] is String && m['created_at'] is int) {
           chat.refs[m['id'] as String] = RefMessage(from: from, to: to, body: m['body'] as String, ts: DateTime.fromMillisecondsSinceEpoch(m['created_at'] as int), textRef: m['text_ref'] as String?);
         }
+        final sent = from == 'owner' ? _sentAs(chat, m) : null;
+        if (sent != null) {
+          _keptAs(chat, sent, m);
+          notifyListeners();
+          return;
+        }
         final item = _messageItem(m, d, chat.items);
         if (item != null && !chat.items.any((i) => i.id == item.id)) {
           chat.items.add(item);
@@ -1020,6 +1031,45 @@ class HqBackend extends Backend {
         }
       }
     }
+  }
+
+  /// Messages from this device that hq has not answered for yet: on their way, or tried and waiting to go again.
+  final _unanswered = <String>{};
+
+  /// Questions answered from this device on their card: that answer is not a message of his that waits here.
+  final _answeredOnCard = <String?>{};
+
+  static String _bodyOf(UserMsg msg) => msg.replyTo == null || msg.replyTo!.askId != null ? msg.text : '> ${msg.replyTo!.text}\n\n${msg.text}';
+
+  /// The bubble already here for his answer [m], when hq keeps it under an id of its own.
+  UserMsg? _sentAs(Conversation chat, Map<String, dynamic> m) {
+    if (m['kind'] != 'answer') return null;
+    final mine = chat.items.whereType<UserMsg>().where((u) => u.id != m['id']);
+    final known = mine.where((u) => u.storedId == m['id']).firstOrNull;
+    if (known != null) return known;
+    final said = answerText(m['body'] as String).$1;
+    final askId = cardFor(chat.items, m['ref'] as String?)?.askId ?? m['ref'] as String?;
+    bool waits(UserMsg u) =>
+        u.replyTo?.askId == null ? _unanswered.contains(u.id) && !_answeredOnCard.contains(askId) : u.replyTo!.askId == askId && u.delivery != Delivery.failed;
+    return mine.where((u) => u.storedId == null && waits(u) && _bodyOf(u).trim() == said).firstOrNull;
+  }
+
+  /// [msg] is hq's message [m]: one bubble, with hq's state, as the reply to the question it answered.
+  void _keptAs(Conversation chat, UserMsg msg, Map<String, dynamic> m) {
+    final id = m['id'] as String;
+    final others = [for (final i in chat.items) if (!identical(i, msg) && i.id != id) i];
+    final shown = chat.items.whereType<UserMsg>().where((u) => u.id == id && !identical(u, msg)).firstOrNull;
+    if (shown == null) _messageItem(m, _data!, others); // closes the card with his words
+    // hq's reply can come after the events that followed it: what is already known of it is not taken back.
+    final known = shown ?? (msg.storedId == id ? msg : null);
+    msg.storedId = id;
+    msg.delivery = known == null ? deliveryOf(m) : furtherDelivery(deliveryOf(m), known.delivery);
+    msg.forwarded = known?.forwarded ?? forwardedOf(m);
+    msg.waitingOn = known?.waitingOn ?? WaitingOn.parse(m['waiting_on']);
+    final card = m['kind'] == 'answer' ? cardFor(others, m['ref'] as String?) : null;
+    if (card != null) msg.replyTo ??= answerQuote(card, _data!.who(card.from).name);
+    // After a reload hq's copy may be the only one left on screen.
+    if (shown != null && chat.items.contains(msg)) chat.items.remove(shown);
   }
 
   /// One stored message as a chat item, the same way whether it came in the history or live.
@@ -1041,6 +1091,7 @@ class HqBackend extends Backend {
         attachments: attachmentsOf(m),
         waitingOn: WaitingOn.parse(m['waiting_on']),
         forwarded: forwardedOf(m),
+        serverBusy: serverBusyOf(m),
         dictated: m['dictated'] == 1,
       );
     }
@@ -1345,7 +1396,7 @@ class HqBackend extends Backend {
       // Answers typed on this device are merged back below: seen here, the server's copy of one is not shown twice.
       final typed = [
         for (final m in (old?.items ?? const <ChatItem>[]).whereType<UserMsg>())
-          if (m.replyTo?.askId != null) m,
+          if (m.replyTo?.askId != null && m.storedId == null) m,
       ];
       for (final m in (res[0]['messages'] as List).cast<Map<String, dynamic>>().reversed) {
         if (m['id'] is String && m['body'] is String && m['created_at'] is int) {
@@ -1369,11 +1420,13 @@ class HqBackend extends Backend {
       // the ones hq doesn't have yet (in the queue, waiting for the link, or failed).
       final mine = {for (final m in chat.items.whereType<UserMsg>()) m.id: m};
       for (final m in (old?.items ?? const <ChatItem>[]).whereType<UserMsg>()) {
-        final there = mine[m.id];
+        final there = mine[m.id] ?? mine[m.storedId];
         if (there != null) {
           there.delivery = furtherDelivery(there.delivery, m.delivery);
           if (there.delivery == Delivery.forwarded) there.forwarded ??= m.forwarded;
         } else if (const {Delivery.queued, Delivery.pendingConnection, Delivery.failed}.contains(m.delivery) || m.replyTo?.askId != null) {
+          final stored = m.storedId == null ? null : (res[0]['messages'] as List).cast<Map<String, dynamic>>().where((s) => s['id'] == m.storedId).firstOrNull;
+          if (stored != null) m.delivery = furtherDelivery(deliveryOf(stored), m.delivery);
           mine[m.id] = m;
           chat.items.add(m);
         }
@@ -1436,11 +1489,14 @@ class HqBackend extends Backend {
   }
 
   @override
-  Future<CommandResult> answerAsk(String askId, AskOption option, {String? from}) async =>
-      await _stale(askId, null) ?? await _send('POST', '/api/asks/${Uri.encodeComponent(askId)}/answer', {'answer': option.label, 'by': 'owner'}).then(_after);
+  Future<CommandResult> answerAsk(String askId, AskOption option, {String? from}) async {
+    _answeredOnCard.add(askId);
+    return await _stale(askId, null) ?? await _send('POST', '/api/asks/${Uri.encodeComponent(askId)}/answer', {'answer': option.label, 'by': 'owner'}).then(_after);
+  }
 
   @override
   Future<CommandResult> freeAnswer(String askId, String text, {List<Attachment> attachments = const [], bool dictated = false}) async {
+    _answeredOnCard.add(askId);
     final stale = await _stale(askId, null);
     if (stale != null) return stale;
     final (up, _) = await _uploadAll(attachments);
@@ -1595,18 +1651,30 @@ class HqBackend extends Backend {
     }
     msg.attachments = up;
     if (msg.cancelled) return const CommandResult.ok();
+    _unanswered.add(msg.id);
     final r = await _send('POST', '/api/messages/tell', {
       'msg_id': msg.id,
       'from': 'owner',
       'to': identityId,
-      'body': msg.replyTo == null ? msg.text : '> ${msg.replyTo!.text}\n\n${msg.text}',
+      'body': _bodyOf(msg),
       'priority': msg.priority.name,
       if (msg.ref != null) 'ref': msg.ref,
       if (msg.passOn) 'pass_on': true,
       if (msg.dictated) 'dictated': true,
       'quote': ?quotedId(msg.replyTo?.itemId),
       if (up.isNotEmpty) 'attachments': [for (final a in up) a.id],
+    }, (j) {
+      final kept = (j['message'] as Map?)?.cast<String, dynamic>();
+      final open = _data?.chats[identityId];
+      if (kept != null && kept['id'] != msg.id && kept['to_identity'] == identityId && open != null) _keptAs(open, msg, kept);
     });
+    if (!r.transient) _unanswered.remove(msg.id);
+    if (msg.storedId != null) {
+      // hq has it, even when its reply to this request was lost: sent again, it would be a second message.
+      _unanswered.remove(msg.id);
+      notifyListeners();
+      return const CommandResult.ok();
+    }
     if (!r.ok) {
       msg.delivery = r.transient ? Delivery.pendingConnection : Delivery.failed;
     } else if (msg.delivery == Delivery.pendingConnection) {
@@ -1845,6 +1913,19 @@ class HqBackend extends Backend {
   }
 
   @override
+  Future<CommandResult> chooseBusy(String identityId, UserMsg msg, {required bool toLead}) async {
+    final r = await _send('POST', '/api/messages/${Uri.encodeComponent(msg.storedId ?? msg.id)}/busy', {'to': toLead ? 'lead' : 'worker'}, (j) {
+      if (msg.serverBusy == null) return; // its events came first, and may be further on
+      final m = (j['message'] as Map).cast<String, dynamic>();
+      msg.delivery = deliveryOf(m);
+      msg.forwarded = forwardedOf(m);
+      msg.serverBusy = serverBusyOf(m);
+    });
+    notifyListeners();
+    return r;
+  }
+
+  @override
   Future<CommandResult> retract(String identityId, String msgId) async => CommandResult.localized(() => UiCopy.copy.thisServerDoes);
 
   @override
@@ -1888,6 +1969,14 @@ Delivery mapDelivery(String? s) => switch (s) {
 
 ForwardedTo? forwardedOf(Map<String, dynamic> m) => switch (m['forwarded']) {
   {'to': final String to, 'id': final String id, 'reply': final String? reply} => (to: to, id: id, reply: reply),
+  _ => null,
+};
+
+ServerBusy? serverBusyOf(Map<String, dynamic> m) => switch (m['waiting_on']) {
+  {'busy': final String busy, 'lead': final String? lead} when m['state'] == 'queued' => switch (BusyState.values.asNameMap()[busy]) {
+    final state? => (state: state, lead: lead),
+    null => null, // `starting`: the worker is coming up
+  },
   _ => null,
 };
 
@@ -2486,6 +2575,9 @@ List<RegExp> get _answerEnvelopes {
 CompanyNames? _envelopesFor;
 List<RegExp> _envelopes = const [];
 
+Quote answerQuote(AskCard card, String author) =>
+    Quote(author: author, text: (card.headline ?? card.question).split('\n').first, itemId: card.id, askId: card.askId, go: card is GoCard);
+
 /// His answer to a card: the card closes with it ("ענית: X"). Words he typed are also his message, a reply
 /// to the card (as when he sent them); a button's answer is the card's line only, as when he tapped it.
 ChatItem? answerItem(Map<String, dynamic> m, AskCard card, String author, List<ChatItem> existing) {
@@ -2502,7 +2594,7 @@ ChatItem? answerItem(Map<String, dynamic> m, AskCard card, String author, List<C
     ts: DateTime.fromMillisecondsSinceEpoch(m['created_at'] as int),
     text: text,
     delivery: deliveryOf(m),
-    replyTo: Quote(author: author, text: (card.headline ?? card.question).split('\n').first, itemId: card.id, askId: card.askId, go: card is GoCard),
+    replyTo: answerQuote(card, author),
     attachments: attachmentsOf(m),
     forwarded: forwardedOf(m),
     dictated: m['dictated'] == 1,

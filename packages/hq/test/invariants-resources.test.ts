@@ -40,10 +40,11 @@ const SHIFT = `${SHIFTS}/company-shift@eli-1.service`;
 const SESSION = 'user.slice/user-1001.slice/session-77.scope';
 
 interface Unit { path: string; memMb?: number; cores?: number; threads?: number; weight?: number; cmd?: string; cwd?: string }
-/** Task 2588: a running container as `docker ps` / `docker stats` show it; labels as company-run's docker puts them. */
-interface Ctr { id: string; name: string; lease?: string; task?: number; identity?: string; labels?: string; mounts?: string; memMb?: number }
 /** The machine's load1 in a reading, on 8 cpus. */
 let loadNow = 5;
+
+/** Task 2588: a running container as `docker ps` / `docker stats` show it; labels as company-run's docker puts them. */
+interface Ctr { id: string; name: string; lease?: string; task?: number; identity?: string; labels?: string; mounts?: string; memMb?: number }
 let dockerNow: (() => Ctr[] | null) | null = null;
 
 /** The docker part of a reading: null = docker did not answer; no containers callback = docker not installed. */
@@ -55,6 +56,7 @@ function dockerOut(): string {
   const st = cs.map((c) => [c.id.slice(0, 12), c.name, `${c.memMb ?? 500}MiB / 23GiB`, '12.50%'].join('\t'));
   return `##docker-ps\n${ps.join('\n')}\n##rc docker-ps 0\n##docker\n${st.join('\n')}\n##rc docker 0\n`;
 }
+
 
 /** A machine whose units use `cores` each between two readings; `exec` records every script that is not a reading. */
 function fakeMachine(env: TestEnv, units: () => Unit[], name = 'local', fails: (script: string) => boolean = () => false) {
@@ -90,6 +92,7 @@ async function setup(units: () => Unit[], org = ORG, fails?: (script: string) =>
   hq.store.db.prepare(`INSERT INTO shifts (id, identity, shift_no, state, started_at) VALUES ('eli-1', 'eli', 1, 'live', ?)`).run(env.clock.t);
   const fake = fakeMachine(env, units, machine, fails);
   hq.resources.machines = () => [fake.machine];
+  hq.unreservedWatch.installed = true;
   const tick = async (ms: number) => { env.clock.t += ms; await hq.resources.sample(); await hq.unreservedWatch.sweep(); };
   const told = (to: string) => (hq.store.db.prepare(`SELECT body FROM messages WHERE to_identity = ? AND from_identity = 'hq' AND id LIKE 'unreserved-%' ORDER BY created_at`).all(to) as { body: string }[]).map((r) => r.body);
   await tick(0);
@@ -101,7 +104,9 @@ async function readFor(tick: (ms: number) => Promise<void>, ms: number) { for (l
 
 test('a shift with no lease over 3 cores for a minute hears once; two minutes later its CPU weight goes down; five calm minutes, back', async () => {
   let cores = 4;
-  const { env, tick, told, execs } = await setup(() => [{ path: SHIFT, cores }]);
+  const { env, hq, tick, told, execs } = await setup(() => [{ path: SHIFT, cores }]);
+  let memory = 0;
+  hq.memoryLimit.sweep = async () => { memory++; throw new Error('a failure here does not lose the weight to put back'); };
   await tick(30_000);
   await tick(30_000);
   assert.equal(told('eli').length, 0, 'half a minute over is not yet a minute');
@@ -126,7 +131,8 @@ test('a shift with no lease over 3 cores for a minute hears once; two minutes la
   assert.equal(execs.length, 1, 'not calm long enough yet');
   await tick(30_000);
   assert.equal(execs.length, 2);
-  assert.match(execs[1]!, /systemctl --user set-property --runtime 'company-shift@eli-1\.service' CPUWeight=$/, 'back to the default it had');
+  assert.equal(memory, 2, 'systemd put the memory limits of the other shifts back each time: raised again at once');
+  assert.match(execs[1]!, /systemctl --user set-property --runtime 'company-shift@eli-1\.service' CPUWeight=100$/, 'back to the default it had');
   assert.equal((env.hq.store.db.prepare(`SELECT COUNT(*) n FROM meta WHERE key LIKE 'unreserved_watch.%'`).get() as { n: number }).n, 0);
   await env.cleanup();
 });
@@ -153,7 +159,7 @@ test('a shift that reserves after hq lowered it gets its weight back once; when 
     VALUES ('eli', 'eli-1', NULL, NULL, 'smoke', 'local', NULL, 2, 2048, 2, NULL, 900000, 'granted', ?, ?, ?)`).run(env.clock.t, env.clock.t, env.clock.t);
   await readFor(tick, 3 * 60_000);
   assert.equal(execs.length, 2, 'put back once, not on every reading');
-  assert.match(execs[1]!, /CPUWeight=$/);
+  assert.match(execs[1]!, /CPUWeight=100$/);
   hq.store.db.prepare(`UPDATE leases SET state = 'released'`).run();
   await readFor(tick, SUSTAIN_MS + 30_000);
   assert.equal(told('eli').length, 3, 'a new warning');
@@ -200,7 +206,7 @@ test('on a machine over its maxLoad, units over 1.5 cores each hear and give way
   loadNow = 4;
   await readFor(busy.tick, CALM_MS + 30_000);
   assert.equal(busy.execs.length, 6);
-  assert.equal(busy.execs.filter((e) => /CPUWeight=$/.test(e)).length, 3);
+  assert.equal(busy.execs.filter((e) => /CPUWeight=100$/.test(e)).length, 3);
   await busy.env.cleanup();
 });
 
@@ -242,21 +248,22 @@ test('a scope from ssh: the task of the worktree it stands in hears; a scope nob
   let cwd = '/ ;; /home/owner/projects/small-apps/.worktrees/company-t2468 ;; ';
   let quiet = false;
   const { env, hq, tick, told, execs } = await setup(() => [quiet ? { path: SESSION, cores: 0, memMb: 1, cmd: 'sshd: ran@notty ;; ', cwd }
-    : { path: SESSION, cores: 5, memMb: 20, cmd: 'sshd: ran@notty ;; bash -c flutter build apk ;; ', cwd }]);
+    : { path: SESSION, cores: 5, memMb: 20, cmd: 'sshd: ran@notty ;; bash -c API_KEY=s3cret flutter build apk ;; ', cwd }]);
   // the task's row only: its shift (eli-1) works on it
   hq.store.db.prepare(`INSERT INTO tasks (id, project, title, state, identity, created_at, updated_at) VALUES (2468, 'agent-company', 'APK', 'done', 'eli', 1, 1)`).run();
   hq.store.db.prepare(`UPDATE shifts SET task_id = 2468`).run();
   await readFor(tick, SUSTAIN_MS + 30_000);
   assert.equal(told('eli').length, 1);
   assert.match(told('eli')[0]!, /session-77\.scope, שרץ בתיקייה של משימה 2468/);
-  assert.match(told('eli')[0]!, /flutter build apk/);
-  await readFor(tick, ESCALATE_MS);
-  assert.match(execs[0]!, /sudo -n systemctl set-property --runtime 'session-77\.scope' CPUWeight=10/, 'a session is the system manager\'s');
-  // Quiet and small, it is no longer a row of the screen; the session is still there, and its weight comes back.
+  assert.match(told('eli')[0]!, /`bash`/);
+  assert.doesNotMatch(told('eli')[0]!, /s3cret/);
+  assert.match(told('eli')[0]!, /hq לא הפעיל את זה/);
+  assert.doesNotMatch(told('eli')[0]!, /CPUWeight/);
+  await readFor(tick, ESCALATE_MS + 60_000);
+  assert.deepEqual(execs, [], 'hq did not start it: never slowed down');
   quiet = true;
   await readFor(tick, CALM_MS + 30_000);
-  assert.equal(execs.length, 2);
-  assert.match(execs[1]!, /sudo -n systemctl set-property --runtime 'session-77\.scope' CPUWeight=$/);
+  assert.deepEqual(execs, []);
   await env.cleanup();
 
   cwd = '/';
@@ -353,7 +360,7 @@ test('off: no clock, and what hq lowered goes back', async () => {
   hq.store.setToggle('yoav/unreserved-watch', false);
   await tick(30_000);
   assert.equal(execs.length, 2);
-  assert.match(execs[1]!, /CPUWeight=$/);
+  assert.match(execs[1]!, /CPUWeight=100$/);
   assert.equal((hq.store.db.prepare(`SELECT COUNT(*) n FROM meta WHERE key LIKE 'unreserved_watch.%'`).get() as { n: number }).n, 0);
   await env.cleanup();
 });
@@ -374,7 +381,7 @@ test('a machine read by its node and by the witness under one name is read once'
 
 test('a weight hq cannot put back is tried again, and after three failures the owner and the monitoring lead hear how', async () => {
   let cores = 4;
-  const { env, hq, tick, told, execs } = await setup(() => [{ path: SHIFT, cores }], ORG, (script) => /CPUWeight=$/.test(script));
+  const { env, hq, tick, told, execs } = await setup(() => [{ path: SHIFT, cores }], ORG, (script) => /CPUWeight=100$/.test(script));
   await readFor(tick, SUSTAIN_MS + ESCALATE_MS + 30_000);
   assert.equal(execs.length, 1);
   cores = 0;
@@ -391,6 +398,29 @@ test('a weight hq cannot put back is tried again, and after three failures the o
   assert.equal((hq.store.db.prepare(`SELECT COUNT(*) n FROM meta WHERE key LIKE 'unreserved_watch.%'`).get() as { n: number }).n, 0);
   await tick(30_000);
   assert.equal(execs.length, 4, 'given up: no fourth try');
+  await env.cleanup();
+});
+
+test('a shift this hq does not know, or an hq that is not the installed one, is never slowed down', async () => {
+  const a = await setup(() => [{ path: `${SHIFTS}/company-shift@other-1.service`, cores: 6 }]);
+  await readFor(a.tick, SUSTAIN_MS + ESCALATE_MS + 60_000);
+  assert.deepEqual([a.execs, a.told('rotem')], [[], []]);
+  await a.env.cleanup();
+  const b = await setup(() => [{ path: SHIFT, cores: 6 }]);
+  b.hq.unreservedWatch.installed = false;
+  await readFor(b.tick, SUSTAIN_MS + ESCALATE_MS + 60_000);
+  assert.deepEqual([b.execs, b.told('eli')], [[], []]);
+  await b.env.cleanup();
+});
+
+test('a lowering that failed may still have changed the weight: it is put back when the shift is calm', async () => {
+  let cores = 4;
+  const { env, tick, execs } = await setup(() => [{ path: SHIFT, cores }], ORG, (script) => /CPUWeight=10;/.test(script));
+  await readFor(tick, SUSTAIN_MS + ESCALATE_MS + 30_000);
+  cores = 0;
+  await readFor(tick, CALM_MS + 30_000);
+  assert.equal(execs.length, 2);
+  assert.match(execs[1]!, /CPUWeight=100$/);
   await env.cleanup();
 });
 

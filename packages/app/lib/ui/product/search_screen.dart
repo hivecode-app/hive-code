@@ -15,6 +15,7 @@ import '../../theme/tokens.dart';
 import '../../model/models.dart';
 import '../common.dart';
 import '../nav.dart';
+import '../workspace/manager_button.dart';
 import 'product_theme.dart';
 
 /// Search opens over the desktop as a dialog, and on the phone as a screen of its own (mockup a-he-search).
@@ -23,9 +24,11 @@ Future<void> openProductSearch(BuildContext context) {
   if (size.width < 840) {
     return Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (context) => Scaffold(
-          backgroundColor: context.p.bg,
-          body: const SafeArea(child: ProductSearch(fullScreen: true)),
+        builder: (context) => WithManager.page(
+          child: Scaffold(
+            backgroundColor: context.p.bg,
+            body: const SafeArea(child: ProductSearch(fullScreen: true)),
+          ),
         ),
       ),
     );
@@ -220,7 +223,7 @@ class _ProductSearchState extends State<ProductSearch> {
     final role = h.kind != 'person'
         ? ''
         : [
-            if ((h.role ?? '').isNotEmpty) h.role!,
+            if ((h.role ?? '').isNotEmpty && h.role != d.who(h.identity ?? h.id).name) h.role!,
             if ((h.projectName ?? '').isNotEmpty && !(h.role ?? '').contains(h.projectName!)) h.projectName!,
           ].join(' · ');
     return Material(
@@ -255,7 +258,7 @@ class _ProductSearchState extends State<ProductSearch> {
                       Text.rich(
                         TextSpan(
                           children: [
-                            TextSpan(text: h.title, style: T.name.copyWith(color: p.text)),
+                            TextSpan(text: h.identity == null || !d.identities.containsKey(h.identity) ? h.title : d.who(h.identity!).name, style: T.name.copyWith(color: p.text)),
                             if (role.isNotEmpty) TextSpan(text: '  $role', style: T.small.copyWith(color: p.text3)),
                           ],
                         ),

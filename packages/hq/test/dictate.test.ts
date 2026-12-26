@@ -4,7 +4,7 @@ import { createServer, type IncomingHttpHeaders } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeEnv } from './helpers.ts';
-import { DICTATE_MAX_BYTES } from '../src/dictate.ts';
+import { DICTATE_MAX_BYTES, dictateService } from '../src/dictate.ts';
 
 /** A stand-in for dictate-server: checks its own token, records what reached it. */
 async function fakeDictateHe(status = 200) {
@@ -75,6 +75,7 @@ test('dictate: a rejected server credential, no credential, and a dead service a
   try {
     const r = await wrong.transcribe(wrong.device);
     assert.equal(r.status, 502, 'a 401 from dictate-server must not look like a signed-out device');
+    assert.equal((await r.json() as { code?: string }).code, 'dictate_refused', 'the app does not offer to try again');
   } finally { await wrong.cleanup(); }
 
   const none = await env({ url: d.url, token: null });
@@ -82,10 +83,30 @@ test('dictate: a rejected server credential, no credential, and a dead service a
     const r = await none.transcribe(none.device, new Uint8Array(4_000_000));
     assert.equal(r.status, 503);
     assert.equal((await r.json() as { code?: string }).code, 'no_dictate_server', 'the app does not offer to try again');
+    none.cfg.dictate.live = { account: 'main' };
+    const again = await none.transcribe(none.device);
+    assert.equal(again.status, 503);
+    assert.equal((await again.json() as { code?: string }).code, undefined, 'the live dictation is on: he can try again');
+    none.hq.store.setToggle('dictation-live', false);
+    assert.equal((await (await none.transcribe(none.device)).json() as { code?: string }).code, 'no_dictate_server');
   } finally { await none.cleanup(); }
 
   const dead = await env({ url: 'http://127.0.0.1:1', token: 'svc-token' });
   try {
     assert.equal((await dead.transcribe(dead.device)).status, 502);
   } finally { await dead.cleanup(); await d.close(); }
+});
+
+test('dictate: a dictate-server that does not answer in time is said so', async (t) => {
+  const was = dictateService.timeoutMs;
+  t.after(() => { dictateService.timeoutMs = was; });
+  dictateService.timeoutMs = 100;
+  const silent = createServer((req) => void req.resume());
+  await new Promise<void>((r) => silent.listen(0, '127.0.0.1', () => r()));
+  const e = await env({ url: `http://127.0.0.1:${(silent.address() as { port: number }).port}`, token: 'svc-token' });
+  try {
+    const r = await e.transcribe(e.device);
+    assert.equal(r.status, 504);
+    assert.equal((await r.json() as { code?: string }).code, 'dictate_timeout');
+  } finally { await e.cleanup(); silent.closeAllConnections(); silent.close(); }
 });

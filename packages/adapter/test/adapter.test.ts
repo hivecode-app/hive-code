@@ -121,6 +121,15 @@ test('buildEnv: the shift\'s Bash gets its account\'s token file and bin/claude 
   assert.equal(buildEnv(spec, { COMPANY_OAUTH_TOKEN_FILE: '/other' }).COMPANY_OAUTH_TOKEN_FILE, undefined);
 });
 
+test('buildEnv: a bus address Chromium refuses and systemd reads, so a browser stays in the shift', () => {
+  const bus = (base: NodeJS.ProcessEnv) => buildEnv({ identity: 'a', shift: 'a-1', sessionId: 'S', resume: false, cwd: '/', settingsFile: '', stateRoot: '/st' }, base).DBUS_SESSION_BUS_ADDRESS;
+  const want = 'not-for-chromium;unix:path=/run/user/7/bus';
+  assert.equal(bus({ DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/7/bus' }), want);
+  assert.equal(bus({ XDG_RUNTIME_DIR: '/run/user/7' }), want, 'without an address libdbus finds the bus by the runtime dir');
+  assert.equal(bus({ DBUS_SESSION_BUS_ADDRESS: want }), want, 'a host started from a shift');
+  assert.equal(bus({}), undefined);
+});
+
 test('normalize: wire shapes observed on 2.1.303', () => {
   assert.deepEqual(normalize({ type: 'user', message: { role: 'user', content: 'hi' }, uuid: 'u1', isReplay: true }).events,
     [{ kind: 'user_echo', uuid: 'u1', text: 'hi' }]);

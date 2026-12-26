@@ -3,11 +3,11 @@ import assert from 'node:assert/strict';
 import { verifyPlan } from './verify-plan.mjs';
 
 const APKSIGNER = '/opt/android-sdk/build-tools/36.0.0/apksigner';
-const groups = ['configInGit', 'dictation', 'webApp', 'apk', 'apkSignature', 'tab'];
+const groups = ['configInGit', 'dictation', 'liveDictation', 'webApp', 'apk', 'apkSignature', 'tab'];
 const fsOf = (paths) => (p) => paths.includes(p);
 
 test('hq-host: every group runs', () => {
-  const fromFile = { auth: { appUrl: 'https://app.hq.example.com/' }, dictate: { url: 'http://127.0.0.1:8790' },
+  const fromFile = { auth: { appUrl: 'https://app.hq.example.com/' }, dictate: { url: 'http://127.0.0.1:8790', live: { account: 'claude' } },
     telegramChat: '1', tab: { baseUrl: 'https://tab.hq.example.com' } };
   const plan = verifyPlan({
     fromFile, cfg: { ...fromFile, appReleaseDir: '/var/www/hq-app/current' }, companyHome: '/c', engine: '/e',
@@ -41,6 +41,18 @@ test('a generic install from a release (web/ and apk/ in the engine): the app an
   assert.equal(plan.apkSignature.run, false);
   assert.match(plan.apkSignature.why, /apksigner/);
   assert.equal(run([APKSIGNER]).apkSignature.run, true);
+});
+
+test('live dictation is checked without a dictate-server too; a switch that is off or a login that is over is a skip', () => {
+  const plan = (account, live) => verifyPlan({ fromFile: {}, cfg: { dictate: { url: null, live: { account } } }, companyHome: '/c', engine: '/e',
+    apksigner: APKSIGNER, exists: () => false, live, now: 1000 });
+  const on = plan('claude', { on: true, expiresAt: 2000 });
+  assert.equal(on.liveDictation.run, true);
+  assert.equal(on.dictation.run, false);
+  assert.equal(plan('claude', { on: undefined, expiresAt: null }).liveDictation.run, true, 'unknown: checked, not skipped');
+  assert.match(plan(null, { on: true, expiresAt: 2000 }).liveDictation.why, /dictate\.live\.account/);
+  assert.match(plan('claude', { on: false, expiresAt: 2000 }).liveDictation.why, /dictation-live/);
+  assert.match(plan('claude', { on: true, expiresAt: 1000 }).liveDictation.why, /פגה/);
 });
 
 test('dictation and tab.hq follow their settings; VERIFY_TAB_URL forces tab.hq', () => {

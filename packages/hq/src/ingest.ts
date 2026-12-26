@@ -33,6 +33,8 @@ import { HomeError } from './home.ts';
 import { CardCloseError, isBareAck, waitingLine } from './mailbox.ts';
 import { FILE_MODES, memoryFilePath } from './memory-files.ts';
 import { blobSha, MAX_TEXT_BYTES, secretIn } from './memory-registry.ts';
+import { wireQueries } from './recall-queries.ts';
+import { checkReplaces, recordsById, ReplaceError } from './memory-replaced.ts';
 import { guarded, requestUrl } from './http-guard.ts';
 import { EstimateError, longEtaWarning, parseEta, parseWhen } from './estimates.ts';
 import { hhmm } from './timezone.ts';
@@ -43,6 +45,8 @@ import { UploadError } from './uploads.ts';
 import { autoModeRefusal, markStuck, PERMISSION_MODES, workerTask, type PermissionMode } from './permission-mode.ts';
 import type { Pulled } from './remote-files.ts';
 import { CODEX_LABEL, CODEX_MODEL_LABEL } from './codex-quota.ts';
+import { recordSource } from './task-context.ts';
+import { recordChecks, recordClaim } from './task-proof.ts';
 import { needsToLabels } from './nodes.ts';
 
 const OPS: ReadonlySet<OpName> = new Set(['show', 'tell', 'ask', 'remember', 'handoff', 'status', 'open_team', 'close_team', 'request_go', 'open_ticket', 'compose_home', 'withdraw_ask', 'withdraw_go']);
@@ -318,6 +322,7 @@ export class Ingest {
           const t = this.hq.store.db.prepare(`SELECT id FROM tasks WHERE identity = ? AND state IN ('running','resting') ORDER BY updated_at DESC LIMIT 1`)
             .get(e.identity) as { id: number } | undefined;
           if (t && taskSummary(a.summary)) this.hq.store.db.prepare('UPDATE tasks SET summary = ? WHERE id = ?').run(taskSummary(a.summary), t.id);
+          if (t) recordClaim(this.hq.store, t.id, e.id, a);
           // After its turn ends, and only if he isn't waiting for an answer from it (#118): else it stays open and hears why.
           if (t) this.hq.store.bg(this.hq.scheduler.finishByWorker(t.id, e.identity, e.id, () => { this.hq.awaiting.mark(t.id, a, e.identity); this.hq.estimates.close(e.identity, { all: true }); },
             doneAt(e.ts, this.hq.store.now())), 'task.complete');
@@ -445,7 +450,9 @@ export class Ingest {
         // What the task changes for him, in his words: the task page shows it instead of the brief, which is for the worker.
         const about = taskSummary(a.about);
         if (about && !this.hq.store.getMeta(`task-about:${task.id}`)) this.hq.store.setMeta(`task-about:${task.id}`, about);
-        return { ok: true, id: e.id, ref: `task-${task.id}`, result: { task: task.id, state: task.state } };
+        // A missing source or a missing end is only a warning for now, not a rejection.
+        const warning = [recordSource(this.hq.store, task.id, a), recordChecks(this.hq.store, task.id, a)].filter(Boolean).join(' ');
+        return { ok: true, id: e.id, ref: `task-${task.id}`, result: { task: task.id, state: task.state, ...(warning ? { warning } : {}) } };
       }
       case 'close_team': {
         // Closing = completing the task: its shift stops (task_done), the worktree is preserved and removed, and
@@ -536,6 +543,10 @@ export class Ingest {
         // #115: `file` updates a memory file through hq (memory-files.ts), never by editing the main checkout.
         // Routed here and only here: a `registry` the client sent is never trusted.
         delete a.registry;
+        try { checkReplaces(this.hq.store.db, a); } catch (err) {
+          if (err instanceof ReplaceError) throw new IngestError(400, err.message, err.he);
+          throw err;
+        }
         if (a.file === undefined) return { ok: true, id: e.id, result: { stored: true } };
         const file = memoryFilePath(a.file);
         if (!file) throw new IngestError(400, `remember: file must be memory/<path>.md, got ${String(a.file)}`,
@@ -678,8 +689,9 @@ export class Ingest {
     let n = 0;
     for (const r of rows) {
       const a = JSON.parse(r.args) as Record<string, unknown>;
-      // Already told why it stays open (he waits, its GO, mail after its done): it is acting on that, and says done again.
-      if ((a.state !== 'done' && a.state !== 'task_done') || ['waiting', 'go-open', 'mail-after'].some((x) => this.hq.mailbox.get(`${r.id}-${x}`))) continue;
+      // Already told why it stays open (he waits, its GO, mail after its done, what is not proven): it is acting on that, and says done again.
+      if ((a.state !== 'done' && a.state !== 'task_done') || ['waiting', 'go-open', 'mail-after', 'unproven'].some((x) => this.hq.mailbox.get(`${r.id}-${x}`))) continue;
+      recordClaim(this.hq.store, r.task, r.id, a);
       this.hq.store.bg(this.hq.scheduler.finishByWorker(r.task, r.identity, r.id, () => this.hq.awaiting.mark(r.task, a, r.identity), doneAt(r.ts, r.received_at)), 'task.complete');
       n++;
     }
@@ -721,7 +733,13 @@ export class Ingest {
   async recall(raw: unknown): Promise<RecallResponse> {
     const r = raw as Partial<RecallRequest>;
     if (!r || !s(r.query)) throw new IngestError(400, 'query is required');
-    return { items: await this.recaller.search({ query: r.query!, limit: Math.min(50, Math.max(1, Number(r.limit ?? 8))), scope: r.scope ?? '' }) };
+    const { queries, note } = wireQueries(r.query, r.queries);
+    const limit = Math.min(50, Math.max(1, Number(r.limit ?? 8)));
+    const now = this.hq.store.now();
+    const asked = recordsById(this.hq.store.db, queries, now);
+    const found = await this.recaller.search({ queries, limit, scope: r.scope ?? '', now });
+    const items = [...asked, ...found.filter((i) => !asked.some((x) => x.ref === i.ref))].slice(0, Math.max(limit, asked.length));
+    return { items, ...(note ? { note } : {}) };
   }
 
   /**
@@ -730,7 +748,7 @@ export class Ingest {
    */
   async recallWithFiles(raw: unknown): Promise<RecallResponse> {
     const res = await this.recall(raw);
-    const r = raw as Partial<RecallRequest> & { queries?: unknown };
+    const r = raw as Partial<RecallRequest>;
     const file = [r.query, ...strList(r.queries)].map(memoryFilePath).find((f): f is string => !!f);
     if (!file) return res;
     const text = await this.hq.memoryFiles.current(file);
@@ -743,7 +761,7 @@ export class Ingest {
   /** For prime.json: the top record's full body (bet 9) plus the next refs as an index. */
   primeRecall(identity: string, query: string): Promise<PrimeMemory> {
     const project = (this.hq.store.db.prepare('SELECT project FROM identities WHERE id = ?').get(identity) as { project: string | null } | undefined)?.project;
-    return this.recaller.prime({ query, project: project ?? null });
+    return this.recaller.prime({ query, project: project ?? null, now: this.hq.store.now() });
   }
 
   /** B.9: browser-memory's browser_ask_user creates a handoff and waits on it here. */

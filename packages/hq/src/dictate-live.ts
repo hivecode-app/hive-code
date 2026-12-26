@@ -2,14 +2,19 @@
 // of Claude itself and sends the words back while he speaks. An undocumented service on a subscription login, so:
 //   - it is off unless hq.config.json names an account (`dictate.live.account`), and the toggle `dictation-live` turns it off at once;
 //   - hq names itself as what it is. If the service starts asking for the marks of Claude Code or of the site, this way ends;
-//   - one connection per dictation, never a retry. Whatever goes wrong closes the phone's socket, and the app sends its saved
-//     recording through dictate-server (dictate.ts) as before;
+//   - one connection to the service per connection of the phone, and hq never opens another by itself. Whatever goes wrong closes
+//     the phone's socket. The app then connects again a few times at most and sends the sound from its start, as fast as the link
+//     goes (live_dictation.dart): the service took 11 minutes of audio at once and answered in 11 s (12/2026). It waits longer
+//     than `codeMs` first, so a refusal is known here before it asks. "Try again" on a kept recording is one connection per tap;
 //   - a refusal of a valid token (401, 403, or a close with 1008) turns the toggle off and tells the manager once: it is not knocked on again.
 // The login is read by AccountManager.accessToken, and never reaches the phone, a log, an event or an error text.
 //
 // Phone → hq: binary frames of 16 kHz mono PCM16, then {"type":"end"}.
-// hq → phone: first {"type":"no-fallback"} when this hq has no dictate-server to send the recording to, then {"type":"text","settled","interim"} (the whole text so far; `interim` may still change), then {"type":"done","text"}.
-// Any close before `done` means: use the recording.
+// hq → phone: first {"type":"no-fallback"} when this hq has no dictate-server to send the recording to, then {"type":"text","settled","interim"} (the whole text so far; `interim` may still change), then {"type":"done","text"} (no text: no speech was heard).
+// {"type":"received"} comes every RECEIVED_EVERY of audio, so a phone that sends a saved recording knows the link is alive.
+// {"type":"ready"}: the service opened only after the end of the audio, and its time to finish starts now.
+// {"type":"failed","why"} (`refused`, `timeout` or `service`) comes before the close when the service brings no text, so the phone says so at once.
+// Any close before `done` means: this connection brings no more. The app connects again, or uses the recording.
 import { WebSocket, type RawData } from 'ws';
 import { DICTATE_MAX_BYTES, transcribes } from './dictate.ts';
 import type { Hq } from './hq.ts';
@@ -18,6 +23,9 @@ import { productPreferences } from './i18n.ts';
 export const LIVE_PATH = '/api/dictate/live';
 export const LIVE_TOGGLE = 'dictation-live';
 const USER_AGENT = 'hive-code-dictation/1';
+const BYTES_PER_SECOND = 32_000;
+/** The app counts the sound by it (live_dictation.dart `_receivedEvery`). */
+const RECEIVED_EVERY = 64 * 1024;
 
 /** Where it goes and how long hq waits; the tests replace them. */
 export const liveService = {
@@ -25,8 +33,10 @@ export const liveService = {
   connectMs: 5_000,
   /** No audio from the phone for this long: its link died. */
   silentMs: 20_000,
-  /** From the end of the audio to the last word. */
+  /** From the end of the audio, or from the last words after it, to the next ones. More for each minute that arrived faster than
+   *  it was spoken (a saved recording, or the sound again after a dropped connection). The app waits longer (live_dictation.dart `patience`). */
   finishMs: 8_000,
+  finishMsPerMinute: 2_000,
   /** After the service said it failed: how long its connection stays open, to read the code it closes with. */
   codeMs: 1_500,
 };
@@ -79,38 +89,49 @@ export class Transcript {
   private join(a: string, b: string): string { return a.split(/\s+/).length > 2 && goesOn(a, b) ? b : add(a, b); }
 }
 
+/** The account the live dictation goes on; null: it is off. */
+export const liveAccount = (hq: Hq): string | null => (hq.store.toggle(LIVE_TOGGLE) && hq.cfg.dictate.live?.account) || null;
+
 /** What runs one dictation on the phone's socket; null: this way is off, or there is no login to use now. */
 export function liveDictation(hq: Hq): ((phone: WebSocket) => void) | null {
-  const account = hq.cfg.dictate.live?.account;
-  if (!account || !hq.store.toggle(LIVE_TOGGLE)) return null;
+  const account = liveAccount(hq);
+  if (!account) return null;
   const login = hq.accounts.accessToken(account);
   if (!login) return null;
 
   return (phone) => {
     const text = new Transcript();
     const waiting: Buffer[] = [];
-    let bytes = 0, open = false, ended = false, over = false;
+    let bytes = 0, open = false, ended = 0, over = false;
     let timer: NodeJS.Timeout | undefined;
+    const started = performance.now();
     const up = new WebSocket(`${liveService.url}?${new URLSearchParams({ ...PARAMS, language: productPreferences(hq.cfg.companyDir).owner_language })}`, {
       headers: { authorization: `Bearer ${login.token}`, 'user-agent': USER_AGENT }, handshakeTimeout: liveService.connectMs, perMessageDeflate: false });
 
     /**
-     * The one way out. `why`: a fixed word for the log, never a text of the service's. `code`: the service said it failed, and the
-     * code it closes with says whether that is a refusal. The phone does not wait for it.
+     * The one way out. `why`: for the log, never a text of the service's. `code`: the service said something else than
+     * a whole text, and the code it closes with says whether that is a refusal. The phone does not wait for it.
+     * `tell`: what the phone hears about it.
      */
-    const finish = (why: string | null, code = false): void => {
+    const finish = (why: string | null, code = false, tell: 'refused' | 'timeout' | 'service' = 'service'): void => {
       if (over) return;
       over = true;
       clearTimeout(timer);
       if (code) timer = setTimeout(() => up.terminate(), liveService.codeMs);
       else up.terminate();
-      if (why) console.error(`dictate-live: ${why}`);
+      const seconds = (n: number): string => `${n.toFixed(1)} s`;
+      if (why || bytes) console.error(`dictate-live: ${why ?? (!ended ? 'the phone left while recording' : text.text ? 'done' : 'no speech')} `
+        + `(${seconds(bytes / BYTES_PER_SECOND)} of audio${ended ? `, ${seconds((performance.now() - ended) / 1000)} after its end` : ''})`);
       if (phone.readyState !== WebSocket.OPEN) return;
-      if (!why) phone.send(JSON.stringify({ type: 'done', text: text.text }));
+      phone.send(JSON.stringify(why ? { type: 'failed', why: tell } : { type: 'done', text: text.text }));
       phone.close(why ? 1011 : 1000);
     };
-    const wait = (ms: number, why: string): void => { clearTimeout(timer); timer = setTimeout(() => finish(why), ms); };
-    const end = (): void => { up.send(JSON.stringify({ type: 'CloseStream' })); wait(liveService.finishMs, 'no end of the text'); };
+    const wait = (ms: number, why: string): void => { clearTimeout(timer); timer = setTimeout(() => finish(why, false, 'timeout'), ms); };
+    const waitForText = (): void => {
+      const ahead = Math.max(0, bytes / BYTES_PER_SECOND - (ended - started) / 1000);
+      wait(liveService.finishMs + ahead / 60 * liveService.finishMsPerMinute, 'no end of the text');
+    };
+    const end = (): void => { up.send(JSON.stringify({ type: 'CloseStream' })); waitForText(); };
 
     if (!transcribes(hq.cfg.dictate)) phone.send(JSON.stringify({ type: 'no-fallback' }));
     wait(liveService.silentMs, 'no audio from the phone');
@@ -120,13 +141,15 @@ export function liveDictation(hq: Hq): ((phone: WebSocket) => void) | null {
         let type: unknown;
         try { type = (JSON.parse(String(data)) as { type?: unknown } | null)?.type; } catch { return; }
         if (type !== 'end') return;
-        ended = true;
+        ended = performance.now();
         if (open) end();
         return;
       }
       const chunk = data as Buffer;
+      const before = bytes;
       bytes += chunk.length;
       if (bytes > DICTATE_MAX_BYTES) return finish('recording too large');
+      if (Math.floor(bytes / RECEIVED_EVERY) > Math.floor(before / RECEIVED_EVERY)) phone.send(JSON.stringify({ type: 'received' }));
       wait(liveService.silentMs, 'no audio from the phone');
       if (open) up.send(chunk);
       else waiting.push(chunk);
@@ -136,7 +159,9 @@ export function liveDictation(hq: Hq): ((phone: WebSocket) => void) | null {
     up.on('open', () => {
       open = true;
       for (const c of waiting.splice(0)) up.send(c);
-      if (ended) end();
+      if (!ended) return;
+      if (phone.readyState === WebSocket.OPEN) phone.send(JSON.stringify({ type: 'ready' }));
+      end();
     });
     up.on('message', (data: RawData) => {
       if (over) return;
@@ -144,24 +169,33 @@ export function liveDictation(hq: Hq): ((phone: WebSocket) => void) | null {
       try { m = JSON.parse(String(data)) as typeof m; } catch { return; }
       if (!m) return;
       if (m.type === 'TranscriptStreamEnd') {
-        const why = !ended ? 'the service ended the stream early' : m.outcome !== 'ok' || m.complete === false ? 'the text is not whole' : null;
-        return finish(why, why !== null);
+        // `empty`: it listened to the end and heard no speech (silence, a short press). Not a fault, unless words came before it.
+        const whole = m.complete !== false && (m.outcome === 'ok' || (m.outcome === 'empty' && !text.text));
+        const outcome = typeof m.outcome === 'string' && /^[a-z_-]{1,32}$/i.test(m.outcome) ? m.outcome : 'unknown';
+        const why = ended && whole ? null : `${ended ? 'the text is not whole' : 'the service ended the stream early'}: `
+          + `outcome ${outcome}, complete ${typeof m.complete === 'boolean' ? m.complete : 'unknown'}`;
+        return finish(why, why !== null || m.outcome !== 'ok');
       }
       if (m.type === 'TranscriptError') return finish('the service reported an error', true);
-      if (text.take(m)) phone.send(JSON.stringify({ type: 'text', ...text.parts }));
+      const before = text.text;
+      if (!text.take(m)) return;
+      phone.send(JSON.stringify({ type: 'text', ...text.parts }));
+      if (ended && text.text !== before) waitForText();
     });
     up.on('unexpected-response', (_req, res) => {
       const status = res.statusCode ?? 0;
       res.resume();
-      if (status === 401 || status === 403) refused(hq, account, login, status);
-      finish(`refused with ${status}`);
+      const no = status === 401 || status === 403;
+      if (no) refused(hq, account, login, status);
+      finish(`refused with ${status}`, false, no ? 'refused' : 'service');
     });
     up.on('error', () => finish('the connection to the service failed'));
     // 1008 (policy): let in, and then refused, also when an error came first and the phone is already gone.
     up.on('close', (code) => {
       clearTimeout(timer);
       if (code === 1008) refused(hq, account, login, code);
-      finish('the service closed the connection');
+      if (over && ![1000, 1005, 1006].includes(code)) console.error(`dictate-live: the service then closed with ${code}`);
+      finish(`the service closed the connection with ${code}`, false, code === 1008 ? 'refused' : 'service');
     });
   };
 }

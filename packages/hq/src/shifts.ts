@@ -147,6 +147,8 @@ function trimmed(v: unknown): unknown {
   if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, trimmed(x)]));
   return v;
 }
+/** Why he cannot talk to a finished worker itself, whatever the load (ShiftManager.chatRefusal). */
+export type ChatRefusal = 'not_finished' | 'never_ran' | 'codex' | 'codex_only' | 'other_machine';
 
 /** request({forceNew, spareTurn}) found the identity's current shift in the middle of something. */
 export class ShiftBusyError extends Error {}
@@ -514,17 +516,18 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
    * Why he cannot talk to this finished worker itself (his message goes to its team lead); null = he can. A worker on Codex
    * or on a node would need an engine or a login that is not its own here.
    */
-  chatRefusal(identity: string): string | null {
+  chatRefusal(identity: string): ChatRefusal | null {
+    if (!this.taskClosed(identity)) return 'not_finished';
     const last = this.last(identity);
-    if (!this.taskClosed(identity) || !last) return 'not a finished task worker';
-    return this.chatRefused(last, !!this.store.db.prepare('SELECT 1 FROM shifts WHERE identity = ? AND context_tokens IS NOT NULL LIMIT 1').get(identity));
+    return this.chatRefused(last ?? null, !!last && !!this.store.db.prepare('SELECT 1 FROM shifts WHERE identity = ? AND context_tokens IS NOT NULL LIMIT 1').get(identity));
   }
 
   /** The same, for a finished task worker whose last shift and whether it ever ran a turn were read already (mailbox.ts finished). */
-  chatRefused(last: { account: string | null; machine: string | null }, ran: boolean): string | null {
-    if (!ran) return 'it never ran a turn';
-    if (this.cfg.codexLean || last.account === 'codex') return 'it ran on Codex';
-    if ((last.machine ?? LOCAL) !== LOCAL) return `it ran on ${last.machine}`;
+  chatRefused(last: { account: string | null; machine: string | null } | null, ran: boolean): ChatRefusal | null {
+    if (!last || !ran) return 'never_ran';
+    if (last.account === 'codex') return 'codex';
+    if (this.cfg.codexLean) return 'codex_only';
+    if ((last.machine ?? LOCAL) !== LOCAL) return 'other_machine';
     return null;
   }
 
@@ -823,7 +826,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
         if (ctx != null && !compacted) fields.context_tokens = ctx;
         try {
           const at = Date.parse(f.ts);
-          recordTurn(this.store, row, f.seq, Number.isFinite(at) ? at : now, ev.durationMs, ev.usage, compacted ? null : ctx);
+          recordTurn(this.store, row, f.seq, Number.isFinite(at) ? at : now, ev.durationMs, ev.usage, compacted ? null : ctx, ev.costUsd);
         } catch (e) {
           this.store.emit('cache.error', row.identity, { shift: id, seq: f.seq, error: (e as Error).message });
         }

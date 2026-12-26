@@ -3,17 +3,34 @@
 # hq must leave every one of them running. Sourced; every command in here is guarded, so it is safe under `set -Eeuo
 # pipefail` with an ERR trap.
 HQ_HEALTH_URL="${HQ_HEALTH_URL:-http://127.0.0.1:7420/health}"
+# hq through the installer's Caddy (WEB_PORT in scripts/install.sh), the same in every address mode.
+WEB_HEALTH_URL="${WEB_HEALTH_URL:-http://127.0.0.1:7480/hq/health}"
 # Where this copy of the lib lives, so engine.mjs is the one of the same tree. A caller that sources it before the
 # checkout of the new version (scripts/deploy.sh) must source it again after, or the old copy runs (#209).
 _HQ_RESTART_ENGINE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/engine.mjs"
 
-# /health answers 200 within a minute.
-wait_health() {
+# $1 answers 200 within a minute.
+wait_200() {
   local _
   for _ in $(seq 1 "${HQ_HEALTH_TRIES:-60}"); do
-    [[ "$(curl -s -o /dev/null -w '%{http_code}' "$HQ_HEALTH_URL" || true)" == 200 ]] && return 0
+    [[ "$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' "$1" || true)" == 200 ]] && return 0
     sleep 1
   done
+  return 1
+}
+wait_health() { wait_200 "$HQ_HEALTH_URL"; }
+
+# Restarts the installer's Caddy and waits until it passes requests to hq: systemd calls the unit started before Caddy
+# listens. An install without that unit running has nothing to restart or wait for (try-restart fails on a unit that does
+# not exist). The state is read before the restart: after it, a Caddy that crashed at once is not active either. WEB_RESTART_MSG: what went wrong, in Hebrew.
+web_safe_restart() {
+  case "$(systemctl --user is-active agent-company-web.service 2>/dev/null || true)" in active | activating) ;; *) return 0 ;; esac
+  if ! systemctl --user try-restart agent-company-web.service; then
+    WEB_RESTART_MSG="agent-company-web לא עלה מחדש"
+    return 1
+  fi
+  wait_200 "$WEB_HEALTH_URL" && return 0
+  WEB_RESTART_MSG="האתר לא עלה בזמן אחרי restart: Caddy לא מעביר ל-hq ב-$WEB_HEALTH_URL (journalctl --user -u agent-company-web -n 30)"
   return 1
 }
 
