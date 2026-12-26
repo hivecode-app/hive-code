@@ -4,7 +4,7 @@
 // No `delivered` in 60s → one retry with resurrection → visible failure in the sender's inbox and the owner's.
 // msg_id is the idempotency key end to end (API, host `send`, retries after crash).
 import { artifactInfo, type ArtifactInfo } from './artifacts.ts';
-import { ANSWERED, READ_WITHOUT_ECHO } from './delivery-read.ts';
+import { ANSWERED, OLD_UNREAD, READ_WITHOUT_ECHO } from './delivery-read.ts';
 import { ownerSystemCopy } from './system-copy.ts';
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
@@ -1728,6 +1728,28 @@ export class Mailbox {
     const rows = this.store.db.prepare(`SELECT id FROM asks WHERE from_identity = 'hq' AND id LIKE 'err-%' AND state = 'open'`).all() as { id: string }[];
     for (const r of rows) this.toManager(this.getAsk(r.id)!);
     return rows.length;
+  }
+
+  /**
+   * The owner's messages the upgrade found unread and too old to send (store.ts v55, v66), told in one message, once: each
+   * is shown as not delivered where it was written, which may be weeks up a conversation nobody opens. `day`: a time as a date.
+   */
+  tellOldUnread(day: (ts: number) => string): number {
+    const rows = this.store.db.prepare(`SELECT id, to_identity, body, created_at FROM messages WHERE from_identity = ? AND state = 'failed' AND error = ? ORDER BY created_at`)
+      .all(OWNER, OLD_UNREAD) as Pick<MessageRow, 'id' | 'to_identity' | 'body' | 'created_at'>[];
+    if (!rows.length || this.store.getMeta('old-unread-told') !== undefined) return 0;
+    const SHOWN = 20;
+    const lines = rows.slice(-SHOWN).map((m) => {
+      const text = m.body.replace(/\s+/g, ' ').trim();
+      return `- ${this.label(m.to_identity)}, ${day(m.created_at)}: ${text.length > 160 ? `${text.slice(0, 160)}…` : text}`;
+    });
+    const n = rows.length;
+    this.tell({ msg_id: 'old-unread-owner', from: this.cfg.managerId, to: OWNER, priority: 'next', body: [
+      n === 1 ? 'הודעה אחת שלך לא נקראה, והיא ישנה מכדי לשלוח אותה עכשיו לבד:' : `${n} הודעות שלך לא נקראו, והן ישנות מכדי לשלוח אותן עכשיו לבד:`,
+      ...lines, ...(n > SHOWN ? [`- ועוד ${n - SHOWN} ישנות יותר, מסומנות בשיחות כלא נמסרו`] : []),
+      'מה שעוד נכון אפשר לשלוח שוב.'].join('\n') });
+    this.store.setMeta('old-unread-told', String(this.store.now()));
+    return n;
   }
 
   /** hq's ask about a fault (error-watch.ts), escalated at once: the manager answers it in the words the card had. */

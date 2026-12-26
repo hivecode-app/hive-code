@@ -75,6 +75,7 @@ import { BrowserTabs, AUTOMATION as BROWSER_TABS, type TabsCdp } from './tab/tab
 import { BrowserSessions, AUTOMATION as BROWSER_SESSIONS, type SessionsCdp } from './tab/sessions.ts';
 import { Cdp } from './tab/cdp.ts';
 import { clockOf, hhmm, readTimeZone } from './timezone.ts';
+import { dateOf } from './company-day.ts';
 import { LoopWatch } from './loop-watch.ts';
 import { UsageFeed } from './usage.ts';
 import { Checkpointer } from './checkpoint.ts';
@@ -629,6 +630,7 @@ export class Hq {
     this.reportFreeze();
     // task 986: a fault caught while the card was still his goes to the manager, as a new one does.
     this.mailbox.caughtFaultsToManager();
+    this.mailbox.tellOldUnread((ts) => dateOf(ts, this.timeZone()));
     if (opts.timers !== false) {
       const T = this.cfg.timers;
       this.loopWatch.start();

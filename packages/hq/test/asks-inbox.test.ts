@@ -1,4 +1,6 @@
 import { test } from 'node:test';
+import { OWNER } from '@company/shared';
+import { OLD_UNREAD } from '../src/delivery-read.ts';
 import assert from 'node:assert/strict';
 import { makeEnv, until } from './helpers.ts';
 import { LOW_ASK, pushWorthy } from '../src/inbox.ts';
@@ -477,6 +479,26 @@ test('task 986: the manager\'s own fall is his, once while it lasts; a caught fa
     assert.equal(hq.mailbox.getAsk('err-old-1')!.state, 'escalated');
     assert.equal(hq.mailbox.get('err-old-1-escalation')?.to_identity, m);
     assert.equal(hq.mailbox.caughtFaultsToManager(), 0, 'once');
+  } finally { await env.cleanup(); }
+});
+
+test('the owner\'s messages the upgrade found unread and too old to send are told in one message, once, and none is sent', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    assert.equal(hq.mailbox.tellOldUnread(() => 'day'), 0, 'none: nothing is said');
+    const add = hq.store.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, error, created_at) VALUES (?, 'owner', 'dana', ?, 'failed', ?, ?)`);
+    for (let i = 0; i < 22; i++) add.run(`late-${i}`, `request number ${i}.`, OLD_UNREAD, 1000 + i);
+    add.run('other', 'closed for another reason', 'המשימה כבר נסגרה', 5000);
+    assert.equal(hq.mailbox.tellOldUnread((ts) => `day-${ts}`), 22);
+    const told = hq.mailbox.get('old-unread-owner')!;
+    assert.equal(told.to_identity, OWNER);
+    assert.equal(told.from_identity, hq.cfg.managerId);
+    assert.match(told.body, /day-1021: request number 21\./);
+    assert.match(told.body, /עוד 2 ישנות יותר/);
+    assert.doesNotMatch(told.body, /request number 1\.|another reason/);
+    assert.equal(hq.mailbox.tellOldUnread(() => 'day'), 0, 'once');
+    assert.equal(hq.mailbox.get('late-21')!.state, 'failed');
   } finally { await env.cleanup(); }
 });
 

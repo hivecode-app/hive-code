@@ -517,6 +517,8 @@ test('v55 (#261): a message left delivered by a shift no longer up is read, clos
     s.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, ref, created_at) VALUES ('ans', 'eli', 'yoav', 'y', 'handled', 'answered', ?)`).run(now - 3000);
     msg.run('unread', 'eli', 'eli-1', now - 4000, 0, now - 4000);
     msg.run('unread-old', 'eli', 'eli-1', now - 4000, 0, now - 2 * day); // a GO a week late is acted on late
+    s.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, shift_id, delivered_at, created_at) VALUES (?, 'owner', 'eli', 'x', 'delivered', 'eli-1', ?, ?)`).run('his-late', now - 4000, now - 2 * day);
+    s.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, shift_id, delivered_at, created_at) VALUES (?, 'owner', 'eli', 'x', 'delivered', 'eli-1', ?, ?)`).run('his-fresh', now - 4000, now - 4000);
     msg.run('held', 'eli', 'eli-1', now - 4000, 1, now - 4000);
     msg.run('live', 'eli', 'eli-2', now - 500, 0, now - 500);
     msg.run('closed', 'w', 'w-1', now - 4000, 0, now - 4000);
@@ -528,6 +530,7 @@ test('v55 (#261): a message left delivered by a shift no longer up is read, clos
     assert.deepEqual(rows, {
       'went-on': 'seen@eli-1', answered: 'seen@eli-1', ans: 'handled', unread: 'queued',
       'unread-old': 'failed@eli-1: נמסרה למשמרת שנגמרה בלי שנקראה, וישנה מכדי לשלוח אותה עכשיו',
+      'his-late': 'failed@eli-1: לא נקראה בזמן, וישנה מכדי לשלוח אותה עכשיו', 'his-fresh': 'queued',
       held: 'queued', /* v66 */ live: 'delivered@eli-2', closed: 'failed@w-1: המשימה כבר נסגרה', his: 'delivered',
     });
   } finally { s.close(); }
@@ -566,7 +569,7 @@ test('v66: what waited for a resume that never delivers it is read, closed quiet
       .map((r) => [r.id, `${r.state}${r.error ? `: ${r.error}` : ''}`]));
     assert.deepEqual(rows, {
       reported: 'queued', 'assumed-read': 'seen', assumed: 'queued', answered: 'seen', ans: 'handled',
-      old: 'failed: נמסרה למשמרת שנגמרה בלי שנקראה, וישנה מכדי לשלוח אותה עכשיו', 'his-old': 'queued',
+      old: 'failed: נמסרה למשמרת שנגמרה בלי שנקראה, וישנה מכדי לשלוח אותה עכשיו', 'his-old': 'failed: לא נקראה בזמן, וישנה מכדי לשלוח אותה עכשיו',
       close: 'failed: המשימה כבר נסגרה', 'his-closed': 'queued', resting: 'queued', up: 'delivered', 'seen-flagged': 'seen',
     });
     assert.equal(s.db.prepare(`SELECT COUNT(*) FROM messages WHERE held_by_cli != 0 OR (state = 'queued' AND (shift_id IS NOT NULL OR delivered_at IS NOT NULL))`).pluck().get(), 0);

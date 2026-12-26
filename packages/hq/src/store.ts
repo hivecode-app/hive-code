@@ -4,7 +4,7 @@ import Database from 'better-sqlite3';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DEFAULT_NAMES, pre, type HqEvent, type IdentityId } from '@company/shared';
-import { ANSWERED, READ_WITHOUT_ECHO } from './delivery-read.ts';
+import { ANSWERED, OLD_UNREAD, READ_WITHOUT_ECHO } from './delivery-read.ts';
 import { guardScans } from './scan-guard.ts';
 
 export type DB = Database.Database;
@@ -740,7 +740,9 @@ const MIGRATIONS: string[] = [
   // that ends sorts them (mailbox.ts requeueUndelivered); these ended before that, by the same rule (delivery-read.ts).
   // Read without its echo: `seen`. Unread, to a worker whose task closed since: closed quietly, weeks late, with no
   // notice to anyone. Unread and older than a day: closed too, since sent now it would be acted on late (a GO for a
-  // rollout of 02/11). Otherwise, and always when it is the owner's, it waits again, from scratch. What the CLI holds for a resume is left to the resume.
+  // rollout of 02/11). The owner's own words are as late as any other's after a day, and are not closed quietly: they end
+  // with OLD_UNREAD, and hq tells the owner of them as it starts (mailbox.ts tellOldUnread). Otherwise it waits again, from
+  // scratch. What the CLI holds for a resume is left to the resume.
   `CREATE TEMP TABLE stale_delivered AS SELECT m.id, m.from_identity = 'owner' AS his, ${READ_WITHOUT_ECHO} AS read,
      COALESCE((SELECT t.state = 'done' FROM tasks t JOIN identities i ON i.id = t.identity
        WHERE t.identity = m.to_identity AND i.team_kind = 'task' ORDER BY t.id DESC LIMIT 1), 0) AS closed,
@@ -754,8 +756,10 @@ const MIGRATIONS: string[] = [
    UPDATE messages SET state = 'failed', failed_at = COALESCE(failed_at, delivered_at, created_at),
        error = 'נמסרה למשמרת שנגמרה בלי שנקראה, וישנה מכדי לשלוח אותה עכשיו'
      WHERE held_by_cli = 0 AND id IN (SELECT id FROM stale_delivered WHERE NOT read AND NOT his AND NOT closed AND old);
+   UPDATE messages SET state = 'failed', failed_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000, error = '${OLD_UNREAD}'
+     WHERE held_by_cli = 0 AND id IN (SELECT id FROM stale_delivered WHERE NOT read AND his AND old);
    UPDATE messages SET state = 'queued', shift_id = NULL, delivered_at = NULL, last_attempt_at = NULL, resurrected = 0
-     WHERE held_by_cli = 0 AND id IN (SELECT id FROM stale_delivered WHERE NOT read AND (his OR NOT closed AND NOT old));
+     WHERE held_by_cli = 0 AND id IN (SELECT id FROM stale_delivered WHERE NOT read AND NOT old AND (his OR NOT closed));
    DROP TABLE stale_delivered;`,
 
   // v56, task 1955: a wake at a time a worker committed to (wakes.ts), kept here and not in its session: a timer inside
@@ -870,7 +874,8 @@ const MIGRATIONS: string[] = [
   // Task 3719: what the CLI left in its queue waited `delivered` for a resume that never delivers it (held_by_cli 1: its exit
   // said so, 2: assumed). 49 on 23/12, all of ended shifts, 40 of them the close notes of closed tasks. By v55's rule:
   // answered, or assumed held and worked after: `seen`. To a worker whose task closed, or older than a day: closed quietly,
-  // never sent late. His words are never closed quietly: they wait again, and reach the worker or whoever is responsible.
+  // never sent late. His words are never closed quietly: they wait again, and reach the worker or whoever is responsible, or,
+  // older than a day, are told to the owner (OLD_UNREAD, as in v55).
   // One whose shift is still up is sorted as that shift ends.
   `CREATE TEMP TABLE was_held AS SELECT m.id, m.from_identity = 'owner' AS his, (${ANSWERED} OR (m.held_by_cli = 2 AND ${READ_WITHOUT_ECHO})) AS read,
      COALESCE((SELECT t.state = 'done' FROM tasks t JOIN identities i ON i.id = t.identity
@@ -886,8 +891,10 @@ const MIGRATIONS: string[] = [
    UPDATE messages SET state = 'failed', failed_at = COALESCE(failed_at, delivered_at, created_at),
        error = 'נמסרה למשמרת שנגמרה בלי שנקראה, וישנה מכדי לשלוח אותה עכשיו'
      WHERE id IN (SELECT id FROM was_held WHERE NOT read AND NOT his AND NOT closed AND old);
+   UPDATE messages SET state = 'failed', failed_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000, error = '${OLD_UNREAD}'
+     WHERE id IN (SELECT id FROM was_held WHERE NOT read AND his AND old);
    UPDATE messages SET state = 'queued', shift_id = NULL, delivered_at = NULL, last_attempt_at = NULL, resurrected = 0, error = NULL
-     WHERE id IN (SELECT id FROM was_held WHERE NOT read AND (his OR (NOT closed AND NOT old)));
+     WHERE id IN (SELECT id FROM was_held WHERE NOT read AND NOT old AND (his OR NOT closed));
    DROP TABLE was_held;`,
   // Task 3791: the Claude Code a run is on. A live run keeps the one it started with, so an update of it is over only when
   // no live shift is on an older one (model-switch.ts). Filled from the host's hello and each turn's init.

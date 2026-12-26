@@ -19,3 +19,6 @@ export const READ_WITHOUT_ECHO = `(${ANSWERED}
   OR EXISTS (SELECT 1 FROM events e WHERE e.identity = m.to_identity AND e.type IN ('engine.text','engine.tool_use','engine.result')
     AND e.seq > COALESCE(${DELIVERED_SEQ}, ${SHIFT_START}) AND json_extract(e.data, '$.shift') = m.shift_id
     AND e.ts >= COALESCE(m.delivered_at, 0)))`;
+
+/** Why an owner's message a migration found unread, older than a day, was not sent again (store.ts v55, v66). The owner is told of these once (mailbox.ts tellOldUnread). */
+export const OLD_UNREAD = 'לא נקראה בזמן, וישנה מכדי לשלוח אותה עכשיו';
