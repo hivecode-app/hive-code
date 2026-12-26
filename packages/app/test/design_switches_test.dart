@@ -21,6 +21,7 @@ import 'package:agent_company/ui/media/cards.dart';
 import 'package:agent_company/ui/media/share_review.dart';
 import 'package:agent_company/ui/nav.dart';
 import 'package:agent_company/native/native_bridge.dart';
+import 'package:agent_company/native/native_glue.dart';
 import 'package:agent_company/model/map_day.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -179,6 +180,47 @@ void main() {
       expect(_company(on: {CompanyData.kTalkManagersOnly}, manager: '').talksThrough('errand'), isNull);
     });
 
+    test('what Android gets for a reply from a notification: the same managers, in both states', () {
+      const managers = {'avi': 'avi', 'dana': 'dana', 'lumo-t1': 'dana', 'errand': 'avi', '': 'avi'};
+      expect(_company(on: {CompanyData.kTalkManagersOnly}).replyManagers, managers);
+      expect(_company().replyManagers, managers, reason: 'he may turn the switch on from another device');
+      expect(_company(manager: '').replyManagers, {'avi': 'avi', 'dana': 'dana', 'lumo-t1': 'dana', 'errand': 'errand'});
+    });
+
+    testWidgets('Android is told when the switch or the managers change, and only then', (tester) async {
+      final sent = <Map>[];
+      NativeBridge.debugSupportedOverride = true;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(NativeBridge.channel, (call) async {
+        if (call.method == 'setReplyManagers') sent.add(call.arguments as Map);
+        return null;
+      });
+      addTearDown(() {
+        NativeBridge.debugSupportedOverride = null;
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(NativeBridge.channel, null);
+      });
+      final backend = _Given();
+      final store = AppStore(backend);
+      addTearDown(store.dispose);
+      final glue = NativeGlue(store, GlobalKey<NavigatorState>());
+      Future<void> given(CompanyData d) async {
+        backend.given = d;
+        glue.syncReplies();
+        await tester.pump();
+      }
+
+      await given(_company()..automations.clear());
+      expect(sent, isEmpty, reason: 'an hq without the switch');
+      await given(_company());
+      await given(_company());
+      expect(sent.map((s) => s['on']), [false]);
+      await given(_company(on: {CompanyData.kTalkManagersOnly}));
+      expect(sent.map((s) => s['on']), [false, true]);
+      expect((sent.last['managers'] as Map)['errand'], 'avi');
+      await given(_company(on: {CompanyData.kTalkManagersOnly}, manager: ''));
+      expect(sent.length, 3);
+      expect((sent.last['managers'] as Map)['errand'], 'errand');
+    });
+
     testWidgets('a worker\'s conversation: the composer when off, the manager when on, and back', (tester) async {
       final store = await pumpApp(tester, home: const ChatScreen(identityId: 'ido'));
       expect(find.byType(Composer), findsOneWidget);
@@ -271,4 +313,12 @@ class _Refusing extends FakeBackend {
     notifyListeners();
     return const CommandResult.fail('refused');
   }
+}
+
+class _Given extends FakeBackend {
+  _Given() : super(simulate: false, now: kDemoNow);
+  CompanyData? given;
+
+  @override
+  CompanyData? get data => given ?? super.data;
 }

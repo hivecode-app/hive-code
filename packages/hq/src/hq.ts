@@ -40,6 +40,7 @@ import { Home } from './home.ts';
 import { MemoryFiles, type Run } from './memory-files.ts';
 import { CompanySync, EVERY_MS as COMPANY_SYNC_EVERY_MS, type ContractCheck } from './company-sync.ts';
 import { PressureWatch } from './pressure-watch.ts';
+import { CostWatch } from './cost-watch.ts';
 import { UnreservedWatch } from './unreserved-watch.ts';
 import { LoadWatch } from './load-watch.ts';
 import { MemoryLimit, SWEEP_MS as MEMORY_LIMIT_EVERY_MS } from './memory-limit.ts';
@@ -166,6 +167,7 @@ export class Hq {
   readonly cpuPriority: CpuPriority;
   readonly unreservedWatch: UnreservedWatch;
   readonly loadWatch: LoadWatch;
+  readonly costWatch: CostWatch;
   readonly unidentifiedWatch: UnidentifiedWatch;
   readonly codemagicWatch: CodemagicWatch;
   readonly diskWatch: DiskWatch;
@@ -240,6 +242,7 @@ export class Hq {
     this.cpuPriority = new CpuPriority(this);
     this.unreservedWatch = new UnreservedWatch(this);
     this.loadWatch = new LoadWatch(this);
+    this.costWatch = new CostWatch(this);
     this.unidentifiedWatch = new UnidentifiedWatch(this);
     this.codemagicWatch = new CodemagicWatch(this);
     this.diskWatch = new DiskWatch(this);
@@ -566,6 +569,7 @@ export class Hq {
       this.every(SAMPLE_EVERY_MS, 'resources', () => this.resources.sample());
       this.every(SAMPLE_EVERY_MS / 2, 'unreserved-watch', () => this.unreservedWatch.sweep());
       this.every(SAMPLE_EVERY_MS / 2, 'load-watch', () => this.loadWatch.sweep());
+      this.every(60_000, 'cost-watch', () => this.costWatch.sweep());
       this.every(T.backupMs, 'backup', async () => {
         // Task 1547: the probe results leave the log whatever the backup does (off, or failing): they are what grew hq.db.
         await this.store.pruneProbeEvents();

@@ -4,11 +4,13 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../data/backend.dart' show CompanyData;
 import '../data/backend_select.dart';
 import '../data/store.dart';
 import '../l10n/app_localizations.dart';
@@ -29,6 +31,7 @@ class NativeGlue {
   final GlobalKey<NavigatorState> navigatorKey;
   final _subs = <StreamSubscription>[];
   int? _lastCount;
+  ({bool on, Map<String, String> managers})? _lastReply;
 
   /// Whether Android notifications are allowed; drives the "ההתראות כבויות" strip (§4.1).
   final notificationsOff = ValueNotifier<bool>(false);
@@ -41,10 +44,12 @@ class NativeGlue {
     final b = NativeBridge.instance;
     if (!b.supported) return;
     store.addListener(_syncCount);
+    store.addListener(syncReplies);
     _subs.add(b.routeStream.listen(open));
     _subs.add(b.onShared.listen(_share));
     notificationsOff.value = !(await b.notificationsEnabled());
     await syncConfig();
+    syncReplies();
     unawaited(update.check(force: true));
     _life = AppLifecycleListener(onResume: () => unawaited(update.resumed()));
     // Cold start from a notification or a share: wait for the first frame, then go there.
@@ -75,6 +80,9 @@ class NativeGlue {
       final current = await b.getConfig();
       if (current?.baseUrl == url && current?.token == token) return;
       await b.configure(baseUrl: url, token: token);
+      // Native forgets the managers with the server it had.
+      _lastReply = null;
+      syncReplies();
       // Just signed in (or moved server): ask that hq about a newer version now.
       unawaited(update.check(force: true));
     } on PlatformException {
@@ -86,6 +94,7 @@ class NativeGlue {
     _life?.dispose();
     update.dispose();
     store.removeListener(_syncCount);
+    store.removeListener(syncReplies);
     for (final s in _subs) {
       s.cancel();
     }
@@ -96,6 +105,17 @@ class NativeGlue {
     if (n == null || n == _lastCount) return;
     _lastCount = n;
     NativeBridge.instance.setWaitingCount(n);
+  }
+
+  @visibleForTesting
+  void syncReplies() {
+    final d = store.data;
+    // An hq without the switch, or a list that was not read yet.
+    if (d == null || !d.automations.any((a) => a.key == CompanyData.kTalkManagersOnly)) return;
+    final on = d.switchOn(CompanyData.kTalkManagersOnly), managers = d.replyManagers;
+    if (_lastReply?.on == on && mapEquals(_lastReply?.managers, managers)) return;
+    _lastReply = (on: on, managers: managers);
+    NativeBridge.instance.setReplyManagers(managers, on: on);
   }
 
   BuildContext? get _ctx => navigatorKey.currentContext;

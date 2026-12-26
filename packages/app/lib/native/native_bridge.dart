@@ -205,4 +205,9 @@ class NativeBridge {
 
   /// The in-app waiting counter is the source of truth for the launcher badge (APP-SPEC §5.6).
   Future<void> setWaitingCount(int count) => _call<void>('setWaitingCount', {'count': count});
+
+  /// Who a reply from a notification goes to when he talks only with managers ([CompanyData.replyManagers]), and
+  /// whether that switch is [on].
+  Future<void> setReplyManagers(Map<String, String> managers, {required bool on}) =>
+      _call<void>('setReplyManagers', {'managers': managers, 'on': on});
 }
