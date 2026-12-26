@@ -7,6 +7,7 @@ import { ensureRuntimeIdentity, syncOrg } from '../src/org.ts';
 import type { ShiftRow } from '../src/shifts.ts';
 import { Store } from '../src/store.ts';
 import { makeEnv, until } from './helpers.ts';
+import { dropAdditions } from './product-schema.ts';
 
 const ORG = `
 version: 1
@@ -129,19 +130,58 @@ test('a turn costs the step of the running total, and a new run counts from zero
   } finally { await env.cleanup(); }
 });
 
-test('v52: what turns cost before it is filled from the log', () => {
+const migrate = (s: Store) => (s as unknown as { migrate(): void }).migrate();
+const COSTS = 'SELECT shift, seq, cost_usd c, cost_total t FROM turn_cache ORDER BY shift, seq';
+
+/** Turns from before the cost columns, in turn_cache and in the log. */
+function oldTurns(s: Store): void {
+  dropAdditions(s);
+  const put = s.db.prepare(`INSERT INTO turn_cache (shift, seq, identity, ts, input_tokens, cache_read_input_tokens, cache_creation_input_tokens) VALUES (?, ?, 'w', 1, 1, 1, 1)`);
+  const result = (shift: string, seq: number, costUsd?: number) => { put.run(shift, seq); s.emit('engine.result', 'w', { shift, seq, ev: { kind: 'result', costUsd } }); };
+  const start = (shift: string) => s.emit('shift.state', 'w', { shift, state: 'starting' });
+  start('a'); result('a', 1, 2); start('b'); result('b', 1, 1); result('a', 2, 5);
+  start('a'); result('a', 3, 6); result('b', 2);
+}
+const FILLED = [
+  { shift: 'a', seq: 1, c: 2, t: 2 }, { shift: 'a', seq: 2, c: 3, t: 5 }, { shift: 'a', seq: 3, c: 6, t: 6 },
+  { shift: 'b', seq: 1, c: 1, t: 1 }, { shift: 'b', seq: 2, c: null, t: null }];
+
+for (const version of [51, 69]) {
+  test(`turn-cost on a store at v${version}: filled from the log once, the version and the data stay`, () => {
+    const s = new Store(':memory:');
+    try {
+      oldTurns(s);
+      if (version === 69) s.db.exec(`CREATE TABLE theirs (x TEXT); INSERT INTO theirs VALUES ('kept'); ALTER TABLE turn_cache ADD COLUMN theirs TEXT DEFAULT 'kept'`);
+      s.db.pragma(`user_version = ${version}`);
+      migrate(s);
+      assert.equal(s.schemaVersion, version);
+      assert.deepEqual(s.db.prepare(COSTS).all(), FILLED);
+      assert.ok(s.db.prepare(`SELECT 1 FROM sqlite_master WHERE name = 'turn_cache_task'`).get());
+      if (version === 69) {
+        assert.deepEqual(s.db.prepare('SELECT x FROM theirs').pluck().all(), ['kept']);
+        assert.deepEqual(s.db.prepare('SELECT DISTINCT theirs FROM turn_cache').pluck().all(), ['kept']);
+      }
+      s.db.exec('UPDATE turn_cache SET cost_usd = 9');
+      migrate(s);
+      assert.deepEqual(s.db.prepare('SELECT DISTINCT cost_usd FROM turn_cache').pluck().all(), [9], 'not filled again');
+    } finally { s.close(); }
+  });
+}
+
+test('a store that ran #92 as v52 goes back to 51 with its costs; past 52 it is refused; a real v52 is left alone', () => {
   const s = new Store(':memory:');
   try {
-    s.db.exec('DROP INDEX turn_cache_task; ALTER TABLE turn_cache DROP COLUMN cost_total; ALTER TABLE turn_cache DROP COLUMN cost_usd');
-    s.db.pragma('user_version = 51');
-    const put = s.db.prepare(`INSERT INTO turn_cache (shift, seq, identity, ts, input_tokens, cache_read_input_tokens, cache_creation_input_tokens) VALUES (?, ?, 'w', 1, 1, 1, 1)`);
-    const result = (shift: string, seq: number, costUsd?: number) => { put.run(shift, seq); s.emit('engine.result', 'w', { shift, seq, ev: { kind: 'result', costUsd } }); };
-    const start = (shift: string) => s.emit('shift.state', 'w', { shift, state: 'starting' });
-    start('a'); result('a', 1, 2); start('b'); result('b', 1, 1); result('a', 2, 5);
-    start('a'); result('a', 3, 6); result('b', 2);
-    (s as unknown as { migrate(): void }).migrate();
-    assert.deepEqual(s.db.prepare('SELECT shift, seq, cost_usd c, cost_total t FROM turn_cache ORDER BY shift, seq').all(), [
-      { shift: 'a', seq: 1, c: 2, t: 2 }, { shift: 'a', seq: 2, c: 3, t: 5 }, { shift: 'a', seq: 3, c: 6, t: 6 },
-      { shift: 'b', seq: 1, c: 1, t: 1 }, { shift: 'b', seq: 2, c: null, t: null }]);
+    oldTurns(s);
+    migrate(s);
+    s.db.exec(`DELETE FROM meta WHERE key LIKE 'addition:%'`);
+    s.db.pragma('user_version = 53');
+    assert.throws(() => migrate(s), /schema 53 .*#92/);
+    s.db.pragma('user_version = 52');
+    migrate(s);
+    assert.equal(s.schemaVersion, 51);
+    assert.deepEqual(s.db.prepare(COSTS).all(), FILLED);
+    s.db.pragma('user_version = 52');
+    migrate(s);
+    assert.equal(s.schemaVersion, 52);
   } finally { s.close(); }
 });
