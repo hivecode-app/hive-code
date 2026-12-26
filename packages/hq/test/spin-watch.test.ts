@@ -114,6 +114,29 @@ test('a standing worker does not come back to its parked task on a note, a messa
   } finally { await env.cleanup(); }
 });
 
+test('a standing worker with a parked task: messages reach it on its other task, and closing the parked one asks for a handoff', async () => {
+  const env = await makeEnv({ org: ORG });
+  try {
+    const { hq } = env;
+    const park = async (id: number) => { for (let n = 1; n <= FALLS; n++) { await up(env, id); fall(env, 'amit'); } };
+    const a = hq.scheduler.addTask({ title: 'א', project: 'agent-company', identity: 'amit' });
+    await park(a.id);
+    const b = hq.scheduler.addTask({ title: 'ב', project: 'agent-company', identity: 'amit' });
+    await up(env, b.id);
+    fall(env, 'amit', 'rest');
+    hq.mailbox.tell({ msg_id: 'on-b', from: 'rotem', to: 'amit', body: 'שאלה על ב' });
+    await until(() => hq.mailbox.get('on-b')!.state !== 'queued', 3000, 'the message arrives');
+    assert.ok(labels(env, a.id).includes('needs-decision'));
+    hq.scheduler.setTaskState(b.id, 'done');
+    await hq.shifts.stop(hq.shifts.current('amit')!.id, 'task_done');
+
+    // With a worktree it is `interrupted`, the state close_team asks a handoff in.
+    hq.store.db.prepare(`UPDATE tasks SET state = 'interrupted' WHERE id = ?`).run(a.id);
+    assert.equal(hq.scheduler.closeWithHandoff(a.id, 'ac-ceo', undefined), true);
+    await until(() => hq.mailbox.get(`task-${a.id}-closing`)!.state !== 'queued', 3000, 'the handoff request arrives');
+  } finally { await env.cleanup(); }
+});
+
 test('off, or not in org.yaml: a task that falls keeps being started', async () => {
   for (const off of [true, false]) {
     const env = await makeEnv(off ? { org: ORG } : {});
@@ -140,7 +163,7 @@ test('the same action with the same result 4 times: the lead hears once, and the
     const shift = hq.shifts.current(worker)!.id;
     const say = (n: number) => { for (let i = 0; i < n; i++) for (const ev of call('Bash', { command: 'git push --token=s3cret', description: i % 2 ? 'דוחף את הענף' : 'מעלה' }, 'rejected', true)) hq.store.emit(`engine.${ev.kind}`, worker, { shift, seq: 0, ev }); };
     hq.shifts.setFields(shift, { bg_tasks: '["a"]' });
-    say(REPEATS);
+    say(REPEATS * 2 - 1);
     assert.deepEqual(told(env), [], 'its background work still runs');
     hq.shifts.setFields(shift, { bg_tasks: '[]' });
     say(REPEATS - 1);

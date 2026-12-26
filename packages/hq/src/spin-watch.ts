@@ -84,7 +84,11 @@ export class SpinWatch {
   constructor(hq: Hq) {
     this.hq = hq;
     hq.scheduler.onTaskRunEnded = (t, reason, next, row) => this.runEnded(t, reason, next, row);
-    hq.scheduler.parked = (identity) => !!this.parkedTask(identity);
+    // A standing worker that is on another task meanwhile hears its messages; so does one asked for a handoff by close_team.
+    hq.scheduler.parked = (identity) => {
+      const t = this.parkedTask(identity);
+      return !!t && !t.labels.includes('"closing-at:') && !hq.store.db.prepare(`SELECT 1 FROM tasks WHERE identity = ? AND state IN ('running','resting') LIMIT 1`).get(identity);
+    };
     hq.shifts.on('ended', (row) => this.counters.delete(row.id));
     hq.store.onEvent((e) => {
       if (e.type === 'message.new') this.onMessage(e.data as { from_identity: string; to_identity: string; kind: string; fyi: number });
@@ -134,7 +138,8 @@ export class SpinWatch {
 
   /** Whoever is responsible for the parked task wrote to its worker: it goes back to the queue, and the message with it. */
   private onMessage(m: { from_identity: string; to_identity: string; kind: string; fyi: number }): void {
-    if (m.kind === 'system' || m.fyi) return;
+    // While the worker is on another task, a message (that task's brief too) is about that one.
+    if (m.kind === 'system' || m.fyi || !this.hq.scheduler.parked!(m.to_identity)) return;
     const t = this.parkedTask(m.to_identity);
     if (t && (m.from_identity === OWNER || this.hq.scheduler.canCloseTeam(t, m.from_identity) || m.from_identity === this.lead(t.project, t.identity!, openedBy(t)))) this.release(t.id);
   }
@@ -150,16 +155,17 @@ export class SpinWatch {
     let c = this.counters.get(shift);
     if (!c) this.counters.set(shift, c = new RepeatCounter());
     const hit = c.add(ev);
-    if (hit) this.repeated(shift, hit, c);
+    if (ev.kind !== 'tool_result') return;
+    const row = this.hq.shifts.get(shift);
+    if (!row || this.waits(row)) c.reset();
+    else if (hit) this.repeated(row, hit);
   }
 
-  private repeated(shift: string, r: Repeat, counter: RepeatCounter): void {
+  private repeated(row: ShiftRow, r: Repeat): void {
     const { store, mailbox } = this.hq;
     // Fixed per shift and action: told once, also after a restart of hq.
-    const id = `spin-${shift}-${createHash('sha1').update(r.key).digest('hex').slice(0, 10)}`;
-    const row = this.hq.shifts.get(shift);
-    if (!row || row.kind === 'foreign' || row.kind === 'chat' || mailbox.get(id) || !store.automationOn(AUTOMATION)) return;
-    if (this.waits(row)) return counter.reset();
+    const id = `spin-${row.id}-${createHash('sha1').update(r.key).digest('hex').slice(0, 10)}`;
+    if (row.kind === 'foreign' || row.kind === 'chat' || mailbox.get(id) || !store.automationOn(AUTOMATION)) return;
     const t = row.task_id != null ? this.hq.scheduler.task(row.task_id) : undefined;
     const to = this.lead(t?.project ?? getIdentity(store, row.identity)?.project ?? null, row.identity, t ? openedBy(t) : null);
     if (!to) return;
@@ -168,7 +174,7 @@ export class SpinWatch {
     mailbox.tell({ msg_id: id, from: 'hq', to, kind: 'system', priority: 'next', ...(t ? { ref: `task-${t.id}` } : {}),
       body: `${mailbox.label(row.identity)} (\`${row.identity}\`)${t ? `, במשימה ${t.ref ?? `#${t.id}`} (${t.title}),` : ''} חוזר על אותה פעולה: ${what}, ${r.n} פעמים ברצף עם אותה תוצאה. `
         + `hq לא עצר כלום. לבדוק אם העבודה תקועה, ואם כן לכתוב ל-\`${row.identity}\` מה לנסות אחרת.` });
-    store.emit('task.spin_repeat', row.identity, { shift, task: t?.id ?? null, name: r.name, n: r.n, to });
+    store.emit('task.spin_repeat', row.identity, { shift: row.id, task: t?.id ?? null, name: r.name, n: r.n, to });
   }
 
   /** Background work of its own still runs, or a reservation of it waits or is held: it looks again on purpose. */
