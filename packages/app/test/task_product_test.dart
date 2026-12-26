@@ -507,10 +507,12 @@ void main() {
       'not_checked': ['An old Android phone'],
       'stopped': 'The library was dropped',
       'unverified': ['pr', 'files'],
+      'unmet': ['pr', 'files'],
     }), home: const ProductTaskScreen(id: 9));
     for (final text in [
       'What was proven', 'A photo shows up in the chat', 'Proven · Sent one from a phone', 'Not proven', 'The worker did not say whether this was proven',
       'Not checked', 'An old Android phone', 'The work was stopped on purpose', 'The library was dropped',
+      'When the worker finished, the change was not in the code yet', 'When the worker finished, unsaved work was left',
       'The server could not confirm that the change is in the code', 'The server could not confirm that no unsaved work was left',
     ]) {
       expect(find.text(text), findsOneWidget, reason: text);

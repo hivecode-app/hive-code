@@ -3453,6 +3453,8 @@
   "taskProofUnsaid": "The worker did not say whether this was proven",
   "taskNotChecked": "Not checked",
   "taskStopped": "The work was stopped on purpose",
+  "taskMergeUnmet": "When the worker finished, the change was not in the code yet",
+  "taskFilesUnmet": "When the worker finished, unsaved work was left",
   "taskMergeUnverified": "The server could not confirm that the change is in the code",
   "taskFilesUnverified": "The server could not confirm that no unsaved work was left",
   "taskActivity": "Activity",

@@ -7,7 +7,7 @@ import type { WalEntry } from '@company/shared';
 import { charter, git, makeEnv, repo, until } from './helpers.ts';
 import { ownerCompletions } from '../src/owner-completions.ts';
 import { TaskCatalog } from '../src/task-product.ts';
-import { taskProof } from '../src/task-proof.ts';
+import { proofLines, taskProof } from '../src/task-proof.ts';
 import { buildTools, languageProblem, validateArgs } from '../../mcp-company/src/tools.ts';
 
 const PR = 'https://github.com/hive-owner/proj/pull/7';
@@ -91,7 +91,7 @@ test('what is missing from the proof comes back, and "not proven" closes', async
     assert.match(await t.done({ proof: [{ proven: true }, { proven: false }] }), /1\. תמונה מופיעה/, 'proven with no word on how');
     assert.equal(await t.done({ proof: [{ proven: true, how: 'שלחתי תמונה' }, { proven: false, how: 'אין מכשיר' }], not_checked: ['טלפון אמיתי'] }), 'done');
     assert.deepEqual(t.proof(), { checks: [{ text: 'תמונה מופיעה', proven: true, how: 'שלחתי תמונה' }, { text: 'גם בלי קליטה', proven: false, how: 'אין מכשיר' }],
-      not_checked: ['טלפון אמיתי'], stopped: null, unverified: [] });
+      not_checked: ['טלפון אמיתי'], stopped: null, unverified: [], unmet: [] });
     const item = await new TaskCatalog(e.hq).item(e.hq.scheduler.task(t.id)!, undefined, false);
     assert.deepEqual(item.proof, t.proof(), 'the task page gets it');
   } finally { await e.cleanup(); }
@@ -124,6 +124,41 @@ test('a reported PR has to be merged', async () => {
     assert.match(await t.done({ pr: '#7' }), /does not exist: https:\/\/github\.com\/hive-owner\/proj\/pull\/7/, 'a bare number is in the project\'s repo');
     e.github.set(path, { merged: true, state: 'closed' });
     assert.equal(await t.done({ pr: PR }), 'done');
+  } finally { await e.cleanup(); }
+});
+
+test('commits made after the reported PR was merged hold the task too', async () => {
+  const e = await env();
+  try {
+    const t = await e.start();
+    t.commit();
+    e.github.set('repos/hive-owner/proj/pulls/7', { merged: true, state: 'closed' });
+    e.github.set('commit', new Error('gh: No commit found for SHA (HTTP 422)'));
+    assert.match(await t.done({ pr: PR }), /last commit is in no PR/);
+  } finally { await e.cleanup(); }
+});
+
+test('a held task that its lead closes says what was missing', async () => {
+  const e = await env();
+  try {
+    const t = await e.start({ done_when: ['תמונה מופיעה'] });
+    writeFileSync(join(t.dir, 'left.txt'), 'x');
+    e.github.set('repos/hive-owner/proj/pulls/7', { merged: false, state: 'open' });
+    assert.match(await t.done({ pr: PR, proof: [{ proven: true, how: 'שלחתי' }] }), /wait and send it once it is merged/);
+    e.op('yoav', 'close_team', { team: `t${t.id}` });
+    await until(() => t.state() === 'done', 5000, 'closed by the lead');
+    assert.deepEqual(t.proof()!.unmet, ['files', 'pr']);
+    assert.match(proofLines(t.proof()), /השינוי עוד לא נכנס לקוד\n.*נשארה עבודה שלא נשמרה|נשארה עבודה שלא נשמרה\n.*השינוי עוד לא נכנס לקוד/);
+  } finally { await e.cleanup(); }
+});
+
+test('a condition that came later is named in the proof, and never dropped silently', async () => {
+  const e = await env();
+  try {
+    const t = await e.start();
+    assert.match(await t.done({ proof: [{ proven: false, how: 'אין מכשיר' }] }), /1 item\(s\) in `proof`[\s\S]*"check"/);
+    assert.equal(await t.done({ proof: [{ check: 'תמונה מופיעה', proven: false, how: 'אין מכשיר' }] }), 'done');
+    assert.deepEqual(t.proof()!.checks, [{ text: 'תמונה מופיעה', proven: false, how: 'אין מכשיר' }]);
   } finally { await e.cleanup(); }
 });
 
@@ -184,10 +219,12 @@ test('a done sent back is not finished by a restart, and a fault in the check do
     const t = await e.start({ done_when: ['תמונה מופיעה'] });
     await t.done();
     assert.equal(e.hq.ingest.resumePendingDone(), 0);
-    e.hq.store.setMeta(`task-checks:${t.id}`, '{');
+    const get = e.hq.store.getMeta.bind(e.hq.store);
+    let broken = true;
+    e.hq.store.getMeta = (k) => { if (broken && k === `task-checks:${t.id}`) { broken = false; throw new Error('broken'); } return get(k); };
     assert.equal(await t.done(), 'done');
+    assert.deepEqual(t.proof()!.unverified, ['pr', 'files']);
     assert.ok(e.hq.store.db.prepare(`SELECT 1 FROM events WHERE type = 'task.proof_failed'`).get());
-    e.hq.store.setMeta(`task-checks:${t.id}`, '{"checks":[],"no_code":false}');
   } finally { await e.cleanup(); }
 });
 
@@ -198,6 +235,7 @@ test('the tools take the fields, and what he reads is in his language', () => {
   assert.equal(languageProblem(tool('status'), status, 'he'), null);
   const en = 'I sent a photo from the phone and it showed up in the chat';
   assert.match(languageProblem(tool('status'), { ...status, proof: [{ proven: true, how: en }] }, 'he')!, /status\.proof/);
+  assert.match(languageProblem(tool('status'), { ...status, proof: [{ check: en, proven: false }] }, 'he')!, /status\.proof/);
   assert.match(languageProblem(tool('status'), { ...status, not_checked: [en] }, 'he')!, /status\.not_checked/);
   assert.match(languageProblem(tool('open_team'), { name: 'x', purpose: 'y', done_when: [en] }, 'he')!, /open_team\.done_when/);
   assert.equal(languageProblem(tool('handoff'), { state: 'x', not_checked: [en] }, 'he'), null, 'a handoff is for the worker itself');

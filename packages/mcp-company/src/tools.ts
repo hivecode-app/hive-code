@@ -133,7 +133,7 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       state: s('State, e.g. working | blocked | idle | done. On the second server: needs-local when the task needs an emulator, the browser or the main server itself, and it moves there'),
       note: s('Short note'),
       summary: s('With done: one line in ' + his + ' words on what changed for ' + him + ', no PR or task numbers.' + WORDS + 'e.g. "Photos in the chat upload from the phone too"'),
-      proof: { type: 'array', items: { type: 'object' }, description: 'With done, when the task has "Done when": one item for each, in the same order: {proven: true, how: "how you know"} or {proven: false, how: "why not"}. In ' + his + ' words, one line each: ' + he + ' sees it' },
+      proof: { type: 'array', items: { type: 'object' }, description: 'With done, when the task has "Done when": one item for each, in the same order: {proven: true, how: "how you know"} or {proven: false, how: "why not"}. A condition you got later, not in that list, comes after them with its text in check. In ' + his + ' words, one line each: ' + he + ' sees it' },
       not_checked: strs('With done: what you did not check, one short line each, in ' + his + ' words, e.g. "Not tried on a real phone". ' + He + ' sees it when the task closes'),
       stopped: s('With done, only when the work ends on purpose without being finished or merged (dropped, or an experiment): why, one line in ' + his + ' words. Without it hq keeps the task open while files are uncommitted or its PR is not merged'),
       ...awaitingArgs,
@@ -327,7 +327,7 @@ export function languageProblem(def: ToolDef, args: Record<string, unknown>, lan
   // The lines he reads when a task closes: what must be true, how it was proven, what was not checked.
   for (const k of ['done_when', 'proof', 'not_checked']) {
     if ((def.name !== 'open_team' && def.name !== 'status') || !Array.isArray(args[k])) continue;
-    const texts = (args[k] as unknown[]).map((x) => (x && typeof x === 'object' ? (x as { how?: unknown }).how : x)).filter((v): v is string => typeof v === 'string');
+    const texts = (args[k] as unknown[]).flatMap((x) => (x && typeof x === 'object' ? [(x as { how?: unknown }).how, (x as { check?: unknown }).check] : [x])).filter((v): v is string => typeof v === 'string');
     const bad = texts.flatMap((v) => wrongLanguageLines(v, language));
     if (bad.length) return languageReason(`${def.name}.${k}`, bad, language);
   }

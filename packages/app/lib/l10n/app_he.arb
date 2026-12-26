@@ -1613,6 +1613,8 @@
   "taskProofUnsaid": "העובד לא אמר אם זה הוכח",
   "taskNotChecked": "לא נבדק",
   "taskStopped": "העבודה נעצרה בכוונה",
+  "taskMergeUnmet": "כשהעובד סיים, השינוי עוד לא נכנס לקוד",
+  "taskFilesUnmet": "כשהעובד סיים, נשארה עבודה שלא נשמרה",
   "taskMergeUnverified": "השרת לא הצליח לוודא שהשינוי נכנס לקוד",
   "taskFilesUnverified": "השרת לא הצליח לוודא שלא נשארה עבודה שלא נשמרה",
   "taskActivity": "פעילות",

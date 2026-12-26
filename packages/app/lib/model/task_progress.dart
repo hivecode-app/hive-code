@@ -60,7 +60,7 @@ DateTime? _ms(dynamic v) => v is int ? DateTime.fromMillisecondsSinceEpoch(v) : 
 
 /// What was proven when the task closed, and what was not checked (hq `proof`).
 class TaskProof {
-  const TaskProof({this.checks = const [], this.notChecked = const [], this.stopped, this.unverified = const []});
+  const TaskProof({this.checks = const [], this.notChecked = const [], this.stopped, this.unverified = const [], this.unmet = const []});
 
   /// What had to be true at the end; [proven] is null when the worker did not say.
   final List<({String text, bool? proven, String? how})> checks;
@@ -71,6 +71,9 @@ class TaskProof {
 
   /// What hq could not check itself: `pr`, `files`.
   final List<String> unverified;
+
+  /// What was missing when the worker finished, in a task its lead closed: `pr`, `files`.
+  final List<String> unmet;
   static TaskProof? fromJson(dynamic j) => j is! Map
       ? null
       : TaskProof(
@@ -78,6 +81,7 @@ class TaskProof {
           notChecked: [...(j['not_checked'] as List? ?? const []).whereType<String>()],
           stopped: j['stopped'] as String?,
           unverified: [...(j['unverified'] as List? ?? const []).whereType<String>()],
+          unmet: [...(j['unmet'] as List? ?? const []).whereType<String>()],
         );
 }
 

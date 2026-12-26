@@ -25,7 +25,7 @@ import { Uploads } from './uploads.ts';
 import { AppReleases } from './app-release.ts';
 import { Scheduler } from './scheduler.ts';
 import { taskContext } from './task-context.ts';
-import { ghApi, missingProof } from './task-proof.ts';
+import { ghApi, markUnverified, missingProof } from './task-proof.ts';
 import { Night, type IssueSource } from './night.ts';
 import { Watchdog } from './watchdog.ts';
 import { Rotator } from './rotation.ts';
@@ -293,7 +293,8 @@ export class Hq {
             return { repo, branch: (ch?.checkouts.find((c) => c.repo === repo) ?? ch?.checkouts[0])?.defaultBranch ?? 'main' };
           } }, task);
       } catch (e) {
-        // A fault in the check itself never keeps a task open.
+        // A fault in the check itself never keeps a task open; he sees that it was not verified.
+        markUnverified(this.store, task.id);
         this.store.emit('task.proof_failed', task.identity, { id: task.id, error: (e as Error).message });
         return null;
       }

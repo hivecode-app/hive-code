@@ -389,6 +389,8 @@ class _Proof extends StatelessWidget {
             _Section(l.taskNotChecked),
             for (final n in proof.notChecked) row('remove', n),
           ],
+          if (proof.unmet.contains('pr')) row('close', l.taskMergeUnmet),
+          if (proof.unmet.contains('files')) row('close', l.taskFilesUnmet),
           if (proof.unverified.contains('pr')) row('help', l.taskMergeUnverified),
           if (proof.unverified.contains('files')) row('help', l.taskFilesUnverified),
         ],
