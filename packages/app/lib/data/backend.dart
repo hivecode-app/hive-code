@@ -153,9 +153,9 @@ class CompanyData {
   }
 
   /// [who] for a row of the organization tree, which has its own names.
-  OrgPerson shown(OrgPerson p) => !switchOn(kNamesManagersOnly) || isManager(p.id) || p.title.isEmpty
+  OrgPerson shown(OrgPerson p) => !switchOn(kNamesManagersOnly) || isManager(p.id)
       ? p
-      : OrgPerson(id: p.id, name: p.title, title: '', manager: p.manager, project: p.project, active: p.active, tasks: p.tasks);
+      : OrgPerson(id: p.id, name: p.title.isEmpty ? UiCopy.copy.teamMember : p.title, title: '', manager: p.manager, project: p.project, active: p.active, tasks: p.tasks);
 
   Iterable<Identity> get people => identities.keys.map(who);
 
@@ -172,6 +172,9 @@ class CompanyData {
   /// A worker the owner can talk to. hq itself (the accounts manager, pairing, failures) is not:
   /// it has no conversation, and a message to it reaches no one (#55).
   bool canChat(String id) => id != kSystemId;
+
+  /// The conversations he can add something new to: not one that goes through a manager.
+  List<String> get writable => [for (final c in conversations) if (canChat(c.identityId) && talksThrough(c.identityId) == null) c.identityId];
   Team? teamOf(String identityId) => teams[identities[identityId]?.teamId];
 
   /// "מפתחת · voice-bot": the title, then the team or project the worker belongs to, wherever a worker is

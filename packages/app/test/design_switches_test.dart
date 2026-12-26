@@ -15,7 +15,13 @@ import 'package:agent_company/model/models.dart';
 import 'package:agent_company/model/task_progress.dart';
 import 'package:agent_company/ui/chat/chat_screen.dart';
 import 'package:agent_company/ui/chat/composer.dart';
+import 'package:agent_company/ui/company_map/map_screen.dart';
 import 'package:agent_company/ui/kit/kit.dart';
+import 'package:agent_company/ui/media/cards.dart';
+import 'package:agent_company/ui/media/share_review.dart';
+import 'package:agent_company/ui/nav.dart';
+import 'package:agent_company/native/native_bridge.dart';
+import 'package:agent_company/model/map_day.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -128,10 +134,30 @@ void main() {
       expect(kitWho(UiCopy.copy, d, 'lumo-t1', stage: KitStage.development), 'בפיתוח');
       expect(kitWho(UiCopy.copy, d, 'dana', stage: KitStage.development), 'דנה');
       expect(d.shown(const OrgPerson(id: 'lumo-t1', name: 'טל', title: 'מפתחת')).name, 'מפתחת');
+      expect(d.shown(const OrgPerson(id: 'errand', name: 'גיל', title: '')).name, UiCopy.copy.teamMember);
       expect(d.shown(const OrgPerson(id: 'dana', name: 'דנה', title: 'מנהלת')).name, 'דנה');
       expect(d.identities['lumo-t1']!.name, 'טל', reason: 'nothing is converted');
       expect(d.talksThrough('lumo-t1'), isNull, reason: 'the switches are separate');
     });
+
+    for (final on in [false, true]) {
+      testWidgets('the company map, ${on ? 'on' : 'off'}', (tester) async {
+        final store = await pumpApp(tester, home: const SizedBox());
+        _set(store.data!, CompanyData.kNamesManagersOnly, on: on);
+        await tester.pumpWidget(CompanyApp(key: UniqueKey(), store: store, home: const CompanyMapPage()));
+        await tester.pumpAndSettle();
+        final day = tester.widget<CompanyMapScreen>(find.byType(CompanyMapScreen)).load;
+        final shown = (await day('2026-10-21'))!.people, real = (await store.backend.companyDay('2026-10-21'))!.people;
+        final workers = real.values.where((x) => x.satellite);
+        expect(workers, isNotEmpty);
+        for (final x in real.values) {
+          final hidden = on && x.satellite;
+          expect(shown[x.id]!.name, hidden ? store.data!.who(x.id).name : x.name);
+          expect(shown[x.id]!.mono, hidden ? isNot(x.mono) : x.mono);
+        }
+        expect(shown.values.where((x) => x.role == MapRole.lead).map((x) => x.name), real.values.where((x) => x.role == MapRole.lead).map((x) => x.name));
+      });
+    }
   });
 
   group('talk', () {
@@ -181,5 +207,68 @@ void main() {
       await tester.pump();
       expect(find.byType(Composer), findsOneWidget);
     });
+
+    testWidgets('sharing and forwarding offer whoever he writes to', (tester) async {
+      final store = await pumpApp(tester, home: const Scaffold(body: SizedBox()));
+      final d = store.data!;
+      expect(d.writable, contains('ido'));
+      Future<List<String?>> offered() async {
+        await tester.pumpWidget(CompanyApp(key: UniqueKey(), store: store, home: Scaffold(body: ShareReview(store: store, payload: const SharedPayload(identityId: 'ido', text: 'טקסט')))));
+        await tester.pumpAndSettle();
+        final field = tester.widget<DropdownButton<String>>(find.byType(DropdownButton<String>));
+        return [field.value, for (final i in field.items!) i.value];
+      }
+
+      expect((await offered()).first, 'ido');
+      _set(d, CompanyData.kTalkManagersOnly);
+      final on = await offered();
+      expect(on.first, 'dana');
+      expect(on.map((id) => d.talksThrough(id!)), everyElement(isNull));
+
+      await tester.pumpWidget(CompanyApp(key: UniqueKey(), store: store, home: const Scaffold(body: SizedBox(key: Key('here')))));
+      runFileAction(tester.element(find.byKey(const Key('here'))), Attachment(name: 'a.pdf', bytes: 1, mime: 'application/pdf'), 'forward');
+      await tester.pumpAndSettle();
+      expect(find.widgetWithText(ListTile, 'דנה'), findsOneWidget);
+      expect(find.widgetWithText(ListTile, 'עידו'), findsNothing);
+    });
+
+    testWidgets('on: "message" opens the manager, reading opens the worker', (tester) async {
+      final store = await pumpApp(tester, home: const SizedBox(key: Key('here')));
+      _set(store.data!, CompanyData.kTalkManagersOnly);
+      Future<String> opened({required bool focus}) async {
+        Nav.chat(tester.element(find.byKey(const Key('here'), skipOffstage: false)), 'ido', focus: focus);
+        await tester.pumpAndSettle();
+        final id = tester.widget<ChatScreen>(find.byType(ChatScreen)).identityId;
+        Navigator.of(tester.element(find.byType(ChatScreen))).pop();
+        await tester.pumpAndSettle();
+        return id;
+      }
+
+      expect(await opened(focus: true), 'dana');
+      expect(await opened(focus: false), 'ido');
+    });
   });
+
+  test('a switch the server refused goes back, also when the list was read again meanwhile', () async {
+    SharedPreferences.setMockInitialValues({'language': 'he'});
+    final backend = _Refusing();
+    final store = AppStore(backend);
+    await store.start();
+    _set(store.data!, CompanyData.kWorkspaceTerm, on: false);
+    await store.toggleAutomation(store.data!.automations.firstWhere((a) => a.key == CompanyData.kWorkspaceTerm));
+    expect(store.data!.switchOn(CompanyData.kWorkspaceTerm), isFalse);
+    expect(store.preferences.locale, const Locale('he'));
+    store.dispose();
+  });
+}
+
+class _Refusing extends FakeBackend {
+  _Refusing() : super(simulate: false, now: kDemoNow);
+
+  @override
+  Future<CommandResult> setAutomation(String key, bool enabled) async {
+    _set(data!, key, on: enabled);
+    notifyListeners();
+    return const CommandResult.fail('refused');
+  }
 }

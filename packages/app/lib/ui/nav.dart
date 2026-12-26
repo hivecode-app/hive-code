@@ -49,8 +49,8 @@ class Nav {
     final nav = NavScope.read(context);
     final store = StoreScope.read(context);
     final navigator = Navigator.of(context);
-    // A quote about something goes to whoever he talks to; the answer to a question goes to whoever asked it.
-    if (quote != null && quote.askId == null) identityId = store.data?.talksThrough(identityId)?.id ?? identityId;
+    // To write goes to whoever he talks to; the answer to a question goes to whoever asked it.
+    if ((quote != null || focus) && quote?.askId == null) identityId = store.data?.talksThrough(identityId)?.id ?? identityId;
     if (closeSheet) navigator.pop();
     if (message != null) {
       ChatScreen.pendingTarget[identityId] = message.id ?? 'text:${message.text}';

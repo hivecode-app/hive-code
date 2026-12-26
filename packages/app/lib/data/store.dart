@@ -859,7 +859,11 @@ class AppStore extends ChangeNotifier {
     notifyListeners();
     final r = await backend.setAutomation(a.key, on);
     if (!r.ok) {
-      a.enabled = !on;
+      // The list may have been read again while waiting.
+      for (final x in {a, ...?data?.automations.where((x) => x.key == a.key)}) {
+        x.enabled = !on;
+      }
+      _serverDefaults();
       _failed(r);
       notifyListeners();
     }

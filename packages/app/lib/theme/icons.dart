@@ -60,6 +60,7 @@ const Map<String, IconData> kIcons = {
   'attach_file': Symbols.attach_file_rounded,
   'photo_camera': Symbols.photo_camera_rounded,
   'mic': Symbols.mic_rounded,
+  'mic_off': Symbols.mic_off_rounded,
   'send': Symbols.send_rounded,
   'stop_circle': Symbols.stop_circle_rounded,
   'add': Symbols.add_rounded,

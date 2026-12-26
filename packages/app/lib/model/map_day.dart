@@ -114,6 +114,22 @@ class MapDay {
     );
   }
 
+  /// The same day with the people who are not leads named by [name], and its first letter on their faces.
+  MapDay named(String Function(String id) name) => MapDay._(
+        day,
+        upTo,
+        teams,
+        {for (final x in people.values) x.id: x.satellite ? _named(x, name(x.id)) : x},
+        presence,
+        messages,
+        marks,
+        workers,
+        projects,
+        estimates,
+      );
+
+  static MapPerson _named(MapPerson x, String name) => MapPerson(x.id, name, name.isEmpty ? '' : String.fromCharCode(name.runes.first), x.team, x.role);
+
   MapTeam team(String id) => teams.firstWhere((t) => t.id == id);
 
   bool present(String id, int t) => presence[id]?.any((s) => s.$1 <= t && t < s.$2) ?? false;

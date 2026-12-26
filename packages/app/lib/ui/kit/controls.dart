@@ -69,7 +69,7 @@ class _Answers extends InheritedWidget {
   bool updateShouldNotify(_Answers old) => false;
 }
 
-/// One filter. [count]: how many wait for him there. A chosen one with [onClear] shows how to undo it.
+/// One filter. [count]: how many wait for him there. A chosen one with [clears] shows how to undo it.
 class KitChip extends StatelessWidget {
   const KitChip(this.label, {super.key, required this.on, required this.onTap, this.count = 0, this.clears = false});
   final String label;

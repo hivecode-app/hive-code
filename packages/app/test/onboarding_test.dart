@@ -42,13 +42,15 @@ class SetupApi {
 }
 
 void main() {
-  test('every literal setup and work icon maps to a Material Symbol', () {
-    for (final path in ['lib/ui/onboarding/setup.dart', 'lib/ui/product/work_settings.dart']) {
-      final source = File(path).readAsStringSync();
-      for (final match in RegExp(r"Ic\('([^']+)'").allMatches(source)) {
-        expect(kIcons, contains(match[1]), reason: '$path: ${match[1]}');
+  test('every literal icon maps to a Material Symbol, and the script lists them all', () {
+    for (final file in Directory('lib/ui').listSync(recursive: true).whereType<File>().where((f) => f.path.endsWith('.dart'))) {
+      for (final match in RegExp(r"(?:Ic|IBtn)\(\s*'([^'$]+)'").allMatches(file.readAsStringSync())) {
+        expect(kIcons, contains(match[1]), reason: '${file.path}: ${match[1]}');
       }
     }
+    final script = File('tool/gen_icons.sh').readAsStringSync();
+    final names = RegExp(r'names=\(([^)]*)\)').firstMatch(script)![1]!.trim().split(RegExp(r'\s+'));
+    expect(kIcons.keys.toSet(), names.toSet(), reason: 'icons.dart is written by the script');
   });
 
   for (final language in ['en', 'he']) {
