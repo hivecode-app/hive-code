@@ -19,7 +19,8 @@ export function parseRunArgs(argv: string[]): RunArgs | string {
   return { lease, cmd };
 }
 
-export interface ScopePlan { memoryMax: string; cpuWeight: number; remainingMs?: number }
+/** cpuQuota: absent from an hq older than task 2278, and then the scope has a weight only. */
+export interface ScopePlan { memoryMax: string; cpuWeight: number; cpuQuota?: string; remainingMs?: number }
 
 export const unitOf = (lease: string) => `company-run-${lease}`;
 
@@ -35,5 +36,5 @@ export function mergeEnv(base: NodeJS.ProcessEnv, add: Record<string, string>): 
 
 /** The command line of the scope: the ceiling of the class around the worker's command. */
 export function systemdRunArgs(lease: string, plan: ScopePlan, cmd: string[]): string[] {
-  return ['--user', '--scope', '--quiet', '--collect', `--unit=${unitOf(lease)}`, '-p', `MemoryMax=${plan.memoryMax}`, '-p', `CPUWeight=${plan.cpuWeight}`, ...runtimeMax(plan), '--', ...cmd];
+  return ['--user', '--scope', '--quiet', '--collect', `--unit=${unitOf(lease)}`, '-p', `MemoryMax=${plan.memoryMax}`, '-p', `CPUWeight=${plan.cpuWeight}`, ...(plan.cpuQuota ? ['-p', `CPUQuota=${plan.cpuQuota}`] : []), ...runtimeMax(plan), '--', ...cmd];
 }

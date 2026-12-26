@@ -6,6 +6,8 @@
 //   unavailable  it will not fit in a reasonable time, or the class is not defined here; with an alternative
 // The queue is FIFO per machine in the order of B.16 (a p0 task first, then by when it asked). A lease behind a waiting p0 is
 // not granted even when it would fit: a p0 is not overtaken. hq never stops a lease that is held for a p0 (his decision, 22/10).
+// Task 2278: a lease also waits while its machine's CPU is full (cpuShort), up to cpuMaxWaitMin; then it runs anyway, held to
+// its class's CPUQuota by company-run. A p0 lease does not wait for CPU at all.
 // A lease ends by itself: the command ends (company-run says so), company-run stops answering, its class's ceiling
 // passes, a place nobody takes or asks for goes back, and a closed shift gives up all of its leases.
 import type { Hq } from './hq.ts';
@@ -15,7 +17,7 @@ import { classesFor, scopeProps, type HeavyClass } from './heavy.ts';
 import { LOCAL } from './nodes.ts';
 import { totalmem } from 'node:os';
 import { memPressure } from './scheduler.ts';
-import type { MemInfo } from './proc.ts';
+import { CpuMeter, readCpuTimes, type MemInfo } from './proc.ts';
 
 /** A lease this young has not grown to its size yet (shortNow). */
 const RAMP_MS = 2 * 60_000;
@@ -77,7 +79,7 @@ export interface LeaseView {
 
 /** What company-run takes when it attaches: the ceiling of the scope and the environment of the command. */
 export interface RunPlan {
-  lease: string; class: string; memoryMax: string; cpuWeight: number; env: Record<string, string>; remainingMs: number;
+  lease: string; class: string; memoryMax: string; cpuWeight: number; cpuQuota: string; env: Record<string, string>; remainingMs: number;
 }
 
 export const leaseName = (id: number) => `lease-${id}`;
@@ -93,6 +95,21 @@ const REASON_HE: Record<Reason, string> = {
 export class Leases {
   private hq: Hq;
   private startedAt: number;
+  private localCpu = new CpuMeter();
+
+  /**
+   * Task 2278: the CPU of a machine now: the share idle over the last minute and its cpus; null = not known (the gate then
+   * does not hold). Here from /proc/stat, read on every call and by the sweep; a node's from its poll. Tests swap it.
+   */
+  cpuNow: (machine: string) => { idlePct: number; cpus: number } | null = (machine) => {
+    if (machine === LOCAL) {
+      this.localCpu.add(Date.now(), readCpuTimes());
+      const idlePct = this.localCpu.idlePct();
+      return idlePct == null ? null : { idlePct, cpus: this.hq.scheduler.loadInfo().cpus };
+    }
+    const st = this.hq.nodes.get(machine)?.status;
+    return st?.up && st.cpuIdlePct != null && st.cpus ? { idlePct: st.cpuIdlePct, cpus: st.cpus } : null;
+  };
 
   constructor(hq: Hq) {
     this.hq = hq;
@@ -127,7 +144,7 @@ export class Leases {
       const by = this.blockedBy(r, this.granted(r.machine));
       // Who holds the room, in a phrase the screen can put in a sentence: "build של לומו (משימה 351)".
       const who = typeof by === 'object' && by ? `${by.class} של ${by.project ? this.hq.projectName(by.project) : by.identity}${by.task ? ` (משימה ${by.task})` : ''}`
-        : by === 'memory' ? this.memoryWhy() : null;
+        : by === 'memory' ? this.memoryWhy() : by === 'cpu' ? this.cpuWhy(r.machine) : null;
       return { ...base, age_min: Math.max(0, Math.floor((this.now() - r.created_at) / 60_000)), eta_min: rep.eta_min ?? null, waiting_for: who };
     });
   }
@@ -208,8 +225,8 @@ export class Leases {
     return r.a && r.a > 0 ? r.a : timeoutMs / 3;
   }
 
-  /** Why `r` cannot start now: the lease it waits for, the budget, the memory of the machine now (`memory`), or null when it fits. */
-  private blockedBy(r: LeaseRow, held: LeaseRow[]): LeaseRow | null | 'budget' | 'memory' {
+  /** Why `r` cannot start now: the lease it waits for, the budget, the memory of the machine now (`memory`), its CPU now (`cpu`), or null when it fits. */
+  private blockedBy(r: LeaseRow, held: LeaseRow[]): LeaseRow | null | 'budget' | 'memory' | 'cpu' {
     if (r.exclusive) {
       const same = held.find((h) => h.exclusive === r.exclusive);
       if (same) return same;
@@ -220,7 +237,35 @@ export class Leases {
       // The one that frees the memory soonest.
       return [...held].sort((a, b) => this.endsAt(a) - this.endsAt(b))[0] ?? 'budget';
     }
-    return r.machine === LOCAL && this.shortNow(r, held) ? 'memory' : null;
+    if (r.machine === LOCAL && this.shortNow(r, held)) return 'memory';
+    return this.cpuShort(r, held) ? 'cpu' : null;
+  }
+
+  private cpuShare(): number { return (this.hq.cfg.heavy.cpuSharePct ?? 50) / 100; }
+  private cpuMaxWaitMs(): number { return (this.hq.cfg.heavy.cpuMaxWaitMin ?? 20) * 60_000; }
+
+  /**
+   * Task 2278: on 19/11 the load on ci-host reached 65–78 on 8 cores, probes fell and hq's release tests timed out, while the queue
+   * counted only memory. So a lease also needs cpuSharePct of its class's cpus idle on its machine now (idle over the last
+   * minute), less what the leases granted in the last two minutes will take (they have not started to use it yet). Two
+   * limits, so the gate never stops the work: a p0 does not wait for CPU, and no lease waits for it longer than cpuMaxWaitMin;
+   * then it runs, and its CPUQuota keeps it to its class's cpus. A machine whose CPU is not known does not hold.
+   * Unlike memory (waitingMb), a lease that waits for CPU holds no shift back: shifts start by maxLoad as before. So on a
+   * machine that stays full it may well go in at the ceiling; that is on purpose here, and the ceiling bounds the wait.
+   */
+  private cpuShort(r: LeaseRow, held: LeaseRow[]): boolean {
+    if (r.priority === 0 || this.now() - r.created_at >= this.cpuMaxWaitMs()) return false;
+    const c = this.cpuNow(r.machine);
+    if (!c) return false;
+    const share = this.cpuShare();
+    const young = held.filter((h) => this.now() - (h.granted_at ?? 0) < RAMP_MS).reduce((n, h) => n + h.cpu * share, 0);
+    return (c.idlePct / 100) * c.cpus - young < Math.min(r.cpu, c.cpus) * share;
+  }
+
+  /** Why the machine's CPU holds a lease, as a phrase. */
+  private cpuWhy(machine: string): string {
+    const c = this.cpuNow(machine);
+    return c ? `המעבד ב-${machine} עמוס: בדקה האחרונה היו פנויות בממוצע ${((c.idlePct / 100) * c.cpus).toFixed(1)} ליבות מתוך ${c.cpus}` : `המעבד ב-${machine} עמוס`;
   }
 
   /**
@@ -258,13 +303,13 @@ export class Leases {
     return [h.task ? `משימה ${h.task}` : null, h.project ?? h.identity, h.class, `${mins(this.now() - (h.granted_at ?? this.now()))} דקות`].filter(Boolean).join(' · ');
   }
 
-  /** Grants the queue of a machine in order while it fits; the first that waits for memory holds back all behind it. */
+  /** Grants the queue of a machine in order while it fits; the first that waits for memory or CPU holds back all behind it. */
   promote(machine: string, own?: number): LeaseRow[] {
     const given: LeaseRow[] = [];
     for (const q of this.queue(machine)) {
       const blocked = this.blockedBy(q, this.granted(machine));
       if (blocked !== null) {
-        // One that waits for memory holds back all behind it. One that waits only for its exclusive key (one flutter test at a time)
+        // One that waits for memory or for CPU holds back all behind it (FIFO: a small one does not slip in front of it). One that waits only for its exclusive key (one flutter test at a time)
         // takes nothing from the others, unless it is a p0: a p0 is not overtaken.
         const waitsOnKey = q.priority > 0 && typeof blocked === 'object' && q.exclusive !== null && blocked.exclusive === q.exclusive;
         if (waitsOnKey) continue;
@@ -390,7 +435,7 @@ export class Leases {
       const left = Math.max(0, r.timeout_ms - (this.now() - (r.granted_at ?? this.now())));
       return {
         status: 'granted', lease, machine: r.machine, run: `company-run --lease ${lease} -- <הפקודה>`,
-        message: `יש מקום ב-${r.machine}: ${lease} (${r.class}, עד ${r.mem_mb}MB זיכרון, ${mins(left)} דקות). מריצים דרך \`company-run --lease ${lease} -- <הפקודה>\`; ההזמנה משתחררת לבד כשהפקודה נגמרת, וגם אפשר \`release\`. ${RUN_FALLBACK}`,
+        message: `יש מקום ב-${r.machine}: ${lease} (${r.class}, עד ${r.mem_mb}MB זיכרון ו-${r.cpu} ליבות, ${mins(left)} דקות). מריצים דרך \`company-run --lease ${lease} -- <הפקודה>\`; ההזמנה משתחררת לבד כשהפקודה נגמרת, וגם אפשר \`release\`. ${RUN_FALLBACK}`,
       };
     }
     const queue = this.queue(r.machine);
@@ -404,12 +449,17 @@ export class Leases {
     const first = holder ? Math.max(0, this.endsAt(holder) - this.now()) : 0;
     // Waiting only for the machine's memory, behind nobody: nothing says when it frees, so no estimate rather than "1 minute".
     const noEta = blocker === 'memory' && !ahead.length;
-    const etaMin = mins(first + ahead.reduce((n, q) => n + this.typicalMs(q.class, q.timeout_ms), 0));
+    // Waiting only for its CPU: at the latest when its wait reaches cpuMaxWaitMin.
+    const cpuLeft = blocker === 'cpu' && !ahead.length ? Math.max(0, r.created_at + this.cpuMaxWaitMs() - this.now()) : null;
+    const etaMin = mins(cpuLeft ?? first + ahead.reduce((n, q) => n + this.typicalMs(q.class, q.timeout_ms), 0));
     const why = p0Ahead ? 'משימה דחופה (p0) מחכה לפניך ולא עוקפים אותה' : holder ? `מחזיק: ${this.holderText(holder)}`
-      : blocker === 'memory' ? `${this.memoryWhy()}, ו-${r.class} נוסף היה מקפיא אותו` : 'התור שלפניך מחכה';
+      : blocker === 'memory' ? `${this.memoryWhy()}, ו-${r.class} נוסף היה מקפיא אותו`
+        : blocker === 'cpu' ? `${this.cpuWhy(r.machine)}, ו-${r.class} (${r.cpu} ליבות) היה מעמיס אותו עוד` : 'התור שלפניך מחכה';
+    const when = noEta ? 'אין הערכה: זה תלוי במתי הזיכרון יתפנה'
+      : cpuLeft != null ? `לכל המאוחר בעוד כ-${etaMin} דקות, גם אם המעבד עוד עמוס (אז עם תקרת מעבד של ${r.cpu} ליבות)` : `הערכה: כ-${etaMin} דקות`;
     return {
       status: 'queued', lease, machine: r.machine, position, ...(noEta ? {} : { eta_min: etaMin }), ...(holder ? { holder: this.holderText(holder) } : {}),
-      message: `אין מקום ל-${r.class} ב-${r.machine} עכשיו. ${why}. מקום בתור: ${position}. ${noEta ? 'אין הערכה: זה תלוי במתי הזיכרון יתפנה' : `הערכה: כ-${etaMin} דקות`}. ממשיכים במה שלא תלוי בזה וחוזרים עם \`reserve\` ו-\`lease: "${lease}"\` (שומר לך את המקום בתור; אם לא חוזרים תוך ${ABANDONED_MS / 60_000} דקות הוא מתפנה).`,
+      message: `אין מקום ל-${r.class} ב-${r.machine} עכשיו. ${why}. מקום בתור: ${position}. ${when}. ממשיכים במה שלא תלוי בזה וחוזרים עם \`reserve\` ו-\`lease: "${lease}"\` (שומר לך את המקום בתור; אם לא חוזרים תוך ${ABANDONED_MS / 60_000} דקות הוא מתפנה).`,
     };
   }
 
@@ -462,7 +512,7 @@ export class Leases {
     this.db.prepare('UPDATE leases SET attached_at = COALESCE(attached_at, ?), beat_at = ? WHERE id = ?').run(now, now, r.id);
     const { cls } = this.classOf(r.project, r.class);
     const props = scopeProps({ memMb: r.mem_mb, cpu: r.cpu });
-    return { lease: leaseName(r.id), class: r.class, memoryMax: props.memoryMax, cpuWeight: props.cpuWeight, env: cls?.env ?? {}, remainingMs: Math.max(0, r.timeout_ms - (now - (r.granted_at ?? now))) };
+    return { lease: leaseName(r.id), class: r.class, memoryMax: props.memoryMax, cpuWeight: props.cpuWeight, cpuQuota: props.cpuQuota, env: cls?.env ?? {}, remainingMs: Math.max(0, r.timeout_ms - (now - (r.granted_at ?? now))) };
   }
 
   /** A sign of life from company-run, answered with whether the lease still stands. */
@@ -486,6 +536,7 @@ export class Leases {
   /** Every few seconds: what ran out, what stopped answering, what nobody takes, and then whoever waits is served. */
   sweep(): void {
     const now = this.now();
+    this.cpuNow(LOCAL); // a reading every sweep, so the minute behind the gate is a real minute
     // After hq itself was down the beats could not arrive: the clock of a beat starts when hq did.
     for (const r of this.list()) {
       if (r.state === 'queued') {

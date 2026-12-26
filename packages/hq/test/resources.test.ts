@@ -27,6 +27,9 @@ system.slice/docker-0123456789abcdef.scope\t999999999\t1
 system.slice/gradle.service\t7516192768\t1
 system.slice/tiny.service\t1048576\t1
 ##rc cgroups 0
+##threads
+system.slice/system-company\\x2dshift.slice/company-shift@agent-company-t394-1.service/app.scope\t2
+##rc threads 0
 `;
 const DOCKER_OUT = `##docker-ps
 c1c1c1c1c1c1\teasy
@@ -65,7 +68,7 @@ test('חלק שנכשל או נחתך מסומן "לא נמדד", לא נעלם'
   const raw = parseRaw(cut, `##docker-ps\n##rc docker-ps 1\n`);
   assert.ok(raw.unmeasured.includes('disk') && raw.unmeasured.includes('cgroups') && raw.unmeasured.includes('docker'));
   assert.equal(raw.disk, undefined);
-  assert.deepEqual(parseRaw(null, null).unmeasured.sort(), ['cgroups', 'disk', 'docker', 'memory']);
+  assert.deepEqual(parseRaw(null, null).unmeasured.sort(), ['cgroups', 'disk', 'docker', 'memory', 'threads']);
   assert.equal(sections('##a\nx\n').get('a')!.rc, null);
 });
 
@@ -313,4 +316,21 @@ test('ברירת מחדל: claude-remote ומשמרת בלי משימה מזוה
 
 test('docker-df שלא נשאל בסבב הזה אינו "לא נמדד"', () => {
   assert.deepEqual(parseRaw(FAST_OUT, `##docker-ps\n##rc docker-ps 0\n##docker\n##rc docker 0\n`).unmeasured, []);
+});
+
+test('company-run: ה-scope שלו נספר לפי ה-lease, למשימה ולפרויקט שלה, ולא כחלק מ-user@1001.service (משימה 2477)', () => {
+  const MBc = 1024 ** 2;
+  const raw = { unmeasured: [], cgroups: [
+    { path: 'user.slice/user-1001.slice/user@1001.service', memBytes: 4000 * MBc, cpuUsec: null },
+    { path: 'user.slice/user-1001.slice/user@1001.service/app.slice/company-run-lease-2817.scope', memBytes: 2400 * MBc, cpuUsec: null },
+    { path: 'user.slice/user-1001.slice/user@1001.service/app.slice/company-run-lease-9.scope', memBytes: 100 * MBc, cpuUsec: null },
+  ] };
+  const lease = (id: number) => (id === 2817 ? { task: 2468, project: 'small-apps', title: 'החידון', class: 'build' } : null);
+  const rows = attribute(raw, ctx({ map: { 'user@1001.service': 'agent-company' }, lease }), new Map(), 'local', 1);
+  assert.deepEqual(rows.filter((r) => r.kind === 'shift').map((r) => [r.project, r.task, r.memMb, r.name]), [
+    ['small-apps', 2468, 2400, 'build של עבודה על החידון'],
+    [null, null, 100, 'user.slice/user-1001.slice/user@1001.service/app.slice/company-run-lease-9.scope'],
+  ]);
+  // the user manager keeps only what is its own
+  assert.deepEqual(rows.filter((r) => r.kind === 'other').map((r) => [r.project, r.memMb]), [['agent-company', 1500]]);
 });
