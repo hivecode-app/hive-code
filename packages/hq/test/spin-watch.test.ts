@@ -63,13 +63,54 @@ test('a normal rest, an end hq chose and a server restart are not falls in a row
   const env = await makeEnv({ org: ORG });
   try {
     const { id, worker } = await started(env);
-    for (const reason of ['crash', 'crash', 'host_gone', 'owner_stop', 'rotation']) { fall(env, worker, reason); await up(env, id); }
+    for (const reason of ['crash', 'crash', 'host_gone', 'owner_stop', 'rotation', 'launch_failed']) { fall(env, worker, reason); await up(env, id); }
     fall(env, worker, 'rest');
     assert.equal(env.hq.scheduler.task(id)!.state, 'resting');
     env.hq.scheduler.setTaskState(id, 'queued');
     await up(env, id);
     fall(env, worker);
     assert.deepEqual(told(env), []);
+  } finally { await env.cleanup(); }
+});
+
+test('a node that cannot be reached is not a fall; the same end on this machine is', async () => {
+  for (const node of [true, false]) {
+    const env = await makeEnv({ org: ORG });
+    try {
+      const { id, worker } = await started(env);
+      for (let n = 1; n <= FALLS; n++) {
+        if (n > 1) await up(env, id);
+        if (node) env.hq.shifts.setFields(env.hq.shifts.current(worker)!.id, { machine: 'laptop' });
+        fall(env, worker, 'crash: host unreachable');
+        env.hq.shifts.setFields(`${worker}-1`, { machine: 'local' });
+      }
+      assert.equal(told(env).length, node ? 0 : 1);
+    } finally { await env.cleanup(); }
+  }
+});
+
+test('a standing worker does not come back to its parked task on a note, a message of someone else or one already queued', async () => {
+  const env = await makeEnv({ org: ORG });
+  try {
+    const { hq } = env;
+    const { id } = hq.scheduler.addTask({ title: 'משימה', project: 'agent-company', identity: 'amit' });
+    for (let n = 1; n <= FALLS; n++) {
+      await up(env, id);
+      if (n === FALLS) hq.store.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, kind, body, priority, state, created_at)
+        VALUES ('old', 'rotem', 'amit', 'tell', 'x', 'next', 'queued', ?)`).run(hq.store.now());
+      fall(env, 'amit');
+    }
+    assert.equal(told(env).length, 1);
+    hq.mailbox.tell({ msg_id: 'sys', from: 'hq', to: 'amit', kind: 'system', body: 'תזכורת' });
+    hq.mailbox.tell({ msg_id: 'peer', from: 'rotem', to: 'amit', body: 'מה המצב?' });
+    await hq.mailbox.sweep();
+    await hq.scheduler.fill();
+    assert.equal(hq.shifts.current('amit'), undefined);
+    assert.ok(labels(env, id).includes('needs-decision'));
+    hq.mailbox.tell({ msg_id: 'go', from: 'ac-ceo', to: 'amit', body: 'להמשיך' });
+    await up(env, id);
+    await until(() => ['go', 'old', 'peer', 'sys'].every((x) => hq.mailbox.get(x)!.state !== 'queued'), 3000, 'the messages arrive');
+    assert.ok(!labels(env, id).includes('needs-decision'));
   } finally { await env.cleanup(); }
 });
 
@@ -100,14 +141,15 @@ test('the same action with the same result 4 times: the lead hears once, and the
     const say = (n: number) => { for (let i = 0; i < n; i++) for (const ev of call('Bash', { command: 'git push --token=s3cret', description: i % 2 ? 'דוחף את הענף' : 'מעלה' }, 'rejected', true)) hq.store.emit(`engine.${ev.kind}`, worker, { shift, seq: 0, ev }); };
     hq.shifts.setFields(shift, { bg_tasks: '["a"]' });
     say(REPEATS);
-    hq.store.emit('engine.user_echo', worker, { shift, seq: 0, ev: { kind: 'user_echo' } });
     assert.deepEqual(told(env), [], 'its background work still runs');
     hq.shifts.setFields(shift, { bg_tasks: '[]' });
-    say(5);
+    say(REPEATS - 1);
+    assert.deepEqual(told(env), [], 'what it did while it waited does not count');
+    say(2);
     const [m, ...more] = told(env);
     assert.deepEqual(more, []);
     assert.equal(m!.to_identity, 'ac-ceo');
-    assert.match(m!.body, /חוזר על אותה פעולה: `git` \(דוחף את הענף\), 4 פעמים ברצף/);
+    assert.match(m!.body, /חוזר על אותה פעולה: `git` \(מעלה\), 4 פעמים ברצף/);
     assert.ok(!m!.body.includes('s3cret'));
     assert.equal(hq.shifts.current(worker)?.id, shift);
   } finally { await env.cleanup(); }
@@ -122,7 +164,7 @@ test('what is a repeat: an equal action and result in a row, not waiting', () =>
   assert.equal(run([...same(3), { kind: 'user_echo' } as EngineEvent, ...same(3)]), 0, 'a new message between');
   assert.equal(run([1, 2, 3, 4].flatMap((i) => call('Bash', { command: 'git status' }, `${i}`))), 0, 'another result');
   assert.equal(run([1, 2, 3, 4].flatMap(() => call('Read', { file_path: '/a.png' }, ''))), 0, 'an image: not known');
-  for (const command of ['sleep 30; cat log', 'gh pr checks 65', 'gh run view 1', 'npm test -- a.test.ts', 'node --test x.ts', 'company-run --lease 3 -- make', 'until test -f x; do sleep 5; done', 'cd packages/app && flutter test']) assert.ok(isWaiting('Bash', { command }), command);
+  for (const command of ['sleep 30; cat log', 'gh pr checks 65', 'gh pr list', 'npx playwright test', './gradlew test', 'gh run view 1', 'npm test -- a.test.ts', 'node --test x.ts', 'company-run --lease 3 -- make', 'until test -f x; do sleep 5; done', 'cd packages/app && flutter test']) assert.ok(isWaiting('Bash', { command }), command);
   for (const name of ['mcp__company__reserve', 'TaskOutput', 'Monitor']) assert.ok(isWaiting(name, {}), name);
   for (const command of ['git push', 'cat test/a.ts', 'npm ci', 'echo please wait']) assert.ok(!isWaiting('Bash', { command }), command);
 });

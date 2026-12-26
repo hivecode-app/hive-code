@@ -444,9 +444,10 @@ export class Scheduler {
 
   /** A task worker between failed starts (#224): its start brings it up, nothing else wakes it (mailbox). */
   retrying(identity: string): boolean {
+    const taskWorker = getIdentity(this.store, identity)?.team_kind === 'task';
+    if ((taskWorker || this.standing(identity)) && this.parked?.(identity)) return !this.shifts.current(identity);
     // A standing worker is more than its task: a message to it wakes it as always.
-    if (getIdentity(this.store, identity)?.team_kind !== 'task') return false;
-    if (this.parked?.(identity)) return !this.shifts.current(identity);
+    if (!taskWorker) return false;
     // Moving to the main server (moveLocal, fallbackLocal): its start here brings it up, not a wake there.
     const last = this.store.db.prepare('SELECT id FROM tasks WHERE identity = ? ORDER BY id DESC LIMIT 1').get(identity) as { id: number } | undefined;
     if (last && (this.movingLocal.has(last.id) || this.fallingBack.has(last.id)) && !this.shifts.current(identity)) return true;

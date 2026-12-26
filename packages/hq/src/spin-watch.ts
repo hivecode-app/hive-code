@@ -24,7 +24,7 @@ const META = (task: number) => `spin_watch.falls.${task}`;
 
 /** Ends that say nothing about the task: hq or a person ended the run, or the machine went down under every shift. An account or
  *  provider switch and a move between machines never get here (scheduler, onTaskShiftEnded). */
-const NOT_A_FALL = new Set(['rotation', 'resurrect', 'owner_stop', 'manual', 'task', 'host_gone', 'brief_failed']);
+const NOT_A_FALL = new Set(['rotation', 'resurrect', 'owner_stop', 'manual', 'task', 'host_gone', 'brief_failed', 'launch_failed', 'stop_failed']);
 
 const REASONS: Record<string, string> = {
   unresponsive: 'Claude הפסיק להגיב', stuck: 'המשמרת נתקעה באמצע turn', crash: 'התהליך קרס', exit: 'התהליך יצא לפני שהמשימה נסגרה',
@@ -34,9 +34,9 @@ const REASONS: Record<string, string> = {
 const WAIT_TOOLS = /^(TaskOutput|BashOutput|Monitor|ScheduleWakeup|McpTaskCheck|mcp__company__(reserve|release|resources)|mcp__browser__browser_(wait_for|ask_user))$/;
 const WAIT_COMMANDS = [
   /(^|[;&|(\n]|\bdo\b)\s*(sleep|wait)\b|\bcompany-run\b/,
-  /\bgh\s+(pr\s+(checks|view|status)|run\s+(watch|view|list)|api\s.*(check-runs|actions\/runs|\/status))/,
-  /\b(npm|pnpm|yarn|bun|flutter|dart|go|cargo|make|deno)\s[^;&|]*\btest\b/,
-  /\bnode\s[^;&|]*--test\b|\b(pytest|vitest|jest)\b/,
+  /\bgh\s+(pr\s+(checks|view|status|list)|run\s+(watch|view|list)|api\s.*(check-runs|actions\/runs|\/status))/,
+  /\b(npm|pnpm|yarn|bun|flutter|dart|go|cargo|make|deno|gradlew|gradle|xcodebuild)\s[^;&|]*\btest\b/,
+  /\bnode\s[^;&|]*--test\b|\b(pytest|vitest|jest|playwright\s+test)\b/,
 ];
 
 /** An action that is repeated on purpose: it waits for CI, tests, a reservation or background work. */
@@ -53,6 +53,8 @@ export interface Repeat extends Call { n: number }
 export class RepeatCounter {
   private calls = new Map<string, Call>();
   private last: { key: string; result: string; n: number } | null = null;
+
+  reset(): void { this.last = null; }
 
   /** The run of repeats this event made longer, from REPEATS on. */
   add(ev: EngineEvent): Repeat | null {
@@ -88,7 +90,7 @@ export class SpinWatch {
       if (e.type === 'message.new') this.onMessage(e.data as { from_identity: string; to_identity: string; kind: string; fyi: number });
       else if (e.type === 'task.state') {
         const d = e.data as { id: number; state: string };
-        // A standing worker comes back to its parked task on any message to it (scheduler, `live`).
+        // Someone took the label off by hand, or started the worker by hand.
         if (d.state === 'running') this.release(d.id);
         else if (d.state === 'done') this.forget(d.id);
       } else if (e.type.startsWith('engine.')) this.onEngine(e.data as { shift: string; ev: EngineEvent });
@@ -110,9 +112,9 @@ export class SpinWatch {
     const { store, mailbox, scheduler } = this.hq;
     if (!t.identity || NOT_A_FALL.has(reason) || !store.automationOn(AUTOMATION)) return;
     if ((JSON.parse(t.labels || '[]') as string[]).includes(PARKED)) return; // stopped already, and told why
-    const prev = this.falls(t.id);
-    // Parked before, and the label was taken off by hand: the count starts over.
-    const n = prev.parked ? 1 : prev.n + 1;
+    // A node that sleeps or lost its network: its socket is the only signal there, and it says nothing about the task.
+    if (reason === 'crash: host unreachable' && row && (this.hq.shifts.get(row.id)?.machine ?? 'local') !== 'local') return;
+    const n = this.falls(t.id).n + 1;
     if (n < FALLS) return store.setMeta(META(t.id), JSON.stringify({ n } satisfies Falls));
     const to = this.lead(t.project, t.identity, openedBy(t));
     if (!to) return;
@@ -120,7 +122,7 @@ export class SpinWatch {
     scheduler.setTaskLabels(t.id, [PARKED], []);
     mailbox.tell({ msg_id: `spin-t${t.id}-falls-${row?.started_at ?? store.now()}`, from: 'hq', to, kind: 'system', priority: 'next', ref: `task-${t.id}`,
       body: `משימה ${t.ref ?? `#${t.id}`} (${t.title}) התחילה, והמשמרת שלה נפלה ${n} פעמים ברצף. הסיבה האחרונה: ${REASONS[reason] ?? reason.slice(0, 300)}${row ? ` (משמרת \`${row.id}\`)` : ''}. `
-        + `hq לא מקים אותה שוב לבד, והעבודה נשארה בענף וב-worktree.\nלבדוק למה היא נופלת. כדי להמשיך: \`tell\` ל-\`${t.identity}\` עם מה לשנות, והעובד קם מחדש. כדי לוותר: \`close_team\`.` });
+        + `hq לא מקים אותה שוב לבד, והעבודה נשארה בענף וב-worktree.\nלבדוק למה היא נופלת. כדי להמשיך: \`tell\` ל-\`${t.identity}\` עם מה לשנות, והעובד קם מחדש. עד אז הודעות מאחרים אליו מחכות. כדי לוותר: \`close_team\`.` });
     store.emit('task.spin_parked', t.identity, { id: t.id, falls: n, reason, to });
   }
 
@@ -148,15 +150,16 @@ export class SpinWatch {
     let c = this.counters.get(shift);
     if (!c) this.counters.set(shift, c = new RepeatCounter());
     const hit = c.add(ev);
-    if (hit) this.repeated(shift, hit);
+    if (hit) this.repeated(shift, hit, c);
   }
 
-  private repeated(shift: string, r: Repeat): void {
+  private repeated(shift: string, r: Repeat, counter: RepeatCounter): void {
     const { store, mailbox } = this.hq;
     // Fixed per shift and action: told once, also after a restart of hq.
     const id = `spin-${shift}-${createHash('sha1').update(r.key).digest('hex').slice(0, 10)}`;
     const row = this.hq.shifts.get(shift);
-    if (!row || row.kind === 'foreign' || row.kind === 'chat' || mailbox.get(id) || !store.automationOn(AUTOMATION) || this.waits(row)) return;
+    if (!row || row.kind === 'foreign' || row.kind === 'chat' || mailbox.get(id) || !store.automationOn(AUTOMATION)) return;
+    if (this.waits(row)) return counter.reset();
     const t = row.task_id != null ? this.hq.scheduler.task(row.task_id) : undefined;
     const to = this.lead(t?.project ?? getIdentity(store, row.identity)?.project ?? null, row.identity, t ? openedBy(t) : null);
     if (!to) return;
