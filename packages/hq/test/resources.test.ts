@@ -418,7 +418,9 @@ test('הדפדפן הוא שורה משלו, עם מספר הלשוניות לפ
   hq.resources.machines = () => [{ name: 'local', run: async (s) => (s.includes('docker-ps') ? DOCKER_OUT : out) }];
   await hq.resources.sample();
   assert.ok(hq.resources.view().machines[0]!.holders.some((h) => h.project === 'browser' && h.name === 'הדפדפן' && h.mem_mb === 2048));
-  assert.match(hq.resources.text(), /  הדפדפן: 2\.0GB \(1 other\)\n/);
+  await hq.browserTabs.sweep();
+  assert.match(hq.resources.text(), /  הדפדפן: 2\.0GB \(1 other\)\n/, 'with browser-tabs off no tab is read');
+  hq.store.db.prepare(`INSERT INTO toggles (key, enabled, updated_at) VALUES ('adi/browser-tabs', 1, 0)`).run();
   await hq.browserTabs.sweep();
   assert.match(hq.resources.text(), /  הדפדפן: 2\.0GB \(1 other\), 2 לשוניות: 2 לא ידועות\n/);
   await env.cleanup();
