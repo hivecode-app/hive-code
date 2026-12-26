@@ -492,6 +492,19 @@ void main() {
       expect([...files.meta.keys, ...files.audio.keys, ...jobs.pending], isEmpty);
     });
 
+    test('the text could not be saved: the sound stays on the device', () async {
+      final files = _FullDisk();
+      final jobs = DictationJobs(files);
+      final job = await jobs.add('ido', Uint8List(kDictateRate * 2));
+      final (c, _) = service(() {
+        files.full = true;
+        return 'שלום';
+      });
+      await jobs.run(job, c);
+      expect(files.audio[job.id], hasLength(kDictateRate * 2));
+      expect(jobs.take('ido').single.text, 'שלום');
+    });
+
     test('signed out, or no service: tried again each time the app opens or signs in, and not with each conversation', () async {
       for (final why in ['no_dictate_server', 'signed out']) {
         final files = await leftBehind(DateTime.now().subtract(const Duration(hours: 2)));
@@ -870,6 +883,16 @@ class _Host extends StatelessWidget {
         valueListenable: shown,
         builder: (_, k, _) => k == null ? const Scaffold() : ChatScreen(key: ValueKey(k), identityId: id),
       );
+}
+
+/// Once [full], no text is saved.
+class _FullDisk extends MemoryDictationFiles {
+  bool full = false;
+  @override
+  Future<void> write(String id, String meta, {Uint8List? pcm}) async {
+    if (full && pcm == null) throw StateError('full');
+    await super.write(id, meta, pcm: pcm);
+  }
 }
 
 /// Like a real disk: each write and delete takes a moment.

@@ -629,8 +629,11 @@ class DictationJobs extends ChangeNotifier {
   /// It is all text: only the text waits for its chat, however long that takes.
   Future<void> _dropSound(PendingDictation p) async {
     p.pcm = null;
-    await _write(p);
-    await _write(p, pcm: Uint8List(0));
+    await _inTurn(p, () async {
+      if (!pending.contains(p)) return;
+      await files.write(p.id, p.toJson()); // when this fails, the sound stays
+      await files.write(p.id, p.toJson(), pcm: Uint8List(0));
+    });
   }
 
   /// What did come goes into the field. The recording stays for another try, or is deleted when it had enough.
