@@ -26,7 +26,7 @@ The personality affects style only. The owner's language, truth and accurate rep
 
 ## Automations
 
-The ones that keep the server healthy: `accounts`, `disk-watch`, `freeze-watch`, `leftovers-gc`, `memory-files`, `pressure-watch` and `stall-watch`. `leftovers-gc` starts off, because it deletes files that git ignores. `memory-files` starts off until the company has a GitHub repo. Each is described in [org.yaml](../org.yaml) with a switch, and so is whatever is added.
+The ones that keep the server healthy: `accounts`, `cpu-priority`, `disk-watch`, `freeze-watch`, `leftovers-gc`, `memory-files`, `pressure-watch` and `stall-watch`. `leftovers-gc` starts off, because it deletes files that git ignores. `memory-files` starts off until the company has a GitHub repo. Each is described in [org.yaml](../org.yaml) with a switch, and so is whatever is added.
 
 ## Escalation
 

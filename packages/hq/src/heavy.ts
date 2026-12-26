@@ -72,7 +72,7 @@ export function classesFor(defaults: unknown, charter: HeavyClass[]): Map<string
   return m;
 }
 
-/** What company-run gives the scope: the memory ceiling, and a CPU weight (100 = a shift's share) by the cpus the class asks. */
+/** What company-run gives the scope: the memory ceiling, and a CPU weight by the cpus the class asks, well under the 100 of all the shifts together (cpu-priority.ts). */
 export function scopeProps(c: Pick<HeavyClass, 'memMb' | 'cpu'>): { memoryMax: string; cpuWeight: number } {
-  return { memoryMax: `${c.memMb}M`, cpuWeight: Math.min(1000, Math.max(10, Math.round(c.cpu * 25))) };
+  return { memoryMax: `${c.memMb}M`, cpuWeight: Math.min(50, Math.max(10, Math.round(c.cpu * 5))) };
 }
