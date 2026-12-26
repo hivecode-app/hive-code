@@ -7,7 +7,7 @@ import { createServer, type Server } from 'node:http';
 import { join } from 'node:path';
 import type { HqConfig } from './config.ts';
 import { Store } from './store.ts';
-import { readCharter, repoOfWorktree } from './workspace.ts';
+import { readCharter, repoOfWorktree, runGit } from './workspace.ts';
 import { syncOrg, getIdentity, listIdentities, listProjects, listTones, projectLead, renameTaskWorkers } from './org.ts';
 import { Inbox } from './inbox.ts';
 import { Artifacts } from './artifacts.ts';
@@ -25,6 +25,7 @@ import { Uploads } from './uploads.ts';
 import { AppReleases } from './app-release.ts';
 import { Scheduler } from './scheduler.ts';
 import { taskContext } from './task-context.ts';
+import { ghApi, missingProof } from './task-proof.ts';
 import { Night, type IssueSource } from './night.ts';
 import { Watchdog } from './watchdog.ts';
 import { Rotator } from './rotation.ts';
@@ -64,7 +65,7 @@ import { UsageFeed } from './usage.ts';
 import { AUTOMATION as FREEZE_AUTOMATION, FREEZE_COUNT, FREEZE_REF, FreezeWatch, freezeItem } from './freeze-watch.ts';
 import { markStuck, workerTask } from './permission-mode.ts';
 import { CodexQuota, type CodexLimitsReader } from './codex-quota.ts';
-import { LOCAL, Nodes, RoutingLauncher, nodeToggle, type RemoteNode, type SshRun } from './nodes.ts';
+import { LOCAL, Nodes, RoutingLauncher, nodeToggle, q, type RemoteNode, type SshRun } from './nodes.ts';
 
 /** A broken key file turns FCM off (the old socket and Telegram still work) rather than keeping hq down. */
 function fcmOrOff(file: string): FcmSend | null {
@@ -101,6 +102,8 @@ export interface HqDeps {
   /** What production runs (live.ts): GitHub, and the charters' `live:` commands. */
   liveGit?: LiveGit;
   liveRun?: LiveRun;
+  /** `gh api <args>`, for the PR check before a task closes (task-proof.ts). */
+  ghApi?: (args: string[]) => Promise<string>;
   now?: () => number;
 }
 
@@ -272,6 +275,26 @@ export class Hq {
     this.awaiting.defaultRepoOf = (project) => readCharter(this.cfg.companyDir, project)?.checkouts[0]?.repo ?? null;
     this.awaiting.checkoutsOf = (project) => (readCharter(this.cfg.companyDir, project)?.checkouts ?? []).map((c) => ({ name: c.name, repo: c.repo }));
     this.awaiting.prLinksOf = (id) => recordedTaskPrs(this.store, id);
+    this.scheduler.missingProof = async (task) => {
+      try {
+        return await missingProof({ store: this.store, retryMs: deps.ghApi ? 0 : undefined, gh: deps.ghApi ?? ghApi,
+          git: async (t, args) => {
+            if (!t.machine || t.machine === LOCAL) return runGit(t.worktree!, args);
+            const node = this.nodes.get(t.machine);
+            if (!node) throw new Error(`no node ${t.machine}`);
+            return node.exec(['git', '-C', t.worktree!, ...args].map(q).join(' '), undefined, 30_000);
+          },
+          prRepo: (t, pr) => this.awaiting.resolvePrRepo(t.id, pr),
+          base: (t) => {
+            const ch = t.project ? readCharter(this.cfg.companyDir, t.project) : null, repo = repoOfWorktree(ch, t.worktree);
+            return { repo, branch: (ch?.checkouts.find((c) => c.repo === repo) ?? ch?.checkouts[0])?.defaultBranch ?? 'main' };
+          } }, task);
+      } catch (e) {
+        // A fault in the check itself never keeps a task open.
+        this.store.emit('task.proof_failed', task.identity, { id: task.id, error: (e as Error).message });
+        return null;
+      }
+    };
     this.live = new LiveWatch(this.store, this.awaiting, (project) => readCharter(this.cfg.companyDir, project)?.live ?? [],
       { git: deps.liveGit, run: deps.liveRun, companyDir: this.cfg.companyDir });
     this.awaiting.openerOf = (t) => [openedBy(t), t.project ? projectLead(this.store, t.project) : null, this.cfg.managerId]

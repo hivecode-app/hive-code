@@ -384,7 +384,7 @@
     },
     {
       "name": "status",
-      "description": "Update your working status. With state \"done\" the task closes; always give summary: it is the line רן sees under \"Since you were here\" and \"What finished\". Without summary he sees only the task title. If something still waits on him (a deploy after approval, or something he must check himself), add awaiting and awaiting_note; check or verify reach him as a message in the chat with \"Works\" and \"Doesn't work\". The task closes when the turn ends, and only if you answered every message רן sent you. Otherwise hq tells you \"רן is waiting for an answer on…\" and it stays open. A time estimate (\"ready in 40 minutes\") goes in the eta_min or eta_at, eta_kind and eta_what fields; after done or eta_done it closes with the real time.",
+      "description": "Update your working status. With state \"done\" the task closes; always give summary: it is the line רן sees under \"Since you were here\" and \"What finished\". Without summary he sees only the task title. If something still waits on him (a deploy after approval, or something he must check himself), add awaiting and awaiting_note; check or verify reach him as a message in the chat with \"Works\" and \"Doesn't work\". The task closes when the turn ends, and only if you answered every message רן sent you, nothing is left uncommitted in its worktree and its PR is merged. Otherwise hq tells you what is missing and it stays open. A time estimate (\"ready in 40 minutes\") goes in the eta_min or eta_at, eta_kind and eta_what fields; after done or eta_done it closes with the real time.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -399,6 +399,24 @@
           "summary": {
             "type": "string",
             "description": "With done: one line in his words on what changed for him, no PR or task numbers. no internal terms or acronyms, in his words: GO ← אישור · PR ← שינוי בקוד · CI ← בדיקות · p0–p3 ← דחוף, גבוה, רגיל, נמוך · awaiting ← מחכה לך · deploy ← שחרור · merge ← נכנס לקוד · lease ← הזמנה · sha ← גרסה · commit ← שינוי · task-1234 ← שם המשימה · hq ← השרת · ETA ← זמן משוער · FYI ← לידיעה · shift ← עבודה · session ← שיחה · production ← השירות · build ← בנייה · feature ← יכולת חדשה · passkey ← מפתח גישה. e.g. \"Photos in the chat upload from the phone too\""
+          },
+          "proof": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "With done, when the task has \"Done when\": one item for each, in the same order: {proven: true, how: \"how you know\"} or {proven: false, how: \"why not\"}. In his words, one line each: he sees it"
+          },
+          "not_checked": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "With done: what you did not check, one short line each, in his words, e.g. \"Not tried on a real phone\". He sees it when the task closes"
+          },
+          "stopped": {
+            "type": "string",
+            "description": "With done, only when the work ends on purpose without being finished or merged (dropped, or an experiment): why, one line in his words. Without it hq keeps the task open while files are uncommitted or its PR is not merged"
           },
           "awaiting": {
             "type": "string",
@@ -496,6 +514,17 @@
           "goal": {
             "type": "string",
             "description": "Why the task exists, one line in the owner's language: what should be better when it is done. The worker gets it with the source, the related decisions and the tasks beside it, after the purpose"
+          },
+          "done_when": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What must be true when the task is done: 1 to 3 short lines, in plain words he understands, each something that can be checked, e.g. \"A photo sent from the phone shows up in the chat\". One line is enough for a small task. The worker says for each whether it was proven, and he sees it when the task closes. Without it the task opens and you get a warning"
+          },
+          "no_code": {
+            "type": "boolean",
+            "description": "true for a task whose result is not code (research, design, an inquiry): no PR is expected, and the worker is told to skip the PR, review and merge steps"
           },
           "proposal": {
             "type": "boolean",

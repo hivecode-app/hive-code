@@ -128,11 +128,14 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
     tool('status', 'Update your working status. With state "done" the task closes; always give summary: it is the line ' + O + ' sees under "Since you were here" and "What finished". '
       + 'Without summary ' + he + ' sees only the task title. '
       + 'If something still waits on ' + him + ' (a deploy after approval, or something ' + he + ' must check ' + himself + '), add awaiting and awaiting_note; check or verify reach ' + him + ' as a message in the chat with "Works" and "Doesn\'t work". '
-      + 'The task closes when the turn ends, and only if you answered every message ' + O + ' sent you. Otherwise hq tells you "' + O + ' is waiting for an answer on…" and it stays open. '
+      + 'The task closes when the turn ends, and only if you answered every message ' + O + ' sent you, nothing is left uncommitted in its worktree and its PR is merged. Otherwise hq tells you what is missing and it stays open. '
       + 'A time estimate ("ready in 40 minutes") goes in the eta_min or eta_at, eta_kind and eta_what fields; after done or eta_done it closes with the real time.', {
       state: s('State, e.g. working | blocked | idle | done. On the second server: needs-local when the task needs an emulator, the browser or the main server itself, and it moves there'),
       note: s('Short note'),
       summary: s('With done: one line in ' + his + ' words on what changed for ' + him + ', no PR or task numbers.' + WORDS + 'e.g. "Photos in the chat upload from the phone too"'),
+      proof: { type: 'array', items: { type: 'object' }, description: 'With done, when the task has "Done when": one item for each, in the same order: {proven: true, how: "how you know"} or {proven: false, how: "why not"}. In ' + his + ' words, one line each: ' + he + ' sees it' },
+      not_checked: strs('With done: what you did not check, one short line each, in ' + his + ' words, e.g. "Not tried on a real phone". ' + He + ' sees it when the task closes'),
+      stopped: s('With done, only when the work ends on purpose without being finished or merged (dropped, or an experiment): why, one line in ' + his + ' words. Without it hq keeps the task open while files are uncommitted or its PR is not merged'),
       ...awaitingArgs,
       ...etaArgs,
     }, ['state']),
@@ -149,6 +152,8 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       source: s('The source itself: with quote, ' + his + ' words as they are and not a retelling; with goal or rule, the goal or the rule in one line. Without a source the task opens and you get a warning'),
       source_ref: s('Where the source is: with quote, the msg_id of ' + his + ' message (several: separated by commas); with goal or rule, e.g. dir-0014 or a memory ref'),
       goal: s('Why the task exists, one line in the owner\'s language: what should be better when it is done. The worker gets it with the source, the related decisions and the tasks beside it, after the purpose'),
+      done_when: strs('What must be true when the task is done: 1 to 3 short lines, in plain words ' + he + ' understands, each something that can be checked, e.g. "A photo sent from the phone shows up in the chat". One line is enough for a small task. The worker says for each whether it was proven, and ' + he + ' sees it when the task closes. Without it the task opens and you get a warning'),
+      no_code: { type: 'boolean', description: 'true for a task whose result is not code (research, design, an inquiry): no PR is expected, and the worker is told to skip the PR, review and merge steps' },
       proposal: { type: 'boolean', description: 'true for a proposal: the task does not start until ' + O + ' presses "Start" in the tasks tab. For an idea ' + he + ' did not ask for, not for a task ' + he + ' asked for' },
       priority: { type: 'integer', minimum: 0, maximum: 3, description: 'Priority 0-3, 0 most urgent, default 2. Overrides a p0/p1 title prefix' },
       project: s('The project, e.g. agent-company (default: yours)'),
@@ -295,7 +300,7 @@ export function validateArgs(def: ToolDef, args: unknown): string | null {
 /** Everything a person reads goes out in the owner's language (dir-0002, #51): message text by line, titles whole.
  *  `open_ticket` is not here: an issue is written to GitHub, and that is English. */
 const PERSON_TEXT: Partial<Record<ToolDef['name'], string[]>> = {
-  show: ['note'], tell: ['body'], ask: ['question'], withdraw_ask: ['note'], withdraw_go: ['note'], request_go: ['what'], open_team: ['purpose', 'goal'], request_access: ['why'], reserve: ['note'],
+  show: ['note'], tell: ['body'], ask: ['question'], withdraw_ask: ['note'], withdraw_go: ['note'], request_go: ['what'], open_team: ['purpose', 'goal'], status: ['stopped'], request_access: ['why'], reserve: ['note'],
 };
 const PERSON_TITLE: Partial<Record<ToolDef['name'], string[]>> = {
   show: ['title'], open_team: ['name'], ask: ['headline'], request_go: ['headline'],
@@ -317,6 +322,13 @@ export function languageProblem(def: ToolDef, args: Record<string, unknown>, lan
   for (const k of PERSON_TEXT[def.name] ?? []) {
     const v = args[k];
     const bad = typeof v === 'string' ? wrongLanguageLines(v.replace(FIXED_MARKERS, ' '), language) : [];
+    if (bad.length) return languageReason(`${def.name}.${k}`, bad, language);
+  }
+  // The lines he reads when a task closes: what must be true, how it was proven, what was not checked.
+  for (const k of ['done_when', 'proof', 'not_checked']) {
+    if ((def.name !== 'open_team' && def.name !== 'status') || !Array.isArray(args[k])) continue;
+    const texts = (args[k] as unknown[]).map((x) => (x && typeof x === 'object' ? (x as { how?: unknown }).how : x)).filter((v): v is string => typeof v === 'string');
+    const bad = texts.flatMap((v) => wrongLanguageLines(v, language));
     if (bad.length) return languageReason(`${def.name}.${k}`, bad, language);
   }
   if (def.name === 'compose_home' && Array.isArray(args.blocks)) {

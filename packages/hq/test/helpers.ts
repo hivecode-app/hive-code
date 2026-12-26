@@ -342,6 +342,8 @@ export async function makeEnv(opts: { cfg?: Partial<HqConfig>; deps?: HqDeps; pr
     tabBrowser,
     launcher, now: clock.now,
     telegram: async (t) => { telegrams.push(t); },
+    // Never GitHub from a test: every PR a worker reports is merged, unless the test says otherwise.
+    ghApi: async (args) => (args[0]!.includes('/commits/') ? '[]' : '{"merged":true,"state":"closed"}'),
     webPush: async (sub, payload) => { webPushes.push({ endpoint: sub.endpoint, payload }); },
     ...opts.deps,
   });
