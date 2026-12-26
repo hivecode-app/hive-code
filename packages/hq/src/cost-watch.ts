@@ -11,7 +11,7 @@ import type { EngineEvent } from '@company/shared';
 import type { Hq } from './hq.ts';
 import { openedBy } from './open-tasks.ts';
 import { projectLead } from './org.ts';
-import type { TaskRow } from './scheduler.ts';
+import { CANCELLED_SQL, type TaskRow } from './scheduler.ts';
 import type { Store } from './store.ts';
 
 export const AUTOMATION = 'cost-watch';
@@ -20,11 +20,12 @@ export const MIN_TASKS = 10;
 export const USUAL_TASKS = 100;
 const META = (task: number) => `cost_watch.${task}`;
 const NOW_MAX = 160;
+const usd = (n: number) => `${n < 10 ? Number(n.toFixed(1)) : Math.round(n)}$`;
 
 /** The median cost of the tasks that ended lately; null = too few to say what is usual. */
 export function usualCost(store: Store): number | null {
   const costs = (store.db.prepare(`SELECT (SELECT SUM(cost_usd) FROM turn_cache c WHERE c.task_id = t.id) cost FROM tasks t
-    WHERE t.state = 'done' AND EXISTS (SELECT 1 FROM turn_cache c WHERE c.task_id = t.id AND c.cost_usd > 0)
+    WHERE t.state = 'done' AND NOT ${CANCELLED_SQL} AND EXISTS (SELECT 1 FROM turn_cache c WHERE c.task_id = t.id AND c.cost_usd > 0)
     ORDER BY t.updated_at DESC LIMIT ?`).all(USUAL_TASKS) as { cost: number }[]).map((r) => r.cost).sort((a, b) => a - b);
   if (costs.length < MIN_TASKS) return null;
   const mid = costs.length >> 1;
@@ -53,26 +54,29 @@ export class CostWatch {
     const { store, mailbox, cfg } = this.hq;
     const to = [t.project ? projectLead(store, t.project) : null, openedBy(t), cfg.managerId].find((id) => !!id && id !== t.identity && id !== OWNER);
     if (!to) return;
-    const now = this.doing(t.identity!);
+    const now = this.doing(t.id, t.identity!);
     mailbox.tell({ msg_id: `cost-t${t.id}`, from: 'hq', to, kind: 'system', priority: 'next', ref: `task-${t.id}`,
-      body: `משימה ${t.ref ?? `#${t.id}`} (${t.title}) צרכה עד עכשיו כ-${Math.round(cost)}$ במחירון, פי ${(cost / usual).toFixed(1)} ממשימה רגילה (כ-${Math.round(usual)}$).`
+      body: `משימה ${t.ref ?? `#${t.id}`} (${t.title}) צרכה עד עכשיו כ-${usd(cost)} במחירון, פי ${(cost / usual).toFixed(1)} ממשימה רגילה (כ-${usd(usual)}).`
         + `${now ? `\n${now}` : ''}\nhq לא עצר ולא האט כלום, וההודעה הזאת נשלחת פעם אחת. אם העבודה התרחבה או תקועה, לכתוב ל-\`${t.identity}\`.` });
     store.setMeta(META(t.id), String(store.now()));
     store.emit('task.cost_high', t.identity, { id: t.id, cost, usual, to });
   }
 
-  /** What its worker does, in the worker's own words: the last action it described, or the last thing it wrote. */
-  private doing(identity: string): string | null {
+  /** What its worker does on it, in the worker's own words: the last action it described, or the last thing it wrote. */
+  private doing(task: number, identity: string): string | null {
     const { db } = this.hq.store;
     const rows = db.prepare(`SELECT * FROM (SELECT seq, data FROM events WHERE identity = ? AND type = 'engine.tool_use' ORDER BY seq DESC LIMIT 20)
       UNION ALL SELECT * FROM (SELECT seq, data FROM events WHERE identity = ? AND type = 'engine.text' ORDER BY seq DESC LIMIT 5) ORDER BY seq DESC`)
       .all(identity, identity) as { data: string }[];
+    // A standing worker may be in another conversation meanwhile: only the shifts that worked on this task.
+    const shifts = new Set(db.prepare('SELECT DISTINCT shift FROM turn_cache WHERE task_id = ?').pluck().all(task) as string[]);
     for (const r of rows) {
-      const { ev } = JSON.parse(r.data) as { ev: EngineEvent };
+      const { shift, ev } = JSON.parse(r.data) as { shift: string; ev: EngineEvent };
+      if (!shifts.has(shift)) continue;
       const said = ev.kind === 'text' ? ev.text : ev.kind === 'tool_use' ? (ev.input as { description?: unknown } | null)?.description : null;
       const line = typeof said === 'string' ? said.replace(/\s+/g, ' ').trim() : '';
       if (!line) continue;
-      const busy = db.prepare(`SELECT 1 FROM shifts WHERE identity = ? AND state = 'live' AND in_turn = 1 LIMIT 1`).get(identity);
+      const busy = db.prepare(`SELECT 1 FROM shifts WHERE identity = ? AND state = 'live' AND in_turn = 1 AND id = ? LIMIT 1`).get(identity, shift);
       return `${busy ? 'עכשיו' : 'כרגע בין פעולות. הדבר האחרון'}: ${line.length > NOW_MAX ? `${line.slice(0, NOW_MAX - 1)}…` : line}`;
     }
     return null;

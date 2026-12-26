@@ -30,7 +30,7 @@ async function setup(finished = MIN_TASKS, times?: number) {
   syncOrg(hq.store, hq.cfg.companyDir, ['yoav'], 'yoav');
   let seq = 0;
   const spend = (task: number, usd: number) => hq.store.db.prepare(`INSERT INTO turn_cache (shift, seq, identity, task_id, ts, input_tokens,
-    cache_read_input_tokens, cache_creation_input_tokens, cost_usd) VALUES ('s', ?, 'w', ?, 1, 1, 1, 1, ?)`).run(++seq, task, usd);
+    cache_read_input_tokens, cache_creation_input_tokens, cost_usd) VALUES ('w1-1', ?, 'w', ?, 1, 1, 1, 1, ?)`).run(++seq, task, usd);
   // The usual task costs $6; one expensive task does not move the median.
   for (let i = 0; i < finished; i++) spend(hq.scheduler.addTask({ title: `t${i}`, project: 'lumo', state: 'done' }).id, i ? 6 : 90);
   ensureRuntimeIdentity(hq.store, { id: 'w1', name: 'w1', title: 'Developer', project: 'lumo', reports_to: 'dana' });
@@ -46,6 +46,7 @@ test('at 3 times the usual the team lead hears once: the task, how much against 
     hq.store.emit('engine.text', 'w1', { shift: 'w1-1', seq: 1, ev: { kind: 'text', text: 'מתחיל' } });
     hq.store.emit('engine.tool_use', 'w1', { shift: 'w1-1', seq: 2, ev: { kind: 'tool_use', toolUseId: 'a', name: 'Bash', input: { command: 'TOKEN=hunter2 npm test', description: 'מריץ בדיקות' } } });
     hq.store.emit('engine.tool_use', 'w1', { shift: 'w1-1', seq: 3, ev: { kind: 'tool_use', toolUseId: 'b', name: 'Read', input: { file_path: '/x' } } });
+    hq.store.emit('engine.text', 'w1', { shift: 'w1-9', seq: 1, ev: { kind: 'text', text: 'שיחה אחרת' } });
     spend(task.id, 17);
     hq.costWatch.sweep();
     assert.deepEqual(told(), []);
@@ -80,6 +81,23 @@ test('nobody hears about a finished task, with the switch off, or before there i
     hq.costWatch.sweep();
     assert.equal(told().length, 1);
   } finally { await env.cleanup(); }
+});
+
+test('a cancelled task is not a usual one, and small amounts keep a decimal', async () => {
+  const { env, hq, task, spend, told } = await setup();
+  try {
+    for (let i = 0; i < 15; i++) spend(hq.scheduler.addTask({ title: `c${i}`, state: 'done', labels: ['cancelled'] }).id, 0.5);
+    assert.equal(usualCost(hq.store), 6);
+    hq.store.db.prepare('UPDATE turn_cache SET cost_usd = cost_usd / 20').run();
+    spend(task.id, 1.2);
+    hq.costWatch.sweep();
+    assert.match(told()[0]!.body, /כ-1\.2\$ במחירון, פי 4\.0 ממשימה רגילה \(כ-0\.3\$\)/);
+  } finally { await env.cleanup(); }
+});
+
+test('a limit that is not over 1 falls back to the default', async () => {
+  const { env, hq } = await setup(MIN_TASKS, 0.5);
+  try { assert.equal(hq.cfg.costWatch!.times, undefined); } finally { await env.cleanup(); }
 });
 
 test('costWatch.times sets the limit', async () => {

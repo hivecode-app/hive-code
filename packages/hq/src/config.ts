@@ -333,6 +333,10 @@ export function loadConfig(overrides: Partial<HqConfig> = {}): HqConfig {
     console.warn(`[hq] etaTimeZone ${JSON.stringify(cfg.etaTimeZone)} is not an IANA zone; using ${DEFAULT_ETA_TIME_ZONE}`);
     cfg.etaTimeZone = DEFAULT_ETA_TIME_ZONE;
   }
+  if (cfg.costWatch?.times !== undefined && !(Number(cfg.costWatch.times) > 1)) {
+    console.warn(`[hq] costWatch.times ${JSON.stringify(cfg.costWatch.times)} is not a number over 1; using the default`);
+    delete cfg.costWatch.times;
+  }
   if (process.env.HQ_PORT) cfg.port = Number(process.env.HQ_PORT);
   if (process.env.HQ_HOST) cfg.host = process.env.HQ_HOST;
   return cfg;
