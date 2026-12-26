@@ -372,10 +372,50 @@ void main() {
     expect(on(), findsNothing);
     expect(idleLine(), findsOneWidget);
     expect(find.bySemanticsLabel('הכתבה'), findsOneWidget);
+    expect(hq.ended, isTrue);
+    hq.done('');
+    await settle(tester);
     expect((field(tester), store.error, uploads), ('', null, 0));
     expect(files.audio, isEmpty);
     expect(Dictation.instance.jobs.pending, isEmpty);
     expect(hq.closed, isTrue);
+  });
+
+  testWidgets('he starts to speak as it turns off: the first words are on their way, and land', (tester) async {
+    final store = await open(tester);
+    await start(tester);
+    await speak(tester, 66);
+    expect(on(), findsNothing);
+    hq.done('רגע, עוד משהו');
+    await settle(tester);
+    expect((field(tester), store.error, uploads), ('רגע, עוד משהו', null, 0));
+  });
+
+  testWidgets('it turns off with no words and the connection falls: the recording says what there was', (tester) async {
+    final store = await open(tester);
+    await start(tester);
+    await speak(tester, 66);
+    expect(files.audio, isNotEmpty);
+    hq.drop();
+    await settle(tester);
+    expect((field(tester), store.error, uploads), ('מההקלטה 1 מההקלטה 2', null, 2));
+  });
+
+  testWidgets('the same, and the recording has no speech either: nothing is kept or reported', (tester) async {
+    Dictation.instance = Dictation(
+      recorder: mic,
+      jobs: DictationJobs(files),
+      live: () => LiveDictation(hq.connect),
+      client: DictateClient(baseUrl: 'https://d.example', token: 't', client: MockClient((_) async => http.Response('{"text":""}', 200))),
+    );
+    final store = await open(tester);
+    await start(tester);
+    await speak(tester, 66);
+    hq.drop();
+    await settle(tester);
+    expect((field(tester), store.error), ('', null));
+    expect(files.audio, isEmpty);
+    expect(idleLine(), findsOneWidget);
   });
 
   testWidgets('no words because the link is slow or gone is not silence; the count starts again with the connection', (tester) async {

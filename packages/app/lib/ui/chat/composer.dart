@@ -343,13 +343,9 @@ class _ComposerState extends State<Composer> {
     });
   }
 
-  /// No new words for a while: as if he tapped stop. When nothing was said there is nothing to keep, or to report.
+  /// No new words for a while: as if he tapped stop, also when there were none at all, as the first ones may be on their way.
   void _stopIdle() {
-    if (_live!.text.isEmpty) {
-      _cancelRecording();
-    } else {
-      unawaited(_stopAndTranscribe());
-    }
+    unawaited(_stopAndTranscribe(idle: true));
     setState(() => _wentIdle = true);
   }
 
@@ -364,15 +360,15 @@ class _ComposerState extends State<Composer> {
   }
 
   /// The recording is kept, its live text so far is in the field at once, and the rest comes when it is there.
-  Future<void> _keep(AppStore store, String id, Uint8List pcm, LiveDictation? live) async {
+  Future<void> _keep(AppStore store, String id, Uint8List pcm, LiveDictation? live, {bool idle = false}) async {
     final adding = _jobs.add(id, pcm, heard: live?.text ?? '');
     if (mounted) setState(() => _saving = false);
-    await _transcribeOn(store, await adding, live: live);
+    await _transcribeOn(store, await adding, live: live, idle: idle);
   }
 
   // Nothing after the first await reads [context]: he may have left the chat by then, and the
   // recording still goes out; its text waits for this chat's composer (DictationJobs.take).
-  Future<void> _stopAndTranscribe() async {
+  Future<void> _stopAndTranscribe({bool idle = false}) async {
     if (!recording) return;
     final dict = Dictation.instance;
     final store = StoreScope.read(context);
@@ -401,18 +397,19 @@ class _ComposerState extends State<Composer> {
       return e is DictationError ? _failOn(store, e.message, fault: e.fault) : _failOn(store, kMicFailed);
     }
     _live = null;
-    await _keep(store, id, pcm, live);
+    await _keep(store, id, pcm, live, idle: idle);
   }
 
   /// Sends a kept recording; a failure keeps it, with "לנסות שוב" above the field. [again]: that was tapped, and the
   /// recording goes out once more, on a new live connection when there is one.
-  Future<void> _transcribeOn(AppStore store, PendingDictation job, {LiveDictation? live, bool again = false}) async {
+  Future<void> _transcribeOn(AppStore store, PendingDictation job, {LiveDictation? live, bool again = false, bool idle = false}) async {
     final client = Dictation.instance.client;
     if (client == null || job.running) return live?.cancel();
     if (again) live = Dictation.instance.live?.call();
     try {
-      await _jobs.run(job, client, live: live, again: again);
+      await _jobs.run(job, client, live: live, again: again, idle: idle);
     } on DictationError catch (e) {
+      if (idle && identical(e, kNoSpeech)) return; // the line above the field said it
       _failOn(store, e.message, fault: e.fault);
     }
   }
