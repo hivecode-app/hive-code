@@ -28,6 +28,7 @@ import { GoCloseError, isBareAck, waitingLine } from './mailbox.ts';
 import { FILE_MODES, memoryFilePath } from './memory-files.ts';
 import { blobSha, MAX_TEXT_BYTES, secretIn } from './memory-registry.ts';
 import { matcher, wireQueries } from './recall-queries.ts';
+import { checkReplaces, marksOf, recordsById, replacedBy, ReplaceError, reviewNote } from './memory-replaced.ts';
 import { guarded, requestUrl } from './http-guard.ts';
 import { EstimateError, longEtaWarning, parseEta } from './estimates.ts';
 import { AccessError } from './access.ts';
@@ -461,6 +462,10 @@ export class Ingest {
         // #115: `file` updates a memory file through hq (memory-files.ts), never by editing the main checkout.
         // Routed here and only here: a `registry` the client sent is never trusted.
         delete a.registry;
+        try { checkReplaces(this.hq.store.db, a); } catch (err) {
+          if (err instanceof ReplaceError) throw new IngestError(400, err.message, err.he);
+          throw err;
+        }
         if (a.file === undefined) return { ok: true, id: e.id, result: { stored: true } };
         const file = memoryFilePath(a.file);
         if (!file) throw new IngestError(400, `remember: file must be memory/<path>.md, got ${String(a.file)}`,
@@ -619,7 +624,9 @@ export class Ingest {
     const r = raw as Partial<RecallRequest>;
     if (!r || !s(r.query)) throw new IngestError(400, 'query is required');
     const { queries, note } = wireQueries(r.query, r.queries);
-    const items = this.search(queries, Math.min(50, Math.max(1, Number(r.limit ?? 8))), r.scope ?? '');
+    const limit = Math.min(50, Math.max(1, Number(r.limit ?? 8)));
+    const asked = recordsById(this.hq.store.db, queries, this.hq.store.now());
+    const items = [...asked, ...this.search(queries, limit, r.scope ?? '').filter((i) => !asked.some((x) => x.ref === i.ref))].slice(0, Math.max(limit, asked.length));
     return { items, ...(note ? { note } : {}) };
   }
 
@@ -638,12 +645,14 @@ export class Ingest {
       const w = found(text);
       if (!w.length) continue;
       words.push(w);
-      const line = text.split('\n').find((l) => found(l).length) ?? text.slice(0, 200);
-      items.push({ ref: rel, scope: rel.split('/')[1] ?? 'company', title: text.match(/^#\s+(.+)$/m)?.[1], text: line.slice(0, 400) });
+      items.push({ ref: rel, scope: rel.split('/')[1] ?? 'company', title: text.match(/^#\s+(.+)$/m)?.[1], text });
     }
     const ops = this.hq.store.db.prepare(`SELECT id, identity, op, args FROM ops WHERE op IN ('remember','handoff') ORDER BY received_at DESC LIMIT 2000`).all() as
       { id: string; identity: string; op: string; args: string }[];
+    const replaced = replacedBy(this.hq.store.db);
+    const args = new Map(ops.map((o) => [o.id, o.args]));
     for (const o of ops) {
+      if (replaced.has(o.id)) continue;
       searched++;
       const w = found(o.args);
       if (!w.length) continue;
@@ -651,7 +660,9 @@ export class Ingest {
       items.push({ ref: o.id, scope: o.op === 'handoff' ? 'archive' : 'store', title: `${o.op} · ${o.identity}`, text: o.args.slice(0, 400) });
     }
     const sc = scores(words, searched);
-    return items.map((i, n) => ({ ...i, score: sc[n]! })).sort((x, y) => y.score - x.score).slice(0, limit);
+    return items.map((i, n) => ({ ...i, score: sc[n]! })).sort((x, y) => y.score - x.score).slice(0, limit)
+      .map((i) => (args.has(i.ref) ? { ...i, ...marksOf(i.ref, args.get(i.ref)!, replaced, this.hq.store.now()) }
+        : { ...i, text: (i.text.split('\n').find((l) => found(l).length) ?? i.text.slice(0, 200)).slice(0, 400) }));
   }
 
   /**
@@ -679,7 +690,8 @@ export class Ingest {
     const [first, ...rest] = items;
     const memRoot = this.hq.cfg.companyHome;
     const body = first!.ref.startsWith('memory/') ? readFileSync(join(memRoot, first!.ref), 'utf8') : first!.text;
-    return { top: { ref: first!.ref, body }, others: rest.map((i) => i.ref) };
+    const note = reviewNote(first!);
+    return { top: { ref: first!.ref, body: note ? `(${note})\n${body}` : body }, others: rest.map((i) => (i.review_due ? `${i.ref} (${reviewNote(i)})` : i.ref)) };
   }
 
   /** B.9: browser-memory's browser_ask_user creates a handoff and waits on it here. */

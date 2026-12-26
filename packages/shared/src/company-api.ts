@@ -60,6 +60,14 @@ export interface RecallItem {
   score?: number;
   /** A memory registry read by its path: what `remember` with `mode: replace` sends back as `base_sha`. */
   base_sha?: string;
+  /** Records this one replaced: they no longer come up in a search, and are read by their id. */
+  replaces?: string[];
+  /** Replaced records this one brought back, which are in force. */
+  restores?: string[];
+  /** Only on a replaced record read by its id: what replaced it, then what replaced that. The last one is in force. */
+  replaced_by?: string[];
+  /** The record's review date (YYYY-MM-DD) when it has passed: it may still be right, check before relying on it. */
+  review_due?: string;
 }
 
 export interface RecallResponse {
