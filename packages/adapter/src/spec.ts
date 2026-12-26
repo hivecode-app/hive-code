@@ -133,13 +133,28 @@ export function buildArgs(spec: ShiftSpec): string[] {
 /** Tokens: the CLI compacts on its own as the context nears this (CLAUDE_CODE_AUTO_COMPACT_WINDOW, 100k-1M). */
 export const AUTO_COMPACT_WINDOW = 300_000;
 
+/**
+ * Chromium asks systemd over the session bus for a scope of its own (`app-org.chromium.Chromium-<pid>.scope`) and leaves the
+ * shift's cgroup: it outlives the shift, and its memory is not counted. It has no switch for that. It reads the bus address with
+ * libdbus, which refuses a list with an entry that has no colon; systemd, podman and GLib skip that entry and use the next one.
+ * So a worker's browser stays in the shift, and `company-run`, `systemctl --user` and podman work as before.
+ */
+export const NO_LIBDBUS = 'not-for-chromium;';
+
+export function workerBusAddress(base: NodeJS.ProcessEnv): string | undefined {
+  const bus = base.DBUS_SESSION_BUS_ADDRESS || (base.XDG_RUNTIME_DIR && `unix:path=${base.XDG_RUNTIME_DIR}/bus`);
+  return !bus || bus.startsWith(NO_LIBDBUS) ? bus || undefined : NO_LIBDBUS + bus;
+}
+
 export function buildEnv(spec: ShiftSpec, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
   // Never let a parent session's identity leak into a worker.
   for (const k of Object.keys(env)) {
     if (k.startsWith('CLAUDE_CODE_') || k === 'CLAUDECODE' || k === 'CLAUDE_CONFIG_DIR') delete env[k];
   }
+  const bus = workerBusAddress(base);
   Object.assign(env, {
+    ...(bus ? { DBUS_SESSION_BUS_ADDRESS: bus } : {}),
     DISABLE_AUTOUPDATER: '1',
     // An account switch (B.7) resumes the same session on another account; from 2.1.341 on, `-p` stops there without this.
     CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: '1',
