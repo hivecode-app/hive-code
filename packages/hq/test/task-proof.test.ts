@@ -200,6 +200,10 @@ test('an item answers the condition its `check` names, not the one in its place'
     assert.equal(await t.done({ proof: [later, second, { proven: true, how: 'שלחתי תמונה' }] }), 'done');
     assert.deepEqual(t.proof()!.checks, [{ text: 'תמונה מופיעה', proven: true, how: 'שלחתי תמונה' },
       { text: 'גם בלי קליטה', proven: false, how: 'אין מכשיר' }, { text: 'גם בווידאו', proven: true, how: 'שלחתי סרטון' }]);
+    const copied = await e.start({ done_when: ['תמונה מופיעה', 'גם בלי קליטה.'] });
+    assert.match(e.hq.mailbox.list(copied.worker).find((m) => m.id.startsWith(`task-${copied.id}-`))!.body, /exact text in `check`/);
+    assert.equal(await copied.done({ proof: [{ ...second, check: '2. גם בלי קליטה' }, { check: '1. תמונה מופיעה.', proven: true, how: 'שלחתי תמונה' }] }), 'done', 'copied with its number');
+    assert.deepEqual(copied.proof()!.checks, [{ text: 'תמונה מופיעה', proven: true, how: 'שלחתי תמונה' }, { text: 'גם בלי קליטה.', proven: false, how: 'אין מכשיר' }]);
   } finally { await e.cleanup(); }
 });
 

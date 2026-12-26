@@ -56,7 +56,7 @@ export function checksNote(store: Pick<Store, 'getMeta'>, id: number): string | 
   const parts = [
     no_code ? '**No code in this task** (research, design): no PR, code review or merge, so skip those steps. The result is what you report.' : '',
     checks.length ? ['**Done when:**', ...checks.map((c, i) => `${i + 1}. ${c}`), '',
-      'When you close with `status` done, say for each one in `proof`, in this order, whether it was proven and how, and list in `not_checked` what you did not check. "Not proven" is a good answer when it is the truth: the owner sees it.'].join('\n') : '',
+      'When you close with `status` done, say for each one in `proof`, in this order or with its exact text in `check`, whether it was proven and how, and list in `not_checked` what you did not check. "Not proven" is a good answer when it is the truth: the owner sees it.'].join('\n') : '',
   ].filter(Boolean);
   return parts.length ? parts.join('\n\n') : null;
 }
@@ -74,6 +74,8 @@ export function recordClaim(store: Meta, id: number, op: string, a: Record<strin
   store.setMeta(claimKey(id), JSON.stringify(claim));
 }
 
+/** The conditions are shown to the worker with a number, and it may copy that too, or close the line with a period. */
+const bare = (t: string): string => t.replace(/^\d+[.)]\s+/, '').replace(/\s*\.$/, '');
 /**
  * Which item answers which recorded condition: by its text in `check`, then the items without `check` in order. An item that names
  * another condition is never read as the answer to a recorded one: it is in `rest`, with the items that were left over.
@@ -81,7 +83,7 @@ export function recordClaim(store: Meta, id: number, op: string, a: Record<strin
 function match(checks: string[], proof: Said[]): { answers: (Said | null)[]; rest: Said[] } {
   const answers: (Said | null)[] = checks.map(() => null), left = new Set(proof);
   const take = (i: number, x: Said | undefined) => { if (x) { answers[i] = x; left.delete(x); } };
-  checks.forEach((c, i) => take(i, [...left].find((x) => x.check === c)));
+  checks.forEach((c, i) => take(i, [...left].find((x) => x.check && bare(x.check) === bare(c))));
   checks.forEach((_, i) => { if (!answers[i]) take(i, [...left].find((x) => !x.check)); });
   return { answers, rest: [...left] };
 }
