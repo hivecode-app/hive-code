@@ -1651,7 +1651,7 @@
   "approvalRequest": "בקשת אישור",
   "codeChangeN": "שינוי {n}",
   "workerFinished": "{gender, select, f{סיימה} other{סיים}}",
-  "messageGoesTo": "{gender, select, f{{name} סיימה} other{{name} סיים}}. ההודעה תגיע ל{to}",
+  "messageGoesTo": "{gender, select, f{{name} סיימה} other{{name} סיים}}. {why, select, codex{השיחה התנהלה ב-Codex ואי אפשר להמשיך אותה. } other_machine{השיחה התנהלה על מחשב אחר ואי אפשר להמשיך אותה. } never_ran{המשימה נסגרה לפני שהתחילה בה עבודה. } other{}}ההודעה תגיע ל{to}",
   "messageForwarded": "הועברה",
   "messageForwardedTo": "הועברה ל{to} · ",
   "toTheReply": "לתשובה",
@@ -1659,6 +1659,10 @@
   "toTheTask": "למשימה",
   "remembersUntil": "{gender, select, f{זוכרת} other{זוכר}} את כל השיחה עד {time}",
   "toWorkerFromSummary": "ל{name} · מהסיכום",
+  "serverBusy": "השרת עמוס כרגע",
+  "serverBusyWaiting": "השרת עמוס. ההודעה מחכה ל{name}",
+  "waitFor": "המתנה ל{name}",
+  "sendToLead": "שליחה ל{name}",
   "toLead": "ל{name}",
   "answerReloaded": "השיחה נטענה מחדש, כ-{thousands} אלף טוקנים: {reason, select, idle{עברה יותר משעה} resume{העבודה הופעלה מחדש} compact{השיחה קוצרה} account{החשבון הוחלף} other{הסיבה לא ידועה}}"
 }

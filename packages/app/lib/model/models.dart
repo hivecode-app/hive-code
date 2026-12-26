@@ -157,12 +157,15 @@ class Presence {
 /// The task a worker finished, and who gets what he writes to it now ([messagesTo], null = nobody). When that is the worker
 /// itself, [lead] is who else he can send it to; null = nobody, or an hq that does not offer it.
 class FinishedWork {
-  const FinishedWork({required this.task, required this.title, this.summary, required this.at, this.messagesTo, this.lead, this.cache});
+  const FinishedWork({required this.task, required this.title, this.summary, required this.at, this.messagesTo, this.why, this.lead, this.cache});
   final int task;
   final String title;
   final String? summary;
   final DateTime at;
   final String? messagesTo;
+
+  /// Why it cannot answer itself (hq `why`: codex, other_machine, never_ran); null = it can, or an older hq.
+  final String? why;
 
   final String? lead;
 
@@ -176,6 +179,7 @@ class FinishedWork {
           summary: o['summary'] as String?,
           at: DateTime.fromMillisecondsSinceEpoch(o['at'] as int),
           messagesTo: o['messages_to'] as String?,
+          why: o['why'] as String?,
           lead: o['lead'] as String?,
           cache: switch (o['cache']) {
             {'tokens': final int tokens, 'until': final int until} => (tokens: tokens, until: DateTime.fromMillisecondsSinceEpoch(until)),
@@ -421,6 +425,10 @@ enum Delivery { pendingConnection, queued, delivered, read, handled, forwarded, 
 /// answer to it there (hq `forwarded`).
 typedef ForwardedTo = ({String to, String id, String? reply});
 
+/// [chosen]: he said it waits for the worker; until then hq asks him. [lead]: who can take it instead, null = nobody
+/// (hq `waiting_on.busy`).
+typedef ServerBusy = ({bool chosen, String? lead});
+
 enum Priority { now, next, later }
 
 enum Outcome { ok, error, interrupted, running }
@@ -445,6 +453,7 @@ class UserMsg extends ChatItem {
     this.attachments = const [],
     this.waitingOn,
     this.forwarded,
+    this.serverBusy,
     this.submitted = false,
     this.dictated = false,
     super.seq,
@@ -472,6 +481,9 @@ class UserMsg extends ChatItem {
   WaitingOn? waitingOn;
 
   ForwardedTo? forwarded;
+
+  /// The server is too busy for its finished worker to answer now: hq keeps it, and he chooses.
+  ServerBusy? serverBusy;
 
   /// Images sent with the message. Replaced by the uploaded ones (with hq ids) once they are up.
   List<Attachment> attachments;

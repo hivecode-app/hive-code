@@ -117,6 +117,9 @@ export interface RequestOpts {
   chat?: boolean;
 }
 
+/** Why he cannot talk to a finished worker itself, whatever the load (ShiftManager.chatRefusal). */
+export type ChatRefusal = 'not_finished' | 'never_ran' | 'codex' | 'other_machine';
+
 /** request({forceNew, spareTurn}) found the identity's current shift in the middle of something. */
 export class ShiftBusyError extends Error {}
 
@@ -426,12 +429,12 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
    * Why he cannot talk to this finished worker itself (his message goes to its team lead); null = he can. A worker on Codex
    * or on a node would need an engine or a login that is not its own here.
    */
-  chatRefusal(identity: string): string | null {
+  chatRefusal(identity: string): ChatRefusal | null {
     const last = this.last(identity);
-    if (!this.taskClosed(identity) || !last) return 'not a finished task worker';
-    if (!this.store.db.prepare('SELECT 1 FROM shifts WHERE identity = ? AND context_tokens IS NOT NULL LIMIT 1').get(identity)) return 'it never ran a turn';
-    if (this.cfg.codexLean || last.account === 'codex') return 'it ran on Codex';
-    if ((last.machine ?? LOCAL) !== LOCAL) return `it ran on ${last.machine}`;
+    if (!this.taskClosed(identity)) return 'not_finished';
+    if (!last || !this.store.db.prepare('SELECT 1 FROM shifts WHERE identity = ? AND context_tokens IS NOT NULL LIMIT 1').get(identity)) return 'never_ran';
+    if (this.cfg.codexLean || last.account === 'codex') return 'codex';
+    if ((last.machine ?? LOCAL) !== LOCAL) return 'other_machine';
     return null;
   }
 

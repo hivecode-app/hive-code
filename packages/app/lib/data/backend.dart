@@ -338,6 +338,9 @@ abstract class Backend extends ChangeNotifier {
   Future<Attachment?> uploadAttachment(Attachment a, {Future<void> Function()? changed}) async => a.uploaded('demo-${a.name}');
   Future<List<Map<String, dynamic>>> files({String? chat, int? task, String? kind}) async => [];
 
+  /// His choice for a message the busy server keeps ([UserMsg.serverBusy]): to wait for the worker, or to send it to the lead now.
+  Future<CommandResult> chooseBusy(String identityId, UserMsg msg, {required bool toLead}) async => const CommandResult.fail(null);
+
   Future<CommandResult> retract(String identityId, String msgId);
   Future<CommandResult> stop(String identityId);
   Future<CommandResult> setAutomation(String key, bool enabled);

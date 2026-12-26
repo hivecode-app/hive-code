@@ -131,7 +131,7 @@ class _WithMeta extends StatelessWidget {
 // ───────────────────────────── user / text ─────────────────────────────
 
 class UserBubble extends StatelessWidget {
-  const UserBubble({super.key, required this.msg, required this.identityId, this.onRetract, this.onRetry, this.onStopNow});
+  const UserBubble({super.key, required this.msg, required this.identityId, this.onRetract, this.onRetry, this.onStopNow, this.onBusy});
   final UserMsg msg;
   final String identityId;
   final VoidCallback? onRetract;
@@ -139,6 +139,9 @@ class UserBubble extends StatelessWidget {
 
   /// "עצירה עכשיו" under a message that has waited on one tool for long (the chat's stop, with its confirm).
   final VoidCallback? onStopNow;
+
+  /// The busy server keeps it: wait for the worker, or (true) send it to the lead.
+  final Future<void> Function(bool toLead)? onBusy;
 
   @override
   Widget build(BuildContext context) {
@@ -168,11 +171,12 @@ class UserBubble extends StatelessWidget {
         child: images.isEmpty ? body : IntrinsicWidth(child: body),
       ), // as wide as the image (or the text), WhatsApp
     );
-    final waiting = msg.waitingOn, forwarded = msg.forwarded;
+    final waiting = msg.waitingOn, forwarded = msg.forwarded, busy = msg.serverBusy;
     final pendingMedia = msg.attachments.any((a) => a.id == null && a.transfer != null);
     final under = pendingMedia && msg.delivery != Delivery.failed
         ? _QLine(text: AppLocalizations.of(context).mediaWaiting, link: UiCopy.copy.retract, onTap: onRetract)
         : switch (msg.delivery) {
+            Delivery.queued when busy != null => _BusyLine(busy: busy, worker: StoreScope.of(context).data!.who(identityId).name, onChoose: onBusy),
             // His `now` waits for one running tool only: the line says which, never "בתור".
             Delivery.queued || Delivery.delivered when waiting != null => WaitLine(waiting: waiting, onStop: onStopNow),
             // Otherwise his `now` is on its way this second: no line.
@@ -280,6 +284,67 @@ class _WaitLineState extends State<WaitLine> {
                       ),
                     ),
                   ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Under his message to a finished worker while the server is too busy for it to answer: the choice, and after he chose to
+/// wait, the way out of it.
+class _BusyLine extends StatefulWidget {
+  const _BusyLine({required this.busy, required this.worker, this.onChoose});
+  final ServerBusy busy;
+  final String worker;
+  final Future<void> Function(bool toLead)? onChoose;
+  @override
+  State<_BusyLine> createState() => _BusyLineState();
+}
+
+class _BusyLineState extends State<_BusyLine> {
+  bool _sending = false;
+
+  Future<void> _choose(bool toLead) async {
+    setState(() => _sending = true);
+    await widget.onChoose?.call(toLead);
+    if (mounted) setState(() => _sending = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    UiCopy.watch(context);
+    final p = context.p, lead = widget.busy.lead, chosen = widget.busy.chosen || lead == null;
+    Widget button(String key, String label, bool toLead) => OutlinedButton(
+      key: Key(key),
+      style: OutlinedButton.styleFrom(minimumSize: const Size(0, 48), side: BorderSide(color: p.line), foregroundColor: p.text),
+      onPressed: _sending ? null : () => _choose(toLead),
+      child: Text(label),
+    );
+    return Align(
+      alignment: AlignmentDirectional.centerEnd,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 2, 14, 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              chosen ? UiCopy.copy.serverBusyWaiting(widget.worker) : UiCopy.copy.serverBusy,
+              style: TextStyle(fontFamily: kFont, fontSize: 12, height: 1.5, color: p.text2),
+            ),
+            if (lead != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Wrap(
+                  alignment: WrapAlignment.end,
+                  spacing: 8,
+                  children: [
+                    if (!chosen) button('busy-wait', UiCopy.copy.waitFor(widget.worker), false),
+                    button('busy-lead', UiCopy.copy.sendToLead(StoreScope.of(context).data!.who(lead).name), true),
+                  ],
                 ),
               ),
           ],

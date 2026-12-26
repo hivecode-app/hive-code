@@ -196,6 +196,19 @@ class FakeBackend extends Backend {
   }
 
   @override
+  Future<CommandResult> chooseBusy(String identityId, UserMsg msg, {required bool toLead}) async {
+    final busy = msg.serverBusy, lead = busy?.lead;
+    if (busy == null || toLead && lead == null) return const CommandResult.fail(null);
+    msg.serverBusy = toLead ? null : (chosen: true, lead: lead);
+    if (toLead) {
+      msg.delivery = Delivery.forwarded;
+      msg.forwarded = (to: lead!, id: '${msg.id}-fwd', reply: null);
+    }
+    notifyListeners();
+    return const CommandResult.ok();
+  }
+
+  @override
   Future<CommandResult> retract(String identityId, String msgId) async {
     final chat = _data!.chats[identityId];
     final m = chat?.items.whereType<UserMsg>().where((m) => m.id == msgId).firstOrNull;

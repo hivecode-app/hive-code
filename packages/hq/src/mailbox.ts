@@ -11,7 +11,7 @@ import { g, loadNames, OWNER, englishLines, hebrewLines, type OwnerLanguage, typ
 import type { Store } from './store.ts';
 import type { HqConfig } from './config.ts';
 import type { Inbox } from './inbox.ts';
-import type { ShiftManager, ShiftRow } from './shifts.ts';
+import type { ChatRefusal, ShiftManager, ShiftRow } from './shifts.ts';
 import { closedAt } from './finished-brief.ts';
 import { turnMiss, type MissReason } from './cache-use.ts';
 import { getIdentity, isStandingWorker, projectLead } from './org.ts';
@@ -53,7 +53,7 @@ export interface MessageRow {
   attachments: AttachmentDTO[] | null;
   artifact?: ArtifactInfo;
   /** His `now` waits for this running tool (not safe to stop); the bubble says so until the worker reads it. */
-  waiting_on: WaitingOn | null;
+  waiting_on: WaitingOn | ServerBusy | null;
   /** 1 = for the record only: never wakes the recipient, goes in with its next turn or shift (heldFyi). */
   fyi: number;
   /** His message: the worker's first streamed word after reading it (reply-times.ts). */
@@ -71,20 +71,28 @@ export interface MessageRow {
 
 const DICTATED_NOTE = '(Dictated by voice: some words may be misheard. Read for what was meant, and ask when a word that matters does not make sense.)';
 
+/**
+ * His message to a finished worker, kept while the server is too busy to bring the worker up. `choose`: he has not said yet
+ * whether it waits or goes to `lead` (null = nobody else can take it). `wait`: he chose to wait.
+ */
+export interface ServerBusy { busy: 'choose' | 'wait'; lead: string | null }
+const serverBusy = (m: Pick<MessageRow, 'state' | 'waiting_on'>): ServerBusy | null =>
+  m.state === 'queued' && m.waiting_on && 'busy' in m.waiting_on ? m.waiting_on : null;
+
 /** `reply`: the first answer to the copy, in the conversation with `to`. */
 export interface ForwardedTo { to: string; id: string; reply: string | null }
 
 /**
  * A worker whose task is done: what it finished, and who gets what he writes to it: the worker itself while it can still
- * talk (shifts.ts chatRefusal), else whoever is responsible (null = nobody). `cache`: until when it answers with its whole
- * conversation; null = from its summary. `lead`: who else he can send it to, whoever is responsible.
+ * talk, else whoever is responsible (null = nobody), and `why` (shifts.ts chatRefusal). `cache`: until when it answers with
+ * its whole conversation; null = from its summary. `lead`: who else he can send it to, whoever is responsible.
  */
-export interface FinishedWorker { task: number; title: string; summary: string | null; at: number; messages_to: string | null;
+export interface FinishedWorker { task: number; title: string; summary: string | null; at: number; messages_to: string | null; why: ChatRefusal | null;
   cache: { tokens: number; until: number } | null; lead: string | null }
 
 type StoredRow = Omit<MessageRow, 'attachments' | 'waiting_on' | 'forwarded' | 'cache_miss'> & { attachments: string | null; waiting_on: string | null; cache_miss: string | null };
 const hydrate = (r: StoredRow): MessageRow => ({ ...r, attachments: r.attachments ? JSON.parse(r.attachments) as AttachmentDTO[] : null,
-  waiting_on: r.waiting_on ? JSON.parse(r.waiting_on) as WaitingOn : null, forwarded: null,
+  waiting_on: r.waiting_on ? JSON.parse(r.waiting_on) as WaitingOn | ServerBusy : null, forwarded: null,
   cache_miss: r.cache_miss ? JSON.parse(r.cache_miss) as MessageRow['cache_miss'] : null });
 
 /** Tools whose output the owner already sees as its own item: a turn that used one has no text reply (chat.md §2.3א). */
@@ -227,7 +235,7 @@ export class Mailbox {
   nodeFallback: ((identity: string) => Promise<boolean>) | null = null;
   /** #224: a stale task brief its worker never took: true = the scheduler took it back (the task starts again). */
   briefStale: ((m: MessageRow) => Promise<boolean>) | null = null;
-  /** The machine is too loaded for one more shift: a finished worker is not brought up to talk. */
+  /** The machine is too loaded for one more shift: his message to a finished worker is kept, and he chooses (holdBusy). */
   chatBusy: (() => boolean) | null = null;
   /** #224: a task worker between failed starts: its next start brings it up, so nothing here wakes it. */
   startPending: ((identity: string) => boolean) | null = null;
@@ -313,8 +321,8 @@ export class Mailbox {
   }
 
   /** What his message waits for, to the app on the same `message.state` stream (the state itself is unchanged). */
-  private setWaiting(id: string, w: WaitingOn): void {
-    this.store.db.prepare('UPDATE messages SET waiting_on = ? WHERE id = ?').run(JSON.stringify(w), id);
+  private setWaiting(id: string, w: WaitingOn | ServerBusy | null): void {
+    this.store.db.prepare('UPDATE messages SET waiting_on = ? WHERE id = ?').run(w && JSON.stringify(w), id);
     const m = this.get(id)!;
     this.store.emit('message.state', m.to_identity, { id, state: m.state, from: m.from_identity, to: m.to_identity, waiting_on: w });
   }
@@ -452,6 +460,7 @@ export class Mailbox {
     if (!force && this.heldFyi(m)) return;
     // Gathered (24/10, quota): a worker's message that can wait waits for the batch, and wakes the worker once for all of it.
     if (!force && this.heldUntil(m) > this.store.now()) return;
+    if (this.holdBusy(m)) return;
     this.store.db.prepare('UPDATE messages SET attempts = attempts + 1, last_attempt_at = ? WHERE id = ?').run(this.store.now(), id);
 
     if (m.to_identity === 'hq') {
@@ -514,7 +523,7 @@ export class Mailbox {
     if (!shift) {
       // A task worker whose task is done is not woken again (it would take a slot as <identity>-2).
       if (this.taskClosed(m.to_identity)) {
-        if (m.from_identity !== OWNER || m.kind !== 'tell' || !this.canTalk(m.to_identity)) { this.failClosed(m); return; }
+        if (m.from_identity !== OWNER || m.kind !== 'tell' || this.shifts.chatRefusal(m.to_identity) != null) { this.failClosed(m); return; }
         // He wrote to it: it comes up to talk only. A start that fails passes the message on (`ended`, or here).
         try { await this.shifts.request(m.to_identity, { reason: 'message', chat: true }); } catch (e) {
           this.store.emit('mailbox.chat_failed', m.to_identity, { id, error: (e as Error).message });
@@ -535,6 +544,37 @@ export class Mailbox {
       }
     }
     // shift exists but not live yet: `live` → flush() delivers it.
+  }
+
+  /**
+   * The server is too busy to bring a finished worker up for his message: it is kept, and he chooses to wait or to send it
+   * to the lead. Kept as never attempted, so every sweep tries again and none calls it stale. Room before he chose: it goes
+   * to the worker he wrote to, as if the server had never been busy.
+   */
+  private holdBusy(m: MessageRow): boolean {
+    const held = serverBusy(m);
+    if (m.from_identity === OWNER && m.kind === 'tell' && !this.shifts.current(m.to_identity) && this.taskClosed(m.to_identity)
+      && this.shifts.chatRefusal(m.to_identity) == null && this.chatBusy?.()) {
+      if (held) return true;
+      // He already waits for this worker: what he adds waits too, without asking again.
+      const waits = this.store.db.prepare(`SELECT 1 FROM messages WHERE to_identity = ? AND state = 'queued' AND json_extract(waiting_on, '$.busy') = 'wait' LIMIT 1`).get(m.to_identity);
+      this.store.db.prepare('UPDATE messages SET last_attempt_at = NULL WHERE id = ?').run(m.id);
+      this.setWaiting(m.id, { busy: waits ? 'wait' : 'choose', lead: this.responsibleFor(m.to_identity) });
+      return true;
+    }
+    // On its way, so no longer his to send elsewhere (chooseBusy).
+    if (held) this.setWaiting(m.id, null);
+    return false;
+  }
+
+  /** His choice for a message holdBusy keeps. False: it is no longer kept (it went on), or nobody else can take it. */
+  chooseBusy(id: string, to: 'worker' | 'lead'): boolean {
+    const m = this.get(id), held = m && serverBusy(m);
+    if (!held) return false;
+    if (to === 'worker') { this.setWaiting(id, { ...held, busy: 'wait' }); return true; }
+    if (!this.responsibleFor(m.to_identity)) return false;
+    this.failClosed(m);
+    return true;
   }
 
   /**
@@ -930,11 +970,6 @@ export class Mailbox {
     return () => { for (const id of ids) if (this.get(id)?.state === 'seen') this.setState(id, 'handled'); };
   }
 
-  /** What he writes to this finished worker reaches the worker itself; false = whoever is responsible gets it. */
-  private canTalk(identity: string, busy = this.chatBusy): boolean {
-    return this.shifts.chatRefusal(identity) == null && (!!this.shifts.current(identity) || !busy?.());
-  }
-
   /** What a finished worker is told with each of his messages. Here and not in its system prompt: a change there loses the prompt cache. */
   private chatNote(identity: string): string {
     const to = this.responsibleFor(identity);
@@ -943,13 +978,13 @@ export class Mailbox {
   }
 
   /** What a task worker whose task is done finished, and who gets what he writes to it. Null while its task is open. */
-  finished(identity: string, busy = this.chatBusy): FinishedWorker | null {
+  finished(identity: string): FinishedWorker | null {
     if (!this.taskClosed(identity)) return null;
     const t = this.store.db.prepare('SELECT id, title, summary, updated_at FROM tasks WHERE identity = ? ORDER BY id DESC LIMIT 1')
       .get(identity) as { id: number; title: string; summary: string | null; updated_at: number };
-    const lead = this.responsibleFor(identity);
-    return { task: t.id, title: t.title, summary: t.summary, at: closedAt(this.store, t), lead,
-      ...(this.canTalk(identity, busy) ? { messages_to: identity, cache: this.shifts.chatCache(this.shifts.last(identity)!) }
+    const lead = this.responsibleFor(identity), why = this.shifts.chatRefusal(identity);
+    return { task: t.id, title: t.title, summary: t.summary, at: closedAt(this.store, t), lead, why,
+      ...(why == null ? { messages_to: identity, cache: this.shifts.chatCache(this.shifts.last(identity)!) }
         : { messages_to: lead, cache: null }) };
   }
 

@@ -280,6 +280,16 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
       attachments: strings(b.attachments, 'attachments'), chat: true, pass_on: b.pass_on === true, dictated: b.dictated === true,
     }) };
   });
+  // His message to a finished worker, kept while the server is busy: wait for the worker, or send it to the lead now.
+  route('POST', '/api/messages/:id/busy', async ({ params, body, caller }) => {
+    ownerOnly(caller);
+    const to = oneOf((await body()).to, ['worker', 'lead'] as const, 'to');
+    if (!to) throw new HttpError(400, 'to is required');
+    const id = decodeURIComponent(params[0]!);
+    if (!hq.mailbox.get(id)) throw new HttpError(404, 'message not found');
+    if (!hq.mailbox.chooseBusy(id, to)) throw new HttpError(409, 'the message is not waiting for the server');
+    return { message: hq.mailbox.get(id) };
+  });
   route('POST', '/api/messages/:id/handled', ({ params }) => ({ ok: hq.mailbox.markHandled(decodeURIComponent(params[0]!)) }));
 
   // His conversations as in WhatsApp (conversations.ts): unread per conversation, read on any device, mute.

@@ -142,6 +142,29 @@ void main() {
     expect(hq.data!.conversation('agent-company-t1')!.muted, isTrue);
   });
 
+  test('hq backend: a message the busy server keeps is still there after a reload, and goes away when it is sent on', () async {
+    final fake = _FakeHq();
+    await fake.start();
+    addTearDown(() => fake.server.close(force: true));
+    fake.history['agent-company-t1'] = [
+      {'id': 'b1', 'from_identity': 'owner', 'to_identity': 'agent-company-t1', 'kind': 'tell', 'body': 'b1', 'created_at': 500, 'state': 'queued', 'waiting_on': {'busy': 'choose', 'lead': 'yoav'}},
+    ];
+    final hq = HqBackend(baseUrl: fake.url, token: 't');
+    addTearDown(hq.dispose);
+    await hq.start();
+    await until(() => hq.status.state == LinkState.online);
+    await hq.openConversation('agent-company-t1');
+    UserMsg msg() => hq.data!.chats['agent-company-t1']!.items.whereType<UserMsg>().single;
+    expect(msg().serverBusy, (chosen: false, lead: 'yoav'));
+    void state(int seq, String state, Object? waiting) => fake.send({'seq': seq, 'type': 'message.state', 'identity': 'agent-company-t1', 'data': {
+      'id': 'b1', 'state': state, 'from': 'owner', 'to': 'agent-company-t1', 'waiting_on': ?waiting}});
+    state(101, 'queued', {'busy': 'wait', 'lead': 'yoav'});
+    await until(() => msg().serverBusy?.chosen == true);
+    state(102, 'delivered', null);
+    await until(() => msg().delivery == Delivery.delivered);
+    expect(msg().serverBusy, isNull);
+  });
+
   test('hq backend: a message to a finished worker says who has it, from the history and live', () async {
     final fake = _FakeHq();
     await fake.start();

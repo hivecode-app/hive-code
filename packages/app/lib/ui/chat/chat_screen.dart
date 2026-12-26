@@ -741,7 +741,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Object? _rowSig(ChatItem it, String? hitId) => switch (it) {
         TextMsg() => (it.text, it.streaming, it.author, it.attachments.length, it.cacheMiss, selected == it.id, hitId == it.id, _flash == it.id, Object.hashAll([for (final t in _taskCards[it.id] ?? const <TaskProgress>[]) (t.id, t.title, t.stage)])),
-        UserMsg() => (it.text, it.delivery, it.priority, it.waitingOn, it.forwarded, it.replyTo?.text, selected == it.id, hitId == it.id, _flash == it.id),
+        UserMsg() => (it.text, it.delivery, it.priority, it.waitingOn, it.forwarded, it.serverBusy, it.replyTo?.text, selected == it.id, hitId == it.id, _flash == it.id),
         _ => null,
       };
 
@@ -836,6 +836,7 @@ class _ChatScreenState extends State<ChatScreen> {
           },
           onStopNow: () => _stop(chat, d.who(widget.identityId)),
           onRetry: () => store.resend(widget.identityId, it),
+          onBusy: (toLead) => store.chooseBusy(widget.identityId, it, toLead: toLead),
         ),
       TextMsg() => TextBubble(msg: it, from: widget.identityId, footer: [for (final t in _taskCards[it.id] ?? const <TaskProgress>[]) TaskRefCard(task: t)]),
       ToolGroup() when _taskCards[it.id] != null => Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [

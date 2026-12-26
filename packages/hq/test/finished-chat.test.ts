@@ -9,7 +9,8 @@ import { shiftDir, statePaths, type EngineEvent } from '@company/shared';
 import { ensureRuntimeIdentity } from '../src/org.ts';
 import { hostArgs } from '../src/shifts.ts';
 import { modeStats } from '../src/permission-mode.ts';
-import { makeEnv, until, type TestEnv } from './helpers.ts';
+import { Hq } from '../src/hq.ts';
+import { FakeTabBrowser, makeEnv, pairDevice, until, type TestEnv } from './helpers.ts';
 
 const HOUR = 60 * 60_000;
 /** hq calls the cache expired a minute early (cache-use.ts CACHE_MARGIN_MS). */
@@ -326,21 +327,151 @@ test('it can pass a change on with tell; any other op is refused, but not one fr
   } finally { await env.cleanup(); }
 });
 
-test('a loaded machine, a start that fails: the message goes to the lead, and no session is started for nothing', async () => {
+test('a start that fails: the message goes to the lead', async () => {
   const { env, cwd } = await finishedWorker();
   try {
-    env.hq.scheduler.loadInfo = () => ({ load1: 100, cpus: 8 });
-    assert.equal(finished(env).messages_to, 'eli');
-    write(env, 'm1');
-    await wentToLead(env, 'm1');
-    assert.equal(env.launcher.launches.filter((l) => l.identity === 'w1').length, 1);
-
-    env.hq.scheduler.loadInfo = () => ({ load1: 0.5, cpus: 8 });
     const launch = env.launcher.launch.bind(env.launcher);
     env.launcher.launch = async (spec) => { if (spec.identity === 'w1') throw new Error('systemd-run failed (test)'); return launch(spec); };
-    write(env, 'm2');
-    await wentToLead(env, 'm2');
+    write(env, 'm1');
+    await wentToLead(env, 'm1');
     assert.equal(existsSync(cwd), false);
+  } finally { await env.cleanup(); }
+});
+
+const BUSY = {
+  cpu: (env: TestEnv) => { env.hq.scheduler.loadInfo = () => ({ load1: 23.3, cpus: 8 }); },
+  memory: (env: TestEnv) => { env.hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 300 }); },
+};
+const calm = (env: TestEnv) => {
+  env.hq.scheduler.loadInfo = () => ({ load1: 0.5, cpus: 8 });
+  env.hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 19_000 });
+};
+const waiting = (env: TestEnv, id: string) => { const m = env.hq.mailbox.get(id)!; return [m.state, m.waiting_on, m.forwarded]; };
+const launches = (env: TestEnv) => env.launcher.launches.filter((l) => l.identity === 'w1').length;
+
+for (const why of ['cpu', 'memory'] as const) {
+  test(`the server is busy (${why}): his message goes to nobody until he chooses; he waits, and the worker gets it once`, async () => {
+    const { env } = await finishedWorker();
+    const { hq, clock } = env;
+    try {
+      BUSY[why](env);
+      assert.deepEqual([finished(env).messages_to, finished(env).why], ['w1', null], 'the load does not change who it is for');
+      write(env, 'm1');
+      assert.deepEqual(waiting(env, 'm1'), ['queued', { busy: 'choose', lead: 'eli' }, null]);
+      // Long after the 60 seconds that call a message stale.
+      for (let i = 0; i < 4; i++) { clock.advance(env.cfg.timers.deliveryTimeoutMs + 1); await hq.mailbox.sweep(); }
+      assert.deepEqual(waiting(env, 'm1'), ['queued', { busy: 'choose', lead: 'eli' }, null]);
+      assert.equal(launches(env), 1);
+
+      assert.equal(hq.mailbox.chooseBusy('m1', 'worker'), true);
+      write(env, 'm2', 'ועוד');
+      assert.deepEqual(waiting(env, 'm2'), ['queued', { busy: 'wait', lead: 'eli' }, null], 'what he adds waits without asking again');
+      clock.advance(env.cfg.timers.deliveryTimeoutMs + 1);
+      await hq.mailbox.sweep();
+      assert.equal(launches(env), 1);
+
+      calm(env);
+      await hq.mailbox.sweep();
+      const host = await read(env, 'm1', env.hq.shifts.current('w1')!.id);
+      await until(() => hq.mailbox.get('m2')!.state === 'delivered', 3000, 'm2 delivered');
+      assert.equal(hq.mailbox.get('m1')!.waiting_on, null);
+      assert.equal(hq.mailbox.chooseBusy('m1', 'lead'), false, 'it is on its way: too late to send it elsewhere');
+      await hq.mailbox.sweep();
+      assert.deepEqual(host.sent.map((m) => m.msgId), ['m1', 'm2']);
+      assert.equal(launches(env), 2);
+      assert.equal(hq.mailbox.get('m1-fwd'), undefined);
+    } finally { await env.cleanup(); }
+  });
+}
+
+test('the server is busy: he sends it to the lead, at once or after he chose to wait, and the other message goes on waiting', async () => {
+  const { env } = await finishedWorker();
+  const { hq } = env;
+  try {
+    BUSY.cpu(env);
+    write(env, 'm1');
+    write(env, 'm2', 'ועוד');
+    assert.equal(hq.mailbox.chooseBusy('m1', 'lead'), true);
+    await wentToLead(env, 'm1');
+    assert.match(hq.mailbox.get('m1-fwd')!.body, /למה בחרת בזה\?/);
+    assert.equal(hq.mailbox.chooseBusy('m1', 'lead'), false, 'a second tap sends nothing');
+    hq.mailbox.chooseBusy('m2', 'worker');
+    assert.deepEqual(waiting(env, 'm2'), ['queued', { busy: 'wait', lead: 'eli' }, null]);
+    assert.equal(hq.mailbox.chooseBusy('m2', 'lead'), true);
+    await wentToLead(env, 'm2');
+    calm(env);
+    await hq.mailbox.sweep();
+    assert.equal(launches(env), 1);
+  } finally { await env.cleanup(); }
+});
+
+test('room again before he chose: the worker he wrote to gets it, not the lead', async () => {
+  const { env } = await finishedWorker();
+  try {
+    BUSY.memory(env);
+    write(env, 'm1');
+    calm(env);
+    await env.hq.mailbox.sweep();
+    await read(env, 'm1');
+    assert.equal(env.hq.mailbox.get('m1')!.forwarded, null);
+  } finally { await env.cleanup(); }
+});
+
+test('hq restarts while it waits: the message and his choice are still there, and it is delivered once', async () => {
+  const { env } = await finishedWorker();
+  try {
+    BUSY.cpu(env);
+    write(env, 'm1');
+    write(env, 'm2', 'ועוד');
+    env.hq.mailbox.chooseBusy('m1', 'worker');
+    await env.hq.stop();
+    env.hq = new Hq(env.cfg, { launcher: env.launcher, now: env.clock.now, tabBrowser: new FakeTabBrowser() });
+    calm(env);
+    BUSY.cpu(env);
+    await env.hq.start({ listen: false, timers: false });
+    env.clock.advance(10 * env.cfg.timers.deliveryTimeoutMs);
+    await env.hq.mailbox.sweep();
+    assert.deepEqual(waiting(env, 'm1'), ['queued', { busy: 'wait', lead: 'eli' }, null]);
+    assert.deepEqual(waiting(env, 'm2'), ['queued', { busy: 'choose', lead: 'eli' }, null]);
+    calm(env);
+    await env.hq.mailbox.sweep();
+    const host = await read(env, 'm1', env.hq.shifts.current('w1')!.id);
+    await env.hq.mailbox.sweep();
+    await until(() => env.hq.mailbox.get('m2')!.state === 'delivered', 3000, 'm2 delivered');
+    assert.deepEqual(host.sent.map((m) => m.msgId), ['m1', 'm2']);
+  } finally { await env.cleanup(); }
+});
+
+test('the server is busy and the worker cannot answer at all: the lead gets it at once, and the board says why', async () => {
+  const { env } = await finishedWorker();
+  try {
+    BUSY.cpu(env);
+    env.hq.store.db.prepare(`UPDATE shifts SET account = 'codex' WHERE identity = 'w1'`).run();
+    assert.deepEqual([finished(env).messages_to, finished(env).why], ['eli', 'codex']);
+    write(env, 'm1');
+    await wentToLead(env, 'm1');
+    env.hq.store.db.prepare(`UPDATE shifts SET account = NULL, machine = 'other' WHERE identity = 'w1'`).run();
+    assert.equal(finished(env).why, 'other_machine');
+  } finally { await env.cleanup(); }
+});
+
+test('the choice over the API: only his device, and a message that is not waiting is refused', async () => {
+  const { env } = await finishedWorker({ listen: true });
+  const { hq } = env;
+  try {
+    const device = pairDevice(hq), admin = readFileSync(join(env.cfg.stateDir, 'api-token'), 'utf8').trim();
+    const post = async (id: string, to: string, token = device) => (await fetch(`http://127.0.0.1:${hq.port}/api/messages/${id}/busy`,
+      { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ to }) })).status;
+    BUSY.cpu(env);
+    write(env, 'm1');
+    assert.equal(await post('m1', 'lead', admin), 403);
+    assert.equal(await post('m1', 'someone'), 400);
+    assert.equal(await post('nope', 'lead'), 404);
+    assert.equal(await post('m1', 'worker'), 200);
+    assert.deepEqual(waiting(env, 'm1')[1], { busy: 'wait', lead: 'eli' });
+    assert.equal(await post('m1', 'lead'), 200);
+    assert.equal(await post('m1', 'lead'), 409);
+    await wentToLead(env, 'm1');
   } finally { await env.cleanup(); }
 });
 
