@@ -69,6 +69,13 @@ class LiveDictation extends ChangeNotifier {
   static const lost = Duration(seconds: 20);
   static const _bytesPerSecond = 16000 * 2;
 
+  /// This long without a new word and the microphone turns off, as in Claude Code's tap mode:
+  /// https://code.claude.com/docs/en/voice-dictation
+  static const wordless = Duration(seconds: 60);
+
+  /// How much sound one `received` of hq stands for (dictate-live.ts `RECEIVED_EVERY`).
+  static const _receivedEvery = 64 * 1024;
+
   /// What will not change any more, and what still may.
   String settled = '';
   String interim = '';
@@ -86,6 +93,10 @@ class LiveDictation extends ChangeNotifier {
   /// The service listened to the end and heard no words.
   bool silent = false;
 
+  /// The service listened to [wordless] of sound and heard no new word in it. Counted in sound that hq confirmed, and not by
+  /// the clock: a slow link, or none, only means that the words are late. Every connection counts from its start.
+  bool get idle => _link != null && !_ending && _received - _wordsAt >= wordless.inSeconds * _bytesPerSecond;
+
   LiveLink? _link;
   StreamSubscription<dynamic>? _events;
   final _sound = <Uint8List>[];
@@ -95,6 +106,9 @@ class LiveDictation extends ChangeNotifier {
   bool _once = false;
   bool _confirms = false; // this hq says when it receives
   int _opens = 0, _misses = 0;
+  int _received = 0; // how much of the sound hq has, on this connection
+  int _wordsAt = 0; // how much there was when the last new word came, or when this connection opened
+  String _last = ''; // the text as this connection last sent it
   Timer? _timer;
   Timer? _lost;
 
@@ -110,6 +124,9 @@ class LiveDictation extends ChangeNotifier {
     _link = link;
     _opens++;
     _misses = 0;
+    _received = 0;
+    _wordsAt = _bytes;
+    _last = '';
     _events = link.events.listen(_heard, onError: (_) => _fell(), onDone: _fell);
     _sound.forEach(link.send);
     if (_ending) _end();
@@ -198,8 +215,12 @@ class LiveDictation extends ChangeNotifier {
       noFallback = true;
     } else if (m['type'] == 'received') {
       _confirms = true;
+      _received += _receivedEvery;
     } else if (m['type'] == 'text') {
       final (sure, maybe) = (word('settled'), word('interim'));
+      final now = '$sure $maybe'.trim();
+      if (now != _last) _wordsAt = _bytes;
+      _last = now;
       if (reconnecting && sure.length + maybe.length < settled.length + interim.length) return;
       reconnecting = false;
       settled = sure;

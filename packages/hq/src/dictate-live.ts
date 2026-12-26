@@ -22,6 +22,7 @@ export const LIVE_PATH = '/api/dictate/live';
 export const LIVE_TOGGLE = 'dictation-live';
 const USER_AGENT = 'hive-code-dictation/1';
 const BYTES_PER_SECOND = 32_000;
+/** The app counts the sound by it (live_dictation.dart `_receivedEvery`). */
 const RECEIVED_EVERY = 64 * 1024;
 
 /** Where it goes and how long hq waits; the tests replace them. */

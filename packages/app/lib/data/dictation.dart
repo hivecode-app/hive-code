@@ -451,7 +451,8 @@ class DictationJobs extends ChangeNotifier {
   /// stays, with what was done so far, and the [DictationError] is rethrown. [live]: when it brings the
   /// whole text there is nothing to send; otherwise the recording goes out as if it had not been.
   /// [again]: he tapped "try again", and [live] is a new connection that gets the kept recording first.
-  Future<void> run(PendingDictation p, DictateClient client, {LiveDictation? live, bool again = false}) async {
+  /// [idle]: the microphone turned off by itself, and when the service says too that nothing was said, that is the end of it.
+  Future<void> run(PendingDictation p, DictateClient client, {LiveDictation? live, bool again = false, bool idle = false}) async {
     if (p.running) throw StateError('already running');
     final over = Completer<void>();
     if (live != null && !again) p.finishing = over.future;
@@ -475,6 +476,7 @@ class DictationJobs extends ChangeNotifier {
         } catch (_) {}
         return;
       }
+      if (idle && live != null && live.silent) return await _drop(p);
       // Another try that fell earlier than the one before it has nothing to add to the field.
       if (live != null && live.text.length > p.placed.length && live.text.length > p.heard.length) {
         p.heard = live.text;

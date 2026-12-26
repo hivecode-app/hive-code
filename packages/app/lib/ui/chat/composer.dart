@@ -55,6 +55,7 @@ class _ComposerState extends State<Composer> {
   bool _awaitingWords = false; // a message on its way waits for the end of the dictation
   bool recording = false;
   bool _starting = false;
+  bool _wentIdle = false; // the microphone turned off by itself: said until he goes on
 
   bool _saving = false; // from the stop until its recording is a job
 
@@ -161,6 +162,7 @@ class _ComposerState extends State<Composer> {
       _open[widget.identityId] = this;
       _bindPaste();
       _toLead = null;
+      _wentIdle = false;
       _tick?.cancel();
       _tick = null;
       WidgetsBinding.instance.addPostFrameCallback((_) => _jobsChanged());
@@ -212,6 +214,7 @@ class _ComposerState extends State<Composer> {
 
   Future<void> _send(Priority p) async {
     if (_sending) return;
+    if (_wentIdle) setState(() => _wentIdle = false);
     final id = widget.identityId, quote = widget.quote;
     final ending = [for (final j in _pending) if (j.live case LiveDictation(reconnecting: false, failed: false)) ?j.finishing];
     if (ending.isNotEmpty) {
@@ -324,6 +327,7 @@ class _ComposerState extends State<Composer> {
     _rec?.cancel();
     setState(() {
       recording = true;
+      _wentIdle = false;
       _live = live;
       recSeconds = _partSeconds = 0;
     });
@@ -331,11 +335,18 @@ class _ComposerState extends State<Composer> {
       if (!mounted) return;
       setState(() => recSeconds++);
       _partSeconds++;
+      if (_live?.idle ?? false) return _stopIdle();
       // Between two sentences when there is such a moment in the last half minute.
       final live = _live;
       final between = live != null && live.settled.isNotEmpty && live.interim.isEmpty && !live.reconnecting && !live.failed;
       if (_partSeconds >= maxRecSeconds || (between && _partSeconds >= maxRecSeconds - 30)) _cut();
     });
+  }
+
+  /// No new words for a while: as if he tapped stop, also when there were none at all, as the first ones may be on their way.
+  void _stopIdle() {
+    unawaited(_stopAndTranscribe(idle: true));
+    setState(() => _wentIdle = true);
   }
 
   /// A long dictation goes on: what was recorded so far becomes a job of its own.
@@ -349,15 +360,15 @@ class _ComposerState extends State<Composer> {
   }
 
   /// The recording is kept, its live text so far is in the field at once, and the rest comes when it is there.
-  Future<void> _keep(AppStore store, String id, Uint8List pcm, LiveDictation? live) async {
+  Future<void> _keep(AppStore store, String id, Uint8List pcm, LiveDictation? live, {bool idle = false}) async {
     final adding = _jobs.add(id, pcm, heard: live?.text ?? '');
     if (mounted) setState(() => _saving = false);
-    await _transcribeOn(store, await adding, live: live);
+    await _transcribeOn(store, await adding, live: live, idle: idle);
   }
 
   // Nothing after the first await reads [context]: he may have left the chat by then, and the
   // recording still goes out; its text waits for this chat's composer (DictationJobs.take).
-  Future<void> _stopAndTranscribe() async {
+  Future<void> _stopAndTranscribe({bool idle = false}) async {
     if (!recording) return;
     final dict = Dictation.instance;
     final store = StoreScope.read(context);
@@ -386,18 +397,19 @@ class _ComposerState extends State<Composer> {
       return e is DictationError ? _failOn(store, e.message, fault: e.fault) : _failOn(store, kMicFailed);
     }
     _live = null;
-    await _keep(store, id, pcm, live);
+    await _keep(store, id, pcm, live, idle: idle);
   }
 
   /// Sends a kept recording; a failure keeps it, with "לנסות שוב" above the field. [again]: that was tapped, and the
   /// recording goes out once more, on a new live connection when there is one.
-  Future<void> _transcribeOn(AppStore store, PendingDictation job, {LiveDictation? live, bool again = false}) async {
+  Future<void> _transcribeOn(AppStore store, PendingDictation job, {LiveDictation? live, bool again = false, bool idle = false}) async {
     final client = Dictation.instance.client;
     if (client == null || job.running) return live?.cancel();
     if (again) live = Dictation.instance.live?.call();
     try {
-      await _jobs.run(job, client, live: live, again: again);
+      await _jobs.run(job, client, live: live, again: again, idle: idle);
     } on DictationError catch (e) {
+      if (idle && identical(e, kNoSpeech)) return; // the line above the field said it
       _failOn(store, e.message, fault: e.fault);
     }
   }
@@ -932,6 +944,22 @@ class _ComposerState extends State<Composer> {
                 Padding(
                   padding: const EdgeInsets.only(bottom: 6),
                   child: _KeptRecording(job: job, onRetry: transcribing || dictating ? null : () => _transcribeOn(StoreScope.read(context), job, again: true), onDiscard: () => _discard(job)),
+                ),
+              if (_wentIdle)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
+                  child: Row(
+                    children: [
+                      Ic('mic_off', size: 16, color: p.text2),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Semantics(
+                          liveRegion: true,
+                          child: Text(UiCopy.copy.dictationIdle(LiveDictation.wordless.inSeconds), style: T.small.copyWith(color: p.text2)),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               if (goesTo != null || warmUntil != null)
                 Padding(
