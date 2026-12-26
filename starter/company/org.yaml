@@ -50,6 +50,10 @@ identities:
         what: Reads the quota of the Claude accounts and says when all of them are full. Moves workers between accounts only if that is on in the work settings
         when: every 10 minutes
         enabled: true
+      - id: cpu-priority
+        what: When the processor is full, the team leads and the manager get it before the other workers, and builds, containers and browsers that workers opened come last. Nothing is stopped
+        when: every 30 seconds
+        enabled: true
       - id: disk-watch
         what: Removes the company's own old backups when the disk reaches 85%, and tells the owner at 92% what takes the space
         when: every 5 minutes
