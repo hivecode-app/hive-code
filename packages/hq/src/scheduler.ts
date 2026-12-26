@@ -244,10 +244,10 @@ export class Scheduler {
   workspaces = new Workspaces();
   /** Other machines that take task shifts (nodes.ts, set by hq); null = none. */
   nodes: Nodes | null = null;
-  private remoteWs = new Map<string, Pick<Workspaces, 'checkout' | 'create' | 'ensure' | 'close'> & { removeTaskTmp?: (task: number) => Promise<TaskTmpResult> }>();
+  private remoteWs = new Map<string, Pick<Workspaces, 'checkout' | 'create' | 'ensure' | 'close'> & { removeTaskTmp?: (task: number, worktree: string) => Promise<TaskTmpResult> }>();
 
   /** The worktrees of a machine: here, or a node's (the same Workspaces, run there). */
-  workspacesFor(machine: string | null | undefined): Pick<Workspaces, 'checkout' | 'create' | 'ensure' | 'close'> & { removeTaskTmp?: (task: number) => Promise<TaskTmpResult> } {
+  workspacesFor(machine: string | null | undefined): Pick<Workspaces, 'checkout' | 'create' | 'ensure' | 'close'> & { removeTaskTmp?: (task: number, worktree: string) => Promise<TaskTmpResult> } {
     if (!machine || machine === LOCAL) return this.workspaces;
     let w = this.remoteWs.get(machine);
     if (!w) {
@@ -1367,7 +1367,8 @@ export class Scheduler {
   /**
    * The task's TMPDIR (/tmp/t<N>, the number in its worktree's name, as shift-host tmp-dir.ts gave it) goes with its
    * worktree, on the machine it ran on (task 3209): before, it waited for disk-clean, hours to a day after close. Only
-   * that directory, and only when nothing holds it (cleanTaskTmp in scripts/disk-clean.mjs); held, it stays, and the event
+   * that directory, only when hq made it for this task (its mark), and only when nothing holds it (cleanTaskTmp in
+   * scripts/disk-clean.mjs); otherwise it stays, and the event
    * names who holds it: disk-clean is the net for it. Always scripts/task-tmp-clean.mjs in a child process, here as on a
    * node, with a timeout: the /proc scan, du and rm of gigabytes never block hq. In the background, beside the worktree's
    * close, so a node that hangs does not hold up the closes after it. Once per task (a close may be retried); one that
@@ -1382,11 +1383,11 @@ export class Scheduler {
     const run = async () => {
       let r: TaskTmpResult;
       try {
-        if (machine === LOCAL) r = await this.taskTmpHere(n);
+        if (machine === LOCAL) r = await this.taskTmpHere(n, t.worktree!);
         else {
           const ws = this.workspacesFor(machine);
           if (!ws.removeTaskTmp) return;
-          r = await ws.removeTaskTmp(n);
+          r = await ws.removeTaskTmp(n, t.worktree!);
         }
       } catch (e) {
         this.store.emit('task.tmp_remove_failed', t.identity, { id: t.id, machine, error: (e as Error).message.slice(0, 300) });
@@ -1402,9 +1403,9 @@ export class Scheduler {
   }
 
   /** scripts/task-tmp-clean.mjs here, in a child process (closeTaskTmp). */
-  private taskTmpHere(n: number): Promise<TaskTmpResult> {
+  private taskTmpHere(n: number, worktree: string): Promise<TaskTmpResult> {
     const o = this.cfg.taskTmp ?? { dir: '/tmp' };
-    const args = [TASK_TMP_SCRIPT, String(n), '--tmp', o.dir, ...(o.dockerBin ? ['--docker', o.dockerBin] : [])];
+    const args = [TASK_TMP_SCRIPT, String(n), '--worktree', worktree, '--tmp', o.dir, ...(o.dockerBin ? ['--docker', o.dockerBin] : [])];
     return new Promise((res, rej) => execFile(process.execPath, args, { timeout: TASK_TMP_TIMEOUT_MS, maxBuffer: 1 << 20 }, (e, out) => {
       if (e) return rej(e);
       try { res(JSON.parse(String(out).trim().split('\n').pop() ?? '') as TaskTmpResult); } catch { rej(new Error(`task-tmp-clean: ${String(out).slice(-400)}`)); }

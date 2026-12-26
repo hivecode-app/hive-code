@@ -5,7 +5,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pickTmp, byName, heldUnder, parseBytes, clean, cleanTaskTmp, taskOf, taskIn, rootCache } from './disk-clean.mjs';
+import { pickTmp, byName, heldUnder, parseBytes, clean, cleanTaskTmp, TMP_MARK, taskOf, taskIn, rootCache } from './disk-clean.mjs';
 
 const made = [];
 const mkdtemp = (prefix) => { const d = mkdtempSync(prefix); made.push(d); return d; };
@@ -689,8 +689,10 @@ test('clean: קריאת root שנקטעת באמצע אצווה נרשמת, גם
 
 test('cleanTaskTmp: רק t<N> של המשימה, לא סימלינק, ומוחזקת נשארת עם המחזיק', { skip: !existsSync('/proc/self/fd') }, async () => {
   const tmp = mkdtemp(join(tmpdir(), 'dc-'));
-  const opts = { tmp, dockerBin: join(tmp, 'no-docker') };
+  const opts = { tmp, dockerBin: join(tmp, 'no-docker'), worktree: '/w/.worktrees/company-t121' };
+  const mark = (n, worktree = opts.worktree) => writeFileSync(join(tmp, n, TMP_MARK), `${worktree}\n`);
   for (const n of ['t121', 't1210', 't121-x', 'keep']) { mkdirSync(join(tmp, n)); writeFileSync(join(tmp, n, 'f'), 'x'.repeat(5000)); }
+  for (const n of ['t121', 't1210', 't121-x', 'keep']) mark(n);
   const r = await cleanTaskTmp(121, opts);
   assert.equal(r.removed, true);
   assert.ok(r.freed > 0);
@@ -701,7 +703,7 @@ test('cleanTaskTmp: רק t<N> של המשימה, לא סימלינק, ומוחז
   assert.equal((await cleanTaskTmp(7, opts)).removed, false);
   assert.equal(existsSync(join(tmp, 'keep', 'f')), true, 'לא עוקב אחרי סימלינק');
 
-  mkdirSync(join(tmp, 't8'));
+  mkdirSync(join(tmp, 't8')); mark('t8');
   const p = spawn('sleep', ['30'], { cwd: join(tmp, 't8'), stdio: 'ignore' });
   try {
     const h = await cleanTaskTmp(8, opts);
@@ -710,4 +712,26 @@ test('cleanTaskTmp: רק t<N> של המשימה, לא סימלינק, ומוחז
     assert.equal(existsSync(join(tmp, 't8')), true);
   } finally { p.kill(); }
   assert.equal((await cleanTaskTmp(8, { ...opts, proc: null })).removed, false, 'לא ידוע מי מחזיק: נשארת');
+});
+
+test('cleanTaskTmp: a directory hq did not make for this task stays, whatever is in it', { skip: !existsSync('/proc/self/fd') }, async () => {
+  const tmp = mkdtemp(join(tmpdir(), 'dc-'));
+  const worktree = '/w/.worktrees/company-t5';
+  const run = (n, wt = worktree) => cleanTaskTmp(n, { tmp, dockerBin: join(tmp, 'no-docker'), worktree: wt });
+  const dir = (n, mark) => { mkdirSync(join(tmp, n)); writeFileSync(join(tmp, n, 'work.txt'), 'uncommitted'); if (mark) writeFileSync(join(tmp, n, TMP_MARK), `${mark}\n`); };
+  dir('t5'); // another tool's
+  const r = await run(5);
+  assert.equal(r.removed, false);
+  assert.match(r.held, /לא נוצרה על ידי hq/);
+  assert.equal(readFileSync(join(tmp, 't5', 'work.txt'), 'utf8'), 'uncommitted');
+
+  writeFileSync(join(tmp, 'real-mark'), `${worktree}\n`); symlinkSync(join(tmp, 'real-mark'), join(tmp, 't5', TMP_MARK));
+  assert.equal((await run(5)).removed, false, 'a mark that is a link is not one');
+
+  dir('t6', '/other/.worktrees/company-t6'); // another checkout, or another hq on this machine
+  assert.match((await run(6, '/w/.worktrees/company-t6')).held, /נוצרה למשימה אחרת/);
+  assert.match((await run(6, null)).held, /נוצרה למשימה אחרת/, 'whose it is, not known');
+  assert.equal(existsSync(join(tmp, 't6', 'work.txt')), true);
+
+  assert.equal((await run(6, '/other/.worktrees/company-t6-2')).removed, true, 'its own, after a move');
 });

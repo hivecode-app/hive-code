@@ -550,8 +550,8 @@ export class RemoteWorkspaces {
   }
 
   /** The task's /tmp/t<N> there (task 3209): scripts/task-tmp-clean.mjs, at the same path on the node as here. */
-  async removeTaskTmp(task: number): Promise<TaskTmpResult> {
-    const out = await this.node.exec(`cd ${q(this.engine)} && node scripts/task-tmp-clean.mjs ${Number(task)}`, undefined, TASK_TMP_TIMEOUT_MS);
+  async removeTaskTmp(task: number, worktree: string): Promise<TaskTmpResult> {
+    const out = await this.node.exec(`cd ${q(this.engine)} && node scripts/task-tmp-clean.mjs ${Number(task)} --worktree ${q(worktree)}`, undefined, TASK_TMP_TIMEOUT_MS);
     const line = out.trim().split('\n').pop() ?? '';
     try { return JSON.parse(line) as TaskTmpResult; } catch { throw new Error(`${this.node.def.name}: task-tmp-clean: ${out.slice(-400)}`); }
   }

@@ -590,13 +590,22 @@ function userNames() {
 
 const used = (path) => { const s = statfsSync(path); return (s.blocks - s.bfree) * s.bsize; };
 
+/** In a TMPDIR shift-host made for a task: its worktree (packages/shift-host/src/tmp-dir.ts writes it). */
+export const TMP_MARK = '.hive-code-task';
+/** The worktree a task's TMPDIR was made for, or null. Read as a file of its own, never through a link. */
+function tmpMark(path) {
+  try { return lstatSync(join(path, TMP_MARK)).isFile() ? readFileSync(join(path, TMP_MARK), 'utf8').trim() : null; } catch { return null; }
+}
+
 /**
  * The /tmp of one task that just closed (task 3209): exactly `<tmp>/t<task>`, the TMPDIR its shifts had (shift-host
  * tmp-dir.ts), removed at once, as hq closes the task's worktree, on the machine it ran on. On 15/12 hq-host went from 72%
  * to 81% in 13 hours, 16GB of it /tmp/t<N> of tasks already closed that waited for the daily run. The same bar as clean():
+ * the mark shift-host left when it made the directory for this task's worktree (TMP_MARK): `/tmp/t<N>` is a name any tool may
+ * use, and what is in another's may be work no one can bring back. Then
  * ours or root's, a directory and never a symlink, and nothing holding it (a process or a mount we can see, a running
- * container's mount). Held, or who holds what unknown: it stays, named with why, and clean() is the net for it later.
- * → { path, removed, freed, missing?, held?, error? }
+ * container's mount). Not marked, held, or who holds what unknown: it stays, named with why, and clean() is the net for it later.
+ * `opts.worktree`: the task's. → { path, removed, freed, missing?, held?, error? }
  */
 export async function cleanTaskTmp(task, opts = {}) {
   const tmp = opts.tmp ?? '/tmp';
@@ -609,6 +618,10 @@ export async function cleanTaskTmp(task, opts = {}) {
   const rootUid = opts.rootUid ?? 0;
   if (!st.isDirectory()) return { ...out, error: 'לא תיקייה' }; // a symlink too: lstat
   if (st.uid !== uid && st.uid !== rootUid) return { ...out, error: `של משתמש אחר (${st.uid})` };
+  // The worktree without what a move to another machine adds to its name (company-t12-2): one task, one mark.
+  const worktree = /^(.*\/company-t\d+)(?:-[^/]*)?$/.exec(opts.worktree ?? '')?.[1];
+  const mark = tmpMark(path);
+  if (!worktree || mark !== worktree) return { ...out, held: mark ? `נוצרה למשימה אחרת (${mark})` : 'לא נוצרה על ידי hq' };
   const docker = opts.dockerBin ?? 'docker';
   const info = await run(docker, ['info', '--format', '{{.ServerVersion}}'], 30_000);
   if (!info.missing && !info.ok) return { ...out, held: `לא ידוע מה קונטיינרים של docker מחזיקים: ${info.err}` };

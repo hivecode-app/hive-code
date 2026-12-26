@@ -1,6 +1,7 @@
 // The worktree invariants: one test per invariant. On a real temp
 // repository, as workspace.test.ts. Task 1730: on 09/11 a message to lumo-t972 failed twice on "spawn claude ENOENT"
 // (its worktree had been removed by hand), and three closed tasks looped 856 times on "not a linked worktree".
+import { taskTmpDir } from '../../shift-host/src/tmp-dir.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
@@ -431,7 +432,7 @@ test('a closed task\'s /tmp/t<N> goes with its worktree, on its machine; one a p
     const { hq } = env;
     // An open task's TMPDIR is never touched, whoever asks for a close.
     const open = await restingTask(env, r.checkout);
-    mkdirSync(join(tmp, `t${open.id}`));
+    assert.equal(taskTmpDir(open.wt, tmp), join(tmp, `t${open.id}`));
     await (hq.scheduler as unknown as { closeWorktree: (id: number) => Promise<void> }).closeWorktree(open.id);
     assert.equal(existsSync(join(tmp, `t${open.id}`)), true);
 
@@ -447,7 +448,7 @@ test('a closed task\'s /tmp/t<N> goes with its worktree, on its machine; one a p
 
     // A process left running in it (a dev server, a container's shell): the directory stays, and the event says who.
     const held = await restingTask(env, r.checkout);
-    mkdirSync(join(tmp, `t${held.id}`));
+    assert.equal(taskTmpDir(held.wt, tmp), join(tmp, `t${held.id}`));
     const p = spawn('sleep', ['30'], { cwd: join(tmp, `t${held.id}`), stdio: 'ignore' });
     try {
       await hq.scheduler.completeTask(held.id);
@@ -459,10 +460,22 @@ test('a closed task\'s /tmp/t<N> goes with its worktree, on its machine; one a p
       assert.match((kept[0]!.data as { held: string }).held, /תהליך/);
     } finally { p.kill(); }
 
+    // Another tool's directory that has the same name, made before the task was: the task's shifts used it, hq did not make it.
+    const other = await restingTask(env, r.checkout);
+    mkdirSync(join(tmp, `t${other.id}`));
+    writeFileSync(join(tmp, `t${other.id}`, 'work.txt'), 'uncommitted');
+    assert.equal(taskTmpDir(other.wt, tmp), join(tmp, `t${other.id}`));
+    await hq.scheduler.completeTask(other.id);
+    await until(() => !existsSync(other.wt), 'worktree removed');
+    await quiet(env);
+    assert.equal(readFileSync(join(tmp, `t${other.id}`, 'work.txt'), 'utf8'), 'uncommitted');
+    assert.equal(events(env, 'task.tmp_removed', other.id).length, 0);
+    assert.match((events(env, 'task.tmp_kept', other.id)[0]!.data as { held: string }).held, /לא נוצרה על ידי hq/);
+
     // Here too through scripts/task-tmp-clean.mjs, in a child process (never on hq's loop): the docker it asks is called
     // by that process, not by this one, and it gets the dir and the docker of the config.
     const gone = await restingTask(env, r.checkout);
-    mkdirSync(join(tmp, `t${gone.id}`));
+    assert.equal(taskTmpDir(gone.wt, tmp), join(tmp, `t${gone.id}`));
     const ppid = join(env.dir, 'docker-ppid');
     const docker = join(env.dir, 'fake-docker');
     writeFileSync(docker, `#!/bin/sh\necho $PPID >> ${ppid}\n`, { mode: 0o755 });
