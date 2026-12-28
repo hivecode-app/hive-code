@@ -33,6 +33,8 @@ async function restingTask(env: TestEnv, checkout: string) {
   await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running');
   const identity = `proj-t${t.id}`;
   const wt = join(checkout, '.worktrees', `company-t${t.id}`);
+  // Its brief was read: left queued, it could wake the worker while the test removes the directory.
+  hq.store.db.prepare("UPDATE messages SET state = 'handled' WHERE to_identity = ?").run(identity);
   await hq.shifts.stop(`${identity}-1`, 'rest');
   await until(() => hq.scheduler.task(t.id)!.state === 'resting', 'resting');
   return { id: t.id, identity, wt };
@@ -302,6 +304,33 @@ test('a restore whose worktree_setup fails: no spawn in the empty path, the mess
     assert.match(hq.mailbox.get('wake-setup')!.error!, /^worktree_missing: .*worktree_setup failed/);
     assert.equal(launcher.launches.filter((l) => l.identity === identity).length, before);
     assert.equal(existsSync(wt), false);
+  } finally { await env.cleanup(); r.cleanup(); }
+});
+
+test('a worktree removed right after a good look is brought back, not taken as still there', async () => {
+  const r = repo();
+  const env = await makeEnv({ projects: { proj: charter(r.checkout) } });
+  try {
+    const { hq } = env;
+    const { id, wt } = await restingTask(env, r.checkout);
+    assert.equal((await hq.scheduler.worktreeOk(id)).state, 'ok');
+    removeByHand(r.checkout, wt);
+    assert.equal((await hq.scheduler.worktreeForSpawn(id, { wait: true })).state, 'restored');
+    assert.equal(existsSync(wt), true);
+  } finally { await env.cleanup(); r.cleanup(); }
+});
+
+test('a worktree removed in the middle of a look is brought back, not called a directory that is no worktree', async () => {
+  const r = repo();
+  const env = await makeEnv({ projects: { proj: charter(r.checkout) } });
+  try {
+    const { hq } = env;
+    const { id, wt } = await restingTask(env, r.checkout);
+    const look = hq.scheduler.worktreeOk(id);
+    removeByHand(r.checkout, wt);
+    assert.equal((await look).state, 'restored');
+    assert.equal(existsSync(wt), true);
+    assert.equal(events(env, 'task.worktree_missing', id).length, 0);
   } finally { await env.cleanup(); r.cleanup(); }
 });
 

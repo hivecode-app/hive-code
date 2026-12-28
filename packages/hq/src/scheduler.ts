@@ -1182,7 +1182,8 @@ export class Scheduler {
       if (local && existsSync(t.worktree)) return this.worktreeOk(id);
       const last = this.lastCheck.get(id);
       const lost = !!last && ['missing', 'not_worktree', 'not_restored'].includes(last.check.state);
-      if (last && last.path === t.worktree && now - last.at < (lost ? LOST_FRESH_MS : CHECKED_FRESH_MS)) return last.check;
+      // Gone here since a good look: only a new look tells, never that one.
+      if (last && last.path === t.worktree && (lost || !local) && now - last.at < (lost ? LOST_FRESH_MS : CHECKED_FRESH_MS)) return last.check;
     }
     const p = this.checkWorktree(t, true);
     this.store.bg(p.then(async (ok) => {
@@ -1239,7 +1240,10 @@ export class Scheduler {
     if (!c && local && existsSync(path)) return { state: 'ok', path };
     try {
       // Not under a charter checkout's worktree_dir (a path put on the task by hand): <checkout>/<dir>/<task> is assumed, as always.
-      const r = await this.workspacesFor(t.machine).ensure(path, c?.path, ch ?? undefined);
+      const look = () => this.workspacesFor(t.machine).ensure(path, c?.path, ch ?? undefined);
+      const there = local && existsSync(path);
+      // Removed in the middle of the look: looked at once more, as one that is gone.
+      const r = await look().catch((e) => { if (there && !existsSync(path)) return look(); throw e; });
       if (!r) {
         return { state: 'missing', path, error: `the worktree ${path} is gone, and so are its branch ${basename(path)} and refs/company/preserved/${basename(path)}` };
       }
