@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeEnv, until } from './helpers.ts';
+import { quiet } from './quiet.ts';
 import { isBareAck, isStopRequest, neverRan, tokenless } from '../src/mailbox.ts';
 
 test('tell to a resting identity wakes a shift, delivers, then seen → handled on reply', async () => {
@@ -9,19 +10,20 @@ test('tell to a resting identity wakes a shift, delivers, then seen → handled 
     const { hq, launcher } = env;
     const m = hq.mailbox.tell({ msg_id: 'm-1', to: 'eli', body: 'תבדוק את הביטוח' });
     assert.equal(m.state, 'queued');
-    await until(() => hq.mailbox.get('m-1')!.state === 'delivered', 3000, 'delivered');
+    await until(() => hq.mailbox.get('m-1')!.state === 'delivered', 'delivered');
     assert.equal(launcher.launches.length, 1);
     assert.equal(launcher.launches[0]!.resume, false);
     assert.equal(launcher.launches[0]!.shiftId, 'eli-1');
     const host = launcher.hosts.get('eli-1')!;
-    assert.match(host.sent[0]!.text, /^\[Message from רן \(owner\) · urgency: normal · m-1\]\nתבדוק את הביטוח$/);
+    // His message ends with a line in his language, so the turn that answers him stays in it (boaz 08/11).
+    assert.match(host.sent[0]!.text, /^\[Message from רן \(owner\) · urgency: normal · m-1\]\nתבדוק את הביטוח\n\n\(Reminder: reply to רן in English, every text in this turn, also after tools\.\)$/);
     assert.equal(host.sent[0]!.priority, 'next');
 
     host.event({ kind: 'text', text: 'בודק' });
-    await new Promise((r) => setTimeout(r, 50));
+    await quiet(env);
     assert.equal(hq.mailbox.get('m-1')!.state, 'delivered', 'assistant text alone is not proof it was read');
     host.deliveryState('m-1', 'started');
-    await until(() => hq.mailbox.get('m-1')!.state === 'seen', 3000, 'seen');
+    await until(() => hq.mailbox.get('m-1')!.state === 'seen', 'seen');
 
     hq.mailbox.tell({ msg_id: 'm-2', from: 'eli', to: 'owner', body: 'בדקתי', ref: 'm-1' });
     assert.equal(hq.mailbox.get('m-1')!.state, 'handled');
@@ -50,7 +52,7 @@ test('no delivered in 60s → retry with resurrection (resume) → visible failu
     const { hq, launcher, clock } = env;
     launcher.mode = 'mute';
     hq.mailbox.tell({ msg_id: 'm-9', from: 'eli', to: 'amit', body: 'כמה שילמנו?' });
-    await until(() => (launcher.hosts.get('amit-1')?.sent.length ?? 0) === 1, 3000, 'first send');
+    await until(() => (launcher.hosts.get('amit-1')?.sent.length ?? 0) === 1, 'first send');
     assert.equal(hq.mailbox.get('m-9')!.state, 'queued');
 
     clock.advance(61_000);
@@ -61,7 +63,7 @@ test('no delivered in 60s → retry with resurrection (resume) → visible failu
     assert.equal(launcher.launches[1]!.unit, 'company-shift@amit-1.service', 'template instance');
     assert.ok(launcher.kills.includes('amit-1'), 'previous run stopped before relaunch');
     // The resumed host keeps its log: the old write is `failed` there, so hq must re-send with retry:true.
-    await until(() => (launcher.hosts.get('amit-1')?.sent.length ?? 0) === 1, 3000, 'resent on resumed host');
+    await until(() => (launcher.hosts.get('amit-1')?.sent.length ?? 0) === 1, 'resent on resumed host');
     assert.equal(launcher.hosts.get('amit-1')!.sent[0]!.retry, true);
     assert.equal(hq.mailbox.get('m-9')!.state, 'queued');
 
@@ -87,7 +89,7 @@ test('launch failure leaves the message queued and visible after the windows', a
     const { hq, launcher, clock } = env;
     launcher.fail = true;
     hq.mailbox.tell({ msg_id: 'm-x', to: 'eli', body: 'שלום' });
-    await until(() => !!hq.mailbox.get('m-x')!.error, 3000, 'error recorded');
+    await until(() => !!hq.mailbox.get('m-x')!.error, 'error recorded');
     clock.advance(61_000); await hq.mailbox.sweep();
     clock.advance(61_000); await hq.mailbox.sweep();
     assert.equal(hq.mailbox.get('m-x')!.state, 'failed');
@@ -115,16 +117,16 @@ test('retry with resurrection actually re-sends: a message the old process never
     launcher.mode = 'mute';
     hq.mailbox.tell({ msg_id: 'c2-1', to: 'eli', body: 'ראשונה' });
     hq.mailbox.tell({ msg_id: 'c2-2', to: 'eli', body: 'שנייה' });
-    await until(() => (launcher.hosts.get('eli-1')?.sent.length ?? 0) === 2, 3000, 'written, never accepted');
+    await until(() => (launcher.hosts.get('eli-1')?.sent.length ?? 0) === 2, 'written, never accepted');
     launcher.mode = 'echo'; // the resumed claude works
     clock.advance(61_000);
     await hq.mailbox.sweep();
     assert.equal(launcher.launches.length, 2, 'one resurrection for the identity, not one per message');
-    await until(() => hq.mailbox.get('c2-1')!.state === 'delivered' && hq.mailbox.get('c2-2')!.state === 'delivered', 3000, 'delivered after resume');
+    await until(() => hq.mailbox.get('c2-1')!.state === 'delivered' && hq.mailbox.get('c2-2')!.state === 'delivered', 'delivered after resume');
     assert.equal(launcher.disks.get('eli-1')!.delivered.get('c2-1')!.state, 'delivered');
     // The old host logged `exited` while being stopped (after run 2 was stamped); the replay must not end run 2.
     assert.ok(launcher.disks.get('eli-1')!.log.some((f) => f.t === 'lifecycle' && f.state === 'exited'));
-    await new Promise((r) => setTimeout(r, 50));
+    await quiet(env);
     assert.equal(hq.shifts.get('eli-1')!.state, 'live');
   } finally { await env.cleanup(); }
 });
@@ -220,12 +222,12 @@ test('a replayed `exited` from an earlier run of the same shift id does not end 
     hq.mailbox.tell({ msg_id: 'x-1', to: 'eli', body: 'א' });
     await until(() => hq.mailbox.get('x-1')!.state === 'delivered');
     await hq.shifts.stop('eli-1', 'rest');
-    await until(() => launcher.hosts.get('eli-1')!.closed, 2000, 'old host gone');
+    await until(() => launcher.hosts.get('eli-1')!.closed, 'old host gone');
     clock.advance(5_000);
     // hq loses its cursor (e.g. a different logId): the resumed host replays the whole log, old exit included.
     hq.store.db.prepare(`UPDATE shifts SET host_seq = 0, host_log_id = 'other' WHERE id = 'eli-1'`).run();
     hq.mailbox.tell({ msg_id: 'x-2', to: 'eli', body: 'ב' });
-    await until(() => hq.mailbox.get('x-2')!.state === 'delivered', 3000, 'delivered on the resumed run');
+    await until(() => hq.mailbox.get('x-2')!.state === 'delivered', 'delivered on the resumed run');
     assert.equal(hq.shifts.get('eli-1')!.state, 'live');
     assert.ok(cfg);
   } finally { await env.cleanup(); }
@@ -303,14 +305,14 @@ test('only his stop request asks the host to stop the worker if safe; what it wa
   try {
     const { hq, launcher } = env;
     await hq.shifts.request('eli', { reason: 'message' });
-    await until(() => hq.shifts.current('eli')?.state === 'live', 3000, 'live');
+    await until(() => hq.shifts.current('eli')?.state === 'live', 'live');
     const host = launcher.hosts.get('eli-1')!;
     const events: any[] = [];
     hq.store.onEvent((e) => { if (e.type === 'message.state') events.push(e.data); });
 
     host.waitingOn = { tool: 'Bash', command: 'bash deploy/hq.sh', since: '2026-10-21T06:00:00.000Z' };
     hq.mailbox.tell({ msg_id: 'n-1', to: 'eli', body: 'תעצור', priority: 'now' });
-    await until(() => hq.mailbox.get('n-1')!.state === 'delivered', 3000, 'delivered');
+    await until(() => hq.mailbox.get('n-1')!.state === 'delivered', 'delivered');
     assert.equal(host.sent.at(-1)!.stopIfSafe, true);
     assert.deepEqual(hq.mailbox.get('n-1')!.waiting_on, host.waitingOn);
     assert.ok(events.some((e) => e.id === 'n-1' && e.waiting_on?.command === 'bash deploy/hq.sh'), 'the app hears it');
@@ -322,7 +324,7 @@ test('only his stop request asks the host to stop the worker if safe; what it wa
     hq.mailbox.tell({ msg_id: 'n-2', to: 'eli', body: 'אחרי הצעד', priority: 'next' });
     hq.mailbox.tell({ msg_id: 'n-3', from: 'hq', to: 'eli', kind: 'system', body: 'תזכורת', priority: 'now' });
     hq.mailbox.tell({ msg_id: 'n-4', to: 'eli', kind: 'answer', body: 'כן', priority: 'now' });
-    await until(() => ['n-2', 'n-3', 'n-4', 'n-5'].every((id) => hq.mailbox.get(id)!.state === 'delivered'), 3000, 'delivered');
+    await until(() => ['n-2', 'n-3', 'n-4', 'n-5'].every((id) => hq.mailbox.get(id)!.state === 'delivered'), 'delivered');
     for (const id of ['n-2', 'n-3', 'n-4', 'n-5']) {
       const sent = host.sent.find((s) => s.msgId === id)!;
       assert.equal(sent.stopIfSafe, false, id);
@@ -351,21 +353,45 @@ test('company#237: a tokenless error result is held; a new init of the shift dro
     const row = hq.shifts.get('eli-1')!;
     const errs = () => (hq.store.db.prepare(`SELECT COUNT(*) n FROM events WHERE type = 'turn.error'`).get() as { n: number }).n;
     const fr = (ev: object) => ({ t: 'event', seq: 999, ts: '', ev }) as any;
+    const held = () => (hq.mailbox as unknown as { heldErrors: Map<string, unknown> }).heldErrors;
     const bad = { kind: 'result', subtype: 'error_during_execution', isError: true, numTurns: 1, durationMs: 2148,
       usage: { input_tokens: 0, output_tokens: 0 } };
     const before = errs();
     hq.shifts.emit('frame', row, fr(bad), true);
     hq.shifts.emit('frame', row, fr({ kind: 'init', sessionId: 's', model: 'm', cwd: '/', tools: [] }), true);
-    await new Promise((r) => setTimeout(r, 300));
+    // Nothing left held for the shift: no timer that could still raise it, however long the test waits.
+    assert.equal(held().has(row.id), false, 'the new init dropped it');
     assert.equal(errs(), before, 'the CLI retried: no error');
     hq.shifts.emit('frame', row, fr(bad), true);
-    await new Promise((r) => setTimeout(r, 300));
-    assert.equal(errs(), before + 1, 'no new turn: the error is raised');
+    assert.equal(errs(), before, 'held for its grace, not raised at once');
+    await until(() => errs() === before + 1, 'no new turn: the error is raised after its grace');
     hq.shifts.emit('frame', row, fr({ ...bad, usage: { input_tokens: 5, output_tokens: 0 } }), true);
     assert.equal(errs(), before + 2, 'an error after tokens is raised at once');
     hq.shifts.emit('frame', row, fr({ ...bad, text: 'boom' }), true);
     assert.equal(errs(), before + 3, 'an error with text is raised at once');
   } finally { await env.cleanup(); }
+});
+
+test('#511: an error held when hq stops, or held while it stops, does not fire into the closed store after it', async () => {
+  const env = await makeEnv();
+  const { hq, cfg } = env;
+  // Longer than the stop takes on a loaded runner: the timer must have been cleared, not have fired before the close.
+  (cfg.timers as { retryGraceMs: number }).retryGraceMs = 1000;
+  const bad = { t: 'event', seq: 999, ts: '', ev: { kind: 'result', subtype: 'error_during_execution', isError: true,
+    usage: { input_tokens: 0, output_tokens: 0 } } } as any;
+  let row;
+  try {
+    hq.mailbox.tell({ msg_id: 's-2', to: 'eli', body: 'א' });
+    await until(() => hq.mailbox.get('s-2')!.state === 'delivered');
+    row = hq.shifts.get('eli-1')!;
+    hq.shifts.emit('frame', row, bad, true);
+    // A result that comes in while hq.stop() waits for in-flight launches, before the shifts' listeners are gone: held too.
+    const drain = hq.shifts.drain.bind(hq.shifts);
+    hq.shifts.drain = () => { hq.shifts.emit('frame', row!, bad, true); return drain(); };
+  } finally { await env.cleanup(); }
+  // Before: the grace timer emitted turn.error into the closed DB after this, an uncaughtException that failed the file.
+  // No grace timer is left after the stop, so none can fire, on any machine.
+  assert.equal((hq.mailbox as unknown as { heldErrors: Map<string, unknown> }).heldErrors.size, 0, 'a held error outlived the stop');
 });
 
 test('tokenless: no text and no tokens in or out', () => {
@@ -380,10 +406,10 @@ test('a worker\'s message that can wait: the first goes at once, what follows in
   try {
     const { hq, launcher, clock } = env;
     hq.mailbox.tell({ msg_id: 'g-0', from: 'amit', to: 'eli', body: 'אפשר למזג?' });
-    await until(() => hq.mailbox.get('g-0')!.state === 'delivered', 3000, 'the first one at once: its sender may be waiting');
+    await until(() => hq.mailbox.get('g-0')!.state === 'delivered', 'the first one at once: its sender may be waiting');
     const host = launcher.hosts.get('eli-1')!;
     host.event({ kind: 'result', subtype: 'success', isError: false } as never);
-    await until(() => hq.shifts.current('eli')!.in_turn === 0, 3000, 'turn over');
+    await until(() => hq.shifts.current('eli')!.in_turn === 0, 'turn over');
 
     clock.advance(3 * 60_000);
     hq.mailbox.tell({ msg_id: 'g-1', from: 'amit', to: 'eli', body: 'סיימתי את הדוח' });
@@ -396,24 +422,24 @@ test('a worker\'s message that can wait: the first goes at once, what follows in
 
     clock.advance(4 * 60_000);
     await hq.mailbox.sweep();
-    await until(() => hq.mailbox.get('g-2')!.state === 'delivered', 3000, 'both delivered');
+    await until(() => hq.mailbox.get('g-2')!.state === 'delivered', 'both delivered');
     assert.deepEqual(host.sent.map((x) => x.msgId), ['g-0', 'g-1', 'g-2'], 'ten minutes after the first, together');
     assert.equal(launcher.launches.length, 1);
 
     // A reply to what eli itself sent: eli may be waiting on it.
     hq.store.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, created_at) VALUES ('q-1', 'eli', 'amit', 'מתי?', 'handled', ?)`).run(clock.now());
     hq.mailbox.tell({ msg_id: 'g-5', from: 'amit', to: 'eli', body: 'מחר', ref: 'q-1' });
-    await until(() => hq.mailbox.get('g-5')!.state === 'delivered', 3000, 'a reply at once');
+    await until(() => hq.mailbox.get('g-5')!.state === 'delivered', 'a reply at once');
     hq.mailbox.markHandled('g-5');
     hq.store.db.prepare(`UPDATE messages SET delivered_at = ? WHERE id IN ('g-0', 'g-1', 'g-2')`).run(clock.now() - 20 * 60_000);
     hq.mailbox.tell({ msg_id: 'g-6', from: 'rotem', to: 'eli', body: 'משהו חדש' });
-    await until(() => hq.mailbox.get('g-6')!.state === 'delivered', 3000, 'a reply opens no window: this one is the first');
+    await until(() => hq.mailbox.get('g-6')!.state === 'delivered', 'a reply opens no window: this one is the first');
 
     // Urgent from a worker, and anything from him: no wait.
     hq.mailbox.tell({ msg_id: 'g-3', from: 'amit', to: 'eli', body: 'דחוף', urgency: 'urgent' });
-    await until(() => hq.mailbox.get('g-3')!.state === 'delivered', 3000, 'urgent at once');
+    await until(() => hq.mailbox.get('g-3')!.state === 'delivered', 'urgent at once');
     hq.mailbox.tell({ msg_id: 'g-4', to: 'eli', body: 'מה המצב?' });
-    await until(() => hq.mailbox.get('g-4')!.state === 'delivered', 3000, 'owner at once');
+    await until(() => hq.mailbox.get('g-4')!.state === 'delivered', 'owner at once');
   } finally { await env.cleanup(); }
 });
 
@@ -428,14 +454,14 @@ test('a gathered message rides along with a shift that comes up, and with a turn
     await hq.mailbox.sweep();
     assert.equal(launcher.launches.length, 0);
     hq.mailbox.tell({ msg_id: 'r-2', to: 'eli', body: 'תבדוק את הביטוח' });
-    await until(() => hq.mailbox.get('r-1')!.state === 'delivered', 3000, 'gathered went in with his');
+    await until(() => hq.mailbox.get('r-1')!.state === 'delivered', 'gathered went in with his');
     assert.equal(launcher.launches.length, 1);
 
     const host = launcher.hosts.get('eli-1')!;
     host.event({ kind: 'text', text: 'עובד' });
-    await until(() => hq.shifts.current('eli')!.in_turn === 1, 3000, 'in a turn');
+    await until(() => hq.shifts.current('eli')!.in_turn === 1, 'in a turn');
     hq.mailbox.tell({ msg_id: 'r-3', from: 'rotem', to: 'eli', body: 'עוד משהו' });
-    await until(() => hq.mailbox.get('r-3')!.state === 'delivered', 3000, 'into the running turn');
+    await until(() => hq.mailbox.get('r-3')!.state === 'delivered', 'into the running turn');
   } finally { await env.cleanup(); }
 });
 
@@ -451,7 +477,7 @@ test('fyi: never wakes a resting worker, goes in with the next shift; never with
     assert.equal(hq.mailbox.get('f-1')!.attempts, 0, 'never attempted: not stale, not resurrected');
     // The next wake (a message that needs eli) carries it.
     hq.mailbox.tell({ msg_id: 'f-2', from: 'amit', to: 'eli', body: 'אפשר למזג?' });
-    await until(() => ['f-1', 'f-2'].every((id) => hq.mailbox.get(id)!.state === 'delivered'), 3000, 'with the shift that came up');
+    await until(() => ['f-1', 'f-2'].every((id) => hq.mailbox.get(id)!.state === 'delivered'), 'with the shift that came up');
     assert.equal(launcher.launches.length, 1);
     assert.deepEqual(launcher.hosts.get('eli-1')!.sent.map((x) => x.msgId), ['f-1', 'f-2'], 'in the order they came');
 
@@ -470,10 +496,10 @@ test('fyi: an idle live shift is not woken; a turn that begins takes it; queued 
   try {
     const { hq, launcher } = env;
     hq.mailbox.tell({ msg_id: 'i-0', from: 'amit', to: 'eli', body: 'אפשר למזג?' });
-    await until(() => hq.mailbox.get('i-0')!.state === 'delivered', 3000, 'delivered');
+    await until(() => hq.mailbox.get('i-0')!.state === 'delivered', 'delivered');
     const host = launcher.hosts.get('eli-1')!;
     host.event({ kind: 'result', subtype: 'success', isError: false } as never);
-    await until(() => hq.shifts.current('eli')!.in_turn === 0, 3000, 'turn over');
+    await until(() => hq.shifts.current('eli')!.in_turn === 0, 'turn over');
     hq.mailbox.markHandled('i-0');
 
     hq.mailbox.tell({ msg_id: 'i-1', from: 'rotem', to: 'eli', body: 'העברתי לדנה', fyi: true });
@@ -484,9 +510,9 @@ test('fyi: an idle live shift is not woken; a turn that begins takes it; queued 
       AND ((m.state = 'queued' AND m.fyi = 0) OR m.state = 'delivered'))`).get(), undefined, 'not work waiting');
 
     host.event({ kind: 'text', text: 'עובד' });
-    await until(() => hq.shifts.current('eli')!.in_turn === 1, 3000, 'in a turn');
+    await until(() => hq.shifts.current('eli')!.in_turn === 1, 'in a turn');
     await hq.mailbox.sweep();
-    await until(() => hq.mailbox.get('i-1')!.state === 'delivered', 3000, 'into the running turn');
+    await until(() => hq.mailbox.get('i-1')!.state === 'delivered', 'into the running turn');
   } finally { await env.cleanup(); }
 });
 
@@ -501,4 +527,16 @@ test('isStopRequest: his stop words at the start, not a stop word inside a sente
     assert.equal(isStopRequest(t), true, t);
   for (const t of ['תפצל לי להודעות שאפשר להעתיק', 'דיברנו על זה', 'עצורה', 'stopwatch', 'אל תעצור', 'מה קורה שם', 'די טוב, עכשיו תעלה את זה', 'די הרבה זמן לוקח לך', 'די דחוף, תסתכל', 'stop the server and redeploy', ''])
     assert.equal(isStopRequest(t), false, t);
+});
+
+test('the language reminder goes only on his messages, in his language', async () => {
+  const { ORG_YAML } = await import('./helpers.ts');
+  const env = await makeEnv({ org: ORG_YAML.replace(/^(owner_name:.*)$/m, '$1\nowner_language: he') });
+  try {
+    const m = { id: 'x-1', urgency: 'normal' as const, body: 'בדיקה', kind: 'tell' as const, ref: null };
+    assert.ok(env.hq.mailbox.envelope({ ...m, from_identity: 'owner' }).endsWith('בדיקה\n\n(תזכורת: התשובה לרן בעברית, כל הטקסט בתור הזה, גם אחרי כלים.)'));
+    // A teammate's or hq's message is unchanged: the worker answers them with tell, and the tell guard holds the language.
+    assert.equal(env.hq.mailbox.envelope({ ...m, from_identity: 'eli' }), '[Message from אלי (eli) · urgency: normal · x-1]\nבדיקה');
+    assert.ok(!env.hq.mailbox.envelope({ ...m, from_identity: 'hq' }).includes('תזכורת'));
+  } finally { await env.cleanup(); }
 });

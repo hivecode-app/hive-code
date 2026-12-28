@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HostClient } from '../src/host-client.ts';
-import { until } from './helpers.ts';
+import { HANG_MS, until } from './helpers.ts';
 
 /**
  * A host in its own process, like the real one: it answers every command at once, except `spool_ack` when told.
@@ -29,21 +29,21 @@ async function host(opts: { silentAck?: boolean } = {}) {
     });
   }).listen(process.argv[1], () => require('node:fs').writeFileSync(process.argv[3], ''));`;
   const p = spawn(process.execPath, ['-e', src, sock, answered, ready], { stdio: 'ignore' });
-  await until(() => existsSync(ready), 10_000, 'host listening');
+  await until(() => existsSync(ready), 'host listening');
   return { sock, answered, close: () => { p.kill(); rmSync(dir, { recursive: true, force: true }); } };
 }
 
-/** hq busy: no timer and no socket read runs until `done()` and at least `minMs` have passed (capped at 10s). */
+/** hq busy: no timer and no socket read runs until `done()` and at least `minMs` have passed (HANG_MS: a host that never answers). */
 function block(minMs: number, done: () => boolean): void {
   const t0 = Date.now();
-  while (Date.now() - t0 < 10_000 && (Date.now() - t0 < minMs || !done())) { /* spin */ }
+  while (Date.now() - t0 < HANG_MS && (Date.now() - t0 < minMs || !done())) { /* spin */ }
 }
 
 test('a reply that arrived while hq itself was stalled past the deadline is not a timeout', async () => {
   const h = await host();
   const c = new HostClient('s', h.sock);
   try {
-    await c.open(0);
+    await c.open(0, null, HANG_MS); // the hello comes; its deadline is not what is tested (task 2292)
     const pong = c.ping(30);
     // The host answers, but hq does not read the socket until its stall ends, past the 30ms deadline.
     block(100, () => existsSync(h.answered));
@@ -55,8 +55,8 @@ test('a host that never answers still times out', async () => {
   const h = await host({ silentAck: true });
   const c = new HostClient('s', h.sock);
   try {
-    await c.open(0);
-    assert.equal(await c.ping(), true);
+    await c.open(0, null, HANG_MS); // the hello comes; its deadline is not what is tested (task 2292)
+    assert.equal(await c.ping(HANG_MS), true); // the link answers; its deadline is not what is tested (task 2292)
     await assert.rejects(c.ackSpool('0:0'), /spool_ack timeout/);
   } finally { c.close(); h.close(); }
 });
@@ -73,6 +73,6 @@ test('a connect that completed while hq was stalled past the deadline is not a c
       r(p);
     }));
     await opened;
-    assert.equal(await c.ping(), true);
+    assert.equal(await c.ping(HANG_MS), true); // the link answers; its deadline is not what is tested (task 2292)
   } finally { c.close(); h.close(); }
 });

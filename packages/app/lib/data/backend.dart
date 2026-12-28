@@ -411,6 +411,10 @@ abstract class Backend extends ChangeNotifier {
   /// and a message there alerts him only when he doesn't.
   void setVisible(bool visible) {}
 
+  /// The app went to the background ([AppForeground]) or came back: in the background no socket, no polling, no
+  /// timers (alerts come through FCM); back in front it connects again and catches up on what happened meanwhile.
+  void setForeground(bool foreground) {}
+
   /// When he last left [screen] ("chats"), as the server keeps it for all his devices; null when it has none.
   DateTime? seenAt(String screen) => null;
 

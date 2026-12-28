@@ -103,9 +103,9 @@ object ActionPlanner {
      * a GO, a login or the manager himself being down. A soft question waits for him quietly; in focus or night nothing pushes.
      */
     fun pushWorthy(kind: String, urgency: String, blocking: Boolean, quiet: Boolean, ref: String? = null): Boolean {
-        if (quiet && kind !in listOf("shift_failure", "delivery_failure") && !(kind == "incident" && ref == ALL_FULL_REF)) return false
-        // An hq from before task 986 still lists every incident: of those only "all the accounts are full" is his.
-        if (kind == "incident") return ref == ALL_FULL_REF
+        if (quiet && kind !in listOf("shift_failure", "delivery_failure") && !(kind == "incident" && isOwners(ref))) return false
+        // An hq from before task 986 still lists every incident: of those only "all the accounts are full", and a fault that came to him because of it, are his.
+        if (kind == "incident") return isOwners(ref)
         return kind != "ask" || blocking
     }
 
@@ -119,6 +119,9 @@ object ActionPlanner {
     }
 
     const val ALL_FULL_REF = "accounts-all-full"
+    /** hq's inbox.ts WHEN_FULL_REF, before the probe's key. */
+    const val WHEN_FULL_REF = "owner-when-full:"
+    private fun isOwners(ref: String?): Boolean = ref == ALL_FULL_REF || ref?.startsWith(WHEN_FULL_REF) == true
 
     /** The button table of APP-SPEC §5.3, plus the per-worker fallback (reply, stop, handled). */
     fun plan(p: PlanInput): List<Action> {

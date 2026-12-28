@@ -1,6 +1,7 @@
 // company-update.sh end to end, against a fake install: a local engine "origin" with tags, engine/<tag> + current,
 // a company repo, and stubs for systemctl, curl and npm (scripts/lib/hq-restart.sh calls them). The engine-side steps
 // (scripts/engine.mjs) are stubbed too: they have tests of their own (engine.test.mjs).
+import './lib/deploy-test-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readlinkSync, existsSync, copyFileSync, chmodSync, symlinkSync, rmSync } from 'node:fs';

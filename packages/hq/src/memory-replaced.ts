@@ -21,7 +21,7 @@ const day = (ms: number): string => new Date(ms).toISOString().slice(0, 10);
 
 /** Every replaced record and the record that replaced it. */
 export function replacedBy(db: Db): Map<string, string> {
-  const rows = db.prepare(`SELECT id, args FROM ops WHERE op = 'remember'
+  const rows = db.prepare(`SELECT id, args FROM ops INDEXED BY ops_replaces WHERE op = 'remember'
     AND (json_extract(args, '$.replaces') IS NOT NULL OR json_extract(args, '$.restores') IS NOT NULL)
     ORDER BY received_at, rowid`).all() as { id: string; args: string }[];
   const by = new Map<string, string>();

@@ -2,8 +2,9 @@
 // fake ssh that executes here), the forward of the shift's socket, the switch, and the remote launcher's commands.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
@@ -11,7 +12,7 @@ import { charter, git, makeEnv, repo, until } from './helpers.ts';
 import { HostClient } from '../src/host-client.ts';
 import { syncCompany } from '../src/workspace-cli.ts';
 import { NodeUnreachable, RemoteLauncher, RemoteNode, RemoteWorkspaces, nodeCanHost, nodeToggle, type NodeDef, type SshRun } from '../src/nodes.ts';
-import type { LaunchSpec } from '../src/shifts.ts';
+import { TokenDrift, type LaunchSpec } from '../src/shifts.ts';
 import { BaseFetchFailed, Workspaces } from '../src/workspace.ts';
 
 test('nodeCanHost: a need goes only to a node that has it; needs-local never leaves the main server', () => {
@@ -45,6 +46,8 @@ function fakeSsh(calls: string[][], health: { totalMb: number; availableMb: numb
     p.stdout.on('data', (d) => { out += String(d); });
     p.stderr.on('data', (d) => { err += String(d); });
     p.on('close', (code) => (code === 0 ? res(out) : rej(Object.assign(new Error(err || `exit ${code}`), { code }))));
+    // A command that reads no stdin may exit before the write: EPIPE under a loaded full suite (22/11), not a failure.
+    p.stdin.on('error', () => {});
     p.stdin.end(input ?? '');
   });
 }
@@ -67,7 +70,7 @@ test('nodes: a task worker\'s task goes to the node, its worktree is made and cl
     assert.deepEqual(hq.scheduler.nodeSlots().map((n) => [n.name, n.total, n.free]), [['n2', 2, 2]]);
 
     const t = hq.scheduler.addTask({ title: 'על השרת השני', project: 'proj' });
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 8000, 'running');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running');
     const wt = join(r.checkout, '.worktrees', `company-t${t.id}`);
     assert.equal(hq.scheduler.task(t.id)!.machine, 'n2');
     assert.equal(hq.scheduler.task(t.id)!.worktree, wt);
@@ -75,7 +78,8 @@ test('nodes: a task worker\'s task goes to the node, its worktree is made and cl
     const spec = launcher.launches.at(-1)!;
     assert.equal(spec.machine, 'n2');
     assert.equal(spec.cwd, wt);
-    assert.equal(spec.account, 'node:n2', 'its own login there, not an account here');
+    assert.equal(spec.account, 'claude', 'an account here, as a shift here (#398): never the node\'s own login');
+    assert.equal(spec.oauthTokenFile, hq.accounts.tokenPath('claude'), 'its token, which RemoteLauncher writes there');
     const sid = `proj-t${t.id}-1`;
     assert.equal(hq.shifts.get(sid)!.machine, 'n2');
     assert.ok(calls.some((a) => a.includes('-O') && a.includes('forward') && a.some((x) => x.endsWith(`${sid}.sock:${hq.shifts.get(sid)!.socket_path}`))),
@@ -85,45 +89,48 @@ test('nodes: a task worker\'s task goes to the node, its worktree is made and cl
     assert.equal(hq.board().find((b) => b.id === `proj-t${t.id}`)!.shift!.machine, 'n2');
     // The task's prompt reaches the shift there: `live` comes in the same read as hello, and the flush finds the connection.
     const prompt = hq.mailbox.list(`proj-t${t.id}`).find((m) => m.to_identity === `proj-t${t.id}`)!;
-    await until(() => hq.mailbox.get(prompt.id)!.state !== 'queued', 3000, 'task prompt delivered on the node');
+    await until(() => hq.mailbox.get(prompt.id)!.state !== 'queued', 'task prompt delivered on the node');
 
     // Woken again after a rest: the same machine and worktree.
     await hq.shifts.stop(sid, 'rest');
+    // Its worktree there is looked at first, in the background (worktreeOk, task 1730): the wake waits for that look.
+    await assert.rejects(hq.shifts.request(`proj-t${t.id}`, { reason: 'message' }), /being brought back/);
+    await until(() => !hq.scheduler.restoringFor(`proj-t${t.id}`), 'looked at on the node');
     await hq.shifts.request(`proj-t${t.id}`, { reason: 'message' });
     assert.equal(launcher.launches.at(-1)!.machine, 'n2');
 
     // The default (22/10): any task may go there; this one takes the node's second slot.
     const plain = hq.scheduler.addTask({ title: 'רגילה', project: 'proj' });
-    await until(() => hq.scheduler.task(plain.id)!.state === 'running', 8000, 'plain running');
+    await until(() => hq.scheduler.task(plain.id)!.state === 'running', 'plain running');
     assert.equal(hq.scheduler.task(plain.id)!.machine, 'n2');
     await hq.scheduler.completeTask(plain.id);
-    await until(() => hq.scheduler.nodeSlots()[0]!.running === 1, 8000, 'its slot there is free again');
+    await until(() => hq.scheduler.nodeSlots()[0]!.running === 1, 'its slot there is free again');
     // Marked needs-local while it waits (PATCH /api/tasks/:id): here, though the node has room.
     hq.store.setToggle('scheduler', false);
     const marked = hq.scheduler.addTask({ title: 'צריכה kubectl', project: 'proj' });
     hq.scheduler.setTaskLabels(marked.id, ['needs-local'], []);
     hq.store.setToggle('scheduler', true);
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(marked.id)!.state === 'running', 8000, 'marked running');
+    await until(() => hq.scheduler.task(marked.id)!.state === 'running', 'marked running');
     assert.equal(hq.scheduler.task(marked.id)!.machine, null);
     assert.equal(launcher.launches.at(-1)!.machine, 'local');
     // A task that needs the browser stays here; so does everything while the switch is off.
     const local = hq.scheduler.addTask({ title: 'עם דפדפן', project: 'proj', labels: ['needs-browser'] });
-    await until(() => hq.scheduler.task(local.id)!.state === 'running', 8000, 'local running');
+    await until(() => hq.scheduler.task(local.id)!.state === 'running', 'local running');
     assert.equal(launcher.launches.at(-1)!.machine, 'local');
     assert.equal(hq.scheduler.task(local.id)!.machine, null);
     hq.store.setToggle(nodeToggle('n2'), false);
     assert.equal(hq.scheduler.nodeSlots()[0]!.enabled, false, 'off: no new task goes there (one already there keeps its slot)');
     const off = hq.scheduler.addTask({ title: 'כשהמתג כבוי', project: 'proj' });
-    await until(() => hq.scheduler.task(off.id)!.state === 'running', 8000, 'off running');
+    await until(() => hq.scheduler.task(off.id)!.state === 'running', 'off running');
     assert.equal(launcher.launches.at(-1)!.machine, 'local');
 
     // Done: the worktree closes there, uncommitted work is preserved and fetched back here.
     writeFileSync(join(wt, 'wip.txt'), 'half done\n');
     await hq.scheduler.completeTask(t.id);
-    await until(() => !existsSync(wt), 8000, 'worktree removed on the node');
+    await until(() => !existsSync(wt), 'worktree removed on the node');
     assert.equal(git(r.checkout, 'show', `refs/company/preserved/company-t${t.id}:wip.txt`), 'half done');
-    await until(() => fetched.length > 0, 8000, 'preserved ref fetched back');
+    await until(() => fetched.length > 0, 'preserved ref fetched back');
     assert.deepEqual(fetched, [`${r.checkout} refs/company/preserved/company-t${t.id}`]);
   } finally { await env.cleanup(); r.cleanup(); }
 });
@@ -148,7 +155,64 @@ test('nodes: a node that does not answer gets no task, and its load caps it', as
   } finally { await env.cleanup(); r.cleanup(); }
 });
 
-test('RemoteLauncher: the shift\'s files go to the same paths there, on the node\'s token, then its unit starts', async () => {
+test('task 3602: a p0 placed on a node over its load starts there; a p1 waits, and on battery the p0 waits too', async () => {
+  const r = repo();
+  const calls: string[][] = [];
+  const health: Parameters<typeof fakeSsh>[1] = { totalMb: 32_000, availableMb: 30_000, load1: 20, cpus: 8, ac: '0' };
+  const env = await makeEnv({ projects: { proj: charter(r.checkout) }, cfg: { nodes: [{ ...NODE, portable: true }] }, deps: { ssh: fakeSsh(calls, health) }, noStart: true });
+  try {
+    const { hq } = env;
+    git(env.dir, 'init', '--quiet', '--initial-branch=main');
+    git(env.dir, 'add', 'company');
+    git(env.dir, 'commit', '--quiet', '-m', 'company');
+    hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    await hq.start({ listen: false, timers: false });
+    hq.store.setToggle('scheduler', false);
+    const add = (priority: number) => {
+      const t = hq.scheduler.addTask({ title: `p${priority}`, project: 'proj', priority });
+      hq.store.db.prepare(`UPDATE tasks SET machine = 'n2' WHERE id = ?`).run(t.id);
+      return t.id;
+    };
+    const [p1, p0, next] = [add(1), add(0), add(0)];
+    hq.store.setToggle('scheduler', true);
+    const why = (id: number) => hq.scheduler.waitReason(hq.scheduler.task(id)!, hq.scheduler.slots());
+    await hq.scheduler.fill();
+    assert.equal(why(p0), 'n2 עמוס', 'on battery');
+    health.ac = '1';
+    await hq.pollNodes();
+    await hq.scheduler.fill();
+    await until(() => hq.scheduler.task(p0)!.state === 'running', 'the p0 runs there');
+    assert.equal(hq.scheduler.task(p0)!.machine, 'n2');
+    assert.equal(why(p1), 'n2 עמוס');
+    assert.equal(why(next), 'n2 עמוס, ומשימה דחופה אחרת עולה שם עכשיו', 'one at a time there too, and the reason names the node');
+    assert.deepEqual(hq.resources.view().waiting, [], 'the list is of the main server');
+  } finally { await env.cleanup(); r.cleanup(); }
+});
+
+test('task 3602: a p0 with no memory here goes to a node that is only over its load; with room here it stays', async () => {
+  const r = repo();
+  const calls: string[][] = [];
+  const health = { totalMb: 32_000, availableMb: 30_000, load1: 20, cpus: 8 };
+  const env = await makeEnv({ projects: { proj: charter(r.checkout) }, cfg: { nodes: [NODE] }, deps: { ssh: fakeSsh(calls, health) }, noStart: true });
+  try {
+    const { hq } = env;
+    git(env.dir, 'init', '--quiet', '--initial-branch=main');
+    git(env.dir, 'add', 'company');
+    git(env.dir, 'commit', '--quiet', '-m', 'company');
+    hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    await hq.start({ listen: false, timers: false });
+    hq.scheduler.loadInfo = () => ({ load1: 30, cpus: 8 });
+    const here = hq.scheduler.addTask({ title: 'כאן', project: 'proj', priority: 0 });
+    await until(() => hq.scheduler.task(here.id)!.state === 'running', 'running here, past the load');
+    assert.equal(hq.scheduler.task(here.id)!.machine, null);
+    hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 4_500 });
+    const there = hq.scheduler.addTask({ title: 'שם', project: 'proj', priority: 0 });
+    await until(() => hq.scheduler.task(there.id)!.state === 'running', 'running there');
+    assert.equal(hq.scheduler.task(there.id)!.machine, 'n2');
+  } finally { await env.cleanup(); r.cleanup(); }
+});
+
+test('RemoteLauncher: the shift\'s files go to the same paths there, then its unit starts', async () => {
   const calls: { args: string[]; input?: string }[] = [];
   const run: SshRun = async (args, input) => { calls.push({ args, input }); return ''; };
   // The ssh control socket is local: a temp dir, never the real state dir of this machine.
@@ -159,12 +223,12 @@ test('RemoteLauncher: the shift\'s files go to the same paths there, on the node
     const l = new RemoteLauncher(node, '/home/ran/.local/state/agent-company');
     const spec: LaunchSpec = { shiftId: 'p-t1-1', identity: 'p-t1', shiftNo: 1, sessionId: 's', resume: false, kind: 'work', cwd: '/w',
       socketPath: '/home/ran/.local/state/agent-company/shifts/p-t1-1.sock', taskId: 1, unit: 'company-shift@p-t1-1.service',
-      account: 'node:n2', configDir: '/here/accounts/x', machine: 'n2' };
+      account: 'codex', provider: 'codex', machine: 'n2' };
     await l.launch(spec);
     const write = calls.find((c) => c.args.at(-1)!.includes('; node -e'))!;
     const files = JSON.parse(write.input!) as Record<string, string>;
     const args = JSON.parse(files['/home/ran/.local/state/agent-company/shifts/p-t1-1/host-args.json']!) as Record<string, unknown>;
-    assert.equal(args['oauth-token-file'], '/home/ran/.local/state/agent-company/node-oauth-token');
+    assert.equal(args['oauth-token-file'], undefined, 'Codex runs on no Claude login, and never on node-oauth-token');
     assert.equal(args['config-dir'], undefined, 'never a config dir of here');
     assert.equal(args.cwd, '/w');
     assert.match(calls.at(-1)!.args.at(-1)!, /sc enable --now 'company-shift@p-t1-1.service'/);
@@ -213,19 +277,19 @@ test('nodes: a worker there that never takes its task: the task runs here, and h
     await hq.start({ listen: false, timers: false });
     launcher.mode = 'mute'; // the CLI there never accepts the prompt
     const t = hq.scheduler.addTask({ title: 'לא נלקחה שם', project: 'proj' });
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 8000, 'running on the node');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running on the node');
     assert.equal(hq.scheduler.task(t.id)!.machine, 'n2');
     const prompt = hq.mailbox.list(`proj-t${t.id}`).find((m) => m.to_identity === `proj-t${t.id}`)!;
-    await until(() => (launcher.hosts.get(`proj-t${t.id}-1`)?.sent.length ?? 0) === 1, 3000, 'sent there');
+    await until(() => (launcher.hosts.get(`proj-t${t.id}-1`)?.sent.length ?? 0) === 1, 'sent there');
 
     launcher.mode = 'echo';
     clock.advance(61_000);
     const before = launcher.launches.length;
     await hq.mailbox.sweep();
     hq.mailbox.tell({ msg_id: 'during-setup', from: 'eli', to: `proj-t${t.id}`, body: 'עוד פרט למשימה' });
-    await until(() => hq.scheduler.task(t.id)!.state === 'running' && hq.scheduler.task(t.id)!.machine === null, 8000, 'running here');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running' && hq.scheduler.task(t.id)!.machine === null, 'running here');
     assert.deepEqual(launcher.launches.slice(before).map((l) => l.cwd), [hq.scheduler.task(t.id)!.worktree], 'one launch here, in its worktree');
-    await until(() => hq.mailbox.get('during-setup')!.state !== 'queued', 3000, 'the message during setup is delivered by the start');
+    await until(() => hq.mailbox.get('during-setup')!.state !== 'queued', 'the message during setup is delivered by the start');
     const here = launcher.launches.at(-1)!;
     assert.equal(here.machine, 'local');
     // One filesystem in this test: the node's worktree may still be there, so the one here can get a suffix.
@@ -233,9 +297,111 @@ test('nodes: a worker there that never takes its task: the task runs here, and h
     assert.equal(hq.scheduler.task(t.id)!.worktree, here.cwd);
     assert.ok(JSON.parse(hq.scheduler.task(t.id)!.labels).includes('needs-local'));
     assert.equal(hq.mailbox.get(prompt.id)!.state, 'failed', 'the prompt there is dropped');
-    await until(() => hq.mailbox.list(`proj-t${t.id}`).some((m) => m.to_identity === `proj-t${t.id}` && m.id !== prompt.id && m.state !== 'queued'), 3000, 'the prompt here is taken');
+    await until(() => hq.mailbox.list(`proj-t${t.id}`).some((m) => m.to_identity === `proj-t${t.id}` && m.id !== prompt.id && m.state !== 'queued'), 'the prompt here is taken');
     assert.ok(!hq.inbox.open().some((i) => i.kind === 'delivery_failure'), 'nothing for him');
     assert.ok(hq.store.eventsAfter(0, 5000).some((e) => e.type === 'task.node_fallback'));
+  } finally { await env.cleanup(); r.cleanup(); }
+});
+
+test('task 2218: a message that goes stale while the task\'s worktree is still being made there does not move it mid-start', async () => {
+  const r = repo();
+  const calls: string[][] = [];
+  const env = await makeEnv({ projects: { proj: charter(r.checkout) }, cfg: { nodes: [NODE] }, deps: { ssh: fakeSsh(calls) }, noStart: true });
+  try {
+    const { hq, launcher, clock } = env;
+    git(env.dir, 'init', '--quiet', '--initial-branch=main');
+    git(env.dir, 'add', 'company');
+    git(env.dir, 'commit', '--quiet', '-m', 'company');
+    hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    const ws = hq.scheduler.workspacesFor('n2') as RemoteWorkspaces;
+    ws.fetch = async () => {};
+    // The worktree there and its repo-sync took 90 seconds on 18/11 (nws 2214): held here until released.
+    let release!: () => void;
+    const held = new Promise<void>((res) => { release = res; });
+    let made = 0;
+    const create = ws.create.bind(ws);
+    ws.create = async (...a) => { const w = await create(...a); made++; await held; return w; };
+    await hq.start({ listen: false, timers: false });
+    const t = hq.scheduler.addTask({ title: 'מתחילה לאט שם', project: 'proj' });
+    await until(() => made === 1, 'its worktree made there');
+    assert.equal(hq.scheduler.task(t.id)!.machine, 'n2');
+    // Its opener's message, before the brief: stale before the start is over.
+    hq.mailbox.tell({ msg_id: 'report', from: 'eli', to: `proj-t${t.id}`, body: 'מצורף הדוח' });
+    clock.advance(61_000);
+    await hq.mailbox.sweep();
+    assert.equal(hq.scheduler.task(t.id)!.machine, 'n2', 'not moved here while its start there is under way');
+    assert.ok(!hq.store.eventsAfter(0, 5000).some((e) => e.type === 'task.node_fallback'));
+    assert.equal(hq.mailbox.get('report')!.state, 'queued', 'it waits for the start');
+
+    release();
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running');
+    const wt = join(r.checkout, '.worktrees', `company-t${t.id}`);
+    assert.equal(hq.scheduler.task(t.id)!.machine, 'n2');
+    assert.equal(hq.scheduler.task(t.id)!.worktree, wt);
+    assert.deepEqual(launcher.launches.map((l) => [l.machine, l.cwd]), [['n2', wt]], 'one launch, there, where its worktree is');
+    await until(() => hq.mailbox.get('report')!.state !== 'queued', 'delivered by the start');
+    assert.notEqual(hq.mailbox.get('report')!.state, 'failed');
+    assert.ok(!hq.inbox.open().some((i) => i.kind === 'delivery_failure'), 'nothing for him');
+  } finally { await env.cleanup(); r.cleanup(); }
+});
+
+test('task 2218: a task that moves while its worktree is made there does not spawn here in that path; the one made there closes', async () => {
+  const r = repo();
+  const calls: string[][] = [];
+  const env = await makeEnv({ projects: { proj: charter(r.checkout) }, cfg: { nodes: [NODE] }, deps: { ssh: fakeSsh(calls) }, noStart: true });
+  try {
+    const { hq, launcher } = env;
+    git(env.dir, 'init', '--quiet', '--initial-branch=main');
+    git(env.dir, 'add', 'company');
+    git(env.dir, 'commit', '--quiet', '-m', 'company');
+    hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    const ws = hq.scheduler.workspacesFor('n2') as RemoteWorkspaces;
+    ws.fetch = async () => {};
+    let release!: () => void;
+    const held = new Promise<void>((res) => { release = res; });
+    let made = 0;
+    const create = ws.create.bind(ws);
+    ws.create = async (...a) => { const w = await create(...a); made++; await held; return w; };
+    const closed: string[] = [];
+    const close = ws.close.bind(ws);
+    ws.close = async (path, ...rest) => { closed.push(path); return close(path, ...rest); };
+    await hq.start({ listen: false, timers: false });
+    const t = hq.scheduler.addTask({ title: 'זזה באמצע', project: 'proj' });
+    await until(() => made === 1, 'its worktree made there');
+    // Whatever moves it (as fallbackLocal did on 18/11): it is here now, unplaced, and the queue holds still.
+    hq.store.setToggle('scheduler', false);
+    hq.store.db.prepare(`UPDATE tasks SET machine = NULL, worktree = NULL WHERE id = ?`).run(t.id);
+    release();
+    const wt = join(r.checkout, '.worktrees', `company-t${t.id}`);
+    await until(() => closed.includes(wt), 'the worktree made there is closed there');
+    await until(() => !existsSync(wt), 'removed there');
+    assert.equal(launcher.launches.length, 0, 'nothing spawned in a path that is not where the task is');
+    assert.equal(hq.scheduler.task(t.id)!.worktree, null, 'the path there is not recorded on the task');
+    assert.equal(hq.scheduler.task(t.id)!.machine, null);
+    assert.ok(hq.store.eventsAfter(0, 5000).some((e) => e.type === 'task.worktree_dropped'));
+    assert.equal(hq.scheduler.task(t.id)!.state, 'queued', 'it waits for its start here');
+  } finally { await env.cleanup(); r.cleanup(); }
+});
+
+test('task 2218: a launch that fails there (after its worktree was made) still moves the task here', async () => {
+  const r = repo();
+  const calls: string[][] = [];
+  const env = await makeEnv({ projects: { proj: charter(r.checkout) }, cfg: { nodes: [NODE] }, deps: { ssh: fakeSsh(calls) }, noStart: true });
+  try {
+    const { hq, launcher } = env;
+    git(env.dir, 'init', '--quiet', '--initial-branch=main');
+    git(env.dir, 'add', 'company');
+    git(env.dir, 'commit', '--quiet', '-m', 'company');
+    hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    (hq.scheduler.workspacesFor('n2') as RemoteWorkspaces).fetch = async () => {};
+    const launch = launcher.launch.bind(launcher);
+    // systemd-run there fails (ssh, TokenDrift…); here it works.
+    launcher.launch = async (spec) => { if (spec.machine === 'n2') { launcher.launches.push(spec); throw new Error('systemd-run failed there (test)'); } return launch(spec); };
+    await hq.start({ listen: false, timers: false });
+    const t = hq.scheduler.addTask({ title: 'לא עולה שם', project: 'proj' });
+    await until(() => hq.store.eventsAfter(0, 5000).some((e) => e.type === 'task.node_fallback'), 'moved here');
+    assert.equal(hq.scheduler.task(t.id)!.machine, null);
+    assert.ok(JSON.parse(hq.scheduler.task(t.id)!.labels).includes('needs-local'));
   } finally { await env.cleanup(); r.cleanup(); }
 });
 
@@ -252,12 +418,12 @@ test('nodes: a worker there that finds it needs the main server (status needs-lo
     (hq.scheduler.workspacesFor('n2') as RemoteWorkspaces).fetch = async () => {};
     await hq.start({ listen: false, timers: false });
     const t = hq.scheduler.addTask({ title: 'צריכה .env', project: 'proj' });
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 8000, 'running on the node');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running on the node');
     assert.equal(hq.scheduler.task(t.id)!.machine, 'n2');
     const there = hq.scheduler.task(t.id)!.worktree!;
     const brief = hq.mailbox.list(`proj-t${t.id}`).find((m) => m.to_identity === `proj-t${t.id}`)!;
     assert.match(brief.body, /Running on the second server \(`n2`\)/, 'the brief says where it runs and how to move');
-    await until(() => hq.mailbox.get(brief.id)!.state !== 'queued', 3000, 'taken there');
+    await until(() => hq.mailbox.get(brief.id)!.state !== 'queued', 'taken there');
 
     const before = launcher.launches.length;
     const moving = hq.scheduler.moveLocal(t.id, 'אין .env');
@@ -265,9 +431,9 @@ test('nodes: a worker there that finds it needs the main server (status needs-lo
     // A message while it moves does not wake it there: the start here delivers it.
     hq.mailbox.tell({ msg_id: 'while-moving', from: 'eli', to: `proj-t${t.id}`, body: 'עוד פרט' });
     assert.equal(await moving, true);
-    await until(() => hq.scheduler.task(t.id)!.state === 'running' && hq.scheduler.task(t.id)!.machine === null, 8000, 'running here');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running' && hq.scheduler.task(t.id)!.machine === null, 'running here');
     assert.deepEqual(launcher.launches.slice(before).map((l) => l.machine), ['local'], 'one launch, here');
-    await until(() => hq.mailbox.get('while-moving')!.state !== 'queued', 3000, 'delivered by the start here');
+    await until(() => hq.mailbox.get('while-moving')!.state !== 'queued', 'delivered by the start here');
     const labels = JSON.parse(hq.scheduler.task(t.id)!.labels) as string[];
     assert.ok(labels.includes('needs-local'), 'stays here');
     assert.ok(labels.includes(`moved-from:n2:${there}`), 'the brief here says where the work from there is');
@@ -296,7 +462,7 @@ test('#224: memory and load there are read again right before a start: a node th
     health.availableMb = 1000;
     clock.advance(20_000);
     const t = hq.scheduler.addTask({ title: 'כשהשני נחנק', project: 'proj' });
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 8000, 'running');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running');
     assert.equal(hq.scheduler.task(t.id)!.machine, null, 'here, not on the choked node');
     assert.equal(launcher.launches.at(-1)!.machine, 'local');
     const n = hq.scheduler.nodeSlots()[0]!;
@@ -326,7 +492,7 @@ test('#224: a task placed on a node that is switched off, or whose worktree ther
     hq.store.setToggle('scheduler', true);
     assert.equal(hq.scheduler.waitReason(hq.scheduler.task(off.id)!, hq.scheduler.slots()), 'מתחילה עכשיו', 'not "waiting for n2"');
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(off.id)!.state === 'running', 8000, 'running here');
+    await until(() => hq.scheduler.task(off.id)!.state === 'running', 'running here');
     const t1 = hq.scheduler.task(off.id)!;
     assert.equal(t1.machine, null);
     assert.ok(t1.worktree && t1.worktree !== gone && existsSync(t1.worktree), 'a new worktree here');
@@ -347,7 +513,7 @@ test('#224: a task placed on a node that is switched off, or whose worktree ther
     hq.store.db.prepare(`UPDATE tasks SET machine = 'n2', worktree = ?, state = 'interrupted', started_at = 1 WHERE id = ?`).run(there, stuck.id);
     hq.store.setToggle('scheduler', true);
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(stuck.id)!.state === 'running', 8000, 'running here');
+    await until(() => hq.scheduler.task(stuck.id)!.state === 'running', 'running here');
     const b3 = hq.mailbox.list(`proj-t${stuck.id}`).filter((m) => m.to_identity === `proj-t${stuck.id}`).at(-1)!;
     assert.match(b3.body, /and the work from there may not have been fetched/);
     assert.ok(b3.body.includes(there), 'where it stayed');
@@ -363,7 +529,7 @@ test('#224: a task placed on a node that is switched off, or whose worktree ther
     hq.store.db.prepare(`UPDATE tasks SET machine = 'n2', worktree = ?, state = 'interrupted', started_at = 1 WHERE id = ?`).run(nothing, lost.id);
     hq.store.setToggle('scheduler', true);
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(lost.id)!.state === 'running', 8000, 'running');
+    await until(() => hq.scheduler.task(lost.id)!.state === 'running', 'running');
     const t2 = hq.scheduler.task(lost.id)!;
     assert.ok(t2.worktree && t2.worktree !== nothing && existsSync(t2.worktree), 'a new worktree');
     assert.ok(!JSON.parse(t2.labels).includes('needs-decision'));
@@ -391,12 +557,12 @@ test('#224: a fill never waits on a node\'s ssh: tasks for here start now, a tas
     const here = hq.scheduler.addTask({ title: 'רק כאן', project: 'proj', labels: ['needs-local'] });
     hq.store.setToggle('scheduler', true);
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(here.id)!.state === 'running', 8000, 'the task for here runs while the node is read');
+    await until(() => hq.scheduler.task(here.id)!.state === 'running', 'the task for here runs while the node is read');
     assert.equal(hq.scheduler.task(remote.id)!.state, 'queued', 'waits for the read');
     await hq.scheduler.fill();
     assert.equal(reads, 1, 'one read at a time');
     release();
-    await until(() => hq.scheduler.task(remote.id)!.state === 'running', 8000, 'starts once read');
+    await until(() => hq.scheduler.task(remote.id)!.state === 'running', 'starts once read');
     assert.equal(hq.scheduler.task(remote.id)!.machine, 'n2');
   } finally { await env.cleanup(); r.cleanup(); }
 });
@@ -417,7 +583,7 @@ test('task-288: local under load, the head of the queue cannot go to the node: a
     const other = hq.scheduler.addTask({ title: 'פרויקט אחר', project: 'other' });
     const free = hq.scheduler.addTask({ title: 'יכולה לצאת', project: 'proj' });
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(free.id)!.state === 'running', 8000, 'runs on the node');
+    await until(() => hq.scheduler.task(free.id)!.state === 'running', 'runs on the node');
     assert.equal(hq.scheduler.task(free.id)!.machine, 'n2');
     assert.equal(hq.scheduler.task(head.id)!.state, 'queued');
     assert.equal(hq.scheduler.task(other.id)!.state, 'queued');
@@ -435,13 +601,13 @@ test('task 1596: the main server full, a p0 and a task that needs what the node 
     git(env.dir, 'commit', '--quiet', '-m', 'company');
     hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
     await hq.start({ listen: false, timers: false });
-    hq.scheduler.loadInfo = () => ({ load1: 16, cpus: 8 });
+    hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 4_500 }); // memory: the load alone does not hold a p0 (task 3602)
     const browser = hq.scheduler.addTask({ title: 'צריכה דפדפן', project: 'proj', priority: 0, labels: ['needs-browser'] });
     const p0 = hq.scheduler.addTask({ title: 'p0 רגילה', project: 'proj', priority: 0 });
     const emu = hq.scheduler.addTask({ title: 'צריכה אמולטור', project: 'proj', labels: ['needs-emulator'] });
     const main = hq.scheduler.addTask({ title: 'פריסת hq', project: 'proj', labels: ['needs-local'] });
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(p0.id)!.state === 'running' && hq.scheduler.task(emu.id)!.state === 'running', 8000, 'both run on the node');
+    await until(() => hq.scheduler.task(p0.id)!.state === 'running' && hq.scheduler.task(emu.id)!.state === 'running', 'both run on the node');
     assert.equal(hq.scheduler.task(p0.id)!.machine, 'n2', 'a p0 does not wait for the main server');
     assert.equal(hq.scheduler.task(emu.id)!.machine, 'n2', 'the node has an emulator');
     assert.equal(hq.scheduler.task(browser.id)!.state, 'queued', 'the node has no browser: it waits for the main server');
@@ -464,10 +630,10 @@ test('task 1596: a node set up with the keys goes first, though another has more
     await hq.start({ listen: false, timers: false });
     hq.scheduler.loadInfo = () => ({ load1: 16, cpus: 8 });
     const first = hq.scheduler.addTask({ title: 'ראשונה', project: 'proj' });
-    await until(() => hq.scheduler.task(first.id)!.state === 'running', 8000, 'first running');
+    await until(() => hq.scheduler.task(first.id)!.state === 'running', 'first running');
     assert.equal(hq.scheduler.task(first.id)!.machine, 'n2', 'the node with the keys, though n3 has 4 free and n2 1');
     const second = hq.scheduler.addTask({ title: 'שנייה', project: 'proj' });
-    await until(() => hq.scheduler.task(second.id)!.state === 'running', 8000, 'second running');
+    await until(() => hq.scheduler.task(second.id)!.state === 'running', 'second running');
     assert.equal(hq.scheduler.task(second.id)!.machine, 'n3', 'n2 is full: the other node, not the main server');
     const msgs = hq.store.db.prepare('SELECT to_identity AS t, body FROM messages WHERE to_identity IN (?, ?)').all(hq.scheduler.task(first.id)!.identity, hq.scheduler.task(second.id)!.identity) as { t: string; body: string }[];
     const of = (id: number) => msgs.filter((m) => m.t === hq.scheduler.task(id)!.identity).map((m) => m.body).join('\n');
@@ -495,7 +661,7 @@ test('task-288: a task handed to a standing worker goes to the node like a task 
     assert.equal(hq.scheduler.placeFor(hq.scheduler.task(worker.id)!, free), 'n2');
     assert.equal(hq.scheduler.placeFor(hq.scheduler.task(lead.id)!, free), 'local');
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(worker.id)!.state === 'running', 8000, 'the standing worker\'s task runs');
+    await until(() => hq.scheduler.task(worker.id)!.state === 'running', 'the standing worker\'s task runs');
     assert.equal(hq.scheduler.task(worker.id)!.machine, 'n2');
     assert.equal(env.launcher.launches.find((l) => l.identity === 'amit')!.machine, 'n2');
   } finally { await env.cleanup(); r.cleanup(); }
@@ -534,39 +700,56 @@ test('a node whose fetch of the base fails: hq gets a BaseFetchFailed (the task 
   await assert.rejects(on('no checkout "proj"'), (e: Error) => !(e instanceof BaseFetchFailed) && /^n2: no checkout/.test(e.message));
 });
 
-test('RemoteLauncher ownLogin: a machine with a user of its own runs the shift on its own login, as that user', async () => {
+test('RemoteLauncher ownLogin: a machine with a user of its own runs the shift as that user, never on its own Claude login (#398)', async () => {
   const calls: { args: string[]; input?: string }[] = [];
-  let hasToken = false;
+  let ownToken = false; // a node-oauth-token file there
   let sshDown = false;
   const run: SshRun = async (args, input) => {
     calls.push({ args, input });
     if (args.at(-1)!.includes('test -s') && sshDown) throw Object.assign(new Error('ssh: connection closed'), { code: 255 });
-    if (args.at(-1)!.includes('test -s') && !hasToken) throw Object.assign(new Error('exit 1'), { code: 1 });
+    if (args.at(-1)!.includes('test -s') && !ownToken) throw Object.assign(new Error('exit 1'), { code: 1 });
     return '';
   };
   const state = mkdtempSync(join(tmpdir(), 'rl-'));
   const node = new RemoteNode({ ...NODE, ssh: 'ran@laptop.test', ownLogin: true }, state, run);
   node.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
-  const STATE = '/home/ran/.local/state/agent-company';
-  const launch = async () => {
-    calls.length = 0;
-    await new RemoteLauncher(node, STATE).launch({ shiftId: 'p-t1-1', identity: 'p-t1', shiftNo: 1, sessionId: 's', resume: false, kind: 'work', cwd: '/w',
-      socketPath: '/s.sock', taskId: 1, unit: 'company-shift@p-t1-1.service', account: 'node:n2', configDir: null, machine: 'n2' });
-    const write = calls.find((c) => c.args.at(-1)!.includes('; node -e'))!;
-    return JSON.parse((JSON.parse(write.input!) as Record<string, string>)[`${STATE}/shifts/p-t1-1/host-args.json`]!) as Record<string, unknown>;
-  };
+  const launch = (provider?: 'codex') => new RemoteLauncher(node, '/home/ran/.local/state/agent-company').launch({ shiftId: 'p-t1-1', identity: 'p-t1', shiftNo: 1,
+    sessionId: 's', resume: false, kind: 'work', cwd: '/w', socketPath: '/s.sock', taskId: 1, unit: 'company-shift@p-t1-1.service',
+    account: provider ?? 'main', provider, machine: 'n2' });
   try {
-    assert.equal((await launch())['oauth-token-file'], undefined, 'its ~/.claude login, no token file');
+    await launch('codex');
     const cmd = calls.at(-1)!.args.at(-1)!;
     assert.match(cmd, /systemctl --user/, 'not root: the user manager');
     assert.match(cmd, /PATH='\/[^']+\/\.local\/share\/agent-company\/bin':\/usr\/local\/bin:/, 'the node\'s own bin first');
-    hasToken = true;
-    assert.equal((await launch())['oauth-token-file'], `${STATE}/node-oauth-token`, 'a token file of its own (setup-token) wins: a login there expires');
+    // An account on its login (no token here): the node's own, its token file first, else ~/.claude there.
+    const token = async () => {
+      calls.length = 0;
+      await launch();
+      const files = calls.map((c) => c.input).find((i) => i?.includes('host-args.json'))!;
+      return (JSON.parse(Object.entries(JSON.parse(files) as Record<string, string>).find(([f]) => f.endsWith('host-args.json'))![1]) as Record<string, string>)['oauth-token-file'];
+    };
+    assert.equal(await token(), undefined);
+    ownToken = true;
+    assert.equal(await token(), '/home/ran/.local/state/agent-company/node-oauth-token');
+    ownToken = false;
     sshDown = true;
+    calls.length = 0;
     await assert.rejects(launch(), NodeUnreachable, 'ssh failing on the check stops the launch: not "no token"');
-    assert.ok(!calls.some((c) => c.args.at(-1)!.includes('; node -e')), 'no host-args.json written');
+    assert.ok(!calls.some((c) => c.input?.includes('host-args.json')), 'no host-args.json written');
     assert.ok(!calls.some((c) => c.args.at(-1)!.includes('enable --now')), 'no unit enabled');
+    sshDown = false;
   } finally { node.close(); rmSync(state, { recursive: true, force: true }); }
+  // A node with no user of its own and no token file has nothing to run on.
+  const state2 = mkdtempSync(join(tmpdir(), 'rl-'));
+  const root = new RemoteNode(NODE, state2, run);
+  root.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  try {
+    calls.length = 0;
+    await assert.rejects(new RemoteLauncher(root, '/root/.local/state/agent-company').launch({ shiftId: 'p-t1-1', identity: 'p-t1', shiftNo: 1,
+      sessionId: 's', resume: false, kind: 'work', cwd: '/w', socketPath: '/s.sock', taskId: 1, unit: 'company-shift@p-t1-1.service',
+      account: 'main', machine: 'n2' }), /no login to run on/);
+    assert.ok(!calls.some((c) => c.input), 'nothing written');
+  } finally { root.close(); rmSync(state2, { recursive: true, force: true }); }
 });
 
 test('nodes: a laptop on battery takes no new task; its own reserve is kept; with no room 10 minutes (asleep, on battery), its task runs here', async () => {
@@ -608,7 +791,7 @@ test('nodes: a laptop on battery takes no new task; its own reserve is kept; wit
     assert.equal(hq.scheduler.task(b.id)!.machine, 'n2', 'a short while: it waits for it');
     clock.advance(6 * 60_000);
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(b.id)!.state === 'running', 8000, 'running here');
+    await until(() => hq.scheduler.task(b.id)!.state === 'running', 'running here');
     assert.equal(hq.scheduler.task(b.id)!.machine, null);
     assert.equal(launcher.launches.at(-1)!.machine, 'local');
 
@@ -629,7 +812,7 @@ test('nodes: a laptop on battery takes no new task; its own reserve is kept; wit
     assert.ok(!falling() && hq.scheduler.task(back.id)!.machine === 'n2', '13 minutes since it first waited, 5 since it came back: it still waits');
     clock.advance(6 * 60_000);
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(back.id)!.state === 'running', 8000, 'running here');
+    await until(() => hq.scheduler.task(back.id)!.state === 'running', 'running here');
     assert.equal(hq.scheduler.task(back.id)!.machine, null);
 
     // Asleep: no word to the manager (nothing ran there), and its task runs here after a while too.
@@ -640,12 +823,12 @@ test('nodes: a laptop on battery takes no new task; its own reserve is kept; wit
     health.down = true;
     await hq.pollNodes();
     assert.equal(n.status?.up, false);
-    assert.ok(!hq.mailbox.list('yoav').some((m) => m.body.includes('לא עונה')), 'a laptop asleep with nothing running is not news');
+    assert.ok(!hq.mailbox.list('yoav').some((m) => m.body.includes('אין חיבור מכאן')), 'a laptop asleep with nothing running is not news');
     hq.store.setToggle('scheduler', true);
     await hq.scheduler.fill();
     clock.advance(11 * 60_000);
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 8000, 'running here');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running here');
     assert.equal(hq.scheduler.task(t.id)!.machine, null);
     assert.ok(JSON.parse(hq.scheduler.task(t.id)!.labels).some((l: string) => l.startsWith('left-on:n2:')), 'its brief says the work stayed there');
   } finally { await env.cleanup(); r.cleanup(); }
@@ -790,4 +973,64 @@ test('RemoteWorkspaces.create: the checkout\'s nested repos and the node\'s mirr
     syncFails = new NodeUnreachable('laptop: gone');
     assert.deepEqual((await ws.create(ch, co, 'company-t11')).stale, ['repo-sync failed: laptop: gone']);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('#398 RemoteLauncher: a shift runs on the token hq holds for its account, written there for every launch, sha checked', async () => {
+  const STATE = '/home/ran/.local/state/agent-company';
+  const here = mkdtempSync(join(tmpdir(), 'rl-tok-'));
+  const tok = (name: string, t: string) => { const f = join(here, name); writeFileSync(f, `${t}\n`, { mode: 0o600 }); return f; };
+  const sha = (t: string) => createHash('sha256').update(`${t}\n`).digest('hex');
+  const calls: { args: string[]; input?: string }[] = [];
+  let tamper = false;
+  // The node runs WRITE_FILES for real (into a temp root), so the sha it prints is of what landed there.
+  const root = mkdtempSync(join(tmpdir(), 'rl-root-'));
+  const run: SshRun = async (args, input) => {
+    calls.push({ args, input });
+    const cmd = args.at(-1)!;
+    if (cmd.includes('test -s')) throw Object.assign(new Error('exit 1'), { code: 1 });
+    if (!cmd.includes('; node -e')) return '';
+    const files = Object.fromEntries(Object.entries(JSON.parse(input!) as Record<string, string>)
+      .map(([f, c]) => [join(root, f), tamper && f.endsWith('/oauth-token') ? 'sk-ant-oat01-other\n' : c]));
+    const out = execFileSync('bash', ['-c', cmd], { input: JSON.stringify(files) }).toString();
+    return JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(out) as Record<string, string>).map(([f, v]) => [f.slice(root.length), v])));
+  };
+  const node = new RemoteNode({ ...NODE, ownLogin: true }, here, run);
+  node.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  const launch = (account: string, file: string, tokenSha: string) => new RemoteLauncher(node, STATE).launch({ shiftId: 'p-t1-1', identity: 'p-t1', shiftNo: 1,
+    sessionId: 's', resume: true, kind: 'work', cwd: '/w', socketPath: '/s.sock', taskId: 1, unit: 'company-shift@p-t1-1.service', account,
+    oauthTokenFile: file, tokenSha, machine: 'n2' });
+  const there = join(root, STATE, 'shifts', 'p-t1-1');
+  const tokenThere = (a: string) => join(root, STATE, 'accounts', a, 'oauth-token');
+  try {
+    await launch('main', tok('main', 'sk-ant-oat01-main'), sha('sk-ant-oat01-main'));
+    const args = JSON.parse(readFileSync(join(there, 'host-args.json'), 'utf8')) as Record<string, unknown>;
+    assert.equal(args['oauth-token-file'], `${STATE}/accounts/main/oauth-token`, 'one file per account there, not node-oauth-token');
+    assert.equal(readFileSync(tokenThere('main'), 'utf8'), 'sk-ant-oat01-main\n');
+    assert.equal(statSync(tokenThere('main')).mode & 0o777, 0o600);
+    assert.ok(!existsSync(join(there, 'oauth-token')), 'no copy per shift');
+    // An account switch: the next launch writes the other account's token.
+    await launch('second', tok('second', 'sk-ant-oat01-second'), sha('sk-ant-oat01-second'));
+    assert.equal(JSON.parse(readFileSync(join(there, 'host-args.json'), 'utf8'))['oauth-token-file'], `${STATE}/accounts/second/oauth-token`);
+    assert.equal(readFileSync(tokenThere('second'), 'utf8'), 'sk-ant-oat01-second\n');
+    // The same account again: its one file is written again (a token hq replaced reaches the node at the next launch).
+    await launch('main', tok('main', 'sk-ant-oat01-main-2'), sha('sk-ant-oat01-main-2'));
+    assert.equal(readFileSync(tokenThere('main'), 'utf8'), 'sk-ant-oat01-main-2\n');
+    assert.deepEqual(readdirSync(join(root, STATE, 'accounts', 'main')), ['oauth-token'], 'no tmp left behind');
+    // What landed there is not what hq holds: drift, and no unit is enabled.
+    tamper = true;
+    calls.length = 0;
+    await assert.rejects(launch('second', join(here, 'second'), sha('sk-ant-oat01-second')), (e: Error) => e instanceof TokenDrift && e.account === 'second' && e.machine === 'n2');
+    assert.ok(!calls.some((c) => c.args.at(-1)!.includes('enable --now')));
+  } finally { node.close(); rmSync(here, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('#398 drift on a node: the launch fails, the account takes no run, its owner hears', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    const row = (await hq.shifts.request('rotem', { reason: 'manual', kind: 'work' }));
+    hq.shifts.emit('tokenDrift', row, new TokenDrift('claude', 'n2', 'הטוקן של claude ב-n2 לא תואם'));
+    assert.equal(hq.accounts.get('claude')!.health, 'needs_token');
+    assert.ok(hq.store.db.prepare(`SELECT 1 FROM messages WHERE id LIKE 'account-token-drift-claude-%'`).get());
+  } finally { await env.cleanup(); }
 });

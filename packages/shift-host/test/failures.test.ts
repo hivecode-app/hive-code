@@ -21,9 +21,11 @@ function mk(root: string, shift: string, env: Record<string, string> = {}, bin =
   return { host, done, log: () => readFileSync(join(root, 'shifts', `${shift}.ndjson`), 'utf8').trim().split('\n').map((l) => JSON.parse(l)) };
 }
 
-const until = async (pred: () => boolean, ms = 5000): Promise<void> => {
+// No deadline of its own (task 2292): a loaded machine takes longer. HANG_MS only names a wait that never ends.
+const HANG_MS = 60_000;
+const until = async (pred: () => boolean): Promise<void> => {
   const t = Date.now();
-  while (!pred()) { if (Date.now() - t > ms) throw new Error('until timeout'); await new Promise((r) => setTimeout(r, 20)); }
+  while (!pred()) { if (Date.now() - t > HANG_MS) throw new Error(`never happened in ${HANG_MS / 1000}s`); await new Promise((r) => setTimeout(r, 20)); }
 };
 
 test('"Session ID already in use" is a visible crash, not an empty shift (bet 1)', async () => {

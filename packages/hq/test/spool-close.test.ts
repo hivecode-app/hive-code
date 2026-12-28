@@ -17,9 +17,9 @@ test('collectSpool: silent once the shift ended, still an error for a live shift
   try {
     const { hq } = env;
     const t = hq.scheduler.addTask({ title: 'spool', project: 'agent-company' });
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 3000, 'running');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running');
     const id = `agent-company-t${t.id}-1`;
-    await until(() => hq.shifts.get(id)?.state === 'live', 3000, 'live');
+    await until(() => hq.shifts.get(id)?.state === 'live', 'live');
     const real = hq.shifts.conns.get(id)!;
     hq.shifts.conns.set(id, failing(real));
 

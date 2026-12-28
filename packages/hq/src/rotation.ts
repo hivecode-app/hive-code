@@ -15,7 +15,8 @@
 // `shift.rotated` carries the context the rotation dropped, for the weekly report.
 import { pre } from '@company/shared';
 import type { HqConfig } from './config.ts';
-import type { Mailbox } from './mailbox.ts';
+import { ASKER_WAITS } from './inbox.ts';
+import { hasPendingMail, type Mailbox } from './mailbox.ts';
 import type { ShiftManager, ShiftRow } from './shifts.ts';
 import type { Store } from './store.ts';
 
@@ -32,7 +33,7 @@ export function contextTokens(usage: unknown): number | null {
 
 /** What the identity waits on him for: an open ask, or an open GO it asked for. A rotation now would drop that thread. */
 export function waitingOnOwner(store: Store, identity: string): 'ask' | 'go' | null {
-  if (store.db.prepare(`SELECT 1 FROM asks WHERE from_identity = ? AND state IN ('open','escalated') LIMIT 1`).get(identity)) return 'ask';
+  if (store.db.prepare(`SELECT 1 FROM asks WHERE from_identity = ? AND ${ASKER_WAITS} LIMIT 1`).get(identity)) return 'ask';
   if (store.db.prepare(`SELECT 1 FROM inbox WHERE kind = 'go' AND state = 'open' AND from_identity = ? LIMIT 1`).get(identity)) return 'go';
   return null;
 }
@@ -154,9 +155,9 @@ export class Rotator {
       this.compactCooldown.set(s.id, this.store.now() + r.handoffWaitMs * 3);
       this.store.emit('shift.compact_failed', s.identity, { shift: s.id, error });
     };
-    conn.send(`compact-${s.id}-${now}`, `/compact ${(s.task_id != null ? taskCompactInstructions : compactInstructions)(this.mailbox.names.owner.name)}`, 'next')
-      .then((reply) => { if (reply?.state === 'failed') failed('the host did not take the line'); })
-      .catch((e: Error) => failed(e.message));
+    // Through bg: the socket closing on hq stop rejects the send after the store closed, and `failed` must not throw then (#529).
+    this.store.bg(conn.send(`compact-${s.id}-${now}`, `/compact ${(s.task_id != null ? taskCompactInstructions : compactInstructions)(this.mailbox.names.owner.name)}`, 'next')
+      .then((reply) => { if (reply?.state === 'failed') failed('the host did not take the line'); }, (e: Error) => failed(e.message)), 'rotation.compact');
     return true;
   }
 
@@ -169,7 +170,7 @@ export class Rotator {
 
   private async onTurnEnd(id: string): Promise<void> {
     const s = this.shifts.get(id);
-    if (!s || s.state !== 'live' || this.shifts.stopDone(id) || !rotatable(s)) return;
+    if (!s || s.state !== 'live' || this.shifts.stopDone(id) || !rotatable(s) || this.shifts.keepConversation?.(s.identity)) return;
     const p = this.pending.get(id);
     if (p && p.startedAt !== s.started_at) this.pending.delete(id);
     else if (p) return this.finish(s, p);
@@ -246,7 +247,6 @@ export class Rotator {
 
   /** Mail on the way to it, other than hq's own ask for the handoff. */
   private hasPending(identity: string): boolean {
-    return !!this.store.db.prepare(`SELECT 1 FROM messages WHERE to_identity = ? AND state IN ('queued','delivered')
-      AND NOT (from_identity = 'hq' AND id LIKE 'rotate-%') AND NOT (state = 'queued' AND fyi = 1) LIMIT 1`).get(identity);
+    return hasPendingMail(this.store.db, identity, { exceptRotate: true });
   }
 }

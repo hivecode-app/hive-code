@@ -176,7 +176,7 @@ class WaitRow extends StatelessWidget {
   List<Widget> _actions(BuildContext context, AppStore store) {
     final chat = store.data?.canChat(item.from) ?? false;
     void open() => openWait(context, item);
-    void ask() => Nav.chat(context, item.from, quote: Quote(author: store.nameOf(item.from), text: item.body, askId: item.askId), focus: true);
+    void ask() => Nav.chat(context, item.from, quote: Quote(author: store.nameOf(item.from), text: item.body, itemId: item.inboxId == null ? null : 'inbox-${item.inboxId}', askId: item.askId), focus: true);
     switch (item.kind) {
       case WaitKind.urgentProd:
         return [

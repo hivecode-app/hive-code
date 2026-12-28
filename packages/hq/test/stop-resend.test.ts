@@ -23,16 +23,16 @@ const ownAsks = (env: TestEnv, shift: string) => env.launcher.all.filter((h) => 
 async function unread(env: TestEnv, to: string, shift: string, id: string) {
   const { hq, launcher } = env;
   hq.mailbox.tell({ msg_id: id, to, body: 'מחכה בתור של ה-CLI' });
-  await until(() => hq.mailbox.get(id)?.state === 'delivered', 3000, `${id} accepted`);
+  await until(() => hq.mailbox.get(id)?.state === 'delivered', `${id} accepted`);
   launcher.hosts.get(shift)!.unread.push(id);
 }
 
 /** Read once by `shift`, and neither the sweep nor a late wake sends it again. */
 async function readOnceIn(env: TestEnv, id: string, shift: string, ran: string[]) {
   const { hq, launcher, clock, cfg } = env;
-  await until(() => state(env, id) === 'delivered' && hq.mailbox.get(id)!.shift_id === shift, 3000, `${id} in ${shift}`);
+  await until(() => state(env, id) === 'delivered' && hq.mailbox.get(id)!.shift_id === shift, `${id} in ${shift}`);
   launcher.hosts.get(shift)!.deliveryState(id, 'started');
-  await until(() => state(env, id) === 'seen', 3000, 'read');
+  await until(() => state(env, id) === 'seen', 'read');
   clock.advance(cfg.timers.deliveryTimeoutMs + 1);
   await hq.mailbox.sweep();
   assert.deepEqual(sentTo(env, id), ran);
@@ -61,7 +61,7 @@ test('#32 stuck: an unread message reaches the new shift once, and the nudge to 
     await unread(env, 'eli', 'eli-1', 'h-1');
     await stick(env, 'eli-1');
     assert.equal(env.hq.shifts.get('eli-1')!.end_reason, 'stuck');
-    await until(() => env.launcher.launches.some((l) => l.shiftId === 'eli-2'), 3000, 'new shift');
+    await until(() => env.launcher.launches.some((l) => l.shiftId === 'eli-2'), 'new shift');
     assert.equal(env.launcher.launches.at(-1)!.resume, false);
     await readOnceIn(env, 'h-1', 'eli-2', ['eli-1', 'eli-2']);
     assert.equal(ownAsks(env, 'eli-1').length, 1);
@@ -77,7 +77,7 @@ test('#32 stuck task: an unread message reaches the task\'s next shift once', as
     const t = hq.scheduler.addTask({ title: 'משימה', project: 'proj' });
     await hq.scheduler.fill();
     const identity = hq.scheduler.task(t.id)!.identity!;
-    await until(() => launcher.hosts.has(`${identity}-1`) && launcher.hosts.get(`${identity}-1`)!.sent.length > 0, 5000, 'brief');
+    await until(() => launcher.hosts.has(`${identity}-1`) && launcher.hosts.get(`${identity}-1`)!.sent.length > 0, 'brief');
     const brief = launcher.hosts.get(`${identity}-1`)!.sent[0]!.msgId;
     await until(() => state(env, brief) === 'delivered');
     launcher.hosts.get(`${identity}-1`)!.deliveryState(brief, 'started');
@@ -85,7 +85,7 @@ test('#32 stuck task: an unread message reaches the task\'s next shift once', as
     await unread(env, identity, `${identity}-1`, 'h-1');
     await stick(env, `${identity}-1`);
     await hq.scheduler.fill();
-    await until(() => launcher.hosts.has(`${identity}-2`), 5000, 'next shift');
+    await until(() => launcher.hosts.has(`${identity}-2`), 'next shift');
     await readOnceIn(env, 'h-1', `${identity}-2`, [`${identity}-1`, `${identity}-2`]);
     assert.deepEqual(sentTo(env, brief), [`${identity}-1`]);
   } finally { await env.cleanup(); r.cleanup(); }
@@ -102,11 +102,11 @@ test('#32 rotation cap: an unread message reaches the clean shift once', async (
     hq.mailbox.markHandled('m-1');
     const host = launcher.hosts.get('eli-1')!;
     host.event(result);
-    await until(() => ownAsks(env, 'eli-1').length === 1, 3000, 'handoff asked');
+    await until(() => ownAsks(env, 'eli-1').length === 1, 'handoff asked');
     hq.store.db.prepare(`INSERT INTO ops (id, identity, shift, op, args, received_at, ack) VALUES ('h', 'eli', 'eli-1', 'handoff', '{}', ?, '{}')`).run(clock.now());
     await unread(env, 'eli', 'eli-1', 'h-1');
     host.event(result);
-    await until(() => launcher.launches.some((l) => l.shiftId === 'eli-2'), 3000, 'clean shift');
+    await until(() => launcher.launches.some((l) => l.shiftId === 'eli-2'), 'clean shift');
     assert.equal(hq.shifts.get('eli-1')!.end_reason, 'rotation');
     await readOnceIn(env, 'h-1', 'eli-2', ['eli-1', 'eli-2']);
     assert.deepEqual(ownAsks(env, 'eli-2'), []);
@@ -123,7 +123,7 @@ test('#32 rest: a message accepted as the stop began, and one sent during it, ar
     hq.mailbox.tell({ msg_id: 'h-2', to: 'eli', body: 'תוך כדי העצירה' });
     await stop;
     assert.equal(hq.shifts.get('eli-1')!.end_reason, 'rest');
-    await until(() => state(env, 'h-1') === 'delivered' && state(env, 'h-2') === 'delivered', 3000, 'both after the wake');
+    await until(() => state(env, 'h-1') === 'delivered' && state(env, 'h-2') === 'delivered', 'both after the wake');
     const host = launcher.hosts.get('eli-1')!;
     for (const id of ['h-1', 'h-2']) host.deliveryState(id, 'started');
     await until(() => state(env, 'h-1') === 'seen' && state(env, 'h-2') === 'seen');
@@ -149,7 +149,7 @@ for (const read of [false, true]) {
       mkdirSync(dirname(log), { recursive: true });
       writeFileSync(log, host.log.map((l) => JSON.stringify(l)).join('\n') + '\n{"torn');
       await hq.shifts.request('eli', { reason: 'stuck', forceNew: true });
-      await until(() => hq.shifts.get('eli-2')?.state === 'live', 3000, 'new shift');
+      await until(() => hq.shifts.get('eli-2')?.state === 'live', 'new shift');
       if (read) {
         await new Promise((r) => setTimeout(r, 50));
         assert.equal(state(env, 'h-1'), 'seen');
@@ -244,12 +244,12 @@ test('#32 with the real shift-host: stopped mid-turn, the message behind the tur
     const { hq, cfg } = env;
     real.stateRoot = cfg.stateDir;
     hq.mailbox.tell({ msg_id: 'm-1', to: 'eli', body: 'first' });
-    await until(() => hq.mailbox.get('m-1')!.state === 'seen', 5000, 'the turn');
+    await until(() => hq.mailbox.get('m-1')!.state === 'seen', 'the turn');
     hq.mailbox.tell({ msg_id: 'm-2', to: 'eli', body: 'second' });
-    await until(() => hq.mailbox.get('m-2')!.state === 'delivered', 5000, 'queued behind it');
+    await until(() => hq.mailbox.get('m-2')!.state === 'delivered', 'queued behind it');
     await hq.shifts.request('eli', { reason: 'stuck', forceNew: true });
     assert.equal(hq.shifts.get('eli-1')!.end_reason, 'stuck');
-    await until(() => ['seen', 'handled'].includes(hq.mailbox.get('m-2')!.state), 5000, 'read by the new shift');
+    await until(() => ['seen', 'handled'].includes(hq.mailbox.get('m-2')!.state), 'read by the new shift');
     const echoes = (id: string) => (hq.store.db.prepare(`SELECT data FROM events WHERE type = 'engine.user_echo'`).pluck().all() as string[])
       .map((d) => JSON.parse(d) as { shift: string; ev: { text: string } }).filter((e) => e.ev.text.includes(`· ${id}]`)).map((e) => e.shift);
     assert.deepEqual([echoes('m-1'), echoes('m-2')], [['eli-1'], ['eli-2']]);
@@ -271,11 +271,11 @@ test('Codex turn that failed before it read the message: sent once more to the s
     host.failLive('h-1');
     host.deliveryState('h-2', 'started');
     host.event({ kind: 'tool_use', toolUseId: 't', name: 'Bash', input: { command: './deploy.sh' } });
-    await until(() => sentTo(env, 'h-1').length === 2 && state(env, 'h-1') === 'delivered', 3000, 'sent again');
+    await until(() => sentTo(env, 'h-1').length === 2 && state(env, 'h-1') === 'delivered', 'sent again');
     clock.advance(cfg.timers.deliveryTimeoutMs + 1);
     await hq.mailbox.sweep();
     host.failLive('h-1');
-    await until(() => state(env, 'h-1') === 'failed', 3000, 'second failure');
+    await until(() => state(env, 'h-1') === 'failed', 'second failure');
     clock.advance(cfg.timers.deliveryTimeoutMs + 1);
     await hq.mailbox.sweep();
     assert.deepEqual(sentTo(env, 'h-1'), ['eli-1', 'eli-1']);

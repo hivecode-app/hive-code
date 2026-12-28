@@ -8,12 +8,15 @@ import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { registerProbeKinds, setProbeKindErrors, type ProbeKind } from './probes.ts';
+import type { OwnerWhenFull } from './owner-when-full.ts';
 
 export { pre } from '@company/shared';
 export { runSsh, q, type SshRun } from './nodes.ts';
 export { tzOffsetMs } from './timezone.ts';
 export { israel, parseDuration, posNum, stringList, isIdentityId, charterTime, registerProbeKinds, probeKind,
   type ProbeKind, type ProbeContext, type ProbeSpec, type ProbeOutcome, type ProbeStateRow } from './probes.ts';
+
+export type { OwnerWhenFull } from './owner-when-full.ts';
 
 /** ANSI colors out of a log line (kubectl logs of a colored logger). */
 export const stripAnsi = (s: string): string => s.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
@@ -30,14 +33,16 @@ export function kubeTs(s: string): number | null {
 export const hqImport = (name: string): Promise<unknown> => import(name);
 
 /** Imports every `*.ts`, `*.mjs` and `*.js` in `dir` (not `*.test.*`) and registers the `kinds` each one exports.
+ *  A module may also export `ownerWhenFull`: which probes' faults are the owner's while no account takes work (owner-when-full.ts).
  *  No directory is no kinds. A module that fails to load is in `errors`; the rest are loaded all the same. */
-export async function loadProbeKinds(dir: string): Promise<{ kinds: string[]; errors: { file: string; error: string }[] }> {
-  const out = { kinds: [] as string[], errors: [] as { file: string; error: string }[] };
+export async function loadProbeKinds(dir: string): Promise<{ kinds: string[]; ownerWhenFull: OwnerWhenFull[]; errors: { file: string; error: string }[] }> {
+  const out = { kinds: [] as string[], ownerWhenFull: [] as OwnerWhenFull[], errors: [] as { file: string; error: string }[] };
   if (!existsSync(dir)) { setProbeKindErrors([]); return out; }
   process.env.HQ_PROBE_KIT = fileURLToPath(import.meta.url);
   for (const f of readdirSync(dir).filter((x) => /\.(ts|mjs|js)$/.test(x) && !/\.test\.[a-z]+$/.test(x) && !x.endsWith('.d.ts')).sort()) {
     try {
-      const m = await import(pathToFileURL(join(dir, f)).href) as { kinds?: ProbeKind[] };
+      const m = await import(pathToFileURL(join(dir, f)).href) as { kinds?: ProbeKind[]; ownerWhenFull?: OwnerWhenFull[] };
+      if (Array.isArray(m.ownerWhenFull)) out.ownerWhenFull.push(...m.ownerWhenFull);
       if (!Array.isArray(m.kinds)) continue;
       registerProbeKinds(m.kinds);
       out.kinds.push(...m.kinds.map((k) => k.kind));

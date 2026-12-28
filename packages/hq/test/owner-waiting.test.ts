@@ -19,13 +19,13 @@ async function workerOnHisMessage(env: TestEnv, body: string) {
   await hq.scheduler.fill();
   const worker = `agent-company-t${t.id}`;
   const sid = `${worker}-1`;
-  await until(() => hq.shifts.current(worker)?.state === 'live', 3000, 'worker live');
+  await until(() => hq.shifts.current(worker)?.state === 'live', 'worker live');
   const host = launcher.hosts.get(sid)!;
   hq.mailbox.tell({ msg_id: 'm-ask', to: worker, body });
-  await until(() => hq.mailbox.get('m-ask')!.state === 'delivered', 3000, 'delivered');
+  await until(() => hq.mailbox.get('m-ask')!.state === 'delivered', 'delivered');
   host.deliveryState('m-ask', 'started');
   host.event({ kind: 'user_echo', uuid: 'u', text: body });
-  await until(() => hq.mailbox.get('m-ask')!.state === 'seen' && hq.shifts.get(sid)!.in_turn === 1, 3000, 'seen, in turn');
+  await until(() => hq.mailbox.get('m-ask')!.state === 'seen' && hq.shifts.get(sid)!.in_turn === 1, 'seen, in turn');
   return { t, worker, sid, host };
 }
 
@@ -36,17 +36,20 @@ test('#118: status done mid-turn waits for the turn; the text after it is his re
   try {
     const { hq } = env;
     const { t, worker, sid, host } = await workerOnHisMessage(env, 'תבטל להם את המיזוג תשלח לי מה הבעיה אני אשלח למשה');
+    const waiters = hq.shifts.listenerCount('ended');
     host.event({ kind: 'tool_use', toolUseId: 't1', name: 'mcp__company__status', input: { state: 'done' } });
     op(env, 'status', { state: 'done', summary: 'מצב אוטומטי חזר למשה' }, `${sid}:01`, worker);
     host.event({ kind: 'tool_result', toolUseId: 't1', isError: false, preview: '{"queued":true}' });
-    await new Promise((r) => setTimeout(r, 100));
+    // hq has read all of it, and the close waits on the turn's end (task 2292: a 100 ms sleep is no signal on a loaded machine).
+    await until(() => hq.shifts.get(host.spec.shiftId)!.host_seq === host.log.at(-1)!.seq, 'every frame read');
+    await until(() => hq.shifts.listenerCount('ended') > waiters, 'the close waiting for the turn to end');
     assert.equal(stops(host), 0, 'no stop while the turn is still writing');
     assert.equal(hq.scheduler.task(t.id)!.state, 'running');
 
     const answer = 'ביטלתי (PR #4). הבעיות למשה: הפענוח רץ בתוך ה-webhook, וה-Secret חובה.';
     host.event({ kind: 'text', text: answer, messageId: 'msg_z' });
     host.event({ kind: 'result', subtype: 'success', isError: false, text: answer });
-    await until(() => hq.scheduler.task(t.id)!.state === 'done', 3000, 'task done after the turn');
+    await until(() => hq.scheduler.task(t.id)!.state === 'done', 'task done after the turn');
     const reply = hq.mailbox.get('m-ask-reply')!;
     assert.equal(reply.body, answer);
     assert.equal(reply.to_identity, 'owner');
@@ -66,7 +69,7 @@ test('#118: a turn that ends without answering him keeps the task open, and the 
     host.event({ kind: 'tool_use', toolUseId: 't1', name: 'mcp__company__tell', input: { to: 'ac-ceo', body: 'העברתי לרן' } });
     host.event({ kind: 'tool_result', toolUseId: 't1', isError: false, preview: '' });
     host.event({ kind: 'result', subtype: 'success', isError: false, text: '' });
-    await until(() => !!hq.mailbox.get(`${sid}:01-waiting`), 3000, 'worker told');
+    await until(() => !!hq.mailbox.get(`${sid}:01-waiting`), 'worker told');
     const told = hq.mailbox.get(`${sid}:01-waiting`)!;
     assert.equal(told.to_identity, worker);
     assert.match(told.body, /רן is waiting for an answer to «תשלח לי מה הבעיה»/);
@@ -77,7 +80,7 @@ test('#118: a turn that ends without answering him keeps the task open, and the 
     // It answers him with tell, closes again: done.
     op(env, 'tell', { to: 'owner', body: 'הבעיות: הפענוח בתוך ה-webhook, ה-Secret חובה' }, `${sid}:02`, worker);
     op(env, 'status', { state: 'done', summary: 'נגמר', awaiting: 'check', awaiting_note: 'לבדוק' }, `${sid}:03`, worker);
-    await until(() => hq.scheduler.task(t.id)!.state === 'done', 3000, 'done after the answer');
+    await until(() => hq.scheduler.task(t.id)!.state === 'done', 'done after the answer');
     assert.equal(hq.awaiting.get(t.id)?.awaiting, 'check');
   } finally { await env.cleanup(); }
 });
@@ -88,14 +91,14 @@ test('#118: close_team warns while he waits for the worker; force closes anyway'
     const { hq } = env;
     const { t, worker, host } = await workerOnHisMessage(env, 'תשלח לי את הלוג');
     host.event({ kind: 'result', subtype: 'success', isError: false, text: '' });
-    await until(() => hq.shifts.get(`${worker}-1`)!.in_turn === 0, 3000, 'turn over');
+    await until(() => hq.shifts.get(`${worker}-1`)!.in_turn === 0, 'turn over');
     assert.throws(() => op(env, 'close_team', { team: `t${t.id}` }, 'ac-ceo-1:01', 'ac-ceo'), (e: { status?: number }) => e.status === 409);
-    await until(() => !!hq.mailbox.get('ac-ceo-1:01-rejected'), 2000, 'closer told');
+    await until(() => !!hq.mailbox.get('ac-ceo-1:01-rejected'), 'closer told');
     assert.match(hq.mailbox.get('ac-ceo-1:01-rejected')!.body, /רן מחכה לתשובה על «תשלח לי את הלוג».*force: true/s);
     assert.equal(hq.scheduler.task(t.id)!.state, 'running');
 
     op(env, 'close_team', { team: `t${t.id}`, force: true }, 'ac-ceo-1:02', 'ac-ceo');
-    await until(() => hq.scheduler.task(t.id)!.state === 'done', 3000, 'forced close');
+    await until(() => hq.scheduler.task(t.id)!.state === 'done', 'forced close');
   } finally { await env.cleanup(); }
 });
 
@@ -173,7 +176,7 @@ test('#118: asked.changed is emitted after the event that changed the list, neve
     hq.store.onEvent((e) => { seen.push({ type: e.type, nested: depth > 0 }); });
     hq.store.onEvent(() => { depth++; queueMicrotask(() => depth--); });
     hq.mailbox.tell({ msg_id: 'eli-1:t', from: 'eli', to: 'owner', body: 'הבעיות: …' });
-    await until(() => seen.some((s) => s.type === 'asked.changed'), 2000, 'asked.changed');
+    await until(() => seen.some((s) => s.type === 'asked.changed'), 'asked.changed');
     const i = seen.findIndex((s) => s.type === 'asked.changed');
     assert.ok(i > seen.findIndex((s) => s.type === 'message.new'));
     assert.equal(seen[i]!.nested, false);
@@ -189,7 +192,7 @@ test('#118: a second status done while the first waits: its awaiting wins', asyn
     op(env, 'status', { state: 'done', summary: 'ב', awaiting: 'deploy', awaiting_note: 'חדש' }, `${sid}:02`, worker);
     host.event({ kind: 'text', text: 'הכול מוזג', messageId: 'msg_1' });
     host.event({ kind: 'result', subtype: 'success', isError: false, text: 'הכול מוזג' });
-    await until(() => hq.scheduler.task(t.id)!.state === 'done', 3000, 'done');
+    await until(() => hq.scheduler.task(t.id)!.state === 'done', 'done');
     assert.equal(hq.awaiting.get(t.id)?.awaiting_note, 'חדש');
   } finally { await env.cleanup(); }
 });
@@ -204,6 +207,6 @@ test('#118: an hq restart while status done waited: start finishes it from the o
       .run(`${env2.sid}:09`, env2.worker, env2.sid, JSON.stringify({ state: 'done', summary: 'ג' }), hq.store.now() + 1);
     env2.host.event({ kind: 'result', subtype: 'success', isError: false, text: '' });
     assert.equal(hq.ingest.resumePendingDone(), 1);
-    await until(() => hq.scheduler.task(env2.t.id)!.state === 'done', 3000, 'finished after restart');
+    await until(() => hq.scheduler.task(env2.t.id)!.state === 'done', 'finished after restart');
   } finally { await env.cleanup(); }
 });

@@ -25,7 +25,7 @@ async function env(pages: Record<string, string> = { notifications: PAGE }) {
     (e.hq.ingest.op(op('open_team', { name: 'Quiet hours', purpose: 'y', project: 'agent-company', ...args }, id)).result as { task: number }).task;
   const launched = async (task: number) => {
     await e.hq.scheduler.fill();
-    await until(() => e.launcher.launches.some((l) => l.taskId === task), 5000, 'launch');
+    await until(() => e.launcher.launches.some((l) => l.taskId === task), 'launch');
     const l = e.launcher.launches.find((x) => x.taskId === task)!;
     const prime = JSON.parse(readFileSync(join(e.cfg.stateDir, 'shifts', l.shiftId, 'prime.json'), 'utf8'));
     return { prompt: readFileSync(l.systemPromptFile!, 'utf8'), prime };

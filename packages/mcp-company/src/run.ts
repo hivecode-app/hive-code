@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // `company-run --lease lease-N -- <cmd>`: runs a heavy command under the lease `reserve` gave (resources-design.md §1).
-// The command runs in a systemd scope with the class's MemoryMax/CPUWeight, and the scope is stopped when the command
+// The command runs in a systemd scope with the class's MemoryMax/CPUWeight/CPUQuota, and the scope is stopped when the command
 // ends, so nothing it started (a Gradle daemon) stays behind holding memory. Every 15s a sign of life goes to hq; when
 // hq says the lease ended (released, over its ceiling, the shift closed) the scope is stopped. When the command ends hq
 // is told, and the lease is released. A lease hq does not know or has ended is refused; hq itself not answering is not:
@@ -10,7 +10,7 @@ import { homedir } from 'node:os';
 import { ENV, statePaths } from '@company/shared';
 import { postJson } from './hq-client.ts';
 import type { HqTarget } from './hq-client.ts';
-import { mergeEnv, parseRunArgs, systemdRunArgs, unitOf, type ScopePlan } from './run-args.ts';
+import { mergeEnv, parseRunArgs, runEnv, systemdRunArgs, unitOf, type ScopePlan } from './run-args.ts';
 
 const BEAT_MS = Number(process.env.COMPANY_RUN_BEAT_MS) || 15_000;
 const HQ_TIMEOUT_MS = 10_000;
@@ -26,7 +26,7 @@ const target: HqTarget = env[ENV.hqUrl] ? { url: env[ENV.hqUrl] } : { socketPath
 const call = (body: Record<string, unknown>) => postJson(target, '/v1/lease', { ...body, lease, ...(env[ENV.identity] ? { identity: env[ENV.identity] } : {}) }, HQ_TIMEOUT_MS);
 const errorOf = (b: unknown, status: number) => (typeof (b as { error?: unknown })?.error === 'string' ? (b as { error: string }).error : `HTTP ${status}`);
 
-interface Plan extends ScopePlan { env: Record<string, string> }
+interface Plan extends ScopePlan { env: Record<string, string>; task?: number | null }
 
 let plan: Plan | null = null;
 try {
@@ -44,7 +44,7 @@ const stopScope = () => run('systemctl', ['--user', 'stop', `${unitOf(lease)}.sc
 const scopeWorks = plan ? (await run('systemd-run', ['--user', '--scope', '--quiet', '--collect', '--', 'true'])) === 0 : false;
 if (plan && !scopeWorks) say('אין systemd למשתמש במכונה הזו: הפקודה רצה בלי תקרת זיכרון');
 
-const childEnv = mergeEnv(env, plan?.env ?? {});
+const childEnv = runEnv(mergeEnv(env, plan?.env ?? {}), lease, plan?.task, new URL('../shim', import.meta.url).pathname);
 const child = plan && scopeWorks
   ? spawn('systemd-run', systemdRunArgs(lease, plan, cmd), { stdio: 'inherit', env: childEnv })
   : spawn(cmd[0]!, cmd.slice(1), { stdio: 'inherit', env: childEnv });

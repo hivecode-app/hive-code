@@ -4,12 +4,14 @@
 // itself, which carries no company since the split: hq then runs with the generic defaults, and verify-prod fails.
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export const COMPANY_HOME_ENV = 'COMPANY_HOME';
 
 /** The engine checkout this code runs from (packages/shared/src → the repo root). */
-export const ENGINE_ROOT = resolve(import.meta.dirname, '..', '..', '..');
+// Not import.meta.dirname: node 18 and 20 before 20.11 have none, and company-run runs from the build there (agent-company#650).
+export const ENGINE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
 export function expandHome(p: string, home = homedir()): string {
   return p === '~' ? home : p.startsWith('~/') ? join(home, p.slice(2)) : p;

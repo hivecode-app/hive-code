@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:ui' show ImageFilter;
+
 import '../../data/error_report.dart';
 
 import 'package:flutter/material.dart';
@@ -395,6 +398,33 @@ class AttachmentImage extends StatefulWidget {
 class _AttachmentImageState extends State<AttachmentImage> {
   Future<Uint8List?>? _load;
   bool _reported = false;
+
+  /// While an original loads, its thumbnail, blurred, under the spinner. Asked only if the original did not
+  /// come from memory or the device within 300ms, so a page already here sends no request.
+  Future<Uint8List?>? _thumb;
+  Timer? _thumbAfter;
+  void _watchOriginal() {
+    _thumbAfter?.cancel();
+    _thumb = null;
+    final a = widget.attachment, load = _load;
+    if (widget.thumbnail || a.id == null) return;
+    var done = false;
+    load?.whenComplete(() => done = true).ignore();
+    _thumbAfter = Timer(const Duration(milliseconds: 300), () {
+      if (done || !mounted || load != _load) return;
+      final thumb = StoreScope.read(context).backend.attachmentThumb(a.id!);
+      setState(() {
+        _thumb = thumb;
+      });
+    });
+  }
+
+  @override
+  void dispose() {
+    _thumbAfter?.cancel();
+    super.dispose();
+  }
+
   void _report() {
     if (!_reported && mounted && StoreScope.read(context).backend.status.state == LinkState.online) {
       _reported = true;
@@ -405,7 +435,10 @@ class _AttachmentImageState extends State<AttachmentImage> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _load ??= _fetch();
+    if (_load == null) {
+      _load = _fetch();
+      _watchOriginal();
+    }
   }
 
   @override
@@ -414,6 +447,7 @@ class _AttachmentImageState extends State<AttachmentImage> {
     if (oldWidget.attachment.id != widget.attachment.id || oldWidget.thumbnail != widget.thumbnail) {
       _reported = false;
       _load = _fetch();
+      _watchOriginal();
     }
   }
 
@@ -443,10 +477,44 @@ class _AttachmentImageState extends State<AttachmentImage> {
             return Image.memory(snap.data!, fit: widget.fit, gaplessPlayback: true, errorBuilder: (_, _, _) => _fallback());
           }
           if (snap.connectionState != ConnectionState.done) {
+            // The original can take minutes on a phone network while bytes still arrive: it is not "stuck".
+            // A real stall (30s without a byte, hq_backend attachmentData) is reported by _report.
+            if (!widget.thumbnail) {
+              return Semantics(
+                label: l.mediaLoading,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    FutureBuilder<Uint8List?>(
+                      future: _thumb,
+                      builder: (context, thumb) => thumb.data == null
+                          ? const SizedBox.expand()
+                          : ClipRect(
+                              child: ImageFiltered(
+                                imageFilter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+                                child: Image.memory(thumb.data!, fit: widget.fit, gaplessPlayback: true, errorBuilder: (_, _, _) => const SizedBox.expand()),
+                              ),
+                            ),
+                    ),
+                    Center(
+                      child: Container(
+                        width: 48,
+                        height: 48,
+                        alignment: Alignment.center,
+                        decoration: const BoxDecoration(color: Colors.black54, shape: BoxShape.circle),
+                        child: const SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white)),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            }
             return Center(
               child: Semantics(
                 label: l.mediaLoading,
+                // A new load (another attachment in the same place) starts its own 40 seconds.
                 child: LoadingWatch(
+                  key: ObjectKey(_load),
                   screen: l.mediaFiles,
                   after: const Duration(seconds: 40),
                   child: const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),

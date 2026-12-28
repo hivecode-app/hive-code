@@ -4,7 +4,7 @@
 // from the start of the day in the company's time zone. Derived at read time from hq.db, nothing kept.
 import { isCancelled } from './scheduler.ts';
 import { loadNames, OWNER } from '@company/shared';
-import { listIdentities, listMapTeams, type IdentityRow } from './org.ts';
+import { listIdentities, listMapTeams, teamOf } from './org.ts';
 import type { Store } from './store.ts';
 import { tzOffsetMs } from './timezone.ts';
 
@@ -49,12 +49,6 @@ export function companyDay(store: Store, companyDir: string, tz: string, date: s
 
   const ids = new Map(listIdentities(store).map((i) => [i.id, i]));
   const teamRows = listMapTeams(companyDir);
-  const teamOf = (i: IdentityRow): string | null => {
-    if (i.team_kind !== 'task') return i.team;
-    if (i.project) return i.project;
-    // An errand without a project belongs to the team of whoever it reports to.
-    return (i.reports_to ? ids.get(i.reports_to)?.team : null) ?? null;
-  };
   const teams = teamRows;
   const leads = new Set(teams.map((t) => t.lead).filter((x): x is string => !!x));
 
@@ -71,7 +65,7 @@ export function companyDay(store: Store, companyDir: string, tz: string, date: s
     if (i.id === OWNER || i.id === HQ) continue;
     const lead = leads.has(i.id);
     if (!lead && !active.has(i.id)) continue;
-    const team = teamOf(i);
+    const team = teamOf(store, i);
     if (!team || !teams.some((t) => t.id === team)) continue;
     let mono = i.name.slice(0, 2);
     try { const d = JSON.parse(i.data || '{}') as { monogram?: unknown }; if (typeof d.monogram === 'string' && d.monogram) mono = d.monogram; } catch { /* the name's start */ }

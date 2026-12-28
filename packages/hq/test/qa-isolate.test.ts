@@ -46,7 +46,8 @@ test('a copy of the live hq: no live socket, no git on the checkouts, no queue',
     await new Database(live.cfg.dbPath).backup(liveDb);
 
     copy = await openIsolatedCopy(liveDb, { companyDir: join(live.dir, 'company') });
-    await new Promise((r) => setTimeout(r, 500));
+    // Its start, and whatever that set going, ran to the end (task 2292: not a 500 ms sleep): a connection would be in.
+    await copy.env.hq.store.idle();
     assert.equal(connections, 0, 'no connection to the live shift-host');
     assert.ok(existsSync(wt), 'the live worktree is still there');
     assert.deepEqual([git(repo, 'worktree', 'list', '--porcelain'), git(repo, 'branch', '--list')], before, 'no git on the live checkout');

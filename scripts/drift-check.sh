@@ -69,11 +69,14 @@ if grep -q '/[0-9a-f]\{32\}/hq/\*' /etc/caddy/sites/agent-company.caddy 2>/dev/n
 fi
 
 # ── units, hq.env, leftovers ─────────────────────────────────────────────────
-for u in agent-company-hq.service agent-company-drift.service agent-company-drift.timer agent-company-disk-clean.service agent-company-disk-clean.timer; do
+for u in agent-company-hq.service agent-company-drift.service agent-company-drift.timer agent-company-disk-clean.service agent-company-disk-clean.timer agent-company-offsite-backup.service agent-company-offsite-backup.timer; do
   [[ "$(readlink "$UNITS/$u")" == "$PROD/deploy/$u" ]] || d "היחידה $u לא מקושרת ל-$PROD/deploy/$u" "שירות של החברה בשרת לא מחובר למה שנפרס"
 done
 systemctl --user is-enabled -q agent-company-drift.timer || d "agent-company-drift.timer לא מופעל" "בדיקת הסטייה הלילית כבויה"
 systemctl --user is-enabled -q agent-company-disk-clean.timer || d "agent-company-disk-clean.timer לא מופעל" "הניקוי היומי של הדיסק כבוי"
+if node -e 'process.exit(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).offsite ? 0 : 1)' "$STATE/hq.config.json" 2>/dev/null; then
+  systemctl --user is-enabled -q agent-company-offsite-backup.timer || d "agent-company-offsite-backup.timer לא מופעל" "הגיבוי הלילי לשרת הנוסף כבוי"
+fi
 # The company (COMPANY_HOME, scripts/company-home.mjs): this checkout, or its own checkout after the split.
 chome="$(node scripts/company-home.mjs "$STATE")"
 if [[ "$chome" == "$(pwd -P)" ]]; then
@@ -84,12 +87,16 @@ else
   [[ -z "$("${cgit[@]}" status --porcelain 2>/dev/null)" ]] || d "החברה ב-$chome לא נקייה" "קבצי החברה בשרת שונו ביד"
 fi
 # This machine's own checks, next to its own deploy steps (company/local/deploy-hq.sh): one line per difference.
-if [[ -f "$chome/company/local/drift-check.sh" ]]; then
-  local_out="$(UNITS="$UNITS" bash "$chome/company/local/drift-check.sh")" || d "$chome/company/local/drift-check.sh נכשל (קוד $?)" "בדיקת הסטייה של המכונה נכשלה"
+# hq moves the checkout to a merged contract without a deploy (company-sync.ts), so what was deployed is the installed copy.
+installed="$DSTATE/company-installed"
+if [[ -d "$installed" ]]; then local_dir="$installed/company/local"; else local_dir="$chome/company/local"; fi
+if [[ -f "$local_dir/drift-check.sh" ]]; then
+  local_out="$(UNITS="$UNITS" bash "$local_dir/drift-check.sh")" || d "$local_dir/drift-check.sh נכשל (קוד $?)" "בדיקת הסטייה של המכונה נכשלה"
   while IFS= read -r l; do [[ -n "$l" ]] && d "$l" "הגדרות של המכונה בשרת שונות ממה שנפרס"; done <<<"$local_out"
 fi
-# The live config against the company as deployed (its checkout), not against a main that is waiting for a GO.
-"${cgit[@]}" show "HEAD:company/hq.config.json" 2>/dev/null | cmp -s - "$STATE/hq.config.json" \
+# The live config against the company as deployed, not against a main that is waiting for a GO.
+config_deployed() { if [[ -d "$installed" ]]; then cat "$installed/company/hq.config.json"; else "${cgit[@]}" show "HEAD:company/hq.config.json"; fi; }
+config_deployed 2>/dev/null | cmp -s - "$STATE/hq.config.json" \
   || d "$STATE/hq.config.json שונה מ-company/hq.config.json בחברה שנפרסה ($chome) (או חסר: אז hq רץ עם ברירות מחדל גנריות)" "ההגדרות החיות של hq שונות ממה שאושר"
 envf="$HOME/.config/agent-company/hq.env"
 if [[ ! -f "$envf" ]]; then

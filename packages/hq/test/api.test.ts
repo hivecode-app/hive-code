@@ -66,6 +66,9 @@ test('API: org/board with derived status, tell, asks/answer, toggles, tasks, inb
     assert.equal(board.json.identities.find((i: { id: string }) => i.id === 'eli').status, 'waiting_for_you');
     assert.equal(board.json.identities.find((i: { id: string }) => i.id === 'eli').status_symbol, 'front_hand');
     assert.equal(board.json.manager, 'yoav', 'the app pins the manager from hq (org.yaml `manager`), not a name in its code');
+    // A quote of another message goes on with its id, and does not answer the open question.
+    env.hq.mailbox.tell({ msg_id: 'w-1', from: 'eli', to: 'owner', body: 'הדוח מוכן' });
+    assert.equal((await call('POST', '/api/messages/tell', { to: 'eli', body: 'כן', quote: 'w-1' }, device)).json.message.ref, 'w-1');
     const ans = await call('POST', '/api/asks/ask-api/answer', { answer: 'כן' }, device);
     assert.equal(ans.json.ask.state, 'answered');
     assert.equal((await call('POST', '/api/asks/nope/answer', { answer: 'x' }, device)).status, 404);
@@ -113,6 +116,7 @@ test('API: org/board with derived status, tell, asks/answer, toggles, tasks, inb
     assert.equal(hq.scheduler.task(tid)!.priority, 1);
     assert.deepEqual(JSON.parse((await call('PATCH', `/api/tasks/${tid}`, { remove_labels: ['remote-ok'] })).json.task.labels), ['opened-by:adi']);
     assert.equal((await call('PATCH', `/api/tasks/${tid}`, { remove_labels: ['opened-by:adi'] })).status, 400);
+    assert.equal((await call('PATCH', `/api/tasks/${tid}`, { remove_labels: ['lower-model:claude-old-1'] })).status, 400);
     assert.equal((await call('PATCH', `/api/tasks/${tid}`, { labels: ['repo:x'] })).status, 400);
     assert.deepEqual(JSON.parse((await call('PATCH', `/api/tasks/${tid}`, { labels: ['company:night'] })).json.task.labels), ['opened-by:adi', 'company:night']);
     await call('PATCH', `/api/tasks/${tid}`, { remove_labels: ['company:night'] });
@@ -134,17 +138,29 @@ test('API: org/board with derived status, tell, asks/answer, toggles, tasks, inb
 
 test('WS: says ping when nothing else happens, so a client can tell a dead link from a quiet one', async () => {
   const env = await apiEnv();
-  const was = wsPing.ms;
-  wsPing.ms = 50;
+  // The tick is driven here, not by a real interval (task 2292): a loaded machine is not a dead link.
+  const was = wsPing.every;
+  const ticks: (() => void)[] = [];
+  wsPing.every = (fn) => { ticks.push(fn); return () => { ticks.splice(ticks.indexOf(fn), 1); }; };
   try {
     const { hq, token } = env;
     const got: { type: string; seq: number }[] = [];
     const ws = new WebSocket(`ws://127.0.0.1:${hq.port}/ws`, [`token.${token}`]);
     ws.on('message', (d) => got.push(JSON.parse(String(d))));
-    await until(() => got.filter((e) => e.type === 'ping').length >= 2, 20_000, 'pings');
+    let protocolPings = 0;
+    ws.on('ping', () => { protocolPings++; });
+    await until(() => got.some((e) => e.type === 'live') && ticks.length === 1, 'the stream is up');
+    for (let n = 1; n <= 2; n++) {
+      ticks[0]!();
+      await until(() => got.filter((e) => e.type === 'ping').length === n && protocolPings === n, `ping ${n}`);
+      // Our own ping comes back only after hq read everything before it, our pong to its ping included: the link is
+      // alive for its next tick, however slow the machine.
+      await new Promise<void>((r) => { ws.once('pong', () => r()); ws.ping(); });
+    }
     assert.ok(got.filter((e) => e.type === 'ping').every((e) => e.seq === 0), 'not an event: no seq to resume from');
+    assert.equal(ws.readyState, ws.OPEN, 'a link that answers is kept');
     ws.close();
-  } finally { wsPing.ms = was; await env.cleanup(); }
+  } finally { wsPing.every = was; await env.cleanup(); }
 });
 
 test('WS: replays after seq, then streams live; rejects bad token', async () => {
@@ -156,11 +172,11 @@ test('WS: replays after seq, then streams live; rejects bad token', async () => 
     const got: { type: string; seq: number }[] = [];
     const ws = new WebSocket(`ws://127.0.0.1:${hq.port}/ws?after=${seq0}`, [`token.${token}`]);
     ws.on('message', (d) => got.push(JSON.parse(String(d))));
-    await until(() => got.some((e) => e.type === 'live'), 3000, 'live marker');
+    await until(() => got.some((e) => e.type === 'live'), 'live marker');
     assert.ok(got.some((e) => e.type === 'ask.new'), 'replayed');
     assert.ok(got.every((e) => e.type === 'live' || e.seq > seq0));
     hq.store.setToggle('focus', true);
-    await until(() => got.some((e) => e.type === 'toggle.changed'), 3000, 'live event');
+    await until(() => got.some((e) => e.type === 'toggle.changed'), 'live event');
     const seqs = got.filter((e) => e.type !== 'live').map((e) => e.seq);
     assert.deepEqual(seqs, [...seqs].sort((a, b) => a - b), 'ordered, no duplicates');
     assert.equal(new Set(seqs).size, seqs.length);
@@ -169,6 +185,74 @@ test('WS: replays after seq, then streams live; rejects bad token', async () => 
     const bad = new WebSocket(`ws://127.0.0.1:${hq.port}/ws?token=nope`);
     const err = await new Promise<string>((r) => { bad.on('error', (e) => r(e.message)); bad.on('open', () => r('opened')); });
     assert.match(err, /401/);
+  } finally { await env.cleanup(); }
+});
+
+test('WS: a long replay goes a batch per turn of the loop, and an event written meanwhile arrives once, in order (task 2309)', async () => {
+  const env = await apiEnv();
+  try {
+    const { hq, token } = env;
+    const seq0 = hq.store.eventsAfter(0, 10_000).at(-1)!.seq;
+    for (let i = 0; i < 2500; i++) hq.store.emit('test.bulk', null, { i });
+    // Between the first batch and the second, hq writes an event: it waits in the buffer, and comes after the replay.
+    const real = hq.store.eventsAfter.bind(hq.store);
+    let calls = 0;
+    let turnAfter: number | null = null;
+    hq.store.eventsAfter = (...a: Parameters<typeof real>) => {
+      // What the loop would run next, scheduled from the first batch: it runs before the second batch, not after the last.
+      if (++calls === 1) setImmediate(() => { turnAfter = calls; });
+      // A delta, then its final text, then another delta: the first must not come after the text it led to.
+      if (calls === 2) { hq.store.setToggle('focus', true); hq.store.publish('test.delta', null, { text: 'old' }); }
+      if (calls === 3) { hq.store.emit('test.final', null, {}); hq.store.publish('test.delta', null, { text: 'new' }); }
+      return real(...a);
+    };
+    const got: { type: string; seq: number }[] = [];
+    const ws = new WebSocket(`ws://127.0.0.1:${hq.port}/ws?after=${seq0}`, [`token.${token}`]);
+    ws.on('message', (d) => got.push(JSON.parse(String(d))));
+    await until(() => got.some((e) => e.type === 'live'), 'live marker');
+    assert.ok(calls >= 3, `three batches at least (${calls})`);
+    assert.equal(turnAfter, 1, 'the loop turned between the first batch and the second');
+    const seqs = got.filter((e) => e.type !== 'live' && e.seq > 0).map((e) => e.seq);
+    assert.equal(got.filter((e) => e.type === 'test.bulk').length, 2500);
+    assert.equal(got.filter((e) => e.type === 'toggle.changed').length, 1, 'the event written mid-replay, once');
+    const deltas = got.flatMap((e, i) => (e.type === 'test.delta' ? [{ i, text: (e as { data?: { text?: string } }).data?.text }] : []));
+    const final = got.findIndex((e) => e.type === 'test.final');
+    assert.deepEqual(deltas.map((d) => d.text), ['new'], 'the delta before its final text is dropped, the one after it is kept');
+    assert.ok(deltas[0]!.i > final && deltas[0]!.i < got.findIndex((e) => e.type === 'live'), 'after the final text, before live');
+    assert.deepEqual(seqs, [...seqs].sort((a, b) => a - b), 'ordered');
+    assert.equal(new Set(seqs).size, seqs.length, 'no duplicates');
+    ws.close();
+  } finally { await env.cleanup(); }
+});
+
+test('WS: a socket closed mid-replay stops it; a batch that throws closes that socket with 1011, and hq goes on (task 2309)', async () => {
+  const env = await apiEnv();
+  try {
+    const { hq, token } = env;
+    const seq0 = hq.store.eventsAfter(0, 10_000).at(-1)!.seq;
+    for (let i = 0; i < 2000; i++) hq.store.emit('test.bulk', null, { i });
+    const real = hq.store.eventsAfter.bind(hq.store);
+    const open = (onCall: (n: number, ws: WebSocket) => void) => {
+      let calls = 0;
+      const ws = new WebSocket(`ws://127.0.0.1:${hq.port}/ws?after=${seq0}`, [`token.${token}`]);
+      hq.store.eventsAfter = (...a: Parameters<typeof real>) => { onCall(++calls, ws); return real(...a); };
+      // Terminated before its own 'open' arrived, the client says so as an error: expected here.
+      ws.on('error', () => {});
+      const closed = new Promise<number>((r) => ws.on('close', (code) => r(code)));
+      return { ws, closed, calls: () => calls };
+    };
+    // Closed by the client after the second batch: no third one.
+    const a = open((n, ws) => { if (n === 2) ws.terminate(); });
+    await a.closed;
+    await until(() => a.calls() >= 2, 'two batches');
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(a.calls() <= 3, `stopped (${a.calls()} batches)`);
+    // The third batch throws: this socket closes with 1011, and hq still answers.
+    const b = open((n) => { if (n === 3) throw new Error('disk'); });
+    assert.equal(await b.closed, 1011);
+    hq.store.eventsAfter = real;
+    const c = await env.call('GET', '/api/inbox');
+    assert.equal(c.status, 200, 'hq is up');
   } finally { await env.cleanup(); }
 });
 
@@ -188,7 +272,7 @@ test('hq restart: reattaches to live shift-hosts and replays only what it missed
     const hq2 = new Hq(cfg, { launcher, now: clock.now, telegram: async () => {}, webPush: async () => {} });
     env.hq = hq2 as typeof env.hq;
     await hq2.start({ listen: false, timers: false });
-    await until(() => hq2.mailbox.get('r-1')!.state === 'seen', 3000, 'missed event folded after restart');
+    await until(() => hq2.mailbox.get('r-1')!.state === 'seen', 'missed event folded after restart');
     assert.equal(launcher.launches.length, 1, 'no new shift: same host');
     const hello = host.received.filter((f) => f.t === 'hello');
     assert.equal(hello.length, 2);
@@ -209,8 +293,8 @@ test('boot/systemd restart while hq was down: replayed exited → starting keeps
     const hq2 = new Hq(cfg, { launcher, now: clock.now, telegram: async () => {}, webPush: async () => {} });
     env.hq = hq2 as typeof env.hq;
     await hq2.start({ listen: false, timers: false });
-    await until(() => hq2.shifts.connection('eli-1')?.isLive === true, 3000, 'reattached');
-    await new Promise((r) => setTimeout(r, 50));
+    await until(() => hq2.shifts.connection('eli-1')?.isLive === true, 'reattached');
+    await hq2.store.idle();
     assert.equal(hq2.shifts.get('eli-1')!.state, 'live', 'old exited is history');
     assert.equal(launcher.launches.length, 1);
   } finally { await env.cleanup(); }
@@ -230,9 +314,9 @@ test('boot restart that hq misses at reattach: restoreLost resumes, every older 
     hq2.watchdog.procCheck = () => null;
     clock.advance(1000);
     await hq2.start({ listen: false, timers: false });
-    await until(() => launcher.launches.length === 2, 3000, 'resumed by restoreLost');
-    await until(() => hq2.shifts.connection('eli-1')?.isLive === true, 3000, 'attached to the new run');
-    await new Promise((r) => setTimeout(r, 50));
+    await until(() => launcher.launches.length === 2, 'resumed by restoreLost');
+    await until(() => hq2.shifts.connection('eli-1')?.isLive === true, 'attached to the new run');
+    await hq2.store.idle();
     const log = launcher.disks.get('eli-1')!.log.filter((f) => f.t === 'lifecycle').map((f) => (f as { state: string }).state);
     assert.deepEqual(log, ['starting', 'exited', 'starting', 'exited', 'starting']);
     assert.equal(hq2.shifts.get('eli-1')!.state, 'live');
@@ -369,5 +453,16 @@ test('API: the api-token cannot answer or speak as the owner; a paired device ca
     assert.equal((await call('POST', '/api/messages/tell', { from: 'amit', to: 'eli', body: 'done' })).status, 200, 'a script still speaks in its own name');
     assert.equal((await call('POST', `/api/inbox/${go.id}/answer`, { answer: 'GO' }, device)).status, 200);
     assert.equal((await call('POST', '/api/asks/ask-owner-only/answer', { answer: 'GO' }, device)).status, 200);
+  } finally { await env.cleanup(); }
+});
+
+test('API: PUT /api/accounts/:name/token checks the token before it goes in, and never echoes it', async () => {
+  const env = await apiEnv();
+  try {
+    assert.equal((await env.call('PUT', '/api/accounts/nobody/token', { token: 'sk-ant-oat01-xxxxxxxxxxxxxxxxxxxx' })).status, 404);
+    const bad = await env.call('PUT', '/api/accounts/claude/token', { token: 'not a token' });
+    assert.equal(bad.status, 400);
+    assert.match(bad.json.error, /לא נראה כמו טוקן/);
+    assert.equal((await env.call('PUT', '/api/accounts/claude/token', { token: 'sk-ant-oat01-xxxxxxxxxxxxxxxxxxxx' }, false)).status, 401);
   } finally { await env.cleanup(); }
 });

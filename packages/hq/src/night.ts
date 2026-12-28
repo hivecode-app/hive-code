@@ -5,7 +5,7 @@
 //  - every interval in which a slot sat empty while the queue was not is recorded with its reason;
 //  - the night ends at the hour he set, or with his first message in the morning, and with
 //    `<manager>/morning-summary` on, one summary computed from the store goes to the manager.
-import { execFile } from 'node:child_process';
+import { execFile } from './spawner.ts';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { parse } from 'yaml';

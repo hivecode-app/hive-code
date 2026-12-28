@@ -28,7 +28,11 @@ export interface BoardEntry {
   derived_at: number; last_seen_at: number | null;
 }
 
-export function deriveStatus(i: IdentityRow, s: ShiftRow | undefined, f: {
+/** What the board reads of a shift: a row of every shift ever has 37 columns, read on every refresh (task 2331). */
+type BoardShift = Pick<ShiftRow, 'id' | 'identity' | 'state' | 'started_at' | 'last_event_at' | 'in_turn' | 'machine'
+  | 'rate_limited_until' | 'stuck_since' | 'last_ping_ok_at' | 'bg_tasks'>;
+
+export function deriveStatus(i: IdentityRow, s: BoardShift | undefined, f: {
   openAsks: number; taskState: string | null; now: number; hadEarlierShift: boolean; unresponsiveAfterMs?: number; tz?: string; stuck?: { reason: string; at: number } | null;
 }): { status: DerivedStatus; blocked_on: string | null; stuck_since?: number } {
   if (i.lifecycle === 'ephemeral' && f.taskState === 'done') return { status: 'done', blocked_on: null };
@@ -59,34 +63,54 @@ export function deriveStatus(i: IdentityRow, s: ShiftRow | undefined, f: {
 export function board(store: Store, unresponsiveAfterMs?: number, tz?: string,
   tones: { teams: Map<string, Tone>; projects: Map<string, Tone> } = { teams: new Map(), projects: new Map() }): BoardEntry[] {
   const now = store.now();
-  const shiftQ = store.db.prepare(`SELECT * FROM shifts WHERE identity = ? ORDER BY shift_no DESC, started_at DESC LIMIT 2`);
-  const askQ = store.db.prepare(`SELECT COUNT(*) n FROM asks WHERE from_identity = ? AND state IN ('open','escalated')`);
-  const msgQ = store.db.prepare(`SELECT COUNT(*) n FROM messages WHERE to_identity = ? AND state = 'queued'`);
+  // Set-based, not per worker (task 2287): every task worker that ever ran stays an identity (1,600 on 19/11), and
+  // seven queries per worker were 11,000 queries a board, read on every /api/board, /api/home and /api/tasks.
+  const shifts = new Map<string, BoardShift[]>();
+  for (const r of store.db.prepare(`SELECT id, identity, state, started_at, last_event_at, in_turn, machine, rate_limited_until, stuck_since,
+    last_ping_ok_at, bg_tasks FROM shifts ORDER BY identity, shift_no DESC, started_at DESC`).all() as BoardShift[]) {
+    const l = shifts.get(r.identity);
+    if (!l) shifts.set(r.identity, [r]); else if (l.length < 2) l.push(r);
+  }
+  const counts = (sql: string) => new Map((store.db.prepare(sql).all() as { k: string; n: number }[]).map((r) => [r.k, r.n]));
+  const asks = counts(`SELECT from_identity k, COUNT(*) n FROM asks WHERE state IN ('open','escalated') GROUP BY from_identity`);
+  const queuedMsgs = counts(`SELECT to_identity k, COUNT(*) n FROM messages WHERE state = 'queued' GROUP BY to_identity`);
   const endedQ = store.db.prepare(`SELECT 1 FROM events WHERE type = 'shift.state' AND identity = ?
     AND json_extract(data, '$.state') IN ('ended', 'dead') LIMIT 1`);
-  const taskQ = store.db.prepare(`SELECT id, ref, title, state FROM tasks WHERE identity = ? ORDER BY CASE state WHEN 'running' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1`);
-  const currentQ = store.db.prepare(`SELECT id, ref, title, state FROM tasks WHERE identity = ? AND (state IN ('running','resting')
-    OR (state IN ('open','interrupted') AND started_at IS NOT NULL)) ORDER BY CASE state WHEN 'running' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1`);
-  const stuckQ = store.db.prepare(`SELECT stuck_reason reason, stuck_at at FROM tasks WHERE identity = ? AND stuck_reason IS NOT NULL AND state != 'done' LIMIT 1`);
-  const queuedQ = store.db.prepare(`SELECT COUNT(*) n FROM tasks WHERE identity = ? AND state = 'queued'`);
+  // Per worker: its task (running first, then the latest), what it is on now, how many wait for it, and whether one is stuck; as the
+  // per-worker queries ordered them (running first, then updated_at DESC, then the row order).
+  type T = { id: number; ref: string | null; title: string; state: string; identity: string; updated_at: number; started_at: number | null;
+    stuck_reason: string | null; stuck_at: number | null };
+  const byWorker = new Map<string, { task?: T; current?: T; queued: number; stuck?: { reason: string; at: number } }>();
+  const first = (a: T | undefined, b: T) => !a || (b.state === 'running' ? 0 : 1) < (a.state === 'running' ? 0 : 1)
+    || ((b.state === 'running') === (a.state === 'running') && b.updated_at > a.updated_at);
+  for (const t of store.db.prepare(`SELECT id, ref, title, state, identity, updated_at, started_at, stuck_reason, stuck_at FROM tasks WHERE identity IS NOT NULL ORDER BY rowid`).all() as T[]) {
+    let w = byWorker.get(t.identity);
+    if (!w) byWorker.set(t.identity, w = { queued: 0 });
+    if (first(w.task, t)) w.task = t;
+    if ((t.state === 'running' || t.state === 'resting' || ((t.state === 'open' || t.state === 'interrupted') && t.started_at != null)) && first(w.current, t)) w.current = t;
+    if (t.state === 'queued') w.queued++;
+    if (t.stuck_reason != null && t.state !== 'done') w.stuck ??= { reason: t.stuck_reason, at: t.stuck_at! };
+  }
+  const here = hostname();
+  const pick = (t: T | undefined) => (t ? { id: t.id, ref: t.ref, title: t.title, state: t.state } : undefined);
   return listIdentities(store).map((i) => {
-    const [latest, older] = shiftQ.all(i.id) as ShiftRow[];
+    const [latest, older] = shifts.get(i.id) ?? [];
     const live = latest && (latest.state === 'starting' || latest.state === 'live') ? latest : undefined;
     // restarting (autorenew) = coming back: an earlier shift exists, or this same shift (resume) ended before.
     const hadEarlierShift = !!live && (older != null || endedQ.get(i.id) != null);
-    const openAsks = (askQ.get(i.id) as { n: number }).n;
-    const task = taskQ.get(i.id) as BoardEntry['task'] | undefined;
-    const d = deriveStatus(i, live, { openAsks, taskState: task?.state ?? null, now, hadEarlierShift, unresponsiveAfterMs, tz,
-      stuck: stuckQ.get(i.id) as { reason: string; at: number } | undefined });
+    const openAsks = asks.get(i.id) ?? 0;
+    const w = byWorker.get(i.id);
+    const task = pick(w?.task) as BoardEntry['task'] | undefined;
+    const d = deriveStatus(i, live, { openAsks, taskState: task?.state ?? null, now, hadEarlierShift, unresponsiveAfterMs, tz, stuck: w?.stuck });
     return {
       id: i.id, name: i.name, title: i.title, symbol: i.symbol, team: i.team, team_kind: i.team_kind, project: i.project,
       reports_to: i.reports_to, lifecycle: i.lifecycle,
       tone: (i.team ? tones.teams.get(i.team) : undefined) ?? (i.project ? tones.projects.get(i.project) : undefined) ?? null,
       status: d.status, status_symbol: STATUS_SYMBOL[d.status], blocked_on: d.blocked_on, stuck_since: d.stuck_since ?? null,
       live: !!live,
-      shift: latest ? { id: latest.id, state: latest.state, started_at: latest.started_at, last_event_at: latest.last_event_at, in_turn: latest.in_turn === 1, machine: !latest.machine || latest.machine === 'local' ? hostname() : latest.machine } : null,
-      task: task ?? null, current_task: (currentQ.get(i.id) as BoardEntry['current_task'] | undefined) ?? null,
-      queued: (queuedQ.get(i.id) as { n: number }).n, open_asks: openAsks, queued_messages: (msgQ.get(i.id) as { n: number }).n,
+      shift: latest ? { id: latest.id, state: latest.state, started_at: latest.started_at, last_event_at: latest.last_event_at, in_turn: latest.in_turn === 1, machine: !latest.machine || latest.machine === 'local' ? here : latest.machine } : null,
+      task: task ?? null, current_task: (pick(w?.current) as BoardEntry['current_task'] | undefined) ?? null,
+      queued: w?.queued ?? 0, open_asks: openAsks, queued_messages: queuedMsgs.get(i.id) ?? 0,
       derived_at: now, last_seen_at: latest ? Math.max(latest.last_ping_ok_at ?? 0, latest.last_event_at ?? 0) || null : null,
     };
   });

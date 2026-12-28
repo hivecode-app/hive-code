@@ -9,6 +9,7 @@ import { LineSplitter, encodeFrame, decodeHostFrame, type HostToHq, type HqToHos
 import { ShiftHost, SpoolReader, DurableLog } from '../src/index.ts';
 
 const FAKE = join(dirname(fileURLToPath(import.meta.url)), '../../adapter/test/fixtures/fake-claude.mjs');
+const HANG_MS = 60_000;
 chmodSync(FAKE, 0o755);
 
 class Client {
@@ -28,11 +29,12 @@ class Client {
     this.sock.on('close', () => { this.closed = true; });
   }
   send(f: HqToHost): void { this.sock.write(encodeFrame(f)); }
-  wait(pred: (f: HostToHq) => boolean, ms = 5000): Promise<HostToHq> {
+  // No deadline of its own (task 2292): a loaded machine takes longer. HANG_MS only names a wait that never ends.
+  wait(pred: (f: HostToHq) => boolean): Promise<HostToHq> {
     const hit = this.frames.find(pred);
     if (hit) return Promise.resolve(hit);
     return new Promise((res, rej) => {
-      const t = setTimeout(() => rej(new Error('timeout waiting for frame; got ' + JSON.stringify(this.frames.map((x) => x.t)))), ms);
+      const t = setTimeout(() => rej(new Error(`never happened in ${HANG_MS / 1000}s; got ` + JSON.stringify(this.frames.map((x) => x.t)))), HANG_MS);
       this.waiters.push({ pred, res: (f) => { clearTimeout(t); res(f); } });
     });
   }
@@ -50,7 +52,9 @@ function mkHost(root: string, shift = 'tester-1', extra: Partial<ConstructorPara
 
 test('shift-host: send -> delivery states, events, replay after reconnect, superseded, stop', async () => {
   const root = mkdtempSync(join(tmpdir(), 'sh-'));
-  const host = mkHost(root);
+  let exited: () => void = () => {};
+  const shutDown = new Promise<void>((r) => { exited = r; });
+  const host = mkHost(root, 'tester-1', { onExit: () => exited() });
   await host.start();
   assert.ok(existsSync(host.socketPath));
 
@@ -112,8 +116,8 @@ test('shift-host: send -> delivery states, events, replay after reconnect, super
   await d.wait((f) => f.t === 'error' && f.code === 'version');
 
   c.send({ t: 'stop', id: 'x', reason: 'test', graceMs: 2000 });
-  await c.wait((f) => f.t === 'lifecycle' && f.state === 'exited', 8000);
-  await new Promise((r) => setTimeout(r, 100));
+  await c.wait((f) => f.t === 'lifecycle' && f.state === 'exited');
+  await shutDown; // its shutdown ran to the end (socket gone, log closed), not "a little after exited
   assert.equal(existsSync(host.socketPath), false);
   const log = readFileSync(join(root, 'shifts/tester-1.ndjson'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.ok(log.some((f) => f.t === 'delivery' && f.state === 'completed'));
@@ -123,7 +127,9 @@ test('shift-host: send -> delivery states, events, replay after reconnect, super
 
 test('shift-host restart: log continues, logId kept, written deliveries fail', async () => {
   const root = mkdtempSync(join(tmpdir(), 'sh2-'));
-  const h1 = mkHost(root, 'r-1');
+  let exited1: () => void = () => {};
+  const shutDown1 = new Promise<void>((r) => { exited1 = r; });
+  const h1 = mkHost(root, 'r-1', { onExit: () => exited1() });
   await h1.start();
   const a = new Client(h1.socketPath);
   a.send({ t: 'hello', v: 1, client: 'hq', logId: null, since: 0 });
@@ -131,8 +137,8 @@ test('shift-host restart: log continues, logId kept, written deliveries fail', a
   a.send({ t: 'send', id: 'c', msgId: 'm-9', text: 'x', priority: 'next' });
   await a.wait((f) => f.t === 'delivery' && f.state === 'completed');
   a.send({ t: 'stop', id: 's', reason: 'test' });
-  await a.wait((f) => f.t === 'lifecycle' && f.state === 'exited', 8000);
-  await new Promise((r) => setTimeout(r, 100));
+  await a.wait((f) => f.t === 'lifecycle' && f.state === 'exited');
+  await shutDown1; // its log closed and its lock released before the next host opens them
   const last1 = h1.log.lastSeq;
 
   const h2 = mkHost(root, 'r-1');
@@ -149,7 +155,7 @@ test('shift-host restart: log continues, logId kept, written deliveries fail', a
   const r = await b.wait((f) => f.t === 'reply' && f.re === 'c2') as any;
   assert.equal(r.data.state, 'completed');
   b.send({ t: 'stop', id: 's2', reason: 'test' });
-  await b.wait((f) => f.t === 'lifecycle' && f.state === 'exited', 8000);
+  await b.wait((f) => f.t === 'lifecycle' && f.state === 'exited');
   a.close(); b.close();
 });
 

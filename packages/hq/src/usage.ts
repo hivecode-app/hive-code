@@ -6,10 +6,13 @@
 //              CLI's own costUsd per turn (engine.result, at API prices): good to compare, not a bill.
 //   people   — the same spend by worker, the top of it.
 //   parallel — task workers running now, and over the last day on average and in its busiest hour.
+import { Worker } from 'node:worker_threads';
 import { OWNER } from '@company/shared';
 import type { Store } from './store.ts';
 
 export const USAGE_WINDOW_MS = 24 * 60 * 60_000;
+/** The first read of the log on its thread: 20 seconds cold on 19/11; a read still running after this is stuck. */
+const READ_TIMEOUT_MS = 3 * 60_000;
 const HOUR = 60 * 60_000;
 
 export type UsageKind = 'tasks' | 'leads_owner' | 'leads_workers' | 'leads_hq' | 'leads_other';
@@ -74,7 +77,7 @@ export function overlap(spans: { from: number; to: number }[], t0: number, t1: n
 }
 
 /** The first event at or after `ts`: seq and ts grow together, so a search over the primary key, never a scan of `ts`. */
-export function seqAt(store: Store, ts: number): number {
+export function seqAt(store: Pick<Store, 'db'>, ts: number): number {
   const db = store.db;
   const tsOf = db.prepare('SELECT ts FROM events WHERE seq >= ? ORDER BY seq LIMIT 1');
   // Two statements: MIN and MAX together in one are a scan of all of it; each alone is one step down the rowid tree.
@@ -107,11 +110,11 @@ function compact(seq: number, ts: number, type: string, identity: string | null,
   return { seq, ts, type, identity, data: { shift: d.shift, ev: { costUsd: ev.costUsd } } };
 }
 
-/** One read of the log from `since`, through events_type (v44): only the four types, never the rest of the day. */
-function readRows(store: Store, since: number): UsageRow[] {
+/** One read of the log from `since` up to `until` (a seq), through events_type (v44): only the four types, never the rest of the day. */
+export function readRows(store: Pick<Store, 'db'>, since: number, until = Number.MAX_SAFE_INTEGER): UsageRow[] {
   const from = seqAt(store, since);
   const rows = store.db.prepare(`SELECT seq, ts, type, identity, data FROM events WHERE type IN (${USAGE_TYPES.map(() => '?').join(', ')})
-    AND seq >= ? ORDER BY seq`).all(...USAGE_TYPES, from) as { seq: number; ts: number; type: string; identity: string | null; data: string }[];
+    AND seq >= ? AND seq <= ? ORDER BY seq`).all(...USAGE_TYPES, from, until) as { seq: number; ts: number; type: string; identity: string | null; data: string }[];
   // Cheap first: a message.state that is not `seen` is most of them, and says nothing here.
   return rows.flatMap((r) => (r.type === 'message.state' && !r.data.includes('"seen"') ? []
     : [compact(r.seq, r.ts, r.type, r.identity, JSON.parse(r.data))].filter((x): x is UsageRow => !!x)));
@@ -120,34 +123,96 @@ function readRows(store: Store, since: number): UsageRow[] {
 /**
  * usage() for GET /api/home, without reading the log on the event loop (task 1505). On 08/11 the read of two days of
  * events, once a minute, was 11 minutes of a frozen hq: with memory short, its pages came from disk. The feed reads
- * the log once, at its first use, and from then on keeps the events as hq writes them (store.onEvent), compacted:
- * 10k small rows for two days, where the log held 170k rows and 220MB.
+ * the log once, and from then on keeps the events as hq writes them (store.onEvent), compacted: 10k small rows for two
+ * days, where the log held 170k rows and 220MB.
+ *
+ * That one read is on a worker thread with its own read-only connection (task 2280). On the loop, it was 18.5 seconds of
+ * a frozen hq right after every restart (19/11: 20k rows spread over a 4GB file, cold from disk), and the release's
+ * check timed out on it. Until it is back, usage() is null and the card is not shown; hq starts it when it starts, so
+ * the app that reconnects after a restart does not wait on it.
  */
 export class UsageFeed {
   private rows: UsageRow[] | null = null;
+  /** The events hq writes while the first read runs: the read stops at its own MAX(seq), these go on from there. */
+  private pending: UsageRow[] | null = null;
   private last = 0;
+  private loading: Promise<void> | null = null;
+  private worker: Worker | null = null;
+  private failedAt = 0;
   private readonly store: Store;
   constructor(store: Store) {
     this.store = store;
     store.onEvent((e) => {
-      // Before the first read nothing is kept: that read gets it. A live-only event (seq 0) is never one of these.
-      if (!this.rows || e.seq <= this.last || !USAGE_TYPE.has(e.type)) return;
-      this.last = e.seq;
+      // A live-only event (seq 0) is never one of these.
+      if (!USAGE_TYPE.has(e.type) || e.seq <= this.last) return;
+      const keep = this.rows ?? this.pending;
+      if (!keep) return;
+      if (this.rows) this.last = e.seq;
       const r = compact(e.seq, e.ts, e.type, e.identity, e.data);
-      if (r) this.rows.push(r);
+      if (r) keep.push(r);
     });
   }
 
-  usage(accounts: string[], names: (id: string) => string): Usage {
+  /** The first read, off the event loop. Resolves when the card can answer (or the read failed: the next use tries again). */
+  warm(): Promise<void> {
+    if (this.rows) return Promise.resolve();
+    if (this.loading) return this.loading;
+    const file = this.store.db.name;
     const since = this.store.now() - 2 * USAGE_WINDOW_MS;
-    if (!this.rows) {
-      this.last = (this.store.db.prepare('SELECT COALESCE(MAX(seq), 0) s FROM events').get() as { s: number }).s;
-      this.rows = readRows(this.store, since);
-    } else {
-      const old = this.rows.findIndex((r) => r.ts >= since);
-      if (old !== 0) this.rows.splice(0, old < 0 ? this.rows.length : old);
+    this.pending = [];
+    if (this.store.db.memory) {
+      // A store in memory (tests) has no file a second connection could open.
+      const last = (this.store.db.prepare('SELECT COALESCE(MAX(seq), 0) s FROM events').get() as { s: number }).s;
+      this.done(readRows(this.store, since, last), last);
+      return Promise.resolve();
     }
+    this.loading = new Promise<void>((resolve) => {
+      const fail = (err: Error) => {
+        console.warn(`[hq] usage: the first read of the log failed: ${err.message}`);
+        this.failedAt = this.store.now();
+      };
+      const end = () => {
+        clearTimeout(stuck);
+        if (!this.rows) this.pending = null;
+        this.worker = null;
+        this.loading = null;
+        resolve();
+      };
+      // A disk that hangs: the read is given up, and the next use tries again a minute later.
+      const stuck = setTimeout(() => { fail(new Error(`no answer in ${READ_TIMEOUT_MS / 1000}s`)); void this.worker?.terminate(); }, READ_TIMEOUT_MS);
+      stuck.unref();
+      let w: Worker;
+      try { w = new Worker(new URL('./usage-read.ts', import.meta.url), { workerData: { file, since } }); }
+      catch (err) { fail(err as Error); end(); return; }
+      this.worker = w;
+      w.once('message', (m: { rows: UsageRow[]; last: number }) => this.done(m.rows, m.last));
+      w.once('error', fail);
+      w.once('exit', end);
+    });
+    return this.loading;
+  }
+
+  private done(rows: UsageRow[], last: number): void {
+    const after = (this.pending ?? []).filter((r) => r.seq > last);
+    this.last = Math.max(last, ...after.map((r) => r.seq));
+    this.rows = [...rows, ...after];
+    this.pending = null;
+  }
+
+  /** Null until the first read is back: the card is not shown, nothing waits on it. */
+  usage(accounts: string[], names: (id: string) => string): Usage | null {
+    if (!this.rows) {
+      if (this.store.now() - this.failedAt >= 60_000) void this.warm();
+      if (!this.rows) return null;
+    }
+    const since = this.store.now() - 2 * USAGE_WINDOW_MS;
+    const old = this.rows.findIndex((r) => r.ts >= since);
+    if (old !== 0) this.rows.splice(0, old < 0 ? this.rows.length : old);
     return usageOf(this.store, this.rows, accounts, names);
+  }
+
+  async stop(): Promise<void> {
+    await this.worker?.terminate();
   }
 }
 

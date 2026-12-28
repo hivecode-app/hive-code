@@ -20,6 +20,8 @@ export interface NewInboxItem {
   link?: string | null;
   headline?: string | null;
   links?: InboxLink[] | null;
+  /** A GO: the task ids it covers (awaiting.ts goAbout). */
+  tasks?: number[] | null;
   dedupe_key?: string | null;
 }
 
@@ -32,19 +34,32 @@ export const URGENCY_RANK: Record<Urgency, number> = { urgent: 0, normal: 1, low
 /** He left it this long: it goes back to the manager, who decides it or words it again (task 986). */
 export const RETURN_AFTER_MS = 48 * 3600_000;
 
+/** The id of the question about a worker that fell to the lowest model (model-switch.ts): pushed, though the work goes on without his answer. */
+export const LOW_ASK = 'model-low-';
+/** Ids of what hq says about a new conversation after a stop (fresh-conversation.ts). To him it is in the worker's name, and answers nothing he asked the worker. */
+export const FRESH_MSG = 'model-fresh-';
+/** SQL: the message of this id column is the worker's own, not one hq wrote in its name. Every query that takes a worker's message for an answer, a report or its work goes by it. */
+export const OWN_WORDS = (id: string): string => `${id} NOT GLOB '${FRESH_MSG}*'`;
+/** SQL on `asks`: a question its asker waits on. The one about a fallen model is not: hq asked it, and the work goes on. */
+export const ASKER_WAITS = `state IN ('open','escalated') AND id NOT LIKE '${LOW_ASK}%'`;
+
 /** A fault the error-catcher caught (error-watch.ts): the system's, so the manager's, not his. */
 type Who = Pick<InboxItemDTO, 'kind'> & Partial<Pick<InboxItemDTO, 'from_identity' | 'ref'>>;
 
 export const isCaughtFault = (item: Who): boolean =>
   item.kind === 'ask' && item.from_identity === 'hq' && !!item.ref?.startsWith('err-');
 
+/** The ref of a fault that came to him because no account takes work (owner-when-full.ts), before the probe's key. The app
+ *  mirrors it: hq_backend.dart isHis, and ActionPlanner.kt. */
+export const WHEN_FULL_REF = 'owner-when-full:';
+
 /**
  * A fault the manager can't take, so it is his: the manager's own shift fell, a message to the manager failed, or every
- * account is full (nobody can work, the manager neither). Sent to the manager it would only fail again, and nobody would
+ * account is full (nobody can work, the manager neither), and then a fault in production users feel. Sent to the manager it would only fail again, and nobody would
  * hear of it (lessons: "manager died").
  */
 export function managerDown(item: Who, manager: string | null | undefined): boolean {
-  if (item.kind === 'incident') return item.ref === 'accounts-all-full';
+  if (item.kind === 'incident') return item.ref === 'accounts-all-full' || !!item.ref?.startsWith(WHEN_FULL_REF);
   return (item.kind === 'delivery_failure' || item.kind === 'shift_failure') && !!manager && item.from_identity === manager;
 }
 
@@ -58,7 +73,7 @@ export function forOwner(item: Who, manager?: string | null): boolean {
 export function pushWorthy(item: Who & Pick<InboxItemDTO, 'blocking' | 'urgency'>, focus: boolean, manager?: string | null, night = false): boolean {
   if (!forOwner(item, manager)) return false;
   if ((focus || night) && !managerDown(item, manager) && !(['incident','shift_failure','delivery_failure'].includes(item.kind) && item.urgency === 'urgent')) return false;
-  if (item.kind === 'ask') return item.blocking;
+  if (item.kind === 'ask') return item.blocking || !!item.ref?.startsWith(LOW_ASK);
   return true;
 }
 
@@ -93,9 +108,10 @@ export class Inbox {
       const ex = this.store.db.prepare('SELECT * FROM inbox WHERE dedupe_key = ?').get(n.dedupe_key) as InboxRow | undefined;
       if (ex) return toDTO(ex);
     }
-    const r = this.store.db.prepare(`INSERT INTO inbox (kind, title, body, from_identity, urgency, blocking, ref, link, headline, links, dedupe_key, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(n.kind, n.title, n.body ?? '', n.from_identity ?? null, n.urgency ?? 'normal',
-      n.blocking ? 1 : 0, n.ref ?? null, n.link ?? null, n.headline ?? null, n.links?.length ? JSON.stringify(n.links) : null, n.dedupe_key ?? null, now);
+    const r = this.store.db.prepare(`INSERT INTO inbox (kind, title, body, from_identity, urgency, blocking, ref, link, headline, links, tasks, dedupe_key, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(n.kind, n.title, n.body ?? '', n.from_identity ?? null, n.urgency ?? 'normal',
+      n.blocking ? 1 : 0, n.ref ?? null, n.link ?? null, n.headline ?? null, n.links?.length ? JSON.stringify(n.links) : null,
+      n.tasks?.length ? JSON.stringify(n.tasks) : null, n.dedupe_key ?? null, now);
     const item = this.get(Number(r.lastInsertRowid))!;
     this.store.emit('inbox.new', item.from_identity, item);
     if (this.toManager(item)) this.route(item);

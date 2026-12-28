@@ -49,6 +49,7 @@ test('usage: the day\'s spend by what started each turn, by worker, and tasks in
     assert.equal(usage(hq.store, ['claude', 'other'], (id) => id).day_pct, 1, 'two accounts are one quota: their average');
     assert.equal(u.hour_pct, 2);
     assert.equal(u.parallel.now, 1);
+    await hq.usageFeed.warm();
     assert.ok(hq.home.current().usage, 'GET /api/home carries it');
   } finally { await env.cleanup(); }
 });
@@ -66,6 +67,10 @@ test('UsageFeed (task 1505): the same answer as a read of the log, and after its
     hq.store.emit('engine.result', 'eli', { shift: 'eli-1', ev: { kind: 'result', costUsd: 1, text: 'x'.repeat(5000) } });
     hq.store.emit('account.changed', null, { name: 'claude', snapshot_at: t - 30 * 60_000, seven_day_pct: 10 });
     clock.advance(60_000);
+    assert.equal(hq.usageFeed.usage(['claude'], names), null, 'nothing until its first read is back');
+    // Written while that read runs on its thread: kept too, once.
+    hq.store.emit('engine.result', 'eli', { shift: 'eli-1', ev: { kind: 'result', costUsd: 2 } });
+    await hq.usageFeed.warm();
     assert.deepEqual(hq.usageFeed.usage(['claude'], names), usage(hq.store, ['claude'], names), 'its first read');
 
     // From here on it keeps what hq writes, and the log is not read.
@@ -83,7 +88,7 @@ test('UsageFeed (task 1505): the same answer as a read of the log, and after its
     try { fed = hq.usageFeed.usage(['claude'], names); } finally { db.prepare = prepare as typeof db.prepare; }
     assert.deepEqual(read.filter((s) => /FROM events/.test(s)), [], 'no read of the event log');
     assert.deepEqual(fed, usage(hq.store, ['claude'], names));
-    assert.equal(fed.kinds.find((k) => k.kind === 'leads_owner')!.share, 0.5, 'eli: 3 of 6, after his message');
+    assert.equal(fed!.kinds.find((k) => k.kind === 'leads_owner')!.share, 0.333, 'eli: 2 of 6, after his message');
 
     // Two days on, what fell out of the window is gone from memory too, and the answer still matches the log.
     clock.advance(3 * 24 * 60 * 60_000);

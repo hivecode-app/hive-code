@@ -237,7 +237,7 @@ test('build: with no owners the registry\'s account is ours, and an entry with n
 // ── #302: words with spaces and quotes reach the far side as they were, and a read query in a pod is a read ──
 
 import { execFileSync } from 'node:child_process';
-import { isReadSql, readPsql, shQuote } from '../src/access-policy.ts';
+import { PSQL_READ_OPTIONS, isReadSql, readPsql, shQuote } from '../src/access-policy.ts';
 
 const prod: SshResource = { type: 'ssh', host: '203.0.113.15', user: 'root', env: 'prod', allow: [
   { argv: ['kubectl', '-n', 'lumo-prod', 'get', 'pods'], class: 'read' },
@@ -282,7 +282,7 @@ test('ssh: `psql -c` with a read query in a prod pod is a read, run in a read-on
   assert.equal(p.class, 'read', 'runs now, no GO');
   const far = farSide(p.args);
   assert.deepEqual(far.slice(0, 8), argv.slice(0, 8));
-  assert.deepEqual(far.slice(8), ['env', 'PGOPTIONS=-c default_transaction_read_only=on -c standard_conforming_strings=on', 'psql', '-X', '-U', 'postgres', '-d', 'lumo', '-A', '-c', sql]);
+  assert.deepEqual(far.slice(8), ['env', PSQL_READ_OPTIONS, 'psql', '-X', '-U', 'postgres', '-d', 'lumo', '-A', '-c', sql]);
   assert.ok(p.shown.includes('default_transaction_read_only=on'), 'the card shows the read-only guard');
   // The same words that write, or a psql that could, stay an exec: a GO card, not a refusal.
   for (const tail of [['-c', `delete from users where id = 1`], ['-c', `select 1; delete from users`], ['-c', `select 1;`, '-c', 'select 2'],
@@ -322,7 +322,7 @@ test('ssh: the exact field command (#302, acc-141): `psql -X -At -d tinode -c "S
   const argv = ['kubectl', '-n', 'lumo-prod', 'exec', 'lumo-db-1', '-c', 'postgres', '--', 'psql', '-X', '-At', '-d', 'tinode', '-c', 'SELECT pg_is_in_recovery(), now()::timestamp(0)'];
   const p = sshPlan(argv);
   assert.equal(p.class, 'read', 'runs now, no GO card');
-  assert.deepEqual(farSide(p.args).slice(8), ['env', 'PGOPTIONS=-c default_transaction_read_only=on -c standard_conforming_strings=on', 'psql', '-X', '-A', '-t', '-d', 'tinode', '-c', 'SELECT pg_is_in_recovery(), now()::timestamp(0)']);
+  assert.deepEqual(farSide(p.args).slice(8), ['env', PSQL_READ_OPTIONS, 'psql', '-X', '-A', '-t', '-d', 'tinode', '-c', 'SELECT pg_is_in_recovery(), now()::timestamp(0)']);
   const head = argv.slice(0, 8);
   for (const tail of [['sh'], ['sh', '-c', 'psql -c "select 1"'], ['bash', '-lc', 'id'], ['psql', '-X', '-At', '-d', 'tinode', '-c', `UPDATE users SET name = 'x'`],
     ['psql', '-At', '-c', 'select 1; delete from t'], ['psql', '-Atf', '/tmp/x.sql'], ['psql', '-Ao', '/tmp/out', '-c', 'select 1'], ['psql', '-Av', 'x=1', '-c', 'select 1'],
@@ -334,4 +334,41 @@ test('ssh: the exact field command (#302, acc-141): `psql -X -At -d tinode -c "S
   assert.equal(readPsql(['kubectl', 'exec', 'p', '--', 'psql', '-c', '-At']), null, 'the word after -c is the sql, not flags');
   assert.deepEqual(readPsql(['kubectl', 'exec', 'p', '--', 'psql', '-d', 'tinode', '-Atc', 'select 1'])?.slice(7), ['-X', '-d', 'tinode', '-A', '-t', '-c', 'select 1'], '`-Atc` closes with the sql');
   assert.deepEqual(readPsql(['kubectl', 'exec', 'p', '--', 'psql', '-qAtXc', 'select 1'])?.slice(7), ['-X', '-q', '-A', '-t', '-c', 'select 1'], 'one -X, whatever the cluster');
+});
+
+test('readPsql: every read runs with a 30 second limit and no parallel workers, whatever role it connects as', () => {
+  assert.match(PSQL_READ_OPTIONS, /default_transaction_read_only=on/);
+  assert.match(PSQL_READ_OPTIONS, /statement_timeout=30s/);
+  assert.match(PSQL_READ_OPTIONS, /max_parallel_workers_per_gather=0/);
+  assert.equal(readPsql(['kubectl', 'exec', 'p', '--', 'psql', '-c', 'select 1'])?.[5], PSQL_READ_OPTIONS);
+});
+
+test('ssh: `psql_users` makes a read in a pod of that CNPG cluster connect as the limited role (ops_ro), whatever -U was written', () => {
+  const lumo: SshResource = { type: 'ssh', host: '203.0.113.20', user: 'root', env: 'prod', psql_users: { 'lumo-db': 'ops_ro' }, allow: [
+    { argv: ['kubectl', '-n', 'lumo-prod', 'exec', '*', '-c', '*', '--', '**'], class: 'exec' }] };
+  const run = (pod: string, tail: string[]) => {
+    const v = planSsh(lumo, ['kubectl', '-n', 'lumo-prod', 'exec', pod, '-c', 'postgres', '--', 'psql', ...tail]);
+    assert.ok(v.ok && v.plan.kind === 'process');
+    return { cls: v.plan.class, far: farSide(v.plan.args).slice(8) };
+  };
+  const sql = 'select count(*) from topics';
+  assert.deepEqual(run('lumo-db-1', ['-U', 'postgres', '-d', 'tinode', '-At', '-c', sql]),
+    { cls: 'read', far: ['env', PSQL_READ_OPTIONS, 'psql', '-X', '-U', 'ops_ro', '-d', 'tinode', '-A', '-t', '-c', sql] });
+  assert.deepEqual(run('lumo-db-3', ['-d', 'tinode', '-c', sql]).far.slice(3, 6), ['-X', '-U', 'ops_ro'], 'no -U written: still ops_ro');
+  assert.deepEqual(run('lumo-db-3', ['-U', 'a', '-U', 'b', '-c', sql]).far.slice(3), ['-X', '-U', 'ops_ro', '-c', sql], 'every -U goes');
+  // Another cluster in the same namespace has no such role: its reads stay as written, under the same limits.
+  assert.deepEqual(run('lumo-queue-1', ['-U', 'postgres', '-c', sql]).far, ['env', PSQL_READ_OPTIONS, 'psql', '-X', '-U', 'postgres', '-c', sql]);
+  assert.deepEqual(run('lumo-db-backup', ['-U', 'postgres', '-c', sql]).far.slice(4, 6), ['-U', 'postgres'], 'only `<cluster>-<n>`');
+  for (const pod of ['pod/lumo-db-1', 'pods/lumo-db-2']) assert.deepEqual(run(pod, ['-U', 'postgres', '-c', sql]).far.slice(4, 6), ['-U', 'ops_ro'], pod);
+  // A write is not a read: it stays an exec, as written, and goes to GO.
+  const w = run('lumo-db-1', ['-U', 'postgres', '-c', 'delete from topics']);
+  assert.equal(w.cls, 'exec');
+  assert.deepEqual(w.far.slice(0, 3), ['psql', '-U', 'postgres']);
+});
+
+test('parseCatalog: `psql_users` keeps only plain names', () => {
+  const { catalog } = parseCatalog({ resources: { 'ssh:k3s-prod': { type: 'ssh', host: 'h', allow: [],
+    psql_users: { 'lumo-db': 'ops_ro', 'bad name': 'x', 'y': 'a=b', 'z': 3 } }, 'ssh:other': { type: 'ssh', host: 'h', allow: [] } } });
+  assert.deepEqual((catalog['ssh:k3s-prod'] as SshResource).psql_users, { 'lumo-db': 'ops_ro' });
+  assert.equal('psql_users' in catalog['ssh:other']!, false);
 });

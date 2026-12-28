@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:agent_company/ui/chat/chat_screen.dart';
 import 'package:agent_company/ui/chat/composer.dart';
@@ -12,6 +13,7 @@ import 'dart:convert';
 import 'package:agent_company/data/fake_backend.dart';
 import 'package:agent_company/model/models.dart';
 import 'package:agent_company/native/native_bridge.dart';
+import 'package:agent_company/ui/common.dart';
 import 'package:agent_company/ui/media/cards.dart';
 import 'package:agent_company/ui/media/files_screen.dart';
 import 'package:agent_company/ui/media/share_review.dart';
@@ -93,6 +95,28 @@ class FilesBackend extends FakeBackend {
               {...a.toJson(), if (a.mime.startsWith('video/')) 'id': 'fixture-video', 'sender': 'dana', 'created_at': DateTime(2026, 10, 20, 9, 14).millisecondsSinceEpoch},
           ];
   }
+}
+
+class SlowOriginal extends FakeBackend {
+  SlowOriginal({Uint8List? thumbnail}) : thumbnail = thumbnail ?? png, super(simulate: false);
+  final Uint8List thumbnail;
+  final original = Completer<Uint8List?>();
+  Future<Uint8List?> Function(String id)? thumbnailFor;
+  int thumbs = 0;
+  @override
+  Future<Uint8List?> attachmentData(String id) => original.future;
+  @override
+  Future<Uint8List?> attachmentThumb(String id) {
+    thumbs++;
+    return thumbnailFor?.call(id) ?? Future.value(thumbnail);
+  }
+}
+
+/// A real photo shrunk to what hq's thumbnail is, to see how it looks stretched under the blur.
+Future<Uint8List> shrunk(String path, int width) async {
+  final codec = await ui.instantiateImageCodec(File(path).readAsBytesSync(), targetWidth: width);
+  final image = (await codec.getNextFrame()).image;
+  return (await image.toByteData(format: ui.ImageByteFormat.png))!.buffer.asUint8List();
 }
 
 class HistoryMedia extends FakeBackend {
@@ -248,6 +272,23 @@ void main() {
         await tester.pumpAndSettle();
         await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/media/gallery-$lang-${dark ? 'dark' : 'light'}.png'));
       });
+      if (lang == 'he') {
+        testWidgets('gallery original loading $lang dark=$dark', (tester) async {
+          final thumbnail = (await tester.runAsync(() => shrunk('test/fixtures/media/landscape-1.png', 128)))!;
+          final backend = SlowOriginal(thumbnail: thumbnail);
+          const photo = Attachment(name: 'Landscape 1.jpg', mime: 'image/jpeg', id: 'landscape', bytes: 1800000);
+          await productApp(tester, language: lang, dark: dark, backend: backend, settle: false, home: const ImageViewer(images: [photo]));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 250));
+          await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/media/gallery-loading-$lang-${dark ? 'dark' : 'light'}.png'));
+          await tester.pump(const Duration(milliseconds: 300));
+          await tester.runAsync(() => precacheImage(MemoryImage(thumbnail), tester.element(find.byType(ImageViewer))));
+          await tester.pump();
+          await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/media/gallery-loading-thumb-$lang-${dark ? 'dark' : 'light'}.png'));
+          backend.original.complete(png);
+          await tester.pump(const Duration(seconds: 1));
+        });
+      }
     }
   }
   testWidgets('RTL gallery arrow keys follow their on-screen direction', (tester) async {
@@ -368,6 +409,55 @@ void main() {
       ),
     );
     expect(find.byType(FileCard), findsOneWidget);
+  });
+
+  testWidgets('a slow original shows its thumbnail and is not reported as a stuck screen', (tester) async {
+    final backend = SlowOriginal();
+    const a = Attachment(name: 'photo.jpg', bytes: 300000, mime: 'image/jpeg', id: 'photo');
+    await productApp(tester, backend: backend, home: const Scaffold(body: SizedBox()));
+    const viewer = Scaffold(body: SizedBox(width: 300, height: 400, child: AttachmentImage(attachment: a, fit: BoxFit.contain, thumbnail: false)));
+    unawaited(tester.state<NavigatorState>(find.byType(Navigator)).push(MaterialPageRoute<void>(builder: (_) => viewer)));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump();
+    expect(find.byType(LoadingWatch), findsNothing);
+    expect(find.byType(ImageFiltered), findsOneWidget);
+    expect(backend.thumbs, 1);
+    await tester.pump(const Duration(seconds: 60));
+    expect(find.byType(SentNote), findsNothing);
+    backend.original.complete(png);
+    await tester.pumpAndSettle();
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    expect(find.byType(ImageFiltered), findsNothing);
+    expect(find.byType(Image), findsOneWidget);
+  });
+
+  testWidgets('an original already on the device asks for no thumbnail', (tester) async {
+    final backend = SlowOriginal()..original.complete(png);
+    const a = Attachment(name: 'photo.jpg', bytes: 300000, mime: 'image/jpeg', id: 'photo');
+    await productApp(tester, backend: backend, home: const Scaffold(body: AttachmentImage(attachment: a, thumbnail: false)));
+    await tester.pump(const Duration(seconds: 1));
+    expect(backend.thumbs, 0);
+    expect(find.byType(Image), findsOneWidget);
+  });
+
+  testWidgets('a thumbnail that replaced another in the same place gets its own 40 seconds', (tester) async {
+    final backend = SlowOriginal();
+    final slow = Completer<Uint8List?>();
+    backend.thumbnailFor = (_) => slow.future;
+    Widget at(String id) => Scaffold(body: AttachmentImage(attachment: Attachment(name: '$id.jpg', bytes: 1000, mime: 'image/jpeg', id: id)));
+    await productApp(tester, backend: backend, home: const Scaffold(body: SizedBox()));
+    final nav = tester.state<NavigatorState>(find.byType(Navigator));
+    final shown = ValueNotifier('first');
+    unawaited(nav.push(MaterialPageRoute<void>(builder: (_) => ValueListenableBuilder<String>(valueListenable: shown, builder: (_, id, _) => at(id)))));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 30));
+    shown.value = 'second';
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 15));
+    expect(find.byType(SentNote), findsNothing);
+    slow.complete(null);
+    await tester.pumpAndSettle();
   });
 
   testWidgets('gallery continues across messages and zoomed drag does not close it; keyboard closes', (tester) async {

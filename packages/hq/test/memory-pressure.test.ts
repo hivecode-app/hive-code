@@ -3,7 +3,7 @@
 // reserve; a memory stall closes the door; and neither starts what would freeze hq, while hq itself goes on answering.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { makeEnv, until } from './helpers.ts';
+import { HANG_MS, makeEnv, until } from './helpers.ts';
 import { BUSY_REASON, capacity, memPressure } from '../src/scheduler.ts';
 import { memPsiSome10 } from '../src/proc.ts';
 import { loadConfig } from '../src/config.ts';
@@ -64,7 +64,7 @@ test('task 1547: swap full and little free (07:12) → no new shift here, the qu
     // The same free memory with swap to spare: it starts. Swap is what changed the answer.
     hq.scheduler.memInfo = () => ({ totalMb: 24_031, availableMb: 4096 + 1300 + 300, swapTotalMb: 4095, swapFreeMb: 3000 });
     await hq.scheduler.fill();
-    await until(() => hq.scheduler.task(t.id)!.state === 'running', 3000, 'running once swap is back');
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running once swap is back');
   } finally { await env.cleanup(); }
 });
 
@@ -122,10 +122,12 @@ test('task 1547: reserve at 07:12 (0.4GB free, swap full) is queued with the rea
     assert.equal(second.status, 'queued', 'not two on the same free memory');
     // hq itself, under the 07:12 numbers: the board and the queue still answer, at once.
     hq.scheduler.memInfo = () => INCIDENT;
+    // They answer: they return, with no wait inside them. HANG_MS, not 2 s, against a wait (task 2292: a loaded machine
+    // makes any call slower, and that is not what is checked).
     const at = Date.now();
-    hq.board();
-    hq.resources.view();
-    assert.ok(Date.now() - at < 2000, 'hq answers under the incident numbers');
+    assert.ok(hq.board());
+    assert.ok(hq.resources.view());
+    assert.ok(Date.now() - at < HANG_MS, 'hq answers under the incident numbers');
   } finally { await env.cleanup(); }
 });
 

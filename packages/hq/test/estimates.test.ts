@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { WalEntry } from '@company/shared';
-import { makeEnv, type TestEnv } from './helpers.ts';
+import { makeEnv, until, type TestEnv } from './helpers.ts';
 import { Estimates, longEtaWarning, median, parseEta } from '../src/estimates.ts';
 import { Store } from '../src/store.ts';
 
@@ -55,20 +55,32 @@ test('#301: an estimate over 6 hours is kept, and the worker hears how hq read i
   const eta = parseEta({ eta_at: '04:00', eta_kind: 'deploy', eta_what: 'x' }, now, 'Asia/Jerusalem', null)!;
   assert.match(longEtaWarning({ eta_at: '04:00' }, eta, now, 'Asia/Jerusalem')!, /`eta_at: 04:00` הוא 04:00 לפי שעון ישראל, בעוד 6\.3 שעות.*`eta_min`/);
   assert.equal(longEtaWarning({ eta_min: 360 }, { ...eta, dueAt: now + 360 * MIN }, now, 'Asia/Jerusalem'), null, 'six hours exactly is fine');
-  const env = await makeEnv();
+  const env = await makeEnv({ org: `${(await import('./helpers.ts')).ORG_YAML}timezone: Asia/Jerusalem\n` });
   try {
-    assert.equal(env.hq.etaTimeZone(), 'Asia/Jerusalem', 'the default, whatever org.yaml says');
     const ack = op(env, 'status', { state: 'working', eta_min: 400, eta_kind: 'investigation', eta_what: 'חקירה ארוכה' });
     const [e] = env.hq.estimates.list({ identity: 'ac-ceo' });
     assert.equal(e!.estimated_min, 400, 'kept as given');
     assert.match(said(env, `${ack.id}-estimate-long`)!, /`eta_min: 400` הוא 6\.7 שעות/);
     const short = op(env, 'status', { state: 'working', eta_min: 30, eta_kind: 'feature', eta_what: 'קצר' });
     assert.equal(said(env, `${short.id}-estimate-long`), undefined);
-    // The reminders show the due time in the zone it was given in, not org.yaml's: 09:30 UTC is 12:30 in Israel.
+    // The reminders show the due time on his clock, org.yaml's: 09:30 UTC is 12:30 in Israel.
     const due = env.hq.estimates.list({ identity: 'ac-ceo', state: 'open' }).find((x) => x.what === 'קצר')!;
     env.clock.advance(31 * MIN);
     env.hq.scheduler.onSweep?.();
     assert.match(said(env, `estimate-${due.id}-missed`)!, /\(12:30\) עבר/);
+  } finally { await env.cleanup(); }
+});
+
+test('#301: eta_at and wake_at without a zone are read in org.yaml\'s timezone; a leftover etaTimeZone in hq.config.json is ignored', async () => {
+  const { ORG_YAML } = await import('./helpers.ts');
+  const env = await makeEnv({ org: `${ORG_YAML}timezone: Asia/Bangkok\n`, cfg: { etaTimeZone: 'Asia/Jerusalem' } as never });
+  try {
+    env.clock.t = Date.UTC(2026, 10, 24, 1, 0); // 08:00 in Bangkok (UTC+7), 03:00 in Jerusalem
+    op(env, 'status', { state: 'working', eta_at: '09:00', eta_kind: 'feature', eta_what: 'בנגקוק' });
+    const [e] = env.hq.estimates.list({ identity: 'ac-ceo' });
+    assert.equal(e!.due_at, Date.UTC(2026, 10, 24, 2, 0), '09:00 in Bangkok, not in Jerusalem');
+    op(env, 'status', { state: 'working', wake_at: '10:00', wake_reason: 'בדיקה' });
+    assert.equal(env.hq.wakes.next('ac-ceo')!.at, Date.UTC(2026, 10, 24, 3, 0), '10:00 in Bangkok');
   } finally { await env.cleanup(); }
 });
 
@@ -157,6 +169,24 @@ test('eta_done closes the open estimate with the real time; late is kept', async
   } finally { await env.cleanup(); }
 });
 
+test('eta_done with eta_what and no time closes the estimate and is not rejected (inbal-9, 09/11)', async () => {
+  const env = await makeEnv();
+  try {
+    op(env, 'tell', { to: 'yoav', body: 'a', eta_min: 30, eta_kind: 'report', eta_what: 'מספרי שגיאות לפי עיר' });
+    op(env, 'tell', { to: 'yoav', body: 'b', eta_min: 30, eta_kind: 'report', eta_what: 'תכנית למילון הערים' });
+    env.clock.advance(5 * MIN);
+    // As in production: tell with eta_done and eta_what, no eta_min.
+    const a = op(env, 'tell', { to: 'yoav', body: 'סוגרת את ההערכה של מספרי ה-שגיאות', eta_done: true, eta_what: 'מספרי שגיאות לפי עיר' });
+    assert.equal(said(env, `${a.id}-estimate-rejected`), undefined, 'rejected for a missing eta_min');
+    assert.equal(env.hq.estimates.list().find((x) => x.what === 'מספרי שגיאות לפי עיר')!.state, 'done');
+    assert.equal(env.hq.estimates.list().find((x) => x.what === 'תכנית למילון הערים')!.state, 'open');
+    // A what reworded from the one it was given: the newest open one closes.
+    const b = op(env, 'tell', { to: 'yoav', body: 'גם השנייה נסגרה', eta_done: true, eta_what: 'התכנית' });
+    assert.equal(said(env, `${b.id}-estimate-rejected`), undefined);
+    assert.equal(env.hq.estimates.list({ state: 'open' }).length, 0);
+  } finally { await env.cleanup(); }
+});
+
 test('status done closes every open estimate of the worker as done', async () => {
   const env = await makeEnv();
   try {
@@ -167,7 +197,7 @@ test('status done closes every open estimate of the worker as done', async () =>
     assert.equal(env.hq.estimates.list()[0]!.task, t.id);
     env.clock.advance(12 * MIN);
     op(env, 'status', { state: 'done', summary: 'גמור' });
-    for (let i = 0; i < 100 && env.hq.estimates.list({ state: 'open' }).length; i++) await new Promise((r) => setTimeout(r, 20));
+    await until(() => !env.hq.estimates.list({ state: 'open' }).length, 'the estimates closed'); // not a 2 s budget (task 2292)
     const rows = env.hq.estimates.list();
     assert.deepEqual(rows.map((x) => x.state), ['done', 'done']);
     assert.deepEqual(rows.map((x) => x.actual_min), [12, 12]);
@@ -437,7 +467,7 @@ test('survives a restart: the marks are in the table, a fresh Estimates sends no
       const say = (_to: string, id: string) => { sent.push(id); };
       const again = new Estimates(reopened).remind(say, 'UTC', () => 'yoav');
       assert.deepEqual(sent, []);
-      assert.deepEqual(again, { reminded: 0, missed: 0, escalated: 0 });
+      assert.deepEqual(again, { missed: 0, escalated: 0 });
       // The escalation was not yet due, and it still comes after the restart, once.
       env.clock.advance(10 * MIN);
       new Estimates(reopened).remind(say, 'UTC', () => 'yoav');

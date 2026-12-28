@@ -3,7 +3,7 @@
 // Android build held it for 3 hours. Nobody was told. Now, every 30 seconds, a p0 task in the queue that the scheduler
 // holds back for pressure (waitReason = BUSY_REASON) for PRESSURE_AFTER_MS becomes one incident for him, with the
 // three processes that hold the most memory. The automation is `pressure-watch` in org.yaml.
-import { execFile } from 'node:child_process';
+import { execFile } from './spawner.ts';
 import type { Hq } from './hq.ts';
 import { BUSY_REASON } from './scheduler.ts';
 
@@ -62,7 +62,7 @@ export class PressureWatch {
       if (now - since < PRESSURE_AFTER_MS) continue;
       const procs = await this.topProcs(3);
       const gb = (mb: number) => (mb / 1024).toFixed(1);
-      const why = slots.pressure === 'load' ? `העומס על השרת גבוה (${slots.load ?? '?'} למעבד)`
+      const why = scheduler.heldFor(t, slots) === 'load' ? `העומס על השרת גבוה (${slots.load ?? '?'} למעבד)`
         : slots.memWhy === 'stalled' ? `השרת נתקע על זיכרון: ב-${slots.psi}% מהזמן תהליכים מחכים לזיכרון (נשארו ${gb(slots.availableMb)}GB פנויים)`
           : slots.memWhy === 'swap' ? `ה-swap כמעט מלא (נשארו ${slots.swapFreeMb ?? '?'}MB), ולכן צריך יותר זיכרון פנוי כדי להתחיל משימה. נשארו ${gb(slots.availableMb)}GB`
             : `נשאר זיכרון פנוי של ${gb(slots.availableMb)}GB, פחות ממה שצריך להתחיל משימה`;

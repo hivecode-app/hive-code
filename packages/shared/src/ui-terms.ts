@@ -4,7 +4,8 @@ import { readFileSync } from 'node:fs';
 
 export interface UiTerm { term: string; he: string; en: string; match: { re: string; i?: boolean; lang?: 'he' | 'en' }[] }
 
-export const UI_TERMS: UiTerm[] = (JSON.parse(readFileSync(new URL('./ui-terms.json', import.meta.url), 'utf8')) as { terms: UiTerm[] }).terms;
+// `../src/`: the same file from the source and from the build (dist/, which tsc does not copy it to; agent-company#650).
+export const UI_TERMS: UiTerm[] = (JSON.parse(readFileSync(new URL('../src/ui-terms.json', import.meta.url), 'utf8')) as { terms: UiTerm[] }).terms;
 
 /** The terms a fixed interface text uses, after its placeholders ({p0}, {title}) are removed. */
 export function uiTermHits(text: string, lang?: 'he' | 'en'): string[] {

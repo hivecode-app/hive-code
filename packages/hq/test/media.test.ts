@@ -1,5 +1,6 @@
 import { createServer } from 'node:http';
 import { prepareMedia } from '../src/upload-media.ts';
+import { transcribeFile } from '../src/transcribe.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -90,7 +91,7 @@ test('tell files copies PNG and PDF; envelope describes every kind; closed-task 
     assert.equal(env.hq.mailbox.taskClosed('agent-company-t777'),true);
     assert.equal(env.hq.mailbox.responsibleFor('agent-company-t777'),'eli');
     const sent = env.hq.mailbox.tell({priority:'now',msg_id:'closed-files',from:'owner',to:'agent-company-t777',body:'תבדוק את הקובץ',attachments:message.attachments!.map(a=>a.id)});
-    await until(()=>!!env.hq.mailbox.get(`${sent.id}-fwd`),2000,'forwarded');
+    await until(()=>!!env.hq.mailbox.get(`${sent.id}-fwd`),'forwarded');
     assert.deepEqual(env.hq.mailbox.get(`${sent.id}-fwd`)!.attachments?.map(a=>a.id),message.attachments?.map(a=>a.id));
     assert.ok(t.id);
   } finally { await env.cleanup(); rmSync(dir,{recursive:true,force:true}); }
@@ -113,19 +114,116 @@ test('allowlist resolves symlinks, rejects state credentials and Claude files, a
 });
 
 
+/** dictate-server's /transcribe as it really is (server/app.py): 401, 422 without the form's `audio`, and WAV 16 kHz mono PCM16. */
+async function fakeDictate(answer: (seconds: number, n: number) => { status?: number; text?: string; silent?: boolean }) {
+  const seen: { seconds: number; samples: Buffer }[] = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = []; req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', async () => {
+      const reply = (status: number, body: unknown) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
+      const form = await new Response(new Uint8Array(Buffer.concat(chunks)), { headers: { 'content-type': req.headers['content-type'] ?? '' } }).formData().catch(() => null);
+      const audio = form?.get('audio');
+      if (!(audio instanceof File)) return reply(422, { detail: [{ type: 'missing', loc: ['body', 'audio'] }] });
+      if (req.headers.authorization !== 'Bearer test') return reply(401, { detail: 'bad token' });
+      const wav = Buffer.from(await audio.arrayBuffer());
+      if (form!.get('engine') !== 'openai' || wav.toString('latin1', 0, 4) !== 'RIFF' || wav.readUInt32LE(24) !== 16_000 || wav.readUInt16LE(22) !== 1 || wav.readUInt16LE(34) !== 16 || wav.readUInt32LE(40) !== wav.length - 44) return reply(400, { detail: 'not a 16 kHz mono WAV' });
+      const seconds = (wav.length - 44) / 32_000; seen.push({ seconds, samples: wav.subarray(44) });
+      const { status = 200, text, silent } = answer(seconds, seen.length);
+      if (silent) return; // never answers
+      reply(status, status === 200 ? { text, ms: 1, engine: 'openai' } : { detail: 'x' });
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  return { seen, cfg: { url: `http://127.0.0.1:${(server.address() as any).port}`, token: 'test' }, close: () => new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); }) };
+}
+const lavfi = (out: string, ...args: string[]) => execFileSync(ffmpeg, ['-nostdin', '-y', '-loglevel', 'error', ...args, out]);
+
+test('a video is transcribed through the form dictate-server takes; one with no sound track is not a failure', async () => {
+  const env = await makeEnv(), dir = mkdtempSync(join(tmpdir(), 'media-speech-')), d = await fakeDictate(() => ({ text: 'שלום מהסרטון' }));
+  try {
+    const picture = ['-f', 'lavfi', '-i', 'color=c=blue:s=64x64:r=1'], sound = ['-f', 'lavfi', '-i', 'sine=frequency=400'];
+    lavfi(join(dir, 'talk.mp4'), ...picture, ...sound, '-t', '2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac');
+    lavfi(join(dir, 'mute.mp4'), ...picture, '-t', '2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p');
+    const made = async (name: string) => {
+      const u = env.hq.uploads.save(readFileSync(join(dir, name)), name); await env.hq.uploads.prepare(u.id);
+      const meta = await prepareMedia(env.hq.uploads.get(u.id)!, d.cfg);
+      env.hq.store.db.prepare('UPDATE uploads SET meta = ? WHERE id = ?').run(JSON.stringify(meta), u.id);
+      return { meta, line: env.hq.uploads.description(u.id), files: readdirSync(`${env.hq.uploads.get(u.id)!.path}.d`) };
+    };
+    const talk = await made('talk.mp4');
+    assert.equal(talk.meta.transcript, true); assert.equal(talk.meta.transcript_error, undefined); assert.equal(talk.meta.error, undefined);
+    assert.equal(readFileSync(talk.meta.readable!.at(-1)!, 'utf8'), 'שלום מהסרטון');
+    assert.ok(!talk.files.includes('speech.pcm'), 'the raw audio is not kept');
+    const mute = await made('mute.mp4');
+    assert.equal(d.seen.length, 1, 'nothing was sent for it');
+    assert.equal(mute.meta.no_speech, true); assert.equal(mute.meta.error, undefined);
+    assert.match(mute.line, /אין דיבור לתמלול/); assert.doesNotMatch(mute.line, /נכשל/);
+  } finally { await d.close(); await env.cleanup(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a long recording goes a minute at a time, cut where it is quiet; what failed is said to the worker', async () => {
+  const env = await makeEnv(), dir = mkdtempSync(join(tmpdir(), 'media-long-'));
+  // A tone with a gap at 55-56 s: the cut belongs in it.
+  let status = 200; const d = await fakeDictate((s) => (s < 50 && status !== 200 ? { status } : { text: `${Math.round(s)} שניות` }));
+  try {
+    lavfi(join(dir, 'long.wav'), '-f', 'lavfi', '-i', 'sine=frequency=400:sample_rate=16000', '-af', "volume=0:enable='between(t,55,56)'", '-t', '90');
+    const u = env.hq.uploads.save(readFileSync(join(dir, 'long.wav')), 'long.wav'); await env.hq.uploads.prepare(u.id);
+    const run = async (cfg = d.cfg) => {
+      rmSync(join(`${env.hq.uploads.get(u.id)!.path}.d`, 'transcript.txt'), { force: true });
+      const meta = await prepareMedia(env.hq.uploads.get(u.id)!, cfg);
+      env.hq.store.db.prepare('UPDATE uploads SET meta = ? WHERE id = ?').run(JSON.stringify(meta), u.id);
+      return { meta, line: env.hq.uploads.description(u.id) };
+    };
+    const whole = await run();
+    const lengths = d.seen.map((x) => x.seconds).sort((a, b) => a - b);
+    assert.equal(lengths.length, 2); assert.ok(lengths[1]! > 55 && lengths[1]! < 56, `cut at ${lengths[1]}`); assert.equal(lengths[0]! + lengths[1]!, 90, 'nothing is lost at the cut');
+    assert.match(readFileSync(whole.meta.readable!.at(-1)!, 'utf8'), /^5[56] שניות\n3[45] שניות$/);
+    status = 502;
+    const part = await run();
+    assert.match(part.line, /התמליל חלקי: 1 מתוך 2 קטעים לא תומללו \(שירות התמלול ענה 502\)/);
+    assert.match(readFileSync(part.meta.readable!.at(-1)!, 'utf8'), /\[0:5\d עד 1:30: לא תומלל\]$/);
+    const none = await run({ ...d.cfg, token: 'stale' });
+    assert.equal(none.meta.transcript, undefined); assert.equal(none.meta.readable, undefined);
+    assert.match(none.line, /התמלול נכשל, אין תמליל: שירות התמלול ענה 401/);
+  } finally { await d.close(); await env.cleanup(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('time that runs out keeps what was transcribed and says so, also after another failure', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'media-late-'));
+  // Three pieces: 60, 60 and 30 seconds. One is refused, one never answers, and the short one is transcribed.
+  let long = 0; const d = await fakeDictate((s) => (s < 45 ? { text: 'הסוף' } : long++ ? { silent: true } : { status: 502 }));
+  try {
+    lavfi(join(dir, 'late.wav'), '-f', 'lavfi', '-i', 'anullsrc=r=16000:cl=mono', '-t', '150');
+    const { text, error } = await transcribeFile(join(dir, 'late.wav'), dir, d.cfg, 3000);
+    assert.match(text, /\nהסוף$/); assert.equal(text.match(/לא תומלל/g)?.length, 2);
+    assert.equal(error, '2 מתוך 3 קטעים לא תומללו (שירות התמלול ענה 502, לא הסתיים תוך 3 שניות)');
+  } finally { await d.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a recording ffprobe finds no streams in is a failure, not "no speech"', async () => {
+  const env = await makeEnv(), dir = mkdtempSync(join(tmpdir(), 'media-nostreams-')), d = await fakeDictate(() => ({ text: 'x' }));
+  const previous = process.env.MEDIA_FFPROBE;
+  try {
+    lavfi(join(dir, 'a.wav'), '-f', 'lavfi', '-i', 'sine=frequency=400', '-t', '1');
+    const u = env.hq.uploads.save(readFileSync(join(dir, 'a.wav')), 'a.wav'); await env.hq.uploads.prepare(u.id);
+    const probe = join(dir, 'ffprobe'); writeFileSync(probe, '#!/bin/sh\necho "{}"\n'); chmodSync(probe, 0o700); process.env.MEDIA_FFPROBE = probe;
+    const meta = await prepareMedia(env.hq.uploads.get(u.id)!, d.cfg);
+    assert.equal(meta.no_speech, undefined); assert.match(meta.transcript_error!, /לא ניתן לקרוא/);
+  } finally { if (previous === undefined) delete process.env.MEDIA_FFPROBE; else process.env.MEDIA_FFPROBE = previous; await d.close(); await env.cleanup(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('audio and video readable forms include a transcript and video frames', async () => {
   const env = await makeEnv(), dir = mkdtempSync(join(tmpdir(),'media-audio-'));
-  const server = createServer((req,res) => { req.resume(); req.on('end',()=>{ res.writeHead(200,{'content-type':'application/json'}); res.end(JSON.stringify({text:'הקובץ הוקרא בהצלחה'})); }); });
-  await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));
+  const d = await fakeDictate(() => ({ text: 'הקובץ הוקרא בהצלחה' }));
   try {
     execFileSync(ffmpeg,['-nostdin','-y','-loglevel','error','-f','lavfi','-i','sine=frequency=400:duration=1',join(dir,'sound.wav')]);
     const upload=env.hq.uploads.save(readFileSync(join(dir,'sound.wav')),'sound.wav');await env.hq.uploads.prepare(upload.id);
-    const meta=await prepareMedia(env.hq.uploads.get(upload.id)!,{url:`http://127.0.0.1:${(server.address() as any).port}`,token:'test'});
+    const meta=await prepareMedia(env.hq.uploads.get(upload.id)!,d.cfg);
     assert.equal(meta.waveform?.length,48);assert.ok(meta.waveform!.every(n=>n>=0&&n<=1));assert.ok(meta.waveform!.some(n=>n>0));assert.equal(meta.transcript,true);
     assert.equal(meta.duration,1);assert.match(readFileSync(meta.readable![0]!,'utf8'),/הקובץ הוקרא בהצלחה/);assert.equal(meta.error,undefined);
     env.hq.store.db.prepare('UPDATE uploads SET meta = ? WHERE id = ?').run(JSON.stringify(meta),upload.id);
     assert.match(env.hq.uploads.description(upload.id),/גרסה קריאה:.*transcript.txt/);
-  }finally{await new Promise<void>(r=>server.close(()=>r()));await env.cleanup();rmSync(dir,{recursive:true,force:true});}
+  }finally{await d.close();await env.cleanup();rmSync(dir,{recursive:true,force:true});}
 });
 
 test('small direct uploads and peer attachments are readable before a worker receives them',async()=>{
@@ -136,11 +234,11 @@ test('small direct uploads and peer attachments are readable before a worker rec
     assert.equal(response.status,200);const upload=((await response.json()) as any).upload;
     await env.call('/api/messages/tell',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({msg_id:'direct-document',to:'eli',body:'לקרוא את המסמך',attachments:[upload.id]})});
     // Real Office conversion competes with the full suite on the shared CI runner.
-    await until(()=>!!env.launcher.hosts.get('eli-1')?.sent.some(m=>m.msgId==='direct-document'),20_000,'direct document delivered');
+    await until(()=>!!env.launcher.hosts.get('eli-1')?.sent.some(m=>m.msgId==='direct-document'),'direct document delivered');
     assert.match(env.launcher.hosts.get('eli-1')!.sent.find(m=>m.msgId==='direct-document')!.text,/גרסה קריאה:.*document.md/);
     const ack=await env.hq.ingest.receive({v:1,id:'peer-document',identity:'eli',shift:'eli-1',sessionId:null,ts:new Date().toISOString(),op:'tell',args:{to:'rotem',body:'תקראי את המסמך',urgency:'now',files:[doc]}});
     assert.equal(ack.ok,true);
-    await until(()=>!!env.launcher.hosts.get('rotem-1')?.sent.some(m=>m.msgId==='peer-document'),20_000,'peer document delivered');
+    await until(()=>!!env.launcher.hosts.get('rotem-1')?.sent.some(m=>m.msgId==='peer-document'),'peer document delivered');
     assert.match(env.launcher.hosts.get('rotem-1')!.sent.find(m=>m.msgId==='peer-document')!.text,/גרסה קריאה:.*document.md/);
   }finally{await env.cleanup();rmSync(dir,{recursive:true,force:true});}
 });
@@ -274,13 +372,26 @@ test('concurrent retries of tell files create one message and one copy',async()=
 });
 
 
+test('an upload in parts answers before its slow conversion completes, also when asked again',async()=>{
+  const env=await apiEnv();let release!:()=>void;const gate=new Promise<void>(r=>release=r);const asked:Promise<Response>[]=[];
+  try {
+    env.hq.uploads.prepare=()=>gate;
+    const session=env.hq.uploads.open('talk.txt',4);env.hq.uploads.part(session.id,0,Buffer.from('data'));
+    for(const again of [false,true]){
+      let answered=false;const r=env.call(`/api/uploads/${session.id}/complete`,{method:'POST',body:'{}'});asked.push(r);void r.then(()=>{answered=true;});
+      await until(()=>answered,`answered while the conversion is held (again: ${again})`);assert.equal((await r).status,200);
+    }
+  }finally{release();await Promise.all(asked);await env.cleanup();}
+});
+
 test('a direct upload responds before slow conversion completes',async()=>{
   const env=await apiEnv();let release!:()=>void;const gate=new Promise<void>(r=>release=r);let response:Promise<Response>|undefined;
   try {
     env.hq.uploads.prepare=()=>gate;
     response=env.call('/api/uploads',{method:'POST',body:Buffer.from('data')});
-    const quick=await Promise.race([response.then(()=>true),new Promise<boolean>(r=>setTimeout(()=>r(false),2000))]);
-    assert.equal(quick,true,'the upload response must not wait for conversion');
+    // The conversion stays held until the end: an answer at all means it did not wait for it (task 2292: not a 2 s race).
+    let answered=false;void response.then(()=>{answered=true;});
+    await until(()=>answered,'the upload answered while its conversion is held');
   }finally{release();await response;await env.cleanup();}
 });
 
@@ -298,15 +409,14 @@ test('ODF type and LibreOffice filename follow the archive mimetype',async()=>{
 
 test('waveform failure preserves the audio transcript',async()=>{
   const env=await makeEnv(),dir=mkdtempSync(join(tmpdir(),'media-wave-failure-'));
-  const server=createServer((req,res)=>{req.resume();req.on('end',()=>{res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({text:'Transcript survives a waveform error'}));});});
-  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const d=await fakeDictate(()=>({text:'Transcript survives a waveform error'}));
   const previous=process.env.MEDIA_FFMPEG;
   try{
     const audio=join(dir,'source.wav');execFileSync(ffmpeg,['-nostdin','-y','-loglevel','error','-f','lavfi','-i','sine=frequency=400:duration=1',audio]);
     const upload=env.hq.uploads.save(readFileSync(audio),'source.wav');await env.hq.uploads.prepare(upload.id);
     const wrapper=join(dir,'ffmpeg.mjs');
     writeFileSync(wrapper,`#!/usr/bin/env node\nimport {spawnSync} from 'node:child_process';\nconst args=process.argv.slice(2);if(args.at(-1)?.endsWith('waveform.pcm'))process.exit(3);const result=spawnSync(${JSON.stringify(ffmpeg)},args,{stdio:'inherit'});process.exit(result.status??1);\n`);chmodSync(wrapper,0o700);process.env.MEDIA_FFMPEG=wrapper;
-    const meta=await prepareMedia(env.hq.uploads.get(upload.id)!,{url:`http://127.0.0.1:${(server.address() as any).port}`,token:'test'});
+    const meta=await prepareMedia(env.hq.uploads.get(upload.id)!,d.cfg);
     assert.equal(meta.transcript,true);assert.match(readFileSync(meta.readable![0]!,'utf8'),/Transcript survives/);assert.equal(meta.waveform,undefined);
-  }finally{if(previous===undefined)delete process.env.MEDIA_FFMPEG;else process.env.MEDIA_FFMPEG=previous;await new Promise<void>(resolve=>server.close(()=>resolve()));await env.cleanup();rmSync(dir,{recursive:true,force:true});}
+  }finally{if(previous===undefined)delete process.env.MEDIA_FFMPEG;else process.env.MEDIA_FFMPEG=previous;await d.close();await env.cleanup();rmSync(dir,{recursive:true,force:true});}
 });

@@ -9,7 +9,7 @@ import {
   type DeliveryState, type EngineEvent, type HostInfo, type HostState, type HostToHq, type HqToHost,
   type LoggedFrame, type ErrorCode, type SendReply,
 } from '@company/shared';
-import { ClaudeProcess, CodexProcess, codexConsumedLines, consumedLines, type ClaudeProcessHandlers, procStartOf, readTranscript, toContextReply, toUsageReply, projectsDir, type ShiftSpec, type WorkerProcess } from '@company/adapter';
+import { ClaudeProcess, CodexProcess, codexConsumedLines, consumedLines, findTranscript, type ClaudeProcessHandlers, procStartOf, readTranscript, toContextReply, toUsageReply, projectsDir, type ShiftSpec, type WorkerProcess } from '@company/adapter';
 import type { CompanyServer } from '@company/mcp-company';
 import { DurableLog, type FrameInput } from './log.ts';
 import { SpoolReader } from './spool.ts';
@@ -19,6 +19,8 @@ export interface HostOptions {
   spec: ShiftSpec;
   /** Keep serving this long after claude exits, so hq can read the tail. */
   lingerMs?: number;
+  /** How long his `now` waits for a text block to close (NOW_HOLD_MS). A test that releases the block itself sets it. */
+  nowHoldMs?: number;
   /** Factory for tests (fake claude). */
   makeProcess?: (spec: ShiftSpec, h: ConstructorParameters<typeof ClaudeProcess>[1]) => WorkerProcess;
   onExit?: (code: number) => void;
@@ -77,6 +79,7 @@ export class ShiftHost {
   private writing = false;
   private readonly onBlockEnd: Array<() => void> = [];
   private sawInit = false;
+  private freshNote: string | null = null;   // asked to resume, started a new conversation instead
   private exitDone: Promise<void> | null = null;          // a turn started and has not produced a result
   private closing = false;
 
@@ -128,7 +131,12 @@ export class ShiftHost {
     this.claude = this.o.makeProcess ? this.o.makeProcess(this.spec, handlers)
       : this.spec.provider === 'codex' ? new CodexProcess(this.spec, handlers) : new ClaudeProcess(this.spec, handlers);
     this.record({ t: 'lifecycle', state: 'starting', sessionId: this.spec.sessionId, resume: this.spec.resume,
-      note: `claude pid ${this.claude.pid}${this.spec.resume ? ' (resume)' : ''}` }, true);
+      note: `claude pid ${this.claude.pid}${this.spec.resume ? ' (resume)' : this.freshNote ? ` (${this.freshNote})` : ''}` }, true);
+  }
+
+  /** Where the CLI keeps this session's transcript: the config dir it runs with (spec.ts buildEnv), by cwd. */
+  private transcriptAt(): { cwd: string; projects?: string } {
+    return { cwd: this.spec.cwd, ...(this.spec.configDir ? { projects: projectsDir(this.spec.configDir) } : {}) };
   }
 
   private onEngineEvent(ev: EngineEvent): void {
@@ -211,13 +219,13 @@ export class ShiftHost {
 
   // ------------------------------------------------------------ deliveries
 
-  private advance(msgId: string, state: DeliveryState, error?: string, resend = false, live = false): void {
+  private advance(msgId: string, state: DeliveryState, error?: string, resend = false, live = false, late = false): void {
     const d = this.deliveries.get(msgId);
     if (!d) return;
     if (d.state === 'failed' || d.state === 'completed') return;
     if (state !== 'failed' && RANK[state] <= RANK[d.state]) return;
     d.state = state;
-    this.record({ t: 'delivery', msgId, uuid: d.uuid, state, ...(error ? { error } : {}), ...(resend ? { resend } : {}), ...(live ? { live } : {}) }, true);
+    this.record({ t: 'delivery', msgId, uuid: d.uuid, state, ...(error ? { error } : {}), ...(resend ? { resend } : {}), ...(live ? { live } : {}), ...(late ? { late } : {}) }, true);
   }
 
   /**
@@ -230,10 +238,10 @@ export class ShiftHost {
     let read = new Set<string>();
     try {
       read = this.spec.provider === 'codex' ? await codexConsumedLines(this.spec, sent)
-        : consumedLines(await readTranscript(this.spec.sessionId, { cwd: this.spec.cwd, projects: projectsDir(this.spec.configDir) }), sent);
+        : consumedLines(await readTranscript(this.spec.sessionId, this.transcriptAt()), sent);
     } catch { /* unreadable: what never started counts as unread */ }
     for (const [msgId, d] of this.deliveries) {
-      if (read.has(d.uuid)) this.advance(msgId, 'started');
+      if (read.has(d.uuid)) this.advance(msgId, 'started', undefined, false, false, true);
       const { state } = d;
       if (state === 'written' || state === 'delivered' || state === 'started') this.advance(msgId, 'failed', why[state], state === 'delivered');
     }
@@ -254,6 +262,13 @@ export class ShiftHost {
     // Our own log shows this session already started: a restart (systemd, boot)
     // must --resume it. A transcript WITHOUT our log is a collision -> loud failure.
     if (!this.spec.resume && this.sawInit) this.spec.resume = true;
+    // The CLI resumes only from its transcript, which it writes at the first turn: a run killed before that (mid
+    // SessionStart hook, task 2353) left an init in our log or a run row in hq, and no conversation. A --resume
+    // there ends at once ("No conversation found") with every line sent to it: a new conversation in the same session id.
+    if (this.spec.resume && this.spec.provider !== 'codex' && !findTranscript(this.spec.sessionId, this.transcriptAt())) {
+      this.spec.resume = false;
+      this.freshNote = 'no transcript to resume: a new conversation';
+    }
     await this.failOpenDeliveries({ written: 'host restarted', delivered: 'host restarted', started: 'host restarted' });
   }
 
@@ -264,7 +279,7 @@ export class ShiftHost {
    */
   private async sendNow(msgId: string, text: string, retry: boolean): Promise<SendReply> {
     // Mid-text, the line waits for the block to close (seconds), so it never cuts what he is reading; then as below.
-    if (this.writing && !retry && !this.deliveries.has(msgId)) await this.blockEnd(NOW_HOLD_MS);
+    if (this.writing && !retry && !this.deliveries.has(msgId)) await this.blockEnd(this.o.nowHoldMs ?? NOW_HOLD_MS);
     const known = this.deliveries.get(msgId);
     if (!this.turnOpen || retry || known) return this.send(msgId, text, 'now', retry);
     const running = [...this.activeTools.values()];
@@ -299,7 +314,7 @@ export class ShiftHost {
     return known && !retry ? r : { ...r, ...this.waitingOn() };
   }
 
-  private send(msgId: string, text: string, priority: 'now' | 'next' | 'later', retry: boolean): { uuid: string; state: DeliveryState } {
+  private send(msgId: string, text: string, priority: 'now' | 'next' | 'later', retry: boolean): SendReply {
     const existing = this.deliveries.get(msgId);
     // retry only re-sends what never got accepted; anything accepted stays single.
     if (existing && !(retry && (existing.state === 'written' || existing.state === 'failed'))) return { ...existing };
@@ -312,9 +327,8 @@ export class ShiftHost {
     if (wire === 'now' && this.spec.provider !== 'codex' && this.turnOpen) this.nowLines.add(msgId);
     const uuid = this.claude.sendUser(text, wire);
     if (existing) { this.byUuid.delete(existing.uuid); this.deliveries.delete(msgId); }
-    this.deliveries.set(msgId, { uuid, state: 'written' });
+    this.deliveries.set(msgId, { uuid, state: 'written', text });
     this.byUuid.set(uuid, msgId);
-    this.deliveries.get(msgId)!.text = text;
     this.record({ t: 'delivery', msgId, uuid, state: 'written', text }, true);
     return { uuid, state: 'written' };
   }

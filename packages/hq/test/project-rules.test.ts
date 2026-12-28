@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { makeEnv, until } from './helpers.ts';
+import { HANG_MS, makeEnv, until } from './helpers.ts';
 import { buildSystemPrompt } from '../src/system-prompt.ts';
 import { readCharter, Workspaces } from '../src/workspace.ts';
 import type { IdentityRow } from '../src/org.ts';
@@ -126,6 +126,30 @@ test('design_review: a PR in those paths also goes to the designer, before the m
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test('owner_reviews: a PR in an area goes to its owner after the design review, with no small-PR fallback', () => {
+  const d = mkdtempSync(join(tmpdir(), 'co-'));
+  try {
+    mkdirSync(join(d, 'projects'));
+    writeFileSync(join(d, 'projects', 'core.md'), charter('/x', 'design_review:\n  reviewer: noa\n  paths: [packages/app/lib/]\n'
+      + 'owner_reviews:\n  - reviewer: tamar\n    area: accounts\n    paths: [packages/hq/src/accounts.ts]\n    regions: ["shifts.ts: the account choice"]\n    doc: docs/invariants/accounts.md\n'
+      + '  - reviewer: lior\n    area: message delivery\n    paths: [packages/hq/src/mailbox.ts]\n  - reviewer: half\n    paths: [x.ts]\n'));
+    assert.deepEqual(readCharter(d, 'core')!.ownerReviews, [
+      { reviewer: 'tamar', area: 'accounts', paths: ['packages/hq/src/accounts.ts'], regions: ['shifts.ts: the account choice'], doc: 'docs/invariants/accounts.md', waitMinutes: 30 },
+      { reviewer: 'lior', area: 'message delivery', paths: ['packages/hq/src/mailbox.ts'], regions: [], doc: null, waitMinutes: 30 },
+    ], 'one without an area is dropped');
+    const w = { id: 'core-t1', name: 'דנה', title: 'מפתחת', symbol: 'build', team: null, team_kind: 'task', project: 'core',
+      reports_to: 'adi', lifecycle: 'ephemeral', source: 'runtime', active: 1, data: '{}', updated_at: 0 } as IdentityRow;
+    const p = buildSystemPrompt(d, w, 'yoav').split('\n\n---\n\n').at(-1)!;
+    assert.match(p, /^3\. A PR that touches `packages\/app\/lib\/` also gets a design review/m);
+    assert.match(p, /^4\. A PR that touches `packages\/hq\/src\/accounts\.ts`, or changes one of these regions in a shared file: shifts\.ts: the account choice, also needs the approval of `tamar`, the owner of accounts\..*`docs\/invariants\/accounts\.md`.*whatever the size of the PR/m);
+    assert.match(p, /^5\. A PR that touches `packages\/hq\/src\/mailbox\.ts` also needs the approval of `lior`/m);
+    assert.doesNotMatch(p.split('\n').find((l) => l.startsWith('4.'))!, /under \d+ lines/);
+    assert.match(p, /`## Owner review · tamar`, a line `reviewed: <headRefOid>`, and `\*\*Decision: approve\*\*`.*needs the owner's review again.*If you are `tamar`, this step is yours to skip/);
+    assert.match(p, /^6\. An independent review/m);
+    assert.match(p, /^7\. Merge yourself/m);
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test('worktree_setup runs in the new worktree with COMPANY_CHECKOUT, also when a missing tree is brought back', async () => {
   const r = repo();
   try {
@@ -139,7 +163,7 @@ test('worktree_setup runs in the new worktree with COMPANY_CHECKOUT, also when a
     assert.equal(readlinkSync(join(w.path, 'server')), join(r.checkout, 'server'));
     assert.equal(readFileSync(join(w.path, '.setup'), 'utf8'), 'done\n', 'bash, not sh: [[ ]] works');
     rmSync(w.path, { recursive: true, force: true });
-    assert.equal(await ws.ensure(w.path, r.checkout, ch), true);
+    assert.equal(await ws.ensure(w.path, r.checkout, ch), 'restored');
     assert.equal(readlinkSync(join(w.path, 'server')), join(r.checkout, 'server'));
   } finally { r.cleanup(); }
 });
@@ -151,7 +175,7 @@ test('a failing worktree_setup: no shift, the worktree is gone, the task leaves 
     const { hq, launcher, cfg } = env;
     const t = hq.scheduler.addTask({ title: 'משימה', project: 'proj' });
     await hq.scheduler.fill();
-    await until(() => /needs-decision/.test(hq.scheduler.task(t.id)!.labels), 5000, 'needs-decision');
+    await until(() => /needs-decision/.test(hq.scheduler.task(t.id)!.labels), 'needs-decision');
     assert.equal(launcher.launches.some((l) => l.identity === `proj-t${t.id}`), false, 'the shift never starts');
     assert.notEqual(hq.scheduler.task(t.id)!.state, 'running');
     assert.equal(hq.scheduler.task(t.id)!.worktree, null);
@@ -178,7 +202,7 @@ test('a slow worktree_setup holds only its own task: another task starts meanwhi
     const b = hq.scheduler.addTask({ title: 'מהירה', project: 'fast' });
     hq.store.setToggle('scheduler', true);
     const first = hq.scheduler.fill();
-    await until(() => hq.scheduler.task(b.id)!.state === 'running', 5000, 'the fast task runs while the slow setup waits');
+    await until(() => hq.scheduler.task(b.id)!.state === 'running', 'the fast task runs while the slow setup waits');
     assert.equal(hq.scheduler.task(a.id)!.state, 'queued');
     assert.equal(hq.scheduler.isStarting(a.id), true);
     const running = hq.store.db.prepare(`SELECT COUNT(*) n FROM shifts WHERE state IN ('starting','live') AND kind = 'work'`).get() as { n: number };
@@ -230,16 +254,23 @@ test('worktree_setup: a failure when a missing tree is brought back keeps the br
     assert.equal(existsSync(w.path), false, 'the half-set-up tree is gone');
     assert.equal(git(r.checkout, 'branch', '--list', 'company-t1').trim(), 'company-t1', 'the branch stays');
     rmSync(flag);
-    assert.equal(await ws.ensure(w.path, r.checkout, ch), true);
+    assert.equal(await ws.ensure(w.path, r.checkout, ch), 'restored');
     assert.equal(existsSync(join(w.path, '.setup')), true, 'the setup ran again');
 
     const { runSetup } = await import('../src/workspace.ts');
     const pidFile = join(r.dir, 'child.pid');
-    const t0 = Date.now();
-    await assert.rejects(runSetup(r.dir, `sleep 30 & echo $! > "${pidFile}"; wait`, r.checkout, 300), /timed out/);
-    assert.ok(Date.now() - t0 < 5000);
+    // Its own timeout ends it, not the 600 s sleep. No wall-clock bound on how soon (task 2292): a loaded machine may not
+    // even start the child within 300 ms, so the timeout doubles until the child was up when it hit.
+    for (let ms = 300; !existsSync(pidFile); ms *= 2) {
+      assert.ok(ms < HANG_MS, 'the setup never started its child');
+      let hang: NodeJS.Timeout | undefined;
+      await Promise.race([
+        assert.rejects(runSetup(r.dir, `sleep 600 & echo $! > "${pidFile}"; wait`, r.checkout, ms), /timed out/),
+        new Promise((_, rej) => { hang = setTimeout(() => rej(new Error('the setup was never timed out')), HANG_MS); }),
+      ]).finally(() => clearTimeout(hang));
+    }
     const child = Number(readFileSync(pidFile, 'utf8'));
-    await until(() => { try { process.kill(child, 0); return false; } catch { return true; } }, 3000, 'the child is killed too');
+    await until(() => { try { process.kill(child, 0); return false; } catch { return true; } }, 'the child is killed too');
   } finally { r.cleanup(); }
 });
 
@@ -253,12 +284,12 @@ test('a task closed while its worktree is being set up gets no worker, and its w
     const a = hq.scheduler.addTask({ title: 'תיסגר באמצע', project: 'slow' });
     hq.store.setToggle('scheduler', true);
     const fill = hq.scheduler.fill();
-    await until(() => existsSync(join(r.checkout, '.worktrees', `company-t${a.id}`)), 5000, 'setup running');
+    await until(() => existsSync(join(r.checkout, '.worktrees', `company-t${a.id}`)), 'setup running');
     hq.scheduler.setTaskState(a.id, 'closed');
     writeFileSync(gate, '');
     assert.deepEqual(await fill, []);
     assert.equal(hq.scheduler.task(a.id)!.state, 'closed');
     assert.equal(launcher.launches.some((l) => l.identity === `slow-t${a.id}`), false);
-    await until(() => !existsSync(join(r.checkout, '.worktrees', `company-t${a.id}`)), 5000, 'worktree removed');
+    await until(() => !existsSync(join(r.checkout, '.worktrees', `company-t${a.id}`)), 'worktree removed');
   } finally { await env.cleanup(); r.cleanup(); }
 });

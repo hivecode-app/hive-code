@@ -6,13 +6,15 @@
 //                 or the same single signal on two consecutive sweeps. Then: resurrect (resume) if it has work.
 // Also: rest an idle non-resident shift after 20 min (B.2), unless background work of its own still runs (#175).
 // A shift on a node (nodes.ts) has no process here to look at: its host socket, through the ssh forward, is the signal.
+// While the node itself does not answer, that signal says nothing about the shift: it is suspect, not dead, for NODE_AWAY_MS.
 import type { HqConfig } from './config.ts';
 import type { Store } from './store.ts';
-import type { Mailbox } from './mailbox.ts';
+import { hasPendingMail, type Mailbox } from './mailbox.ts';
 import type { Inbox } from './inbox.ts';
-import type { ShiftManager, ShiftRow } from './shifts.ts';
+import { QuotaParked, type ShiftManager, type ShiftRow } from './shifts.ts';
 import { procStart } from './proc.ts';
 import { markStuck, workerTask } from './permission-mode.ts';
+import { NODE_AWAY_MS, type NodeStatus } from './nodes.ts';
 
 export type Health = 'alive' | 'progressing' | 'stuck' | 'dead' | 'suspect';
 
@@ -20,6 +22,11 @@ export class Watchdog {
   procCheck: (pid: number) => string | null = procStart;
   /** rotation.ts (set by hq): asks a big lead for its handoff before the rest, and compacts it in a quiet moment. */
   rotator: { beforeRest(s: ShiftRow): boolean; compactIfDue(s: ShiftRow): boolean } | null = null;
+  /** model-switch.ts (set by hq): a run below the configured model, or on an old Claude Code, starts again in a quiet moment. */
+  modelSwitch: { due(s: ShiftRow): boolean; resting(s: ShiftRow): void; back(s: ShiftRow): Promise<void> } | null = null;
+  /** hq: a node's state, polled now (one poll per node at a time); null = no such node. */
+  nodeStatus: ((machine: string) => Promise<NodeStatus | null>) | null = null;
+  private nodesNow = new Map<string, Promise<NodeStatus | null>>();
 
   private store: Store;
   private cfg: HqConfig;
@@ -36,6 +43,8 @@ export class Watchdog {
 
   async sweep(): Promise<Record<string, Health>> {
     const out: Record<string, Health> = {};
+    // One poll per node a sweep, whatever the number of its shifts: in an outage each poll waits out its timeout.
+    this.nodesNow = new Map();
     for (const s of this.shifts.active()) {
       if (s.kind === 'foreign') continue;
       if (this.cfg.codexLean && s.account !== 'codex') continue;
@@ -61,6 +70,18 @@ export class Watchdog {
       conn = this.shifts.connection(s.id);
     }
     const hostOk = conn ? await conn.ping(3000) : false;
+    if (remote && !hostOk && this.nodeStatus) {
+      let p = this.nodesNow.get(s.machine!);
+      if (!p) this.nodesNow.set(s.machine!, p = this.nodeStatus(s.machine!).catch(() => null));
+      const st = await p;
+      const since = st && !st.up ? (st.downSince ?? st.at) : null;
+      if (since != null && this.store.now() - since < NODE_AWAY_MS) {
+        // A failed ping from before the outage does not add up with one after it: two in a row are about the shift.
+        if (s.dead_signals) this.shifts.setFields(s.id, { dead_signals: 0 });
+        this.store.emit('watchdog.suspect', s.identity, { shift: s.id, procOk, hostOk, nodeDown: s.machine });
+        return 'suspect';
+      }
+    }
     // The awaits above can take seconds; another loop may have stopped or resumed this shift meanwhile.
     const fresh = this.shifts.get(s.id);
     if (!fresh || fresh.started_at !== s.started_at || this.shifts.stopDone(s.id) || (fresh.state !== 'starting' && fresh.state !== 'live')) return 'alive';
@@ -111,10 +132,16 @@ export class Watchdog {
     const bg = s.bg_tasks !== '[]' && quiet < this.cfg.timers.restBgMaxMs;
     // A quiet moment with a big context: it compacts now, while the cache is warm (rotation.ts), and rests later if idle.
     if (!s.in_turn && !bg && this.rotator?.compactIfDue(s)) return 'alive';
-    if (!s.in_turn && !bg && s.kind !== 'resident' && quiet >= this.cfg.timers.restAfterMs && !this.hasPending(s.identity)) {
+    const lower = quiet >= this.cfg.timers.restOnPressureMs && this.modelSwitch?.due(s) === true;
+    if (!s.in_turn && !bg && s.kind === 'resident' && lower && !this.hasPending(s.identity)) {
+      await this.modelSwitch!.back(s);
+      return 'alive';
+    }
+    if (!s.in_turn && !bg && s.kind !== 'resident' && (lower || quiet >= this.cfg.timers.restAfterMs) && !this.hasPending(s.identity)) {
       // A big context writes its handoff first, and rests after that turn (rotation.ts).
       if (this.rotator?.beforeRest(s)) return 'alive';
       await this.shifts.stop(s.id, 'rest', s.started_at);
+      if (lower) this.modelSwitch!.resting(s);
       this.store.emit('watchdog.rest', s.identity, { shift: s.id });
       return 'alive';
     }
@@ -122,9 +149,7 @@ export class Watchdog {
   }
 
   private hasPending(identity: string): boolean {
-    // A message for the record waiting for its next turn is not work: it keeps no shift up (mailbox.ts heldFyi).
-    return !!this.store.db.prepare(`SELECT 1 FROM messages WHERE to_identity = ? AND state IN ('queued','delivered')
-      AND NOT (state = 'queued' AND fyi = 1) LIMIT 1`).get(identity);
+    return hasPendingMail(this.store.db, identity);
   }
 
   /** nudge → interrupt → new shift with handoff; each step waits one more stuck window. */
@@ -169,6 +194,8 @@ export class Watchdog {
         await this.shifts.request(s.identity, { reason: 'resurrect' });
       } catch (e) {
         this.store.emit('watchdog.resurrect_failed', s.identity, { shift: s.id, error: (e as Error).message });
+        // Every account blocked: not a fall. Its mail is parked and goes once one reopens (invariant 17 in accounts).
+        if (e instanceof QuotaParked) return 'dead';
         this.inbox.add({ kind: 'shift_failure', title: `${this.mailbox.label(s.identity)} נפל ולא קם מחדש`, from_identity: s.identity,
           body: `${why}; ההפעלה מחדש נכשלה: ${(e as Error).message}`, ref: s.id, dedupe_key: `shift_failure:${s.id}:${s.started_at}` });
       }

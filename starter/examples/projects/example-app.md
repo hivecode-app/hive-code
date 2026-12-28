@@ -36,6 +36,10 @@ heavy:                        # what is heavy in this project: a worker does `re
     mem: 4GB
     cpu: 2
     timeout: 20m
+services:                     # containers the project keeps running on purpose (a preview the owner opens by a link): hq does not warn on them as left over after a lease, and shows them in `resources`
+  - name: app-preview         # the container's name; machine: the charter's unless given (hq's name for it, or its host name)
+    port: 8080
+    what: the app's preview, from the latest main
 grants: []                    # production permissions: team, action, quote, date. Empty until the owner gives them
 ---
 
