@@ -46,7 +46,7 @@ The app's screen tests are golden tests. If you change a screen on purpose, upda
 - A button says the action. In Hebrew that is an action noun: "שמירה", not "שמור".
 - Hebrew text addresses the user without assuming a gender.
 - No exclamation marks and no em-dashes.
-- Internal terms (GO, PR, deploy and the like) never reach a screen or a notification. `packages/shared/src/ui-terms.json` has the user's word for each, and the tests check it.
+- Internal terms (GO, PR, deploy and the like) never reach a screen or a notification. `packages/shared/src/ui-terms.json` has the user's word for each, and the tests check it. One exception: "PR #84", with its number, names a code change.
 
 ## Code style
 

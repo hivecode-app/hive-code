@@ -217,6 +217,59 @@ void main() {
       expect(_in(findShown('תמונות ביומן')), findsOneWidget);
     });
 
+    for (final state in [WaitState.open, WaitState.notNow]) {
+      testWidgets('a request hides the task it is about, not the others of who asked: ${state.name}', (tester) async {
+        await _open(tester, size: const Size(390, 2400), prepare: (b) {
+          b.data.waiting
+            ..removeWhere((w) => w.from == 'tamar')
+            ..add(b._wait('ask', WaitKind.blockingAsk, 'tamar', 2, _at(13, 5), 'לחפש גם ברשומות ישנות?', state: state));
+          b.data.openTasks.add(OpenTask(id: 7, title: 'גיבוי תמונות', project: 'field', worker: 'tamar', state: OpenTaskState.waitingForYou, since: _at(13, 5)));
+        });
+        expect(_task(7), findsOneWidget);
+        expect(_task(2), findsNothing);
+        expect(_in(findShown('חיפוש ביומן')), findsOneWidget);
+      });
+    }
+
+    testWidgets('a request that names a finished task leaves the next task of the same worker on the page', (tester) async {
+      await _open(tester, size: const Size(390, 2400), prepare: (b) {
+        b.data.waiting.add(b._wait('check', WaitKind.awaiting, 'w3', 9, _at(12, 0), 'תמונות ביומן', ref: 'task-20'));
+        final i = b.data.openTasks.indexWhere((t) => t.id == 4);
+        b.data.openTasks[i] = OpenTask(id: 4, title: 'טעינה מהירה יותר', project: 'field', worker: 'w3', state: OpenTaskState.waitingForYou, since: _at(13, 50));
+      });
+      expect(_task(4), findsOneWidget);
+    });
+
+    testWidgets('a task in line, waiting for a decision or suggested is not said again under its request', (tester) async {
+      await _open(tester, size: const Size(390, 2400), prepare: (b) {
+        b._tasks.add(TaskProgress(id: 6, title: 'סנכרון בין מכשירים', project: 'reader', state: 'parked'));
+        for (final (i, id) in [5, 6, 30].indexed) {
+          b.data.waiting.add(b._wait('about$id', WaitKind.softAsk, 'gal', 40 + i, _at(11, i), 'שאלה $id', ref: 'task-$id'));
+        }
+        b._tasks.add(TaskProgress(id: 5, title: 'מצב כהה', project: 'orchard', state: 'open'));
+      });
+      for (final id in [5, 6, 30]) {
+        expect(_task(id), findsNothing, reason: '$id');
+        expect(_in(find.byKey(ValueKey('wait-about$id'))), findsOneWidget);
+      }
+    });
+
+    testWidgets('coming back from a page, and an answered request, read the tasks again at once', (tester) async {
+      final (store, backend) = await _open(tester, size: const Size(390, 2400));
+      await tester.tap(_task(20));
+      await tester.pumpAndSettle();
+      backend.tasks = [for (final t in backend._tasks) if (t.id != 20) t];
+      Navigator.of(tester.element(find.byType(ProductTaskScreen))).pop();
+      await tester.pumpAndSettle();
+      expect(_task(20), findsNothing);
+
+      backend.tasks = [for (final t in backend._tasks) if (t.id != 20 && t.id != 22) t];
+      store.data!.waiting.removeWhere((w) => w.id == 'ask');
+      store.touch();
+      await tester.pumpAndSettle();
+      expect(_task(22), findsNothing);
+    });
+
     testWidgets('a release opens its approval, a question its conversation, a task its page', (tester) async {
       final (store, _) = await _open(tester, size: const Size(390, 2400));
       await tester.tap(_in(find.byKey(const ValueKey('wait-go'))));

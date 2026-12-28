@@ -23,9 +23,18 @@ class TasksData {
   /// A request about it is already on the page.
   bool _asked(TaskProgress t) => _shown.any((w) => w.item.ref == 'task-${t.id}' || t.requests.any((r) => r.id == w.item.inboxId));
 
+  /// The open task each shown request is about, as [HomeData.waitOf] names it when the request itself does not say.
+  late final Set<int> _named = {
+    for (final w in _shown)
+      if (!_ref.hasMatch(w.item.ref ?? '') && !h.pipeline.any((t) => t.requests.any((r) => r.id == w.item.inboxId)))
+        ?h.d.openTasks.where((t) => t.worker == w.item.from && t.state == OpenTaskState.waitingForYou).firstOrNull?.id,
+  };
+
+  static final _ref = RegExp(r'^task-\d+$');
+
   bool _onPage(int id) {
     final t = h.progress(id);
-    return t != null && _asked(t);
+    return _named.contains(id) || (t != null && _asked(t));
   }
 
   /// Finished, and he has something to check himself, with no request about it.
@@ -43,10 +52,11 @@ class TasksData {
   late final List<TaskProgress> stuckReleases = [for (final t in _releasing) if (t.releaseStuck) t];
   late final List<TaskProgress> releasing = [for (final t in _releasing) if (!t.releaseStuck) t];
 
-  /// Someone is on it, and nothing above already says it. The stuck ones are in [HomeData.stuck].
+  /// Someone is on it, and nothing above already says it. The stuck ones are in [HomeData.stuck]. hq marks all the
+  /// tasks of a worker who asked as waiting, so a request hides only the one it is about.
   late final List<OpenTask> working = [
-    for (final t in h.rest)
-      if (!(h.stateOf(t) == KitState.you && putOff.any((w) => w.item.from == t.worker)) && !_onPage(t.id)) t,
+    for (final t in h.active)
+      if (h.stateOf(t) != KitState.stuck && !_onPage(t.id)) t,
   ];
 
   /// The board's columns: stuck first. A task whose step is not known yet is in development, as hq lists it.
@@ -57,12 +67,12 @@ class TasksData {
 
   List<OpenTask> _idle(OpenTaskState state) => [
     for (final t in h.d.openTasks)
-      if (t.worker == null && t.state == state && (h.project == null || t.project == h.project)) t,
+      if (t.worker == null && t.state == state && (h.project == null || t.project == h.project) && !_onPage(t.id)) t,
   ];
   late final List<OpenTask> queued = _idle(OpenTaskState.queued);
   late final List<OpenTask> undecided = _idle(OpenTaskState.blocked);
 
-  late final List<TaskProgress> proposals = [for (final t in h.pipeline) if (_here(t) && t.canStart && t.outcome == null) t];
+  late final List<TaskProgress> proposals = [for (final t in h.pipeline) if (_here(t) && t.canStart && t.outcome == null && !_asked(t)) t];
 
   int get waitsCount => h.waits.length + toCheck.length;
   int get stuckCount => h.stuck.length + h.stuckPeople.length + stuckReleases.length;

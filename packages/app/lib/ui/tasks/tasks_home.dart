@@ -32,7 +32,8 @@ class _TasksHomeState extends State<TasksHome> with WidgetsBindingObserver {
   final _scroll = ScrollController();
   final _starting = <int>{};
   List<TaskProgress>? _tasks;
-  bool _busy = false, _failed = false;
+  bool _busy = false, _again = false, _failed = false, _current = true;
+  String? _requests;
   Timer? _refresh;
 
   @override
@@ -41,6 +42,18 @@ class _TasksHomeState extends State<TasksHome> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) => _load());
     _refresh = Timer.periodic(const Duration(seconds: 30), (_) => _load());
+  }
+
+  /// Back from a page or a sheet, or a request came or was answered: the tasks are read again now, not at the next tick.
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final current = ModalRoute.isCurrentOf(context) ?? true;
+    final requests = [for (final w in StoreScope.of(context).data!.waiting) '${w.id}:${w.state.name}'].join(' ');
+    final stale = (current && !_current) || (_requests != null && requests != _requests);
+    _current = current;
+    _requests = requests;
+    if (stale) WidgetsBinding.instance.addPostFrameCallback((_) => _load());
   }
 
   @override
@@ -57,7 +70,11 @@ class _TasksHomeState extends State<TasksHome> with WidgetsBindingObserver {
   }
 
   Future<void> _load() async {
-    if (!mounted || _busy || ModalRoute.of(context)?.isCurrent == false) return;
+    if (!mounted || ModalRoute.of(context)?.isCurrent == false) return;
+    if (_busy) {
+      _again = true;
+      return;
+    }
     _busy = true;
     try {
       final value = await StoreScope.read(context).backend.taskProgress();
@@ -71,6 +88,10 @@ class _TasksHomeState extends State<TasksHome> with WidgetsBindingObserver {
       if (mounted) setState(() => _failed = true);
     } finally {
       _busy = false;
+    }
+    if (_again) {
+      _again = false;
+      await _load();
     }
   }
 
