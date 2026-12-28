@@ -1182,8 +1182,10 @@ export class Scheduler {
       if (local && existsSync(t.worktree)) return this.worktreeOk(id);
       const last = this.lastCheck.get(id);
       const lost = !!last && ['missing', 'not_worktree', 'not_restored'].includes(last.check.state);
-      // Gone here since a good look: only a new look tells, never that one.
-      if (last && last.path === t.worktree && (lost || !local) && now - last.at < (lost ? LOST_FRESH_MS : CHECKED_FRESH_MS)) return last.check;
+      // Here the directory is gone: a verdict on one that was there says nothing now. `unknown` is reused: a new look on
+      // every redelivery would never end.
+      const wasThere = local && !!last && ['ok', 'restored', 'not_worktree'].includes(last.check.state);
+      if (last && last.path === t.worktree && !wasThere && now - last.at < (lost ? LOST_FRESH_MS : CHECKED_FRESH_MS)) return last.check;
     }
     const p = this.checkWorktree(t, true);
     this.store.bg(p.then(async (ok) => {
@@ -1242,8 +1244,12 @@ export class Scheduler {
       // Not under a charter checkout's worktree_dir (a path put on the task by hand): <checkout>/<dir>/<task> is assumed, as always.
       const look = () => this.workspacesFor(t.machine).ensure(path, c?.path, ch ?? undefined);
       const there = local && existsSync(path);
-      // Removed in the middle of the look: looked at once more, as one that is gone.
-      const r = await look().catch((e) => { if (there && !existsSync(path)) return look(); throw e; });
+      // Removed in the middle of the look: looked at once more, as one that is gone. Not by the close of its task.
+      const r = await look().catch((e) => {
+        const now = this.task(t.id);
+        if (there && !existsSync(path) && now?.worktree === path && !ended(now.state)) return look();
+        throw e;
+      });
       if (!r) {
         return { state: 'missing', path, error: `the worktree ${path} is gone, and so are its branch ${basename(path)} and refs/company/preserved/${basename(path)}` };
       }
