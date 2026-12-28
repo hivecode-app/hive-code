@@ -217,7 +217,7 @@ class _ProductTaskScreenState extends State<ProductTaskScreen> with WidgetsBindi
               : Column(
                   children: [
                     Expanded(child: WithManager(aboveComposer: t.worker != null && t.outcome == null, child: _scroll(context, t, wide: false))),
-                    if (t.worker != null && t.outcome == null) ComposerSpace(child: _composer(context, d.talksThrough(t.worker!)?.id ?? t.worker!)),
+                    if (t.worker != null && t.outcome == null) _composer(context, d.talksThrough(t.worker!)?.id ?? t.worker!),
                   ],
                 ),
         );
@@ -290,7 +290,7 @@ class _ProductTaskScreenState extends State<ProductTaskScreen> with WidgetsBindi
     final l = AppLocalizations.of(context), p = context.p, d = StoreScope.of(context).data!;
     return SafeArea(
       top: false,
-      child: Container(
+      child: ComposerSpace(child: Container(
         decoration: BoxDecoration(color: p.surface, border: Border(top: BorderSide(color: p.line))),
         padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
         child: Column(
@@ -340,7 +340,7 @@ class _ProductTaskScreenState extends State<ProductTaskScreen> with WidgetsBindi
             ),
           ],
         ),
-      ),
+      )),
     );
   }
 }

@@ -334,6 +334,11 @@ void main() {
       final page = find.byKey(const PageStorageKey('task-detail-7'));
       final end = tester.getBottomLeft(page).dy - (tester.widget<SingleChildScrollView>(page).padding! as EdgeInsets).bottom;
       expect(end, lessThanOrEqualTo(tester.getTopLeft(button).dy));
+      await tester.tap(button);
+      await settle(tester);
+      expect(talk.phase, TalkPhase.locked);
+      final gap = under - tester.getBottomLeft(find.bySemanticsLabel('Cancel the recording')).dy;
+      expect(gap, inInclusiveRange(10, 40), reason: 'the bubble stands right above it too');
     });
   }
 

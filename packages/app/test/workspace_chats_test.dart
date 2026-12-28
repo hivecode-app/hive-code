@@ -56,6 +56,7 @@ class _Company extends FakeBackend {
         ('w6', 'רוני', 'Roni', 'field', Gender.f),
         ('w7', 'עדי', 'Adi', 'field', Gender.f),
         ('w8', 'יעל', 'Yael', 'field', Gender.f),
+        ('w9', 'נועם', 'Noam', 'field', Gender.m),
       ])
         id: Identity(id: id, name: t(he, en), title: gender == Gender.f ? t('מפתחת', 'Developer') : t('מפתח', 'Developer'), teamId: id, project: project, temp: true, gender: gender),
     },
@@ -63,7 +64,7 @@ class _Company extends FakeBackend {
       'w1': const Presence(status: WorkerStatus.working),
       'w2': Presence(status: WorkerStatus.stuck, stuckSince: _at(13, 10)),
       'w3': const Presence(status: WorkerStatus.working),
-      for (final id in ['w4', 'w5', 'w6', 'w7', 'w8']) id: const Presence(status: WorkerStatus.done),
+      for (final id in ['w4', 'w5', 'w6', 'w7', 'w8', 'w9']) id: const Presence(status: WorkerStatus.done),
     },
     projects: [
       const ProjectInfo(id: 'orchard', name: 'Orchard', active: true),
@@ -88,6 +89,7 @@ class _Company extends FakeBackend {
       _said('mika', 'בוקר טוב, שני דברים מחכים לך', 'Good morning, two things wait for you', _at(9, 12), unread: 2),
       _said('w5', 'הגיבוי עובד', 'The backup works', _at(18, 0, day: 19), muted: true),
       _said('w6', 'סיימתי', 'Finished', _at(17, 0, day: 19)),
+      _said('w9', 'עוד עדכון', 'Another update', _at(16, 30, day: 18), unread: 4, muted: true),
       _said('w7', 'יש עוד שאלה אחת', 'One more question', _at(16, 0, day: 18), unread: 1),
       _said('oren', '', '', null),
       _said('w2', 'כניסה עם מספר טלפון', 'Sign in with a phone number', null),
@@ -158,15 +160,15 @@ void main() {
     expect(_order(tester), ['mika', 'gal', 'tamar', 'oren', 'w3', 'w1', 'w2', 'w7', 'w4', 'w5']);
     expect(findShown('מנהלים  4'), findsOneWidget);
     expect(findShown('עובדים עכשיו  3'), findsOneWidget);
-    expect(findShown('שיחות אחרות  4'), findsOneWidget);
+    expect(findShown('שיחות אחרות  5'), findsOneWidget);
     final signs = [for (final e in find.descendant(of: find.byType(WorkspaceChats), matching: find.byType(Ic)).evaluate()) (e.widget as Ic).name];
     expect(signs.where((n) => n == 'hive'), hasLength(1));
     expect(find.descendant(of: _row('mika'), matching: find.byWidgetPredicate((w) => w is Ic && w.name == 'hive')), findsOneWidget);
     // More opens in place; whoever never said a thing is only under "new conversation".
-    await tester.ensureVisible(findShown('עוד 1'));
-    await tester.tap(findShown('עוד 1'));
+    await tester.ensureVisible(findShown('עוד 2'));
+    await tester.tap(findShown('עוד 2'));
     await tester.pumpAndSettle();
-    expect(_order(tester).skip(10), ['w6']);
+    expect(_order(tester).skip(10), ['w6', 'w9'], reason: 'a muted one calls nobody');
     expect(_row('w8'), findsNothing);
   });
 

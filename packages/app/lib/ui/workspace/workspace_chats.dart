@@ -50,7 +50,7 @@ class ChatsData {
   };
   late final List<String> working = _byLast([for (final id in d.identities.keys) if (!d.isManager(id) && _here(id) && _busy(id)) id]);
 
-  bool _calls(String id) => asks(id) || (d.conversation(id)?.unread ?? 0) > 0;
+  bool _calls(String id) => asks(id) || switch (d.conversation(id)) { final c? => c.unread > 0 && !c.muted, _ => false };
 
   /// The other conversations with something in them; one that calls him is never folded.
   late final List<String> rest = () {
