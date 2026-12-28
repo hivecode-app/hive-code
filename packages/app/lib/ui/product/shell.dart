@@ -12,6 +12,7 @@ import '../common.dart';
 import '../kit/kit_theme.dart';
 import '../nav.dart';
 import '../workspace/manager_button.dart';
+import '../workspace/workspace_chats.dart';
 import '../workspace/workspace_home.dart';
 import '../workspace/workspace_nav.dart';
 import 'chats.dart';
@@ -54,7 +55,7 @@ class ProductShell extends StatelessWidget {
             );
             nav.first = newDesign ? AppTab.status : AppTab.chats;
             Widget page() => switch (nav.tab) {
-              AppTab.chats => const ProductChats(),
+              AppTab.chats => newDesign ? const WorkspaceChats() : const ProductChats(),
               AppTab.status => newDesign ? const WorkspaceHome() : const ProductTeam(),
               AppTab.tasks => const ProductTasks(),
             };
@@ -79,7 +80,7 @@ class ProductShell extends StatelessWidget {
                           decoration: BoxDecoration(
                             border: BorderDirectional(end: BorderSide(color: p.line)),
                           ),
-                          child: const ProductChats(compact: true),
+                          child: newDesign ? const WorkspaceChats(compact: true) : const ProductChats(compact: true),
                         ),
                         Expanded(
                           child: selectedChat != null && store.data!.identities.containsKey(selectedChat)
@@ -118,7 +119,7 @@ class ProductShell extends StatelessWidget {
                 if (!didPop) nav.go(nav.first);
               },
               child: Scaffold(
-                backgroundColor: newDesign && nav.tab == AppTab.status ? Kit.of(context).bg : p.bg,
+                backgroundColor: newDesign && nav.tab != AppTab.tasks ? Kit.of(context).bg : p.bg,
                 body: SafeArea(
                   child: Column(
                     children: [

@@ -19,6 +19,7 @@ import 'package:agent_company/ui/projects/project_screen.dart';
 import 'package:agent_company/ui/tasks/task_screen.dart';
 import 'package:agent_company/ui/tasks/tasks_screen.dart';
 import 'package:agent_company/ui/workspace/manager_button.dart';
+import 'package:agent_company/ui/workspace/workspace_chats.dart';
 import 'package:agent_company/ui/workspace/workspace_home.dart';
 import 'package:agent_company/ui/workspace/workspace_nav.dart';
 import 'package:flutter/material.dart';
@@ -180,7 +181,7 @@ void main() {
       expect(find.byType(ProductTasks), findsOneWidget);
       await tester.tap(find.descendant(of: bar, matching: find.text(l.navChats)));
       await tester.pumpAndSettle();
-      expect(find.byType(ProductChats), findsOneWidget);
+      expect(find.byType(WorkspaceChats), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey(AppTab.status)));
       await tester.pumpAndSettle();
       await tester.tap(find.bySemanticsLabel(l.settings));
@@ -235,7 +236,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(button, findsOneWidget);
       }
-      Nav.chat(tester.element(find.byType(ProductChats)), 'gal');
+      Nav.chat(tester.element(find.byType(WorkspaceChats)), 'gal');
       await tester.pumpAndSettle();
       expect(find.byType(ChatScreen), findsOneWidget);
       expect(button, findsNothing);
