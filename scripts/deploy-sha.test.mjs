@@ -1,5 +1,6 @@
 // scripts/lib/deploy-sha.sh: which commit scripts/deploy.sh puts live. A real origin with five commits on main, a
 // production clone behind it, and deploy_sha_move called the way deploy.sh calls it (set -Eeuo pipefail, ERR trap).
+import './lib/deploy-test-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
@@ -187,11 +188,11 @@ test('deploy.sh: DEPLOY_REEXEC=1 without the inherited lock fd is refused', () =
 /** The real deploy.sh, end to end up to the move: HOME is a temp dir with the production checkout at
  *  ~/projects/agent-company, at B (this tree's deploy.sh and lib); origin/main is C, whose deploy.sh is this one with
  *  `edit` applied. */
-function realDeploy(edit) {
+function realDeploy(edit, base = 'true') {
   const home = mkdtempSync(join(tmpdir(), 'deploy-real-'));
   const origin = join(home, 'origin');
   sh(home, `${git} init -q origin && mkdir -p origin/scripts && cp -r "${join(REPO, 'scripts/lib')}" "${join(REPO, 'scripts/deploy.sh')}" origin/scripts/`);
-  sh(origin, `${git} add -A && ${git} commit -qm B`);
+  sh(origin, `${base} && ${git} add -A && ${git} commit -qm B`);
   const B = sh(origin, 'git rev-parse HEAD');
   sh(origin, `${edit} && ${git} commit -qam C`);
   const C = sh(origin, 'git rev-parse HEAD');
@@ -218,4 +219,23 @@ test('deploy.sh itself: the new copy failing before it reaches the move still pu
   assert.match(r.out, /ממשיך עם הגרסה/);
   assert.match(r.out, /ה-checkout חזר ל-/);
   assert.equal(r.head, r.B);
+});
+
+test('deploy.sh itself: a tracked file the run chmods (as the tests do a fixture) does not stop the checkout going back', () => {
+  // 22/11: a fixture changed in the range, the tests chmod it (same mode, new ctime), and reset --keep refused with
+  // "not uptodate" while the summary said the checkout was back. The sleep: a stat newer than the index is checked by
+  // content (racy git), so the stale stat only shows a second after the move.
+  const r = realDeploy(`echo C >fx && sed -i 's|^# ── preflight|sleep 1.1; chmod 644 "$HOME/projects/agent-company/fx"; false\\n&|' scripts/deploy.sh`, 'echo B >fx');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /ה-checkout חזר ל-/);
+  assert.doesNotMatch(r.out, /ה-checkout לא חזר/);
+  assert.equal(r.head, r.B);
+});
+
+test('deploy.sh itself: a checkout that cannot go back is said as it is, not "back"', () => {
+  const r = realDeploy(`echo C >fx && sed -i 's|^# ── preflight|echo local >"$HOME/projects/agent-company/fx"; false\\n&|' scripts/deploy.sh`, 'echo B >fx');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /ה-checkout לא חזר/);
+  assert.doesNotMatch(r.out, /ה-checkout חזר ל-/);
+  assert.equal(r.head, r.C);
 });

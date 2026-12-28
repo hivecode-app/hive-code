@@ -16,7 +16,7 @@ const rows = (env: TestEnv) => env.hq.store.db.prepare('SELECT seq, miss, cache_
 
 async function send(env: TestEnv, ev: EngineEvent, n: number) {
   env.launcher.hosts.get('eli-1')!.event(ev);
-  await until(() => rows(env).length === n, 3000, `turn ${n} recorded`);
+  await until(() => rows(env).length === n, `turn ${n} recorded`);
 }
 
 test('turn_cache: every turn is kept, a miss has its cause, and /api/cache sums it per worker and shift', async () => {
@@ -64,6 +64,17 @@ test('turn_cache: every turn is kept, a miss has its cause, and /api/cache sums 
     assert.equal(rows(env).length, 10);
     const empty = cacheUse(hq.store, clock.now() + 1);
     assert.deepEqual([empty.total.turns, empty.total.hit_pct, empty.misses.length], [0, null, 0]);
+  } finally { await env.cleanup(); }
+});
+
+test('turn_cache: a first turn that compacted midway is still the first one (start), not unknown', async () => {
+  const env = await makeEnv();
+  try {
+    env.hq.mailbox.tell({ msg_id: 'm-1', to: 'eli', body: 'שלום' });
+    await until(() => env.hq.mailbox.get('m-1')?.state === 'delivered');
+    env.launcher.hosts.get('eli-1')!.event({ kind: 'compact', trigger: 'auto', preTokens: 300_000, postTokens: 15_000 } as EngineEvent);
+    await send(env, turn(900_000, 400_000, 60_000), 1);
+    assert.deepEqual(rows(env).map((r) => r.miss), ['start']);
   } finally { await env.cleanup(); }
 });
 

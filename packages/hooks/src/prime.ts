@@ -34,6 +34,7 @@ export function truncate(text: string, max: number): string {
 export function buildAdditionalContext(prime: PrimeFile, source: string): string {
   const parts: string[] = [
     `# Shift context · identity: ${prime.identity} · shift: ${prime.shift} · source: ${source || 'unknown'} · updated: ${prime.updatedAt}`,
+    ...(prime.language?.trim() ? [prime.language.trim()] : []),
   ];
   for (const { key, heading } of SECTIONS) {
     const body = prime[key];

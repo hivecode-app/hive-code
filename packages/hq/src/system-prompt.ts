@@ -4,10 +4,14 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import { isMap, isScalar, parse, parseDocument } from 'yaml';
 import { LANGUAGE_NAME, loadNames, OWNER } from '@company/shared';
 import type { CompanyNames } from '@company/shared';
+import { isStandingWorker } from './org.ts';
 import type { IdentityRow } from './org.ts';
 import { domainSection } from './domains.ts';
+import { readTimeZone } from './timezone.ts';
 import { readCharter } from './workspace.ts';
 
 const read = (p: string): string | null => (existsSync(p) ? readFileSync(p, 'utf8').trim() : null);
@@ -40,7 +44,7 @@ function languageRules(n: CompanyNames): string {
  * like Claude Code, and hq stores the turn's final text as one message to him. `tell` to him is only for things
  * he did not just write about. With everyone else, `tell`.
  */
-function howWeTalk(managerId: string, n: CompanyNames): string {
+function howWeTalk(managerId: string, n: CompanyNames, tz: string): string {
   const o = n.owner;
   const P = pronouns(o);
   const he = n.language === 'he' ? read(fileURLToPath(new URL('./writing-he.md', import.meta.url))) : null;
@@ -48,6 +52,7 @@ function howWeTalk(managerId: string, n: CompanyNames): string {
     '## How we talk in the company',
     `- ${languageRules(n)}`,
     `- **That covers every text in a turn, not only the answer:** a sentence between tools, a waiting line at the end of a turn, and harness reminders asking you to "say in a few words what you're doing" (answer them in ${LANGUAGE_NAME[n.language]}). When you are waiting and nothing is new, write nothing, or one short line.`,
+    `- **Every hour or day you write to ${o.name}** (an hour, "tonight", "tomorrow morning") **is on ${P.his} clock, \`${tz}\`** (\`timezone\` in org.yaml), not the server's.`,
     `- Messages reach you as a user message that starts with \`[Message from <name> (<identity>) · urgency: … · <msg_id>]\`. That is your mailbox, not a terminal. ${o.name}'s identity is \`${OWNER}\`.`,
     '',
     `### When ${o.name} wrote to you (\`owner\`)`,
@@ -55,6 +60,7 @@ function howWeTalk(managerId: string, n: CompanyNames): string {
     `- Write to ${P.him} directly, in the second person ("PR #17 is merged. Open a team for the CI?"), plainly and briefly. Do not summarize to yourself what you did ("you told ${o.name} that…"), do not narrate the tools, and do not write internal details such as "the message entered the delivery queue" or message ids.`,
     `- Use tools quietly: check, then write ${P.him} the result. If you write anything before the tools, it is one sentence ("checking"), not an explanation.`,
     `- A question with options to choose from, or a question that blocks the work: \`ask\` (${P.he} gets a card with buttons). Approval for production: \`request_go\`. In those cases do not also write text.`,
+    `- After the safeguards moved you to a weaker model, ${P.he} may ask you to go back ("go back to 5.6"). It can be done, and not with \`/model\`: write a \`handoff\` with \`new_conversation: true\`, tell ${P.him} in one line that you go on in a new conversation, and end the turn. hq starts it from the handoff, on the model set for you. Only when ${P.he} asks.`,
     '',
     '### Everyone else',
     `- **To anyone who is not ${o.name}, answer only through the \`tell\` tool of the \`company\` MCP**, with \`to\` = the sender's identity (what is in parentheses in the header, not the name) and \`ref\` = the msg_id you are answering. The text of such a turn is saved in the conversation with ${o.name} as a silent message, so do not write summaries to yourself ("you answered…") or internal details in it. An answer to a worker goes only by \`tell\`.`,
@@ -63,7 +69,7 @@ function howWeTalk(managerId: string, n: CompanyNames): string {
     '- A turn that did not start from the user and ends in a result they asked for: send a `tell`. One message, not two: the link in the same message. An interim update to the user: `fyi: true` (badge only); a delay with `eta_min`/`eta_at` (silent notification); a result with `eta_done` (sound).',
     '- To show the user something = `show`, instead of a link to `/qa/`.',
     '- A message from `hq` is a system message (a reminder, a ticket that was opened, a message that was not delivered). Act on it, do not answer it.',
-    '- **The server is shared by all shifts.** In normal work run focused tests (a file or a test name). Before a full `build`, a full `flutter test`, `docker build`/`compose up` or a smoke run: `reserve`, then run it with `company-run`. Read `hq.db` in place (`sqlite3 "file:$COMPANY_STATE_DIR/hq.db?mode=ro"`); a copy only with `company db-copy`, not to `/tmp`.',
+    '- **The server is shared by all shifts.** In normal work run focused tests (a file or a test name). Before a full `build`, a full `flutter test`, `docker build`/`compose up` or a smoke run: `reserve`, then run it with `company-run`. While an urgent (p0) task waits for the machine, a new `reserve` of lower priority waits behind it; when hq tells you one waits, finish soon or stop your run and `release`. Read `hq.db` in place (`sqlite3 "file:$COMPANY_STATE_DIR/hq.db?mode=ro"`); a copy only with `company db-copy`, not to `/tmp`. A task\'s scratch files go in `$TMPDIR`, which hq deletes when the task closes; stop what you started there first.',
     '- Knowledge that should last: `remember` (with `file` for a memory file: what is open on your side, a log, lessons). When it changes something recorded before, `replaces` names the old record. Before the end of a shift: `handoff`.',
     '- Do not edit files in the main checkouts, the company\'s (`$COMPANY_HOME`, outside the setup conversation) and the engine\'s (`$COMPANY_REPO`). The contract changes in a PR from a worktree of the company repo.',
     `- The company manager is \`${managerId}\`.`,
@@ -84,7 +90,7 @@ export function taskSteps(project: string | null, companyDir: string, o: { stand
   const review = ch?.mergeInstructions
     ? ch.mergeInstructions.map((m, n) => `${n === 0 ? "Review and merge by the project's charter, not by the company skills. " : ''}${m}`)
     : [
-      `An independent review in a clean context, by ${skill('reviewer')} (a subagent without edit tools). Fix what came up, then one narrow review of the diff of the fixes only, and that's it (the "Rounds" section there).`,
+      `An independent review in a clean context, by ${skill('reviewer')} (a subagent without edit tools: \`subagent_type: "reviewer"\`). Fix what came up, then one narrow review of the diff of the fixes only, and that's it (the "Rounds" section there).`,
       `Merge yourself: \`gh pr merge --squash --delete-branch\`, only when the review approved and ${ci} is green. By ${skill('ship')}.`,
     ];
   const dr = ch?.designReview;
@@ -95,6 +101,18 @@ export function taskSteps(project: string | null, companyDir: string, o: { stand
       + `If no answer came within ${dr.waitMinutes} minutes, and the change is under ${dr.smallLines} lines in those paths `
       + `(\`git diff --numstat origin/main...HEAD -- ${dr.paths.join(' ')}\`, added and deleted together), merge without the design review and write a comment on the PR that the design review did not arrive. `
       + `A bigger PR waits for the review. On \`changes\` in the design review, fix, push and send it to \`${dr.reviewer}\` again.`);
+  }
+  // After the design review, so both come before the independent review, in the charter's order.
+  for (const [n, r] of (ch?.ownerReviews ?? []).entries()) {
+    const paths = r.paths.map((x) => `\`${x}\``).join(', ');
+    const regions = r.regions.length ? `, or changes one of these regions in a shared file: ${r.regions.join('; ')},` : '';
+    review.splice((dr ? 1 : 0) + n, 0, `A PR that touches ${paths}${regions} also needs the approval of \`${r.reviewer}\`, the owner of ${r.area}. `
+      + `As soon as it is opened, send it with \`tell\` to \`${r.reviewer}\`: the link, and in a line what changes in behavior. `
+      + (r.doc ? `If it changes behavior there, it also changes \`${r.doc}\` (the area's invariants) and their tests. ` : '')
+      + `The owner posts the review as a comment on the PR (\`## Owner review · ${r.reviewer}\`, a line \`reviewed: <headRefOid>\`, and \`**Decision: approve**\` or \`**Decision: changes**\`), and its approve is a condition for merging, on top of the independent review, whatever the size of the PR. `
+      + `It covers the commit it names: a commit after it that touches the area's paths, or a file of its regions, needs the owner's review again, and the merge is blocked until then. `
+      + `If no answer came within ${r.waitMinutes} minutes, send it to \`${r.reviewer}\` again; the PR waits. On \`changes\`, fix, push and send it again. `
+      + `If you are \`${r.reviewer}\`, this step is yours to skip: the independent review is enough.`);
   }
   const to = o.opener ? `to \`${o.opener}\`` : 'to whoever sent the task';
   const names = loadNames(companyDir);
@@ -112,7 +130,8 @@ export function taskSteps(project: string | null, companyDir: string, o: { stand
       : `Report in a sentence or two with \`tell\` ${to} (with the PR link), write a \`handoff\` (${LAST_HANDOFF}), then \`status\` with \`state: "done"\` and \`summary\`: ${done} That closes the task and the shift.`,
   ];
   // Not a numbered step of its own: the steps keep their numbers (the project rules and the app refer to them).
-  const eta = 'A time estimate ("ready in an hour") goes in the `eta_*` fields of `tell` or `status`, not only in the text, and `eta_done: true` when it is ready.';
+  const eta = 'A time estimate ("ready in an hour") goes in the `eta_*` fields of `tell` or `status`, not only in the text, and `eta_done: true` when it is ready. '
+    + 'A time you commit to ("I\'ll run the tests at 06:00") goes in `status` with `wake_at` and `wake_reason`: hq keeps it and wakes you then. A timer inside the session dies when the session rests or rotates.';
   steps[steps.length - 1] += ` ${eta}`;
   return steps.map((x, n) => `${n + 1}. ${x}`);
 }
@@ -168,6 +187,48 @@ export interface TaskDomain { project: string; domain: string; page: string }
 
 const STANDING = 'A task the user asked for: `open_team` with `for_owner: true`, and the summary written directly to the user.';
 
+/** For a standing worker only, so it is in the identity part and not in the shared prefix. */
+const ASSIGNED = 'A task assigned to you (`open_team` with you as `assignee`) waits in the queue, and hq starts it by itself in a new session and its own worktree. '
+  + 'If you were asked to start it now, in this session, first call `status` with `task` (its id) and `state: "working"`: hq binds it to this session and does not open another one for it.';
+
+/** Charter settings only hq reads. In the longest charter they were 24k of the prompt's 60k tokens (task 3691). */
+const HQ_ONLY = ['monitoring', 'live'];
+
+/**
+ * The charter as a worker gets it: its frontmatter without HQ_ONLY, and one line where they were that says where to read
+ * them. The rest is byte for byte the file's. A frontmatter that can't be parsed or cut goes in whole: a long prompt, not a
+ * shift that doesn't start.
+ */
+export function charterForPrompt(text: string, file: string): string {
+  const m = text.match(/^(---\r?\n)([\s\S]*?\r?\n)---\r?(?:\n|$)/);
+  if (!m) return text;
+  const fm = m[2]!;
+  try {
+    const doc = parseDocument(fm);
+    if (doc.errors.length || !isMap(doc.contents)) return text;
+    const keys = doc.contents.items.map((p) => (isScalar(p.key) && p.key.range ? { name: String(p.key.value), at: p.key.range[0] } : null));
+    if (keys.some((k) => !k)) return text;
+    const omitted = keys.map((k) => k!.name).filter((k) => HQ_ONLY.includes(k));
+    if (!omitted.length) return text;
+    const note = `# Left out of your instructions: ${omitted.map((k) => `\`${k}\``).join(', ')} (settings hq reads). You must read them in ${file}, `
+      + 'with their comments, before you change a probe or `live`, and when you handle an alert.\n';
+    let out = fm.slice(0, keys[0]?.at ?? 0);
+    let noted = false;
+    keys.forEach((k, n) => {
+      const block = fm.slice(k!.at, keys[n + 1]?.at ?? fm.length);
+      if (!HQ_ONLY.includes(k!.name)) { out += block; return; }
+      if (!noted) out += note;
+      noted = true;
+      // The comments right above the next key are the next key's.
+      out += block.match(/(?<![^\n])(?:(?:#[^\r\n]*)?\r?\n)*$/)![0];
+    });
+    // Rare YAML (`? key`, an anchor used by another key) does not cut at the key: then the charter goes in whole too.
+    const rest = Object.fromEntries(Object.entries(doc.toJS() as Record<string, unknown>).filter(([k]) => !HQ_ONLY.includes(k)));
+    if (!isDeepStrictEqual(parse(out) ?? {}, rest)) return text;
+    return m[1]! + out + text.slice(m[1]!.length + fm.length);
+  } catch { return text; }
+}
+
 /** Compose L1 (company.md, directives.md, how we talk, project charter) + L0 (identity) + the task's domain page.
  *  Ordered from the most shared to the least: Claude Code puts nothing per shift before the appended prompt (with auto
  *  memory off), so the company part is one cached prefix for every shift and the charter extends it for the project's
@@ -189,21 +250,23 @@ export function buildSystemPrompt(companyDir: string, i: IdentityRow, managerId:
   if (company) parts.push(company);
   const directives = read(join(companyDir, 'directives.md'));
   if (directives) parts.push(directives);
-  parts.push(howWeTalk(managerId, names));
+  parts.push(howWeTalk(managerId, names, readTimeZone(companyDir)));
   if (i.project) {
-    const charter = read(join(companyDir, 'projects', `${i.project}.md`));
-    if (charter) parts.push(charter);
+    const file = join(companyDir, 'projects', `${i.project}.md`);
+    const charter = read(file);
+    if (charter) parts.push(charterForPrompt(charter, file));
   }
   const boss = `You report to \`${i.reports_to ?? OWNER}\`.`;
+  const own = isStandingWorker(i, managerId) ? `${STANDING} ${ASSIGNED}` : STANDING;
   const dossier = read(join(companyDir, 'identities', `${i.id}.md`));
   if (brief != null) {
     parts.push(`${finishedWorker(i, brief)}\n\n${boss}`);
   } else if (dossier) {
-    parts.push(`# Your identity\n\nYou are ${i.name}${i.title ? `, ${i.title}` : ''} (identity: \`${i.id}\`) in ${names.owner.name}'s agent company. ${boss} ${STANDING} This is your dossier:\n\n${dossier}`);
+    parts.push(`# Your identity\n\nYou are ${i.name}${i.title ? `, ${i.title}` : ''} (identity: \`${i.id}\`) in ${names.owner.name}'s agent company. ${boss} ${own} This is your dossier:\n\n${dossier}`);
   } else if (i.team_kind === 'task' || i.source === 'runtime') {
     parts.push(`${!i.project && opener?.team === HELPER_TEAM ? helperWorker(i, names) : taskWorker(i, companyDir)}\n\n${boss}`);
   } else {
-    parts.push(`# Your identity\n\nYou are ${i.name}${i.title ? `, ${i.title}` : ''} (identity: \`${i.id}\`) in ${names.owner.name}'s agent company. ${boss} ${STANDING}`);
+    parts.push(`# Your identity\n\nYou are ${i.name}${i.title ? `, ${i.title}` : ''} (identity: \`${i.id}\`) in ${names.owner.name}'s agent company. ${boss} ${own}`);
   }
   if (domain) parts.push(domainSection(domain.project, domain.domain, domain.page));
   // Last, so workers in both modes share the prompt before it (the prompt cache).

@@ -40,10 +40,9 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
 
   // Time estimates (estimates.ts): a promise of "X will be ready in Y" goes in these fields, not only in the text. hq keeps the register,
   // answers with the company's calibration in a message, and closes it with the real time.
-  // eta_at's "Israel time" is hq's default etaTimeZone (hq.config.json, #301); a company that changes it changes this text too.
   const etaArgs: Record<string, Schema> = {
     eta_min: { type: 'number', description: 'Estimate: in how many minutes what is in eta_what will be ready. Or eta_at' },
-    eta_at: s('Estimate: at what time it will be ready, HH:MM or a full date and time (ISO). A time with no zone is read as Israel time (Asia/Jerusalem), not the server\'s clock. Or eta_min'),
+    eta_at: s('Estimate: at what time it will be ready, HH:MM or a full date and time (ISO). A time with no zone is read in the company\'s time zone (`timezone` in org.yaml, named in your instructions), not the server\'s clock. Or eta_min'),
     eta_kind: oneOf(['small-fix', 'feature', 'investigation', 'report', 'build', 'deploy', 'release'],
       'The kind of work the estimate is for. release = store release or a release chain, deploy = server rollout, build = a build or CI'),
     eta_what: s('What will be ready, one line in the owner\'s language,' + NO_TERMS + 'e.g. "The change is ready for review"'),
@@ -60,7 +59,8 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       network: { type: 'boolean', description: 'Default false; true allows network access and marks it on the card' },
     }, ['title']),
     tool('tell', 'Send a message to a teammate by identity. When the message promises a time ("ready in an hour"), record it in the eta_min or eta_at, eta_kind and eta_what fields, not only in the text; '
-      + 'hq answers with a suggestion based on how such estimates turn out in practice. When it is ready: eta_done.', {
+      + 'hq answers with a suggestion based on how such estimates turn out in practice. When it is ready: eta_done (with eta_what to name which one). '
+      + 'A tell to the worker of a closed task is refused at once, with who is responsible for that task.', {
       files: strs('Up to 20 file paths: the task directory, /tmp, or the files of the message you are answering. They are copied into the chat; if it came back queued, keep the sources until acknowledged'),
       to: s('Recipient identity, e.g. "dana"'),
       body: s('Message text'),
@@ -68,6 +68,8 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       fyi: { type: 'boolean', description: 'To ' + O + ': a badge only, no sound and no notification. Between workers: does not wake, delivered with the next turn. For an update that asks nothing of the recipient and nobody waits on ("waiting on X", "passed it to Dana"). It does not wake the recipient, '
         + 'and is delivered with its next turn. Not for a question, a request, a "merged" or anything someone waits on' },
       ref: s('Id of the message being answered, e.g. m-8812'),
+      new_conversation: { type: 'boolean', description: 'Only for a worker whose request the safeguards stopped, by its manager or the company manager: after a new handoff and the end of its turn, it goes on in a new conversation on its own model. '
+        + 'Once for a stop; you get one line with the model it runs on. Do not write in body what was stopped, also not in other words' },
       ...etaArgs,
     }, ['to', 'body']),
     tool('ask', 'Ask ' + O + ' or the manager a question. ' + He + ' sees it as a message in ' + his + ' chat with you: the headline first, buttons from options under it, '
@@ -124,20 +126,29 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       confidence: oneOf(['low', 'medium', 'high'], 'Confidence'),
       reason: s('Why handing off, e.g. context, end_of_day'),
       task: s('Task id'),
+      new_conversation: { type: 'boolean', description: 'Only when ' + O + ' asked you to go back to your model after the safeguards stopped a request here: when this turn ends, a new conversation starts from this handoff, on the model set for you. '
+        + 'Only what is in the handoff goes over: all the open work, who asked for it and how to close it. What was stopped: one general line with the decision about it, not quoted and not in other words' },
     }, ['state']),
     tool('status', 'Update your working status. With state "done" the task closes; always give summary: it is the line ' + O + ' sees under "Since you were here" and "What finished". '
       + 'Without summary ' + he + ' sees only the task title. '
       + 'If something still waits on ' + him + ' (a deploy after approval, or something ' + he + ' must check ' + himself + '), add awaiting and awaiting_note; check or verify reach ' + him + ' as a message in the chat with "Works" and "Doesn\'t work". '
       + 'The task closes when the turn ends, and only if you answered every message ' + O + ' sent you, nothing is left uncommitted in its worktree and its PR is merged. Otherwise hq tells you what is missing and it stays open. '
-      + 'A time estimate ("ready in 40 minutes") goes in the eta_min or eta_at, eta_kind and eta_what fields; after done or eta_done it closes with the real time.', {
+      + 'A time estimate ("ready in 40 minutes") goes in the eta_min or eta_at, eta_kind and eta_what fields; after done or eta_done it closes with the real time. '
+      + 'A time you committed to ("run the tests at 06:00", "check the CI in 20 minutes") goes in wake_at and wake_reason: hq keeps it and wakes you then, also after you rested or your shift rotated. '
+      + 'A timer inside the session (CronCreate, ScheduleWakeup, Monitor, a loop in the background) dies when the session rests.', {
       state: s('State, e.g. working | blocked | idle | done. On the second server: needs-local when the task needs an emulator, the browser or the main server itself, and it moves there'),
       note: s('Short note'),
+      task: s('A task assigned to you that you work on in this session, e.g. "1672": hq binds it to this session (running) and does not open another one for it. '
+        + 'Send it once, with state "working", the moment you start on an assigned task that hq has not started for you (you were asked to start now). Refused if the task is not yours or this session is on another open task'),
       summary: s('With done: one line in ' + his + ' words on what changed for ' + him + ', no PR or task numbers.' + WORDS + 'e.g. "Photos in the chat upload from the phone too"'),
       proof: { type: 'array', items: { type: 'object' }, description: 'With done, when the task has "Done when": one item for each, in the same order or with its exact text in check: {proven: true, how: "how you know"} or {proven: false, how: "why not"}. A condition you got later, not in that list, also goes with its text in check. In ' + his + ' words, one line each: ' + he + ' sees it' },
       not_checked: strs('With done: what you did not check, one short line each, in ' + his + ' words, e.g. "Not tried on a real phone". ' + He + ' sees it when the task closes'),
       stopped: s('With done, only when the work ends on purpose without being finished or merged (dropped, or an experiment): why, one line in ' + his + ' words. Without it hq keeps the task open while files are uncommitted or its PR is not merged'),
       ...awaitingArgs,
       ...etaArgs,
+      wake_at: s('When hq wakes you: HH:MM (the next one, in the time zone eta_at is read in), or a date and time. Up to two weeks ahead'),
+      wake_reason: s('With wake_at: why, one line in the owner\'s language, e.g. "Run the tests on the device"'),
+      wake_cancel: { type: 'boolean', description: 'true cancels the wakes you set' },
     }, ['state']),
     tool('open_team', 'Open a task team: it is queued, a fresh worker starts in a free slot and reports back to you when done. With assignee the task goes to the standing worker whose domain it is: '
       + 'its own worktree and a fresh session, and if that worker is in the middle of another task it waits in their queue. If hq rejects it (e.g. a dormant project or an invalid assignee), the rejection and the reason come back as an error. '
@@ -171,8 +182,9 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
         + 'auto: Claude Code checks each action and can block it. Not with assignee or engine codex' },
       model: s('With engine codex only: the Codex model, e.g. gpt-6-astra. Default: the charter\'s'),
     }, ['name', 'purpose']),
-    tool('close_team', 'Close a task team: the task closes, its shift stops and the work is preserved. Only whoever opened it, their manager, the worker\'s manager or ' + n.manager.name + '. '
-      + 'awaiting and awaiting_note override what the worker marked, and can be set on a task that is already closed.', {
+    tool('close_team', 'Close a task team: the task closes, its shift stops and the work is preserved. Only its worker, whoever opened it, their manager, the project\'s lead when no one opened it, the worker\'s manager or ' + n.manager.name + '. '
+      + 'awaiting and awaiting_note override what the worker marked, and can be set on a task that is already closed: that is how a stuck "waiting for deploy" is cleared (awaiting: none), '
+      + 'by the same people or the project\'s lead, since `status` only reaches your own open task.', {
       team: s('The task id (t22), the worker\'s identity (lumo-t22) or its name'),
       reason: s('Reason, sent to the worker before the stop'),
       summary: s('One line in ' + his + ' words on what changed for ' + him + ', no PR or task numbers,' + NO_TERMS + 'e.g. "Michal is on the Lumo Bot team". '
@@ -180,8 +192,10 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       force: { type: 'boolean', description: 'Close even when ' + O + ' is still waiting for an answer from the worker (without it hq warns and does not close)' },
       ...awaitingArgs,
     }, ['team']),
-    tool('withdraw_ask', 'Close an ask of yours that was decided another way, so it does not stay in ' + O + '\'s "Needs you" list. The card is removed; no answer is sent.', {
-      ask: s('The ask id (the ref ask returned)'),
+    tool('withdraw_ask', 'Close an ask of yours that was decided another way, so it does not stay in ' + O + '\'s "Needs you" list. The card is removed; no answer is sent. '
+      + 'Before you close your task, close the asks you no longer need: one left open passes to whoever is responsible for the task. '
+      + 'Only whoever asked, their manager, whoever is responsible for their closed task or ' + n.manager.name + '.', {
+      ask: s('The ask id (the ref ask returned, or inbox-<n>)'),
       note: s('Why it closed, one line in the owner\'s language'),
     }, ['ask']),
     tool('withdraw_go', 'Close a GO request of yours that was already decided, so it does not stay in ' + O + '\'s "Needs you" list. '
@@ -194,7 +208,8 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       note: s('Why, one line in the owner\'s language'),
     }, ['ref', 'outcome']),
     tool('request_go', 'Request a go-ahead before acting. ' + He + ' sees it as a message in ' + his + ' chat with you with an "Approve" button: the headline first, and the details (what) folded. '
-      + 'A clear yes or no in the chat (or the button) closes the request; anything else ' + he + ' types reaches you as an ordinary message and the request stays open. If the decision was already made in the chat and ' + he + ' did not tap the card, close it with withdraw_go. Do not close the task while it is open.', {
+      + 'A clear yes or no in the chat (or the button) closes the request; anything else ' + he + ' types reaches you as an ordinary message and the request stays open. If the decision was already made in the chat and ' + he + ' did not tap the card, close it with withdraw_go. Do not close the task while it is open. '
+      + 'When the company\'s fault list has something about the same server, component or action, hq adds it to the request and returns it here in `result.past`: read it, and if it changes what you ask, withdraw_go and ask again.', {
       action: oneOf(['release', 'deploy', 'publish', 'run'], 'What you ask to do; sets the title when there is no headline'),
       headline: s('A short first line that says what is asked of ' + him + ': it starts with "Decide whether…" (in the owner\'s language). It is also the notification title.' + WORDS
         + 'e.g. "Decide whether to release the app update: photos in the chat"'),
@@ -202,6 +217,8 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       pr: s('PR url or number. A full link becomes the "Code change" button on the decision'),
       report: s('Link to the full report (https), if any. The "Full report" button on the decision'),
       risk: oneOf(['low', 'medium', 'high'], 'Risk level'),
+      tasks: { type: 'array', items: { type: 'integer' }, description: 'The task ids this GO covers (e.g. [2087, 2089]). A GO that bundles several merged tasks into one release or deploy lists them all here: '
+        + 'the text to ' + him + ' has no numbers, and without them each task is reminded as stuck with no GO after 6 hours' },
     }, ['what']),
     tool('compose_home', 'Compose the head of ' + O + '\'s conversations screen: which blocks, in what order and with what wording. Only ' + (n.composer ? `${n.composer.name} and ${n.manager.name}` : n.manager.name) + '. '
       + 'The app draws each block from a fixed component and fills it from live data, so data is referenced by id, and the text is in the owner\'s language,' + WORDS
@@ -236,15 +253,19 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
     tool('resources', 'The servers\' resource state, read-only: per machine memory, load and disk, who holds them by project (including unidentified ones with their cgroup or container name), and who waits for room. '
       + 'Call it before a full build, a full `flutter test`, docker or smoke, and after something got stuck on "the server is busy". A part that was not measured says so, and must not be read as healthy. Memory by project is the cgroup\'s anon memory (no page cache), so the sum is close to "used".', {}, []),
     tool('reserve', 'Reserve a place before a heavy command on the shared server: a full build, a full `flutter test`, `docker build`/`compose up` or smoke. hq returns one of three answers: '
-      + 'granted (there is room: run it with `company-run --lease <lease> -- <command>`, and the reservation is released by itself when the command ends), '
+      + 'granted (there is room: run it with the line it gives, `company-run --lease <lease> -- <command>`, over ssh when it is on another machine, and the reservation is released by itself when the command ends), '
       + 'queued (no room now: the answer comes back within up to 90 seconds with who holds it, the place in the queue and an estimate; carry on with what does not depend on it and come back with `lease` to keep the same place in the queue) '
-      + 'or unavailable (there will be no room, or the class is not defined; with an alternative). An urgent task (p0) is not overtaken, and hq does not stop an existing reservation for it. '
-      + 'A reservation is released by itself at the end of the command, after the class\'s ceiling (default 30 minutes) and when the shift closes.', {
+      + 'or unavailable (there will be no room, the class is not defined, or your machine has no ssh to the one you asked for; with an alternative). An urgent task (p0) is not overtaken: while one waits to start on the machine because it is loaded, a new reservation of lower priority there waits in the queue behind it, and whoever holds one hears from hq to finish soon or stop and `release` (hq stops nothing itself). '
+      + 'Say how long it will take in minutes (default: the class\'s timeout, 30 minutes for the company\'s classes), up to the class\'s upper ceiling (max_minutes in the heavy block of the charter; a class that sets none: 60 minutes); more than that is unavailable, with the reason. '
+      + 'Whoever waits sees who holds and the minutes asked. While company-run runs and beats, the reservation is renewed past the minutes asked, up to the upper ceiling, and you hear so once. '
+      + 'A reservation is released by itself at the end of the command, at the upper ceiling, when nobody runs under it, and when the shift closes. Long work runs under a reservation too: do not run it without one. '
+      + 'A container the command starts (`docker run -d`, `docker compose up -d`) gets the reservation\'s labels and keeps running after it is released: remove it when done (`docker rm -f`, `compose down`), or run what still needs it under a new reservation; hq tells you about one left running without a reservation.', {
       class: s('The class: build | test-full | docker | smoke, or a class the project charter defines in its heavy block'),
       machine: s('The machine (default: your shift\'s), local or a node name'),
       note: s('What you run, one line in the owner\'s language: shown to whoever waits'),
       lease: s('lease-N: continue a lease that came back queued, from the same place in the queue'),
       wait: { type: 'number', description: 'Seconds to wait for a place, up to 100 (default 90)' },
+      minutes: { type: 'number', description: 'How long the command will take, in minutes, up to the class\'s upper ceiling (default: the class\'s timeout). The queue and the estimate of whoever waits use it' },
     }, []),
     tool('release', 'Release a reservation (`reserve`) when the place is no longer needed, or leave the queue. Not needed after `company-run`: it releases by itself when the command ends.', {
       lease: s('lease-N, the lease id'),
@@ -290,6 +311,8 @@ export function validateArgs(def: ToolDef, args: unknown): string | null {
       case 'array':
         if ((p.items as Schema | undefined)?.type === 'object') {
           if (!Array.isArray(v) || v.some((x) => typeof x !== 'object' || x === null || Array.isArray(x))) return `${k} must be an array of objects`;
+        } else if ((p.items as Schema | undefined)?.type === 'integer') {
+          if (!Array.isArray(v) || v.some((x) => !Number.isInteger(x))) return `${k} must be an array of integers`;
         } else if (!Array.isArray(v) || v.some((x) => typeof x !== 'string')) return `${k} must be an array of strings`;
         break;
     }
@@ -304,7 +327,7 @@ const PERSON_TEXT: Partial<Record<ToolDef['name'], string[]>> = {
 };
 const PERSON_TITLE: Partial<Record<ToolDef['name'], string[]>> = {
   show: ['title'], open_team: ['name'], ask: ['headline'], request_go: ['headline'],
-  tell: ['eta_what'], status: ['awaiting_note', 'eta_what'], close_team: ['awaiting_note'],
+  tell: ['eta_what'], status: ['awaiting_note', 'eta_what', 'wake_reason'], close_team: ['awaiting_note'],
 };
 /** compose_home: every text a block shows him (headline, note, caption, since items) is in his language too. */
 const BLOCK_TEXT = ['text', 'note', 'caption'];

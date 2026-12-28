@@ -15,13 +15,26 @@
 // status (the witness filters out a fault on our side). A timed-out run holds its tick for timeoutMs, so a stuck server is crossed
 // at about fail_for + 2×timeout + the witness: fail_for should be well above timeout; a DNS that didn't answer (EAI_AGAIN) or unknown doesn't start or move that
 // clock, and fail_after still covers it as before.
+// http resolves through hq's own DNS cache (cachedLookup) and times the lookup apart (dnsMs, task 3002): over max_latency only because
+// our lookup took DNS_SLOW_MS or more is unknown, and http over its budget in SHARED_SLOW_PROJECTS projects in one tick, fine from the witness, is the measurer's (sharedSlow).
 // Latency (memory/company/monitoring/probe-alerts-spec.md, 26/10): over avg/mdev with the loss under its threshold is jitter,
 // recorded and counted in a daily digest by node; it wakes the monitoring lead only when it lasts JITTER_SUSTAIN_ROUNDS samples in a row and it has
 // an impact (jitterImpact, 28/10): a service probe of its project failing, or the node not Ready, in that window. Without one it
-// is noted quietly (probe.jitter_quiet) and counted in the digest, which drafts a Contabo ticket only for a node that had an impact. More than SHARED_MIN_NODES nodes losing pings in one round
+// is noted quietly (probe.jitter_quiet) and counted in the digest. More than SHARED_MIN_NODES nodes jittering in one round is
+// a shared jitter round (sharedJitterRounds, 08/12): no one node's, so that jitter and a failure during it count to no node. Every
+// latency round also pings a control outside the provider (`control:`, CONTROL_HOST by default; controlRound): a shared round with
+// the control clean is the provider's nodes, with it jittering too the measurer or its path (sharedJitterKinds), a digest line each.
+// Most rounds shared with a clean control CHRONIC_DAYS days in a row are listed with their nodes and worst samples. More than SHARED_MIN_NODES nodes losing pings in one round
 // is one event; it reaches the owner only when it lasts past SHARED_PERSIST_MS and http fails too or there is no witness.
+// Before loss wakes the monitoring lead (a shared event, or one node past fail_after), the witness pings the same nodes at once
+// (task 2508: on 23/11 15 of 18 nodes "lost" pings from hq-host while ci-host saw 0%). The witness sees every one of them clean
+// (witnessClean: replies and 0% loss; its avg and mdev aren't weighed, ci-host sits elsewhere in the network, task 2515): a measurement event (probe.measurer_fault, kind latency, both sides'
+// readings) and one quiet note, as with http, not an urgent alert. Witness loss, a node it couldn't read, or no witness: as before.
+// No PSI or load threshold decides it: a loaded measurer must not hide a real outage, so only the second point does.
 // `prod: false` (http only, 03/11): its anomaly arrives at `later`, low urgency, and its failure is no impact for jitter,
 // a shared event or a root signal.
+// `runners` reads the GitHub Actions runner units of a machine over ssh (runners.ts): one message per enabled unit that is not active for
+// longer than `max_inactive`, held until it is active again (task 2983).
 // `alertmanager` reads the cluster's own critical alerts over ssh (alertmanager.ts): one message per fingerprint, held until it is gone.
 // `cluster` reads the layer under the services of a whole k3s cluster over one ssh (root-signals.ts): its findings and messages are its own.
 // Other kinds come from outside the engine (ProbeKind, registered by probe-kit.ts from the company's local directory): a probe of
@@ -30,7 +43,7 @@ import { OWNER, pre } from '@company/shared';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { loadavg, cpus, homedir, hostname } from 'node:os';
-import { execFile } from 'node:child_process';
+import { execFile } from './spawner.ts';
 import { memInfoMb } from './proc.ts';
 import { tzOffsetMs } from './timezone.ts';
 import { runSsh, q, type SshRun } from './nodes.ts';
@@ -40,23 +53,30 @@ import type { HqConfig } from './config.ts';
 import type { Store } from './store.ts';
 import type { Mailbox } from './mailbox.ts';
 import type { Inbox } from './inbox.ts';
-import { RootWatch, isSshTarget, type ClusterSpec } from './root-signals.ts';
+import { RootWatch, WATCH_DISK_PERCENT, isSshTarget, type ClusterSpec, type QueueRule, type WatchRule } from './root-signals.ts';
 import { amRound, isNamespace, readAlertmanager, NS_TIMEOUT_S, RESOLVE_AFTER_MS, type AlertmanagerSpec, type AmReading, type AmState, type LabelSelector } from './alertmanager.ts';
 import { createHash } from 'node:crypto';
+import { lookup as dnsLookup } from 'node:dns/promises';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { isIP } from 'node:net';
+import { RUNNER_MAX_INACTIVE_MS, parseRunners, runnersCommand, runnersRound, downUnits, type RunnersReading, type RunnersSpec, type RunnersState } from './runners.ts';
 
 export interface ProbeSpec {
   key: string;              // <project>/<id>
   project: string;
   id: string;
   /** A kind of the engine, one registered (ProbeKind), or 'unsupported' (then `reason` says why). */
-  kind: 'http' | 'disk' | 'latency' | 'kubelet' | 'cluster' | 'alertmanager' | 'unsupported' | (string & {});
+  kind: 'http' | 'disk' | 'latency' | 'kubelet' | 'runners' | 'cluster' | 'alertmanager' | 'unsupported' | (string & {});
   reason?: string;
   /** Unsupported because no field of it is a kind this hq has (a company's kind whose module isn't loaded): told to the lead. */
   unknownKind?: true;
   url?: string;
   disk?: { target: string; host: string | null; path: string; identityFile: string | null; maxPercent: number };  // host null = local
-  latency?: { host: string; maxAvgMs: number; maxMdevMs: number; maxLossPercent: number };
+  /** control: the external host pinged once a round beside the nodes (CONTROL_HOST unless the charter names one), to tell the measurer from the nodes. */
+  latency?: { host: string; maxAvgMs: number; maxMdevMs: number; maxLossPercent: number; control: string };
   kubelet?: { target: string; identityFile: string | null };  // ssh target of a machine with kubectl for the cluster (its master)
+  runners?: RunnersSpec;     // the machine whose GitHub Actions runner units are read, over ssh
   alertmanager?: AlertmanagerSpec;  // the cluster's Alertmanager in each namespace listed, read over ssh to its master
   cluster?: ClusterSpec;     // root signals (root-signals.ts): the k3s master to read the cluster from, over ssh
   prod?: false;              // `prod: false` in the charter (http only): not production. Its anomaly arrives at `later`, low urgency, and its failure is no impact of jitter or a shared event
@@ -100,8 +120,9 @@ export interface ProbeContext {
 export interface ProbeKind {
   /** The charter field that declares it (`<kind>: <target>`), and the probe's `kind`. */
   kind: string;
-  /** The fields this kind adds to the ProbeSpec, and its defaults for `every` and `timeout`. null: the entry is malformed (unsupported). */
-  parse(r: Record<string, unknown>, h: { identityFile: string | null }): { fields: Record<string, unknown>; everyMs?: number; timeoutMs?: number } | null;
+  /** The fields this kind adds to the ProbeSpec, and its defaults for `every` and `timeout`. null: the entry is malformed (unsupported);
+   *  `reason`: malformed, and what is wrong in it, in the owner's language (the unsupported probe's reason, told to the monitoring lead). */
+  parse(r: Record<string, unknown>, h: { identityFile: string | null }): { fields: Record<string, unknown>; everyMs?: number; timeoutMs?: number } | { reason: string } | null;
   /** Read once: only the outcome, never a change. No answer is `unknown`. */
   run(p: ProbeSpec, ctx: ProbeContext): Promise<ProbeOutcome>;
   /** Not run by the tick: its `tick` starts its own reads (a long one doesn't hold the other probes) and records them (ctx.record). */
@@ -127,7 +148,7 @@ export interface ProbeKind {
 
 const kinds = new Map<string, ProbeKind>();
 /** The kinds the engine has itself, by their charter field. */
-const BUILTIN_FIELDS = ['http', 'disk', 'latency', 'kubelet', 'cluster', 'alertmanager'];
+const BUILTIN_FIELDS = ['http', 'disk', 'latency', 'kubelet', 'runners', 'cluster', 'alertmanager'];
 
 /** Registers kinds (a kind of the same name replaces the one before). One of the engine's own names is refused. */
 export function registerProbeKinds(ks: ProbeKind[]): void {
@@ -150,6 +171,46 @@ export function parseDuration(v: unknown, dflt: number): number {
   if (!m) return dflt;
   const n = Number(m[1]);
   return n * ({ ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 }[m[2] ?? 's'] ?? 1000);
+}
+
+/** A cluster probe's `queues`: each a `min_age` duration and a non-empty `why`. null when any is not. */
+export function clusterQueues(v: unknown): Record<string, QueueRule> | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const out: Record<string, QueueRule> = {};
+  for (const [name, x] of Object.entries(v as Record<string, unknown>)) {
+    const o = x && typeof x === 'object' ? x as { min_age?: unknown; why?: unknown } : null;
+    const s = o ? Math.round(parseDuration(o.min_age, NaN) / 1000) : NaN;
+    const why = o && typeof o.why === 'string' ? o.why.trim() : '';
+    if (!name.trim() || !(s >= 1) || !why) return null;
+    out[name.trim()] = { minAgeS: s, why };
+  }
+  return out;
+}
+
+/** A cluster probe's `side_tables`: tables off the service path, each with a written why (`public.push_audit: "…"`). null when any is not. */
+export function clusterSide(v: unknown): Record<string, string> | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const out: Record<string, string> = {};
+  for (const [name, why] of Object.entries(v as Record<string, unknown>)) {
+    if (!/^(?:\w+\.)?\w+\*?$/.test(name.trim()) || typeof why !== 'string' || !why.trim()) return null;
+    out[name.trim()] = why.trim();
+  }
+  return out;
+}
+
+/** A cluster probe's `watch`: namespaces read pod by pod (root-signals.ts), each with a written why and an optional `disk_percent`
+ *  (1–100, WATCH_DISK_PERCENT when absent). null when any is not. */
+export function clusterWatch(v: unknown): Record<string, WatchRule> | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const out: Record<string, WatchRule> = {};
+  for (const [ns, x] of Object.entries(v as Record<string, unknown>)) {
+    const o = x && typeof x === 'object' && !Array.isArray(x) ? x as { why?: unknown; disk_percent?: unknown } : null;
+    const why = o && typeof o.why === 'string' ? o.why.trim() : '';
+    const pct = o?.disk_percent == null ? WATCH_DISK_PERCENT : typeof o.disk_percent === 'number' ? o.disk_percent : NaN;
+    if (!isNamespace(ns) || !why || !(pct >= 1 && pct <= 100)) return null;
+    out[ns] = { why, diskPercent: pct };
+  }
+  return out;
 }
 
 /** `root@host:/path` or `local:/path`. null when it isn't one. */
@@ -221,15 +282,30 @@ export function parseCharterProbes(project: string, md: string): ProbeSpec[] {
       ? { target: String(r.disk), host: dt.host, path: dt.path, maxPercent: maxPct,
           identityFile }
       : undefined;
-    const lt = typeof r.latency === 'string' && isPingHost(r.latency.trim())
-      ? { host: r.latency.trim(), maxAvgMs: posNum(r.max_avg_ms, 10), maxMdevMs: posNum(r.max_mdev_ms, 20), maxLossPercent: posNum(r.max_loss_percent, 5) }
+    // `control:` a host outside the provider (a name or an address, as latency's): not one ping could read as an option, or the probe is unsupported.
+    const control = r.control == null ? CONTROL_HOST : typeof r.control === 'string' && isPingHost(r.control.trim()) ? r.control.trim() : null;
+    const lt = typeof r.latency === 'string' && isPingHost(r.latency.trim()) && control
+      ? { host: r.latency.trim(), maxAvgMs: posNum(r.max_avg_ms, 10), maxMdevMs: posNum(r.max_mdev_ms, 20), maxLossPercent: posNum(r.max_loss_percent, 5), control }
       : undefined;
     const latency = lt && [lt.maxAvgMs, lt.maxMdevMs, lt.maxLossPercent].every(Number.isFinite) ? lt : undefined;
     // `root@host`: never something ssh could read as an option.
     const kubelet = typeof r.kubelet === 'string' && /^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9.:-]*$/.test(r.kubelet.trim())
       ? { target: r.kubelet.trim(), identityFile } : undefined;
-    const cluster: ClusterSpec | undefined = typeof r.cluster === 'string' && isSshTarget(r.cluster.trim())
-      ? { ssh: r.cluster.trim(), identityFile, ignore: Array.isArray(r.ignore) ? r.ignore.map(String) : [] }
+    // `runners: root@host`, the same ssh target as kubelet; `machine` names it in the message (default: the host); `max_inactive` a duration.
+    const maxInactiveMs = r.max_inactive == null ? RUNNER_MAX_INACTIVE_MS : parseDuration(r.max_inactive, NaN);
+    const rt = typeof r.runners === 'string' && /^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9.:-]*$/.test(r.runners.trim()) ? r.runners.trim() : null;
+    const runners: RunnersSpec | undefined = rt && maxInactiveMs > 0 && (r.machine == null || (typeof r.machine === 'string' && r.machine.trim() !== ''))
+      ? { target: rt, identityFile, machine: typeof r.machine === 'string' ? r.machine.trim() : rt.replace(/^.*@/, ''), maxInactiveMs } : undefined;
+    // `queues: {schema.table: {min_age: 2d, why: …}}`: a queue's own age threshold (root-signals.ts QueueRule). A duration and a
+    // written reason, every one: otherwise the probe is unsupported, not a queue silently left on the median.
+    const queues = r.queues == null ? {} : clusterQueues(r.queues);
+    // `side_tables: {schema.table: why}`: queries only on these are off the service path, and stay with רותם (root-signals.ts).
+    const side = r.side_tables == null ? {} : clusterSide(r.side_tables);
+    // `watch: {<ns>: {why: …, disk_percent: 80}}`: a namespace read pod by pod, not Ready, restarts and its disks (root-signals.ts).
+    const watch = r.watch == null ? {} : clusterWatch(r.watch);
+    const cluster: ClusterSpec | undefined = typeof r.cluster === 'string' && isSshTarget(r.cluster.trim()) && queues && side && watch
+      ? { ssh: r.cluster.trim(), identityFile, ignore: Array.isArray(r.ignore) ? r.ignore.map(String) : [], ...(Object.keys(queues).length ? { queues } : {}),
+          ...(Object.keys(side).length ? { side } : {}), ...(Object.keys(watch).length ? { watch } : {}) }
       : undefined;
     // fail_for is for http; anywhere else, or not a duration, the probe is unsupported (listed, not silently dropped).
     const failForMs = r.fail_for == null ? null : parseDuration(r.fail_for, NaN);
@@ -237,10 +313,16 @@ export function parseCharterProbes(project: string, md: string): ProbeSpec[] {
     // prod is a boolean, and `false` is for http only (the other kinds' messages are their own): otherwise unsupported, not ignored.
     const badProd = r.prod != null && (typeof r.prod !== 'boolean' || (r.prod === false && typeof r.http !== 'string'));
     // An explicit list of namespaces, every one a namespace name: a probe that can't say where to look is unsupported.
-    // An entry is a name, or `{name, prod: false}` for a namespace that isn't production (its alerts arrive at `later`, low urgency).
-    const nsEntries = Array.isArray(r.namespaces) ? r.namespaces.map((n) => n && typeof n === 'object'
-      ? { name: String((n as { name?: unknown }).name ?? ''), prod: (n as { prod?: unknown }).prod !== false } : { name: String(n), prod: true }) : [];
+    // An entry is a name, or `{name, prod: false}` for a namespace that isn't production (its alerts arrive at `later`, low urgency),
+    // with `quiet: [alertname, ..]` for the alerts there that tell no one. `quiet` on a production namespace, or not a list of names: unsupported.
+    const nsEntries = Array.isArray(r.namespaces) ? r.namespaces.map((n) => {
+      if (!n || typeof n !== 'object') return { name: String(n), prod: true, quiet: [] as string[] | null };
+      const e = n as { name?: unknown; prod?: unknown; quiet?: unknown };
+      const prod = e.prod !== false;
+      return { name: String(e.name ?? ''), prod, quiet: e.quiet == null ? [] : prod ? null : stringList(e.quiet) };
+    }) : [];
     const nss = nsEntries.map((n) => n.name);
+    const amQuiet = Object.fromEntries(nsEntries.filter((n) => n.quiet?.length).map((n) => [n.name, [...new Set(n.quiet!)]]));
     const resolveAfterMs = r.resolve_after == null ? RESOLVE_AFTER_MS : parseDuration(r.resolve_after, NaN);
     // Which alerts are this probe's (alertmanager.ts): `match` a selector, `exclude` one or a list, `critical`/`warning` alertnames,
     // `notify` an identity and `cc` a list of them. Any of these there but malformed makes the probe unsupported.
@@ -250,26 +332,33 @@ export function parseCharterProbes(project: string, md: string): ProbeSpec[] {
     const amWarning = r.warning == null ? [] : stringList(r.warning);
     const amNotify = r.notify == null ? undefined : typeof r.notify === 'string' && isIdentityId(r.notify.trim()) ? r.notify.trim() : null;
     const amCc = r.cc == null ? [] : stringList(typeof r.cc === 'string' ? [r.cc] : r.cc);
-    const amOk = amMatch !== null && amExclude.every((x) => x !== null) && amCritical && amWarning && amNotify !== null && amCc && amCc.every(isIdentityId)
-      && !amCritical.some((n) => amWarning.includes(n));
+    const amService = r.service_alerts == null ? [] : stringList(r.service_alerts);
+    const amOk = amMatch !== null && amExclude.every((x) => x !== null) && amCritical && amWarning && amNotify !== null && amCc && amCc.every(isIdentityId) && amService
+      && !amCritical.some((n) => amWarning.includes(n)) && nsEntries.every((n) => n.quiet);
     const alertmanager: AlertmanagerSpec | undefined = typeof r.alertmanager === 'string' && isSshTarget(r.alertmanager.trim()) && nss.length && nss.every(isNamespace)
       && resolveAfterMs >= 0 && amOk
       ? { target: r.alertmanager.trim(), identityFile, namespaces: [...new Set(nss)], nonProd: [...new Set(nsEntries.filter((n) => !n.prod).map((n) => n.name))], resolveAfterMs,
           ...(amMatch ? { match: amMatch } : {}), ...(amExclude.length ? { exclude: amExclude as LabelSelector[] } : {}),
           ...(amCritical!.length ? { critical: amCritical! } : {}), ...(amWarning!.length ? { warning: amWarning! } : {}),
-          ...(amNotify ? { notify: amNotify } : {}), ...(amCc!.length ? { cc: [...new Set(amCc!)].filter((c) => c !== amNotify) } : {}) } : undefined;
+          ...(amNotify ? { notify: amNotify } : {}), ...(amCc!.length ? { cc: [...new Set(amCc!)].filter((c) => c !== amNotify) } : {}),
+          ...(amService!.length ? { serviceAlerts: [...new Set(amService!)] } : {}), ...(Object.keys(amQuiet).length ? { quiet: amQuiet } : {}) } : undefined;
     // A registered kind is the entry's only kind: beside another one it is unsupported, not swallowed by it.
     const fields = Object.keys(r).filter((k) => r[k] != null);
     const ownKind = fields.filter((k) => kinds.has(k));
     const clash = ownKind.length > 0 && fields.filter((k) => kinds.has(k) || BUILTIN_FIELDS.includes(k)).length > 1;
-    const own = ownKind.length === 1 && !clash ? kinds.get(ownKind[0]!)!.parse(r, { identityFile }) : null;
-    const builtin = typeof r.http === 'string' ? 'http' : disk ? 'disk' : latency ? 'latency' : kubelet ? 'kubelet' : cluster ? 'cluster' : alertmanager ? 'alertmanager' : null;
+    const parsed = ownKind.length === 1 && !clash ? kinds.get(ownKind[0]!)!.parse(r, { identityFile }) : null;
+    const own = parsed && 'fields' in parsed ? parsed : null;
+    const builtin = typeof r.http === 'string' ? 'http' : disk ? 'disk' : latency ? 'latency' : kubelet ? 'kubelet' : runners ? 'runners' : cluster ? 'cluster' : alertmanager ? 'alertmanager' : null;
     const kind = badFailFor || badProd || clash ? 'unsupported' : ownKind.length ? (own ? ownKind[0]! : 'unsupported') : builtin ?? 'unsupported';
     const named = fields.filter((k) => kinds.has(k) || BUILTIN_FIELDS.includes(k));
     const reason = kind !== 'unsupported' ? undefined
       : badFailFor ? 'fail_for הוא ל-http בלבד, ומשך חיובי'
       : badProd ? 'prod הוא true או false, ו-false ל-http בלבד'
       : clash ? `כמה סוגים ברשומה אחת: ${named.join(', ')}`
+      : !queues ? 'queues: לכל תור צריך min_age (משך של שנייה לפחות) ו-why (הסיבה, כתובה)'
+      : !side ? 'side_tables: לכל טבלה (schema.table) צריך סיבה כתובה'
+      : !watch ? 'watch: לכל namespace צריך why (הסיבה, כתובה), ו-disk_percent אם יש, בין 1 ל-100'
+      : parsed && 'reason' in parsed ? `הרשומה של ${named[0]} לא תקינה: ${parsed.reason}`
       : named.length ? `הרשומה של ${named[0]} לא תקינה (יעד, סף או שדה)`
       : `אין ב-hq הזה סוג probe לאף שדה ברשומה (${fields.filter((k) => k !== 'id').join(', ') || 'ריקה'}): ${loadErrors.length
         ? `מודול מקומי לא נטען (${loadErrors.map((e) => `${e.file}: ${e.error}`).join('; ')})`
@@ -277,15 +366,15 @@ export function parseCharterProbes(project: string, md: string): ProbeSpec[] {
     out.push({
       key: `${project}/${id}`, project, id, kind, ...(reason ? { reason } : {}), ...(kind === 'unsupported' && !named.length ? { unknownKind: true as const } : {}),
       url: typeof r.http === 'string' ? r.http : undefined,
-      disk, latency, kubelet, cluster, alertmanager,
+      disk, latency, kubelet, runners, cluster, alertmanager,
       ...(own && kind !== 'unsupported' ? own.fields : {}),
       // Observe-only: a probe may only read. Anything but GET/HEAD in a charter is ignored.
       method: typeof r.method === 'string' && r.method.toUpperCase() === 'HEAD' ? 'HEAD' : 'GET',
       expect: (Array.isArray(exp) ? exp : [exp]).map(Number),
       maxLatencyMs: r.max_latency_ms != null ? Number(r.max_latency_ms) : (r.max_latency != null ? parseDuration(r.max_latency, 0) : null),
-      everyMs: parseDuration(r.every, own?.everyMs ?? (cluster ? 300_000 : 60_000)),
+      everyMs: parseDuration(r.every, own?.everyMs ?? (cluster || runners ? 300_000 : 60_000)),
       // 20 pings at 0.2s with -W 2 end within ~6s; the default leaves room so a dead host ends in ping's summary, not a kill.
-      timeoutMs: parseDuration(r.timeout, own?.timeoutMs ?? (cluster ? 180_000 : latency ? 20_000 : alertmanager ? Math.max(60_000, (alertmanager.namespaces.length * NS_TIMEOUT_S + 20) * 1000) : kubelet ? 30_000 : 10_000)),
+      timeoutMs: parseDuration(r.timeout, own?.timeoutMs ?? (cluster ? 180_000 : latency ? 20_000 : alertmanager ? Math.max(60_000, (alertmanager.namespaces.length * NS_TIMEOUT_S + 20) * 1000) : kubelet || runners ? 30_000 : 10_000)),
       failAfter: Number(r.fail_after ?? 3),
       failForMs: badFailFor ? null : failForMs,
       ...(r.prod === false && !badProd ? { prod: false as const } : {}),
@@ -304,8 +393,9 @@ export function loadProbes(companyDir: string): ProbeSpec[] {
 
 /** `unknown`: no answer came back. Not a failure (ok is meaningless then); the runner doesn't count it.
  *  `noAnswer` (http): a DNS that didn't answer (EAI_AGAIN). A failure for fail_after as always, but it doesn't move fail_for's clock.
- *  A timeout is not noAnswer: it starts and crosses fail_for like a status. A registered kind adds its own reading fields (ProbeKind.readings). */
-export interface ProbeOutcome { ok: boolean; status: number | null; latencyMs: number | null; error: string | null; unknown?: boolean; noAnswer?: boolean; alerts?: AmReading; percent?: number; ping?: PingStats; versions?: KubeletVersions }
+ *  A timeout is not noAnswer: it starts and crosses fail_for like a status. A registered kind adds its own reading fields (ProbeKind.readings).
+ *  `dnsMs` (http): how much of latencyMs was our own lookup. `slow` (http): the status was right, only the latency budget failed. */
+export interface ProbeOutcome { ok: boolean; status: number | null; latencyMs: number | null; error: string | null; unknown?: boolean; noAnswer?: boolean; dnsMs?: number; slow?: true; alerts?: AmReading; percent?: number; ping?: PingStats; versions?: KubeletVersions; runners?: RunnersReading }
 
 /** The apiserver's version and each node's kubelet version, as `kubectl` reported them ('' = the node has none yet, still registering). */
 export interface KubeletVersions { master: string; nodes: Record<string, string> }
@@ -333,6 +423,12 @@ export function pingBreaches(s: PingStats, t: { maxAvgMs: number; maxMdevMs: num
     ...(s.lossPercent > t.maxLossPercent ? [`אובדן מעל ${t.maxLossPercent}%`] : []),
   ];
 }
+
+/** The witness saw no loss to this node: a summary, replies, and 0% loss (not only under the threshold). It judges loss only:
+ *  avg and mdev from it are not weighed, since the node's thresholds are for this machine's vantage point, and ci-host sits elsewhere
+ *  in the network (task 2515: 23/11, ci-host at 0% loss with avg 40–90ms and mdev 60–80ms to nodes whose thresholds are 10/20ms,
+ *  so it was never "clean" and loss from hq-host woke רותם urgently). Jitter from here is its own path (jitterOnly), not this one. */
+export const witnessClean = (s: PingStats | null | undefined): boolean => !!s && s.received > 0 && s.lossPercent === 0;
 
 /** Runs ping and returns its output, also when it exits non-zero (no reply at all is exit 1). -W 2: no 10s linger after the last one. */
 export type PingRun = (host: string, timeoutMs: number) => Promise<string>;
@@ -408,6 +504,23 @@ export async function runKubeletProbe(p: ProbeSpec, run: SshRun = runSsh): Promi
     error: off.length ? `${off.length} נודים בגרסת kubelet שונה מהמאסטר (${v.master}): ${off.map(([n, ver]) => `${n} ${ver}`).join(', ')}` : null };
 }
 
+/** Read-only: the runner units of the machine named in the charter (runners.ts). ok when none is enabled and down past max_inactive. */
+export async function runRunnersProbe(p: ProbeSpec, run: SshRun = runSsh): Promise<ProbeOutcome> {
+  const s = p.runners!;
+  const t0 = performance.now();
+  const lat = () => Math.round(performance.now() - t0);
+  let out: string;
+  try {
+    out = await run(['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10',
+      ...(s.identityFile ? ['-i', s.identityFile] : []), s.target, runnersCommand()], undefined, p.timeoutMs);
+  } catch (e) { return { ok: false, unknown: true, status: null, latencyMs: lat(), error: (e as Error).message }; }
+  const r = parseRunners(out);
+  if (!r) return { ok: false, unknown: true, status: null, latencyMs: lat(), error: `פלט systemctl לא מובן: ${out.trim().slice(0, 80) || '(ריק)'}` };
+  const over = downUnits(r).filter((d) => r.now - d.since >= s.maxInactiveMs);
+  return { ok: !over.length, runners: r, status: null, latencyMs: lat(),
+    error: over.length ? `${over.length} יחידות ראנר ב-${s.machine} כבויות מעל הסף: ${over.map((d) => `${d.unit} (${d.state})`).join(', ')}` : null };
+}
+
 /** Read-only: this probe's alerts of each namespace's Alertmanager. Unknown only when no namespace answered; one that didn't
  *  answer while others did is in `alerts` with its error (the runner keeps its alerts as they were and counts its blindness). */
 export async function runAlertmanagerProbe(p: ProbeSpec, run: SshRun = runSsh): Promise<ProbeOutcome> {
@@ -424,24 +537,107 @@ export async function runAlertmanagerProbe(p: ProbeSpec, run: SshRun = runSsh): 
   return { ok: known.every(([ns, a]) => nonProd.has(ns) || !a.some((x) => x.severity === 'critical')), alerts, status: null, latencyMs, error: error || null };
 }
 
-export async function runHttpProbe(p: ProbeSpec): Promise<ProbeOutcome> {
+/** A name resolved for an http probe: every address the DNS gave (so the connection can fall back from IPv6 to IPv4, as fetch did).
+ *  `ms`: how long this probe waited for it (0 from the cache). */
+export interface Resolved { addresses: { address: string; family: number }[]; ms: number }
+export type ProbeLookup = (host: string) => Promise<Resolved>;
+type RawLookup = (host: string) => Promise<{ address: string; family: number }[]>;
+
+/** An answer from the DNS is reused this long, so a round of probes doesn't put a query per name through the resolver. */
+export const DNS_TTL_MS = 5 * 60_000;
+/** A resolver that didn't answer, or is slow to, falls back to the last answer up to this old: the address didn't change because our resolver is stuck. */
+export const DNS_STALE_MS = 60 * 60_000;
+/** A lookup this slow is the measurer's DNS: a probe over its budget only because of it is unknown, not a failure of the service.
+ *  A name we already know waits no longer than this for a new answer: the last one serves, and the query fills the cache when it comes. */
+export const DNS_SLOW_MS = 1000;
+
+/** hq's own DNS cache for the http probes (task 3002). On hq-host lookups through systemd-resolved stalled ~5s now and then
+ *  (on 08/12 11:12 fourteen probes of five projects failed together at 5.1–5.3s), and each such stall read as a slow service.
+ *  A fresh answer is served without a query. An expired one is asked again; a stuck or slow resolver (EAI_AGAIN, or no answer
+ *  within DNS_SLOW_MS) gets the last answer while it is under DNS_STALE_MS old. A name the DNS says doesn't exist (ENOTFOUND) is
+ *  dropped and fails, as before; so does a name we never resolved, whatever the resolver does. */
+export function cachedLookup(raw: RawLookup, now: () => number = Date.now): ProbeLookup {
+  const cache = new Map<string, { addresses: { address: string; family: number }[]; at: number }>();
+  return async (host) => {
+    const c = cache.get(host);
+    if (c && now() - c.at < DNS_TTL_MS) return { addresses: c.addresses, ms: 0 };
+    const t0 = performance.now();
+    const ms = () => Math.round(performance.now() - t0);
+    const query = raw(host).then((addresses) => {
+      if (addresses.length) cache.set(host, { addresses, at: now() });
+      return addresses;
+    }, (e: unknown) => {
+      if ((e as { code?: string }).code === 'ENOTFOUND') cache.delete(host);
+      throw e;
+    });
+    const stale = c && now() - c.at < DNS_STALE_MS ? c : null;
+    if (!stale) return { addresses: await query, ms: ms() };
+    query.catch(() => { /* answered below, or only refreshes the cache */ });
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<null>((r) => { timer = setTimeout(() => r(null), DNS_SLOW_MS); });
+    try {
+      const got = await Promise.race([query, late]);
+      return { addresses: got ?? stale.addresses, ms: ms() };
+    } catch (e) {
+      if ((e as { code?: string }).code === 'EAI_AGAIN') return { addresses: stale.addresses, ms: ms() };
+      throw e;
+    } finally { clearTimeout(timer); }
+  };
+}
+
+const defaultLookup = cachedLookup((host) => dnsLookup(host, { all: true }));
+
+/** One request, on the address `lookup` gave: the DNS is timed apart from the HTTP (dnsMs), and the HTTP never resolves again. */
+export async function runHttpProbe(p: ProbeSpec, lookup: ProbeLookup = defaultLookup): Promise<ProbeOutcome> {
   const t0 = performance.now();
+  const signal = AbortSignal.timeout(p.timeoutMs);
+  const url = new URL(p.url!);
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  let dnsMs = 0;
   try {
-    const res = await fetch(p.url!, { method: p.method, signal: AbortSignal.timeout(p.timeoutMs), redirect: 'manual' });
-    await res.body?.cancel();
+    let addr: Resolved | null = null;
+    if (!isIP(host)) {
+      addr = await new Promise<Resolved | null>((resolve, reject) => {
+        const off = () => resolve(null);
+        signal.addEventListener('abort', off, { once: true });
+        lookup(host).then(resolve, reject).finally(() => signal.removeEventListener('abort', off));
+      });
+      if (!addr) {
+        // The whole budget went on our own lookup of a name we had no answer for: the service wasn't asked at all. As a DNS
+        // that didn't answer (EAI_AGAIN): a failure for fail_after, so a dead resolver doesn't go silent, but not fail_for's clock.
+        const dnsMs = Math.round(performance.now() - t0);
+        return { ok: false, noAnswer: true, status: null, latencyMs: dnsMs, dnsMs, error: `DNS של המודד לא ענה תוך ${p.timeoutMs}ms (${host})` };
+      }
+      dnsMs = addr.ms;
+    }
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = (url.protocol === 'https:' ? httpsRequest : httpRequest)(url, {
+        method: p.method, signal, agent: false,
+        ...(addr ? { lookup: ((_h: string, o: { all?: boolean }, cb: (...a: unknown[]) => void) =>
+          o.all ? cb(null, addr.addresses) : cb(null, addr.addresses[0]!.address, addr.addresses[0]!.family)) as never } : {}),
+      }, (res) => { resolve(res.statusCode ?? 0); res.destroy(); });
+      req.on('error', reject);
+      req.end();
+    });
     const latencyMs = Math.round(performance.now() - t0);
-    const statusOk = p.expect.includes(res.status);
+    const statusOk = p.expect.includes(status);
     const slow = p.maxLatencyMs != null && latencyMs > p.maxLatencyMs;
-    return { ok: statusOk && !slow, status: res.status, latencyMs,
-      error: !statusOk ? `status ${res.status}, expected ${p.expect.join('|')}` : slow ? `latency ${latencyMs}ms > ${p.maxLatencyMs}ms` : null };
+    // Over the budget only because our DNS was slow: the service answered in time, the measurer didn't ask in time.
+    if (statusOk && slow && dnsMs >= DNS_SLOW_MS && latencyMs - dnsMs <= p.maxLatencyMs!) {
+      return { ok: false, unknown: true, status, latencyMs, dnsMs, error: `DNS של המודד איטי: ${dnsMs}ms מתוך ${latencyMs}ms (ה-HTTP עצמו ${latencyMs - dnsMs}ms, התקציב ${p.maxLatencyMs}ms)` };
+    }
+    return { ok: statusOk && !slow, status, latencyMs, dnsMs, ...(statusOk && slow ? { slow: true as const } : {}),
+      error: !statusOk ? `status ${status}, expected ${p.expect.join('|')}` : slow ? `latency ${latencyMs}ms > ${p.maxLatencyMs}ms${dnsMs ? ` (DNS ${dnsMs}ms)` : ''}` : null };
   } catch (e) {
-    const err = e as Error & { cause?: { code?: string } };
+    const err = e as Error & { code?: string; cause?: { code?: string } };
     // ENOTFOUND is the DNS's answer (no such name: a real fault); EAI_AGAIN is a DNS that didn't answer.
     // A timeout (of the request or the connection) is a failure like a status: a server stuck altogether is caught by fail_for,
     // and the witness is what tells a fault on our side apart (27/10).
-    const noAnswer = err.cause?.code === 'EAI_AGAIN';
-    return { ok: false, status: null, latencyMs: Math.round(performance.now() - t0), error: err.cause?.code ? `${err.message} (${err.cause.code})` : err.message,
-      ...(noAnswer ? { noAnswer: true } : {}) };
+    const code = err.code ?? err.cause?.code;
+    const timeout = signal.aborted;
+    const message = timeout ? `timeout after ${p.timeoutMs}ms` : err.message;
+    return { ok: false, status: null, latencyMs: Math.round(performance.now() - t0), dnsMs, error: code && !timeout ? `${message} (${code})` : message,
+      ...(code === 'EAI_AGAIN' ? { noAnswer: true } : {}) };
   }
 }
 
@@ -501,6 +697,8 @@ export function sshPingWitness(w: { ssh: string; identityFile: string | null; na
   };
 }
 
+/** http probes of this many projects or more over their latency budget in one tick, fine from the witness, is the measurer's event (sharedSlow), counted to none of them. */
+export const SHARED_SLOW_PROJECTS = 3;
 /** More than this many latency probes losing pings in one round is one network event, not an alert per node. */
 export const SHARED_MIN_NODES = 3;
 /** A shared event reaches the owner only once it outlasted this: at `every: 5m`, into the next round. */
@@ -512,10 +710,21 @@ const ROUND_SLACK_MS = 60_000;
 export const JITTER_SUSTAIN_ROUNDS = 6;
 /** The daily jitter digest goes out from this hour, Israel time. */
 export const DIGEST_HOUR = 6;
-/** Chronic jitter: more than CHRONIC_PER_DAY jitter samples a day, CHRONIC_DAYS days in a row → a ticket draft for Contabo. */
+/** Chronic jitter: more than CHRONIC_PER_DAY jitter samples a day, CHRONIC_DAYS days in a row. */
 export const CHRONIC_PER_DAY = 3;
 export const CHRONIC_DAYS = 3;
 const DAY_MS = 86_400_000;
+/** At most this many shared jitter rounds are skipped back in one sustained run (2 hours at `every: 5m`). */
+const SHARED_SKIP_MAX = 3 * JITTER_SUSTAIN_ROUNDS;
+/** The control of a latency round when the charter names none: a host outside the provider, pinged from here beside the nodes.
+ *  08/12: from hq-host 1.1.1.1 was 3.3ms avg, 0.6 mdev, while the provider's nodes in the same DC jumped to 65ms. */
+export const CONTROL_HOST = '1.1.1.1';
+/** The control's rows in probe_results: `control:<host>`, never a probe's key (those are `<project>/<id>`). */
+const CONTROL_PREFIX = 'control:';
+/** The control's own bar, not its nodes': a node's tight threshold (a LAN node at 0.2ms) would make every control dirty. The latency defaults. */
+const CONTROL_LIMITS = { maxAvgMs: 10, maxMdevMs: 20, maxLossPercent: 5 };
+/** How many of the worst samples the digest lists when on CHRONIC_DAYS days in a row more than half the rounds were shared with a clean control. */
+const PROVIDER_WORST = 5;
 
 /** Over avg or mdev only, the loss under its threshold: jitter. Recorded, counted in the digest, wakes no one. */
 export const jitterOnly = (p: ProbeSpec, o: ProbeOutcome): boolean =>
@@ -530,9 +739,41 @@ export const lossFailed = (p: ProbeSpec, o: ProbeOutcome): boolean => p.kind ===
 const SERVICE_KINDS = new Set<ProbeSpec['kind']>(['http', 'alertmanager']);
 const isService = (kind: string): boolean => SERVICE_KINDS.has(kind) || !!kinds.get(kind)?.service;
 
+/** Rounds in (from, to] where more than SHARED_MIN_NODES latency probes jittered together: a shared event, the measurer or a
+ *  shared path, not any one node (08/12: all 18 nodes of a cluster jittered in the same rounds, and each was listed as chronic).
+ *  Their jitter isn't counted to the nodes: not in the digest, not in a sustained run, and a failure in them is no node's impact.
+ *  A round is one tick, so its samples share a ts. */
+export function sharedJitterRounds(db: Store['db'], probes: ProbeSpec[], from: number, to: number): number[] {
+  const keys = probes.filter((x) => x.kind === 'latency').map((x) => x.key);
+  if (keys.length <= SHARED_MIN_NODES) return [];
+  return (db.prepare(`SELECT ts FROM probe_results WHERE jitter = 1 AND ts > ? AND ts <= ? AND probe_id IN (${keys.map(() => '?').join(', ')})
+    GROUP BY ts HAVING COUNT(*) > ? ORDER BY ts`).all(from, to, ...keys, SHARED_MIN_NODES) as { ts: number }[]).map((r) => r.ts);
+}
+
+/** The shared jitter rounds in (from, to] with what the control saw in each: true clean (the provider's nodes, the measurer is fine),
+ *  false dirty (the measurer or its path), null no reading (before the control existed, or its ping didn't answer). A round's
+ *  controls share its ts; with more than one host (charters that name different ones) it is clean only when every one was.
+ *  By the (probe_id, ts) index: a range of `control:` ids, not LIKE. */
+export function sharedJitterKinds(db: Store['db'], probes: ProbeSpec[], from: number, to: number): { ts: number; control: boolean | null }[] {
+  const rounds = sharedJitterRounds(db, probes, from, to);
+  if (!rounds.length) return [];
+  const ctl = new Map((db.prepare(`SELECT ts, MIN(ok) ok FROM probe_results WHERE probe_id >= ? AND probe_id < ? AND ts > ? AND ts <= ? GROUP BY ts`)
+    .all(CONTROL_PREFIX, CONTROL_PREFIX.slice(0, -1) + ';', from, to) as { ts: number; ok: number }[]).map((r) => [r.ts, r.ok === 1]));
+  return rounds.map((ts) => ({ ts, control: ctl.get(ts) ?? null }));
+}
+
+/** `t` belongs to a round of `rounds`: from a little before it up to a little before the next one (a failure in the next tick is that tick's). */
+const inRound = (rounds: number[], t: number, everyMs: number): boolean => rounds.some((r) => t >= r - ROUND_SLACK_MS && t < r + everyMs - ROUND_SLACK_MS);
+
 /** What jitter on `p` could have done in (from, to]: a failure of a service probe in its project (not one with `prod: false`), or its node not Ready in a
- *  `cluster:` probe's rounds (root-signals.ts, `ready:<node>`; the node by the vmi name in the probe's id). Oldest first. */
+ *  `cluster:` probe's rounds (root-signals.ts, `ready:<node>`; the node by the vmi name in the probe's id). Oldest first.
+ *  Not what happened in a shared jitter round (sharedJitterRounds): that is the event's, not the node's. */
 export function jitterImpact(db: Store['db'], probes: ProbeSpec[], p: ProbeSpec, from: number, to: number): { ts: number; what: string }[] {
+  const shared = sharedJitterRounds(db, probes, from - p.everyMs - ROUND_SLACK_MS, to + ROUND_SLACK_MS);
+  return ownImpact(db, probes, p, from, to).filter((x) => !inRound(shared, x.ts, p.everyMs));
+}
+
+function ownImpact(db: Store['db'], probes: ProbeSpec[], p: ProbeSpec, from: number, to: number): { ts: number; what: string }[] {
   const out: { ts: number; what: string }[] = [];
   const services = probes.filter((x) => x.project === p.project && isService(x.kind) && x.prod !== false).map((x) => x.key);
   if (services.length) {
@@ -592,21 +833,24 @@ export function israel(ts: number): { date: string; day: string; hour: number } 
   return { date: `${f.year}-${f.month}-${f.day}`, day: `${f.day}/${f.month}`, hour: Number(f.hour) };
 }
 
+const utc = (ts: number): string => `${new Date(ts).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 const vpsName = (p: ProbeSpec): string => /vmi\d+/.exec(p.id)?.[0] ?? p.id;
 
 interface DigestRow { ok: number; jitter: number; loss_percent: number | null; avg_ms: number | null; mdev_ms: number | null; latency_ms: number | null; ts: number }
 
-/** The daily digest (spec §4): the last 24 hours by node; a node with chronic jitter is "למעקב", and gets a recommendation for a
- *  Contabo ticket with a ready draft only when its jitter had an impact (jitterImpact) in the days counted. null = no latency probes. */
+/** The daily digest (spec §4): the last 24 hours by node; a node with chronic jitter is "למעקב", or listed with its
+ *  impact when the jitter had one (jitterImpact) in the days counted. Measurement only: it recommends no contact with the provider. null = no latency probes. */
 export function jitterDigest(db: Store['db'], probes: ProbeSpec[], now: number): string | null {
   const latency = probes.filter((p) => p.kind === 'latency');
   if (!latency.length) return null;
   const lines: string[] = ['סיכום jitter יומי, 24 השעות האחרונות לפי נוד:'];
-  const tickets: string[] = [];
+  const hit: string[] = [];
   const watch: string[] = [];
+  // A round where many nodes jittered together is one shared event: its samples are not counted to any node.
+  const shared = new Set(sharedJitterRounds(db, probes, now - 7 * DAY_MS, now));
   for (const p of latency) {
-    const rows = db.prepare('SELECT ok, jitter, loss_percent, avg_ms, mdev_ms, latency_ms, ts FROM probe_results WHERE probe_id = ? AND ts > ? AND ts <= ?')
-      .all(p.key, now - 7 * DAY_MS, now) as unknown as DigestRow[];
+    const rows = (db.prepare('SELECT ok, jitter, loss_percent, avg_ms, mdev_ms, latency_ms, ts FROM probe_results WHERE probe_id = ? AND ts > ? AND ts <= ?')
+      .all(p.key, now - 7 * DAY_MS, now) as unknown as DigestRow[]).filter((r) => !(r.jitter === 1 && shared.has(r.ts)));
     const avg = (r: DigestRow) => r.avg_ms ?? r.latency_ms;
     const day = rows.filter((r) => r.ts > now - DAY_MS);
     const jit = day.filter((r) => r.jitter === 1).length;
@@ -626,32 +870,76 @@ export function jitterDigest(db: Store['db'], probes: ProbeSpec[], now: number):
     if (!impact.length) { watch.push(`- ${vpsName(p)} (${p.latency!.host}), ${streak} ימים ברצף, בלי כשל שירות ובלי נוד לא Ready בזמן ה-jitter.`); continue; }
     const worst = days.flat().sort((a, b) => (avg(b) ?? 0) - (avg(a) ?? 0)).slice(0, 3);
     const end = (i: number) => israel(now - (streak - 1 - i) * DAY_MS).day;
-    tickets.push([
-      `${vpsName(p)} (${p.latency!.host}), ${streak} ימים ברצף. השפעה בזמן ה-jitter: ${impactText(impact)}.`,
-      '```',
-      `Subject: Recurring network jitter on ${vpsName(p)} (${p.latency!.host})`,
-      '',
-      `We measure latency to ${vpsName(p)} (${p.latency!.host}) every few minutes with 20 pings (ping -c 20 -i 0.2).`,
-      `For the last ${streak} days in a row the round-trip time has repeatedly jumped far above normal, without packet loss:`,
-      ...days.map((d, i) => `- 24h to ${end(i)}: ${d.length} samples over our threshold (avg > ${p.latency!.maxAvgMs}ms or mdev > ${p.latency!.maxMdevMs}ms)`),
-      'The worst samples:',
-      ...worst.map((r) => `- ${new Date(r.ts).toISOString().slice(0, 16).replace('T', ' ')} UTC: avg ${avg(r) ?? '?'}ms, mdev ${r.mdev_ms ?? '?'}ms`),
-      'Please check the host node and the network path of this VPS.',
-      '```',
-    ].join('\n'));
+    hit.push(`- ${vpsName(p)} (${p.latency!.host}), ${streak} ימים ברצף. השפעה בזמן ה-jitter: ${impactText(impact)}.`,
+      `  דגימות מעל הסף ב-24 שעות עד: ${days.map((d, i) => `${end(i)}: ${d.length}`).join(', ')}. הגרועות: ${worst.map((r) => `${utc(r.ts)} avg ${avg(r) ?? '?'}ms, mdev ${r.mdev_ms ?? '?'}ms`).join('; ')}.`);
   }
-  if (tickets.length) lines.push('', `jitter קבוע (יותר מ-${CHRONIC_PER_DAY} ביום, ${CHRONIC_DAYS} ימים ברצף ויותר) עם השפעה: המלצה לטיקט ב-Contabo, נוסח מוכן להדבקה.`, ...tickets);
-  if (watch.length) lines.push('', 'למעקב: jitter קבוע בלי השפעה. אין המלצה לטיקט.', ...watch);
-  if (!tickets.length && !watch.length) lines.push('', 'אין נוד עם jitter קבוע.');
+  if (hit.length) lines.push('', `jitter קבוע (יותר מ-${CHRONIC_PER_DAY} ביום, ${CHRONIC_DAYS} ימים ברצף ויותר) עם השפעה:`, ...hit);
+  if (watch.length) lines.push('', 'למעקב: jitter קבוע בלי השפעה.', ...watch);
+  if (!hit.length && !watch.length) lines.push('', 'אין נוד עם jitter קבוע.');
+  if (shared.size) lines.push('', ...sharedLines(db, probes, now));
   return lines.join('\n');
+}
+
+/** The digest's part on shared jitter rounds: a line per what the control saw (clean, dirty, no reading), for 24 hours and 7 days,
+ *  and the days, nodes and worst samples when the clean ones were most of the rounds CHRONIC_DAYS days in a row. */
+function sharedLines(db: Store['db'], probes: ProbeSpec[], now: number): string[] {
+  const kinds = sharedJitterKinds(db, probes, now - 7 * DAY_MS, now);
+  const rounds = (n: number) => n === 1 ? 'סבב משותף אחד' : `${n} סבבים משותפים`;
+  const count = (c: boolean | null) => {
+    const xs = kinds.filter((k) => k.control === c);
+    return { day: xs.filter((k) => k.ts > now - DAY_MS).length, week: xs.length };
+  };
+  const controls = [...new Set(probes.filter((p) => p.kind === 'latency').map((p) => p.latency!.control))].join(', ');
+  const out = [`סבבים משותפים: יותר מ-${SHARED_MIN_NODES} נודים ב-jitter באותו סבב. ה-jitter בהם לא נספר לנודים, וכשל שירות בזמנם לא נזקף להם. ביקורת: ping ל-${controls} באותו סבב.`];
+  const line = (c: boolean | null, what: string) => {
+    const n = count(c);
+    if (n.week) out.push(`- ${rounds(n.day)} ב-24 השעות האחרונות (${rounds(n.week)} ב-7 הימים) ${what}`);
+  };
+  line(true, 'עם ביקורת נקייה: jitter בכל צמתי הספק, המודד תקין.');
+  line(false, 'שגם הביקורת בהם ב-jitter: המודד או הנתיב.');
+  line(null, 'בלי מדידת ביקורת: אי אפשר להבדיל בין המודד לבין הספק.');
+  // Days counted back from now, 24 hours each, as the nodes' streak: a day is over the bar when the shared rounds with a clean
+  // control were more than half of its latency rounds.
+  const keys = probes.filter((p) => p.kind === 'latency').map((p) => p.key);
+  const all = (db.prepare(`SELECT DISTINCT ts FROM probe_results WHERE ts > ? AND ts <= ? AND probe_id IN (${keys.map(() => '?').join(', ')})`)
+    .all(now - 7 * DAY_MS, now, ...keys) as { ts: number }[]).map((r) => r.ts);
+  const clean = kinds.filter((k) => k.control === true).map((k) => k.ts);
+  const inDay = (ts: number[], i: number) => ts.filter((t) => t > now - (i + 1) * DAY_MS && t <= now - i * DAY_MS).length;
+  const perDay = Array.from({ length: 7 }, (_, i) => ({ clean: inDay(clean, i), total: inDay(all, i) }));
+  let streak = 0;
+  while (streak < perDay.length && perDay[streak]!.clean * 2 > perDay[streak]!.total) streak++;
+  if (streak < CHRONIC_DAYS) return out;
+  const from = now - streak * DAY_MS;
+  const cleanSet = new Set(clean.filter((t) => t > from));
+  const rows = (db.prepare(`SELECT probe_id, ts, avg_ms, latency_ms, mdev_ms FROM probe_results WHERE jitter = 1 AND ts > ? AND ts <= ? AND probe_id IN (${keys.map(() => '?').join(', ')})`)
+    .all(from, now, ...keys) as { probe_id: string; ts: number; avg_ms: number | null; latency_ms: number | null; mdev_ms: number | null }[]).filter((r) => cleanSet.has(r.ts));
+  const ctl = new Map((db.prepare(`SELECT ts, MAX(avg_ms) avg, MAX(mdev_ms) mdev FROM probe_results WHERE probe_id >= ? AND probe_id < ? AND ts > ? AND ts <= ? GROUP BY ts`)
+    .all(CONTROL_PREFIX, CONTROL_PREFIX.slice(0, -1) + ';', from, now) as { ts: number; avg: number | null; mdev: number | null }[]).map((r) => [r.ts, r]));
+  const byKey = new Map(probes.filter((p) => p.kind === 'latency').map((p) => [p.key, p]));
+  const nodes = [...new Set(rows.map((r) => r.probe_id))].map((k) => byKey.get(k)!).filter(Boolean);
+  const worst = [...rows].sort((a, b) => (b.avg_ms ?? b.latency_ms ?? 0) - (a.avg_ms ?? a.latency_ms ?? 0)).slice(0, PROVIDER_WORST);
+  const end = (i: number) => israel(now - (streak - 1 - i) * DAY_MS).day;
+  const days = perDay.slice(0, streak).reverse();
+  out.push('', `${streak} ימים ברצף שבהם יותר ממחצית הסבבים היו משותפים עם ביקורת נקייה (24 שעות עד: ${days.map((d, i) => `${end(i)}: ${d.clean} מתוך ${d.total}`).join(', ')}).`,
+    `- הנודים (${nodes.length}): ${nodes.map((p) => `${vpsName(p)} (${p.latency!.host})`).join(', ')}.`,
+    `- ${worst.length} הדגימות הגרועות:`,
+    ...worst.map((r) => {
+      const c = ctl.get(r.ts);
+      return `  - ${utc(r.ts)}, ${vpsName(byKey.get(r.probe_id)!)}: avg ${r.avg_ms ?? r.latency_ms ?? '?'}ms, mdev ${r.mdev_ms ?? '?'}ms; ביקורת: avg ${c?.avg ?? '?'}ms, mdev ${c?.mdev ?? '?'}ms`;
+    }));
+  return out;
 }
 
 /** One network event: more than SHARED_MIN_NODES latency probes lost pings in one round. Kept in meta, so a restart
  *  continues it (and closes what the owner was sent) instead of opening a second one. */
-interface SharedOutage { since: number; lastRound: number; rounds: number; members: Set<string>; owner: boolean; held: boolean }
+interface SharedOutage { since: number; lastRound: number; rounds: number; members: Set<string>; owner: boolean; held: boolean;
+  /** Opened while the witness saw every lost node clean: a measurement event, the monitoring lead wasn't woken. Ends when the witness doesn't. */
+  measurer?: boolean }
 const OUTAGE_META = 'probes.shared_outage';
 /** The last shared event that ended: its members' loss inside it doesn't count toward sustained jitter after it. */
 const OUTAGE_LAST_META = 'probes.shared_outage_last';
+/** Per latency probe (`<this>.<key>`): its loss here that the witness saw clean was already told. Cleared by a healthy sample. */
+const PATH_TOLD_META = 'probes.latency_path_told';
 
 /** An open failure of a fail_for probe: since = its first failure that got an answer, moved on by every stretch without an answer
  *  (from the answered failure before it to the one after it: the clock is frozen there); answered = the last answered failure;
@@ -660,15 +948,20 @@ const OUTAGE_LAST_META = 'probes.shared_outage_last';
  *  In memory: a restart starts the clock over, which costs at most fail_for. */
 interface FailFor { since: number; answered: number; gap: boolean; last: number; asked: boolean }
 
+/** The entries of probes that run on the one before (reload), by key: a restart before the deploy keeps them running too. */
+const KEPT_META = 'probes.kept';
+
 export class ProbeRunner {
   probes: ProbeSpec[] = [];
   run: (p: ProbeSpec) => Promise<ProbeOutcome> = (p) => p.kind === 'disk' ? runDiskProbe(p) : p.kind === 'latency' ? runLatencyProbe(p)
-    : p.kind === 'kubelet' ? runKubeletProbe(p) : p.kind === 'alertmanager' ? runAlertmanagerProbe(p)
+    : p.kind === 'kubelet' ? runKubeletProbe(p) : p.kind === 'runners' ? runRunnersProbe(p) : p.kind === 'alertmanager' ? runAlertmanagerProbe(p)
     : kinds.has(p.kind) ? kinds.get(p.kind)!.run(p, this.ctx) : runHttpProbe(p);
   /** Second vantage point, asked before an anomaly wakes the monitoring lead. null = none configured. */
   witness: Witness | null;
   /** The same second vantage point for latency: ping from the witness machine. null = none configured (then a shared event has no witness). */
   pingWitness: PingWitness | null;
+  /** The control's ping from here (controlRound). null = no control (a test that doesn't ask for one). */
+  controlPing: PingRun | null = localPing;
   /** How the messages name the witness machine and this one. */
   witnessName: string;
   machine: string = hostname();
@@ -696,7 +989,7 @@ export class ProbeRunner {
     this.witnessName = cfg.probeWitness?.name ?? cfg.probeWitness?.ssh.replace(/^.*@/, '') ?? 'נקודה שנייה';
     const runner = this;  // eslint-disable-line @typescript-eslint/no-this-alias
     this.ctx = {
-      store, mailbox, lead: cfg.monitoringLeadId, inflight: this.inflight,
+      store, mailbox, get lead() { return cfg.monitoringLeadId; }, inflight: this.inflight,
       get probes() { return runner.probes; },
       state: (key) => this.state(key),
       run: (p) => this.run(p),
@@ -704,25 +997,43 @@ export class ProbeRunner {
       known: (id) => getIdentity(this.store, id)?.active === 1,
     };
     this.roots = new RootWatch(store, mailbox, inbox, cfg.monitoringLeadId);
-    this.roots.failingHttp = () => this.failingHttp().map((p) => p.key);
+    this.roots.failingService = (cluster) => this.failingService(this.probes.find((p) => p.key === cluster)?.project ?? cluster.split('/')[0]!);
   }
 
   get toggleKey(): string { return `${this.cfg.monitoringLeadId}/prod-probes`; }
 
-  reload(): ProbeSpec[] {
-    this.probes = loadProbes(this.cfg.companyDir);
+  /** The charters' probes as they are now. What a probe has gathered (probe_state, an open anomaly, its fail_for clock) is by its
+   *  key and stays. `live` (company-sync.ts): hq is running, and its probe kinds are those of the last deploy. A probe that runs
+   *  and whose new entry this hq can't read keeps running on the entry it had, instead of going quiet until the deploy, also over a
+   *  restart in between (KEPT_META); its new entry, and a new probe hq can't read, are told once. */
+  reload(opts: { live?: boolean } = {}): ProbeSpec[] {
+    this.roots.lead = this.cfg.monitoringLeadId;
+    const was = new Map(this.probes.map((p) => [p.key, p]));
+    const keptWas = JSON.parse(this.store.getMeta(KEPT_META) || '{}') as Record<string, ProbeSpec['raw']>;
+    const kept: typeof keptWas = {};
+    this.probes = loadProbes(this.cfg.companyDir).map((p) => {
+      if (p.kind !== 'unsupported') return p;
+      const raw = (opts.live && was.get(p.key)?.kind !== 'unsupported' ? was.get(p.key)?.raw : undefined) ?? keptWas[p.key];
+      const old = raw && parseCharterProbes(p.project, `---\n${JSON.stringify({ monitoring: [raw] })}\n---\n`).find((x) => x.key === p.key && x.kind !== 'unsupported');
+      if (old) kept[p.key] = old.raw;
+      const h = createHash('sha1').update(p.reason ?? '').digest('hex').slice(0, 8);
+      if (old || (opts.live && !p.unknownKind && !was.has(p.key))) this.mailbox.tell({ msg_id: `probe-${p.key}-waits-${h}`, from: 'hq', to: this.cfg.monitoringLeadId, kind: 'system', priority: 'next',
+        body: `${p.key} באמנה של ${p.project} ${old ? 'השתנה, ובינתיים רץ כמו קודם' : 'נוסף, ועוד לא רץ'}: ${p.reason}. אם זה תלוי בשינוי ב-company/local או במנוע, הוא מחכה לפריסה של hq. אחרת צריך לתקן את הרשומה.` });
+      return old ?? p;
+    });
+    this.store.setMeta(KEPT_META, JSON.stringify(kept));
     // A clock of a probe that no longer has fail_for (or is gone) would keep its retries going.
     for (const k of this.failFor.keys()) if (!this.probes.some((p) => p.key === k && p.failForMs != null)) this.failFor.delete(k);
-    const backfilled = backfillLatencyRows(this.store.db, this.probes);
+    const backfilled = opts.live ? 0 : backfillLatencyRows(this.store.db, this.probes);
     if (backfilled) this.store.emit('probes.backfilled', this.cfg.monitoringLeadId, { rows: backfilled });
     const bad = this.probes.filter((p) => p.kind === 'unsupported');
-    this.store.emit('probes.loaded', this.cfg.monitoringLeadId, { count: this.probes.length, unsupported: bad.map((p) => p.key) });
+    this.store.emit('probes.loaded', this.cfg.monitoringLeadId, { count: this.probes.length, unsupported: bad.map((p) => p.key), ...(Object.keys(kept).length ? { kept: Object.keys(kept) } : {}) });
     // Not silent: a probe of a kind this hq doesn't have (its module not loaded) is told once to the monitoring lead (the msg_id keeps
     // it to one per reason). A malformed entry of a known kind is in the event and the summary, with its reason.
     for (const p of bad.filter((x) => x.unknownKind)) {
       const h = createHash('sha1').update(p.reason ?? '').digest('hex').slice(0, 8);
       this.mailbox.tell({ msg_id: `probe-${p.key}-unsupported-${h}`, from: 'hq', to: this.cfg.monitoringLeadId, kind: 'system', priority: 'next',
-        body: `${p.key} באמנה של ${p.project} לא רץ: ${p.reason}. לטעון את הסוג (probeKindsDir, probe-kit.ts), או לתקן את הרשומה באמנה.` });
+        body: `${p.key} באמנה של ${p.project} לא רץ: ${p.reason}. אם הסוג נוסף ב-company/local/hq-probes או במנוע, הוא נטען בפריסה הבאה של hq. אחרת, לתקן את הרשומה באמנה.` });
     }
     return this.probes;
   }
@@ -754,27 +1065,84 @@ export class ProbeRunner {
     const crossed: ProbeSpec[] = [];
     const sustained: ProbeSpec[] = [];
     const round: { p: ProbeSpec; o: ProbeOutcome }[] = [];
-    await Promise.all([...due.map((p) => ({ p, retry: false })), ...retries.map((p) => ({ p, retry: true }))].map(async ({ p, retry }) => {
+    const dueLatency = due.filter((p) => p.kind === 'latency');
+    const control = dueLatency.length && this.controlPing ? this.controlRound(dueLatency, now, this.controlPing) : Promise.resolve();
+    const ran = await Promise.all([...due.map((p) => ({ p, retry: false })), ...retries.map((p) => ({ p, retry: true }))].map(async ({ p, retry }) => {
       this.inflight.add(p.key);
       try {
         const k = kinds.get(p.kind);
-        const o = await this.run(k?.prepare ? k.prepare(p, this.ctx) : p);
-        if (p.kind === 'latency') round.push({ p, o });
-        const r = this.record(p, o, true, now, retry);
-        if (r === 'crossed') crossed.push(p);
-        else if (r === 'sustained') sustained.push(p);
+        return { p, retry, o: await this.run(k?.prepare ? k.prepare(p, this.ctx) : p) };
       } finally { this.inflight.delete(p.key); }
     }));
+    // Recorded once the whole tick is in, so a slowness shared by several projects is seen as one before any of them counts it.
+    for (const { p, retry, o } of await this.sharedSlow(ran)) {
+      if (p.kind === 'latency') round.push({ p, o });
+      const r = this.record(p, o, true, now, retry);
+      if (r === 'crossed') crossed.push(p);
+      else if (r === 'sustained') sustained.push(p);
+    }
+    await control;
     if (round.length) await this.sharedRound(round, now);
     // After the round: a node that this round put inside a shared event has no anomaly of its own, as with loss.
     // Counted again: an event that ended this round no longer lends its loss to the run.
     for (const p of sustained) if (!this.outage?.members.has(p.key) && this.state(p.key)?.anomaly_open !== 1 && this.badRun(p, now) >= JITTER_SUSTAIN_ROUNDS) this.sustainedJitter(p, now);
     // A node inside an open shared event has no anomaly of its own: the event speaks for it.
     const own = crossed.filter((p) => !this.outage?.members.has(p.key));
-    if (own.length) await this.confirm(own);
+    if (own.length) await this.confirm(own, round);
     // The measurer episode is about http (the witness): a disk or a jittery node failing for days must not keep it muted.
     else if (!crossed.length && !this.probes.some((p) => p.kind === 'http' && p.prod !== false && (this.state(p.key)?.consecutive_failures ?? 0) > 0)) this.measurerEpisode = false;
     this.digest(now);
+  }
+
+  /** http probes of SHARED_SLOW_PROJECTS or more projects over their latency budget in one tick, with the right status, look like
+   *  the measurer stalling (its DNS, its CPU), not those services, which live on different servers (08/12 11:12: fourteen probes of
+   *  five projects at 5.1–5.3s). Only the second point decides it, as with loss: the witness is asked for one of them per project,
+   *  and only when every one is fine from there do they all become unknown, counted to no project, one event. Slow there too,
+   *  no witness, or it couldn't be asked: they count as before, so a real slowness across projects still wakes someone.
+   *  A status failure in the same tick is never part of it. */
+  private async sharedSlow<T extends { p: ProbeSpec; o: ProbeOutcome }>(ran: T[]): Promise<T[]> {
+    const slow = ran.filter(({ p, o }) => p.kind === 'http' && o.slow);
+    const projects = [...new Set(slow.map(({ p }) => p.project))];
+    if (projects.length < SHARED_SLOW_PROJECTS || !this.witness) return ran;
+    const witness = this.witness;
+    const asked = await Promise.all(projects.map(async (project) => {
+      const p = slow.find((x) => x.p.project === project)!.p;
+      return { p, w: await witness(p).catch((e: Error) => ({ unavailable: e.message })) };
+    }));
+    if (!asked.every(({ w }) => !('unavailable' in w) && w.ok)) return ran;
+    const host = this.host();
+    this.store.emit('probe.measurer_fault', this.cfg.monitoringLeadId, { kind: 'http_latency', machine: this.machine, projects,
+      probes: slow.map(({ p, o }) => ({ probe: p.key, latency_ms: o.latencyMs, dns_ms: o.dnsMs ?? null })),
+      witness: asked.map(({ p, w }) => ({ probe: p.key, latency_ms: (w as ProbeOutcome).latencyMs })), ...host });
+    return ran.map((x) => !slow.includes(x) ? x : { ...x, o: { ...x.o, ok: false, unknown: true, slow: undefined,
+      error: `${x.o.error}; איטיות משותפת ל-${projects.length} פרויקטים באותו סבב, ותקינים מ-${this.witnessName}: אירוע של המודד, לא של השירות` } });
+  }
+
+  /** The control of a latency round: the same ping to each control host its probes name (CONTROL_HOST by default), from here,
+   *  judged by CONTROL_LIMITS. Recorded in probe_results as `control:<host>` with the round's ts, ok = clean (no avg, mdev or loss
+   *  over the bar), jitter as a node's (jitterOnly), and no probe_state: it is no probe, wakes no one, and only the digest reads it.
+   *  A control with no reading (no summary, or not one reply: ICMP blocked on the way out reads as 100% loss) is no measurement, not a
+   *  dirty one; and a round is recorded only when every control host of it has a reading, so a clean one never stands for one unread.
+   *  Never throws: a failing control must not stop the nodes' round. */
+  private async controlRound(latency: ProbeSpec[], now: number, ping: PingRun): Promise<void> {
+    try {
+      const hosts = new Map<string, number>();
+      for (const p of latency) hosts.set(p.latency!.control, Math.max(hosts.get(p.latency!.control) ?? 0, p.timeoutMs));
+      const read = await Promise.all([...hosts].map(async ([host, timeoutMs]) => {
+        const spec: ProbeSpec = { key: `${CONTROL_PREFIX}${host}`, project: '', id: host, kind: 'latency', method: 'GET', expect: [], maxLatencyMs: null,
+          latency: { host, control: host, ...CONTROL_LIMITS }, everyMs: latency[0]!.everyMs, timeoutMs, failAfter: 0, failForMs: null, raw: {} };
+        return { spec, o: await runLatencyProbe(spec, ping) };
+      }));
+      const unread = read.filter(({ o }) => o.unknown || !o.ping || o.ping.received === 0);
+      if (unread.length) {
+        for (const { spec, o } of unread) this.store.emit('probe.control_unknown', this.cfg.monitoringLeadId, { host: spec.latency!.host, error: o.error });
+        return;
+      }
+      const ins = this.store.db.prepare(`INSERT INTO probe_results (probe_id, ok, status, latency_ms, error, ts, jitter, loss_percent, avg_ms, mdev_ms) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`);
+      for (const { spec, o } of read) ins.run(spec.key, o.ok ? 1 : 0, o.latencyMs, o.error, now, jitterOnly(spec, o) ? 1 : 0, o.ping!.lossPercent, o.ping!.avg, o.ping!.mdev);
+    } catch (e) {
+      this.store.emit('probe.control_unknown', this.cfg.monitoringLeadId, { error: (e as Error).message });
+    }
   }
 
   /** One round of root signals on a cluster. Its time is noted in probe_state (when it is due); its findings live in root_findings. */
@@ -827,19 +1195,52 @@ export class ProbeRunner {
     });
   }
 
-  /** The witness's ping to the nodes that lost here: a line per node, and whether it could be asked at all. */
-  private async witnessPing(lost: { p: ProbeSpec; o: ProbeOutcome }[]): Promise<{ available: boolean; lines: string[] }> {
+  /** What of `project`'s service fails now, a line each: the service path as its charter defines it. An http probe that isn't
+   *  `prod: false` (e2e among them) past its fail_after or with an anomaly open; a registered kind marked `service` the same way;
+   *  an alert of its Alertmanager named in `service_alerts` (MessageNotDelivered), open in production and not on its way out. Not
+   *  any critical alert (a certificate expiring in days), and not another project's failure. */
+  private failingService(project: string): string[] {
+    const out: string[] = [];
+    for (const p of this.probes) {
+      if (p.project !== project || !isService(p.kind) || p.prod === false) continue;
+      if (p.kind === 'alertmanager') {
+        const names = new Set(p.alertmanager!.serviceAlerts ?? []);
+        if (!names.size) continue;
+        let st: Partial<AmState> = {};
+        try { st = JSON.parse(this.store.getMeta(`probes.alertmanager.${p.key}`) || '{}') as Partial<AmState>; } catch { /* unreadable: nothing open */ }
+        const nonProd = new Set(p.alertmanager!.nonProd ?? []);
+        const open = [...new Set(Object.values(st.open ?? {}).filter((o) => names.has(o.alertname) && !o.warning && o.goneSince == null && !nonProd.has(o.ns)).map((o) => o.alertname))];
+        if (open.length) out.push(`${p.key}: ${open.join(', ')}`);
+        continue;
+      }
+      const s = this.state(p.key);
+      if (s && (s.anomaly_open === 1 || s.consecutive_failures >= p.failAfter)) out.push(p.key);
+    }
+    return out;
+  }
+
+  /** The witness's ping to the nodes that lost here: a line per node, whether it could be asked at all, and whether it saw
+   *  every one of them clean (witnessClean). `readings` by probe key, for the measurement event. */
+  private async witnessPing(lost: { p: ProbeSpec; o: ProbeOutcome }[]): Promise<{ available: boolean; clean: boolean; lines: string[]; readings: Map<string, PingStats | null> }> {
     const w = this.pingWitness ? await this.pingWitness(lost.map(({ p }) => p.latency!.host), Math.max(...lost.map(({ p }) => p.timeoutMs)))
       : { unavailable: 'לא הוגדרה נקודה שנייה' };
     const name = this.witnessName;
-    if ('unavailable' in w) return { available: false, lines: [`ping מ-${name}: אין witness (${w.unavailable}).`] };
+    if ('unavailable' in w) return { available: false, clean: false, readings: new Map(), lines: [`ping מ-${name}: אין witness (${w.unavailable}).`] };
     const there = lost.map(({ p }) => ({ p, s: w.get(p.latency!.host) ?? null }));
-    const alsoLost = there.filter(({ p, s }) => s && s.lossPercent > p.latency!.maxLossPercent).length;
+    const alsoLost = there.filter(({ s }) => s && !witnessClean(s)).length;  // any loss there, the same bar as clean
     const read = there.filter(({ s }) => s).length;
-    return { available: true, lines: [
-      `ping מ-${name}: ${alsoLost} מתוך ${read} מאבדים גם משם. ${alsoLost === 0 ? `מ-${name} הנודים תקינים: כנראה הנתיב של ${this.machine}, לא הנודים.` : alsoLost * 2 > read ? `גם ${name} רואה אובדן: כנראה בנודים או ב-Contabo.` : 'תמונה חלקית.'}`,
+    const clean = there.every(({ s }) => witnessClean(s));  // the line says "clean" only when the decision does (a node without a reading isn't)
+    return { available: true, clean, readings: new Map(there.map(({ p, s }) => [p.key, s])), lines: [
+      `ping מ-${name}: ${alsoLost} מתוך ${read} מאבדים גם משם. ${clean ? `מ-${name} הנודים תקינים: כנראה הנתיב של ${this.machine}, לא הנודים.` : alsoLost * 2 > read ? `גם ${name} רואה אובדן: כנראה בנודים או ב-the provider.` : alsoLost ? 'תמונה חלקית.' : `לא לכל הנודים יש סיכום מ-${name}, ולכן זה לא אומת משם.`}`,
       ...there.map(({ p, s }) => `- ${p.key} מ-${name}: ${s ? pingEvidence(s) : 'אין סיכום מובן'}`),
     ] };
+  }
+
+  /** Loss here that the witness saw clean: the measurer's, recorded with both sides' readings (as measurerFault does for http). */
+  private latencyMeasurerEvent(lost: { p: ProbeSpec; o: ProbeOutcome }[], readings: Map<string, PingStats | null>, shared: boolean): void {
+    const side = (s: PingStats | null | undefined) => s ? { loss_percent: s.lossPercent, avg_ms: s.avg, mdev_ms: s.mdev } : null;
+    this.store.emit('probe.measurer_fault', this.cfg.monitoringLeadId, { kind: 'latency', shared, machine: this.machine, witness: this.witnessName,
+      nodes: lost.map(({ p, o }) => ({ probe: p.key, host: p.latency!.host, here: side(o.ping), witness: side(readings.get(p.key)) })), ...this.host() });
   }
 
   /** The shared-event part of a body: the nodes, how many were checked, the measurer, and http at this moment. */
@@ -865,13 +1266,19 @@ export class ProbeRunner {
     const o = this.outage;
     if (lost.length > SHARED_MIN_NODES) {
       if (!o) {
-        this.outage = { since: now, lastRound: now, rounds: 1, members: new Set(lost.map(({ p }) => p.key)), owner: false, held: false };
         const seen = await this.witnessPing(lost);
-        this.mailbox.tell({ msg_id: `probe-shared-${now}`, from: 'hq', to: lead, kind: 'probe_anomaly', urgency: 'urgent', priority: 'now', body: [
-          'נפילה משותפת ברשת: אירוע אחד, לא התראה לכל נוד.', ...this.sharedFacts(lost, known.length), ...seen.lines,
-          `אם זה נמשך גם בסבב הבא (יותר מ-${SHARED_PERSIST_MS / 60_000} דקות), תצא התראה דחופה ${pre('ל', this.mailbox.names.owner.name)}, אבל רק אם נכשל גם probe של http או שאין witness.`,
-        ].join('\n') });
-        this.store.emit('probe.shared_outage', lead, { nodes: lost.map(({ p }) => p.key), checked: known.length, witness: seen.available });
+        this.outage = { since: now, lastRound: now, rounds: 1, members: new Set(lost.map(({ p }) => p.key)), owner: false, held: false, ...(seen.clean ? { measurer: true } : {}) };
+        if (seen.clean) {
+          // The witness sees every one of them clean: the measurer's path, not the nodes. Recorded, one quiet note, no alert.
+          this.latencyMeasurerEvent(lost, seen.readings, true);
+          this.mailbox.tell({ msg_id: `probe-shared-${now}-measurer`, from: 'hq', to: lead, kind: 'system', priority: 'next', body: [
+            `אירוע מדידה על ${this.machine}, לא נפילה ברשת: ${lost.length} נודים איבדו pings מכאן, ו-${this.witnessName} רואה את כולם תקינים (0% אובדן).`,
+            ...this.sharedFacts(lost, known.length), ...seen.lines,
+            `לא הערתי אותך כתקלה. כל עוד זה נמשך ${this.witnessName} בודק שוב בכל סבב, ואם גם הוא יראה אובדן או לא יענה, תצא התראה דחופה.`,
+          ].join('\n') });
+          return;
+        }
+        this.sharedAlert(lost, known.length, now, seen);
         return;
       }
       if (now > o.lastRound) { o.rounds++; o.lastRound = now; }
@@ -879,13 +1286,27 @@ export class ProbeRunner {
       const joined = lost.filter(({ p }) => !o.members.has(p.key));
       for (const { p } of joined) o.members.add(p.key);
       if (joined.length) this.mailbox.tell({ msg_id: `probe-shared-${o.since}-joined-${now}`, from: 'hq', to: lead, kind: 'system', priority: 'next',
-        body: [`הצטרפו לנפילה המשותפת ברשת (עכשיו ${lost.length} מתוך ${known.length} נודים):`,
+        body: [`הצטרפו ${o.measurer ? `לאירוע המדידה על ${this.machine}` : 'לנפילה המשותפת ברשת'} (עכשיו ${lost.length} מתוך ${known.length} נודים):`,
           ...joined.map(({ p, o: r }) => `- ${p.key} (${p.latency!.host}): אובדן ${r.ping?.lossPercent ?? '?'}%, avg ${r.ping?.avg ?? '—'}ms`)].join('\n') });
       this.outage = o;
+      let seen: Awaited<ReturnType<ProbeRunner['witnessPing']>> | undefined;
+      if (o.measurer) {
+        // Still the measurer's only while the witness keeps seeing them clean, asked again every round.
+        seen = await this.witnessPing(lost);
+        if (seen.clean) { this.latencyMeasurerEvent(lost, seen.readings, true); return; }
+        // From here it is a network event that starts now: רותם gets the urgent alert and the usual SHARED_PERSIST_MS before the
+        // owner, not a clock that ran while it was only the measurer's.
+        o.measurer = false;
+        o.since = now;
+        o.rounds = 1;
+        this.outage = o;
+        this.sharedAlert(lost, known.length, now, { available: seen.available, lines: [`עד עכשיו ${this.witnessName} ראה את הנודים תקינים, וזה נרשם כאירוע מדידה. בסבב הזה כבר לא.`, ...seen.lines] });
+        return;
+      }
       if (o.owner || o.rounds < 2 || now - o.since < SHARED_PERSIST_MS) return;
       // Lasting. The owner hears of it only when something says it is real: http failing too, or no second point to say otherwise.
       const bad = this.failingHttp();
-      const seen = await this.witnessPing(lost);
+      seen ??= await this.witnessPing(lost);
       const minutes = Math.round((now - o.since) / 60_000);
       if (bad.length || !seen.available) {
         o.owner = true;
@@ -910,13 +1331,23 @@ export class ProbeRunner {
     this.outage = null;
     this.store.setMeta(OUTAGE_LAST_META, JSON.stringify({ end: now, members: [...o.members] }));
     const minutes = Math.round((now - o.since) / 60_000);
-    const body = `הנפילה המשותפת ברשת נגמרה אחרי ${minutes} דקות: בסבב האחרון ${lost.length} מתוך ${known.length} נודים איבדו pings.`;
+    const body = `${o.measurer ? `אירוע המדידה על ${this.machine}` : 'הנפילה המשותפת ברשת'} נגמר${o.measurer ? '' : 'ה'} אחרי ${minutes} דקות: בסבב האחרון ${lost.length} מתוך ${known.length} נודים איבדו pings.`;
     this.mailbox.tell({ msg_id: `probe-shared-${o.since}-recovered`, from: 'hq', to: lead, kind: 'system', priority: 'next', body });
     if (o.owner) {
       this.mailbox.tell({ msg_id: `probe-shared-${o.since}-owner-recovered`, from: lead, to: OWNER, priority: 'next', body: `חזר לתקין. ${body}` });
       this.inbox?.resolveByRef('incident', `probe-shared-${o.since}`);
     }
-    this.store.emit('probe.shared_recovered', lead, { since: o.since, owner: o.owner });
+    this.store.emit('probe.shared_recovered', lead, { since: o.since, owner: o.owner, ...(o.measurer ? { measurer: true } : {}) });
+  }
+
+  /** The urgent shared-event alert to the monitoring lead (its msg_id by the event's start, so it goes out once). */
+  private sharedAlert(lost: { p: ProbeSpec; o: ProbeOutcome }[], checked: number, since: number, seen: { available: boolean; lines: string[] }): void {
+    const lead = this.cfg.monitoringLeadId;
+    this.mailbox.tell({ msg_id: `probe-shared-${since}`, from: 'hq', to: lead, kind: 'probe_anomaly', urgency: 'urgent', priority: 'now', body: [
+      'נפילה משותפת ברשת: אירוע אחד, לא התראה לכל נוד.', ...this.sharedFacts(lost, checked), ...seen.lines,
+      `אם זה נמשך גם בסבב הבא (יותר מ-${SHARED_PERSIST_MS / 60_000} דקות), תצא התראה דחופה ${pre('ל', this.mailbox.names.owner.name)}, אבל רק אם נכשל גם probe של http או שאין witness.`,
+    ].join('\n') });
+    this.store.emit('probe.shared_outage', lead, { nodes: lost.map(({ p }) => p.key), checked, witness: seen.available });
   }
 
   /** More than half of the http probes failing at once points at the measurer, not at the projects. */
@@ -927,11 +1358,13 @@ export class ProbeRunner {
   }
 
   /** Probes that reached fail_after: ask the second vantage point before waking anyone. */
-  private async confirm(crossedAll: ProbeSpec[]): Promise<void> {
+  private async confirm(crossedAll: ProbeSpec[], round: { p: ProbeSpec; o: ProbeOutcome }[] = []): Promise<void> {
     let crossed = crossedAll;
     const majority = this.majorityFailing();
-    // Disk, latency and the other kinds are measured from here only: the witness checks http, nothing to verify from there.
-    for (const p of crossed.filter((c) => c.kind !== 'http')) this.openAnomaly(p);
+    // Disk and the other kinds are measured from here only. Latency is pinged again from the witness (confirmLatency); http by curl below.
+    for (const p of crossed.filter((c) => c.kind !== 'http' && c.kind !== 'latency')) this.openAnomaly(p);
+    const lat = round.filter(({ p }) => p.kind === 'latency' && crossed.includes(p));
+    if (lat.length) await this.confirmLatency(lat);
     crossed = crossed.filter((c) => c.kind === 'http');
     if (!crossed.length) return;
     const verdicts = await Promise.all(crossed.map(async (p) => ({ p, w: this.witness ? await this.witness(p) : { unavailable: 'לא הוגדרה נקודה שנייה' } as WitnessOutcome })));
@@ -952,6 +1385,29 @@ export class ProbeRunner {
     }
     if (!measurer.length) this.measurerEpisode = false;
     else this.measurerFault(measurer.map(({ p, w }) => ({ p, w: w as ProbeOutcome })), majority);
+  }
+
+  /** Nodes past fail_after on loss: the witness pings them now. Clean from there → a measurement event and one quiet note per stretch
+   *  (PATH_TOLD_META, so a restart doesn't tell it again), asked again next round while it lasts; loss there, no reading, or no witness → the anomaly, as before. */
+  private async confirmLatency(lost: { p: ProbeSpec; o: ProbeOutcome }[]): Promise<void> {
+    const seen = await this.witnessPing(lost);
+    const clean = lost.filter(({ p }) => witnessClean(seen.readings.get(p.key)));
+    for (const { p } of lost.filter((x) => !clean.includes(x))) {
+      const s = seen.readings.get(p.key);
+      this.openAnomaly(p, !seen.available ? `לא אומת מנקודה שנייה: ${seen.lines[0]}`
+        : `ping מ-${this.witnessName}: ${s ? `${pingEvidence(s)}. מאומת גם משם.` : 'אין סיכום מובן, לא אומת משם.'}`);
+    }
+    if (!clean.length) return;
+    this.latencyMeasurerEvent(clean, seen.readings, false);
+    const fresh = clean.filter(({ p }) => !this.store.getMeta(`${PATH_TOLD_META}.${p.key}`));
+    if (!fresh.length) return;
+    for (const { p } of fresh) this.store.setMeta(`${PATH_TOLD_META}.${p.key}`, String(this.store.now()));
+    this.mailbox.tell({ msg_id: `probe-measurer-latency-${this.store.now()}`, from: 'hq', to: this.cfg.monitoringLeadId, kind: 'system', priority: 'next',
+      body: [
+        `אירוע מדידה על ${this.machine}, לא תקלה בנודים: ${fresh.map(({ p }) => p.key).join(', ')} מאבדים pings מכאן, ו-${this.witnessName} רואה אותם תקינים (0% אובדן).`,
+        ...fresh.flatMap(({ p, o }) => [`- ${p.key} מ-${this.machine}: ${o.ping ? pingEvidence(o.ping) : o.error ?? '—'}`, `- ${p.key} מ-${this.witnessName}: ${pingEvidence(seen.readings.get(p.key)!)}`]),
+        `לא נפתחה חריגה ולא הערתי אותך כתקלה. ${this.witnessName} בודק שוב בכל סבב, ואם גם הוא יראה אובדן או לא יענה, תצא חריגה כרגיל.`,
+      ].join('\n') });
   }
 
   /** The probe failed here and passed there: an incident on the measuring host, not a production anomaly. */
@@ -982,7 +1438,7 @@ export class ProbeRunner {
       // No answer is not a failure: the streak and any open anomaly stay as they were; only the attempt is noted.
       this.store.db.prepare(`INSERT INTO probe_state (probe_id, project, last_run_at, last_error) VALUES (?, ?, ?, ?)
         ON CONFLICT(probe_id) DO UPDATE SET last_run_at = excluded.last_run_at, last_error = excluded.last_error`).run(p.key, p.project, retry ? (prev?.last_run_at ?? now) : now, o.error);
-      this.store.emit('probe.unknown', this.cfg.monitoringLeadId, { probe: p.key, error: o.error });
+      this.store.emit('probe.unknown', this.cfg.monitoringLeadId, { probe: p.key, error: o.error, ...(o.dnsMs != null ? { dns_ms: o.dnsMs } : {}) });
       if (p.kind === 'alertmanager' && o.alerts) this.alertmanagerRound(p, o.alerts, now);  // its blindness is counted from unknowns
       kinds.get(p.kind)?.round?.(p, o, this.ctx, now);  // so is a registered kind's, when it has its own
       return undefined;
@@ -990,6 +1446,8 @@ export class ProbeRunner {
     // Jitter without loss is noted (ok=0, jitter=1) and doesn't advance the loss streak; alone it wakes no one until it lasts (JITTER_SUSTAIN_ROUNDS).
     const jitter = jitterOnly(p, o);
     const healthy = o.ok || jitter;
+    // A stretch of loss the witness saw clean ends with a healthy sample: the next one is told again.
+    if (healthy && p.kind === 'latency' && this.store.getMeta(`${PATH_TOLD_META}.${p.key}`)) this.store.setMeta(`${PATH_TOLD_META}.${p.key}`, '');
     // A retry that passes ends the retries, but the streak of scheduled failures stays (a flapping service still reaches fail_after);
     // with an anomaly open it is a recovery like any other.
     const fails = retry ? (healthy && prev?.anomaly_open === 1 ? 0 : prev?.consecutive_failures ?? 0)
@@ -1007,8 +1465,8 @@ export class ProbeRunner {
         lasted = now - ff.since >= p.failForMs && (!retry || !ff.asked);
       }
     }
-    this.store.db.prepare(`INSERT INTO probe_results (probe_id, ok, status, latency_ms, error, ts, jitter, loss_percent, avg_ms, mdev_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(p.key, o.ok ? 1 : 0, o.status, o.latencyMs, o.error, now, jitter ? 1 : 0, o.ping?.lossPercent ?? null, o.ping?.avg ?? null, o.ping?.mdev ?? null);
+    this.store.db.prepare(`INSERT INTO probe_results (probe_id, ok, status, latency_ms, error, ts, jitter, loss_percent, avg_ms, mdev_ms, dns_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(p.key, o.ok ? 1 : 0, o.status, o.latencyMs, o.error, now, jitter ? 1 : 0, o.ping?.lossPercent ?? null, o.ping?.avg ?? null, o.ping?.mdev ?? null, o.dnsMs ?? null);
     this.store.db.prepare(`INSERT INTO probe_state (probe_id, project, consecutive_failures, last_run_at, last_ok_at, last_status, last_latency_ms, last_error)
         VALUES (@k, @project, @fails, @now, @ok_at, @status, @lat, @err)
       ON CONFLICT(probe_id) DO UPDATE SET consecutive_failures = @fails, last_run_at = @now,
@@ -1016,11 +1474,12 @@ export class ProbeRunner {
       .run({ k: p.key, project: p.project, fails, now: retry ? (prev?.last_run_at ?? now) : now, ok_at: o.ok ? now : null, status: o.status, lat: o.latencyMs, err: o.error });
     // The verdict, not the readings (alerts, pods, versions…): their rounds below take them from `o`, and nobody reads them
     // back from the log. One kind's result was 216KB a minute: probe.result was 1.8GB of the 2.9GB hq.db (task 1547).
-    const { alerts: _a, versions: _v, ...verdict } = o as ProbeOutcome & Record<string, unknown>;
+    const { alerts: _a, versions: _v, runners: _r, ...verdict } = o as ProbeOutcome & Record<string, unknown>;
     const k = kinds.get(p.kind);
     for (const f of k?.readings ?? []) delete verdict[f];
     this.store.emit('probe.result', this.cfg.monitoringLeadId, { probe: p.key, ...verdict, error: verdict.error?.slice(0, 2000) ?? null });
     if (p.kind === 'kubelet') { if (o.versions) this.kubeletSkew(p, o.versions, now); return undefined; }
+    if (p.kind === 'runners') { if (o.runners) this.runnersDown(p, o.runners, now); return undefined; }
     if (p.kind === 'alertmanager') { if (o.alerts) this.alertmanagerRound(p, o.alerts, now); return undefined; }
     k?.round?.(p, o, this.ctx, now);
     if (k?.ownMessages) return undefined;
@@ -1083,6 +1542,22 @@ export class ProbeRunner {
     this.store.db.prepare('UPDATE probe_state SET anomaly_open = ? WHERE probe_id = ?').run(Object.keys(off).length ? 1 : 0, p.key);
   }
 
+  /** Runner units down past max_inactive against what was told (runners.ts): one message per unit, held until it is active again.
+   *  Not fail_after: the threshold is the unit's own time down. The state is in meta, so a restart doesn't tell it again. */
+  private runnersDown(p: ProbeSpec, r: RunnersReading, now: number): void {
+    const key = `probes.runners.${p.key}`;
+    let prev: RunnersState = {};
+    try { prev = (JSON.parse(this.store.getMeta(key) || '{}') ?? {}) as RunnersState; } catch { /* unreadable: none open */ }
+    const { state, messages } = runnersRound(p.key, p.runners!, prev, r, now);
+    const lead = this.cfg.monitoringLeadId;
+    for (const m of messages) {
+      this.mailbox.tell({ msg_id: m.id, from: 'hq', to: lead, kind: m.anomaly ? 'probe_anomaly' : 'system', priority: 'next', body: m.body });
+      this.store.emit(m.event, lead, { probe: p.key, units: m.anomaly ? Object.keys(state).filter((u) => !(u in prev)) : Object.keys(prev).filter((u) => !(u in state)) });
+    }
+    this.store.setMeta(key, JSON.stringify(state));
+    this.store.db.prepare('UPDATE probe_state SET anomaly_open = ? WHERE probe_id = ?').run(Object.keys(state).length ? 1 : 0, p.key);
+  }
+
   /** The cluster's critical alerts against what was told (alertmanager.ts). Not fail_after: Alertmanager's rules already have their `for:`.
    *  The state is in meta, so a restart doesn't wake רותם again for what is still open. */
   private alertmanagerRound(p: ProbeSpec, reading: AmReading, now: number): void {
@@ -1090,7 +1565,7 @@ export class ProbeRunner {
     let prev: AmState = { open: {}, blind: {} };
     try { prev = { ...prev, ...(JSON.parse(this.store.getMeta(key) || '{}') as Partial<AmState>) }; } catch { /* unreadable: nothing open */ }
     const am = p.alertmanager!;
-    const { state, messages } = amRound(p.key, am.target, prev, reading, now, { toOwner: pre('ל', this.mailbox.names.owner.name), nonProd: am.nonProd, resolveAfterMs: am.resolveAfterMs });
+    const { state, messages } = amRound(p.key, am.target, prev, reading, now, { toOwner: pre('ל', this.mailbox.names.owner.name), nonProd: am.nonProd, resolveAfterMs: am.resolveAfterMs, quiet: am.quiet });
     // `notify` in the charter, else רותם. An identity that isn't in org.yaml (a typo) would wake a worker that doesn't exist and no one
     // would know: its messages go to רותם, with a line that says why. Each of `cc` gets a copy (its own msg_id, so it is delivered once),
     // as a system message at `next` or `later`, never urgent: the one notified handles it, the copy doesn't send a second ask.
@@ -1116,23 +1591,35 @@ export class ProbeRunner {
 
   /** Samples in a row, newest back, with no clean one (jitter or loss), up to JITTER_SUSTAIN_ROUNDS. Unknowns are not recorded here.
    *  Only samples from the last JITTER_SUSTAIN_ROUNDS intervals (a gap, like hq down, starts over), and for a node that was in the
-   *  last shared event only samples after it ended: its loss there was the event's. */
+   *  last shared event only samples after it ended: its loss there was the event's. Jitter in a shared jitter round is skipped. */
   private badRun(p: ProbeSpec, now: number): number { return this.badRows(p, now).length; }
 
   /** The time of the oldest sample of the run badRun counts (now when there is none). */
   private runStart(p: ProbeSpec, now: number): number { return this.badRows(p, now).at(-1)?.ts ?? now; }
 
   private badRows(p: ProbeSpec, now: number): { ok: number; ts: number }[] {
-    let from = now - JITTER_SUSTAIN_ROUNDS * p.everyMs - ROUND_SLACK_MS;
+    // A shared jitter round is the event's: its sample is skipped, neither continuing the run nor breaking it, so the window
+    // reaches one round further back for each sample skipped (up to SHARED_SKIP_MAX of them).
+    const base = now - JITTER_SUSTAIN_ROUNDS * p.everyMs - ROUND_SLACK_MS;
+    let floor = base - SHARED_SKIP_MAX * p.everyMs;
     try {
       const last = JSON.parse(this.store.getMeta(OUTAGE_LAST_META) || 'null') as { end: number; members: string[] } | null;
-      if (last?.members.includes(p.key)) from = Math.max(from, last.end - 1);
+      if (last?.members.includes(p.key)) floor = Math.max(floor, last.end - 1);
     } catch { /* unreadable: no event */ }
-    const rows = this.store.db.prepare('SELECT ok, ts FROM probe_results WHERE probe_id = ? AND ts > ? ORDER BY id DESC LIMIT ?')
-      .all(p.key, from, JITTER_SUSTAIN_ROUNDS) as { ok: number; ts: number }[];
-    const i = rows.findIndex((r) => r.ok === 1);
-    return i < 0 ? rows : rows.slice(0, i);
+    const shared = new Set(sharedJitterRounds(this.store.db, this.probes, floor, now));
+    const rows = this.store.db.prepare('SELECT ok, jitter, ts FROM probe_results WHERE probe_id = ? AND ts > ? ORDER BY id DESC')
+      .all(p.key, floor) as { ok: number; jitter: number; ts: number }[];
+    const run: { ok: number; ts: number }[] = [];
+    let skipped = 0;
+    for (const r of rows) {
+      if (r.ts <= base - skipped * p.everyMs || run.length === JITTER_SUSTAIN_ROUNDS) break;
+      if (r.jitter === 1 && shared.has(r.ts)) { skipped++; continue; }
+      if (r.ok === 1) break;
+      run.push(r);
+    }
+    return run;
   }
+
 
   /** Jitter that lasted JITTER_SUSTAIN_ROUNDS: urgent only with an impact in its window (jitterImpact). Without one it is noted
    *  once per run (probe.jitter_quiet, cleared by a clean sample) and wakes no one; nothing opens, so no "recovered" follows either.
@@ -1161,7 +1648,7 @@ export class ProbeRunner {
     this.store.db.prepare('UPDATE probe_state SET anomaly_open = 1 WHERE probe_id = ?').run(p.key);
     const ff = this.failFor.get(p.key);
     const lasted = ff && p.failForMs != null && now - ff.since >= p.failForMs ? Math.round((now - ff.since) / 1000) : null;
-    const recent = this.store.db.prepare('SELECT ok, status, latency_ms, error, ts FROM probe_results WHERE probe_id = ? ORDER BY id DESC LIMIT ?')
+    const recent = this.store.db.prepare('SELECT ok, status, latency_ms, error, ts FROM probe_results WHERE probe_id = ? ORDER BY ts DESC, id DESC LIMIT ?')
       .all(p.key, sustained ? JITTER_SUSTAIN_ROUNDS : lasted != null ? Math.max(p.failAfter, Math.min(10, Math.ceil(lasted * 1000 / FAIL_FOR_RETRY_MS) + 1)) : p.failAfter) as { status: number | null; latency_ms: number | null; error: string | null; ts: number }[];
     const lastOk = st?.last_ok_at ? new Date(st.last_ok_at).toISOString() : 'אף פעם (מאז שהתחלנו לבדוק)';
     // `prod: false`: the same evidence, at `later` and low urgency (03/11: not production).
@@ -1189,17 +1676,18 @@ export class ProbeRunner {
   summary() {
     return this.probes.map((p) => ({ key: p.key, kind: p.kind, url: p.url ?? null, ...(p.disk ? { disk: p.disk.target } : {}), ...(p.latency ? { latency: p.latency.host } : {}),
       ...(p.reason ? { reason: p.reason } : {}),
-      ...(p.kubelet ? { kubelet: p.kubelet.target } : {}), ...(p.cluster ? { cluster: p.cluster.ssh } : {}),
+      ...(p.kubelet ? { kubelet: p.kubelet.target } : {}), ...(p.runners ? { runners: p.runners.target, machine: p.runners.machine, max_inactive_ms: p.runners.maxInactiveMs } : {}), ...(p.cluster ? { cluster: p.cluster.ssh } : {}),
       ...(kinds.get(p.kind)?.summary?.(p, this.ctx) ?? {}),
       ...(p.alertmanager ? { alertmanager: p.alertmanager.target, namespaces: p.alertmanager.namespaces, non_prod: p.alertmanager.nonProd ?? [], resolve_after_ms: p.alertmanager.resolveAfterMs ?? RESOLVE_AFTER_MS,
         ...(p.alertmanager.match ? { match: p.alertmanager.match } : {}), ...(p.alertmanager.exclude ? { exclude: p.alertmanager.exclude } : {}),
         ...(p.alertmanager.critical ? { critical: p.alertmanager.critical } : {}), ...(p.alertmanager.warning ? { warning: p.alertmanager.warning } : {}),
-        ...(p.alertmanager.notify ? { notify: p.alertmanager.notify } : {}), ...(p.alertmanager.cc ? { cc: p.alertmanager.cc } : {}) } : {}),
+        ...(p.alertmanager.notify ? { notify: p.alertmanager.notify } : {}), ...(p.alertmanager.cc ? { cc: p.alertmanager.cc } : {}),
+        ...(p.alertmanager.serviceAlerts ? { service_alerts: p.alertmanager.serviceAlerts } : {}) } : {}),
       every_ms: p.everyMs, ...(p.failForMs != null ? { fail_for_ms: p.failForMs } : {}), ...(this.state(p.key) ?? {}) }));
   }
 
-  prune(olderThanMs = 7 * 86_400_000): void {
-    this.store.db.prepare('DELETE FROM probe_results WHERE ts < ?').run(this.store.now() - olderThanMs);
-    this.roots.prune(olderThanMs);
+  async prune(olderThanMs = 7 * 86_400_000): Promise<void> {
+    await this.store.pruneOldest('probe_results', olderThanMs);
+    await this.roots.prune(olderThanMs);
   }
 }

@@ -9,9 +9,14 @@
 //   caddy <state>/deploy/caddy.sha
 // The task of a PR is its branch, company-t<id> (hq names every task branch so), from one `gh pr list`.
 //
+// Where it goes: with a token (HQ_TOKEN, or <state>/api-token, as on hq's own server) POST HQ_URL/api/deploys, as
+// always. Without one, POST /v1/deploys on <state>/hq.sock: on a node (ci-host, ci-host2) that is hq's own socket, forwarded
+// by hq over ssh (nodes.ts), so a deploy there reports with nothing copied to it (task 3515).
+//
 //   node scripts/deploy-report.mjs <target> <sha>
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { request } from 'node:http';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -56,6 +61,40 @@ export function tasksOf(prs, merged) {
     .filter(Boolean).map(Number);
 }
 
+/**
+ * Where the report goes: the token API when there is a token (HQ_URL with it, too), else hq.sock when it is there.
+ * `{url, token}` | `{socket}` | null (neither: nothing to send through).
+ */
+export function hqTarget(env, state, exists = existsSync, read) {
+  const token = env.HQ_TOKEN || read(join(state, 'api-token'));
+  if (token) return { url: env.HQ_URL || 'http://127.0.0.1:7420', token };
+  const socket = join(state, 'hq.sock');
+  return exists(socket) ? { socket } : null;
+}
+
+/** POST the report; resolves to hq's {status, text}. */
+export function send(target, report) {
+  const body = JSON.stringify(report);
+  if (target.url) {
+    return fetch(`${target.url}/api/deploys`, {
+      method: 'POST', headers: { authorization: `Bearer ${target.token}`, 'content-type': 'application/json' },
+      body, signal: AbortSignal.timeout(15_000),
+    }).then(async (res) => ({ status: res.status, text: await res.text() }));
+  }
+  return new Promise((resolve, reject) => {
+    const req = request({ socketPath: target.socket, path: '/v1/deploys', method: 'POST', timeout: 15_000,
+      headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8') }));
+      res.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('timed out')));
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
 function git(...args) {
   return execFileSync('git', args, { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
 }
@@ -83,13 +122,11 @@ async function main() {
       '--json', 'number,headRefName'], { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 30_000 }));
     tasks = tasksOf(prs, merged);
   } catch { /* gh missing or offline: PR numbers alone still match tasks that gave theirs */ }
-  const token = process.env.HQ_TOKEN ?? read(join(state, 'api-token'));
-  const res = await fetch(`${process.env.HQ_URL ?? 'http://127.0.0.1:7420'}/api/deploys`, {
-    method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ project: PROJECT, sha, target, prs, tasks }), signal: AbortSignal.timeout(15_000),
-  });
-  if (!res.ok) throw new Error(`hq ${res.status}: ${await res.text()}`);
-  const { deploy } = await res.json();
+  const to = hqTarget(process.env, state, existsSync, read);
+  if (!to) throw new Error(`אין טוקן (HQ_TOKEN, ${join(state, 'api-token')}) ואין ${join(state, 'hq.sock')}`);
+  const res = await send(to, { project: PROJECT, sha, target, prs, tasks });
+  if (res.status < 200 || res.status >= 300) throw new Error(`hq ${res.status}: ${res.text.slice(0, 300)}`);
+  const { deploy } = JSON.parse(res.text);
   console.log(deploy.cleared.length ? `ירדו מ"מה לבדוק": ${deploy.cleared.map((t) => `t${t}`).join(', ')}` : 'אין משימות שחיכו לפריסה הזו');
 }
 

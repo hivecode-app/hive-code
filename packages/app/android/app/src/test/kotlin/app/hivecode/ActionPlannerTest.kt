@@ -15,6 +15,7 @@ class ActionPlannerTest {
         assertEquals(false, ActionPlanner.pushWorthy("go", "urgent", true, true))
         assertEquals(true, ActionPlanner.pushWorthy("go", "normal", true, false))
         assertEquals(true, ActionPlanner.pushWorthy("incident", "urgent", true, true, "accounts-all-full"))
+        assertEquals(true, ActionPlanner.pushWorthy("incident", "urgent", true, true, "owner-when-full:shop/api"))
         assertEquals(true, ActionPlanner.pushWorthy("shift_failure", "urgent", true, true))
         assertEquals(false, ActionPlanner.pushWorthy("incident", "urgent", true, true, "other"))
     }

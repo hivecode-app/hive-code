@@ -2,10 +2,15 @@
 // or, after the one narrow review found a regression in the fixes, when the author's comment names the commit that fixed it;
 // and only when no CI check on that commit is failing, still running or cancelled. A commit with no checks at all
 // (a repo without CI) passes on the review alone.
+// And every area owner the PR needs (owner_reviews in its charter) approved a version after which no commit touched the
+// area: their `reviewed:` is the head, or the commits since it leave their paths and regions alone.
+// In the company's own repo, check:contract on the head must pass too (contract.ts).
 // `detectMerges` is pure and synchronous (every Bash call pays for it); only a command that merges pays for `gh`.
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
+import { hasFixedAfterNarrow, inArea, inPaths, isOwnerReview, isSideReview, reviewDecision, reviewItems, reviewOwner, reviewedSha, reviewVerdict, type OwnerReview } from '@company/shared';
+import type { ContractCheck } from './contract.ts';
 import { lex, scanned, type Tok } from './guard.ts';
 
 export interface MergeTarget {
@@ -17,8 +22,8 @@ export interface MergeTarget {
   cwd: string;
   /** GH_REPO from the command's own env prefix: the check must run with it too. */
   env?: string;
-  /** A merge we cannot tie to a PR (GraphQL mutation): blocked. */
-  unverifiable?: boolean;
+  /** A merge we cannot tie to a PR: a GraphQL mutation. Blocked. */
+  unverifiable?: 'graphql';
 }
 
 export type GhRun = (args: string[], cwd: string, env?: Record<string, string>) => Promise<string>;
@@ -29,7 +34,6 @@ const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
 const SEP = new Set(['&&', '||', ';', ';;', '|', '|&', '&', '(', ')']);
 const PR_URL = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/pull\/(\d+)/;
 const API_MERGE = /^\/?repos\/([^/]+\/[^/]+)\/pulls\/(\d+)\/merge\/?(\?.*)?$/;
-
 /** Every PR merge the command performs: `gh pr merge` (any flags), and `gh api …/pulls/<n>/merge`. */
 export function detectMerges(command: string, cwd0: string): MergeTarget[] {
   const out: MergeTarget[] = [];
@@ -86,7 +90,7 @@ export function detectMerges(command: string, cwd0: string): MergeTarget[] {
         for (const a of rest.slice(1)) {
           const m = API_MERGE.exec(a);
           if (m) out.push({ repo: /[{:]/.test(m[1]!) ? envRepo : m[1], ref: m[2], cwd, env: envRepo });
-          if (/mergePullRequest|enablePullRequestAutoMerge/.test(a)) out.push({ ref: undefined, cwd, unverifiable: true });
+          if (/mergePullRequest|enablePullRequestAutoMerge/.test(a)) out.push({ ref: undefined, cwd, unverifiable: 'graphql' });
         }
       }
     };
@@ -108,7 +112,10 @@ export interface Check {
   __typename?: string; name?: string; workflowName?: string; status?: string; conclusion?: string | null;
   context?: string; state?: string; startedAt?: string; completedAt?: string; detailsUrl?: string;
 }
-interface PrView { headRefOid?: string; comments?: Dated[]; reviews?: Dated[]; statusCheckRollup?: Check[] | null }
+interface PrView {
+  headRefOid?: string; url?: string; files?: Array<{ path?: string }>; changedFiles?: number;
+  comments?: Dated[]; reviews?: Dated[]; statusCheckRollup?: Check[] | null;
+}
 
 export interface CiState { failing: string[]; running: string[]; cancelled: string[]; unknown: string[] }
 
@@ -120,7 +127,7 @@ const CI_RUNNING = new Set(['QUEUED', 'IN_PROGRESS', 'WAITING', 'PENDING', 'REQU
 
 /** Check names come from the repo's workflows and outside services, and go into the text a worker reads. */
 const clean = (x: string): string => {
-  const t = x.replace(/[^\p{L}\p{N} ._/():,#@+-]/gu, '?');
+  const t = x.replace(/[^\p{L}\p{N} ._/():,#@+·-]/gu, '?');
   return t.length > 80 ? `${t.slice(0, 79)}…` : t;
 };
 
@@ -178,44 +185,75 @@ export function ciReason(ci: CiState, ref: string | undefined): string | null {
   return parts.length ? parts.join(' ') : null;
 }
 
-const MARKER = /(?<![\w-])reviewed:[ \t]*([0-9a-f]{7,40})\b|ship-step-4:[ \t]*reviewed[ \t]+([0-9a-f]{7,40})\b/gi;
-// The one narrow review (on the fixes of the full one), as the reviewer skill writes it. After it there is no further round:
-// a regression it found is fixed with a test, and the author marks that commit `fixed-after-narrow: <sha>` (01/11/2026).
-// Both only in the skill's exact shape: the heading on the comment's first line and `reviewed:` on its second, its decision
-// `changes`; the mark a whole line of its own. A quoted template or a sentence that mentions them counts for nothing.
-// Hebrew or English heading (t1541: worker instructions are English): `## סקירה מצומצמת` or `## Narrow review`.
-const NARROW = /^##[ \t]*(?:סקירה מצומצמת(?![\u0590-\u05ff])|narrow review\b)[^\n]*\nreviewed:[ \t]*[0-9a-f]{7,40}[ \t]*\n/i;
-const FIXED = /^[ \t]*`?fixed-after-narrow:[ \t]*([0-9a-f]{7,40})`?[ \t]*$/gim;
-// A whole line only: a `changes` comment that quotes the string inside a sentence must not pass.
-// `**החלטה: approve**` or `**Decision: approve**`.
-const DECISION = /^\*\*(?:החלטה|decision): (approve|changes)\*\*[ \t]*$/im;
-
-/** The verdict of the latest comment/review that names `oid`: 'approve', 'changes', or null when none does. */
+/** The verdict of the latest comment/review that names the head: 'approve', 'changes', or null when none does. Read by
+ *  @company/shared (review-format.ts), the one parser of what skills/reviewer writes, which the task view uses too. */
 export function verdictFor(view: PrView): 'approve' | 'changes' | null {
-  const oid = (view.headRefOid ?? '').toLowerCase();
-  if (!oid) return null;
-  const items = [...(view.comments ?? []), ...(view.reviews ?? [])]
-    .map((x, n) => ({ body: x.body ?? '', t: x.createdAt ?? x.submittedAt ?? '', n }))
-    .sort((a, b) => (a.t < b.t ? -1 : a.t > b.t ? 1 : a.n - b.n));
-  let verdict: 'approve' | 'changes' | null = null;
-  let narrow = false; // a narrow review was posted before this item
-  for (const it of items) {
-    for (const m of it.body.matchAll(MARKER)) {
-      const sha = (m[1] ?? m[2] ?? '').toLowerCase();
-      if (!oid.startsWith(sha)) continue;
-      if (m[2]) { verdict = 'approve'; continue; } // the lumo mark: written only once the findings are closed
-      const d = DECISION.exec(it.body.replace(/\r/g, '').slice(m.index! + m[0].length));
-      verdict = d && d[1]!.toLowerCase() === 'approve' ? 'approve' : 'changes';
-    }
-    const body = it.body.replace(/\r/g, '').trimStart();
-    // A fix after a narrow review that asked for changes; before one it counts for nothing.
-    if (narrow) for (const m of body.matchAll(FIXED)) if (oid.startsWith(m[1]!.toLowerCase())) verdict = 'approve';
-    if (NARROW.test(body) && DECISION.exec(body)?.[1]!.toLowerCase() === 'changes') narrow = true;
-  }
-  return verdict;
+  return reviewVerdict(view)?.verdict ?? null;
 }
 
-const HOW = 'Launch an independent reviewer per `skills/reviewer` (a subagent with no edit tools); it writes a comment on the PR with the line '
+/** The owner_reviews that apply to a PR's repo, and who is merging: an owner merging their own PR skips their step. */
+export interface OwnerGate { rules: OwnerReview[]; aliases: Record<string, string[]>; self?: string }
+export type OwnersFor = (repo: string) => OwnerGate | null;
+
+/** Why the owners' approvals do not cover the head, or null when they do. An owner is needed when the PR touches one of
+ *  their `paths`, or when they posted an owner review on it. A region in a shared file names a part of a file, which only
+ *  the worker and the reviewer can tell (the charter): a PR that touches only such a file, and was never sent to its
+ *  owner, is not caught here. Once an owner reviewed, any change to a file of their regions counts.
+ *  Their latest review decides: it must be approve, and its `reviewed:` the head, or a commit after which nothing
+ *  touched their paths or the files of their regions (`gh api …/compare`). The diff is from that commit to the head, so
+ *  `main` merged into the branch since counts too: that blocks (a second look), never lets through. */
+export async function ownersProblem(view: PrView, gate: OwnerGate, run: GhRun, cwd: string, env?: Record<string, string>): Promise<string | null> {
+  const head = (view.headRefOid ?? '').toLowerCase();
+  const repo = PR_URL.exec(view.url ?? '')?.[1];
+  if (!head || !repo) return null;
+  let files = (view.files ?? []).map((f) => f.path ?? '').filter(Boolean);
+  // `gh pr view` lists the first 100 files only: past that, read them all.
+  if ((view.changedFiles ?? 0) > files.length) {
+    const n = PR_URL.exec(view.url ?? '')?.[2];
+    try {
+      files = (await run(['api', '--paginate', `repos/${repo}/pulls/${n}/files`, '--jq', '.[].filename'], cwd, env)).split('\n').map((l) => l.trim()).filter(Boolean);
+    } catch (e) {
+      return `the PR has ${view.changedFiles} files, and the list past the first ${files.length} could not be read (${e instanceof Error ? e.message.split('\n')[0] : String(e)}).`;
+    }
+  }
+  const owned = reviewItems(view).filter((it) => isOwnerReview(it.body))
+    .map((it) => ({ ...it, owner: reviewOwner(it.body, gate.aliases) }));
+  const since = new Map<string, string[]>();
+  for (const r of gate.rules) {
+    if (gate.self && gate.self === r.reviewer) continue;
+    const mine = owned.filter((it) => it.owner === r.reviewer);
+    const touched = files.filter((f) => inPaths(r, f));
+    if (!touched.length && !mine.length) continue;
+    const last = mine.at(-1);
+    const who = `\`${r.reviewer}\` (${r.area})`;
+    if (!last) return `the PR touches the area of ${who} (${touched.slice(0, 3).join(', ')}), and there is no \`## Owner review\` from them.`;
+    const decision = reviewDecision(last.body);
+    if (decision !== 'approve') return `the latest owner review of ${who} is ${decision ? '`changes`' : 'without a decision line'}.`;
+    const sha = reviewedSha(last.body);
+    if (!sha) return `the latest owner review of ${who} has no \`reviewed: <sha>\` line, so it is not known which version it approved.`;
+    if (head.startsWith(sha)) continue;
+    let changed = since.get(sha);
+    if (!changed) {
+      try {
+        const out = await run(['api', `repos/${repo}/compare/${sha}...${head}`, '--jq', '.files[].filename'], cwd, env);
+        changed = out.split('\n').map((l) => l.trim()).filter(Boolean);
+        // compare lists 300 files at most: a list that long may hide one in the area.
+        if (changed.length >= 300) return `the owner approval of ${who} is on \`${sha.slice(0, 7)}\`, and ${changed.length}+ files changed since it, past what can be checked: send it to \`${r.reviewer}\` again.`;
+      } catch (e) {
+        return `the owner approval of ${who} is on \`${sha.slice(0, 7)}\`, not the head, and the commits since it could not be read (${e instanceof Error ? e.message.split('\n')[0] : String(e)}).`;
+      }
+      since.set(sha, changed);
+    }
+    const hits = changed.filter((f) => inArea(r, f));
+    if (hits.length) {
+      return `the owner approval of ${who} is on \`${sha.slice(0, 7)}\`, and the commits after it touch their area (${hits.slice(0, 3).join(', ')}). `
+        + `New code after an approval gets its own review: send it to \`${r.reviewer}\` again, for a review with \`reviewed: ${head}\`.`;
+    }
+  }
+  return null;
+}
+
+const HOW = 'Launch an independent reviewer per `skills/reviewer` (a subagent with no edit tools: `subagent_type: "reviewer"`); it writes a comment on the PR with the line '
   + '`reviewed: <headRefOid>` followed by `**Decision: approve**`. After fixes: one narrow review of the fixes\' diff, with a new `reviewed:`. '
   + 'After the narrow review there is no further round: fix a regression with a test, wait for CI, and write a comment on the PR with `fixed-after-narrow: <headRefOid>`.';
 
@@ -223,12 +261,14 @@ export const defaultGh: GhRun = (args, cwd, env) => new Promise((res, rej) => {
   execFile('gh', args, { cwd, env: { ...process.env, ...env }, timeout: 6000, maxBuffer: 16 * 1024 * 1024 }, (err, stdout) => (err ? rej(err) : res(stdout)));
 });
 
-/** The deny reason when the command merges a PR without an approve on its head commit, or while CI on that commit
- *  failed, is still running or was cancelled; null otherwise. A check that did not run blocks too (no fail-open). */
-export async function checkMerge(command: string, cwd: string, run: GhRun = defaultGh, exists: (p: string) => boolean = existsSync): Promise<string | null> {
+/** The deny reason when the command merges a PR without an approve on its head commit, while CI on that commit failed,
+ *  is still running or was cancelled, or without the approval of an area's owner; null otherwise. A check that did not run
+ *  blocks too (no fail-open). `contract`: in the company's repo, check:contract on the head (contract.ts). */
+export async function checkMerge(command: string, cwd: string, run: GhRun = defaultGh, exists: (p: string) => boolean = existsSync,
+  owners?: OwnersFor, contract?: ContractCheck): Promise<string | null> {
   const targets = detectMerges(command, cwd);
   for (const t of targets) {
-    if (t.unverifiable) return 'Merge through `gh api graphql` blocked: it cannot be tied to a PR to check its review. Merge with `gh pr merge <n>`.';
+    if (t.unverifiable === 'graphql') return 'Merge through `gh api graphql` blocked: it cannot be tied to a PR to check its review. Merge with `gh pr merge <n>`.';
     const what = `${t.repo ?? 'the current repo'}${t.ref ? `#${t.ref}` : " (the current branch's PR)"}`;
     // A `cd` into a directory that does not exist yet (a worktree about to be made): gh cannot start there.
     // Run it from the hook's own cwd when the repo is known without a directory; otherwise say exactly that.
@@ -241,7 +281,7 @@ export async function checkMerge(command: string, cwd: string, run: GhRun = defa
     }
     let view: PrView;
     try {
-      const args = ['pr', 'view', ...(t.ref ? [t.ref] : []), ...(t.repo ? ['--repo', t.repo] : []), '--json', 'headRefOid,comments,reviews,statusCheckRollup'];
+      const args = ['pr', 'view', ...(t.ref ? [t.ref] : []), ...(t.repo ? ['--repo', t.repo] : []), '--json', 'headRefOid,url,files,changedFiles,comments,reviews,statusCheckRollup'];
       view = JSON.parse(await run(args, runCwd, t.env ? { GH_REPO: t.env } : undefined)) as PrView;
     } catch (e) {
       if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') {
@@ -252,14 +292,25 @@ export async function checkMerge(command: string, cwd: string, run: GhRun = defa
       return `Merge of ${what} blocked: the review and CI check did not run (${e instanceof Error ? e.message.split('\n')[0] : String(e)}), and there is no merge without it passing. `
         + 'Check that `gh` is logged in and the network is up, and try again.';
     }
-    const v = verdictFor(view);
+    const repo = PR_URL.exec(view.url ?? '')?.[1];
+    const gate = repo && owners ? owners(repo) : null;
+    const review = reviewVerdict(view, gate ? (body) => reviewOwner(body, gate.aliases) : undefined);
+    const v = review?.verdict ?? null;
     const ci = Array.isArray(view.statusCheckRollup) ? ciReason(ciState(view.statusCheckRollup), t.ref)
       : '`gh` did not return the CI checks of the latest commit, and there is no merge without them. Update `gh` and try again.';
-    if (v === 'approve' && !ci) continue;
-    if (v === 'approve') return `Merge of ${what} blocked: ${ci}`;
+    if (v === 'approve') {
+      const why = ci
+        ?? (gate?.rules.length ? await ownersProblem(view, gate, run, runCwd, t.env ? { GH_REPO: t.env } : undefined) : null)
+        ?? (repo && contract && view.headRefOid ? await contract(repo, view.headRefOid) : null);
+      if (!why) continue;
+      return `Merge of ${what} blocked: ${why}`;
+    }
     const sha = (view.headRefOid ?? '?').slice(0, 7);
     return `Merge of ${what} blocked: there is no recorded approve on the latest commit (\`${sha}\`). `
-      + (v === 'changes' ? 'The latest review on this commit is `changes`. Fix, push, then a narrow review of the fixes (or, if that was already the narrow one, a `fixed-after-narrow` comment). ' : 'No comment or review was found with a `reviewed: <sha>` that matches this commit. ')
+      + (v === 'changes' ? `The latest review on this commit is \`changes\`${isSideReview(review?.item.body) ? ` (${clean(review!.item.body.trimStart().split('\n')[0]!.replace(/^#+\s*/, ''))})` : ''}. Fix, push, then a narrow review of the fixes (or, if that was already the narrow one, a \`fixed-after-narrow\` comment). `
+        : hasFixedAfterNarrow(view) ? 'There is a `fixed-after-narrow` line for this commit, but no narrow review that asked for changes was read before it: '
+          + 'the narrow review opens with `## Narrow review · <name>`, then `reviewed: <sha>` as its next line that is not blank, and has no `**Decision: approve**` line. '
+        : 'No comment or review was found with a `reviewed: <sha>` that matches this commit. ')
       + HOW + (ci ? ` Also: ${ci}` : '');
   }
   return null;

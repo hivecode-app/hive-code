@@ -2,12 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, createVerify } from 'node:crypto';
 import { makeEnv, until } from './helpers.ts';
+import { quiet } from './quiet.ts';
 import { FcmError, fcmSender, type FcmMessage } from '../src/fcm.ts';
 
 // task 1474: FCM is the Android app's push. Alerts at high priority, a quiet sync on every change, and Telegram when
 // the phone leaves a push unacked.
 
-const settle = (ms = 50) => new Promise((r) => setTimeout(r, ms));
 const phone = (env: Awaited<ReturnType<typeof makeEnv>>) => env.hq.store.db.prepare(`INSERT INTO devices (id, name, token_hash, via, created_at)
   VALUES ('phone', 'טלפון', 'x', 'pair', ?)`).run(env.hq.store.now());
 
@@ -28,25 +28,32 @@ test('fcm: an inbox item and a worker\'s message go high; another change goes as
     phone(env);
     hq.pusher.registerFcm('phone', 'tok-1');
     hq.inbox.add({ kind: 'go', from_identity: 'adi', title: 'GO ל-hq', blocking: true });
-    await until(() => sent.some((s) => s.msg.data.type === 'inbox'), 2000, 'inbox push');
+    await until(() => sent.some((s) => s.msg.data.type === 'inbox'), 'inbox push');
     const go = sent.find((s) => s.msg.data.type === 'inbox')!;
     assert.equal(go.token, 'tok-1');
     assert.equal(go.msg.priority, 'high');
     assert.ok(Object.values(go.msg.data).every((v) => typeof v === 'string'), 'FCM data is strings only');
 
     hq.mailbox.tell({ msg_id: 'm1', from: 'eli', to: 'owner', body: 'השרת נפל', priority: 'now' });
-    await until(() => sent.some((s) => s.msg.data.type === 'message'), 2000, 'message push');
+    await until(() => sent.some((s) => s.msg.data.type === 'message'), 'message push');
     const m = sent.find((s) => s.msg.data.type === 'message')!;
     assert.equal(m.msg.priority, 'high');
     assert.equal(m.msg.data.identity, 'eli');
 
     // A burst of changes is one sync, at normal priority, collapsed.
-    await until(() => sent.some((s) => s.msg.data.type === 'sync'), 3000, 'sync');
+    await until(() => sent.some((s) => s.msg.data.type === 'sync'), 'sync');
+    // What came before has had its sync: no timer waits when the burst begins (the coalescing timer is a real second).
+    const pending = () => (hq.pusher as unknown as { syncTimer: unknown }).syncTimer != null;
+    await quiet(env);
+    await until(() => !pending(), 'the sync of what came before');
+    await quiet(env);
     const before = sent.filter((s) => s.msg.data.type === 'sync').length;
     hq.conversations.markRead('eli');
     hq.store.setToggle('focus', false, true);
     hq.store.setToggle('focus', true, true);
-    await settle(1300);
+    assert.ok(pending(), 'the burst waits for its sync');
+    await until(() => !pending(), 'the sync of the burst');
+    await quiet(env);
     const syncs = sent.filter((s) => s.msg.data.type === 'sync');
     assert.equal(syncs.length, before + 1, 'one sync for the burst');
     assert.equal(syncs.at(-1)!.msg.priority, 'normal');
@@ -59,7 +66,7 @@ test('fcm: no token, no key → nothing is sent and nothing breaks', async () =>
   try {
     env.hq.pusher.registerFcm('phone', 'tok-1');
     env.hq.inbox.add({ kind: 'go', from_identity: 'adi', title: 'GO', blocking: true });
-    await settle(1200);
+    await quiet(env);
     assert.equal(env.hq.pusher.fcmReachable(), false);
   } finally { await env.cleanup(); }
 });
@@ -77,7 +84,7 @@ test('fcm: an acked phone holds Telegram back; a push it leaves unacked lets Tel
     // The app is gone (no link, not seen), but FCM reaches it and it acks: no Telegram.
     clock.advance(60 * 60_000);
     hq.mailbox.tell({ msg_id: 'm1', from: 'eli', to: 'owner', body: 'השרת נפל', priority: 'now' });
-    await until(() => sent.some((s) => s.msg.data.type === 'message'), 2000, 'message push');
+    await until(() => sent.some((s) => s.msg.data.type === 'message'), 'message push');
     hq.pusher.ackFcm('phone');
     clock.advance(5 * 60_000);
     await hq.pusher.sweepUnacked();
@@ -87,7 +94,7 @@ test('fcm: an acked phone holds Telegram back; a push it leaves unacked lets Tel
     hq.conversations.markRead('eli');
     clock.advance(1000);
     hq.mailbox.tell({ msg_id: 'm2', from: 'eli', to: 'owner', body: 'שוב נפל', priority: 'now' });
-    await until(() => sent.filter((s) => s.msg.data.type === 'message').length === 2, 2000, 'second push');
+    await until(() => sent.filter((s) => s.msg.data.type === 'message').length === 2, 'second push');
     await hq.pusher.sweepUnacked();
     assert.equal(env.telegrams.length, 0, 'within fcmAckMs: wait for the ack');
     clock.advance(env.cfg.timers.fcmAckMs + 1000);
@@ -109,8 +116,8 @@ test('fcm: a phone that acked once, when FCM sends fail (revoked key, FCM down),
     broken = true;
     clock.advance(60 * 60_000);
     hq.mailbox.tell({ msg_id: 'm1', from: 'eli', to: 'owner', body: 'השרת נפל', priority: 'now' });
-    await until(() => tries > 0, 2000, 'tried');
-    await settle();
+    await until(() => tries > 0, 'tried');
+    await quiet(env);
     clock.advance(env.cfg.timers.fcmAckMs + 1000);
     assert.equal(hq.pusher.fcmReachable(), false, 'a failed high send is owed an ack like a sent one');
     await hq.pusher.sweepUnacked();
@@ -125,7 +132,7 @@ test('fcm: an unregistered token is dropped; a revoked device loses its token', 
     phone(env);
     hq.pusher.registerFcm('phone', 'gone');
     hq.inbox.add({ kind: 'go', from_identity: 'adi', title: 'GO', blocking: true });
-    await until(() => hq.store.db.prepare('SELECT COUNT(*) n FROM fcm_tokens').pluck().get() === 0, 2000, 'dropped');
+    await until(() => hq.store.db.prepare('SELECT COUNT(*) n FROM fcm_tokens').pluck().get() === 0, 'dropped');
     assert.equal(sent.length, 0);
 
     hq.pusher.registerFcm('phone', 'tok-2');

@@ -333,7 +333,9 @@ export class Home {
   }
 
   /** The recipe in force right now, with live data applied (closed references gone, new blocking items in). */
-  current(): HomeRecipe {
+  current(): HomeRecipe { return this.hq.oneRead(() => this.build()); }
+
+  private build(): HomeRecipe {
     const now = this.hq.store.now();
     const row = this.latest();
     const refs = this.refs();
@@ -362,11 +364,14 @@ export class Home {
 
   /** usage.ts (UsageFeed, from memory): once a minute is enough for a card that moves with the 10-minute quota read. */
   private usageMemo: Usage | null = null;
-  private usage(): Usage {
+  private usage(): Usage | undefined {
     const now = this.hq.store.now();
     if (this.usageMemo && now - this.usageMemo.measured_at < 60_000) return this.usageMemo;
     const accounts = this.hq.accounts.quota().filter((q) => q.usable).map((q) => q.name);
-    this.usageMemo = this.hq.usageFeed.usage(accounts, (id) => this.hq.mailbox.label(id));
+    // Null until its first read of the log is back (off the loop, task 2280): no card until then.
+    const u = this.hq.usageFeed.usage(accounts, (id) => this.hq.mailbox.label(id));
+    if (!u) return undefined;
+    this.usageMemo = u;
     const snapshots = this.hq.accounts.capacity();
     const known = snapshots.filter(a => a.seven_day_pct != null && a.seven_day_resets_at != null);
     const remaining = known.length ? known.reduce((n, a) => n + 100 - a.seven_day_pct!, 0) / known.length : null;
@@ -451,7 +456,7 @@ export class Home {
     blocks.push({ type: 'headline', text: sentence(this.facts()) });
     if (alert) blocks.push(alert);
     const known = new Set(this.hq.projects().map((p) => p.id));
-    const moved = (this.db.prepare(`SELECT project FROM tasks WHERE project IS NOT NULL AND updated_at > ? GROUP BY project ORDER BY MAX(updated_at) DESC`)
+    const moved = (this.db.prepare(`SELECT project FROM tasks WHERE project IS NOT NULL AND updated_at > ? GROUP BY project ORDER BY MAX(updated_at) DESC, MAX(id) DESC`)
       .all(dayAgo) as { project: string }[]).map((r) => r.project).filter((p) => known.has(p));
     for (const p of moved) {
       // What finished last there, else what is running there now.

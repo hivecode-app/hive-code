@@ -3,6 +3,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse } from 'yaml';
+import { parsedFile } from './file-cache.ts';
 import { TONES, type Tone } from '@company/shared';
 import { HELPER_TEAM } from './system-prompt.ts';
 import type { Store } from './store.ts';
@@ -118,7 +119,7 @@ export function listIdentities(store: Store): IdentityRow[] {
  * taskWorkerName checks against the identities in org.yaml at the time, so one added later is skipped too.
  */
 const TASK_NAMES: ReadonlyArray<readonly [string, 'm' | 'f']> = [
-  ['נעמה', 'f'], ['איתי', 'm'], ['שני', 'f'], ['תומר', 'm'], ['שירה', 'f'], ['עומר', 'm'], ['סיון', 'f'], ['עמרי', 'm'],
+  ['נעמה', 'f'], ['איתי', 'm'], ['שני', 'f'], ['תומר', 'm'], ['שירה', 'f'], ['עומר', 'm'], ['סיון', 'f'], ['גיא', 'm'],
   ['הדס', 'f'], ['גיל', 'm'], ['אפרת', 'f'], ['אריאל', 'm'], ['טליה', 'f'], ['ברק', 'm'], ['אורית', 'f'], ['אביב', 'm'],
   ['רעות', 'f'], ['אלון', 'm'], ['שקד', 'f'], ['יובל', 'm'], ['ליאת', 'f'], ['דורון', 'm'], ['אביגיל', 'f'], ['דביר', 'm'],
 ];
@@ -191,6 +192,22 @@ export function ensureRuntimeIdentity(store: Store, p: { id: string; name: strin
 }
 
 /**
+ * The org.yaml team a worker works for. A task worker's `team` is its own id, so it belongs to the team of its
+ * task's project (the team whose org.yaml identities carry that project), and an errand without a project to the
+ * team of whoever it reports to. Everyone else: its own team.
+ */
+export function teamOf(store: Store, i: IdentityRow, depth = 0): string | null {
+  if (i.team_kind !== 'task') return i.team;
+  if (i.project) {
+    const r = store.db.prepare(`SELECT team FROM identities WHERE project = ? AND source = 'org' AND team_kind != 'task' AND team IS NOT NULL
+        ORDER BY active DESC LIMIT 1`).get(i.project) as { team: string } | undefined;
+    return r?.team ?? i.project;
+  }
+  const boss = i.reports_to && depth < 3 ? getIdentity(store, i.reports_to) : undefined; // a helper opened by a task worker
+  return boss ? teamOf(store, boss, depth + 1) : null;
+}
+
+/**
  * A standing worker: a permanent identity from org.yaml that is not a lead, not resident and not the manager
  * (e.g. lumo's ido). A task assigned to one (open_team `assignee`) runs in its own worktree and a fresh session,
  * one task at a time; between tasks it rests like a lead.
@@ -223,7 +240,7 @@ export function listTones(companyDir: string): { teams: Map<string, Tone>; proje
   const file = join(companyDir, 'org.yaml');
   if (!existsSync(file)) return { teams, projects };
   let org: { teams?: { id?: unknown; tone?: unknown; project?: unknown }[]; projects?: { id?: unknown; team?: unknown }[] };
-  try { org = (parse(readFileSync(file, 'utf8')) ?? {}) as typeof org; } catch { return { teams, projects }; }
+  try { org = (parsedFile(file, parse) ?? {}) as typeof org; } catch { return { teams, projects }; }
   const isTone = (v: unknown): v is Tone => typeof v === 'string' && (TONES as readonly string[]).includes(v);
   for (const t of Array.isArray(org.teams) ? org.teams : []) {
     if (typeof t?.id !== 'string' || !isTone(t.tone)) continue;
@@ -241,7 +258,7 @@ export function listProjects(companyDir: string): ProjectRow[] {
   const file = join(companyDir, 'org.yaml');
   if (!existsSync(file)) return [];
   let org: { teams?: { id?: unknown; symbol?: unknown }[]; projects?: { id?: unknown; name?: unknown; status?: unknown; team?: unknown }[] };
-  try { org = (parse(readFileSync(file, 'utf8')) ?? {}) as typeof org; } catch { return []; }
+  try { org = (parsedFile(file, parse) ?? {}) as typeof org; } catch { return []; }
   const str = (v: unknown) => (typeof v === 'string' && v ? v : null);
   const symbols = new Map<string, string>();
   for (const t of Array.isArray(org.teams) ? org.teams : []) {
@@ -266,7 +283,7 @@ export function listMapTeams(companyDir: string): MapTeamRow[] {
   const file = join(companyDir, 'org.yaml');
   if (!existsSync(file)) return [];
   let org: { teams?: { id?: unknown; name?: unknown; symbol?: unknown; lead?: unknown; project?: unknown }[]; projects?: { id?: unknown; name?: unknown; team?: unknown }[] };
-  try { org = (parse(readFileSync(file, 'utf8')) ?? {}) as typeof org; } catch { return []; }
+  try { org = (parsedFile(file, parse) ?? {}) as typeof org; } catch { return []; }
   const str = (v: unknown) => (typeof v === 'string' && v ? v : null);
   const tones = listTones(companyDir).teams;
   // The owner's name for a project is the name of its team (org.yaml `projects[].name`).

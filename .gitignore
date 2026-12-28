@@ -8,3 +8,4 @@ dist/
 .claude/worktrees/
 .worktrees/
 site/_site/
+__pycache__/

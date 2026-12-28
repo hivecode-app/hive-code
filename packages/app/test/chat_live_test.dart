@@ -78,6 +78,10 @@ Future<(HqBackend, _Hq)> up() async {
   addTearDown(b.dispose);
   await b.start();
   await until(() => b.status.state == LinkState.online && hq.ws != null);
+  // start() fetches the conversations' last lines in the background (_loadLastLines, not awaited): a test
+  // that reads the list before they land saw '' and then 'ישנה' a moment later, and failed one run in four.
+  await until(() => b.data!.conversations.any((c) => c.identityId == 'yoav' && c.lastLine.isNotEmpty));
+  expect(b.data!.conversations.firstWhere((c) => c.identityId == 'yoav').lastLine, 'ישנה', reason: 'the startup fetch of last lines landed');
   return (b, hq);
 }
 

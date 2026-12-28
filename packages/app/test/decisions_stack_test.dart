@@ -220,8 +220,10 @@ void main() {
       row(7, 'escalation_note', from: 'yoav'),
       row(8, 'incident', from: 'yoav', ref: 'accounts-all-full'),
       row(9, 'delivery_failure', from: 'dana'),
+      row(10, 'incident', from: 'rotem', ref: 'owner-when-full:shop/api'),
     ]);
-    expect(m.waiting.map((w) => w.inboxId).toSet(), {5, 6, 8});
+    expect(m.waiting.map((w) => w.inboxId).toSet(), {5, 6, 8, 10});
+    expect(m.waiting.firstWhere((w) => w.inboxId == 10).options.where((o) => o.id == 'go'), isEmpty);
   });
 
   test('"all the accounts are full" says so, with no GO on it', () {

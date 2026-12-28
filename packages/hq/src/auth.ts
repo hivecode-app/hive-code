@@ -22,7 +22,8 @@ export class AuthError extends Error {
   }
 }
 
-export type Caller = { kind: 'admin' } | { kind: 'device'; id: string };
+/** `accounts`: the key a run outside a shift holds (api.ts ACCOUNTS_KEY_ROUTES), good for choosing an account and reporting one. */
+export type Caller = { kind: 'admin' } | { kind: 'device'; id: string } | { kind: 'accounts' };
 
 export interface DeviceRow {
   id: string; name: string; via: 'passkey' | 'register' | 'pair'; passkey_id: string | null;
@@ -121,9 +122,9 @@ export class Auth {
     const now = this.now(), expires = now + this.cfg.pairCodeMs;
     this.store.db.prepare('DELETE FROM pair_codes WHERE expires_at < ?').run(now - 86_400_000);
     this.store.db.prepare('INSERT INTO pair_codes (code_hash, created_by, created_at, expires_at) VALUES (?, ?, ?, ?)')
-      .run(sha256(raw), by.kind === 'admin' ? 'admin' : by.id, now, expires);
+      .run(sha256(raw), by.kind === 'device' ? by.id : by.kind, now, expires);
     const code = `${raw.slice(0, 4)}-${raw.slice(4)}`;
-    this.store.emit('device.pair_code', null, { by: by.kind === 'admin' ? 'admin' : by.id, expires_at: expires });
+    this.store.emit('device.pair_code', null, { by: by.kind === 'device' ? by.id : by.kind, expires_at: expires });
     return { code, expires_at: expires, link: pairLink(this.cfg.appUrl, code) };
   }
 

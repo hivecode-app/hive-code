@@ -5,6 +5,7 @@
 // or push is off / focus / night is on (APP-SPEC §5.5). It still counts as unread either way.
 import { MUTE_FOREVER, OWNER, type ConversationStateDTO } from '@company/shared';
 import type { Store } from './store.ts';
+import type { IdentityRow } from './org.ts';
 
 interface ConvRow { identity: string; read_at: number; muted_until: number | null; alert_at: number | null; alert_level: 'sound' | 'silent' | null; last_sound_at: number | null; pending_alert: string | null; pending_due: number | null }
 export interface MessageLike { id: string; from_identity: string; to_identity: string; kind: string; body: string; created_at: number; priority?: string; alert_hint?: 'fyi' | 'eta' | null }
@@ -40,12 +41,13 @@ export type MessageAlert = (a: { identity: string; title: string; body: string; 
 
 export class Conversations {
   private store: Store;
-  private titleOf: (identity: string) => string;
+  /** `row`: the identity, already read (null: none); left out, the title reads it. */
+  private titleOf: (identity: string, row?: IdentityRow | null) => string;
   /** device → the conversation on its screen, and when it last said so. In memory: a restart forgets screens. */
   private screens = new Map<string, { identity: string; at: number }>();
   private alert: MessageAlert = () => {};
 
-  constructor(store: Store, titleOf: (identity: string) => string) {
+  constructor(store: Store, titleOf: (identity: string, row?: IdentityRow | null) => string) {
     this.store = store;
     this.titleOf = titleOf;
     store.onEvent((e) => {
@@ -153,42 +155,65 @@ export class Conversations {
     this.alert({ identity: who, title, body, message: m.id, priority: m.priority, level });
   }
 
-  /** Every conversation he has, newest first. */
+  /** Every conversation he has, newest first. Set-based (task 2287): 1,087 conversations on 19/11, and two queries
+   *  each, twice a call with unreadTotal, were 15 to 19 seconds of /api/conversations on a cold disk. */
   list(): ConversationStateDTO[] {
-    const ids = (this.store.db.prepare(`SELECT other AS identity, MAX(created_at) AS last_at FROM (
-        SELECT CASE WHEN from_identity = @owner THEN to_identity ELSE from_identity END AS other, created_at
-        FROM messages WHERE from_identity = @owner OR to_identity = @owner)
-      GROUP BY other ORDER BY last_at DESC`).all({ owner: OWNER }) as { identity: string; last_at: number }[])
-      .filter((r) => !NOT_A_CONVERSATION.has(r.identity));
-    const known = new Set(ids.map((r) => r.identity));
+    const last = new Map<string, number>();
+    for (const r of this.store.db.prepare(`SELECT to_identity AS k, MAX(created_at) AS t FROM messages WHERE from_identity = @owner GROUP BY to_identity
+        UNION ALL SELECT from_identity AS k, MAX(created_at) AS t FROM messages WHERE to_identity = @owner AND created_at > 0 GROUP BY from_identity`).all({ owner: OWNER }) as { k: string; t: number }[]) {
+      if (!NOT_A_CONVERSATION.has(r.k) && !(r.t <= (last.get(r.k) ?? -Infinity))) last.set(r.k, r.t);
+    }
+    const ids = [...last].map(([identity, last_at]) => ({ identity, last_at: last_at as number | null })).sort((a, b) => b.last_at! - a.last_at!);
+    const rows = new Map((this.store.db.prepare('SELECT * FROM conversations').all() as ConvRow[]).map((r) => [r.identity, r]));
     // Muted before any message (from the chat menu of a new worker): still his setting.
-    const rest = (this.store.db.prepare('SELECT identity FROM conversations').all() as { identity: string }[])
-      .filter((r) => !known.has(r.identity) && !NOT_A_CONVERSATION.has(r.identity)).map((r) => ({ identity: r.identity, last_at: null }));
-    return [...ids, ...rest].map((r) => this.get(r.identity, r.last_at));
+    for (const identity of rows.keys()) if (!last.has(identity) && !NOT_A_CONVERSATION.has(identity)) ids.push({ identity, last_at: null });
+    const unread = this.unreadCounts();
+    const who = new Map((this.store.db.prepare('SELECT * FROM identities WHERE id IN (SELECT value FROM json_each(?))')
+      .all(JSON.stringify(ids.map((r) => r.identity))) as IdentityRow[]).map((i) => [i.id, i]));
+    return ids.map((r) => this.dto(r.identity, rows.get(r.identity), unread.get(r.identity) ?? 0, r.last_at, who.get(r.identity) ?? null));
+  }
+
+  /** Unread per worker, in one read: his messages from it after he last read that conversation. `created_at > 0` (every
+   *  message) lets the planner use the partial index messages_to_from (store.ts), which answers it without reading rows. */
+  private unreadCounts(): Map<string, number> {
+    return new Map((this.store.db.prepare(`SELECT m.from_identity AS k, COUNT(*) AS n FROM messages m LEFT JOIN conversations c ON c.identity = m.from_identity
+      WHERE m.to_identity = @owner AND m.created_at > 0 AND m.kind NOT IN ('system','note') AND m.created_at > COALESCE(c.read_at, 0) GROUP BY m.from_identity`)
+      .all({ owner: OWNER }) as { k: string; n: number }[]).map((r) => [r.k, r.n]));
   }
 
   get(identity: string, lastAt?: number | null): ConversationStateDTO {
     const row = this.row(identity);
-    const readAt = row?.read_at ?? 0;
-    const unread = this.store.db.prepare(`SELECT id, body, created_at FROM messages WHERE from_identity = ? AND to_identity = ?
-      AND kind NOT IN ('system','note') AND created_at > ? ORDER BY created_at DESC, rowid DESC`).all(identity, OWNER, readAt) as
-      { id: string; body: string; created_at: number }[];
+    const n = (this.store.db.prepare(`SELECT COUNT(*) AS n FROM messages WHERE from_identity = ? AND to_identity = ?
+      AND kind NOT IN ('system','note') AND created_at > ?`).get(identity, OWNER, row?.read_at ?? 0) as { n: number }).n;
     const last = lastAt !== undefined ? lastAt : (this.store.db.prepare(`SELECT MAX(created_at) AS t FROM messages
       WHERE (from_identity = ? AND to_identity = ?) OR (from_identity = ? AND to_identity = ?)`).get(identity, OWNER, OWNER, identity) as { t: number | null }).t;
+    return this.dto(identity, row, n, last);
+  }
+
+  /** A conversation as the app gets it; `recent` (the last unread, for the row's preview) is read only when there are. */
+  private dto(identity: string, row: ConvRow | undefined, unread: number, last: number | null, who?: IdentityRow | null): ConversationStateDTO {
+    const readAt = row?.read_at ?? 0;
+    const recent = unread ? this.store.db.prepare(`SELECT id, body, created_at FROM messages WHERE from_identity = ? AND to_identity = ?
+      AND kind NOT IN ('system','note') AND created_at > ? ORDER BY created_at DESC, rowid DESC LIMIT 5`).all(identity, OWNER, readAt) as
+      { id: string; body: string; created_at: number }[] : [];
     return {
-      identity, title: this.titleOf(identity),
-      unread: NOT_A_CONVERSATION.has(identity) ? 0 : unread.length,
+      identity, title: this.titleOf(identity, who),
+      unread: NOT_A_CONVERSATION.has(identity) ? 0 : unread,
       read_at: readAt,
       muted_until: row?.muted_until != null && row.muted_until > this.store.now() ? row.muted_until : null,
       alert_at: row?.alert_at ?? null,
       alert_level: row?.alert_level ?? null,
       last_at: last,
-      recent: unread.slice(0, 5).reverse().map((m) => ({ id: m.id, body: m.body.slice(0, 300), created_at: m.created_at })),
+      recent: recent.reverse().map((m) => ({ id: m.id, body: m.body.slice(0, 300), created_at: m.created_at })),
     };
   }
 
   /** The number on the "שיחות" tab and the app icon: unread in conversations that aren't muted. */
   unreadTotal(): number {
-    return this.list().reduce((n, c) => n + (c.muted_until == null ? c.unread : 0), 0);
+    const now = this.store.now();
+    const muted = new Set((this.store.db.prepare('SELECT identity FROM conversations WHERE muted_until > ?').all(now) as { identity: string }[]).map((r) => r.identity));
+    let n = 0;
+    for (const [k, c] of this.unreadCounts()) if (!NOT_A_CONVERSATION.has(k) && !muted.has(k)) n += c;
+    return n;
   }
 }

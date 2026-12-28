@@ -34,6 +34,15 @@ export function mergeEnv(base: NodeJS.ProcessEnv, add: Record<string, string>): 
   return out;
 }
 
+/**
+ * Task 2588: a container the command starts outlives it (`docker run -d`, `compose up -d`), so company-run's own `docker`
+ * (shim/, docker-labels.ts) goes first on the PATH and labels it with the lease, the task and the worker.
+ */
+export function runEnv(base: NodeJS.ProcessEnv, lease: string, task: number | null | undefined, shimDir: string): NodeJS.ProcessEnv {
+  const path = (base.PATH ?? '').split(':').filter((d) => d && d !== shimDir);
+  return { ...base, PATH: [shimDir, ...path].join(':'), COMPANY_RUN_LEASE: lease, COMPANY_RUN_SHIM: shimDir, ...(task != null ? { COMPANY_RUN_TASK: String(task) } : {}) };
+}
+
 /** The command line of the scope: the ceiling of the class around the worker's command. */
 export function systemdRunArgs(lease: string, plan: ScopePlan, cmd: string[]): string[] {
   return ['--user', '--scope', '--quiet', '--collect', `--unit=${unitOf(lease)}`, '-p', `MemoryMax=${plan.memoryMax}`, '-p', `CPUWeight=${plan.cpuWeight}`, ...(plan.cpuQuota ? ['-p', `CPUQuota=${plan.cpuQuota}`] : []), ...runtimeMax(plan), '--', ...cmd];

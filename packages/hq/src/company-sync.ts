@@ -1,14 +1,13 @@
 // The company's checkout (COMPANY_HOME) follows its origin/main: hq reads the contract from it for every new shift, and
 // nothing else moves it on a server set up with install.sh. Fast-forward only; what is in the way is told, never overwritten.
 // Nodes need nothing here: each op there first moves their copy to this one's commit (workspace-cli.ts syncCompany).
-import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ENGINE_ROOT } from '@company/shared';
-import { orgDefaults } from './config.ts';
 import type { Hq } from './hq.ts';
 import { setupPending } from './onboarding.ts';
+import { execFile } from './spawner.ts';
 
 export const TOGGLE = 'company-sync';
 export const EVERY_MS = 5 * 60_000;
@@ -18,8 +17,8 @@ export const FAIL_NOTIFY_AFTER = 3;
 const CHECKED_META = 'company_sync.checked';
 
 export type SyncState = 'off' | 'none' | 'current' | 'advanced' | 'blocked' | 'invalid';
-/** `reason`: why it is none or blocked, or what the check said. `restart`: org.yaml values hq reads only when it starts. */
-export interface SyncResult { state: SyncState; head: string | null; from?: string; reason?: string; restart?: boolean }
+/** `reason`: why it is none or blocked, or what the check said. */
+export interface SyncResult { state: SyncState; head: string | null; from?: string; reason?: string }
 
 /** The contract's errors, or null when it is valid. Rejects when the check itself did not run: that says nothing of the contract. */
 export type ContractCheck = (home: string) => Promise<string | null>;
@@ -37,7 +36,6 @@ export const runCheck = (home: string, script = join(ENGINE_ROOT, 'scripts', 'ch
 export class CompanySync {
   private hq: Hq;
   check: ContractCheck;
-  private org: string;
   private failures = 0;
   private running: Promise<SyncResult> | null = null;
   private queued: Promise<SyncResult> | null = null;
@@ -46,7 +44,6 @@ export class CompanySync {
   constructor(hq: Hq, check: ContractCheck = (home) => runCheck(home)) {
     this.hq = hq;
     this.check = check;
-    this.org = JSON.stringify(orgDefaults(hq.cfg.companyDir));
   }
 
   /** One round at a time. A call during a round gets the next one, whose fetch starts after the call. */
@@ -116,14 +113,9 @@ export class CompanySync {
         + 'הצוותים, האוטומציות והבדיקות ב-hq נשארו כמו שהיו, אבל משמרות חדשות כבר קוראות את החוקים והאמנות מהגרסה הזו, ועלייה מחדש של hq תטען גם את `org.yaml` שלה. מתקנים ב-PR לריפו החברה, ואחרי המיזוג hq בודק וטוען לבד.');
       return { state: 'invalid', head, ...moved, reason: errors };
     }
-    this.hq.reloadContract();
-    if (!cfg.codexLean) this.hq.scheduler.wakeNewLeads();
+    this.hq.reloadContract({ live: true });
     store.setMeta(CHECKED_META, head);
-    const org = JSON.stringify(orgDefaults(cfg.companyDir));
-    const restart = org !== this.org;
-    if (restart) this.tell(`restart-${await contract(head)}`, 'ב-`org.yaml` השתנה מי המנהל, ראש צוות הניטור או מי תושב (`resident`). את אלה hq קורא רק בעלייה: '
-      + '`systemctl --user restart agent-company-hq`. המשמרות ממשיכות לרוץ.');
-    return { state: head === from ? 'current' : 'advanced', head, ...moved, ...(restart ? { restart } : {}) };
+    return { state: head === from ? 'current' : 'advanced', head, ...moved };
   }
 
   /** Moves the checkout to `target`, or says what is in the way. */

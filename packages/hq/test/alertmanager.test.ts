@@ -443,3 +443,34 @@ test('alertmanager: a warning that became critical (the charter changed) is told
   assert.match(dev.messages[0]!.body, /- lumo-dev \(אזהרה\): PodRestarted/);
   assert.match(dev.messages[0]!.body, /- lumo-dev: PodCrashLooping/);
 });
+
+test('alertmanager: `quiet` on a prod: false namespace tells nothing of that alertname, not opened and not gone; production is not quieted', () => {
+  const crit = parseAlerts(LIST)!;
+  const name = crit[0]!.labels.alertname!;
+  const opts = { nonProd: ['lumo-dev'], quiet: { 'lumo-dev': [name], 'lumo-prod': [name] } };
+  const r = amRound('k', 't', EMPTY, { 'lumo-prod': [], 'lumo-dev': crit }, T, opts);
+  assert.deepEqual(r.messages.filter((m) => m.body.includes(name)), [], 'opened in dev: nothing');
+  assert.deepEqual(Object.values(r.state.open).filter((o) => o.alertname === name), []);
+  const gone = amRound('k', 't', r.state, { 'lumo-prod': [], 'lumo-dev': [] }, T + 2 * RESOLVE_AFTER_MS, opts);
+  assert.deepEqual(gone.messages, [], 'gone in dev: nothing');
+  // One told before the charter quieted it closes without a note.
+  const before = amRound('k', 't', EMPTY, { 'lumo-dev': crit }, T, { nonProd: ['lumo-dev'] }).state;
+  assert.deepEqual(amRound('k', 't', before, { 'lumo-dev': [] }, T + 2 * RESOLVE_AFTER_MS, opts).messages, []);
+  // Production: the same alertname is told, even with a quiet list for it in the options.
+  const prod = amRound('k', 't', EMPTY, { 'lumo-prod': crit, 'lumo-dev': [] }, T, opts);
+  assert.deepEqual(prod.messages.map((m) => [m.priority, m.anomaly]), [['now', true]]);
+  assert.match(prod.messages[0]!.body, new RegExp(name));
+});
+
+test('alertmanager probe: `quiet` is read from a prod: false namespace; on a production one, or not a list, the probe is unsupported', () => {
+  const [ok, onProd, notList] = parseCharterProbes('x', `---
+monitoring:
+  - {id: ok, alertmanager: root@m, namespaces: [a, {name: b, prod: false, quiet: [TinodeReadsOnPrimary]}]}
+  - {id: on-prod, alertmanager: root@m, namespaces: [{name: a, quiet: [TinodeReadsOnPrimary]}]}
+  - {id: not-list, alertmanager: root@m, namespaces: [{name: b, prod: false, quiet: 3}]}
+---
+`);
+  assert.deepEqual(ok!.alertmanager!.quiet, { b: ['TinodeReadsOnPrimary'] });
+  assert.equal(onProd!.kind, 'unsupported');
+  assert.equal(notList!.kind, 'unsupported');
+});

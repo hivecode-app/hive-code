@@ -57,7 +57,7 @@ test('alerts: a worker message alerts with name and team; muted, on screen, focu
     hq.pusher.subscribe({ endpoint: 'https://push.example/1', keys: { p256dh: 'p', auth: 'a' } });
     hq.mailbox.tell({ msg_id: 'e1', from: 'eli', to: 'owner', body: 'העדכון עלה' });
     flush(env);
-    await until(() => env.webPushes.length === 1, 2000, 'push');
+    await until(() => env.webPushes.length === 1, 'push');
     const a = alerts(env);
     assert.equal(a.length, 1);
     assert.equal(a[0]!.identity, 'eli');
@@ -117,7 +117,7 @@ test('the inbox push is unchanged, and a message with no browser subscribed is n
   try {
     const { hq } = env;
     hq.mailbox.tell({ msg_id: 'e1', from: 'eli', to: 'owner', body: 'העדכון עלה' });
-    await new Promise((r) => setTimeout(r, 20));
+    await hq.store.idle(); // the push it started ran (task 2292: not a 20 ms sleep)
     assert.equal(env.webPushes.length, 0);
     assert.equal(hq.store.eventsAfter(0, 1000).filter((e) => e.type === 'push.failed').length, 0);
     assert.equal(alerts(env).length, 1, 'the phone still hears it over its link');
@@ -167,6 +167,7 @@ test('migration: what was there before counts as read', () => {
   try {
     // Roll back to v10, put history in, migrate again.
     s.db.exec('DROP TABLE conversations');
+    s.db.exec('DROP INDEX tasks_placed; DROP INDEX tasks_owner_done; DROP INDEX probe_results_jitter'); // v63
     s.db.exec('ALTER TABLE tasks DROP COLUMN summary'); // v12, so the replay from v10 adds it again
     // v13 too (awaiting.ts)
     s.db.exec('DROP INDEX tasks_awaiting; DROP TABLE deploys');
@@ -186,6 +187,11 @@ test('migration: what was there before counts as read', () => {
     s.db.exec('ALTER TABLE messages DROP COLUMN first_word_at'); // v35
     s.db.exec('ALTER TABLE inbox DROP COLUMN returned_at'); // v36
     dropProductSchema(s);
+    s.db.exec('ALTER TABLE probe_results DROP COLUMN dns_ms'); // v57
+    s.db.exec('DROP TABLE quota_stops; ALTER TABLE wakes DROP COLUMN tries'); // v58
+    s.db.exec('ALTER TABLE shifts DROP COLUMN lower_model'); // v59
+    s.db.exec('ALTER TABLE shifts DROP COLUMN cli_version'); // v61
+    s.db.exec('DROP TABLE answered_by_message'); // v62
     s.db.pragma('user_version = 10');
     s.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, created_at) VALUES ('a', 'eli', 'owner', 'ישן', 100), ('b', 'eli', 'owner', 'ישן יותר', 50)`).run();
     (s as unknown as { migrate(): void }).migrate();

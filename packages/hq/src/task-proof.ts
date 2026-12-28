@@ -1,10 +1,10 @@
 // "Done" with proof: what must be true at the end of a task (open_team `done_when`), what its worker says was proven and what was
 // not checked (status `proof`, `not_checked`, `stopped`), and what hq checks itself before the task closes: no uncommitted work in
 // its worktree, and a merged PR. The scheduler calls missingProof once, from finishByWorker.
-import { execFile } from 'node:child_process';
 import { prNumber, prRepo } from './awaiting.ts';
 import type { Store } from './store.ts';
 import type { TaskRow } from './scheduler.ts';
+import { execFile } from './spawner.ts';
 
 export const MAX_CHECKS = 3;
 const CHECK_CHARS = 200, FILES_SHOWN = 10;
@@ -50,13 +50,17 @@ export function recordChecks(store: Meta, id: number, a: Record<string, unknown>
     : 'The task was opened without `done_when` (what must be true at the end), so closing it will not show what was proven. One line is enough: send it to the worker with `tell`, and it names it in `proof` as `check`.';
 }
 
-/** The part of the task's message about how it closes; null when there is nothing special about it. */
-export function checksNote(store: Pick<Store, 'getMeta'>, id: number): string | null {
+const HELD = 'Their text is left out on purpose, like the brief: ask whoever opened the task what they are.';
+
+/** The part of the task's message about how it closes; null when there is nothing special about it. `words: false`: only how
+ *  many conditions there are, for a task whose brief is held back (scheduler.ts, after a safeguards' stop). */
+export function checksNote(store: Pick<Store, 'getMeta'>, id: number, o: { words?: boolean } = {}): string | null {
   const { checks, no_code } = checksOf(store, id);
   const parts = [
     no_code ? '**No code in this task** (research, design): no PR, code review or merge, so skip those steps. The result is what you report.' : '',
-    checks.length ? ['**Done when:**', ...checks.map((c, i) => `${i + 1}. ${c}`), '',
+    checks.length && o.words !== false ? ['**Done when:**', ...checks.map((c, i) => `${i + 1}. ${c}`), '',
       'When you close with `status` done, say for each one in `proof`, in this order or with its exact text in `check`, whether it was proven and how, and list in `not_checked` what you did not check. "Not proven" is a good answer when it is the truth: the owner sees it.'].join('\n') : '',
+    checks.length && o.words === false ? `**Done when:** ${checks.length} condition(s) are recorded for this task. ${HELD} When you close with \`status\` done, give ${checks.length} item(s) in \`proof\`, in order and without \`check\`.` : '',
   ].filter(Boolean);
   return parts.length ? parts.join('\n\n') : null;
 }
@@ -125,6 +129,8 @@ export interface ProofDeps {
   prRepo: (t: TaskRow, pr: string) => string | null;
   /** The repo of the task's worktree, and its main branch. */
   base: (t: TaskRow) => { repo: string | null; branch: string };
+  /** The task's brief is held back after a safeguards' stop, so its conditions are not quoted to the worker. */
+  held?: (t: TaskRow) => boolean;
   retryMs?: number;
 }
 
@@ -208,9 +214,10 @@ export async function missingProof(d: ProofDeps, t: TaskRow): Promise<string | n
     // A merged PR says nothing about commits made after it, so the worktree's own are looked up too.
     await check('pr', async () => (c.pr ? await reportedPr(d, t, c.pr) : null) ?? (t.worktree && !no_code ? await commitsInPr(d, t) : null));
     const { answers, rest } = match(checks, c.proof);
-    const silent = checks.flatMap((text, i) => (typeof answers[i]?.proven === 'boolean' ? [] : [`  ${i + 1}. ${text}`]));
+    const held = d.held?.(t) ?? false;
+    const silent = checks.flatMap((text, i) => (typeof answers[i]?.proven === 'boolean' ? [] : [`  ${i + 1}. ${held ? '(text left out)' : text}`]));
     if (silent.length) {
-      missing.push(`\`proof\` does not say about:\n${silent.join('\n')}\nGive one item for each of the ${checks.length}, in order or with its exact text in \`check\`: \`{"proven": true, "how": "..."}\`, or \`{"proven": false, "how": "why not"}\`.`);
+      missing.push(`\`proof\` does not say about:\n${silent.join('\n')}\n${held ? `${HELD}\n` : ''}Give one item for each of the ${checks.length}, in order${held ? ' and without `check`' : ' or with its exact text in `check`'}: \`{"proven": true, "how": "..."}\`, or \`{"proven": false, "how": "why not"}\`.`);
     }
     const unnamed = rest.filter((x) => !x.check).length, unsaid = rest.filter((x) => x.check && x.proven === null);
     if (unnamed) missing.push(`${unnamed} item(s) in \`proof\` are about a condition that is not recorded in the task. Name it: \`{"check": "what had to be true", "proven": true, "how": "..."}\`.`);

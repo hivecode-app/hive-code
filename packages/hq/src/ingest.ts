@@ -3,39 +3,47 @@
 //   POST /v1/recall  RecallRequest → RecallResponse
 //   POST /v1/resources {} → {text}: the machines' resources as short lines (resources.ts, read-only)
 //   POST /v1/lease   {op: reserve|release|attach|beat|finish, …} → LeaseReply (leases.ts: a place for a heavy command)
+//   POST /v1/reach   {identity, to} → {refused, reason?}: a tell that would only bounce (a closed task's worker), refused before it is written
 //   POST /v1/access  {identity, shift, resource, argv, why?, wait?} | {identity, shift, request|cancel} → AccessReply (access.ts: hq runs it in the worker's name)
 //   POST /v1/handoffs              {identity, target?, url?, what?, need?, ttl_min?} → {handoff, link, inbox_id} | 409 {busy}
 //   GET  /v1/handoffs/<id>?wait=ms  long-poll until it ends (browser_ask_user's wake-up, B.9)
 //   POST /v1/handoffs/<id>/end     {state: done|cancelled, final_url?}  (the worker's page watcher saw it done)
+//   POST /v1/deploys  {project, sha, target?, repo?, tasks?, prs?} → {deploy}: what POST /api/deploys does, without the
+//                     token. scripts/deploy-report.mjs on a node (ci-host) reaches it through the ssh -R of hq.sock (nodes.ts)
+//   POST /v1/browser  {op: begin|end|bye, session, pid, identity?, shift?, target?} → {ok, lost?}: the browser gateway around each
+//                     call, so every tab of the shared Chrome has an owner (tab/tabs.ts). `lost`: hq closed this session's tab
 // Served on the unix socket <state>/hq.sock (0600, no token: filesystem permissions are the auth) and
 // on the TCP API behind the token. Every op is stored first (ops table), then applied.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { existsSync, readdirSync, readFileSync, lstatSync, chmodSync, rmSync } from 'node:fs';
-import { execFile } from 'node:child_process';
-import { join, relative } from 'node:path';
+import { existsSync, readFileSync, chmodSync, rmSync } from 'node:fs';
+import { execFile } from './spawner.ts';
+import { join } from 'node:path';
 import {
-  COMPANY_API_VERSION, g, OWNER, pre, type OpAck, type OpName, type Priority, type RecallItem, type RecallRequest, type RecallResponse,
+  COMPANY_API_VERSION, g, OWNER, pre, type OpAck, type OpName, type Priority, type RecallRequest, type RecallResponse,
   type InboxLink, type Urgency, type WalEntry,
 } from '@company/shared';
 import type { Hq } from './hq.ts';
+import { Recaller, type PrimeMemory } from './recall.ts';
 import { noWorkers, readCharter } from './workspace.ts';
 import { DOMAIN_LABEL, domainFile, domainFileProject, domainsOf, isDomain } from './domains.ts';
 import { getIdentity, isStandingWorker } from './org.ts';
-import { prNumber } from './awaiting.ts';
+import { deployReportOf, DeployReportError, prNumber, taskIds } from './awaiting.ts';
 import { HandoffError } from './tab/handoffs.ts';
 import { HomeError } from './home.ts';
-import { GoCloseError, isBareAck, waitingLine } from './mailbox.ts';
+import { CardCloseError, isBareAck, waitingLine } from './mailbox.ts';
 import { FILE_MODES, memoryFilePath } from './memory-files.ts';
 import { blobSha, MAX_TEXT_BYTES, secretIn } from './memory-registry.ts';
-import { matcher, wireQueries } from './recall-queries.ts';
-import { checkReplaces, marksOf, recordsById, replacedBy, ReplaceError, reviewNote } from './memory-replaced.ts';
+import { wireQueries } from './recall-queries.ts';
+import { checkReplaces, ReplaceError } from './memory-replaced.ts';
 import { guarded, requestUrl } from './http-guard.ts';
-import { EstimateError, longEtaWarning, parseEta } from './estimates.ts';
+import { EstimateError, longEtaWarning, parseEta, parseWhen } from './estimates.ts';
+import { hhmm } from './timezone.ts';
 import { AccessError } from './access.ts';
 import { LeaseError } from './leases.ts';
 import type { ShowArgs, ShowResult } from './artifacts.ts';
 import { UploadError } from './uploads.ts';
 import { autoModeRefusal, markStuck, PERMISSION_MODES, workerTask, type PermissionMode } from './permission-mode.ts';
+import type { Pulled } from './remote-files.ts';
 import { CODEX_LABEL, CODEX_MODEL_LABEL } from './codex-quota.ts';
 import { recordSource } from './task-context.ts';
 import { recordChecks, recordClaim } from './task-proof.ts';
@@ -69,14 +77,18 @@ export const ghTicketer: Ticketer = (repo, title, body, labels) => new Promise((
 export class Ingest {
   private hq: Hq;
   ticketer: Ticketer;
+  readonly recaller: Recaller;
 
   constructor(hq: Hq, ticketer: Ticketer = ghTicketer) {
     this.hq = hq;
     this.ticketer = ticketer;
+    this.recaller = new Recaller(hq.store, hq.cfg.companyHome);
   }
 
   /** Validate, store, apply. A replayed id returns the stored ack without applying again. */
   private preparedFiles = new Map<string,string[]>();
+  /** show of a path on a node: the copy here (receiveShow) that apply() stages instead of the path. */
+  private preparedShow = new Map<string,{path:string;staged:string|null}>();
   private receiving = new Map<string,Promise<OpAck>>();
   private checked(raw: unknown): { entry: WalEntry; args: Record<string, unknown>; previous?: OpAck } {
     const e = raw as Partial<WalEntry>;
@@ -106,23 +118,51 @@ export class Ingest {
     const {entry,args,previous}=this.checked(raw);
     if(previous)return previous;
     const existing=this.receiving.get(entry.id);if(existing)return existing;
+    if(entry.op==='show'&&typeof args.path==='string'&&this.remoteShow(entry))return this.receiveShow(raw,entry,args);
     if(entry.op!=='tell'||args.files==null)return this.op(raw);
     const to=s(args.to);if(!to||!s(args.body)||(to!==OWNER&&to!=='hq'&&!this.hq.identityExists(to)))return this.op(raw);
     const transfer=(async()=>{
       let files:string[]=[],applying=false;
+      let pulled:Pulled={paths:[],dir:null};
       try {
         if(!Array.isArray(args.files)||args.files.some(f=>typeof f!=='string'))throw new IngestError(400,'files must be paths','files חייב להיות רשימת נתיבים');
-        files=await this.hq.uploads.importFiles(entry.identity,args.files as string[],s(args.ref));
+        if(args.files.length>20)throw new IngestError(400,'at most 20 files per message','עד 20 קבצים בהודעה');
+        // A worker on a node: its paths are there (remote-files.ts).
+        pulled=await this.hq.remoteFiles.pull(entry.identity,entry.shift,args.files as string[],'files',s(args.ref));
+        files=await this.hq.uploads.importFiles(entry.identity,pulled.paths,s(args.ref),pulled.dir??undefined);
         this.preparedFiles.set(entry.id,files);applying=true;return this.op(raw);
       }catch(err){
         await this.hq.uploads.discard(files);
         if(applying)throw err;
-        const client=['ENOENT','EACCES','EISDIR','ELOOP'].includes((err as {code?:string}).code??'');
-        const error=err instanceof IngestError?err:new IngestError((err as {status?:number}).status??(client?400:500),(err as Error).message,`הקובץ לא צורף: ${(err as Error).message}`);
-        if(error.status<500)this.rejected(entry,error);throw error;
-      }finally{this.preparedFiles.delete(entry.id);}
+        throw this.fileError(entry,err,'הקובץ לא צורף');
+      }finally{this.preparedFiles.delete(entry.id);this.hq.remoteFiles.done(pulled);}
     })().finally(()=>this.receiving.delete(entry.id));
     this.receiving.set(entry.id,transfer);return transfer;
+  }
+
+  /** The op's shift runs on a node; a node hq no longer has is refused in receiveShow, with the reason. */
+  private remoteShow(entry: WalEntry): boolean {
+    try { return this.hq.remoteFiles.nodeOf(entry.identity, entry.shift) != null; } catch { return true; }
+  }
+
+  /** show of a path on a node: pulled here first (remote-files.ts), then staged from the copy as from a local path. */
+  private receiveShow(raw: unknown, entry: WalEntry, args: Record<string, unknown>): Promise<OpAck> {
+    const transfer=(async()=>{
+      let pulled:Pulled={paths:[],dir:null};
+      try { pulled=await this.hq.remoteFiles.pull(entry.identity,entry.shift,[args.path as string],'tree'); }
+      catch(err){ throw this.fileError(entry,err,'לא ניתן להציג'); }
+      try { this.preparedShow.set(entry.id,{path:pulled.paths[0]!,staged:pulled.dir}); return this.op(raw); }
+      finally { this.preparedShow.delete(entry.id); this.hq.remoteFiles.done(pulled); }
+    })().finally(()=>this.receiving.delete(entry.id));
+    this.receiving.set(entry.id,transfer);return transfer;
+  }
+
+  /** A file that could not be taken: the worker hears why (4xx); 5xx is sent again by its WAL. */
+  private fileError(entry: WalEntry, err: unknown, he: string): IngestError {
+    const client=['ENOENT','EACCES','EISDIR','ELOOP'].includes((err as {code?:string}).code??'');
+    const error=err instanceof IngestError?err:new IngestError((err as {status?:number}).status??(client?400:500),(err as Error).message,`${he}: ${(err as Error).message}`);
+    if(error.status<500)this.rejected(entry,error);
+    return error;
   }
 
   op(raw: unknown): OpAck {
@@ -173,7 +213,8 @@ export class Ingest {
     switch (e.op) {
       case 'show': {
         try {
-          const result = this.hq.artifacts.stage(e.identity, a as unknown as ShowArgs, e.id);
+          const pulled = this.preparedShow.get(e.id);
+          const result = this.hq.artifacts.stage(e.identity, (pulled ? { ...a, path: pulled.path } : a) as unknown as ShowArgs, e.id, pulled?.staged ?? undefined);
           return { ok: true, id: e.id, ref: result.id, result };
         } catch (err) {
           if (err instanceof UploadError) throw new IngestError(err.status, err.message, `לא ניתן להציג: ${err.message}`);
@@ -199,8 +240,14 @@ export class Ingest {
           attachments = this.preparedFiles.get(e.id) ?? [];
           if (!this.preparedFiles.has(e.id)) throw new IngestError(400,'files require asynchronous ingest','קבצים נשלחים דרך מסלול ההודעות הרגיל');
         }
+        const fresh = a.new_conversation === true;
+        if (fresh) {
+          const why = to === OWNER || to === 'hq' ? 'אפשר להתחיל שיחה חדשה רק אצל עובד.' : this.hq.freshConversation.refusal(to, e.identity);
+          if (why) throw new IngestError(409, `tell: no new conversation for ${to}`, `${why} ההודעה עצמה לא נשלחה.`);
+        }
         const m = mailbox.tell({ msg_id: e.id, from: e.identity, to, body, attachments, priority: pr, urgency, ref: s(a.ref), fyi: a.fyi === true || isBareAck(body),
           alert_hint: pr === 'now' ? null : a.fyi === true ? 'fyi' : (a.eta_min != null || a.eta_at != null) && a.eta_done !== true ? 'eta' : null });
+        if (fresh) this.hq.freshConversation.start(to, e.identity);
         const estimate = this.estimate(e, a, s(a.body)?.split('\n').map((x) => x.trim()).find(Boolean)?.slice(0, 200) ?? null, false);
         return { ok: true, id: e.id, ref: m.id, ...(estimate ? { result: { estimate } } : {}) };
       }
@@ -210,10 +257,13 @@ export class Ingest {
         return { ok: true, id: e.id, ref: ask.id };
       }
       case 'withdraw_ask': {
-        const id = need('ask');
-        const ask = mailbox.getAsk(id);
-        if (!ask || ask.from_identity !== e.identity) throw new IngestError(404, `withdraw_ask: no ask ${id} of ${e.identity}`, `אין שאלה פתוחה שלך עם המזהה ${id}`);
-        return { ok: true, id: e.id, ref: id, result: { withdrawn: mailbox.withdraw(id, s(a.note)) } };
+        try {
+          const r = mailbox.withdrawAsk(need('ask'), e.identity, s(a.note));
+          return { ok: true, id: e.id, ref: r.id, result: { withdrawn: r.withdrawn } };
+        } catch (err) {
+          if (err instanceof CardCloseError) throw new IngestError(err.status, err.message, err.he);
+          throw err;
+        }
       }
       case 'withdraw_go': {
         const outcome = need('outcome');
@@ -224,7 +274,7 @@ export class Ingest {
           const r = mailbox.closeGo(need('ref'), outcome, e.identity, s(a.message), s(a.note));
           return { ok: true, id: e.id, ref: `inbox-${r.item.id}`, result: { closed: !r.already, state: r.item.state, ...(r.quote ? { quote: r.quote } : {}) } };
         } catch (err) {
-          if (err instanceof GoCloseError) throw new IngestError(err.status, err.message, err.he);
+          if (err instanceof CardCloseError) throw new IngestError(err.status, err.message, err.he);
           throw err;
         }
       }
@@ -235,11 +285,13 @@ export class Ingest {
         // The body is shown as is (the chat card, Telegram): the PR goes in links, the risk in his words.
         const links = requestGoLinks(a, this.repoOfWorker(e.identity));
         const risk = s(a.risk) ? `סיכון: ${RISK_HE[String(a.risk)] ?? String(a.risk)}` : '';
+        const past = this.hq.past([headline, what], e.identity, e.id);
         const item = inbox.add({ kind: 'go', from_identity: e.identity, title: headline.slice(0, 200), blocking: true,
           urgency: a.risk === 'high' ? 'urgent' : 'normal', ref: e.id, dedupe_key: `op:${e.id}`, headline,
-          links,
-          body: [what, s(a.pr) && !links.some((l) => l.kind === 'pr') ? `שינוי בקוד: ${String(a.pr)}` : '', risk].filter(Boolean).join('\n') });
-        return { ok: true, id: e.id, ref: `inbox-${item.id}` };
+          links, tasks: taskIds(a.tasks),
+          // The past goes first: the card folds a long text, and this is what he decides by.
+          body: [past ? `${past}\n` : '', what, s(a.pr) && !links.some((l) => l.kind === 'pr') ? `שינוי בקוד: ${String(a.pr)}` : '', risk].filter(Boolean).join('\n') });
+        return { ok: true, id: e.id, ref: `inbox-${item.id}`, ...(past ? { result: { past } } : {}) };
       }
       case 'open_ticket':
         need('repo'); need('title');
@@ -256,26 +308,36 @@ export class Ingest {
           return { ok: true, id: e.id, result: { stored: true, moving: there ? t!.id : null,
             note: there ? 'בסוף הסבב המשמרת כאן נגמרת, והמשימה ממשיכה בשרת הראשי מהענף שלך' : 'המשימה כבר רצה בשרת הראשי: לא זז כלום' } };
         }
+        // task-1676: `task` = "I work on this task, assigned to me, in this shift". hq binds it here and does not open
+        // another session for it. Explicit only: a task is never inferred from the text or the cwd.
+        const claim = a.task != null && String(a.task).trim() !== '' ? Number(/^(?:t|task-|#)?(\d+)$/i.exec(String(a.task).trim())?.[1]) : null;
+        if (claim !== null) {
+          if (!claim) throw new IngestError(400, `status: bad task ${String(a.task)}`, `ה-\`task\` הוא מספר המשימה, למשל \`1672\``);
+          const r = this.hq.scheduler.claimTask(claim, e.identity, e.shift);
+          if (!r.ok) throw new IngestError(409, `status: task ${claim} not claimed by ${e.identity}`, `המשימה לא קושרה אלייך: ${r.he}`);
+        }
         const estimate = this.estimate(e, a, s(a.note) ?? null, done);
+        const wake = this.wake(e, a);
         if (done) {
           const t = this.hq.store.db.prepare(`SELECT id FROM tasks WHERE identity = ? AND state IN ('running','resting') ORDER BY updated_at DESC LIMIT 1`)
             .get(e.identity) as { id: number } | undefined;
           if (t && taskSummary(a.summary)) this.hq.store.db.prepare('UPDATE tasks SET summary = ? WHERE id = ?').run(taskSummary(a.summary), t.id);
           if (t) recordClaim(this.hq.store, t.id, e.id, a);
           // After its turn ends, and only if he isn't waiting for an answer from it (#118): else it stays open and hears why.
-          if (t) this.hq.store.bg(this.hq.scheduler.finishByWorker(t.id, e.identity, e.id, () => { this.hq.awaiting.mark(t.id, a, e.identity); this.hq.estimates.close(e.identity, { all: true }); }), 'task.complete');
+          if (t) this.hq.store.bg(this.hq.scheduler.finishByWorker(t.id, e.identity, e.id, () => { this.hq.awaiting.mark(t.id, a, e.identity); this.hq.estimates.close(e.identity, { all: true }); },
+            doneAt(e.ts, this.hq.store.now())), 'task.complete');
           if (!t) {
             this.hq.estimates.close(e.identity, { all: true });
             // A standing worker with no task open: done means "I am finished", so its shift rests now (not a manager or a resident).
             this.hq.store.bg(this.hq.scheduler.restIdle(e.identity), 'worker.rest_on_done');
           }
-          return { ok: true, id: e.id, result: { stored: true, task_done: t?.id ?? null, ...(estimate ? { estimate } : {}) } };
+          return { ok: true, id: e.id, result: { stored: true, task_done: t?.id ?? null, ...(estimate ? { estimate } : {}), ...(wake ? { wake } : {}) } };
         }
         if (a.state === 'blocked') {
           const t = workerTask(this.hq.store, e.identity, null);
           if (t && t.state !== 'done') markStuck(this.hq.store, t.id, t.permission_mode === 'auto' ? s(a.note) ?? 'חסום' : null);
         }
-        return { ok: true, id: e.id, result: { stored: true, ...(estimate ? { estimate } : {}) } };
+        return { ok: true, id: e.id, result: { stored: true, ...(estimate ? { estimate } : {}), ...(wake ? { wake } : {}) } };
       }
       case 'open_team': {
         // Phase 1: a team opened by a worker is a task team = a task in the scheduler queue (B.16). The
@@ -406,7 +468,21 @@ export class Ingest {
         }
         if (!t) reject(404, `close_team: no team ${team}`, `הצוות "${team}" לא נסגר: אין משימה כזו. אפשר לסגור לפי מזהה (t22), לפי ה-identity של העובד (lumo-t22) או לפי השם שלו.`);
         if (!this.hq.scheduler.canCloseTeam(t!, e.identity)) {
-          reject(403, `close_team: ${e.identity} may not close task ${t!.id}`, `הצוות "${team}" (t${t!.id}) לא נסגר: רק מי שפתח אותו, המנהל שלו, המנהל של העובד (או ראש הפרויקט, כשאין מי שפתח) או ${this.hq.cfg.managerId} יכולים לסגור.`);
+          reject(403, `close_team: ${e.identity} may not close task ${t!.id}`, `הצוות "${team}" (t${t!.id}) לא נסגר: רק העובד שהמשימה שלו, מי שפתח אותו, המנהל שלו, המנהל של העובד (או ראש הפרויקט, כשאין מי שפתח או כשהמשימה כבר סגורה) או ${this.hq.cfg.managerId} יכולים לסגור.`);
+        }
+        // task-1676: its own worker closing the task it is on closes it like `status` done: after its turn, and not while
+        // he waits for its answer or its GO (finishByWorker tells it why, with no force). One that never started is not
+        // its to cancel: whoever opened it would not hear it was dropped.
+        if (t!.identity === e.identity && t!.state !== 'done' && t!.started_at == null) {
+          reject(403, `close_team: ${e.identity} may not cancel task ${t!.id}, assigned to it and not started`,
+            `הצוות "${team}" (t${t!.id}) לא נסגר: המשימה עוד לא התחילה, ומי שפתח אותה לא ידע שבוטלה. אם עבדת עליה בסשן הזה, קודם \`status\` עם \`task: "${t!.id}"\` ואז סגירה. אם היא לא נחוצה, כותבים למי שפתח אותה.`);
+        }
+        if (t!.identity === e.identity && t!.state !== 'done') {
+          if (taskSummary(a.summary)) this.hq.store.db.prepare('UPDATE tasks SET summary = ? WHERE id = ?').run(taskSummary(a.summary), t!.id);
+          this.hq.store.bg(this.hq.scheduler.finishByWorker(t!.id, e.identity, e.id, () => {
+            this.hq.awaiting.mark(t!.id, a, e.identity); this.hq.estimates.close(e.identity, { all: true });
+          }, doneAt(e.ts, this.hq.store.now())), 'task.complete');
+          return { ok: true, id: e.id, ref: `task-${t!.id}`, result: { task: t!.id, state: 'closing' } };
         }
         // He is still waiting for an answer from the worker (#118): a warning the closer may override with force.
         const left = t!.state !== 'done' && t!.identity && a.force !== true ? mailbox.unanswered(t!.identity, t!.started_at ?? t!.created_at) : [];
@@ -508,8 +584,11 @@ export class Ingest {
         }
         return { ok: true, id: e.id, result: { stored: true, file, pr: 'pending' } };
       }
+      case 'handoff':
+        if (a.new_conversation === true) this.hq.freshConversation.onHandoff(e.identity);
+        return { ok: true, id: e.id, result: { stored: true } };
       default:
-        // remember / handoff / status: stored durably now (ops table),
+        // remember / status: stored durably now (ops table),
         // consumed by memory consolidation, prime.json (handoff) and the board.
         return { ok: true, id: e.id, result: { stored: true } };
     }
@@ -531,9 +610,11 @@ export class Ingest {
       if (closed.length) out.closed = closed.map((x) => estimates.view(x));
     }
     if (taskDone) return out.closed ? out : undefined; // no new estimate with done
+    // eta_done with eta_what and no time names the one it closes, it is not a new estimate (inbal-9, 09/11).
+    if (a.eta_done === true && a.eta_min == null && a.eta_at == null) return out.closed ? out : undefined;
     let eta;
     const now = store.now();
-    const tz = this.hq.etaTimeZone();
+    const tz = this.hq.timeZone();
     try { eta = parseEta(a, now, tz, fallbackWhat); }
     catch (err) {
       if (!(err instanceof EstimateError)) throw err;
@@ -553,6 +634,28 @@ export class Ingest {
       if (long) { say('estimate-long', long); out.warning = long; }
     }
     return Object.keys(out).length ? out : undefined;
+  }
+
+  /**
+   * `wake_at` + `wake_reason` of a status (wakes.ts): hq wakes the worker then, whatever happened to its session meanwhile.
+   * `wake_cancel` drops the ones it set. Like the estimate, a bad one does not reject the op: hq answers in the mailbox.
+   */
+  private wake(e: WalEntry, a: Record<string, unknown>): Record<string, unknown> | undefined {
+    const { wakes, mailbox, store } = this.hq;
+    const say = (suffix: string, body: string) => mailbox.tell({ msg_id: `${e.id}-${suffix}`, from: 'hq', to: e.identity, kind: 'system', priority: 'next', ref: e.id, body });
+    const out: Record<string, unknown> = {};
+    if (a.wake_cancel === true) out.cancelled = wakes.cancel(e.identity);
+    if (a.wake_at == null || a.wake_at === '') return Object.keys(out).length ? out : undefined;
+    const tz = this.hq.timeZone();
+    const at = parseWhen(a.wake_at, store.now(), tz);
+    const reason = s(a.wake_reason)?.split('\n').map((x) => x.trim()).find(Boolean) ?? s(a.note)?.split('\n').map((x) => x.trim()).find(Boolean);
+    if (at == null || !reason) {
+      const he = at == null ? '`wake_at` צריך להיות שעה עתידית בשבועיים הקרובים (HH:MM, או תאריך ושעה מלאים).' : 'חסר `wake_reason`: למה להעיר, בשורה אחת.';
+      say('wake-rejected', `ההשכמה לא נקבעה: ${he}`);
+      return { ...out, error: he };
+    }
+    const w = wakes.set(e.identity, at, reason, e.id);
+    return { ...out, id: w.id, at: w.at, local: `${hhmm(w.at, tz)} (${tz})`, task: w.task };
   }
 
   /**
@@ -578,17 +681,18 @@ export class Ingest {
    * still running whose worker's latest status since it started is done, and that was not already sent back.
    */
   resumePendingDone(): number {
-    const rows = this.hq.store.db.prepare(`SELECT t.id AS task, t.identity, o.id, o.args FROM tasks t JOIN ops o ON o.identity = t.identity
+    const rows = this.hq.store.db.prepare(`SELECT t.id AS task, t.identity, o.id, o.args, o.ts, o.received_at FROM tasks t JOIN ops o ON o.identity = t.identity
       AND o.op = 'status' AND o.received_at >= COALESCE(t.started_at, t.created_at)
       WHERE t.state IN ('running','resting') AND t.identity IS NOT NULL
         AND o.received_at = (SELECT MAX(received_at) FROM ops x WHERE x.identity = t.identity AND x.op = 'status')`).all() as
-      { task: number; identity: string; id: string; args: string }[];
+      { task: number; identity: string; id: string; args: string; ts: string | null; received_at: number }[];
     let n = 0;
     for (const r of rows) {
       const a = JSON.parse(r.args) as Record<string, unknown>;
-      if ((a.state !== 'done' && a.state !== 'task_done') || this.hq.mailbox.get(`${r.id}-waiting`) || this.hq.mailbox.get(`${r.id}-unproven`)) continue;
+      // Already told why it stays open (he waits, its GO, mail after its done, what is not proven): it is acting on that, and says done again.
+      if ((a.state !== 'done' && a.state !== 'task_done') || ['waiting', 'go-open', 'mail-after', 'unproven'].some((x) => this.hq.mailbox.get(`${r.id}-${x}`))) continue;
       recordClaim(this.hq.store, r.task, r.id, a);
-      this.hq.store.bg(this.hq.scheduler.finishByWorker(r.task, r.identity, r.id, () => this.hq.awaiting.mark(r.task, a, r.identity)), 'task.complete');
+      this.hq.store.bg(this.hq.scheduler.finishByWorker(r.task, r.identity, r.id, () => this.hq.awaiting.mark(r.task, a, r.identity), doneAt(r.ts, r.received_at)), 'task.complete');
       n++;
     }
     return n;
@@ -626,49 +730,14 @@ export class Ingest {
   }
 
   /** Phase 1 recall: term match over memory/ in the company repo + stored remember/handoff ops. */
-  recall(raw: unknown): RecallResponse {
+  async recall(raw: unknown): Promise<RecallResponse> {
     const r = raw as Partial<RecallRequest>;
     if (!r || !s(r.query)) throw new IngestError(400, 'query is required');
     const { queries, note } = wireQueries(r.query, r.queries);
     const limit = Math.min(50, Math.max(1, Number(r.limit ?? 8)));
-    const asked = recordsById(this.hq.store.db, queries, this.hq.store.now());
-    const items = [...asked, ...this.search(queries, limit, r.scope ?? '').filter((i) => !asked.some((x) => x.ref === i.ref))].slice(0, Math.max(limit, asked.length));
+    const now = this.hq.store.now();
+    const items = await this.recaller.search({ queries, limit, scope: r.scope ?? '', now });
     return { items, ...(note ? { note } : {}) };
-  }
-
-  private search(queries: readonly string[], limit: number, scope: string): RecallItem[] {
-    const { found, scores } = matcher(queries);
-    const items: RecallItem[] = [];
-    const words: string[][] = [];
-    let searched = 0;
-    const memDir = join(this.hq.cfg.companyHome, 'memory');
-    for (const file of walk(memDir)) {
-      const rel = relative(join(memDir, '..'), file);
-      if (scope.startsWith('project:') && !rel.includes(`projects/${scope.slice(8)}`)) continue;
-      if (scope.startsWith('personal:') && !rel.includes(`personal/${scope.slice(9)}`)) continue;
-      const text = readFileSync(file, 'utf8');
-      searched++;
-      const w = found(text);
-      if (!w.length) continue;
-      words.push(w);
-      items.push({ ref: rel, scope: rel.split('/')[1] ?? 'company', title: text.match(/^#\s+(.+)$/m)?.[1], text });
-    }
-    const ops = this.hq.store.db.prepare(`SELECT id, identity, op, args FROM ops WHERE op IN ('remember','handoff') ORDER BY received_at DESC LIMIT 2000`).all() as
-      { id: string; identity: string; op: string; args: string }[];
-    const replaced = replacedBy(this.hq.store.db);
-    const args = new Map(ops.map((o) => [o.id, o.args]));
-    for (const o of ops) {
-      if (replaced.has(o.id)) continue;
-      searched++;
-      const w = found(o.args);
-      if (!w.length) continue;
-      words.push(w);
-      items.push({ ref: o.id, scope: o.op === 'handoff' ? 'archive' : 'store', title: `${o.op} · ${o.identity}`, text: o.args.slice(0, 400) });
-    }
-    const sc = scores(words, searched);
-    return items.map((i, n) => ({ ...i, score: sc[n]! })).sort((x, y) => y.score - x.score).slice(0, limit)
-      .map((i) => (args.has(i.ref) ? { ...i, ...marksOf(i.ref, args.get(i.ref)!, replaced, this.hq.store.now()) }
-        : { ...i, text: (i.text.split('\n').find((l) => found(l).length) ?? i.text.slice(0, 200)).slice(0, 400) }));
   }
 
   /**
@@ -676,7 +745,7 @@ export class Ingest {
    * once the updates waiting for the memory PR land (#115): what a worker reads before `remember` with `mode: replace`.
    */
   async recallWithFiles(raw: unknown): Promise<RecallResponse> {
-    const res = this.recall(raw);
+    const res = await this.recall(raw);
     const r = raw as Partial<RecallRequest>;
     const file = [r.query, ...strList(r.queries)].map(memoryFilePath).find((f): f is string => !!f);
     if (!file) return res;
@@ -688,16 +757,9 @@ export class Ingest {
   }
 
   /** For prime.json: the top record's full body (bet 9) plus the next refs as an index. */
-  primeRecall(identity: string, query: string): { top?: { ref: string; body: string }; others: string[] } {
+  primeRecall(identity: string, query: string): Promise<PrimeMemory> {
     const project = (this.hq.store.db.prepare('SELECT project FROM identities WHERE id = ?').get(identity) as { project: string | null } | undefined)?.project;
-    let items = this.search([query], 8, '');
-    if (project) items = [...items.filter((i) => i.ref.includes(`projects/${project}/`)), ...items.filter((i) => !i.ref.includes(`projects/${project}/`))];
-    if (!items.length) return { others: [] };
-    const [first, ...rest] = items;
-    const memRoot = this.hq.cfg.companyHome;
-    const body = first!.ref.startsWith('memory/') ? readFileSync(join(memRoot, first!.ref), 'utf8') : first!.text;
-    const note = reviewNote(first!);
-    return { top: { ref: first!.ref, body: note ? `(${note})\n${body}` : body }, others: rest.map((i) => (i.review_due ? `${i.ref} (${reviewNote(i)})` : i.ref)) };
+    return this.recaller.prime({ query, project: project ?? null, now: this.hq.store.now() });
   }
 
   /** B.9: browser-memory's browser_ask_user creates a handoff and waits on it here. */
@@ -727,6 +789,24 @@ export class Ingest {
     throw new IngestError(405, 'method not allowed');
   }
 
+  /** The browser gateway's report around a call (tab/tabs.ts). */
+  browser(raw: unknown): { ok: true; lost?: true } {
+    const b = (raw ?? {}) as Record<string, unknown>;
+    const op = b.op;
+    if ((op !== 'begin' && op !== 'end' && op !== 'bye') || typeof b.session !== 'string' || !Number.isInteger(b.pid)) {
+      throw new IngestError(400, 'browser: op (begin|end|bye), session and pid are required');
+    }
+    return this.hq.browserTabs.activity({ op, session: b.session, pid: b.pid as number, identity: s(b.identity) ?? null, shift: s(b.shift) ?? null, target: s(b.target) ?? null });
+  }
+
+  /** Before a worker's tell is written (mcp-company): would it only bounce? {refused, reason} for the tool to return now. */
+  reach(raw: unknown): { refused: boolean; reason?: string } {
+    const b = (raw ?? {}) as { identity?: unknown; to?: unknown; ref?: unknown };
+    if (typeof b.identity !== 'string' || typeof b.to !== 'string') throw new IngestError(400, 'reach: identity and to are required');
+    const reason = this.hq.mailbox.refusal(b.identity, b.to, s(b.ref));
+    return reason ? { refused: true, reason } : { refused: false };
+  }
+
   async receive(raw: unknown): Promise<OpAck> {
     const ack = await this.receiveFiles(raw);
     if ((raw as WalEntry).op !== 'show') return ack;
@@ -737,13 +817,23 @@ export class Ingest {
     return complete;
   }
 
+  /** A deploy report from hq.sock: the same record and clearing as POST /api/deploys. */
+  private deploys(body: unknown): { deploy: { id: number; cleared: number[] } } {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new IngestError(400, 'body must be an object');
+    let report;
+    try { report = deployReportOf(body as Record<string, unknown>); } catch (e) { throw e instanceof DeployReportError ? new IngestError(400, e.message) : e; }
+    const deploy = this.hq.awaiting.deployed(report);
+    this.hq.store.bg(this.hq.live.refresh(report.project), 'live.refresh');
+    return { deploy };
+  }
+
   /** Route a request; returns false if the path is not ours. */
   async handle(req: IncomingMessage, res: ServerResponse, readBody: () => Promise<unknown>): Promise<boolean> {
     const url = requestUrl(req);
     if (!url) return false;
     const path = url.pathname;
     const handoff = /^\/v1\/handoffs(?:\/(h-[0-9a-f]+)(\/end)?)?$/.exec(path);
-    if (!handoff && (req.method !== 'POST' || (path !== '/v1/ops' && path !== '/v1/recall' && path !== '/v1/access' && path !== '/v1/resources' && path !== '/v1/lease'))) return false;
+    if (!handoff && (req.method !== 'POST' || (path !== '/v1/ops' && path !== '/v1/recall' && path !== '/v1/access' && path !== '/v1/resources' && path !== '/v1/lease' && path !== '/v1/reach' && path !== '/v1/browser' && path !== '/v1/deploys'))) return false;
     let status = 200, out: unknown;
     try {
       if (handoff) {
@@ -754,7 +844,7 @@ export class Ingest {
       }
       else {
         const body = await readBody();
-        out = path === '/v1/ops' ? await this.receive(body) : path === '/v1/resources' ? { text: this.hq.resources.text() } : path === '/v1/access' ? await this.hq.access.request(body) : path === '/v1/lease' ? await this.hq.leases.request(body) : await this.recallWithFiles(body);
+        out = path === '/v1/ops' ? await this.receive(body) : path === '/v1/deploys' ? this.deploys(body) : path === '/v1/browser' ? this.browser(body) : path === '/v1/reach' ? this.reach(body) : path === '/v1/resources' ? { text: this.hq.resources.text() } : path === '/v1/access' ? await this.hq.access.request(body) : path === '/v1/lease' ? await this.hq.leases.request(body) : await this.recallWithFiles(body);
       }
     } catch (e) {
       status = e instanceof IngestError || e instanceof HandoffError || e instanceof AccessError || e instanceof LeaseError ? e.status : (e as { status?: number }).status ?? 500;
@@ -764,16 +854,6 @@ export class Ingest {
     res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify(out));
     return true;
-  }
-}
-
-function* walk(dir: string): Generator<string> {
-  if (!existsSync(dir)) return;
-  for (const f of readdirSync(dir)) {
-    const p = join(dir, f);
-    const st = lstatSync(p); // never follow symlinks (no cycles, no escaping memory/)
-    if (st.isDirectory()) yield* walk(p);
-    else if (f.endsWith('.md') && st.size < 512 * 1024) yield p;
   }
 }
 
@@ -794,14 +874,18 @@ export function readJson(req: IncomingMessage, limit = 1 << 20): Promise<unknown
   });
 }
 
-/** The local ingest socket: `<state>/hq.sock`, mode 0600. */
-export async function startIngestSocket(ingest: Ingest, path: string): Promise<Server> {
+/** The local ingest socket: `<state>/hq.sock`, mode 0600. begin: hq's LoopWatch, so a stall names the hook or tool
+ *  call that ran in it (task 2309: the workers' calls were not in `ran`). */
+export async function startIngestSocket(ingest: Ingest, path: string, begin?: (what: string) => () => void): Promise<Server> {
   if (existsSync(path)) rmSync(path, { force: true }); // stale socket from a previous run
   const srv = createServer(guarded(async (req, res) => {
-    if (!(await ingest.handle(req, res, () => readJson(req)))) {
-      res.writeHead(404, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'not found' }));
-    }
+    const done = begin?.(`ingest ${req.method} ${req.url?.split('?')[0]}`);
+    try {
+      if (!(await ingest.handle(req, res, () => readJson(req)))) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'not found' }));
+      }
+    } finally { done?.(); }
   }));
   await new Promise<void>((resolve, reject) => { srv.once('error', reject); srv.listen(path, () => resolve()); });
   chmodSync(path, 0o600);
@@ -831,4 +915,13 @@ export function goHeadline(action: string | undefined, what: string): string {
   const hebrew = /[\u0590-\u05ff]/.test(subject);
   const verbs: Record<string, [string, string]> = { release: ['לשחרר', 'Release'], deploy: ['לשחרר', 'Release'], publish: ['לפרסם', 'Publish'], run: ['להריץ', 'Run'] };
   return `${(verbs[action ?? 'deploy'] ?? verbs.deploy)![hebrew ? 0 : 1]} ${subject}?`;
+}
+
+/**
+ * When a worker said done: its tool call's time (the MCP stamps the op before hq reads it from the WAL), never after hq
+ * read it. The earlier of the two, so a clock that runs ahead on its machine only costs it one more turn.
+ */
+function doneAt(ts: string | null | undefined, received: number): number {
+  const at = ts ? Date.parse(ts) : NaN;
+  return Number.isFinite(at) ? Math.min(at, received) : received;
 }

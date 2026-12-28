@@ -19,6 +19,7 @@ owner: ran
 owner_name: רן
 owner_gender: male
 owner_language: he
+timezone: Asia/Jerusalem
 manager: yoav
 identities:
   - {id: yoav, name: יואב, title: מנהל החברה}
@@ -33,6 +34,7 @@ owner: dana
 owner_name: דנה
 owner_gender: female
 owner_language: en
+timezone: Europe/London
 manager: mira
 identities:
   - {id: mira, name: מירה, title: מנהלת החברה, gender: female}
@@ -87,6 +89,7 @@ test('another org: its names, its genders, none of ours', () => {
     assert.match(t.plain, /\*\*Write every message to the owner in English\.\*\* דנה reads English/);
     assert.doesNotMatch(t.plain, /### Writing in Hebrew/);
     assert.match(t.plain, /### When דנה wrote to you \(`owner`\)/);
+    assert.match(t.plain, /\*\*Every hour or day you write to דנה\*\* \(an hour, "tonight", "tomorrow morning"\) \*\*is on her clock, `Europe\/London`\*\*/, 'the zone is org.yaml\'s');
     assert.match(t.plain, /It shows up in her app as you write/);
     assert.match(t.plain, /\*\*Do not answer her with `tell`\.\*\* That way she gets the answer once/);
     assert.match(t.plain, /To anyone who is not דנה, answer only/);

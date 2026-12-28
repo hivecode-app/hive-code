@@ -9,8 +9,9 @@ import type { EngineEvent } from '@company/shared';
 
 const fake = new URL('./fixtures/fake-codex.mjs', import.meta.url).pathname;
 chmodSync(fake, 0o755);
+// No deadline of its own (task 2292): a loaded machine takes longer. The 60 s only names a wait that never ends.
 async function until(fn: () => boolean) {
-  const end = Date.now() + 5000;
+  const end = Date.now() + 60_000;
   while (!fn()) { if (Date.now() > end) throw new Error('condition timed out'); await new Promise((r) => setTimeout(r, 10)); }
 }
 function setup() {

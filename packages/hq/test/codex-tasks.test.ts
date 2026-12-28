@@ -179,7 +179,9 @@ test('out of quota mid-task: the opener hears it once, the task stays on Codex',
     host.event({ kind: 'result', subtype: 'error_during_execution', isError: true, text: "You've hit your usage limit. Try again in 3 days." });
     const id = `task-${t.id}-codex-limit-${Date.UTC(2026, 10, 3, 21, 51)}`;
     await until(() => !!hq.mailbox.get(id));
-    await new Promise((r) => setTimeout(r, 100));
+    // All three results folded in, and what they started done: only then is "one" a count.
+    await until(() => hq.shifts.get(shift.id)!.host_seq === host.log.at(-1)!.seq, 'every frame read');
+    await hq.store.idle();
     const m = hq.mailbox.get(id)!;
     assert.equal(m.to_identity, 'yoav');
     assert.match(m.body, /מכסת Codex נגמרה\. היא לא עברה ל-Claude/);

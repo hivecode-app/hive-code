@@ -1,9 +1,10 @@
 // New installations remain idle until a device acknowledges full access and chooses projects.
 // Existing companies bypass this flow; no consent migration changes their working behaviour.
-import { execFile } from 'node:child_process';
+import { execFile } from './spawner.ts';
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse, parseDocument } from 'yaml';
+import { parsedFile } from './file-cache.ts';
 import type { Hq } from './hq.ts';
 import type { Store } from './store.ts';
 import type { HqConfig } from './config.ts';
@@ -14,7 +15,7 @@ import { sufficientUntil } from './usage.ts';
 
 export const CONSENT_VERSION = '2026-11-04';
 export function setupPending(companyDir: string): boolean {
-  try { return parse(readFileSync(join(companyDir, 'org.yaml'), 'utf8'))?.setup === 'pending'; }
+  try { return parsedFile(join(companyDir, 'org.yaml'), parse)?.setup === 'pending'; }
   catch { return false; }
 }
 export function hasConsent(store: Store): boolean {
@@ -155,7 +156,8 @@ export function onboardingRoutes(hq: Hq, route: Route): void {
     const accounts = hq.accounts.capacity();
     const u = hq.usageFeed.usage(accounts.map(a => a.name), id => hq.mailbox.label(id));
     const remaining = accounts.length ? accounts.reduce((n, a) => n + (100 - (a.seven_day_pct ?? 0)), 0) / accounts.length : null;
-    const resets = accounts.map(a => a.seven_day_resets_at).filter((v): v is number => v != null);
+    const resets = accounts.map(a => a.seven_day_resets_at).filter((v): v is number => v != null && v > hq.store.now());
+    if (!u) return { sufficient_until: null, measured_at: hq.store.now(), day_pct: null };
     return { sufficient_until: sufficientUntil(hq.store.now(), u.day_pct, remaining, resets.length ? Math.min(...resets) : null), measured_at: u.measured_at, day_pct: u.day_pct };
   });
 }

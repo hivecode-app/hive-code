@@ -59,7 +59,7 @@ identities:
         when: every 30 seconds
         enabled: true
       - id: disk-watch
-        what: Removes the company's own old backups when the disk reaches 85%, and tells the owner at 92% what takes the space
+        what: Removes the company's own old backups when the disk reaches 80%, and tells the owner at 92% what takes the space
         when: every 5 minutes
         enabled: true
       - id: freeze-watch
@@ -82,6 +82,14 @@ identities:
         what: Tells the owner when an urgent task cannot start because the machine is short of memory
         when: after 10 minutes of waiting
         enabled: true
+      - id: model-switch
+        what: After a safety stop moved a worker to a fallback model, tells the manager, asks the owner when it fell to the lowest one, and moves the worker back to its regular model
+        when: when it happens
+        enabled: false
+      - id: browser-sessions
+        what: Opens each site in browserSessions.sites (hq.config.json) in the shared browser, so its sign-in lasts, and says when one is lost
+        when: once a day
+        enabled: false
       - id: spin-watch
         what: Stops starting a task again after its shift fell 3 times in a row, and tells the team lead why. Also tells the team lead when a worker repeats the same action with the same result 4 times in a row; that worker is not stopped
         when: when it happens

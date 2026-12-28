@@ -13,6 +13,15 @@ import 'package:agent_company/l10n/ui_copy.dart';
 import '../model/company_time.dart';
 import '../model/models.dart';
 
+/// The CLI's own words on a safeguards' stop, in English and with request ids: they stay in the event log.
+final _safetyError = RegExp(r"^API Error: .{1,80}'s (?:[\w-]+ )?safeguards flagged ");
+
+/// `claude-opus-5-6[1m]` -> `Opus 5.6`; a name of another shape as it is.
+String modelName(String id) {
+  final m = RegExp(r'^claude-([a-z]+)-(\d+)-(\d{1,2})(?:\[1m\])?$').firstMatch(id);
+  return m == null ? id : '${m[1]![0].toUpperCase()}${m[1]!.substring(1)} ${m[2]}.${m[3]}';
+}
+
 class EngineModel {
   EngineModel({required this.items, required this.gender, this.onLive});
   final List<ChatItem> items;
@@ -35,6 +44,7 @@ class EngineModel {
   final _turnTexts = <TextMsg>[];
   int? _toldAt; // how many of [_turnTexts] existed when the turn first reached the owner through a tool
   bool _ownerTurn = false; // his message is in this turn: its text is the reply, and nothing to him cuts it (07/11, 08/11)
+  bool _safetyStop = false; // the turn's text was the CLI's word on a safeguards' stop: its line says so in his language
   final _narration = <TextMsg>{}; // narration after a tell or card to him, cut before his message joined the turn
 
   /// Applies one hq event `{seq, ts, type, identity, data}`.
@@ -52,6 +62,7 @@ class EngineModel {
       // nothing carries into the next one, and a tool it was running stops spinning ("נקטע"). The `live` of
       // the run whose events we are showing is not that (its first frames can come before it).
       if (data['state'] != 'live' || id != _runShift) {
+        _safetyStop = false;
         _turnTexts.clear();
         _toldAt = null;
         _ownerTurn = false;
@@ -99,6 +110,13 @@ class EngineModel {
       case 'text':
         final mid = ev['messageId'] as String?;
         final text = ev['text'] as String? ?? '';
+        if (_safetyError.hasMatch(text)) {
+          if (ev['parentToolUseId'] == null) _safetyStop = true;
+          final streamed = mid == null ? null : _streams.remove(mid);
+          items.remove(streamed);
+          _turnTexts.remove(streamed);
+          return;
+        }
         if (text.trim().isNotEmpty) _why = text;
         final live = mid == null ? null : _streams.remove(mid);
         if (live != null) {
@@ -190,7 +208,11 @@ class EngineModel {
         _toldAt = null;
         _ownerTurn = false;
         _narration.clear();
-        if (failed) {
+        final safety = failed && (_safetyStop || _safetyError.hasMatch(ev['text'] as String? ?? ''));
+        _safetyStop = false;
+        if (safety) {
+          items.add(ErrorLine(id: 'r:$seq', ts: ts, text: UiCopy.copy.safetyStopped, textBuilder: () => UiCopy.copy.safetyStopped, seq: seq));
+        } else if (failed) {
           items.add(ErrorLine(id: 'r:$seq', ts: ts, text: UiCopy.copy.workEndedError(gender == Gender.f ? UiCopy.copy.theyWillTry : UiCopy.copy.theyWillTry2), textBuilder: () => UiCopy.copy.workEndedError(gender == Gender.f ? UiCopy.copy.theyWillTry : UiCopy.copy.theyWillTry2), seq: seq));
         }
         onLive?.call(const LiveState());
@@ -203,6 +225,14 @@ class EngineModel {
           _narration.addAll(_turnTexts.skip(_toldAt!));
           _toldAt = null;
         }
+      case 'other':
+        // Safeguards stopped a request and Claude Code went on with it on another model. Only a subagent's: nothing to say here.
+        final raw = (ev['raw'] as Map?)?.cast<String, dynamic>() ?? const {};
+        final from = raw['original_model'], to = raw['fallback_model'];
+        if (ev['subtype'] != 'model_refusal_fallback' || raw['scope'] == 'local' || from is! String || to is! String) break;
+        String line() => UiCopy.copy.safetySwitched(modelName(from), modelName(to));
+        _closeGroup(Outcome.ok);
+        items.add(EventLine(id: 'e:$seq', ts: ts, text: line(), textBuilder: line, icon: 'info', keep: true, seq: seq));
       default:
         break;
     }

@@ -51,6 +51,17 @@ export const LANGUAGE_NAME: Record<OwnerLanguage, string> = { he: 'Hebrew', en: 
 export const ownerLanguage = (v: unknown): OwnerLanguage => (v === 'he' ? 'he' : 'en');
 
 /**
+ * One line in his own language, after every message of his to a worker and in the shift context after a compact. The
+ * instructions, the envelope, hq's notices and the tool results are all English (#500), and a long turn drifted into
+ * English after its tools (boaz 08/11). A nudge only: nothing checks it, blocks or rewrites (#456).
+ */
+export function ownerLanguageReminder(language: OwnerLanguage, ownerName: string): string {
+  return language === 'he'
+    ? `(תזכורת: התשובה ל${ownerName} בעברית, כל הטקסט בתור הזה, גם אחרי כלים.)`
+    : `(Reminder: reply to ${ownerName} in English, every text in this turn, also after tools.)`;
+}
+
+/**
  * Mostly Hebrew: at least `minHebrew` Hebrew words, and at least as many as plain English words. An English
  * sentence with a Hebrew name or term in it ("Merged, Ran's רצף logo is in") is still English.
  */

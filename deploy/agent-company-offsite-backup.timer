@@ -1,0 +1,11 @@
+[Unit]
+Description=Every night: agent-company offsite backup
+
+[Timer]
+# After the drift check (03:40) and the disk clean (04:20), in the server's own time zone like them.
+OnCalendar=*-*-* 05:00:00
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

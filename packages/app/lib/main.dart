@@ -15,6 +15,7 @@ import 'data/backend.dart';
 import 'data/backend_select.dart';
 import 'data/dictation.dart';
 import 'data/error_report.dart';
+import 'data/foreground.dart';
 import 'data/hq_backend.dart';
 import 'data/store.dart';
 import 'model/company_time.dart';
@@ -294,6 +295,7 @@ class _CompanyAppState extends State<CompanyApp> {
 
   AppLifecycleListener? _life;
   void Function()? _offFocus;
+  static bool get _phone => !kIsWeb && (defaultTargetPlatform == TargetPlatform.android || defaultTargetPlatform == TargetPlatform.iOS);
   int? _badge;
 
   @override
@@ -322,6 +324,10 @@ class _CompanyAppState extends State<CompanyApp> {
       final now = windowFocused();
       if (shown && !now && (nav.wide || nav.tab == AppTab.chats)) widget.store.markChatsSeen(CompanyTime.now());
       shown = now;
+      // First: back in front it opens a new socket, and setVisible then sees a fresh one and doesn't open another.
+      // Only a phone drops the link in the background: its alerts come by FCM. A hidden web tab or a minimized desktop
+      // window keeps it, since hq counts a client with no live socket as "not connected" and sends Telegram.
+      widget.backend.setForeground(!_phone || AppForeground.now);
       widget.backend.setVisible(now);
     }
     _life = AppLifecycleListener(onStateChange: (_) => sync());

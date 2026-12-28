@@ -1,12 +1,11 @@
 // Phase C: task progress, worker presence and owner requests are separate facts.
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { OWNER } from '@company/shared';
+import { run } from './spawner.ts';
+import { OWNER, ownerReviewsOfRepo, reviewDecision, reviewOwner, reviewVerdict } from '@company/shared';
 import type { Hq } from './hq.ts';
 import type { TaskRow } from './scheduler.ts';
 import { projectLead } from './org.ts';
 import { openedBy } from './open-tasks.ts';
-import { taskDenials } from './permission-mode.ts';
+import { taskDenials, tasksDenied } from './permission-mode.ts';
 import { releaseStuck } from './awaiting.ts';
 import { recordedTaskPrs } from './task-prs.ts';
 import { taskProof } from './task-proof.ts';
@@ -151,24 +150,24 @@ export function reviewQuote(body: string | null | undefined): string | null {
 
 /** Parse GitHub facts. A review comment approves only the exact head it names. A green check for a
  * different head, a stale approve, an empty rollup or a failed read never becomes "passed". */
-// The decision line of a review comment, in either language: the reviewer skill writes `**Decision: …**` since the
-// instructions went English (08/11/2026), and older comments `**החלטה: …**`.
-const said = (body: string | undefined, word: 'approve' | 'changes'): boolean =>
-  !!body && (body.includes(`**החלטה: ${word}**`) || new RegExp(`\\*\\*Decision: ${word}\\*\\*`, 'i').test(body));
+// The decision line of a review comment: the first one, by the same parser as the merge hook (@company/shared,
+// review-format.ts).
+const said = (body: string | undefined, word: 'approve' | 'changes'): boolean => reviewDecision(body) === word;
 
-export function prEvidence(j: Record<string, any>, now: number, requiredCheck: string | null): PrEvidence {
+export function prEvidence(j: Record<string, any>, now: number, requiredCheck: string | null, ownerOf?: (body: string) => string | null): PrEvidence {
   const comments = (j.comments ?? []) as { body: string; createdAt?: string }[];
-  const current = comments.filter((c) => c.body.split('\n').some((line) => line.trim() === `reviewed: ${j.headRefOid}`)).at(-1)?.body;
-  const formal = (j.reviews ?? []).filter((r: any) => r.commit?.oid === j.headRefOid).at(-1);
-  const review = said(current, 'changes') || formal?.state === 'CHANGES_REQUESTED' ? 'changes'
-    : said(current, 'approve') || formal?.state === 'APPROVED' ? 'approved' : 'pending';
+  // The review of the head, read by the merge hook's own parser (review-format.ts, task 2337): a `reviewed:` line of
+  // its own (backticks and a short sha too) outside a code block, the decision after it, `fixed-after-narrow`, comments
+  // and review bodies alike, and not an owner's or the designer's. A GitHub review's state alone does not pass the gate.
+  const ofHead = reviewVerdict(j, ownerOf);
+  const current = ofHead?.item.body;
+  const review = ofHead?.verdict === 'changes' ? 'changes' : ofHead?.verdict === 'approve' ? 'approved' : 'pending';
   const checks = (j.statusCheckRollup ?? []).filter((c: any) => !requiredCheck || c.name === requiredCheck || c.context === requiredCheck);
   const states = checks.map((c: any) => c.conclusion || c.state || c.status);
   const ci = !states.length ? 'unknown' : states.some((s: string) => ['FAILURE','ERROR','CANCELLED','TIMED_OUT','ACTION_REQUIRED'].includes(s)) ? 'failed'
     : states.every((s: string) => ['SUCCESS','NEUTRAL','SKIPPED'].includes(s)) ? 'passed' : 'pending';
   const ms = (v: unknown) => typeof v === 'string' && !Number.isNaN(Date.parse(v)) ? Date.parse(v) : null;
-  const decided = review === 'pending' ? null : current
-    ? ms(comments.filter((c) => c.body === current).at(-1)?.createdAt) : ms(formal?.submittedAt);
+  const decided = ofHead ? ms(ofHead.item.t) : null;
   const decision = (body: string) => said(body, 'changes') ? 'changes' as const : said(body, 'approve') ? 'approved' as const : null;
   const reviews = [
     ...comments.flatMap((c) => { const r = decision(c.body), at = ms(c.createdAt); return r && at != null ? [{ at, review: r, quote: reviewQuote(c.body) }] : []; }),
@@ -179,12 +178,15 @@ export function prEvidence(j: Record<string, any>, now: number, requiredCheck: s
   ].sort((a, b) => a.at - b.at);
   const done = ci === 'passed' || ci === 'failed' ? checks.map((c: any) => ms(c.completedAt) ?? ms(c.startedAt)).filter((v: number | null): v is number => v != null) : [];
   return { url: j.url, head: j.headRefOid, state: j.state, draft: j.isDraft === true, merged: !!j.mergedAt,
-    review, ci, quote: reviewQuote(current ?? formal?.body), checked_at: now, reviews,
+    review, ci, quote: reviewQuote(current), checked_at: now, reviews,
     number: typeof j.number === 'number' ? j.number : undefined, opened_at: ms(j.createdAt), merged_at: ms(j.mergedAt),
     reviewed_at: decided, checks_at: done.length ? Math.max(...done) : null };
 }
 
-const exec = promisify(execFile);
+const exec = run;
+/** The task list's open_team calls since a rowid: by ops_open_team (scan-guard.ts ALLOWED, task 2545). */
+export const OPEN_TEAM_OPS = `SELECT rowid, id, json_extract(ack, '$.result.task') AS task FROM ops WHERE op = 'open_team' AND +rowid > ?`;
+
 export class TaskCatalog {
   private cache = new Map<string, PrEvidence>();
   private pending = new Map<string, Promise<PrEvidence>>();
@@ -209,9 +211,16 @@ export class TaskCatalog {
     const [open, all] = await Promise.all([read('open'), read('all')]);
     return [...new Map([...all, ...open].map((p) => [p.url, { url: p.url, head: p.headRefName }])).values()];
   };
+  /** Parsed once per saved value: the list asks for it for every task (and again for its stage), and each is up to 400 PRs. */
+  private branchCache = new Map<string, { saved: string; prs: BranchPrs }>();
   private branches(repo: string): BranchPrs | null {
     const saved = this.hq.store.getMeta(`task-branch-prs:${repo}`);
-    return saved ? JSON.parse(saved) as BranchPrs : null;
+    if (!saved) return null;
+    const hit = this.branchCache.get(repo);
+    if (hit && hit.saved === saved) return hit.prs;
+    const prs = JSON.parse(saved) as BranchPrs;
+    this.branchCache.set(repo, { saved, prs });
+    return prs;
   }
   /** null when what is known is fresh: nothing to read, nothing to announce. */
   private refreshBranches(repo: string): Promise<void> | null {
@@ -244,12 +253,17 @@ export class TaskCatalog {
   // Read-only GitHub lookup, independent of scheduler/board. No writes to GitHub, tasks or worker state.
   readPr = async (url: string, check: string | null): Promise<PrEvidence> => {
     const { stdout } = await exec('gh', ['pr', 'view', url, '--json', 'url,number,createdAt,state,isDraft,headRefOid,mergedAt,reviews,comments,statusCheckRollup'], { timeout: 4000, maxBuffer: 1024 * 1024 });
-    return prEvidence(JSON.parse(stdout), this.hq.store.now(), check);
+    // An owner is known here by all their names, as in the merge gate.
+    const repo = /github\.com\/([\w.-]+\/[\w.-]+)\/pull\//.exec(url)?.[1];
+    const { aliases } = repo ? ownerReviewsOfRepo(this.hq.cfg.companyDir, repo) : { aliases: {} };
+    return prEvidence(JSON.parse(stdout), this.hq.store.now(), check, (body) => reviewOwner(body, aliases));
   };
   private known(url: string, check: string | null): PrEvidence | undefined {
     const key = `${url}:${check ?? ''}`;
+    const cached = this.cache.get(key);
+    if (cached) return cached;
     const saved = this.hq.store.getMeta(`task-pr:${key}`);
-    return this.cache.get(key) ?? (saved ? JSON.parse(saved) as PrEvidence : undefined);
+    return saved ? JSON.parse(saved) as PrEvidence : undefined;
   }
   private async pr(url: string, check: string | null): Promise<PrEvidence> {
     const key = `${url}:${check ?? ''}`, cached = this.known(url, check);
@@ -301,15 +315,16 @@ export class TaskCatalog {
     const charters = new Map([...new Set(tasks.map((t) => t.project).filter((p): p is string => !!p))]
       .map((p) => [p, { charter: readCharter(this.hq.cfg.companyDir, p), lead: projectLead(this.hq.store, p) }]));
     const deployed = new Set((this.hq.store.db.prepare('SELECT tasks FROM deploys').all() as { tasks: string }[]).flatMap(deployTasks));
-    return { people, charters, deployed, ops: this.openOps(), requests: taskRequests(this.hq) };
+    return { people, charters, deployed, denied: tasksDenied(this.hq.store), ops: this.openOps(), requests: taskRequests(this.hq) };
   }
   private opsByTask = new Map<number, string>();
   private opsRowid = 0;
   /** The open_team call that opened each task: the conversation puts the task's card under the message it was opened in,
    *  also when the worker's tool heard only {queued, id} from hq (rpc.ts SYNC_OPS timeout). An open_team's ack is written
-   *  with its row (ingest.ts op), so only the rows added since the last read are read. */
+   *  with its row (ingest.ts op), so only the rows added since the last read are kept. By ops_open_team, never by rowid
+   *  (`+rowid`): from 0, as on every start, a range on the key reads all of `ops` (task 2545). */
   private openOps() {
-    const rows = this.hq.store.db.prepare(`SELECT rowid, id, json_extract(ack, '$.result.task') AS task FROM ops WHERE rowid > ? AND op = 'open_team'`)
+    const rows = this.hq.store.db.prepare(OPEN_TEAM_OPS)
       .all(this.opsRowid) as { rowid: number; id: string; task: number | null }[];
     for (const r of rows) {
       if (typeof r.task === 'number') this.opsByTask.set(r.task, r.id);
@@ -328,7 +343,7 @@ export class TaskCatalog {
       outcome: task.state === 'closed' || JSON.parse(task.labels).includes('cancelled') ? 'cancelled' : task.state === 'done' ? 'completed' : null,
       summary: task.summary ?? null, about: this.hq.store.getMeta(`task-about:${task.id}`) ?? null, proof: task.state === 'done' && !JSON.parse(task.labels).includes('cancelled') ? taskProof(this.hq.store, task.id) : null, awaiting: task.awaiting ?? null,
       awaiting_at: task.awaiting ? task.awaiting_at ?? null : null, release_stuck: releaseStuck(task, this.hq.store.now()), worker_status: context.people.get(task.identity ?? '')?.status ?? null,
-      permission_mode: task.permission_mode ?? null, denials: taskDenials(this.hq.store, task.id), stuck_reason: task.stuck_reason ?? null,
+      permission_mode: task.permission_mode ?? null, denials: context.denied.has(task.id) ? taskDenials(this.hq.store, task.id) : { count: 0, last: [] }, stuck_reason: task.stuck_reason ?? null,
       requests: context.requests.filter((r) => r.task === task.id), prs, created_at: task.created_at, started_at: task.started_at ?? null, updated_at: task.updated_at };
   }
   async list(): Promise<TaskList> {
@@ -427,14 +442,28 @@ export interface TaskList {
 export function orgTree(hq: Hq) {
   const people = hq.store.db.prepare('SELECT id, name, title, project, reports_to, active FROM identities ORDER BY name, id').all() as
     { id: string; name: string; title: string; project: string | null; reports_to: string | null; active: number }[];
-  const tasks = hq.store.db.prepare('SELECT * FROM tasks ORDER BY updated_at DESC').all() as TaskRow[];
-  const nodes = people.map((p) => ({ ...p, tasks: tasks.filter((t) => t.identity === p.id).map((t) => ({ id: t.id, title: t.title, state: t.state })) }));
+  // Task 2331: every worker that ever ran stays here (1,658 on 19/11), with every task (2,334). A scan of all tasks per
+  // worker and of all workers per node was 0.4 to 2 s of a frozen loop; one pass into maps, and only the columns sent.
+  const tasks = hq.store.db.prepare('SELECT id, title, state, identity FROM tasks WHERE identity IS NOT NULL ORDER BY updated_at DESC').all() as
+    { id: number; title: string; state: string; identity: string }[];
+  const byWorker = new Map<string, { id: number; title: string; state: string }[]>();
+  for (const t of tasks) {
+    const l = byWorker.get(t.identity);
+    const row = { id: t.id, title: t.title, state: t.state };
+    if (l) l.push(row); else byWorker.set(t.identity, [row]);
+  }
+  const nodes = people.map((p) => ({ ...p, tasks: byWorker.get(p.id) ?? [] }));
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const reports = new Map<string, typeof nodes>();
+  for (const n of nodes) if (n.reports_to) { const l = reports.get(n.reports_to); if (l) l.push(n); else reports.set(n.reports_to, [n]); }
   const build = (id: string, path: Set<string>): any => {
     if (path.has(id)) return null;
-    const node = nodes.find((p) => p.id === id)!;
-    return { ...node, children: nodes.filter((p) => p.reports_to === id).map((p) => build(p.id, new Set([...path, id]))).filter(Boolean) };
+    path.add(id);
+    const out = { ...byId.get(id)!, children: (reports.get(id) ?? []).map((p) => build(p.id, path)).filter(Boolean) };
+    path.delete(id);
+    return out;
   };
-  const roots = nodes.filter((p) => !p.reports_to || !nodes.some((n) => n.id === p.reports_to));
+  const roots = nodes.filter((p) => !p.reports_to || !byId.has(p.reports_to));
   const covered = new Set<string>();
   const mark = (n: any) => { covered.add(n.id); n.children.forEach(mark); };
   const tree = roots.map((p) => build(p.id, new Set())); tree.forEach(mark);

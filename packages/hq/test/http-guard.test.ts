@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { connect } from 'node:net';
+import { PassThrough } from 'node:stream';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeEnv } from './helpers.ts';
@@ -80,4 +81,10 @@ test('guarded: a sync throw, a rejection or a throw after headers never escape t
       await new Promise<void>((r) => s.close(() => r()));
     }
   }
+});
+
+test('guardedUpgrade: a peer that resets while hq answers it is not an uncaught exception', () => {
+  const socket = new PassThrough();
+  guardedUpgrade(() => { /* still deciding */ }, () => {})({ url: '/ws' } as never, socket, Buffer.alloc(0));
+  assert.doesNotThrow(() => socket.emit('error', Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })));
 });

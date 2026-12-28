@@ -6,6 +6,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../../data/foreground.dart';
 import '../../data/store.dart';
 import '../../model/resources.dart';
 import '../../theme/tokens.dart';
@@ -40,14 +41,14 @@ class _ResourcesScreenState extends State<ResourcesScreen> {
 
   /// A refresh that did not get an answer: what is on screen is the reading before it.
   bool _stale = false;
-  Timer? _timer;
+  ForegroundTimer? _timer;
 
   @override
   void initState() {
     super.initState();
     unawaited(_load());
     final every = widget.refresh;
-    if (every != null) _timer = Timer.periodic(every, (_) => unawaited(_load(quiet: true)));
+    if (every != null) _timer = ForegroundTimer(every, () => unawaited(_load(quiet: true)));
   }
 
   @override
