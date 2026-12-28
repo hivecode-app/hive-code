@@ -4,6 +4,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../../data/foreground.dart';
 import '../../data/store.dart';
 import '../../l10n/app_localizations.dart';
 import '../../l10n/ui_copy.dart';
@@ -28,20 +29,19 @@ class TasksHome extends StatefulWidget {
   State<TasksHome> createState() => _TasksHomeState();
 }
 
-class _TasksHomeState extends State<TasksHome> with WidgetsBindingObserver {
+class _TasksHomeState extends State<TasksHome> {
   final _scroll = ScrollController();
   final _starting = <int>{};
   List<TaskProgress>? _tasks;
   bool _busy = false, _again = false, _failed = false, _current = true;
   String? _requests;
-  Timer? _refresh;
+  ForegroundTimer? _refresh;
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) => _load());
-    _refresh = Timer.periodic(const Duration(seconds: 30), (_) => _load());
+    _refresh = ForegroundTimer(const Duration(seconds: 30), _load);
   }
 
   /// Back from a page or a sheet, or a request came or was answered: the tasks are read again now, not at the next tick.
@@ -59,14 +59,8 @@ class _TasksHomeState extends State<TasksHome> with WidgetsBindingObserver {
   @override
   void dispose() {
     _refresh?.cancel();
-    WidgetsBinding.instance.removeObserver(this);
     _scroll.dispose();
     super.dispose();
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState s) {
-    if (s == AppLifecycleState.resumed) _load();
   }
 
   Future<void> _load() async {

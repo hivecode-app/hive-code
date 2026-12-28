@@ -33,6 +33,7 @@ class _Company extends FakeBackend {
   final started = <int>[];
   Completer<CommandResult>? reply;
   bool fails = false;
+  int reads = 0;
   List<TaskProgress>? tasks;
   String t(String he, String en) => language == 'he' ? he : en;
 
@@ -43,7 +44,10 @@ class _Company extends FakeBackend {
   }
 
   @override
-  Future<List<TaskProgress>> taskProgress() async => fails ? throw StateError('no answer') : tasks ??= _tasks;
+  Future<List<TaskProgress>> taskProgress() async {
+    reads++;
+    return fails ? throw StateError('no answer') : tasks ??= _tasks;
+  }
 
   WaitItem _wait(String id, WaitKind kind, String from, int inbox, DateTime at, String title, {String body = '', String? action, String? ref, WaitState state = WaitState.open}) => WaitItem(
     id: id, kind: kind, from: from, askId: kind == WaitKind.go ? 'inbox:$inbox' : id, inboxId: inbox, ref: ref, action: action, time: '', createdAt: at, kicker: '', headline: title, body: body, state: state,
@@ -268,6 +272,24 @@ void main() {
       store.touch();
       await tester.pumpAndSettle();
       expect(_task(22), findsNothing);
+    });
+
+    testWidgets('in the background nothing is read, and coming back reads at once', (tester) async {
+      final (_, backend) = await _open(tester);
+      addTearDown(() => tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed));
+      for (final s in [AppLifecycleState.inactive, AppLifecycleState.hidden, AppLifecycleState.paused]) {
+        tester.binding.handleAppLifecycleStateChanged(s);
+      }
+      final before = backend.reads;
+      await tester.pump(const Duration(minutes: 5));
+      expect(backend.reads, before);
+      for (final s in [AppLifecycleState.hidden, AppLifecycleState.inactive, AppLifecycleState.resumed]) {
+        tester.binding.handleAppLifecycleStateChanged(s);
+      }
+      await tester.pump();
+      expect(backend.reads, before + 1);
+      await tester.pump(const Duration(seconds: 31));
+      expect(backend.reads, before + 2);
     });
 
     testWidgets('a release opens its approval, a question its conversation, a task its page', (tester) async {
