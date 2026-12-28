@@ -17,7 +17,7 @@ import 'package:agent_company/ui/product/shell.dart';
 import 'package:agent_company/ui/product/team.dart';
 import 'package:agent_company/ui/projects/project_screen.dart';
 import 'package:agent_company/ui/tasks/task_screen.dart';
-import 'package:agent_company/ui/tasks/tasks_screen.dart';
+import 'package:agent_company/ui/tasks/tasks_home.dart';
 import 'package:agent_company/ui/workspace/manager_button.dart';
 import 'package:agent_company/ui/workspace/workspace_chats.dart';
 import 'package:agent_company/ui/workspace/workspace_home.dart';
@@ -178,7 +178,7 @@ void main() {
       final l = _l(tester), bar = find.byType(WorkspaceBar);
       await tester.tap(find.descendant(of: bar, matching: find.text(l.tasks)));
       await tester.pumpAndSettle();
-      expect(find.byType(ProductTasks), findsOneWidget);
+      expect(find.byType(TasksHome), findsOneWidget);
       await tester.tap(find.descendant(of: bar, matching: find.text(l.navChats)));
       await tester.pumpAndSettle();
       expect(find.byType(WorkspaceChats), findsOneWidget);
@@ -273,7 +273,7 @@ void main() {
       expect(_card('חיפוש ביומן'), findsOneWidget);
       await tester.tap(find.byKey(const Key('home-tasks')));
       await tester.pumpAndSettle();
-      expect(find.byType(ProductTasks), findsOneWidget);
+      expect(find.byType(TasksHome), findsOneWidget);
       expect(store.taskProject, 'field');
       await tester.tap(find.byKey(const ValueKey(AppTab.status)));
       await tester.pumpAndSettle();

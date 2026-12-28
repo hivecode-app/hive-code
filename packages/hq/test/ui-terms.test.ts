@@ -27,6 +27,8 @@ test('the dictionary: every pattern compiles in u mode, and each term catches wh
   assert.deepEqual(uiTermHits('בתור · {p0} · release · פורסם'), [], 'a placeholder, "release" and "פורסם" are not terms');
   assert.deepEqual(uiTermHits('Sign in with a passkey', 'en'), []);
   assert.deepEqual(uiTermHits('הטיקט בבדיקה', 'he'), [], 'allowed in the design approved on 26/12/2026');
+  assert.deepEqual(uiTermHits('PR #{number}', 'he'), [], 'the identifier of a code change, in the same design');
+  assert.deepEqual(uiTermHits('PRs מחכים', 'he'), ['PR'], 'the word itself is still not his');
   assert.deepEqual(uiTermHits('כניסה עם passkey', 'he'), ['passkey']);
 });
 

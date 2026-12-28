@@ -1,3 +1,4 @@
+import '../tasks/tasks_home.dart';
 import '../tasks/tasks_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -57,7 +58,7 @@ class ProductShell extends StatelessWidget {
             Widget page() => switch (nav.tab) {
               AppTab.chats => newDesign ? const WorkspaceChats() : const ProductChats(),
               AppTab.status => newDesign ? const WorkspaceHome() : const ProductTeam(),
-              AppTab.tasks => const ProductTasks(),
+              AppTab.tasks => newDesign ? const TasksHome() : const ProductTasks(),
             };
             final body = store.data == null
                 ? Center(
@@ -119,7 +120,7 @@ class ProductShell extends StatelessWidget {
                 if (!didPop) nav.go(nav.first);
               },
               child: Scaffold(
-                backgroundColor: newDesign && nav.tab != AppTab.tasks ? Kit.of(context).bg : p.bg,
+                backgroundColor: newDesign ? Kit.of(context).bg : p.bg,
                 body: SafeArea(
                   child: Column(
                     children: [

@@ -205,6 +205,9 @@ class AppStore extends ChangeNotifier {
   String? selectedConversation;
   String? taskProject;
   bool taskBoard = false;
+
+  /// On a desktop the new design opens on the board; the current one, by [taskBoard], on the list.
+  bool tasksAsList = false;
   bool taskIncludeCompleted = false;
   int? selectedTask;
 
