@@ -11,8 +11,6 @@ export type DB = Database.Database;
 
 // hq.db is deployed (hq-host, since 19/10): every change is a new migration appended below — never an edit
 // of a shipped one.
-// Until #65 (engine-sync) is merged, do not append here: its v52 to v69 already run on a live server. A new change goes to
-// ADDITIONS below.
 const MIGRATIONS: string[] = [
   // 1 — phase 1 schema
   `
