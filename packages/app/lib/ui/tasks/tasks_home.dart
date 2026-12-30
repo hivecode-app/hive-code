@@ -1,5 +1,5 @@
 // The tasks of the new design: what waits for him first, then what is stuck, what is worked on, what is next and what
-// finished. A list on a phone; on a desktop a board by step, or the same list. Filtered by project with the home.
+// finished. Its other view is the tickets nobody has started (tickets_view.dart). A list on a phone; on a desktop a board by step, or the same list. Filtered by project with the home.
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -21,6 +21,7 @@ import '../workspace/manager_button.dart';
 import '../workspace/workspace_parts.dart';
 import 'task_copy.dart';
 import 'tasks_data.dart';
+import 'tickets_view.dart';
 
 class TasksHome extends StatefulWidget {
   const TasksHome({super.key});
@@ -32,6 +33,9 @@ class TasksHome extends StatefulWidget {
 class _TasksHomeState extends State<TasksHome> {
   final _scroll = ScrollController();
   final _starting = <int>{};
+
+  /// Which view is shown. The page opens on the tasks.
+  bool _tickets = false;
   List<TaskProgress>? _tasks;
   bool _busy = false, _again = false, _failed = false, _current = true;
   String? _requests;
@@ -131,10 +135,10 @@ class _TasksHomeState extends State<TasksHome> {
       color: k.bg,
       child: LayoutBuilder(
         builder: (context, box) {
-          final roomy = box.maxWidth >= 900 && MediaQuery.textScalerOf(context).scale(1) < 1.5, board = roomy && !store.tasksAsList;
-          Widget centered(Widget child) => Align(
+          final roomy = box.maxWidth >= 900 && MediaQuery.textScalerOf(context).scale(1) < 1.5, board = roomy && !_tickets && !store.tasksAsList;
+          Widget centered(Widget child, {double inset = 0}) => Align(
             alignment: AlignmentDirectional.topStart,
-            child: ConstrainedBox(constraints: BoxConstraints(maxWidth: board ? 1440 : 1184), child: child),
+            child: ConstrainedBox(constraints: BoxConstraints(maxWidth: (board ? 1440 : 1184) + 2 * inset), child: child),
           );
           return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             const OfflineCard(),
@@ -142,19 +146,30 @@ class _TasksHomeState extends State<TasksHome> {
               WorkspaceHead(
                 title: l.tasks,
                 tools: [
-                  if (roomy) HeadButton(board ? 'list' : 'view_kanban', board ? l.tasksShowList : l.tasksShowBoard, () => setState(() => store.tasksAsList = board)),
+                  if (roomy && !_tickets) HeadButton(board ? 'list' : 'view_kanban', board ? l.tasksShowList : l.tasksShowBoard, () => setState(() => store.tasksAsList = board)),
                   HeadButton('add', l.progressNewTask, () => _new(h)),
                 ],
               ),
+              inset: side,
             ),
-            centered(ProjectFilter(h: h, onChanged: () => _scroll.hasClients ? _scroll.jumpTo(0) : null)),
+            centered(
+              Padding(
+                padding: EdgeInsets.fromLTRB(side, 4, side, 8),
+                child: Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: KitSegmented<bool>(values: {false: l.tasks, true: l.ticketsTitle}, value: _tickets, onChanged: (v) => setState(() => _tickets = v)),
+                ),
+              ),
+              inset: side,
+            ),
+            centered(ProjectFilter(h: h, onChanged: () => _scroll.hasClients ? _scroll.jumpTo(0) : null), inset: side),
             Expanded(
               child: SingleChildScrollView(
-                key: const PageStorageKey('tasks-home'),
+                key: PageStorageKey(_tickets ? 'tickets' : 'tasks-home'),
                 controller: _scroll,
                 padding: EdgeInsets.fromLTRB(side, 12, side, 24 + managerGap(context)),
                 child: centered(
-                  _spaced([
+                  _tickets ? TicketsView(h: h, columns: wide) : _spaced([
                     if (_failed) KitNotice(state: KitState.stuck, title: l.progressLoadFailed, action: KitButton(l.progressRefresh, onTap: _load)),
                     ...board ? _board(context, t) : _list(context, t, columns: wide),
                   ]),
@@ -224,7 +239,7 @@ class _TasksHomeState extends State<TasksHome> {
       count: cards.length,
       child: cards.isEmpty
           ? Text(l.tasksColumnEmpty, style: Kt.body.copyWith(color: Kit.of(context).muted))
-          : _Short(key: ValueKey('column:$title:${h.project}'), limit: 6, spacing: 12, children: [for (final c in cards) KitList(children: [c])]),
+          : ShortRows(key: ValueKey('column:$title:${h.project}'), limit: 6, spacing: 12, children: [for (final c in cards) KitList(children: [c])]),
     );
     return [
       ?_calm(context, t),
@@ -254,7 +269,7 @@ class _TasksHomeState extends State<TasksHome> {
   }
 
   /// The first few rows of a long group; the rest open in place.
-  List<Widget> _short(String id, List<Widget> rows) => [_Short(key: ValueKey('$id:${StoreScope.read(context).taskProject}'), children: rows)];
+  List<Widget> _short(String id, List<Widget> rows) => [ShortRows(key: ValueKey('$id:${StoreScope.read(context).taskProject}'), children: rows)];
 
   Widget _putOff(AppLocalizations l, TasksData t) => KitSection(title: l.tasksPutOff, count: t.putOff.length, child: KitList(children: [for (final w in t.putOff) _WaitRow(h: t.h, wait: w, putOff: true)]));
   Widget _queue(AppLocalizations l, TasksData t) => KitSection(title: l.progressDetailQueued, count: t.queued.length, child: KitList(children: _short('queue', [for (final x in t.queued) _TaskLine(h: t.h, task: x)])));
@@ -478,42 +493,4 @@ class _Grid extends StatelessWidget {
         for (var j = i; j < i + 4; j++) Expanded(child: j < children.length ? children[j] : const SizedBox.shrink()),
       ]),
   ]);
-}
-
-/// The first [limit] of a long group, and "12 more" that opens the rest in place. With [spacing] they are cards;
-/// without it, rows of one card.
-class _Short extends StatefulWidget {
-  const _Short({super.key, required this.children, this.limit = 5, this.spacing});
-  final List<Widget> children;
-  final int limit;
-  final double? spacing;
-
-  @override
-  State<_Short> createState() => _ShortState();
-}
-
-class _ShortState extends State<_Short> {
-  bool _all = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final k = Kit.of(context), more = widget.children.length - widget.limit;
-    final shown = [
-      ..._all || more <= 1 ? widget.children : widget.children.take(widget.limit),
-      if (more > 1 && !_all)
-        KitTap(
-          onTap: () => setState(() => _all = true),
-          child: Row(mainAxisSize: MainAxisSize.min, children: [
-            Text(AppLocalizations.of(context).progressMore(more), style: Kt.strong.copyWith(color: k.text)),
-            const SizedBox(width: 4),
-            Ic('expand_more', size: 20, color: k.muted),
-          ]),
-        ),
-    ];
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: widget.spacing ?? 0,
-      children: [for (final (i, c) in shown.indexed) ...[if (i > 0 && widget.spacing == null) Divider(height: 1, thickness: 1, color: k.line), c]],
-    );
-  }
 }

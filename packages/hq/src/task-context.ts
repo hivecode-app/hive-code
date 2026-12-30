@@ -13,7 +13,8 @@ const MAX_DECISIONS = 4, MAX_OPEN = 6, MAX_CLOSED = 4;
 const CLOSED_WITHIN_MS = 3 * 86_400_000;
 
 const KINDS = ['quote', 'goal', 'rule'] as const;
-type SourceKind = (typeof KINDS)[number];
+/** press: he pressed start on it in the app. hq writes it itself; an opener cannot give it. */
+type SourceKind = (typeof KINDS)[number] | 'press';
 /** Why a task was opened, as its opener gave it (open_team `source_kind`, `source`, `source_ref`, `goal`). */
 export interface TaskSource { kind: SourceKind | null; text: string | null; ref: string | null; goal: string | null;
   /** Why a quote could not be matched to the owner's messages; null = it is there word for word, or there is nothing to match. */
@@ -89,6 +90,12 @@ export function recordSource(store: Store, id: number, a: Record<string, unknown
   ].filter(Boolean);
   if (!out.length) return null;
   return `${out.join(' ')} Send the worker what is missing with \`tell\`.${s.text ? '' : ' A task with no source at all is a proposal: close it and open it again with `proposal: true`.'}`;
+}
+
+/** The owner's own press on a GitHub ticket is why its task exists. */
+export function recordPress(store: Store, id: number, ticket: string): void {
+  const s: TaskSource = { kind: 'press', text: `The owner chose GitHub ticket ${ticket} in the app and pressed start, ${day(store.now())}`, ref: null, goal: null, unverified: null };
+  store.setMeta(metaKey(id), JSON.stringify(s));
 }
 
 export function sourceOf(store: Pick<Store, 'getMeta'>, id: number): TaskSource | null {

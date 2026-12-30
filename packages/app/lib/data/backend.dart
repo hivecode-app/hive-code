@@ -1,4 +1,5 @@
 import '../model/task_progress.dart';
+import '../model/tickets.dart';
 import 'package:agent_company/l10n/ui_copy.dart';
 
 import 'search.dart';
@@ -316,6 +317,9 @@ abstract class Backend extends ChangeNotifier {
   Future<List<OrgPerson>> organization() async => [for (final p in data?.identities.values ?? <Identity>[]) OrgPerson(
     id: p.id, name: p.name, title: p.title, manager: data?.teamOf(p.id)?.leadId == p.id ? (data?.managerId.isNotEmpty == true ? data?.managerId : null) : data?.teamOf(p.id)?.leadId)];
   Future<CommandResult> startTask(int id) async => const CommandResult.fail(null);
+  /// Open on GitHub and not started. [refresh]: he asked to read GitHub again now.
+  Future<List<ProjectTickets>> tickets({bool refresh = false}) async => [for (final p in data?.activeProjects ?? <ProjectInfo>[]) ProjectTickets(project: p.id, connected: false)];
+  Future<TicketStart> startTicket(String project, int number) async => TicketStart.failed;
   Future<bool> revealMessage(String identity, String message) async => data?.chats[identity]?.items.any((m) => m.id == message || m.id == 'msg:$message') ?? false;
 
   Future<List<SearchHit>> search(String query) async => searchLocal(data, query);

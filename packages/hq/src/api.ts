@@ -1,5 +1,6 @@
 import { onboardingRoutes, workSettings } from './onboarding.ts';
 import { TaskCatalog, orgTree } from './task-product.ts';
+import { Tickets } from './tickets.ts';
 import { search } from './search.ts';
 import { artifactInfo, ARTIFACT_LINK_TTL, isHtmlUpload, HTML_VIEW_MAX_BYTES, withLinksOut } from './artifacts.ts';
 import { listFiles } from './files.ts';
@@ -139,6 +140,7 @@ export function health(hq: Hq) {
 export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
   const r: [string, RegExp, Handler][] = [];
   const catalog = new TaskCatalog(hq);
+  const tickets = new Tickets(hq);
   const route = (method: string, path: string, h: Handler) => r.push([method, new RegExp(`^${path.replace(/:\w+/g, '([^/]+)')}$`), h]);
 
   onboardingRoutes(hq, route);
@@ -468,6 +470,18 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
       }
     }
     return { task: hq.scheduler.task(t.id) };
+  });
+  // Open on GitHub and not started (tickets.ts). `refresh=1`: he asked to read again now.
+  route('GET', '/api/tickets', async ({ url }) => ({ projects: await tickets.list(url.searchParams.get('refresh') === '1') }));
+  route('POST', '/api/tickets/start', async ({ body, caller }) => {
+    ownerOnly(caller);
+    const b = await body(), number = Number(b.number);
+    if (!Number.isInteger(number) || number <= 0) throw new HttpError(400, 'number must be an issue number');
+    const r = await tickets.start(str(b.project, 'project')!, number);
+    if (r === 'no_project') throw new HttpError(404, 'no active project with a repo by that name');
+    if (r === 'gone') throw new HttpError(409, 'the ticket is not open on GitHub');
+    if (r === 'unread') throw new HttpError(503, 'GitHub could not be read');
+    return { task: { id: r.task.id, state: r.task.state }, existing: r.existing };
   });
   route('POST', '/api/tasks', async ({ body }) => {
     const b = await body();

@@ -19,11 +19,13 @@ import { hhmm as localHHMM, nextLocal, readTimeZone } from './timezone.ts';
 import { accuracyLine, yesterdayRange, type Estimates } from './estimates.ts';
 
 export interface Issue { number: number; title: string; body: string; labels: string[]; createdAt: string }
+/** The most one read brings; a repo with more open issues gives its newest. */
+export const ISSUE_LIMIT = 200;
 /** Open issues of a repo. Injected in tests; default is the gh CLI. */
 export type IssueSource = (repo: string) => Promise<Issue[]>;
 
 export const ghIssues: IssueSource = (repo) => new Promise((resolve, reject) => {
-  execFile('gh', ['issue', 'list', '--repo', repo, '--state', 'open', '--limit', '200', '--json', 'number,title,body,labels,createdAt'],
+  execFile('gh', ['issue', 'list', '--repo', repo, '--state', 'open', '--limit', String(ISSUE_LIMIT), '--json', 'number,title,body,labels,createdAt'],
     { timeout: 60_000, maxBuffer: 16 * 1024 * 1024 }, (err, out, stderr) => {
       if (err) return reject(new Error((stderr || err.message).trim().slice(0, 300)));
       const rows = JSON.parse(out) as { number: number; title: string; body: string; labels: { name: string }[]; createdAt: string }[];
