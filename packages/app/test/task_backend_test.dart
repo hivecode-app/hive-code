@@ -94,8 +94,9 @@ void main() {
           '/api/tickets/start' => switch (jsonDecode(await utf8.decodeStream(req))) {
             {'project': 'app', 'number': 7} => {'task': task, 'existing': false},
             {'project': 'app', 'number': 8} => {'task': task, 'existing': true},
-            {'project': 'app', 'number': 9} => {'error': 'closed', 'status': 409},
-            _ => {'error': 'unread', 'status': 503},
+            {'project': 'app', 'number': 9} => {'task': null, 'reason': 'gone'},
+            {'project': 'app', 'number': 10} => {'task': null, 'reason': 'unread'},
+            _ => {'error': 'down', 'status': 500},
           },
           '/api/org/tree' => {
             'people': [
@@ -152,7 +153,8 @@ void main() {
     expect(await backend.startTicket('app', 7), TicketStart.started);
     expect(await backend.startTicket('app', 8), TicketStart.existing);
     expect(await backend.startTicket('app', 9), TicketStart.gone);
-    expect(await backend.startTicket('app', 10), TicketStart.failed);
+    expect(await backend.startTicket('app', 10), TicketStart.refused);
+    expect(await backend.startTicket('app', 11), TicketStart.failed);
     expect((await backend.organization()).single.active, false);
     expect(backend.data!.identities['finished']!.name, 'Completed worker');
     expect(backend.data!.presence['finished']!.status, WorkerStatus.done);

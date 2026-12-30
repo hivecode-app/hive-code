@@ -57,7 +57,7 @@ class ProjectTickets {
   );
 }
 
-/// existing: the ticket already had a task · gone: it is not open on GitHub any more · failed: no answer, or none could be given now.
-enum TicketStart { started, existing, gone, failed }
+/// existing: the ticket already had a task · gone: it is not open on GitHub any more · refused: hq answered that it did not start · failed: no answer, so not known.
+enum TicketStart { started, existing, gone, refused, failed }
 
 DateTime? _at(Object? ms) => ms is int ? DateTime.fromMillisecondsSinceEpoch(ms) : null;

@@ -1751,6 +1751,7 @@
   "ticketsUrgent": "דחוף",
   "ticketsNone": "אין טיקטים שמחכים להתחלה",
   "ticketsNoneBody": "כל מה שפתוח ב-GitHub כבר נמצא במשימות, או שאין שם טיקטים פתוחים",
+  "ticketsNoneMore": "הטיקטים החדשים כבר נמצאים במשימות. יש ישנים יותר ב-GitHub",
   "ticketsNotFound": "לא נמצא טיקט כזה. אפשר לנסות מילה אחרת",
   "ticketsNotConnected": "{count, plural, =1{הפרויקט הזה לא מחובר ל-GitHub} other{הפרויקטים לא מחוברים ל-GitHub}}",
   "ticketsMore": "מוצגים הטיקטים החדשים. השאר נמצאים ב-GitHub",
@@ -1765,5 +1766,6 @@
   "ticketsStarted": "נפתחה משימה לטיקט. היא מופיעה במשימות",
   "ticketsExisting": "לטיקט הזה כבר יש משימה. היא מופיעה במשימות",
   "ticketsGone": "הטיקט כבר לא פתוח ב-GitHub",
+  "ticketsRefused": "הטיקט לא התחיל. אפשר לרענן ולנסות שוב",
   "ticketsStartFailed": "לא ידוע אם הטיקט התחיל. אפשר ללחוץ שוב, ולא תיפתח משימה כפולה"
 }

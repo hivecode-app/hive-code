@@ -58,9 +58,11 @@ class HqBackend extends Backend {
   Future<List<ProjectTickets>> tickets({bool refresh = false}) async => taskRows((await _get('/api/tickets${refresh ? '?refresh=1' : ''}'))['projects']).map(ProjectTickets.fromJson).toList();
   @override
   Future<TicketStart> startTicket(String project, int number) async {
-    var existing = false;
-    final r = await _send('POST', '/api/tickets/start', {'project': project, 'number': number}, (j) => existing = j['existing'] == true);
-    return r.ok ? (existing ? TicketStart.existing : TicketStart.started) : r.gone ? TicketStart.gone : TicketStart.failed;
+    var result = TicketStart.started;
+    final r = await _send('POST', '/api/tickets/start', {'project': project, 'number': number}, (j) {
+      result = j['existing'] == true ? TicketStart.existing : j['task'] != null ? TicketStart.started : j['reason'] == 'gone' ? TicketStart.gone : TicketStart.refused;
+    });
+    return r.ok ? result : TicketStart.failed;
   }
   @override
   Future<List<OrgPerson>> organization() async {

@@ -478,9 +478,7 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     const b = await body(), number = Number(b.number);
     if (!Number.isInteger(number) || number <= 0) throw new HttpError(400, 'number must be an issue number');
     const r = await tickets.start(str(b.project, 'project')!, number);
-    if (r === 'no_project') throw new HttpError(404, 'no active project with a repo by that name');
-    if (r === 'gone') throw new HttpError(409, 'the ticket is not open on GitHub');
-    if (r === 'unread') throw new HttpError(503, 'GitHub could not be read');
+    if (typeof r === 'string') return { task: null, reason: r };
     return { task: { id: r.task.id, state: r.task.state }, existing: r.existing };
   });
   route('POST', '/api/tasks', async ({ body }) => {

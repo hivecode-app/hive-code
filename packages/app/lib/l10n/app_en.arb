@@ -3883,6 +3883,7 @@
   "ticketsUrgent": "Urgent",
   "ticketsNone": "No tickets to start",
   "ticketsNoneBody": "Everything open on GitHub is already in the tasks, or nothing is open there",
+  "ticketsNoneMore": "The newest tickets are already in the tasks. There are older ones on GitHub",
   "ticketsNotFound": "No such ticket. Try another word",
   "ticketsNotConnected": "{count, plural, =1{This project is not connected to GitHub} other{The projects are not connected to GitHub}}",
   "@ticketsNotConnected": {
@@ -3911,5 +3912,6 @@
   "ticketsStarted": "A task was opened for the ticket. It is in the tasks",
   "ticketsExisting": "This ticket already has a task. It is in the tasks",
   "ticketsGone": "The ticket is no longer open on GitHub",
+  "ticketsRefused": "The ticket did not start. Refresh and try again",
   "ticketsStartFailed": "It is not known whether the ticket started. Press again, and no second task will open"
 }

@@ -514,14 +514,14 @@ void main() {
       expect(backend.started, isEmpty);
     });
 
-    for (final (result, stays) in [(TicketStart.existing, false), (TicketStart.gone, false), (TicketStart.failed, true)]) {
+    for (final (result, stays) in [(TicketStart.existing, false), (TicketStart.gone, false), (TicketStart.refused, true), (TicketStart.failed, true)]) {
       testWidgets('a start that did not open a task says so: ${result.name}', (tester) async {
         final (_, backend) = await openTickets(tester);
         await tester.tap(find.byKey(const Key('start-ticket-field-12')));
         backend.ticketReply!.complete(result);
         await tester.pumpAndSettle();
         final l = _l(tester);
-        expect(find.text(switch (result) { TicketStart.existing => l.ticketsExisting, TicketStart.gone => l.ticketsGone, _ => l.ticketsStartFailed }), findsOneWidget);
+        expect(find.text(switch (result) { TicketStart.existing => l.ticketsExisting, TicketStart.gone => l.ticketsGone, TicketStart.refused => l.ticketsRefused, _ => l.ticketsStartFailed }), findsOneWidget);
         expect(ticket('field-12'), stays ? findsOneWidget : findsNothing);
       });
     }
@@ -557,6 +557,13 @@ void main() {
       await tester.pump(const Duration(seconds: 3));
       await tester.pumpAndSettle();
       expect(ticket('field-12'), findsOneWidget);
+    });
+
+    testWidgets('the newest tickets have tasks and older ones were not read: not said as nothing left', (tester) async {
+      await openTickets(tester, prepare: (b) => b.projects = [ProjectTickets(project: 'field', readAt: _at(13, 50), more: true)]);
+      final l = _l(tester);
+      expect(findShown(l.ticketsNoneMore), findsOneWidget);
+      expect(findShown(l.ticketsNoneBody), findsNothing);
     });
 
     testWidgets('nothing to start, a project without GitHub, and a repo with more than was read', (tester) async {

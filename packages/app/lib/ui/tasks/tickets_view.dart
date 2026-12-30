@@ -79,7 +79,7 @@ class _TicketsViewState extends State<TicketsView> {
     if (!mounted) return;
     setState(() {
       _starting.remove(key);
-      if (r != TicketStart.failed) p.tickets.remove(t);
+      if (r != TicketStart.failed && r != TicketStart.refused) p.tickets.remove(t);
     });
     messenger
       ..clearSnackBars()
@@ -87,6 +87,7 @@ class _TicketsViewState extends State<TicketsView> {
         TicketStart.started => l.ticketsStarted,
         TicketStart.existing => l.ticketsExisting,
         TicketStart.gone => l.ticketsGone,
+        TicketStart.refused => l.ticketsRefused,
         TicketStart.failed => l.ticketsStartFailed,
       })));
     await _load();
@@ -108,6 +109,7 @@ class _TicketsViewState extends State<TicketsView> {
     // The oldest of what is shown: nothing here is older than it says.
     final read = [for (final p in connected) ?p.readAt]..sort();
     final none = lists.isEmpty && !first && !_failed && connected.every((p) => p.error == null);
+    final unread = connected.any((p) => p.more);
     return _spaced([
       if (_failed) _noAnswer(l),
       for (final e in TicketError.values)
@@ -130,8 +132,8 @@ class _TicketsViewState extends State<TicketsView> {
       if (first) const KitSkeleton(),
       if (shown.isNotEmpty && connected.isEmpty) KitNotice(title: l.ticketsNotConnected(shown.length)),
       if (shown.isEmpty) KitNotice(title: l.homeNoProjects),
-      if (q.isNotEmpty && lists.isEmpty && connected.any((p) => p.tickets.isNotEmpty)) KitNotice(title: l.ticketsNotFound)
-      else if (none && connected.isNotEmpty) KitNotice(title: l.ticketsNone, body: l.ticketsNoneBody),
+      if (q.isNotEmpty && lists.isEmpty && connected.any((p) => p.tickets.isNotEmpty)) KitNotice(title: l.ticketsNotFound, body: unread ? l.ticketsMore : null)
+      else if (none && connected.isNotEmpty) KitNotice(title: l.ticketsNone, body: unread ? l.ticketsNoneMore : l.ticketsNoneBody),
       if (widget.columns && lists.length > 1)
         Row(crossAxisAlignment: CrossAxisAlignment.start, spacing: 32, children: [
           for (final side in [0, 1]) Expanded(child: _spaced([for (final (i, x) in lists.indexed) if (i % 2 == side) x])),

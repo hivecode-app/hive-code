@@ -17,6 +17,7 @@ import type { Mailbox, MessageRow } from './mailbox.ts';
 import type { Inbox } from './inbox.ts';
 import { hhmm as localHHMM, nextLocal, readTimeZone } from './timezone.ts';
 import { accuracyLine, yesterdayRange, type Estimates } from './estimates.ts';
+import { sourceOf } from './task-context.ts';
 
 export interface Issue { number: number; title: string; body: string; labels: string[]; createdAt: string }
 /** The most one read brings; a repo with more open issues gives its newest. */
@@ -250,7 +251,8 @@ export class Night {
       const ex = db.prepare('SELECT * FROM tasks WHERE ref = ?').get(ref) as TaskRow | undefined;
       if (ex) {
         // Labels are how the CEOs steer the queue during the day: keep them current.
-        if (ex.state !== 'done') db.prepare('UPDATE tasks SET labels = ?, priority = ?, night_weight = ? WHERE id = ?')
+        // Not on a task he started himself: needs-decision would stop it.
+        if (ex.state !== 'done' && sourceOf(this.store, ex.id)?.kind !== 'press') db.prepare('UPDATE tasks SET labels = ?, priority = ?, night_weight = ? WHERE id = ?')
           .run(JSON.stringify(i.labels), priorityOf(i.labels), c.night_weight, ex.id);
         if (ex.state === 'night_wait' || ex.state === 'closed') db.prepare(`UPDATE tasks SET state = 'queued', updated_at = ? WHERE id = ?`).run(this.store.now(), ex.id);
         continue;

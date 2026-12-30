@@ -174,6 +174,39 @@ test('start: only an open ticket of an active project, read again when what is k
   } finally { await env.cleanup(); }
 });
 
+test('start: when GitHub does not answer, the worker is told from when the text is', async () => {
+  const { env, tickets, gate, tasks } = await ticketEnv();
+  try {
+    await tickets.start('agent-company', 1);
+    const at = (await tickets.list())[0]!.read_at!;
+    env.clock.advance(3 * 3600_000);
+    gate.fail = 'HTTP 401: Bad credentials';
+    await tickets.start('agent-company', 2);
+    gate.fail = null;
+    gate.hold = new Promise(() => {});
+    env.clock.advance(3 * 3600_000);
+    tickets.waitMs = 5;
+    await tickets.start('agent-company', 3);
+    assert.deepEqual(tasks().map((t) => t.body.includes(`as it was read at ${new Date(at).toISOString()}`)), [false, true, true]);
+  } finally { await env.cleanup(); }
+});
+
+test('night mode leaves a ticket he started in the queue, and does not bring back an older task of it', async () => {
+  const { env, tickets, open, tasks } = await ticketEnv();
+  try {
+    const { scheduler, night } = env.hq;
+    const old = scheduler.addTask({ ref: `${REPO}#1`, project: 'agent-company', title: 'a', source: 'github' });
+    scheduler.setTaskState(old.id, 'closed');
+    open[REPO]!.forEach((i) => { i.labels = ['needs-decision']; });
+    const r = await tickets.start('agent-company', 1);
+    assert.ok(typeof r === 'object' && !r.existing);
+    (night as unknown as { importIssues(c: unknown, issues: Issue[]): void }).importIssues({ project: 'agent-company', repo: REPO, night_weight: 1 }, open[REPO]!);
+    const same = tasks().filter((t) => t.ref.startsWith(`${REPO}#1`));
+    assert.deepEqual(same.map((t) => [t.id, t.state, t.labels]), [[old.id, 'closed', '[]'], [r.task.id, 'queued', '[]']]);
+    assert.ok(scheduler.queue().some((q) => q.id === r.task.id));
+  } finally { await env.cleanup(); }
+});
+
 test('API: the list for any caller, a start only from his own device', async () => {
   const { env, tasks } = await ticketEnv({ listen: true });
   try {
@@ -186,7 +219,8 @@ test('API: the list for any caller, a start only from his own device', async () 
     assert.equal((await call('POST', '/api/tickets/start', admin, { project: 'lumo', number: 1 })).status, 403, 'a worker does not press for him');
     assert.equal(tasks().length, 0);
     assert.equal((await call('POST', '/api/tickets/start', device, { project: 'lumo', number: 'x' })).status, 400);
-    assert.equal((await call('POST', '/api/tickets/start', device, { project: 'lumo', number: 7 })).status, 409);
+    assert.deepEqual((await call('POST', '/api/tickets/start', device, { project: 'lumo', number: 7 })).json, { task: null, reason: 'gone' });
+    assert.deepEqual((await call('POST', '/api/tickets/start', device, { project: 'asleep', number: 1 })).json, { task: null, reason: 'no_project' });
     const [a, b] = await Promise.all([1, 1].map((number) => call('POST', '/api/tickets/start', device, { project: 'lumo', number })));
     assert.deepEqual([a!.status, b!.status, a!.json.task.id === b!.json.task.id], [200, 200, true]);
     assert.equal(tasks().length, 1);
