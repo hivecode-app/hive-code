@@ -132,8 +132,8 @@ class OfflineCard extends StatelessWidget {
 }
 
 /// Next to a screen's title (APP-SPEC §4.2): a small spinner with "מתעדכן" while the link comes up,
-/// then "עודכן" for a moment after a reconnect. Shown only if connecting takes more than half a
-/// second, so a quick start doesn't flash it. It sits in the title row, so nothing below it moves.
+/// then "עודכן" for a moment after a reconnect he was told about. Shown only if it takes more than three
+/// seconds, so coming in doesn't flash it. It sits in the title row, so nothing below it moves.
 class LinkHint extends StatefulWidget {
   const LinkHint({super.key});
   @override
@@ -143,7 +143,7 @@ class LinkHint extends StatefulWidget {
 class _LinkHintState extends State<LinkHint> {
   Timer? _t;
   bool _shown = false;
-  LinkState? _last;
+  bool _waits = false;
 
   @override
   void dispose() {
@@ -153,18 +153,24 @@ class _LinkHintState extends State<LinkHint> {
 
   @override
   Widget build(BuildContext context) {
+    final updating = StoreScope.maybeOf(context)?.backend.updating;
+    return updating == null ? _hint(context, false) : ValueListenableBuilder(valueListenable: updating, builder: (context, on, _) => _hint(context, on));
+  }
+
+  Widget _hint(BuildContext context, bool updating) {
     UiCopy.watch(context);
     final st = StoreScope.maybeOf(context)?.status.state;
-    if (st != _last) {
-      _last = st;
+    final waits = st == LinkState.connecting || updating && st != LinkState.offline;
+    if (waits != _waits) {
+      _waits = waits;
       _t?.cancel();
       _shown = false;
-      if (st == LinkState.connecting) _t = Timer(const Duration(milliseconds: 500), () => mounted ? setState(() => _shown = true) : null);
+      if (waits) _t = Timer(const Duration(seconds: 3), () => mounted ? setState(() => _shown = true) : null);
     }
     final p = context.p;
     final style = T.meta.copyWith(color: p.text2);
     final child = switch (st) {
-      LinkState.connecting when _shown => Row(mainAxisSize: MainAxisSize.min, key: const ValueKey('c'), children: [
+      _ when _shown => Row(mainAxisSize: MainAxisSize.min, key: const ValueKey('c'), children: [
           Spin(child: Ic('progress_activity', size: 15, color: p.text2)),
           const SizedBox(width: 4),
           Text(UiCopy.copy.updating, style: style),

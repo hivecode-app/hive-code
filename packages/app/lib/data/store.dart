@@ -86,6 +86,7 @@ class AppStore extends ChangeNotifier {
     final on = _online;
     if (on && !_wasOnline && !_restoring) unawaited(flushOutbox());
     _wasOnline = on;
+    _takeProgress();
     if (data != null) unawaited(refreshPipeline());
     notifyListeners();
   }
@@ -95,6 +96,14 @@ class AppStore extends ChangeNotifier {
   /// comes seconds after a read, with the stage the PRs gave). A failed read keeps the last one.
   List<TaskProgress> pipeline = const [];
   DateTime? _pipelineAt;
+
+  /// What the backend read by itself, with the rest of a reload.
+  void _takeProgress() {
+    final last = backend.lastProgress;
+    if (last == null || identical(last, pipeline)) return;
+    pipeline = last;
+    _pipelineAt = DateTime.now();
+  }
   bool _pipelineBusy = false;
   Timer? _pipelineLater;
   // The read at the end of the minute makes hq look at GitHub again, which sends tasks.progress again: an update
@@ -259,7 +268,8 @@ class AppStore extends ChangeNotifier {
     errorReported = false;
   }
 
-  Future<void> start() async {
+  /// [opened]: there is something to show, from the last time; what the server has comes after it.
+  Future<void> start({VoidCallback? opened}) async {
     _restoring = true;
     try {
       _prefs ??= await SharedPreferences.getInstance();
@@ -283,7 +293,9 @@ class AppStore extends ChangeNotifier {
     _chatsSeenLocal ??= chats == null ? null : DateTime.fromMillisecondsSinceEpoch(chats);
     await preferences.load(_prefs);
     UiCopy.configure(preferences.locale);
-    await backend.start();
+    await backend.restore();
+    final kept = data != null;
+    if (!kept) await backend.start();
     _serverDefaults();
     await uploads.load(_prefs);
     for (final key in _prefs?.getKeys().where((k) => k.startsWith(_storageKey('media-draft:'))) ?? <String>{}) {
@@ -293,6 +305,14 @@ class AppStore extends ChangeNotifier {
     }
     _restoreDrafts();
     await uploads.prune(_mediaReferences());
+    if (kept) {
+      pipeline = backend.lastProgress ?? pipeline;
+      final open = {...data!.chats.keys};
+      opened?.call();
+      await backend.start();
+      _serverDefaults();
+      _restoreDrafts(open: open);
+    }
     _restoring = false;
     for (final list in _images.values) {
       for (final a in list) {
@@ -951,11 +971,13 @@ class AppStore extends ChangeNotifier {
     if (_dictated.add(identityId)) _prefs?.setBool(_storageKey('$_kDictated$identityId'), true);
   }
 
-  void _restoreDrafts() {
+  /// [open]: conversations he may be writing in by now.
+  void _restoreDrafts({Set<String> open = const {}}) {
     final p = _prefs;
     final d = data;
     if (p == null || d == null) return;
     for (final c in d.chats.values) {
+      if (open.contains(c.identityId)) continue;
       final saved = p.getString(_storageKey('draft:${c.identityId}'));
       if (saved != null) c.draft = saved;
     }
@@ -1120,6 +1142,8 @@ class StoreScope extends InheritedWidget {
 
   static AppStore of(BuildContext context) => context.dependOnInheritedWidgetOfExactType<StoreScope>()!.store;
   static AppStore read(BuildContext context) => context.getInheritedWidgetOfExactType<StoreScope>()!.store;
+
+  static AppStore? maybeRead(BuildContext context) => context.getInheritedWidgetOfExactType<StoreScope>()?.store;
 
   /// Null on screens that come before there is a store (sign-in, devices).
   static AppStore? maybeOf(BuildContext context) => context.dependOnInheritedWidgetOfExactType<StoreScope>()?.store;

@@ -25,8 +25,11 @@ import '../workspace/manager_button.dart';
 /// A list from hq shared by every conversation widget on screen: one read at a time, however many of them ask,
 /// and nothing of another company (sign-out, the demo, a test) stays in it.
 class _Feed<Item> {
-  _Feed(this.read);
+  _Feed(this.read, [this.last]);
   final Future<List<Item>> Function(Backend) read;
+
+  /// What is already known, for the first frame.
+  final List<Item>? Function(Backend)? last;
   final value = ValueNotifier<List<Item>?>(null);
   final failed = ValueNotifier<bool>(false);
   Backend? _backend;
@@ -36,7 +39,7 @@ class _Feed<Item> {
     if (!identical(backend, _backend)) {
       _backend = backend;
       _loading = null;
-      value.value = null;
+      value.value = last?.call(backend);
       failed.value = false;
     }
     final loading = _loading;
@@ -59,7 +62,7 @@ class _Feed<Item> {
 
 /// hq's task list (`/api/tasks`) and its organization tree (`/api/organization`), for the conversation.
 class ChatTaskFeed {
-  static final _tasks = _Feed<TaskProgress>((b) => b.taskProgress());
+  static final _tasks = _Feed<TaskProgress>((b) => b.taskProgress(), (b) => b.lastProgress);
   static final _org = _Feed<OrgPerson>((b) => b.organization());
   static ValueNotifier<List<TaskProgress>?> get tasks => _tasks.value;
   static ValueNotifier<bool> get failed => _tasks.failed;
