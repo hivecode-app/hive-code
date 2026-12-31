@@ -287,6 +287,7 @@ String toolIcon(String name) => switch (name) {
       'mcp__company__ask' => 'help',
       'mcp__company__open_team' => 'group_add',
       'mcp__company__close_team' => 'task_alt',
+      'mcp__company__suspend_team' => 'pause',
       'mcp__company__request_go' => 'front_hand',
       'mcp__company__status' => 'flag',
       'mcp__company__compose_home' => 'home',
@@ -304,6 +305,7 @@ String toolLabel(String name, Gender g) {
     'mcp__company__ask' => f ? UiCopy.copy.askedYouQuestion : UiCopy.copy.askedYouQuestion2,
     'mcp__company__open_team' => f ? UiCopy.copy.openedTask : UiCopy.copy.openedTask2,
     'mcp__company__close_team' => f ? UiCopy.copy.closedTask : UiCopy.copy.closedTask2,
+    'mcp__company__suspend_team' => f ? UiCopy.copy.suspendedTask : UiCopy.copy.suspendedTask2,
     'mcp__company__request_go' => f ? UiCopy.copy.requestedApproval : UiCopy.copy.requestedApproval2,
     'mcp__company__status' => f ? UiCopy.copy.updatedStatus : UiCopy.copy.updatedStatus2,
     'mcp__company__compose_home' => f ? UiCopy.copy.updatedHome : UiCopy.copy.updatedHome2,
@@ -320,7 +322,7 @@ String toolLabel(String name, Gender g) {
 /// Tools with no LTR detail of their own (company tools, unknown ones): the row is the Hebrew label alone.
 bool toolKnown(String name) => const {
   'mcp__company__remember', 'mcp__company__recall', 'mcp__company__tell', 'mcp__company__ask',
-  'mcp__company__open_team', 'mcp__company__close_team', 'mcp__company__request_go',
+  'mcp__company__open_team', 'mcp__company__close_team', 'mcp__company__suspend_team', 'mcp__company__request_go',
   'mcp__company__status', 'mcp__company__compose_home', 'Bash', 'Read', 'Edit', 'Write',
   'MultiEdit', 'NotebookEdit', 'Grep', 'Glob', 'WebSearch', 'WebFetch', 'Task', 'Agent',
 }.contains(name);

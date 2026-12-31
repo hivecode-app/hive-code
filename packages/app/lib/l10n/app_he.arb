@@ -965,6 +965,8 @@
   "openedTask2": "פתח משימה",
   "closedTask": "סגרה משימה",
   "closedTask2": "סגר משימה",
+  "suspendedTask": "השעתה משימה",
+  "suspendedTask2": "השעה משימה",
   "requestedApproval": "ביקשה אישור",
   "requestedApproval2": "ביקש אישור",
   "updatedStatus": "עדכנה מצב",

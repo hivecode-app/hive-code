@@ -40,6 +40,8 @@ void main() {
     expect(toolLabel('mcp__company__remember', Gender.m), 'רשם לזיכרון');
     expect(toolLabel('mcp__company__remember', Gender.f), 'רשמה לזיכרון');
     expect(toolLabel('mcp__company__tell', Gender.m), 'שלח הודעה');
+    expect(toolLabel('mcp__company__suspend_team', Gender.f), 'השעתה משימה');
+    expect(toolLabel('mcp__company__suspend_team', Gender.m), 'השעה משימה');
     expect(toolLabel('Bash', Gender.m), 'הריץ פקודה');
     expect(toolLabel('Grep', Gender.m), 'חיפש בקוד');
     expect(toolLabel('mcp__browser__browser_navigate', Gender.m), 'השתמש בכלי');

@@ -710,6 +710,35 @@
       }
     },
     {
+      "name": "suspend_team",
+      "description": "Put a running task aside so a more urgent one that waits for room can start. Its worker finishes the step it is on, writes a handoff and frees its slot (a few minutes at most). The work stays in its worktree and branch, and the task comes back by itself, in the same conversation, when there is room. Prefer the least urgent task and one that just started, not one about to merge. A project's lead decides between tasks of the project; between projects, יואב. hq rejects with the reason when it would not help.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "team": {
+            "type": "string",
+            "description": "The running task to suspend: its id (t22) or the worker's identity"
+          },
+          "for": {
+            "type": "string",
+            "description": "The more urgent task that waits for room (t23). Required unless resume"
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why, one line for the worker"
+          },
+          "resume": {
+            "type": "boolean",
+            "description": "End the suspension of `team` early: it comes back as soon as there is room"
+          }
+        },
+        "required": [
+          "team"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
       "name": "withdraw_ask",
       "description": "Close an ask of yours that was decided another way, so it does not stay in רן's \"Needs you\" list. The card is removed; no answer is sent. Before you close your task, close the asks you no longer need: one left open passes to whoever is responsible for the task. Only whoever asked, their manager, whoever is responsible for their closed task or יואב.",
       "inputSchema": {

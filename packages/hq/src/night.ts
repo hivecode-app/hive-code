@@ -284,7 +284,7 @@ export class Night {
 
     const slots = this.scheduler.slots();
     // A task whose start is under way (a long worktree_setup) is not waiting, and its slot is taken.
-    const waiting = queue.filter((t) => !this.scheduler.isStarting(t.id));
+    const waiting = queue.filter((t) => !this.scheduler.isStarting(t.id) && !this.scheduler.suspensions.holds(t.id));
     // Slots follow the free memory, so with shifts running, no free slot is full, not empty. With nothing running, a
     // task that cannot start for want of memory is an empty machine.
     const empty = waiting.length > 0 && (slots.free > 0 || slots.running === 0);
@@ -400,7 +400,7 @@ export class Night {
         : failed.has(t.id) ? `ההפעלה נכשלה: ${failed.get(t.id)!.slice(0, 120)}`
         : t.state === 'running' ? 'עדיין רץ'
         : t.state === 'resting' ? 'מחכה לתשובה'
-        : 'לא הגיע תורו';
+        : this.scheduler.suspensions.reason(t.id) ?? 'לא הגיע תורו';
       skipped.push({ id: t.id, ref: t.ref, title: t.title, why });
     }
     // Issues that were never queued at all: needs-decision ones in the active projects.

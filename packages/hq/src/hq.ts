@@ -441,7 +441,7 @@ export class Hq {
     this.scheduler.onTaskDone = (id) => { this.estimates.cancelForTask(id); this.awaiting.followUpDone(id); this.store.db.prepare('UPDATE tasks SET owner_done_at = COALESCE(owner_done_at, ?) WHERE id = ? AND for_owner = 1').run(this.store.now(), id); };
     this.scheduler.onTaskFrozen = (id, by) => this.estimates.freezeForTask(id, by);
     this.wakes = new Wakes({ store: this.store, mailbox: this.mailbox, tz: () => this.timeZone(), restWakeMs: this.cfg.timers.restWakeMs,
-      get managerId() { return cfg.managerId; }, estimateReminder: (id) => this.estimates.reminder(id, this.timeZone(), this.mailbox.names.owner.name) });
+      get managerId() { return cfg.managerId; }, suspended: (id) => this.scheduler.suspensions.heldFor(id) != null, estimateReminder: (id) => this.estimates.reminder(id, this.timeZone(), this.mailbox.names.owner.name) });
     this.scheduler.onTaskRested = (id) => { this.wakes.onRest(id); };
     // A CronCreate or ScheduleWakeup the worker called, turned by the hook into a wake here (packages/hooks/src/wake.ts).
     this.shifts.on('wakeHook', (row, payload) => { this.wakes.fromHook(row.identity, payload); });

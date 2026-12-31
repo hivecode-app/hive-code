@@ -89,7 +89,11 @@ export function openTasks(store: Store, scheduler: Scheduler, board: BoardEntry[
       state = 'queued';
       reason = scheduler.waitReason(t, slots);
       // "השרת עמוס" says nothing: who holds the machine, and when it is expected to free (resources-design.md §2).
-      if (reason === BUSY_REASON && busy) {
+      const suspended = scheduler.suspensions.reason(t.id);
+      if (suspended) {
+        reason = suspended;
+        since = scheduler.suspensions.get(t.id)!.heldAt!;
+      } else if (reason === BUSY_REASON && busy) {
         const b = (busyNow[scheduler.heldFor(t, slots)] ??= busy(scheduler.heldFor(t, slots)));
         reason = `${b.reason === 'load' ? 'מחכה שהעומס יירד' : 'מחכה לזיכרון'}${b.waiting_for ? `: ${b.waiting_for}` : ''}${b.eta_min != null ? ` · כ-${b.eta_min} דקות` : ''}`;
       }

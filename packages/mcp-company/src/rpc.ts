@@ -9,7 +9,7 @@ import type { ToolDef } from './tools.ts';
 import type { Settled } from './wal.ts';
 
 /** Ops answered with hq's verdict instead of {queued:true}: their rejection must reach the caller in the same turn (#69). */
-const SYNC_OPS: ReadonlySet<OpName> = new Set(['open_team', 'compose_home', 'show', 'request_go']);
+const SYNC_OPS: ReadonlySet<OpName> = new Set(['open_team', 'suspend_team', 'compose_home', 'show', 'request_go']);
 /** request_go waits only for what hq knows about earlier faults: with no answer it is queued, as always. */
 const GO_WAIT_MS = 3000;
 

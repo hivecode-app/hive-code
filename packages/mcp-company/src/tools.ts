@@ -205,6 +205,14 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       force: { type: 'boolean', description: 'Close even when ' + O + ' is still waiting for an answer from the worker (without it hq warns and does not close)' },
       ...awaitingArgs,
     }, ['team']),
+    tool('suspend_team', 'Put a running task aside so a more urgent one that waits for room can start. Its worker finishes the step it is on, writes a handoff and frees its slot (a few minutes at most). '
+      + 'The work stays in its worktree and branch, and the task comes back by itself, in the same conversation, when there is room. Prefer the least urgent task and one that just started, not one about to merge. '
+      + 'A project\'s lead decides between tasks of the project; between projects, ' + n.manager.name + '. hq rejects with the reason when it would not help.', {
+      team: s('The running task to suspend: its id (t22) or the worker\'s identity'),
+      for: s('The more urgent task that waits for room (t23). Required unless resume'),
+      reason: s('Why, one line for the worker'),
+      resume: { type: 'boolean', description: 'End the suspension of `team` early: it comes back as soon as there is room' },
+    }, ['team']),
     tool('withdraw_ask', 'Close an ask of yours that was decided another way, so it does not stay in ' + O + '\'s "Needs you" list. The card is removed; no answer is sent. '
       + 'Before you close your task, close the asks you no longer need: one left open passes to whoever is responsible for the task. '
       + 'Only whoever asked, their manager, whoever is responsible for their closed task or ' + n.manager.name + '.', {
