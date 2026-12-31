@@ -2518,6 +2518,8 @@
   "closedTask2": "Closed a task",
   "suspendedTask": "Suspended a task",
   "suspendedTask2": "Suspended a task",
+  "resumedTask": "Resumed a task",
+  "resumedTask2": "Resumed a task",
   "requestedApproval": "Requested approval",
   "requestedApproval2": "Requested approval",
   "updatedStatus": "Updated status",

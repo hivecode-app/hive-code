@@ -108,6 +108,8 @@ test('no handoff: the shift stops after the grace, and the suspended task waits 
     await until(() => state(hq, a.id) === 'interrupted', 'stopped');
     assert.equal(reason(hq, a.id).reason, 'מושעית בגלל "דחופה"');
     hq.scheduler.memInfo = mem;
+    // The lead the notice woke holds the slot until its shift is up.
+    await until(() => hq.scheduler.slots().free > 0, 'the lead is up');
     await hq.scheduler.fill();
     await running(hq, u.id);
     assert.equal(state(hq, a.id), 'interrupted');

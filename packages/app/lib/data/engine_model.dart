@@ -157,7 +157,7 @@ class EngineModel {
         _groupTools[id] = (g, g.tools.length);
         _toolStarted[id] = ts;
         (_toolNames[g.id] ??= []).add(name);
-        g.tools.add(ToolLine(icon: toolIcon(name), label: toolDetail(name, input), labelBuilder: () => toolDetail(name, input), name: name, outcome: Outcome.running,
+        g.tools.add(ToolLine(icon: toolIcon(name, input), label: toolDetail(name, input), labelBuilder: () => toolDetail(name, input), name: name, outcome: Outcome.running,
             call: ToolCall(name: name, input: input, started: ts, why: _why)));
         g.outcome = Outcome.running;
         g.liveLabelBuilder = () => liveLabel(name, input, gender);
@@ -274,7 +274,7 @@ bool reachesOwner(String name, Object? input) =>
     name == 'mcp__company__request_go' ||
     (name == 'mcp__company__tell' && input is Map && {'owner', companyNames.owner, companyNames.ownerId}.contains(input['to']));
 
-String toolIcon(String name) => switch (name) {
+String toolIcon(String name, [Map<String, dynamic> input = const {}]) => switch (name) {
       'Read' => 'description',
       'Grep' || 'Glob' || 'WebSearch' => 'search',
       'WebFetch' => 'open_in_new',
@@ -287,7 +287,7 @@ String toolIcon(String name) => switch (name) {
       'mcp__company__ask' => 'help',
       'mcp__company__open_team' => 'group_add',
       'mcp__company__close_team' => 'task_alt',
-      'mcp__company__suspend_team' => 'pause',
+      'mcp__company__suspend_team' => input['resume'] == true ? 'play_arrow' : 'pause',
       'mcp__company__request_go' => 'front_hand',
       'mcp__company__status' => 'flag',
       'mcp__company__compose_home' => 'home',
@@ -296,7 +296,7 @@ String toolIcon(String name) => switch (name) {
 
 /// What a tool row says in Hebrew, past tense (נועה, 22/10): never the tool's internal name. A tool not on
 /// this list is "השתמש בכלי", and its name shows only on the details screen.
-String toolLabel(String name, Gender g) {
+String toolLabel(String name, Gender g, [Map<String, dynamic> input = const {}]) {
   final f = g == Gender.f;
   return switch (name) {
     'mcp__company__remember' => f ? UiCopy.copy.savedMemory : UiCopy.copy.savedMemory2,
@@ -305,6 +305,7 @@ String toolLabel(String name, Gender g) {
     'mcp__company__ask' => f ? UiCopy.copy.askedYouQuestion : UiCopy.copy.askedYouQuestion2,
     'mcp__company__open_team' => f ? UiCopy.copy.openedTask : UiCopy.copy.openedTask2,
     'mcp__company__close_team' => f ? UiCopy.copy.closedTask : UiCopy.copy.closedTask2,
+    'mcp__company__suspend_team' when input['resume'] == true => f ? UiCopy.copy.resumedTask : UiCopy.copy.resumedTask2,
     'mcp__company__suspend_team' => f ? UiCopy.copy.suspendedTask : UiCopy.copy.suspendedTask2,
     'mcp__company__request_go' => f ? UiCopy.copy.requestedApproval : UiCopy.copy.requestedApproval2,
     'mcp__company__status' => f ? UiCopy.copy.updatedStatus : UiCopy.copy.updatedStatus2,

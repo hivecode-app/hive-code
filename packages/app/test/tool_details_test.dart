@@ -42,6 +42,10 @@ void main() {
     expect(toolLabel('mcp__company__tell', Gender.m), 'שלח הודעה');
     expect(toolLabel('mcp__company__suspend_team', Gender.f), 'השעתה משימה');
     expect(toolLabel('mcp__company__suspend_team', Gender.m), 'השעה משימה');
+    expect(toolLabel('mcp__company__suspend_team', Gender.f, {'resume': true}), 'החזירה משימה');
+    expect(toolLabel('mcp__company__suspend_team', Gender.m, {'resume': true}), 'החזיר משימה');
+    expect(toolIcon('mcp__company__suspend_team', {'resume': true}), 'play_arrow');
+    expect(toolIcon('mcp__company__suspend_team', {'team': 't1'}), 'pause');
     expect(toolLabel('Bash', Gender.m), 'הריץ פקודה');
     expect(toolLabel('Grep', Gender.m), 'חיפש בקוד');
     expect(toolLabel('mcp__browser__browser_navigate', Gender.m), 'השתמש בכלי');
