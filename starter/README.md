@@ -5,7 +5,7 @@ What the installer copies to `COMPANY_HOME` (default `~/company`) for a new comp
 | What | Why |
 |---|---|
 | `company/company.md` | The contract: principles, the default charter, what needs a question |
-| `company/directives.md` | The engine's Authority block (the five kinds the hook blocks), and a place for directives |
+| `company/directives.md` | The engine's Authority block (the seven kinds the hook blocks), and a place for directives |
 | `company/org.yaml` | Skeleton: one manager with a temporary name, `setup: pending`, no teams and no projects |
 | `company/identities/manager.md` | The manager's dossier |
 | `company/skills/` | `setup` (the setup conversation), `reviewer`, `verify`, `ship` |
