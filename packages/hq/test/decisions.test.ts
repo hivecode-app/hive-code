@@ -103,6 +103,9 @@ test('an option\'s text is never the owner\'s quote, however the answer is cited
       const d = e.one(e.decide({ text: 'x', basis: 'said', quote: 'כחול כמו הים', source }));
       assert.deepEqual([d.quote, d.chose], [null, 'כחול כמו הים'], source);
     }
+    e.hq.store.db.prepare(`UPDATE asks SET state = 'open' WHERE id = 'ask-1'`).run();
+    e.hq.mailbox.answer('ask-1', 'בעצם סגול');
+    assert.equal(e.one(e.decide({ text: 'x', basis: 'said', quote: 'כחול כמו הים', source: 'ask-1-answer' })).quote, null, 'also after another answer');
     assert.equal(e.one(e.decide({ text: 'x', basis: 'derived', quote: 'כחול כמו הים', source: 'ask-1-answer' })).quote, null);
     const wrote = e.one(e.decide({ text: 'x', basis: 'said', quote: 'צבע נעים', source: 'm-1 ask-1-answer' }));
     assert.deepEqual([wrote.quote, wrote.chose], ['צבע נעים', null], 'what was written stays a quote');
@@ -128,7 +131,10 @@ test('older words of the owner do not replace a newer decision, and a decision i
 
     const alone = e.decide({ text: 'בלי חיפוש', basis: 'alone', why: 'x' });
     assert.throws(() => e.decide({ kind: 'fact', text: 'x', replaces: [alone] }), /only a decision replaces it/);
+    assert.throws(() => e.decide({ file: 'memory/x.md', text: 'x', replaces: [alone] }), /only a decision replaces it/, 'an update of a file is not in the log');
     assert.ok(e.list().some((d) => d.id === alone));
+    const nested = e.decide({ text: 'y', basis: 'alone', why: 'x', extra: { file: 'a' } });
+    assert.ok(e.list().some((d) => d.id === nested));
   } finally { await e.cleanup(); }
 });
 
@@ -307,6 +313,9 @@ test('before a task closes its worker is asked for its decisions, once; none is 
     const lost = () => (hq.store.db.prepare(`SELECT to_identity, body FROM messages WHERE id GLOB '*-decisions-lost' ORDER BY rowid`).all() as { to_identity: string; body: string }[]);
     assert.deepEqual(lost().map((m) => m.to_identity), ['yoav']);
     assert.match(lost()[0]!.body, /3\. `what` is missing/);
+    hq.decisions.fromStatus(dropped.task, dropped.worker, 'again', [{ what: 'בלי סיבה', basis: 'alone', why: 'הנה' }, { basis: 'alone' }], true);
+    assert.deepEqual(e.list({ task: dropped.task }).filter((d) => d.text === 'בלי סיבה').map((d) => [d.why, d.unverified]), [['הנה', null]], 'the reason that came later is kept');
+    assert.equal(lost().length, 1, 'the lead hears it once for a task');
     const secret = await start(), leak = { decisions: [{ what: `ghp_${'a1B2'.repeat(9)}`, basis: 'alone', why: 'x' }] };
     assert.match(await secret.done(leak), /a secret in it/);
     assert.equal(await secret.done(leak), 'done');

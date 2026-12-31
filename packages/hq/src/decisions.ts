@@ -140,7 +140,7 @@ export class Decisions {
       if (this.row(r).basis === 'said' && !this.saidSince(r, old, a)) {
         bad(`${id} is the owner's decision`, `\`${id}\` היא החלטה של הבעלים. מחליפים אותה רק עם \`quote\` מילה במילה ו-\`source\` של הודעה מאוחרת יותר, שבה זה השתנה`);
       }
-      if (a.kind !== 'decision') bad(`${id} is a decision, only a decision replaces it`, `\`${id}\` היא החלטה, ורק החלטה מחליפה אותה (\`kind: "decision"\`): אחרת היא נעלמת לבעלים מהרשימה`);
+      if (a.kind !== 'decision' || a.file !== undefined) bad(`${id} is a decision, only a decision replaces it`, `\`${id}\` היא החלטה, ורק החלטה מחליפה אותה (\`kind: "decision"\`, בלי \`file\`): אחרת היא נעלמת לבעלים מהרשימה`);
     }
   }
 
@@ -161,13 +161,14 @@ export class Decisions {
     const key = `task-decisions:${task}`;
     if (!Array.isArray(items)) { this.store.setMeta(key, JSON.stringify({ ...this.state(task), given: false, problems: [] })); return; }
     const last = stopped || this.returned(task);
-    const have = new Set(this.rows().filter((d) => d.task === task).map((d) => line(d.text, MAX_TEXT)));
+    const by = replacedBy(this.store.db), have = new Map(this.rows().filter((d) => d.task === task && !by.has(d.id)).map((d) => [line(d.text, MAX_TEXT), d]));
     const problems: string[] = [];
     for (const [n, x] of items.slice(0, MAX_ITEMS).entries()) {
       const i = (x && typeof x === 'object' ? x : {}) as Args;
       const text = line(i.what ?? i.text, MAX_TEXT);
       if (!text) { problems.push(`${n + 1}. \`what\` is missing`); continue; }
-      if (have.has(text)) continue;
+      const had = have.get(text);
+      if (had && !(had.unverified && had.recorded_by === identity)) continue;
       const a: Args = { kind: 'decision', scope: 'company', text };
       for (const k of ['basis', 'why', 'rejected', 'quote', 'source']) if (s(i[k])) a[k] = s(i[k]);
       if (i.options != null) a.options = i.options;
@@ -175,23 +176,26 @@ export class Decisions {
       if (secret) { problems.push(`${n + 1}. looks like it has a secret in it (${secret})`); continue; }
       try { this.checkOptions(a); this.checkBasis(a); } catch (e) {
         if (!(e instanceof ReplaceError)) throw e;
+        if (had) continue;
         if (!last) { problems.push(`${n + 1}. "${line(text, 80)}": ${e.message.replace(/^decision: /, '')}`); continue; }
         a.unverified = e.message.replace(/^decision: /, '');
         a.basis = 'alone';
         delete a.quote;
         delete a.options;
       }
+      // It was kept marked, and now it is whole.
+      if (had) a.replaces = [had.id];
       const project = this.projectOf(task) ?? getIdentity(this.store, identity)?.project;
       Object.assign(a, { task }, project ? { scope: 'project', project, in_project: project } : {});
       this.write(`${op}-decision-${n + 1}`, identity, a);
-      have.add(text);
+      have.set(text, this.row(this.op(`${op}-decision-${n + 1}`)!));
     }
     if (items.length > MAX_ITEMS) problems.push(`only the first ${MAX_ITEMS} were read: keep the ones the owner might want to change`);
     this.store.setMeta(key, JSON.stringify({ ...this.state(task), given: true, problems }));
     if (last && problems.length) {
       const project = this.projectOf(task);
-      this.mailbox.tell({ msg_id: `${op}-decisions-lost`, from: 'hq', to: (project && projectLead(this.store, project)) || this.managerId, kind: 'system', priority: 'next', ref: op,
-        body: `\`${identity}\` closed t${task} with items in \`decisions\` that could not be stored, so ${this.mailbox.names.owner.name} does not see them:\n${problems.map((p) => `  ${p}`).join('\n')}\nFind out what they were, and record with \`remember\` what ${this.mailbox.names.owner.name} might want to change.` });
+      this.mailbox.tell({ msg_id: `task-${task}-decisions-lost`, from: 'hq', to: (project && projectLead(this.store, project)) || this.managerId, kind: 'system', priority: 'next', ref: op,
+        body: `\`${identity}\` sent status done for t${task} with items in \`decisions\` that could not be stored, so ${this.mailbox.names.owner.name} does not see them:\n${problems.map((p) => `  ${p}`).join('\n')}\nFind out what they were, and record with \`remember\` what ${this.mailbox.names.owner.name} might want to change.` });
     }
   }
 
@@ -390,7 +394,7 @@ export class Decisions {
   /** Newest first. */
   private rows(): Row[] {
     return (this.store.db.prepare(`SELECT id, identity, args, received_at FROM ops INDEXED BY ops_decisions WHERE op = 'remember' AND json_extract(args, '$.kind') = 'decision' ORDER BY received_at DESC, rowid DESC`).all() as Op[])
-      .filter((o) => !o.args.includes('"file":')).map((o) => this.row(o));
+      .filter((o) => !o.args.includes('"file":') || (JSON.parse(o.args) as Args).file === undefined).map((o) => this.row(o));
   }
 
   private op(id: string): Op | undefined {
@@ -432,8 +436,8 @@ export class Decisions {
     const source = original(message);
     const change = /^(change-.+)-message$/.exec(source)?.[1], op = change ? this.op(change) : undefined;
     if (op) return this.row(op).chose;
-    const id = /^(.+)-answer(?:-\d+)?$/.exec(source)?.[1], ask = id ? this.mailbox.getAsk(id) : undefined, answer = s(ask?.answer);
-    return answer && ask!.options.some((o) => o.trim() === answer) ? answer : null;
+    const id = /^(.+)-answer(?:-\d+)?$/.exec(source)?.[1], ask = id ? this.mailbox.getAsk(id) : undefined, answer = s(ownWords(this.store, source));
+    return answer && ask?.options.some((o) => o.trim() === answer) ? answer : null;
   }
 
   private workers(d: Pick<Row, 'task' | 'tasks'>): string[] {
