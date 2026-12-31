@@ -1345,6 +1345,7 @@ class HqBackend extends Backend {
       final m = (e['data'] as Map).cast<String, dynamic>();
       final from = m['from_identity'] as String, to = m['to_identity'] as String;
       _addToTail(from == 'owner' ? to : from, m);
+      if (m['artifact'] != null || (m['attachments'] as List? ?? const []).isNotEmpty) artifactRevision.value++;
       if (to == 'owner' && m['kind'] != 'system') {
         if (_buffer(from, e)) return;
         final chat = d.chats.putIfAbsent(from, () => Conversation(identityId: from, items: []));

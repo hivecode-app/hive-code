@@ -1,5 +1,5 @@
 // What a conversation is about (a-he-chat): the chips under its title, the task cards inside its messages,
-// and on a desktop the panel beside it and the "משימות" and "הערות" tabs.
+// and on a desktop the panel beside it and the "משימות" and "דפים" tabs.
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -12,6 +12,7 @@ import '../../model/models.dart';
 import '../../model/task_progress.dart';
 import '../../theme/tokens.dart';
 import '../common.dart';
+import '../kit/kit.dart';
 import '../media/document.dart';
 import '../media/viewer.dart';
 import '../product/product_theme.dart';
@@ -622,26 +623,52 @@ class _Retry extends StatelessWidget {
 
 // ───────────────────────────── notes ─────────────────────────────
 
-/// The conversation's notes: the documents and reports (`show`) in it, newest first. Read once a minute at most.
+/// The conversation's notes: the documents and pages (`show`) and the document files in it, by their last version,
+/// newest first, without the ones already deleted. Read once a minute at most, and again when one arrives or changes.
 class ChatNotes {
-  static final _cache = <String, (DateTime, Future<List<Map<String, dynamic>>>)>{};
+  static final _cache = <String, ({DateTime at, int revision, Future<List<Map<String, dynamic>>> rows})>{};
+  static final _known = <String, List<Map<String, dynamic>>>{};
   static Backend? _backend;
 
+  static void _of(Backend backend) {
+    if (identical(backend, _backend)) return;
+    _backend = backend;
+    _cache.clear();
+    _known.clear();
+  }
+
+  /// What the last good read had, to show while the next one is on its way or failed.
+  static List<Map<String, dynamic>>? known(Backend backend, String identityId) {
+    _of(backend);
+    return _known[identityId]?.where(_alive).toList();
+  }
+
   static Future<List<Map<String, dynamic>>> of(Backend backend, String identityId) {
-    if (!identical(backend, _backend)) {
-      _backend = backend;
-      _cache.clear();
-    }
-    final hit = _cache[identityId];
-    if (hit != null && DateTime.now().difference(hit.$1) < const Duration(minutes: 1)) return hit.$2;
-    final f = backend.files(chat: identityId).then((rows) => [for (final r in rows) if (isNote(r)) r]);
-    // A failure is not kept: the next look asks again.
-    f.catchError((Object _) {
-      _cache.remove(identityId);
-      return const <Map<String, dynamic>>[];
-    }).ignore();
-    _cache[identityId] = (DateTime.now(), f);
+    _of(backend);
+    final hit = _cache[identityId], revision = backend.artifactRevision.value;
+    if (hit != null && hit.revision == revision && DateTime.now().difference(hit.at) < const Duration(minutes: 1)) return hit.rows;
+    final f = backend.files(chat: identityId).then((rows) {
+      final notes = [for (final r in rows) if (isNote(r) && _alive(r)) r]..sort((a, b) => noteAt(b).compareTo(noteAt(a)));
+      if (identical(backend, _backend) && _cache[identityId]?.revision == revision) _known[identityId] = notes;
+      return notes;
+    });
+    final at = DateTime.now();
+    _cache[identityId] = (at: at, revision: revision, rows: f);
+    // A failure is kept for ten seconds only: the title rebuilds often, and must not ask each time.
+    f.then((_) {}, onError: (Object _) {
+      if (identical(_cache[identityId]?.rows, f)) _cache[identityId] = (at: at.subtract(const Duration(seconds: 50)), revision: revision, rows: f);
+    });
     return f;
+  }
+
+  /// After a failure: the next [of] asks again at once.
+  static void retry(String identityId) => _cache.remove(identityId);
+
+  static bool _alive(Map<String, dynamic> row) {
+    final a = row['artifact'] as Map?;
+    if (a == null || a['pinned'] == true) return true;
+    final until = a['expires_at'] as int?;
+    return a['expired'] != true && (until == null || until > CompanyTime.now().millisecondsSinceEpoch);
   }
 
   static bool isNote(Map<String, dynamic> row) =>
@@ -659,6 +686,43 @@ void openNote(BuildContext context, Map<String, dynamic> row) {
 
 String noteTitle(Map<String, dynamic> row) => ((row['artifact'] as Map?)?['title'] as String?) ?? row['name'] as String? ?? '';
 
+/// When its last version was sent.
+DateTime noteAt(Map<String, dynamic> row) {
+  final versions = (row['artifact'] as Map?)?['versions'] as List? ?? const [];
+  return DateTime.fromMillisecondsSinceEpoch((versions.firstOrNull as Map?)?['created_at'] as int? ?? row['created_at'] as int? ?? 0);
+}
+
+String noteIcon(Map<String, dynamic> row) {
+  final artifact = row['artifact'] as Map?;
+  return (artifact == null ? (row['mime'] as String? ?? '').startsWith('text/html') : artifact['kind'] != 'doc') ? 'web' : 'description';
+}
+
+/// "אתמול 14:06 · גרסה 4".
+String noteLine(AppLocalizations l, Map<String, dynamic> row) {
+  final at = noteAt(row), version = (row['artifact'] as Map?)?['latest'] as int? ?? 1;
+  final day = switch (daysAgo(at, CompanyTime.now())) { 0 => '${l.today} ${hm(at)}', 1 => '${l.yesterday} ${hm(at)}', _ => dm(at) };
+  return kitLine([day, if (version > 1) l.mediaVersion('$version')]);
+}
+
+/// Builds with the conversation's notes: null until they are known, and again when one arrives or changes.
+class ChatNotesBuilder extends StatelessWidget {
+  const ChatNotesBuilder({super.key, required this.identityId, required this.builder});
+  final String identityId;
+  final Widget Function(BuildContext context, List<Map<String, dynamic>>? rows, bool failed) builder;
+
+  @override
+  Widget build(BuildContext context) {
+    final backend = StoreScope.read(context).backend;
+    return ListenableBuilder(
+      listenable: backend.artifactRevision,
+      builder: (context, _) => FutureBuilder<List<Map<String, dynamic>>>(
+        future: ChatNotes.of(backend, identityId),
+        builder: (context, snap) => builder(context, snap.data ?? ChatNotes.known(backend, identityId), snap.hasError),
+      ),
+    );
+  }
+}
+
 class NoteLine extends StatelessWidget {
   const NoteLine({super.key, required this.row});
   final Map<String, dynamic> row;
@@ -674,9 +738,14 @@ class NoteLine extends StatelessWidget {
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
           child: Row(children: [
-            Ic(row['artifact'] is Map && (row['artifact'] as Map)['kind'] != 'doc' ? 'web' : 'description', size: 20, color: p.text2),
+            Ic(noteIcon(row), size: 20, color: p.text2),
             const SizedBox(width: 10),
-            Expanded(child: ProductContentText(noteTitle(row), maxLines: 2, overflow: TextOverflow.ellipsis, style: T.row2.copyWith(color: p.text))),
+            Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                ProductContentText(noteTitle(row), maxLines: 2, overflow: TextOverflow.ellipsis, style: T.row2.copyWith(color: p.text)),
+                Text(noteLine(AppLocalizations.of(context), row), style: T.small.copyWith(color: p.text2)),
+              ]),
+            ),
           ]),
         ),
       ),
@@ -684,7 +753,7 @@ class NoteLine extends StatelessWidget {
   }
 }
 
-/// The "הערות" tab: every note in the conversation.
+/// The "דפים" tab: every note in the conversation.
 class ConversationNotes extends StatefulWidget {
   const ConversationNotes({super.key, required this.identityId});
   final String identityId;
@@ -696,18 +765,17 @@ class _ConversationNotesState extends State<ConversationNotes> {
   @override
   Widget build(BuildContext context) {
     final l = AppLocalizations.of(context), p = context.p;
-    return FutureBuilder<List<Map<String, dynamic>>>(
-      future: ChatNotes.of(StoreScope.read(context).backend, widget.identityId),
-      builder: (context, snap) {
-        if (snap.hasError) {
+    return ChatNotesBuilder(
+      identityId: widget.identityId,
+      builder: (context, rows, failed) {
+        if (rows == null && failed) {
           return Center(child: Column(mainAxisSize: MainAxisSize.min, children: [
             Text(l.mediaFilesFailed, style: T.row2.copyWith(color: p.text2)),
-            TextButton(onPressed: () => setState(() {}), child: Text(l.retry)),
+            TextButton(onPressed: () => setState(() => ChatNotes.retry(widget.identityId)), child: Text(l.retry)),
           ]));
         }
-        final rows = snap.data;
         if (rows == null) return const Center(child: CircularProgressIndicator());
-        if (rows.isEmpty) return Center(child: Padding(padding: const EdgeInsets.all(24), child: Text(l.chatNoNotes, style: T.row2.copyWith(color: p.text2))));
+        if (rows.isEmpty) return Center(child: Padding(padding: const EdgeInsets.all(24), child: Text(l.chatNoPages, style: T.row2.copyWith(color: p.text2))));
         return ListView(
           padding: const EdgeInsets.all(20),
           children: [for (final r in rows) Padding(padding: const EdgeInsets.only(bottom: 8), child: NoteLine(row: r))],
@@ -769,14 +837,13 @@ class ConversationTasksPanel extends StatelessWidget {
               Text(l.chatNoTasks, style: T.small.copyWith(color: p.text2))
             else
               for (final t in tasks) TaskLine(task: t, onTap: () => openTask(context, t)),
-            FutureBuilder<List<Map<String, dynamic>>>(
-              future: ChatNotes.of(store.backend, identityId),
-              builder: (context, snap) {
-                final rows = snap.data ?? const [];
-                if (rows.isEmpty) return const SizedBox.shrink();
+            ChatNotesBuilder(
+              identityId: identityId,
+              builder: (context, rows, _) {
+                if (rows == null || rows.isEmpty) return const SizedBox.shrink();
                 return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
                   const SizedBox(height: 24),
-                  heading(l.notes),
+                  heading(l.chatPagesTab),
                   for (final r in rows.take(5)) Padding(padding: const EdgeInsets.only(bottom: 8), child: NoteLine(row: r)),
                 ]);
               },
