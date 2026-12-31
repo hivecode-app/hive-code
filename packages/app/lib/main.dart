@@ -336,7 +336,7 @@ class _CompanyAppState extends State<CompanyApp> {
       widget.backend.setForeground(!_phone || AppForeground.now);
       widget.backend.setVisible(now);
     }
-    _life = AppLifecycleListener(onStateChange: (_) => sync());
+    _life = AppLifecycleListener(onHide: widget.store.sendAnswersNow, onStateChange: (_) => sync());
     _offFocus = onWindowFocusChange(sync);
     sync();
     widget.store.addListener(_syncBadge);

@@ -146,10 +146,9 @@ void main() {
     await tester.pump();
     final card = store.data!.chats['dana']!.items.whereType<GoCard>().last;
     expect(card.state, AskState.answered);
-    if (find.byType(ApprovalSheet).evaluate().isNotEmpty) {
-      Navigator.of(tester.element(find.byType(ApprovalSheet))).pop();
-      await tester.pumpAndSettle();
-    }
+    // Taken: the page closes by itself, back to the chat.
+    await tester.pumpAndSettle();
+    expect(find.byType(ApprovalSheet), findsNothing);
     expect(findShown('אישרת ב-14:06'), findsOneWidget);
     expect(find.text('ביטול'), findsNothing);
   });

@@ -2609,6 +2609,8 @@
   "usedTools2": "Used tools",
   "thisDeviceWas": "This device was disconnected. Sign in again.",
   "thisItemWas": "This item was already handled or no longer exists.",
+  "answerAgain": "Not received yet. Trying again",
+  "answerNotTaken": "The server did not get your answer. You can tap again.",
   "serverDidNotAccept": "The server did not accept this action. Try again.",
   "noConnectionServerAction": "No connection to the server. The action was not sent. Try again.",
   "you2": "You: ",

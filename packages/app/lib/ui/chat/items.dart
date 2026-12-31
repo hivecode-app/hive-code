@@ -1538,7 +1538,9 @@ class _AskCardViewState extends State<AskCardView> {
     final p = context.p;
     final from = store.nameOf(card.from);
     final go = card is GoCard;
-    final pending = store.decision(card.askId, card.id);
+    // Taken and closed: the card's own line, as it reads from now on.
+    final decision = store.decision(card.askId, card.id);
+    final pending = decision?.phase == AnswerPhase.taken && card.state == AskState.answered ? null : decision;
     final wait = store.data?.waiting.where((w) => w.askId != null && w.askId == card.askId).firstOrNull;
     final notNow = go && wait?.state == WaitState.notNow && card.state == AskState.open;
     final closed = widget.superseded || notNow || (card.state != AskState.open && card.state != AskState.pending);
@@ -1581,6 +1583,7 @@ class _AskCardViewState extends State<AskCardView> {
                 ),
               ),
             const SizedBox(height: 10),
+            NotTaken(card.askId, card.id),
             Align(
               alignment: AlignmentDirectional.centerStart,
               child: FilledButton(onPressed: () => showApproval(context, wait), child: Text(wait.action == 'release' ? l.reviewAndRelease : l.approve)),
@@ -1590,9 +1593,9 @@ class _AskCardViewState extends State<AskCardView> {
       );
     }
     if (pending != null || closed) {
-      final (:icon, :text) = pending != null ? (icon: 'check_circle', text: pendingLine(pending)) : closedLine(card, superseded: widget.superseded, notNow: notNow);
+      final (:icon, :text) = pending != null ? (icon: pendingIcon(pending), text: pendingLine(pending)) : closedLine(card, superseded: widget.superseded, notNow: notNow);
       final VoidCallback? undo = pending != null
-          ? () => store.cancelUndo(AppStore.decisionKey(card.askId, card.id))
+          ? undoOf(store, pending)
           : notNow
           ? () => store.resume(wait!)
           : null;
@@ -1707,6 +1710,7 @@ class _AskCardViewState extends State<AskCardView> {
             children: [
               top,
               const SizedBox(height: 8),
+              NotTaken(card.askId, card.id),
               DecisionKeys(keys: keys),
               const SizedBox(height: 4),
             ],

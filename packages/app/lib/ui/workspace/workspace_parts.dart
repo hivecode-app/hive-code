@@ -9,6 +9,7 @@ import '../../model/task_progress.dart';
 import '../chat/chat_screen.dart';
 import '../common.dart';
 import '../convs/convs_v2.dart' show whenV2;
+import '../decision.dart';
 import '../decisions/decisions_screen.dart' show DecisionText;
 import '../kit/kit.dart';
 import '../nav.dart';
@@ -172,7 +173,10 @@ class HeadButton extends StatelessWidget {
   );
 }
 
-PendingAnswer? pendingOf(AppStore store, WaitItem w) => store.decision(w.askId, w.id) ?? store.pending(w.id);
+PendingAnswer? pendingOf(AppStore store, WaitItem w) => store.decision(w.askId, w.id);
+
+/// What he chose on a card, where its buttons were.
+Widget chosenLine(AppStore store, PendingAnswer p) => DecisionLine(icon: pendingIcon(p), text: pendingLine(p), onUndo: undoOf(store, p));
 
 /// What it is about: the task, and for a release or an approval the worker's own words for what goes out.
 String waitTitle(HomeWait w) => w.item.kind == WaitKind.go ? waitSubject(w.item) : w.task ?? waitSubject(w.item);

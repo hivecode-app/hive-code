@@ -54,8 +54,8 @@ class WaitRow extends StatelessWidget {
     final p = context.p;
     final who = d.who(item.from);
     final urgent = item.kind == WaitKind.urgentProd;
-    final decided = store.decision(item.askId, item.id);
-    final pending = decided ?? store.pending(item.id);
+    final pending = store.decision(item.askId, item.id);
+    final decided = pending?.closing ?? false ? null : pending;
 
     Widget tail;
     if (item.state == WaitState.answered) {
@@ -64,10 +64,12 @@ class WaitRow extends StatelessWidget {
       // Decided in one tap: folded at once, "ביטול" for 5 seconds (#258).
       tail = Padding(
         padding: const EdgeInsets.only(top: 6),
-        child: DecisionLine(icon: pendingIcon(decided), text: pendingLine(decided), onUndo: () => store.cancelUndo(AppStore.decisionKey(item.askId, item.id))),
+        child: DecisionLine(icon: pendingIcon(decided), text: pendingLine(decided), onUndo: undoOf(store, decided)),
       );
     } else if (pending != null) {
-      tail = UndoLine(label: pending.label, onCancel: () => store.cancelUndo(pending.key));
+      tail = pending.canUndo
+          ? UndoLine(label: pending.label, onCancel: () => store.cancelUndo(pending.key))
+          : Padding(padding: const EdgeInsets.only(top: 6), child: DecisionLine(icon: pendingIcon(pending), text: pendingLine(pending)));
     } else if (item.state == WaitState.notNow) {
       tail = Padding(
         padding: const EdgeInsets.only(top: 8),
@@ -91,9 +93,12 @@ class WaitRow extends StatelessWidget {
       final isAsk = item.kind == WaitKind.blockingAsk || item.kind == WaitKind.softAsk;
       tail = Padding(
         padding: const EdgeInsets.only(top: 10),
-        child: isAsk && item.askId != null
-            ? AnswerField(item: item, key: ValueKey('answer-${item.id}'))
-            : Wrap(spacing: 8, runSpacing: 8, children: _actions(context, store)),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          NotTaken(item.askId, item.id),
+          isAsk && item.askId != null
+              ? AnswerField(item: item, key: ValueKey('answer-${item.id}'))
+              : Wrap(spacing: 8, runSpacing: 8, children: _actions(context, store)),
+        ]),
       );
     }
 

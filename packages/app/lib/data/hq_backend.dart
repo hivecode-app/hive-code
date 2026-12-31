@@ -1921,18 +1921,56 @@ class HqBackend extends Backend {
     try {
       await _fresh.future.timeout(const Duration(seconds: 10));
     } catch (_) {
-      return CommandResult.localized(() => UiCopy.copy.noConnectionServerAction);
+      return CommandResult.localized(() => UiCopy.copy.noConnectionServerAction, transient: true);
     }
     final d = _data;
-    final open = d != null && d.waiting.any((w) => (askId != null && w.askId == askId) || (inboxId != null && w.inboxId == inboxId));
+    final open = d != null && [...d.waiting, ...d.checks].any((w) => (askId != null && w.askId == askId) || (inboxId != null && w.inboxId == inboxId));
     if (open) return null;
-    return CommandResult.fail(answer ? UiCopy.copy.thisItemWasAlready : UiCopy.copy.thisItemWasAlreadyHandled);
+    // Maybe closed by his own answer, whose reply was lost: sent again, since hq's reply says what it kept.
+    if (_unsure.contains(askId ?? 'inbox:$inboxId')) return null;
+    return CommandResult.fail(answer ? UiCopy.copy.thisItemWasAlready : UiCopy.copy.thisItemWasAlreadyHandled, gone: true);
   }
 
   @override
   Future<CommandResult> answerAsk(String askId, AskOption option, {String? from}) async {
     _answeredOnCard.add(askId);
-    return await _stale(askId, null) ?? await _send('POST', '/api/asks/${Uri.encodeComponent(askId)}/answer', {'answer': option.label, 'by': 'owner'}).then(_after);
+    final stale = await _stale(askId, null);
+    if (stale != null) return stale;
+    return _answered(askId, null, await _sendAnswer(askId, option.label));
+  }
+
+  /// hq says "done" also for a question that was closed before: only its answer says whether his is the one it kept.
+  Future<CommandResult> _sendAnswer(String askId, String answer) async {
+    var kept = true;
+    final r = await _send('POST', '/api/asks/${Uri.encodeComponent(askId)}/answer', {'answer': answer, 'by': 'owner'}, (j) {
+      final ask = j['ask'] as Map?;
+      // hq's own questions carry a one-time code, and hq keeps "(התקבל)" in its place.
+      if (ask?['from_identity'] == 'hq') return;
+      final said = (ask?['answer'] as String?)?.trim();
+      kept = ask?['state'] != 'cancelled' && (said == null || said == answer.trim());
+    });
+    return r.ok && !kept ? CommandResult.localized(() => UiCopy.copy.thisItemWasAlready, gone: true) : r;
+  }
+
+  /// Answers that may have reached hq without its reply coming back (`<askId>` or `inbox:<n>`).
+  final _unsure = <String>{};
+
+  /// What an answer to an item leaves here: taken, it is out of the snapshot kept on this device too, so the app opened
+  /// again (or its language changed) does not ask once more.
+  CommandResult _answered(String? askId, int? inboxId, CommandResult r) {
+    final key = askId ?? 'inbox:$inboxId';
+    if (r.transient) _unsure.add(key);
+    if (r.transient || !r.ok && !r.gone) return r;
+    _unsure.remove(key);
+    final snap = _snapshotRaw;
+    if (snap != null) {
+      bool his(dynamic i) => i is Map && (inboxId != null && i['id'] == inboxId || askId != null && (i['ref'] == askId && i['kind'] == 'ask' || 'inbox:${i['id']}' == askId));
+      final box = snap['inbox'];
+      snap['inbox'] = box is Map ? {for (final e in box.entries) e.key: e.value is List ? [for (final i in e.value as List) if (!his(i)) i] : e.value} : [for (final i in box as List) if (!his(i)) i];
+      _saveSoon();
+    }
+    if (r.gone) _refreshSoon();
+    return _after(r);
   }
 
   @override
@@ -1956,20 +1994,22 @@ class HqBackend extends Backend {
   Future<CommandResult> go(WaitItem item) async {
     final stale = await _stale(item.askId, item.inboxId);
     if (stale != null) return stale;
+    var refused = false;
     final r = item.askId != null && !item.askId!.startsWith('inbox:')
-        ? await _send('POST', '/api/asks/${Uri.encodeComponent(item.askId!)}/answer', {'answer': 'GO', 'by': 'owner'})
-        : await _send('POST', '/api/inbox/${item.inboxId}/done', {'note': 'GO'});
+        ? await _sendAnswer(item.askId!, 'GO')
+        : await _send('POST', '/api/inbox/${item.inboxId}/done', {'note': 'GO'}, (j) => refused = (j['item'] as Map?)?['state'] == 'dismissed');
+    // "לא" from another device came first: hq answers "done" all the same.
+    if (r.ok && refused) return _answered(item.askId, item.inboxId, CommandResult.localized(() => UiCopy.copy.thisItemWasAlready, gone: true));
     if (r.ok) item.state = WaitState.answered;
-    return _after(r);
+    return _answered(item.askId, item.inboxId, r);
   }
 
   @override
   Future<CommandResult> awaitingOutcome(WaitItem item, String outcome) async {
     final stale = await _stale(null, item.inboxId);
     if (stale != null) return stale;
-    final r = await _send('POST', '/api/inbox/${item.inboxId}/$outcome', {});
-    if (r.ok) item.state = WaitState.answered;
-    return _after(r);
+    // After a lost reply hq refuses the second try without saying which outcome it kept: "already handled", never a guess.
+    return _answered(null, item.inboxId, await _send('POST', '/api/inbox/${item.inboxId}/$outcome', {}));
   }
 
   /// Tasks whose "בדקתי" is on its way to hq.
@@ -2034,7 +2074,7 @@ class HqBackend extends Backend {
       final who = _data?.who(item.from);
       item.answerLineBuilder = () => told ? UiCopy.copy.closedMessage(who?.name ?? item.from, who?.gender == Gender.f ? UiCopy.copy.received : UiCopy.copy.received2) : UiCopy.copy.closed;
     }
-    return _after(r);
+    return _answered(null, item.inboxId, r);
   }
 
   @override

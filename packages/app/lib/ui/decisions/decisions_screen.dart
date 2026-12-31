@@ -46,7 +46,11 @@ class DecisionQueue extends ChangeNotifier {
 
   /// The last decision, with its "ביטול", for 5 seconds.
   String? lastId;
-  VoidCallback? _undo;
+  bool Function()? _undo;
+  bool Function()? _canUndo;
+
+  /// The answer has not left yet. It can leave before the 5 seconds end (the app went to the background).
+  bool get canUndo => _canUndo?.call() ?? _undo != null;
   Timer? _lastTimer;
 
   /// Taken back with "ביטול" a moment ago. hq's answer to the "לא עכשיו" can still be on its way and say "put off", and
@@ -61,13 +65,15 @@ class DecisionQueue extends ChangeNotifier {
 
   /// Brings the order up to the data: new items at the end (most urgent first among them), items closed
   /// elsewhere out. Called on every build; changes nothing that is on screen.
-  List<WaitItem> sync(CompanyData d) {
+  /// [busy]: an answer to it is on its way (from this pile before it was closed, or from another screen): it does not ask again.
+  List<WaitItem> sync(CompanyData d, {bool Function(WaitItem w)? busy}) {
     final byId = {for (final w in d.waiting) w.id: w};
     final now = DateTime.now();
     // Held for the time hq's answer can take, also after it looked open again (the build after "ביטול"); gone when the item is.
     _takenBack.removeWhere((id, at) => now.difference(at) > _takenBackFor || byId[id] == null);
-    order.removeWhere((id) => !done.containsKey(id) && !_takenBack.containsKey(id) && !(byId[id] != null && open(d, byId[id]!)));
-    final fresh = [for (final w in d.waiting) if (open(d, w) && !order.contains(w.id)) w]..sort((a, b) => _rank(a).compareTo(_rank(b)));
+    bool sent(WaitItem? w) => w != null && (busy?.call(w) ?? false);
+    order.removeWhere((id) => !done.containsKey(id) && (sent(byId[id]) || !_takenBack.containsKey(id) && !(byId[id] != null && open(d, byId[id]!))));
+    final fresh = [for (final w in d.waiting) if (open(d, w) && !sent(w) && !order.contains(w.id)) w]..sort((a, b) => _rank(a).compareTo(_rank(b)));
     order.addAll(fresh.map((w) => w.id));
     if (current != null && (!order.contains(current) || (done.containsKey(current) && lastId != current))) current = null;
     // Opened at one (a notification's tap): that one on top, once. Kept until it is here: the tap can come before the
@@ -128,11 +134,12 @@ class DecisionQueue extends ChangeNotifier {
     notifyListeners();
   }
 
-  void decided(WaitItem item, String line, {String icon = 'check_circle', VoidCallback? undo}) {
+  void decided(WaitItem item, String line, {String icon = 'check_circle', bool Function()? undo, bool Function()? canUndo}) {
     done[item.id] = DecisionDone(line, icon);
     _lastTimer?.cancel();
     lastId = item.id;
     _undo = undo;
+    _canUndo = canUndo;
     _lastTimer = Timer(const Duration(seconds: 5), () {
       lastId = null;
       _undo = null;
@@ -146,7 +153,7 @@ class DecisionQueue extends ChangeNotifier {
   void undoLast() {
     final id = lastId;
     if (id == null) return;
-    _undo?.call();
+    if (!(_undo?.call() ?? true)) return notifyListeners(); // too late: it stays decided
     _lastTimer?.cancel();
     done.remove(id);
     _takenBack[id] = DateTime.now();
@@ -154,6 +161,18 @@ class DecisionQueue extends ChangeNotifier {
     _undo = null;
     forward = false;
     current = id;
+    notifyListeners();
+  }
+
+  /// hq did not get what he decided: it waits for him again, and comes up if nothing else is on the screen.
+  void back(String id) {
+    if (done.remove(id) == null) return;
+    if (lastId == id) {
+      _lastTimer?.cancel();
+      lastId = null;
+      _undo = null;
+    }
+    current ??= id;
     notifyListeners();
   }
 
@@ -240,11 +259,13 @@ typedef StackActs = ({StackAct? yes, StackAct? no, List<StackAct> more});
 /// buttons only. Each tells the queue, so the next card comes up.
 StackActs actsOf(BuildContext context, WaitItem item) {
   final store = StoreScope.read(context);
-  void answer(AskOption o) {
-    store.answerWait(item, o);
-    final key = AppStore.decisionKey(item.askId, item.id);
-    decisionQueue.decided(item, AppStore.decidedLine(o), undo: () => store.cancelUndo(key));
+  final key = AppStore.decisionKey(item.askId, item.id);
+  void decided(bool started, String line, {String icon = 'check_circle'}) {
+    if (started) decisionQueue.decided(item, line, icon: icon, undo: () => store.cancelUndo(key), canUndo: () => store.pending(key)?.canUndo ?? false);
   }
+
+  void failed() => decisionQueue.back(item.id);
+  void answer(AskOption o) => decided(store.answerWait(item, o, onFailed: failed), AppStore.decidedLine(o));
 
   StackAct opt(AskOption o, {String icon = 'check_circle', bool? primary}) => StackAct(o.label, icon, () => answer(o), primary: primary ?? o.primary);
   void other() {
@@ -259,10 +280,7 @@ StackActs actsOf(BuildContext context, WaitItem item) {
     case WaitKind.go:
       return (
         yes: opt(item.options.first, primary: true),
-        no: StackAct(UiCopy.copy.no, 'close', () {
-          store.dismiss(item);
-          decisionQueue.decided(item, UiCopy.copy.deferred3, icon: 'do_not_disturb_on', undo: () => store.cancelUndo(item.id));
-        }),
+        no: StackAct(UiCopy.copy.no, 'close', () => decided(store.dismiss(item, onFailed: failed), UiCopy.copy.deferred3, icon: 'do_not_disturb_on')),
         more: const [],
       );
     case WaitKind.blockingAsk || WaitKind.softAsk when item.askId != null:
@@ -330,7 +348,7 @@ class _DecisionStackState extends State<DecisionStack> {
   Widget build(BuildContext context) {
     UiCopy.watch(context);
     final p = context.p;
-    final d = StoreScope.of(context).data;
+    final store = StoreScope.of(context), d = store.data;
     // Built again when it is back on top, for an auto-close that had to wait.
     ModalRoute.of(context)?.isCurrent;
     return Scaffold(
@@ -341,7 +359,7 @@ class _DecisionStackState extends State<DecisionStack> {
             : ListenableBuilder(
                 listenable: decisionQueue,
                 builder: (context, _) {
-                  final items = decisionQueue.sync(d);
+                  final items = decisionQueue.sync(d, busy: (w) => store.decision(w.askId, w.id) != null);
                   final item = items.where((w) => w.id == decisionQueue.current).firstOrNull;
                   final i = item == null ? -1 : decisionQueue.order.indexOf(item.id);
                   WaitItem? next;
@@ -394,6 +412,7 @@ class _DecisionStackState extends State<DecisionStack> {
                                       child: _Pile(key: _pile, item: item, next: next, acts: acts!),
                                     ),
                             ),
+                            if (item != null) Padding(padding: const EdgeInsets.symmetric(horizontal: 16), child: NotTaken(item.askId, item.id)),
                             if (item != null) _Foot(acts: acts!, onAct: _act),
                             const _LastLine(),
                           ]),
@@ -882,7 +901,7 @@ class _LastLine extends StatelessWidget {
                 icon: done.icon,
                 text: '${done.line} · ${hm(CompanyTime.now())}',
                 subject: DecisionText.of(w).headline,
-                onUndo: decisionQueue.undoLast,
+                onUndo: decisionQueue.canUndo ? decisionQueue.undoLast : null,
               ),
             ),
     );

@@ -320,7 +320,7 @@ class _WaitRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final l = AppLocalizations.of(context), k = Kit.of(context), w = wait.item, title = waitTitle(wait), subject = waitSubject(w);
-    final pending = pendingOf(StoreScope.of(context), w);
+    final store = StoreScope.of(context), pending = pendingOf(store, w);
     final release = w.kind == WaitKind.go && w.action == 'release';
     final word = putOff ? l.notNow : release ? l.tasksReadyToRelease : w.kind == WaitKind.go ? l.progressDetailGo : l.progressDetailAsk;
     return KitRow(
@@ -329,6 +329,8 @@ class _WaitRow extends StatelessWidget {
       title: title,
       subSpans: pending != null
           ? [TextSpan(text: pendingLine(pending))]
+          : store.notTaken(w.askId, w.id)
+          ? [TextSpan(text: UiCopy.copy.answerNotTaken)]
           : _facts([_project(h, wait.project), h.d.who(w.from).name], word: word, ink: putOff ? k.muted : k.youInk, since: w.createdAt == null ? null : _since(l, w.createdAt)),
       why: title == subject || pending != null ? null : subject,
       onTap: pending != null ? null : () => _openWait(context, w),
@@ -352,13 +354,13 @@ class _WaitCard extends StatelessWidget {
     return KitNeedsYou(
       key: ValueKey('wait-${w.id}'),
       title: title,
-      sub: pending != null ? pendingLine(pending) : kitLine([_project(h, wait.project), h.d.who(w.from).name, _since(l, w.createdAt)]),
+      sub: pending == null && store.notTaken(w.askId, w.id) ? UiCopy.copy.answerNotTaken : kitLine([_project(h, wait.project), h.d.who(w.from).name, _since(l, w.createdAt)]),
       body: title == subject ? null : subject,
       bodyLines: 3,
       onOpen: pending != null ? null : () => openTalk(context, w),
       actions: [
         if (pending != null)
-          KitButton(l.cancel, icon: 'undo', onTap: () => store.cancelUndo(pending.key))
+          chosenLine(store, pending)
         else if (w.kind == WaitKind.go)
           checkButton(context, w, primary: first)
         else

@@ -299,7 +299,7 @@ void main() {
       await tester.pump();
       expect(answer, findsNothing);
       expect(findShown('ענית: רק בחדשות'), findsOneWidget);
-      await tester.tap(find.widgetWithText(KitButton, 'ביטול'));
+      await tester.tap(find.text('ביטול'));
       await tester.pump();
       expect(answer, findsOneWidget);
       await tester.pump(const Duration(seconds: 6));

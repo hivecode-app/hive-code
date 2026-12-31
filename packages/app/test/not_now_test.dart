@@ -93,8 +93,8 @@ void main() {
     final go = item(17);
     expect((await b.notNow(go)).ok, isTrue);
     store.dismiss(go);
-    expect(store.pending('inbox:17')!.label, "ייסגר בעוד 1 שנ'");
-    store.cancelUndo('inbox:17');
+    expect(store.decision(go.askId, go.id)!.label, "ייסגר בעוד 1 שנ'");
+    store.cancelUndo(AppStore.decisionKey(go.askId, go.id));
     await Future<void>.delayed(const Duration(milliseconds: 1500));
     expect(hq.calls.where((c) => c.startsWith('dismiss')), isEmpty);
 

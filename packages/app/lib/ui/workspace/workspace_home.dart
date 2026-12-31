@@ -9,7 +9,6 @@ import '../../l10n/ui_copy.dart';
 import '../../model/models.dart';
 import '../../theme/icons.dart';
 import '../common.dart';
-import '../decision.dart';
 import '../decisions/decisions_screen.dart' show DecisionText;
 import '../convs/head.dart' show decisionKeysOf;
 import '../keep_place.dart';
@@ -253,13 +252,13 @@ class _WaitCard extends StatelessWidget {
     final who = d.who(w.from);
     final name = who.title.isEmpty || who.short == who.name ? who.name : '${who.name}, ${who.short}';
     final body = plainWords(text.details);
-    // While an answer can still be taken back the card keeps its place and size, so "cancel" is under his finger.
+    // What he chose stands in place of the buttons, and the card keeps its place until hq has it.
     return Semantics(
       liveRegion: pending != null,
       child: KitNeedsYou(
         title: title,
-        sub: pending != null
-            ? pendingLine(pending)
+        sub: pending == null && store.notTaken(w.askId, w.id)
+            ? UiCopy.copy.answerNotTaken
             : kitLine([
                 if (h.project == null && wait.project != null) d.projectName(wait.project!),
                 name,
@@ -269,7 +268,7 @@ class _WaitCard extends StatelessWidget {
         body: body.isEmpty ? null : body,
         bodyLines: 4,
         onOpen: pending != null ? null : () => openTalk(context, w),
-        actions: pending != null ? [KitButton(l.cancel, icon: 'undo', onTap: () => store.cancelUndo(pending.key))] : _answers(context, w),
+        actions: pending != null ? [chosenLine(store, pending)] : _answers(context, w),
       ),
     );
   }
