@@ -43,6 +43,11 @@ flutter:
   generate: true
   uses-material-design: true
 
+  # Every icon a project can have in its circle, read when one is first drawn (lib/ui/project_mark.dart).
+  assets:
+    - assets/fonts/ProjectIcons.ttf
+    - assets/lucide-names.txt
+
   # Heebo (UI) and JetBrains Mono (code), static instances cut from the variable fonts
   # (APP-SPEC §7.3: weights 400, 500, 700). Licenses: OFL, see assets/fonts/OFL.txt.
   fonts:

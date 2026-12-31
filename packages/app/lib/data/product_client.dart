@@ -8,11 +8,11 @@ class ProductClient {
   final Session session;
   final http.Client _http;
   void close() => _http.close();
-  Future<Map<String, dynamic>> request(String path, [Map<String, dynamic>? body]) async {
+  Future<Map<String, dynamic>> request(String path, [Map<String, dynamic>? body, Duration timeout = const Duration(seconds: 25)]) async {
     final uri = Uri.parse('${session.baseUrl}$path');
     final headers = {'authorization': 'Bearer ${session.token}', 'content-type': 'application/json'};
     final response = await (body == null ? _http.get(uri, headers: headers) : _http.post(uri, headers: headers, body: jsonEncode(body)))
-        .timeout(const Duration(seconds: 25));
+        .timeout(timeout);
     if (response.statusCode != 200) throw ProductFailure(response.statusCode);
     return (jsonDecode(utf8.decode(response.bodyBytes)) as Map).cast<String, dynamic>();
   }

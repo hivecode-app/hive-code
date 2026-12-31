@@ -205,7 +205,7 @@ class CompanyData {
   /// every task worker has a team of its own, named after its host ("החברה" sixteen times, app-gap §1).
   List<ProjectInfo> get activeProjects {
     if (projects.isNotEmpty) return [for (final p in projects) if (p.active) p];
-    return [for (final t in teams.values) if (!t.permanent && identities.values.any((i) => i.teamId == t.id && !i.temp)) ProjectInfo(id: t.id, name: t.name, active: true, teamId: t.id)];
+    return [for (final t in teams.values) if (!t.permanent && identities.values.any((i) => i.teamId == t.id && !i.temp)) ProjectInfo(id: t.id, name: t.name, active: true, teamId: t.id, symbol: t.symbol)];
   }
 
   /// A project id as he calls it: org.yaml's name, else its team's, else the id itself ("lumo" → "האפליקציה לומו").
@@ -258,6 +258,11 @@ class CompanyData {
   /// The hue of [identityId] as a worker of [teamId], also when it is no longer in the company (an earlier day of the map).
   String? toneIn(String identityId, String teamId) =>
       identityId != managerId && teamId == identities[managerId]?.teamId ? kCompanyTone : teamTone(teamId);
+
+  /// The active project [identityId] leads; null for the main manager and anyone who leads none.
+  String? leads(String identityId) => identityId == managerId
+      ? null
+      : activeProjects.where((p) => teams[p.teamId ?? p.id]?.leadId == identityId).firstOrNull?.id;
 
   /// A finished task worker (APP-SPEC §4.3): its conversation shows "סיים" and goes below the live ones.
   bool isDone(String identityId) => who(identityId).temp && presence[identityId]?.status == WorkerStatus.done;
@@ -428,6 +433,12 @@ abstract class Backend extends ChangeNotifier {
   Future<CommandResult> stop(String identityId);
   Future<CommandResult> setAutomation(String key, bool enabled);
   Future<CommandResult> setFocus(bool on);
+
+  /// The icon in a project's circle, a Lucide name; null for the letter of its name.
+  Future<CommandResult> setProjectIcon(String project, String? icon) async => const CommandResult.fail(null);
+
+  /// Icons for [text], best first; null when they did not come. With a project's id as [key], hq adds what its charter says.
+  Future<List<String>?> suggestIcons(String key, String text) async => null;
   Future<CommandResult> wake(String teamId);
   Future<CommandResult> handoffDone(WaitItem item);
 

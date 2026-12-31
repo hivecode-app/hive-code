@@ -6,6 +6,7 @@ import 'package:agent_company/data/store.dart';
 import 'package:agent_company/main.dart';
 import 'package:agent_company/ui/common.dart';
 import 'package:agent_company/ui/convs/conversations_screen.dart';
+import 'package:agent_company/ui/project_mark.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -27,6 +28,7 @@ Future<void> loadFonts() async {
   await family('Heebo', ['assets/fonts/Heebo-400.ttf', 'assets/fonts/Heebo-500.ttf', 'assets/fonts/Heebo-600.ttf', 'assets/fonts/Heebo-700.ttf']);
   await family('Rubik', ['assets/fonts/Rubik-400.ttf', 'assets/fonts/Rubik-600.ttf']);
   await family('HiveIcons', ['assets/fonts/HiveIcons.ttf']);
+  await ProjectIconFont.instance.load();
   await family('JetBrainsMono', ['assets/fonts/JetBrainsMono-400.ttf', 'assets/fonts/JetBrainsMono-700.ttf']);
 }
 

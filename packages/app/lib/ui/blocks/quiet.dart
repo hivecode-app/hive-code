@@ -6,9 +6,9 @@ import 'package:flutter/material.dart';
 
 import '../../data/backend.dart';
 import '../../theme/tokens.dart';
-import '../common.dart';
 import '../nav.dart';
 import 'data.dart';
+import '../project_mark.dart';
 
 class QuietBlock extends StatelessWidget {
   const QuietBlock({super.key, required this.projects, required this.data, this.color});
@@ -54,7 +54,7 @@ class QuietBlock extends StatelessWidget {
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Ic(data.teams[known[id]?.teamId ?? id]?.symbol ?? 'folder', size: 16, color: p.text2),
+                          ProjectMark.of(data, id, size: 22),
                           const SizedBox(width: 4),
                           Text('${known[id]?.name ?? id}${i < projects.length - 1 ? ',' : ''}', style: style),
                         ],

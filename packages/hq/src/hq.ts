@@ -1,3 +1,4 @@
+import { ProjectIcons, type IconAsk } from './project-icons.ts';
 import { applyWorkSettings, setupCommand, type SetupCommand } from './onboarding.ts';
 // `company hq` composition root: one process (B.1) wiring store, mailboxes, inbox, scheduler,
 // watchdog, probe-runner, push, backups and the API. Timers are plain intervals; every loop is
@@ -122,6 +123,8 @@ export interface HqDeps {
   /** Reads Codex's rate limits (codex-quota.ts; default: a short-lived `codex app-server`). */
   codexLimits?: CodexLimitsReader;
   setupCommand?: SetupCommand;
+  /** Asks Claude for a project's icon (project-icons.ts); tests inject one. */
+  iconAsk?: IconAsk;
   /** What production runs (live.ts): GitHub, and the charters' `live:` commands. */
   liveGit?: LiveGit;
   liveRun?: LiveRun;
@@ -148,6 +151,7 @@ function lazyTemplateLauncher(cfg: HqConfig): Launcher {
 
 export class Hq {
   readonly setupCommand: SetupCommand;
+  readonly icons: ProjectIcons;
   readonly store: Store;
   readonly auth: Auth;
   readonly inbox: Inbox;
@@ -237,6 +241,7 @@ export class Hq {
   readonly cfg: HqConfig;
   constructor(cfg: HqConfig, deps: HqDeps = {}) {
     this.setupCommand = deps.setupCommand ?? setupCommand;
+    this.icons = new ProjectIcons(this, deps.iconAsk);
     this.cfg = cfg;
     this.orgWas = orgDefaults(cfg.companyDir);
     this.store = new Store(cfg.dbPath, { now: deps.now, managerName: loadNames(cfg.companyDir, cfg.managerId).manager.name });
@@ -644,6 +649,7 @@ export class Hq {
     this.mailbox.caughtFaultsToManager();
     this.mailbox.tellOldUnread((ts) => dateOf(ts, this.timeZone()));
     if (opts.timers !== false) {
+      this.icons.live = true;
       const T = this.cfg.timers;
       this.loopWatch.start();
       // The usage card's first read of the log, on its own thread: ready before the app that reconnects asks for it.

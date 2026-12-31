@@ -1310,12 +1310,19 @@ class AskedRequest {
 
 /// A project from org.yaml (`projects:`) with its charter's status; the board's filter chips.
 class ProjectInfo {
-  const ProjectInfo({required this.id, required this.active, String? name, this.teamId}) : name = name ?? id;
+  const ProjectInfo({required this.id, required this.active, String? name, this.teamId, this.icon, this.iconSaved = false, this.symbol}) : name = name ?? id;
   final String id;
   final String name;
 
   /// The project's standing team (org.yaml `projects[].team`): its lead is the project's team lead.
   final String? teamId;
+
+  /// The Lucide icon in its circle. Null with [iconSaved]: the letter, by his choice.
+  final String? icon;
+  final bool iconSaved;
+
+  /// Its team's `symbol` in org.yaml, when it has one that the app can draw: what the circle shows until an icon is saved.
+  final String? symbol;
 
   /// The charter says `active`. A dormant project has no workers yet (it moves to the company later).
   final bool active;
