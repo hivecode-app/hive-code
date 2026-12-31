@@ -90,7 +90,7 @@ class _Docs extends FakeBackend {
   String text;
   int latest = 1;
   bool ok = true, broken = false;
-  bool transient = false;
+  bool failOnce = false;
   final said = <String>[], images = <String>[], ids = <String>[];
   final choices = <String, ({String choice, String? sent})>{};
   final notes = <Map<String, dynamic>>[];
@@ -119,7 +119,7 @@ class _Docs extends FakeBackend {
     return src == 'colors.png' ? base64Decode(_png) : null;
   }
 
-  CommandResult get _answer => ok ? const CommandResult.ok() : CommandResult.fail('no', transient: transient);
+  CommandResult get _answer => ok ? const CommandResult.ok() : CommandResult.fail('no');
   @override
   Future<CommandResult> markDocument(String id, int version, String section, String? choice) async {
     said.add('mark $section: $choice');
@@ -141,6 +141,10 @@ class _Docs extends FakeBackend {
   Future<CommandResult> noteOnDocument(String id, int version, String text, {required String msgId, required String to, String? section, bool dictated = false}) async {
     said.add('note to $to on $section${dictated ? ' (said)' : ''}: $text');
     ids.add(msgId);
+    if (failOnce) {
+      failOnce = false;
+      return const CommandResult.fail('no', transient: true);
+    }
     if (ok) notes.add({'id': msgId, 'section': section, 'text': text, 'dictated': dictated});
     return _answer;
   }
@@ -181,7 +185,7 @@ void main() {
 
     test('a line made to be slow is read in linear time', () {
       const n = 100000;
-      for (final line in ['# a${' ' * n}b', '[choice: a${' ' * n}', '[choice:${' ' * n}', '![' * n, '](' * n]) {
+      for (final line in ['# a${' ' * n}b', '#${' ' * n}a\rb', '#${' ' * n}a\u2028b', '[choice: a${' ' * n}', '[choice:${' ' * n}', '![' * n, '](' * n]) {
         final watch = Stopwatch()..start();
         parseDoc('$line\n');
         expect(watch.elapsedMilliseconds, lessThan(1500), reason: line.substring(0, 9));
@@ -286,7 +290,7 @@ void main() {
       client: DictateClient(baseUrl: 'https://d.example', token: 't', client: MockClient((_) async => http.Response('{"text":"said it"}', 200))),
       live: () => LiveDictation(() async => LiveLink(events: const Stream<dynamic>.empty(), send: (_) {}, close: () {})),
     );
-    final docs = _Docs(_he);
+    final docs = _Docs(_he)..failOnce = true;
     await open(tester, docs);
     await tester.tap(heading('בקצרה'));
     await tester.pumpAndSettle();
@@ -299,7 +303,10 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
     }
     await tester.pumpAndSettle();
-    expect(docs.said.single, endsWith('on בקצרה (said): said it'));
+    expect(docs.said, hasLength(2), reason: 'tried once more');
+    expect(docs.said.toSet().single, endsWith('on בקצרה (said): said it'));
+    expect(docs.ids.toSet(), hasLength(1));
+    expect(docs.notes, hasLength(1));
     expect(ManagerTalk.instance.phase, TalkPhase.off);
     await tester.pump(KitPassing.time + const Duration(seconds: 1));
   });
@@ -376,6 +383,42 @@ void main() {
     expect(docs.ids.toSet(), hasLength(3), reason: 'changed back is a new message');
     await tester.pump(KitPassing.time + const Duration(seconds: 1));
   });
+
+  for (final offline in [false, true]) {
+    testWidgets('mark, a mark that fails, and send: only what is on the screen goes out, offline=$offline', (tester) async {
+      final docs = _Docs(_he);
+      await open(tester, docs, size: const Size(390, 2400));
+      Future<void> tap(Finder f) async {
+        await tester.tap(f);
+        await tester.pumpAndSettle();
+      }
+
+      await tap(find.text('לקחת').first);
+      docs
+        ..ok = false
+        ..broken = offline;
+      await tap(find.text('לקחת').last);
+      expect(find.text('סומנו 1 מתוך 2'), findsOneWidget, reason: 'the failed mark is off the screen');
+      docs.ok = true;
+      if (offline) {
+        await tap(find.text('שליחה'));
+        expect(docs.ids, isEmpty, reason: 'it is not known what hq has');
+        expect(find.text('שליחה'), findsOneWidget);
+        // The mark did arrive, and only its answer was lost.
+        docs
+          ..broken = false
+          ..choices['צבעים'] = (choice: 'לקחת', sent: null);
+        await tap(find.text('שליחה'));
+        expect(docs.ids, isEmpty, reason: 'he has not seen it yet');
+        expect(find.text('סומנו 2 מתוך 2'), findsOneWidget);
+      }
+      await tap(find.text('שליחה'));
+      expect(docs.ids, hasLength(1));
+      expect(docs.choices, hasLength(offline ? 2 : 1));
+      expect(find.text('שליחה'), findsNothing);
+      await tester.pump(KitPassing.time + const Duration(seconds: 1));
+    });
+  }
 
   testWidgets('a mark that fails while another is on its way: both are tried, and nothing is sent', (tester) async {
     final docs = _Docs(_he)..slow = Completer<void>();

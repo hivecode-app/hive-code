@@ -37,7 +37,7 @@ class Doc {
 }
 
 final _fence = RegExp(r'^\s*```');
-final _heading = RegExp(r'^(#{1,4})\s+(.*)$');
+final _heading = RegExp(r'^(#{1,4})\s+(\S.*)$');
 final _choice = RegExp(r'^\[choice:(.+)\]$');
 final _image = RegExp(r'^!\[([^\]]*)\]\(([^)\s]+)\)$');
 final _item = RegExp(r'^[ \t]*([-*•]|\d+[.)])\s');

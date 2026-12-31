@@ -85,7 +85,9 @@ class _DocumentScreenState extends State<DocumentScreen> {
   String _source = '';
   Doc? _doc;
   List<GlobalKey> _keys = const [];
-  Map<String, ({String choice, String? sent})> _choices = {};
+  /// [_known]: what hq is known to have. After a mark that failed even that is a guess ([_unsure]), until a load.
+  Map<String, ({String choice, String? sent})> _choices = {}, _known = {};
+  bool _unsure = false;
   List<Map<String, dynamic>> _notes = const [];
   bool _failed = false, _writing = false, _recording = false, _sending = false;
 
@@ -166,6 +168,8 @@ class _DocumentScreenState extends State<DocumentScreen> {
         _notes = (got['notes'] as List).cast<Map>().map((n) => n.cast<String, dynamic>()).toList();
         if (_saving == 0 && marks == _marks) {
           _choices = {for (final c in (got['choices'] as List).cast<Map>()) c['section'] as String: (choice: c['choice'] as String, sent: c['sent'] as String?)};
+          _known = Map.of(_choices);
+          _unsure = false;
         }
       });
     } catch (_) {
@@ -208,6 +212,7 @@ class _DocumentScreenState extends State<DocumentScreen> {
   ({String choice, String? sent})? _choiceOf(DocSection s) => switch (_choices[s.name]) { final c? when s.options.contains(c.choice) => c, _ => null };
 
   void _mark(DocSection s, String option) {
+    if (_sending) return;
     final before = _choices[s.name], same = _choiceOf(s)?.choice == option;
     if (same && before!.sent == option) return; // the worker already has it: it can change, not go away
     HapticFeedback.selectionClick();
@@ -221,7 +226,16 @@ class _DocumentScreenState extends State<DocumentScreen> {
     _saved = _saved.then((before) async {
       final ok = (await _backend!.markDocument(widget.id, version, s.name, to)).ok;
       if (!mounted) return false;
-      setState(() => _saving--);
+      setState(() {
+        _saving--;
+        if (ok) {
+          final sent = _known[s.name]?.sent, now = to ?? sent;
+          now == null ? _known.remove(s.name) : _known[s.name] = (choice: now, sent: sent);
+        } else {
+          _unsure = true;
+        }
+        if (_saving == 0 && _unsure) _choices = Map.of(_known);
+      });
       if (!ok) _say(failed, icon: 'error');
       if (_saving == 0) {
         _saved = Future.value(true); // whoever waits for this one still hears of its failure
@@ -235,16 +249,25 @@ class _DocumentScreenState extends State<DocumentScreen> {
     if (_sending) return;
     final l = AppLocalizations.of(context);
     setState(() => _sending = true);
+    String shown() => '${[for (final s in _asking) _choiceOf(s)?.choice]}';
     var ok = await _saved && mounted;
+    if (ok && _unsure) {
+      final before = shown();
+      await _load(_version);
+      ok = mounted && !_unsure && shown() == before; // only what he sees goes out
+    }
     if (ok) {
-      final to = _to, id = _idFor('choices', '$to $_version ${[for (final s in _asking) _choiceOf(s)?.choice]}');
+      final to = _to, id = _idFor('choices', '$to $_version ${shown()}');
       ok = (await _backend!.sendDocumentChoices(widget.id, _version, msgId: id, to: to)).ok;
       if (ok) _tries.remove('choices');
     }
     if (!mounted) return;
     setState(() {
       _sending = false;
-      if (ok) _choices = _choices.map((k, v) => MapEntry(k, (choice: v.choice, sent: v.choice)));
+      if (ok) {
+        _choices = _choices.map((k, v) => MapEntry(k, (choice: v.choice, sent: v.choice)));
+        _known = Map.of(_choices);
+      }
     });
     _say(ok ? l.docChoicesSent : l.docChoicesNotSent, icon: ok ? 'check' : 'error');
     if (ok) unawaited(_load(_version));

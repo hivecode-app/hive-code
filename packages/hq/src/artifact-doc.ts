@@ -6,7 +6,7 @@ export interface DocSection { title: string; options: string[] }
 export interface DocImage { src: string }
 
 export const DOC_IMAGE = /\.(?:png|jpe?g|webp|gif)$/i;
-const FENCE = /^\s*```/, HEADING = /^(#{1,4})\s+(.*)$/, CHOICE = /^\[choice:(.+)\]$/, IMAGE = /^!\[([^\]]*)\]\(([^)\s]+)\)$/;
+const FENCE = /^\s*```/, HEADING = /^(#{1,4})\s+(\S.*)$/, CHOICE = /^\[choice:(.+)\]$/, IMAGE = /^!\[([^\]]*)\]\(([^)\s]+)\)$/;
 
 /** The lines outside code blocks, without the spaces at their end. A line can be as long as the document, so no pattern here may take more than linear time. */
 function* prose(text: string): Generator<string> {

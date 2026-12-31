@@ -65,7 +65,7 @@ test('warnings name what will not show as the worker meant', () => {
 
 test('a line made to be slow is read in linear time', () => {
   const n = 100_000;
-  for (const line of [`# a${' '.repeat(n)}b`, `[choice: a${' '.repeat(n)}`, `[choice:${' '.repeat(n)}`, '![](a'.repeat(n / 5), '!['.repeat(n / 2), ']('.repeat(n / 2), '<b '.repeat(n / 3), '`'.repeat(n), '## A\n'.repeat(n / 5)]) {
+  for (const line of [`# a${' '.repeat(n)}b`, `#${' '.repeat(n)}a\rb`, `#${' '.repeat(n)}a\u2028b`, `[choice: a${' '.repeat(n)}`, `[choice:${' '.repeat(n)}`, '![](a'.repeat(n / 5), '!['.repeat(n / 2), ']('.repeat(n / 2), '<b '.repeat(n / 3), '`'.repeat(n), '## A\n'.repeat(n / 5)]) {
     const from = performance.now();
     docSections(line); docWarnings(line, '/nowhere'); docMinutes(line);
     assert.ok(performance.now() - from < 1500, `${line.slice(0, 12)}: ${Math.round(performance.now() - from)}ms`);
