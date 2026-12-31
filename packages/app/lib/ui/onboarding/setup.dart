@@ -10,6 +10,7 @@ import '../../native/native_bridge.dart';
 import '../../theme/tokens.dart';
 import '../common.dart';
 import '../icon_picker.dart';
+import '../kit/kit_theme.dart';
 import '../project_mark.dart';
 import '../chat/chat_screen.dart';
 
@@ -137,7 +138,9 @@ class _SetupScreenState extends State<SetupScreen> {
     return text.length > 300 ? text.substring(0, 300) : text;
   }
   Future<List<String>?> suggest(String key, String text) async =>
-      ((await widget.client.request('/api/icons/suggest', {'items': {key: text}}))['icons'][key] as List).cast<String>();
+      ((await widget.client.request('/api/icons/suggest', {'items': {key: text}}, _suggestTimeout))['icons'][key] as List).cast<String>();
+  /// hq gives Claude 25 seconds.
+  static const _suggestTimeout = Duration(seconds: 30);
   /// One question for everything he marks in a row. Without an answer the letters stay.
   void askIcons() {
     asking?.cancel();
@@ -146,7 +149,7 @@ class _SetupScreenState extends State<SetupScreen> {
       if (items.isEmpty) return;
       asked.addAll(items.keys);
       try {
-        final got = (await widget.client.request('/api/icons/suggest', {'items': items}))['icons'] as Map;
+        final got = (await widget.client.request('/api/icons/suggest', {'items': items}, _suggestTimeout))['icons'] as Map;
         if (!mounted) return;
         setState(() {
           for (final repo in items.keys) {
@@ -158,6 +161,12 @@ class _SetupScreenState extends State<SetupScreen> {
         await saveDraft();
       } catch (_) { /* hq suggests again once they are projects */ }
     });
+  }
+  Widget repoIcon(AppLocalizations l, String repo) {
+    final on = selected.contains(repo), k = Kit.of(context);
+    final mark = Padding(padding: const EdgeInsets.all(4), child: ProjectMark(name: shortName(repo), icon: on ? icons[repo] : null, size: 40, neutral: on ? null : (k.tonal, k.muted)));
+    return !on ? mark : Semantics(button: true, label: l.iconChange(shortName(repo)), excludeSemantics: true,
+      child: InkWell(key: ValueKey('repo-icon:$repo'), customBorder: const CircleBorder(), onTap: () => chooseIcon(repo), child: mark));
   }
   void chooseIcon(String repo) => showIconPicker(context, name: shortName(repo), tone: null, icon: icons[repo],
     suggest: (text) => suggest(repo, text ?? about(repo)),
@@ -264,11 +273,11 @@ class _SetupScreenState extends State<SetupScreen> {
           if (step == 2) ...[
             TextField(decoration: InputDecoration(labelText: l.setupFindRepo, prefixIcon: const Ic('search')), controller: search, onChanged: (v) { query = v; saveDraft(); setState(() {}); }),
             const SizedBox(height: 12),
+            Text(l.setupIconHint, style: T.secondary.copyWith(color: p.text2)),
+            const SizedBox(height: 8),
             if (page > 0 && visible.isEmpty) Text(repos.isEmpty ? l.setupNoRepos : l.setupNoResults),
             for (final repo in visible) CheckboxListTile(contentPadding: EdgeInsets.zero,
-              secondary: !selected.contains(repo['name']) ? null : Semantics(button: true, label: l.iconChange(shortName(repo['name'] as String)), excludeSemantics: true,
-                child: InkWell(key: ValueKey('repo-icon:${repo['name']}'), customBorder: const CircleBorder(), onTap: () => chooseIcon(repo['name'] as String),
-                  child: Padding(padding: const EdgeInsets.all(4), child: ProjectMark(name: shortName(repo['name'] as String), icon: icons[repo['name']], size: 40)))),
+              secondary: repoIcon(l, repo['name'] as String),
               title: Text(repo['name'] as String), subtitle: (repo['description'] as String).isEmpty ? null : Text(repo['description'] as String), value: selected.contains(repo['name']), onChanged: busy ? null : (v) {
               setState(() { v == true ? selected.add(repo['name'] as String) : selected.remove(repo['name']); }); saveDraft(); askIcons();
             }),

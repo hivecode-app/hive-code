@@ -32,6 +32,8 @@ export class ProjectIcons {
   private asks = 0;
   private filling = false;
   private triedAt = 0;
+  /** Projects Claude had no real icon for: the letter stays, and they are not asked about again until hq starts. */
+  private readonly none = new Set<string>();
   /** hq is running with its timers; a test that reads the board asks nobody. */
   live = false;
 
@@ -47,13 +49,17 @@ export class ProjectIcons {
 
   private read<T>(key: string): Record<string, T> { return JSON.parse(this.hq.store.getMeta(key) || '{}') as Record<string, T>; }
 
-  /** The saved choice of each project; one made for its repository during setup counts until the project has its own. */
+  /**
+   * The saved icon of each project. One he chose for its repository in setup counts until he chooses again: it is found
+   * only once the project has a charter, and by then the project may have a suggested one.
+   */
   all(): Record<string, ProjectIcon> {
     const setup = this.read<ProjectIcon>(SETUP_KEY), out: Record<string, ProjectIcon> = {};
     if (Object.keys(setup).length) {
       for (const c of loadCharters(this.hq.cfg.companyDir)) if (c.repo && setup[c.repo]) out[c.project] = setup[c.repo]!;
     }
-    return { ...out, ...this.read<ProjectIcon>(KEY) };
+    for (const [id, own] of Object.entries(this.read<ProjectIcon>(KEY))) if (own.by === 'owner' || !out[id]) out[id] = own;
+    return out;
   }
 
   /** The board's projects, each with `icon`: a name, null for the letters; absent while nothing is saved. */
@@ -96,7 +102,7 @@ export class ProjectIcons {
   fill(): void {
     if (!this.live || this.filling || this.hq.store.now() - this.triedAt < RETRY_MS) return;
     const saved = this.all();
-    const missing = this.hq.projects().filter((p) => p.status === 'active' && !saved[p.id]).slice(0, MAX_ITEMS);
+    const missing = this.hq.projects().filter((p) => p.status === 'active' && !saved[p.id] && !this.none.has(p.id)).slice(0, MAX_ITEMS);
     if (!missing.length) return;
     this.filling = true;
     this.triedAt = this.hq.store.now();
@@ -105,7 +111,8 @@ export class ProjectIcons {
       const now = this.read<ProjectIcon>(KEY), taken = new Set(Object.values(this.all()).map((v) => v.icon)), add: Record<string, ProjectIcon> = {};
       for (const p of missing) {
         const icon = got[p.id]?.find((n) => !taken.has(n)) ?? got[p.id]?.[0];
-        if (!icon || now[p.id]) continue;
+        if (!icon) { this.none.add(p.id); console.error(`project icons: no icon in the answer for ${p.id}`); continue; }
+        if (now[p.id]) continue;
         taken.add(icon);
         add[p.id] = { icon, by: 'auto' };
       }

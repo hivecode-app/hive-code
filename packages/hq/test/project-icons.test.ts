@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ORG_YAML, makeEnv } from './helpers.ts';
 import { CONSENT_VERSION } from '../src/onboarding.ts';
@@ -72,6 +72,34 @@ test('a failure leaves the letters and is not asked again on every read', async 
     await env.icons();
     assert.equal(asked, 2);
     assert.equal((await env.call('POST', '/api/icons/suggest', { items: { a: 'a dog' } })).status, 503);
+  } finally { await env.cleanup(); }
+});
+
+test('an icon chosen in setup wins over a suggested one that was saved before the charter was there', async () => {
+  const env = await setup(async () => ({ shop: ['dog'], gym: ['dumbbell'] }), true);
+  try {
+    const charter = join(env.cfg.companyDir, 'projects', 'shop.md'), text = readFileSync(charter, 'utf8');
+    rmSync(charter);
+    env.hq.icons.setSetup({ 'owner/shop': 'store' }, ['owner/shop']);
+    env.hq.icons.live = true;
+    await env.icons();
+    await new Promise((r) => setImmediate(r));
+    assert.equal((await env.icons()).shop, 'dog');
+    writeFileSync(charter, text);
+    assert.equal((await env.icons()).shop, 'store');
+    await env.call('PUT', '/api/projects/shop/icon', { icon: 'heart' });
+    assert.equal((await env.icons()).shop, 'heart', 'what he chose later wins');
+  } finally { await env.cleanup(); }
+});
+
+test('a project Claude has no real icon for keeps the letter and is asked about once', async () => {
+  let asked = 0;
+  const env = await setup(async () => { asked++; return { shop: ['made-up'], gym: ['dumbbell'] }; });
+  try {
+    env.hq.icons.live = true;
+    for (let i = 0; i < 3; i++) { await env.icons(); await new Promise((r) => setImmediate(r)); env.clock.advance(31 * 60_000); }
+    assert.equal(asked, 1);
+    assert.deepEqual(await env.icons(), { shop: undefined, gym: 'dumbbell' });
   } finally { await env.cleanup(); }
 });
 

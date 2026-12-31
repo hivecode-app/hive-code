@@ -2917,7 +2917,7 @@ CompanyData mapSnapshot({
 
   final projectList = [
     for (final p in projects)
-      if (p['id'] is String) ProjectInfo(id: p['id'] as String, name: projectNames[p['id']], active: p['status'] == 'active', teamId: projectTeam[p['id']], icon: p['icon'] as String?, iconSaved: p.containsKey('icon')),
+      if (p['id'] is String) ProjectInfo(id: p['id'] as String, name: projectNames[p['id']], active: p['status'] == 'active', teamId: projectTeam[p['id']], icon: p['icon'] as String?, iconSaved: p.containsKey('icon'), symbol: kIcons.containsKey(p['symbol']) ? p['symbol'] as String : null),
   ];
 
   // Org (APP-SPEC §4.6): the permanent teams, then each project's team: its lead, its standing

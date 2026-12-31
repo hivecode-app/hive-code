@@ -205,7 +205,7 @@ class CompanyData {
   /// every task worker has a team of its own, named after its host ("החברה" sixteen times, app-gap §1).
   List<ProjectInfo> get activeProjects {
     if (projects.isNotEmpty) return [for (final p in projects) if (p.active) p];
-    return [for (final t in teams.values) if (!t.permanent && identities.values.any((i) => i.teamId == t.id && !i.temp)) ProjectInfo(id: t.id, name: t.name, active: true, teamId: t.id)];
+    return [for (final t in teams.values) if (!t.permanent && identities.values.any((i) => i.teamId == t.id && !i.temp)) ProjectInfo(id: t.id, name: t.name, active: true, teamId: t.id, symbol: t.symbol)];
   }
 
   /// A project id as he calls it: org.yaml's name, else its team's, else the id itself ("lumo" → "האפליקציה לומו").

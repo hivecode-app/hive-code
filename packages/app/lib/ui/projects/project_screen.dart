@@ -104,6 +104,7 @@ class _Icon extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final store = StoreScope.of(context), d = store.data!, p = context.p, l = AppLocalizations.of(context);
+    final mark = ProjectMark.of(d, project.id, size: 64);
     return Align(
       alignment: AlignmentDirectional.centerStart,
       child: Padding(
@@ -114,30 +115,24 @@ class _Icon extends StatelessWidget {
           excludeSemantics: true,
           child: InkWell(
             key: const Key('project-icon'),
-            customBorder: const CircleBorder(),
+            borderRadius: BorderRadius.circular(36),
             onTap: () => showIconPicker(
               context,
               name: project.name,
               tone: d.projectTone(project.id),
               icon: project.icon,
+              chosen: project.iconSaved || mark.symbol == null,
               suggest: (text) => store.backend.suggestIcons(text == null ? project.id : 'text', text ?? project.name),
               onPick: (icon) async => (await store.backend.setProjectIcon(project.id, icon)).ok,
             ),
             child: Padding(
               padding: const EdgeInsets.all(4),
-              child: Stack(clipBehavior: Clip.none, children: [
-                ProjectMark.of(d, project.id, size: 64),
-                PositionedDirectional(
-                  bottom: -7,
-                  end: -7,
-                  child: Container(
-                    width: 24,
-                    height: 24,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(shape: BoxShape.circle, color: p.surface, boxShadow: [BoxShadow(color: p.bg, spreadRadius: 2)]),
-                    child: Ic('edit', size: 15, color: p.text),
-                  ),
-                ),
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                mark,
+                const SizedBox(width: 12),
+                Ic('edit', size: 18, color: p.text2),
+                const SizedBox(width: 4),
+                Flexible(child: Text(l.iconEdit, style: T.secondary.copyWith(color: p.text2))),
               ]),
             ),
           ),

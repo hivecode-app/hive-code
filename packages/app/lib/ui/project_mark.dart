@@ -3,7 +3,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 
 import '../data/backend.dart';
-import '../theme/icons.dart';
 import '../theme/tokens.dart';
 import 'common.dart';
 
@@ -39,17 +38,16 @@ class ProjectIconFont extends ChangeNotifier {
 }
 
 class ProjectMark extends StatefulWidget {
-  const ProjectMark({super.key, required this.name, this.icon, this.symbol, this.tone, this.size = 40});
+  const ProjectMark({super.key, required this.name, this.icon, this.symbol, this.tone, this.size = 40, this.neutral});
 
   /// As the project is saved: his icon or the letter, else its team's symbol when the app can draw it, else the letter.
   factory ProjectMark.of(CompanyData d, String projectId, {Key? key, double size = 40}) {
     final p = d.projects.where((p) => p.id == projectId).firstOrNull ?? d.project(projectId);
-    final symbol = d.teams[p?.teamId ?? projectId]?.symbol;
     return ProjectMark(
       key: key,
       name: d.projectName(projectId),
       icon: p?.icon,
-      symbol: p?.iconSaved != true && symbol != null && kIcons.containsKey(symbol) ? symbol : null,
+      symbol: p?.iconSaved == true ? null : p?.symbol,
       tone: d.projectTone(projectId),
       size: size,
     );
@@ -66,10 +64,13 @@ class ProjectMark extends StatefulWidget {
   /// A Lucide name.
   final String? icon;
 
-  /// One of the app's own icons ([kIcons]), when there is no [icon].
+  /// One of the app's own icons ((theme/icons.dart)), when there is no [icon].
   final String? symbol;
   final String? tone;
   final double size;
+
+  /// The circle and what is in it without the project's colour: one that is not his choice.
+  final (Color, Color)? neutral;
 
   @override
   State<ProjectMark> createState() => _ProjectMarkState();
@@ -105,7 +106,7 @@ class _ProjectMarkState extends State<ProjectMark> {
 
   @override
   Widget build(BuildContext context) {
-    final (fill, ink) = context.p.identity(widget.tone);
+    final (fill, ink) = widget.neutral ?? context.p.identity(widget.tone);
     final size = widget.size, icon = widget.icon;
     final glyph = icon == null ? null : _font.glyph(icon);
     final letter = widget.name.trim().characters.firstOrNull ?? '';

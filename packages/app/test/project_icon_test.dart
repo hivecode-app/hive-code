@@ -1,4 +1,5 @@
 // A project's icon: what its circle shows and where, and choosing it on the project's page and in setup.
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:agent_company/data/auth_client.dart';
@@ -33,7 +34,7 @@ CompanyData _company(Map<String, dynamic> project, {String symbol = ''}) => mapS
 class _Backend extends FakeBackend {
   _Backend() : super(simulate: false, now: kDemoNow);
   CompanyData _d = _company({});
-  bool fail = false, saves = true;
+  bool fail = false, saves = true, slow = false;
   final saved = <String?>[];
   final asked = <(String, String)>[];
 
@@ -52,6 +53,7 @@ class _Backend extends FakeBackend {
   @override
   Future<List<String>?> suggestIcons(String key, String text) async {
     asked.add((key, text));
+    if (slow) await Completer<void>().future;
     if (fail) return null;
     return key == 'field' ? ['notebook-pen', 'map', 'leaf', 'binoculars', 'tent-tree', 'compass', 'sprout', 'clipboard-list'] : ['dog', 'bone', 'paw-print', 'search', 'footprints', 'house', 'heart', 'map-pin'];
   }
@@ -67,7 +69,8 @@ void main() {
     final letter = mark(_company({'icon': null}, symbol: 'build'));
     expect((letter.icon, letter.symbol, letter.name), (null, null, 'יומן שטח'));
     expect(mark(_company({}, symbol: 'build')).symbol, 'build');
-    expect(mark(_company({}, symbol: 'no_such_icon')).symbol, isNotNull, reason: 'the team falls back to an icon the app has');
+    expect(mark(_company({}, symbol: 'no_such_icon')).symbol, isNull);
+    expect(mark(_company({})).symbol, isNull, reason: 'the letter is the default');
   });
 
   test('the face of who leads a project is the project; a worker and the main manager keep theirs', () {
@@ -97,7 +100,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.enterText(find.byKey(const Key('icon-text')), 'כלב שמחפש עצם');
     await tester.pump();
-    await tester.tap(find.text('הצעות'));
+    await tester.tap(find.text('חיפוש'));
     await tester.pumpAndSettle();
     expect(b.asked.last, ('text', 'כלב שמחפש עצם'));
     await tester.tap(find.byKey(const ValueKey('icon:dog')));
@@ -125,6 +128,21 @@ void main() {
     expect(find.textContaining('הבחירה לא נשמרה'), findsOneWidget);
     expect(b.saved, isEmpty);
   });
+
+  for (final size in [const Size(390, 844), const Size(320, 844)]) {
+    testWidgets('looking, found and failed keep every circle where it is: ${size.width}', (tester) async {
+      final places = <Offset>[];
+      for (final (name, slow, fail) in [('looking', true, false), ('found', false, false), ('failed', false, true)]) {
+        await productApp(tester, language: 'he', size: size, backend: _Backend().._d = _company({'icon': 'notebook-pen'})..slow = slow..fail = fail, home: ProjectScreen(key: ValueKey(name), projectId: 'field'));
+        await tester.tap(find.byKey(const Key('project-icon')));
+        await tester.pumpAndSettle();
+        places.add(tester.getTopLeft(find.byKey(const ValueKey('icon:notebook-pen'))));
+        if (size.width == 390 && name != 'found') await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/project_icon/picker_$name.png'));
+        await tester.pumpWidget(const SizedBox());
+      }
+      expect(places.toSet(), hasLength(1));
+    });
+  }
 
   for (final (name, language, dark, scale, size) in [
     ('phone_he', 'he', false, 1.0, const Size(390, 844)),
