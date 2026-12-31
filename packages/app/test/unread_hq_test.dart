@@ -1,5 +1,6 @@
 // Unread, read and mute against hq (#task-50): the counts come from hq, a new message counts up and brings its
-// conversation to the top, opening it reads it on hq and tells hq it is on screen (so it doesn't alert), the
+// conversation to the top, opening it tells hq it is on screen (so it doesn't alert), a message is read when it appears
+// (messagesInView) and hq hears how far, the
 // background clears that, a read on another device clears it here, and mute is kept on hq.
 // A plain test (no widget binding): the widget binding turns every real HTTP request into a 400.
 import 'dart:convert';
@@ -13,9 +14,10 @@ class _FakeHq {
   late HttpServer server;
   final calls = <String>[];
   final sockets = <WebSocket>[];
+  bool down = false;
   Map<String, List<Map<String, dynamic>>> history = {};
   Map<String, Map<String, dynamic>> convs = {
-    'adi': {'identity': 'adi', 'unread': 2, 'muted_until': null},
+    'adi': {'identity': 'adi', 'unread': 2, 'read_at': 1500, 'muted_until': null},
     'yoav': {'identity': 'yoav', 'unread': 1, 'muted_until': 99999999999999},
   };
 
@@ -51,6 +53,18 @@ class _FakeHq {
         out = {'messages': history[req.uri.queryParameters['identity']] ?? []};
       } else if (path.endsWith('/mute')) {
         out = {'conversation': {'identity': path.split('/')[3], 'unread': 0, 'muted_until': 1}};
+      } else if (path.endsWith('/read')) {
+        if (down) {
+          req.response.statusCode = 503;
+          await req.response.close();
+          return;
+        }
+        // As hq does it: up to `at`, never back.
+        final id = path.split('/')[3], at = (jsonDecode(body) as Map)['at'] as int;
+        final c = convs[id]!, from = c['read_at'] as int? ?? 0;
+        final to = at > from ? at : from;
+        convs[id] = {...c, 'read_at': to, 'unread': (history[id] ?? []).where((m) => m['to_identity'] == 'owner' && m['kind'] != 'note' && (m['created_at'] as int) > to).length};
+        out = {'conversation': convs[id]};
       } else {
         out = {'messages': [], 'events': [], 'ok': true};
       }
@@ -104,32 +118,48 @@ void main() {
     await until(() => unreadOf(hq, 'agent-company-t1') == 2);
     expect(unreadOf(hq, 'agent-company-t1'), 2);
 
-    // Opening reads it on hq and says which conversation is on screen.
+    // Opening says which conversation is on screen, and reads nothing by itself.
+    Map<String, dynamic> told(String id, int at) => {'id': id, 'from_identity': 'adi', 'to_identity': 'owner', 'kind': 'tell', 'body': id, 'created_at': at, 'state': 'delivered'};
+    fake.history['adi'] = [told('a2', 2000), told('a1', 1800), told('a0', 1200)];
     hq.showConversation('adi');
-    expect(unreadOf(hq, 'adi'), 0);
-    await until(() => fake.calls.any((c) => c.startsWith('PUT /api/presence')));
-    expect(fake.calls, contains('POST /api/conversations/adi/read {}'));
-    expect(fake.calls, contains('PUT /api/presence {"identity":"adi"}'));
+    await hq.openConversation('adi');
+    await until(() => fake.calls.contains('PUT /api/presence {"identity":"adi"}'), what: 'presence');
+    Conversation chat() => hq.data!.chats['adi']!;
+    TextMsg item(String id) => chat().items.whereType<TextMsg>().singleWhere((m) => m.id == 'msg:$id');
+    List<String> reads() => [for (final c in fake.calls) if (c.contains('/read')) c];
+    expect(chat().unread.map((m) => m.id), ['msg:a1', 'msg:a2']);
+    expect(unreadOf(hq, 'adi'), 2);
+    expect(reads(), isEmpty);
 
-    // A message in the open conversation: read at once, no count.
-    fake.calls.clear();
-    fake.send({'seq': 103, 'type': 'message.new', 'identity': 'owner', 'data': {
-      'id': 'a3', 'from_identity': 'adi', 'to_identity': 'owner', 'kind': 'tell', 'body': 'עוד עדכון', 'created_at': 4000}});
-    await until(() => fake.calls.contains('POST /api/conversations/adi/read {}'));
-    expect(fake.calls, contains('POST /api/conversations/adi/read {}'));
-    expect(unreadOf(hq, 'adi'), 0);
-
-    // The app goes to the background: nothing is on screen, and what comes now counts.
-    fake.calls.clear();
-    hq.setVisible(false);
-    await until(() => fake.calls.isNotEmpty);
-    expect(fake.calls, contains('PUT /api/presence {"identity":null}'));
-    fake.send({'seq': 104, 'type': 'message.new', 'identity': 'owner', 'data': {
-      'id': 'a4', 'from_identity': 'adi', 'to_identity': 'owner', 'kind': 'tell', 'body': 'בזמן שלא הסתכלת', 'created_at': 5000}});
-    await until(() => unreadOf(hq, 'adi') == 1);
+    // The first one appears, then the second: the row counts down at once, and hq hears it once.
+    hq.messagesInView('adi', [item('a1')]);
     expect(unreadOf(hq, 'adi'), 1);
+    hq.messagesInView('adi', [item('a2')]);
+    hq.messagesInView('adi', []);
+    expect(unreadOf(hq, 'adi'), 0);
+    await until(() => reads().isNotEmpty, what: 'the read');
+    expect(reads(), ['POST /api/conversations/adi/read {"at":2000}']);
+
+    // A message in the open conversation is unread until it appears.
+    fake.calls.clear();
+    fake.history['adi'] = [told('a3', 4000), ...fake.history['adi']!];
+    fake.send({'seq': 103, 'type': 'message.new', 'identity': 'owner', 'data': told('a3', 4000)});
+    await until(() => unreadOf(hq, 'adi') == 1, what: 'a3 unread');
+    hq.messagesInView('adi', [item('a3')]);
+    expect(unreadOf(hq, 'adi'), 0);
+
+    // The app goes to the background: what he read is said at once, nothing is on screen, and what comes now counts.
+    hq.setVisible(false);
+    await until(() => reads().isNotEmpty && fake.calls.contains('PUT /api/presence {"identity":null}'), ms: 800, what: 'said on leaving');
+    fake.history['adi'] = [told('a4', 5000), ...fake.history['adi']!];
+    fake.send({'seq': 104, 'type': 'message.new', 'identity': 'owner', 'data': told('a4', 5000)});
+    await until(() => unreadOf(hq, 'adi') == 1);
+    hq.messagesInView('adi', [item('a4')]);
+    expect(unreadOf(hq, 'adi'), 1, reason: 'drawn, but nobody looks');
     hq.setVisible(true);
-    expect(unreadOf(hq, 'adi'), 0, reason: 'back in front with the chat open: read');
+    expect(unreadOf(hq, 'adi'), 1);
+    hq.messagesInView('adi', [item('a4')]);
+    expect(unreadOf(hq, 'adi'), 0);
     hq.closeConversation('adi');
 
     // Read on another device: hq says so, and the count here goes.
@@ -224,5 +254,66 @@ void main() {
     await hq.markSeen('chats', DateTime.fromMillisecondsSinceEpoch(9000));
     expect(fake.calls, contains('PUT /api/seen/chats {"at":9000}'));
     expect(hq.seenAt('chats'), DateTime.fromMillisecondsSinceEpoch(9000));
+  });
+
+  Map<String, dynamic> told(String id, int at, {String kind = 'tell', String? body, String? textRef}) =>
+      {'id': id, 'from_identity': 'adi', 'to_identity': 'owner', 'kind': kind, 'body': body ?? id, 'created_at': at, 'state': 'delivered', 'text_ref': ?textRef};
+
+  Future<(HqBackend, _FakeHq)> open(List<Map<String, dynamic>> history, {int readAt = 1500, int unread = 2}) async {
+    final fake = _FakeHq();
+    await fake.start();
+    addTearDown(() => fake.server.close(force: true));
+    fake.convs['adi'] = {'identity': 'adi', 'unread': unread, 'read_at': readAt, 'muted_until': null};
+    fake.history['adi'] = history;
+    final hq = HqBackend(baseUrl: fake.url, token: 't');
+    addTearDown(hq.dispose);
+    await hq.start();
+    await until(() => hq.status.state == LinkState.online && unreadOf(hq, 'adi') == unread, what: 'online');
+    hq.showConversation('adi');
+    await hq.openConversation('adi');
+    return (hq, fake);
+  }
+
+  test('hq backend: a message he jumped over stays unread, and one read on another device goes from the open chat', () async {
+    final (hq, fake) = await open([told('a3', 4000), told('a2', 3000), told('a1', 2000)], unread: 3);
+    Conversation chat() => hq.data!.chats['adi']!;
+    TextMsg item(String id) => chat().items.whereType<TextMsg>().singleWhere((m) => m.id == 'msg:$id');
+    hq.messagesInView('adi', [item('a3')]);
+    expect(unreadOf(hq, 'adi'), 3, reason: 'read_at says "up to here", and he has not seen a1 and a2');
+    fake.convs['adi'] = {'identity': 'adi', 'unread': 2, 'read_at': 2000, 'muted_until': null};
+    fake.send({'seq': 101, 'type': 'conv.read', 'identity': 'adi', 'data': {'identity': 'adi', 'read_at': 2000}});
+    await until(() => unreadOf(hq, 'adi') == 2, what: 'the read from the phone');
+    hq.messagesInView('adi', [item('a2')]);
+    expect(unreadOf(hq, 'adi'), 0, reason: 'a3 was on screen already');
+    await until(() => fake.calls.any((c) => c.contains('/read')));
+    expect(fake.calls.where((c) => c.contains('/read')), ['POST /api/conversations/adi/read {"at":4000}']);
+  });
+
+  test('hq backend: a reply that streamed in several texts is one message, from its first text; a note is none', () async {
+    final (hq, fake) = await open([told('a1', 2000)], unread: 1);
+    final chat = hq.data!.chats['adi']!;
+    void text(int seq, String id, String text) => fake.send({'seq': seq, 'ts': 5000 + seq, 'type': 'engine.text', 'identity': 'adi', 'data': {'shift': 'adi-1', 'seq': seq, 'ev': {'kind': 'text', 'text': text, 'messageId': id}}});
+    hq.messagesInView('adi', chat.unseen.toList());
+    text(201, 'n', 'הערה');
+    text(202, 'b1', 'בודק.');
+    text(203, 'b2', 'סיימתי.');
+    await until(() => chat.items.any((i) => i.id == 't:b2'), what: 'the texts');
+    expect(chat.unread, isEmpty, reason: 'not a message before hq stores it');
+    fake.send({'seq': 204, 'type': 'message.new', 'identity': 'owner', 'data': told('note', 6000, kind: 'note', body: 'הערה', textRef: 'n')});
+    fake.send({'seq': 205, 'type': 'message.new', 'identity': 'owner', 'data': told('r', 6100, body: 'בודק.\n\nסיימתי.', textRef: 'b2')});
+    await until(() => unreadOf(hq, 'adi') == 1, what: 'the reply');
+    expect((chat.unread.single.id, chat.unread.single.firstId), ('t:b2', 't:b1'));
+    hq.messagesInView('adi', [chat.unread.single]);
+    expect(unreadOf(hq, 'adi'), 0);
+  });
+
+  test('hq backend: a read hq did not take is sent again', () async {
+    final (hq, fake) = await open([told('a1', 2000)], unread: 1);
+    fake.down = true;
+    hq.messagesInView('adi', hq.data!.chats['adi']!.unread);
+    await until(() => fake.calls.any((c) => c.contains('/read')));
+    fake.down = false;
+    await until(() => fake.convs['adi']!['read_at'] == 2000, ms: 8000, what: 'sent again');
+    expect((unreadOf(hq, 'adi'), fake.convs['adi']!['unread']), (0, 0));
   });
 }

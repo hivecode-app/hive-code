@@ -11,7 +11,7 @@ import 'search.dart';
 //   POST /api/asks/:id/answer  /api/inbox/:id/{done,dismiss,snooze,ack}  /api/messages/tell  /api/shifts/:id/interrupt
 //   POST /api/uploads (raw image bytes) → {upload:{id,…}}  ·  GET /api/uploads/:id (the bytes)
 //   PUT  /api/toggles/:key
-//   GET  /api/conversations  ·  POST /api/conversations/:id/{read,mute}  ·  PUT /api/presence {identity}
+//   GET  /api/conversations  ·  POST /api/conversations/:id/{read {at},mute}  ·  PUT /api/presence {identity}
 //   GET  /api/home  (the head of the conversations screen: hq's recipe of blocks, home.ts)
 //   WS   /ws?after=<seq>  (replay, then {type:'live'}, then live events; deltas have seq 0)
 // The app reaches hq through Caddy at <base>/hq (deploy/caddy/agent-company.caddy).
@@ -291,6 +291,7 @@ class HqBackend extends Backend {
     _saveTimer?.cancel();
     _heartbeat?.cancel();
     _convsSoon?.cancel();
+    _readTimer?.cancel();
     _retry?.cancel();
     _refresh?.cancel();
     _wsSub?.cancel();
@@ -547,6 +548,9 @@ class HqBackend extends Backend {
     try {
       final res = (await _get('/api/conversations')) as Map<String, dynamic>;
       _convs = {for (final c in _list(res, 'conversations')) c['identity'] as String: c};
+      for (final MapEntry(:key, :value) in (_data?.chats ?? const <String, Conversation>{}).entries) {
+        if (_loaded.contains(key)) value.readTo(_readAtOf(key)!);
+      }
     } catch (_) {
       // An older hq (404) or a blip: the counts keep what they had.
     }
@@ -562,7 +566,7 @@ class HqBackend extends Backend {
       if (d == null || convs == null) return;
       for (final (i, c) in d.conversations.indexed) {
         final st = convs[c.identityId];
-        if (st != null) d.conversations[i] = c.copyWith(unread: openIdentity == c.identityId && _visible ? 0 : st['unread'] as int? ?? 0, muted: st['muted_until'] != null);
+        if (st != null) d.conversations[i] = c.copyWith(unread: _unreadOf(c.identityId, st['unread'] as int? ?? 0), muted: st['muted_until'] != null);
       }
       notifyListeners();
     });
@@ -593,11 +597,7 @@ class HqBackend extends Backend {
         msgId: m['id'] as String?,
         lastIsMine: !mine,
         // hq's count, read on any device; an hq without it: the latest message, until it is handled.
-        unread: openIdentity == other && _visible
-            ? 0
-            : st != null
-            ? st['unread'] as int? ?? 0
-            : (m['to_identity'] == 'owner' && m['state'] != 'handled' ? 1 : 0),
+        unread: _unreadOf(other, st != null ? st['unread'] as int? ?? 0 : (m['to_identity'] == 'owner' && m['state'] != 'handled' ? 1 : 0)),
         pinned: other == d.managerId,
         muted: st?['muted_until'] != null,
       );
@@ -860,6 +860,7 @@ class HqBackend extends Backend {
           }
         });
       }
+      if (_readOwed.isNotEmpty) _readsSoon();
       // What happened while the link was gone (a delivery, a shift that ended, a tool that finished) is
       // in hq's state, not only in the replay: the board and the open conversation are fetched again.
       if (resync) _refreshSoon();
@@ -1001,9 +1002,11 @@ class HqBackend extends Backend {
                 artifact: (m['artifact'] as Map?)?.cast<String, dynamic>(),
                 attachments: attachmentsOf(m),
                 cacheMiss: cacheMissOf(m),
+                sentAt: _countedAt(m),
               ),
             );
           } else {
+            _storedAs(chat.items, streamed, m);
             if (streamed.attachments.isEmpty) streamed.attachments = attachmentsOf(m);
             streamed.cacheMiss = cacheMissOf(m);
           }
@@ -1011,7 +1014,6 @@ class HqBackend extends Backend {
           if (m['kind'] != 'note') {
             if (openIdentity == from) {
               unawaited(_send('POST', '/api/messages/${Uri.encodeComponent(m['id'] as String)}/handled'));
-              if (_visible) _markRead(from);
             }
             _bumpConversation(from, m['body'] as String, m['created_at'] as int);
           }
@@ -1110,8 +1112,9 @@ class HqBackend extends Backend {
       if (m['kind'] == 'system') return EventLine(id: 'msg:${m['id']}', ts: ts, text: m['body'] as String);
       final streamed = streamedAs(existing, m);
       if (streamed == null) {
-        return TextMsg(id: 'msg:${m['id']}', ts: ts, text: m['body'] as String, artifact: (m['artifact'] as Map?)?.cast<String, dynamic>(), attachments: attachmentsOf(m), cacheMiss: cacheMissOf(m));
+        return TextMsg(id: 'msg:${m['id']}', ts: ts, text: m['body'] as String, artifact: (m['artifact'] as Map?)?.cast<String, dynamic>(), attachments: attachmentsOf(m), cacheMiss: cacheMissOf(m), sentAt: _countedAt(m));
       }
+      _storedAs(existing, streamed, m);
       // The text already streamed in; the images and the mark exist only in the stored copy.
       if (streamed.attachments.isEmpty) streamed.attachments = attachmentsOf(m);
       streamed.cacheMiss = cacheMissOf(m);
@@ -1214,13 +1217,14 @@ class HqBackend extends Backend {
     final fresh = _linkAt != null && company_time.CompanyTime.now().difference(_linkAt!) < const Duration(seconds: 3);
     if (visible && _data != null && _connectedOnce && !_unauthorized && !fresh && away >= const Duration(seconds: 10)) _replaceLink();
     _onScreenChanged();
+    if (!visible) unawaited(_sendReads());
+    super.setVisible(visible);
   }
 
-  /// Read what is on screen, and tell hq which conversation is there so a message in it doesn't alert him.
+  /// Tell hq which conversation is there so a message in it doesn't alert him.
   /// Said again every 30 s while it stays (hq forgets a screen after 60 s: a killed app must not mute him).
   void _onScreenChanged() {
     final open = _visible ? openIdentity : null;
-    if (open != null) _markRead(open);
     _sayPresence(open);
     _heartbeat?.cancel();
     _heartbeat = open == null || !_foreground
@@ -1252,17 +1256,86 @@ class HqBackend extends Backend {
     }());
   }
 
-  void _markRead(String identityId) {
-    final d = _data;
-    final i = d?.conversations.indexWhere((c) => c.identityId == identityId) ?? -1;
-    if (i >= 0 && d!.conversations[i].unread > 0) {
-      d.conversations[i] = d.conversations[i].copyWith(unread: 0);
-      // Called from a screen being built (ChatScreen.didChangeDependencies): redraw after this frame's build.
-      scheduleMicrotask(notifyListeners);
+  // ── what he has read ──
+
+  /// Conversations whose history was loaded: only those know which of their messages he has not read.
+  final _loaded = <String>{};
+
+  /// hq's `read_at` of a conversation; null from an hq without it, or before it answered.
+  DateTime? _readAtOf(String id) => _convs == null ? null : DateTime.fromMillisecondsSinceEpoch(_convs![id]?['read_at'] as int? ?? 0);
+
+  /// The time a stored message counts from; null when it is not one hq counts (conversations.ts `counts`).
+  static DateTime? _countedAt(Map<String, dynamic> m) => m['to_identity'] == 'owner' && m['kind'] != 'note' && m['kind'] != 'system'
+      ? DateTime.fromMillisecondsSinceEpoch(m['created_at'] as int)
+      : null;
+
+  /// hq stored [m], whose last text is the bubble [last]: one message, from the first of its texts in [items].
+  static void _storedAs(List<ChatItem> items, TextMsg last, Map<String, dynamic> m) {
+    last.sentAt = _countedAt(m);
+    var rest = (m['body'] as String? ?? '').trim();
+    for (var i = items.lastIndexOf(last); i >= 0 && rest.isNotEmpty; i--) {
+      final t = items[i];
+      if (t is! TextMsg) continue;
+      final text = t.text.trim();
+      if (text.isEmpty || !rest.endsWith(text)) break;
+      last.firstId = t.id;
+      rest = rest.substring(0, rest.length - text.length).trimRight();
     }
-    final st = _convs?[identityId];
-    if (st != null) st['unread'] = 0;
-    unawaited(_send('POST', '/api/conversations/${Uri.encodeComponent(identityId)}/read'));
+  }
+
+  /// [known]: hq's count, with what arrived since. The open conversation counts its own messages, so its row and its
+  /// arrow are one number; another one takes off what was read here and hq has not said yet.
+  int _unreadOf(String id, int known) {
+    final chat = _data?.chats[id], readAt = chat?.readAt, hqRead = _readAtOf(id);
+    if (chat == null || readAt == null || hqRead == null) return known;
+    if (openIdentity == id) return chat.unread.length;
+    final readHere = chat.items.whereType<TextMsg>().where((m) => m.sentAt != null && m.sentAt!.isAfter(hqRead) && !m.sentAt!.isAfter(readAt)).length;
+    return known > readHere ? known - readHere : 0;
+  }
+
+  void _recount(String id) {
+    final d = _data;
+    final i = d?.conversations.indexWhere((c) => c.identityId == id) ?? -1;
+    if (i < 0) return;
+    final c = d!.conversations[i];
+    d.conversations[i] = c.copyWith(unread: _unreadOf(id, _convs?[id]?['unread'] as int? ?? c.unread));
+  }
+
+  @override
+  void messagesInView(String identityId, List<TextMsg> shown) {
+    final chat = _data?.chats[identityId];
+    if (!_visible || chat == null || !chat.appeared(shown)) return;
+    _recount(identityId);
+    _readOwed[identityId] = chat.readAt!.millisecondsSinceEpoch;
+    _readsSoon();
+    notifyListeners();
+  }
+
+  /// How far he read, not taken by hq yet: sent at most once a second while he scrolls, and at once when he leaves.
+  final _readOwed = <String, int>{};
+  Timer? _readTimer;
+
+  void _readsSoon([Duration wait = const Duration(seconds: 1)]) {
+    if (_foreground && !_disposed) _readTimer ??= Timer(wait, _sendReads);
+  }
+
+  Future<void> _sendReads() async {
+    _readTimer?.cancel();
+    _readTimer = null;
+    final owed = {..._readOwed};
+    _readOwed.clear();
+    await Future.wait([
+      for (final MapEntry(key: id, value: at) in owed.entries)
+        _send('POST', '/api/conversations/${Uri.encodeComponent(id)}/read', {'at': at}, (j) {
+          final c = j['conversation'];
+          if (c is Map<String, dynamic> && _convs != null && (c['read_at'] as int? ?? 0) >= _readAtOf(id)!.millisecondsSinceEpoch) _convs![id] = c;
+        }).then((r) {
+          if (r.ok || !r.transient) return;
+          // The link's 'live' sends it again; with the link up, a little later.
+          _readOwed.putIfAbsent(id, () => at);
+          if (_status.state == LinkState.online) _readsSoon(const Duration(seconds: 5));
+        }),
+    ]);
   }
 
   @override
@@ -1354,10 +1427,11 @@ class HqBackend extends Backend {
     final i = d.conversations.indexWhere((c) => c.identityId == id);
     final prev = i >= 0 ? d.conversations[i] : null;
     // The first replay's tail is old news (the snapshot already counted it): only a live message adds one.
-    final read = (openIdentity == id && _visible) || (_skipEngineReplay && _replaying);
-    final unread = read ? (openIdentity == id ? 0 : prev?.unread ?? 0) : (prev?.unread ?? 0) + 1;
     final st = _convs?[id];
-    if (st != null) st['unread'] = unread; // so a reload before hq's next count doesn't take it back
+    final one = _skipEngineReplay && _replaying || ts <= (_readAtOf(id)?.millisecondsSinceEpoch ?? 0) ? 0 : 1;
+    final known = (st?['unread'] as int? ?? prev?.unread ?? 0) + one;
+    if (st != null) st['unread'] = known; // so a reload before hq's next count doesn't take it back
+    final unread = _unreadOf(id, known);
     final c = ConversationSummary(
       identityId: id,
       lastLine: line.split('\n').first,
@@ -1391,10 +1465,18 @@ class HqBackend extends Backend {
     if (d == null) return;
     _midFetch[identityId] = [];
     try {
+      Future<dynamic> messages(int limit) => _get('/api/messages?identity=${Uri.encodeQueryComponent(identityId)}&limit=$limit');
+      final convs = _convs == null ? _loadConvs() : null;
       final res = await Future.wait([
-        _get('/api/messages?identity=${Uri.encodeQueryComponent(identityId)}&limit=200'),
+        messages(200),
         _get('/api/events?identity=${Uri.encodeQueryComponent(identityId)}&after=${_seq > 20000 ? _seq - 20000 : 0}&limit=2000&tail=1'),
       ]);
+      await convs;
+      // What he has not read starts further back: he opens the conversation there.
+      final page = (res[0]['messages'] as List).cast<Map<String, dynamic>>(), readTo = _readAtOf(identityId);
+      if (readTo != null && page.length >= 200 && (_convs?[identityId]?['unread'] as int? ?? 0) > page.where((m) => _countedAt(m)?.isAfter(readTo) ?? false).length) {
+        res[0] = await messages(1000);
+      }
       final old = d.chats[identityId];
       final chat = Conversation(identityId: identityId, items: [], draft: old?.draft ?? '');
       final eng = EngineModel(items: chat.items, gender: d.who(identityId).gender, onLive: (l) => chat.live = l);
@@ -1443,6 +1525,9 @@ class HqBackend extends Backend {
         }
       }
       chat.items.sort((a, b) => a.ts.compareTo(b.ts));
+      if (old != null) chat.continueFrom(old);
+      if (_readAtOf(identityId) case final at?) chat.readTo(at);
+      _loaded.add(identityId);
       d.chats[identityId] = chat;
       _engines[identityId] = eng;
       _openFailed.remove(identityId);
@@ -1457,6 +1542,7 @@ class HqBackend extends Backend {
         if (e['type'] == 'engine.delta' && done.contains('t:${(e['data'] as Map?)?['messageId']}')) continue;
         _onEvent(e);
       }
+      _recount(identityId);
       notifyListeners();
     } catch (_) {
       // Keep what we have; the system strip already says the link is down. The next 'live'
@@ -1475,6 +1561,7 @@ class HqBackend extends Backend {
   void closeConversation(String identityId) {
     final i = _shown.lastIndexOf(identityId);
     if (i >= 0) _shown.removeAt(i);
+    unawaited(_sendReads());
     if (!_disposed) _onScreenChanged();
   }
 

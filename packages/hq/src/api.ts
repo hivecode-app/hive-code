@@ -333,7 +333,12 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
 
   // His conversations as in WhatsApp (conversations.ts): unread per conversation, read on any device, mute.
   route('GET', '/api/conversations', () => ({ conversations: hq.conversations.list(), unread_total: hq.conversations.unreadTotal() }));
-  route('POST', '/api/conversations/:id/read', ({ params }) => ({ conversation: hq.conversations.markRead(decodeURIComponent(params[0]!)) }));
+  // `at`: the last message that appeared on his screen. Without it: all of it ("סימון כנקרא" on the phone's notification).
+  route('POST', '/api/conversations/:id/read', async ({ params, body }) => {
+    const { at } = await body();
+    if (at !== undefined && !(typeof at === 'number' && Number.isFinite(at) && at >= 0)) throw new HttpError(400, 'at must be a time in ms');
+    return { conversation: hq.conversations.markRead(decodeURIComponent(params[0]!), at === undefined ? undefined : Math.min(at, hq.store.now())) };
+  });
   route('POST', '/api/conversations/:id/mute', async ({ params, body }) => {
     const b = await body();
     const duration = oneOf(b.for, MUTE_FOR, 'for');
