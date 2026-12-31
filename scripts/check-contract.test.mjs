@@ -282,15 +282,22 @@ test('the starter kit with the examples set up passes', async () => {
   } finally { rmSync(dir, { recursive: true }); }
 });
 
-test('the Authority block of the previous release only warns, so an engine update is not stopped by it', () => {
+test('the Authority block of an earlier engine only warns, so an engine update is not stopped by it', () => {
   const dir = copyStarter();
   try {
     edit(dir, 'company/directives.md', 'except the seven kinds below', 'except the five kinds below');
     const p = join(dir, 'company/directives.md');
     writeFileSync(p, readFileSync(p, 'utf8').replace(/^[67]\. .*\n/gm, ''));
-    const r = run(dir);
-    assert.equal(r.code, 0, r.out);
-    assert.match(r.out, /^warn .*previous engine release/m);
+    const warns = () => {
+      const r = run(dir);
+      assert.equal(r.code, 0, r.out);
+      assert.match(r.out, /^warn .*earlier engine version/m);
+    };
+    warns();
+    // v0.3.0
+    edit(dir, 'company/directives.md', 'Workers run without permission prompts on every agent engine (`bypassPermissions` on Claude Code, approval policy `never` on Codex), because', 'Workers run in `bypassPermissions`, because');
+    edit(dir, 'company/directives.md', "Hive Code's hook checks a command before it starts and enforces the list, the same on every agent engine. This is the whole list:", "The engine's hook `permission-authority.mjs` enforces it, and this is the whole list:");
+    warns();
     edit(dir, 'company/directives.md', '4. A fork bomb', '4. Anything');
     assert.equal(run(dir).code, 1, 'any other text still fails');
   } finally { rmSync(dir, { recursive: true }); }

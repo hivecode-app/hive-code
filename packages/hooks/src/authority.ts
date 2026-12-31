@@ -67,10 +67,12 @@ function isRoot(p: string, home: string): boolean {
   return e === home || SYSTEM_DIRS.has(e) || /^\/home\/[^/]+$/.test(e);
 }
 
-/** Where the line is: its directory, and the branch it switched to (undefined: read it from the directory). */
+/** Where the line is: its directory, and the branch it switched to (undefined: read it from the directory). A branch other
+ *  than main is kept through a `cd`: the directory may still say main, and refusing the push of a new branch is the worse mistake. */
 interface Place { dir: string; branch?: string }
 
 const MAIN = /^(?:(?:refs\/)?heads\/)?(?:main|master)$/;
+const kept = (branch?: string): string | undefined => (branch && !MAIN.test(branch) ? branch : undefined);
 
 /** The branch checked out in `dir`, from its HEAD file. A directory that is not there yet has none. */
 function branchOf(dir: string): string | undefined {
@@ -95,7 +97,7 @@ function checkGit(args: string[], place: Place, home: string): string | null {
   let at = place;
   let i = 0;
   for (; args[i]?.startsWith('-'); i++) {
-    if (args[i] === '-C' && args[i + 1] !== undefined) at = { dir: pathOf(args[i + 1]!, at.dir, home) };
+    if (args[i] === '-C' && args[i + 1] !== undefined) at = { dir: pathOf(args[i + 1]!, at.dir, home), branch: kept(at.branch) };
     if (['-C', '-c', '--git-dir', '--work-tree', '--namespace'].includes(args[i]!)) i++;
   }
   const [sub, ...rest] = args.slice(i);
@@ -103,9 +105,9 @@ function checkGit(args: string[], place: Place, home: string): string | null {
   if (sub === 'branch') return short('D') || ((short('d') || rest.includes('--delete')) && (short('f') || rest.includes('--force'))) ? REFUSE.branch : null;
   if (sub === 'worktree') return rest[0] === 'remove' ? REFUSE.worktree : null;
   if ((sub === 'checkout' || sub === 'switch') && !rest.includes('--')) {
-    const made = rest.findIndex((a) => /^(?:-[bBcC]|--create|--force-create|--orphan)$/.test(a));
+    const made = rest.findIndex((a) => /^(?:-[a-zA-Z]*[bBcC]|--create|--force-create|--orphan)$/.test(a));
     const names = made >= 0 ? rest.slice(made + 1, made + 2) : rest.filter((a) => a === '-' || !a.startsWith('-'));
-    if (at === place && names.length === 1) place.branch = names[0]; // more than one: files taken from a branch
+    if (names.length === 1) place.branch = at === place ? names[0] : kept(names[0]); // more than one: files taken from a branch
     return null;
   }
   if (sub !== 'push' || short('n') || rest.includes('--dry-run')) return null;
@@ -125,7 +127,8 @@ function checkSimple(words: string[], home: string, depth: number, place: Place)
     const c = args.findIndex(a => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a));
     return c >= 0 && args[c + 1] !== undefined ? checkLine(args[c + 1]!, home, { ...place }, depth + 1) : null;
   }
-  if (cmd === 'cd') { place.dir = pathOf(args[0] ?? '~', place.dir, home); place.branch = undefined; return null; }
+  if (cmd === 'cd') { place.dir = pathOf(args[0] ?? '~', place.dir, home); place.branch = kept(place.branch); return null; }
+  if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'checkout') { place.branch = 'pr'; return null; }
   if (cmd === 'git') return checkGit(args, place, home);
   if (cmd === 'rm') {
     const recursive = args.some(a => /^-[a-zA-Z]*[rR]/.test(a) || a === '--recursive');

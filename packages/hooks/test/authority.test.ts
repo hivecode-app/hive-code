@@ -86,7 +86,7 @@ test('a direct push to main is refused, and the refusal points to a PR', () => {
   const task = repoOn('company-t1'); const main = repoOn('main');
   for (const c of ['git push origin main', 'git push -u origin main', 'git push --force origin main', 'git push origin HEAD:main', 'git push origin +x:refs/heads/main',
     'git push origin x main', 'git push origin :main', 'git push -o ci.skip origin main', `git -C ${main} push`, `cd ${main} && git push`, `cd ${main}/sub && git push origin HEAD`,
-    'git checkout main && git merge x && git push']) {
+    'git checkout main && git merge x && git push', 'git checkout -b fix && git checkout main && git merge fix && git push', `git checkout -b fix && git push origin HEAD:main`]) {
     assert.match(git(c, task) ?? '', /^Permission authority refused this: direct push to the main branch\. .*gh pr create/, c);
   }
   for (const c of ['git push', 'git push origin', 'git push -u origin HEAD', 'git commit -m x && git push']) assert.match(git(c, main) ?? '', /direct push/, c);
@@ -98,11 +98,13 @@ test('the git a worker needs still runs', () => {
     'git push origin main-menu', 'git push origin feature/main', 'git push origin main:company-t1', 'git push origin --delete company-t1', 'git push origin v1.0.0',
     'gh pr merge 5 --squash --delete-branch', 'git branch -d x', 'git branch --delete x', 'git branch', 'git branch -f x HEAD', 'git worktree add -b x .worktrees/x origin/main',
     'git worktree list', 'git worktree prune', 'git fetch origin main', 'git merge origin/main', 'git log origin/main', `(cd ${main} && git log); git push`,
-    'git checkout main a.ts && git push', 'git checkout main -- a.ts && git push', 'git checkout main && git pull && git checkout - && git push',
+    'git checkout main a.ts && git push', 'git checkout main -- a.ts && git push', 'git checkout main && git pull && git checkout - && git push', `git checkout main && cd ${task} && git push`,
     'git commit -m "never run git branch -D or git push origin main"', 'grep -rn "git worktree remove" docs']) {
     assert.equal(git(c, task), null, c);
   }
   for (const c of ['git switch -c fix && git push -u origin HEAD', 'git checkout -b fix && git commit -am x && git push', 'git push --tags', 'git push --dry-run',
+    'git checkout -b fix && cd sub && git push -u origin HEAD', 'git switch -c fix && cd sub && npm test && cd .. && git push -u origin HEAD',
+    `git -C ${main} checkout -b fix && git -C ${main} push -u origin HEAD`, 'git checkout -qb fix origin/main && git push -u origin HEAD', 'gh pr checkout 5 && git push',
     'git push origin company-t1', `git worktree add -b x .worktrees/x && cd .worktrees/x && git push -u origin HEAD`]) assert.equal(git(c, main), null, c);
 });
 
