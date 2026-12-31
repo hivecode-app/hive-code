@@ -598,7 +598,7 @@ void main() {
     expect(find.text('אין חיבור לשירות ההכתבה.'), findsOneWidget);
     expect(find.textContaining('אין בשרת הזה'), findsNothing);
     expect(find.bySemanticsLabel('שליחה'), findsOneWidget);
-    await tester.pump(const Duration(seconds: 8));
+    await tester.pump(const Duration(seconds: 3));
     expect(hq.opened, looked, reason: 'no other try until he asks');
 
     // One tap, one connection: the whole recording goes out, and its text replaces the part, with what he added around it.
@@ -633,7 +633,7 @@ void main() {
   }
 
   testWidgets('a failure the service told of shows at once, with the part that is missing and why; the words stay', (tester) async {
-    for (final (said, text, again) in [('service', 'שירות ההכתבה החזיר שגיאה.', true), ('refused', 'שירות ההכתבה סירב לבקשה.', false), ('timeout', 'שירות ההכתבה לא ענה בזמן.', true)]) {
+    for (final (said, text, again) in [('service', 'שירות ההכתבה החזיר שגיאה.', true), ('refused', 'שירות ההכתבה סירב לבקשה.', false)]) {
       hq = _Hq();
       await dictate(tester);
       await stop(tester);
@@ -645,6 +645,39 @@ void main() {
       expect(find.text(text), findsOneWidget);
       expect(find.text('לנסות שוב'), again ? findsOneWidget : findsNothing);
       expect(field(tester), 'חצי משפט');
+      await tester.pumpWidget(const SizedBox());
+      Dictation.instance = Dictation(recorder: mic, jobs: DictationJobs(files = MemoryDictationFiles()), live: () => LiveDictation(hq.connect), client: Dictation.instance.client);
+    }
+  });
+
+  testWidgets('the service went quiet: the sound goes out once more by itself, and only then is it said', (tester) async {
+    for (final works in [true, false]) {
+      hq = _Hq();
+      await dictate(tester);
+      await stop(tester);
+      hq.failed('timeout');
+      hq.drop();
+      await settle(tester);
+      expect(find.text('לנסות שוב'), findsNothing);
+      expect(field(tester), 'חצי משפט');
+      await tester.pump(LiveDictation.pause(0));
+      await settle(tester);
+      expect(hq.opened, 2);
+      expect(hq.connections.last.whereType<Uint8List>().fold(0, (n, b) => n + b.length), hq.connections.first.whereType<Uint8List>().fold(0, (n, b) => n + b.length));
+      if (works) {
+        hq.done('חצי משפט ועוד הסוף');
+        await settle(tester);
+        expect(field(tester), 'חצי משפט ועוד הסוף');
+        expect(files.audio, isEmpty);
+      } else {
+        hq.failed('timeout');
+        hq.drop();
+        await settle(tester);
+        expect(hq.opened, 2);
+        expect(find.text('חלק מההקלטה לא תומלל: בערך 0:38 עד 1:10'), findsOneWidget);
+        expect(find.text('שירות ההכתבה לא ענה בזמן.'), findsOneWidget);
+        expect(find.text('לנסות שוב'), findsOneWidget);
+      }
       await tester.pumpWidget(const SizedBox());
       Dictation.instance = Dictation(recorder: mic, jobs: DictationJobs(files = MemoryDictationFiles()), live: () => LiveDictation(hq.connect), client: Dictation.instance.client);
     }

@@ -20,6 +20,8 @@ class ManagerTalk extends ChangeNotifier {
 
   /// hq's limit for one live dictation (composer.dart `maxRecSeconds`).
   static const maxSeconds = 13 * 60;
+
+  /// How long the end of it shows. What failed goes away as any other failure does (manager_button.dart).
   static const shown = Duration(seconds: 4);
 
   TalkPhase phase = TalkPhase.off;
@@ -152,7 +154,7 @@ class ManagerTalk extends ChangeNotifier {
 
   void _end(TalkPhase p) {
     _set(p);
-    if (p != TalkPhase.off) _hide = Timer(shown, hide);
+    if (p == TalkPhase.sent || p == TalkPhase.waiting) _hide = Timer(shown, hide);
   }
 
   void _set(TalkPhase p) {

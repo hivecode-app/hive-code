@@ -1,15 +1,18 @@
 // Dictation: the WAV the service gets, the client's Hebrew errors, and the composer's mic flow
 // (record -> transcribe -> text in the field, not sent). The real service: dictate_live_test.dart.
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:agent_company/data/auth_client.dart';
+import 'package:agent_company/data/backend.dart';
 import 'package:agent_company/data/dictation.dart';
 import 'package:agent_company/data/dictation_files.dart';
 import 'package:agent_company/data/live_dictation.dart';
 import 'package:agent_company/model/models.dart';
 import 'package:agent_company/ui/chat/chat_screen.dart';
+import 'package:agent_company/ui/kit/kit.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -373,7 +376,7 @@ void main() {
       expect(find.text('אין חיבור לשירות ההכתבה. ההקלטה נמחקה.'), findsOneWidget);
     });
 
-    testWidgets('three taps on "לנסות שוב" that fail: deleted, and said without the button; it goes away by itself and comes back until then', (tester) async {
+    testWidgets('three taps on "לנסות שוב" that fail: deleted, and said without the button; the message goes away by itself and deletes nothing', (tester) async {
       final files = MemoryDictationFiles();
       final (c, calls) = service(() => null);
       Dictation.instance = Dictation(recorder: FakeRecorder(), jobs: DictationJobs(files), client: c);
@@ -386,12 +389,7 @@ void main() {
       for (var tap = 1; tap <= DictationJobs.maxTries; tap++) {
         expect(find.text('לנסות שוב'), findsOneWidget);
         expect(find.text('מחיקה'), findsNothing);
-        await tester.pump(const Duration(seconds: 11));
-        expect(find.text('לנסות שוב'), findsNothing);
-        expect(files.audio, isNotEmpty, reason: 'a message that went away deletes nothing');
-        shown.value = tap;
-        await settle(tester);
-        expect(calls(), tap, reason: 'coming back only shows it');
+        expect(files.audio, isNotEmpty);
         await tester.tap(find.text('לנסות שוב'));
         await settle(tester);
         expect(calls(), tap + 1);
@@ -399,6 +397,7 @@ void main() {
       expect(find.text('אין חיבור לשירות ההכתבה. ההקלטה נמחקה.'), findsOneWidget);
       expect(find.text('לנסות שוב'), findsNothing);
       expect([...files.meta.keys, ...files.audio.keys, ...Dictation.instance.jobs.pending], isEmpty);
+      await tester.pump(const Duration(seconds: 1));
       shown.value = 9;
       await settle(tester);
       expect(find.textContaining('ההקלטה נמחקה'), findsNothing, reason: 'said once');
@@ -528,19 +527,105 @@ void main() {
       }
     });
 
-    testWidgets('a sheet over the chat does not bring back a message that went away', (tester) async {
-      final (c, _) = service(() => null);
-      Dictation.instance = Dictation(recorder: FakeRecorder(), client: c);
-      await pumpApp(tester, size: const Size(342, 1500), home: const ChatScreen(identityId: 'ido'));
+    // The message of a recording that failed, in a chat that can be left (null) and opened again.
+    Future<(ValueNotifier<int?>, MemoryDictationFiles, int Function())> failed(WidgetTester tester, {bool newDesign = false}) async {
+      final files = MemoryDictationFiles();
+      final (c, calls) = service(() => null);
+      Dictation.instance = Dictation(recorder: FakeRecorder(), jobs: DictationJobs(files), client: c);
+      final shown = ValueNotifier<int?>(0);
+      final store = await pumpApp(tester, home: _Host(shown, id: 'ido'));
+      if (newDesign) {
+        store.data!.automations.add(Automation(key: CompanyData.kNewDesign, team: '', sentence: '', meta: '', enabled: true));
+        store.touch();
+      }
       await record(tester);
       await settle(tester);
       expect(find.text('לנסות שוב'), findsOneWidget);
-      await tester.pump(const Duration(seconds: 11));
+      return (shown, files, calls);
+    }
+
+    for (final fresh in [false, true]) {
+      final design = fresh ? 'the new design' : 'the current design';
+      testWidgets('$design: the message goes away after 5 seconds and is not said again, here or in the next run', (tester) async {
+        final (shown, files, calls) = await failed(tester, newDesign: fresh);
+        await tester.pump(KitPassing.time - const Duration(seconds: 1));
+        expect(find.text('לנסות שוב'), findsOneWidget);
+        await tester.pump(const Duration(seconds: 1));
+        expect(find.text('לנסות שוב'), findsNothing);
+        expect(files.audio, isNotEmpty, reason: 'the recording ends by its own rules');
+        for (final to in [null, 1]) {
+          shown.value = to;
+          await settle(tester);
+        }
+        expect(find.text('לנסות שוב'), findsNothing);
+        expect(calls(), 1);
+
+        // The next run: its one try by itself, and then its end, both in silence.
+        final (c, again) = service(() => null);
+        Dictation.instance = Dictation(recorder: FakeRecorder(), jobs: DictationJobs(files), client: c);
+        await tester.pumpWidget(const SizedBox());
+        await pumpApp(tester, home: const ChatScreen(key: ValueKey('next'), identityId: 'ido'));
+        await settle(tester);
+        expect(again(), 1);
+        expect(find.textContaining('תומללה'), findsNothing);
+        pinClock(kDemoNow.add(DictationJobs.keepFor));
+        await Dictation.instance.recover();
+        await settle(tester);
+        expect([...files.meta.keys, ...files.audio.keys], isEmpty);
+        expect(find.textContaining('נמחקה'), findsNothing);
+      });
+
+      testWidgets('$design: a swipe takes it away at once; so do a message and a new recording', (tester) async {
+        var (_, files, _) = await failed(tester, newDesign: fresh);
+        final field = tester.getRect(find.byType(TextField));
+        expect(tester.getRect(find.byType(KitPassing)).bottom, lessThanOrEqualTo(field.top), reason: 'the field is not covered');
+        await tester.fling(find.byType(KitPassing), const Offset(-300, 0), 1500);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        await settle(tester);
+        expect(find.byType(KitPassing), findsNothing);
+        expect(files.audio, isNotEmpty);
+        expect(jsonDecode(files.meta.values.single)['told'], isTrue);
+
+        await tester.pumpWidget(const SizedBox());
+        await failed(tester, newDesign: fresh);
+        await tester.enterText(find.byType(TextField), 'בלי הקלטה');
+        await tester.pump();
+        await tester.tap(find.bySemanticsLabel('שליחה'));
+        await settle(tester);
+        expect(find.byType(KitPassing), findsNothing);
+
+        await tester.pumpWidget(const SizedBox());
+        await failed(tester, newDesign: fresh);
+        await tester.tap(find.bySemanticsLabel('הכתבה'));
+        await settle(tester);
+        expect(find.byType(KitPassing), findsNothing);
+        await tester.pump(const Duration(seconds: 3));
+      });
+    }
+
+    testWidgets('a try that he asked for and that fails is said again', (tester) async {
+      final (_, _, calls) = await failed(tester);
+      await tester.pump(const Duration(seconds: 2));
+      await tester.tap(find.text('לנסות שוב'));
+      await settle(tester);
+      expect(calls(), 2);
+      await tester.pump(const Duration(seconds: 4));
+      expect(find.text('לנסות שוב'), findsOneWidget, reason: 'its own 5 seconds');
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('לנסות שוב'), findsNothing);
+    });
+
+    testWidgets('under another page the time of the message does not run', (tester) async {
+      await failed(tester);
       final context = tester.element(find.byType(ChatScreen));
       unawaited(showModalBottomSheet<void>(context: context, builder: (_) => const SizedBox(height: 100)));
       await tester.pumpAndSettle();
+      await tester.pump(const Duration(minutes: 1));
       Navigator.of(context).pop();
       await tester.pumpAndSettle();
+      expect(find.text('לנסות שוב'), findsOneWidget);
+      await tester.pump(KitPassing.time);
       expect(find.text('לנסות שוב'), findsNothing);
     });
 
@@ -557,24 +642,33 @@ void main() {
       for (final s in [AppLifecycleState.hidden, AppLifecycleState.inactive, AppLifecycleState.resumed]) {
         tester.binding.handleAppLifecycleStateChanged(s);
       }
-      await tester.pump(const Duration(seconds: 9));
+      await tester.pump(const Duration(seconds: 4));
       expect(find.text('לנסות שוב'), findsOneWidget);
-      await tester.pump(const Duration(seconds: 2));
+      await tester.pump(const Duration(seconds: 1));
       expect(find.text('לנסות שוב'), findsNothing);
     });
 
     testWidgets('two with no "לנסות שוב": the one not shown yet is said when he comes back', (tester) async {
-      Dictation.instance = Dictation(recorder: FakeRecorder(), client: client((_) => http.Response('', 401)));
+      final d = Dictation.instance = Dictation(recorder: FakeRecorder(), client: client((_) => http.Response('', 401)));
       final shown = ValueNotifier<int?>(0);
       await pumpApp(tester, size: const Size(342, 1500), home: _Host(shown, id: 'ido'));
       for (var i = 0; i < 2; i++) {
-        await record(tester);
+        final job = await d.jobs.add('ido', Uint8List(kDictateRate * 2));
+        await expectLater(d.jobs.run(job, d.client!), throwsA(isA<DictationError>()));
+      }
+      await settle(tester);
+      await tester.pump(const Duration(seconds: 1));
+      for (final to in [null, 1]) {
+        shown.value = to;
         await settle(tester);
       }
-      shown.value = 1;
-      await settle(tester);
       expect(find.text('שירות ההכתבה סירב לבקשה.'), findsOneWidget);
-      await tester.pump(const Duration(seconds: 11));
+      await tester.pump(KitPassing.time);
+      expect(find.text('שירות ההכתבה סירב לבקשה.'), findsNothing);
+      for (final to in [null, 2]) {
+        shown.value = to;
+        await settle(tester);
+      }
       expect(find.text('שירות ההכתבה סירב לבקשה.'), findsNothing);
     });
 
@@ -757,24 +851,27 @@ void main() {
       final (d, answers) = gated();
       Dictation.instance = d;
       await pumpApp(tester, size: const Size(342, 1500), home: const ChatScreen(identityId: 'ido'));
+      Future<void> run() async => unawaited(d.jobs.run(await d.jobs.add('ido', Uint8List(kDictateRate * 2)), d.client!).then<void>((_) {}, onError: (_) {}));
       for (var i = 0; i < 2; i++) {
-        await record(tester);
+        await run();
+        await tester.pump();
         answers.last.complete(http.Response('', 500));
         await tester.pump();
         await tester.pump();
       }
       Finder retry() => find.widgetWithText(TextButton, 'לנסות שוב');
       expect(retry(), findsOneWidget);
-      await record(tester);
+      await run();
+      await tester.pump();
       expect(tester.widget<TextButton>(retry()).onPressed, isNull);
       answers.last.complete(ok('שלישית'));
       await tester.pump();
       await tester.pump();
       expect(find.text('שלישית'), findsOneWidget);
       expect(tester.widget<TextButton>(retry()).onPressed, isNotNull);
-      await tester.pump(const Duration(seconds: 11));
-      expect(retry(), findsOneWidget, reason: 'the first one, after the second');
-      await tester.pump(const Duration(seconds: 11));
+      await tester.pump(KitPassing.time);
+      expect(retry(), findsOneWidget, reason: 'the second one, after the first');
+      await tester.pump(KitPassing.time);
       expect(retry(), findsNothing);
       expect(d.jobs.of('ido'), hasLength(2));
     });

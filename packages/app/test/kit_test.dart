@@ -2,6 +2,7 @@
 // phone and desktop. And what a picture does not show: words, touch sizes, the keyboard, large text.
 import 'package:agent_company/l10n/app_localizations.dart';
 import 'package:agent_company/model/models.dart';
+import 'package:agent_company/native/native_bridge.dart';
 import 'package:agent_company/ui/kit/kit.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -209,6 +210,52 @@ void main() {
     await tester.pump();
     expect(tester.getSemantics(find.text('שעות שקט')), isSemantics(hasToggledState: true, isToggled: true));
     semantics.dispose();
+  });
+
+  group('a word that goes away by itself', () {
+    late int gone;
+    Future<void> show(WidgetTester tester, {bool reader = false}) {
+      gone = 0;
+      return _pump(tester, MediaQuery(data: MediaQueryData(size: tester.view.physicalSize / tester.view.devicePixelRatio, accessibleNavigation: reader), child: Material(child: Align(alignment: Alignment.topCenter, heightFactor: 1,
+        child: KitPassing(onGone: () => gone++, child: KitToast(icon: 'mic_off', text: 'לא תומלל', action: 'לנסות שוב', onAction: () {}, onClose: () => gone++))))));
+    }
+
+    testWidgets('a finger on it holds the time', (tester) async {
+      await show(tester);
+      await tester.pump(const Duration(seconds: 3));
+      final finger = await tester.startGesture(tester.getCenter(find.text('לא תומלל')));
+      await tester.pump(const Duration(minutes: 1));
+      expect(gone, 0);
+      await finger.up();
+      await tester.pump(const Duration(milliseconds: 1500));
+      expect(gone, 0);
+      await tester.pump(const Duration(milliseconds: 750));
+      expect(gone, 1);
+    });
+
+    testWidgets('the time to act that is set in the system, and a longer one with a screen reader where none is', (tester) async {
+      await show(tester, reader: true);
+      await tester.pump(KitPassing.timeForReader - const Duration(seconds: 1));
+      expect(gone, 0);
+      await tester.pump(const Duration(seconds: 1));
+      expect(gone, 1);
+      await tester.pumpWidget(const SizedBox());
+
+      NativeBridge.debugSupportedOverride = true;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(NativeBridge.channel, (call) async => call.method == 'timeToAct' ? (call.arguments['ms'] as int) * 2 : null);
+      addTearDown(() {
+        NativeBridge.debugSupportedOverride = null;
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(NativeBridge.channel, null);
+      });
+      for (final reader in [false, true]) {
+        await show(tester, reader: reader);
+        await tester.pump(const Duration(seconds: 9));
+        expect(gone, 0);
+        await tester.pump(const Duration(seconds: 1));
+        expect(gone, 1);
+        await tester.pumpWidget(const SizedBox());
+      }
+    });
   });
 
   testWidgets('the keyboard reaches a row, shows where it is, and opens it', (tester) async {

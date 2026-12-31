@@ -16,6 +16,7 @@ import 'package:agent_company/model/models.dart';
 import 'package:agent_company/model/task_progress.dart';
 import 'package:agent_company/ui/chat/chat_screen.dart';
 import 'package:agent_company/ui/home/wait_item_screen.dart';
+import 'package:agent_company/ui/kit/kit.dart';
 import 'package:agent_company/ui/nav.dart';
 import 'package:agent_company/ui/product/search_screen.dart';
 import 'package:agent_company/ui/product/settings.dart';
@@ -24,6 +25,7 @@ import 'package:agent_company/ui/tasks/task_screen.dart';
 import 'package:agent_company/ui/tasks/tasks_home.dart';
 import 'package:agent_company/ui/workspace/manager_button.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -214,6 +216,44 @@ void main() {
     expect(talk.phase, TalkPhase.locked);
   });
 
+  ours('a failure: read out, with a way to close it, and a swipe takes it away', (tester) async {
+    await open(tester);
+    mic.refuse = DictationError('No microphone', fault: false);
+    for (final how in ['reader', 'swipe', 'time']) {
+      await letGo(tester, await hold(tester));
+      final said = find.bySemanticsLabel('No microphone');
+      expect(tester.getSemantics(said), isSemantics(isLiveRegion: true, hasDismissAction: true));
+      switch (how) {
+        case 'reader':
+          tester.semantics.performAction(find.semantics.byLabel('No microphone'), SemanticsAction.dismiss);
+        case 'swipe':
+          await tester.fling(find.byType(KitToast), const Offset(-300, 0), 1500);
+          await tester.pump(const Duration(milliseconds: 500));
+        default:
+          await tester.pump(KitPassing.time);
+      }
+      await settle(tester);
+      expect(find.byType(KitToast), findsNothing, reason: how);
+      expect(talk.phase, TalkPhase.off, reason: how);
+    }
+  });
+
+  ours('what was not sent leads to the conversation where it waits', (tester) async {
+    final store = await open(tester);
+    answer = http.Response('no', 502);
+    final g = await hold(tester);
+    await letGo(tester, g);
+    await hq.close();
+    await settle(tester);
+    expect(find.textContaining('This was not sent'), findsOneWidget);
+    await tester.tap(find.text('Open chat'));
+    await settle(tester);
+    await settle(tester);
+    expect(talk.phase, TalkPhase.off);
+    expect(tester.widget<ChatScreen>(find.byType(ChatScreen)).identityId, store.data!.managerId);
+    await tester.pump(KitPassing.time);
+  });
+
   ours('the live text fell: the recording brings it, and it is sent', (tester) async {
     final store = await open(tester);
     final g = await hold(tester);
@@ -308,7 +348,7 @@ void main() {
       await settle(tester);
       expect(talk.phase, TalkPhase.failed);
       expect(find.text('No microphone'), findsOneWidget);
-      await tester.pump(ManagerTalk.shown);
+      await tester.pump(KitPassing.time);
       await settle(tester);
       expect(find.text('No microphone'), findsNothing);
       mic

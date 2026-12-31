@@ -2450,6 +2450,19 @@
       }
     }
   },
+  "dictationFailedAll": "The recording was not transcribed",
+  "dictationFailedPart": "Not transcribed: {from} to {to}",
+  "@dictationFailedPart": {
+    "placeholders": {
+      "from": {
+        "type": "String"
+      },
+      "to": {
+        "type": "String"
+      }
+    }
+  },
+  "dictationFailedEnd": "The end of the text may be missing",
   "dictationRecordedAt": "Recorded: {at}",
   "@dictationRecordedAt": {
     "placeholders": {

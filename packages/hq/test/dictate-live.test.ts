@@ -153,15 +153,21 @@ test('live dictation: a connection that falls in the middle, or a text that is n
     assert.equal(await d.closed, 1011);
   } finally { await cut.close(); }
 
-  const mute = await service();
-  liveService.finishMs = 50;
+  const mute = await service({ on: (ws, f) => { if (typeof f !== 'string' && f.length === 32_000) ws.send(words('TranscriptInterim', 'אחת')); } });
+  liveService.finishMs = 200;
+  const logs: string[] = [], error = console.error;
+  console.error = (...a: unknown[]) => { logs.push(a.map(String).join(' ')); };
   try {
     const d = e.dictate();
     await d.opened;
+    d.ws.send(Buffer.alloc(32_000));
+    await until(() => d.got.some((m) => m.type === 'text'));
+    d.ws.send(Buffer.alloc(64_000));
     d.ws.send(JSON.stringify({ type: 'end' }));
     assert.equal(await d.closed, 1011, 'a service that never ends is not waited for');
     assert.deepEqual(d.got.at(-1), { type: 'failed', why: 'timeout' });
-  } finally { await mute.close(); await e.cleanup(); }
+    assert.match(logs.join('\n'), /no end of the text \(3\.0 s of audio, 0\.\d s after its end, last words at 1\.0 s, its connection answers\)/);
+  } finally { console.error = error; await mute.close(); await e.cleanup(); }
 });
 
 test('live dictation: no speech is a dictation with no text; a text that is not whole says why in the log, with no words', async () => {

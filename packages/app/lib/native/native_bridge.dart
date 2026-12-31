@@ -203,6 +203,12 @@ class NativeBridge {
 
   Future<void> cancelUpdate() => _call<void>('cancelUpdate');
 
+  /// How long something that goes away by itself stays, instead of [usual]: Android's "Time to take action". Null elsewhere.
+  Future<Duration?> timeToAct(Duration usual) async {
+    final ms = await _call<int>('timeToAct', {'ms': usual.inMilliseconds});
+    return ms == null ? null : Duration(milliseconds: ms);
+  }
+
   /// The in-app waiting counter is the source of truth for the launcher badge (APP-SPEC §5.6).
   Future<void> setWaitingCount(int count) => _call<void>('setWaitingCount', {'count': count});
 

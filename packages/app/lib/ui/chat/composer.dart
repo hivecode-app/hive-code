@@ -25,6 +25,7 @@ import '../../native/paste.dart';
 import '../../native/native_bridge.dart';
 import '../../theme/tokens.dart';
 import '../common.dart';
+import '../kit/kit.dart';
 import 'composer_field.dart';
 import 'items.dart';
 
@@ -69,18 +70,10 @@ class _ComposerState extends State<Composer> {
   final _jobs = Dictation.instance.jobs;
   int _cutAt = 0; // the seconds of this dictation that went into recordings of their own (_cut)
 
-  /// Dictation that failed: one at a time over the chat, above the field, and it goes away by itself. While the recording is
-  /// kept, it comes back with the conversation.
+  /// Dictation that failed: one at a time over the chat, above the field, and it goes away by itself. Each is said once.
   final _toast = OverlayPortalController();
   final _failures = <DictationNotice>[];
-  Timer? _toastEnd;
   bool? _onScreen;
-
-  /// Its time runs only while the app is on the screen.
-  late final _appShown = AppLifecycleListener(onHide: () => _toastEnd?.cancel(), onShow: _showFailure);
-
-  static const toastTime = Duration(seconds: 10);
-  static const toastTimeForReader = Duration(seconds: 30);
 
   void _opened() {
     final id = widget.identityId;
@@ -92,27 +85,33 @@ class _ComposerState extends State<Composer> {
 
   void _tell(List<DictationNotice> failures) {
     if (failures.isEmpty) return;
-    _failures
-      ..removeWhere((n) => failures.any((f) => identical(f.job, n.job)))
-      ..insertAll(0, failures);
+    for (final f in failures) {
+      final at = _failures.indexWhere((n) => identical(f.job, n.job));
+      at < 0 ? _failures.add(f) : _failures[at] = f;
+    }
     _showFailure();
   }
 
-  void _showFailure() {
-    _toastEnd?.cancel();
-    if (_failures.isEmpty) return _toast.hide();
-    _toast.show();
-    if (WidgetsBinding.instance.lifecycleState case AppLifecycleState.hidden || AppLifecycleState.paused) return;
-    _toastEnd = Timer(MediaQuery.accessibleNavigationOf(context) ? toastTimeForReader : toastTime, () {
-      _failures.removeAt(0);
-      _showFailure();
-    });
+  void _showFailure() => _failures.isEmpty ? _toast.hide() : _toast.show();
+
+  void _failureGone(DictationNotice notice) {
+    _jobs.told(notice.job);
+    setState(() => _failures.remove(notice));
+    _showFailure();
   }
 
-  /// Another conversation: what can be tried again waits here ([DictationJobs.kept]), and the rest that was not shown yet is said later.
+  /// He goes on: a new recording, or a message.
+  void _endFailures() {
+    for (final n in _failures) {
+      _jobs.told(n.job);
+    }
+    _failures.clear();
+    _showFailure();
+  }
+
+  /// Another conversation: what he did not see yet is said later. What can be tried again waits here ([DictationJobs.kept]).
   void _leaveFailures() {
-    _toastEnd?.cancel();
-    _jobs.notices.addAll(_failures.skip(1).where((n) => n.deleted || !n.reason.again));
+    _jobs.notices.addAll(_failures.where((n) => !n.job.told && (n.deleted || !n.reason.again)));
     _failures.clear();
   }
 
@@ -207,7 +206,6 @@ class _ComposerState extends State<Composer> {
     _open[widget.identityId] = this;
     widget.controller.addListener(_changed);
     _jobs.addListener(_jobsChanged);
-    _appShown;
     WidgetsBinding.instance.addPostFrameCallback((_) => _back());
   }
 
@@ -238,9 +236,8 @@ class _ComposerState extends State<Composer> {
       _insert(text, instead: instead);
     }
     if (_failures.isNotEmpty) {
-      final first = _failures.first;
       _failures.removeWhere((n) => !n.deleted && (n.job.running || !_jobs.pending.contains(n.job)));
-      if (!identical(_failures.firstOrNull, first)) _showFailure();
+      _showFailure();
     }
     if (_onScreen != false) _tell(_jobs.takeNotices(widget.identityId));
     if (transcribing && _tick == null) {
@@ -261,7 +258,6 @@ class _ComposerState extends State<Composer> {
     _rec?.cancel();
     _tick?.cancel();
     _cacheEnd?.cancel();
-    _appShown.dispose();
     _leaveFailures();
     _jobs.removeListener(_jobsChanged);
     if (recording) {
@@ -351,6 +347,7 @@ class _ComposerState extends State<Composer> {
       if (text.isEmpty && files.isEmpty) return;
       if (!mounted || widget.identityId != id || store.isDisposed) return;
       // Register ownership before removing draft references, so pruning cannot lose a source.
+      _endFailures();
       final passOn = _toLead == id && _leadChoice(store.data!) != null;
       final delivery = store.send(id, text, p, quote: quote, passOn: passOn, attachments: files, dictated: store.isDictated(id), clearDraft: false);
       if (widget.controller.text == draft) widget.controller.clear();
@@ -402,6 +399,7 @@ class _ComposerState extends State<Composer> {
       return dict.recorder.cancel();
     }
     _rec?.cancel();
+    _endFailures();
     setState(() {
       recording = true;
       _wentIdle = false;
@@ -987,16 +985,20 @@ class _ComposerState extends State<Composer> {
               overlayChildBuilder: (_, at) {
                 if (_failures.isEmpty) return const SizedBox.shrink();
                 final corner = MatrixUtils.transformPoint(at.childPaintTransform, Offset.zero), notice = _failures.first;
+                final failed = _DictationFailed(
+                  notice: notice,
+                  onRetry: transcribing || dictating ? null : () => _transcribeOn(StoreScope.read(this.context), notice.job, again: true),
+                  onClose: () => _failureGone(notice),
+                );
                 return Stack(
                   children: [
                     Positioned(
                       left: corner.dx,
                       width: at.childSize.width,
                       bottom: at.overlaySize.height - corner.dy + 8,
-                      child: _DictationFailed(
-                        key: ObjectKey(notice),
-                        notice: notice,
-                        onRetry: transcribing || dictating ? null : () => _transcribeOn(StoreScope.read(this.context), notice.job, again: true),
+                      child: Center(
+                        heightFactor: 1,
+                        child: KitPassing(key: ObjectKey(notice), onSeen: () => _jobs.told(notice.job), onGone: () => _failureGone(notice), child: failed),
                       ),
                     ),
                   ],
@@ -1208,9 +1210,10 @@ class _Transcribing extends StatelessWidget {
 
 /// Dictation that failed: what is missing from the text, why, and "try again" while the recording is kept and that may help.
 class _DictationFailed extends StatelessWidget {
-  const _DictationFailed({super.key, required this.notice, required this.onRetry});
+  const _DictationFailed({required this.notice, required this.onRetry, required this.onClose});
   final DictationNotice notice;
   final VoidCallback? onRetry;
+  final VoidCallback onClose;
 
   String get _missing {
     final job = notice.job, copy = UiCopy.copy;
@@ -1218,6 +1221,15 @@ class _DictationFailed extends StatelessWidget {
     if (from == 0) return copy.dictationMissingAll(_clock(job.offset), end);
     if (from == null || from >= job.seconds) return copy.dictationMissingEnd(_clock(job.seconds));
     return copy.dictationMissingPart(_clock(job.offset + from), end);
+  }
+
+  /// [_missing] in one line of a phone.
+  String get _short {
+    final job = notice.job, copy = UiCopy.copy, from = job.heardTo;
+    final missing = from == 0
+        ? copy.dictationFailedAll
+        : (from == null || from >= job.seconds ? copy.dictationFailedEnd : copy.dictationFailedPart(_clock(job.offset + from), _clock(job.offset + job.seconds)));
+    return notice.deleted ? '$missing. ${copy.dictationDeleted}' : missing;
   }
 
   /// When it was recorded, unless that was just now.
@@ -1233,6 +1245,16 @@ class _DictationFailed extends StatelessWidget {
     final p = context.p;
     final small = T.secondary.copyWith(color: p.text2, fontFeatures: const [FontFeature.tabularFigures()]);
     final retry = !notice.deleted && notice.reason.again;
+    if (StoreScope.of(context).data?.switchOn(CompanyData.kNewDesign) ?? false) {
+      return KitToast(
+        icon: 'mic_off',
+        text: _short,
+        detail: [notice.reason.message, ?_when].join(' '),
+        action: retry ? UiCopy.copy.tryAgain : null,
+        onAction: onRetry,
+        onClose: onClose,
+      );
+    }
     return Material(
       color: p.surface2,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12), side: BorderSide(color: p.text3)),
@@ -1254,6 +1276,7 @@ class _DictationFailed extends StatelessWidget {
                   child: MergeSemantics(
                     child: Semantics(
                       liveRegion: true,
+                      onDismiss: onClose,
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
