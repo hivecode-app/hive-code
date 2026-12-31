@@ -1,5 +1,5 @@
 import 'package:agent_company/data/upload_files.dart';
-// Test harness: real fonts (Heebo, JetBrains Mono, Material Symbols Rounded) so goldens show
+// Test harness: real fonts (Heebo, JetBrains Mono, the icons) so goldens show
 // what the phone shows, frozen motion, the demo backend at 14:06 on 20/10/2026.
 import 'package:agent_company/data/fake_backend.dart';
 import 'package:agent_company/data/store.dart';
@@ -28,7 +28,6 @@ Future<void> loadFonts() async {
   await family('Rubik', ['assets/fonts/Rubik-400.ttf', 'assets/fonts/Rubik-600.ttf']);
   await family('HiveIcons', ['assets/fonts/HiveIcons.ttf']);
   await family('JetBrainsMono', ['assets/fonts/JetBrainsMono-400.ttf', 'assets/fonts/JetBrainsMono-700.ttf']);
-  await family('packages/material_symbols_icons/MaterialSymbolsRounded', ['packages/material_symbols_icons/lib/fonts/MaterialSymbolsRounded.ttf']);
 }
 
 /// The demo's "now": 14:06 on 20/10/2026, the day the fake data lives on.
