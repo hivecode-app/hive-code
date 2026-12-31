@@ -19,7 +19,7 @@ import { existsSync, readFileSync, chmodSync, rmSync } from 'node:fs';
 import { execFile } from './spawner.ts';
 import { join } from 'node:path';
 import {
-  COMPANY_API_VERSION, g, OWNER, pre, type OpAck, type OpName, type Priority, type RecallRequest, type RecallResponse,
+  COMPANY_API_VERSION, g, OWNER, pre, type OpAck, type OpName, type OpNote, type Priority, type RecallRequest, type RecallResponse,
   type InboxLink, type Urgency, type WalEntry,
 } from '@company/shared';
 import type { Hq } from './hq.ts';
@@ -46,14 +46,16 @@ import { autoModeRefusal, markStuck, PERMISSION_MODES, workerTask, type Permissi
 import type { Pulled } from './remote-files.ts';
 import { CODEX_LABEL, CODEX_MODEL_LABEL } from './codex-quota.ts';
 import { recordSource } from './task-context.ts';
-import { recordChecks, recordClaim } from './task-proof.ts';
+import { notClosed, recordChecks, recordClaim, type Found } from './task-proof.ts';
+import { tellNotes, wasTold } from './op-notes.ts';
+import { ASK_HANDOFF } from './scheduler.ts';
 import { needsToLabels } from './nodes.ts';
 
 const OPS: ReadonlySet<OpName> = new Set(['show', 'tell', 'ask', 'remember', 'handoff', 'status', 'open_team', 'close_team', 'request_go', 'open_ticket', 'compose_home', 'withdraw_ask', 'withdraw_go']);
 
 export class IngestError extends Error {
   status: number;
-  /** The reason in Hebrew, for the sender's mailbox when an op is rejected. */
+  /** The reason in Hebrew, for the sender when an op is rejected. */
   he?: string;
   constructor(status: number, message: string, he?: string) { super(message); this.status = status; this.he = he; }
 }
@@ -64,6 +66,7 @@ export const titlePriority = (title: string): number | undefined => {
   const m = /^[\s([{]*p([01])(?![0-9A-Za-z])/i.exec(title);
   return m ? Number(m[1]) : undefined;
 };
+const isDone = (a: Record<string, unknown>): boolean => a.state === 'done' || a.state === 'task_done';
 const strList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
 
 /** Opens a GitHub issue for open_ticket. Injected in tests; default is the gh CLI. */
@@ -90,6 +93,12 @@ export class Ingest {
   /** show of a path on a node: the copy here (receiveShow) that apply() stages instead of the path. */
   private preparedShow = new Map<string,{path:string;staged:string|null}>();
   private receiving = new Map<string,Promise<OpAck>>();
+  /** status done: what was missing when the call came (atCall), for apply(). */
+  private looked = new Map<string,{task:number;found:Found}>();
+  /** The notes of the op being applied (op() is synchronous). */
+  private notes: OpNote[] = [];
+  /** How long the look at the call may hold the reply: less than the caller waits (mcp-company rpc.ts WAIT_MS). */
+  lookMs = 3500;
   private checked(raw: unknown): { entry: WalEntry; args: Record<string, unknown>; previous?: OpAck } {
     const e = raw as Partial<WalEntry>;
     if (!e || typeof e !== 'object') throw new IngestError(400, 'body must be a WalEntry');
@@ -119,6 +128,10 @@ export class Ingest {
     if(previous)return previous;
     const existing=this.receiving.get(entry.id);if(existing)return existing;
     if(entry.op==='show'&&typeof args.path==='string'&&this.remoteShow(entry))return this.receiveShow(raw,entry,args);
+    if(entry.op==='status'&&isDone(args)&&entry.listening){
+      await this.atCall(entry,args);
+      try{return this.op(raw);}finally{this.looked.delete(entry.id);}
+    }
     if(entry.op!=='tell'||args.files==null)return this.op(raw);
     const to=s(args.to);if(!to||!s(args.body)||(to!==OWNER&&to!=='hq'&&!this.hq.identityExists(to)))return this.op(raw);
     const transfer=(async()=>{
@@ -138,6 +151,42 @@ export class Ingest {
       }finally{this.preparedFiles.delete(entry.id);this.hq.remoteFiles.done(pulled);}
     })().finally(()=>this.receiving.delete(entry.id));
     this.receiving.set(entry.id,transfer);return transfer;
+  }
+
+  /** The end of a task is checked at the end of the turn (finishByWorker). What is missing already now comes back in this call; a look that takes too long is left for then. */
+  private async atCall(e: WalEntry, a: Record<string, unknown>): Promise<void> {
+    const open = this.openTask(e.identity), t = open && this.hq.scheduler.task(open.id);
+    if (!t) return;
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<null>((r) => { timer = setTimeout(() => r(null), this.lookMs); timer.unref(); });
+    const found = await Promise.race([this.hq.scheduler.proofAtCall(t, e.id, a).catch(() => null), late]);
+    clearTimeout(timer);
+    if (found) this.looked.set(e.id, { task: t.id, found });
+  }
+
+  private openTask(identity: string): { id: number } | undefined {
+    return this.hq.store.db.prepare(`SELECT id FROM tasks WHERE identity = ? AND state IN ('running','resting') ORDER BY updated_at DESC LIMIT 1`).get(identity) as { id: number } | undefined;
+  }
+
+  private note(e: WalEntry, suffix: string, body: string, priority: OpNote['priority'], ref?: string): void {
+    this.notes.push({ id: `${e.id}-${suffix}`, body, priority, ...(ref ? { ref } : {}) });
+  }
+
+  /** status done that cannot close, as far as it is known before the turn ends: the reason goes in the reply, and nothing waits for the end of the turn. */
+  private staysOpen(e: WalEntry, a: Record<string, unknown>, task: number, found: Found | null): boolean {
+    const { scheduler, mailbox, store } = this.hq, t = scheduler.task(task)!;
+    const gos = mailbox.openGos(e.identity, t.started_at ?? t.created_at);
+    if (gos.length) {
+      this.note(e, 'go-open', scheduler.goOpen(gos[0]!), 'now', `inbox-${gos[0]!.id}`);
+      store.emit('task.close_waiting', e.identity, { id: task, go: gos.map((x) => x!.id) });
+      return true;
+    }
+    const decisions = s(a.stopped)?.trim() ? null : this.hq.decisions.missing(task, e.id);
+    const missing = [...(found?.missing ?? []), ...(decisions ? [decisions] : [])];
+    if (!missing.length) return false;
+    this.note(e, 'unproven', notClosed(missing), 'now');
+    store.emit('task.close_unproven', e.identity, { id: task, missing: notClosed(missing) });
+    return true;
   }
 
   /** The op's shift runs on a node; a node hq no longer has is refused in receiveShow, with the reason. */
@@ -179,7 +228,10 @@ export class Ingest {
     let ack: OpAck;
     try {
       ack = db.transaction((): OpAck => {
+        this.notes = [];
         const a = this.apply(e as WalEntry, args);
+        if (this.notes.length) a.notes = this.notes;
+        if (!e.listening) tellNotes(this.hq.mailbox, e, a);
         db.prepare(`INSERT INTO ops (id, identity, shift, session_id, op, args, ts, received_at, ack) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
           .run(e.id, e.identity, e.shift ?? null, e.sessionId ?? null, e.op, JSON.stringify(args), e.ts ?? null, this.hq.store.now(), JSON.stringify(a));
         return a;
@@ -295,10 +347,10 @@ export class Ingest {
       }
       case 'open_ticket':
         need('repo'); need('title');
-        return { ok: true, id: e.id, result: { queued: true } };
+        return { ok: true, id: e.id, result: { queued: true, note: 'The ticket is being opened on GitHub. Go on with your work: the link, or why it failed, comes as a message.' } };
       case 'status': {
         // status{state: done} from a task worker closes its task (ends the shift with task_done).
-        const done = a.state === 'done' || a.state === 'task_done';
+        const done = isDone(a);
         // A worker on a node that needs what exists only on the main server: the task moves there (Scheduler.moveLocal).
         if (a.state === 'needs-local') {
           const t = this.hq.store.db.prepare(`SELECT id, machine FROM tasks WHERE identity = ? AND state IN ('running','resting') ORDER BY updated_at DESC LIMIT 1`)
@@ -319,11 +371,15 @@ export class Ingest {
         const estimate = this.estimate(e, a, s(a.note) ?? null, done);
         const wake = this.wake(e, a);
         if (done) {
-          const t = this.hq.store.db.prepare(`SELECT id FROM tasks WHERE identity = ? AND state IN ('running','resting') ORDER BY updated_at DESC LIMIT 1`)
-            .get(e.identity) as { id: number } | undefined;
+          const t = this.openTask(e.identity);
+          const looked = this.looked.get(e.id), found = looked && looked.task === t?.id ? looked.found : null;
           if (t && taskSummary(a.summary)) this.hq.store.db.prepare('UPDATE tasks SET summary = ? WHERE id = ?').run(taskSummary(a.summary), t.id);
-          if (t) recordClaim(this.hq.store, t.id, e.id, a);
+          if (t) recordClaim(this.hq.store, t.id, e.id, a, found);
           if (t) this.hq.decisions.fromStatus(t.id, e.identity, e.id, a.decisions, !!s(a.stopped)?.trim());
+          if (t && e.listening) {
+            if (this.staysOpen(e, a, t.id, found)) return { ok: true, id: e.id, result: { stored: true, task_done: null, task_open: t.id, ...(estimate ? { estimate } : {}), ...(wake ? { wake } : {}) } };
+            if (this.hq.scheduler.owesHandoff(e.identity)) this.note(e, 'handoff', ASK_HANDOFF, 'now');
+          }
           // After its turn ends, and only if he isn't waiting for an answer from it (#118): else it stays open and hears why.
           if (t) this.hq.store.bg(this.hq.scheduler.finishByWorker(t.id, e.identity, e.id, () => { this.hq.awaiting.mark(t.id, a, e.identity); this.hq.estimates.close(e.identity, { all: true }); },
             doneAt(e.ts, this.hq.store.now())), 'task.complete');
@@ -460,7 +516,6 @@ export class Ingest {
         // nothing wakes it again. A team that isn't found or isn't the caller's to close is a 4xx with the reason.
         const team = need('team');
         const reason = s(a.reason);
-        // MCP writes are acked locally ({queued:true}): the caller hears the reason, in Hebrew, in its mailbox (rejected()).
         const reject = (status: number, why: string, he: string): never => { throw new IngestError(status, why, he); };
         const { task: t, ambiguous } = this.hq.scheduler.findTeam(team);
         if (ambiguous) {
@@ -599,7 +654,7 @@ export class Ingest {
   /**
    * The `eta_*` fields of a tell or status (estimates.ts). `eta_done` and status done close the worker's open estimate with the real
    * time; eta_min|eta_at + eta_kind (+ eta_what) record a new one. The op itself is never rejected for them: a bad
-   * estimate is answered from hq in the worker's mailbox, and so is the calibration (the MCP ack is local, long before this).
+   * estimate comes back as a note (op-notes.ts), and the calibration as a message.
    */
   private estimate(e: WalEntry, a: Record<string, unknown>, fallbackWhat: string | null, taskDone: boolean): Record<string, unknown> | undefined {
     const { estimates, mailbox, store } = this.hq;
@@ -620,7 +675,7 @@ export class Ingest {
     try { eta = parseEta(a, now, tz, fallbackWhat); }
     catch (err) {
       if (!(err instanceof EstimateError)) throw err;
-      say('estimate-rejected', err.he);
+      this.note(e, 'estimate-rejected', err.he, 'next', e.id);
       return { error: err.message };
     }
     if (eta) {
@@ -640,11 +695,10 @@ export class Ingest {
 
   /**
    * `wake_at` + `wake_reason` of a status (wakes.ts): hq wakes the worker then, whatever happened to its session meanwhile.
-   * `wake_cancel` drops the ones it set. Like the estimate, a bad one does not reject the op: hq answers in the mailbox.
+   * `wake_cancel` drops the ones it set. Like the estimate, a bad one does not reject the op: the reason comes back as a note.
    */
   private wake(e: WalEntry, a: Record<string, unknown>): Record<string, unknown> | undefined {
-    const { wakes, mailbox, store } = this.hq;
-    const say = (suffix: string, body: string) => mailbox.tell({ msg_id: `${e.id}-${suffix}`, from: 'hq', to: e.identity, kind: 'system', priority: 'next', ref: e.id, body });
+    const { wakes, store } = this.hq;
     const out: Record<string, unknown> = {};
     if (a.wake_cancel === true) out.cancelled = wakes.cancel(e.identity);
     if (a.wake_at == null || a.wake_at === '') return Object.keys(out).length ? out : undefined;
@@ -653,7 +707,7 @@ export class Ingest {
     const reason = s(a.wake_reason)?.split('\n').map((x) => x.trim()).find(Boolean) ?? s(a.note)?.split('\n').map((x) => x.trim()).find(Boolean);
     if (at == null || !reason) {
       const he = at == null ? '`wake_at` צריך להיות שעה עתידית בשבועיים הקרובים (HH:MM, או תאריך ושעה מלאים).' : 'חסר `wake_reason`: למה להעיר, בשורה אחת.';
-      say('wake-rejected', `ההשכמה לא נקבעה: ${he}`);
+      this.note(e, 'wake-rejected', `ההשכמה לא נקבעה: ${he}`, 'next', e.id);
       return { ...out, error: he };
     }
     const w = wakes.set(e.identity, at, reason, e.id);
@@ -661,8 +715,8 @@ export class Ingest {
   }
 
   /**
-   * MCP writes are acked locally ({queued:true}) and the WAL drops a 4xx without retrying, so a rejection
-   * would otherwise vanish (#69). The sender gets it in its mailbox, with the reason, and the board an event.
+   * A tool call that still waits (`listening`) gets the reason as its result. With nobody waiting the WAL drops a 4xx
+   * without retrying, so the sender gets it in its mailbox, or it would vanish (#69). The board gets an event.
    * Idempotent on the op id: a resend of the same rejected op does not repeat the message.
    */
   private rejected(e: WalEntry, err: IngestError): void {
@@ -670,8 +724,8 @@ export class Ingest {
     try {
       if (this.hq.mailbox.get(msgId)) return;
       const body = `\`${e.op}\` נדחה ב-hq: ${err.he ?? err.message}`;
-      // open_team already returned the rejection as its tool result, unless hq answered too late: no need to interrupt.
-      this.hq.mailbox.tell({ msg_id: msgId, from: 'hq', to: e.identity, kind: 'system', priority: e.op === 'open_team' ? 'next' : 'now', ref: e.id, body });
+      // A shift from before `listening` got the rejection of its open_team as the tool result too: no need to interrupt.
+      if (!e.listening) this.hq.mailbox.tell({ msg_id: msgId, from: 'hq', to: e.identity, kind: 'system', priority: e.op === 'open_team' ? 'next' : 'now', ref: e.id, body });
       this.hq.store.emit('op.rejected', e.identity, { id: e.id, shift: e.shift ?? null, op: e.op, status: err.status, error: err.message, reason: body });
     } catch (x) {
       this.hq.store.emit('loop.error', null, { loop: 'op.rejected', error: x instanceof Error ? x.message : String(x) });
@@ -692,7 +746,7 @@ export class Ingest {
     for (const r of rows) {
       const a = JSON.parse(r.args) as Record<string, unknown>;
       // Already told why it stays open (he waits, its GO, mail after its done, what is not proven): it is acting on that, and says done again.
-      if ((a.state !== 'done' && a.state !== 'task_done') || ['waiting', 'go-open', 'mail-after', 'unproven'].some((x) => this.hq.mailbox.get(`${r.id}-${x}`))) continue;
+      if (!isDone(a) || ['waiting', 'go-open', 'mail-after', 'unproven'].some((x) => wasTold(this.hq.store, this.hq.mailbox, r.id, x))) continue;
       recordClaim(this.hq.store, r.task, r.id, a);
       this.hq.decisions.fromStatus(r.task, r.identity, r.id, a.decisions, !!s(a.stopped)?.trim());
       this.hq.store.bg(this.hq.scheduler.finishByWorker(r.task, r.identity, r.id, () => this.hq.awaiting.mark(r.task, a, r.identity), doneAt(r.ts, r.received_at)), 'task.complete');
@@ -811,7 +865,14 @@ export class Ingest {
   }
 
   async receive(raw: unknown): Promise<OpAck> {
-    const ack = await this.receiveFiles(raw);
+    const e = raw as WalEntry;
+    let ack: OpAck;
+    try { ack = await this.receiveFiles(raw); } catch (err) {
+      // A file op joins the attempt before it (`receiving`), and that one may have been listening while this one is not.
+      if (!e?.listening && err instanceof IngestError && err.status < 500 && s(e?.id) && s(e?.identity) && this.hq.identityExists(e.identity)) this.rejected(e, err);
+      throw err;
+    }
+    if (!e.listening) tellNotes(this.hq.mailbox, e, ack);
     if ((raw as WalEntry).op !== 'show') return ack;
     const result = ack.result as ShowResult;
     const warnings = await this.hq.artifacts.finish(result.id, result.version);

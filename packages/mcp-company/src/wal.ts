@@ -206,8 +206,9 @@ export class Wal {
       let status = 0;
       let body: unknown;
       this.attempts++;
+      const listening = this.settleWaiters.has(head.id);
       try {
-        const reply = await this.transport(head);
+        const reply = await this.transport(listening ? { ...head, listening } : head);
         status = reply.status;
         body = reply.body;
         outcome = classify(status);
@@ -222,6 +223,9 @@ export class Wal {
         await Promise.race([this.sleep(delay), this.stopSignal]);
         continue;
       }
+      // The caller stopped waiting while hq answered, and hq left it to the reply to tell the worker: ask again as nobody's reply.
+      const notes = (body as { notes?: unknown[] } | null | undefined)?.notes;
+      if (listening && !this.settleWaiters.has(head.id) && (outcome === 'fail' || notes?.length)) continue;
       const line = outcome === 'ack' ? { ack: head.id } : { fail: head.id, status };
       if (outcome === 'fail') this.log(`wal: hq rejected ${head.id} with ${status}; not retrying`);
       try {
