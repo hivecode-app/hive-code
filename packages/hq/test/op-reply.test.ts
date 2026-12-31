@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { EngineEvent, WalEntry } from '@company/shared';
 import { companyServer } from '../../mcp-company/src/embed.ts';
-import { postJson } from '../../mcp-company/src/hq-client.ts';
+import { HqTimeoutError, postJson } from '../../mcp-company/src/hq-client.ts';
 import { createServer } from '../../mcp-company/src/rpc.ts';
 import { Wal } from '../../mcp-company/src/wal.ts';
 import { startIngestSocket } from '../src/ingest.ts';
@@ -130,6 +130,23 @@ test('the call gave up while hq was answering: what the reply had goes as one me
     assert.deepEqual(from(env, r.body.id), []);
     assert.equal((env.hq.store.db.prepare(`SELECT COUNT(*) n FROM messages WHERE from_identity = 'eli' AND body = 'עוד אחת'`).get() as { n: number }).n, 1);
   } finally { await wal.stop(); srv.closeAllConnections(); await new Promise<void>((r) => srv.close(() => r())); rmSync(dir, { recursive: true, force: true }); await env.cleanup(); }
+});
+
+test('an attempt that timed out is not a dead hq: a file action that outlasts it still answers in the call', async () => {
+  for (const [first, answered] of [[new HqTimeoutError('slow'), true], [new Error('ECONNREFUSED'), false]] as const) {
+    const dir = mkdtempSync(join(tmpdir(), 'op-slow-'));
+    let n = 0;
+    const wal = new Wal({ dir, sleep: async () => {}, transport: async (e) => {
+      if (!n++) throw first;
+      await new Promise((r) => { setTimeout(r, 1500); });
+      return { status: 200, body: { ok: true, id: e.id } };
+    } });
+    wal.start();
+    try {
+      wal.append({ id: 'x', v: 1, ts: '', identity: 'eli', shift: 'eli-1', sessionId: null, op: 'show', args: {} });
+      assert.equal((await wal.waitSettled('x', 30_000))?.outcome, answered ? 'ack' : undefined);
+    } finally { await wal.stop(); rmSync(dir, { recursive: true, force: true }); }
+  }
 });
 
 test('open_ticket does not wait for GitHub: the worker goes on, and the link comes as a message', async () => {

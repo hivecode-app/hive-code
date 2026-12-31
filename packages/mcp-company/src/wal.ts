@@ -9,6 +9,7 @@ import {
   readSync, statSync, truncateSync, writeSync,
 } from 'node:fs';
 import type { WalEntry } from '@company/shared';
+import { HqTimeoutError } from './hq-client.ts';
 
 export interface TransportReply { status: number; body?: unknown }
 /** Sends one entry to hq. Throw for network errors; resolve with any HTTP status. */
@@ -215,6 +216,7 @@ export class Wal {
       let outcome: Outcome = 'retry';
       let status = 0;
       let body: unknown;
+      let busy = false;
       this.attempts++;
       const listening = this.settleWaiters.has(head.id);
       try {
@@ -223,11 +225,13 @@ export class Wal {
         body = reply.body;
         outcome = classify(status);
       } catch (e) {
+        // Not down: it may still be on it (copying files), and the next attempt joins that.
+        busy = e instanceof HqTimeoutError;
         this.log(`wal: send ${head.id} failed: ${e instanceof Error ? e.message : String(e)}`);
       }
-      this.down = outcome === 'retry';
+      this.down = outcome === 'retry' && !busy;
       if (outcome === 'retry') {
-        for (const cut of [...this.hurry]) cut();
+        if (this.down) for (const cut of [...this.hurry]) cut();
         const exp = Math.min(this.maxDelayMs, this.baseDelayMs * 2 ** failures);
         const delay = Math.round(exp * (0.5 + this.random() * 0.5));
         failures++;

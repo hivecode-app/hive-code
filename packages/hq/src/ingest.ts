@@ -383,9 +383,9 @@ export class Ingest {
               this.hq.scheduler.holdClose(t.id);
               return { ok: true, id: e.id, result: { stored: true, task_done: null, task_open: t.id, ...(estimate ? { estimate } : {}), ...(wake ? { wake } : {}) } };
             }
-            // While he waits for an answer the task may not close at all, so what to write last is left for the end of the turn.
+            // The task may still not close (he waits for an answer, or the look did not finish), so what to write last is left for the end of the turn.
             const since = this.hq.scheduler.task(t.id)!;
-            if (!mailbox.unanswered(e.identity, since.started_at ?? since.created_at).length && this.hq.scheduler.owesHandoff(e.identity)) this.note(e, 'handoff', ASK_HANDOFF, 'now');
+            if (found && !mailbox.unanswered(e.identity, since.started_at ?? since.created_at).length && this.hq.scheduler.owesHandoff(e.identity)) this.note(e, 'handoff', ASK_HANDOFF, 'now');
           }
           // After its turn ends, and only if he isn't waiting for an answer from it (#118): else it stays open and hears why.
           if (t) this.hq.store.bg(this.hq.scheduler.finishByWorker(t.id, e.identity, e.id, () => { this.hq.awaiting.mark(t.id, a, e.identity); this.hq.estimates.close(e.identity, { all: true }); },
@@ -736,7 +736,7 @@ export class Ingest {
       if (!e.listening) this.hq.mailbox.tell({ msg_id: msgId, from: 'hq', to: e.identity, kind: 'system', priority: e.op === 'open_team' ? 'next' : 'now', ref: e.id, body });
       // One event for an op whose caller gave up on the reply and that came again.
       if (!this.refused.delete(e.id)) this.hq.store.emit('op.rejected', e.identity, { id: e.id, shift: e.shift ?? null, op: e.op, status: err.status, error: err.message, reason: body });
-      if (e.listening) this.refused.add(e.id);
+      if (e.listening) { if (this.refused.size > 1000) this.refused.clear(); this.refused.add(e.id); }
     } catch (x) {
       this.hq.store.emit('loop.error', null, { loop: 'op.rejected', error: x instanceof Error ? x.message : String(x) });
     }
