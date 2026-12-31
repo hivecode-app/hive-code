@@ -8,7 +8,7 @@ import { ANSWERED, OLD_UNREAD, READ_WITHOUT_ECHO } from './delivery-read.ts';
 import { ownerSystemCopy } from './system-copy.ts';
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
-import { g, loadNames, OWNER, englishLines, hebrewLines, ownerLanguageReminder, type OwnerLanguage, type CompanyNames, type AskDTO, type InboxItemDTO, type AskRequest, type DeliveryState, type MessageKind, type MessageState, type Priority, type TellRequest, type Urgency, type WaitingOn } from '@company/shared';
+import { g, loadNames, OWNER, englishLines, hebrewLines, ownerLanguageReminder, type OwnerLanguage, type CompanyNames, type AskDTO, type CardDTO, type InboxItemDTO, type AskRequest, type DeliveryState, type MessageKind, type MessageState, type Priority, type TellRequest, type Urgency, type WaitingOn } from '@company/shared';
 import type { Store } from './store.ts';
 import type { HqConfig } from './config.ts';
 import { ASKER_WAITS, LOW_ASK, OWN_WORDS, staysHis, type Inbox } from './inbox.ts';
@@ -19,6 +19,7 @@ import { getIdentity, isStandingWorker, projectLead } from './org.ts';
 import { toDTO, type AttachmentDTO, type Uploads } from './uploads.ts';
 import { WorktreeMissing } from './workspace.ts';
 import { errorStop } from './model-switch.ts';
+import { ownWords } from './task-context.ts';
 
 /**
  * SQL over messages m: its worker had not taken it by @at. Waiting; or delivered after the last
@@ -153,6 +154,9 @@ const URGENCY_WORD: Record<Urgency, string> = { urgent: 'urgent', normal: 'norma
 
 interface AskRow { id: string; from_identity: string; question: string; headline: string | null; options: string; blocking: number; urgency: Urgency;
   state: AskDTO['state']; answer: string | null; answered_by: AskDTO['answered_by']; created_at: number; escalated_at: number | null; manager_note: string | null }
+
+interface CardRow { id: number; kind: 'ask' | 'go'; ref: string | null; title: string; body: string; headline: string | null; blocking: number; created_at: number;
+  state: string; resolved_at: number | null; options: string | null; ask_state: AskDTO['state'] | null; answer: string | null; answered_by: AskDTO['answered_by']; answered_at: number | null }
 
 /** A `result` error of a turn that never started: no text, no turns, no time (a refused resume). */
 export function neverRan(ev: { subtype: string; text?: string; numTurns?: number; durationMs?: number }): boolean {
@@ -1779,6 +1783,44 @@ export class Mailbox {
 
   openAsks(): AskDTO[] {
     return (this.store.db.prepare(`SELECT * FROM asks WHERE state IN ('open','escalated') ORDER BY blocking DESC, created_at`).all() as AskRow[]).map(askDTO);
+  }
+
+  /**
+   * The questions and GO requests of [identity], the newest [limit], oldest first, with what was answered. Read from the
+   * records and not from the events: a busy conversation's events are cut, and its old questions went with them.
+   */
+  cards(identity: string, limit = 300): CardDTO[] {
+    const rows = this.store.db.prepare(`SELECT i.id, i.kind, i.ref, i.title, i.body, i.headline, i.blocking, i.created_at, i.state, i.resolved_at,
+        a.options, a.state ask_state, a.answer, a.answered_by, a.answered_at
+      FROM inbox i LEFT JOIN asks a ON i.kind = 'ask' AND a.id = i.ref
+      WHERE i.from_identity = ? AND i.kind IN ('ask', 'go') ORDER BY i.created_at DESC, i.id DESC LIMIT ?`).all(identity, limit) as unknown as CardRow[];
+    return rows.reverse().map((r) => {
+      const base = { id: r.id, kind: r.kind, ref: r.ref, title: r.title, body: r.body, headline: r.headline, blocking: r.blocking === 1, created_at: r.created_at,
+        options: r.options ? JSON.parse(r.options) as string[] : [] };
+      if (r.kind === 'ask' && r.ask_state) {
+        const answered = r.ask_state === 'answered';
+        return { ...base, open: r.ask_state === 'open' || r.ask_state === 'escalated', answered_by: answered ? r.answered_by : null, answered_at: r.answered_at,
+          answer: !answered ? null : r.answered_by === 'manager' ? (r.answer ?? '').replace(/^\s*החלטתי במקומך\s*[:,\-–]?\s*/, '') : r.answer };
+      }
+      const open = r.state === 'open', answer = open || r.kind !== 'go' ? null : this.goAnswer(r.id, r.state);
+      return { ...base, open, answer, answered_by: answer === null ? null : 'owner', answered_at: r.resolved_at };
+    });
+  }
+
+  /** What he answered on a closed GO: a button, his words, or a yes in the conversation. Null = it was withdrawn, not decided. */
+  private goAnswer(id: number, state: string): string | null {
+    if (ownWords(this.store, `inbox-${id}-done`) !== null) return 'GO';
+    if (ownWords(this.store, `inbox-${id}-declined`) !== null) return 'not_now';
+    // Resolved with no message of his: closeGo took his yes in the conversation.
+    return ownWords(this.store, `inbox-${id}-reply`) || (state === 'resolved' && this.approvedInChat(id) ? 'GO' : null);
+  }
+
+  /** The event goes after 30 days (store.ts pruneEvents); the decision log keeps his yes (decisions.ts recordGo). */
+  private approvedInChat(id: number): boolean {
+    const kept = this.store.db.prepare(`SELECT json_extract(args, '$.chose') chose FROM ops WHERE id = ? AND op = 'remember' AND identity = ?`).get(`inbox-${id}-decision`, OWNER) as { chose: string | null } | undefined;
+    if (kept) return kept.chose === 'אושר';
+    const ev = this.store.db.prepare(`SELECT data FROM events WHERE type = 'inbox.completed' AND json_extract(data, '$.id') = ? ORDER BY seq DESC LIMIT 1`).get(id) as { data: string } | undefined;
+    return !!ev && (JSON.parse(ev.data) as { how?: string }).how === 'chat';
   }
 
   /** Owner (from the app) or manager (after escalation) answers; the answer goes back to the asker's mailbox, or to whoever is responsible for its task once that is closed. */

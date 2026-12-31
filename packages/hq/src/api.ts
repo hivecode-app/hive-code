@@ -395,6 +395,8 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
   });
 
   route('GET', '/api/asks', () => ({ asks: hq.mailbox.openAsks() }));
+  // What was asked in a conversation and what was answered, however long ago (mailbox.ts cards).
+  route('GET', '/api/cards', ({ url }) => ({ cards: hq.mailbox.cards(str(url.searchParams.get('identity'), 'identity')!) }));
   route('POST', '/api/asks', async ({ body }) => {
     const b = await body();
     return { ask: hq.mailbox.ask({

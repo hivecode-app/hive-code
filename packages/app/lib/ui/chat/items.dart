@@ -1504,9 +1504,9 @@ class PrCardView extends StatelessWidget {
 
 /// Ask and GO (chat.md §2.8, #258): a message from whoever asked, in their conversation. Open, its answers are
 /// buttons inside it, always there; a tap on the card itself opens or closes the details, and never starts an
-/// answer (quoting is a swipe or a long press). One tap decides: the card folds at once to one line,
-/// "אישרת · 02:14" with "ביטול" for 5 seconds. A closed one stays that one line; a GO with a newer one from the
-/// same worker folds to "הוחלפה בבקשה חדשה". The same object as on home and in the notification.
+/// answer (quoting is a swipe or a long press). One tap decides: the card folds at once to what was asked and
+/// "אישרת · 02:14", with "ביטול" for 5 seconds, and stays so; a tap opens the whole question and all its options,
+/// the chosen one marked. A GO with a newer one from the same worker folds to "הוחלפה בבקשה חדשה". The same object as on home and in the notification.
 class AskCardView extends StatefulWidget {
   const AskCardView({super.key, required this.card, required this.onOther, this.superseded = false, this.flash = false});
   final AskCard card;
@@ -1611,22 +1611,19 @@ class _AskCardViewState extends State<AskCardView> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             mainAxisSize: MainAxisSize.min,
             children: [
-              DecisionLine(icon: icon, text: text, subject: card.headline ?? card.question.split('\n').first, onUndo: undo, onTap: () => setState(() => details = !details)),
+              DecidedHead(icon: icon, text: text, question: card.headline ?? (details ? null : card.question.split('\n').first), open: details, onUndo: undo, onTap: () => setState(() => details = !details)),
               AnimatedSize(
-                duration: _fold,
+                duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : _fold,
                 alignment: Alignment.topCenter,
                 child: details
                     ? Padding(
-                        padding: const EdgeInsets.only(top: 4, bottom: 2),
+                        padding: const EdgeInsets.only(top: 12, bottom: 2),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            if (card.headline != null)
-                              Rich(
-                                card.headline!,
-                                style: TextStyle(fontFamily: kFont, fontSize: 15, height: 1.45, fontWeight: FontWeight.w700, color: p.text),
-                              ),
                             Markdown(card.question),
+                            if (card.options.isNotEmpty) const SizedBox(height: 8),
+                            for (final o in card.options) ChoiceLine(o.label, chosen: identical(o, chosenOption(card, pending))),
                             Align(
                               alignment: AlignmentDirectional.centerEnd,
                               child: Meta(time: hm(card.ts)),
