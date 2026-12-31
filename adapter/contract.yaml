@@ -555,7 +555,7 @@ rows:
   - id: codex_guard
     engine: codex
     internal: "PreToolUse for `Bash` and `apply_patch`, with the command or the patch in tool_input.command"
-    use: "the seven classes, the main checkouts and the merge gate (packages/hooks)"
+    use: "the command classes of authority.ts, the main checkouts and the merge gate (packages/hooks)"
     stability: medium
     canary: "`shutdown --help` is refused, and so is a patch in a main checkout; also live: scripts/smoke-codex-guards.mjs"
     check: [codex_guard_refuses, codex_patch_guarded]
