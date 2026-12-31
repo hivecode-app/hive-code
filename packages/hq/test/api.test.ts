@@ -419,6 +419,47 @@ test('API: the app\'s device token on the three routes the "החלטות" tab se
   } finally { await env.cleanup(); }
 });
 
+test('API: a conversation\'s questions and GO requests come with what was answered, however busy it was since', async () => {
+  const env = await apiEnv();
+  try {
+    const { call, hq } = env;
+    const device = pairDevice(hq);
+    const ask = (id: string, question: string) => hq.mailbox.ask({ msg_id: id, from: 'eli', question, headline: `כותרת ${id}`, options: ['כן', 'לא'], blocking: true });
+    ask('c-tap', 'הפרטים'); ask('c-words', 'ב'); ask('c-manager', 'ג'); ask('c-gone', 'ד'); ask('c-open', 'ה');
+    await call('POST', '/api/asks/c-tap/answer', { answer: 'לא' }, device);
+    await call('POST', '/api/asks/c-words/answer', { answer: 'כן, אבל מחר' }, device);
+    hq.store.db.prepare(`UPDATE asks SET state = 'escalated' WHERE id = 'c-manager'`).run();
+    hq.mailbox.answer('c-manager', 'החלטתי במקומך: כן', 'manager');
+    hq.mailbox.withdraw('c-gone');
+    const go = async (title: string) => (await call('POST', '/api/inbox', { kind: 'go', from: 'eli', title, body: title })).json.item.id as number;
+    const yes = await go('g-yes'), no = await go('g-no'), words = await go('g-words'), chat = await go('g-chat'), gone = await go('g-gone');
+    await call('POST', `/api/inbox/${yes}/done`, { note: 'GO' }, device);
+    hq.mailbox.complete(no, { declined: true });
+    await call('POST', `/api/inbox/${words}/answer`, { answer: 'לא, בלי הבוטים' }, device);
+    hq.store.emit('inbox.completed', 'eli', { id: chat, how: 'chat' });
+    hq.inbox.resolve(chat, 'resolved');
+    hq.inbox.resolve(gone, 'dismissed');
+    for (let i = 0; i < 2100; i++) hq.store.emit('engine.text', 'eli', { shift: 'eli-1', ev: { kind: 'text', text: 'x' } });
+
+    const cards = (await call('GET', '/api/cards?identity=eli', undefined, device)).json.cards as { ref: string; title: string; open: boolean; answer: string | null; answered_by: string | null; options: string[]; body: string; headline: string; answered_at: number | null }[];
+    assert.deepEqual(cards.map((c) => [c.headline ?? c.title, c.open, c.answer, c.answered_by]), [
+      ['כותרת c-tap', false, 'לא', 'owner'],
+      ['כותרת c-words', false, 'כן, אבל מחר', 'owner'],
+      ['כותרת c-manager', false, 'כן', 'manager'],
+      ['כותרת c-gone', false, null, null],
+      ['כותרת c-open', true, null, null],
+      ['g-yes', false, 'GO', 'owner'],
+      ['g-no', false, 'not_now', 'owner'],
+      ['g-words', false, 'לא, בלי הבוטים', 'owner'],
+      ['g-chat', false, 'GO', 'owner'],
+      ['g-gone', false, null, null],
+    ]);
+    assert.deepEqual([cards[0]!.body, cards[0]!.options, typeof cards[0]!.answered_at], ['הפרטים', ['כן', 'לא'], 'number']);
+    assert.deepEqual((await call('GET', '/api/cards?identity=rotem', undefined, device)).json.cards, []);
+    assert.equal((await call('GET', '/api/cards', undefined, device)).status, 400);
+  } finally { await env.cleanup(); }
+});
+
 test('API: a busy conversation\'s history ends at now (tail=1): its latest text is in it, not cut by the limit (lumo-t552 25/10)', async () => {
   const env = await apiEnv();
   try {

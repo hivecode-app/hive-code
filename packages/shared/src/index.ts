@@ -142,6 +142,24 @@ export interface AskDTO {
   manager_note: string | null;
 }
 
+/** A question or a GO request of a worker as its conversation keeps it, open or closed, GET /api/cards. */
+export interface CardDTO {
+  id: number;                  // the inbox item
+  kind: 'ask' | 'go';
+  ref: string | null;          // the ask id, or the request_go op id
+  title: string;
+  body: string;
+  headline: string | null;
+  options: string[];
+  blocking: boolean;
+  created_at: number;
+  open: boolean;
+  /** What was answered: the option or the words; `GO` / `not_now` for a button of a GO. Null while open, or closed without an answer. */
+  answer: string | null;
+  answered_by: 'owner' | 'manager' | null;
+  answered_at: number | null;
+}
+
 /** Writers (mcp-company, hooks spool collector) POST these to hq. msg_id makes retries idempotent. */
 export interface TellRequest {
   msg_id?: string;

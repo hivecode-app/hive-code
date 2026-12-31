@@ -79,13 +79,16 @@ void main() {
       final store = await pumpApp(tester, dark: dark, textScale: scale, home: const SizedBox());
       _danaWithHistory(store);
       await pumpScreen(tester, store, const ChatScreen(identityId: 'dana'), dark: dark);
-      // At 130% the two folded lines are above the screen, not built.
-      if (scale == 1) {
-        expect(findShown('אישרת ב-11:58'), findsOneWidget);
-        expect(findShown('הוחלפה בבקשה חדשה'), findsOneWidget);
-      }
       expect(find.text('אישור'), findsOneWidget, reason: 'only the newest GO asks');
       await _shot(tester, 'a-open-$look');
+      // The two folded ones are up in the conversation.
+      for (final folded in ['הוחלפה בבקשה חדשה', 'אישרת ב-11:58']) {
+        for (var i = 0; i < 10 && findShown(folded).evaluate().isEmpty; i++) {
+          await tester.drag(find.byType(CustomScrollView).first, const Offset(0, 150));
+          await tester.pumpAndSettle();
+        }
+        expect(findShown(folded), findsOneWidget);
+      }
     });
   }
 

@@ -964,7 +964,17 @@ class HqBackend extends Backend {
       if (left < 0) break;
       kept[key] = value;
     }
-    return jsonEncode({'url': baseUrl, 'chats': {for (final k in kept.keys.toList().reversed) k: kept[k]}});
+    final cards = <String, dynamic>{};
+    for (final MapEntry(:key, :value) in kept.entries) {
+      // Those among the messages kept, so nothing asked there is missing until hq answers.
+      final from = ((value as List).lastOrNull as Map?)?['created_at'] as int? ?? 0;
+      final rows = [for (final c in _cards[key] ?? const <Map<String, dynamic>>[]) if ((c['created_at'] as int) >= from) c];
+      if (rows.isEmpty) continue;
+      left -= jsonEncode(rows).length;
+      if (left < 0) break;
+      cards[key] = rows;
+    }
+    return jsonEncode({'url': baseUrl, 'chats': {for (final k in kept.keys.toList().reversed) k: kept[k]}, 'cards': cards});
   }
 
   void _restoreChats(String? raw) {
@@ -973,6 +983,9 @@ class HqBackend extends Backend {
       if (c == null || c['url'] != baseUrl) return;
       for (final MapEntry(:key, :value) in (c['chats'] as Map<String, dynamic>).entries) {
         _tails[key] = (value as List).cast<Map<String, dynamic>>();
+      }
+      for (final MapEntry(:key, :value) in ((c['cards'] as Map<String, dynamic>?) ?? const {}).entries) {
+        _cards[key] = (value as List).cast<Map<String, dynamic>>();
       }
     } catch (_) {
       _tails.clear();
@@ -985,7 +998,9 @@ class HqBackend extends Backend {
     if (tail == null || (old?.items.any((i) => i is! AskCard) ?? false)) return;
     final chat = Conversation(identityId: identity, items: [], draft: old?.draft ?? '');
     try {
+      mergeCards(chat, _cards[identity] ?? const [], identity);
       _addMessages(chat, tail, d);
+      mergeCards(chat, _cards[identity] ?? const [], identity);
     } catch (_) {
       return;
     }
@@ -1226,6 +1241,9 @@ class HqBackend extends Backend {
         ||
         type == 'engine.result') {
       _refreshSoon();
+    }
+    if (type == 'ask.answered' || type == 'ask.cancelled' || type == 'inbox.completed') {
+      if (identity != null && (_loaded.contains(identity) || _opening.containsKey(identity))) unawaited(_refreshCards(identity));
     }
     if (type == 'upload.ready' && e['data'] is Map) {
       final raw = (e['data'] as Map)['upload'];
@@ -1810,6 +1828,41 @@ class HqBackend extends Backend {
 
   final _opening = <String, Future<void>>{};
 
+  /// The questions and GO requests of each opened conversation as hq keeps them, with what was answered.
+  final _cards = <String, List<Map<String, dynamic>>>{};
+
+  /// What is here stays when hq does not answer, or is from before `/api/cards`.
+  Future<void> _loadCards(String identity) async {
+    try {
+      final rows = (await _get('/api/cards?identity=${Uri.encodeQueryComponent(identity)}'))['cards'] as List?;
+      if (rows == null) return;
+      _cards[identity] = rows.cast<Map<String, dynamic>>();
+      _tailsChanged = true;
+    } catch (_) {}
+  }
+
+  /// Answered or closed, here or elsewhere: hq's record says with what. One read at a time; a change meanwhile asks for
+  /// one more.
+  final _cardsAgain = <String, bool>{};
+  Future<void> _refreshCards(String identity) async {
+    if (_cardsAgain.containsKey(identity)) {
+      _cardsAgain[identity] = true;
+      return;
+    }
+    do {
+      _cardsAgain[identity] = false;
+      await _opening[identity];
+      await _loadCards(identity);
+      if (_disposed) return;
+    } while (_cardsAgain[identity]!);
+    _cardsAgain.remove(identity);
+    final chat = _data?.chats[identity];
+    if (chat == null) return;
+    mergeCards(chat, _cards[identity] ?? const [], identity);
+    _saveSoon();
+    notifyListeners();
+  }
+
   Future<void> _openConversation(String identityId) async {
     final d = _data;
     if (d == null) return;
@@ -1818,6 +1871,7 @@ class HqBackend extends Backend {
     try {
       Future<dynamic> messages(int limit) => _get('/api/messages?identity=${Uri.encodeQueryComponent(identityId)}&limit=$limit');
       final convs = _convs == null ? _loadConvs() : null;
+      final cards = _loadCards(identityId);
       final res = await Future.wait([
         messages(200),
         _get('/api/events?identity=${Uri.encodeQueryComponent(identityId)}&after=${_seq > 20000 ? _seq - 20000 : 0}&limit=2000&tail=1'),
@@ -1836,7 +1890,11 @@ class HqBackend extends Backend {
         eng.apply(e);
       }
       // Questions and GO requests stay in the conversation after they are answered, like any message.
-      chat.items.addAll(historyCards(events, identityId));
+      // hq's own list has them all; the events have only the latest, and are for an hq without that list.
+      await cards;
+      mergeCards(chat, _cards[identityId] ?? const [], identityId);
+      final listed = {for (final c in chat.items.whereType<AskCard>()) c.id};
+      chat.items.addAll(historyCards(events, identityId).where((c) => !listed.contains(c.id)));
       // Answers typed on this device are merged back below: seen here, the server's copy of one is not shown twice.
       final typed = [
         for (final m in (old?.items ?? const <ChatItem>[]).whereType<UserMsg>())
@@ -1844,6 +1902,7 @@ class HqBackend extends Backend {
       ];
       final stored = (res[0]['messages'] as List).cast<Map<String, dynamic>>();
       _addMessages(chat, stored, d, typed: typed);
+      mergeCards(chat, _cards[identityId] ?? const [], identityId);
       _keepTail(identityId, stored);
       for (final m in stored) {
         // He read it: mark it handled so the worker's mailbox closes the loop (B.4).
@@ -3018,6 +3077,45 @@ List<AskCard> historyCards(List<Map<String, dynamic>> events, String identityId)
     }
   }
   return out;
+}
+
+/// hq's list of a conversation's cards (`/api/cards`) into [chat]: the missing ones are added where they were asked, and
+/// a closed one says what was answered, whoever answered it and from wherever.
+void mergeCards(Conversation chat, List<Map<String, dynamic>> rows, String identityId) {
+  final have = {for (final c in chat.items.whereType<AskCard>()) c.id: c};
+  var added = false;
+  for (final r in rows) {
+    final go = r['kind'] == 'go', ref = r['ref'] as String?;
+    if (!go && ref == null) continue;
+    final id = go ? 'go:${r['id']}' : 'ask:$ref';
+    var card = have[id];
+    if (card == null) {
+      final ts = DateTime.fromMillisecondsSinceEpoch(r['created_at'] as int);
+      final head = (r['headline'] as String?)?.trim() ?? '', text = (r['body'] as String?) ?? '';
+      final headline = head.isEmpty ? null : head, body = text.isEmpty ? r['title'] as String : text;
+      card = go
+          ? GoCard(id: id, ts: ts, askId: 'inbox:${r['id']}', ref: ref, from: identityId, headline: headline, details: body)
+          : AskCard(
+              id: id,
+              ts: ts,
+              askId: ref,
+              from: identityId,
+              headline: headline,
+              question: body,
+              blocking: r['blocking'] == true,
+              options: [for (final o in ((r['options'] as List?) ?? const []).cast<String>()) AskOption(id: o, label: o)],
+            );
+      chat.items.add(card);
+      added = true;
+    }
+    if (r['open'] == true) continue;
+    final answer = r['answer'] as String?;
+    card.state = r['answered_by'] == 'manager' ? AskState.decidedByManager : AskState.answered;
+    if (answer == null) continue;
+    card.answer = answer;
+    if (r['answered_at'] is int) card.answeredAt = DateTime.fromMillisecondsSinceEpoch(r['answered_at'] as int);
+  }
+  if (added) chat.items.sort((a, b) => a.ts.compareTo(b.ts));
 }
 
 /// The id hq knows a quoted item by: the item's own id without the prefix this app gives it. A streamed text keeps

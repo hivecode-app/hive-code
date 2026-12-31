@@ -133,23 +133,136 @@ class DecisionLine extends StatelessWidget {
       liveRegion: onUndo != null,
       child: Row(children: [
         Expanded(child: onTap == null ? line : InkWell(onTap: onTap, child: Padding(padding: const EdgeInsets.symmetric(vertical: 4), child: line))),
-        if (onUndo != null)
-          Semantics(
-            button: true,
-            child: InkWell(
-              onTap: onUndo,
-              borderRadius: BorderRadius.circular(8),
-              child: Container(
-                constraints: const BoxConstraints(minHeight: 48, minWidth: 64),
-                alignment: Alignment.center,
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-                child: Text(UiCopy.copy.cancel, style: TextStyle(fontFamily: kFont, fontSize: 14, fontWeight: FontWeight.w700, color: p.accent)),
-              ),
-            ),
-          ),
+        if (onUndo != null) UndoButton(onUndo!),
       ]),
     );
   }
+}
+
+/// "ביטול" beside a decision, while it can still be taken back.
+class UndoButton extends StatelessWidget {
+  const UndoButton(this.onTap, {super.key});
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+        button: true,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(8),
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 48, minWidth: 64),
+            alignment: Alignment.center,
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            child: Text(UiCopy.copy.cancel, style: TextStyle(fontFamily: kFont, fontSize: 14, fontWeight: FontWeight.w700, color: context.p.accent)),
+          ),
+        ),
+      );
+}
+
+/// A decided (or closed) request at its place in the conversation: what was asked, and under it what he answered. Quiet:
+/// no buttons and no hand, so it does not look as if it still waits. A tap opens and closes the rest ([open]).
+class DecidedHead extends StatelessWidget {
+  const DecidedHead({super.key, required this.icon, required this.text, required this.question, required this.open, required this.onTap, this.onUndo});
+  final String icon;
+  final String text;
+  final String question;
+  final bool open;
+  final VoidCallback onTap;
+  final VoidCallback? onUndo;
+
+  @override
+  Widget build(BuildContext context) {
+    UiCopy.watch(context);
+    final p = context.p;
+    return Row(children: [
+      Expanded(
+        child: Semantics(
+          button: true,
+          expanded: open,
+          child: InkWell(
+            onTap: onTap,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 48),
+              child: Row(children: [
+                Expanded(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Rich(question, style: T.row2.copyWith(color: p.text2), maxLines: open ? null : 2, links: false),
+                      const SizedBox(height: 4),
+                      Semantics(
+                        liveRegion: onUndo != null,
+                        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                          FirstLine(Ic(icon, size: 18, color: p.text2)),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              text,
+                              maxLines: open ? null : 3,
+                              overflow: open ? null : TextOverflow.ellipsis,
+                              style: T.row2.copyWith(color: p.text, fontWeight: FontWeight.w500),
+                            ),
+                          ),
+                        ]),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Ic(open ? 'expand_less' : 'expand_more', size: 20, color: p.text2),
+              ]),
+            ),
+          ),
+        ),
+      ),
+      if (onUndo != null) UndoButton(onUndo!),
+    ]);
+  }
+}
+
+/// An icon beside a text of several lines, at the middle of the first one, at any text size.
+class FirstLine extends StatelessWidget {
+  const FirstLine(this.icon, {super.key});
+  final Widget icon;
+
+  @override
+  Widget build(BuildContext context) =>
+      SizedBox(height: MediaQuery.textScalerOf(context).scale(T.row2.fontSize!) * T.row2.height!, child: Center(widthFactor: 1, child: icon));
+}
+
+/// One of the options of a question that was answered: to read, not to tap.
+class ChoiceLine extends StatelessWidget {
+  const ChoiceLine(this.label, {super.key, required this.chosen});
+  final String label;
+  final bool chosen;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.p;
+    return Semantics(
+      selected: chosen,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          FirstLine(Ic(chosen ? 'check_circle' : 'radio_button_unchecked', size: 18, fill: chosen, color: chosen ? p.text : p.text2)),
+          const SizedBox(width: 8),
+          Expanded(child: Text(label, style: T.row2.copyWith(color: chosen ? p.text : p.text2, fontWeight: chosen ? FontWeight.w700 : FontWeight.w400))),
+        ]),
+      ),
+    );
+  }
+}
+
+/// The option he chose, also while it is on its way; null when he answered in words, or nobody did.
+AskOption? chosenOption(AskCard card, PendingAnswer? pending) {
+  final a = card.answer?.trim();
+  return card.options.where((o) {
+    if (pending != null) return card is CheckCard ? pending.answerId == o.id : pending.line == AppStore.decidedLine(o);
+    if (card is GoCard) return o.id == 'go' ? a == 'GO' : a == 'not_now' || a == InputCopy.v7;
+    return o.label.trim() == a;
+  }).firstOrNull;
 }
 
 /// How a request reads once it is no longer open: its icon and words (#258).
