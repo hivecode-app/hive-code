@@ -24,6 +24,7 @@ import 'items.dart';
 import '../media/files_screen.dart';
 import 'markdown.dart';
 import 'talk_through.dart';
+import '../system_bar.dart' show LinkHint;
 import '../workspace/manager_button.dart';
 
 class ChatScreen extends StatefulWidget {
@@ -942,7 +943,7 @@ class _ChatBar extends StatelessWidget {
     final busy = chat.live.busy;
     final stopped = chat.live.phase == LivePhase.stopped;
     final f = who.gender == Gender.f;
-    final linkDown = store.status.state == LinkState.offline || store.status.state == LinkState.connecting;
+    final linkDown = store.status.state == LinkState.offline;
 
     // The live status line is always true (chat.md §1): offline says so instead of "working".
     Widget status;
@@ -967,7 +968,11 @@ class _ChatBar extends StatelessWidget {
       // mockup has none: a deviation, so that stopping a worker never hides behind a menu.
       final showStatus = linkDown || stopped || busy;
       final title = Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
-        ProductContentText(who.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.name.copyWith(color: p.text, fontSize: 16)),
+        Row(mainAxisSize: MainAxisSize.min, children: [
+          Flexible(child: ProductContentText(who.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.name.copyWith(color: p.text, fontSize: 16))),
+          const SizedBox(width: 8),
+          const LinkHint(),
+        ]),
         ProductContentText(d.roleLine(who.id), maxLines: 1, overflow: TextOverflow.ellipsis, style: T.meta.copyWith(color: p.text2)),
         if (showStatus) status,
       ]);

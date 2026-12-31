@@ -304,7 +304,16 @@ abstract class Backend extends ChangeNotifier {
   /// Short label shown in settings: "הדגמה" or the server host.
   String get label;
 
+  /// What this device kept from last time is in [data], before anything is asked of the server. [start] does it when it
+  /// was not done.
+  Future<void> restore() async {}
   Future<void> start();
+
+  /// What is on screen is from before, and is being read again now.
+  final updating = ValueNotifier<bool>(false);
+
+  /// The last answer to [taskProgress], also from before the app closed.
+  List<TaskProgress>? get lastProgress => null;
 
   /// Reformat client-derived labels from retained input, without changing worker content.
   void relocalize() {}

@@ -216,8 +216,8 @@ void main() {
 
   test('a link that was down when the app left retries only once it is back in front', () async {
     final (fake, hq) = await opened();
-    await fake.sockets.first.close(); // the link drops: a retry is set for 5 s
-    await until(() => hq.status.state == LinkState.offline);
+    await fake.sockets.first.close(); // the link drops: a retry is set for a second later
+    await until(() => hq.status.state != LinkState.online);
     hq.setForeground(false);
     final toggles = fake.toggles;
     await Future<void>.delayed(const Duration(seconds: 6));

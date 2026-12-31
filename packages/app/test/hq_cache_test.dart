@@ -1,9 +1,12 @@
 // The app opens on the last snapshot it saw (quality.md: "מחכה לך" from cache in <=1s), and the
 // conversation list keeps its order when a snapshot reloads (it used to show board order, then jump).
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:agent_company/data/backend_select.dart';
 import 'package:agent_company/data/hq_backend.dart';
+import 'package:agent_company/model/models.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -30,8 +33,8 @@ class _Hq {
           : jsonEncode({
               // Rotem wrote last, then Yoav: the list's order.
               'messages': [
-                {'id': '2', 'from_identity': 'rotem', 'to_identity': 'owner', 'body': 'בוקר טוב', 'created_at': 2000, 'state': 'handled'},
-                {'id': '1', 'from_identity': 'yoav', 'to_identity': 'owner', 'body': 'קיבלתי', 'created_at': 1000, 'state': 'handled'},
+                {'id': '2', 'from_identity': 'rotem', 'to_identity': 'owner', 'body': 'בוקר טוב', 'created_at': 2000, 'state': 'handled', 'kind': 'fyi'},
+                {'id': '1', 'from_identity': 'yoav', 'to_identity': 'owner', 'body': 'קיבלתי', 'created_at': 1000, 'state': 'handled', 'kind': 'fyi'},
               ],
               'events': [],
             });
@@ -75,6 +78,43 @@ void main() {
     expect(second.data!.conversations.first.identityId, 'rotem', reason: 'in the order it had');
     await starting;
   }, timeout: const Timeout(Duration(seconds: 20)));
+
+  test('a conversation opened before hq answers shows its last messages, and signing out leaves none on the device', () async {
+    SharedPreferences.setMockInitialValues({'language': 'he'});
+    final hq = _Hq();
+    await hq.start();
+    addTearDown(() => hq.server.close(force: true));
+    final url = 'http://127.0.0.1:${hq.server.port}';
+    final first = HqBackend(baseUrl: url, token: 't');
+    await first.start();
+    final prefs = await SharedPreferences.getInstance();
+    await until(() => prefs.getString(HqBackend.kChatsKey) != null, ms: 6000);
+    first.dispose();
+
+    hq.delay = const Duration(seconds: 2);
+    final second = HqBackend(baseUrl: url, token: 't');
+    await second.restore();
+    unawaited(second.openConversation('rotem'));
+    expect(second.data!.chats['rotem']!.items.whereType<TextMsg>().map((m) => m.text), ['בוקר טוב']);
+    second.dispose();
+
+    final other = HqBackend(baseUrl: 'http://127.0.0.1:1', token: 't');
+    await other.restore();
+    expect(other.data, isNull, reason: 'another server is another company');
+    other.dispose();
+
+    final third = HqBackend(baseUrl: url, token: 't');
+    addTearDown(third.dispose);
+    await third.restore();
+    unawaited(third.start());
+    await until(() => hq.boardLoads.length > 2);
+    await Future<void>.delayed(const Duration(milliseconds: 2500)); // a save is on its way
+    third.leave();
+    await clearSession();
+    await Future<void>.delayed(const Duration(seconds: 4));
+    expect(prefs.getString(HqBackend.kChatsKey), isNull);
+    expect(prefs.getString(HqBackend.kCacheKey), isNull);
+  }, timeout: const Timeout(Duration(seconds: 40)));
 
   test('a reload keeps the conversation order (no board-order flash)', () async {
     SharedPreferences.setMockInitialValues({'language': 'he'});

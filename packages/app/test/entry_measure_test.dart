@@ -1,3 +1,7 @@
+// What he sees while he comes in to the app, counted frame by frame. Every change on the screen is a line with what
+// caused it. The whole matrix, with a picture of each change and a table:
+//   ENTRY_ONLY=. ENTRY_OUT=/tmp/entry flutter test test/entry_measure_test.dart
+// Without ENTRY_ONLY only the scenarios with a promise in [_promises] run.
 import 'dart:io';
 
 import 'package:agent_company/data/backend_select.dart';
@@ -20,6 +24,20 @@ import 'support/entry_probe.dart';
 
 const _url = 'https://hive.example/hq';
 final _start = DateTime(2026, 12, 30, 14, 6);
+
+/// The most changes he may see, and words he was reading that stay where they were.
+const _promises = <String, ({int changes, String? stays})>{
+  'cold-workspace': (changes: 2, stays: null),
+  'notification-cold': (changes: 2, stays: null),
+  'notification-warm': (changes: 1, stays: null),
+  'hours-workspace': (changes: 1, stays: null),
+  'hours-chats': (changes: 1, stays: null),
+  'hours-tasks': (changes: 1, stays: null),
+  'blip-workspace': (changes: 0, stays: null),
+  'blip-chat': (changes: 0, stays: null),
+  'offline-workspace': (changes: 3, stays: null),
+  'scrolled-tasks': (changes: 2, stays: 'כניסה עם מספר טלפון'),
+};
 
 class Entry {
   Entry(this.tester);
@@ -97,7 +115,7 @@ void main() {
   final rows = <String>[];
   void scenario(String name, String screen, Future<EntryRun> Function(Entry e, String? shots) body) {
     final id = '$name-$screen';
-    if (only != null && !RegExp(only).hasMatch(id)) return;
+    if (only == null ? !_promises.containsKey(id) : !RegExp(only).hasMatch(id)) return;
     testWidgets(id, (tester) async {
       AppStore.readPipelineLater = false;
       final e = Entry(tester);
@@ -116,6 +134,13 @@ void main() {
       print('== $id: $run\n${run.changes.join('\n')}');
       CompanyTime.clock = DateTime.now;
       tester.view.reset();
+      if (_promises[id] case final promise?) {
+        expect(run.changes.length, lessThanOrEqualTo(promise.changes), reason: '$run\n${run.changes.join('\n')}');
+        expect(run.changes.where((c) => c.spinner), isEmpty);
+        // A process that starts draws one empty frame before anything can be read from the device.
+        expect(run.blankMs, lessThanOrEqualTo(id.contains('cold') ? 50 : 0));
+        if (promise.stays case final words?) expect([for (final c in run.changes) ...c.moved], isNot(contains(words)));
+      }
     }, variant: const TargetPlatformVariant({TargetPlatform.android}));
   }
 
@@ -165,6 +190,18 @@ void main() {
         e.net.drop();
         Future<void>.delayed(const Duration(milliseconds: 1500), () => e.net.state = 'up');
       }, total: const Duration(seconds: 14), shots: shots);
+    });
+    // hq stays away: after a while he is told, once, and it stays told while the app keeps trying.
+    scenario('offline', s, (e, shots) async {
+      e.go(s);
+      await e.wait(const Duration(seconds: 4));
+      final run = await watchEntry(e.tester, e.net, () async {
+        e.net.state = 'down';
+        e.net.drop();
+      }, total: const Duration(seconds: 25), shots: shots);
+      expect(find.byIcon(Icons.cloud_off).evaluate().isNotEmpty || find.textContaining('אין חיבור').evaluate().isNotEmpty, isTrue);
+      e.net.state = 'up';
+      return run;
     });
     scenario('restart', s, (e, shots) async {
       e.go(s);

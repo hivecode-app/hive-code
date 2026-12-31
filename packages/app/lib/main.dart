@@ -131,13 +131,13 @@ class _AuthGateState extends State<AuthGate> {
   void _startStore(AppStore s) {
     starting = true;
     startupFailed = false;
-    unawaited(s.start().catchError((Object error) {
-      if (mounted && identical(store, s)) startupFailed = true;
-    }).whenComplete(() {
-      if (mounted && identical(store, s)) {
-        setState(() { starting = false; _locale = s.preferences.locale; });
-      }
-    }));
+    void open() {
+      if (mounted && identical(store, s) && starting) setState(() { starting = false; _locale = s.preferences.locale; });
+    }
+    unawaited(s.start(opened: open).catchError((Object error) {
+      if (!mounted || !identical(store, s)) return;
+      setState(() => startupFailed = true);
+    }).whenComplete(open));
   }
 
   void _watch() {
@@ -154,6 +154,10 @@ class _AuthGateState extends State<AuthGate> {
     });
   }
 
+  void _forget(AppStore s) {
+    if (s.backend case final HqBackend b) b.leave();
+  }
+
   Future<void> _signOut([String? note]) async {
     final s = store!;
     _locale = s.preferences.locale;
@@ -163,6 +167,7 @@ class _AuthGateState extends State<AuthGate> {
       this.note = note ?? lookupAppLocalizations(_locale).deviceRevoked;
     });
     _close(s);
+    _forget(s);
     await clearSession();
     await NativeBridge.instance.clearConfig();
   }
@@ -174,6 +179,7 @@ class _AuthGateState extends State<AuthGate> {
       // same server again), and its data goes.
       final prev = await savedSession();
       if (prev != null && prev.token != session.token) unawaited(_leave(prev));
+      _forget(old);
       await clearSession();
     }
     try {

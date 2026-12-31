@@ -93,6 +93,7 @@ Future<void> clearSession() async {
   await p.remove(kHqUrl);
   await p.remove(kHqToken);
   await p.remove(HqBackend.kCacheKey); // the last snapshot was this device's view of that hq
+  await p.remove(HqBackend.kChatsKey);
 }
 
 /// The server the sign-in screen starts with: this origin on the web, the last one on Android ('' = none yet).

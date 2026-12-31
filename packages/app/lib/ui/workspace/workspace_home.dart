@@ -12,6 +12,7 @@ import '../common.dart';
 import '../decision.dart';
 import '../decisions/decisions_screen.dart' show DecisionText;
 import '../convs/head.dart' show decisionKeysOf;
+import '../keep_place.dart';
 import '../kit/kit.dart';
 import '../nav.dart';
 import '../product/team.dart';
@@ -28,7 +29,7 @@ class WorkspaceHome extends StatefulWidget {
 }
 
 class _WorkspaceHomeState extends State<WorkspaceHome> {
-  final _scroll = ScrollController();
+  final _scroll = KeepPlaceController();
   final _viewport = GlobalKey(), _first = GlobalKey();
 
   /// The first card is out of sight, so its next step floats at the bottom.
@@ -82,7 +83,7 @@ class _WorkspaceHomeState extends State<WorkspaceHome> {
                 key: const PageStorageKey('workspace-home'),
                 controller: _scroll,
                 padding: EdgeInsets.fromLTRB(side, 4, side, (h.waits.isEmpty ? 0 : 68) + managerGap(context)),
-                child: centered(
+                child: KeepPlace(controller: _scroll, child: centered(
                   Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
                     _InProgress(h: h),
                     const SizedBox(height: 4),
@@ -90,7 +91,7 @@ class _WorkspaceHomeState extends State<WorkspaceHome> {
                       Row(crossAxisAlignment: CrossAxisAlignment.start, spacing: 32, children: [Expanded(flex: 13, child: main), Expanded(flex: 10, child: more)])
                     else ...[main, const SizedBox(height: 24), more],
                   ]),
-                ),
+                )),
               ),
             ),
             if (h.waits.isNotEmpty)

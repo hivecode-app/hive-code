@@ -23,9 +23,14 @@ class _SetupGateState extends State<SetupGate> {
   Map<String, dynamic>? initial;
   bool loading = true, failed = false, knownCompany = false;
   @override
-  void initState() { super.initState(); load(); }
+  void initState() {
+    super.initState();
+    // Projects from last time: this company was set up, and there is nothing to wait for.
+    knownCompany = StoreScope.maybeRead(context)?.data?.projects.isNotEmpty == true;
+    load();
+  }
   Future<void> load() async {
-    setState(() { loading = true; failed = false; });
+    setState(() { loading = !knownCompany; failed = false; });
     try {
       final session = await savedSession();
       if (session != null || widget.client != null) {
@@ -33,7 +38,7 @@ class _SetupGateState extends State<SetupGate> {
         client = widget.client ?? ProductClient(session!);
         final prefs = await SharedPreferences.getInstance();
         final completeKey = 'setup-complete:${client!.session.baseUrl}';
-        knownCompany = prefs.getBool(completeKey) == true || (mounted && StoreScope.read(context).data?.projects.isNotEmpty == true);
+        knownCompany = knownCompany || prefs.getBool(completeKey) == true || (mounted && StoreScope.read(context).data?.projects.isNotEmpty == true);
         // Established companies can keep cached conversations while a server is unavailable.
         if (knownCompany && mounted) setState(() => loading = false);
         initial = await client!.request('/api/setup');

@@ -12,6 +12,7 @@ import '../../model/models.dart';
 import '../../model/task_progress.dart';
 import '../common.dart';
 import '../decision.dart';
+import '../keep_place.dart';
 import '../kit/kit.dart';
 import '../nav.dart';
 import '../product/approval.dart' show showApproval;
@@ -31,7 +32,7 @@ class TasksHome extends StatefulWidget {
 }
 
 class _TasksHomeState extends State<TasksHome> {
-  final _scroll = ScrollController();
+  final _scroll = KeepPlaceController();
   final _starting = <int>{};
 
   /// Which view is shown. The page opens on the tasks.
@@ -44,6 +45,7 @@ class _TasksHomeState extends State<TasksHome> {
   @override
   void initState() {
     super.initState();
+    _tasks = StoreScope.read(context).backend.lastProgress;
     WidgetsBinding.instance.addPostFrameCallback((_) => _load());
     _refresh = ForegroundTimer(const Duration(seconds: 30), _load);
   }
@@ -168,12 +170,12 @@ class _TasksHomeState extends State<TasksHome> {
                 key: PageStorageKey(_tickets ? 'tickets' : 'tasks-home'),
                 controller: _scroll,
                 padding: EdgeInsets.fromLTRB(side, 12, side, 24 + managerGap(context)),
-                child: centered(
+                child: KeepPlace(controller: _scroll, child: centered(
                   _tickets ? TicketsView(h: h, columns: wide) : _spaced([
                     if (_failed) KitNotice(state: KitState.stuck, title: l.progressLoadFailed, action: KitButton(l.progressRefresh, onTap: _load)),
                     ...board ? _board(context, t) : _list(context, t, columns: wide),
                   ]),
-                ),
+                )),
               ),
             ),
           ]);

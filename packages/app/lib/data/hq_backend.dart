@@ -50,7 +50,19 @@ class HqBackend extends Backend {
   }
 
   @override
-  Future<List<TaskProgress>> taskProgress() async => taskRows((await _get('/api/tasks'))['pipeline']).map(TaskProgress.fromJson).toList();
+  Future<List<TaskProgress>> taskProgress() => _tasksRead ??= _joined(() async {
+    try {
+      _tasksRaw = taskRows((await _get('/api/tasks'))['pipeline']);
+      _saveSoon();
+      return lastProgress = _tasksRaw!.map(TaskProgress.fromJson).toList();
+    } finally {
+      _tasksRead = null;
+    }
+  });
+  Future<List<TaskProgress>>? _tasksRead;
+  List<Map<String, dynamic>>? _tasksRaw;
+  @override
+  List<TaskProgress>? lastProgress;
   @override
   Future<TaskProgress?> taskDetail(int id) async => TaskProgress.fromJson(Map<String, dynamic>.from((await _get('/api/tasks/$id'))['task'] as Map));
   @override
@@ -68,13 +80,13 @@ class HqBackend extends Backend {
     return r.ok ? result : TicketStart.failed;
   }
   @override
-  Future<List<OrgPerson>> organization() async {
+  Future<List<OrgPerson>> organization() => _joined(() async {
     final people = taskRows((await _get('/api/org/tree'))['people']).map(OrgPerson.fromJson).toList();
     _orgPeople = people;
     _orgBoundData = null;
     _includeOrgPeople();
     return people;
-  }
+  });
   @override
   Future<bool> revealMessage(String identity, String message) async {
     final j = await _get('/api/messages/${Uri.encodeComponent(message)}/source');
@@ -157,6 +169,49 @@ class HqBackend extends Backend {
   bool _skipEngineReplay = false;
   bool _connectedOnce = false;
   Timer? _replayGuard;
+  static const _kGuard = Duration(seconds: 4);
+
+  /// What he comes in to is drawn once: the replay, the board, the open conversation and what the screen on top
+  /// reads for itself are asked for together, and shown together. Ends with [_release], or with the guard.
+  Completer<void>? _entering;
+
+  /// [entering] false: only a replay he has nothing to wait for.
+  void _hold({bool entering = true}) {
+    _holdRedraws = true;
+    if (entering) {
+      _entering ??= Completer<void>();
+      updating.value = true;
+    }
+    _replayGuard?.cancel();
+    _replayGuard = Timer(_kGuard, () {
+      if (_disposed || !_holdRedraws) return;
+      _release();
+      notifyListeners();
+    });
+  }
+
+  void _release() {
+    _holdRedraws = false;
+    _replayGuard?.cancel();
+    _entering?.complete();
+    _entering = null;
+    if (!_disposed) updating.value = false;
+  }
+
+  /// Reads the screens ask for themselves, on their way now.
+  final _reads = <Future<void>>{};
+
+  /// A read of a screen's own that is part of coming in: its answer is handed over with the rest.
+  Future<T> _joined<T>(Future<T> Function() read) async {
+    final job = read(), done = job.then<void>((_) {}, onError: (_) {});
+    _reads.add(done);
+    try {
+      return await job;
+    } finally {
+      _reads.remove(done);
+      await _entering?.future;
+    }
+  }
   Timer? _onlineAgain;
 
   /// hq says `{type:'ping'}` every 20 s. A phone that slept or changed networks keeps a socket that looks
@@ -195,7 +250,7 @@ class HqBackend extends Backend {
     if (_unauthorized || _disposed) return;
     _unauthorized = true;
     _replaying = false;
-    _holdRedraws = false;
+    _release();
     _retry?.cancel();
     notifyListeners();
   }
@@ -264,16 +319,24 @@ class HqBackend extends Backend {
     return r.statusCode;
   }
 
+  /// The last snapshot on this device shows at once (quality.md: "מחכה לך" from cache in <=1s); [start] replaces it
+  /// with the fresh one.
+  @override
+  Future<void> restore() => _restored ??= _restoreCache();
+  Future<void>? _restored;
+
   @override
   Future<void> start() async {
     ErrorReports.instance.attach(_postError);
-    // The last snapshot on this device shows at once (quality.md: "מחכה לך" from cache in <=1s);
-    // the fresh one replaces it a moment later.
-    await _restoreCache();
+    await restore();
+    if (_data != null) {
+      _hold();
+      unawaited(taskProgress().then((_) {}, onError: (_) {}));
+    }
     try {
-      await _load();
+      await _load(opened: true);
+      _release();
       notifyListeners(); // the snapshot shows at once; the WebSocket only adds what is new
-      unawaited(_loadHome(opened: true));
       _connect();
       _startHomeTick();
     } catch (_) {
@@ -286,6 +349,8 @@ class HqBackend extends Backend {
   @override
   void dispose() {
     _disposed = true;
+    _release();
+    _grace?.cancel();
     ErrorReports.instance.detach(_postError);
     _homeTick?.cancel();
     _replayGuard?.cancel();
@@ -302,9 +367,17 @@ class HqBackend extends Backend {
     super.dispose();
   }
 
+  /// A link that is back within this long was never down for him: hq restarting, a phone changing networks. The hint by
+  /// the title says it is updating meanwhile.
+  static const kGrace = Duration(seconds: 10);
+  Timer? _grace;
+
+  /// He was told there is no connection, and is until it is back: the tries in between don't take it off the screen.
+  bool _saidDown = false;
+
   void _setDown() {
     _replaying = false; // a failed connection must still say so on screen
-    _holdRedraws = false;
+    _release();
     // On data from the device cache, "since" is when that data was current, not when the link failed.
     _downSince ??= _fromCache ?? company_time.CompanyTime.now();
     final t = _downSince!;
@@ -315,14 +388,27 @@ class HqBackend extends Backend {
       1 => UiCopy.copy.yesterday4(hm),
       _ => '${company_time.dm(t)} $hm',
     };
-    _status = SystemStatus(LinkState.offline, since: since);
+    _downStatus = SystemStatus(LinkState.offline, since: since);
+    // With nothing to show there is nothing to protect: say it now.
+    if (_data == null) _saidDown = true;
+    _status = _saidDown ? _downStatus! : const SystemStatus(LinkState.connecting);
+    if (_saidDown || (_grace?.isActive ?? false)) return;
+    _grace = Timer(kGrace, () {
+      if (_disposed || _downSince == null) return;
+      _saidDown = true;
+      _status = _downStatus!;
+      super.notifyListeners();
+    });
   }
+
+  SystemStatus? _downStatus;
+  int _tries = 0;
 
   void _scheduleRetry() {
     _retry?.cancel();
     if (_disposed || _unauthorized || !_foreground) return;
     final gen = _linkGen;
-    _retry = Timer(const Duration(seconds: 5), () async {
+    _retry = Timer(Duration(seconds: switch (_tries++) { < 2 => 1, < 6 => 2, _ => 5 }), () async {
       if (_unauthorized) return;
       // A socket opened while this waited on hq (back from the background) is the link now: never replace it.
       bool stale() => _disposed || gen != _linkGen;
@@ -350,8 +436,30 @@ class HqBackend extends Backend {
   /// A list field that an older hq (or an older cached snapshot) may not have.
   static List<Map<String, dynamic>> _list(dynamic m, String k) => m is Map && m[k] is List ? (m[k] as List).cast<Map<String, dynamic>>() : const [];
 
-  Future<void> _load() async {
+  /// How long the board waits for the rest of what a reload brings, so they are drawn together.
+  static const _kTogether = Duration(seconds: 1);
+  int _loads = 0, _loaded = 0;
+
+  /// [opened]: as in [_readHome].
+  Future<void> _load({bool opened = false}) async {
+    final n = ++_loads;
+    final ready = <bool Function()>[];
+    var shown = false;
+    Future<void> part(Future<bool Function()?> read) => read.then((apply) {
+      if (apply == null || _disposed || _data == null && shown) return;
+      if (!shown) {
+        ready.add(apply);
+      } else if (apply()) {
+        notifyListeners();
+      }
+    });
+    final parts = [part(_readEstimates()), part(_readHome(opened: opened)), part(_readLastLines()), part(_readSeen())];
     final results = await Future.wait([_get('/api/board'), _get('/api/inbox'), _get('/api/asks'), _get('/api/toggles')]);
+    await Future.wait([...parts, ..._reads, for (final o in _opening.values) o.then((_) {}, onError: (_) {})]).timeout(_kTogether, onTimeout: () => const []);
+    shown = true;
+    // A reload that started later is already on screen.
+    if (_disposed || n < _loaded) return;
+    _loaded = n;
     final board = (results[0]['identities'] as List).cast<Map<String, dynamic>>();
     final inbox = inboxOf(results[1]);
     final asks = (results[2]['asks'] as List).cast<Map<String, dynamic>>();
@@ -395,8 +503,9 @@ class HqBackend extends Backend {
     // The head keeps the recipe it had until the fresh one is in: no flash of the default on every reload.
     _data!.home = prev?.home;
     _data!.estimates = _estimates;
-    unawaited(_loadEstimates());
-    unawaited(_loadHome());
+    for (final apply in ready) {
+      apply();
+    }
     _fromCache = null;
     if (!_fresh.isCompleted) _fresh.complete();
     final open = openIdentity, openChat = open == null ? null : _data!.chats[open];
@@ -409,8 +518,13 @@ class HqBackend extends Backend {
     for (final i in inbox) {
       if (i['ref'] != null) _askToInbox[i['ref'] as String] = i['id'] as int;
     }
-    unawaited(_loadLastLines());
-    unawaited(_loadSeen());
+    _saveSoon();
+  }
+
+  /// A read outside a reload: drawn when it is in, if it changed anything.
+  Future<void> _show(Future<bool Function()?> read) async {
+    final apply = await read;
+    if (apply != null && !_disposed && _data != null && apply()) notifyListeners();
   }
 
   @override
@@ -445,22 +559,23 @@ class HqBackend extends Backend {
   Map<int, Estimate> _estimates = {};
   String? _estimatesSig;
 
-  Future<void> _loadEstimates() async {
+  Future<bool Function()?> _readEstimates() async {
     try {
       final since = DateTime.now().subtract(const Duration(days: 7)).millisecondsSinceEpoch;
       final res = (await _get('/api/estimates?since=$since&limit=1000')) as Map<String, dynamic>;
       final rows = res['estimates'];
-      if (rows is! List) return;
+      if (rows is! List) return null;
       final sig = jsonEncode(rows);
       final next = Estimate.byTask(rows.whereType<Map<String, dynamic>>());
-      _estimates = next;
-      _data?.estimates = next;
-      if (sig != _estimatesSig) {
+      return () {
+        _estimates = next;
+        _data?.estimates = next;
+        if (sig == _estimatesSig) return false;
         _estimatesSig = sig;
-        notifyListeners();
-      }
+        return true;
+      };
     } catch (_) {
-      // An older hq (404) or a blip: the last copy stands.
+      return null; // An older hq (404) or a blip: the last copy stands.
     }
   }
 
@@ -470,18 +585,20 @@ class HqBackend extends Backend {
   @override
   DateTime? seenAt(String screen) => _seen[screen];
 
-  Future<void> _loadSeen() async {
+  Future<bool Function()?> _readSeen() async {
     try {
       final res = (await _get('/api/seen')) as Map<String, dynamic>;
       final seen = res['seen'];
-      if (seen is! Map) return;
-      var changed = false;
-      for (final e in seen.entries) {
-        if (e.value is int) changed |= _seenAt(e.key as String, e.value as int);
-      }
-      if (changed) notifyListeners();
+      if (seen is! Map) return null;
+      return () {
+        var changed = false;
+        for (final e in seen.entries) {
+          if (e.value is int) changed |= _seenAt(e.key as String, e.value as int);
+        }
+        return changed;
+      };
     } catch (_) {
-      // An older hq (404) or a blip: this device's own value stands in.
+      return null; // An older hq (404) or a blip: this device's own value stands in.
     }
   }
 
@@ -507,7 +624,9 @@ class HqBackend extends Backend {
   /// [opened]: he is looking at the app now (it started, or came to the front). hq counts a new visit from it
   /// ("מאז שהיית פה"), so a reload in the background must not say it. [looking]: the minute's reload while he is
   /// in front, which keeps the visit going; a reload on an event says neither (the app may be open behind).
-  Future<void> _loadHome({bool opened = false, bool looking = false}) async {
+  Future<void> _loadHome({bool opened = false, bool looking = false}) => _show(_readHome(opened: opened, looking: looking));
+
+  Future<bool Function()?> _readHome({bool opened = false, bool looking = false}) async {
     try {
       final j = (await _get(
         opened
@@ -516,31 +635,44 @@ class HqBackend extends Backend {
             ? '/api/home?looking=1'
             : '/api/home',
       )) as Map<String, dynamic>;
-      final d = _data;
-      if (d == null) return;
-      d.home = HomeRecipe.fromJson(j);
-      _homeRaw = j;
-      notifyListeners();
-      _saveSoon();
+      final recipe = HomeRecipe.fromJson(j);
+      return () {
+        _data!.home = recipe;
+        _homeRaw = j;
+        _saveSoon();
+        return true;
+      };
     } catch (_) {
-      // An older hq (404) or a blip: the head keeps what it had.
+      return null; // An older hq (404) or a blip: the head keeps what it had.
     }
   }
 
   /// Last line and time per conversation, newest first, Yoav pinned (APP-SPEC §4.3).
-  Future<void> _loadLastLines() async {
-    final d = _data;
-    if (d == null) return;
+  Future<bool Function()?> _readLastLines() async {
     try {
-      final res = (await _get('/api/messages?identity=owner&limit=200')) as Map<String, dynamic>;
-      await _loadConvs();
-      final now = _data;
-      if (now == null) return;
-      _applyLastLines(now, res);
-      _lastLines = _latestPerConversation(res);
-      notifyListeners();
-      _saveSoon();
-    } catch (_) {}
+      final (res, _) = await (_get('/api/messages?identity=owner&limit=200'), _loadConvs()).wait;
+      return () {
+        final lines = _withNewer(res as Map<String, dynamic>);
+        _applyLastLines(_data!, lines);
+        _lastLines = _latestPerConversation(lines);
+        _tailsFrom(lines);
+        _saveSoon();
+        return true;
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// A message that came over the socket after hq answered with [res] is not in it.
+  Map<String, dynamic> _withNewer(Map<String, dynamic> res) {
+    final got = (res['messages'] as List).cast<Map<String, dynamic>>();
+    final newest = got.firstOrNull?['created_at'] as int? ?? 0;
+    final newer = [
+      for (final m in (_lastLines?['messages'] as List?)?.cast<Map<String, dynamic>>() ?? const <Map<String, dynamic>>[])
+        if (m['created_at'] as int > newest) m,
+    ];
+    return newer.isEmpty ? res : {...res, 'messages': [...newer, ...got]};
   }
 
   /// hq's unread count and mute per conversation (GET /api/conversations); null from an hq without it.
@@ -669,6 +801,13 @@ class HqBackend extends Backend {
           _lastLines = lines;
         } catch (_) {}
       }
+      if (c['tasks'] is List) {
+        try {
+          _tasksRaw = taskRows(c['tasks']);
+          lastProgress = _tasksRaw!.map(TaskProgress.fromJson).toList();
+        } catch (_) {}
+      }
+      _restoreChats((await SharedPreferences.getInstance()).getString(kChatsKey));
       _fromCache = c['saved'] is int ? DateTime.fromMillisecondsSinceEpoch(c['saved'] as int) : company_time.CompanyTime.now();
       notifyListeners();
     } catch (_) {
@@ -686,11 +825,20 @@ class HqBackend extends Backend {
     _saveTimer = Timer(const Duration(seconds: 3), _saveCache);
   }
 
+  /// He signed out of this hq, or was: what is kept of it on the device is being removed, and is not written again.
+  void leave() {
+    _left = true;
+    _saveTimer?.cancel();
+  }
+
+  bool _left = false;
+
   Future<void> _saveCache() async {
     final snap = _snapshotRaw;
-    if (snap == null || _disposed) return;
+    if (snap == null) return;
     try {
       final prefs = await SharedPreferences.getInstance();
+      if (_disposed || _left) return;
       try {
         await prefs.setString(
           kCacheKey,
@@ -700,13 +848,122 @@ class HqBackend extends Backend {
             ...snap,
             if (_lastLines != null) 'messages': _lastLines,
             if (_homeRaw != null) 'home': _homeRaw,
+            if (_tasksRaw != null) 'tasks': _tasksRaw,
           }),
         );
+        if (_tailsChanged && !_left) {
+          _tailsChanged = false;
+          await prefs.setString(kChatsKey, _tailsJson());
+        }
       } catch (_) {
-        await prefs.remove(kCacheKey); // a cache that can't be written must not go on aging
+        // A cache that can't be written must not go on aging.
+        await prefs.remove(kCacheKey);
+        await prefs.remove(kChatsKey);
       }
     } catch (_) {
       // No preferences store here (a bare test): nothing to cache into.
+    }
+  }
+
+  /// The end of the last conversations he opened, so one opened from a notification has something to read before hq
+  /// answers. Few and short: a browser gives the whole app 5 MB.
+  static const kChatsKey = 'hq.chats.v1';
+  static const _kTails = 8, _kTail = 30, _kTailsChars = 300000;
+  final _tails = <String, List<Map<String, dynamic>>>{};
+  bool _tailsChanged = false;
+
+  /// [newestFirst], as hq sends them. The conversation is now the last one opened.
+  void _keepTail(String identity, List<Map<String, dynamic>> newestFirst) {
+    _tails.remove(identity);
+    _tails[identity] = newestFirst.take(_kTail).toList();
+    while (_tails.length > _kTails) {
+      _tails.remove(_tails.keys.first);
+    }
+    _tailsChanged = true;
+    _saveSoon();
+  }
+
+  /// The conversations with the latest messages, before he ever opened them on this device.
+  void _tailsFrom(Map<String, dynamic> lines) {
+    final by = <String, List<Map<String, dynamic>>>{};
+    for (final m in (lines['messages'] as List).cast<Map<String, dynamic>>()) {
+      if (m['kind'] == null) continue; // a line kept for the list, not the message
+      final other = (m['from_identity'] == 'owner' ? m['to_identity'] : m['from_identity']) as String;
+      (by[other] ??= []).add(m);
+    }
+    for (final MapEntry(:key, :value) in by.entries.take(_kTails).toList().reversed) {
+      if (!_tails.containsKey(key)) {
+        _keepTail(key, value);
+      } else {
+        final newest = _tails[key]!.firstOrNull?['created_at'] as int? ?? 0;
+        for (final m in value.reversed) {
+          if (m['created_at'] as int > newest) _addToTail(key, m);
+        }
+      }
+    }
+  }
+
+  void _addToTail(String? identity, Map<String, dynamic> m) {
+    final tail = _tails[identity];
+    if (tail == null || tail.any((x) => x['id'] == m['id'])) return;
+    _tails[identity!] = [m, ...tail.take(_kTail - 1)];
+    _tailsChanged = true;
+    _saveSoon();
+  }
+
+  String _tailsJson() {
+    final kept = <String, dynamic>{};
+    var left = _kTailsChars;
+    for (final MapEntry(:key, :value) in _tails.entries.toList().reversed) {
+      left -= jsonEncode(value).length;
+      if (left < 0) break;
+      kept[key] = value;
+    }
+    return jsonEncode({'url': baseUrl, 'chats': {for (final k in kept.keys.toList().reversed) k: kept[k]}});
+  }
+
+  void _restoreChats(String? raw) {
+    try {
+      final c = raw == null ? null : jsonDecode(raw) as Map<String, dynamic>;
+      if (c == null || c['url'] != baseUrl) return;
+      for (final MapEntry(:key, :value) in (c['chats'] as Map<String, dynamic>).entries) {
+        _tails[key] = (value as List).cast<Map<String, dynamic>>();
+      }
+    } catch (_) {
+      _tails.clear();
+    }
+  }
+
+  /// What is kept of a conversation, until hq answers.
+  void _showTail(String identity, CompanyData d) {
+    final tail = _tails[identity], old = d.chats[identity];
+    if (tail == null || (old?.items.any((i) => i is! AskCard) ?? false)) return;
+    final chat = Conversation(identityId: identity, items: [], draft: old?.draft ?? '');
+    try {
+      _addMessages(chat, tail, d);
+    } catch (_) {
+      return;
+    }
+    syncAskCards(chat, identity, d);
+    chat.items.sort((a, b) => a.ts.compareTo(b.ts));
+    d.chats[identity] = chat;
+    _engines.remove(identity);
+  }
+
+  /// Stored messages, newest first, as items of [chat] in order.
+  void _addMessages(Conversation chat, List<Map<String, dynamic>> newestFirst, CompanyData d, {List<UserMsg> typed = const []}) {
+    for (final m in newestFirst.reversed) {
+      if (m['id'] is String && m['body'] is String && m['created_at'] is int) {
+        chat.refs[m['id'] as String] = RefMessage(
+          from: m['from_identity'] as String? ?? '',
+          to: m['to_identity'] as String? ?? '',
+          body: m['body'] as String,
+          ts: DateTime.fromMillisecondsSinceEpoch(m['created_at'] as int),
+          textRef: m['text_ref'] as String?,
+        );
+      }
+      final item = _messageItem(m, d, chat.items, typed: typed);
+      if (item != null) chat.items.add(item);
     }
   }
 
@@ -764,17 +1021,15 @@ class HqBackend extends Backend {
     // start. A reconnect resumes from the last seq it saw, so nothing is lost.
     final first = !_connectedOnce;
     final ws = u.replace(scheme: u.scheme == 'https' ? 'wss' : 'ws', path: '${u.path}/ws', queryParameters: {if (!first) 'after': '$_seq', 'token': token});
-    if (!quiet || _status.state != LinkState.online) _status = const SystemStatus(LinkState.connecting);
+    if (!_saidDown && (!quiet || _status.state != LinkState.online)) _status = const SystemStatus(LinkState.connecting);
     _replayed = 0;
     _replaying = true;
-    _holdRedraws = true;
+    final back = _resync || _downSince != null;
+    _hold(entering: back);
     _skipEngineReplay = first;
-    _replayGuard?.cancel();
-    _replayGuard = Timer(const Duration(seconds: 4), () {
-      if (_disposed || !_holdRedraws) return;
-      _holdRedraws = false;
-      notifyListeners();
-    });
+    // Coming back: what the screen shows is asked for now, beside the socket, not after it. Whatever happens from here
+    // on comes over the socket.
+    _again = back ? _reload() : null;
     try {
       _ws = openSocket(ws);
       // A failed handshake also reaches the stream's onError below, which retries.
@@ -805,6 +1060,22 @@ class HqBackend extends Backend {
         _scheduleRetry();
       },
     );
+  }
+
+  Future<bool>? _again;
+
+  /// The board, the tasks and the open conversation. False: hq did not answer.
+  Future<bool> _reload() async {
+    if (_data == null) return false;
+    final open = openIdentity;
+    unawaited(taskProgress().then((_) {}, onError: (_) {}));
+    try {
+      if (open != null) unawaited(openConversation(open));
+      await _load();
+      return open == null || !_openFailed.contains(open);
+    } catch (_) {
+      return false;
+    }
   }
 
   /// Something came over the socket: the silence clock starts again.
@@ -844,17 +1115,19 @@ class HqBackend extends Backend {
     }
     if (type == 'live') {
       _replaying = false;
-      _holdRedraws = false;
       _connectedOnce = true;
-      _replayGuard?.cancel();
       final liveSeq = (e['seq'] as num?)?.toInt() ?? 0;
       if (liveSeq > _seq) _seq = liveSeq;
       final wasDown = _downSince != null;
       final resync = wasDown || _resync;
       _resync = false;
       _downSince = null;
-      _status = wasDown ? SystemStatus(LinkState.reconnected, updated: _replayed) : const SystemStatus(LinkState.online);
-      if (wasDown) {
+      _grace?.cancel();
+      _tries = 0;
+      final said = _saidDown;
+      _saidDown = false;
+      _status = said ? SystemStatus(LinkState.reconnected, updated: _replayed) : const SystemStatus(LinkState.online);
+      if (said) {
         _onlineAgain?.cancel();
         _onlineAgain = Timer(const Duration(seconds: 3), () {
           if (!_disposed && _status.state == LinkState.reconnected) {
@@ -865,10 +1138,21 @@ class HqBackend extends Backend {
       }
       // What happened while the link was gone (a delivery, a shift that ended, a tool that finished) is
       // in hq's state, not only in the replay: the board and the open conversation are fetched again.
-      if (resync) _refreshSoon();
       final open = openIdentity;
-      if (open != null && (resync || _openFailed.contains(open))) unawaited(openConversation(open));
-      notifyListeners();
+      if (!resync || _data == null) {
+        _release();
+        if (open != null && _openFailed.contains(open)) unawaited(openConversation(open));
+        notifyListeners();
+        return;
+      }
+      if (_holdRedraws) _hold(); // the guard starts again
+      final gen = _linkGen;
+      unawaited(() async {
+        if (!(await (_again ?? Future.value(false)))) await _reload();
+        if (_disposed || gen != _linkGen) return;
+        _release();
+        notifyListeners();
+      }());
       return;
     }
     final seq = (e['seq'] as num?)?.toInt() ?? 0;
@@ -990,6 +1274,7 @@ class HqBackend extends Backend {
     if (type == 'message.new') {
       final m = (e['data'] as Map).cast<String, dynamic>();
       final from = m['from_identity'] as String, to = m['to_identity'] as String;
+      _addToTail(from == 'owner' ? to : from, m);
       if (to == 'owner' && m['kind'] != 'system') {
         if (_buffer(from, e)) return;
         final chat = d.chats.putIfAbsent(from, () => Conversation(identityId: from, items: []));
@@ -1185,7 +1470,8 @@ class HqBackend extends Backend {
     _homeTick = null;
     _heartbeat = null;
     _replaying = false;
-    _holdRedraws = false;
+    _release();
+    _grace?.cancel();
     _wsSub?.cancel(); // before the close, so its onDone doesn't take the closing for a drop and retry
     _wsSub = null;
     _ws?.sink.close();
@@ -1392,6 +1678,7 @@ class HqBackend extends Backend {
   Future<void> _openConversation(String identityId) async {
     final d = _data;
     if (d == null) return;
+    _showTail(identityId, d);
     _midFetch[identityId] = [];
     try {
       final res = await Future.wait([
@@ -1412,18 +1699,10 @@ class HqBackend extends Backend {
         for (final m in (old?.items ?? const <ChatItem>[]).whereType<UserMsg>())
           if (m.replyTo?.askId != null && m.storedId == null) m,
       ];
-      for (final m in (res[0]['messages'] as List).cast<Map<String, dynamic>>().reversed) {
-        if (m['id'] is String && m['body'] is String && m['created_at'] is int) {
-          chat.refs[m['id'] as String] = RefMessage(
-            from: m['from_identity'] as String? ?? '',
-            to: m['to_identity'] as String? ?? '',
-            body: m['body'] as String,
-            ts: DateTime.fromMillisecondsSinceEpoch(m['created_at'] as int),
-            textRef: m['text_ref'] as String?,
-          );
-        }
-        final item = _messageItem(m, d, chat.items, typed: typed);
-        if (item != null) chat.items.add(item);
+      final messages = (res[0]['messages'] as List).cast<Map<String, dynamic>>();
+      _addMessages(chat, messages, d, typed: typed);
+      _keepTail(identityId, messages);
+      for (final m in messages) {
         // He read it: mark it handled so the worker's mailbox closes the loop (B.4).
         if (m['to_identity'] == 'owner' && m['kind'] != 'system' && m['state'] != 'handled') {
           unawaited(_send('POST', '/api/messages/${Uri.encodeComponent(m['id'] as String)}/handled'));
