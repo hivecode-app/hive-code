@@ -34,6 +34,9 @@ An installation is self-hosted. Asking each owner for a Firebase project, or shi
 - A phone without Play services gets only the 15-minute fallback.
 - After "Force stop" in Android's settings, nothing arrives until the app is opened. That is true of every option here.
 
+- Google sometimes hands out a registration that never works, or answers "gone" for the first seconds of a good one. `hq` tries each phone's registration when it is made, and the phone makes another when it is dead. In the runs for this change that was about one in five.
+- A browser holds a push for up to an hour while it is closed. If the message was read on the phone in the meantime, the browser still shows it, and closes it when the app is opened there.
+
 ## Sources
 
 [Doze and App Standby](https://developer.android.com/training/monitoring-device-state/doze-standby) · [FCM message priority](https://firebase.google.com/docs/cloud-messaging/android/message-priority) · [foreground service types](https://developer.android.com/develop/background-work/services/fgs/service-types) · [UnifiedPush embedded FCM distributor](https://unifiedpush.org/kdoc/embedded_fcm_distributor/)
