@@ -148,7 +148,7 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       + 'A time you committed to ("run the tests at 06:00", "check the CI in 20 minutes") goes in wake_at and wake_reason: hq keeps it and wakes you then, also after you rested or your shift rotated. '
       + 'A timer inside the session (CronCreate, ScheduleWakeup, Monitor, a loop in the background) dies when the session rests.', {
       state: s('State, e.g. working | blocked | idle | done. On the second server: needs-local when the task needs an emulator, the browser or the main server itself, and it moves there'),
-      note: s('Short note'),
+      note: s('Short note. With blocked: on whom and on what you wait. A team lead that ends a turn waiting for ' + O + '\'s answer to a question asked in plain text sends it: hq then does not wake the lead about a project that stands still'),
       task: s('A task assigned to you that you work on in this session, e.g. "1672": hq binds it to this session (running) and does not open another one for it. '
         + 'Send it once, with state "working", the moment you start on an assigned task that hq has not started for you (you were asked to start now). Refused if the task is not yours or this session is on another open task'),
       summary: s('With done: one line in ' + his + ' words on what changed for ' + him + ', no PR or task numbers.' + WORDS + 'e.g. "Photos in the chat upload from the phone too"'),
