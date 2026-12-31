@@ -281,3 +281,78 @@ test('switched off on the board: nothing', async () => {
     assert.equal(fromHq(env, 'shachar').length, 0);
   } finally { await env.cleanup(); }
 });
+
+/** He wrote to `to` at `t` (`answeredAt`: its turn stored a reply to him and marked his message handled). */
+function wrote(env: TestEnv, to: string, t: number, answeredAt?: number) {
+  const msg = env.hq.store.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, kind, body, state, ref, created_at) VALUES (?, ?, ?, 'tell', 'x', ?, ?, ?)`);
+  msg.run(`m-${t}`, 'owner', to, answeredAt ? 'handled' : 'seen', null, t);
+  if (answeredAt) msg.run(`m-${t}-reply`, to, 'owner', 'handled', `m-${t}`, answeredAt);
+}
+
+/** A turn of `identity` ended now. */
+const turn = (env: TestEnv, identity: string) => env.hq.store.emit('engine.result', identity, { shift: `${identity}-1`, ev: { kind: 'result' } });
+
+test('31/12: he wrote at 23:04:24, the lead answered at 23:04:42: his message is not open work', async () => {
+  const env = await stallEnv({});
+  try {
+    env.clock.t = BOUGHT;
+    await minutes(env, 10); // standing long before he wrote
+    env.clock.advance(MIN);
+    const now = env.hq.store.now();
+    wrote(env, 'shachar', now - 34_000, now - 16_000);
+    await env.hq.stallWatch.sweep();
+    await minutes(env, 30);
+    assert.equal(fromHq(env, 'shachar').length, 0);
+    assert.equal(fromHq(env, 'yoav').length, 0);
+  } finally { await env.cleanup(); }
+});
+
+test('his message that nothing answered is still open work, also after an earlier one that was answered', async () => {
+  const env = await stallEnv({});
+  try {
+    env.clock.t = BOUGHT;
+    wrote(env, 'shachar', BOUGHT - 2 * MIN, BOUGHT - MIN);
+    wrote(env, 'shachar', BOUGHT);
+    await minutes(env, 7);
+    const [alert] = fromHq(env, 'shachar');
+    assert.ok(alert);
+    assert.match(alert.body, /רן כתב ל-`shachar` ב-18:37/);
+  } finally { await env.cleanup(); }
+});
+
+test('a turn that began and ended between two sweeps is work: standing is counted from its end', async () => {
+  const env = await stallEnv();
+  try {
+    env.clock.t = BOUGHT;
+    await minutes(env, 4);
+    env.clock.advance(20_000);
+    wrote(env, 'shachar', env.hq.store.now() - 10_000, env.hq.store.now());
+    turn(env, 'shachar');
+    await minutes(env, STALL_AFTER_MS / MIN - 1);
+    assert.equal(fromHq(env, 'shachar').length, 0, 'not 5 minutes since its turn');
+    // The answer alone is not work that restarted: the items in open-gal.md still count (the 21/10 case).
+    await minutes(env, 2);
+    const [alert] = fromHq(env, 'shachar');
+    assert.ok(alert, 'it stands with open items');
+    assert.match(alert.body, /`open-gal.md` 2 פריטים פתוחים/);
+    assert.doesNotMatch(alert.body, /רן כתב/);
+  } finally { await env.cleanup(); }
+});
+
+test('the lead waits for his answer: an open question, or a plain one with `status` blocked, and open items stay quiet until he answers', async () => {
+  for (const how of ['ask', 'status'] as const) {
+    const env = await stallEnv();
+    try {
+      env.clock.t = BOUGHT;
+      wrote(env, 'shachar', BOUGHT - MIN, BOUGHT);
+      if (how === 'ask') env.hq.store.db.prepare(`INSERT INTO asks (id, from_identity, question, state, created_at) VALUES ('q', 'shachar', 'להמשיך?', 'open', ?)`).run(BOUGHT);
+      else status(env, 'shachar', { state: 'blocked', note: 'מחכה לתשובה של רן: להמשיך?' });
+      await minutes(env, 40);
+      assert.equal(fromHq(env, 'shachar').length, 0, how);
+      if (how === 'ask') env.hq.store.db.prepare(`UPDATE asks SET state = 'answered', answered_at = ? WHERE id = 'q'`).run(env.hq.store.now());
+      else wrote(env, 'shachar', env.hq.store.now(), env.hq.store.now() + 1000);
+      await minutes(env, 7);
+      assert.equal(fromHq(env, 'shachar').length, 1, `${how}: he answered and nothing moved`);
+    } finally { await env.cleanup(); }
+  }
+});
