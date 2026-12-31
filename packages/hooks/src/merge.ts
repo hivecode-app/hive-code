@@ -220,7 +220,7 @@ export async function ownersProblem(view: PrView, gate: OwnerGate, run: GhRun, c
     try {
       files = (await run(['api', '--paginate', `repos/${repo}/pulls/${n}/files`, '--jq', '.[].filename'], cwd, env)).split('\n').map((l) => l.trim()).filter(Boolean);
     } catch (e) {
-      return `the PR has ${view.changedFiles} files, and the list past the first ${files.length} could not be read (${e instanceof Error ? e.message.split('\n')[0] : String(e)}).`;
+      return `the PR has ${view.changedFiles} files, and the list past the first ${files.length} could not be read (${e instanceof Error ? e.message.split('\n')[0] : String(e)}). Try again.`;
     }
   }
   const owned = reviewItems(view).filter((it) => isOwnerReview(it.body))
@@ -233,11 +233,12 @@ export async function ownersProblem(view: PrView, gate: OwnerGate, run: GhRun, c
     if (!touched.length && !mine.length) continue;
     const last = mine.at(-1);
     const who = `\`${r.reviewer}\` (${r.area})`;
-    if (!last) return `the PR touches the area of ${who} (${touched.slice(0, 3).join(', ')}), and there is no \`## Owner review\` from them.`;
+    const ask = `Send the PR to \`${r.reviewer}\` for an owner review on the latest commit (\`reviewed: <headRefOid>\` and \`**Decision: approve**\`).`;
+    if (!last) return `the PR touches the area of ${who} (${touched.slice(0, 3).join(', ')}), and there is no \`## Owner review\` from them. ${ask}`;
     const decision = reviewDecision(last.body);
-    if (decision !== 'approve') return `the latest owner review of ${who} is ${decision ? '`changes`' : 'without a decision line'}.`;
+    if (decision !== 'approve') return `the latest owner review of ${who} is ${decision ? '`changes`' : 'without a decision line'}. ${decision ? `Fix what it asks and push, then: ${ask}` : ask}`;
     const sha = reviewedSha(last.body);
-    if (!sha) return `the latest owner review of ${who} has no \`reviewed: <sha>\` line, so it is not known which version it approved.`;
+    if (!sha) return `the latest owner review of ${who} has no \`reviewed: <sha>\` line, so it is not known which version it approved. ${ask}`;
     if (head.startsWith(sha)) continue;
     let changed = since.get(sha);
     if (!changed) {
@@ -247,7 +248,7 @@ export async function ownersProblem(view: PrView, gate: OwnerGate, run: GhRun, c
         // compare lists 300 files at most: a list that long may hide one in the area.
         if (changed.length >= 300) return `the owner approval of ${who} is on \`${sha.slice(0, 7)}\`, and ${changed.length}+ files changed since it, past what can be checked: send it to \`${r.reviewer}\` again.`;
       } catch (e) {
-        return `the owner approval of ${who} is on \`${sha.slice(0, 7)}\`, not the head, and the commits since it could not be read (${e instanceof Error ? e.message.split('\n')[0] : String(e)}).`;
+        return `the owner approval of ${who} is on \`${sha.slice(0, 7)}\`, not the head, and the commits since it could not be read (${e instanceof Error ? e.message.split('\n')[0] : String(e)}). Try again.`;
       }
       since.set(sha, changed);
     }

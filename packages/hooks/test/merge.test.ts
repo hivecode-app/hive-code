@@ -477,12 +477,12 @@ test('an owner clears their own `changes` under any of their names', async () =>
 
 test('an owner review without `reviewed:` does not say which version it approved', async () => {
   const r = await merge(pr([{ body: '## Owner review · Lior\n\n**Decision: approve**\n', createdAt: '1' }, narrowOk]));
-  assert.match(r!, /`lior`.*no `reviewed: <sha>` line/);
+  assert.match(r!, /`lior`.*no `reviewed: <sha>` line.*Send the PR to `lior` for an owner review/);
 });
 
 test("a PR in an owner's paths needs their review; the owner merging their own PR skips it", async () => {
   const p = () => pr([narrowOk], [], ['packages/hq/src/accounts.ts']);
-  assert.match((await merge(p()))!, /area of `tamar`.*accounts\.ts.*no `## Owner review`/);
+  assert.match((await merge(p()))!, /area of `tamar`.*accounts\.ts.*no `## Owner review`.*Send the PR to `tamar` for an owner review/);
   assert.equal(await merge(p(), 'tamar'), null);
   assert.equal(await merge(pr([narrowOk])), null, 'no owner path, no owner review: nothing to check');
   assert.equal(await checkMerge('gh pr merge 5', W, p().run, () => true), null, 'no charter: no owners');
@@ -497,7 +497,7 @@ test('CI that is not green blocks before the owners are asked', async () => {
 });
 
 test('compare that fails blocks', async () => {
-  assert.match((await merge(pr([{ body: ownerOk('Tamar', OLD), createdAt: '1' }, narrowOk], new Error('HTTP 404'))))!, /could not be read \(HTTP 404\)/);
+  assert.match((await merge(pr([{ body: ownerOk('Tamar', OLD), createdAt: '1' }, narrowOk], new Error('HTTP 404'))))!, /could not be read \(HTTP 404\)\. Try again\./);
 });
 
 test("an owner's or the designer's review is not the independent review", async () => {

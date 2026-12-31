@@ -1,4 +1,5 @@
-// The seven classes no worker may run (company/directives.md, "Authority"), refused in PreToolUse (#480).
+// The classes of commands no worker may run (listed for people in docs/install.md, "What workers cannot run"), refused in PreToolUse (#480).
+// Workers' instructions do not list them, so each refusal has to say what was blocked and what to do instead.
 // Workers run with bypassPermissions, so a PermissionRequest hook (the owner's ~/.claude/hooks/permission-authority.mjs)
 // fires only on the rare call that would still prompt: this check runs before every Bash call instead, from the engine,
 // so every installation has it. Deliberately tiny, as the owner's list is: pure destruction, an outage, or git that harms another worker.
@@ -27,8 +28,15 @@ export const REFUSE = {
   main: 'direct push to the main branch',
 } as const;
 
-/** What to do instead. A class without a line here has no other way: the owner is asked. */
-const INSTEAD: Partial<Record<string, string>> = {
+type Refusal = (typeof REFUSE)[keyof typeof REFUSE];
+
+/** What to do instead, for every class. */
+const INSTEAD: Record<Refusal, string> = {
+  [REFUSE.rm]: 'Delete only the directories you mean, by their full path (`rm -rf ~/projects/x/build`).',
+  [REFUSE.mkfs]: 'To test with a filesystem, use a directory in `$TMPDIR`. For more disk space, delete build output and caches you made.',
+  [REFUSE.dd]: 'Write to a regular file (`dd of=$TMPDIR/disk.img`), not to a device.',
+  [REFUSE.fork]: 'To test load, start a fixed number of processes with a time limit (`timeout 60 …`), under a `reserve`. If it is only text for a file, write it with the file tool.',
+  [REFUSE.power]: 'Restart only the service or container that needs it (`systemctl --user restart <unit>`, `docker restart <name>`).',
   [REFUSE.branch]: 'Leave the branch: hq cleans up a task\'s worktree and branch when the task closes, and `gh pr merge --squash --delete-branch` deletes a merged one. '
     + '`git branch -d` works on a branch that is already merged.',
   [REFUSE.worktree]: 'Leave the worktree: hq saves what is uncommitted in it and removes it when its task closes. '
@@ -93,7 +101,7 @@ function branchOf(dir: string): string | undefined {
 const pathOf = (p: string, dir: string, home: string): string => resolve(dir, p.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, () => home));
 
 /** The ordinary forms only, against a mistake: a name in a variable, an alias, `push --all` or a script is not looked for. */
-function checkGit(args: string[], place: Place, home: string): string | null {
+function checkGit(args: string[], place: Place, home: string): Refusal | null {
   let at = place;
   let i = 0;
   for (; args[i]?.startsWith('-'); i++) {
@@ -119,7 +127,7 @@ function checkGit(args: string[], place: Place, home: string): string | null {
   return hits ? REFUSE.main : null;
 }
 
-function checkSimple(words: string[], home: string, depth: number, place: Place): string | null {
+function checkSimple(words: string[], home: string, depth: number, place: Place): Refusal | null {
   const [path, ...args] = realCommand(words);
   if (!path) return null;
   const cmd = path.replace(/^.*\//, '');
@@ -145,13 +153,13 @@ function checkSimple(words: string[], home: string, depth: number, place: Place)
   return null;
 }
 
-function checkLine(command: string, home: string, place: Place, depth = 0): string | null {
+function checkLine(command: string, home: string, place: Place, depth = 0): Refusal | null {
   if (depth > 4) return null;
   if (isForkBomb(command)) return REFUSE.fork;
   const toks: Tok[] = lex(command);
   let words: string[] = [];
   const outer: Place[] = []; // a subshell's `cd` ends with it
-  const flush = (): string | null => { const r = checkSimple(words, home, depth, place); words = []; return r; };
+  const flush = (): Refusal | null => { const r = checkSimple(words, home, depth, place); words = []; return r; };
   for (let i = 0; i < toks.length; i++) {
     const t = toks[i]!;
     for (const sub of t.subs ?? []) { const r = checkLine(sub, home, { ...place }, depth + 1); if (r) return r; }
@@ -178,7 +186,6 @@ export function checkAuthority(input: { tool_name?: unknown; tool_input?: unknow
   if (typeof command !== 'string') return null;
   const why = checkLine(command, home, { dir: typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd() });
   return why
-    ? `Permission authority refused this: ${why}. ${INSTEAD[why] ?? ''}${INSTEAD[why] ? ' ' : ''}This class of command is never auto-approved `
-      + '(company/directives.md, Authority). If it is really needed, ask the owner directly.'
+    ? `Permission authority refused this: ${why}. Nothing in this command ran. ${INSTEAD[why]} If this exact command is really needed, ask the owner directly.`
     : null;
 }

@@ -171,7 +171,7 @@ test('system prompt (L0+L1): dossier, how to reply, Authority, charter; task wor
   const yoav = buildSystemPrompt(companyDir, { ...base, id: 'gal', name: 'גל', title: 'מנהל החברה' }, 'gal');
   assert.match(yoav, /You are גל, מנהל החברה/);
   assert.match(yoav, /# גל · מנהל החברה/);                      // the dossier itself
-  assert.match(yoav, /## The complete list of what is forbidden/);            // Authority, verbatim (directives.md)
+  assert.match(yoav, /## Do not invent restrictions/);            // Authority, verbatim (directives.md)
   assert.match(yoav, /`tell`/);
   assert.match(yoav, /שירה's identity is `owner`/);
   // chat.md §2.3א: with the owner the text is the reply; no tell back, no self-narration or delivery internals.
