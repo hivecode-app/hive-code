@@ -45,6 +45,9 @@ export class Suspensions {
   private cfg: HqConfig;
   private shifts: ShiftManager;
   private mailbox: Mailbox;
+  private launching = new Set<number>();
+  /** Urgent task → the task its notice named. Another urgent one is not offered the same task while the first waits. */
+  private offered = new Map<number, number>();
   constructor(s: Scheduler, store: Store, cfg: HqConfig, shifts: ShiftManager, mailbox: Mailbox) {
     this.s = s; this.store = store; this.cfg = cfg; this.shifts = shifts; this.mailbox = mailbox;
     store.onEvent((e) => {
@@ -71,7 +74,18 @@ export class Suspensions {
   }
 
   /** Its shift ended for the suspension, and it has not started again. */
-  held(id: number): boolean { return this.get(id)?.heldAt != null; }
+  held(id: number): boolean { return this.get(id)?.heldAt != null && !this.launching.has(id); }
+
+  /**
+   * Leads awake over an urgent task that still waits: told of it, or suspended a task for it. Their turn does not count
+   * against maxSlots meanwhile, or the slot they free goes to them and the urgent task waits for the end of their turn.
+   */
+  deciding(): Set<string> {
+    const by = new Map<number, string>();
+    for (const id of this.ids()) { const r = this.get(id); if (r) by.set(r.for, r.by); }
+    return new Set(this.s.queue().flatMap((t) => [by.get(t.id), t.priority === 0 ? this.mailbox.get(`task-${t.id}-urgent-wait`)?.to_identity : undefined])
+      .filter((x): x is string => !!x));
+  }
 
   /** The suspended task of this worker: its mail waits for the task's return, except the owner's (mailbox.waitsForStart). */
   heldFor(identity: string): TaskRow | null {
@@ -139,8 +153,8 @@ export class Suspensions {
     const r = this.get(t.id);
     if (!r) return no(409, `task ${t.id} is not suspended`, `משימה ${t.id} לא מושעית`);
     const asked = by === t.identity && !!this.store.db.prepare('SELECT 1 FROM messages WHERE to_identity = ? AND from_identity = ? AND created_at >= ? LIMIT 1').get(by, OWNER, r.at);
-    if (!asked && !this.mayDecide(by, t, undefined)) {
-      return no(403, `${by} may not resume task ${t.id}`, `את ההשעיה של משימה ${t.id} מבטל מי שמחליט עליה: ראש הצוות של הפרויקט או ${this.mailbox.label(this.cfg.managerId)}`);
+    if (!asked && !this.mayDecide(by, t, this.s.task(r.for))) {
+      return no(403, `${by} may not resume task ${t.id}`, `את ההשעיה של משימה ${t.id} מבטל מי שמחליט עליה: ראש הצוות של הפרויקט, ובין פרויקטים ${this.mailbox.label(this.cfg.managerId)}`);
     }
     this.store.emit('task.suspend_ended', t.identity, { id: t.id, by });
     const cur = t.identity ? this.shifts.current(t.identity) : undefined;
@@ -172,15 +186,22 @@ export class Suspensions {
     this.store.emit('task.suspended', t.identity, { id: t.id, for: r.for, by: r.by });
   }
 
-  /** scheduler.start: it is coming back. The record goes, and its brief says where it stands. */
+  /** scheduler.start, before the launch: what its brief says of where it stands. The record stays until the launch worked (came). */
   comingBack(id: number): string | null {
     const r = this.get(id);
-    if (!r) return null;
-    this.clear(id);
-    if (!r.heldAt) return null;
+    if (!r?.heldAt) return null;
+    this.launching.add(id);
     const f = this.s.task(r.for);
-    this.store.emit('task.unsuspended', this.s.task(id)?.identity ?? null, { id, for: r.for });
-    return `**The task was suspended${f ? ` for ${name(f)}` : ''} and goes on now.** Continue from your \`handoff\` and from what is in the worktree, not from the start. What ran in the background is gone: check its result, or run it again.`;
+    return `**The task was suspended${f ? ` for ${name(f)}` : ''} and goes on now.** Continue from your \`handoff\` and from what is in the worktree, not from the start. What ran in the background is gone: check its result, or run it again. A time estimate you had open was closed: if someone counts on it, give a new one.`;
+  }
+
+  /** scheduler.start, after the launch: a failed one leaves the task suspended, for the next try. */
+  came(id: number, ok: boolean): void {
+    this.launching.delete(id);
+    const r = ok ? this.get(id) : null;
+    if (!r) return;
+    this.clear(id);
+    if (r.heldAt) this.store.emit('task.unsuspended', this.s.task(id)?.identity ?? null, { id, for: r.for });
   }
 
   /** What a message to a suspended worker adds (only the owner's wakes it). */
@@ -235,15 +256,16 @@ export class Suspensions {
   }
 
   /**
-   * After a fill: a p0 that waits for room does not wait in silence. Whoever may decide hears it once, at once, with the
-   * running tasks that could step aside. hq names one and suspends none.
+   * After a fill: a p0 waits for room and a running task could step aside. Whoever may decide hears it once, at once, with
+   * the choices. hq names one and suspends none. With nothing to suspend no one is woken: that would only take more room.
    */
   urgentWaits(): void {
     if (!this.store.toggle('escalation')) return;
     const p0 = this.s.queue().filter((t) => t.priority === 0 && !this.s.isStarting(t.id) && !this.get(t.id));
     if (!p0.length) return;
     const slots = this.s.slots();
-    const taken = new Set<number>();
+    for (const id of this.offered.keys()) if (!p0.some((t) => t.id === id)) this.offered.delete(id);
+    const taken = new Set(this.offered.values());
     for (const f of p0) {
       const id = `task-${f.id}-urgent-wait`;
       if (this.mailbox.get(id) || this.s.placePending(f) || !this.s.waitsForRoom(f, slots)) continue;
@@ -259,14 +281,14 @@ export class Suspensions {
       if (to === f.identity) continue;
       const list = elsewhere ? running : own;
       const pick = free(list)[0];
-      if (pick) taken.add(pick.id);
+      if (!pick) continue;
+      taken.add(pick.id); this.offered.set(f.id, pick.id);
       const line = (t: TaskRow) => `- t${t.id} · p${t.priority}${elsewhere ? ` · ${t.project ?? 'no project'}` : ''} · ${t.title}${merging(t) ? ' · has an open PR, let it finish' : ''}`;
       this.mailbox.tell({ msg_id: id, from: 'hq', to, kind: 'system', priority: 'now',
         body: [`Task ${name(f)} at p0 waits for room: ${this.s.waitReason(f, slots)}.`,
-          list.length ? `Running now and less urgent${elsewhere ? ' (its own project has none to suspend, so it is yours to decide)' : ''}:\n${list.map(line).join('\n')}` : 'No less urgent task is running that would make room for it.',
-          pick ? `Worth suspending: t${pick.id}, ${list.some((t) => t.id !== pick.id && t.priority !== pick.priority) ? 'the least urgent' : 'the one that started last'}. It is your decision: \`suspend_team\` with \`team: "t${pick.id}"\` and \`for: "t${f.id}"\`. Its work is kept and it comes back by itself.`
-            : 'Nothing to suspend: it starts by itself as soon as there is room.'].join('\n\n') });
-      this.store.emit('task.urgent_wait', f.identity, { id: f.id, to, pick: pick?.id ?? null });
+          `Running now and less urgent${elsewhere ? ' (its own project has none to suspend, so it is yours to decide)' : ''}:\n${list.map(line).join('\n')}`,
+          `Worth suspending: t${pick.id}, ${list.some((t) => t.id !== pick.id && t.priority !== pick.priority) ? 'the least urgent' : 'the one that started last'}. It is your decision: \`suspend_team\` with \`team: "t${pick.id}"\` and \`for: "t${f.id}"\`. Its work is kept and it comes back by itself.`].join('\n\n') });
+      this.store.emit('task.urgent_wait', f.identity, { id: f.id, to, pick: pick.id });
     }
   }
 }

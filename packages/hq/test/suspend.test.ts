@@ -108,8 +108,6 @@ test('no handoff: the shift stops after the grace, and the suspended task waits 
     await until(() => state(hq, a.id) === 'interrupted', 'stopped');
     assert.equal(reason(hq, a.id).reason, 'מושעית בגלל "דחופה"');
     hq.scheduler.memInfo = mem;
-    // The lead the notice woke holds the slot until its shift is up.
-    await until(() => hq.scheduler.slots().free > 0, 'the lead is up');
     await hq.scheduler.fill();
     await running(hq, u.id);
     assert.equal(state(hq, a.id), 'interrupted');
@@ -119,6 +117,58 @@ test('no handoff: the shift stops after the grace, and the suspended task waits 
     const all = hq.mailbox.list('proj-ceo').map((m) => m.id);
     assert.equal(all.filter((id) => id.startsWith(`task-${a.id}-suspended-long-`)).length, 1);
     assert.equal(all.some((id) => id.startsWith(`task-${a.id}-stopped-`)), false);
+  } finally { await e.done(); }
+});
+
+test('the lead that decides is still in its turn, or starting: the slot it freed goes to the urgent task all the same', async () => {
+  for (const [st, turn] of [['live', 1], ['starting', 0]] as const) {
+    const e = await env(1);
+    try {
+      const { hq, op } = e;
+      const a = add(hq, 'רגילה', 2);
+      await running(hq, a.id);
+      const u = add(hq, 'דחופה', 0);
+      await until(() => hq.shifts.current('proj-ceo')?.state === 'live' && !hasPendingMail(hq.store.db, 'proj-ceo') || hq.mailbox.get(`task-${u.id}-urgent-wait`)?.state === 'delivered', 'the lead is up');
+      const lead = hq.shifts.current('proj-ceo')!.id;
+      op('proj-ceo', 'suspend_team', { team: `t${a.id}`, for: `t${u.id}` });
+      await until(() => hq.mailbox.list(hq.scheduler.task(a.id)!.identity!).some((m) => m.id.startsWith(`task-${a.id}-suspend-`) && m.state === 'delivered'), 'delivered');
+      read(e, a.id);
+      hq.store.db.prepare('UPDATE shifts SET state = ?, in_turn = ? WHERE id = ?').run(st, turn, lead);
+      assert.equal(hq.scheduler.slots().leads.active, 1);
+      op(hq.scheduler.task(a.id)!.identity!, 'handoff', { done: ['x'], next: ['y'] });
+      await running(hq, u.id);
+      assert.equal(state(hq, a.id), 'interrupted');
+      assert.equal(hq.scheduler.slots().free, 0, 'it counts again');
+    } finally { await e.done(); }
+  }
+});
+
+test('a return whose launch fails: still shown as suspended, and the next try has the note', async () => {
+  const e = await env(1);
+  try {
+    const { hq, op, clock, launcher, cfg } = e;
+    const a = add(hq, 'רגילה', 2);
+    await running(hq, a.id);
+    const who = hq.scheduler.task(a.id)!.identity!;
+    const u = add(hq, 'דחופה', 0);
+    await hq.scheduler.fill();
+    op('proj-ceo', 'suspend_team', { team: `t${a.id}`, for: `t${u.id}` });
+    op(who, 'handoff', { done: ['x'], next: ['y'] });
+    await until(() => hq.mailbox.list(who).some((m) => m.id.startsWith(`task-${a.id}-suspend-`) && m.state === 'delivered'), 'delivered');
+    read(e, a.id);
+    await hq.scheduler.sweep();
+    await running(hq, u.id);
+    clock.advance(cfg.timers.taskRetryMs);
+    launcher.fail = true;
+    await hq.scheduler.completeTask(u.id);
+    await until(() => !!hq.scheduler.lastStartError && !hq.scheduler.isStarting(a.id), 'its launch failed');
+    assert.match(reason(hq, a.id).reason!, /מושעית/);
+    launcher.fail = false;
+    clock.advance(10 * 60_000);
+    await hq.scheduler.sweep();
+    await running(hq, a.id);
+    assert.ok(hq.mailbox.list(who).some((m) => /The task was suspended for .*Continue from your `handoff`/s.test(m.body)));
+    assert.equal(hq.scheduler.suspensions.get(a.id), null);
   } finally { await e.done(); }
 });
 
@@ -255,6 +305,7 @@ test('who decides, and what is refused', async () => {
     refused(() => op('yoav', 'suspend_team', { team: `t${o.id}`, for: `t${u.id}` }), 409, /כבר מושעית/);
     refused(() => op('proj-ceo', 'suspend_team', { team: `t${a.id}`, for: `t${u.id}` }), 409, /כבר מפנה מקום/);
     refused(() => op(hq.scheduler.task(o.id)!.identity!, 'suspend_team', { team: `t${o.id}`, resume: true }), 403, /מבטל מי שמחליט/);
+    refused(() => op('other-ceo', 'suspend_team', { team: `t${o.id}`, resume: true }), 403, /מבטל מי שמחליט/);
     // The urgent task left meanwhile: nobody steps aside for nothing.
     await hq.scheduler.completeTask(u.id);
     await hq.scheduler.sweep();
@@ -280,9 +331,10 @@ test('the notice: a task with an open PR is not suggested, and with none of its 
     assert.match(m.body, new RegExp(`Worth suspending: t${o.id}\\b`));
     hq.store.db.prepare('UPDATE tasks SET priority = 0 WHERE id = ?').run(o.id);
     const u2 = add(hq, 'עוד דחופה', 0);
-    await until(() => !!hq.mailbox.get(`task-${u2.id}-urgent-wait`), 'told');
-    const m2 = hq.mailbox.get(`task-${u2.id}-urgent-wait`)!;
-    assert.equal(m2.to_identity, 'proj-ceo');
-    assert.match(m2.body, /Nothing to suspend/);
+    await hq.scheduler.fill();
+    assert.equal(hq.mailbox.get(`task-${u2.id}-urgent-wait`), undefined, 'nothing to suspend: no one is woken');
+    hq.store.db.prepare('UPDATE tasks SET priority = 1 WHERE id = ?').run(o.id);
+    await hq.scheduler.fill();
+    assert.equal(hq.mailbox.get(`task-${u2.id}-urgent-wait`), undefined, 'already offered for the first one');
   } finally { await e.done(); }
 });

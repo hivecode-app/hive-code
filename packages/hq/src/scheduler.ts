@@ -332,7 +332,7 @@ export class Scheduler {
 
   /** A task that ends (any way) cancels the estimates still open on it; the ones its worker closed with status done are already closed. */
   onTaskDone?: (id: number) => void;
-  /** A task parked or marked needs-decision freezes the estimates open on it (estimates.ts freezeForTask); `by` = who did it. */
+  /** A task parked, suspended or marked needs-decision freezes the estimates open on it (estimates.ts freezeForTask); `by` = who did it. */
   onTaskFrozen?: (id: number, by: string) => void;
   /** The wakes' pass (wakes.ts sweep), first in every sweep and in its own try. */
   onWakes?: () => void;
@@ -368,12 +368,14 @@ export class Scheduler {
    */
   slots() {
     const db = this.store.db;
-    const live = db.prepare(`SELECT s.task_id, s.in_turn, s.state, s.started_at, ${STANDING_SHIFT} AS standing FROM shifts s
+    const live = db.prepare(`SELECT s.identity, s.task_id, s.in_turn, s.state, s.started_at, ${STANDING_SHIFT} AS standing FROM shifts s
       LEFT JOIN identities i ON i.id = s.identity WHERE s.state IN ('starting','live') AND s.kind = 'work' AND s.machine = 'local'`)
-      .all({ mgr: this.cfg.managerId }) as { task_id: number | null; in_turn: number; state: string; started_at: number; standing: number }[];
+      .all({ mgr: this.cfg.managerId }) as { identity: string; task_id: number | null; in_turn: number; state: string; started_at: number; standing: number }[];
     const leadShifts = live.filter((s) => s.standing && s.task_id == null);
     const idle = leadShifts.filter((s) => s.state === 'live' && !s.in_turn).length;
     const active = leadShifts.length - idle;
+    const deciding = active ? this.suspensions.deciding() : null;
+    const excused = deciding ? leadShifts.filter((s) => !(s.state === 'live' && !s.in_turn) && deciding.has(s.identity)).length : 0;
     // A shift that just started has not grown to its working size, so MemAvailable still shows its memory as free:
     // for its first minutes a working shift holds RSS_work in full (else every sweep would start another on the same free memory).
     const rampSince = this.store.now() - RAMP_MS;
@@ -390,14 +392,14 @@ export class Scheduler {
     const mem = this.memInfo();
     const starting = [...this.starting.values()].filter((m) => m === LOCAL).length;
     const held = this.heldMb() + Math.max(young, starting) * this.cfg.capacity.rssWorkMb;
-    const c = capacity(this.cfg, mem, tasks + active, held);
+    const c = capacity(this.cfg, mem, tasks + active - excused, held);
     // #224: the machine itself, whatever loads it (a CI runner, a build outside the shifts): over the load or short of
     // memory for one more shift, nothing starts, and the queue says why.
     const { load1, cpus } = this.loadInfo();
     const load = cpus > 0 ? Math.round((load1 / cpus) * 100) / 100 : null;
     const overLoad = load != null && load > this.cfg.capacity.maxLoad;
     const mp = memPressure(this.cfg.capacity, mem);
-    const shortMem = c.free === 0 && tasks + active < this.cfg.capacity.maxSlots && (mp.stalled || mem.availableMb - held - mp.reserveMb < this.cfg.capacity.rssWorkMb);
+    const shortMem = c.free === 0 && tasks + active - excused < this.cfg.capacity.maxSlots && (mp.stalled || mem.availableMb - held - mp.reserveMb < this.cfg.capacity.rssWorkMb);
     const pressure: 'load' | 'memory' | null = overLoad ? 'load' : shortMem ? 'memory' : null;
     // Why memory is short, for the queue's words (pressure-watch): stalling, swap gone, or just not enough free. Over the load too: a p0 waits for it.
     const memWhy: 'stalled' | 'swap' | null = !shortMem ? null : mp.stalled ? 'stalled' : mp.swapLow ? 'swap' : null;
@@ -1062,6 +1064,7 @@ export class Scheduler {
       // spareTurn: a message may have started a turn during the worktree setup. The task waits for it, no backoff.
       row = await this.shifts.request(identity, { kind: 'work', reason: 'task', taskId: t.id, cwd: ws?.path, forceNew: fresh, spareTurn: fresh });
     } catch (e) {
+      this.suspensions.came(t.id, false);
       if (!(e instanceof ShiftBusyError)) {
         // #224: a launch that failed (spawn, systemd) tries again after a longer backoff; his inbox hears nothing.
         this.startFailed(t.id, `launch: ${(e as Error).message}`);
@@ -1070,6 +1073,7 @@ export class Scheduler {
       this.lastStartAt.delete(t.id);
       return false;
     }
+    this.suspensions.came(t.id, true);
     // The identity already had a live shift (no new launch): bind the task to it so its end closes the loop.
     if (row.task_id !== t.id) this.shifts.setFields(row.id, { task_id: t.id });
     const set = this.store.db.prepare(`UPDATE tasks SET state = 'running', shift_id = ?, started_at = COALESCE(started_at, ?), updated_at = ?
