@@ -4,7 +4,7 @@ import { companyDirOf, ENV, ownerReviewsOfRepo, readServersData, serversDirOf, s
 import { checkAuthority } from './authority.ts';
 import { companyRepo, contractGate } from './contract.ts';
 import { bounded, checkToolUse, companySetupPending, PATCH_TOOL, patchTargets, TooComplex } from './guard.ts';
-import { HEAVY_EVENT, heavyReminder } from './heavy.ts';
+import { HEAVY_EVENT, heavyCall } from './heavy.ts';
 import { checkMerge, detectMerges, type GhRun, type OwnersFor } from './merge.ts';
 import { CARD_EVENT, serverCard, SETTLED_EVENT, settledAsk } from './server-card.ts';
 import { appendSpool, logHookError, UNKNOWN_SHIFT } from './spool.ts';
@@ -13,8 +13,9 @@ import { wakeFromTool } from './wake.ts';
 export interface PreToolUseOutput {
   hookSpecificOutput: {
     hookEventName: 'PreToolUse';
-    permissionDecision?: 'deny';
+    permissionDecision?: 'deny' | 'allow';
     permissionDecisionReason?: string;
+    updatedInput?: Record<string, unknown>;
     additionalContext?: string;
   };
 }
@@ -164,15 +165,19 @@ export async function preToolUse(payload: unknown, o: PreToolUseOptions): Promis
     }
   }
   const notes: string[] = [];
-  // Stage 4 of resource management: a reminder, never a block. The event is how the false-positive rate is measured.
+  let changed: Record<string, unknown> | undefined;
+  // Codex takes a changed call only with an `allow`. On Claude an `allow` would skip the checks of auto mode, so it gets none.
+  const codex = typeof (payload as { turn_id?: unknown } | null)?.turn_id === 'string';
   try {
-    const command = input.tool_input?.command;
-    const reminder = input.tool_name === 'Bash' && typeof command === 'string' ? bounded(() => heavyReminder(command)) : null;
-    if (reminder) {
-      notes.push(reminder.text);
-      spool(HEAVY_EVENT, { class: reminder.hit.class, what: reminder.hit.what, command });
+    const args = input.tool_input as (Record<string, unknown> & { command: string }) | undefined;
+    const heavy = known && input.tool_name === 'Bash' && typeof args?.command === 'string' ? bounded(() => heavyCall(args, codex)) : null;
+    if (heavy) {
+      spool(HEAVY_EVENT, { class: heavy.hit.class, what: heavy.hit.what, command: args!.command, refused: !heavy.input });
+      if (!heavy.input) return denyOutput(heavy.text);
+      notes.push(heavy.text);
+      changed = heavy.input;
     }
-  } catch (e) { logHookError(o.stateRoot, 'heavy-reminder', e); }
+  } catch (e) { logHookError(o.stateRoot, 'heavy-queue', e); }
   // What already happened on the server the call names. Any error is silence, the call goes on.
   if (known) try {
     const card = bounded(() => serverCard(input, serversData, cardDir));
@@ -181,5 +186,6 @@ export async function preToolUse(payload: unknown, o: PreToolUseOptions): Promis
       spool(CARD_EVENT, { tool: input.tool_name, servers: card.servers, faults: card.faults, notes: card.notes });
     }
   } catch (e) { logHookError(o.stateRoot, 'server-card', e); }
-  return notes.length ? { hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: notes.join('\n\n') } } : null;
+  return notes.length ? { hookSpecificOutput: { hookEventName: 'PreToolUse',
+    ...(changed ? { ...(codex ? { permissionDecision: 'allow' as const } : {}), updatedInput: changed } : {}), additionalContext: notes.join('\n\n') } } : null;
 }

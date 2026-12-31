@@ -1,19 +1,19 @@
-// PreToolUse reminder (resources-design.md §1, stage 4): a known heavy command that runs without `company-run`.
-// A reminder only, never a block (the owner's call for the first week); every hit is spooled so the false-positive
-// rate can be measured. Pure except `serverState`, which reads /proc and nothing else (a hook never touches the network).
-import { readFileSync } from 'node:fs';
-import { cpus } from 'node:os';
+// A known heavy command enters the company's queue by itself: the hook puts `company-run --class <class> --` before it, and
+// the command waits for its turn in its own terminal (packages/mcp-company/src/run.ts). The weight is the class, and the
+// class is by what the command is. A command that cannot be changed is refused with the line to run. What no text shows (a
+// script of a project that runs a build) is that script's to queue, with `company-run` inside it; hq's unreserved-watch
+// finds the rest by what it uses. Pure: it reads nothing outside the command.
 import { basename } from 'node:path';
-import { lex } from './guard.ts';
+import { lex, type Tok } from './guard.ts';
 
-export const HEAVY_EVENT = 'PreToolUse.heavy-unreserved';
+export const HEAVY_EVENT = 'PreToolUse.heavy-queued';
 
 export interface HeavyHit {
   /** the reservation class (`reserve` class name) the command belongs to */
-  class: 'test-full' | 'build' | 'docker' | 'smoke';
+  class: 'test-full' | 'test-files' | 'build' | 'docker' | 'smoke';
   /** the command as detected, e.g. `flutter test` */
   what: string;
-  /** the machine it runs on, when it runs over `ssh <host> '<command>'`: the reservation and the scope are made there */
+  /** the machine it runs on, when it runs over `ssh <host> '<command>'`: it waits for a place there */
   host?: string;
 }
 
@@ -37,27 +37,35 @@ const FLUTTER_BUILD = /^(apk|appbundle|aar|ios|ipa|ios-framework|macos|linux|win
 
 const SEPARATORS = new Set(['&&', '||', ';', ';;', '|', '|&', '&', '(', ')']);
 /** Words that run the next command without changing what it is. */
-const WRAPPERS = new Set(['env', 'time', 'nice', 'sudo', 'nohup', 'exec', 'command', 'ionice', 'stdbuf']);
+const WRAPPERS = new Set(['env', 'time', 'nice', 'sudo', 'nohup', 'exec', 'command', 'builtin', 'ionice', 'stdbuf', 'setsid', 'xargs']);
+/** What the shell itself reads before a command: `company-run` goes after them, and before every program that wraps the command (`timeout`, `nice`). */
+const SHELL_WORDS = new Set(['{', '!', 'if', 'then', 'else', 'elif', 'do', 'while', 'until', 'time', 'exec', 'command', 'builtin']);
 /** A wrapper's flags whose next word is a value (`nice -n 10 cmd`, `sudo -u builder cmd`): not the command. */
-const WRAPPER_VALUE_FLAGS: Record<string, string[]> = { nice: ['-n'], ionice: ['-c', '-n', '-p'], env: ['-u', '-C', '-S'], sudo: ['-u', '-g', '-C', '-D', '-h', '-p'] };
+const WRAPPER_VALUE_FLAGS: Record<string, string[]> = { nice: ['-n'], ionice: ['-c', '-n', '-p'], env: ['-u', '-C', '-S'], sudo: ['-u', '-g', '-C', '-D', '-h', '-p'], exec: ['-a'],
+  xargs: ['-I', '-n', '-P', '-L', '-s', '-d', '-E', '-a'] };
 /** `flutter test` flags that narrow a run to a few tests. */
 const NARROW_FLAGS = /^(--name|--plain-name|-n|-N|--tags|-t|--exclude-tags|-x)(=|$)/;
 
-/** Task 3608: this many test files in one run, with no test name, are a full run (as three packages of `go`): on 22/12 lists of files loaded the servers with no reminder. */
+/** Task 3608: this many test files in one run, with no test name, wait in the queue too: on 22/12 lists of files loaded the servers. */
 const MANY_FILES = 3;
+/** Over this many files the run weighs as much as the full one. */
+const FULL_FILES = 10;
+const byFiles = (n: number): 'test-files' | 'test-full' => (n > FULL_FILES ? 'test-full' : 'test-files');
 
-/** A positional word of `flutter test` that names a file or a directory: a focused run, up to two files. */
-function focusedFlutterTest(rest: string[]): boolean {
-  if (!rest.some((a) => NARROW_FLAGS.test(a)) && rest.filter((a) => !a.startsWith('-') && a.endsWith('.dart')).length >= MANY_FILES) return false;
-  return rest.some((a) => (!a.startsWith('-') && (a.endsWith('.dart') || a.includes('/') || a === 'test' || a === 'integration_test')) || NARROW_FLAGS.test(a));
+/** The class of a `flutter test`, or null when a word names a file or a directory: a focused run, up to two files. */
+function flutterTestClass(rest: string[]): 'test-files' | 'test-full' | null {
+  const files = rest.some((a) => NARROW_FLAGS.test(a)) ? 0 : rest.filter((a) => !a.startsWith('-') && a.endsWith('.dart')).length;
+  if (files >= MANY_FILES) return byFiles(files);
+  const focused = rest.some((a) => (!a.startsWith('-') && (a.endsWith('.dart') || a.includes('/') || a === 'test' || a === 'integration_test')) || NARROW_FLAGS.test(a));
+  return focused ? null : 'test-full';
 }
 
 /**
  * Task 2269: a full run of a JS or Python test runner (jest, vitest, playwright, node --test, pytest), and of a package
  * script that runs one (`npm test`, `npm run test:unit`), loaded hq-host to 52 on 19/11 next to an unreserved go build.
  * A run is focused when a word names a test file (`a.test.ts`, `e2e/x.spec.ts:24`, `t.py::case`) or a test name
- * (`-t`, `-g`, `-k`, `--test-name-pattern`); a directory, a glob, a list built at run time (`$(ls …)`) or MANY_FILES files
- * is the full run.
+ * (`-t`, `-g`, `-k`, `--test-name-pattern`); a directory, a glob or a list built at run time (`$(ls …)`) is the full run,
+ * and MANY_FILES files are `test-files`, which does not wait for a full run to end.
  */
 const TEST_FILE = /\.([cm]?[jt]sx?|py)(:\d+)?$|::/;
 /** One test inside a file (`e2e/x.spec.ts:24`, `t.py::case`): a test name, however many of them. */
@@ -76,25 +84,26 @@ const BOOL_FLAGS = new Set(['--silent', '--ci', '--runInBand', '-i', '--verbose'
 const TREE = /(^|\/)(\.|src|lib|app|tests?|__tests__|specs?|e2e|unit|integration|v\d+)\/?$/;
 
 /**
- * Whether the arguments narrow a test run. With `filters` (jest, vitest, playwright) a positional word is a pattern
+ * The class of a test run by its arguments, null when they narrow it. With `filters` (jest, vitest, playwright) a positional word is a pattern
  * on the file path, so `src/__tests__/v2/contract` is one file and only a tree root is the full run; without it
  * (node --test, pytest) a positional word is a path, and only a file is focused. `$f` is a file from a loop.
  * A word right after a flag nobody listed may be its value (`--retries 2`, `--pool forks`): it counts only when it
- * names a test file, so an unknown flag makes a reminder too many, never one too few.
+ * names a test file, so an unknown flag makes one run too many wait, never one that skips the queue.
  */
-function focusedRun(args: string[], filters = false): boolean {
-  let afterFlag = false; let files = 0; let one = false;
+function runClass(args: string[], filters = false): 'test-files' | 'test-full' | null {
+  let afterFlag = false; let files = 0; let one = false; let wide = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     const after = afterFlag; afterFlag = false;
     if (VALUE_FLAGS.has(a)) { i++; continue; }
-    if (NAME_FILTER.test(a)) return true;
+    if (NAME_FILTER.test(a)) return null;
     if (a.startsWith('-')) { afterFlag = !a.includes('=') && !BOOL_FLAGS.has(a); continue; }
-    if (a.includes('*') || a.includes('$(') || a.includes('`')) continue;
+    if (a.includes('*') || a.includes('$(') || a.includes('`')) { wide = true; continue; }
     if (TEST_FILE.test(a)) { if (ONE_TEST.test(a)) one = true; else files += /\{([^{}]*,[^{}]*)\}/.exec(a)?.[1]!.split(',').length ?? 1; continue; }
     if (!after && (a.startsWith('$') || (filters && !TREE.test(a)))) files++;
   }
-  return files < MANY_FILES && (one || files > 0);
+  if (files >= MANY_FILES) return wide ? 'test-full' : byFiles(files);
+  return one || files > 0 ? null : 'test-full';
 }
 
 /** A package script that runs the tests: `test`, `test:unit`, `test-all`, `e2e`. */
@@ -126,24 +135,25 @@ function packageScript(name: string, args: string[]): HeavyHit | null {
   }
   if (!script || !TEST_SCRIPT.test(script)) return null;
   // What follows the script goes to its runner, most often jest or vitest: read as their filters.
-  if (focusedRun(scriptArgs.filter((a) => a !== '--'), true)) return null;
-  return { class: /e2e|playwright|smoke/.test(script) ? 'smoke' : 'test-full', what: `${name} ${script === 'test' ? 'test' : `run ${script}`}` };
+  const cls = runClass(scriptArgs.filter((a) => a !== '--'), true);
+  return cls && { class: /e2e|playwright|smoke/.test(script) ? 'smoke' : cls, what: `${name} ${script === 'test' ? 'test' : `run ${script}`}` };
 }
 
 /** jest, vitest, playwright, node --test (also through tsx or ts-node), pytest: the full run, or null. */
 function testRunner(name: string, args: string[]): HeavyHit | null {
+  const hit = (what: string, rest: string[], filters = false): HeavyHit | null => { const cls = runClass(rest, filters); return cls && { class: cls, what }; };
   if (name === 'jest' || name === 'vitest') {
     const rest = name === 'vitest' && ['run', 'watch', 'dev'].includes(args[0] ?? '') ? args.slice(1) : args;
     if (name === 'vitest' && ['related', 'list', 'bench', 'init'].includes(rest[0] ?? '')) return null;
-    return focusedRun(rest, true) ? null : { class: 'test-full', what: name };
+    return hit(name, rest, true);
   }
   if (name === 'playwright') {
     if (args[0] !== 'test') return null;
-    return focusedRun(args.slice(1), true) ? null : { class: 'smoke', what: 'playwright test' };
+    return runClass(args.slice(1), true) && { class: 'smoke', what: 'playwright test' };
   }
-  if (['node', 'tsx', 'ts-node'].includes(name) && args.includes('--test')) return focusedRun(args) ? null : { class: 'test-full', what: `${name} --test` };
-  if (name === 'pytest' || name === 'py.test') return focusedRun(args) ? null : { class: 'test-full', what: 'pytest' };
-  if (/^python[0-9.]*$/.test(name) && args[0] === '-m' && args[1] === 'pytest') return focusedRun(args.slice(2)) ? null : { class: 'test-full', what: 'pytest' };
+  if (['node', 'tsx', 'ts-node'].includes(name) && args.includes('--test')) return hit(`${name} --test`, args);
+  if (name === 'pytest' || name === 'py.test') return hit('pytest', args);
+  if (/^python[0-9.]*$/.test(name) && args[0] === '-m' && args[1] === 'pytest') return hit('pytest', args.slice(2));
   return null;
 }
 
@@ -170,16 +180,18 @@ function goPackages(args: string[]): { pkgs: string[]; named: boolean } {
   return { pkgs, named };
 }
 
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
 function classify(words: string[]): HeavyHit | null {
   let w = [...words];
   for (;;) {
-    while (w.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(w[0]!)) w.shift();
+    while (w.length && (ASSIGNMENT.test(w[0]!) || SHELL_WORDS.has(w[0]!) && !WRAPPERS.has(w[0]!))) w.shift();
     if (w.length && WRAPPERS.has(w[0]!)) {
       const values = WRAPPER_VALUE_FLAGS[w.shift()!] ?? [];
       while (w[0]?.startsWith('-')) { if (values.includes(w.shift()!)) w.shift(); }
       continue;
     }
-    // `timeout 30m cmd`, `flock file cmd`: not a reservation, so the command under them is still unreserved.
+    // `timeout 30m cmd`, `flock file cmd`: not a place in the queue, so the command under them still needs one.
     if (w[0] === 'timeout' || w[0] === 'flock') { w.shift(); while (w[0]?.startsWith('-')) w.shift(); w.shift(); continue; }
     break;
   }
@@ -187,7 +199,11 @@ function classify(words: string[]): HeavyHit | null {
   if (!cmd) return null;
   const name = basename(cmd);
   if (name === 'company-run') return null;
-  if ((name === 'bash' || name === 'sh') && args[0] === '-c' && typeof args[1] === 'string') return scan(args[1]);
+  if (/^(ba|z|da)?sh$/.test(name)) {
+    const c = args.findIndex((a) => /^-[a-z]*c$/.test(a));
+    return c >= 0 && args[c + 1] ? scan(args[c + 1]!) : null;
+  }
+  if (name === 'eval') return scan(args.join(' '));
   // Task 2477: a worker on a node built an APK with `ssh hq-host '… flutter build apk'`; its Gradle and Kotlin daemons
   // stayed in the ssh session's scope, 2.4GB that no project owned, for an hour after the build.
   if (name === 'ssh') {
@@ -197,12 +213,14 @@ function classify(words: string[]): HeavyHit | null {
   }
   if (name === 'flutter') {
     const sub = args.findIndex((a) => !a.startsWith('-'));
-    if (sub >= 0 && args[sub] === 'test' && !focusedFlutterTest(args.slice(sub + 1))) return { class: 'test-full', what: 'flutter test' };
+    const cls = sub >= 0 && args[sub] === 'test' ? flutterTestClass(args.slice(sub + 1)) : null;
+    if (cls) return { class: cls, what: 'flutter test' };
     const target = args.slice(sub + 1).find((a) => !a.startsWith('-'));
     if (sub >= 0 && args[sub] === 'build' && target && FLUTTER_BUILD.test(target)) return { class: 'build', what: `flutter build ${target}` };
     return null;
   }
-  if (name === 'gradlew' || name === 'gradlew.bat' || name === 'gradle') return { class: 'build', what: name };
+  // `gradlew --stop` and `--version` build nothing.
+  if ((name === 'gradlew' || name === 'gradlew.bat' || name === 'gradle') && args.some((a) => !a.startsWith('-'))) return { class: 'build', what: name };
   // Task 1547: `go vet ./...` and the links of a Go test (0.5–0.75GB each, three at once) were what froze hq on 08/11 at 07:12.
   // The whole module (`./...`) is heavy; one package is a focused run, as `flutter test <file>`.
   // `build` for all three: `test-full` waits for every `flutter test` in the company (its exclusive key).
@@ -244,58 +262,101 @@ function classify(words: string[]): HeavyHit | null {
   return null;
 }
 
-/** The first known heavy command in a Bash command line that is not under `company-run`, or null. */
-export function scan(command: string): HeavyHit | null {
-  let seg: string[] = [];
-  const subs: string[] = [];
+/** The simple commands of a command line, each with its words and where each word starts, and what runs inside its words. */
+function* segments(command: string): Generator<{ words: string[]; at: number[]; subs: { text: string; from: number }[] }> {
+  const starts: number[] = [];
+  const toks: Tok[] = lex(command, starts);
+  let words: string[] = []; let at: number[] = []; let subs: { text: string; from: number }[] = [];
   let redirect = false;
-  for (const t of [...lex(command), { op: ';' }]) {
+  for (let i = 0; i <= toks.length; i++) {
+    const t = toks[i] ?? { op: ';' };
     if (t.op && SEPARATORS.has(t.op)) {
-      const hit = classify(seg);
-      if (hit) return hit;
-      seg = []; redirect = false;
+      yield { words, at, subs };
+      words = []; at = []; subs = []; redirect = false;
     } else if (t.op) redirect = true; // `> out.log`, `2>&1`, `<<EOF`: the next word is where, not an argument
     else if (t.w !== undefined) {
-      if (!redirect) seg.push(t.w);
-      redirect = false; subs.push(...(t.subs ?? []));
+      if (!redirect) { words.push(t.w); at.push(starts[i]!); }
+      redirect = false; subs.push(...(t.subs ?? []).map((text) => ({ text, from: starts[i]! })));
     }
+  }
+}
+
+/** The first known heavy command in a Bash command line that is not under `company-run`, or null. */
+export function scan(command: string): HeavyHit | null {
+  const subs: string[] = [];
+  for (const s of segments(command)) {
+    const hit = classify(s.words);
+    if (hit) return hit;
+    subs.push(...s.subs.map((x) => x.text));
   }
   for (const s of subs) { const hit = scan(s); if (hit) return hit; }
   return null;
 }
 
-export interface ServerState { memAvailMb: number | null; memTotalMb: number | null; load1: number | null; cpus: number }
+/** Classes whose weight is by the command alone, also when the worker wrote another one. A project's own class stays. */
+const KNOWN = new Set<string>(['test-full', 'test-files', 'build', 'docker', 'smoke']);
 
-/** This machine's memory and load, from /proc. Missing numbers are null, never guessed. */
-export function serverState(read: (p: string) => string = (p) => readFileSync(p, 'utf8')): ServerState {
-  const num = (text: string, key: string): number | null => {
-    const m = new RegExp(`^${key}:\\s+(\\d+)`, 'm').exec(text);
-    return m ? Math.round(Number(m[1]) / 1024) : null;
-  };
-  let mem = ''; let load = '';
-  try { mem = read('/proc/meminfo'); } catch { /* unknown */ }
-  try { load = read('/proc/loadavg'); } catch { /* unknown */ }
-  const l = Number(load.split(' ')[0]);
-  return { memAvailMb: num(mem, 'MemAvailable'), memTotalMb: num(mem, 'MemTotal'), load1: load && Number.isFinite(l) ? l : null, cpus: cpus().length };
-}
-
-export function describeState(s: ServerState): string {
-  const gb = (mb: number) => (mb / 1024).toFixed(1);
-  const mem = s.memAvailMb !== null && s.memTotalMb !== null ? `${gb(s.memAvailMb)}GB of ${gb(s.memTotalMb)}GB memory free` : 'memory not read';
-  const load = s.load1 !== null ? `load ${s.load1.toFixed(1)} on ${s.cpus} cores` : 'load not read';
-  return `${mem}, ${load}`;
-}
-
-/** The reminder, or null when the command is not a known heavy one. */
-export function heavyReminder(command: string, state: ServerState = serverState()): { hit: HeavyHit; text: string } | null {
-  const hit = scan(command);
+/** `company-run -- npm test`, with no class or with a lighter one than the command's: where the class goes. */
+function ownRun(words: string[], at: number[], i: number): Edit | null {
+  const dash = words.indexOf('--', i);
+  if (dash < 0 || words.slice(i, dash).some((w) => w.startsWith('--lease'))) return null;
+  const hit = classify(words.slice(dash + 1));
   if (!hit) return null;
+  const c = words.slice(0, dash).indexOf('--class', i);
+  if (c < 0) return { at: at[dash]!, cut: 0, text: `--class ${hit.class} `, hit };
+  const said = words[c + 1]!;
+  return KNOWN.has(said) && said !== hit.class ? { at: at[c + 1]!, cut: said.length, text: hit.class, hit } : null;
+}
+
+interface Edit { at: number; cut: number; text: string; hit: HeavyHit }
+
+function edits(command: string): Edit[] {
+  const out: Edit[] = [];
+  for (const { words, at, subs } of segments(command)) {
+    let i = 0;
+    while (i < words.length && (ASSIGNMENT.test(words[i]!) || SHELL_WORDS.has(words[i]!))) {
+      const word = words[i++]!;
+      while (['time', 'exec', 'command'].includes(word) && words[i]?.startsWith('-')) i += word === 'exec' && words[i] === '-a' ? 2 : 1;
+    }
+    if (i < words.length && basename(words[i]!) === 'company-run') { const e = ownRun(words, at, i); if (e) out.push(e); }
+    const hit = classify(words);
+    // Its lines go to the command's own stderr, also when the command itself is redirected or piped (`2>&1 | tail`).
+    // `eval` is the shell's own: there is no program to put under company-run.
+    if (hit && i < words.length && words[i] !== 'eval') out.push({ at: at[i]!, cut: 0, hit, text: `9>&2 company-run --status-fd 9 --class ${hit.class}${hit.host ? ` --machine ${hit.host}` : ''} -- ` });
+    for (const s of subs) {
+      const from = [`$(${s.text}`, `\`${s.text}`].map((x) => { const k = command.indexOf(x, s.from); return k < 0 ? k : k + x.length - s.text.length; }).find((k) => k >= 0);
+      if (from !== undefined) out.push(...edits(s.text).map((e) => ({ ...e, at: e.at + from })));
+    }
+  }
+  return out;
+}
+
+/** The command with every heavy part of it in the queue: null when it has none; `command` is null when it cannot be written so. */
+export function queued(command: string): { hit: HeavyHit; command: string | null } | null {
+  const first = scan(command);
+  const list = [...new Map(edits(command).map((e) => [e.at, e])).values()].sort((a, b) => b.at - a.at);
+  if (!first && !list.length) return null;
+  let text = command;
+  for (const e of list) text = text.slice(0, e.at) + e.text + text.slice(e.at + e.cut);
+  return { hit: first ?? list.at(-1)!.hit, command: scan(text) ? null : text };
+}
+
+/** Claude Code moves a foreground command to the background after this at the most, and stops one in the background after this. */
+const FOREGROUND_MS = 600_000;
+const BACKGROUND_MS = 7_200_000;
+
+/** What the hook answers about a heavy command: the call as it runs, or why not, and what the worker should know. `codex`: the call is Codex's. */
+export function heavyCall(input: Record<string, unknown> & { command: string }, codex: boolean): { hit: HeavyHit; input: Record<string, unknown> | null; text: string } | null {
+  const q = queued(input.command);
+  if (!q) return null;
+  const { hit } = q;
+  if (q.command === null) {
+    return { hit, input: null, text: `Blocked: \`${hit.what}\` is a heavy run and waits for its turn in the queue, and it could not be put there inside this command. Run it as a command of its own: \`company-run --class ${hit.class} -- <command>\`.` };
+  }
+  const time = codex ? {} : { timeout: input.run_in_background === true ? BACKGROUND_MS : FOREGROUND_MS };
   return {
-    hit,
-    text: `Reminder: \`${hit.what}\` is a heavy command, and it has no reservation (\`company-run\`). The server is shared by all shifts. Server state now: ${describeState(state)}. `
-      + (hit.host
-        ? `The command is not blocked. It runs on \`${hit.host}\`, so the reservation and the scope are made there: \`reserve\` with \`class: "${hit.class}"\` and \`machine: "${hit.host}"\`, then \`ssh ${hit.host} '~/projects/agent-company/scripts/company-run --lease <lease> -- <command>'\` (a non-interactive ssh has no \`company-run\` on its PATH). Without it, what the build leaves behind (a Gradle daemon) stays on that machine, in a session no project owns. `
-        : `The command is not blocked. Before running it: \`reserve\` with \`class: "${hit.class}"\`, then \`company-run --lease <lease> -- <command>\`. `)
-      + 'If this is not a heavy run (for example a focused test that was not recognized, or docker for something small), carry on as usual.',
+    hit, input: { ...input, command: q.command, ...time },
+    text: `\`${hit.what}\` is a heavy run, so it went into the queue (\`company-run\`): it waits for its turn, says what it waits for, and then runs. Exit code 75 means its turn did not come and it did not run. `
+      + (codex ? 'Keep polling it until it ends, and do not end the turn before: nothing wakes you when it ends.' : 'If it moves to the background, do not start it again: you are called back when it ends.'),
   };
 }

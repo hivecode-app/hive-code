@@ -1,20 +1,20 @@
 // Heavy work with no reservation, found by what it uses and not by its command (task 2479). On 22/11 at 16:24 a shift ran a
 // load test (`bash ./drain.sh`) on hq-host with no `reserve`: the load was 600–618 on 8 cpus for 16 minutes and hq lost the
-// spawner of ci-host. The hook (packages/hooks/src/heavy.ts) knows commands by a list, and a script of a project is never on it.
+// spawner of ci-host. The hook (packages/hooks/src/heavy.ts) puts the commands it knows in the queue; a script of a project it does not know.
 // Here, every reading of the resources (every 30 seconds, on every machine hq reads), a unit that is not under a lease and
 // that uses, for SUSTAIN_MS in a row, CPU_PCT of CPU, or RUNNING_MIN threads running at once, or MEM_MB of memory:
-//   1. its owner hears once: stop and run it through `reserve` / `company-run`;
-//   2. ESCALATE_MS later, still over on CPU or threads: hq lowers its CPU weight (CPUWeight=LOW_WEIGHT) and says so. Never a kill;
+//   1. is noted (the event `unreserved.warn`);
+//   2. ESCALATE_MS later, still over on CPU or threads: hq lowers its CPU weight (CPUWeight=LOW_WEIGHT). Never a kill;
 //   3. CALM_MS under every limit: the weight goes back to what it was, and the incident is over.
-// A unit is a shift (company-shift@<id>.service: its identity hears) or a scope nobody owns as a unit (an ssh session,
+// All of it is silent: a worker hears nothing, because by then the run was often over and there was nothing to do.
+// A unit is a shift (company-shift@<id>.service) or a scope nobody owns as a unit (an ssh session,
 // session-N.scope): a worktree in where its commands stand, or a project in resources.map, says whose; else the monitoring
 // lead. A shift with a lease on that machine, company-run's own scope, CI and docker are not watched; nor a worker's ssh
 // session on a machine where a shift elsewhere holds a lease (agent-company#650: the lease's work, reached over ssh). The thresholds
 // are below. The automation is `unreserved-watch` in org.yaml.
 // Task 3608: on a machine over its maxLoad (the scheduler's gate) the CPU limit is LOADED_CPU_PCT. On 22/12 hq-host stood at a
-// load of 34 on 8 cpus from many runs together, each under CPU_PCT, and nobody heard. The steps are the same; only the limit is.
-// Only a shift is slowed down: hq started it. A scope is someone's session, and whoever is responsible for it only hears.
-// What is shown of a command never holds its arguments' values (safeCommand).
+// load of 34 on 8 cpus from many runs together, each under CPU_PCT. The steps are the same; only the limit is.
+// Only a shift is slowed down: hq started it. A scope is someone's session, and is only noted.
 // Task 2588: a container outlives the command that started it (`docker run -d`, `compose up -d` under company-run), and its
 // lease is released when the command returns. A running container whose lease ended, or that has no lease label and was
 // started from a task's worktree, LEFTOVER_MS in a row with no lease of that task on the machine: whoever started it hears,
@@ -27,7 +27,6 @@ import { leaseName } from './leases.ts';
 import { shiftsSlice } from './memory-limit.ts';
 import { projectLead } from './org.ts';
 import { LOCAL, q } from './nodes.ts';
-import { safeCommand } from './proc.ts';
 
 export const AUTOMATION = 'unreserved-watch';
 /** 3 cores. In 6 hours of readings on hq-host (22/11) a shift went over this for more than 30 s 4 times, each an unreserved run. */
@@ -138,7 +137,7 @@ export class UnreservedWatch {
         if (loaded && !overLimits(u, r.cpus).cpu && over.cpu) st.loaded = loaded; else delete st.loaded;
         delete st.calm;
         if (!st.warned) {
-          if (r.at - st.since >= SUSTAIN_MS) this.warn(machine, u, st, r.at, who.label, over.cpu);
+          if (r.at - st.since >= SUSTAIN_MS) this.warn(machine, u, st, r.at, who.label);
         } else if (u.shift && !st.lowered && over.cpu && r.at - st.warned >= ESCALATE_MS) {
           await this.lower(machine, u, st, r.at);
         }
@@ -280,23 +279,16 @@ export class UnreservedWatch {
     for (const [to, lines] of due) {
       const id = createHash('sha1').update(`${machine}\0${to}\0${at}`).digest('hex').slice(0, 10);
       this.hq.mailbox.tell({ msg_id: `unreserved-${id}-containers`, from: 'hq', to, kind: 'system', priority: 'next', body:
-        `${lines.length === 1 ? 'קונטיינר רץ' : `${lines.length} קונטיינרים רצים`} ב-${where} בלי הזמנה פעילה, כבר ${LEFTOVER_MS / 60_000} דקות לפחות:
+        `${lines.length === 1 ? 'קונטיינר רץ' : `${lines.length} קונטיינרים רצים`} ב-${where} בלי ריצה פעילה שמשתמשת בהם, כבר ${LEFTOVER_MS / 60_000} דקות לפחות:
 ${lines.join('\n')}
-\`company-run\` משחרר את ההזמנה כשהפקודה חוזרת, וקונטיינר שהיא הרימה (\`docker run -d\`, \`docker compose up -d\`) ממשיך לרוץ ולתפוס מקום שאף אחד לא רואה. אם הוא אמור לרוץ קבוע (סימולטור, תצוגה שנכנסים אליה בקישור): לרשום אותו ב-\`services:\` באמנה של הפרויקט, ואז hq לא מתריע עליו. אם הוא כבר לא נחוץ: \`docker rm -f <שם>\` או \`docker compose down\`${machine === 'local' ? '' : ` (ב-${where})`}. אם עוד צריך אותו: \`reserve\`${machine === 'local' ? '' : ` עם \`machine: "${machine}"\``} מחדש, ולהריץ את מה שמשתמש בו תחת \`company-run\`. hq לא עוצר קונטיינרים.` });
+המקום בתור משתחרר כשהפקודה חוזרת, וקונטיינר שהיא הרימה (\`docker run -d\`, \`docker compose up -d\`) ממשיך לרוץ ולתפוס מקום שאף אחד לא רואה. אם הוא אמור לרוץ קבוע (סימולטור, תצוגה שנכנסים אליה בקישור): לרשום אותו ב-\`services:\` באמנה של הפרויקט, ואז hq לא מתריע עליו. אם הוא כבר לא נחוץ: \`docker rm -f <שם>\` או \`docker compose down\`${machine === 'local' ? '' : ` (ב-${where})`}. hq לא עוצר קונטיינרים.` });
     }
   }
 
-  private warn(machine: string, u: Usage, st: State, at: number, label: string, cpu: boolean): void {
+  private warn(machine: string, u: Usage, st: State, at: number, label: string): void {
     st.warned = at;
     st.label = label;
-    const where = this.hq.resources.labelOf(machine);
-    const secs = Math.round((at - st.since) / 1000);
-    const cmds = [...new Set((u.cmd ?? '').split(' ;; ').map((c) => safeCommand(c.trim().split(/\s+/))).filter(Boolean))];
-    const cmd = cmds.length ? `\nהפקודות שם: \`${cmds.slice(0, 5).join('\`, \`')}\`` : '';
-    this.tell(st, `${st.label} ב-${where}: ${st.reasons.join(', ')} כבר ${secs} שניות, בלי הזמנה (\`reserve\`). השרת משותף לכל המשמרות, ועומס כזה תוקע את כולן ואת hq.${st.loaded ? ` השרת עמוס עכשיו (עומס ${st.loaded}), ולכן הסף ירד מ-${CPU_PCT / 100} ליבות ל-${LOADED_CPU_PCT / 100}. אם זו ריצה ממוקדת שמסתיימת בדקה הקרובה, אפשר להמשיך. אחרת:` : ''}
-לעצור את הפקודה ולהריץ אותה דרך \`reserve\` ואז \`company-run --lease <lease> -- <command>\`${machine === 'local' ? '' : ` (ב-${where}: \`reserve\` עם \`machine: "${machine}"\`)`}.
-${cpu && !u.shift ? 'שום דבר לא נהרג ולא מואט: hq לא הפעיל את זה.' : cpu ? `אם זה נמשך עוד ${ESCALATE_MS / 60_000} דקות, hq מוריד ל-\`${unitName(u.unit!)}\` עדיפות מעבד (\`CPUWeight=${LOW_WEIGHT}\`). שום דבר לא נהרג.` : 'שום דבר לא נהרג ולא מואט: הזיכרון הוא של כל המשמרות, ומה שמחזיק אותו צריך לעבור להזמנה.'}${cmd}`, 'warn');
-    this.hq.store.emit('unreserved.warn', st.to, { machine, unit: u.unit, shift: u.shift ?? null, reasons: st.reasons, since: st.since });
+    this.hq.store.emit('unreserved.warn', st.to, { machine, unit: u.unit, shift: u.shift ?? null, reasons: st.reasons, since: st.since, ...(st.loaded ? { loaded: st.loaded } : {}) });
   }
 
   private async lower(machine: string, u: Usage, st: State, at: number): Promise<void> {
@@ -309,10 +301,6 @@ ${cpu && !u.shift ? 'שום דבר לא נהרג ולא מואט: hq לא הפע
     } catch (e) {
       st.lowerError = (e as Error).message.slice(0, 200);
     }
-    const where = this.hq.resources.labelOf(machine);
-    this.tell(st, st.lowerError
-      ? `${st.label} ב-${where}: עדיין ${st.reasons.join(', ')} בלי הזמנה, ${Math.round((at - st.since) / 60_000)} דקות. ניסיתי להוריד ל-\`${unitName(u.unit!)}\` עדיפות מעבד ולא הצלחתי: ${st.lowerError}. לעצור את הפקודה ולהריץ אותה דרך \`reserve\` / \`company-run\`.`
-      : `${st.label} ב-${where}: עדיין ${st.reasons.join(', ')} בלי הזמנה, ${Math.round((at - st.since) / 60_000)} דקות. hq הוריד ל-\`${unitName(u.unit!)}\` עדיפות מעבד (\`CPUWeight=${LOW_WEIGHT}\`): הפקודה ממשיכה לרוץ, ומקבלת מעבד רק כשאחרים לא צריכים אותו. העדיפות חוזרת אחרי ${CALM_MS / 60_000} דקות רגועות. לעצור ולהריץ דרך \`reserve\` / \`company-run\`.`, 'lower');
     this.hq.store.emit('unreserved.lowered', st.to, { machine, unit: u.unit, shift: u.shift ?? null, weight: LOW_WEIGHT, orig: st.orig ?? null, error: st.lowerError ?? null });
   }
 
@@ -354,12 +342,6 @@ ${cpu && !u.shift ? 'שום דבר לא נהרג ולא מואט: hq לא הפע
   private async keepMemory(machine: string): Promise<void> {
     // Its own sweep, seconds later, reports a failure; here one must not look like a weight that was not set.
     if (machine === LOCAL) await this.hq.memoryLimit.sweep().catch(() => {});
-  }
-
-  private tell(st: State, body: string, step: 'warn' | 'lower'): void {
-    if (!st.to) return;
-    const id = createHash('sha1').update(`${st.label}\0${st.since}`).digest('hex').slice(0, 10);
-    this.hq.mailbox.tell({ msg_id: `unreserved-${id}-${step}`, from: 'hq', to: st.to, kind: 'system', priority: 'now', body });
   }
 
   private load(): Map<string, State> {

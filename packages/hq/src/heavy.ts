@@ -1,5 +1,5 @@
-// The heavy classes (resources-design.md §1): what a worker must `reserve` before it runs a build, a full test, docker or a
-// smoke. Defined in the company's defaults (hq.config.json `heavy.classes`) and, for what is heavy in one project, in its
+// The heavy classes (resources-design.md §1): how much a build, a full test, docker or a smoke weighs in the queue (leases.ts).
+// The hook gives a command its class by what it is (packages/hooks/src/heavy.ts). Defined in the company's defaults (hq.config.json `heavy.classes`) and, for what is heavy in one project, in its
 // charter (`heavy:`); a charter's class wins over the default of the same name. A class nobody defined is `unavailable`.
 
 export interface HeavyClass {
@@ -53,6 +53,8 @@ const NAME = /^[a-z][a-z0-9-]{0,31}$/;
 export const DEFAULT_HEAVY: Record<string, unknown>[] = [
   { class: 'build', mem: '8GB', cpu: 4, disk: '6GB', timeout: '30m', env: { GRADLE_OPTS: '-Dorg.gradle.daemon=false' } },
   { class: 'test-full', mem: '3GB', cpu: 2, exclusive: 'flutter-test', timeout: '30m' },
+  // A few test files by name: it does not wait for a full run to end, only for room.
+  { class: 'test-files', mem: '3GB', cpu: 2, timeout: '10m' },
   { class: 'docker', mem: '4GB', cpu: 2, disk: '4GB', timeout: '30m' },
   { class: 'smoke', mem: '2GB', cpu: 2, timeout: '15m' },
 ];
@@ -77,10 +79,10 @@ export function parseHeavy(v: unknown): HeavyClass[] {
   return out;
 }
 
-/** The classes a project can reserve: the company's, with the charter's replacing the same name. */
+/** The classes of a project: the engine's, which the hook names, then the company's and the charter's, each replacing the same name. */
 export function classesFor(defaults: unknown, charter: HeavyClass[]): Map<string, HeavyClass> {
   const m = new Map<string, HeavyClass>();
-  for (const c of [...parseHeavy(defaults), ...charter]) m.set(c.name, c);
+  for (const c of [...parseHeavy(DEFAULT_HEAVY), ...parseHeavy(defaults), ...charter]) m.set(c.name, c);
   return m;
 }
 

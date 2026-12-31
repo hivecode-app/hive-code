@@ -1,4 +1,8 @@
-// reserve / release (resources-design.md §1, §3): a worker asks hq for a place before a heavy command (a build, a full test,
+// The queue of heavy commands (resources-design.md §1, §3). `company-run -- <cmd>` waits in it by itself, in the worker's
+// terminal: it asks here every two seconds with a key of its own (`run`), and a run that stops asking loses its place
+// (RUN_LOST_MS). `reserve` is the same queue by hand: for a deploy, for a command on another machine, and for shifts that
+// began before company-run could wait. Nothing about a place is sent to a worker's mailbox: it is in the terminal.
+// reserve / release: a worker asks hq for a place before a heavy command (a build, a full test,
 // docker, a smoke) and gets one of three answers:
 //   granted      a lease: `company-run --lease L -- <cmd>` runs the command in a systemd scope with the class's ceiling
 //   queued       no place now. The call comes back within the wait (90s) with who holds it, the place in the queue and an
@@ -49,6 +53,8 @@ export const BEAT_LOST_MS = 90_000;
 export const UNCLAIMED_MS = 5 * 60_000;
 /** A queued lease whose worker stopped asking goes after this long. */
 export const ABANDONED_MS = 5 * 60_000;
+/** A company-run that waits in the queue asks every two seconds: silent this long, it is gone. The same for a place it was given and did not take. */
+export const RUN_LOST_MS = 30_000;
 /** Task 3367: a lower-priority lease still held this long after its worker heard that a p0 waits goes to the manager. */
 export const URGENT_ESCALATE_MS = 5 * 60_000;
 
@@ -78,6 +84,8 @@ export interface LeaseRow {
   released_at: number | null; release_reason: Reason | null; exit_code: number | null;
   /** reserve's `minutes` (null = the class's timeout, timeout_ms), the upper ceiling (null on an old lease = timeout_ms), and when it was renewed past what it asked. */
   asked_ms: number | null; max_ms: number | null; renewed_at: number | null;
+  /** the company-run that waits by itself; null = `reserve` by hand */
+  run_key: string | null;
 }
 
 /** What reserve answers. `message` is Hebrew and says what to do next. */
@@ -91,6 +99,11 @@ export interface LeaseReply {
   position?: number;
   eta_min?: number;
   alternative?: string;
+  /** queued: what it waits for and until when, as phrases company-run prints */
+  why?: string;
+  when?: string;
+  /** unavailable: no machine by this name is the company's */
+  unknown_machine?: true;
 }
 
 /** A lease as the app shows it. */
@@ -453,7 +466,7 @@ export class Leases {
   }
 
   /** Grants the queue of a machine in order while it fits; the first that waits for memory or for CPU holds back all behind it. */
-  promote(machine: string, own?: number): LeaseRow[] {
+  promote(machine: string): LeaseRow[] {
     const given: LeaseRow[] = [];
     for (const q of this.queue(machine)) {
       const blocked = this.blockedBy(q, this.granted(machine));
@@ -468,18 +481,8 @@ export class Leases {
       this.db.prepare(`UPDATE leases SET state = 'granted', granted_at = ?, polled_at = ? WHERE id = ? AND state = 'queued'`).run(now, now, q.id);
       this.hq.store.emit('lease.granted', q.identity, { lease: leaseName(q.id), class: q.class, machine, waited_ms: now - q.created_at });
       given.push(this.row(q.id)!);
-      // A worker who is not inside the call that waits for this lease hears of it: its place is held until company-run takes it.
-      if (q.id !== own) this.grantedFromQueue(this.row(q.id)!);
     }
     return given;
-  }
-
-  private grantedFromQueue(r: LeaseRow): void {
-    this.hq.mailbox.tell({
-      msg_id: `lease-${r.id}-granted`, from: 'hq', to: r.identity, kind: 'system', priority: 'next',
-      body: `יש מקום ל-${r.class} ב-${r.machine}: ${leaseName(r.id)} ניתנה לך מהתור. מריצים דרך \`${this.runOf(r)}\`; ` +
-        `אם אף פקודה לא רצה תחתיה תוך ${UNCLAIMED_MS / 60_000} דקות היא חוזרת, כדי שמי שמחכה אחריך יקבל מקום. ${RUN_FALLBACK}`,
-    });
   }
 
   async request(body: unknown): Promise<LeaseReply | RunPlan | { state: string; reason?: string; remaining_ms?: number } | { ok: true }> {
@@ -517,11 +520,12 @@ export class Leases {
       if (!name) throw new LeaseError(400, 'reserve: pass class, or lease to go on with one');
       const machine = this.machineOf(asS(b.machine)) ?? who.machine;
       // A retry (the reply was lost) is the same lease: one that waits, or was granted and nobody ran under yet.
-      const same = this.db.prepare(`SELECT * FROM leases WHERE shift = ? AND class = ? AND machine = ? AND (state = 'queued' OR (state = 'granted' AND attached_at IS NULL)) ORDER BY id LIMIT 1`);
-      const find = () => same.get(shift, name, machine) as LeaseRow | undefined;
+      const run = asS(b.run) ?? null;
+      const same = this.db.prepare(`SELECT * FROM leases WHERE shift = ? AND class = ? AND machine = ? AND run_key IS ? AND (state = 'queued' OR (state = 'granted' AND attached_at IS NULL)) ORDER BY id LIMIT 1`);
+      const find = () => same.get(shift, name, machine, run) as LeaseRow | undefined;
       let open = find();
       if (!open) {
-        const no = this.refused(who.project, name, machine, askedMs) ?? (b.byHq === true ? null : await this.noWay(who.machine, machine));
+        const no = this.refused(who.project, name, machine, askedMs, run !== null) ?? (b.byHq === true ? null : await this.noWay(who.machine, machine));
         if (no) return no;
         open = find(); // the retry may have come while the way was tried
       }
@@ -530,7 +534,7 @@ export class Leases {
         if (changed) return changed;
         row = this.row(open.id)!;
       } else {
-        row = this.create(identity, shift, who, name, machine, asS(b.note) ?? null, askedMs);
+        row = this.create(identity, shift, who, name, machine, asS(b.note) ?? null, askedMs, run);
       }
     }
     // The try of the way is part of `wait`: the worker's call has a limit of its own.
@@ -538,34 +542,35 @@ export class Leases {
   }
 
   /** The `unavailable` answer of a class that cannot run on this machine at all, or null. */
-  private refused(project: string | null, name: string, machine: string, askedMs: number | null): LeaseReply | null {
+  private refused(project: string | null, name: string, machine: string, askedMs: number | null, run: boolean): LeaseReply | null {
     const { cls, known } = this.classOf(project, name);
     if (!cls) {
-      return { status: 'unavailable', message: `המחלקה "${name}" לא מוגדרת. המחלקות הקיימות: ${known.join(', ') || 'אין'}. מחלקה חדשה מוסיפים בבלוק \`heavy:\` באמנת הפרויקט (class, mem, cpu, timeout), או ב-\`heavy.classes\` של hq.config.json לכל החברה. עד שתוגדר אפשר להמשיך כמו היום, בלי הזמנה.` };
+      return { status: 'unavailable', message: `המחלקה "${name}" לא מוגדרת. המחלקות הקיימות: ${known.join(', ') || 'אין'}. מחלקה חדשה מוסיפים בבלוק \`heavy:\` באמנת הפרויקט (class, mem, cpu, timeout), או ב-\`heavy.classes\` של hq.config.json לכל החברה.` };
     }
     const over = this.overMax(project, name, askedMs, machine);
     if (over) return over;
     if (!this.machines().includes(machine)) {
-      return { status: 'unavailable', message: `אין מכונה בשם "${machine}". המכונות: ${this.machines().join(', ')}.` };
+      return { status: 'unavailable', unknown_machine: true, message: `אין מכונה בשם "${machine}". המכונות: ${this.machines().join(', ')}.` };
     }
     const budget = this.budgetMb(machine);
     if (budget === null) {
       return { status: 'unavailable', machine, message: `המכונה ${machine} לא עונה עכשיו, ולכן אי אפשר להזמין בה מקום.`, alternative: this.alternative(cls, machine) };
     }
-    if (cls.memMb > budget) {
+    // A run that waits by itself has no other way to run: on a small server it takes the whole budget, and runs alone.
+    if (cls.memMb > budget && !run) {
       return { status: 'unavailable', machine, message: `${name} צריך ${cls.memMb}MB, ובתקציב של ${machine} יש ${budget}MB. לא יהיה בה מקום גם כשהכול פנוי.`, alternative: this.alternative(cls, machine) };
     }
     return null;
   }
 
   /** A new queued lease, of a class that is not `refused`. */
-  private create(identity: string, shift: string, who: { task: number | null; project: string | null; priority: number }, name: string, machine: string, note: string | null, askedMs: number | null): LeaseRow {
+  private create(identity: string, shift: string, who: { task: number | null; project: string | null; priority: number }, name: string, machine: string, note: string | null, askedMs: number | null, run: string | null): LeaseRow {
     const cls = this.classOf(who.project, name).cls!;
     const now = this.now();
-    const id = Number(this.db.prepare(`INSERT INTO leases (identity, shift, task, project, class, machine, note, priority, mem_mb, cpu, exclusive, timeout_ms, asked_ms, max_ms, state, created_at, polled_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`).run(identity, shift, who.task, who.project, name, machine, note, who.priority, cls.memMb, cls.cpu, cls.exclusive, askedMs ?? cls.timeoutMs, askedMs, cls.maxMs, now, now).lastInsertRowid);
+    const id = Number(this.db.prepare(`INSERT INTO leases (identity, shift, task, project, class, machine, note, priority, mem_mb, cpu, exclusive, timeout_ms, asked_ms, max_ms, run_key, state, created_at, polled_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`).run(identity, shift, who.task, who.project, name, machine, note, who.priority, run ? Math.min(cls.memMb, this.budgetMb(machine) ?? cls.memMb) : cls.memMb, cls.cpu, cls.exclusive, askedMs ?? cls.timeoutMs, askedMs, cls.maxMs, run, now, now).lastInsertRowid);
     this.hq.store.emit('lease.requested', identity, { lease: leaseName(id), class: name, machine, task: who.task });
-    this.promote(machine, id);
+    this.promote(machine);
     return this.row(id)!;
   }
 
@@ -616,7 +621,7 @@ export class Leases {
       row = this.row(row.id)!;
       if (row.state === 'queued') {
         this.db.prepare('UPDATE leases SET polled_at = ? WHERE id = ?').run(this.now(), row.id);
-        this.promote(row.machine, row.id);
+        this.promote(row.machine);
         row = this.row(row.id)!;
       }
       if (row.state !== 'queued' || this.wall.now() >= until) break;
@@ -664,7 +669,7 @@ export class Leases {
       : cpuLeft != null ? `לכל המאוחר בעוד כ-${etaMin} דקות, גם אם המעבד עוד עמוס (אז עם תקרת מעבד של ${r.cpu} ליבות)`
         : latest ? `לכל המאוחר בעוד כ-${etaMin} דקות, בתקרה העליונה של מי שמחזיק` : `הערכה: כ-${etaMin} דקות`;
     return {
-      status: 'queued', lease, machine: r.machine, position, ...(noEta ? {} : { eta_min: etaMin }), ...(holder ? { holder: this.holderText(holder) } : {}),
+      status: 'queued', lease, machine: r.machine, position, ...(noEta ? {} : { eta_min: etaMin }), ...(holder ? { holder: this.holderText(holder) } : {}), why, when,
       message: `אין מקום ל-${r.class} ב-${r.machine} עכשיו. ${why}. מקום בתור: ${position}. ${when}. ממשיכים במה שלא תלוי בזה וחוזרים עם \`reserve\` ו-\`lease: "${lease}"\` (שומר לך את המקום בתור; אם לא חוזרים תוך ${ABANDONED_MS / 60_000} דקות הוא מתפנה).`,
     };
   }
@@ -746,14 +751,15 @@ export class Leases {
     // After hq itself was down the beats could not arrive: the clock of a beat starts when hq did.
     for (const r of this.list()) {
       if (r.state === 'queued') {
-        if (now - r.polled_at > ABANDONED_MS) this.end(r.id, 'abandoned');
+        // A run could not ask while hq was down: its silence counts from when hq is up.
+        if (r.run_key ? now - Math.max(r.polled_at, this.startedAt) > RUN_LOST_MS : now - r.polled_at > ABANDONED_MS) this.end(r.id, 'abandoned');
         continue;
       }
       const sh = r.shift ? this.db.prepare('SELECT state FROM shifts WHERE id = ?').get(r.shift) as { state: string } | undefined : undefined;
       if (r.shift && (!sh || sh.state === 'ended' || sh.state === 'dead')) this.end(r.id, 'shift-ended');
-      else if (now - (r.granted_at ?? now) > this.hardMs(r)) this.timedOut(r);
+      else if (now - (r.granted_at ?? now) > this.hardMs(r)) this.end(r.id, 'timeout');
       else if (r.attached_at && now - Math.max(r.beat_at ?? 0, this.startedAt) > BEAT_LOST_MS) this.end(r.id, 'connection-lost');
-      else if (!r.attached_at && now - (r.granted_at ?? now) > UNCLAIMED_MS) this.end(r.id, 'unclaimed');
+      else if (!r.attached_at && now - Math.max(r.granted_at ?? now, r.run_key ? this.startedAt : 0) > (r.run_key ? RUN_LOST_MS : UNCLAIMED_MS)) this.end(r.id, 'unclaimed');
       else if (r.attached_at && !r.renewed_at && now - (r.granted_at ?? now) > r.timeout_ms) this.renewed(r);
     }
     for (const m of this.machines()) this.promote(m);
@@ -782,7 +788,7 @@ export class Leases {
           msg_id: `lease-${r.id}-urgent-t${u.id}-${u.since}`, from: 'hq', to: r.identity, kind: 'system', priority: 'now',
           body: `משימה דחופה (p0) מחכה להתחיל ב-${m}, כי השרת עמוס: ${task} (${u.title}). ההזמנה שלך ${leaseName(r.id)} (${r.class}${r.task ? `, משימה ${r.task}` : ''}) ` +
             `תופסת שם מקום. לסיים בדקות הקרובות, או לעצור את הריצה ולשחרר (\`release\` עם \`lease: "${leaseName(r.id)}"\`), ולהמשיך אחרי שהמשימה הדחופה עלתה. ` +
-            `hq לא עוצר אותה בעצמו. עד שהמשימה הדחופה עולה, \`reserve\` חדש של עבודה כבדה ב-${m} מחכה בתור.`,
+            `hq לא עוצר אותה בעצמו. עד שהמשימה הדחופה עולה, ריצה כבדה חדשה ב-${m} מחכה בתור.`,
         });
         if (now - told.created_at >= URGENT_ESCALATE_MS) late.push(r);
       }
@@ -796,25 +802,11 @@ export class Leases {
     }
   }
 
-  /** What it asked passed and company-run still beats: the lease goes on, up to its upper ceiling. The worker hears it once, not urgent. */
+  /** What it asked passed and company-run still beats: the lease goes on, up to its upper ceiling. Whoever waits sees it in what the queue says. */
   private renewed(r: LeaseRow): void {
     const now = this.now();
     this.db.prepare('UPDATE leases SET renewed_at = ? WHERE id = ?').run(now, r.id);
     const max = this.hardMs(r);
     this.hq.store.emit('lease.renewed', r.identity, { lease: leaseName(r.id), class: r.class, machine: r.machine, asked_ms: r.timeout_ms, max_ms: max, waiting: this.queue(r.machine).length });
-    this.hq.mailbox.tell({
-      msg_id: `lease-${r.id}-renewed`, from: 'hq', to: r.identity, kind: 'system', priority: 'later',
-      body: `ההזמנה ${leaseName(r.id)} (${r.class}) עברה את ${mins(r.timeout_ms)} הדקות ${r.asked_ms !== null ? 'שביקשת' : 'של המחלקה'}, והפקודה עוד רצה: היא מתחדשת כל עוד company-run רץ, עד ${mins(max)} דקות מתחילתה. ` +
-        `מי שמחכה רואה שההזמנה מוחזקת מעבר לזה. אם הפקודה תקועה, לעצור אותה (או \`release\`).`,
-    });
-  }
-
-  private timedOut(r: LeaseRow): void {
-    if (!this.end(r.id, 'timeout')) return;
-    this.hq.mailbox.tell({
-      msg_id: `lease-${r.id}-timeout`, from: 'hq', to: r.identity, kind: 'system', priority: 'next',
-      body: `ההזמנה ${leaseName(r.id)} (${r.class}) עברה את התקרה של ${mins(this.hardMs(r))} דקות ושוחררה, כדי שמי שמחכה יקבל מקום. ` +
-        `${r.attached_at ? 'company-run עוצר את הפקודה שרצה תחתיה. ' : ''}צריך עוד זמן? \`reserve\` מחדש.`,
-    });
   }
 }
