@@ -15,7 +15,6 @@
   "people": "אנשים",
   "tasks": "משימות",
   "messages": "הודעות",
-  "notes": "הערות",
   "noResults": "אין תוצאות",
   "searchFailed": "החיפוש לא נטען. אפשר לנסות שוב.",
   "loading": "בטעינה",
@@ -1413,7 +1412,7 @@
       }
     }
   },
-  "mediaExpired": "תוקף התוכן פג. הכרטיס נשאר בשיחה.",
+  "mediaExpired": "הדף נמחק. הכרטיס נשאר בשיחה.",
   "mediaAskAgain": "לבקש מחדש",
   "mediaKeep": "לשמור",
   "mediaKept": "נשמר ללא תוקף",
@@ -1606,10 +1605,13 @@
   "troubleshoot": "פתרון בעיות",
   "chatTab": "צ'אט",
   "chatTasksTab": "משימות · {count}",
-  "chatNotesTab": "הערות · {count}",
+  "chatPagesTab": "דפים",
+  "chatPagesTabCount": "דפים · {count}",
+  "chatPages": "{count, plural, =1{דף אחד} other{{count} דפים}}",
+  "chatPagesTitle": "דפים בשיחה",
   "chatWorkersCount": "{count, plural, =1{עובד אחד} other{{count} עובדים}}",
   "chatNoTasks": "אין משימות בשיחה הזו",
-  "chatNoNotes": "אין עדיין הערות או מסמכים בשיחה הזו",
+  "chatNoPages": "אין עדיין דפים או מסמכים בשיחה הזו",
   "chatTasksFailed": "המשימות לא נטענו",
   "taskOwner": "אחראי",
   "taskOpenedBy": "נפתחה על ידי",
@@ -1810,5 +1812,8 @@
   "docFailed": "המסמך לא נפתח",
   "docNoImage": "התמונה לא זמינה",
   "docHasNote": "הערה",
-  "docEnlarge": "הגדלת התמונה"
+  "docEnlarge": "הגדלת התמונה",
+  "linkNotOpened": "הקישור לא נפתח",
+  "linkPageFailed": "הדף לא נפתח",
+  "linkPageMissing": "הדף הזה לא נמצא. אפשר לבקש קישור חדש בשיחה"
 }

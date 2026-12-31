@@ -3,6 +3,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -217,6 +218,9 @@ class ComposerSpace extends StatefulWidget {
   final Widget child;
 
   static final _height = ValueNotifier(0.0);
+
+  /// Of the composer on the page in front; 0 when it has none. What floats over the page stands above it.
+  static ValueListenable<double> get height => _height;
   static final _all = <_ComposerSpaceState>[];
 
   static void _look() => WidgetsBinding.instance.addPostFrameCallback((_) {

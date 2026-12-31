@@ -144,7 +144,7 @@ void main() {
       backend: backend,
       home: ArtifactScreen(id: 'a-example', version: 2, surfaceBuilder: surface),
     );
-    expect(find.text('Content expired. The card remains in your chat.'), findsOneWidget);
+    expect(find.text('The page was deleted. The card remains in your chat.'), findsOneWidget);
     await tester.tap(find.text('Ask for a new copy'));
     await tester.pumpAndSettle();
     expect(store.data!.chats['dana']!.draft, contains('a-example, version 2'));

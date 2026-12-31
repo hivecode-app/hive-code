@@ -19,6 +19,7 @@ import '../convs/conversations_screen.dart';
 import '../tasks/task_screen.dart' show ProductTaskScreen;
 import 'chat_scroll.dart';
 import 'composer.dart';
+import 'conversation_pages.dart';
 import 'conversation_tasks.dart';
 import 'items.dart';
 import '../media/files_screen.dart';
@@ -1157,9 +1158,10 @@ class _ChatBar extends StatelessWidget {
             const SizedBox(width: 20),
             tabChip(0, l.chatTab),
             tabChip(1, openTasks == null ? l.tasks : l.chatTasksTab(openTasks!)),
-            FutureBuilder<List<Map<String, dynamic>>>(
-              future: ChatNotes.of(store.backend, who.id),
-              builder: (context, snap) => tabChip(2, snap.data == null ? l.notes : l.chatNotesTab(snap.data!.length)),
+            ChatNotesBuilder(
+              key: ValueKey('pages-${who.id}'),
+              identityId: who.id,
+              builder: (context, rows, _) => tabChip(2, rows == null ? l.chatPagesTab : l.chatPagesTabCount(rows.length)),
             ),
             const Spacer(),
             IBtn('search', tip: l.searchChat, onTap: onSearch),
@@ -1175,6 +1177,7 @@ class _ChatBar extends StatelessWidget {
           ProjectMonogram.person(d, who.id, size: 36),
           const SizedBox(width: 10),
           Expanded(child: InkWell(onTap: onInfo ?? () => _workerSheet(context, d), child: title)),
+          PagesButton(key: ValueKey('pages-${who.id}'), identityId: who.id),
           if (onInfo != null) ...[
             IBtn('search', tip: l.searchChat, onTap: onSearch),
             _menu(context, d, l),
