@@ -17,7 +17,7 @@ When a rule here contradicts a specific project's specification (a design docume
 2. **Standard and quiet beats "designed".** A neutral palette, a light background, near-black text, thin lines, and the brand colour only on the primary action and on links.
 3. **No placeholder that pretends to be something.** A temporary logo, a framework's default icon, a square with a letter: better to have nothing.
 4. **An emoji is not an icon.** Not in a button, not in a menu, not in a heading, not as a state symbol.
-5. **One icon set per product.** One mature library, one stroke weight. No hand-drawn SVG and no mixing sets. In the company's interfaces: Material Symbols.
+5. **One icon set per product.** One mature library, one stroke weight. No hand-drawn SVG and no mixing sets. In the company's interfaces: Lucide.
 6. **Every wait gets feedback.** A spinner, progress, or a screen that comes up before the data. Never a frozen screen or a button that does not respond.
 7. **Mature motion or no motion.** No jumps while loading, no flicker, no animation for the sake of animation.
 8. **Plain, short wording, no jargon and no codes.** An error is one sentence: what happened and what to do. The technical detail goes to the log.

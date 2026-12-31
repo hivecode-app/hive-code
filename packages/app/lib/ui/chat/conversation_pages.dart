@@ -29,7 +29,7 @@ class PagesButton extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: 8),
             child: Row(mainAxisSize: MainAxisSize.min, children: [
               Ic('description', size: 22, color: p.text2),
-              const SizedBox(width: 6),
+              const SizedBox(width: 8),
               ExcludeSemantics(excluding: short, child: Text(short ? '${rows.length}' : l.chatPages(rows.length), style: T.small.copyWith(color: p.text))),
             ]),
           ),

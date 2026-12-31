@@ -652,11 +652,10 @@ class ChatNotes {
       if (identical(backend, _backend) && _cache[identityId]?.revision == revision) _known[identityId] = notes;
       return notes;
     });
-    final at = DateTime.now();
-    _cache[identityId] = (at: at, revision: revision, rows: f);
-    // A failure is kept for ten seconds only: the title rebuilds often, and must not ask each time.
+    _cache[identityId] = (at: DateTime.now(), revision: revision, rows: f);
+    // A failure is kept for ten seconds, counted from when it failed: the title rebuilds often, and must not ask each time.
     f.then((_) {}, onError: (Object _) {
-      if (identical(_cache[identityId]?.rows, f)) _cache[identityId] = (at: at.subtract(const Duration(seconds: 50)), revision: revision, rows: f);
+      if (identical(_cache[identityId]?.rows, f)) _cache[identityId] = (at: DateTime.now().subtract(const Duration(seconds: 50)), revision: revision, rows: f);
     });
     return f;
   }

@@ -53,7 +53,7 @@ The installer prints each of its eight steps as it goes. Its output is in Hebrew
 
 If it stops halfway, fix what it reported and run the same command again. It continues from what is already installed.
 
-Workers run with full permissions, but five kinds of commands are always refused, in every installation: a recursive delete of `/`, your home or a system directory, formatting a filesystem, writing directly to a disk, a fork bomb, and shutting down or rebooting the server.
+Workers run with full permissions, but seven kinds of commands are always refused, in every installation: a recursive delete of `/`, your home or a system directory, formatting a filesystem, writing directly to a disk, a fork bomb, shutting down or rebooting the server, deleting a git branch by force or removing a git worktree (another worker may be in it), and pushing directly to the main branch.
 
 ## Pair your phone
 
