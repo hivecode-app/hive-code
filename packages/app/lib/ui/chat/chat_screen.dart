@@ -62,8 +62,11 @@ class _ChatScreenState extends State<ChatScreen> {
   int match = 0;
   bool showJump = false;
 
-  /// Messages to him he has not read that are below the screen: the number on the arrow.
-  int _below = 0;
+  /// Messages to him he has not read: the number on the arrow, the same as on the conversation's row.
+  int _unread = 0;
+
+  /// They are all above the screen (he sent a message, and the view went over them to the end): the arrow points up.
+  bool _unreadAbove = false;
 
   /// The desktop's tabs over the conversation (a-he-chat-desktop): 0 the chat, 1 its tasks, 2 its notes.
   int _tab = 0;
@@ -93,21 +96,24 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   /// What is on screen now: the messages that appeared are read, and the arrow ("למטה") shows when he is well above the
-  /// end, or with the count of the unread ones below him.
+  /// end, or with the count of the ones he has not reached.
   void _look() {
     final chat = _store?.data?.chats[widget.identityId];
     if (!mounted || !scroll.hasClients) return;
-    var below = 0;
+    var unread = 0;
+    var above = false;
     if (chat != null) {
       // Under another screen or a sheet he does not see it.
       if (_front) _backend?.messagesInView(widget.identityId, [for (final m in chat.unseen) if (_isRead(_place(m.id))) m]);
-      below = _unreadBelow(chat).length;
+      unread = chat.unread.length;
+      above = unread > 0 && _unreadBelow(chat).isEmpty;
     }
-    final up = !scroll.atEnd && (scroll.fromEnd > 240 || below > 0);
-    if (up != showJump || below != _below) {
+    final up = !scroll.atEnd && scroll.fromEnd > 240 || unread > 0;
+    if (up != showJump || unread != _unread || above != _unreadAbove) {
       setState(() {
         showJump = up;
-        _below = below;
+        _unread = unread;
+        _unreadAbove = above;
       });
     }
   }
@@ -148,14 +154,18 @@ class _ChatScreenState extends State<ChatScreen> {
     return last;
   }
 
-  /// The arrow: the next message he has not read and is not on it yet, and after the last one, the end.
+  /// The arrow: the next message below that he has not read, or the first one he went over; with none, the end.
   void _toNext() {
     final chat = _store?.data?.chats[widget.identityId];
-    bool reached(String id) => switch (_place(id)) { final at? => at.top < at.height, _ => false };
-    for (final m in chat == null ? const <TextMsg>[] : _unreadBelow(chat)) {
+    final below = chat == null ? const <TextMsg>[] : _unreadBelow(chat), last = _lastOnScreen();
+    for (final m in below) {
       for (final id in [m.firstId ?? m.id, m.id]) {
-        if (_entryIndex.containsKey(id) && !reached(id)) return setState(() => _goTo = id);
+        if ((_entryIndex[id] ?? -1) > last) return setState(() => _goTo = id);
       }
+    }
+    if (below.isEmpty && chat?.unread.firstOrNull != null) {
+      final m = chat!.unread.first;
+      return setState(() => _goTo = m.firstId ?? m.id);
     }
     _toBottom();
   }
@@ -163,8 +173,8 @@ class _ChatScreenState extends State<ChatScreen> {
   /// This screen is the one in front.
   bool _front = true;
 
-  /// He just came to the conversation (it opened, its history landed, the app is back in front): with something unread,
-  /// the "חדש" line goes before it, and a view that was at the end opens there.
+  /// He just came to the conversation (it opened, the app is back in front): with something unread, the "חדש" line goes
+  /// before it, and a view that was at the end opens there. A history that lands meanwhile keeps the line where it is.
   bool _arriving = true;
   bool _readKnown = false;
 
@@ -179,16 +189,19 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   void _arrive(Conversation chat) {
+    var loaded = false;
     if (!identical(chat, _seenChat) || _readKnown != (chat.readAt != null)) {
       _seenChat = chat;
       _readKnown = chat.readAt != null;
-      _arriving = true;
+      loaded = true;
     }
-    if (!_arriving || !_readKnown) return;
+    if (!_arriving && !loaded || !_readKnown) return;
+    final came = _arriving || _newSince == null;
     _arriving = false;
-    if (chat.unread.isEmpty) return;
-    _newSince = chat.readAt;
-    if (scroll.atEnd && _target == null) _goTo = _kNew;
+    final first = chat.unread.firstOrNull;
+    if (first == null) return;
+    if (came) _newSince = chat.readAt;
+    if (scroll.atEnd && _target == null) _goTo = came ? _kNew : first.firstId ?? first.id;
   }
 
   /// The item the line goes before.
@@ -378,6 +391,7 @@ class _ChatScreenState extends State<ChatScreen> {
       store.backend.showConversation(widget.identityId);
       final chat = store.data?.chats[widget.identityId];
       _seenChat = null;
+      _arriving = true;
       _newSince = null;
       _goTo = null;
       store.backend.openConversation(widget.identityId);
@@ -701,7 +715,7 @@ class _ChatScreenState extends State<ChatScreen> {
               PositionedDirectional(
                 start: 12,
                 bottom: 10,
-                child: _JumpButton(count: _below.clamp(0, 99), onTap: _toNext),
+                child: _JumpButton(count: _unread.clamp(0, 99), up: _unreadAbove, onTap: _toNext),
               ),
           ]),
         ),
@@ -1407,15 +1421,16 @@ class _NewLine extends StatelessWidget {
 }
 
 class _JumpButton extends StatelessWidget {
-  const _JumpButton({required this.count, required this.onTap});
+  const _JumpButton({required this.count, required this.up, required this.onTap});
   final int count;
+  final bool up;
   final VoidCallback onTap;
   @override
   Widget build(BuildContext context) {
     UiCopy.watch(context);
     final p = context.p;
     return Tooltip(
-      message: UiCopy.copy.jumpLatest,
+      message: up ? AppLocalizations.of(context).chatToUnread : UiCopy.copy.jumpLatest,
       child: GestureDetector(
         onTap: onTap,
         child: Stack(clipBehavior: Clip.none, children: [
@@ -1423,7 +1438,7 @@ class _JumpButton extends StatelessWidget {
             width: 40,
             height: 40,
             decoration: BoxDecoration(color: p.surface, shape: BoxShape.circle, boxShadow: const [BoxShadow(color: Color(0x2E000000), blurRadius: 4, offset: Offset(0, 1))]),
-            child: Center(child: Ic('keyboard_arrow_down', color: p.text2)),
+            child: Center(child: RotatedBox(quarterTurns: up ? 2 : 0, child: Ic('keyboard_arrow_down', color: p.text2))),
           ),
           if (count > 0)
             PositionedDirectional(

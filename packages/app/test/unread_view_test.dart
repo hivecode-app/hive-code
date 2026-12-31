@@ -145,4 +145,48 @@ void main() {
     await tester.pumpAndSettle();
     expect(chat.unread, isEmpty);
   });
+
+  testWidgets('the history loads again while he reads: the line stays before the first new message', (tester) async {
+    final (store, chat) = await _open(tester, [for (var i = 1; i <= 20; i++) _told(i)], 10);
+    expect(chat.readAt!.isAfter(_at(10)), isTrue);
+    final top = tester.getRect(find.textContaining('הודעה 11 שורה 0')).top, line = tester.getRect(find.text('חדש')).top;
+    store.data!.chats['dana'] = Conversation(identityId: 'dana', items: [for (var i = 1; i <= 20; i++) _told(i)])..continueFrom(chat);
+    store.touch();
+    await tester.pumpAndSettle();
+    expect(tester.getRect(find.text('חדש')).top, line);
+    expect(tester.getRect(find.textContaining('הודעה 11 שורה 0')).top, top);
+  });
+
+  testWidgets('a reply in several texts: the arrow never goes back up to the ones he passed', (tester) async {
+    final last = TextMsg(id: 't:b', ts: _at(30), sentAt: _at(31), text: 'הסוף של התשובה')..firstId = 't:a';
+    final (_, chat) = await _open(tester, [
+      _told(1),
+      TextMsg(id: 't:a', ts: _at(2), text: 'תחילת התשובה'),
+      for (var i = 3; i < 25; i++) TextMsg(id: 'n$i', ts: _at(i), text: 'הערה $i\nשורה\nשורה'),
+      last,
+    ], 1);
+    expect(find.textContaining('תחילת התשובה'), findsOneWidget, reason: 'it opens at the first text');
+    await tester.drag(_list, const Offset(0, -900));
+    await tester.pumpAndSettle();
+    expect(chat.unread, [last]);
+    await tester.tap(_arrow);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('הסוף של התשובה'), findsOneWidget);
+    expect(chat.unread, isEmpty);
+  });
+
+  testWidgets('he went over unread messages to the end: the arrow points up to them, with the same number', (tester) async {
+    final (store, chat) = await _open(tester, [for (var i = 1; i <= 20; i++) _told(i)], 5);
+    _position(tester).jumpTo(_position(tester).minScrollExtent);
+    await tester.pumpAndSettle();
+    final left = chat.unread.length;
+    expect(left, greaterThan(5));
+    expect(store.data!.conversation('dana')!.unread, left);
+    final up = find.byTooltip('להודעות שלא נקראו');
+    expect(find.descendant(of: up, matching: find.text('$left')), findsOneWidget);
+    await tester.tap(up);
+    await tester.pumpAndSettle();
+    expect(chat.unread.length, lessThan(left));
+    expect(_number(chat.unread.length), findsOneWidget);
+  });
 }

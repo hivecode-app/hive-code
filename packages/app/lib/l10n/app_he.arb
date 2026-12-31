@@ -404,6 +404,7 @@
   "previous": "הקודמת",
   "next": "הבאה",
   "jumpLatest": "למטה",
+  "chatToUnread": "להודעות שלא נקראו",
   "chatNew": "חדש",
   "dictationUnavailableThis": "ההכתבה לא מחוברת בגרסה הזו. אפשר להכתיב דרך המיקרופון שבמקלדת.",
   "recordingTooShort": "ההקלטה קצרה מדי. אפשר ללחוץ, לדבר, ואז ללחוץ שוב.",
