@@ -41,6 +41,8 @@ export const liveService = {
   codeMs: 1_500,
 };
 
+const NO_END = 'no end of the text';
+
 /** `language`: the owner's (org.yaml `owner_language`), added per dictation. */
 const PARAMS = { encoding: 'linear16', sample_rate: '16000', channels: '1', endpointing_ms: '300', utterance_end_ms: '1000',
   stt_provider: 'deepgram-nova3', forward_interims: 'typed' };
@@ -102,7 +104,7 @@ export function liveDictation(hq: Hq): ((phone: WebSocket) => void) | null {
   return (phone) => {
     const text = new Transcript();
     const waiting: Buffer[] = [];
-    let bytes = 0, open = false, ended = 0, over = false;
+    let bytes = 0, open = false, ended = 0, over = false, wordsAt = 0, answers = false;
     let timer: NodeJS.Timeout | undefined;
     const started = performance.now();
     const up = new WebSocket(`${liveService.url}?${new URLSearchParams({ ...PARAMS, language: productPreferences(hq.cfg.companyDir).owner_language })}`, {
@@ -120,8 +122,9 @@ export function liveDictation(hq: Hq): ((phone: WebSocket) => void) | null {
       if (code) timer = setTimeout(() => up.terminate(), liveService.codeMs);
       else up.terminate();
       const seconds = (n: number): string => `${n.toFixed(1)} s`;
+      const quiet = why === NO_END ? `, last words at ${seconds(wordsAt / BYTES_PER_SECOND)}, its connection ${answers ? 'answers' : 'does not answer'}` : '';
       if (why || bytes) console.error(`dictate-live: ${why ?? (!ended ? 'the phone left while recording' : text.text ? 'done' : 'no speech')} `
-        + `(${seconds(bytes / BYTES_PER_SECOND)} of audio${ended ? `, ${seconds((performance.now() - ended) / 1000)} after its end` : ''})`);
+        + `(${seconds(bytes / BYTES_PER_SECOND)} of audio${ended ? `, ${seconds((performance.now() - ended) / 1000)} after its end` : ''}${quiet})`);
       if (phone.readyState !== WebSocket.OPEN) return;
       phone.send(JSON.stringify(why ? { type: 'failed', why: tell } : { type: 'done', text: text.text }));
       phone.close(why ? 1011 : 1000);
@@ -129,9 +132,9 @@ export function liveDictation(hq: Hq): ((phone: WebSocket) => void) | null {
     const wait = (ms: number, why: string): void => { clearTimeout(timer); timer = setTimeout(() => finish(why, false, 'timeout'), ms); };
     const waitForText = (): void => {
       const ahead = Math.max(0, bytes / BYTES_PER_SECOND - (ended - started) / 1000);
-      wait(liveService.finishMs + ahead / 60 * liveService.finishMsPerMinute, 'no end of the text');
+      wait(liveService.finishMs + ahead / 60 * liveService.finishMsPerMinute, NO_END);
     };
-    const end = (): void => { up.send(JSON.stringify({ type: 'CloseStream' })); waitForText(); };
+    const end = (): void => { up.ping(); up.send(JSON.stringify({ type: 'CloseStream' })); waitForText(); };
 
     if (!transcribes(hq.cfg.dictate)) phone.send(JSON.stringify({ type: 'no-fallback' }));
     wait(liveService.silentMs, 'no audio from the phone');
@@ -179,9 +182,11 @@ export function liveDictation(hq: Hq): ((phone: WebSocket) => void) | null {
       if (m.type === 'TranscriptError') return finish('the service reported an error', true);
       const before = text.text;
       if (!text.take(m)) return;
+      wordsAt = bytes;
       phone.send(JSON.stringify({ type: 'text', ...text.parts }));
       if (ended && text.text !== before) waitForText();
     });
+    up.on('pong', () => { answers = true; });
     up.on('unexpected-response', (_req, res) => {
       const status = res.statusCode ?? 0;
       res.resume();

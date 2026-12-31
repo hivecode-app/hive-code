@@ -8,8 +8,10 @@ import 'dart:typed_data';
 import 'package:agent_company/data/dictation.dart';
 import 'package:agent_company/data/dictation_files.dart';
 import 'package:agent_company/data/live_dictation.dart';
+import 'package:agent_company/data/backend.dart';
 import 'package:agent_company/model/models.dart';
 import 'package:agent_company/ui/chat/chat_screen.dart';
+import 'package:agent_company/ui/kit/kit.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -25,7 +27,7 @@ void main() {
     testWidgets('dictation that failed: the end is missing, with another try; and an old one that was deleted ($look)', (tester) async {
       final jobs = DictationJobs(MemoryDictationFiles());
       Dictation.instance = Dictation(recorder: _NoMic(), jobs: jobs, client: DictateClient(baseUrl: 'https://d.example', token: 't', client: MockClient((_) async => http.Response('', 500))));
-      await pumpApp(tester, dark: dark, textScale: scale, home: const ChatScreen(identityId: 'ido'));
+      final store = await pumpApp(tester, dark: dark, textScale: scale, home: const ChatScreen(identityId: 'ido'));
       await tester.pumpAndSettle();
       final cut = _job('b', kDemoNow, 75, 2)
         ..placed = 'x'
@@ -43,8 +45,21 @@ void main() {
       }
 
       await shot(DictationNotice(cut, deleted: false), 'failed');
+      await tester.pump(KitPassing.time);
       final old = _job('a', kDemoNow.subtract(const Duration(days: 1, hours: 2)), 109, 2)..reason = DictationReason.noService;
       await shot(DictationNotice(old, deleted: true), 'deleted');
+      await tester.pump(KitPassing.time);
+
+      store.data!.automations.add(Automation(key: CompanyData.kNewDesign, team: '', sentence: '', meta: '', enabled: true));
+      store.touch();
+      cut.told = false;
+      await shot(DictationNotice(cut, deleted: false), 'new-failed');
+      await tester.pump(KitPassing.time);
+      await shot(DictationNotice(old, deleted: true), 'new-deleted');
+      await tester.pump(KitPassing.time);
+      tester.view.physicalSize = const Size(900, 800) * 2;
+      cut.told = false;
+      await shot(DictationNotice(cut, deleted: false), 'new-failed-wide');
     });
 
     testWidgets('on its way: piece 2 of 5, 40% sent ($look)', (tester) async {
