@@ -9,7 +9,7 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
-import { hasFixedAfterNarrow, inArea, inPaths, isOwnerReview, isSideReview, reviewDecision, reviewItems, reviewOwner, reviewedSha, reviewVerdict, type OwnerReview } from '@company/shared';
+import { approvedBeforeHead, hasFixedAfterNarrow, inArea, inPaths, isOwnerReview, isSideReview, reviewDecision, reviewItems, reviewOwner, reviewedSha, reviewVerdict, type OwnerReview } from '@company/shared';
 import type { ContractCheck } from './contract.ts';
 import { lex, scanned, type Tok } from './guard.ts';
 
@@ -24,6 +24,8 @@ export interface MergeTarget {
   env?: string;
   /** A merge we cannot tie to a PR: a GraphQL mutation. Blocked. */
   unverifiable?: 'graphql';
+  /** The same command comments on (or reviews) this PR before it merges. Changes only what the refusal says. */
+  commentsFirst?: true;
 }
 
 export type GhRun = (args: string[], cwd: string, env?: Record<string, string>) => Promise<string>;
@@ -37,6 +39,9 @@ const API_MERGE = /^\/?repos\/([^/]+\/[^/]+)\/pulls\/(\d+)\/merge\/?(\?.*)?$/;
 /** Every PR merge the command performs: `gh pr merge` (any flags), and `gh api …/pulls/<n>/merge`. */
 export function detectMerges(command: string, cwd0: string): MergeTarget[] {
   const out: MergeTarget[] = [];
+  const commented: Array<string | undefined> = [];
+  const commentsFirst = (ref: string | undefined): { commentsFirst?: true } =>
+    (commented.some((c) => c === undefined || ref === undefined || c === ref) ? { commentsFirst: true } : {});
   const seen = new Set<string>();
   const scan = (cmd: string, startCwd: string, depth = 0): void => {
     // The same text is reached twice (as a `$(…)` and as a word), and `[[ a b ]]` is a word of itself: scanned once (#19).
@@ -70,7 +75,7 @@ export function detectMerges(command: string, cwd0: string): MergeTarget[] {
       }
       if (!/(^|\/)gh$/.test(words[i] ?? '') && !/^\$\{?\w+\}?$/.test(words[i] ?? '')) return;
       const rest = words.slice(i + 1);
-      if (rest[0] === 'pr' && rest[1] === 'merge') {
+      if (rest[0] === 'pr' && (rest[1] === 'merge' || rest[1] === 'comment' || rest[1] === 'review')) {
         let repo: string | undefined; let ref: string | undefined;
         const args = rest.slice(2);
         for (let k = 0; k < args.length; k++) {
@@ -85,11 +90,12 @@ export function detectMerges(command: string, cwd0: string): MergeTarget[] {
         }
         const u = ref ? PR_URL.exec(ref) : null;
         if (u) { repo ??= u[1]; ref = u[2]; }
-        out.push({ repo: repo ?? envRepo, ref, cwd, env: envRepo });
+        if (rest[1] !== 'merge') { commented.push(ref); return; }
+        out.push({ repo: repo ?? envRepo, ref, cwd, env: envRepo, ...commentsFirst(ref) });
       } else if (rest[0] === 'api') {
         for (const a of rest.slice(1)) {
           const m = API_MERGE.exec(a);
-          if (m) out.push({ repo: /[{:]/.test(m[1]!) ? envRepo : m[1], ref: m[2], cwd, env: envRepo });
+          if (m) out.push({ repo: /[{:]/.test(m[1]!) ? envRepo : m[1], ref: m[2], cwd, env: envRepo, ...commentsFirst(m[2]) });
           if (/mergePullRequest|enablePullRequestAutoMerge/.test(a)) out.push({ ref: undefined, cwd, unverifiable: 'graphql' });
         }
       }
@@ -253,9 +259,17 @@ export async function ownersProblem(view: PrView, gate: OwnerGate, run: GhRun, c
   return null;
 }
 
-const HOW = 'Launch an independent reviewer per `skills/reviewer` (a subagent with no edit tools: `subagent_type: "reviewer"`); it writes a comment on the PR with the line '
-  + '`reviewed: <headRefOid>` followed by `**Decision: approve**`. After fixes: one narrow review of the fixes\' diff, with a new `reviewed:`. '
+const REVIEWER = 'Launch an independent reviewer per `skills/reviewer` (a subagent with no edit tools: `subagent_type: "reviewer"`); it writes a comment on the PR with the line ';
+const HOW = REVIEWER + '`reviewed: <headRefOid>` followed by `**Decision: approve**`. After fixes: one narrow review of the fixes\' diff, with a new `reviewed:`. '
   + 'After the narrow review there is no further round: fix a regression with a test, wait for CI, and write a comment on the PR with `fixed-after-narrow: <headRefOid>`.';
+
+/** What is missing when no earlier commit was approved either (or the head has `changes`), and how to get it. */
+const noApprove = (v: 'approve' | 'changes' | null, body: string | undefined, view: PrView): string =>
+  (v === 'changes' ? `The latest review on this commit is \`changes\`${isSideReview(body) ? ` (${clean(body!.trimStart().split('\n')[0]!.replace(/^#+\s*/, ''))})` : ''}. Fix, push, then a narrow review of the fixes (or, if that was already the narrow one, a \`fixed-after-narrow\` comment). `
+    : hasFixedAfterNarrow(view) ? 'There is a `fixed-after-narrow` line for this commit, but no narrow review that asked for changes was read before it: '
+      + 'the narrow review opens with `## Narrow review · <name>`, then `reviewed: <sha>` as its next line that is not blank, and has no `**Decision: approve**` line. '
+      : 'No comment or review was found with a `reviewed: <sha>` that matches this commit. ')
+  + HOW;
 
 export const defaultGh: GhRun = (args, cwd, env) => new Promise((res, rej) => {
   execFile('gh', args, { cwd, env: { ...process.env, ...env }, timeout: 6000, maxBuffer: 16 * 1024 * 1024 }, (err, stdout) => (err ? rej(err) : res(stdout)));
@@ -294,7 +308,8 @@ export async function checkMerge(command: string, cwd: string, run: GhRun = defa
     }
     const repo = PR_URL.exec(view.url ?? '')?.[1];
     const gate = repo && owners ? owners(repo) : null;
-    const review = reviewVerdict(view, gate ? (body) => reviewOwner(body, gate.aliases) : undefined);
+    const ownerOf = gate ? (body: string) => reviewOwner(body, gate.aliases) : undefined;
+    const review = reviewVerdict(view, ownerOf);
     const v = review?.verdict ?? null;
     const ci = Array.isArray(view.statusCheckRollup) ? ciReason(ciState(view.statusCheckRollup), t.ref)
       : '`gh` did not return the CI checks of the latest commit, and there is no merge without them. Update `gh` and try again.';
@@ -306,12 +321,14 @@ export async function checkMerge(command: string, cwd: string, run: GhRun = defa
       return `Merge of ${what} blocked: ${why}`;
     }
     const sha = (view.headRefOid ?? '?').slice(0, 7);
+    const approved = v === null ? approvedBeforeHead(view, ownerOf) : null;
     return `Merge of ${what} blocked: there is no recorded approve on the latest commit (\`${sha}\`). `
-      + (v === 'changes' ? `The latest review on this commit is \`changes\`${isSideReview(review?.item.body) ? ` (${clean(review!.item.body.trimStart().split('\n')[0]!.replace(/^#+\s*/, ''))})` : ''}. Fix, push, then a narrow review of the fixes (or, if that was already the narrow one, a \`fixed-after-narrow\` comment). `
-        : hasFixedAfterNarrow(view) ? 'There is a `fixed-after-narrow` line for this commit, but no narrow review that asked for changes was read before it: '
-          + 'the narrow review opens with `## Narrow review · <name>`, then `reviewed: <sha>` as its next line that is not blank, and has no `**Decision: approve**` line. '
-        : 'No comment or review was found with a `reviewed: <sha>` that matches this commit. ')
-      + HOW + (ci ? ` Also: ${ci}` : '');
+      + (t.commentsFirst ? 'This check runs before the command does, so the comment in this command is not on the PR, and nothing in the command ran: '
+        + 'post the comment first, then merge in a separate command. ' : '')
+      + (approved ? `${t.commentsFirst ? 'If that comment is not an approve of this commit: code' : 'Code'} changed after the approve: ask for a review of \`${approved.slice(0, 7)}..${sha}\` only. `
+        + `${REVIEWER}\`reviewed: ${view.headRefOid}\` followed by \`**Decision: approve**\`.`
+        + (hasFixedAfterNarrow(view) ? ' The `fixed-after-narrow` line does not count: no narrow review that asked for changes was read before it.' : '')
+        : noApprove(v, review?.item.body, view)) + (ci ? ` Also: ${ci}` : '');
   }
   return null;
 }

@@ -198,3 +198,20 @@ export function hasFixedAfterNarrow(view: { headRefOid?: string; comments?: Revi
   const oid = (view.headRefOid ?? '').toLowerCase();
   return !!oid && reviewItems(view).some((it) => [...it.body.matchAll(FIXED)].some((m) => oid.startsWith(m[1]!.toLowerCase())));
 }
+
+/** The commit the PR was last approved on, when that is not the head: the latest independent review (or `fixed-after-narrow`
+ * that counted) decides, so null when it asked for changes. Only for what the merge gate says; it approves nothing. */
+export function approvedBeforeHead(view: { headRefOid?: string; comments?: ReviewItem[]; reviews?: ReviewItem[] }, ownerOf?: (body: string) => string | null): string | null {
+  const oid = (view.headRefOid ?? '').toLowerCase();
+  if (!oid) return null;
+  for (const it of reviewItems(view).reverse()) {
+    if (isSideReview(it.body)) continue;
+    for (const m of [...it.body.matchAll(MARKER), ...it.body.matchAll(FIXED)].reverse()) {
+      const sha = (m[1] ?? m[2]!).toLowerCase();
+      if (oid.startsWith(sha)) continue;
+      const verdict = reviewVerdict({ ...view, headRefOid: sha }, ownerOf)?.verdict;
+      if (verdict) return verdict === 'approve' ? sha : null;
+    }
+  }
+  return null;
+}

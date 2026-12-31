@@ -525,5 +525,68 @@ test('a fixed-after-narrow with no narrow review read before it says why it did 
   const fixed = { body: `fixed-after-narrow: ${SHA}`, createdAt: '2026-01-01T11:00' };
   const narrowApprove = { body: `## Narrow review · x\n\nreviewed: ${OLD}\n\n**Decision: approve**\n`, createdAt: '2026-01-01T10:00' };
   assert.match((await checkMerge('gh pr merge 5', W, gh(view([narrowApprove, fixed]))))!, /no narrow review that asked for changes was read/);
-  assert.match((await checkMerge('gh pr merge 5', W, gh(view([narrowApprove]))))!, /No comment or review was found/);
+  assert.match((await checkMerge('gh pr merge 5', W, gh(view([{ ...narrowApprove, body: changes(OLD) }]))))!, /No comment or review was found/);
+});
+
+const C = 'c'.repeat(40);
+const narrowOf = (sha: string, d: string) => `## Narrow review · x\nreviewed: ${sha}\n\n**Decision: ${d}**\n`;
+const thread = (...bodies: string[]) => bodies.map((body, i) => ({ body, createdAt: `2026-01-01T1${i}:00` }));
+const refusal = async (command: string, ...bodies: string[]) => (await checkMerge(command, W, gh(view(thread(...bodies))))) ?? '';
+
+test('code changed after the approve: the refusal names the part that needs a review', async () => {
+  const range = /[Cc]ode changed after the approve: ask for a review of `ccccccc\.\.aaaaaaa` only\./;
+  // #12, #71, #82, #89: approve, narrow approve, one more commit, and a `fixed-after-narrow` that does not count.
+  const r = await refusal('gh pr merge 5', approve(OLD), narrowOf(C, 'approve'), `fixed-after-narrow: ${SHA}`);
+  assert.match(r, range);
+  assert.match(r, new RegExp(`\`reviewed: ${SHA}\``));
+  assert.match(r, /`fixed-after-narrow` line does not count/);
+  assert.doesNotMatch(r, /write a comment on the PR with `fixed-after-narrow/, 'it does not send to a mark that does not count');
+  // #77, #78: changes in the full review, approve in the narrow one.
+  assert.match(await refusal('gh pr merge 5', changes(OLD), narrowOf(C, 'approve')), range);
+  assert.doesNotMatch(await refusal('gh pr merge 5', approve(C)), /fixed-after-narrow/);
+  // A `fixed-after-narrow` that counted approved its commit; one that did not is passed over.
+  assert.match(await refusal('gh pr merge 5', narrowOf(OLD, 'changes'), `fixed-after-narrow: ${C}`), range);
+  assert.match(await refusal('gh pr merge 5', approve(C), `fixed-after-narrow: ${OLD}`), range);
+});
+
+test('no range when the latest review before the head did not approve, or was an owner\'s', async () => {
+  for (const bodies of [[], [changes(OLD)], [approve(OLD), narrowOf(C, 'changes')], [approve(C), changes(C)], [approve(OLD), changes(SHA)], [`## Owner review · Tamar\nreviewed: ${C}\n\n**Decision: approve**\n`]]) {
+    const r = await refusal('gh pr merge 5', ...bodies);
+    assert.match(r, /no recorded approve/);
+    assert.doesNotMatch(r, /code changed after/i, bodies.join('|'));
+  }
+});
+
+test('a comment and a merge in one command: the refusal says to post the comment first', async () => {
+  const first = /runs before the command does.*post the comment first, then merge in a separate command/;
+  for (const c of [
+    `gh pr comment 5 --body "fixed-after-narrow: ${SHA}" && gh pr merge 5 --squash`,
+    'gh pr comment --body-file x.md 5; gh pr merge 5', 'gh pr review 5 --comment -b ok && gh pr merge 5', 'gh pr comment -b ok && gh pr merge',
+    'gh pr comment https://github.com/o/r/pull/5 -b ok && gh pr merge 5 -R o/r', 'gh pr comment 5 -b ok && gh api -X PUT repos/o/r/pulls/5/merge',
+    'if [ "$S" = SUCCESS ]; then gh pr comment 5 --body "$(cat x.md)" && gh pr merge 5; fi',
+  ]) {
+    assert.match(await refusal(c, changes(OLD)), first, c); // #108
+    assert.match(await refusal(c, changes(SHA)), first, c);
+    // #71, #82, #89: the code changed after the approve too, and both are said.
+    const both = await refusal(c, approve(C));
+    assert.match(both, first, c);
+    assert.match(both, /If that comment is not an approve of this commit: code changed after the approve: ask for a review of `ccccccc\.\.aaaaaaa` only/, c);
+  }
+  for (const c of ['gh pr merge 5', 'gh pr merge 5; gh pr comment 5 -b done', 'gh pr comment 6 -b x && gh pr merge 5', 'gh pr view 5 && gh pr merge 5', 'echo "gh pr comment 5" && gh pr merge 5'])
+    assert.doesNotMatch(await refusal(c, changes(OLD)), first, c);
+  const red = { ...view(thread(approve(SHA))), statusCheckRollup: [{ __typename: 'StatusContext', context: 'ci', state: 'FAILURE' }] };
+  assert.doesNotMatch((await checkMerge('gh pr comment 5 -b x && gh pr merge 5', W, gh(red)))!, first, 'approved: the comment is not what is missing');
+});
+
+test('the wording does not change what is blocked: the same threads pass and are refused, with a comment in the command or without', async () => {
+  const fixed = (sha: string) => `fixed-after-narrow: ${sha}`;
+  const cases: Array<[passes: boolean, ...string[]]> = [
+    [true, approve(SHA)], [true, changes(OLD), narrowOf(SHA, 'approve')], [true, changes(OLD), narrowOf(C, 'changes'), fixed(SHA)],
+    [true, approve(C), approve(SHA)], [true, narrowOf(OLD, 'changes'), fixed(C), fixed(SHA)],
+    [false], [false, approve(OLD)], [false, changes(SHA)], [false, approve(SHA), changes(SHA)], [false, approve(C), fixed(SHA)],
+    [false, changes(OLD), narrowOf(C, 'approve'), fixed(SHA)], [false, changes(OLD), fixed(SHA)], [false, narrowOf(OLD, 'changes'), fixed(C)],
+  ];
+  for (const command of ['gh pr merge 5', `gh pr comment 5 -b "reviewed: ${SHA}" && gh pr merge 5`, 'gh pr review 5 --approve; gh pr merge 5'])
+    for (const [passes, ...bodies] of cases) assert.equal((await refusal(command, ...bodies)) === '', passes, `${command} · ${bodies.join('|')}`);
+  assert.deepEqual(detectMerges('gh pr comment 5 -b x; gh pr review 5 --approve', '/w'), [], 'a comment alone is not a merge');
 });
