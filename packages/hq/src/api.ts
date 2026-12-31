@@ -236,6 +236,10 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     try { return hq.mailbox.complete(Number(params[0]), { note: str(b.note, 'note', false), by: closer(caller, b) }); }
     catch (e) { throw new HttpError(404, (e as Error).message); }
   });
+  const versionOf = (b: Record<string, unknown>): number => {
+    if (!Number.isInteger(b.version) || Number(b.version) < 1) throw new HttpError(400, 'version is required');
+    return Number(b.version);
+  };
   // The api-token is readable by every worker on this machine, so it never speaks as the owner: a worker could approve its own GO.
   const ownerOnly = (caller: Caller): void => {
     if (caller.kind !== 'device') throw new HttpError(403, 'only a paired device can answer or write as the owner');
@@ -318,6 +322,28 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
       attachments: strings(b.attachments, 'attachments'), chat: true, pass_on: b.pass_on === true, dictated: b.dictated === true,
       quote: str(b.quote, 'quote', false),
     }) };
+  });
+  // A document (artifacts.ts): its text, and what he marks and writes on it.
+  route('GET', '/api/artifacts/:id/document', ({ params, url }) => {
+    const version = url.searchParams.get('version');
+    return { document: hq.artifacts.document(params[0]!, version ? Number(version) : undefined) };
+  });
+  route('PUT', '/api/artifacts/:id/choice', async ({ params, body, caller }) => {
+    ownerOnly(caller);
+    const b = await body();
+    hq.artifacts.choose(params[0]!, versionOf(b), str(b.section, 'section')!, str(b.choice, 'choice', false) ?? null);
+    return { ok: true };
+  });
+  route('POST', '/api/artifacts/:id/choices/send', async ({ params, body, caller }) => {
+    ownerOnly(caller);
+    const b = await body();
+    return { message: hq.artifacts.sendChoices(params[0]!, versionOf(b), { msg_id: str(b.msg_id, 'msg_id')!, to: str(b.to, 'to', false) }) };
+  });
+  route('POST', '/api/artifacts/:id/notes', async ({ params, body, caller }) => {
+    ownerOnly(caller);
+    const b = await body();
+    return { message: hq.artifacts.note(params[0]!, versionOf(b), { msg_id: str(b.msg_id, 'msg_id')!, to: str(b.to, 'to', false), section: str(b.section, 'section', false),
+      text: str(b.text, 'text')!, dictated: b.dictated === true }) };
   });
   // His message to a finished worker, kept while the server is busy: wait for the worker, or send it to the lead now.
   route('POST', '/api/messages/:id/busy', async ({ params, body, caller }) => {
@@ -832,6 +858,12 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
       if (artifactDetails) {
         const artifact = artifactInfo(hq.store, artifactDetails[1]!);
         return json(res, artifact ? 200 : 404, {artifact});
+      }
+      const docImage = req.method === 'GET' ? /^\/api\/artifacts\/([^/]+)\/image$/.exec(url.pathname) : null;
+      if (docImage) {
+        const image = hq.artifacts.docImage(docImage[1]!, Number(url.searchParams.get('version')), url.searchParams.get('src') ?? '');
+        res.writeHead(200, { 'content-type': image.mime, 'cache-control': 'private, max-age=86400', 'x-content-type-options': 'nosniff' });
+        const stream = createReadStream(image.path); stream.on('error', () => res.destroy()); stream.pipe(res); return;
       }
       const artifactOpen = req.method === 'POST' ? /^\/api\/artifacts\/([^/]+)\/open$/.exec(url.pathname) : null;
       if (artifactOpen) {

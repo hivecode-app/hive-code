@@ -78,7 +78,7 @@ test('path allowlist rejects a symlink to state and traversal, bounds content, a
     assert.equal((await env.show('link',{path:link,title:'דוח'})).status,403);
     const md=join(dir,'report.md');writeFileSync(md,'<script>window.bad=true</script>');
     const result=(await env.show('md',{path:md,title:'דוח'})).body.result as ShowResult;
-    const version=env.hq.artifacts.version(result.id,1)!;assert.ok(existsSync(join(version.path,'Heebo-400.ttf')));assert.ok(existsSync(join(version.path,'OFL.txt')));assert.match(readFileSync(join(version.path,'index.html'),'utf8'),/&lt;script&gt;/);
+    const version=env.hq.artifacts.version(result.id,1)!;assert.match(readFileSync(join(version.path,'index.html'),'utf8'),/&lt;script&gt;/);
     const token=new URL(result.url).pathname.split('/')[4]!;
     assert.throws(()=>env.hq.artifacts.content(result.id,1,token,'../../../../artifact-key'),/no such artifact file/);
     assert.equal((await env.show('bad-html',{html:42,title:'דוח'})).status,400);

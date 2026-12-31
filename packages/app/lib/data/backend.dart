@@ -375,6 +375,15 @@ abstract class Backend extends ChangeNotifier {
   Future<Map<String, dynamic>> openArtifact(String id, int version) async => throw StateError('artifact unavailable');
   Future<bool> keepArtifact(String id) async => false;
 
+  /// A document (ui/media/document.dart): its text, and what he marked and wrote on it.
+  Future<Map<String, dynamic>> document(String id, int version) async => throw StateError('document unavailable');
+  Future<Uint8List?> documentImage(String id, int version, String src) async => null;
+
+  /// [choice] null takes the mark off. Nothing reaches the worker until [sendDocumentChoices].
+  Future<CommandResult> markDocument(String id, int version, String section, String? choice) async => const CommandResult.fail(null);
+  Future<CommandResult> sendDocumentChoices(String id, int version, {required String msgId, required String to}) async => const CommandResult.fail(null);
+  Future<CommandResult> noteOnDocument(String id, int version, String text, {required String msgId, required String to, String? section, bool dictated = false}) async => const CommandResult.fail(null);
+
   /// A signed link to an HTML attachment on the sandboxed artifact origin (`POST /api/uploads/:id/open`).
   Future<String> openHtmlAttachment(String id) async => throw StateError('html unavailable');
   Future<Uint8List?> artifactThumb(String id) async => null;

@@ -629,8 +629,9 @@ class Rich extends StatelessWidget {
   /// Shared by every span of the same link; they hold no state between taps.
   static final _linkTaps = <String, TapGestureRecognizer>{};
 
-  static List<InlineSpan> spans(BuildContext context, String s, TextStyle base, {bool codeBox = false, bool? isolate, bool links = true}) {
+  static List<InlineSpan> spans(BuildContext context, String s, TextStyle base, {bool codeBox = false, bool? isolate, bool links = true, TextStyle? linkStyle, Color? codeColor}) {
     final p = context.p;
+    final link = linkStyle ?? TextStyle(color: p.accent, decoration: links ? TextDecoration.underline : null, decorationColor: p.accent);
     TapGestureRecognizer? tap(String url) => links ? _linkTaps.putIfAbsent(url, () => TapGestureRecognizer()..onTap = () => openLink(url)) : null;
     final iso = isolate ?? (s.runes.any(isHebrewRune) && paragraphDirection(s) == TextDirection.rtl);
     String plain(String t) => iso ? isolateLtr(t, force: true) : t;
@@ -653,24 +654,24 @@ class Rich extends StatelessWidget {
         final run = codeBox ? '\u202F$whole\u202F' : whole;
         out.add(TextSpan(
           text: iso ? '$kFSI$run$kPDI' : run,
-          style: codeBox ? mono.copyWith(background: Paint()..color = p.codeBg) : mono,
+          style: codeBox ? mono.copyWith(background: Paint()..color = codeColor ?? p.codeBg) : mono,
         ));
       } else if (m.group(2) != null) {
         out.add(TextSpan(
           style: const TextStyle(fontWeight: FontWeight.w700),
-          children: spans(context, m.group(2)!, base.copyWith(fontWeight: FontWeight.w700), codeBox: codeBox, isolate: iso, links: links),
+          children: spans(context, m.group(2)!, base.copyWith(fontWeight: FontWeight.w700), codeBox: codeBox, isolate: iso, links: links, linkStyle: linkStyle, codeColor: codeColor),
         ));
       } else if (m.group(3) != null) {
         // The label's own spans can't carry the tap (a recognizer belongs to a span with text), so
         // the label is one run with the link's recognizer.
         final label = m.group(3)!.replaceAll('`', '').replaceAll('**', '');
-        out.add(TextSpan(text: plain(label), style: TextStyle(color: p.accent, decoration: links ? TextDecoration.underline : null, decorationColor: p.accent), recognizer: tap(m.group(4)!)));
+        out.add(TextSpan(text: plain(label), style: link, recognizer: tap(m.group(4)!)));
       } else {
         final raw = m.group(5)!;
         final url = keepWhole(raw);
         out.add(TextSpan(
           text: iso ? '$kLRI$url$kPDI' : url,
-          style: TextStyle(color: p.accent, decoration: links ? TextDecoration.underline : null, decorationColor: p.accent),
+          style: link,
           recognizer: tap(raw),
         ));
       }

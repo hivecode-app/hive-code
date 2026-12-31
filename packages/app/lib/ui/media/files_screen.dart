@@ -6,7 +6,7 @@ import '../../l10n/app_localizations.dart';
 import '../../model/models.dart';
 import '../../theme/tokens.dart';
 import 'cards.dart';
-import 'artifact.dart';
+import 'document.dart';
 import 'viewer.dart';
 import '../common.dart';
 import '../workspace/manager_button.dart';
@@ -140,7 +140,7 @@ class _FilesScreenState extends State<FilesScreen> {
                         : Navigator.push(
                             context,
                             MaterialPageRoute<void>(
-                              builder: (_) => ArtifactScreen(id: artifact['id'] as String, version: artifact['latest'] as int),
+                              builder: (_) => artifactScreen(artifact),
                             ),
                           ),
                     child: Padding(
@@ -152,7 +152,7 @@ class _FilesScreenState extends State<FilesScreen> {
                             flex: 5,
                             child: Row(
                               children: [
-                                SizedBox(width: 44, height: 52, child: artifact == null ? AttachmentImage(attachment: a) : const Ic('web')),
+                                SizedBox(width: 44, height: 52, child: artifact == null ? AttachmentImage(attachment: a) : Ic(artifact['kind'] == 'doc' ? 'description' : 'web')),
                                 const SizedBox(width: 12),
                                 Expanded(
                                   child: Column(

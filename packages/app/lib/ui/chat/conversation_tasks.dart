@@ -12,7 +12,7 @@ import '../../model/models.dart';
 import '../../model/task_progress.dart';
 import '../../theme/tokens.dart';
 import '../common.dart';
-import '../media/artifact.dart';
+import '../media/document.dart';
 import '../media/viewer.dart';
 import '../product/product_theme.dart';
 import '../projects/project_screen.dart';
@@ -653,7 +653,7 @@ void openNote(BuildContext context, Map<String, dynamic> row) {
   if (artifact == null) {
     openFile(context, Attachment.fromJson(row));
   } else {
-    Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => ArtifactScreen(id: artifact['id'] as String, version: artifact['latest'] as int)));
+    Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => artifactScreen(artifact)));
   }
 }
 
@@ -674,7 +674,7 @@ class NoteLine extends StatelessWidget {
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
           child: Row(children: [
-            Ic(row['artifact'] is Map ? 'web' : 'description', size: 20, color: p.text2),
+            Ic(row['artifact'] is Map && (row['artifact'] as Map)['kind'] != 'doc' ? 'web' : 'description', size: 20, color: p.text2),
             const SizedBox(width: 10),
             Expanded(child: ProductContentText(noteTitle(row), maxLines: 2, overflow: TextOverflow.ellipsis, style: T.row2.copyWith(color: p.text))),
           ]),

@@ -2258,6 +2258,34 @@ class HqBackend extends Backend {
 
   @override
   Future<bool> keepArtifact(String id) async => (await _send('POST', '/api/artifacts/${Uri.encodeComponent(id)}/keep', {'keep': true})).ok;
+
+  @override
+  Future<Map<String, dynamic>> document(String id, int version) async {
+    final r = await _http
+        .get(Uri.parse('$baseUrl/api/artifacts/${Uri.encodeComponent(id)}/document?version=$version'), headers: {'authorization': 'Bearer $token'})
+        .timeout(const Duration(seconds: 30));
+    if (r.statusCode != 200) throw ArtifactAccessFailure(r.statusCode);
+    return ((jsonDecode(utf8.decode(r.bodyBytes)) as Map)['document'] as Map).cast<String, dynamic>();
+  }
+
+  @override
+  Future<Uint8List?> documentImage(String id, int version, String src) async {
+    final r = await _http
+        .get(Uri.parse('$baseUrl/api/artifacts/${Uri.encodeComponent(id)}/image?version=$version&src=${Uri.encodeQueryComponent(src)}'), headers: {'authorization': 'Bearer $token'})
+        .timeout(const Duration(seconds: 90));
+    return r.statusCode == 200 ? r.bodyBytes : null;
+  }
+
+  @override
+  Future<CommandResult> markDocument(String id, int version, String section, String? choice) =>
+      _send('PUT', '/api/artifacts/${Uri.encodeComponent(id)}/choice', {'version': version, 'section': section, 'choice': choice});
+  @override
+  Future<CommandResult> sendDocumentChoices(String id, int version, {required String msgId, required String to}) =>
+      _send('POST', '/api/artifacts/${Uri.encodeComponent(id)}/choices/send', {'version': version, 'msg_id': msgId, 'to': to});
+  @override
+  Future<CommandResult> noteOnDocument(String id, int version, String text, {required String msgId, required String to, String? section, bool dictated = false}) =>
+      _send('POST', '/api/artifacts/${Uri.encodeComponent(id)}/notes', {'version': version, 'msg_id': msgId, 'to': to, 'section': ?section, 'text': text, 'dictated': dictated});
+
   @override
   Future<Uint8List?> artifactThumb(String id) async {
     final r = await _http

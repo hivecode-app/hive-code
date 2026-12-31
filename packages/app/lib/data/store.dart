@@ -609,9 +609,11 @@ class AppStore extends ChangeNotifier {
     _mediaChanged();
   }
 
+  String newMessageId() => 'm-${company_time.CompanyTime.now().millisecondsSinceEpoch}-${_n++}';
+
   Future<UserMsg> send(String identityId, String text, Priority priority, {Quote? quote, String? ref, bool passOn = false, List<Attachment> attachments = const [], bool dictated = false, bool clearDraft = true}) async {
     final msg = UserMsg(
-      id: 'm-${company_time.CompanyTime.now().millisecondsSinceEpoch}-${_n++}',
+      id: newMessageId(),
       ts: company_time.CompanyTime.now(),
       text: text,
       priority: priority,

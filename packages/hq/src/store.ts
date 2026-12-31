@@ -940,6 +940,13 @@ const ADDITIONS: { name: string; sql: string }[] = [
   // The decision log and the owner's "ask me next time" rules (decisions.ts), which the app's list and every shift's start read.
   { name: 'decision-log', sql: `CREATE INDEX IF NOT EXISTS ops_decisions ON ops(received_at) WHERE op = 'remember' AND json_extract(args, '$.kind') = 'decision';
      CREATE INDEX IF NOT EXISTS ops_rules ON ops(received_at) WHERE op = 'remember' AND json_extract(args, '$.rule') IS NOT NULL;` },
+  // Documents (artifacts.ts): the text is here and not in a file, so that the hourly backup has it. The owner's choices and
+  // notes are by the section's title, and stay when the worker updates the document.
+  { name: 'documents', sql: `ALTER TABLE artifacts ADD COLUMN kind TEXT NOT NULL DEFAULT 'page' CHECK (kind IN ('page','doc'));
+     ALTER TABLE artifact_versions ADD COLUMN markdown TEXT;
+     CREATE TABLE artifact_choices (artifact TEXT NOT NULL REFERENCES artifacts(id), section TEXT NOT NULL, choice TEXT NOT NULL, sent_at INTEGER, PRIMARY KEY (artifact, section));
+     CREATE TABLE artifact_notes (message_id TEXT PRIMARY KEY, artifact TEXT NOT NULL REFERENCES artifacts(id), section TEXT, text TEXT NOT NULL, dictated INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+     CREATE INDEX artifact_notes_of ON artifact_notes(artifact, created_at);` },
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */

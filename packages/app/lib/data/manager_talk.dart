@@ -33,6 +33,7 @@ class ManagerTalk extends ChangeNotifier {
   String problem = '';
   String to = '';
   AppStore? _store;
+  Future<bool> Function(String text)? _deliver;
   Timer? _clock, _hide;
   bool _starting = false, _ready = false;
   int _turn = 0;
@@ -42,7 +43,8 @@ class ManagerTalk extends ChangeNotifier {
   /// The microphone is on, and not only asked for.
   bool get ready => _ready;
 
-  Future<void> start(AppStore store, String managerId, {bool locked = false}) async {
+  /// [deliver] sends the words another way than as a message in the conversation, and says whether they went out.
+  Future<void> start(AppStore store, String managerId, {bool locked = false, Future<bool> Function(String text)? deliver}) async {
     if (_starting || recording || phase == TalkPhase.sending) return;
     final dict = Dictation.instance;
     if (dict.client == null) return _fail(DictationError(UiCopy.copy.dictationUnavailableThis, fault: false));
@@ -51,6 +53,7 @@ class ManagerTalk extends ChangeNotifier {
     _hide?.cancel();
     _store = store;
     to = managerId;
+    _deliver = deliver;
     seconds = 0;
     sentText = '';
     live = null;
@@ -124,7 +127,7 @@ class ManagerTalk extends ChangeNotifier {
   /// [idle]: no words for a while, so he may have forgotten it. It is not sent; what there is waits in the conversation.
   Future<void> _finish({bool idle = false}) async {
     if (!recording) return;
-    final dict = Dictation.instance, store = _store!, id = to, words = live;
+    final dict = Dictation.instance, store = _store!, id = to, words = live, deliver = _deliver;
     _clock?.cancel();
     _ready = false;
     _set(TalkPhase.sending);
@@ -153,6 +156,11 @@ class ManagerTalk extends ChangeNotifier {
     if (idle) return _end(dict.jobs.pending.contains(job) || words?.silent != true ? TalkPhase.kept : TalkPhase.nothing);
     if (store.isDisposed) return dict.jobs.toField(job);
     sentText = dict.jobs.takeWhole(job);
+    if (deliver != null) {
+      if (await deliver(sentText)) return _end(TalkPhase.sent);
+      dict.jobs.addText(id, sentText);
+      return _end(TalkPhase.kept);
+    }
     final msg = await store.send(id, sentText, Priority.now, dictated: true, clearDraft: false);
     _end(switch (msg.delivery) { Delivery.pendingConnection => TalkPhase.waiting, Delivery.failed => TalkPhase.kept, _ => TalkPhase.sent });
   }

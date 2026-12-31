@@ -50,13 +50,19 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
   };
 
   return [
-    tool('show', 'Show the user an HTML page, report or mockup: copies a file or directory and returns a link signed for 12 hours. External requests are blocked by default; navigation and links may reach the network. Kept 30 days from the last update. Use it instead of publishing under /qa/. With an existing id the same card is updated (a private, versioned artifact)', {
-      path: s('Absolute path to a file, or to a directory with index.html, inside the task directory or /tmp'),
-      html: s('Or inline HTML, instead of path'),
-      title: s('The report or mockup title the user sees'),
+    tool('show', 'Show the user something in the app, in one of two kinds. '
+      + '(1) A document, the default for anything ' + he + ' reads (a report, research, a comparison, a plan, a summary): send only the content, as Markdown, in markdown or in path (an .md file, or a directory with index.md and its images). The app draws it in its one reading design, with a table of contents, so no HTML, no styling and no contents list of your own. ' + He + ' can comment on a section, and the message reaches you with the section\'s name. Kept with no time limit. '
+      + 'Start with one # title, then ## and ### sections with short, distinct names. Tables, lists, quotes, code, **bold** and https links work; an image is ![what it shows](file.png) on a line of its own. HTML shows as plain text. '
+      + 'When ' + he + ' has to decide on several sections, end each with a line [choice: Take | Leave] (2 to 4 options, in ' + his + ' language): ' + he + ' marks them in the document and sends you all of them together. A single question goes in ask, not here. '
+      + '(2) A page, only when ' + he + ' has to see a screen or try something (a mockup, a prototype): free HTML, in html or in path (a file, or a directory with index.html). External requests are blocked by default; navigation and links may reach the network. Deleted 30 days after its last update. '
+      + 'Use show instead of publishing under /qa/. With an existing id the same card gets a new version, of the same kind. Read the warnings it returns', {
+      markdown: s('A document: its text, when it has no images'),
+      path: s('Absolute path to a file, or to a directory with index.md (a document) or index.html (a page), inside the task directory or /tmp'),
+      html: s('A page: inline HTML, instead of path'),
+      title: s('The title ' + he + ' sees on the card'),
       id: s('An existing artifact to update with a new version'),
       note: s('What changed in this version'),
-      network: { type: 'boolean', description: 'Default false; true allows network access and marks it on the card' },
+      network: { type: 'boolean', description: 'Pages only. Default false; true allows network access and marks it on the card' },
     }, ['title']),
     tool('tell', 'Send a message to a teammate by identity. When the message promises a time ("ready in an hour"), record it in the eta_min or eta_at, eta_kind and eta_what fields, not only in the text; '
       + 'hq answers with a suggestion based on how such estimates turn out in practice. When it is ready: eta_done (with eta_what to name which one). '
