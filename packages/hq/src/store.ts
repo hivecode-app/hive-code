@@ -944,7 +944,9 @@ const ADDITIONS: { name: string; sql: string }[] = [
   // notes are by the section's title, and stay when the worker updates the document.
   { name: 'documents', sql: `ALTER TABLE artifacts ADD COLUMN kind TEXT NOT NULL DEFAULT 'page' CHECK (kind IN ('page','doc'));
      ALTER TABLE artifact_versions ADD COLUMN markdown TEXT;
-     CREATE TABLE artifact_choices (artifact TEXT NOT NULL REFERENCES artifacts(id), section TEXT NOT NULL, choice TEXT NOT NULL, sent_at INTEGER, PRIMARY KEY (artifact, section));
+     ALTER TABLE artifact_versions ADD COLUMN minutes INTEGER;
+     ALTER TABLE artifact_versions ADD COLUMN choices INTEGER;
+     CREATE TABLE artifact_choices (artifact TEXT NOT NULL REFERENCES artifacts(id), section TEXT NOT NULL, choice TEXT NOT NULL, sent TEXT, PRIMARY KEY (artifact, section));
      CREATE TABLE artifact_notes (message_id TEXT PRIMARY KEY, artifact TEXT NOT NULL REFERENCES artifacts(id), section TEXT, text TEXT NOT NULL, dictated INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
      CREATE INDEX artifact_notes_of ON artifact_notes(artifact, created_at);` },
 ];

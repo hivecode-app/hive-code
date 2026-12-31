@@ -10,7 +10,7 @@ import '../kit/kit.dart';
 import 'doc_parse.dart';
 
 final _label = RegExp(r'^\*\*([^*]+):\*\*\s+(?=\S)');
-final _url = RegExp(r'\]\([^)]*\)');
+final _url = RegExp(r'\]\([^)]{0,500}\)');
 
 class DocParts extends StatelessWidget {
   const DocParts(this.parts, {super.key, required this.image});

@@ -90,8 +90,9 @@ class _Docs extends FakeBackend {
   String text;
   int latest = 1;
   bool ok = true, broken = false;
-  final said = <String>[], images = <String>[];
-  final choices = <String, ({String choice, bool sent})>{};
+  bool transient = false;
+  final said = <String>[], images = <String>[], ids = <String>[];
+  final choices = <String, ({String choice, String? sent})>{};
   final notes = <Map<String, dynamic>>[];
   Completer<void>? slow;
 
@@ -118,25 +119,28 @@ class _Docs extends FakeBackend {
     return src == 'colors.png' ? base64Decode(_png) : null;
   }
 
-  CommandResult get _answer => ok ? const CommandResult.ok() : const CommandResult.fail('no');
+  CommandResult get _answer => ok ? const CommandResult.ok() : CommandResult.fail('no', transient: transient);
   @override
   Future<CommandResult> markDocument(String id, int version, String section, String? choice) async {
     said.add('mark $section: $choice');
     await slow?.future;
-    if (ok) choice == null ? choices.remove(section) : choices[section] = (choice: choice, sent: false);
+    final sent = choices[section]?.sent, now = choice ?? sent;
+    if (ok) now == null ? choices.remove(section) : choices[section] = (choice: now, sent: sent);
     return _answer;
   }
 
   @override
   Future<CommandResult> sendDocumentChoices(String id, int version, {required String msgId, required String to}) async {
     said.add('choices to $to');
-    if (ok) choices.updateAll((_, c) => (choice: c.choice, sent: true));
+    ids.add(msgId);
+    if (ok) choices.updateAll((_, c) => (choice: c.choice, sent: c.choice));
     return _answer;
   }
 
   @override
   Future<CommandResult> noteOnDocument(String id, int version, String text, {required String msgId, required String to, String? section, bool dictated = false}) async {
     said.add('note to $to on $section${dictated ? ' (said)' : ''}: $text');
+    ids.add(msgId);
     if (ok) notes.add({'id': msgId, 'section': section, 'text': text, 'dictated': dictated});
     return _answer;
   }
@@ -172,6 +176,16 @@ void main() {
       final last = d.sections.last.parts.single as DocText;
       expect((last.blocks.single as MdPara).text, '[choice: one]', reason: 'what is not a choice is not hidden');
       expect(parseDoc('text\n# T').title, isNull);
+      expect([for (final s in parseDoc('## A\n## A\n## A (2)\n## A').sections) s.name], ['A', 'A (2)', 'A (2) (2)', 'A (3)'], reason: 'as hq names them');
+    });
+
+    test('a line made to be slow is read in linear time', () {
+      const n = 100000;
+      for (final line in ['# a${' ' * n}b', '[choice: a${' ' * n}', '[choice:${' ' * n}', '![' * n, '](' * n]) {
+        final watch = Stopwatch()..start();
+        parseDoc('$line\n');
+        expect(watch.elapsedMilliseconds, lessThan(1500), reason: line.substring(0, 9));
+      }
     });
 
     test('a wrapped list item stays one item; an image from the network is only a link', () {
@@ -212,8 +226,11 @@ void main() {
     await open(tester, _Docs(_he), size: const Size(320, 640), scale: 2);
     expect(tester.takeException(), isNull);
     await shot(tester, 'large-text');
+    await tester.ensureVisible(heading('בקצרה'));
+    await tester.pumpAndSettle();
     await tester.tap(heading('בקצרה'));
     await tester.pumpAndSettle();
+    expect(find.byType(TextField), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -236,6 +253,8 @@ void main() {
     expect(docs.said.last, 'note to ${docs.said.last.split(' ')[2]} on בקצרה: קצר מדי');
     expect(find.byType(TextField), findsNothing);
     expect(find.text('קצר מדי'), findsOneWidget);
+    expect(docs.ids, hasLength(2));
+    expect(docs.ids.toSet(), hasLength(1), reason: 'the same words are the same message');
     await shot(tester, 'note-sent');
     await tester.pump(KitPassing.time + const Duration(seconds: 1));
   });
@@ -322,6 +341,55 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('סומנו 1 מתוך 2'), findsOneWidget);
     await shot(tester, 'choices');
+    await tester.pump(KitPassing.time + const Duration(seconds: 1));
+  });
+
+  testWidgets('one mark that failed does not stop the next ones, and a changed choice goes back to what was sent', (tester) async {
+    final docs = _Docs(_he)..ok = false;
+    await open(tester, docs, size: const Size(390, 2400));
+    final take = find.text('לקחת'), leave = find.text('לא לקחת'), send = find.text('שליחה');
+    Future<void> tap(Finder f) async {
+      await tester.tap(f);
+      await tester.pumpAndSettle();
+    }
+
+    await tap(take.first);
+    docs.ok = true;
+    await tap(take.first);
+    docs.ok = false;
+    await tap(send);
+    await tap(send);
+    expect(docs.ids, hasLength(2));
+    expect(docs.ids.toSet(), hasLength(1), reason: 'the same choices are the same message');
+    docs.ok = true;
+    await tap(leave.first);
+    await tap(send);
+    expect(docs.ids.toSet(), hasLength(2));
+    expect(docs.choices['כלל אחד לכל המסכים'], (choice: 'לא לקחת', sent: 'לא לקחת'));
+    await tap(take.first);
+    expect(send, findsOneWidget);
+    await tap(take.first);
+    expect(docs.choices['כלל אחד לכל המסכים'], (choice: 'לא לקחת', sent: 'לא לקחת'));
+    expect(send, findsNothing, reason: 'nothing new to send');
+    await tap(take.first);
+    await tap(send);
+    expect(docs.ids.toSet(), hasLength(3), reason: 'changed back is a new message');
+    await tester.pump(KitPassing.time + const Duration(seconds: 1));
+  });
+
+  testWidgets('a mark that fails while another is on its way: both are tried, and nothing is sent', (tester) async {
+    final docs = _Docs(_he)..slow = Completer<void>();
+    await open(tester, docs, size: const Size(390, 2400));
+    await tester.tap(find.text('לקחת').first);
+    await tester.tap(find.text('לקחת').last);
+    await tester.pump();
+    await tester.tap(find.text('שליחה'));
+    docs.ok = false;
+    docs.slow!.complete();
+    docs.slow = null;
+    await tester.pumpAndSettle();
+    expect(docs.said.where((s) => s.startsWith('mark')), hasLength(2));
+    expect(docs.said.where((s) => s.startsWith('choices')), isEmpty);
     await tester.pump(KitPassing.time + const Duration(seconds: 1));
   });
 

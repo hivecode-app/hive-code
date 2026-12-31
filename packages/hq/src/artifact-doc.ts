@@ -6,27 +6,29 @@ export interface DocSection { title: string; options: string[] }
 export interface DocImage { src: string }
 
 export const DOC_IMAGE = /\.(?:png|jpe?g|webp|gif)$/i;
-const FENCE = /^\s*```/, HEADING = /^(#{1,4})\s+(.*?)\s*$/, CHOICE = /^\[choice:\s*(.+)\]\s*$/, IMAGE = /^!\[([^\]]*)\]\(([^)\s]+)\)\s*$/;
+const FENCE = /^\s*```/, HEADING = /^(#{1,4})\s+(.*)$/, CHOICE = /^\[choice:(.+)\]$/, IMAGE = /^!\[([^\]]*)\]\(([^)\s]+)\)$/;
 
-/** The lines outside code blocks. */
+/** The lines outside code blocks, without the spaces at their end. A line can be as long as the document, so no pattern here may take more than linear time. */
 function* prose(text: string): Generator<string> {
   let code = false;
   for (const line of text.replace(/\r\n/g, '\n').split('\n')) {
     if (FENCE.test(line)) { code = !code; continue; }
-    if (!code) yield line;
+    if (!code) yield line.trimEnd();
   }
 }
 
 /** Every heading, except the document's own title. A title that comes twice is told apart by its number. */
 export function docSections(text: string): DocSection[] {
-  const sections: DocSection[] = [], seen = new Map<string, number>();
+  const sections: DocSection[] = [], seen = new Map<string, number>(), names = new Set<string>();
   let first = true;
   for (const line of prose(text)) {
     const heading = HEADING.exec(line), choice = CHOICE.exec(line);
     if (heading && !(first && heading[1] === '#')) {
-      const n = (seen.get(heading[2]!) ?? 0) + 1;
-      seen.set(heading[2]!, n);
-      sections.push({ title: n === 1 ? heading[2]! : `${heading[2]} (${n})`, options: [] });
+      const own = heading[2]!;
+      let n = seen.get(own) ?? 0, title: string;
+      do title = ++n === 1 ? own : `${own} (${n})`; while (names.has(title));
+      seen.set(own, n); names.add(title);
+      sections.push({ title, options: [] });
     }
     if (line.trim()) first = false;
     const section = sections.at(-1);
@@ -42,24 +44,26 @@ const choiceOptions = (raw: string): string[] => {
 
 /** Minutes to read, at a pace that fits Hebrew and English alike. */
 export const docMinutes = (text: string): number =>
-  Math.max(1, Math.round((text.replace(/\]\([^)]*\)/g, ']').match(/[\p{L}\p{N}]+/gu)?.length ?? 0) / 200));
+  Math.max(1, Math.round((text.replace(/\]\([^)\n]{0,500}\)/g, ']').match(/[\p{L}\p{N}]+/gu)?.length ?? 0) / 200));
 
 /** What the worker should fix: each of these shows as text, as a link or not at all. */
 export function docWarnings(text: string, dir: string): string[] {
   const warnings = new Set<string>();
-  let titled = false;
+  let titled = false, chose = false;
   for (const line of prose(text)) {
-    if (HEADING.test(line)) titled = true;
+    if (HEADING.test(line)) { titled = true; chose = false; }
     const image = IMAGE.exec(line)?.[2];
     if (image) {
       if (/^[a-z][a-z0-9+.-]*:/i.test(image)) warnings.add(`image is not loaded from the network, it shows as a link: ${image}`);
       else if (!DOC_IMAGE.test(image)) warnings.add(`image must be PNG, JPEG, WebP or GIF: ${image}`);
       else if (!docFile(dir, image)) warnings.add(`image not found next to index.md: ${image}`);
-    } else if (/!\[[^\]]*\]\([^)]*\)/.test(line)) warnings.add('an image shows only on a line of its own');
+    } else if (/!\[[^\]]{0,300}\]\([^)]{0,300}\)/.test(line)) warnings.add('an image shows only on a line of its own');
     const choice = CHOICE.exec(line);
-    if (choice && !choiceOptions(choice[1]!).length) warnings.add(`a choice needs 2 to 4 different options: ${line.trim()}`);
+    if (choice && !choiceOptions(choice[1]!).length) warnings.add(`a choice needs 2 to 4 different options: ${line}`);
     else if (choice && !titled) warnings.add('a choice belongs under a heading');
-    if (/<\/?(?:a|b|br|details|div|h[1-6]|i|img|p|script|span|style|summary|table|td|th|tr|ul|ol|li)\b[^>]*>/i.test(line.replace(/`[^`]*`/g, ''))) warnings.add('HTML shows as plain text in a document');
+    else if (choice && chose) warnings.add(`a section has one choice, this one shows as text: ${line}`);
+    else if (choice) chose = true;
+    if (/<\/?(?:a|b|br|details|div|h[1-6]|i|img|p|script|span|style|summary|table|td|th|tr|ul|ol|li)\b[^>]{0,300}>/i.test(line.replace(/`[^`]*`/g, ''))) warnings.add('HTML shows as plain text in a document');
   }
   return [...warnings];
 }

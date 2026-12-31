@@ -28,8 +28,8 @@ export function artifactInfo(store: Store, id: string) {
   if (!a) return null;
   const versions = store.db.prepare(`SELECT v.version, v.title, v.note, v.network, o.received_at AS created_at
     FROM artifact_versions v LEFT JOIN ops o ON o.id=v.op_id WHERE v.artifact=? AND v.ready=1 ORDER BY v.version DESC`).all(id) as { version:number; title:string; note:string; network:number; created_at:number|null }[];
-  const text = a.kind === 'doc' ? (store.db.prepare('SELECT markdown FROM artifact_versions WHERE artifact=? AND version=?').get(id, a.latest) as { markdown: string } | undefined)?.markdown : undefined;
-  return { ...a, ...(text === undefined ? {} : { minutes: docMinutes(text), choices: docSections(text).filter((s) => s.options.length).length }), pinned: !!a.pinned, expired: !!a.expired || !a.pinned && a.expires_at <= store.now(), versions: versions.map(v => ({...v, network: !!v.network})) };
+  const doc = a.kind === 'doc' ? store.db.prepare('SELECT minutes, choices FROM artifact_versions WHERE artifact=? AND version=?').get(id, a.latest) as { minutes: number; choices: number } | undefined : undefined;
+  return { ...a, ...doc, pinned: !!a.pinned, expired: !!a.expired || !a.pinned && a.expires_at <= store.now(), versions: versions.map(v => ({...v, network: !!v.network})) };
 }
 export type ArtifactInfo = NonNullable<ReturnType<typeof artifactInfo>>;
 
@@ -121,7 +121,8 @@ export class Artifacts {
     const expires = this.store.now() + ARTIFACT_TTL;
     this.store.db.prepare(`INSERT INTO artifacts (id,owner,task_id,title,latest,expires_at,message_id,kind,pinned) VALUES (?,?,?,?,?,?,?,?,?)
       ON CONFLICT(id) DO NOTHING`).run(id, identity, task?.id ?? null, args.title.trim().slice(0,200), 0, expires, `artifact-${id}`, markdown == null ? 'page' : 'doc', markdown == null ? 0 : 1);
-    this.store.db.prepare('INSERT INTO artifact_versions (artifact,version,path,title,note,network,op_id,markdown) VALUES (?,?,?,?,?,?,?,?)').run(id, version, path, args.title.trim().slice(0,200), args.note ?? '', args.network === true && markdown == null ? 1 : 0, opId, markdown);
+    this.store.db.prepare('INSERT INTO artifact_versions (artifact,version,path,title,note,network,op_id,markdown,minutes,choices) VALUES (?,?,?,?,?,?,?,?,?,?)').run(id, version, path, args.title.trim().slice(0,200), args.note ?? '', args.network === true && markdown == null ? 1 : 0, opId, markdown,
+      markdown == null ? null : docMinutes(markdown), markdown == null ? null : docSections(markdown).filter((s) => s.options.length).length);
     return this.link(id,version);
   }
 
@@ -190,23 +191,24 @@ export class Artifacts {
     if (!v.ready) throw new UploadError(409, 'artifact version not ready');
     return { a, v };
   }
+  /** `sent`: the choice the worker has. */
   private choices(id: string) {
-    return (this.store.db.prepare('SELECT section, choice, sent_at FROM artifact_choices WHERE artifact=? ORDER BY rowid').all(id) as { section: string; choice: string; sent_at: number | null }[])
-      .map((c) => ({ section: c.section, choice: c.choice, sent: c.sent_at != null }));
+    return this.store.db.prepare('SELECT section, choice, sent FROM artifact_choices WHERE artifact=? ORDER BY rowid').all(id) as { section: string; choice: string; sent: string | null }[];
   }
   docImage(id: string, version: number, src: string): { path: string; mime: string } {
     const path = docFile(this.docVersion(id, version).v.path, src);
     if (!path || !realpathSync(path).startsWith(realpathSync(this.dir) + sep)) throw new UploadError(404, 'no such image');
     return { path, mime: artifactMime(path) };
   }
-  /** `choice` null takes the mark off, until it was sent: then the worker knows it, and it can only change. Nothing reaches the worker until `sendChoices`. */
+  /** `choice` null takes the mark off, back to what the worker already has. Nothing reaches the worker until `sendChoices`. */
   choose(id: string, version: number, section: string, choice: string | null): void {
     const { v } = this.docVersion(id, version);
     const at = docSections(v.markdown!).find((s) => s.title === section);
     if (!at || (choice != null && !at.options.includes(choice))) throw new UploadError(400, 'no such choice in this document');
-    if (choice == null) this.store.db.prepare('DELETE FROM artifact_choices WHERE artifact=? AND section=? AND sent_at IS NULL').run(id, section);
-    else this.store.db.prepare(`INSERT INTO artifact_choices (artifact,section,choice) VALUES (?,?,?)
-      ON CONFLICT(artifact,section) DO UPDATE SET choice=excluded.choice, sent_at=CASE WHEN choice=excluded.choice THEN sent_at END`).run(id, section, choice);
+    if (choice == null) {
+      this.store.db.prepare('DELETE FROM artifact_choices WHERE artifact=? AND section=? AND sent IS NULL').run(id, section);
+      this.store.db.prepare('UPDATE artifact_choices SET choice=sent WHERE artifact=? AND section=?').run(id, section);
+    } else this.store.db.prepare('INSERT INTO artifact_choices (artifact,section,choice) VALUES (?,?,?) ON CONFLICT(artifact,section) DO UPDATE SET choice=excluded.choice').run(id, section, choice);
     this.changed(id);
   }
   /** All of the marks, also what was sent before: the worker needs the whole of it and not what changed. */
@@ -215,8 +217,10 @@ export class Artifacts {
     const sections = docSections(v.markdown!).filter((s) => s.options.length), chosen = new Map(this.choices(id).map((c) => [c.section, c.choice]));
     const marked = sections.filter((s) => s.options.includes(chosen.get(s.title) ?? '')), open = sections.length - marked.length;
     if (!marked.length) throw new UploadError(400, 'nothing is marked');
-    const m = this.toWorker(a, v, req, `${marked.map((s) => `- ${s.title}: **${chosen.get(s.title)}**`).join('\n')}${open ? `\n\n${he ? `עוד לא סומנו: ${open} מתוך ${sections.length}` : `Not marked yet: ${open} of ${sections.length}`}` : ''}`, he ? 'הבחירות' : 'choices');
-    this.store.db.prepare(`UPDATE artifact_choices SET sent_at=? WHERE artifact=? AND sent_at IS NULL AND section IN (${marked.map(() => '?').join(',')})`).run(this.store.now(), id, ...marked.map((s) => s.title));
+    // The names and the options are the worker's words, so all of it is a quote: none of it can later pass for something the owner said (`ownWords`).
+    const lines = [...marked.map((s) => `- ${s.title}: **${chosen.get(s.title)}**`), ...(open ? [he ? `עוד לא סומנו: ${open} מתוך ${sections.length}` : `Not marked yet: ${open} of ${sections.length}`] : [])];
+    const m = this.toWorker(a, v, req, '', he ? 'הבחירות' : 'choices', lines);
+    this.store.db.prepare(`UPDATE artifact_choices SET sent=choice WHERE artifact=? AND section IN (${marked.map(() => '?').join(',')})`).run(id, ...marked.map((s) => s.title));
     this.changed(id);
     return m;
   }
@@ -230,10 +234,11 @@ export class Artifacts {
     return m;
   }
   /** An ordinary message of the owner that opens by saying what it is about, so it never answers a question that happens to be open. */
-  private toWorker(a: Artifact, v: Version, req: { msg_id: string; to?: string; dictated?: boolean }, words: string, about?: string): MessageRow {
-    const he = this.mailbox.names.language === 'he';
+  private toWorker(a: Artifact, v: Version, req: { msg_id: string; to?: string; dictated?: boolean }, words: string, about?: string, quoted: string[] = []): MessageRow {
+    const he = this.mailbox.names.language === 'he', title = v.title.replace(/\s+/g, ' ');
+    const head = `${he ? `מסמך: ${title} · גרסה ${v.version}` : `Document: ${title} · version ${v.version}`}${about ? ` · ${about}` : ''}`;
     return this.mailbox.tell({ msg_id: req.msg_id, to: req.to ?? a.owner, chat: true, ref: a.message_id, dictated: req.dictated,
-      body: `> ${he ? `מסמך: ${v.title} · גרסה ${v.version}` : `Document: ${v.title} · version ${v.version}`}${about ? ` · ${about}` : ''}\n\n${words}` });
+      body: `${[head, ...quoted].map((l) => `> ${l}`).join('\n')}${words && `\n\n${words}`}` });
   }
   private changed(id: string): void { this.store.emit('artifact.updated', 'owner', { artifact: artifactInfo(this.store, id) }); }
   private link(id:string,n:number): ShowResult {

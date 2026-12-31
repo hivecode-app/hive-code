@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { docMinutes, docSections, docWarnings } from '../src/artifact-doc.ts';
+import { unverified } from '../src/task-context.ts';
 import { ARTIFACT_TTL, type ShowArgs } from '../src/artifacts.ts';
 import { ORG_YAML, makeEnv, pairDevice } from './helpers.ts';
 
@@ -50,6 +51,7 @@ test('sections: every heading but the title, told apart when repeated, with a ch
   assert.deepEqual(docSections(DOC), [
     { title: 'צבעים', options: ['לקחת', 'לא לקחת'] }, { title: 'כפתורים', options: ['לקחת', 'לא לקחת'] }, { title: 'גודל', options: [] }]);
   assert.deepEqual(docSections('## A\n## A\n[choice: one]\n[choice: x | y | x]\n# B').map((s) => [s.title, s.options.length]), [['A', 0], ['A (2)', 2], ['B', 0]]);
+  assert.deepEqual(docSections('## A\n## A\n## A (2)\n## A').map((s) => s.title), ['A', 'A (2)', 'A (2) (2)', 'A (3)']);
   assert.equal(docMinutes('מילה '.repeat(1000)), 5);
   assert.equal(docMinutes(''), 1);
 });
@@ -58,6 +60,16 @@ test('warnings name what will not show as the worker meant', () => {
   const warnings = docWarnings('[choice: A | B]\n## S\n[choice: A]\n![x](https://e.com/a.png)\n![x](gone.png)\n![x](a.svg)\ntext ![x](a.png)\n<b>bold</b>\n`<b>`', '/nowhere').join('\n');
   for (const w of [/belongs under a heading/, /2 to 4 different options/, /not loaded from the network/, /not found next to index\.md: gone\.png/, /must be PNG/, /line of its own/, /HTML shows as plain text/]) assert.match(warnings, w);
   assert.deepEqual(docWarnings(DOC, '/nowhere'), []);
+  assert.match(docWarnings('## S\n[choice: A | B]\n[choice: C | D]', '/nowhere').join(), /one choice, this one shows as text: \[choice: C/);
+});
+
+test('a line made to be slow is read in linear time', () => {
+  const n = 100_000;
+  for (const line of [`# a${' '.repeat(n)}b`, `[choice: a${' '.repeat(n)}`, `[choice:${' '.repeat(n)}`, '![](a'.repeat(n / 5), '!['.repeat(n / 2), ']('.repeat(n / 2), '<b '.repeat(n / 3), '`'.repeat(n), '## A\n'.repeat(n / 5)]) {
+    const from = performance.now();
+    docSections(line); docWarnings(line, '/nowhere'); docMinutes(line);
+    assert.ok(performance.now() - from < 1500, `${line.slice(0, 12)}: ${Math.round(performance.now() - from)}ms`);
+  }
 });
 
 test('a document from text, a file or a directory; versions keep their own text; a page and a document do not trade places', async () => {
@@ -152,19 +164,20 @@ test('choices are saved as he marks, reach the worker only when sent, and stay i
     assert.equal((await env.call('POST', `${at}/choices/send`, { version: 1, msg_id: 'c0' })).status, 400, 'nothing to send');
     assert.equal((await mark('צבעים', 'לקחת')).status, 200);
     await mark('כפתורים', 'לקחת'); await mark('כפתורים', null);
-    assert.deepEqual(await choices(), [{ section: 'צבעים', choice: 'לקחת', sent: false }]);
+    assert.deepEqual(await choices(), [{ section: 'צבעים', choice: 'לקחת', sent: null }]);
     assert.equal(inbox(), before);
     assert.equal((await mark('צבעים', 'אולי')).status, 400);
     assert.equal((await mark('גודל', 'לקחת')).status, 400);
     assert.equal((await mark('צבעים', 'לא לקחת', env.admin)).status, 403);
     assert.equal((await env.call('POST', `${at}/choices/send`, { version: 1, msg_id: 'c1' }, env.admin)).status, 403);
     assert.equal((await env.call('POST', `${at}/choices/send`, { version: 1, msg_id: 'c1' })).status, 200);
-    assert.equal(env.hq.mailbox.get('c1')!.body, '> מסמך: מסמך · גרסה 1 · הבחירות\n\n- צבעים: **לקחת**\n\nעוד לא סומנו: 1 מתוך 2');
-    assert.deepEqual(await choices(), [{ section: 'צבעים', choice: 'לקחת', sent: true }]);
-    await mark('צבעים', null);
-    assert.equal((await choices()).length, 1, 'the worker already knows it');
+    assert.equal(env.hq.mailbox.get('c1')!.body, '> מסמך: מסמך · גרסה 1 · הבחירות\n> - צבעים: **לקחת**\n> עוד לא סומנו: 1 מתוך 2');
+    assert.deepEqual(await choices(), [{ section: 'צבעים', choice: 'לקחת', sent: 'לקחת' }]);
+    assert.match(unverified(env.hq.store, 'לקחת', 'c1') ?? '', /not word for word/, 'the options are not his words');
+    await mark('צבעים', 'לא לקחת'); await mark('צבעים', null);
+    assert.deepEqual(await choices(), [{ section: 'צבעים', choice: 'לקחת', sent: 'לקחת' }], 'back to what the worker has');
     await env.show({ markdown: DOC + '\n## חדש\n', id: doc.id });
     await mark('צבעים', 'לא לקחת');
-    assert.deepEqual(await choices(), [{ section: 'צבעים', choice: 'לא לקחת', sent: false }]);
+    assert.deepEqual(await choices(), [{ section: 'צבעים', choice: 'לא לקחת', sent: 'לקחת' }]);
   } finally { await env.cleanup(); }
 });

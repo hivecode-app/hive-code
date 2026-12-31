@@ -37,9 +37,9 @@ class Doc {
 }
 
 final _fence = RegExp(r'^\s*```');
-final _heading = RegExp(r'^(#{1,4})\s+(.*?)\s*$');
-final _choice = RegExp(r'^\[choice:\s*(.+)\]\s*$');
-final _image = RegExp(r'^!\[([^\]]*)\]\(([^)\s]+)\)\s*$');
+final _heading = RegExp(r'^(#{1,4})\s+(.*)$');
+final _choice = RegExp(r'^\[choice:(.+)\]$');
+final _image = RegExp(r'^!\[([^\]]*)\]\(([^)\s]+)\)$');
 final _item = RegExp(r'^[ \t]*([-*•]|\d+[.)])\s');
 final _more = RegExp(r'^\s{2,}(?![-*•]\s|\d+[.)]\s|[|#>])\S');
 
@@ -50,7 +50,7 @@ List<String> _options(String raw) {
 
 Doc parseDoc(String src) {
   String? title;
-  final intro = <DocPart>[], sections = <DocSection>[], seen = <String, int>{}, text = <String>[];
+  final intro = <DocPart>[], sections = <DocSection>[], seen = <String, int>{}, names = <String>{}, text = <String>[];
   List<DocPart> parts() => sections.isEmpty ? intro : sections.last.parts;
   void flush() {
     final blocks = parseMarkdown(text.join('\n'));
@@ -59,7 +59,8 @@ Doc parseDoc(String src) {
   }
 
   var code = false, first = true;
-  for (final line in src.replaceAll('\r\n', '\n').split('\n')) {
+  for (final raw in src.replaceAll('\r\n', '\n').split('\n')) {
+    final line = code ? raw : raw.trimRight();
     if (_fence.hasMatch(line)) {
       code = !code;
       text.add(line);
@@ -72,8 +73,13 @@ Doc parseDoc(String src) {
       if (first && heading[1] == '#') {
         title = name;
       } else {
-        final n = seen[name] = (seen[name] ?? 0) + 1;
-        sections.add(DocSection(n == 1 ? name : '$name ($n)', name, heading[1]!.length));
+        var n = seen[name] ?? 0;
+        String own;
+        do {
+          own = ++n == 1 ? name : '$name ($n)';
+        } while (!names.add(own));
+        seen[name] = n;
+        sections.add(DocSection(own, name, heading[1]!.length));
       }
       first = false;
       continue;

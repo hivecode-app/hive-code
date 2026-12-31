@@ -85,7 +85,7 @@ class _DocumentScreenState extends State<DocumentScreen> {
   String _source = '';
   Doc? _doc;
   List<GlobalKey> _keys = const [];
-  Map<String, ({String choice, bool sent})> _choices = {};
+  Map<String, ({String choice, String? sent})> _choices = {};
   List<Map<String, dynamic>> _notes = const [];
   bool _failed = false, _writing = false, _recording = false, _sending = false;
 
@@ -165,7 +165,7 @@ class _DocumentScreenState extends State<DocumentScreen> {
         }
         _notes = (got['notes'] as List).cast<Map>().map((n) => n.cast<String, dynamic>()).toList();
         if (_saving == 0 && marks == _marks) {
-          _choices = {for (final c in (got['choices'] as List).cast<Map>()) c['section'] as String: (choice: c['choice'] as String, sent: c['sent'] == true)};
+          _choices = {for (final c in (got['choices'] as List).cast<Map>()) c['section'] as String: (choice: c['choice'] as String, sent: c['sent'] as String?)};
         }
       });
     } catch (_) {
@@ -205,37 +205,46 @@ class _DocumentScreenState extends State<DocumentScreen> {
   // ─── what he chooses ───
 
   List<DocSection> get _asking => [for (final s in _doc?.sections ?? const <DocSection>[]) if (s.options.isNotEmpty) s];
-  ({String choice, bool sent})? _choiceOf(DocSection s) => switch (_choices[s.name]) { final c? when s.options.contains(c.choice) => c, _ => null };
+  ({String choice, String? sent})? _choiceOf(DocSection s) => switch (_choices[s.name]) { final c? when s.options.contains(c.choice) => c, _ => null };
 
   void _mark(DocSection s, String option) {
     final before = _choices[s.name], same = _choiceOf(s)?.choice == option;
-    if (same && before!.sent) return; // the worker already has it: it can change, not go away
+    if (same && before!.sent == option) return; // the worker already has it: it can change, not go away
     HapticFeedback.selectionClick();
     final failed = AppLocalizations.of(context).docNotSaved, version = _version, to = same ? null : option;
     setState(() {
       _marks++;
       _saving++;
-      to == null ? _choices.remove(s.name) : _choices[s.name] = (choice: to, sent: false);
+      final back = to ?? before?.sent; // a mark that is taken off leaves what the worker has
+      back == null ? _choices.remove(s.name) : _choices[s.name] = (choice: back, sent: before?.sent);
     });
-    _saved = _saved.then((_) async {
+    _saved = _saved.then((before) async {
       final ok = (await _backend!.markDocument(widget.id, version, s.name, to)).ok;
-      if (!mounted) return ok;
+      if (!mounted) return false;
       setState(() => _saving--);
       if (!ok) _say(failed, icon: 'error');
-      if (_saving == 0) await _load(_version);
-      return ok;
+      if (_saving == 0) {
+        _saved = Future.value(true); // whoever waits for this one still hears of its failure
+        await _load(_version);
+      }
+      return before && ok;
     });
   }
 
   Future<void> _sendChoices() async {
     if (_sending) return;
-    final l = AppLocalizations.of(context), msgId = StoreScope.read(context).newMessageId();
+    final l = AppLocalizations.of(context);
     setState(() => _sending = true);
-    final ok = await _saved && mounted && (await _backend!.sendDocumentChoices(widget.id, _version, msgId: msgId, to: _to)).ok;
+    var ok = await _saved && mounted;
+    if (ok) {
+      final to = _to, id = _idFor('choices', '$to $_version ${[for (final s in _asking) _choiceOf(s)?.choice]}');
+      ok = (await _backend!.sendDocumentChoices(widget.id, _version, msgId: id, to: to)).ok;
+      if (ok) _tries.remove('choices');
+    }
     if (!mounted) return;
     setState(() {
       _sending = false;
-      if (ok) _choices = _choices.map((k, v) => MapEntry(k, (choice: v.choice, sent: true)));
+      if (ok) _choices = _choices.map((k, v) => MapEntry(k, (choice: v.choice, sent: v.choice)));
     });
     _say(ok ? l.docChoicesSent : l.docChoicesNotSent, icon: ok ? 'check' : 'error');
     if (ok) unawaited(_load(_version));
@@ -258,10 +267,23 @@ class _DocumentScreenState extends State<DocumentScreen> {
     _on == i ? _stopWriting() : _write(i);
   }
 
+  /// Trying the same thing again keeps its id, so hq keeps one message when only its answer was lost. Only the last
+  /// thing tried: choices that changed and changed back are a new message.
+  final _tries = <String, ({String what, String id})>{};
+  String _idFor(String kind, String what) {
+    final last = _tries[kind];
+    return last?.what == what ? last!.id : (_tries[kind] = (what: what, id: StoreScope.read(context).newMessageId())).id;
+  }
+
   Future<bool> _note(String text, {String? section, bool dictated = false}) async {
     final l = AppLocalizations.of(context);
-    final msgId = StoreScope.read(context).newMessageId();
-    final ok = (await _backend!.noteOnDocument(widget.id, _version, text, msgId: msgId, to: _to, section: section, dictated: dictated)).ok;
+    final kind = 'note $section', to = _to, version = _version, msgId = _idFor(kind, '$to $text');
+    Future<CommandResult> send() => _backend!.noteOnDocument(widget.id, version, text, msgId: msgId, to: to, section: section, dictated: dictated);
+    var sent = await send();
+    // What he said moves to the conversation when it fails, under another id: once more before that.
+    if (dictated && sent.transient) sent = await send();
+    final ok = sent.ok;
+    if (ok) _tries.remove(kind);
     if (ok && mounted) {
       _notes = [..._notes, {'id': msgId, 'section': section, 'text': text, 'dictated': dictated}];
       _stopWriting();
@@ -560,7 +582,7 @@ class _DocumentScreenState extends State<DocumentScreen> {
     final latest = _info?['latest'] as int? ?? _version, sections = _doc?.sections ?? const <DocSection>[];
     return Column(mainAxisSize: MainAxisSize.min, children: [
       if (latest > _version) _strip(context, l.docNewer, l.docOpenNewer, () => _open(latest)),
-      if (asking.any((s) => _choiceOf(s)?.sent == false)) _strip(context, l.docMarked(marked, asking.length), l.send, _sending ? null : _sendChoices),
+      if (asking.any((s) => _choiceOf(s) != null && _choiceOf(s)!.sent != _choiceOf(s)!.choice)) _strip(context, l.docMarked(marked, asking.length), l.send, _sending ? null : _sendChoices),
       Row(spacing: 4, children: [
         _Round(backIcon(context), label: l.back, onTap: () => Navigator.maybePop(context)),
         Expanded(
