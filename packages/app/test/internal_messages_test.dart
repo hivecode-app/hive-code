@@ -25,6 +25,9 @@ final _third = _msg('m3', 30, 'yoav', 'noa', 'תודה, תשלחי לי כשזה
 final _between = TextMsg(id: 'msg:x', ts: _at(20), text: 'עדכון מהעובד');
 final _lone = _msg('m4', 10, 'yoav', 'gil', 'גיל, הבדיקה של ה-CI עברה?');
 
+final _server = _msg('m5', 15, 'hq', 'noa', 'הפרויקט עומד ויש עבודה פתוחה. תפעילי מחדש או תכתבי למה מחכים, ועל מי.');
+final _server2 = _msg('m6', 12, 'hq', 'noa', 'הגיעה השעה שקבעת: לבדוק את הגרסה');
+
 /// Puts the messages in the conversations they belong to, as hq's history does.
 void _seed(AppStore store, Map<String, List<ChatItem>> chats) {
   final d = store.data!;
@@ -75,6 +78,58 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(InternalMsgRow), findsNothing);
   });
+
+  testWidgets('a message from the server to a worker is a quiet server update, and opens whole from there', (tester) async {
+    final store = await pumpApp(tester, home: const ChatScreen(identityId: 'noa'));
+    _seed(store, {'noa': [_between, _server, _server2]});
+    await tester.pumpAndSettle();
+    expect(find.byType(InternalMsgRow), findsNothing);
+    expect(find.byType(InternalGroupRow), findsNothing);
+    await tester.tap(findShown('2 עדכונים מהשרת'));
+    await tester.pumpAndSettle();
+    expect(find.byType(InternalMsgRow), findsNWidgets(2));
+    await tester.tap(_row(_server));
+    await tester.pumpAndSettle();
+    expect(find.descendant(of: find.byType(ToolDetails), matching: findShown(_server.body)), findsOneWidget);
+  });
+
+  testWidgets('messages between workers stay their own line beside a server message', (tester) async {
+    final store = await pumpApp(tester, home: const ChatScreen(identityId: 'noa'));
+    _seed(store, {'noa': [_first, _server, _third]});
+    await tester.pumpAndSettle();
+    expect(_row(_first), findsOneWidget);
+    expect(_row(_third), findsOneWidget);
+    expect(_row(_server), findsNothing);
+    expect(findShown('עדכון מהשרת'), findsOneWidget);
+  });
+
+  testWidgets('a link to a server message opens the folded update and lights it', (tester) async {
+    final store = await pumpApp(tester, home: const ChatScreen(identityId: 'yoav'));
+    _seed(store, {'yoav': [_between, _lone], 'noa': [_between, _server]});
+    await tester.pumpAndSettle();
+    Nav.chat(tester.element(find.byType(ChatScreen)), 'noa', message: (id: _server.messageId, text: _server.body));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    final lit = find.byWidgetPredicate((w) => w is Container && w.color == productPalette(Brightness.light).accentSoft);
+    expect(find.descendant(of: lit, matching: _row(_server)), findsOneWidget);
+    await tester.pump(const Duration(seconds: 2));
+  });
+
+  for (final (look, dark, scale, size) in [
+    ('light', false, 1.0, const Size(390, 640)),
+    ('dark', true, 1.0, const Size(390, 640)),
+    ('narrow-text13', false, 1.3, const Size(320, 640)),
+  ]) {
+    testWidgets('goldens: server messages in a conversation, folded and open ($look)', (tester) async {
+      final store = await pumpApp(tester, dark: dark, textScale: scale, size: size, home: const ChatScreen(identityId: 'noa'));
+      _seed(store, {'noa': [_first, _between, _server, _server2]});
+      await tester.pumpAndSettle();
+      await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/internal/server-folded-$look.png'));
+      await tester.tap(findShown('2 עדכונים מהשרת'));
+      await tester.pumpAndSettle();
+      await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/internal/server-open-$look.png'));
+    });
+  }
 
   testWidgets('the recipient leads to their conversation, with the message brought up and lit', (tester) async {
     final store = await pumpApp(tester, home: const ChatScreen(identityId: 'yoav'));
