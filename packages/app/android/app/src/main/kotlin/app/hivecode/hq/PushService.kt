@@ -20,6 +20,7 @@ package app.hivecode.hq
 
 import android.content.Context
 import android.os.Bundle
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import app.hivecode.R
@@ -32,6 +33,7 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -90,24 +92,40 @@ object PushRegistration {
             if (!state.has("registered") || (state.getBoolean("registered") && !force)) return
             val vapid = state.getString("publicKey")
             val rpc = Rpc(app)
-            val prefs = Prefs(app)
-            // Play Services answers the same id with the same registration, also a dead one: each try is a new id.
-            repeat(WEB_TRIES) {
-                prefs.pushInstance?.let { old ->
-                    try { Tasks.await(rpc.send(webExtras(vapid, old).apply { putString("delete", "1") }), 10, TimeUnit.SECONDS) } catch (_: Exception) {}
+            for (attempt in 1..WEB_TRIES) {
+                try {
+                    if (hq.registerPhone(newRegistration(app, rpc, vapid))) return
+                    Log.w(TAG, "registration $attempt: Google does not know it")
+                } catch (e: HqError) {
+                    throw e
+                } catch (e: Exception) {
+                    // Also a phone that just started: Play Services answers SERVICE_NOT_AVAILABLE until it is ready.
+                    Log.w(TAG, "registration $attempt failed", e)
+                    if (attempt < WEB_TRIES) Thread.sleep(attempt * 10_000L)
                 }
-                val id = UUID.randomUUID().toString()
-                prefs.pushInstance = id
-                val token = Tasks.await(rpc.send(webExtras(vapid, id)), 30, TimeUnit.SECONDS).getString("registration_id") ?: return
-                if (hq.registerPhone(token)) return
             }
         } catch (e: HqError) {
+            Log.w(TAG, "registration: hq answered ${e.code}")
             if (e.code == 401 || e.code == 403) authFailed(app)
-        } catch (_: Exception) {
-            // No Play Services, or offline: ServerWatch still fetches every 15 minutes, and the next sync tries again.
+        } catch (e: Exception) {
+            // No Play Services: ServerWatch still fetches every 15 minutes, and the next sync tries again.
+            Log.w(TAG, "registration failed", e)
         }
     }
 
+    /** Play Services answers the same id with the same registration, also a dead one: each one is made with a new id. */
+    private fun newRegistration(app: Context, rpc: Rpc, vapid: String): String {
+        val prefs = Prefs(app)
+        prefs.pushInstance?.let { old ->
+            try { Tasks.await(rpc.send(webExtras(vapid, old).apply { putString("delete", "1") }), 10, TimeUnit.SECONDS) } catch (_: Exception) {}
+        }
+        val id = UUID.randomUUID().toString()
+        prefs.pushInstance = id
+        val res = Tasks.await(rpc.send(webExtras(vapid, id)), 30, TimeUnit.SECONDS)
+        return res.getString("registration_id") ?: throw IOException(res.getString("error") ?: "no registration_id")
+    }
+
+    private const val TAG = "PushRegistration"
     private const val WEB_TRIES = 3
 
     private fun webExtras(vapid: String, id: String) = Bundle().apply {
