@@ -100,6 +100,9 @@ const AUTHORITY_SHA256 = '56ec6097c8334b54d9450898aeeaa08570d6f5bd0237eb79028a4c
 const GENERIC_AUTHORITY_HEADING = '# Authority: read this before you decide you are not allowed';
 const DOSSIER_SECTIONS = [['## Personality', '## אישיות'], ['## Role', '## תפקיד'], ['## Authority', '## סמכות'], ['## Automations', '## אוטומציות'], ['## Escalation', '## הסלמה']];
 const GENERIC_AUTHORITY_END = '<!-- /AUTHORITY -->';
+// The block of the release before this one. A company's contract changes only in a PR of its own, after the engine is
+// updated, so until then the old text is a warning: an error would stop the update itself (company-update.sh, deploy.sh).
+const PREVIOUS_AUTHORITY_SHA256 = 'e507d55a49abbdd4fd3ed0d6164baa8c921bc61addeba345dd27e2d5c8a01c27';
 const STARTER_DIRECTIVES = join(dirname(fileURLToPath(import.meta.url)), '..', 'starter', 'company', 'directives.md');
 
 export function extractAuthority(text, heading = AUTHORITY_HEADING, endMarker = AUTHORITY_END) {
@@ -500,6 +503,7 @@ export function main() {
       const engine = existsSync(STARTER_DIRECTIVES) ? extractAuthority(readFileSync(STARTER_DIRECTIVES, 'utf8'), GENERIC_AUTHORITY_HEADING, GENERIC_AUTHORITY_END) : null;
       if (block === null) err(`company/directives.md: the Authority block must run from "${GENERIC_AUTHORITY_HEADING}" to a line "${GENERIC_AUTHORITY_END}"`);
       else if (engine === null) err(`company/directives.md: cannot read the engine's Authority block from ${STARTER_DIRECTIVES}`);
+      else if (sha256(block) === PREVIOUS_AUTHORITY_SHA256 && block !== engine) warn('company/directives.md: the Authority block is the one of the previous engine release. Copy the new one from the engine\'s starter/company/directives.md, word for word, in a PR');
       else if (block !== engine) err('company/directives.md: the Authority block differs from the engine\'s (starter/company/directives.md). It describes what the hook refuses; copy it again, word for word');
     } else if (!dLines.includes(AUTHORITY_HEADING)) err(`company/directives.md: the Authority heading is missing ("${AUTHORITY_HEADING}" or "${GENERIC_AUTHORITY_HEADING}")`);
     else {

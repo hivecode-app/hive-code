@@ -118,7 +118,7 @@ function guardReason(payload: unknown, o: PreToolUseOptions): string | null {
     if (!CHAT_TOOLS.has(String(tool)) && !(tool === 'Bash' && plainGrep(String(args?.command ?? '')))) return CHAT_ONLY;
   }
   let reason: string | null = null;
-  // #480: the five classes of the Authority section, before anything else.
+  // #480: the seven classes of the Authority section, before anything else.
   try { reason = bounded(() => checkAuthority(input)); } catch (e) { reason = failed('authority', e); }
   // #115: no writes into the main agent-company checkout.
   if (!reason) try {

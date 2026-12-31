@@ -1,11 +1,13 @@
-// The five classes no worker may run (company/directives.md, "Authority"), refused in PreToolUse (#480).
+// The seven classes no worker may run (company/directives.md, "Authority"), refused in PreToolUse (#480).
 // Workers run with bypassPermissions, so a PermissionRequest hook (the owner's ~/.claude/hooks/permission-authority.mjs)
 // fires only on the rare call that would still prompt: this check runs before every Bash call instead, from the engine,
-// so every installation has it. Deliberately tiny, as the owner's list is: pure destruction or an outage.
+// so every installation has it. Deliberately tiny, as the owner's list is: pure destruction, an outage, or git that harms another worker.
 // The command is read with the checkout guard's lexer, so only what bash would run counts: text in quotes, a heredoc
 // body or a grep pattern (`grep -E "(reboot|shutdown)"`, `git commit -m "fix reboot"`) passes, and so does
 // `rm -rf ~/projects/x`. `$(…)`, backticks and `bash -c '…'` are read as commands too.
+import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { dirname, resolve } from 'node:path';
 import { lex, realCommand, type Tok } from './guard.ts';
 
 const SEPARATORS = new Set(['&&', '||', ';', ';;', '|', '|&', '&', '(', ')']);
@@ -20,7 +22,19 @@ export const REFUSE = {
   dd: 'raw write to a block device',
   fork: 'fork bomb',
   power: 'host power state change: it would kill hq and every running shift',
+  branch: 'forced deletion of a git branch: another worker may be on it now',
+  worktree: 'removal of a git worktree: another worker may be in it now',
+  main: 'direct push to the main branch',
 } as const;
+
+/** What to do instead. A class without a line here has no other way: the owner is asked. */
+const INSTEAD: Partial<Record<string, string>> = {
+  [REFUSE.branch]: 'Leave the branch: hq cleans up a task\'s worktree and branch when the task closes, and `gh pr merge --squash --delete-branch` deletes a merged one. '
+    + '`git branch -d` works on a branch that is already merged.',
+  [REFUSE.worktree]: 'Leave the worktree: hq saves what is uncommitted in it and removes it when its task closes. '
+    + 'For a throwaway checkout use `git clone` into `$TMPDIR`, not a worktree.',
+  [REFUSE.main]: 'Code reaches main through a pull request: push your own branch (`git push -u origin <branch>`), open a PR with `gh pr create`, and merge it after review and green CI.',
+};
 
 /** `:(){ :|:& };:`. In steps, not one pattern with several `.*`: on a long line that takes minutes, and this runs inside shift-host. */
 function isForkBomb(s: string): boolean {
@@ -53,14 +67,66 @@ function isRoot(p: string, home: string): boolean {
   return e === home || SYSTEM_DIRS.has(e) || /^\/home\/[^/]+$/.test(e);
 }
 
-function checkSimple(words: string[], home: string, depth: number): string | null {
+/** Where the line is: its directory, and the branch it switched to (undefined: read it from the directory). */
+interface Place { dir: string; branch?: string }
+
+const MAIN = /^(?:(?:refs\/)?heads\/)?(?:main|master)$/;
+
+/** The branch checked out in `dir`, from its HEAD file. A directory that is not there yet has none. */
+function branchOf(dir: string): string | undefined {
+  try {
+    if (!statSync(dir).isDirectory()) return undefined;
+    for (let d = dir; ; d = dirname(d)) {
+      const dot = `${d}/.git`;
+      const st = statSync(dot, { throwIfNoEntry: false });
+      if (st) {
+        const git = st.isDirectory() ? dot : resolve(d, readFileSync(dot, 'utf8').replace(/^gitdir:/, '').trim());
+        return /^ref: refs\/heads\/(.+)$/m.exec(readFileSync(`${git}/HEAD`, 'utf8'))?.[1];
+      }
+      if (d === dirname(d)) return undefined;
+    }
+  } catch { return undefined; }
+}
+
+const pathOf = (p: string, dir: string, home: string): string => resolve(dir, p.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, () => home));
+
+/** The ordinary forms only, against a mistake: a name in a variable, an alias, `push --all` or a script is not looked for. */
+function checkGit(args: string[], place: Place, home: string): string | null {
+  let at = place;
+  let i = 0;
+  for (; args[i]?.startsWith('-'); i++) {
+    if (args[i] === '-C' && args[i + 1] !== undefined) at = { dir: pathOf(args[i + 1]!, at.dir, home) };
+    if (['-C', '-c', '--git-dir', '--work-tree', '--namespace'].includes(args[i]!)) i++;
+  }
+  const [sub, ...rest] = args.slice(i);
+  const short = (letter: string) => rest.some((a) => /^-[a-zA-Z]+$/.test(a) && a.includes(letter));
+  if (sub === 'branch') return short('D') || ((short('d') || rest.includes('--delete')) && (short('f') || rest.includes('--force'))) ? REFUSE.branch : null;
+  if (sub === 'worktree') return rest[0] === 'remove' ? REFUSE.worktree : null;
+  if ((sub === 'checkout' || sub === 'switch') && !rest.includes('--')) {
+    const made = rest.findIndex((a) => /^(?:-[bBcC]|--create|--force-create|--orphan)$/.test(a));
+    const names = made >= 0 ? rest.slice(made + 1, made + 2) : rest.filter((a) => a === '-' || !a.startsWith('-'));
+    if (at === place && names.length === 1) place.branch = names[0]; // more than one: files taken from a branch
+    return null;
+  }
+  if (sub !== 'push' || short('n') || rest.includes('--dry-run')) return null;
+  const names = rest.filter((a, n) => !a.startsWith('-') && !['-o', '--push-option', '--receive-pack', '--exec', '--repo'].includes(rest[n - 1] ?? ''));
+  const refs = names.slice(rest.some((a) => a.startsWith('--repo')) ? 0 : 1);
+  if (!refs.length && rest.includes('--tags')) return null;
+  const here = (): boolean => MAIN.test(at.branch ?? branchOf(at.dir) ?? '');
+  const hits = refs.length ? refs.some((r) => { const to = r.replace(/^\+/, '').split(':').at(-1)!; return MAIN.test(to) || (/^(?:HEAD|@)$/.test(to) && here()); }) : here();
+  return hits ? REFUSE.main : null;
+}
+
+function checkSimple(words: string[], home: string, depth: number, place: Place): string | null {
   const [path, ...args] = realCommand(words);
   if (!path) return null;
   const cmd = path.replace(/^.*\//, '');
   if (/^(?:ba|z|da|k)?sh$/.test(cmd)) {
     const c = args.findIndex(a => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a));
-    return c >= 0 && args[c + 1] !== undefined ? checkLine(args[c + 1]!, home, depth + 1) : null;
+    return c >= 0 && args[c + 1] !== undefined ? checkLine(args[c + 1]!, home, { ...place }, depth + 1) : null;
   }
+  if (cmd === 'cd') { place.dir = pathOf(args[0] ?? '~', place.dir, home); place.branch = undefined; return null; }
+  if (cmd === 'git') return checkGit(args, place, home);
   if (cmd === 'rm') {
     const recursive = args.some(a => /^-[a-zA-Z]*[rR]/.test(a) || a === '--recursive');
     return recursive && args.some(a => !a.startsWith('-') && isRoot(a, home)) ? REFUSE.rm : null;
@@ -76,34 +142,40 @@ function checkSimple(words: string[], home: string, depth: number): string | nul
   return null;
 }
 
-function checkLine(command: string, home: string, depth = 0): string | null {
+function checkLine(command: string, home: string, place: Place, depth = 0): string | null {
   if (depth > 4) return null;
   if (isForkBomb(command)) return REFUSE.fork;
   const toks: Tok[] = lex(command);
   let words: string[] = [];
-  const flush = (): string | null => { const r = checkSimple(words, home, depth); words = []; return r; };
+  const outer: Place[] = []; // a subshell's `cd` ends with it
+  const flush = (): string | null => { const r = checkSimple(words, home, depth, place); words = []; return r; };
   for (let i = 0; i < toks.length; i++) {
     const t = toks[i]!;
-    for (const sub of t.subs ?? []) { const r = checkLine(sub, home, depth + 1); if (r) return r; }
+    for (const sub of t.subs ?? []) { const r = checkLine(sub, home, { ...place }, depth + 1); if (r) return r; }
     if (t.w !== undefined) { words.push(t.w); continue; }
-    if (SEPARATORS.has(t.op!)) { const r = flush(); if (r) return r; continue; }
+    if (SEPARATORS.has(t.op!)) {
+      const r = flush(); if (r) return r;
+      if (t.op === '(') outer.push({ ...place });
+      if (t.op === ')') place = outer.pop() ?? place;
+      continue;
+    }
     const next = toks[i + 1];
     if (next?.w === undefined) continue;
     i++; // a redirection's operand is never a command word
-    for (const sub of next.subs ?? []) { const r = checkLine(sub, home, depth + 1); if (r) return r; }
+    for (const sub of next.subs ?? []) { const r = checkLine(sub, home, { ...place }, depth + 1); if (r) return r; }
     if (WRITE_REDIRECTS.has(t.op!) && BLOCK_DEVICE.test(next.w)) return REFUSE.dd;
   }
   return flush();
 }
 
 /** The refusal for a tool call, or null. Only Bash runs commands; files are the checkout guard's business (guard.ts). */
-export function checkAuthority(input: { tool_name?: unknown; tool_input?: unknown }, home = homedir()): string | null {
+export function checkAuthority(input: { tool_name?: unknown; tool_input?: unknown; cwd?: unknown }, home = homedir()): string | null {
   if (input.tool_name !== 'Bash') return null;
   const command = (input.tool_input as { command?: unknown } | null)?.command;
   if (typeof command !== 'string') return null;
-  const why = checkLine(command, home);
+  const why = checkLine(command, home, { dir: typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd() });
   return why
-    ? `Permission authority refused this: ${why}. This class of command is never auto-approved `
+    ? `Permission authority refused this: ${why}. ${INSTEAD[why] ?? ''}${INSTEAD[why] ? ' ' : ''}This class of command is never auto-approved `
       + '(company/directives.md, Authority). If it is really needed, ask the owner directly.'
     : null;
 }

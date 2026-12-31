@@ -218,6 +218,12 @@ test('--strict: a call the guard cannot read is refused; without it, it passes a
     assert.equal((await runCli(['hook', 'PreToolUse', '--strict'], JSON.stringify(input), env)).stdout, '');
   }
   assert.match(refusal(await runCli(['hook', 'PreToolUse', '--strict'], JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'shutdown now' } }), env)) ?? '', /Permission authority refused this/);
+  // The git classes on both engines: Claude and Codex run this same hook command.
+  for (const [command, why] of [['git branch -D x', /hq cleans up/], ['git worktree remove x', /Leave the worktree/], ['git push origin main', /pull request/]] as const) {
+    for (const flag of [[], ['--strict']]) {
+      assert.match(refusal(await runCli(['hook', 'PreToolUse', ...flag], JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: '/tmp' }), env)) ?? '', why, command);
+    }
+  }
 });
 
 test('--strict: an error inside a check refuses, and so does a hook that does not finish', async () => {
