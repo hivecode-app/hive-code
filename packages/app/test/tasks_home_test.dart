@@ -9,6 +9,7 @@ import 'package:agent_company/data/store.dart';
 import 'package:agent_company/l10n/app_localizations.dart';
 import 'package:agent_company/model/models.dart';
 import 'package:agent_company/model/task_progress.dart';
+import 'package:agent_company/model/tickets.dart';
 import 'package:agent_company/ui/chat/chat_screen.dart';
 import 'package:agent_company/ui/kit/kit.dart';
 import 'package:agent_company/ui/nav.dart';
@@ -17,6 +18,7 @@ import 'package:agent_company/ui/product/shell.dart';
 import 'package:agent_company/ui/tasks/task_screen.dart';
 import 'package:agent_company/ui/tasks/tasks_home.dart';
 import 'package:agent_company/ui/tasks/tasks_screen.dart';
+import 'package:agent_company/ui/tasks/tickets_view.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -47,6 +49,44 @@ class _Company extends FakeBackend {
   Future<List<TaskProgress>> taskProgress() async {
     reads++;
     return fails ? throw StateError('no answer') : tasks ??= _tasks;
+  }
+
+  final pressed = <String>[];
+  final ticketReads = <bool>[];
+  Completer<TicketStart>? ticketReply;
+  bool ticketsFail = false;
+  List<ProjectTickets>? projects;
+
+  @override
+  Future<List<ProjectTickets>> tickets({bool refresh = false}) async {
+    ticketReads.add(refresh);
+    return ticketsFail ? throw StateError('no answer') : projects ??= sample();
+  }
+
+  @override
+  Future<TicketStart> startTicket(String project, int number) {
+    pressed.add('$project#$number');
+    return (ticketReply ??= Completer()).future;
+  }
+
+  List<ProjectTickets> sample({TicketError? error, DateTime? readAt}) {
+    OpenTicket ticket(int n, String he, String en, DateTime at, {bool urgent = false}) => OpenTicket(number: n, title: t(he, en), url: 'https://github.com/example/app/issues/$n', createdAt: at, urgent: urgent);
+    return [
+      ProjectTickets(project: 'orchard', readAt: _at(13, 56), tickets: [
+        ticket(91, 'סינון לפי תווית', 'Filter by label', _at(11, 20)),
+        ticket(88, 'גיבוי נכשל בלי הודעה', 'A backup fails without a word', _at(9, 0, day: 19), urgent: true),
+        ticket(80, 'ייבוא מקובץ CSV', 'Import from a CSV file', _at(9, 0, day: 12)),
+        ticket(77, 'קיצורי מקלדת', 'Keyboard shortcuts', _at(9, 0, day: 9)),
+        ticket(71, 'טקסט גדול יותר ברשימות', 'Larger text in lists', _at(9, 0, day: 4)),
+        ticket(64, 'הדפסה ישירה מהטלפון', 'Print straight from the phone', _at(9, 0, day: 2)),
+        ticket(52, 'צליל אחר לכל התראה', 'A sound for each notification', _at(9, 0, day: 1)),
+      ]),
+      ProjectTickets(project: 'field', readAt: error == null ? _at(13, 55) : readAt, error: error, tickets: error != null && readAt == null ? [] : [
+        ticket(12, 'תמונה לא נשמרת בלי קליטה', 'A photo is lost without a signal', _at(8, 40)),
+        ticket(9, 'חיפוש לפי מקום', 'Search by place', _at(9, 0, day: 14)),
+      ]),
+      ProjectTickets(project: 'reader', readAt: _at(13, 56), tickets: []),
+    ];
   }
 
   WaitItem _wait(String id, WaitKind kind, String from, int inbox, DateTime at, String title, {String body = '', String? action, String? ref, WaitState state = WaitState.open}) => WaitItem(
@@ -152,7 +192,7 @@ Finder _in(Finder f) => find.descendant(of: find.byType(TasksHome), matching: f)
 Finder _section(String title) => _in(find.byWidgetPredicate((w) => w is KitSection && w.title == title));
 Finder _inSection(String title, String text) => find.descendant(of: _section(title), matching: findShown(text));
 Finder _task(int id) => _in(find.byKey(ValueKey('task-$id')));
-String _lines(WidgetTester tester, Finder f) => tester.widgetList<RichText>(find.descendant(of: f, matching: find.byType(RichText))).map((r) => r.text.toPlainText()).join('\n').replaceAll(RegExp('[\u2066-\u2069]'), '');
+String _lines(WidgetTester tester, Finder f) => tester.widgetList<RichText>(find.descendant(of: f, matching: find.byType(RichText))).map((r) => r.text.toPlainText()).join('\n').replaceAll(RegExp('[\u2060\u2066-\u2069]'), '');
 
 void main() {
   for (final (size, name) in [(_phone, 'phone'), (_desktop, 'desktop')]) {
@@ -411,6 +451,179 @@ void main() {
       await tester.tap(find.bySemanticsLabel(l.tasksShowBoard));
       await tester.pumpAndSettle();
       expect(_section(columns[1]), findsOneWidget);
+    });
+  });
+
+  group('the tickets', () {
+    Future<(AppStore, _Company)> openTickets(WidgetTester tester, {String language = 'he', bool dark = false, Size size = const Size(390, 2400), double scale = 1, void Function(_Company)? prepare}) async {
+      final r = await _open(tester, language: language, dark: dark, size: size, scale: scale, prepare: prepare, also: [CompanyData.kWorkspaceTerm]);
+      expect(r.$2.ticketReads, isEmpty, reason: 'the page opens on the tasks, and reads no tickets for them');
+      await tester.tap(find.text(_l(tester).ticketsTitle));
+      await tester.pumpAndSettle();
+      return r;
+    }
+
+    Finder ticket(String id) => find.byKey(ValueKey('ticket-$id'));
+
+    testWidgets('one press from the tasks and back, by project, the urgent first', (tester) async {
+      await openTickets(tester);
+      expect(_task(1), findsNothing);
+      expect(tester.widgetList<KitSection>(_in(find.byType(KitSection))).map((s) => (s.title, s.count)), [('Orchard', 7), ('יומן שטח', 2)]);
+      expect(tester.getTopLeft(ticket('orchard-88')).dy, lessThan(tester.getTopLeft(ticket('orchard-91')).dy));
+      expect(_lines(tester, ticket('orchard-88')), contains('דחוף · #88 · נפתח: אתמול'));
+      expect(findShown('עודכן: 13:55'), findsOneWidget, reason: 'the oldest of the reads shown');
+      expect(ticket('orchard-52'), findsNothing);
+      await tester.tap(find.text(_l(tester).progressMore(2)));
+      await tester.pumpAndSettle();
+      expect(ticket('orchard-52'), findsOneWidget);
+      await tester.tap(find.descendant(of: find.byType(KitSegmented<bool>), matching: find.text(_l(tester).tasks)));
+      await tester.pumpAndSettle();
+      expect(_task(1), findsOneWidget);
+      expect(find.byType(TicketsView), findsNothing);
+    });
+
+    testWidgets('the project filter is the page\'s, and the search finds by word and number', (tester) async {
+      final (store, _) = await openTickets(tester);
+      await tester.tap(find.byKey(const ValueKey('filter:field')));
+      await tester.pumpAndSettle();
+      expect(store.taskProject, 'field');
+      expect(ticket('orchard-91'), findsNothing);
+      expect(ticket('field-12'), findsOneWidget);
+      await tester.enterText(find.byType(TextField), '#9');
+      await tester.pumpAndSettle();
+      expect(ticket('field-12'), findsNothing);
+      expect(ticket('field-9'), findsOneWidget);
+      await tester.enterText(find.byType(TextField), 'אין כזה');
+      await tester.pumpAndSettle();
+      expect(findShown(_l(tester).ticketsNotFound), findsOneWidget);
+    });
+
+    testWidgets('a ticket starts only when he presses, and once however many times', (tester) async {
+      final (_, backend) = await openTickets(tester);
+      expect(backend.pressed, isEmpty);
+      final start = find.byKey(const Key('start-ticket-field-12'));
+      await tester.tap(start);
+      await tester.pump();
+      await tester.tap(start, warnIfMissed: false);
+      await tester.pump();
+      expect(backend.pressed, ['field#12']);
+      backend.ticketReply!.complete(TicketStart.started);
+      await tester.pumpAndSettle();
+      expect(find.text(_l(tester).ticketsStarted), findsOneWidget);
+      expect(ticket('field-12'), findsNothing);
+      expect(backend.started, isEmpty);
+    });
+
+    for (final (result, stays) in [(TicketStart.existing, false), (TicketStart.gone, false), (TicketStart.refused, true), (TicketStart.failed, true)]) {
+      testWidgets('a start that did not open a task says so: ${result.name}', (tester) async {
+        final (_, backend) = await openTickets(tester);
+        await tester.tap(find.byKey(const Key('start-ticket-field-12')));
+        backend.ticketReply!.complete(result);
+        await tester.pumpAndSettle();
+        final l = _l(tester);
+        expect(find.text(switch (result) { TicketStart.existing => l.ticketsExisting, TicketStart.gone => l.ticketsGone, TicketStart.refused => l.ticketsRefused, _ => l.ticketsStartFailed }), findsOneWidget);
+        expect(ticket('field-12'), stays ? findsOneWidget : findsNothing);
+      });
+    }
+
+    testWidgets('no access: says which project and since when, and the others are still there', (tester) async {
+      final (_, backend) = await openTickets(tester, prepare: (b) => b.projects = b.sample(error: TicketError.signedOut, readAt: _at(9, 30)));
+      final l = _l(tester);
+      expect(_lines(tester, find.byKey(const ValueKey('tickets-signedOut'))), stringContainsInOrder(['השרת לא מחובר', 'יומן שטח', 'gh auth login', '09:30']));
+      expect(ticket('field-12'), findsOneWidget);
+      expect(ticket('orchard-91'), findsOneWidget);
+      expect(findShown('עודכן: 09:30'), findsOneWidget);
+      await tester.tap(find.widgetWithText(KitButton, l.progressRefresh));
+      await tester.pumpAndSettle();
+      expect(backend.ticketReads, [false, true]);
+    });
+
+    testWidgets('never read is not an empty list', (tester) async {
+      await openTickets(tester, prepare: (b) => b.projects = [const ProjectTickets(project: 'field', error: TicketError.noAccess)]);
+      final l = _l(tester);
+      expect(_lines(tester, find.byKey(const ValueKey('tickets-noAccess'))), contains(l.ticketsNeverRead));
+      expect(findShown(l.ticketsNone), findsNothing);
+      expect(find.textContaining('עודכן', findRichText: true), findsNothing);
+    });
+
+    testWidgets('while GitHub is read for the first time it loads, and asks again soon', (tester) async {
+      final (_, backend) = await _open(tester, prepare: (b) => b.projects = [const ProjectTickets(project: 'field', reading: true)]);
+      await tester.tap(find.text(_l(tester).ticketsTitle));
+      await tester.pump();
+      await tester.pump();
+      expect(find.byType(KitSkeleton), findsOneWidget);
+      expect(findShown(_l(tester).ticketsNone), findsNothing);
+      backend.projects = backend.sample();
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pumpAndSettle();
+      expect(ticket('field-12'), findsOneWidget);
+    });
+
+    testWidgets('the newest tickets have tasks and older ones were not read: not said as nothing left', (tester) async {
+      await openTickets(tester, prepare: (b) => b.projects = [ProjectTickets(project: 'field', readAt: _at(13, 50), more: true)]);
+      final l = _l(tester);
+      expect(findShown(l.ticketsNoneMore), findsOneWidget);
+      expect(findShown(l.ticketsNoneBody), findsNothing);
+    });
+
+    testWidgets('nothing to start, a project without GitHub, and a repo with more than was read', (tester) async {
+      final (_, backend) = await openTickets(tester, prepare: (b) => b.projects = [ProjectTickets(project: 'field', readAt: _at(13, 50)), const ProjectTickets(project: 'reader', connected: false), ...b.sample().take(1).map((p) => ProjectTickets(project: p.project, readAt: p.readAt, more: true, tickets: p.tickets))]);
+      final l = _l(tester);
+      expect(findShown(l.ticketsMore), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('filter:field')));
+      await tester.pumpAndSettle();
+      expect(findShown(l.ticketsNone), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('filter:reader')));
+      await tester.pumpAndSettle();
+      expect(findShown(l.ticketsNotConnected(1)), findsOneWidget);
+      expect(findShown(l.ticketsNone), findsNothing);
+      expect(backend.pressed, isEmpty);
+    });
+
+    testWidgets('hq does not answer: says so, and what was shown stays', (tester) async {
+      final (_, backend) = await openTickets(tester);
+      backend.ticketsFail = true;
+      await tester.pump(const Duration(seconds: 31));
+      await tester.pumpAndSettle();
+      expect(findShown(_l(tester).ticketsLoadFailed), findsOneWidget);
+      expect(ticket('field-12'), findsOneWidget);
+    });
+
+    testWidgets('a title from GitHub is text, whatever is in it', (tester) async {
+      const title = '<b>bold</b> <img src=x> [go](https://example.com)';
+      await openTickets(tester, prepare: (b) => b.projects = [ProjectTickets(project: 'field', readAt: _at(13, 50), tickets: [const OpenTicket(number: 1, title: title, url: 'https://github.com/example/app/issues/1')])]);
+      expect(_lines(tester, ticket('field-1')), contains(title));
+    });
+
+    testWidgets('fits a narrow phone with text twice the size, and everything he taps is 48', (tester) async {
+      for (final language in ['he', 'en']) {
+        await openTickets(tester, language: language, size: const Size(342, 6000), scale: 2, prepare: (b) => b.projects = b.sample(error: TicketError.failed));
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+      }
+      for (final size in [const Size(390, 2400), const Size(1440, 1400)]) {
+        await openTickets(tester, size: size, prepare: (b) => b.projects = b.sample(error: TicketError.failed));
+        await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
+        await expectLater(tester, meetsGuideline(labeledTapTargetGuideline));
+        await tester.pumpWidget(const SizedBox.shrink());
+      }
+    });
+
+    testWidgets('pictures', (tester) async {
+      Future<void> shot(String name) async {
+        await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/workspace/tickets_$name.png'));
+        await tester.pumpWidget(const SizedBox.shrink());
+      }
+      for (final (size, form) in [(_phone, 'phone'), (_desktop, 'desktop')]) {
+        for (final (language, dark) in [('he', false), ('he', true), ('en', false)]) {
+          await openTickets(tester, language: language, dark: dark, size: size);
+          await shot('${form}_$language${dark ? '_dark' : ''}');
+        }
+      }
+      await openTickets(tester, size: _phone, prepare: (b) => b.projects = b.sample(error: TicketError.signedOut, readAt: _at(9, 30)));
+      await shot('phone_no_access');
+      await openTickets(tester, size: _phone, prepare: (b) => b.projects = [for (final p in b.sample()) ProjectTickets(project: p.project, readAt: p.readAt)]);
+      await shot('phone_none');
     });
   });
 

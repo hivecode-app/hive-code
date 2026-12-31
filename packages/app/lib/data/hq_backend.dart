@@ -1,4 +1,5 @@
 import '../model/task_progress.dart';
+import '../model/tickets.dart';
 import 'package:agent_company/l10n/input_copy.dart';
 import 'package:agent_company/l10n/ui_copy.dart';
 
@@ -53,6 +54,16 @@ class HqBackend extends Backend {
   Future<TaskActivity> taskActivity(int id) async => TaskActivity.fromJson(Map<String, dynamic>.from(await _get('/api/tasks/$id/activity')));
   @override
   Future<CommandResult> startTask(int id) => _send('POST', '/api/tasks/$id/start');
+  @override
+  Future<List<ProjectTickets>> tickets({bool refresh = false}) async => taskRows((await _get('/api/tickets${refresh ? '?refresh=1' : ''}'))['projects']).map(ProjectTickets.fromJson).toList();
+  @override
+  Future<TicketStart> startTicket(String project, int number) async {
+    var result = TicketStart.started;
+    final r = await _send('POST', '/api/tickets/start', {'project': project, 'number': number}, (j) {
+      result = j['existing'] == true ? TicketStart.existing : j['task'] != null ? TicketStart.started : j['reason'] == 'gone' ? TicketStart.gone : TicketStart.refused;
+    });
+    return r.ok ? result : TicketStart.failed;
+  }
   @override
   Future<List<OrgPerson>> organization() async {
     final people = taskRows((await _get('/api/org/tree'))['people']).map(OrgPerson.fromJson).toList();

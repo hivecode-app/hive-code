@@ -238,3 +238,41 @@ void openEvents(BuildContext context, String title, HomeData h, List<HomeEvent> 
       ),
   ],
 );
+
+/// The first [limit] of a long group, and "12 more" that opens the rest in place. With [spacing] they are cards;
+/// without it, rows of one card.
+class ShortRows extends StatefulWidget {
+  const ShortRows({super.key, required this.children, this.limit = 5, this.spacing});
+  final List<Widget> children;
+  final int limit;
+  final double? spacing;
+
+  @override
+  State<ShortRows> createState() => _ShortRowsState();
+}
+
+class _ShortRowsState extends State<ShortRows> {
+  bool _all = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final k = Kit.of(context), more = widget.children.length - widget.limit;
+    final shown = [
+      ..._all || more <= 1 ? widget.children : widget.children.take(widget.limit),
+      if (more > 1 && !_all)
+        KitTap(
+          onTap: () => setState(() => _all = true),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Text(AppLocalizations.of(context).progressMore(more), style: Kt.strong.copyWith(color: k.text)),
+            const SizedBox(width: 4),
+            Ic('expand_more', size: 20, color: k.muted),
+          ]),
+        ),
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: widget.spacing ?? 0,
+      children: [for (final (i, c) in shown.indexed) ...[if (i > 0 && widget.spacing == null) Divider(height: 1, thickness: 1, color: k.line), c]],
+    );
+  }
+}

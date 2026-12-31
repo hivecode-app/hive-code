@@ -17,13 +17,16 @@ import type { Mailbox, MessageRow } from './mailbox.ts';
 import type { Inbox } from './inbox.ts';
 import { hhmm as localHHMM, nextLocal, readTimeZone } from './timezone.ts';
 import { accuracyLine, yesterdayRange, type Estimates } from './estimates.ts';
+import { sourceOf } from './task-context.ts';
 
 export interface Issue { number: number; title: string; body: string; labels: string[]; createdAt: string }
+/** The most one read brings; a repo with more open issues gives its newest. */
+export const ISSUE_LIMIT = 200;
 /** Open issues of a repo. Injected in tests; default is the gh CLI. */
 export type IssueSource = (repo: string) => Promise<Issue[]>;
 
 export const ghIssues: IssueSource = (repo) => new Promise((resolve, reject) => {
-  execFile('gh', ['issue', 'list', '--repo', repo, '--state', 'open', '--limit', '200', '--json', 'number,title,body,labels,createdAt'],
+  execFile('gh', ['issue', 'list', '--repo', repo, '--state', 'open', '--limit', String(ISSUE_LIMIT), '--json', 'number,title,body,labels,createdAt'],
     { timeout: 60_000, maxBuffer: 16 * 1024 * 1024 }, (err, out, stderr) => {
       if (err) return reject(new Error((stderr || err.message).trim().slice(0, 300)));
       const rows = JSON.parse(out) as { number: number; title: string; body: string; labels: { name: string }[]; createdAt: string }[];
@@ -248,7 +251,8 @@ export class Night {
       const ex = db.prepare('SELECT * FROM tasks WHERE ref = ?').get(ref) as TaskRow | undefined;
       if (ex) {
         // Labels are how the CEOs steer the queue during the day: keep them current.
-        if (ex.state !== 'done') db.prepare('UPDATE tasks SET labels = ?, priority = ?, night_weight = ? WHERE id = ?')
+        // Not on a task he started himself: needs-decision would stop it.
+        if (ex.state !== 'done' && sourceOf(this.store, ex.id)?.kind !== 'press') db.prepare('UPDATE tasks SET labels = ?, priority = ?, night_weight = ? WHERE id = ?')
           .run(JSON.stringify(i.labels), priorityOf(i.labels), c.night_weight, ex.id);
         if (ex.state === 'night_wait' || ex.state === 'closed') db.prepare(`UPDATE tasks SET state = 'queued', updated_at = ? WHERE id = ?`).run(this.store.now(), ex.id);
         continue;
