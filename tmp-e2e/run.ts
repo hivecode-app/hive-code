@@ -22,15 +22,14 @@ const db = hq.store.db;
 const phoneRow = () => db.prepare('SELECT device, substr(token,1,12) token, last_ok_at, failures, acked_at, pending_since FROM fcm_tokens').get() as Record<string, unknown> | undefined;
 hq.store.onEvent((e) => { if (e.type.startsWith('push.') || e.type === 'conv.alert') console.log('event', e.type, JSON.stringify(e.data)); });
 
+console.log(adb('root')); await sleep(4000); adb('wait-for-device');
 console.log(adb('install', '-g', 'packages/app/build/app/outputs/flutter-apk/app-release.apk'));
 sh('settings put global stay_on_while_plugged_in 0');
-const reverse = () => adb('reverse', 'tcp:7420', `tcp:${port}`);
-reverse();
-const base = 'http://127.0.0.1:7420';
+const base = `http://10.0.2.2:${port}`; // the emulator's real interface, so Doze's firewall applies
 const xml = (m: Record<string, string>) => `<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>${Object.entries(m).map(([k, v]) => `<string name="${k}">${v}</string>`).join('')}</map>`;
 const put = (name: string, body: string) => {
   writeFileSync('/tmp/p.xml', body); adb('push', '/tmp/p.xml', '/data/local/tmp/p.xml'); sh('chmod 644 /data/local/tmp/p.xml');
-  console.log(sh(`run-as ${PKG} sh -c 'mkdir -p shared_prefs && cp /data/local/tmp/p.xml shared_prefs/${name}.xml'`));
+  console.log(sh(`D=/data/data/${PKG}; mkdir -p $D/shared_prefs && cp /data/local/tmp/p.xml $D/shared_prefs/${name}.xml && chown -R $(stat -c %u:%g $D) $D/shared_prefs && chmod 771 $D/shared_prefs && chmod 660 $D/shared_prefs/* && restorecon -R $D; ls -lZ $D/shared_prefs`));
 };
 put('FlutterSharedPreferences', xml({ 'flutter.hq.url': base, 'flutter.hq.token': token }));
 const open = () => sh(`am start -W -n ${PKG}/.MainActivity`);
@@ -38,7 +37,7 @@ const alive = () => sh(`pidof ${PKG}`).trim();
 const shown = (text: string) => sh('dumpsys notification --noredact').includes(text);
 const loud = () => (sh(`logcat -b events -d -v raw -s notification_alert`).match(new RegExp(PKG, 'g')) ?? []).length;
 const tell = (id: string, body: string, from = 'eli') => hq.mailbox.tell({ msg_id: id, from, to: 'owner', body, priority: 'now' });
-const close = async () => { sh('input keyevent KEYCODE_HOME'); await sleep(3000); sh(`am kill ${PKG}`); await sleep(1500); if (alive()) { sh(`run-as ${PKG} kill -9 ${alive()}`); await sleep(1500); } };
+const close = async () => { sh('input keyevent KEYCODE_HOME'); await sleep(3000); sh(`am kill ${PKG}`); await sleep(1500); if (alive()) { sh(`kill -9 ${alive()}`); await sleep(1500); } };
 
 console.log(open());
 const reg = await wait(() => phoneRow() != null, 90_000);
@@ -72,7 +71,7 @@ check(t != null, `read on another device: gone in ${t}s`);
 hq.inbox.resolve(go.id);
 
 adb('reboot'); await sleep(15_000); adb('wait-for-device');
-await wait(() => sh('getprop sys.boot_completed').trim() === '1', 180_000); await sleep(20_000); reverse();
+await wait(() => sh('getprop sys.boot_completed').trim() === '1', 180_000); await sleep(20_000); adb('root'); await sleep(4000); adb('wait-for-device');
 say(`after reboot, before any push: process '${alive()}'`);
 await close();
 tell('m3', 'after-reboot', 'rotem');

@@ -16,7 +16,6 @@ import { dirname, join } from 'node:path';
 import { execFile } from './spawner.ts';
 import webpush from 'web-push';
 import type { InboxItemDTO } from '@company/shared';
-import { withoutPast } from '@company/shared';
 import type { Store } from './store.ts';
 import type { HqConfig } from './config.ts';
 import type { Auth } from './auth.ts';
