@@ -6,10 +6,12 @@ import 'package:agent_company/data/fake_backend.dart';
 import 'package:agent_company/data/hq_backend.dart' show ArtifactAccessFailure;
 import 'package:agent_company/model/models.dart';
 import 'package:agent_company/native/native_bridge.dart';
+import 'package:agent_company/ui/chat/chat_screen.dart';
 import 'package:agent_company/ui/chat/items.dart';
 import 'package:agent_company/ui/kit/kit.dart';
 import 'package:agent_company/ui/media/artifact.dart';
 import 'package:agent_company/ui/media/document.dart';
+import 'package:agent_company/ui/workspace/manager_button.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -143,6 +145,34 @@ void main() {
       await tester.pump(const Duration(seconds: 6));
       await tester.pump();
       expect(find.byType(KitToast), findsNothing);
+    });
+  }
+
+  testWidgets('an address opens as a browser writes it', (tester) async {
+    final urls = _browser(tester);
+    await _tap(tester, _Pages(), '[האתר](HTTPS://Example.com/A)', 'האתר');
+    expect(urls, ['https://example.com/A']);
+  });
+
+  for (final scale in [1.0, 2.0]) {
+    testWidgets('the message stands above a long draft, text at $scale', (tester) async {
+      await productApp(
+        tester,
+        language: 'he',
+        scale: scale,
+        backend: _Pages(),
+        home: const ChatScreen(identityId: 'dana'),
+        prepare: (s) {
+          s.data!.chats['dana']!.items.add(TextMsg(id: 'm', ts: kDemoNow, text: '[הקובץ](/home/ao/notes.md)'));
+          s.setDraft('dana', 'שורה אחת\nשורה שתיים\nשורה שלוש\nשורה ארבע\nשורה חמש');
+        },
+      );
+      await tester.tapOnText(find.textRange.ofSubstring('הקובץ'));
+      await tester.pumpAndSettle();
+      final gap = tester.getTopLeft(find.byType(ComposerSpace)).dy - tester.getBottomLeft(find.byType(KitToast)).dy;
+      expect(gap, inInclusiveRange(4, 16));
+      await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/media/link-over-draft-${scale.toInt()}.png'));
+      await tester.pump(const Duration(seconds: 6));
     });
   }
 

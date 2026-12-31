@@ -1,5 +1,7 @@
 // A tap on a link in a worker's text. It always answers: a page of ours opens in the app, a site in the browser,
 // and what cannot open says so.
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../data/store.dart';
@@ -10,6 +12,7 @@ import 'common.dart';
 import 'kit/kit.dart';
 import 'media/dismiss.dart';
 import 'media/document.dart';
+import 'workspace/manager_button.dart' show ComposerSpace;
 
 /// What `show` gives a worker (packages/hq/src/artifacts.ts): `/artifact/<id>?version=<n>`, alone or after the app's
 /// address, and the signed address of the page itself. The signature runs out within hours, so the app opens the page
@@ -29,9 +32,9 @@ Future<void> openLink(String url) async {
     return;
   }
   var opened = false;
-  if (Uri.tryParse(url)?.scheme == 'https') {
+  if (Uri.tryParse(url) case final u? when u.scheme == 'https') {
     try {
-      opened = await openExternalUrl(url);
+      opened = await openExternalUrl(u.toString());
     } catch (_) {} // said below
   }
   if (!opened) _sayNotOpened();
@@ -49,10 +52,14 @@ void _sayNotOpened() {
 
   clear();
   overlay.insert(_said = OverlayEntry(
-    builder: (context) => PositionedDirectional(
-      start: 16,
-      end: 16,
-      bottom: MediaQuery.viewInsetsOf(context).bottom + MediaQuery.paddingOf(context).bottom + 84,
+    builder: (context) => ValueListenableBuilder(
+      valueListenable: ComposerSpace.height,
+      builder: (context, composer, child) => PositionedDirectional(
+        start: 16,
+        end: 16,
+        bottom: math.max(MediaQuery.viewInsetsOf(context).bottom, MediaQuery.paddingOf(context).bottom) + (composer > 0 ? composer + 10 : 84),
+        child: child!,
+      ),
       child: Center(
         heightFactor: 1,
         child: KitPassing(
@@ -101,7 +108,7 @@ class _LinkedPageState extends State<LinkedPage> {
               padding: const EdgeInsets.all(24),
               child: waits
                   ? Semantics(label: l.kitLoading, child: CircularProgressIndicator(color: k.muted))
-                  : Column(mainAxisSize: MainAxisSize.min, spacing: 14, children: [
+                  : Column(mainAxisSize: MainAxisSize.min, spacing: 16, children: [
                       Text(got.hasError ? l.linkPageFailed : l.linkPageMissing, textAlign: TextAlign.center, style: Kt.body.copyWith(color: k.text)),
                       if (got.hasError) KitButton(l.tryAgain, onTap: () => setState(() { _info = _load(); })),
                     ]),
