@@ -276,7 +276,7 @@ class ProjectRowV2 extends StatelessWidget {
     final d = StoreScope.of(context).data!;
     final l = line;
     final project = d.projects.where((x) => x.id == l.id).firstOrNull;
-    final tone = d.teams[project?.teamId ?? l.id]?.tone;
+    final tone = d.teamTone(project?.teamId ?? l.id);
     String name(String id) => d.who(id).name;
     final who = l.who.isEmpty ? '' : (l.who.length == 1 ? name(l.who.first) : UiCopy.copy.more3(name(l.who.first), l.who.length - 1));
     final second = T.small.copyWith(color: p.text2, height: 19 / 13);

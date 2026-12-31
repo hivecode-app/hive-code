@@ -108,8 +108,7 @@ class Monogram extends StatelessWidget {
     final who = d.who(identityId);
     if (identityId == kSystemId) return Monogram(letter: '', symbol: 'dns', size: size);
     final team = d.teamOf(identityId);
-    // A task worker's team carries its project's tone (hq_backend), so a row shows at once which project it is.
-    return Monogram(letter: who.initial, displayName: who.name, size: size, temp: who.temp, teamSymbol: team?.symbol, ringColor: ring, tone: team?.tone, toned: true);
+    return Monogram(letter: who.initial, displayName: who.name, size: size, temp: who.temp, teamSymbol: team?.symbol, ringColor: ring, tone: d.toneOf(identityId), toned: true);
   }
 
   @override

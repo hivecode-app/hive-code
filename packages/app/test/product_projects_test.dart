@@ -54,7 +54,7 @@ void main() {
     expect(d.toneOf('agent-company-t3'), d.projectTone('agent-company'));
     expect(d.projectTone('agent-company'), isNot(d.projectTone('lumo')));
     expect(d.projectTone('lumo'), isNot(d.projectTone('voice-bot')));
-    expect(d.toneOf('yoav'), isNull, reason: 'a standing team without a tone stays slate');
+    expect(d.toneOf('yoav'), CompanyData.kCompanyTone);
   });
 
   test('a project\'s workers wear its team\'s org.yaml symbol; the company\'s own teams keep theirs', () {
@@ -87,9 +87,9 @@ void main() {
     expect(projectPeople(d, 'agent-company', max: 4), ['adi', 'agent-company-t1'], reason: 'the done task workers are not listed');
   });
 
-  test('nine project tones, all different, in org.yaml order', () {
-    expect(CompanyData.kProjectTones.toSet().length, 9);
-    expect([for (final p in d.activeProjects) d.projectTone(p.id)], ['teal', 'blue', 'clay']);
+  test('project tones, all different, in org.yaml order', () {
+    expect(CompanyData.kProjectTones.toSet().length, CompanyData.kProjectTones.length);
+    expect([for (final p in d.activeProjects) d.projectTone(p.id)], ['blue', 'clay', 'green']);
   });
 
   test('a lead is named in its own gender, as in the mockup ("מירה, ראשת צוות")', () {

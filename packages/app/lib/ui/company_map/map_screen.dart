@@ -39,7 +39,9 @@ class CompanyMapPage extends StatelessWidget {
     final store = StoreScope.read(context), backend = store.backend;
     Future<MapDay?> load(String date) async {
       final day = await backend.companyDay(date), d = store.data;
-      return d != null && d.switchOn(CompanyData.kNamesManagersOnly) ? day?.named((id) => d.who(id).name) : day;
+      if (d == null) return day;
+      final toned = day?.toned(d.teamTone);
+      return d.switchOn(CompanyData.kNamesManagersOnly) ? toned?.named((id) => d.who(id).name) : toned;
     }
 
     return CompanyMapScreen(load: load, loadBody: backend.companyMessage, refresh: kMapRefresh);

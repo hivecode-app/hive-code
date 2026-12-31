@@ -408,7 +408,7 @@ class _TeamTile extends StatelessWidget {
     final d = StoreScope.of(context).data!, l = AppLocalizations.of(context), p = context.p;
     final lead = team.leadId;
     return ListTile(
-      leading: SizedBox(width: 36, child: Center(child: ProjectDot(team.tone, size: 12))),
+      leading: SizedBox(width: 36, child: Center(child: ProjectDot(d.teamTone(team.id), size: 12))),
       title: Text(team.name, style: T.name.copyWith(color: p.text)),
       subtitle: lead == null ? null : Text(l.projectLead(d.who(lead).gender.name, d.who(lead).name), style: T.small.copyWith(color: p.text2)),
       trailing: Ic(chevronIcon(context), size: 20, color: p.text3),

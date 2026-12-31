@@ -130,7 +130,7 @@ test('tones: a team\'s tone is its workers\', a task worker takes its project\'s
   const env = await makeEnv({ org });
   try {
     const t = listTones(env.cfg.companyDir);
-    assert.deepEqual([...t.teams], [['monitoring', 'slate'], ['agent-company', 'blue']], 'purple is not one of the eight');
+    assert.deepEqual([...t.teams], [['monitoring', 'slate'], ['agent-company', 'blue']], 'purple is not one of TONES');
     assert.deepEqual([...t.projects], [['agent-company', 'blue'], ['shop', 'slate']]);
     ensureRuntimeIdentity(env.hq.store, { id: 'agent-company-t7', name: 'דנה', title: 'מפתחת', project: 'agent-company', reports_to: 'ac-ceo' });
     const tone = (id: string) => env.hq.board().find((b) => b.id === id)?.tone;

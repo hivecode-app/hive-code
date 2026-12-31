@@ -281,7 +281,7 @@ class _Face extends StatelessWidget {
     final textScale = MediaQuery.textScalerOf(context).scale(1).clamp(1.0, 1.3);
     final dim = 36.0 * textScale;
     // The face in its project's tone (language-v2 §3); the badge stays the state, the name is beside it.
-    final (bg, fg) = id != kSystemId ? p.identity(d.teamOf(id)?.tone) : (p.surface3, p.text);
+    final (bg, fg) = id != kSystemId ? p.identity(d.toneOf(id)) : (p.surface3, p.text);
     // The ring is the card's own surface (dark: the card is a step up).
     final ring = p.dark ? p.surface2 : p.surface;
     return SizedBox(

@@ -114,6 +114,10 @@ class MapDay {
     );
   }
 
+  /// The same day with each team in the tone [tone] gives it, where it gives one: the colour of every other screen.
+  MapDay toned(String? Function(String teamId) tone) => MapDay._(day, upTo, [for (final t in teams) MapTeam(t.id, t.name, t.symbol, tone(t.id) ?? t.tone, t.lead, t.project)],
+      people, presence, messages, marks, workers, projects, estimates);
+
   /// The same day with the people who are not leads named by [name], and its first letter on their faces.
   MapDay named(String Function(String id) name) => MapDay._(
         day,
