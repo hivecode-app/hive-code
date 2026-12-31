@@ -2,6 +2,7 @@ export '../media/cards.dart' show BubbleImages, AttachmentImage;
 export '../media/gallery.dart' show ImageViewer;
 import '../media/cards.dart';
 import '../media/artifact.dart';
+import '../media/document.dart';
 import '../../l10n/app_localizations.dart';
 import '../product/approval.dart';
 
@@ -468,6 +469,7 @@ class _TextBubbleState extends State<TextBubble> {
     }());
     final m = widget.msg;
     final p = context.p;
+    if (m.artifact?['kind'] == 'doc') return DocumentCard(info: m.artifact!, at: m.ts);
     if (m.artifact != null) {
       return Bubble(
         out: false,

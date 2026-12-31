@@ -31,12 +31,13 @@ export function listFiles(store: Store, uploads: Uploads, filters: { chat?: stri
     if (!upload || filters.kind && fileKind(upload.mime) !== filters.kind) continue;
     files.push({ ...toDTO(upload), message: row.message, sender: row.sender, caption: row.caption.slice(0,240), created_at: row.created_at, chat: row.chat, task: row.task, kind: fileKind(upload.mime) });
   }
-  if (!filters.kind || filters.kind === 'apps') {
+  if (!filters.kind || filters.kind === 'apps' || filters.kind === 'documents') {
     const artifacts = store.db.prepare(`SELECT a.id, a.owner, a.task_id, m.created_at, a.message_id FROM artifacts a JOIN messages m ON m.id=a.message_id ORDER BY m.created_at DESC`).all() as {id:string; owner:string; task_id:number|null; created_at:number; message_id:string}[];
     for (const a of artifacts) {
       if (filters.chat && a.owner !== filters.chat || filters.task != null && a.task_id !== filters.task) continue;
-      const info = artifactInfo(store,a.id)!;
-      files.push({id:a.id,name:info.title,mime:'application/x-company-artifact',bytes:0,message:a.message_id,sender:a.owner,created_at:a.created_at,chat:a.owner,task:a.task_id,kind:'apps' as const,artifact:info});
+      const info = artifactInfo(store,a.id)!, kind = info.kind === 'doc' ? 'documents' as const : 'apps' as const;
+      if (filters.kind && filters.kind !== kind) continue;
+      files.push({id:a.id,name:info.title,mime:'application/x-company-artifact',bytes:0,message:a.message_id,sender:a.owner,created_at:a.created_at,chat:a.owner,task:a.task_id,kind,artifact:info});
     }
   }
   files.sort((a,b) => b.created_at-a.created_at || b.message.localeCompare(a.message));
