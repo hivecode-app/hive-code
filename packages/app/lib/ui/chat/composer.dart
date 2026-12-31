@@ -957,7 +957,7 @@ class _ComposerState extends State<Composer> {
                 child: staging || _awaitingWords
                     ? SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2, color: p.onAccent))
                     : hasText
-                    ? Transform.flip(flipX: true, child: Ic('send', fill: true, color: p.onAccent))
+                    ? Ic('send', fill: true, color: p.onAccent)
                     : Ic(recording ? 'stop_circle' : 'mic', color: p.onAccent, fill: recording),
               ),
             ),

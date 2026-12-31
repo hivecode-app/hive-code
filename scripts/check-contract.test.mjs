@@ -98,7 +98,7 @@ const cases = [
   ['colour word as symbol', 'is a colour', (d) => edit(d, 'company/org.yaml', 'symbol: tune', 'symbol: red')],
   ['colour key', 'colour fields', (d) => edit(d, 'company/org.yaml', '    symbol: tune\n', '    symbol: tune\n    bg_color: x\n')],
   ['hex colour value', 'colour value', (d) => edit(d, 'company/org.yaml', 'helpers: ephemeral   #', 'helpers: "#ff0000"   #')],
-  ['Authority weakened', 'differs from the engine', (d) => edit(d, 'company/directives.md', 'You are allowed everything, except the five kinds below.', 'You are allowed everything, except the kinds below.')],
+  ['Authority weakened', 'differs from the engine', (d) => edit(d, 'company/directives.md', 'You are allowed everything, except the seven kinds below.', 'You are allowed everything, except the kinds below.')],
   ['the owner\'s own Authority, not verbatim', 'pinned verbatim', (d) => edit(d, 'company/directives.md', '# Authority: read this before you decide you are not allowed\n', '# Authority — read this before you decide you are not allowed\n\nnot the text\n\n<!-- /RAN:AUTHORITY -->\n\n# Authority: read this before you decide you are not allowed\n')],
   ['Authority heading removed', 'heading is missing', (d) => edit(d, 'company/directives.md', '# Authority: read this before you decide you are not allowed\n', '# Authority\n')],
   ['missing identity file', 'has no file', (d) => rmSync(join(d, 'company/identities/ofir.md'))],
@@ -282,12 +282,33 @@ test('the starter kit with the examples set up passes', async () => {
   } finally { rmSync(dir, { recursive: true }); }
 });
 
+test('the Authority block of an earlier engine only warns, so an engine update is not stopped by it', () => {
+  const dir = copyStarter();
+  try {
+    edit(dir, 'company/directives.md', 'except the seven kinds below', 'except the five kinds below');
+    const p = join(dir, 'company/directives.md');
+    writeFileSync(p, readFileSync(p, 'utf8').replace(/^[67]\. .*\n/gm, ''));
+    const warns = () => {
+      const r = run(dir);
+      assert.equal(r.code, 0, r.out);
+      assert.match(r.out, /^warn .*earlier engine version/m);
+    };
+    warns();
+    // v0.3.0
+    edit(dir, 'company/directives.md', 'Workers run without permission prompts on every agent engine (`bypassPermissions` on Claude Code, approval policy `never` on Codex), because', 'Workers run in `bypassPermissions`, because');
+    edit(dir, 'company/directives.md', "Hive Code's hook checks a command before it starts and enforces the list, the same on every agent engine. This is the whole list:", "The engine's hook `permission-authority.mjs` enforces it, and this is the whole list:");
+    warns();
+    edit(dir, 'company/directives.md', '4. A fork bomb', '4. Anything');
+    assert.equal(run(dir).code, 1, 'any other text still fails');
+  } finally { rmSync(dir, { recursive: true }); }
+});
+
 const starterCases = [
   ['setup done without a time zone', '"timezone" must be an IANA', (d) => edit(d, 'company/org.yaml', 'setup: pending\n', '')],
   ['setup done without the owner name', '"owner_name" must be a non-empty name', (d) => edit(d, 'company/org.yaml', 'setup: pending\n', '')],
   ['manager without a name', 'identity "manager" has no name', (d) => edit(d, 'company/org.yaml', 'name: Company manager', 'name:')],
   ['setup flag with another value', '"setup" can only be "pending"', (d) => edit(d, 'company/org.yaml', 'setup: pending\nowner:', 'setup: done\nowner:')],
-  ['generic Authority edited', 'differs from the engine', (d) => edit(d, 'company/directives.md', 'You are allowed everything, except the five kinds below.', 'You are allowed everything, except the kinds below.')],
+  ['generic Authority edited', 'differs from the engine', (d) => edit(d, 'company/directives.md', 'You are allowed everything, except the seven kinds below.', 'You are allowed everything, except the kinds below.')],
   ['generic Authority without its end marker', 'must run from', (d) => edit(d, 'company/directives.md', '<!-- /AUTHORITY -->', '')],
 ];
 

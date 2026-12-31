@@ -430,7 +430,7 @@
           },
           "note": {
             "type": "string",
-            "description": "Short note"
+            "description": "Short note. With blocked: on whom and on what you wait. A team lead that ends a turn waiting for רן's answer to a question asked in plain text sends it: hq then does not wake the lead about a project that stands still"
           },
           "task": {
             "type": "string",

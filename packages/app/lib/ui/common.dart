@@ -12,7 +12,7 @@ import '../data/backend.dart';
 import '../data/error_report.dart';
 import '../model/models.dart';
 import 'links.dart';
-import '../theme/icon_set.dart';
+import '../theme/icons.dart';
 import '../theme/motion.dart';
 import '../theme/tokens.dart';
 import 'bidi.dart';
@@ -22,11 +22,12 @@ export '../model/company_time.dart' show CompanyTime, wall, dayStart, hourStart,
 
 export 'bidi.dart';
 
-/// `.ms`: a Material Symbols Rounded glyph. [fill] = FILL 1 (active state, APP-SPEC §7.6).
 String backIcon(BuildContext context) => Directionality.of(context) == TextDirection.rtl ? 'arrow_forward' : 'arrow_back';
 String flowIcon(BuildContext context) => Directionality.of(context) == TextDirection.rtl ? 'arrow_back' : 'arrow_forward';
 String chevronIcon(BuildContext context) => Directionality.of(context) == TextDirection.rtl ? 'chevron_left' : 'chevron_right';
 
+/// `.ms`: an icon, by its Material Symbols name, drawn from Lucide. Lucide has no filled or bolder form, so [fill] and
+/// [weight] change nothing; the older screens still pass them.
 class Ic extends StatelessWidget {
   const Ic(this.name, {super.key, this.size = 24, this.fill = false, this.color, this.weight = 400, this.semantic});
   final String name;
@@ -40,22 +41,7 @@ class Ic extends StatelessWidget {
   Widget build(BuildContext context) {
     UiCopy.watch(context);
     // Unknown names (e.g. a team symbol from org.yaml the app does not ship) fall back quietly.
-    final data = IconSet.find(context, name);
-    // Glyphs are drawn as-is like the mockup's font (no automatic RTL mirroring): the back arrow
-    // points right in RTL, and the send arrow is mirrored explicitly where the mockup does it.
-    return Directionality(
-      textDirection: TextDirection.ltr,
-      child: Icon(
-      data ?? IconSet.find(context, 'help')!,
-      size: size,
-      fill: fill ? 1 : 0,
-      weight: weight,
-      opticalSize: size <= 20 ? 20 : 24,
-      grade: 0,
-      color: color ?? IconTheme.of(context).color,
-      semanticLabel: semantic,
-    ),
-    );
+    return Icon(kIcons[name] ?? kIcons['help']!, size: size, color: color ?? IconTheme.of(context).color, semanticLabel: semantic);
   }
 }
 
@@ -346,19 +332,17 @@ class Btn extends StatelessWidget {
 
 /// `.ibtn`: 44x44 round icon button with a tooltip (APP-SPEC §7.6: every icon has a label).
 class IBtn extends StatelessWidget {
-  const IBtn(this.icon, {super.key, required this.tip, this.onTap, this.fill = false, this.color, this.mirror = false});
+  const IBtn(this.icon, {super.key, required this.tip, this.onTap, this.fill = false, this.color});
   final String icon;
   final String tip;
   final VoidCallback? onTap;
   final bool fill;
   final Color? color;
-  final bool mirror;
 
   @override
   Widget build(BuildContext context) {
     UiCopy.watch(context);
-    Widget ic = Ic(icon, fill: fill, color: color ?? context.p.text2);
-    if (mirror) ic = Transform.flip(flipX: true, child: ic);
+    final ic = Ic(icon, fill: fill, color: color ?? context.p.text2);
     return Tooltip(
       message: tip,
       child: SizedBox(

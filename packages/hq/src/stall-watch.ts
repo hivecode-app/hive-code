@@ -2,10 +2,12 @@
 // and by 11:51 nobody had gone back to the work: the lead ended its turn, the worker went to rest, and open-*.md still
 // listed open items. Nothing noticed; he did. Now, every minute, for each active project that is not paused:
 //   standing  — no task of it in the queue or running, nobody of it in a turn, no message waiting for one of them,
-//               and so for STALL_AFTER_MS
-//   open work — items in memory/projects/<p>/open-*.md, or an answer of his to the project in the last ANSWERED_MS
+//               and so for STALL_AFTER_MS since the last turn of one of them ended (a turn can fit between two sweeps)
+//   open work — items in memory/projects/<p>/open-*.md, or in the last ANSWERED_MS an answer of his to an ask of the
+//               project or a message of his that nothing answered. A message that was answered is not open work (31/12)
 //   quiet     — the project already said what it waits for: an ask or a GO of it still waits for him, or its lead wrote
-//               it (`status` blocked/waiting with a note) after the last news (his answer or message, a task that started or ended)
+//               it (`status` blocked/waiting with a note) after the last news (his answer or message, a task that started or ended).
+//               A question to him in plain text counts only with that note: its text is not guessed from
 // standing + open work + not quiet → one system message to the lead. If ESCALATE_AFTER_MS later nothing restarted
 // and the lead wrote nothing, the same goes to the manager. The automation is `stall-watch` in org.yaml.
 import { OWNER, loadNames } from '@company/shared';
@@ -120,6 +122,12 @@ export class StallWatch {
     return hasPendingMail(this.db, ids);
   }
 
+  /** When the last turn of one of them ended. */
+  private lastTurnEnd(ids: string[]): number {
+    const q = this.db.prepare(`SELECT ts FROM events WHERE identity = ? AND type = 'engine.result' ORDER BY seq DESC LIMIT 1`);
+    return Math.max(0, ...ids.map((id) => (q.get(id) as { ts: number } | undefined)?.ts ?? 0));
+  }
+
   /** The last news the project got: his answer or message to one of it, or a task of it starting or ending. */
   private lastNews(project: string, ids: string[]): number {
     const inIds = `(${ids.map(() => '?').join(',')})`;
@@ -145,7 +153,7 @@ export class StallWatch {
       || !!this.db.prepare(`SELECT 1 FROM inbox WHERE kind = 'go' AND state = 'open' AND from_identity IN ${inIds} LIMIT 1`).get(...ids);
   }
 
-  /** What is open, one line each: his recent answers first, then the open-*.md items. */
+  /** What is open, one line each: his recent answers (or his unanswered message) first, then the open-*.md items. */
   async openWork(project: string, ids: string[]): Promise<string[]> {
     const tz = this.hq.timeZone();
     const owner = loadNames(this.hq.cfg.companyDir, this.hq.cfg.managerId).owner.name;
@@ -156,8 +164,7 @@ export class StallWatch {
       ORDER BY answered_at DESC`).all(...ids, since) as { question: string; answered_at: number }[];
     for (const a of asks) out.push(`${owner} ענה ב-${hhmm(a.answered_at, tz)} על "${clip(a.question, 80)}"`);
     if (!asks.length) {
-      const m = this.db.prepare(`SELECT to_identity, created_at FROM messages WHERE from_identity = ? AND to_identity IN ${inIds} AND kind = 'tell'
-        AND created_at >= ? ORDER BY created_at DESC LIMIT 1`).get(OWNER, ...ids, since) as { to_identity: string; created_at: number } | undefined;
+      const m = ids.flatMap((id) => this.hq.mailbox.unanswered(id, since)).sort((x, y) => y.created_at - x.created_at)[0];
       if (m) out.push(`${owner} כתב ל-\`${m.to_identity}\` ב-${hhmm(m.created_at, tz)}`);
     }
     for (const f of await this.readFiles(project)) {
@@ -205,7 +212,7 @@ export class StallWatch {
       return;
     }
     if (s.idle_since == null) { this.save(project, { ...s, idle_since: now }); return; }
-    if (now - s.idle_since < STALL_AFTER_MS) return;
+    if (now - Math.max(s.idle_since, this.lastTurnEnd(ids)) < STALL_AFTER_MS) return;
     if (s.last_alert_at != null && now - s.last_alert_at < ALERT_GAP_MS) return;
     // Said already: its wait note (or the escalation) is newer than the last news it got.
     const news = this.lastNews(project, ids);

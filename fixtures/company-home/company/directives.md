@@ -11,7 +11,7 @@
 
 # Authority: read this before you decide you are not allowed
 
-Workers run without permission prompts on every agent engine (`bypassPermissions` on Claude Code, approval policy `never` on Codex), because the owner chose that at install. **You are allowed everything, except the five kinds below.** Nothing else is blocked. There is no reviewer, no approval queue, and no other agent whose job is to permit you.
+Workers run without permission prompts on every agent engine (`bypassPermissions` on Claude Code, approval policy `never` on Codex), because the owner chose that at install. **You are allowed everything, except the seven kinds below.** Nothing else is blocked. There is no reviewer, no approval queue, and no other agent whose job is to permit you.
 
 ## The complete list of what is forbidden
 
@@ -22,6 +22,8 @@ Hive Code's hook checks a command before it starts and enforces the list, the sa
 3. Writing directly to a block device (`dd of=/dev/sd*`)
 4. A fork bomb
 5. Changing the machine's power state (`shutdown`, `reboot`, `poweroff`, `halt`). This kills hq and every running shift.
+6. Forced deletion of a git branch (`git branch -D`) and removal of a git worktree (`git worktree remove`). Another worker may be there now. hq cleans up a task's worktree and branch when the task closes. `git branch -d` is allowed.
+7. A direct push to the main branch (`git push origin main`). Code gets there through a pull request. Pushing your own branch and `gh pr merge` are allowed.
 
 If your command is not one of these, it is allowed. Run it.
 

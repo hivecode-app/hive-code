@@ -42,14 +42,14 @@ class SetupApi {
 }
 
 void main() {
-  test('every literal icon maps to a Material Symbol, and the script lists them all', () {
+  test('every literal icon has a glyph, and the script lists them all', () {
     for (final file in Directory('lib/ui').listSync(recursive: true).whereType<File>().where((f) => f.path.endsWith('.dart'))) {
       for (final match in RegExp(r"(?:Ic|IBtn)\(\s*'([^'$]+)'").allMatches(file.readAsStringSync())) {
         expect(kIcons, contains(match[1]), reason: '${file.path}: ${match[1]}');
       }
     }
-    final script = File('tool/gen_icons.sh').readAsStringSync();
-    final names = RegExp(r'names=\(([^)]*)\)').firstMatch(script)![1]!.trim().split(RegExp(r'\s+'));
+    final script = File('tool/gen_icons.py').readAsStringSync();
+    final names = RegExp(r'ICONS = .*?"""(.*?)"""', dotAll: true).firstMatch(script)![1]!.trim().split(RegExp(r'\s+')).map((pair) => pair.split('=').first);
     expect(kIcons.keys.toSet(), names.toSet(), reason: 'icons.dart is written by the script');
   });
 
