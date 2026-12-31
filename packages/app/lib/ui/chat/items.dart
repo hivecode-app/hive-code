@@ -935,7 +935,7 @@ class _ToolItem extends StatelessWidget {
           Ic(t.icon, size: 16, color: err ? p.urgent : p.text2),
           const SizedBox(width: 8),
           Text(
-            toolLabel(name, gender),
+            toolLabel(name, gender, t.call?.input ?? const {}),
             style: TextStyle(fontFamily: kFont, fontSize: 13, height: 1.4, color: p.text2),
           ),
           if (detail != null && detail.isNotEmpty) ...[

@@ -24,7 +24,7 @@ const META = (task: number) => `spin_watch.falls.${task}`;
 
 /** Ends that say nothing about the task: hq or a person ended the run, or the machine went down under every shift. An account or
  *  provider switch and a move between machines never get here (scheduler, onTaskShiftEnded). */
-const NOT_A_FALL = new Set(['rotation', 'resurrect', 'owner_stop', 'manual', 'task', 'host_gone', 'brief_failed', 'launch_failed', 'stop_failed']);
+const NOT_A_FALL = new Set(['rotation', 'resurrect', 'owner_stop', 'manual', 'task', 'host_gone', 'brief_failed', 'launch_failed', 'stop_failed', 'suspended']);
 
 const REASONS: Record<string, string> = {
   unresponsive: 'Claude הפסיק להגיב', stuck: 'המשמרת נתקעה באמצע turn', crash: 'התהליך קרס', exit: 'התהליך יצא לפני שהמשימה נסגרה',

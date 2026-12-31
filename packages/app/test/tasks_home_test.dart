@@ -678,5 +678,20 @@ void main() {
       await tester.pumpAndSettle();
       await shot('desktop_list');
     });
+
+    testWidgets('a suspended task says so and for which task, whole, on a narrow phone with large text too', (tester) async {
+      const because = 'מושעית עד שיתפנה מקום, בגלל "הודעות לא מגיעות לטלפון אחרי עדכון"';
+      void suspend(_Company c) {
+        final i = c.data.openTasks.indexWhere((t) => t.id == 5);
+        c.data.openTasks[i] = OpenTask(id: 5, title: 'מצב כהה', project: 'orchard', state: OpenTaskState.queued, position: 1, reason: because, since: _at(13, 30));
+      }
+      for (final (size, scale, name) in [(const Size(390, 2000), 1.0, 'suspended'), (const Size(342, 4200), 2.0, 'suspended_large_text')]) {
+        await _open(tester, size: size, scale: scale, prepare: suspend, also: [CompanyData.kWorkspaceTerm]);
+        expect(tester.takeException(), isNull);
+        expect(_lines(tester, _task(5)), contains(because));
+        await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/workspace/tasks_$name.png'));
+        await tester.pumpWidget(const SizedBox.shrink());
+      }
+    });
   });
 }

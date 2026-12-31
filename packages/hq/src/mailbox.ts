@@ -13,6 +13,7 @@ import type { Store } from './store.ts';
 import type { HqConfig } from './config.ts';
 import { ASKER_WAITS, LOW_ASK, OWN_WORDS, staysHis, type Inbox } from './inbox.ts';
 import { QuotaParked, type ChatRefusal, type ShiftManager, type ShiftRow } from './shifts.ts';
+import type { TaskRow } from './scheduler.ts';
 import { closedTs } from './finished-brief.ts';
 import { CACHE_TTL_MS, turnMiss, type MissReason } from './cache-use.ts';
 import { getIdentity, isStandingWorker, projectLead } from './org.ts';
@@ -319,6 +320,9 @@ export class Mailbox {
   chatBusy: (() => boolean) | null = null;
   /** #224: a task worker between failed starts: its next start brings it up, so nothing here wakes it. */
   startPending: ((identity: string) => boolean) | null = null;
+  /** The suspended task of this worker (suspend.ts), and what a message that wakes it adds. */
+  suspended: ((identity: string) => TaskRow | null) | null = null;
+  suspendedNote: (t: TaskRow) => string = () => '';
   /** A live shift on an account that ran out (accounts.ts leaveBlocked): moving to an open one, parked, or null. */
   leaveBlocked: ((row: ShiftRow) => Promise<{ moved: true } | { park: string } | null>) | null = null;
 
@@ -652,7 +656,8 @@ export class Mailbox {
     // Up only to talk with him: to everyone else its task is closed. hq's own (an op it refused) goes in.
     const chat = shift?.kind === 'chat';
     if (chat && m.from_identity !== OWNER && m.from_identity !== 'hq') { this.failClosed(m); return; }
-    const text = this.envelope(m) + (chat ? this.chatNote(m.to_identity) : '');
+    const aside = chat ? null : this.suspended?.(m.to_identity);
+    const text = this.envelope(m) + (chat ? this.chatNote(m.to_identity) : '') + (aside ? this.suspendedNote(aside) : '');
     // A live shift on a blocked account would only fail this turn: it comes up on an open account (same session), and the
     // flush on its `live` delivers this, as after a wake.
     const away = shift && !chat && !this.shifts.midTurn(shift) ? await this.leaveBlocked?.(shift) : null;
@@ -698,7 +703,7 @@ export class Mailbox {
       }
       // Its task has not started yet (a worktree being set up, back from a node): its start brings the shift up in the
       // task's worktree, and the flush on `live` delivers this. A wake now would start it in hq's default cwd.
-      if (this.waitsForStart(m.to_identity)) return;
+      if (this.waitsForStart(m.to_identity, m.from_identity)) return;
       // Resting or dead: wake it. The message becomes the first prompt once the host is live (flush on `live`).
       try {
         // Bound to its task: shifts.request refuses under the identity's lock if close_team got there first.
@@ -1198,16 +1203,16 @@ export class Mailbox {
     // yet is not resurrected either: its start delivers them.
     const moved = new Set<string>();
     for (const id of new Set(stale.map((m) => m.to_identity))) {
-      if ((this.nodeFallback && await this.nodeFallback(id).catch(() => false)) || this.waitsForStart(id)) moved.add(id);
+      if (this.nodeFallback && await this.nodeFallback(id).catch(() => false)) moved.add(id);
     }
-    stale = stale.filter((m) => !moved.has(m.to_identity));
+    stale = stale.filter((m) => !moved.has(m.to_identity) && !this.waitsForStart(m.to_identity, m.from_identity));
     // A task's brief its worker's shift never took (claude died, never came up, the machine choked): not a failure for
     // him. The scheduler drops it, stops the shift and starts the task again after a backoff (#224).
     const taken = new Set<string>();
     if (this.briefStale) {
       for (const m of stale) if (this.get(m.id)?.state === 'queued' && await this.briefStale(m).catch(() => false)) taken.add(m.id);
     }
-    stale = stale.filter((m) => !taken.has(m.id) && this.get(m.id)?.state === 'queued' && !this.waitsForStart(m.to_identity));
+    stale = stale.filter((m) => !taken.has(m.id) && this.get(m.id)?.state === 'queued' && !this.waitsForStart(m.to_identity, m.from_identity));
     // A task worker whose task closed meanwhile is not resurrected: its messages close as failed, with why.
     for (const m of stale.filter((x) => !this.shifts.current(x.to_identity) && this.taskClosed(x.to_identity))) this.notStarted(m);
     for (const m of stale) { const b = this.boundTask(m); if (b != null && this.taskDone(b)) this.failBound(m); }
@@ -1246,9 +1251,10 @@ export class Mailbox {
     }
   }
 
-  /** A task worker with no shift whose task is queued and never started: the scheduler's start brings it up. */
-  waitsForStart(identity: string): boolean {
+  /** A worker with no shift whose task never started, or is suspended (then only the owner wakes it): the scheduler's start brings it up. */
+  waitsForStart(identity: string, from?: string): boolean {
     if (this.shifts.current(identity)) return false;
+    if (this.suspended?.(identity)) return from !== OWNER;
     if (this.startPending?.(identity)) return true;
     const r = this.store.db.prepare(`SELECT t.state, t.started_at FROM tasks t JOIN identities i ON i.id = t.identity
       WHERE t.identity = ? AND i.team_kind = 'task' ORDER BY t.id DESC LIMIT 1`).get(identity) as { state: string; started_at: number | null } | undefined;
