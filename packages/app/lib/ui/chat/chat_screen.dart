@@ -838,7 +838,7 @@ class _ChatScreenState extends State<ChatScreen> {
         out.add(_Entry('\u0000day:${dd.millisecondsSinceEpoch}:${it.id}', day: dd));
       }
       if (it.id == firstNew) out.add(const _Entry(_kNew));
-      if (it is ShiftMarker || it is EventLine && !it.strong && !it.keep) {
+      if (it is ShiftMarker || it is EventLine && !it.strong && !it.keep || it is InternalMsg && it.from == kSystemId) {
         final run = out.lastOrNull;
         if (run?.system != null) { run!.system!.add(it); continue; }
         out.add(_Entry('\u0000system:${it.id}', system: [it]));
@@ -934,7 +934,7 @@ class _ChatScreenState extends State<ChatScreen> {
       return Column(mainAxisSize: MainAxisSize.min, children: [
         ServiceLine(text: l.systemUpdates(e.system!.length), icon: 'info', onTap: () => setState(() => open ? _openGroups.remove(e.key) : _openGroups.add(e.key)), tapHint: l.more),
         if (open) for (final m in e.system!)
-          ServiceLine(text: m is EventLine ? cleanSystemText(m.text, l, machines: {for (final s in d.presence.values) if (s.machine != null) s.machine!}) : l.systemUpdates(1), icon: 'info'),
+          if (m is InternalMsg) _decorate(m, InternalMsgRow(msg: m, inGroup: true), hitId, p) else ServiceLine(text: m is EventLine ? cleanSystemText(m.text, l, machines: {for (final s in d.presence.values) if (s.machine != null) s.machine!}) : l.systemUpdates(1), icon: 'info'),
       ]);
     }
     if (e.group != null) {
