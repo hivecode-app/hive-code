@@ -17,17 +17,23 @@ export interface HeavyHit {
   host?: string;
 }
 
+/** A run of a known kind that is not heavy: some tests of it, `--help`. */
+interface Focused { class: 'focused'; what: string }
+type Found = HeavyHit | Focused;
+const hitOf = (cls: HeavyHit['class'] | null, what: string): Found => (cls ? { class: cls, what } : { class: 'focused', what });
+
 /** ssh flags whose next word is a value, not the host (`ssh -i key -p 22 host cmd`). */
 const SSH_VALUE_FLAGS = new Set('BbcDEeFIiJLlmOoPpQRSWw'.split('').map((c) => `-${c}`));
 
-/** `ssh [flags] host <command…>` → the host and the command it runs there, or null for an interactive ssh. */
-export function sshCommand(args: string[]): { host: string; command: string } | null {
+/** `ssh [flags] host <command…>` → the host and the command it runs there (`doc`, what it reads, when it names none), or null for an interactive ssh. */
+export function sshCommand(args: string[], doc?: string): { host: string; command: string } | null {
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (a === '--') continue;
     if (a.startsWith('-')) { if (SSH_VALUE_FLAGS.has(a)) i++; continue; }
     const rest = args.slice(i + 1);
-    return rest.length ? { host: a.replace(/^[^@]*@/, ''), command: rest.join(' ') } : null;
+    const command = rest.length && !(doc && /^((ba|z|da)?sh|-s)$/.test(rest.at(-1)!)) ? rest.join(' ') : doc;
+    return command ? { host: a.replace(/^[^@]*@/, ''), command } : null;
   }
   return null;
 }
@@ -102,7 +108,8 @@ function runClass(args: string[], filters = false): 'test-files' | 'test-full' |
     if (TEST_FILE.test(a)) { if (ONE_TEST.test(a)) one = true; else files += /\{([^{}]*,[^{}]*)\}/.exec(a)?.[1]!.split(',').length ?? 1; continue; }
     if (!after && (a.startsWith('$') || (filters && !TREE.test(a)))) files++;
   }
-  if (files >= MANY_FILES) return wide ? 'test-full' : byFiles(files);
+  if (wide) return 'test-full'; // a file next to a glob adds to it (`npm test -- a.test.ts` where the script has the glob)
+  if (files >= MANY_FILES) return byFiles(files);
   return one || files > 0 ? null : 'test-full';
 }
 
@@ -114,7 +121,7 @@ const pmValue = (name: string, a: string): boolean => PM_VALUE_FLAGS.has(a) || (
 /** pnpm/yarn verbs that are not a script name. */
 const PM_BUILTIN = new Set(['install', 'i', 'add', 'remove', 'ci', 'list', 'ls', 'why', 'outdated', 'audit', 'info', 'view', 'publish', 'pack', 'link', 'init', 'create', 'config', 'set', 'up', 'upgrade', 'update', 'dedupe', 'store', 'cache', 'version', 'help']);
 
-function packageScript(name: string, args: string[]): HeavyHit | null {
+function packageScript(name: string, args: string[]): Found | null {
   let i = 0;
   while (i < args.length && args[i]!.startsWith('-')) i += pmValue(name, args[i]!) ? 2 : 1;
   // `yarn workspace web test`: the workspace's name, then the verb.
@@ -136,12 +143,12 @@ function packageScript(name: string, args: string[]): HeavyHit | null {
   if (!script || !TEST_SCRIPT.test(script)) return null;
   // What follows the script goes to its runner, most often jest or vitest: read as their filters.
   const cls = runClass(scriptArgs.filter((a) => a !== '--'), true);
-  return cls && { class: /e2e|playwright|smoke/.test(script) ? 'smoke' : cls, what: `${name} ${script === 'test' ? 'test' : `run ${script}`}` };
+  return hitOf(cls && /e2e|playwright|smoke/.test(script) ? 'smoke' : cls, `${name} ${script === 'test' ? 'test' : `run ${script}`}`);
 }
 
 /** jest, vitest, playwright, node --test (also through tsx or ts-node), pytest: the full run, or null. */
-function testRunner(name: string, args: string[]): HeavyHit | null {
-  const hit = (what: string, rest: string[], filters = false): HeavyHit | null => { const cls = runClass(rest, filters); return cls && { class: cls, what }; };
+function testRunner(name: string, args: string[]): Found | null {
+  const hit = (what: string, rest: string[], filters = false): Found => hitOf(runClass(rest, filters), what);
   if (name === 'jest' || name === 'vitest') {
     const rest = name === 'vitest' && ['run', 'watch', 'dev'].includes(args[0] ?? '') ? args.slice(1) : args;
     if (name === 'vitest' && ['related', 'list', 'bench', 'init'].includes(rest[0] ?? '')) return null;
@@ -149,7 +156,7 @@ function testRunner(name: string, args: string[]): HeavyHit | null {
   }
   if (name === 'playwright') {
     if (args[0] !== 'test') return null;
-    return runClass(args.slice(1), true) && { class: 'smoke', what: 'playwright test' };
+    return hitOf(runClass(args.slice(1), true) && 'smoke', 'playwright test');
   }
   if (['node', 'tsx', 'ts-node'].includes(name) && args.includes('--test')) return hit(`${name} --test`, args);
   if (name === 'pytest' || name === 'py.test') return hit('pytest', args);
@@ -182,9 +189,11 @@ function goPackages(args: string[]): { pkgs: string[]; named: boolean } {
 
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
-function classify(words: string[]): HeavyHit | null {
+/** What a simple command is, null when it is not of a known kind. `doc`: the heredoc it reads. */
+function classify(words: string[], doc?: string): Found | null {
   let w = [...words];
   for (;;) {
+    if (w[0] === 'function') w.splice(0, 2); // `function f { npm test; }`
     while (w.length && (ASSIGNMENT.test(w[0]!) || SHELL_WORDS.has(w[0]!) && !WRAPPERS.has(w[0]!))) w.shift();
     if (w.length && WRAPPERS.has(w[0]!)) {
       const values = WRAPPER_VALUE_FLAGS[w.shift()!] ?? [];
@@ -199,22 +208,27 @@ function classify(words: string[]): HeavyHit | null {
   if (!cmd) return null;
   const name = basename(cmd);
   if (name === 'company-run') return null;
+  if (args.includes('--help')) return { class: 'focused', what: name };
+  if (name === 'find') {
+    const at = args.findIndex((a) => a === '-exec' || a === '-execdir');
+    return at < 0 ? null : classify(args.slice(at + 1, args.findIndex((a, k) => k > at && (a === ';' || a === '+')) >>> 0));
+  }
   if (/^(ba|z|da)?sh$/.test(name)) {
     const c = args.findIndex((a) => /^-[a-z]*c$/.test(a));
-    return c >= 0 && args[c + 1] ? scan(args[c + 1]!) : null;
+    if (c >= 0) return args[c + 1] ? scan(args[c + 1]!) : null;
+    return doc && (args.includes('-s') || args.every((a) => a.startsWith('-'))) ? scan(doc) : null;
   }
   if (name === 'eval') return scan(args.join(' '));
   // Task 2477: a worker on a node built an APK with `ssh hq-host '… flutter build apk'`; its Gradle and Kotlin daemons
   // stayed in the ssh session's scope, 2.4GB that no project owned, for an hour after the build.
   if (name === 'ssh') {
-    const remote = sshCommand(args);
+    const remote = sshCommand(args, doc);
     const hit = remote && scan(remote.command);
     return hit ? { ...hit, host: hit.host ?? remote.host } : null;
   }
   if (name === 'flutter') {
     const sub = args.findIndex((a) => !a.startsWith('-'));
-    const cls = sub >= 0 && args[sub] === 'test' ? flutterTestClass(args.slice(sub + 1)) : null;
-    if (cls) return { class: cls, what: 'flutter test' };
+    if (sub >= 0 && args[sub] === 'test') return hitOf(flutterTestClass(args.slice(sub + 1)), 'flutter test');
     const target = args.slice(sub + 1).find((a) => !a.startsWith('-'));
     if (sub >= 0 && args[sub] === 'build' && target && FLUTTER_BUILD.test(target)) return { class: 'build', what: `flutter build ${target}` };
     return null;
@@ -235,7 +249,7 @@ function classify(words: string[]): HeavyHit | null {
     // the whole tests of two packages; one package, or a test name, is still a focused run.
     if (pkgs.some((a) => a.includes('$(') || a.includes('`'))) return { class: 'build', what: `go ${verb} $(go list)` };
     if (pkgs.length >= 3 || (verb === 'test' && !named && pkgs.length >= 2)) return { class: 'build', what: `go ${verb} (${pkgs.length} packages)` };
-    return null;
+    return { class: 'focused', what: `go ${verb}` };
   }
   if (['npm', 'pnpm', 'yarn', 'bun'].includes(name)) return packageScript(name, args);
   if (name === 'npx' || name === 'bunx') {
@@ -263,19 +277,20 @@ function classify(words: string[]): HeavyHit | null {
 }
 
 /** The simple commands of a command line, each with its words and where each word starts, and what runs inside its words. */
-function* segments(command: string): Generator<{ words: string[]; at: number[]; subs: { text: string; from: number }[] }> {
+function* segments(command: string): Generator<{ words: string[]; at: number[]; subs: { text: string; from: number }[]; doc?: string }> {
   const starts: number[] = [];
   const toks: Tok[] = lex(command, starts);
   let words: string[] = []; let at: number[] = []; let subs: { text: string; from: number }[] = [];
-  let redirect = false;
+  let redirect = false; let doc: string | undefined;
   for (let i = 0; i <= toks.length; i++) {
     const t = toks[i] ?? { op: ';' };
     if (t.op && SEPARATORS.has(t.op)) {
-      yield { words, at, subs };
-      words = []; at = []; subs = []; redirect = false;
+      yield { words, at, subs, doc };
+      words = []; at = []; subs = []; redirect = false; doc = undefined;
     } else if (t.op) redirect = true; // `> out.log`, `2>&1`, `<<EOF`: the next word is where, not an argument
     else if (t.w !== undefined) {
       if (!redirect) { words.push(t.w); at.push(starts[i]!); }
+      if (t.doc !== undefined) doc = t.doc;
       redirect = false; subs.push(...(t.subs ?? []).map((text) => ({ text, from: starts[i]! })));
     }
   }
@@ -285,44 +300,40 @@ function* segments(command: string): Generator<{ words: string[]; at: number[]; 
 export function scan(command: string): HeavyHit | null {
   const subs: string[] = [];
   for (const s of segments(command)) {
-    const hit = classify(s.words);
-    if (hit) return hit;
+    const hit = classify(s.words, s.doc);
+    if (hit && hit.class !== 'focused') return hit;
     subs.push(...s.subs.map((x) => x.text));
   }
   for (const s of subs) { const hit = scan(s); if (hit) return hit; }
   return null;
 }
 
-/** Classes whose weight is by the command alone, also when the worker wrote another one. A project's own class stays. */
-const KNOWN = new Set<string>(['test-full', 'test-files', 'build', 'docker', 'smoke']);
+/** What company-run itself was given, from its arguments: the class by what the command is, 'focused' when it does not wait, null when it is not of a known kind. */
+export const kindOf = (cmd: string[]): HeavyHit | { class: 'focused'; what: string } | null => classify(cmd);
 
-/** `company-run -- npm test`, with no class or with a lighter one than the command's: where the class goes. */
-function ownRun(words: string[], at: number[], i: number): Edit | null {
+/** Under `company-run` already, by the worker's own hand: what waits there, null when it does not wait. The class is company-run's to set. */
+function ownRun(words: string[], i: number): HeavyHit | null {
   const dash = words.indexOf('--', i);
   if (dash < 0 || words.slice(i, dash).some((w) => w.startsWith('--lease'))) return null;
   const hit = classify(words.slice(dash + 1));
-  if (!hit) return null;
-  const c = words.slice(0, dash).indexOf('--class', i);
-  if (c < 0) return { at: at[dash]!, cut: 0, text: `--class ${hit.class} `, hit };
-  const said = words[c + 1]!;
-  return KNOWN.has(said) && said !== hit.class ? { at: at[c + 1]!, cut: said.length, text: hit.class, hit } : null;
+  return hit?.class === 'focused' ? null : hit ?? { class: 'build', what: words.slice(dash + 1).join(' ').slice(0, 60) };
 }
 
-interface Edit { at: number; cut: number; text: string; hit: HeavyHit }
+interface Edit { at: number; text: string; hit: HeavyHit }
 
 function edits(command: string): Edit[] {
   const out: Edit[] = [];
-  for (const { words, at, subs } of segments(command)) {
-    let i = 0;
+  for (const { words, at, subs, doc } of segments(command)) {
+    let i = words[0] === 'function' ? 2 : 0;
     while (i < words.length && (ASSIGNMENT.test(words[i]!) || SHELL_WORDS.has(words[i]!))) {
       const word = words[i++]!;
       while (['time', 'exec', 'command'].includes(word) && words[i]?.startsWith('-')) i += word === 'exec' && words[i] === '-a' ? 2 : 1;
     }
-    if (i < words.length && basename(words[i]!) === 'company-run') { const e = ownRun(words, at, i); if (e) out.push(e); }
-    const hit = classify(words);
+    if (i < words.length && basename(words[i]!) === 'company-run') { const hit = ownRun(words, i); if (hit) out.push({ at: at[i]!, text: '', hit }); continue; }
+    const hit = classify(words, doc);
     // Its lines go to the command's own stderr, also when the command itself is redirected or piped (`2>&1 | tail`).
     // `eval` is the shell's own: there is no program to put under company-run.
-    if (hit && i < words.length && words[i] !== 'eval') out.push({ at: at[i]!, cut: 0, hit, text: `9>&2 company-run --status-fd 9 --class ${hit.class}${hit.host ? ` --machine ${hit.host}` : ''} -- ` });
+    if (hit && hit.class !== 'focused' && i < words.length && words[i] !== 'eval') out.push({ at: at[i]!, hit, text: `9>&2 company-run --status-fd 9 --class ${hit.class}${hit.host ? ` --machine ${hit.host}` : ''} -- ` });
     for (const s of subs) {
       const from = [`$(${s.text}`, `\`${s.text}`].map((x) => { const k = command.indexOf(x, s.from); return k < 0 ? k : k + x.length - s.text.length; }).find((k) => k >= 0);
       if (from !== undefined) out.push(...edits(s.text).map((e) => ({ ...e, at: e.at + from })));
@@ -337,7 +348,7 @@ export function queued(command: string): { hit: HeavyHit; command: string | null
   const list = [...new Map(edits(command).map((e) => [e.at, e])).values()].sort((a, b) => b.at - a.at);
   if (!first && !list.length) return null;
   let text = command;
-  for (const e of list) text = text.slice(0, e.at) + e.text + text.slice(e.at + e.cut);
+  for (const e of list) text = text.slice(0, e.at) + e.text + text.slice(e.at);
   return { hit: first ?? list.at(-1)!.hit, command: scan(text) ? null : text };
 }
 
@@ -356,7 +367,7 @@ export function heavyCall(input: Record<string, unknown> & { command: string }, 
   const time = codex ? {} : { timeout: input.run_in_background === true ? BACKGROUND_MS : FOREGROUND_MS };
   return {
     hit, input: { ...input, command: q.command, ...time },
-    text: `\`${hit.what}\` is a heavy run, so it went into the queue (\`company-run\`): it waits for its turn, says what it waits for, and then runs. Exit code 75 means its turn did not come and it did not run. `
+    text: `\`${hit.what}\` is a heavy run, so it went into the queue (\`company-run\`): it waits for its turn, says what it waits for, and then runs. Exit code 75 means its turn did not come in 20 minutes and it did not run: the same command again goes on from its place. It is stopped after an hour, so a watcher or a server does not belong in it. `
       + (codex ? 'Keep polling it until it ends, and do not end the turn before: nothing wakes you when it ends.' : 'If it moves to the background, do not start it again: you are called back when it ends.'),
   };
 }

@@ -1,5 +1,6 @@
 { "name": "@company/hooks", "version": "0.0.0", "private": true, "type": "module",
-  "exports": { ".": { "types": "./src/index.ts", "default": "./src/index.ts" } },
+  "exports": { ".": { "types": "./src/index.ts", "default": "./src/index.ts" },
+    "./heavy": { "types": "./src/heavy.ts", "company-dist": "./dist/heavy.js", "default": "./src/heavy.ts" } },
   "main": "src/index.ts", "types": "src/index.ts",
   "bin": { "company-hook": "src/cli.ts" },
   "dependencies": { "@company/shared": "*" } }

@@ -9,9 +9,10 @@
 // Straight through, with no queue: inside another company-run (it holds the place), and outside a shift (CI, a person).
 // hq that does not answer: a restart is waited out (HQ_DOWN_MS), and after it such runs go one at a time by a lock file.
 import { execFile, spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fstatSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { kindOf } from '@company/hooks/heavy';
 import { ENV, statePaths } from '@company/shared';
 import { postJson } from './hq-client.ts';
 import type { HqTarget } from './hq-client.ts';
@@ -21,12 +22,14 @@ const BEAT_MS = Number(process.env.COMPANY_RUN_BEAT_MS) || 15_000;
 const HQ_TIMEOUT_MS = 10_000;
 const POLL_MS = Number(process.env.COMPANY_RUN_POLL_MS) || 2_000;
 const SAY_MS = 60_000;
-/** Its turn did not come in this long: it gives up its place and ends with BUSY, so nothing waits for ever. */
+/** Its turn did not come in this long: it ends with BUSY, so nothing waits for ever. hq keeps its place a few minutes for the same command. */
 const GIVE_UP_MS = Number(process.env.COMPANY_RUN_WAIT_MS) || 20 * 60_000;
 const HQ_DOWN_MS = Number(process.env.COMPANY_RUN_HQ_DOWN_MS) || 2 * 60_000;
 /** sysexits' EX_TEMPFAIL: not a failure of the command, which did not run. */
 const BUSY = 75;
 const REFUSED = 125;
+/** The company's classes: what they weigh is by the command. */
+const COMMON = new Set(['test-full', 'test-files', 'build', 'docker', 'smoke']);
 const env = process.env;
 let statusFd = 2;
 const say = (msg: string) => { try { writeSync(statusFd, `company-run: ${msg}\n`); } catch { /* nobody reads it any more */ } };
@@ -51,22 +54,25 @@ const run = (file: string, args: string[]) => new Promise<number>((resolve) => {
 /** hq's answer to `reserve`; `why` and `when` are missing from an older hq. */
 interface Place { status: string; lease?: string; message?: string; why?: string; when?: string; holder?: string; position?: number; eta_min?: number; alternative?: string; unknown_machine?: boolean }
 
+const KEPT_MIN = 5; // hq's ABANDONED_MS
 const waited = (since: number) => Math.max(1, Math.round((Date.now() - since) / 60_000));
 
 /** Waits for a place: its lease, or how to run without one. Ends the process when the command must not run. */
 async function takeTurn(): Promise<{ lease: string } | 'straight' | 'locked'> {
-  const cls = parsed.class ?? 'build'; // not known what it is: as the heaviest
   const key = randomUUID();
+  const again = createHash('sha256').update(JSON.stringify([cls, machine ?? '', process.cwd(), cmd])).digest('hex').slice(0, 32);
   const since = Date.now();
   let lease = ''; let down = 0; let saidAt = 0; let said = '';
+  const late = () => Date.now() - since >= GIVE_UP_MS;
   const leave = async () => { if (lease) try { await post({ op: 'release', lease }); } catch { /* hq drops a place nobody asks about */ } };
   const stop = (sig: NodeJS.Signals) => { void leave().then(() => process.exit(128 + SIGNALS[sig as keyof typeof SIGNALS])); };
   for (const sig of Object.keys(SIGNALS)) process.on(sig, stop);
   try {
     for (;;) {
+      const asked = !!lease && late();
       let r: Awaited<ReturnType<typeof post>> | null = null; let error = '';
       try {
-        r = await post({ op: 'reserve', shift: env[ENV.shift], wait: 0, run: key, ...(lease ? { lease } : { class: cls, ...(parsed.machine ? { machine: parsed.machine } : {}) }) });
+        r = await post({ op: 'reserve', shift: env[ENV.shift], wait: 0, run: key, ...(lease ? { lease, ...(late() ? { keep: again } : {}) } : { class: cls, again, ...(machine ? { machine } : {}) }) });
         if (r.status >= 500) error = errorOf(r.body, r.status);
       } catch (e) { error = e instanceof Error ? e.message : String(e); }
       if (error || !r) {
@@ -91,9 +97,8 @@ async function takeTurn(): Promise<{ lease: string } | 'straight' | 'locked'> {
           say(`מחכה לתור · ${cls} · מקום ${p.position ?? '?'} · ${p.why ?? (p.holder ? `מחזיק: ${p.holder}` : 'השרת עמוס')} · ${p.when ?? (p.eta_min ? `הערכה: כ-${p.eta_min} דקות` : 'אין הערכה')}`);
         }
       }
-      if (Date.now() - since >= GIVE_UP_MS) {
-        await leave();
-        say(`התור לא הגיע אחרי ${waited(since)} דקות, הפקודה לא רצה (קוד ${BUSY}). אפשר להריץ אותה שוב`);
+      if (asked && p.status === 'queued') {
+        say(`התור לא הגיע אחרי ${waited(since)} דקות, הפקודה לא רצה (קוד ${BUSY}). המקום בתור נשמר ${KEPT_MIN} דקות: אותה פקודה שוב ממשיכה ממנו`);
         process.exit(BUSY);
       }
       await sleep(POLL_MS);
@@ -106,7 +111,14 @@ let plan: Plan | null = null;
 const call = (body: Record<string, unknown>) => post({ ...body, lease });
 const nested = !!(env[QUEUED] || env.COMPANY_RUN_LEASE);
 let lost = 0;
-let queue = !lease && !nested && !!env[ENV.identity] && !!env[ENV.shift];
+// The weight is by what the command is, also when a script says another (`company-run --class test-full -- jest "$@"` with one
+// file is a focused run); the class that was said holds for what is not known, and a project's own class always does.
+const kind = kindOf(cmd);
+const own = !!parsed.class && !COMMON.has(parsed.class);
+const cls = own ? parsed.class! : kind && kind.class !== 'focused' ? kind.class : parsed.class ?? 'build'; // not known what it is: as the heaviest
+const machine = parsed.machine ?? (kind && kind.class !== 'focused' ? kind.host : undefined);
+const focused = !own && kind?.class === 'focused';
+let queue = !lease && !nested && !focused && !!env[ENV.identity] && !!env[ENV.shift];
 
 for (;;) {
   if (queue) {
@@ -116,7 +128,7 @@ for (;;) {
       queue = false;
       if (await run('flock', ['--version'])) { say('hq לא עונה: הפקודה רצה בלי תור ובלי תקרה'); break; }
       say('hq לא עונה: ריצות כבדות רצות אחת אחת, בלי תקרה. הפקודה רצה, או מחכה שהקודמת תסתיים');
-      cmd = ['flock', '-o', '-w', String(Math.ceil(GIVE_UP_MS / 1000)), '-E', String(BUSY), `${paths.root}/company-run.lock`, ...cmd];
+      cmd = ['flock', '-F', '-w', String(Math.ceil(GIVE_UP_MS / 1000)), '-E', String(BUSY), `${paths.root}/company-run.lock`, ...cmd];
       break;
     }
     lease = turn.lease;
@@ -141,7 +153,8 @@ const stopScope = () => run('systemctl', ['--user', 'stop', `${unitOf(lease)}.sc
 const scopeWorks = plan ? (await run('systemd-run', ['--user', '--scope', '--quiet', '--collect', '--', 'true'])) === 0 : false;
 if (plan && !scopeWorks) say('אין systemd למשתמש במכונה הזו: הפקודה רצה בלי תקרת זיכרון');
 
-const childEnv = !lease ? { ...env, [QUEUED]: '1' } : runEnv(mergeEnv(env, plan?.env ?? {}), lease, plan?.task, new URL('../shim', import.meta.url).pathname);
+// A focused run holds no place, so a full one inside it still waits. flock becomes the command (-F), so a signal reaches it.
+const childEnv = !lease ? { ...env, ...(focused && !nested ? {} : { [QUEUED]: '1' }) } : runEnv(mergeEnv(env, plan?.env ?? {}), lease, plan?.task, new URL('../shim', import.meta.url).pathname);
 const child = plan && scopeWorks
   ? spawn('systemd-run', systemdRunArgs(lease, plan, cmd), { stdio: 'inherit', env: childEnv })
   : spawn(cmd[0]!, cmd.slice(1), { stdio: 'inherit', env: childEnv });

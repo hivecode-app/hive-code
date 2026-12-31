@@ -55,6 +55,8 @@ export const UNCLAIMED_MS = 5 * 60_000;
 export const ABANDONED_MS = 5 * 60_000;
 /** A company-run that waits in the queue asks every two seconds: silent this long, it is gone. The same for a place it was given and did not take. */
 export const RUN_LOST_MS = 30_000;
+/** In `run_key`: a company-run that stopped waiting left its place for the same command (ABANDONED_MS); it blocks nobody meanwhile. */
+const KEPT = 'kept:';
 /** Task 3367: a lower-priority lease still held this long after its worker heard that a p0 waits goes to the manager. */
 export const URGENT_ESCALATE_MS = 5 * 60_000;
 
@@ -249,7 +251,9 @@ export class Leases {
   /** This server's own name (`hq-host`) is `local`: a worker on a node knows it by the name it ssh-es to (task 2477). */
   host = hostname();
   private machineOf(name: string | undefined): string | undefined {
-    return name && name !== LOCAL && name === this.host && !this.machines().includes(name) ? LOCAL : name;
+    if (!name || this.machines().includes(name)) return name;
+    if (name === this.host) return LOCAL;
+    return this.hq.nodes.list.find((n) => n.def.ssh.replace(/^[^@]*@/, '') === name)?.def.name ?? name; // `ssh 10.0.0.7 …`: by its address
   }
 
   /**
@@ -344,7 +348,7 @@ export class Leases {
 
   /** The queue of a machine in the order it is served: p0 first, then by when each asked. */
   private queue(machine: string): LeaseRow[] {
-    return this.db.prepare(`SELECT * FROM leases WHERE state = 'queued' AND machine = ? ORDER BY priority, created_at, id`).all(machine) as LeaseRow[];
+    return this.db.prepare(`SELECT * FROM leases WHERE state = 'queued' AND machine = ? AND (run_key IS NULL OR run_key NOT LIKE '${KEPT}%') ORDER BY priority, created_at, id`).all(machine) as LeaseRow[];
   }
 
   /** How long a class takes here: the average of its last ten finished leases, else a third of its ceiling. */
@@ -512,6 +516,15 @@ export class Leases {
     if (asS(b.lease)) {
       const cur = this.row(this.idOf(b.lease));
       if (!cur || cur.identity !== identity) throw new LeaseError(404, `reserve: no lease ${b.lease} of ${identity}`);
+      if (asS(b.keep) && cur.state === 'queued') {
+        this.promote(cur.machine);
+        if (this.row(cur.id)!.state === 'queued') {
+          const reply = this.reply(this.row(cur.id)!);
+          this.db.prepare('UPDATE leases SET run_key = ?, polled_at = ? WHERE id = ?').run(KEPT + asS(b.keep), this.now(), cur.id);
+          this.promote(cur.machine);
+          return reply;
+        }
+      }
       const changed = this.askAgain(cur, askedMs);
       if (changed) return changed;
       row = this.row(cur.id)!;
@@ -522,6 +535,7 @@ export class Leases {
       // A retry (the reply was lost) is the same lease: one that waits, or was granted and nobody ran under yet.
       const run = asS(b.run) ?? null;
       const same = this.db.prepare(`SELECT * FROM leases WHERE shift = ? AND class = ? AND machine = ? AND run_key IS ? AND (state = 'queued' OR (state = 'granted' AND attached_at IS NULL)) ORDER BY id LIMIT 1`);
+      if (run && asS(b.again)) this.db.prepare(`UPDATE leases SET run_key = ?, polled_at = ? WHERE id = (SELECT id FROM leases WHERE state = 'queued' AND shift = ? AND class = ? AND machine = ? AND run_key = ? ORDER BY id LIMIT 1)`).run(run, this.now(), shift, name, machine, KEPT + asS(b.again));
       const find = () => same.get(shift, name, machine, run) as LeaseRow | undefined;
       let open = find();
       if (!open) {
@@ -752,7 +766,7 @@ export class Leases {
     for (const r of this.list()) {
       if (r.state === 'queued') {
         // A run could not ask while hq was down: its silence counts from when hq is up.
-        if (r.run_key ? now - Math.max(r.polled_at, this.startedAt) > RUN_LOST_MS : now - r.polled_at > ABANDONED_MS) this.end(r.id, 'abandoned');
+        if (r.run_key && !r.run_key.startsWith(KEPT) ? now - Math.max(r.polled_at, this.startedAt) > RUN_LOST_MS : now - r.polled_at > ABANDONED_MS) this.end(r.id, 'abandoned');
         continue;
       }
       const sh = r.shift ? this.db.prepare('SELECT state FROM shifts WHERE id = ?').get(r.shift) as { state: string } | undefined : undefined;

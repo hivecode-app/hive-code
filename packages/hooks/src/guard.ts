@@ -476,7 +476,8 @@ export function realCommand(words: string[]): string[] {
   }
 }
 
-export interface Tok { w?: string; op?: string; subs?: string[] }
+/** `doc`: on the word after `<<`, the heredoc's text. */
+export interface Tok { w?: string; op?: string; subs?: string[]; doc?: string }
 
 const OPS = /^(&&|\|\||;;|\|&|&>>|&>|>>|>\||>&|<<<|<<-|<<|<&|<>|[;|&<>()])/;
 
@@ -546,13 +547,13 @@ export function lex(s: string, starts: number[] = []): Tok[] {
   scanned(s.length);
   const out: Tok[] = [];
   let wordAt = 0;
-  const heredocs: string[] = [];
+  const heredocs: Tok[] = [];
   let cur = ''; let inWord = false; let wantDelim = false; let i = 0;
   let subs: string[] = [];
   const flush = (): void => {
     if (!inWord) return;
     out.push(subs.length ? { w: cur, subs } : { w: cur }); starts.push(wordAt);
-    if (wantDelim) { heredocs.push(cur); wantDelim = false; }
+    if (wantDelim) { heredocs.push(out.at(-1)!); wantDelim = false; }
     cur = ''; inWord = false; subs = [];
   };
   /** What runs inside `((…))` or `[[…]]`. */
@@ -610,12 +611,14 @@ export function lex(s: string, starts: number[] = []): Tok[] {
     if (c === '\n') {
       flush(); out.push({ op: ';' }); starts.push(i); i++;
       while (heredocs.length) {
-        const delim = heredocs.shift()!;
+        const word = heredocs.shift()!; const from = i; let to = s.length;
         while (i < s.length) {
           const nl = s.indexOf('\n', i); const end = nl < 0 ? s.length : nl;
-          const line = s.slice(i, end); i = end + 1;
-          if (line.replace(/^\t+/, '') === delim) break;
+          const line = s.slice(i, end);
+          if (line.replace(/^\t+/, '') === word.w) { to = i; i = end + 1; break; }
+          i = end + 1;
         }
+        word.doc = s.slice(from, to);
       }
       continue;
     }

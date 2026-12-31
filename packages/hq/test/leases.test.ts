@@ -548,6 +548,54 @@ test('company-run in the queue: one that stopped asking, or did not take its pla
   } finally { await env.cleanup(); }
 });
 
+test('company-run over ssh to a node by its address: it is that machine, not one nobody knows', async () => {
+  const { env, a } = await setup();
+  try {
+    (env.hq.nodes.list as unknown[]).push(new RemoteNode({ name: 'n2', ssh: 'x@10.0.0.7', projects: [], maxSlots: 2, maxLoad: 0.85, identityFile: null }, '/tmp/none'));
+    const r = await a({ class: 'docker', run: 'r1', machine: '10.0.0.7' });
+    assert.equal(r.unknown_machine, undefined);
+    assert.equal(r.machine, 'n2');
+    (env.hq.nodes.list as unknown[]).pop();
+  } finally { await env.cleanup(); }
+});
+
+test('company-run that gave up: the same command goes on from its place; meanwhile it blocks nobody, and after five minutes it is gone', async () => {
+  const { env, a, b, c } = await setup();
+  try {
+    const held = await a({ class: 'build', run: 'r1' });
+    await env.hq.leases.request({ op: 'attach', lease: held.lease });
+    const first = await b({ class: 'build', run: 'r2', again: 'same' });
+    env.clock.t += 1000;
+    const second = await a({ class: 'build', run: 'r3' });
+    assert.equal(second.position, 2);
+    assert.equal((await b({ lease: first.lease, keep: 'same' })).status, 'queued');
+    assert.equal((await a({ lease: second.lease })).position, 1, 'nobody waits behind it');
+    env.clock.t += 60_000;
+    await a({ op: 'beat', lease: held.lease });
+    await a({ lease: second.lease });
+    env.hq.leases.sweep();
+    assert.notEqual((await a({ class: 'build', run: 'r4', again: 'same' })).lease, first.lease, 'another shift does not take it');
+    assert.notEqual((await b({ class: 'build', run: 'r5', again: 'other' })).lease, first.lease, 'nor another command');
+    const back = await b({ class: 'build', run: 'r6', again: 'same' });
+    assert.deepEqual([back.lease, back.position], [first.lease, 1]);
+    await b({ lease: first.lease, keep: 'same' });
+    env.clock.t += 6 * 60_000;
+    env.hq.leases.sweep();
+    assert.equal(env.hq.leases.row(Number(first.lease.slice(6)))!.release_reason, 'abandoned');
+    assert.equal((await c({ class: 'test-files', run: 'r7' })).status, 'granted');
+  } finally { await env.cleanup(); }
+});
+
+test('company-run that gives up just as its turn came gets the place', async () => {
+  const { env, a, b } = await setup();
+  try {
+    const held = await a({ class: 'build', run: 'r1' });
+    const waits = await b({ class: 'build', run: 'r2' });
+    await a({ op: 'release', lease: held.lease });
+    assert.equal((await b({ lease: waits.lease, keep: 'same' })).status, 'granted');
+  } finally { await env.cleanup(); }
+});
+
 test('company-run on a server smaller than the class takes the whole budget; a machine nobody knows is said to be one', async () => {
   const { env, a } = await setup('', 6000);
   try {

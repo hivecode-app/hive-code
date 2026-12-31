@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -178,15 +178,47 @@ test('company-run goes straight through inside another one and outside a shift',
   } finally { hq.close(); }
 });
 
-test('company-run: its turn did not come → code 75, the place given back, and the command did not run', async () => {
+test('company-run: its turn did not come → code 75, the command did not run, and hq is asked to keep the place for the same command', async () => {
   const hq = await fakeHq((b) => ({ status: 200, body: b.op === 'reserve' ? { status: 'queued', lease: 'lease-5', position: 1 } : {} }));
   try {
     const r = await run({ COMPANY_HQ_URL: hq.url, COMPANY_STATE_DIR: stateDir(), ...SHIFT, COMPANY_RUN_WAIT_MS: '100' }, ['--', 'echo', 'ran']);
     assert.equal(r.code, 75);
     assert.equal(r.stdout, '');
-    assert.match(r.stderr, /לא רצה/);
-    assert.equal(ops(hq).at(-1), 'release');
+    assert.match(r.stderr, /לא רצה.*המקום בתור נשמר/);
+    assert.ok(!ops(hq).includes('release'));
+    const { lease, keep } = hq.seen.at(-1).body;
+    assert.equal(lease, 'lease-5');
+    assert.ok(keep && keep === hq.seen[0].body.again, 'by the command, so the next run finds it');
+    await run({ COMPANY_HQ_URL: hq.url, COMPANY_STATE_DIR: stateDir(), ...SHIFT, COMPANY_RUN_WAIT_MS: '100' }, ['--', 'echo', 'other']);
+    assert.notEqual(hq.seen.at(-1).body.keep, keep);
   } finally { hq.close(); }
+});
+
+test('company-run in a project script: the weight is by the command it got, not by the class the script says', async () => {
+  const hq = await fakeHq((b) => (b.op === 'attach' ? PLAN(b.lease) : { status: 200, body: b.op === 'reserve' ? { status: 'granted', lease: 'lease-5' } : {} }));
+  const bin = mkdtempSync(join(tmpdir(), 'bin-'));
+  writeFileSync(join(bin, 'jest'), '#!/bin/sh\necho "jest $* ${COMPANY_RUN_QUEUED:-none}"\n', { mode: 0o755 });
+  const go = async (...args: string[]) => {
+    hq.seen.length = 0;
+    const r = await run({ COMPANY_HQ_URL: hq.url, COMPANY_STATE_DIR: stateDir(), ...SHIFT, PATH: `${bin}:${process.env.PATH}` }, args);
+    return { out: r.stdout, cls: hq.seen[0]?.body.class ?? null, machine: hq.seen[0]?.body.machine ?? null };
+  };
+  try {
+    assert.deepEqual(await go('--class', 'test-full', '--', 'jest', 'a.test.ts'), { out: 'jest a.test.ts none\n', cls: null, machine: null }, 'one file does not wait, and holds no place for what is inside it');
+    assert.equal((await go('--class', 'test-full', '--', 'jest', 'a.test.ts', 'b.test.ts', 'c.test.ts')).cls, 'test-files');
+    assert.equal((await go('--class', 'test-files', '--', 'jest')).cls, 'test-full');
+    assert.equal((await go('--class=mine', '--', 'jest', 'a.test.ts')).cls, 'mine', 'a project\'s own class stays');
+    assert.equal((await go('--class', 'smoke', '--', 'echo', 'x')).cls, 'smoke', 'not known: as the script says');
+  } finally { hq.close(); }
+});
+
+test('company-run with no hq: a stop reaches the command itself, not only the lock', { skip: spawnSync('flock', ['--version']).status !== 0 }, async () => {
+  const child = spawn(process.execPath, [RUN, '--', 'sh', '-c', 'echo $$; exec sleep 3600'],
+    { env: { PATH: process.env.PATH ?? '', HOME: tmpdir(), COMPANY_HQ_URL: 'http://127.0.0.1:9', COMPANY_RUN_HQ_DOWN_MS: '1', COMPANY_STATE_DIR: stateDir(), ...SHIFT }, stdio: ['ignore', 'pipe', 'ignore'] });
+  const pid = Number(await new Promise((res) => child.stdout!.once('data', (d) => res(String(d)))));
+  child.kill('SIGTERM');
+  await new Promise((res) => child.on('exit', res));
+  assert.throws(() => process.kill(pid, 0), /ESRCH/);
 });
 
 test('company-run stopped while it waits leaves the queue', async () => {

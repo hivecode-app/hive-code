@@ -5,6 +5,7 @@ import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { detectMerges, heavyCall, queued, scan } from '../src/index.ts';
+import { kindOf } from '../src/heavy.ts';
 
 const what = (c: string) => scan(c)?.what ?? null;
 
@@ -188,11 +189,32 @@ test('every heavy part of a command goes into the queue where it stands, and not
   for (const c of ['ls', 'npx jest a.test.ts', 'git commit -m "npm test"', './gradlew --stop', 'bash run.sh', 'company-run --lease lease-3 -- npm test']) assert.equal(queued(c), null, c);
 });
 
-test('the class is by the command: company-run with none gets it, a lighter one is corrected, a project\'s own stays', () => {
-  assert.equal(put('company-run -- npm test'), 'company-run --class test-full -- npm test');
-  assert.equal(put('cd a; company-run --class smoke -- ./gradlew build'), 'cd a; company-run --class build -- ./gradlew build');
-  assert.equal(queued('company-run --class test -- npm test'), null);
-  assert.equal(queued('company-run -- ./load.sh'), null, 'not known: company-run takes it as the heaviest');
+test('a command the worker put under company-run itself stays as it is (the class is company-run\'s to set), and gets the time to wait', () => {
+  for (const c of ['company-run -- npm test', 'cd a; company-run --class smoke -- ./gradlew build', 'company-run --class=mine -- npm test', 'company-run -- ./load.sh', 'company-run -- ssh h "docker build ."']) {
+    const r = heavyCall({ command: c }, false)!;
+    assert.deepEqual(r.input, { command: c, timeout: 600_000 }, c);
+  }
+  assert.equal(queued('company-run -- npx jest a.test.ts'), null, 'it does not wait');
+});
+
+test('kindOf: what company-run was given, by its arguments', () => {
+  assert.equal(kindOf(['jest', 'a.test.ts'])!.class, 'focused');
+  assert.equal(kindOf(['jest', 'a.test.ts', 'b.test.ts', 'c.test.ts'])!.class, 'test-files');
+  assert.equal(kindOf(['node', '--test', 'packages/*/test/**/*.test.ts', 'a.test.ts'])!.class, 'test-full', 'a glob is the full run');
+  assert.equal(kindOf(['flutter', 'test', 'test/a_test.dart'])!.class, 'focused');
+  assert.equal(kindOf(['go', 'test', './pkg'])!.class, 'focused');
+  assert.deepEqual(kindOf(['ssh', 'h', 'docker build .']), { class: 'docker', what: 'docker build', host: 'h' });
+  assert.equal(kindOf(['./all-tests.sh']), null);
+});
+
+test('other ways to write a heavy command go into the queue too; `--help` does not', () => {
+  assert.equal(put('function f { npm test; }; f'), `function f { ${RUN('test-full')}npm test; }; f`);
+  assert.equal(put('bash <<EOF\nnpm test\nEOF\nls'), `${RUN('test-full')}bash <<EOF\nnpm test\nEOF\nls`);
+  assert.equal(put("sudo bash -s <<'EOF'\ndocker build .\nEOF"), `${RUN('docker')}sudo bash -s <<'EOF'\ndocker build .\nEOF`);
+  assert.equal(put('ssh h2 <<EOF\ndocker build .\nEOF'), `9>&2 company-run --status-fd 9 --class docker --machine h2 -- ssh h2 <<EOF\ndocker build .\nEOF`);
+  assert.equal(put("ssh h2 bash -s <<'EOF'\ndocker build .\nEOF"), `9>&2 company-run --status-fd 9 --class docker --machine h2 -- ssh h2 bash -s <<'EOF'\ndocker build .\nEOF`);
+  assert.equal(put('find . -name pubspec.yaml -execdir flutter test \\;'), `${RUN('test-full')}find . -name pubspec.yaml -execdir flutter test \\;`);
+  for (const c of ['docker build --help', 'flutter test --help', 'cat <<EOF | tee x\nnpm test\nEOF', 'bash run.sh <<EOF\nnpm test\nEOF', 'ssh h2 "cat > x" <<EOF\nnpm test\nEOF', 'find . -name "*.ts"']) assert.equal(queued(c), null, c);
 });
 
 test('a heavy command that cannot be put in the queue is refused, with the line to run', () => {

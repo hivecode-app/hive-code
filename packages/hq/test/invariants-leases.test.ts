@@ -109,14 +109,11 @@ test('a lease whose company-run still beats is renewed past what it asked, up to
     assert.ok(row.renewed_at, 'renewed');
     assert.match(seen.holder, /מעבר ל-40 שביקש/);
     assert.match(seen.message, /לכל המאוחר/);
-    const told = db.prepare(`SELECT body, priority FROM messages WHERE id = ?`).get(`${held.lease}-renewed`) as { body: string; priority: string };
-    assert.match(told.body, /180 דקות/);
-    assert.equal(told.priority, 'later', 'not urgent: the worker is busy running it');
     for (let t = 45; t < 180; t += 3) await step(3 * 60_000);
     await step(2 * 60_000);
     assert.equal(env.hq.leases.row(idOf(held.lease))!.release_reason, 'timeout');
     assert.equal(env.hq.leases.row(idOf(q.lease))!.state, 'granted');
-    assert.equal((db.prepare(`SELECT COUNT(*) n FROM messages WHERE id LIKE ?`).get(`${held.lease}-renewed%`) as { n: number }).n, 1, 'heard once');
+    assert.equal((db.prepare(`SELECT COUNT(*) n FROM messages WHERE id LIKE 'lease-%'`).get() as { n: number }).n, 0, 'no message about a place');
   } finally { await env.cleanup(); }
 });
 
@@ -166,16 +163,15 @@ test('a call on an open lease that says how long changes it until company-run ru
   } finally { await env.cleanup(); }
 });
 
-test('a lease that asked nothing is renewed past its class\'s timeout, and hears it in those words', async () => {
+test('a lease that asked nothing is renewed past its class\'s timeout, with no message', async () => {
   const { env, db, a, run, idOf } = await setup();
   try {
     const r = await a({ class: 'smoke' }); // the class's 15 minutes
     await run(r.lease).attach();
     for (let t = 0; t < 16; t += 1) { env.clock.advance(60_000); await run(r.lease).beat(); env.hq.leases.sweep(); }
     assert.equal(env.hq.leases.row(idOf(r.lease))!.state, 'granted');
-    const told = db.prepare(`SELECT body FROM messages WHERE id = ?`).get(`${r.lease}-renewed`) as { body: string };
-    assert.match(told.body, /15 הדקות של המחלקה/);
-    assert.doesNotMatch(told.body, /שביקשת/);
+    assert.ok(env.hq.leases.row(idOf(r.lease))!.renewed_at);
+    assert.equal((db.prepare(`SELECT COUNT(*) n FROM messages WHERE id LIKE 'lease-%'`).get() as { n: number }).n, 0);
   } finally { await env.cleanup(); }
 });
 
