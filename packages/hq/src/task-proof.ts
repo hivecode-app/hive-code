@@ -132,6 +132,8 @@ export interface ProofDeps {
   /** The task's brief is held back after a safeguards' stop, so its conditions are not quoted to the worker. */
   held?: (t: TaskRow) => boolean;
   retryMs?: number;
+  /** What is missing about the decisions its worker made (decisions.ts missing). `op`: the status that asked to close. */
+  decisions?: (t: TaskRow, op: string) => string | null;
 }
 
 export const ghApi = (args: string[]): Promise<string> => new Promise((resolve, reject) => {
@@ -222,6 +224,8 @@ export async function missingProof(d: ProofDeps, t: TaskRow): Promise<string | n
     const unnamed = rest.filter((x) => !x.check).length, unsaid = rest.filter((x) => x.check && x.proven === null);
     if (unnamed) missing.push(`${unnamed} item(s) in \`proof\` are about a condition that is not recorded in the task. Name it: \`{"check": "what had to be true", "proven": true, "how": "..."}\`.`);
     if (unsaid.length) missing.push(`These items in \`proof\` do not say whether it was proven and how:\n${unsaid.map((x) => `  "${x.check}"`).join('\n')}\nAdd \`"proven": true\` with \`how\`, or \`"proven": false\`.`);
+    const decisions = d.decisions?.(t, c.op);
+    if (decisions) missing.push(decisions);
     // A newer status done came in meanwhile: that one is checked.
     if (read<Claim>(d.store, claimKey(t.id))?.op !== c.op) continue;
     d.store.setMeta(claimKey(t.id), JSON.stringify({ ...c, unverified, unmet }));

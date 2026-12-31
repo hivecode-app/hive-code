@@ -51,7 +51,7 @@ test('simulated night: one hour, 3 tasks on 2 slots, < 5% empty, correct morning
       await minute(env);
       const finish = async (n: number) => {
         hq.store.db.prepare(`INSERT INTO ops (id, identity, op, args, received_at, ack) VALUES (?, ?, 'status', ?, ?, 'ok')`)
-          .run(`op-${n}`, byRef(env, n)!.identity, JSON.stringify({ state: 'done', note: `PR #${100 + n} מוזג` }), hq.store.now());
+          .run(`op-${n}`, byRef(env, n)!.identity, JSON.stringify({ state: 'done', decisions: [], note: `PR #${100 + n} מוזג` }), hq.store.now());
         await hq.scheduler.completeTask(byRef(env, n)!.id);
         open.delete(n);
       };
