@@ -264,23 +264,18 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       wait: { type: 'number', description: 'Seconds to wait for the result or approval, up to 100 (default 90)' },
     }, []),
     tool('resources', 'The servers\' resource state, read-only: per machine memory, load and disk, who holds them by project (including unidentified ones with their cgroup or container name), and who waits for room. '
-      + 'Call it before a full build, a full `flutter test`, docker or smoke, and after something got stuck on "the server is busy". A part that was not measured says so, and must not be read as healthy. Memory by project is the cgroup\'s anon memory (no page cache), so the sum is close to "used".', {}, []),
-    tool('reserve', 'Reserve a place before a heavy command on the shared server: a full build, a full `flutter test`, `docker build`/`compose up` or smoke. hq returns one of three answers: '
-      + 'granted (there is room: run it with the line it gives, `company-run --lease <lease> -- <command>`, over ssh when it is on another machine, and the reservation is released by itself when the command ends), '
-      + 'queued (no room now: the answer comes back within up to 90 seconds with who holds it, the place in the queue and an estimate; carry on with what does not depend on it and come back with `lease` to keep the same place in the queue) '
-      + 'or unavailable (there will be no room, the class is not defined, or your machine has no ssh to the one you asked for; with an alternative). An urgent task (p0) is not overtaken: while one waits to start on the machine because it is loaded, a new reservation of lower priority there waits in the queue behind it, and whoever holds one hears from hq to finish soon or stop and `release` (hq stops nothing itself). '
-      + 'Say how long it will take in minutes (default: the class\'s timeout, 30 minutes for the company\'s classes), up to the class\'s upper ceiling (max_minutes in the heavy block of the charter; a class that sets none: 60 minutes); more than that is unavailable, with the reason. '
-      + 'Whoever waits sees who holds and the minutes asked. While company-run runs and beats, the reservation is renewed past the minutes asked, up to the upper ceiling, and you hear so once. '
-      + 'A reservation is released by itself at the end of the command, at the upper ceiling, when nobody runs under it, and when the shift closes. Long work runs under a reservation too: do not run it without one. '
-      + 'A container the command starts (`docker run -d`, `docker compose up -d`) gets the reservation\'s labels and keeps running after it is released: remove it when done (`docker rm -f`, `compose down`), or run what still needs it under a new reservation; hq tells you about one left running without a reservation.', {
-      class: s('The class: build | test-full | docker | smoke, or a class the project charter defines in its heavy block'),
+      + 'Call it after something got stuck on "the server is busy". A part that was not measured says so, and must not be read as healthy. Memory by project is the cgroup\'s anon memory (no page cache), so the sum is close to "used".', {}, []),
+    tool('reserve', 'A place in the queue of heavy commands, by hand. A heavy command on your machine needs none of this: it enters the queue by itself. '
+      + 'Use it only for a command that runs on another machine over ssh and should be held to its limits there. The answer is granted (with the line to run), queued (with who holds it and an estimate; come back with `lease` to keep the place) or unavailable (with the reason). '
+      + 'The place is released by itself when the command ends.', {
+      class: s('The class: build | test-full | test-files | docker | smoke, or a class the project charter defines in its heavy block'),
       machine: s('The machine (default: your shift\'s), local or a node name'),
       note: s('What you run, one line in the owner\'s language: shown to whoever waits'),
       lease: s('lease-N: continue a lease that came back queued, from the same place in the queue'),
       wait: { type: 'number', description: 'Seconds to wait for a place, up to 100 (default 90)' },
-      minutes: { type: 'number', description: 'How long the command will take, in minutes, up to the class\'s upper ceiling (default: the class\'s timeout). The queue and the estimate of whoever waits use it' },
+      minutes: { type: 'number', description: 'How long the command will take, in minutes, up to the class\'s upper ceiling (default: the class\'s timeout)' },
     }, []),
-    tool('release', 'Release a reservation (`reserve`) when the place is no longer needed, or leave the queue. Not needed after `company-run`: it releases by itself when the command ends.', {
+    tool('release', 'Give back a place that `reserve` gave, or leave the queue. A command that ended already gave its place back.', {
       lease: s('lease-N, the lease id'),
     }, ['lease']),
     tool('open_ticket', 'Open an issue in a repo.', {

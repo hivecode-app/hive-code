@@ -15,7 +15,7 @@ import { homedir } from 'node:os';
 import { ENV, statePaths } from '@company/shared';
 import { postJson } from './hq-client.ts';
 import type { HqTarget } from './hq-client.ts';
-import { mergeEnv, parseRunArgs, QUEUED, runEnv, systemdRunArgs, unitOf, type ScopePlan } from './run-args.ts';
+import { mergeEnv, parseRunArgs, QUEUED, runEnv, systemdRunArgs, unitOf, type RunArgs, type ScopePlan } from './run-args.ts';
 
 const BEAT_MS = Number(process.env.COMPANY_RUN_BEAT_MS) || 15_000;
 const HQ_TIMEOUT_MS = 10_000;
@@ -33,8 +33,9 @@ const say = (msg: string) => { try { writeSync(statusFd, `company-run: ${msg}\n`
 const sleep = (ms: number) => new Promise<void>((r) => { setTimeout(r, ms); });
 const SIGNALS = { SIGINT: 2, SIGTERM: 15, SIGHUP: 1 } as const;
 
-const parsed = parseRunArgs(process.argv.slice(2));
-if (typeof parsed === 'string') { say(parsed); process.exit(2); }
+const read = parseRunArgs(process.argv.slice(2));
+if (typeof read === 'string') { say(read); process.exit(2); }
+const parsed: RunArgs = read;
 if (parsed.statusFd !== undefined) try { fstatSync(parsed.statusFd); statusFd = parsed.statusFd; } catch { /* not open: stderr */ }
 let cmd = parsed.cmd;
 

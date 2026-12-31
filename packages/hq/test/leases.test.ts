@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { makeEnv, until } from './helpers.ts';
 import { CpuMeter, parseCpuStat } from '../src/proc.ts';
 import { RemoteNode } from '../src/nodes.ts';
-import { ABANDONED_MS, BEAT_LOST_MS, LeaseError, RUN_PATH, UNCLAIMED_MS } from '../src/leases.ts';
+import { ABANDONED_MS, BEAT_LOST_MS, LeaseError, RUN_LOST_MS, RUN_PATH, UNCLAIMED_MS } from '../src/leases.ts';
 import { DEFAULT_HEAVY, parseDurationMs, parseHeavy, parseSizeMb, scopeProps } from '../src/heavy.ts';
 
 const CHARTER = (heavy = '') => `---
@@ -371,7 +371,7 @@ test('company-run: a lease that waits or ended is refused', async () => {
   } finally { await env.cleanup(); }
 });
 
-test('auto release: past the class\'s timeout a running lease is renewed; at its upper ceiling it goes, with a message, and the next in the queue is served', async () => {
+test('auto release: past the class\'s timeout a running lease is renewed; at its upper ceiling it goes, and the next in the queue is served', async () => {
   const { env, a, b, db } = await setup();
   try {
     const held = await a({ class: 'build' });
@@ -393,10 +393,8 @@ test('auto release: past the class\'s timeout a running lease is renewed; at its
     assert.equal(row.state, 'released');
     assert.equal(row.release_reason, 'timeout');
     assert.equal(env.hq.leases.row(Number(q.lease.slice(6)))!.state, 'granted');
-    const msg = db.prepare(`SELECT to_identity, body FROM messages WHERE id = ?`).get(`${held.lease}-timeout`) as { to_identity: string; body: string };
-    assert.equal(msg.to_identity, 'ac-ceo');
-    assert.match(msg.body, /60 דקות/);
-    // company-run hears it with its next beat.
+    assert.equal((db.prepare(`SELECT COUNT(*) n FROM messages WHERE id LIKE 'lease-%'`).get() as { n: number }).n, 0);
+    // company-run hears it with its next beat, and says so in the terminal.
     const beat = await env.hq.leases.request({ op: 'beat', lease: held.lease }) as any;
     assert.deepEqual([beat.state, beat.reason], ['released', 'timeout']);
   } finally { await env.cleanup(); }
@@ -493,20 +491,66 @@ test('reserve: a retry of the same request is the same lease, not another place 
   } finally { await env.cleanup(); }
 });
 
-test('reserve: a lease granted from the queue is told to the worker who is no longer waiting for it', async () => {
+test('a place in the queue sends nothing to a mailbox', async () => {
   const { env, a, b, db } = await setup();
   try {
     const held = await a({ class: 'build' });
     const q = await b({ class: 'build' });
-    assert.equal((db.prepare(`SELECT COUNT(*) n FROM messages WHERE id = ?`).get(`${q.lease}-granted`) as { n: number }).n, 0);
-    await a({ op: 'release', lease: held.lease }); // b is not inside a call
-    const msg = db.prepare(`SELECT to_identity, body FROM messages WHERE id = ?`).get(`${q.lease}-granted`) as { to_identity: string; body: string };
-    assert.equal(msg.to_identity, 'amit');
-    assert.match(msg.body, /company-run --lease lease-\d+/);
-    assert.match(msg.body, /\$COMPANY_REPO\/scripts\/company-run/);
-    // One granted at once, inside its own call, is not told twice.
-    const c2 = await a({ class: 'smoke' });
-    assert.equal((db.prepare(`SELECT COUNT(*) n FROM messages WHERE id = ?`).get(`${c2.lease}-granted`) as { n: number }).n, 0);
+    await a({ op: 'release', lease: held.lease });
+    assert.equal((await b({ lease: q.lease })).status, 'granted');
+    assert.equal((db.prepare(`SELECT COUNT(*) n FROM messages WHERE id LIKE 'lease-%'`).get() as { n: number }).n, 0);
+  } finally { await env.cleanup(); }
+});
+
+test('company-run in the queue: every run is a place of its own, and the answer says what it waits for', async () => {
+  const { env, a, b } = await setup();
+  try {
+    const one = await a({ class: 'test-full', run: 'r1' });
+    assert.equal(one.status, 'granted');
+    assert.equal((await a({ class: 'test-full', run: 'r1' })).lease, one.lease, 'a lost reply is the same place');
+    const two = await a({ class: 'test-full', run: 'r2' });
+    assert.notEqual(two.lease, one.lease);
+    assert.equal(two.status, 'queued');
+    assert.match(two.why, /מחזיק: משימה \d+/);
+    assert.match(two.when, /דקות/);
+    const hand = await a({ class: 'test-full' });
+    assert.notEqual(hand.lease, two.lease, '`reserve` by hand does not take the place of a run');
+    assert.equal((await b({ class: 'test-files', run: 'r3' })).status, 'granted', 'a few files do not wait for a full run');
+  } finally { await env.cleanup(); }
+});
+
+test('company-run in the queue: one that stopped asking, or did not take its place, goes within half a minute; not while hq was down', async () => {
+  const { env, a, b } = await setup();
+  try {
+    const held = await a({ class: 'build', run: 'r1' });
+    await env.hq.leases.request({ op: 'attach', lease: held.lease });
+    const dead = await b({ class: 'build', run: 'r2' });
+    const next = await b({ class: 'build', run: 'r3' });
+    env.clock.t += RUN_LOST_MS - 1000;
+    await b({ lease: next.lease });
+    env.clock.t += 2000;
+    env.hq.leases.sweep();
+    assert.equal(env.hq.leases.row(Number(dead.lease.slice(6)))!.release_reason, 'abandoned');
+    assert.equal((await b({ lease: next.lease })).position, 1);
+    await a({ op: 'finish', lease: held.lease });
+    env.clock.t += RUN_LOST_MS + 1000;
+    env.hq.leases.sweep();
+    assert.equal(env.hq.leases.row(Number(next.lease.slice(6)))!.release_reason, 'unclaimed');
+    const late = await b({ class: 'build', run: 'r4' });
+    env.clock.t += RUN_LOST_MS + 1000;
+    (env.hq.leases as unknown as { startedAt: number }).startedAt = env.clock.t;
+    env.hq.leases.sweep();
+    assert.equal(env.hq.leases.row(Number(late.lease.slice(6)))!.state, 'granted');
+  } finally { await env.cleanup(); }
+});
+
+test('company-run on a server smaller than the class takes the whole budget; a machine nobody knows is said to be one', async () => {
+  const { env, a } = await setup('', 6000);
+  try {
+    const r = await a({ class: 'build', run: 'r1' });
+    assert.equal(r.status, 'granted');
+    assert.equal(env.hq.leases.row(1)!.mem_mb, 6000);
+    assert.equal((await a({ class: 'smoke', run: 'r2', machine: 'mars' })).unknown_machine, true);
   } finally { await env.cleanup(); }
 });
 

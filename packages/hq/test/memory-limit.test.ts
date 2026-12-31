@@ -118,7 +118,7 @@ test('a throttled worker hears it once per incident, and "משאבים" shows it
   await step(60);
   assert.equal(t.notices().length, 1);
   assert.match(t.notices()[0]!, /4\.0GB.*המגבלה כרגע היא 4\.0GB/);
-  assert.match(t.notices()[0]!, /reserve.*company-run/);
+  assert.match(t.notices()[0]!, /company-run -- /);
   const [row] = t.hq.resources.view().throttled;
   assert.deepEqual([row!.name, row!.mem_mb, row!.limit_mb], ['שירה', 4090, BASE_MB]);
   assert.match(t.hq.resources.text(), /מואטים בגלל זיכרון: שירה \(4\.0GB/);

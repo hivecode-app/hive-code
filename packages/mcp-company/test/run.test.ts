@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -13,7 +13,9 @@ const ENGINE = new URL('../../../', import.meta.url).pathname;
 test('company-run args: --lease and the command after --', () => {
   assert.deepEqual(parseRunArgs(['--lease', 'lease-7', '--', './gradlew', 'assembleDebug', '--lease', 'x']), { lease: 'lease-7', cmd: ['./gradlew', 'assembleDebug', '--lease', 'x'] });
   assert.deepEqual(parseRunArgs(['--lease=lease-7', '--', 'ls']), { lease: 'lease-7', cmd: ['ls'] });
-  assert.match(String(parseRunArgs(['--', 'ls'])), /--lease/);
+  assert.deepEqual(parseRunArgs(['--', 'ls']), { cmd: ['ls'] });
+  assert.deepEqual(parseRunArgs(['--status-fd', '9', '--class', 'build', '--machine=h2', '--', 'ls', '--class']), { cmd: ['ls', '--class'], class: 'build', machine: 'h2', statusFd: 9 });
+  assert.match(String(parseRunArgs(['--class', 'Bad Name', '--', 'ls'])), /--class/);
   assert.match(String(parseRunArgs(['--lease', '7', '--', 'ls'])), /--lease/);
   assert.match(String(parseRunArgs(['--lease', 'lease-7'])), /הפקודה/);
   assert.match(String(parseRunArgs(['--lease', 'lease-7', 'ls'])), /דגל לא מוכר/);
@@ -122,6 +124,117 @@ test('company-run: when hq says the lease ended, the command is stopped and hq i
     assert.ok(fin, 'hq was told it ended');
     assert.equal(fin.body.identity, 'lumo-t9');
   } finally { hq.close(); }
+});
+
+const SHIFT = { COMPANY_IDENTITY: 'dana', COMPANY_SHIFT: 'dana-1', COMPANY_RUN_POLL_MS: '20' };
+const stateDir = () => mkdtempSync(join(tmpdir(), 'run-'));
+const PLAN = (lease: string) => ({ status: 200, body: { lease, class: 'build', memoryMax: '2048M', cpuWeight: 5, env: {}, remainingMs: 60_000 } });
+const ops = (hq: { seen: any[] }) => hq.seen.map((s) => s.body.op);
+
+test('company-run without a lease waits for its turn, says for what, runs and gives the place back', async () => {
+  let asked = 0;
+  const hq = await fakeHq((b) => b.op === 'attach' ? PLAN(b.lease)
+    : b.op !== 'reserve' ? { status: 200, body: { ok: true } }
+      : ++asked < 4 ? { status: 200, body: { status: 'queued', lease: 'lease-5', position: 2, why: 'מחזיק: משימה 9', when: 'הערכה: כ-4 דקות' } }
+        : { status: 200, body: { status: 'granted', lease: 'lease-5' } });
+  try {
+    const r = await run({ COMPANY_HQ_URL: hq.url, COMPANY_STATE_DIR: stateDir(), ...SHIFT }, ['--class', 'test-full', '--', 'sh', '-c', 'echo ran; exit 3']);
+    assert.equal(r.code, 3);
+    assert.match(r.stdout, /ran/);
+    assert.equal(r.stderr.match(/מחכה לתור · test-full · מקום 2 · מחזיק: משימה 9 · הערכה: כ-4 דקות/g)?.length, 1, 'said once while nothing changed');
+    assert.match(r.stderr, /התור הגיע/);
+    assert.deepEqual(ops(hq), ['reserve', 'reserve', 'reserve', 'reserve', 'attach', 'finish']);
+    const [first, second] = hq.seen.map((s) => s.body);
+    assert.equal(first.class, 'test-full');
+    assert.equal(first.shift, 'dana-1');
+    assert.equal(first.wait, 0);
+    assert.ok(first.run && first.run === second.run);
+    assert.equal(second.lease, 'lease-5');
+  } finally { hq.close(); }
+});
+
+test('company-run: the waiting lines go to --status-fd, also when the command is redirected', async () => {
+  let asked = 0;
+  const hq = await fakeHq((b) => b.op === 'attach' ? PLAN(b.lease) : b.op !== 'reserve' ? { status: 200, body: {} }
+    : { status: 200, body: ++asked < 2 ? { status: 'queued', lease: 'lease-5', position: 1 } : { status: 'granted', lease: 'lease-5' } });
+  try {
+    const { stdout, stderr } = await new Promise<{ stdout: string; stderr: string }>((res) => execFile('bash', ['-c', `9>&2 "$0" "$1" --status-fd 9 -- sh -c 'echo in; ls -l /proc/self/fd/9 2>/dev/null' 2>&1 | cat`, process.execPath, RUN],
+      { env: { PATH: process.env.PATH ?? '', HOME: tmpdir(), COMPANY_HQ_URL: hq.url, COMPANY_STATE_DIR: stateDir(), ...SHIFT }, timeout: HANG_MS }, (_e, stdout, stderr) => res({ stdout, stderr })));
+    assert.match(stdout, /(^|\n)in\n$/, 'and the command does not get the fd');
+    assert.doesNotMatch(stdout, /מחכה/);
+    assert.match(stderr, /מחכה לתור · build · מקום 1/, 'with no class it waits as the heaviest');
+  } finally { hq.close(); }
+});
+
+test('company-run goes straight through inside another one and outside a shift', async () => {
+  const hq = await fakeHq(() => ({ status: 500, body: {} }));
+  try {
+    for (const e of [{ ...SHIFT, COMPANY_RUN_LEASE: 'lease-1' }, { ...SHIFT, COMPANY_RUN_QUEUED: '1' }, {}]) {
+      const r = await run({ COMPANY_HQ_URL: hq.url, COMPANY_STATE_DIR: stateDir(), ...e } as Record<string, string>, ['--', 'sh', '-c', 'echo "ran $COMPANY_RUN_QUEUED"; exit 4']);
+      assert.equal(r.code, 4);
+      assert.equal(r.stdout, 'ran 1\n');
+    }
+    assert.equal(hq.seen.length, 0);
+  } finally { hq.close(); }
+});
+
+test('company-run: its turn did not come → code 75, the place given back, and the command did not run', async () => {
+  const hq = await fakeHq((b) => ({ status: 200, body: b.op === 'reserve' ? { status: 'queued', lease: 'lease-5', position: 1 } : {} }));
+  try {
+    const r = await run({ COMPANY_HQ_URL: hq.url, COMPANY_STATE_DIR: stateDir(), ...SHIFT, COMPANY_RUN_WAIT_MS: '100' }, ['--', 'echo', 'ran']);
+    assert.equal(r.code, 75);
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, /לא רצה/);
+    assert.equal(ops(hq).at(-1), 'release');
+  } finally { hq.close(); }
+});
+
+test('company-run stopped while it waits leaves the queue', async () => {
+  const hq = await fakeHq((b) => ({ status: 200, body: b.op === 'reserve' ? { status: 'queued', lease: 'lease-5', position: 1 } : {} }));
+  try {
+    const child = spawn(process.execPath, [RUN, '--', 'echo', 'ran'], { env: { PATH: process.env.PATH ?? '', HOME: tmpdir(), COMPANY_HQ_URL: hq.url, COMPANY_STATE_DIR: stateDir(), ...SHIFT }, stdio: ['ignore', 'ignore', 'pipe'] });
+    child.stderr!.once('data', () => child.kill('SIGTERM'));
+    assert.equal(await new Promise((res) => child.on('exit', (code) => res(code))), 143);
+    assert.equal(ops(hq).at(-1), 'release');
+    assert.equal(hq.seen.at(-1).body.lease, 'lease-5');
+  } finally { hq.close(); }
+});
+
+test('company-run: what hq refuses does not run; a machine that is not the company\'s has no queue', async () => {
+  let answer: { status: number; body: unknown } = { status: 200, body: { status: 'unavailable', message: 'המכונה h2 לא עונה.' } };
+  const hq = await fakeHq(() => answer);
+  const go = () => run({ COMPANY_HQ_URL: hq.url, COMPANY_STATE_DIR: stateDir(), ...SHIFT }, ['--machine', 'h2', '--', 'echo', 'ran']);
+  try {
+    const no = await go();
+    assert.deepEqual([no.code, no.stdout], [125, '']);
+    assert.match(no.stderr, /h2 לא עונה/);
+    answer = { status: 403, body: { error: 'reserve: no live shift' } };
+    assert.equal((await go()).code, 125);
+    answer = { status: 200, body: { status: 'unavailable', unknown_machine: true, message: 'x' } };
+    assert.equal((await go()).stdout, 'ran\n');
+  } finally { hq.close(); }
+});
+
+test('company-run: a place that went back before the command took it is asked for again', async () => {
+  let attached = 0;
+  const hq = await fakeHq((b) => b.op === 'attach' ? (++attached === 1 ? { status: 409, body: { error: 'ended' } } : PLAN(b.lease))
+    : { status: 200, body: b.op === 'reserve' ? { status: 'granted', lease: `lease-${attached + 1}` } : {} });
+  try {
+    const r = await run({ COMPANY_HQ_URL: hq.url, COMPANY_STATE_DIR: stateDir(), ...SHIFT }, ['--', 'echo', 'ran']);
+    assert.deepEqual([r.code, r.stdout], [0, 'ran\n']);
+    assert.deepEqual(ops(hq), ['reserve', 'attach', 'reserve', 'attach', 'finish']);
+  } finally { hq.close(); }
+});
+
+test('company-run: hq that stays down lets heavy runs go one at a time', async () => {
+  const dir = stateDir();
+  const log = join(dir, 'log');
+  const e = { COMPANY_HQ_URL: 'http://127.0.0.1:9', COMPANY_STATE_DIR: dir, ...SHIFT, COMPANY_RUN_HQ_DOWN_MS: '50' };
+  const one = () => run(e, ['--', 'sh', '-c', `echo in >> ${log}; sleep 0.3; echo out >> ${log}`]);
+  const [a, b] = await Promise.all([one(), one()]);
+  assert.deepEqual([a.code, b.code], [0, 0]);
+  assert.match(a.stderr, /hq לא עונה/);
+  assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n'), ['in', 'out', 'in', 'out']);
 });
 
 /** A node as on the laptop (agent-company#650): a .ts file is ERR_UNKNOWN_FILE_EXTENSION, and it cannot be told to strip types. */

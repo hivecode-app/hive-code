@@ -169,14 +169,14 @@ export class UnreservedWatch {
       && !/sshd: \S+@pts\//.test(u.cmd ?? '');
   }
 
-  /** Who hears, as a phrase for the message, and whether a lease on this machine covers it. */
+  /** Whose it is, as a phrase, and whether a lease on this machine covers it. */
   private whose(machine: string, u: Usage): { to: string | null; label: string; leased: boolean } {
     const { db } = this.hq.store;
     const leased = (identity: string | null, shift: string | null) => !!(identity || shift) && !!db.prepare(
       `SELECT 1 FROM leases WHERE state = 'granted' AND machine = ? AND (shift = ? OR identity = ?) LIMIT 1`).get(machine, shift, identity);
     if (u.shift) {
       const s = db.prepare(`SELECT identity FROM shifts WHERE id = ?`).get(u.shift) as { identity: string } | undefined;
-      return { to: s?.identity ?? this.hq.cfg.monitoringLeadId, label: s ? `המשמרת שלך (${u.shift})` : `המשמרת ${u.shift}`, leased: leased(s?.identity ?? null, u.shift) };
+      return { to: s?.identity ?? this.hq.cfg.monitoringLeadId, label: `המשמרת ${u.shift}`, leased: leased(s?.identity ?? null, u.shift) };
     }
     const scope = unitName(u.unit!);
     const remote = this.remoteLeased(machine, u);
@@ -288,7 +288,7 @@ ${lines.join('\n')}
   private warn(machine: string, u: Usage, st: State, at: number, label: string): void {
     st.warned = at;
     st.label = label;
-    this.hq.store.emit('unreserved.warn', st.to, { machine, unit: u.unit, shift: u.shift ?? null, reasons: st.reasons, since: st.since, ...(st.loaded ? { loaded: st.loaded } : {}) });
+    this.hq.store.emit('unreserved.warn', st.to, { machine, unit: u.unit, shift: u.shift ?? null, reasons: st.reasons, since: st.since, label, ...(st.loaded ? { loaded: st.loaded } : {}) });
   }
 
   private async lower(machine: string, u: Usage, st: State, at: number): Promise<void> {
@@ -314,7 +314,7 @@ ${lines.join('\n')}
 
   /**
    * Puts back the weight hq lowered; true = done (or nothing to put back). A failure keeps the incident, and the next reading
-   * tries again; after RESTORE_TRIES in a row the owner and the monitoring lead hear how to put it back by hand.
+   * tries again; after RESTORE_TRIES in a row the monitoring lead hears how to put it back by hand.
    */
   private async restore(key: string, st: State): Promise<boolean> {
     if (!st.lowered) return true; // also after a failed lowering: one that timed out may have changed the weight
@@ -331,9 +331,8 @@ ${lines.join('\n')}
       this.hq.store.emit('unreserved.restore_failed', st.to, { machine, unit: path, error, tries: st.restoreTries });
       if (st.restoreTries < RESTORE_TRIES) { this.save(key, st); return false; }
       const body = `לא הצלחתי להחזיר את עדיפות המעבד של \`${unitName(path)}\` ב-${this.hq.resources.labelOf(machine)} אחרי ${RESTORE_TRIES} ניסיונות (${error}). ייתכן שהיא נשארה \`CPUWeight=${LOW_WEIGHT}\`. להחזיר ביד:\n\`${cmd}\``;
-      for (const to of new Set([st.to, this.hq.cfg.monitoringLeadId])) {
-        if (to) this.hq.mailbox.tell({ msg_id: `unreserved-${createHash('sha1').update(key).digest('hex').slice(0, 10)}-${st.lowered}-stuck-${to}`, from: 'hq', to, kind: 'system', priority: 'next', body });
-      }
+      const to = this.hq.cfg.monitoringLeadId;
+      if (to) this.hq.mailbox.tell({ msg_id: `unreserved-${createHash('sha1').update(key).digest('hex').slice(0, 10)}-${st.lowered}-stuck-${to}`, from: 'hq', to, kind: 'system', priority: 'next', body });
       return true;
     }
   }

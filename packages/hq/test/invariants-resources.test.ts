@@ -95,36 +95,37 @@ async function setup(units: () => Unit[], org = ORG, fails?: (script: string) =>
   hq.unreservedWatch.installed = true;
   const tick = async (ms: number) => { env.clock.t += ms; await hq.resources.sample(); await hq.unreservedWatch.sweep(); };
   const told = (to: string) => (hq.store.db.prepare(`SELECT body FROM messages WHERE to_identity = ? AND from_identity = 'hq' AND id LIKE 'unreserved-%' ORDER BY created_at`).all(to) as { body: string }[]).map((r) => r.body);
+  /** What the watch noted about someone, silently: its events. */
+  const noted = (who: string) => (hq.store.db.prepare(`SELECT type, data FROM events WHERE identity = ? AND type IN ('unreserved.warn', 'unreserved.lowered') ORDER BY seq`).all(who) as { type: string; data: string }[]).map((r) => `${r.type} ${r.data}`);
   await tick(0);
-  return { env, hq, tick, told, execs: fake.execs };
+  return { env, hq, tick, told, noted, execs: fake.execs };
 }
 
 /** Readings every 30 seconds, for `ms`. */
 async function readFor(tick: (ms: number) => Promise<void>, ms: number) { for (let t = 0; t < ms; t += 30_000) await tick(30_000); }
 
-test('a shift with no lease over 3 cores for a minute hears once; two minutes later its CPU weight goes down; five calm minutes, back', async () => {
+test('a shift with no lease over 3 cores for a minute is noted, and hears nothing; two minutes later its CPU weight goes down; five calm minutes, back', async () => {
   let cores = 4;
-  const { env, hq, tick, told, execs } = await setup(() => [{ path: SHIFT, cores }]);
+  const { env, hq, tick, noted, told, execs } = await setup(() => [{ path: SHIFT, cores }]);
   let memory = 0;
   hq.memoryLimit.sweep = async () => { memory++; throw new Error('a failure here does not lose the weight to put back'); };
   await tick(30_000);
   await tick(30_000);
-  assert.equal(told('eli').length, 0, 'half a minute over is not yet a minute');
+  assert.equal(noted('eli').length, 0, 'half a minute over is not yet a minute');
   await tick(30_000);
-  assert.equal(told('eli').length, 1);
-  assert.match(told('eli')[0]!, /המשמרת שלך \(eli-1\).*4\.0 ליבות מעבד.*בלי הזמנה/);
-  assert.match(told('eli')[0]!, /company-run --lease/);
-  assert.equal(execs.length, 0, 'a warning first, nothing changed yet');
+  assert.equal(noted('eli').length, 1);
+  assert.match(noted('eli')[0]!, /4\.0 ליבות מעבד.*המשמרת eli-1/);
+  assert.equal(execs.length, 0, 'noted first, nothing changed yet');
   await readFor(tick, ESCALATE_MS - 30_000);
   assert.equal(execs.length, 0);
   await tick(30_000);
   assert.equal(execs.length, 1);
   assert.match(execs[0]!, new RegExp(`systemctl --user set-property --runtime 'company-shift@eli-1\\.service' CPUWeight=${LOW_WEIGHT}`));
-  assert.equal(told('eli').length, 2);
-  assert.match(told('eli')[1]!, /hq הוריד.*CPUWeight=10.*ממשיכה לרוץ/);
+  assert.equal(noted('eli').length, 2);
+  assert.match(noted('eli')[1]!, /unreserved\.lowered/);
   await readFor(tick, 2 * 60_000);
   assert.equal(execs.length, 1, 'no second lowering, no second warning');
-  assert.equal(told('eli').length, 2);
+  assert.equal(noted('eli').length, 2);
   cores = 0.2;
   // the first reading under starts the calm: five minutes after it, not after the last one over
   await readFor(tick, CALM_MS);
@@ -134,25 +135,26 @@ test('a shift with no lease over 3 cores for a minute hears once; two minutes la
   assert.equal(memory, 2, 'systemd put the memory limits of the other shifts back each time: raised again at once');
   assert.match(execs[1]!, /systemctl --user set-property --runtime 'company-shift@eli-1\.service' CPUWeight=100$/, 'back to the default it had');
   assert.equal((env.hq.store.db.prepare(`SELECT COUNT(*) n FROM meta WHERE key LIKE 'unreserved_watch.%'`).get() as { n: number }).n, 0);
+  assert.deepEqual(told('eli'), [], 'all of it silently');
   await env.cleanup();
 });
 
 test('a shift under a lease on that machine hears nothing, whatever it uses', async () => {
-  const { env, hq, tick, told, execs } = await setup(() => [{ path: SHIFT, cores: 6, threads: 400, memMb: 6000 }]);
+  const { env, hq, tick, noted, execs } = await setup(() => [{ path: SHIFT, cores: 6, threads: 400, memMb: 6000 }]);
   hq.store.db.prepare(`INSERT INTO leases (identity, shift, task, project, class, machine, note, priority, mem_mb, cpu, exclusive, timeout_ms, state, created_at, polled_at, granted_at)
     VALUES ('eli', 'eli-1', NULL, NULL, 'smoke', 'local', NULL, 2, 2048, 2, NULL, 900000, 'granted', ?, ?, ?)`).run(env.clock.t, env.clock.t, env.clock.t);
   await readFor(tick, SUSTAIN_MS + ESCALATE_MS + 60_000);
-  assert.deepEqual(told('eli'), []);
+  assert.deepEqual(noted('eli'), []);
   assert.deepEqual(execs, []);
   // A lease on another machine does not cover this one.
   hq.store.db.prepare(`UPDATE leases SET machine = 'ci-host'`).run();
   await readFor(tick, SUSTAIN_MS + 30_000);
-  assert.equal(told('eli').length, 1);
+  assert.equal(noted('eli').length, 1);
   await env.cleanup();
 });
 
 test('a shift that reserves after hq lowered it gets its weight back once; when the lease ends and the load goes on, a new incident', async () => {
-  const { env, hq, tick, told, execs } = await setup(() => [{ path: SHIFT, cores: 4 }]);
+  const { env, hq, tick, noted, execs } = await setup(() => [{ path: SHIFT, cores: 4 }]);
   await readFor(tick, SUSTAIN_MS + ESCALATE_MS + 30_000);
   assert.equal(execs.length, 1);
   hq.store.db.prepare(`INSERT INTO leases (identity, shift, task, project, class, machine, note, priority, mem_mb, cpu, exclusive, timeout_ms, state, created_at, polled_at, granted_at)
@@ -162,17 +164,17 @@ test('a shift that reserves after hq lowered it gets its weight back once; when 
   assert.match(execs[1]!, /CPUWeight=100$/);
   hq.store.db.prepare(`UPDATE leases SET state = 'released'`).run();
   await readFor(tick, SUSTAIN_MS + 30_000);
-  assert.equal(told('eli').length, 3, 'a new warning');
+  assert.equal(noted('eli').length, 3, 'a new warning');
   await readFor(tick, ESCALATE_MS);
   assert.equal(execs.length, 3, 'and a new lowering');
   await env.cleanup();
 });
 
 test('many threads running on little CPU (the load test of 22/11) count as over', async () => {
-  const { env, tick, told } = await setup(() => [{ path: SHIFT, cores: 1.2, threads: 300, memMb: 1700 }]);
+  const { env, tick, noted } = await setup(() => [{ path: SHIFT, cores: 1.2, threads: 300, memMb: 1700 }]);
   await readFor(tick, SUSTAIN_MS + 30_000);
-  assert.equal(told('eli').length, 1);
-  assert.match(told('eli')[0]!, /300 תהליכונים שרצים בבת אחת \(על 8 ליבות\)/);
+  assert.equal(noted('eli').length, 1);
+  assert.match(noted('eli')[0]!, /300 תהליכונים שרצים בבת אחת \(על 8 ליבות\)/);
   await env.cleanup();
 });
 
@@ -191,16 +193,16 @@ test('on a machine over its maxLoad, units over 1.5 cores each hear and give way
     return s;
   };
   const free = await run(12);
-  for (const id of ['eli', 'dana', 'tom', 'small']) assert.deepEqual(free.told(id), [], `${id}: 12 on 8 cpus is maxLoad (1.5) itself, not over it`);
+  for (const id of ['eli', 'dana', 'tom', 'small']) assert.deepEqual(free.noted(id), [], `${id}: 12 on 8 cpus is maxLoad (1.5) itself, not over it`);
   assert.deepEqual(free.execs, []);
   await free.env.cleanup();
 
   const busy = await run(34);
   for (const id of ['eli', 'dana', 'tom']) {
-    assert.equal(busy.told(id).length, 2, `${id}: a warning, and then the lower priority`);
-    assert.match(busy.told(id)[0]!, /השרת עמוס עכשיו \(עומס 34\.0 על 8 ליבות\), ולכן הסף ירד מ-3 ליבות ל-1\.5/);
+    assert.equal(busy.noted(id).length, 2, `${id}: a warning, and then the lower priority`);
+    assert.match(busy.noted(id)[0]!, /"loaded":"34\.0 על 8 ליבות"/);
   }
-  assert.deepEqual(busy.told('small'), [], '1.2 cores are under the lower limit too');
+  assert.deepEqual(busy.noted('small'), [], '1.2 cores are under the lower limit too');
   assert.equal(busy.execs.length, 3);
   // The load is gone: under 3 cores is under the limit again, and the priority comes back.
   loadNow = 4;
@@ -210,36 +212,35 @@ test('on a machine over its maxLoad, units over 1.5 cores each hear and give way
   await busy.env.cleanup();
 });
 
-test('a node is loaded by its own maxLoad; a unit over 3 cores hears no word of a lower limit', async () => {
+test('a node is loaded by its own maxLoad; a unit over 3 cores is over the usual limit', async () => {
   let cores = 2;
-  const { env, hq, tick, told } = await setup(() => [{ path: SHIFT, cores }], ORG, undefined, 'ci-host');
+  const { env, hq, tick, noted } = await setup(() => [{ path: SHIFT, cores }], ORG, undefined, 'ci-host');
   hq.store.db.prepare(`UPDATE shifts SET machine = 'ci-host'`).run();
   loadNow = 9;
   await readFor(tick, SUSTAIN_MS + 30_000);
-  assert.deepEqual(told('eli'), [], '9 on 8 cpus is under 1.5');
+  assert.deepEqual(noted('eli'), [], '9 on 8 cpus is under 1.5');
   hq.nodes.list.push({ def: { name: 'ci-host', maxLoad: 1 }, status: null } as unknown as (typeof hq.nodes.list)[number]);
   loadNow = NaN;
   await readFor(tick, SUSTAIN_MS + 30_000);
-  assert.deepEqual(told('eli'), [], 'a load that was not read is not a loaded machine');
+  assert.deepEqual(noted('eli'), [], 'a load that was not read is not a loaded machine');
   loadNow = 9;
   await readFor(tick, SUSTAIN_MS + 30_000);
-  assert.equal(told('eli').length, 1, 'and over 1.0');
+  assert.equal(noted('eli').length, 1, 'and over 1.0');
   cores = 0;
   await readFor(tick, CALM_MS + 30_000);
   cores = 4;
   await readFor(tick, SUSTAIN_MS + 30_000);
-  assert.equal(told('eli').length, 2);
-  assert.doesNotMatch(told('eli')[1]!, /הסף ירד/);
+  assert.equal(noted('eli').length, 2);
+  assert.doesNotMatch(noted('eli')[1]!, /loaded/);
   hq.nodes.list.pop();
   await env.cleanup();
 });
 
-test('memory alone: a message, and no priority change', async () => {
-  const { env, tick, told, execs } = await setup(() => [{ path: SHIFT, cores: 0.5, memMb: 5000 }]);
+test('memory alone: noted, and no priority change', async () => {
+  const { env, tick, noted, execs } = await setup(() => [{ path: SHIFT, cores: 0.5, memMb: 5000 }]);
   await readFor(tick, SUSTAIN_MS + ESCALATE_MS + 60_000);
-  assert.equal(told('eli').length, 1);
-  assert.match(told('eli')[0]!, /4\.9GB זיכרון/);
-  assert.doesNotMatch(told('eli')[0]!, /CPUWeight/, 'no promise of a change that will not come');
+  assert.equal(noted('eli').length, 1);
+  assert.match(noted('eli')[0]!, /4\.9GB זיכרון/);
   assert.deepEqual(execs, []);
   await env.cleanup();
 });
@@ -247,18 +248,15 @@ test('memory alone: a message, and no priority change', async () => {
 test('a scope from ssh: the task of the worktree it stands in hears; a scope nobody owns, the monitoring lead', async () => {
   let cwd = '/ ;; /home/owner/projects/small-apps/.worktrees/company-t2468 ;; ';
   let quiet = false;
-  const { env, hq, tick, told, execs } = await setup(() => [quiet ? { path: SESSION, cores: 0, memMb: 1, cmd: 'sshd: ran@notty ;; ', cwd }
+  const { env, hq, tick, noted, execs } = await setup(() => [quiet ? { path: SESSION, cores: 0, memMb: 1, cmd: 'sshd: ran@notty ;; ', cwd }
     : { path: SESSION, cores: 5, memMb: 20, cmd: 'sshd: ran@notty ;; bash -c API_KEY=s3cret flutter build apk ;; ', cwd }]);
   // the task's row only: its shift (eli-1) works on it
   hq.store.db.prepare(`INSERT INTO tasks (id, project, title, state, identity, created_at, updated_at) VALUES (2468, 'agent-company', 'APK', 'done', 'eli', 1, 1)`).run();
   hq.store.db.prepare(`UPDATE shifts SET task_id = 2468`).run();
   await readFor(tick, SUSTAIN_MS + 30_000);
-  assert.equal(told('eli').length, 1);
-  assert.match(told('eli')[0]!, /session-77\.scope, שרץ בתיקייה של משימה 2468/);
-  assert.match(told('eli')[0]!, /`bash`/);
-  assert.doesNotMatch(told('eli')[0]!, /s3cret/);
-  assert.match(told('eli')[0]!, /hq לא הפעיל את זה/);
-  assert.doesNotMatch(told('eli')[0]!, /CPUWeight/);
+  assert.equal(noted('eli').length, 1);
+  assert.match(noted('eli')[0]!, /session-77\.scope, שרץ בתיקייה של משימה 2468/);
+  assert.doesNotMatch(noted('eli')[0]!, /s3cret/);
   await readFor(tick, ESCALATE_MS + 60_000);
   assert.deepEqual(execs, [], 'hq did not start it: never slowed down');
   quiet = true;
@@ -269,14 +267,14 @@ test('a scope from ssh: the task of the worktree it stands in hears; a scope nob
   cwd = '/';
   const b = await setup(() => [{ path: 'user.slice/user-1002.slice/session-9.scope', cores: 5, cwd }]);
   await readFor(b.tick, SUSTAIN_MS + 30_000);
-  assert.equal(b.told('rotem').length, 1);
-  assert.match(b.told('rotem')[0]!, /session-9\.scope \(uid 1002\), שאף פרויקט לא רשום עליו/);
+  assert.equal(b.noted('rotem').length, 1);
+  assert.match(b.noted('rotem')[0]!, /session-9\.scope \(uid 1002\), שאף פרויקט לא רשום עליו/);
   await b.env.cleanup();
 
   // An ssh with a terminal is a person's (the owner logged in): not watched.
   const c = await setup(() => [{ path: 'user.slice/user-1001.slice/session-3.scope', cores: 6, cmd: 'sshd: ran@pts/0 ;; -bash ;; make -j8 ;; ' }]);
   await readFor(c.tick, SUSTAIN_MS + ESCALATE_MS + 60_000);
-  assert.deepEqual(c.told('rotem'), []);
+  assert.deepEqual(c.noted('rotem'), []);
   assert.deepEqual(c.execs, []);
   await c.env.cleanup();
 });
@@ -286,17 +284,17 @@ test('a worker\'s ssh on a machine where a shift elsewhere holds a lease is that
   // company-run's scope nor its variables, so on the laptop the emulator stands in an ssh session.
   const LEASE = `INSERT INTO leases (identity, shift, task, project, class, machine, note, priority, mem_mb, cpu, exclusive, timeout_ms, state, created_at, polled_at, granted_at)
     VALUES ('eli', 'eli-1', NULL, NULL, 'smoke', ?, NULL, 2, 2048, 2, NULL, 900000, 'granted', ?, ?, ?)`;
-  const { env, hq, tick, told, execs } = await setup(() => [{ path: SESSION, cores: 5, memMb: 3000, cmd: 'sshd: ran@notty ;; bash -c emulator -avd pixel ;; ' }], ORG, undefined, 'laptop');
+  const { env, hq, tick, noted, execs } = await setup(() => [{ path: SESSION, cores: 5, memMb: 3000, cmd: 'sshd: ran@notty ;; bash -c emulator -avd pixel ;; ' }], ORG, undefined, 'laptop');
   try {
   hq.store.db.prepare(LEASE).run('laptop', env.clock.t, env.clock.t, env.clock.t);
   await readFor(tick, SUSTAIN_MS + ESCALATE_MS + 60_000);
-  assert.deepEqual(told('rotem'), []);
+  assert.deepEqual(noted('rotem'), []);
   assert.deepEqual(execs, []);
   // The lease ended and the emulator goes on: no lease, as before.
   hq.store.db.prepare(`UPDATE leases SET state = 'released'`).run();
   await readFor(tick, SUSTAIN_MS + 30_000);
-  assert.equal(told('rotem').length, 1);
-  assert.match(told('rotem')[0]!, /session-77\.scope.*בלי הזמנה/s);
+  assert.equal(noted('rotem').length, 1);
+  assert.match(noted('rotem')[0]!, /session-77\.scope/);
   } finally { await env.cleanup(); }
 
   // A lease held by a shift on that machine itself covers its own unit, not a stranger's ssh there.
@@ -305,7 +303,7 @@ test('a worker\'s ssh on a machine where a shift elsewhere holds a lease is that
   b.hq.store.db.prepare(`UPDATE shifts SET machine = 'laptop'`).run();
   b.hq.store.db.prepare(LEASE).run('laptop', b.env.clock.t, b.env.clock.t, b.env.clock.t);
   await readFor(b.tick, SUSTAIN_MS + 30_000);
-  assert.equal(b.told('rotem').length, 1);
+  assert.equal(b.noted('rotem').length, 1);
   } finally { await b.env.cleanup(); }
 
   // A lease on another machine than this one does not cover it.
@@ -313,42 +311,42 @@ test('a worker\'s ssh on a machine where a shift elsewhere holds a lease is that
   try {
   c.hq.store.db.prepare(LEASE).run('ci-host', c.env.clock.t, c.env.clock.t, c.env.clock.t);
   await readFor(c.tick, SUSTAIN_MS + 30_000);
-  assert.equal(c.told('rotem').length, 1);
+  assert.equal(c.noted('rotem').length, 1);
   } finally { await c.env.cleanup(); }
 });
 
 test('a reading that is missing moves no clock; a spike shorter than a minute is nothing', async () => {
   let cores = 4;
-  const { env, hq, tick, told } = await setup(() => [{ path: SHIFT, cores }]);
+  const { env, hq, tick, noted } = await setup(() => [{ path: SHIFT, cores }]);
   await tick(30_000);
   cores = 0.1;
   await tick(30_000);
   cores = 4;
   await tick(30_000);
   await tick(30_000);
-  assert.equal(told('eli').length, 0, 'the minute starts again after a reading under');
+  assert.equal(noted('eli').length, 0, 'the minute starts again after a reading under');
   // The machine is not read: nothing is known, so nothing moves and nothing is dropped.
   const real = hq.resources.machines;
   hq.resources.machines = () => [{ name: 'local', run: null, why: 'down' }];
   env.clock.t += 5 * 60_000;
   await hq.resources.sample();
   await hq.unreservedWatch.sweep();
-  assert.equal(told('eli').length, 0);
+  assert.equal(noted('eli').length, 0);
   assert.equal((hq.store.db.prepare(`SELECT COUNT(*) n FROM meta WHERE key LIKE 'unreserved_watch.%'`).get() as { n: number }).n, 1);
   hq.resources.machines = real;
   await env.cleanup();
 });
 
 test('a unit that gives way already is not watched: CI, docker, company-run, a weight at 20 or below', async () => {
-  const { env, tick, told, execs } = await setup(() => [
+  const { env, tick, noted, execs } = await setup(() => [
     { path: 'ci.slice/ci-lumo.slice', cores: 6 },
     { path: 'system.slice/docker-0123456789abcdef.scope', cores: 6 },
     { path: `${SHIFTS.replace('/app-shifts.slice', '')}/company-run-lease-5.scope`, cores: 6 },
     { path: 'user.slice/user-1001.slice/run-u55.scope', cores: 6, weight: 20 },
   ]);
   await readFor(tick, SUSTAIN_MS + ESCALATE_MS + 60_000);
-  assert.deepEqual(told('rotem'), []);
-  assert.deepEqual(told('eli'), []);
+  assert.deepEqual(noted('rotem'), []);
+  assert.deepEqual(noted('eli'), []);
   assert.deepEqual(execs, []);
   await env.cleanup();
 });
@@ -379,7 +377,7 @@ test('a machine read by its node and by the witness under one name is read once'
   await env.cleanup();
 });
 
-test('a weight hq cannot put back is tried again, and after three failures the owner and the monitoring lead hear how', async () => {
+test('a weight hq cannot put back is tried again, and after three failures the monitoring lead hears how', async () => {
   let cores = 4;
   const { env, hq, tick, told, execs } = await setup(() => [{ path: SHIFT, cores }], ORG, (script) => /CPUWeight=100$/.test(script));
   await readFor(tick, SUSTAIN_MS + ESCALATE_MS + 30_000);
@@ -391,9 +389,9 @@ test('a weight hq cannot put back is tried again, and after three failures the o
   await tick(30_000);
   await tick(30_000);
   assert.equal(execs.length, 4);
-  assert.equal(told('eli').length, 3);
-  assert.match(told('eli')[2]!, /לא הצלחתי להחזיר.*CPUWeight=10/s);
-  assert.match(told('eli')[2]!, /systemctl --user set-property --runtime 'company-shift@eli-1\.service' CPUWeight=/);
+  assert.equal(told('eli').length, 0);
+  assert.match(told('rotem')[0]!, /לא הצלחתי להחזיר.*CPUWeight=10/s);
+  assert.match(told('rotem')[0]!, /systemctl --user set-property --runtime 'company-shift@eli-1\.service' CPUWeight=/);
   assert.equal(told('rotem').length, 1);
   assert.equal((hq.store.db.prepare(`SELECT COUNT(*) n FROM meta WHERE key LIKE 'unreserved_watch.%'`).get() as { n: number }).n, 0);
   await tick(30_000);
@@ -404,12 +402,12 @@ test('a weight hq cannot put back is tried again, and after three failures the o
 test('a shift this hq does not know, or an hq that is not the installed one, is never slowed down', async () => {
   const a = await setup(() => [{ path: `${SHIFTS}/company-shift@other-1.service`, cores: 6 }]);
   await readFor(a.tick, SUSTAIN_MS + ESCALATE_MS + 60_000);
-  assert.deepEqual([a.execs, a.told('rotem')], [[], []]);
+  assert.deepEqual([a.execs, a.noted('rotem')], [[], []]);
   await a.env.cleanup();
   const b = await setup(() => [{ path: SHIFT, cores: 6 }]);
   b.hq.unreservedWatch.installed = false;
   await readFor(b.tick, SUSTAIN_MS + ESCALATE_MS + 60_000);
-  assert.deepEqual([b.execs, b.told('eli')], [[], []]);
+  assert.deepEqual([b.execs, b.noted('eli')], [[], []]);
   await b.env.cleanup();
 });
 
@@ -444,11 +442,11 @@ test('a container whose lease ended is told once, after five minutes, to whoever
   assert.deepEqual(told('eli'), [], 'a docker rm right after the run is not a leftover');
   await readFor(tick, 60_000);
   assert.equal(told('eli').length, 1, 'one message for both');
-  assert.match(told('eli')[0]!, /2 קונטיינרים רצים ב-ci-host בלי הזמנה פעילה/);
+  assert.match(told('eli')[0]!, /2 קונטיינרים רצים ב-ci-host בלי ריצה פעילה/);
   assert.match(told('eli')[0]!, new RegExp(`chaos-s3.*ההזמנה lease-${n} הסתיימה לפני \\d+ דקות.*900MB`));
   assert.match(told('eli')[0]!, /chaos-k3s-c/);
   assert.match(told('eli')[0]!, /docker rm -f/);
-  assert.match(told('eli')[0]!, /machine: "ci-host"/);
+  assert.match(told('eli')[0]!, /\(ב-ci-host\)/);
   await readFor(tick, 30 * 60_000);
   assert.equal(told('eli').length, 1, 'once per container');
   assert.deepEqual(execs, [], 'hq stops no container');
