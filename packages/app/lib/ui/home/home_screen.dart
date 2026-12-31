@@ -54,8 +54,8 @@ class WaitRow extends StatelessWidget {
     final p = context.p;
     final who = d.who(item.from);
     final urgent = item.kind == WaitKind.urgentProd;
-    final decided = store.decision(item.askId, item.id);
-    final pending = decided ?? store.pending(item.id);
+    final pending = store.decision(item.askId, item.id);
+    final decided = pending?.closing ?? false ? null : pending;
 
     Widget tail;
     if (item.state == WaitState.answered) {

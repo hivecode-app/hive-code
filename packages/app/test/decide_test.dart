@@ -194,7 +194,7 @@ void main() {
   }
 
   for (final (id, option, said) in [(71, _go, '71 GO'), (72, _oren, '72 אורן'), (73, kAwaitingOptions[1], '73 failed')]) {
-    test('$id: hq took it but its reply was lost: sent again, taken once, no error', () async {
+    test('$id: hq took it but its reply was lost: sent again, taken once', () async {
       final (store, hq) = await up();
       hq.loseReplies = 1;
       final shown = watch(store, id);
@@ -203,7 +203,14 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 1600));
       expect(hq.took, [said]);
       expect(shown.skipWhile((s) => s == 'buttons'), ['line', 'closed']);
-      expect(store.error, isNull);
+      if (id == 73) {
+        // hq says only that it is closed, not with which outcome.
+        expect(store.error, isNotNull);
+        final w = itemOf(store, 73);
+        expect((w?.outcome, w?.failed ?? false), (null, false));
+      } else {
+        expect(store.error, isNull);
+      }
     }, timeout: wait);
 
     test('$id: hq did not take it: the buttons are back, it says so, and the next tap works', () async {
@@ -255,6 +262,32 @@ void main() {
     await until(() => seen(store, 73) == 'closed');
     await Future<void>.delayed(const Duration(milliseconds: 1500));
     expect(hq.took, ['73 done']);
+  }, timeout: wait);
+
+  test('works / does not work: another outcome in hq is never shown as his', () async {
+    final (store, hq) = await up();
+    final w = itemOf(store, 73)!;
+    hq.down = true;
+    store.answerWait(w, kAwaitingOptions[1]);
+    await until(() => store.decision(w.askId, w.id)?.phase == AnswerPhase.again);
+    hq.open.remove(73); // "עובד" from another device
+    hq.down = false;
+    await until(() => seen(store, 73) == 'closed');
+    expect((w.state, w.outcome, w.failed), (WaitState.answered, null, false));
+    expect(w.answerLine, isNot(contains('לא עובד')));
+    expect(hq.took, isEmpty);
+  }, timeout: wait);
+
+  test('approve and "לא" on the same item: only the first is sent', () async {
+    final (store, hq) = await up();
+    final w = itemOf(store, 71)!;
+    expect(store.answerWait(w, _go), isTrue);
+    expect(store.dismiss(w), isFalse);
+    await until(() => hq.took.isNotEmpty);
+    expect(store.dismiss(w), isFalse);
+    await until(() => seen(store, 71) == 'closed');
+    await Future<void>.delayed(const Duration(milliseconds: 1500));
+    expect(hq.took, ['71 GO']);
   }, timeout: wait);
 
   test('someone else answered first: closed, and it does not say his answer was taken', () async {

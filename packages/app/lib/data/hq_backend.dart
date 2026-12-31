@@ -1926,7 +1926,7 @@ class HqBackend extends Backend {
     final d = _data;
     final open = d != null && [...d.waiting, ...d.checks].any((w) => (askId != null && w.askId == askId) || (inboxId != null && w.inboxId == inboxId));
     if (open) return null;
-    // An answer that got there while its reply was lost: closed by him, not by someone else.
+    // Maybe closed by his own answer, whose reply was lost: sent again, since hq's reply says what it kept.
     if (_unsure.contains(askId ?? 'inbox:$inboxId')) return null;
     return CommandResult.fail(answer ? UiCopy.copy.thisItemWasAlready : UiCopy.copy.thisItemWasAlreadyHandled, gone: true);
   }
@@ -1959,8 +1959,6 @@ class HqBackend extends Backend {
   /// again (or its language changed) does not ask once more.
   CommandResult _answered(String? askId, int? inboxId, CommandResult r) {
     final key = askId ?? 'inbox:$inboxId';
-    // hq refuses a second outcome on the same task card: this one is his, from the try whose reply was lost.
-    final ours = r.gone && askId == null && _unsure.contains(key);
     if (r.transient) _unsure.add(key);
     if (r.transient || !r.ok && !r.gone) return r;
     _unsure.remove(key);
@@ -1971,8 +1969,8 @@ class HqBackend extends Backend {
       snap['inbox'] = box is Map ? {for (final e in box.entries) e.key: e.value is List ? [for (final i in e.value as List) if (!his(i)) i] : e.value} : [for (final i in box as List) if (!his(i)) i];
       _saveSoon();
     }
-    if (r.gone && !ours) _refreshSoon();
-    return _after(ours ? const CommandResult.ok() : r);
+    if (r.gone) _refreshSoon();
+    return _after(r);
   }
 
   @override
@@ -2010,6 +2008,7 @@ class HqBackend extends Backend {
   Future<CommandResult> awaitingOutcome(WaitItem item, String outcome) async {
     final stale = await _stale(null, item.inboxId);
     if (stale != null) return stale;
+    // After a lost reply hq refuses the second try without saying which outcome it kept: "already handled", never a guess.
     return _answered(null, item.inboxId, await _send('POST', '/api/inbox/${item.inboxId}/$outcome', {}));
   }
 

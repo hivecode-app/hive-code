@@ -8,6 +8,7 @@ import 'package:agent_company/data/fake_backend.dart';
 import 'package:agent_company/data/store.dart';
 import 'package:agent_company/model/models.dart';
 import 'package:agent_company/ui/chat/chat_screen.dart';
+import 'package:agent_company/ui/decisions/decisions_screen.dart';
 import 'package:agent_company/ui/kit/kit.dart';
 import 'package:agent_company/ui/product/approval.dart';
 import 'package:agent_company/ui/workspace/workspace_home.dart';
@@ -37,6 +38,12 @@ class HeldBackend extends FakeBackend {
 
   @override
   Future<CommandResult> answerAsk(String askId, AskOption option, {String? from}) {
+    sent++;
+    return _next.future;
+  }
+
+  @override
+  Future<CommandResult> dismiss(WaitItem item) {
     sent++;
     return _next.future;
   }
@@ -176,4 +183,47 @@ void main() {
     expect(findShown('ענית: '), findsNothing);
     expect(button, findsNothing);
   });
+
+  for (final answer in ['אישור', 'לא']) {
+    testWidgets('the pile ($answer): one on its way does not ask again when the pile is opened again, and does when it was not taken', (tester) async {
+      final (store, hq) = await _open(tester, null);
+      final go = store.data!.waiting.firstWhere((w) => w.kind == WaitKind.go);
+      final headline = DecisionText.of(go).headline;
+      Future<void> pile() async {
+        openDecisions(tester.element(find.byType(WorkspaceHome)), at: go.id);
+        await tester.pumpAndSettle();
+      }
+
+      final inPile = find.descendant(of: find.byType(DecisionStack), matching: find.text(answer == 'אישור' ? go.options.first.label : answer));
+      await pile();
+      expect(decisionQueue.current, go.id);
+      await tester.tap(inPile.last);
+      await tester.pumpAndSettle();
+      expect(decisionQueue.done, contains(go.id));
+      expect(decisionQueue.canUndo, isTrue);
+
+      // The app went to the background: the answer left, and there is nothing to take back.
+      store.sendAnswersNow();
+      await tester.pumpAndSettle();
+      expect(hq.sent, 1);
+      expect(find.descendant(of: find.byType(DecisionStack), matching: find.text('ביטול')), findsNothing);
+      decisionQueue.undoLast();
+      expect(decisionQueue.done, contains(go.id));
+
+      await tester.pump(const Duration(seconds: 6));
+      Navigator.of(tester.element(find.byType(DecisionStack))).pop();
+      await tester.pumpAndSettle();
+      await pile();
+      expect(decisionQueue.order, isNot(contains(go.id)));
+      expect(find.descendant(of: find.byType(DecisionStack), matching: findShown(headline)), findsNothing);
+
+      hq.reply(_failed);
+      await tester.pumpAndSettle();
+      expect(decisionQueue.order, contains(go.id));
+      expect(store.notTaken(go.askId, go.id), isTrue);
+      expect(hq.sent, 1);
+      Navigator.of(tester.element(find.byType(DecisionStack))).pop();
+      await tester.pumpAndSettle();
+    });
+  }
 }

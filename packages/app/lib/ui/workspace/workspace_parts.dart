@@ -173,7 +173,7 @@ class HeadButton extends StatelessWidget {
   );
 }
 
-PendingAnswer? pendingOf(AppStore store, WaitItem w) => store.decision(w.askId, w.id) ?? store.pending(w.id);
+PendingAnswer? pendingOf(AppStore store, WaitItem w) => store.decision(w.askId, w.id);
 
 /// What he chose on a card, where its buttons were.
 Widget chosenLine(AppStore store, PendingAnswer p) => DecisionLine(icon: pendingIcon(p), text: pendingLine(p), onUndo: undoOf(store, p));

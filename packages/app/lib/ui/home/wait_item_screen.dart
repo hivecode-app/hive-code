@@ -31,8 +31,8 @@ class WaitItemScreen extends StatelessWidget {
     if (d == null) return const SizedBox.shrink();
     final who = d.who(item.from);
     final isAsk = (item.kind == WaitKind.blockingAsk || item.kind == WaitKind.softAsk) && item.askId != null;
-    final decided = store.decision(item.askId, item.id);
-    final pending = decided ?? store.pending(item.id);
+    final pending = store.decision(item.askId, item.id);
+    final decided = pending?.closing ?? false ? null : pending;
     final chat = d.canChat(item.from);
     // A decision of the card's kind, with a conversation behind it: the same buttons as the card (#258).
     final keys = chat && item.kind != WaitKind.awaiting && item.state != WaitState.answered && pending == null ? decisionKeysOf(context, item) : null;

@@ -40,6 +40,9 @@ class PendingAnswer {
   void Function()? onFailed;
   AnswerPhase phase = AnswerPhase.undo;
   bool get canUndo => phase == AnswerPhase.undo;
+
+  /// Closing the item without an answer: it counts down ("ייסגר בעוד 3 שנ'") while it can be taken back.
+  bool get closing => text != null;
   Timer? timer;
 
   /// Its own line instead of "יישלח ל…" (closing a card: "ייסגר בעוד 3 שנ'").
@@ -352,7 +355,8 @@ class AppStore extends ChangeNotifier {
 
   // ── 3s undo ──────────────────────────────────────────────────────────────
 
-  void startUndo(
+  /// False when an answer to the same item is on its way already: nothing is sent.
+  bool startUndo(
     String key,
     String to,
     Future<CommandResult> Function() action, {
@@ -365,7 +369,7 @@ class AppStore extends ChangeNotifier {
     void Function()? onFailed,
   }) {
     // A second tap before the buttons are gone, here or on another screen of the same item: it is answered already.
-    if (_pending.containsKey(key)) return;
+    if (_pending.containsKey(key)) return false;
     _notTaken.remove(key);
     final p = PendingAnswer(key, to, isGo, seconds ?? undoSeconds, action, text, line)
       ..lineBuilder = lineBuilder
@@ -381,6 +385,7 @@ class AppStore extends ChangeNotifier {
       }
     });
     notifyListeners();
+    return true;
   }
 
   /// How long an answer hq did not get goes again by itself: longer than hq takes to restart.
@@ -460,9 +465,12 @@ class AppStore extends ChangeNotifier {
     _notTaken.removeWhere((k) => !here.contains(k));
   }
 
-  void cancelUndo(String key, {bool notify = true}) {
-    if (_pending[key]?.canUndo ?? false) _pending.remove(key)?.timer?.cancel();
+  /// False when it is too late: the answer is on its way.
+  bool cancelUndo(String key, {bool notify = true}) {
+    final can = _pending[key]?.canUndo ?? false;
+    if (can) _pending.remove(key)?.timer?.cancel();
     if (notify) notifyListeners();
+    return can;
   }
 
   String nameOf(String id) => data?.who(id).name ?? id;
@@ -484,10 +492,10 @@ class AppStore extends ChangeNotifier {
   static String _lineOf(AskOption option, {required bool check}) => check ? kAwaitingOptions.firstWhere((o) => o.id == option.id).label : decidedLine(option);
 
   /// [onFailed]: it did not get to hq, and waits for him again.
-  void answerWait(WaitItem item, AskOption option, {void Function()? onFailed}) {
+  bool answerWait(WaitItem item, AskOption option, {void Function()? onFailed}) {
     final to = nameOf(item.from), at = company_time.CompanyTime.now();
     final check = item.kind == WaitKind.awaiting, go = !check && option.id == 'go';
-    startUndo(
+    return startUndo(
       decisionKey(item.askId, item.id),
       to,
       () async {
@@ -527,7 +535,10 @@ class AppStore extends ChangeNotifier {
   void answerCard(AskCard card, AskOption option) {
     final check = card is CheckCard;
     final w = check ? data?.checks.where((w) => checkAskId(w) == card.askId).firstOrNull : data?.waiting.where((w) => w.askId != null && w.askId == card.askId).firstOrNull;
-    if (w != null) return answerWait(w, option);
+    if (w != null) {
+      answerWait(w, option);
+      return;
+    }
     if (check) return;
     final at = company_time.CompanyTime.now();
     startUndo(
@@ -568,8 +579,8 @@ class AppStore extends ChangeNotifier {
   Future<void> resume(WaitItem item) async => _check(await backend.resume(item));
 
   /// Closing is for good and wakes the worker: it waits the same 3 seconds as any one-tap answer.
-  void dismiss(WaitItem item, {void Function()? onFailed}) =>
-      startUndo(item.id, nameOf(item.from), () => backend.dismiss(item), text: (s) => UiCopy.copy.closesS(s), lineBuilder: () => UiCopy.copy.closed, onFailed: onFailed);
+  bool dismiss(WaitItem item, {void Function()? onFailed}) =>
+      startUndo(decisionKey(item.askId, item.id), nameOf(item.from), () => backend.dismiss(item), text: (s) => UiCopy.copy.closesS(s), lineBuilder: () => UiCopy.copy.closed, onFailed: onFailed);
 
   Future<void> _check(CommandResult r) async {
     if (!r.ok) {

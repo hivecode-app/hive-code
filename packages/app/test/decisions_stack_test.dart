@@ -77,7 +77,10 @@ void main() {
     expect(q.order, ['a', 'b', 'c']);
     // "לא עכשיו" on a: shown at once, the next comes in.
     a.state = WaitState.notNow;
-    q.decided(a, 'לא עכשיו', undo: () => a.state = WaitState.open);
+    q.decided(a, 'לא עכשיו', undo: () {
+      a.state = WaitState.open;
+      return true;
+    });
     q.sync(d);
     expect(q.current, 'b');
     // "ביטול": open again, a is the one on screen.
@@ -102,7 +105,10 @@ void main() {
     final q = DecisionQueue();
     q.sync(data([a, b]));
     a.state = WaitState.notNow;
-    q.decided(a, 'לא עכשיו', undo: () => a.state = WaitState.open);
+    q.decided(a, 'לא עכשיו', undo: () {
+      a.state = WaitState.open;
+      return true;
+    });
     q.undoLast();
     a.state = WaitState.open;
     q.sync(data([a, b]));
