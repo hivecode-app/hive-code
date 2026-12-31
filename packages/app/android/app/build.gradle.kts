@@ -117,6 +117,8 @@ dependencies {
     // PushRegistration registers with hq's Web Push key.
     implementation(platform("com.google.firebase:firebase-bom:35.1.0"))
     implementation("com.google.firebase:firebase-messaging")
+    // Rpc, which firebase-messaging registers through: the version it brings, visible to PushService.
+    implementation("com.google.android.gms:play-services-cloud-messaging:17.4.0")
     // Passkeys (#23): Credential Manager, with Google Password Manager on Android 13 and older.
     implementation("androidx.credentials:credentials:1.5.0")
     implementation("androidx.credentials:credentials-play-services-auth:1.5.0")

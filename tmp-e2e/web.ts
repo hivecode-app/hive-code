@@ -48,7 +48,6 @@ await cdp('Target.createTarget', { url: 'about:blank' });
 const page = (await cdp('Target.getTargets')).result.targetInfos.find((x: any) => x.url.includes('7421') && x.type === 'page');
 await cdp('Target.closeTarget', { targetId: page.targetId }); await sleep(1500);
 hq.mailbox.tell({ msg_id: 'w2', from: 'rotem', to: 'owner', body: 'secret-words', priority: 'now' }); await sleep(8000);
-await cdp('Target.createTarget', { url: 'http://localhost:7421/x.html', background: true }); await sleep(100);
 await cdp('Target.createTarget', { url: 'http://localhost:7421/sw.js' }); await sleep(1500);
 s = await attach();
 check(String(await ev(list)).includes('chat=rotem'), `page closed: ${await ev(list)}`);
