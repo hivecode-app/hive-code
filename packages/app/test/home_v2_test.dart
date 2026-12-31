@@ -8,6 +8,7 @@ import 'package:agent_company/theme/theme.dart';
 import 'package:agent_company/theme/tokens.dart';
 import 'package:agent_company/ui/blocks/blocks.dart';
 import 'package:agent_company/ui/convs/home_v2.dart';
+import 'package:agent_company/ui/project_mark.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -110,7 +111,7 @@ void main() {
               SizedBox(
                 width: 108,
                 child: Column(mainAxisSize: MainAxisSize.min, children: [
-                  ProjectFace(symbol: symbol, tone: tone, size: 56),
+                  ProjectMark(name: '', symbol: symbol, tone: tone, size: 56),
                   const SizedBox(height: 8),
                   Text(tone, style: T.meta.copyWith(color: p.text2)),
                 ]),

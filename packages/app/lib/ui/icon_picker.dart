@@ -1,0 +1,142 @@
+// Choosing a project's icon: suggestions from its name, others from a description, or the letter of its name.
+import 'package:flutter/material.dart';
+
+import '../l10n/app_localizations.dart';
+import 'kit/kit.dart';
+import 'project_mark.dart';
+
+/// Lucide names for a description, or for what is known of the project when there is none; null when they did not come.
+typedef SuggestIcons = Future<List<String>?> Function(String? description);
+
+/// [onPick] saves the choice (null: the letter) and says whether it was saved; then the sheet closes.
+Future<void> showIconPicker(
+  BuildContext context, {
+  required String name,
+  required String? tone,
+  required String? icon,
+  required SuggestIcons suggest,
+  required Future<bool> Function(String? icon) onPick,
+}) => showKitSheet<void>(
+  context,
+  title: AppLocalizations.of(context).iconTitle(name),
+  children: [_Picker(name: name, tone: tone, icon: icon, suggest: suggest, onPick: onPick)],
+);
+
+class _Picker extends StatefulWidget {
+  const _Picker({required this.name, required this.tone, required this.icon, required this.suggest, required this.onPick});
+  final String name;
+  final String? tone, icon;
+  final SuggestIcons suggest;
+  final Future<bool> Function(String? icon) onPick;
+
+  @override
+  State<_Picker> createState() => _PickerState();
+}
+
+class _PickerState extends State<_Picker> {
+  final _text = TextEditingController();
+  late String? _picked = widget.icon;
+  List<String> _icons = const [];
+  String? _asked;
+  bool _loading = true, _failed = false, _saving = false, _notSaved = false;
+  int _turn = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    ProjectIconFont.instance.load();
+    _ask(null);
+  }
+
+  @override
+  void dispose() {
+    _text.dispose();
+    super.dispose();
+  }
+
+  Future<void> _ask(String? description) async {
+    final turn = ++_turn;
+    setState(() { _asked = description; _loading = true; _failed = false; });
+    List<String>? got;
+    try { got = await widget.suggest(description); } catch (_) { /* the same as no answer: he can try again */ }
+    if (!mounted || turn != _turn) return;
+    setState(() {
+      _loading = false;
+      _failed = got == null || got.isEmpty;
+      if (!_failed) _icons = got!;
+    });
+  }
+
+  void _describe() {
+    final text = _text.text.trim();
+    if (text.isEmpty) return;
+    FocusScope.of(context).unfocus();
+    _ask(text);
+  }
+
+  Future<void> _pick(String? icon) async {
+    if (_saving) return;
+    final before = _picked;
+    setState(() { _picked = icon; _saving = true; _notSaved = false; });
+    final saved = await widget.onPick(icon);
+    if (!mounted) return;
+    if (saved) {
+      Navigator.of(context).pop();
+    } else {
+      setState(() { _picked = before; _saving = false; _notSaved = true; });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l = AppLocalizations.of(context), k = Kit.of(context);
+    final now = widget.icon;
+    final icons = [if (now != null && !_icons.contains(now)) now, ..._icons];
+    Widget choice(String? icon) => Semantics(
+      selected: _picked == icon,
+      label: icon == null ? l.iconLetter : icon.replaceAll('-', ' '),
+      child: KitTap(
+        key: ValueKey('icon:${icon ?? 'letter'}'),
+        button: true,
+        radius: 32,
+        onTap: () => _pick(icon),
+        child: Container(
+          padding: const EdgeInsets.all(3),
+          decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(width: 3, color: _picked == icon ? k.text : Colors.transparent)),
+          child: ProjectMark(name: widget.name, tone: widget.tone, icon: icon, size: 48),
+        ),
+      ),
+    );
+    final large = MediaQuery.textScalerOf(context).scale(1) > 1.4;
+    final field = KitField(key: const Key('icon-text'), controller: _text, hint: l.iconExample, onSubmitted: (_) => _describe());
+    final send = ListenableBuilder(listenable: _text, builder: (_, _) => KitButton(l.iconSuggest, onTap: _loading || _text.text.trim().isEmpty ? null : _describe));
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      const SizedBox(height: 16),
+      Wrap(spacing: 8, runSpacing: 8, children: [choice(null), for (final icon in icons) choice(icon)]),
+      if (_loading)
+        Semantics(
+          liveRegion: true,
+          child: Padding(padding: const EdgeInsets.only(top: 12), child: Row(children: [
+            SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: k.text)),
+            const SizedBox(width: 10),
+            Expanded(child: Text(l.iconLooking, style: Kt.sub.copyWith(color: k.muted))),
+          ])),
+        ),
+      if (_failed)
+        Semantics(
+          liveRegion: true,
+          child: Padding(padding: const EdgeInsets.only(top: 12), child: Row(children: [
+            Expanded(child: Text(l.iconNone, style: Kt.sub.copyWith(color: k.text))),
+            const SizedBox(width: 8),
+            KitButton(l.retry, small: true, onTap: () => _ask(_asked)),
+          ])),
+        ),
+      if (_notSaved)
+        Semantics(liveRegion: true, child: Padding(padding: const EdgeInsets.only(top: 12), child: Text(l.iconNotSaved, style: Kt.sub.copyWith(color: k.red)))),
+      const SizedBox(height: 20),
+      Text(l.iconDescribe, style: Kt.sub.copyWith(color: k.muted)),
+      const SizedBox(height: 8),
+      if (large) ...[field, const SizedBox(height: 8), send] else Row(children: [Expanded(child: field), const SizedBox(width: 8), send]),
+    ]);
+  }
+}

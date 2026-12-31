@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../theme/tokens.dart';
 import '../../data/backend.dart';
 import '../bidi.dart';
+import '../project_mark.dart';
 
 String twoLetters(String name) {
   final words = name.trim().split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
@@ -13,13 +14,17 @@ String twoLetters(String name) {
 }
 
 class ProjectMonogram extends StatelessWidget {
-  const ProjectMonogram({super.key, required this.name, this.tone, this.size = 36});
+  const ProjectMonogram({super.key, required this.name, this.tone, this.size = 36, this.mark});
   final String name;
   final String? tone;
   final double size;
-  factory ProjectMonogram.person(CompanyData d, String id, {double size = 36}) => ProjectMonogram(name: d.who(id).name, tone: d.toneOf(id), size: size);
+
+  /// Of the project this person leads, instead of the letters.
+  final ProjectMark? mark;
+  factory ProjectMonogram.person(CompanyData d, String id, {double size = 36}) => ProjectMonogram(name: d.who(id).name, tone: d.toneOf(id), size: size, mark: ProjectMark.ofLead(d, id, size: size));
   @override
   Widget build(BuildContext context) {
+    if (mark != null) return mark!;
     final (fill, ink) = context.p.identity(tone);
     return ExcludeSemantics(
       child: Container(

@@ -2,12 +2,10 @@
 // happened while he was not here. One filter, by project, shared with the tasks screen.
 import 'package:flutter/material.dart';
 
-import '../../data/backend.dart';
 import '../../data/store.dart';
 import '../../l10n/app_localizations.dart';
 import '../../l10n/ui_copy.dart';
 import '../../model/models.dart';
-import '../../theme/icons.dart';
 import '../common.dart';
 import '../decisions/decisions_screen.dart' show DecisionText;
 import '../convs/head.dart' show decisionKeysOf;
@@ -19,6 +17,7 @@ import '../system_bar.dart';
 import 'home_data.dart';
 import 'manager_button.dart';
 import 'workspace_parts.dart';
+import '../project_mark.dart';
 
 class WorkspaceHome extends StatefulWidget {
   const WorkspaceHome({super.key});
@@ -160,7 +159,7 @@ class _WorkspaceHomeState extends State<WorkspaceHome> {
             for (final p in d.activeProjects)
               KitFold(
                 key: ValueKey('project:${p.id}'),
-                leading: KitMark(_projectIcon(d, p)),
+                leading: ProjectMark.of(d, p.id, size: 38),
                 title: p.name,
                 sub: _projectLine(l, h, p),
                 children: [for (final t in h.activeOf(p.id)) HomeTaskRow(h: h, task: t), _projectPage(context, h, p.id)],
@@ -285,12 +284,6 @@ class _WaitCard extends StatelessWidget {
   }
 }
 
-/// The project's own sign, from its team; a folder when it has none the app can draw.
-String _projectIcon(CompanyData d, ProjectInfo p) {
-  final symbol = d.teams[p.teamId ?? p.id]?.symbol;
-  return symbol != null && kIcons.containsKey(symbol) ? symbol : 'folder';
-}
-
 String _projectLine(AppLocalizations l, HomeData h, ProjectInfo p) {
   final lead = h.d.teams[p.teamId ?? p.id]?.leadId;
   final active = h.activeOf(p.id).length, waits = h.waitsOf(p.id).length, stuck = h.stuckOf(p.id).length, queued = h.queuedOf(p.id), undecided = h.undecidedOf(p.id);
@@ -305,7 +298,7 @@ String _projectLine(AppLocalizations l, HomeData h, ProjectInfo p) {
 }
 
 Widget _projectPage(BuildContext context, HomeData h, String project) => KitRow(
-  leading: h.project == null ? null : KitMark(_projectIcon(h.d, h.d.project(project)!)),
+  leading: h.project == null ? null : ProjectMark.of(h.d, project, size: 38),
   title: AppLocalizations.of(context).homeProjectPage(h.d.projectName(project)),
   onTap: () => Nav.project(context, project),
 );

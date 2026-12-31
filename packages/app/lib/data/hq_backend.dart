@@ -320,6 +320,26 @@ class HqBackend extends Backend {
     return jsonDecode(utf8.decode(r.bodyBytes));
   }
 
+  @override
+  Future<CommandResult> setProjectIcon(String project, String? icon) async {
+    final r = await _send('PUT', '/api/projects/${Uri.encodeComponent(project)}/icon', {'icon': icon});
+    if (r.ok) _refreshSoon();
+    return r;
+  }
+
+  @override
+  Future<List<String>?> suggestIcons(String key, String text) async {
+    try {
+      // hq asks Claude and gives it 25 seconds.
+      final r = await _http.post(Uri.parse('$baseUrl/api/icons/suggest'), headers: _headers, body: jsonEncode({'items': {key: text}})).timeout(const Duration(seconds: 30));
+      if (r.statusCode == 401) _refused();
+      if (r.statusCode != 200) return null;
+      return ((jsonDecode(utf8.decode(r.bodyBytes)) as Map)['icons'][key] as List).cast<String>();
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// [onJson] gets the reply's body when hq took it (what it did: e.g. whether anyone was told).
   Future<CommandResult> _send(String method, String path, [Map<String, dynamic>? body, void Function(Map<String, dynamic>)? onJson]) async {
     try {
@@ -1232,7 +1252,7 @@ class HqBackend extends Backend {
     if (d == null) return;
 
     if (type.startsWith('inbox.') || type.startsWith('ask.') || type == 'shift.state' || type == 'task.pr' || type == 'tasks.progress' || type == 'task.new' || type == 'task.state' || type == 'toggle.changed' || type.startsWith('watchdog.')
-        || type == 'home.composed' || type == 'task.awaiting' || type == 'deploy.recorded' || type == 'asked.changed'
+        || type == 'home.composed' || type == 'task.awaiting' || type == 'deploy.recorded' || type == 'asked.changed' || type == 'projects.changed'
         // A new quota read (every 10 minutes): the home's "המכסה" card.
         ||
         type == 'accounts.quota' ||
@@ -2897,7 +2917,7 @@ CompanyData mapSnapshot({
 
   final projectList = [
     for (final p in projects)
-      if (p['id'] is String) ProjectInfo(id: p['id'] as String, name: projectNames[p['id']], active: p['status'] == 'active', teamId: projectTeam[p['id']]),
+      if (p['id'] is String) ProjectInfo(id: p['id'] as String, name: projectNames[p['id']], active: p['status'] == 'active', teamId: projectTeam[p['id']], icon: p['icon'] as String?, iconSaved: p.containsKey('icon')),
   ];
 
   // Org (APP-SPEC §4.6): the permanent teams, then each project's team: its lead, its standing

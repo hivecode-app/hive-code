@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { AccountChoice } from './accounts.ts';
+import type { AccountChoice } from './shifts.ts';
 import { AuthError } from './auth.ts';
 import type { Hq } from './hq.ts';
 import { loadCharters } from './night.ts';
@@ -76,13 +76,15 @@ export class ProjectIcons {
     this.hq.store.setMeta(SETUP_KEY, JSON.stringify(out));
   }
 
+  /** Icons for each text, best first. A key that is a project's id also gets what its charter says. */
   async suggest(items: unknown): Promise<Record<string, string[]>> {
     const entries = items && typeof items === 'object' && !Array.isArray(items) ? Object.entries(items) : [];
     if (!entries.length || entries.length > MAX_ITEMS || entries.some(([k, v]) => k.length > MAX_TEXT || typeof v !== 'string' || !v.trim())) throw new AuthError(400, 'invalid items');
     if (this.asks >= MAX_ASKS) throw new AuthError(503, 'busy');
+    const projects = new Set(this.hq.projects().map((p) => p.id));
     this.asks++;
     try {
-      const got = await this.askFor(Object.fromEntries(entries.map(([k, v]) => [k, (v as string).trim().slice(0, MAX_TEXT)])));
+      const got = await this.askFor(Object.fromEntries(entries.map(([k, v]) => [k, [(v as string).trim(), projects.has(k) && this.about(k)].filter(Boolean).join(': ').slice(0, MAX_TEXT)])));
       return Object.fromEntries(entries.map(([k]) => [k, known(got[k])]));
     } catch (e) {
       console.error(`project icons: ${(e as Error).message}`);
@@ -98,7 +100,7 @@ export class ProjectIcons {
     if (!missing.length) return;
     this.filling = true;
     this.triedAt = this.hq.store.now();
-    const items = Object.fromEntries(missing.map((p) => [p.id, [p.name ?? p.id, this.about(p.id), p.symbol && `(now: ${p.symbol})`].filter(Boolean).join(': ')]));
+    const items = Object.fromEntries(missing.map((p) => [p.id, [p.name ?? p.id, p.symbol && `(now: ${p.symbol})`].filter(Boolean).join(': ')]));
     void this.suggest(items).then((got) => {
       const now = this.read<ProjectIcon>(KEY), taken = new Set(Object.values(this.all()).map((v) => v.icon)), add: Record<string, ProjectIcon> = {};
       for (const p of missing) {
