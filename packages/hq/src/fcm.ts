@@ -3,7 +3,7 @@
 // A message carries no content he must read elsewhere: the app wakes, fetches from hq over HTTPS and posts the
 // notifications itself, as it did on a socket event, then acks (push.ts fcmReachable). Nothing he reads goes through
 // Google. The service account key lives in hq's state dir on hq-host (fcm-service-account.json), never in a repo.
-// No key = no FCM: the app's old socket and Telegram still work.
+// No key = no FCM: the app registers with hq's own Web Push key instead (push.ts), and Telegram still works.
 import { createSign } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 

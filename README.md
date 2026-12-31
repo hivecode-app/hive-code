@@ -66,7 +66,7 @@ Install it on a server you would trust a developer with. To report a vulnerabili
 
 ## Status
 
-Hive Code is in early access (0.x). The app speaks English and Hebrew. The installer's output, the workers' built-in instructions and the starter company are written in Hebrew today, and English versions are on the way. Android has an app; on iPhone it runs in the browser. Push notifications on Android are not available yet for your own installation, so the app gets its updates over its regular connection while it is open. The [changelog](CHANGELOG.md) lists what changed in each version.
+Hive Code is in early access (0.x). The app speaks English and Hebrew. The installer's output, the workers' built-in instructions and the starter company are written in Hebrew today, and English versions are on the way. Android has an app; on iPhone it runs in the browser. Notifications arrive when the app is closed too: on Android through Google Play services, and in a browser once you turn them on in the notification settings. They need no Firebase project or account of your own ([how they work](docs/decisions/0003-notifications-without-firebase.md)). The [changelog](CHANGELOG.md) lists what changed in each version.
 
 On the server, Hive Code still uses its internal name: the command is `company`, and the files, services and packages are named `agent-company`.
 

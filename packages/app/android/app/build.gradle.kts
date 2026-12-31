@@ -10,7 +10,7 @@ plugins {
 // One owner's Android values stay out of the repo, in the directory HIVECODE_ANDROID_CONFIG (scripts/deploy.sh sets it
 // to <COMPANY_HOME>/company/local/android when that exists): android.properties (applicationId=...) and the Firebase
 // project's google-services.json. Without it: app.hivecode, and google-services.json next to this file if there is one
-// (gitignored). Without any google-services.json the app has no FCM and takes hq's other paths (docs/generic/INSTALL.md).
+// (gitignored). Without any google-services.json the app registers with hq's own Web Push key (PushService).
 val androidConfig: File? = System.getenv("HIVECODE_ANDROID_CONFIG")?.takeIf { it.isNotBlank() }?.let { file(it) }
 if (androidConfig != null && !androidConfig.isDirectory) throw GradleException("HIVECODE_ANDROID_CONFIG=$androidConfig is not a directory")
 val androidProps = Properties()
@@ -114,7 +114,7 @@ dependencies {
     // REST to hq from the push service and receivers, without the Flutter engine.
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     // hq's push (PushService, task 1474). Without the Firebase values above FirebaseApp is not initialised, and
-    // PushRegistration catches that.
+    // PushRegistration registers with hq's Web Push key.
     implementation(platform("com.google.firebase:firebase-bom:35.1.0"))
     implementation("com.google.firebase:firebase-messaging")
     // Passkeys (#23): Credential Manager, with Google Password Manager on Android 13 and older.

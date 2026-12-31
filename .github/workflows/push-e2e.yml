@@ -6,6 +6,16 @@ on:
 permissions:
   contents: read
 jobs:
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci --no-audit --no-fund
+      - run: xvfb-run -a node tmp-e2e/web.ts
   e2e:
     runs-on: ubuntu-24.04
     timeout-minutes: 45

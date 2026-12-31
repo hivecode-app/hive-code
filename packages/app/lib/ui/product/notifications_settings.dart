@@ -143,7 +143,7 @@ class _ThisDevicePushState extends State<ThisDevicePush> {
 
   Future<void> _load() async {
     final web = await widget.web();
-    final phone = NativeBridge.instance.supported ? await widget.phone() : null;
+    final phone = web == WebPushState.unsupported && NativeBridge.instance.supported ? await widget.phone() : null;
     if (mounted) {
       setState(() {
         _web = web;

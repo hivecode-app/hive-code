@@ -1,5 +1,7 @@
 import 'package:agent_company/l10n/app_localizations.dart';
 import 'package:agent_company/native/web_push.dart';
+import 'package:agent_company/theme/theme.dart';
+import 'package:agent_company/theme/tokens.dart';
 import 'package:agent_company/ui/product/notifications_settings.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -15,6 +17,7 @@ void main() {
 
   Future<void> pump(WidgetTester tester, Widget w) async {
     await tester.pumpWidget(MaterialApp(
+      theme: buildTheme(Palette.light),
       localizationsDelegates: AppLocalizations.localizationsDelegates,
       supportedLocales: AppLocalizations.supportedLocales,
       locale: const Locale('en'),

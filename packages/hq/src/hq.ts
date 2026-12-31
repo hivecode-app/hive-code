@@ -84,7 +84,7 @@ import { markStuck, workerTask } from './permission-mode.ts';
 import { CodexQuota, type CodexLimitsReader } from './codex-quota.ts';
 import { LOCAL, NODE_AWAY_MS, Nodes, RoutingLauncher, nodeToggle, q, type RemoteNode, type SshRun } from './nodes.ts';
 
-/** A broken key file turns FCM off (the old socket and Telegram still work) rather than keeping hq down. */
+/** A broken key file turns FCM off (Web Push and Telegram still work) rather than keeping hq down. */
 function fcmOrOff(file: string): FcmSend | null {
   try { return fcmFromFile(file); } catch (e) { console.error(`fcm off: ${(e as Error).message}`); return null; }
 }
