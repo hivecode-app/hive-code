@@ -106,7 +106,7 @@ object ActionPlanner {
         if (quiet && kind !in listOf("shift_failure", "delivery_failure") && !(kind == "incident" && isOwners(ref))) return false
         // An hq from before task 986 still lists every incident: of those only "all the accounts are full", and a fault that came to him because of it, are his.
         if (kind == "incident") return isOwners(ref)
-        return kind != "ask" || blocking
+        return kind != "ask" || blocking || ref?.startsWith(LOW_ASK) == true
     }
 
     /**
@@ -118,6 +118,8 @@ object ActionPlanner {
         return (managers[identityId] ?: managers[""])?.takeIf { it != identityId }
     }
 
+    /** hq's question about a worker on the lowest model (inbox.ts LOW_ASK): it alerts though nothing waits on it. */
+    const val LOW_ASK = "model-low-"
     const val ALL_FULL_REF = "accounts-all-full"
     /** hq's inbox.ts WHEN_FULL_REF, before the probe's key. */
     const val WHEN_FULL_REF = "owner-when-full:"

@@ -52,6 +52,8 @@ class ServerWatchWorker(context: Context, params: WorkerParameters) : Worker(con
     override fun doWork(): Result {
         val ctx = applicationContext
         val client = HqClient.from(ctx) ?: return Result.success()
+        // The slow way his notifications still arrive when no push does (no Play Services, a registration that was lost).
+        if (HqSync.refreshBlocking(ctx, 60_000)) { PushRegistration.sync(ctx); return Result.success() }
         try { client.health(); ServerWatch.healthy(ctx); return Result.success() } catch (_: Exception) { /* assess deadline */ }
         val state = ServerWatch.state(ctx)
         if (!ServerDeadline.shouldAlert(state.getLong("healthy", 0), System.currentTimeMillis(), state.getBoolean("alerted", false))) return Result.retry()

@@ -88,7 +88,7 @@ class NativeBridge(private val activity: Activity, messenger: BinaryMessenger) :
                 Prefs(ctx).configure(base, token)
                 app.hivecode.hq.ServerWatch.configure(ctx)
                 PushRegistration.sync(ctx, force = true)
-                HqSync.refresh(ctx)
+                HqSync.refresh(ctx, quiet = true)
                 result.success(null)
             }
             "imageAccessGranted" -> {
@@ -229,7 +229,7 @@ class NativeBridge(private val activity: Activity, messenger: BinaryMessenger) :
         permissionResult?.success(granted)
         permissionResult = null
         // Whatever was waiting while notifications were off can show now.
-        if (granted) HqSync.refresh(activity.applicationContext, fetch = false)
+        if (granted) HqSync.refresh(activity.applicationContext, fetch = false, quiet = true)
     }
 
     private fun loadScreenshot(result: MethodChannel.Result) {

@@ -83,6 +83,14 @@ class HqClient(private val baseUrl: String, private val token: String) {
         post("/api/push/fcm", JSONObject().put("token", fcmToken))
     }
 
+    /** {publicKey, registered}: hq's Web Push key, and whether it holds a registration of this phone. */
+    fun pushJson(): String = get("/api/push/vapid")
+
+    /** This phone's Play Services registration for hq's key (a build without Firebase). */
+    fun registerPhone(token: String) {
+        post("/api/push/phone", JSONObject().put("token", token))
+    }
+
     fun unregisterFcm() {
         send("DELETE", "/api/push/fcm", null)
     }

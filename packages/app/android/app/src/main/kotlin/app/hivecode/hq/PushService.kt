@@ -1,7 +1,11 @@
 package app.hivecode.hq
 
 /*
- * PushService: the push transport, through FCM (task 1474).
+ * PushService: the push transport, through Play Services (task 1474).
+ *
+ * Two ways to register, one way to receive. A build with its own Firebase project (google-services.json) uses its FCM
+ * token. The generic app has none, so it registers as Chrome does for a site: Play Services takes hq's own VAPID public
+ * key as the sender, and hq sends an empty Web Push to the registration. No Firebase project, account or service key.
  *
  * Until 1474 the phone held a WebSocket to hq from a foreground service, and Android keeps a foreground service's
  * notification on screen ("מחובר לחברה"): it raises a MIN channel to LOW the first time one is shown on it. FCM
@@ -15,16 +19,22 @@ package app.hivecode.hq
  */
 
 import android.content.Context
+import android.os.Bundle
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import app.hivecode.R
 import app.hivecode.notify.Channels
 import app.hivecode.notify.NotificationPoster
 import app.hivecode.notify.Wording
+import com.google.android.gms.cloudmessaging.Rpc
+import com.google.android.gms.tasks.Tasks
+import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import org.json.JSONObject
 
 class PushService : FirebaseMessagingService() {
     override fun onNewToken(token: String) {
@@ -42,7 +52,7 @@ class PushService : FirebaseMessagingService() {
     }
 }
 
-/** Keeps hq holding this phone's current FCM token. */
+/** Keeps hq holding this phone's current registration. */
 object PushRegistration {
     private val exec = Executors.newSingleThreadExecutor { r -> Thread(r, "company-push") }
 
@@ -53,14 +63,44 @@ object PushRegistration {
     fun sync(context: Context, force: Boolean = false) {
         val app = context.applicationContext
         if (!Prefs(app).isConfigured) return
+        if (FirebaseApp.getApps(app).isEmpty()) {
+            exec.execute { webRegister(app, force) }
+            return
+        }
         try {
             FirebaseMessaging.getInstance().token.addOnSuccessListener { token ->
                 val p = Prefs(app)
                 if (force || token != p.fcmRegistered || System.currentTimeMillis() - p.fcmRegisteredAt > REFRESH_MS) register(app, token)
             }
         } catch (_: Exception) {
-            // No Firebase in this build (google-services.json missing): nothing to register.
+            // Play Services refused: the next sync tries again.
         }
+    }
+
+    /**
+     * Without Firebase. hq says whether it holds this phone (it drops a registration Google no longer knows), so nothing
+     * is remembered here and a lost one heals on the next sync: the app in front, a boot, or ServerWatch every 15 minutes.
+     */
+    private fun webRegister(app: Context, force: Boolean) {
+        val hq = HqClient.from(app) ?: return
+        try {
+            val state = JSONObject(hq.pushJson())
+            // An hq from before this has no "registered", and could not send to such a phone.
+            if (!state.has("registered") || (state.getBoolean("registered") && !force)) return
+            val res = Tasks.await(Rpc(app).send(webExtras(state.getString("publicKey"))), 30, TimeUnit.SECONDS)
+            val token = res.getString("registration_id") ?: return
+            hq.registerPhone(token)
+        } catch (e: HqError) {
+            if (e.code == 401 || e.code == 403) authFailed(app)
+        } catch (_: Exception) {
+            // No Play Services, or offline: ServerWatch still fetches every 15 minutes, and the next sync tries again.
+        }
+    }
+
+    private fun webExtras(vapid: String) = Bundle().apply {
+        putString("scope", "GCM")
+        for (k in listOf("sender", "subscription", "X-subscription")) putString(k, vapid)
+        for (k in listOf("subtype", "X-subtype")) putString(k, "wp:hq")
     }
 
     fun register(context: Context, token: String) {
@@ -98,7 +138,7 @@ object PushRegistration {
         val hq = HqClient.from(app)
         exec.execute {
             try { hq?.unregisterFcm() } catch (_: HqError) {}
-            try { FirebaseMessaging.getInstance().deleteToken() } catch (_: Exception) {}
+            if (FirebaseApp.getApps(app).isNotEmpty()) try { FirebaseMessaging.getInstance().deleteToken() } catch (_: Exception) {}
         }
     }
 }

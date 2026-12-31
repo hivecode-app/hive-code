@@ -1,0 +1,37 @@
+# TEMPORARY, on this branch only: the generic APK (no Firebase) on an emulator with real Google Play services.
+name: push-e2e
+on:
+  push:
+    branches: [company-t107]
+permissions:
+  contents: read
+jobs:
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci --no-audit --no-fund
+      - uses: subosito/flutter-action@v2
+        with: { flutter-version: 3.47.2, channel: stable, cache: true }
+      - name: build (R8 release, debuggable and cleartext only here, so the test can sign it in)
+        run: |
+          sed -i 's/android:allowBackup="false"/android:allowBackup="false" android:usesCleartextTraffic="true"/' packages/app/android/app/src/main/AndroidManifest.xml
+          sed -i 's/        release {/        release {\n            isDebuggable = true/' packages/app/android/app/build.gradle.kts
+          cd packages/app && flutter build apk --release --target-platform android-x64
+          cd android && ./gradlew :app:testReleaseUnitTest -q
+      - name: kvm
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          script: node tmp-e2e/run.ts

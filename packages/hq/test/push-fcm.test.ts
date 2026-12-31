@@ -174,3 +174,60 @@ test('fcm sender: signs a JWT, caches the access token, sends the v1 message, fl
   status = 404;
   await assert.rejects(send('tok', { data: {}, priority: 'high' }), (e: unknown) => e instanceof FcmError && e.unregistered && e.status === 404);
 });
+
+test('phone without Firebase: an empty Web Push with hq\'s own key, tried again until it gets out, dropped when Google forgot it', async () => {
+  const sent: { endpoint: string; payload: string | null; urgency?: string; topic?: string }[] = [];
+  let fail = 0;
+  const env = await makeEnv({ deps: { fcm: null, webPush: async (sub, payload, o) => {
+    if (fail) throw Object.assign(new Error('no'), { statusCode: fail });
+    sent.push({ endpoint: sub.endpoint, payload, urgency: o?.urgency, topic: o?.topic });
+  } } });
+  try {
+    const { hq, clock } = env;
+    const alerts = () => sent.filter((s) => s.urgency === 'high');
+    phone(env);
+    hq.pusher.registerFcm('phone', 'wp:reg-1');
+    assert.equal(hq.pusher.registered('phone'), true);
+    hq.mailbox.tell({ msg_id: 'm1', from: 'eli', to: 'owner', body: 'סוד', priority: 'now' });
+    await until(() => alerts().length === 1, 'alert');
+    assert.deepEqual(alerts()[0], { endpoint: 'https://fcm.googleapis.com/fcm/send/reg-1', payload: null, urgency: 'high', topic: undefined });
+    await until(() => sent.some((s) => s.urgency === 'normal' && s.topic === 'sync'), 'quiet sync');
+    hq.pusher.ackFcm('phone');
+    assert.equal(hq.pusher.fcmReachable(), true);
+
+    // No route to Google: the sweep sends it again once there is one, and only until it got out.
+    fail = 500;
+    clock.advance(1000);
+    hq.inbox.add({ kind: 'go', from_identity: 'adi', title: 'GO', blocking: true });
+    await quiet(env);
+    assert.equal(alerts().length, 1);
+    fail = 0;
+    await hq.pusher.sweepUnacked();
+    assert.equal(alerts().length, 2, 'sent again');
+    await hq.pusher.sweepUnacked();
+    assert.equal(alerts().length, 2, 'once');
+
+    // Registered with another key, or gone: hq says so, and the phone registers again.
+    fail = 403;
+    await hq.pusher.notifyMessage({ identity: 'eli', title: 'אלי', body: '', message: 'm1' });
+    assert.equal(hq.pusher.registered('phone'), false);
+  } finally { await env.cleanup(); }
+});
+
+test('browser: one subscription per device, gone when the device is revoked; an item nobody could be told about says so', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    phone(env);
+    const sub = (n: number) => ({ endpoint: `https://push.example/${n}`, keys: { p256dh: 'p', auth: 'a' } });
+    hq.pusher.subscribe(sub(1), 'phone');
+    hq.pusher.subscribe(sub(2), 'phone');
+    assert.deepEqual(hq.store.db.prepare('SELECT endpoint FROM push_subscriptions').pluck().all(), ['https://push.example/2']);
+    assert.throws(() => hq.pusher.subscribe({ ...sub(3), endpoint: 'http://127.0.0.1/' }, 'phone'), /invalid/);
+    hq.auth.revokeDevice('phone');
+    assert.equal(hq.pusher.registered('phone'), false);
+    const go = hq.inbox.add({ kind: 'go', from_identity: 'adi', title: 'GO', blocking: true });
+    await until(() => hq.inbox.get(go.id)!.pushed_at != null, 'notify ran');
+    assert.match(hq.store.db.prepare('SELECT push_error FROM inbox WHERE id = ?').pluck().get(go.id) as string, /no phone or browser/);
+  } finally { await env.cleanup(); }
+});

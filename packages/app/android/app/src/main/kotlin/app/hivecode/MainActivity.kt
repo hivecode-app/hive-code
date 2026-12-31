@@ -31,8 +31,8 @@ open class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
-        // Back in front: the native surfaces catch up (a push may have been missed), and hq has this phone's token.
-        HqSync.refresh(this)
+        // Back in front: the native surfaces catch up without a sound (a push may have been missed), and hq has this phone's token.
+        HqSync.refresh(this, quiet = true)
         PushRegistration.sync(this)
     }
 

@@ -4,7 +4,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show mapEquals;
+import 'package:flutter/foundation.dart' show kIsWeb, mapEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
@@ -21,6 +21,7 @@ import '../ui/decisions/decisions_screen.dart' show DecisionStack, openDecisions
 import '../ui/nav.dart';
 import 'app_update.dart';
 import 'native_bridge.dart';
+import 'web_push.dart';
 
 /// The running app's glue (settings and the system strip read it).
 NativeGlue? kGlue;
@@ -42,6 +43,14 @@ class NativeGlue {
 
   Future<void> start() async {
     final b = NativeBridge.instance;
+    if (kIsWeb) {
+      onWebPushTap(open);
+      final route = webPushRoute(Uri.base);
+      if (route != null) WidgetsBinding.instance.addPostFrameCallback((_) => open(route));
+      // On already: says it to hq again, which may have lost it.
+      if (await webPushState() == WebPushState.on) await webPushOn().catchError((_) => WebPushState.off);
+      return;
+    }
     if (!b.supported) return;
     store.addListener(_syncCount);
     store.addListener(syncReplies);

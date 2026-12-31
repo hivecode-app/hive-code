@@ -8,6 +8,9 @@ import { notificationTitle, productPreferences } from './i18n.ts';
 // FCM (task 1474, fcm.ts) is the Android app's push: the same alerts at high priority, and a quiet "sync" at normal priority
 // on every change the phone shows (an item taken, a conversation read elsewhere), as the socket event did. The phone acks each
 // push; one it has not acked in fcmAckMs means FCM does not reach him, and Telegram goes as if the app were not connected.
+// Without a Firebase project (the generic app) the phone registers with Play Services by this hq's own VAPID key, as Chrome
+// does, and the same alerts go as Web Push with no payload at all: no account, no service key. Its row in fcm_tokens holds
+// WEB_TOKEN + the registration id. Browsers are in push_subscriptions, and get who it is from but not what it says.
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { execFile } from './spawner.ts';
@@ -35,11 +38,19 @@ export function loadOrCreateVapid(stateDir: string, subject: string): VapidKeys 
 
 export interface PushSubscriptionJSON { endpoint: string; keys: { p256dh: string; auth: string } }
 
-export type WebPushSend = (sub: PushSubscriptionJSON, payload: string) => Promise<unknown>;
+export type WebPushSend = (sub: { endpoint: string; keys?: PushSubscriptionJSON['keys'] }, payload: string | null,
+  opts?: { ttlSec?: number; urgency?: 'high' | 'normal'; topic?: string }) => Promise<unknown>;
+
+/** A phone's row in fcm_tokens that is a Web Push registration, not a Firebase token. */
+export const WEB_TOKEN = 'wp:';
+const PHONE_ENDPOINT = 'https://fcm.googleapis.com/fcm/send/';
+/** A phone that was off gets the alert when it is back: it carries nothing, and the phone fetches what is true then. */
+const ALERT_TTL_SEC = 24 * 3600;
+/** A phone's failed alert is sent again by the 30 s sweep, this many times. */
+const MAX_RESENDS = 20;
 export type TelegramSend = (text: string) => Promise<void>;
 
 export function telegramVia(cmd: string, chat: string): TelegramSend {
-  if (!chat) return async () => { throw new Error('telegram is not configured on this hq (telegramChat)'); };
   return (text) => new Promise((resolve, reject) => {
     execFile(cmd, ['-t', chat, '-m', text], { timeout: 30_000 }, (err, _out, stderr) => {
       if (err) reject(new Error(`telegram-send: ${(stderr || err.message).trim().slice(0, 300)}`));
@@ -48,19 +59,22 @@ export function telegramVia(cmd: string, chat: string): TelegramSend {
   });
 }
 
+interface PhoneRow { device: string; token: string; failures: number; acked_at: number | null; pending_since: number | null }
+
 export class Pusher {
   private webSend: WebPushSend;
   private store: Store;
   private inbox: Inbox;
   private cfg: HqConfig;
   private vapid: VapidKeys;
-  private telegram: TelegramSend;
+  /** null = not configured. */
+  private telegram: TelegramSend | null;
   private auth: Auth;
   private fcm: FcmSend | null;
   private syncTimer: ReturnType<typeof setTimeout> | null = null;
   /** The conversation's title for a Telegram line ("דנה · מנכ"לית לומו"); hq sets it. */
   titleOf: (identity: string) => string = (identity) => identity;
-  constructor(store: Store, inbox: Inbox, auth: Auth, cfg: HqConfig, vapid: VapidKeys, telegram: TelegramSend, webSend?: WebPushSend, fcm: FcmSend | null = null) {
+  constructor(store: Store, inbox: Inbox, auth: Auth, cfg: HqConfig, vapid: VapidKeys, telegram: TelegramSend | null, webSend?: WebPushSend, fcm: FcmSend | null = null) {
     this.store = store;
     this.inbox = inbox;
     this.auth = auth;
@@ -68,21 +82,35 @@ export class Pusher {
     this.vapid = vapid;
     this.telegram = telegram;
     this.fcm = fcm;
-    this.webSend = webSend ?? ((sub, payload) => webpush.sendNotification(sub, payload, {
-      vapidDetails: { subject: vapid.subject, publicKey: vapid.publicKey, privateKey: vapid.privateKey }, TTL: 3600, urgency: 'high',
+    this.webSend = webSend ?? ((sub, payload, o = {}) => webpush.sendNotification(sub as webpush.PushSubscription, payload, {
+      vapidDetails: { subject: vapid.subject, publicKey: vapid.publicKey, privateKey: vapid.privateKey },
+      TTL: o.ttlSec ?? 3600, urgency: o.urgency ?? 'high', timeout: 15_000, ...(o.topic ? { topic: o.topic } : {}),
     }));
   }
 
   get publicKey(): string { return this.vapid.publicKey; }
 
-  subscribe(sub: PushSubscriptionJSON): void {
-    if (!sub?.endpoint || !sub.keys?.p256dh || !sub.keys?.auth) throw new Error('invalid subscription');
+  /** A browser. One per device: subscribing again replaces it, and revoking the device drops it. */
+  subscribe(sub: PushSubscriptionJSON, device: string | null = null): void {
+    if (!sub?.keys?.p256dh || !sub.keys.auth || !/^https:\/\//.test(sub.endpoint ?? '')) throw new Error('invalid subscription');
+    if (device) this.unsubscribeDevice(device);
     this.store.db.prepare(`INSERT INTO push_subscriptions (endpoint, keys, created_at) VALUES (?, ?, ?)
-      ON CONFLICT(endpoint) DO UPDATE SET keys = excluded.keys, failures = 0`).run(sub.endpoint, JSON.stringify(sub.keys), this.store.now());
+      ON CONFLICT(endpoint) DO UPDATE SET keys = excluded.keys, failures = 0`)
+      .run(sub.endpoint, JSON.stringify({ p256dh: sub.keys.p256dh, auth: sub.keys.auth, ...(device ? { device } : {}) }), this.store.now());
   }
 
   unsubscribe(endpoint: string): void {
     this.store.db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ?').run(endpoint);
+  }
+
+  unsubscribeDevice(device: string): void {
+    this.store.db.prepare(`DELETE FROM push_subscriptions WHERE json_extract(keys, '$.device') = ?`).run(device);
+  }
+
+  /** This device gets notifications: a phone's token or a browser's subscription. */
+  registered(device: string): boolean {
+    return this.phones().some((p) => p.device === device)
+      || this.store.db.prepare(`SELECT 1 FROM push_subscriptions WHERE json_extract(keys, '$.device') = ?`).get(device) != null;
   }
 
   // ── FCM tokens (the Android app, task 1474) ─────────────────────────────
@@ -106,18 +134,28 @@ export class Pusher {
 
   /** A phone FCM reaches: it acked a push once, and has not left a high-priority one unacked for fcmAckMs. */
   fcmReachable(): boolean {
-    if (!this.fcm) return false;
-    return this.store.db.prepare(`SELECT 1 FROM fcm_tokens WHERE acked_at IS NOT NULL AND (pending_since IS NULL OR pending_since > ?) LIMIT 1`)
-      .get(this.store.now() - this.cfg.timers.fcmAckMs) != null;
+    const since = this.store.now() - this.cfg.timers.fcmAckMs;
+    return this.phones().some((p) => p.acked_at != null && (p.pending_since == null || p.pending_since > since));
   }
 
-  private fcmTokens(): { device: string; token: string }[] {
-    if (!this.fcm) return [];
-    return this.store.db.prepare('SELECT device, token FROM fcm_tokens').all() as { device: string; token: string }[];
+  /** The phones hq can push to: a Firebase token only when hq has the Firebase key. */
+  private phones(): PhoneRow[] {
+    const rows = this.store.db.prepare('SELECT device, token, failures, acked_at, pending_since FROM fcm_tokens').all() as PhoneRow[];
+    return this.fcm ? rows : rows.filter((r) => r.token.startsWith(WEB_TOKEN));
   }
 
-  private async sendFcm(msg: FcmMessage): Promise<{ subs: number; delivered: number; errors: string[] }> {
-    const tokens = this.fcmTokens();
+  private async sendPhone(token: string, msg: FcmMessage): Promise<void> {
+    if (!token.startsWith(WEB_TOKEN)) return this.fcm!(token, msg);
+    try {
+      await this.webSend({ endpoint: PHONE_ENDPOINT + token.slice(WEB_TOKEN.length) }, null, { ttlSec: msg.ttlSec, urgency: msg.priority, topic: msg.collapseKey });
+    } catch (e) {
+      const status = (e as { statusCode?: number }).statusCode ?? 0;
+      // 403: registered with another VAPID key. Gone either way: the phone sees it is not registered and does it again.
+      throw new FcmError(`web push ${status} ${(e as Error).message}`, status, status === 403 || status === 404 || status === 410);
+    }
+  }
+
+  private async sendFcm(msg: FcmMessage, tokens = this.phones()): Promise<{ subs: number; delivered: number; errors: string[] }> {
     let delivered = 0;
     const errors: string[] = [];
     for (const t of tokens) {
@@ -126,9 +164,10 @@ export class Pusher {
       // ack that beats Google's answer still clears it.
       if (msg.priority === 'high') this.store.db.prepare('UPDATE fcm_tokens SET pending_since = COALESCE(pending_since, ?) WHERE device = ?').run(this.store.now(), t.device);
       try {
-        await this.fcm!(t.token, msg);
+        await this.sendPhone(t.token, msg);
         delivered++;
-        this.store.db.prepare('UPDATE fcm_tokens SET last_ok_at = ?, failures = 0 WHERE device = ?').run(this.store.now(), t.device);
+        this.store.db.prepare('UPDATE fcm_tokens SET last_ok_at = ?, failures = CASE WHEN ? THEN 0 ELSE failures END WHERE device = ?')
+          .run(this.store.now(), msg.priority === 'high' ? 1 : 0, t.device); // a quiet sync that got out does not settle an alert that did not
       } catch (e) {
         errors.push(`fcm ${(e as Error).message}`);
         if (e instanceof FcmError && e.unregistered) this.unregisterFcm(t.device);
@@ -141,10 +180,10 @@ export class Pusher {
   /** Every change the phone shows (the events its socket refreshed on), coalesced into one quiet sync a second later. */
   static readonly SYNC_EVENTS = /^(inbox\.|ask\.|conv\.|toggle\.changed$|shift\.state$)/;
   onEvent(type: string): void {
-    if (!this.fcm || !Pusher.SYNC_EVENTS.test(type) || this.syncTimer) return;
+    if (!Pusher.SYNC_EVENTS.test(type) || this.syncTimer) return;
     this.syncTimer = setTimeout(() => {
       this.syncTimer = null;
-      if (!this.fcmTokens().length) return;
+      if (!this.phones().length) return;
       this.store.bg(this.sendFcm({ data: { type: 'sync' }, priority: 'normal', collapseKey: 'sync' }).then(() => undefined), 'push.sync');
     }, 1000);
     this.syncTimer.unref?.();
@@ -164,10 +203,10 @@ export class Pusher {
     this.notifying.add(item.id);
     try {
       const title = notificationTitle(item, productPreferences(this.cfg.companyDir).owner_language);
-      const payload = JSON.stringify({ id: item.id, kind: item.kind, title, body: withoutPast(item.body).slice(0, 300), url: `/?inbox=${item.id}` });
+      const payload = JSON.stringify({ id: item.id, kind: item.kind, title, url: `/?inbox=${item.id}` });
       const { subs, delivered, errors } = this.merge(await this.sendAll(payload),
-        await this.sendFcm({ data: { type: 'inbox', id: String(item.id), kind: item.kind }, priority: 'high' }));
-      this.inbox.markPushed(item.id, subs && !delivered ? errors.join('; ') : null);
+        await this.sendFcm({ data: { type: 'inbox', id: String(item.id), kind: item.kind }, priority: 'high', ttlSec: ALERT_TTL_SEC }));
+      this.inbox.markPushed(item.id, delivered ? null : subs ? errors.join('; ') : 'no phone or browser is registered for notifications');
       if (subs) this.store.emit(delivered ? 'push.sent' : 'push.failed', item.from_identity, { inbox: item.id, delivered, errors });
       await this.sweepItems(item.id);
     } finally { this.notifying.delete(item.id); }
@@ -182,10 +221,10 @@ export class Pusher {
         .run(m.message, m.identity);
     }
     const subs = (this.store.db.prepare('SELECT COUNT(*) n FROM push_subscriptions').get() as { n: number }).n;
-    const web = subs ? await this.sendAll(JSON.stringify({ kind: 'message', identity: m.identity, message: m.message, title: m.title, body: m.body,
+    const web = subs ? await this.sendAll(JSON.stringify({ kind: 'message', identity: m.identity, message: m.message, title: m.title,
       silent: m.level === 'silent', tag: `chat-${m.identity}`, url: `/?chat=${encodeURIComponent(m.identity)}` })) : { subs: 0, delivered: 0, errors: [] };
     // A silent one is still a notification on the phone, so it goes high too: normal may wait out Doze for hours.
-    const fcm = await this.sendFcm({ data: { type: 'message', identity: m.identity, message: m.message }, priority: 'high' });
+    const fcm = await this.sendFcm({ data: { type: 'message', identity: m.identity, message: m.message }, priority: 'high', ttlSec: ALERT_TTL_SEC });
     const { delivered, errors } = this.merge(web, fcm);
     if ((web.subs || fcm.subs) && !delivered) this.store.emit('push.failed', m.identity, { message: m.message, delivered, errors });
     await this.sweepMessages();
@@ -221,11 +260,15 @@ export class Pusher {
   async sweepUnacked(): Promise<void> {
     // Quiet modes leave the item in the inbox. Once they end, an unhandled item gets its first push.
     for (const item of this.inbox.mine()) if (item.pushed_at == null && item.acked_at == null && item.snoozed_at == null) await this.notify(item);
+    // An alert that did not get out (no route to Google, its server down) is tried again; to the phone it says only "fetch".
+    const failed = this.phones().filter((p) => p.failures > 0 && p.failures <= MAX_RESENDS && p.pending_since != null);
+    if (failed.length) await this.sendFcm({ data: { type: 'sync' }, priority: 'high', ttlSec: ALERT_TTL_SEC }, failed);
     await this.sweepItems();
     await this.sweepMessages();
   }
 
   private async sweepItems(id?: number): Promise<void> {
+    if (!this.telegram) return;
     const offline = this.offline();
     const T = this.cfg.timers;
     for (const item of this.inbox.owedTelegram({ offline, urgentMs: T.pushAckTimeoutMs, ms: T.telegramAfterMs, id })) {
@@ -235,6 +278,7 @@ export class Pusher {
   }
 
   private async sweepMessages(): Promise<void> {
+    if (!this.telegram) return;
     const rows = this.store.db.prepare(`SELECT c.identity, c.read_at, c.muted_until, m.id, m.body, m.created_at FROM conversations c
       LEFT JOIN messages m ON m.id = c.telegram_owed WHERE c.telegram_owed IS NOT NULL`).all() as
       { identity: string; read_at: number; muted_until: number | null; id: string | null; body: string | null; created_at: number | null }[];
@@ -268,7 +312,7 @@ export class Pusher {
     const text = `⏸ ${item.headline ?? item.title}\n${item.body.slice(0, 1500)}${link}\n(${why})`;
     if (!this.inbox.claimTelegram(item.id)) return; // another sweep took it
     try {
-      await this.telegram(text);
+      await this.telegram!(text);
       this.store.emit('push.telegram', item.from_identity, { inbox: item.id });
     } catch (e) {
       this.inbox.markTelegramFailed(item.id, (e as Error).message);

@@ -277,13 +277,13 @@ export class Hq {
     };
     this.probes = new ProbeRunner(this.store, cfg, this.mailbox, this.inbox);
     this.pusher = new Pusher(this.store, this.inbox, this.auth, cfg, loadOrCreateVapid(cfg.stateDir, cfg.pushContact),
-      deps.telegram ?? telegramVia(cfg.telegramCmd, cfg.telegramChat), deps.webPush,
+      deps.telegram ?? (cfg.telegramChat ? telegramVia(cfg.telegramCmd, cfg.telegramChat) : null), deps.webPush,
       deps.fcm !== undefined ? deps.fcm : fcmOrOff(join(cfg.stateDir, 'fcm-service-account.json')));
     this.store.onEvent((e) => this.pusher.onEvent(e.type));
     // Commands back on hq's own forks (spawner.ts): the stalls return, so it is said, not quiet.
     onSpawnerDown((why) => this.store.emit('hq.spawner_down', null, { why }));
     // A revoked device's phone stops getting pushes at once, as its socket closes (api.ts).
-    this.auth.onRevoke((ids) => { for (const id of ids) this.pusher.unregisterFcm(id); });
+    this.auth.onRevoke((ids) => { for (const id of ids) { this.pusher.unregisterFcm(id); this.pusher.unsubscribeDevice(id); } });
     // The CDP connection is opened on first use, so an hq with no handoff never touches Chrome.
     this.tab = new TabHandoffs(this.store, this.inbox, this.mailbox, cfg.tab, deps.tabBrowser ?? new CdpTabBrowser(cfg.tab.cdpUrl, tabLog));
     // Its own connection, like the passkeys': it listens to every target Chrome creates, from the first sweep on.
