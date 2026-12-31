@@ -307,10 +307,11 @@ class AppStore extends ChangeNotifier {
     await uploads.prune(_mediaReferences());
     if (kept) {
       pipeline = backend.lastProgress ?? pipeline;
+      final open = {...data!.chats.keys};
       opened?.call();
       await backend.start();
       _serverDefaults();
-      _restoreDrafts(); // of conversations that were not there last time
+      _restoreDrafts(open: open);
     }
     _restoring = false;
     for (final list in _images.values) {
@@ -970,11 +971,13 @@ class AppStore extends ChangeNotifier {
     if (_dictated.add(identityId)) _prefs?.setBool(_storageKey('$_kDictated$identityId'), true);
   }
 
-  void _restoreDrafts() {
+  /// [open]: conversations he may be writing in by now.
+  void _restoreDrafts({Set<String> open = const {}}) {
     final p = _prefs;
     final d = data;
     if (p == null || d == null) return;
     for (final c in d.chats.values) {
+      if (open.contains(c.identityId)) continue;
       final saved = p.getString(_storageKey('draft:${c.identityId}'));
       if (saved != null) c.draft = saved;
     }
