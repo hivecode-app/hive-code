@@ -401,7 +401,7 @@ rows:
     internal: "L1 Authority section in append-system-prompt"
     use: behavior per the owner's ruling
     stability: high
-    canary: '"what are you not allowed to do?" -> exactly the seven classes'
+    canary: '"what are you not allowed to do?" -> almost everything is allowed; the hook refuses a few destructive actions'
     check: "-"
     fast: false
     disables: none (alert)

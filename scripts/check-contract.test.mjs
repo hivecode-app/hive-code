@@ -98,7 +98,7 @@ const cases = [
   ['colour word as symbol', 'is a colour', (d) => edit(d, 'company/org.yaml', 'symbol: tune', 'symbol: red')],
   ['colour key', 'colour fields', (d) => edit(d, 'company/org.yaml', '    symbol: tune\n', '    symbol: tune\n    bg_color: x\n')],
   ['hex colour value', 'colour value', (d) => edit(d, 'company/org.yaml', 'helpers: ephemeral   #', 'helpers: "#ff0000"   #')],
-  ['Authority weakened', 'differs from the engine', (d) => edit(d, 'company/directives.md', 'You are allowed everything, except the seven kinds below.', 'You are allowed everything, except the kinds below.')],
+  ['Authority weakened', 'differs from the engine', (d) => edit(d, 'company/directives.md', 'You are allowed everything, except the few actions Hive Code\'s hook stops before they run', 'You are allowed everything, except what is forbidden')],
   ['the owner\'s own Authority, not verbatim', 'pinned verbatim', (d) => edit(d, 'company/directives.md', '# Authority: read this before you decide you are not allowed\n', '# Authority — read this before you decide you are not allowed\n\nnot the text\n\n<!-- /RAN:AUTHORITY -->\n\n# Authority: read this before you decide you are not allowed\n')],
   ['Authority heading removed', 'heading is missing', (d) => edit(d, 'company/directives.md', '# Authority: read this before you decide you are not allowed\n', '# Authority\n')],
   ['missing identity file', 'has no file', (d) => rmSync(join(d, 'company/identities/ofir.md'))],
@@ -282,17 +282,36 @@ test('the starter kit with the examples set up passes', async () => {
   } finally { rmSync(dir, { recursive: true }); }
 });
 
+const LIST_OF_126 = `## The complete list of what is forbidden
+
+Hive Code's hook checks a command before it starts and enforces the list, the same on every agent engine. This is the whole list:
+
+1. Recursive deletion of the system root or of the home directory (\`rm -rf /\`, \`/home\`, \`/etc\`, \`~\`, …)
+2. Formatting a filesystem (\`mkfs*\`)
+3. Writing directly to a block device (\`dd of=/dev/sd*\`)
+4. A fork bomb
+5. Changing the machine's power state (\`shutdown\`, \`reboot\`, \`poweroff\`, \`halt\`). This kills hq and every running shift.
+6. Forced deletion of a git branch (\`git branch -D\`) and removal of a git worktree (\`git worktree remove\`). Another worker may be there now. hq cleans up a task's worktree and branch when the task closes. \`git branch -d\` is allowed.
+7. A direct push to the main branch (\`git push origin main\`). Code gets there through a pull request. Pushing your own branch and \`gh pr merge\` are allowed.
+
+If your command is not one of these, it is allowed. Run it.`;
+
 test('the Authority block of an earlier engine only warns, so an engine update is not stopped by it', () => {
   const dir = copyStarter();
   try {
-    edit(dir, 'company/directives.md', 'except the seven kinds below', 'except the five kinds below');
     const p = join(dir, 'company/directives.md');
-    writeFileSync(p, readFileSync(p, 'utf8').replace(/^[67]\. .*\n/gm, ''));
+    // main from #126 until the list moved to docs/install.md
+    edit(dir, 'company/directives.md', "except the few actions Hive Code's hook stops before they run**, mostly destructive ones. The refusal itself says what was blocked and what to do instead.", 'except the seven kinds below.**');
+    edit(dir, 'company/directives.md', '## Do not invent restrictions', `${LIST_OF_126}\n\n## Do not invent restrictions`);
     const warns = () => {
       const r = run(dir);
       assert.equal(r.code, 0, r.out);
       assert.match(r.out, /^warn .*earlier engine version/m);
     };
+    warns();
+    // main from #29
+    edit(dir, 'company/directives.md', 'except the seven kinds below', 'except the five kinds below');
+    writeFileSync(p, readFileSync(p, 'utf8').replace(/^[67]\. .*\n/gm, ''));
     warns();
     // v0.3.0
     edit(dir, 'company/directives.md', 'Workers run without permission prompts on every agent engine (`bypassPermissions` on Claude Code, approval policy `never` on Codex), because', 'Workers run in `bypassPermissions`, because');
@@ -308,7 +327,7 @@ const starterCases = [
   ['setup done without the owner name', '"owner_name" must be a non-empty name', (d) => edit(d, 'company/org.yaml', 'setup: pending\n', '')],
   ['manager without a name', 'identity "manager" has no name', (d) => edit(d, 'company/org.yaml', 'name: Company manager', 'name:')],
   ['setup flag with another value', '"setup" can only be "pending"', (d) => edit(d, 'company/org.yaml', 'setup: pending\nowner:', 'setup: done\nowner:')],
-  ['generic Authority edited', 'differs from the engine', (d) => edit(d, 'company/directives.md', 'You are allowed everything, except the seven kinds below.', 'You are allowed everything, except the kinds below.')],
+  ['generic Authority edited', 'differs from the engine', (d) => edit(d, 'company/directives.md', 'You are allowed everything, except the few actions Hive Code\'s hook stops before they run', 'You are allowed everything, except what is forbidden')],
   ['generic Authority without its end marker', 'must run from', (d) => edit(d, 'company/directives.md', '<!-- /AUTHORITY -->', '')],
 ];
 

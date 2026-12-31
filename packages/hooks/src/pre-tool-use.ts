@@ -90,7 +90,7 @@ async function mergeGate(payload: unknown, o: PreToolUseOptions): Promise<string
     try { return await Promise.race([checkMerge(command, cwd, o.gh, undefined, owners, contract), late]); } finally { clearTimeout(timer); }
   } catch (e) {
     logHookError(o.stateRoot, 'merge-gate', e);
-    return 'Merge blocked: the review and CI check did not run (an internal error in the hook), and there is no merge without it passing.';
+    return 'Merge blocked: the review and CI check did not run (an internal error in the hook), and there is no merge without it passing. Try again; if it repeats, report it to your team lead, and do not work around it.';
   }
 }
 
@@ -118,7 +118,7 @@ function guardReason(payload: unknown, o: PreToolUseOptions): string | null {
     if (!CHAT_TOOLS.has(String(tool)) && !(tool === 'Bash' && plainGrep(String(args?.command ?? '')))) return CHAT_ONLY;
   }
   let reason: string | null = null;
-  // #480: the seven classes of the Authority section, before anything else.
+  // #480: the classes of authority.ts, before anything else.
   try { reason = bounded(() => checkAuthority(input)); } catch (e) { reason = failed('authority', e); }
   // #115: no writes into the main agent-company checkout.
   if (!reason) try {
