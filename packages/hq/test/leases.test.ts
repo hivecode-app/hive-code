@@ -587,12 +587,13 @@ test('company-run that gave up: the same command goes on from its place; meanwhi
 });
 
 test('company-run that gives up just as its turn came gets the place', async () => {
-  const { env, a, b } = await setup();
+  const { env, a } = await setup();
   try {
-    const held = await a({ class: 'build', run: 'r1' });
-    const waits = await b({ class: 'build', run: 'r2' });
-    await a({ op: 'release', lease: held.lease });
-    assert.equal((await b({ lease: waits.lease, keep: 'same' })).status, 'granted');
+    const box = cpu(env, 15);
+    const waits = await a({ class: 'build', run: 'r1' });
+    assert.equal(waits.status, 'queued');
+    box.idle = 60; // nothing tells the queue: the call itself finds the place
+    assert.equal((await a({ lease: waits.lease, keep: 'same' })).status, 'granted');
   } finally { await env.cleanup(); }
 });
 

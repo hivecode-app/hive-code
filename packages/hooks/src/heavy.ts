@@ -25,15 +25,14 @@ const hitOf = (cls: HeavyHit['class'] | null, what: string): Found => (cls ? { c
 /** ssh flags whose next word is a value, not the host (`ssh -i key -p 22 host cmd`). */
 const SSH_VALUE_FLAGS = new Set('BbcDEeFIiJLlmOoPpQRSWw'.split('').map((c) => `-${c}`));
 
-/** `ssh [flags] host <command…>` → the host and the command it runs there (`doc`, what it reads, when it names none), or null for an interactive ssh. */
-export function sshCommand(args: string[], doc?: string): { host: string; command: string } | null {
+/** `ssh [flags] host <command…>` → the host and the command it runs there ('' when it names none), or null when there is no host. */
+export function sshCommand(args: string[]): { host: string; command: string } | null {
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (a === '--') continue;
     if (a.startsWith('-')) { if (SSH_VALUE_FLAGS.has(a)) i++; continue; }
     const rest = args.slice(i + 1);
-    const command = rest.length && !(doc && /^((ba|z|da)?sh|-s)$/.test(rest.at(-1)!)) ? rest.join(' ') : doc;
-    return command ? { host: a.replace(/^[^@]*@/, ''), command } : null;
+    return { host: a.replace(/^[^@]*@/, ''), command: rest.join(' ') };
   }
   return null;
 }
@@ -211,19 +210,19 @@ function classify(words: string[], doc?: string): Found | null {
   if (args.includes('--help')) return { class: 'focused', what: name };
   if (name === 'find') {
     const at = args.findIndex((a) => a === '-exec' || a === '-execdir');
-    return at < 0 ? null : classify(args.slice(at + 1, args.findIndex((a, k) => k > at && (a === ';' || a === '+')) >>> 0));
+    return at < 0 ? null : classify(args.slice(at + 1, args.findIndex((a, k) => k > at && (a === ';' || a === '+')) >>> 0).map((a) => (a === '{}' ? '*' : a))); // all the files it finds
   }
   if (/^(ba|z|da)?sh$/.test(name)) {
     const c = args.findIndex((a) => /^-[a-z]*c$/.test(a));
     if (c >= 0) return args[c + 1] ? scan(args[c + 1]!) : null;
-    return doc && (args.includes('-s') || args.every((a) => a.startsWith('-'))) ? scan(doc) : null;
+    return doc && (args.includes('-s') || args.every((a, k) => a.startsWith('-') || /^-[a-z]*o$/.test(args[k - 1] ?? ''))) ? scan(doc) : null;
   }
   if (name === 'eval') return scan(args.join(' '));
   // Task 2477: a worker on a node built an APK with `ssh hq-host '… flutter build apk'`; its Gradle and Kotlin daemons
   // stayed in the ssh session's scope, 2.4GB that no project owned, for an hour after the build.
   if (name === 'ssh') {
-    const remote = sshCommand(args, doc);
-    const hit = remote && scan(remote.command);
+    const remote = sshCommand(args);
+    const hit = remote && (remote.command ? scan(remote.command, doc) : doc ? scan(doc) : null);
     return hit ? { ...hit, host: hit.host ?? remote.host } : null;
   }
   if (name === 'flutter') {
@@ -296,11 +295,11 @@ function* segments(command: string): Generator<{ words: string[]; at: number[]; 
   }
 }
 
-/** The first known heavy command in a Bash command line that is not under `company-run`, or null. */
-export function scan(command: string): HeavyHit | null {
+/** The first known heavy command in a Bash command line that is not under `company-run`, or null. `doc`: what the line reads on its input. */
+export function scan(command: string, doc?: string): HeavyHit | null {
   const subs: string[] = [];
   for (const s of segments(command)) {
-    const hit = classify(s.words, s.doc);
+    const hit = classify(s.words, s.doc ?? doc);
     if (hit && hit.class !== 'focused') return hit;
     subs.push(...s.subs.map((x) => x.text));
   }
@@ -329,7 +328,7 @@ function edits(command: string): Edit[] {
       const word = words[i++]!;
       while (['time', 'exec', 'command'].includes(word) && words[i]?.startsWith('-')) i += word === 'exec' && words[i] === '-a' ? 2 : 1;
     }
-    if (i < words.length && basename(words[i]!) === 'company-run') { const hit = ownRun(words, i); if (hit) out.push({ at: at[i]!, text: '', hit }); continue; }
+    if (i < words.length && basename(words[i]!) === 'company-run') { const hit = ownRun(words, i); if (hit) out.push({ at: at[i]!, text: '', hit }); }
     const hit = classify(words, doc);
     // Its lines go to the command's own stderr, also when the command itself is redirected or piped (`2>&1 | tail`).
     // `eval` is the shell's own: there is no program to put under company-run.

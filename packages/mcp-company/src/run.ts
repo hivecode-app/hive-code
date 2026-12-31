@@ -10,7 +10,7 @@
 // hq that does not answer: a restart is waited out (HQ_DOWN_MS), and after it such runs go one at a time by a lock file.
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, fstatSync, writeSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { kindOf } from '@company/hooks/heavy';
 import { ENV, statePaths } from '@company/shared';
@@ -40,7 +40,7 @@ const read = parseRunArgs(process.argv.slice(2));
 if (typeof read === 'string') { say(read); process.exit(2); }
 const parsed: RunArgs = read;
 if (parsed.statusFd !== undefined) try { fstatSync(parsed.statusFd); statusFd = parsed.statusFd; } catch { /* not open: stderr */ }
-let cmd = parsed.cmd;
+const cmd = parsed.cmd;
 
 const paths = statePaths(homedir(), env[ENV.stateDir] || undefined);
 const target: HqTarget = env[ENV.hqUrl] ? { url: env[ENV.hqUrl] } : { socketPath: `${paths.root}/hq.sock` };
@@ -128,7 +128,10 @@ for (;;) {
       queue = false;
       if (await run('flock', ['--version'])) { say('hq לא עונה: הפקודה רצה בלי תור ובלי תקרה'); break; }
       say('hq לא עונה: ריצות כבדות רצות אחת אחת, בלי תקרה. הפקודה רצה, או מחכה שהקודמת תסתיים');
-      cmd = ['flock', '-F', '-w', String(Math.ceil(GIVE_UP_MS / 1000)), '-E', String(BUSY), `${paths.root}/company-run.lock`, ...cmd];
+// The lock is on this process's own open file: it goes when company-run ends, and nothing the command leaves behind holds it.
+      const lock = openSync(`${paths.root}/company-run.lock`, 'a');
+      const code = await new Promise<number>((res) => { spawn('flock', ['-w', String(Math.ceil(GIVE_UP_MS / 1000)), '-E', String(BUSY), '3'], { stdio: ['ignore', 'ignore', 'ignore', lock] }).on('exit', (c) => res(c ?? 1)); });
+      if (code === BUSY) { say(`התור לא הגיע אחרי ${Math.ceil(GIVE_UP_MS / 60_000)} דקות, הפקודה לא רצה (קוד ${BUSY})`); process.exit(BUSY); }
       break;
     }
     lease = turn.lease;
@@ -153,8 +156,10 @@ const stopScope = () => run('systemctl', ['--user', 'stop', `${unitOf(lease)}.sc
 const scopeWorks = plan ? (await run('systemd-run', ['--user', '--scope', '--quiet', '--collect', '--', 'true'])) === 0 : false;
 if (plan && !scopeWorks) say('אין systemd למשתמש במכונה הזו: הפקודה רצה בלי תקרת זיכרון');
 
-// A focused run holds no place, so a full one inside it still waits. flock becomes the command (-F), so a signal reaches it.
+// A focused run holds no place, so a full one inside it still waits.
 const childEnv = !lease ? { ...env, ...(focused && !nested ? {} : { [QUEUED]: '1' }) } : runEnv(mergeEnv(env, plan?.env ?? {}), lease, plan?.task, new URL('../shim', import.meta.url).pathname);
+// Before the command starts: a stop in between would end company-run alone.
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(sig, () => { child.kill(sig); });
 const child = plan && scopeWorks
   ? spawn('systemd-run', systemdRunArgs(lease, plan, cmd), { stdio: 'inherit', env: childEnv })
   : spawn(cmd[0]!, cmd.slice(1), { stdio: 'inherit', env: childEnv });
@@ -162,7 +167,6 @@ const child = plan && scopeWorks
 const ENDED: Record<string, string> = { timeout: 'היא רצה עד התקרה העליונה של המחלקה שלה', released: 'המקום שלה שוחרר', 'shift-ended': 'המשמרת נסגרה', 'connection-lost': 'hq לא שמע ממנה' };
 let ended: string | null = null;
 child.on('error', (e) => { say(`לא הצלחתי להריץ: ${e.message}`); void finish(127); });
-for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(sig, () => { child.kill(sig); });
 
 const beat = plan ? setInterval(async () => {
   try {

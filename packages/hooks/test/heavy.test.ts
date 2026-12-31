@@ -213,6 +213,9 @@ test('other ways to write a heavy command go into the queue too; `--help` does n
   assert.equal(put("sudo bash -s <<'EOF'\ndocker build .\nEOF"), `${RUN('docker')}sudo bash -s <<'EOF'\ndocker build .\nEOF`);
   assert.equal(put('ssh h2 <<EOF\ndocker build .\nEOF'), `9>&2 company-run --status-fd 9 --class docker --machine h2 -- ssh h2 <<EOF\ndocker build .\nEOF`);
   assert.equal(put("ssh h2 bash -s <<'EOF'\ndocker build .\nEOF"), `9>&2 company-run --status-fd 9 --class docker --machine h2 -- ssh h2 bash -s <<'EOF'\ndocker build .\nEOF`);
+  for (const c of ["ssh h2 'bash -s' <<'EOF'\ndocker build .\nEOF", 'ssh h2 bash -se <<EOF\ndocker build .\nEOF']) assert.equal(put(c), `9>&2 company-run --status-fd 9 --class docker --machine h2 -- ${c}`);
+  for (const c of ['bash -euo pipefail <<EOF\nnpm test\nEOF', 'find . -name "*.test.ts" -exec npx jest {} +', 'find . -name "*.test.ts" -exec npx jest {} \\;']) assert.equal(put(c), RUN('test-full') + c);
+  assert.equal(put('company-run -- echo $(npm test)'), `company-run -- echo $(${RUN('test-full')}npm test)`);
   assert.equal(put('find . -name pubspec.yaml -execdir flutter test \\;'), `${RUN('test-full')}find . -name pubspec.yaml -execdir flutter test \\;`);
   for (const c of ['docker build --help', 'flutter test --help', 'cat <<EOF | tee x\nnpm test\nEOF', 'bash run.sh <<EOF\nnpm test\nEOF', 'ssh h2 "cat > x" <<EOF\nnpm test\nEOF', 'find . -name "*.ts"']) assert.equal(queued(c), null, c);
 });

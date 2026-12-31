@@ -216,9 +216,22 @@ test('company-run with no hq: a stop reaches the command itself, not only the lo
   const child = spawn(process.execPath, [RUN, '--', 'sh', '-c', 'echo $$; exec sleep 3600'],
     { env: { PATH: process.env.PATH ?? '', HOME: tmpdir(), COMPANY_HQ_URL: 'http://127.0.0.1:9', COMPANY_RUN_HQ_DOWN_MS: '1', COMPANY_STATE_DIR: stateDir(), ...SHIFT }, stdio: ['ignore', 'pipe', 'ignore'] });
   const pid = Number(await new Promise((res) => child.stdout!.once('data', (d) => res(String(d)))));
-  child.kill('SIGTERM');
-  await new Promise((res) => child.on('exit', res));
-  assert.throws(() => process.kill(pid, 0), /ESRCH/);
+  try {
+    child.kill('SIGTERM');
+    await new Promise((res) => child.on('exit', res));
+    assert.throws(() => process.kill(pid, 0), /ESRCH/);
+  } finally { try { process.kill(pid, 'SIGKILL'); } catch { /* gone, as it should be */ } }
+});
+
+test('company-run with no hq: one at a time, and what a command leaves behind does not hold the lock', { skip: spawnSync('flock', ['--version']).status !== 0 }, async () => {
+  const env = { COMPANY_HQ_URL: 'http://127.0.0.1:9', COMPANY_RUN_HQ_DOWN_MS: '1', COMPANY_STATE_DIR: stateDir(), ...SHIFT };
+  const one = await run(env, ['--', 'sh', '-c', 'sleep 300 >/dev/null 2>&1 & echo $!']);
+  const holder = spawn(process.execPath, [RUN, '--', 'sh', '-c', 'echo in; exec sleep 300'], { env: { PATH: process.env.PATH ?? '', HOME: tmpdir(), ...env }, stdio: ['ignore', 'pipe', 'ignore'] });
+  try {
+    await new Promise((res) => holder.stdout!.once('data', res)); // it got the lock at once
+    const busy = await run({ ...env, COMPANY_RUN_WAIT_MS: '1000' }, ['--', 'echo', 'ran']);
+    assert.deepEqual([busy.code, busy.stdout], [75, '']);
+  } finally { holder.kill('SIGTERM'); process.kill(Number(one.stdout), 'SIGKILL'); }
 });
 
 test('company-run stopped while it waits leaves the queue', async () => {
