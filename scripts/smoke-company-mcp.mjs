@@ -100,6 +100,7 @@ async function run(mcp, tools) {
       withdraw_go: () => ({ ref: `inbox-${row("SELECT id FROM inbox WHERE kind = 'go' ORDER BY id DESC LIMIT 1").id}`, outcome: 'withdrawn', note: 'הבדיקה נגמרה' }),
       open_team: () => ({ name: 'משימת בדיקה', purpose: 'בדיקה של פתיחת צוות', project: PROJECT }),
       close_team: () => ({ team: String(row('SELECT id FROM tasks ORDER BY id DESC LIMIT 1').id), reason: 'הבדיקה נגמרה', force: true }),
+      suspend_team: () => ({ team: String(row('SELECT id FROM tasks ORDER BY id DESC LIMIT 1').id), resume: true }),
       open_ticket: () => ({ repo: 'example/repo', title: 'A test ticket', body: 'Nothing to do' }),
       show: () => ({ title: 'דף בדיקה', html: '<!doctype html><title>x</title><p>שלום</p>' }),
       compose_home: () => ({ blocks: [] }),

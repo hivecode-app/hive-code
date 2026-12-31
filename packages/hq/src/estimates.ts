@@ -286,7 +286,7 @@ export class Estimates {
   }
 
   /**
-   * The task was frozen (parked, or needs-decision): nobody is working on it, so its open estimates close as `frozen` by `by`
+   * The task was frozen (parked, suspended, or needs-decision): nobody is working on it, so its open estimates close as `frozen` by `by`
    * ("הוקפא על ידי …"), with no reminder and no `missed`, even when past due. A task that thaws gets a new estimate from its worker.
    */
   freezeForTask(taskId: number, by: string): number {

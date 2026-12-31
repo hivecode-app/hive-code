@@ -45,13 +45,14 @@ import { UploadError } from './uploads.ts';
 import { autoModeRefusal, markStuck, PERMISSION_MODES, workerTask, type PermissionMode } from './permission-mode.ts';
 import type { Pulled } from './remote-files.ts';
 import { CODEX_LABEL, CODEX_MODEL_LABEL } from './codex-quota.ts';
+import type { TaskRow } from './scheduler.ts';
 import { recordSource } from './task-context.ts';
 import { notClosed, recordChecks, recordClaim, type Found } from './task-proof.ts';
 import { tellNotes, wasTold } from './op-notes.ts';
 import { ASK_HANDOFF } from './scheduler.ts';
 import { needsToLabels } from './nodes.ts';
 
-const OPS: ReadonlySet<OpName> = new Set(['show', 'tell', 'ask', 'remember', 'handoff', 'status', 'open_team', 'close_team', 'request_go', 'open_ticket', 'compose_home', 'withdraw_ask', 'withdraw_go']);
+const OPS: ReadonlySet<OpName> = new Set(['show', 'tell', 'ask', 'remember', 'handoff', 'status', 'open_team', 'close_team', 'suspend_team', 'request_go', 'open_ticket', 'compose_home', 'withdraw_ask', 'withdraw_go']);
 
 export class IngestError extends Error {
   status: number;
@@ -517,6 +518,22 @@ export class Ingest {
         // A missing source or a missing end is only a warning for now, not a rejection.
         const warning = [recordSource(this.hq.store, task.id, a), recordChecks(this.hq.store, task.id, a)].filter(Boolean).join(' ');
         return { ok: true, id: e.id, ref: `task-${task.id}`, result: { task: task.id, state: task.state, ...(warning ? { warning } : {}) } };
+      }
+      case 'suspend_team': {
+        const { scheduler } = this.hq;
+        const find = (k: 'team' | 'for'): TaskRow => {
+          const { task: t, ambiguous } = scheduler.findTeam(need(k));
+          if (ambiguous) {
+            const ids = ambiguous.map((x) => `t${x.id}`).join(', ');
+            throw new IngestError(409, `suspend_team: ${s(a[k])} matches more than one open task (${ids})`, `"${s(a[k])}" מתאים לכמה משימות פתוחות (${ids}). כתבו את המזהה`);
+          }
+          if (!t || t.state === 'done' || t.state === 'closed') throw new IngestError(404, `suspend_team: no open task ${s(a[k])}`, `אין משימה פתוחה "${s(a[k])}"`);
+          return t;
+        };
+        const t = find('team');
+        const r = a.resume === true ? scheduler.suspensions.resume(t, e.identity) : scheduler.suspensions.suspend(t, find('for'), e.identity, s(a.reason));
+        if (!r.ok) throw new IngestError(r.status, `suspend_team: ${r.why}`, r.he);
+        return { ok: true, id: e.id, ref: `task-${t.id}`, result: { task: t.id, state: r.state, ...(r.state === 'suspending' ? { grace_ms: this.hq.cfg.timers.handoffGraceMs } : {}) } };
       }
       case 'close_team': {
         // Closing = completing the task: its shift stops (task_done), the worktree is preserved and removed, and

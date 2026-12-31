@@ -95,7 +95,7 @@ class ToolDetails extends StatelessWidget {
     if (d == null) return const SizedBox.shrink();
     final who = d.who(identityId);
     final c = call;
-    final label = toolLabel(c.name, who.gender);
+    final label = toolLabel(c.name, who.gender, c.input);
     final sections = switch (c.name) {
       'mcp__company__remember' => _remember(context, d, c),
       'mcp__company__tell' => _tell(context, d, c),
@@ -110,7 +110,7 @@ class ToolDetails extends StatelessWidget {
         Padding(
           padding: const EdgeInsetsDirectional.fromSTEB(20, 14, 8, 12),
           child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Padding(padding: const EdgeInsets.only(top: 2), child: Ic(toolIcon(c.name), size: 24, color: p.text)),
+            Padding(padding: const EdgeInsets.only(top: 2), child: Ic(toolIcon(c.name, c.input), size: 24, color: p.text)),
             const SizedBox(width: 12),
             Expanded(
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [

@@ -54,6 +54,8 @@ export interface WakeDeps {
   tz: () => string;
   restWakeMs: number;
   managerId: string;
+  /** Its task is suspended (suspend.ts): its wake waits, and goes once the task is back. */
+  suspended?: (identity: string) => boolean;
   /** The reminder of estimate `id` if it still stands (open, before its due time, its task not frozen), marked as sent; else null. */
   estimateReminder: (id: number) => { body: string } | null;
 }
@@ -157,6 +159,7 @@ export class Wakes {
     }
     for (const w of this.db.prepare('SELECT * FROM wakes WHERE fired_at IS NULL AND closed_at IS NULL AND at <= ? ORDER BY at, id').all(now) as WakeRow[]) {
       if (w.source !== 'worker' && opts.hq === false) continue;
+      if (w.source === 'worker' && this.d.suspended?.(w.identity)) continue;
       if (this.fire(w, now)) out.fired.push(w.id);
     }
     // Taken = read: echoed (`seen`, `handled`), or read without its echo (Codex never sends one: delivery-read.ts).

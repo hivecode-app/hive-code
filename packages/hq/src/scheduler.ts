@@ -17,6 +17,7 @@ import { existsSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { areaOwnerOf, BaseFetchFailed, NOT_LINKED, WORKTREE_MISSING, noWorkers, readCharter, Workspaces, WORKTREES_DOC, type CloseResult } from './workspace.ts';
 import { codexOf } from './codex-quota.ts';
+import { SUSPENDED, Suspensions } from './suspend.ts';
 import { markStuck, type PermissionMode } from './permission-mode.ts';
 import { checksNote, type Found } from './task-proof.ts';
 import { noteOf } from './op-notes.ts';
@@ -268,11 +269,16 @@ export class Scheduler {
   private cfg: HqConfig;
   private shifts: ShiftManager;
   private mailbox: Mailbox;
+  /** Running tasks a lead put aside for an urgent one (suspend_team). */
+  readonly suspensions: Suspensions;
   constructor(store: Store, cfg: HqConfig, shifts: ShiftManager, mailbox: Mailbox) {
     this.store = store;
     this.cfg = cfg;
     this.shifts = shifts;
     this.mailbox = mailbox;
+    this.suspensions = new Suspensions(this, store, cfg, shifts, mailbox);
+    mailbox.suspended = (identity) => this.suspensions.heldFor(identity);
+    mailbox.suspendedNote = (t) => this.suspensions.note(t);
     // A message stale on a node's shift that never took its task: the task moves here, no resurrection (fallbackLocal).
     mailbox.nodeFallback = async (identity) => {
       const t = this.store.db.prepare(`SELECT id FROM tasks WHERE identity = ? AND machine IS NOT NULL AND machine != 'local' AND state != 'done'
@@ -294,7 +300,7 @@ export class Scheduler {
     shifts.on('live', (row) => {
       if (row.task_id == null) return;
       const t = this.task(row.task_id);
-      if (t && (t.state === 'resting' || t.state === 'interrupted')) this.setTaskState(t.id, 'running');
+      if (t && (t.state === 'resting' || t.state === 'interrupted') && !this.suspensions.held(t.id)) this.setTaskState(t.id, 'running');
     });
   }
 
@@ -331,7 +337,7 @@ export class Scheduler {
 
   /** A task that ends (any way) cancels the estimates still open on it; the ones its worker closed with status done are already closed. */
   onTaskDone?: (id: number) => void;
-  /** A task parked or marked needs-decision freezes the estimates open on it (estimates.ts freezeForTask); `by` = who did it. */
+  /** A task parked, suspended or marked needs-decision freezes the estimates open on it (estimates.ts freezeForTask); `by` = who did it. */
   onTaskFrozen?: (id: number, by: string) => void;
   /** The wakes' pass (wakes.ts sweep), first in every sweep and in its own try. */
   onWakes?: () => void;
@@ -367,9 +373,9 @@ export class Scheduler {
    */
   slots() {
     const db = this.store.db;
-    const live = db.prepare(`SELECT s.task_id, s.in_turn, s.state, s.started_at, ${STANDING_SHIFT} AS standing FROM shifts s
+    const live = db.prepare(`SELECT s.identity, s.task_id, s.in_turn, s.state, s.started_at, ${STANDING_SHIFT} AS standing FROM shifts s
       LEFT JOIN identities i ON i.id = s.identity WHERE s.state IN ('starting','live') AND s.kind = 'work' AND s.machine = 'local'`)
-      .all({ mgr: this.cfg.managerId }) as { task_id: number | null; in_turn: number; state: string; started_at: number; standing: number }[];
+      .all({ mgr: this.cfg.managerId }) as { identity: string; task_id: number | null; in_turn: number; state: string; started_at: number; standing: number }[];
     const leadShifts = live.filter((s) => s.standing && s.task_id == null);
     const idle = leadShifts.filter((s) => s.state === 'live' && !s.in_turn).length;
     const active = leadShifts.length - idle;
@@ -399,9 +405,13 @@ export class Scheduler {
     const shortMem = c.free === 0 && tasks + active < this.cfg.capacity.maxSlots && (mp.stalled || mem.availableMb - held - mp.reserveMb < this.cfg.capacity.rssWorkMb);
     const pressure: 'load' | 'memory' | null = overLoad ? 'load' : shortMem ? 'memory' : null;
     // Why memory is short, for the queue's words (pressure-watch): stalling, swap gone, or just not enough free. Over the load too: a p0 waits for it.
+    const awake = new Set(leadShifts.filter((s) => s.state !== 'live' || s.in_turn).map((s) => s.identity));
+    const deciding = awake.size && c.free === 0 && !shortMem ? this.suspensions.deciding().filter((d) => awake.has(d.lead)) : [];
+    const past = deciding.length ? capacity(this.cfg, mem, tasks + active - new Set(deciding.map((d) => d.lead)).size, held).free : 0;
     const memWhy: 'stalled' | 'swap' | null = !shortMem ? null : mp.stalled ? 'stalled' : mp.swapLow ? 'swap' : null;
     return { ...c, free: overLoad ? 0 : c.free, pressure, load, availableMb: Math.round(mem.availableMb), tasks, leads: { active, idle, resting },
-      ...(overLoad ? this.urgentRoom(LOCAL, c.free, shortMem) : {}),
+      ...(overLoad ? this.urgentRoom(LOCAL, c.free || past, shortMem) : {}),
+      ...(past > 0 && !overLoad ? { decidedFor: { free: past, tasks: [...new Set(deciding.map((d) => d.task))] } } : {}),
       ...(memWhy ? { memWhy, psi: mem.psiSome10 ?? null, swapFreeMb: mem.swapFreeMb != null ? Math.round(mem.swapFreeMb) : null } : {}) };
   }
 
@@ -622,6 +632,24 @@ export class Scheduler {
   /** A queued task whose start is under way (the night's empty-slot metric does not count it as waiting). */
   isStarting(id: number): boolean { return this.starting.has(id); }
 
+  /** Its worker said done, or close_team is closing it: its slot frees without anyone's help. */
+  isClosing(t: Pick<TaskRow, 'id' | 'labels'>): boolean { return this.finishing.has(t.id) || t.labels.includes(`"${CLOSING}`); }
+
+  /** The slot `t` holds is one the queued task `f` could take. */
+  roomHelps(f: TaskRow, t: Pick<TaskRow, 'machine'>): boolean {
+    const m = t.machine ?? LOCAL;
+    return f.machine ? f.machine === m : m === LOCAL || this.nodeCandidate(f)?.def.name === m;
+  }
+
+  /** A task in the queue that waits for a slot, memory or load, so a task that steps aside lets it start. */
+  waitsForRoom(t: TaskRow, slots: SlotsView): boolean {
+    const why = this.waitReason(t, slots);
+    return why === 'מחכה למשבצת' || why === BUSY_REASON || (!!t.machine && t.machine !== LOCAL && [`מחכה למשבצת ב-${t.machine}`, `${t.machine} עמוס`].includes(why));
+  }
+
+  /** A node it could go to is being read right now: where it runs is not known yet. */
+  placePending(t: TaskRow): boolean { return [...this.reading.keys()].some((n) => this.couldGoTo(t, n)); }
+
   /**
    * Fill free slots from the queue. Starts run side by side. The caller that ran the pass gets the ids its
    * starts started (after they settle); a call that coalesced into a running pass gets the ids started so far.
@@ -647,7 +675,9 @@ export class Scheduler {
         const nodeFree = new Map(nodes.map((n) => [n.name, n.free]));
         // Task 3602: a machine over its load, for a p0 that has not started: 1 or 0 (urgentRoom).
         const urgentFree = new Map([[LOCAL, here.urgentFree ?? 0], ...nodes.map((n): [string, number] => [n.name, n.urgentFree ?? 0])]);
-        const room = (t: TaskRow, m: string) => Math.max(m === LOCAL ? free : nodeFree.get(m) ?? 0, p0PastLoad(t) ? urgentFree.get(m) ?? 0 : 0);
+        // The lead awake over an urgent task does not hold the slot against it (suspend.ts deciding).
+        let decided = here.decidedFor?.free ?? 0;
+        const room = (t: TaskRow, m: string) => Math.max(m === LOCAL ? free : nodeFree.get(m) ?? 0, m === LOCAL && here.decidedFor?.tasks.includes(t.id) ? decided : 0, p0PastLoad(t) ? urgentFree.get(m) ?? 0 : 0);
         // A standing worker takes one task at a time: one starting in this fill holds it too.
         const busy = new Set([...this.starting.keys()].map((id) => this.task(id)?.identity).filter((x): x is string => !!x));
         let queue = this.queue();
@@ -660,7 +690,7 @@ export class Scheduler {
         const queued = new Set(queue.map((t) => t.id));
         for (const id of this.noRoomSince.keys()) if (!queued.has(id)) this.noRoomSince.delete(id);
         for (let t of queue) {
-          if (this.starting.has(t.id) || this.fallingBack.has(t.id)) continue;
+          if (this.starting.has(t.id) || this.fallingBack.has(t.id) || this.suspensions.holds(t.id)) continue;
           // #224: placed on a node that is switched off now (or gone from the config): back to the queue, unplaced.
           if (t.machine && t.machine !== LOCAL && (!this.nodes?.get(t.machine) || !this.store.toggle(nodeToggle(t.machine)))) {
             this.store.bg(this.unpin(t, 'node switched off'), 'scheduler.unpin');
@@ -681,7 +711,7 @@ export class Scheduler {
           this.noRoomSince.delete(t.id);
           if (this.reading.size && [...this.reading.keys()].some((n) => this.couldGoTo(t, n))) continue;
           // The queue is in the order of priority: past the p0s, the room over the load is nobody's.
-          if (free <= 0 && ![...nodeFree.values()].some((n) => n > 0) && !(t.priority === 0 && [...urgentFree.values()].some((n) => n > 0))) break;
+          if (free <= 0 && decided <= 0 && ![...nodeFree.values()].some((n) => n > 0) && !(t.priority === 0 && [...urgentFree.values()].some((n) => n > 0))) break;
           let machine = this.placeFor(t, nodeFree);
           // No room here even past the load (memory, slots): a node that is only over its load takes it.
           if (machine === LOCAL && p0PastLoad(t) && room(t, LOCAL) <= 0) machine = this.placeFor(t, urgentFree);
@@ -710,6 +740,7 @@ export class Scheduler {
           this.lastStartAt.set(t.id, this.store.now());
           this.starting.set(t.id, machine);
           if (t.priority === 0) this.p0Tried.set(machine, { id: t.id, at: this.store.now() });
+          if (machine === LOCAL) decided--;
           if ((machine === LOCAL ? free : nodeFree.get(machine) ?? 0) <= 0) urgentFree.set(machine, 0);
           else if (machine === LOCAL) free--; else nodeFree.set(machine, nodeFree.get(machine)! - 1);
           starts.push(this.start(t, machine).then((ok) => {
@@ -732,6 +763,7 @@ export class Scheduler {
       if (this.refill) { this.refill = false; this.store.bg(this.fill(), 'scheduler.refill'); }
     });
     await this.filling;
+    try { this.suspensions.urgentWaits(); } catch (e) { this.store.emit('loop.error', null, { loop: 'suspend.urgentWaits', error: (e as Error).message }); }
     await Promise.all(starts);
     try { this.afterFill(); } catch (e) { this.store.emit('loop.error', null, { loop: 'scheduler.afterFill', error: (e as Error).message }); }
     // A start that failed held a slot it never used, and a pass during a launch saw that slot twice: one more
@@ -751,6 +783,7 @@ export class Scheduler {
     const turn = (m: string) => (this.p0Tried.get(m)?.id === t.id ? 'ניסיון חוזר בעוד רגע' : turnReason(m));
     if (!this.store.toggle('scheduler')) return 'התור עצור';
     if (this.starting.has(t.id)) return 'מתחילה עכשיו';
+    if (this.suspensions.holds(t.id)) return this.suspensions.reason(t.id) ?? 'מושעית';
     if (this.fallingBack.has(t.id) && t.machine && t.machine !== LOCAL) return `חוזרת מ-${t.machine}`;
     if (this.dormant(t.project)) return 'הפרויקט לא פעיל';
     if (t.identity && this.standing(t.identity) && this.workerBusy(t.identity, t.id) && !p0NotStarted(t)) {
@@ -862,7 +895,7 @@ export class Scheduler {
       if (!ids.length || ids.every((id) => this.mailbox.get(id))) continue;
       const mins = Math.round((this.store.now() - t.created_at) / 60_000);
       const body = [`Task ${t.ref ?? `#${t.id}`} (${t.title}) at p${t.priority} has not started yet, ${mins} minutes after it was opened. Why: ${this.waitReason(t, slots)}.`,
-        'If it cannot wait: move it to p0, free whoever it waits for, or close it and open it again without `assignee`.'].join('\n');
+        `If it cannot wait: move it to p0, suspend a less urgent running task for it (\`suspend_team\` with \`for: "t${t.id}"\`), free whoever it waits for, or close it and open it again without \`assignee\`.`].join('\n');
       const own = `Task ${t.ref ?? `#${t.id}`} (${t.title}) at p${t.priority}, assigned to you, has waited ${mins} minutes for you to be free. If the task you are on is only waiting, close or hand it over, or write to the opener that you will not get to it soon.`;
       to.forEach((id, i) => { if (!this.mailbox.get(ids[i]!)) this.mailbox.tell({ msg_id: ids[i]!, from: 'hq', to: id, kind: 'system', priority: 'next', body: id === worker ? own : body }); });
       this.store.emit('task.late_start', t.identity, { id: t.id, minutes: mins, to });
@@ -885,9 +918,9 @@ export class Scheduler {
     const known = new Set(rows.map((r) => Number(r.key.slice('task_stopped.'.length))));
     for (const t of this.store.db.prepare(`SELECT * FROM tasks WHERE state = 'interrupted'`).all() as TaskRow[]) {
       const cur = t.identity ? this.shifts.current(t.identity) : undefined;
-      if (cur && cur.task_id === t.id && cur.state === 'live') this.setTaskState(t.id, 'running');
+      if (cur && cur.task_id === t.id && cur.state === 'live') { if (!this.suspensions.held(t.id)) this.setTaskState(t.id, 'running'); }
       // Interrupted before this was deployed: its clock starts now (no burst of old notices at deploy), the reason unknown.
-      else if (!known.has(t.id)) { this.store.setMeta(STOPPED_META(t.id), JSON.stringify({ at: now, reason: null })); known.add(t.id); }
+      else if (!known.has(t.id) && !this.suspensions.get(t.id)) { this.store.setMeta(STOPPED_META(t.id), JSON.stringify({ at: now, reason: null })); known.add(t.id); }
     }
     let slots: ReturnType<Scheduler['slots']> | undefined;
     // The queue switched off on purpose: nothing starts, and that is not news (its clocks keep, and tell once it is on).
@@ -1035,11 +1068,13 @@ export class Scheduler {
     const fresh = assigned && this.shifts.last(identity)?.task_id !== t.id;
     // Composed before the launch: between the running state and the message there is nothing to wait for.
     const context = await this.taskContext(t);
+    const suspended = this.suspensions.comingBack(t.id);
     let row;
     try {
       // spareTurn: a message may have started a turn during the worktree setup. The task waits for it, no backoff.
       row = await this.shifts.request(identity, { kind: 'work', reason: 'task', taskId: t.id, cwd: ws?.path, forceNew: fresh, spareTurn: fresh });
     } catch (e) {
+      this.suspensions.came(t.id, false);
       if (!(e instanceof ShiftBusyError)) {
         // #224: a launch that failed (spawn, systemd) tries again after a longer backoff; his inbox hears nothing.
         this.startFailed(t.id, `launch: ${(e as Error).message}`);
@@ -1048,6 +1083,7 @@ export class Scheduler {
       this.lastStartAt.delete(t.id);
       return false;
     }
+    this.suspensions.came(t.id, true);
     // The identity already had a live shift (no new launch): bind the task to it so its end closes the loop.
     if (row.task_id !== t.id) this.shifts.setFields(row.id, { task_id: t.id });
     const set = this.store.db.prepare(`UPDATE tasks SET state = 'running', shift_id = ?, started_at = COALESCE(started_at, ?), updated_at = ?
@@ -1063,7 +1099,7 @@ export class Scheduler {
     const stopped = this.briefHeld(t.id);
     this.mailbox.tell({ msg_id: `task-${t.id}-${row.id}-${row.started_at}`, from: openedBy ?? lead ?? 'hq', to: identity, priority: 'next',
       body: [stopped ? `משימה ${t.id} ממשיכה מה-\`handoff\`. ההנחיה המקורית לא מצורפת בכוונה: מנגנון הבטיחות עצר בקשה בשיחה קודמת שלה. מה שנעצר נשאר סגור, ואם חסר משהו להמשך, שואלים את מי שפתח את המשימה.`
-        : `Task ${t.ref ?? `#${t.id}`}: ${t.title}`, ws?.note, assigned ? this.standingNote(t, openedBy ?? lead) : null, stopped ? null : t.body, checksNote(this.store, t.id, { words: !stopped }), this.promptNote(), stopped ? null : context]
+        : `Task ${t.ref ?? `#${t.id}`}: ${t.title}`, suspended, ws?.note, assigned ? this.standingNote(t, openedBy ?? lead) : null, stopped ? null : t.body, checksNote(this.store, t.id, { words: !stopped }), this.promptNote(), stopped ? null : context]
         .filter(Boolean).join('\n\n') });
     return true;
   }
@@ -1532,7 +1568,7 @@ export class Scheduler {
     }
     // On a node and its worker never took the task (did not come up, exited before accepting): it runs here instead.
     if (reason === NODE_FALLBACK) return; // fallbackLocal sets the task itself
-    if (t && (machine ?? LOCAL) !== LOCAL && !['task_done', 'rest', 'account_switch', MODEL_FRESH].includes(reason) && this.neverTook(t)) {
+    if (t && (machine ?? LOCAL) !== LOCAL && !['task_done', 'rest', 'account_switch', MODEL_FRESH, SUSPENDED].includes(reason) && this.neverTook(t)) {
       this.store.bg(this.fallbackLocal(taskId, reason), 'scheduler.node_fallback');
       return;
     }
@@ -1541,7 +1577,8 @@ export class Scheduler {
     const brief = t && row ? this.mailbox.get(this.briefId(taskId, row)) : undefined;
     let taken = true;
     if (brief && brief.to_identity === t?.identity) {
-      if (brief.state === 'queued' && !['task_done', 'rest', 'account_switch', MODEL_FRESH, 'resurrect', BRIEF_FAILED].includes(reason)) {
+      if (brief.state === 'queued' && reason === SUSPENDED) this.mailbox.dropTaskPrompts(brief.to_identity, taskId, 'suspended before the brief was taken: its return sends one', `task-${taskId}-${brief.to_identity}-`);
+      if (brief.state === 'queued' && !['task_done', 'rest', 'account_switch', MODEL_FRESH, 'resurrect', BRIEF_FAILED, SUSPENDED].includes(reason)) {
         this.mailbox.dropTaskPrompts(brief.to_identity, taskId, `brief not taken (${reason}): the task starts again`, `task-${taskId}-${brief.to_identity}-`);
         this.startFailed(taskId, brief.error ?? reason);
         taken = false;
@@ -1559,14 +1596,16 @@ export class Scheduler {
     if (reason === 'account_switch' || reason === MODEL_FRESH) return;
     // done: closed by the worker. rest: idle worker released its process, the task waits for its next
     // message (not re-queued, or it would restart forever). Anything else: back to the head of the queue.
-    const next = reason === 'task_done' ? 'done' : reason === 'rest' ? 'resting' : t.worktree ? 'interrupted' : 'queued';
+    const aside = [SUSPENDED, 'rest'].includes(reason) && this.suspensions.get(taskId) != null;
+    const next = reason === 'task_done' ? 'done' : reason === 'rest' && !aside ? 'resting' : t.worktree ? 'interrupted' : 'queued';
     this.store.db.prepare('UPDATE tasks SET state = ?, updated_at = ? WHERE id = ?').run(next, this.store.now(), taskId);
     this.store.emit('task.state', t.identity, { id: taskId, state: next, reason });
     if (taken) this.onTaskRunEnded?.(t, reason, next, row);
     // #175: no one is on it now; whatever it waited for told a process that is gone. hq wakes it (wakes.ts onRest).
     if (next === 'resting') this.onTaskRested?.(taskId);
     // Stopped mid-way (the watchdog, a crash): it goes back to the head of the queue, and stoppedTasks() tells if it does not come back.
-    if (next === 'interrupted' || next === 'queued') this.store.setMeta(STOPPED_META(taskId), JSON.stringify({ at: this.store.now(), reason }));
+    if (aside) this.suspensions.ended(t);
+    else if (next === 'interrupted' || next === 'queued') this.store.setMeta(STOPPED_META(taskId), JSON.stringify({ at: this.store.now(), reason }));
     if (next === 'done') { this.closeWorktree(taskId); this.taskEnded(taskId); }
   }
 
@@ -1862,6 +1901,7 @@ export class Scheduler {
       return { ok: false, he: 'לא נמצאה משמרת חיה שלך לקשר אליה את המשימה.' };
     }
     if (t.shift_id === shift.id && shift.task_id === id && t.state === 'running') return { ok: true, already: true };
+    if (this.suspensions.held(id)) return { ok: false, he: `המשימה ${t.ref ?? `#${id}`} מושעית. אם ${this.mailbox.names.owner.name} ביקש להמשיך עכשיו: \`suspend_team\` עם \`team: "t${id}"\` ו-\`resume: true\`.` };
     if (this.starting.has(id)) return { ok: false, he: `hq כבר פותח את המשימה ${t.ref ?? `#${id}`} בסשן חדש. היא תגיע אלייך שם.` };
     // Another task of its is starting: that start opens a new session (forceNew) and would stop this one, task and all.
     const other = [...this.starting.keys()].map((k) => this.task(k)).find((x) => x && x.id !== id && x.identity === identity);
@@ -2122,6 +2162,7 @@ export class Scheduler {
     await this.ensureResidents();
     await this.closeOverdue();
     await this.restOnPressure();
+    await this.suspensions.sweep();
     await this.fill();
     this.lateStarts();
     this.stoppedTasks();
