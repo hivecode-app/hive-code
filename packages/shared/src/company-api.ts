@@ -8,9 +8,11 @@
 //     Idempotent on WalEntry.id: hq must accept a replay of an id it already
 //     stored and answer with the same ack. 4xx = permanent reject (the client
 //     marks the entry failed and stops retrying); 5xx / network = retry.
-//     A 4xx body is {ok:false, error, reason?}: `reason` is the Hebrew cause. hq
-//     also tells the sender (from `hq`, ref = entry id) and emits `op.rejected`,
-//     since the client answered {queued:true} long before (#69).
+//     A 4xx body is {ok:false, error, reason?}: `reason` is the Hebrew cause.
+//     With `listening: true` the worker's tool call still waits, so a rejection
+//     and OpAck.notes reach it in the tool result. Without it hq sends them as
+//     messages (from `hq`, ref = entry id). A client whose caller stopped
+//     waiting before the reply came sends the entry again without `listening`.
 //   POST /v1/recall   body: RecallRequest   -> 200 RecallResponse
 //     Read-only. The client gives up after 3s and falls back to grepping the
 //     memory/ files of the company repo, marking the answer partial.
@@ -32,11 +34,17 @@ export interface WalEntry {
   sessionId: string | null;
   op: OpName;
   args: Record<string, unknown>;
+  /** Of one attempt, never in the WAL: the tool call is still waiting for the reply. */
+  listening?: boolean;
 }
+
+/** What the worker must hear about an op that was accepted. `id` is the message it becomes when no tool call waits for it. */
+export interface OpNote { id: string; body: string; priority: 'now' | 'next'; ref?: string }
 
 export interface OpAck {
   ok: true;
   id: string;
+  notes?: OpNote[];
   /** Optional ids hq assigned, e.g. message id `m-8812` for tell/ask. */
   ref?: string;
   result?: unknown;

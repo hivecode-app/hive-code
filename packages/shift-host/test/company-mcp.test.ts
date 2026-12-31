@@ -66,7 +66,7 @@ test('every company tool is offered, and a call reaches hq; next to the guard an
     const root = tmp(); const hq = await fakeHq();
     const s = open(root, server(root, { COMPANY_HQ_URL: hq.url }).handle, guard ? { preToolUse: async () => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'no' } }) } : {});
     const r = await s.call('status', { state: 'working' });
-    assert.equal(r.error, false); assert.match(r.text, /"queued":true/);
+    assert.equal(r.error, false); assert.match(r.text, /"ok":true/);
     const init = s.events.find((e) => e.kind === 'init');
     assert.deepEqual(init?.kind === 'init' && init.tools.filter((t) => t.startsWith('mcp__')).sort(), TOOLS.map((t) => `mcp__company__${t.name}`).sort());
     while (!hq.seen.length) await new Promise((res) => setTimeout(res, 5));
@@ -149,7 +149,7 @@ test('recall without hq answers from the files, and does not hold up the event l
 });
 
 test('a long word in a message does not hold up the event loop', async () => {
-  const s = server(tmp());
+  const s = server(tmp(), { COMPANY_HQ_URL: (await fakeHq()).url });
   const t = performance.now();
   await s.handle(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'tell', arguments: { to: 'x', body: 'a'.repeat(1_000_000) } } }));
   assert.ok(performance.now() - t < 2000, `took ${Math.round(performance.now() - t)} ms`);

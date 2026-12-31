@@ -25,6 +25,7 @@ import 'head.dart';
 import 'home_blocks.dart';
 import 'home_quota.dart';
 import 'home_usage.dart';
+import '../project_mark.dart';
 
 /// "שני דברים", "3 דברים": a count in words for one and two, as people say it.
 String _count(int n, String one, String two, String many) => n == 1 ? one : n == 2 ? two : '$n $many';
@@ -239,26 +240,6 @@ class _Inset extends StatelessWidget {
   Widget build(BuildContext context) { UiCopy.watch(context); return Padding(padding: const EdgeInsetsDirectional.only(start: 68), child: Container(height: 1, color: context.p.line)); }
 }
 
-/// The project's mark: its icon on a circle in its tone. The name is always beside it.
-class ProjectFace extends StatelessWidget {
-  const ProjectFace({super.key, required this.symbol, this.tone, this.size = 40});
-  final String symbol;
-  final String? tone;
-  final double size;
-  @override
-  Widget build(BuildContext context) {
-    UiCopy.watch(context);
-    final (bg, fg) = context.p.identity(tone);
-    return Container(
-      width: size,
-      height: size,
-      alignment: Alignment.center,
-      decoration: BoxDecoration(shape: BoxShape.circle, color: bg),
-      child: Ic(symbol, size: size * 0.5, color: fg),
-    );
-  }
-}
-
 /// A project in two lines: tone, icon and name, and how many wait for him; then what runs and who, what is
 /// queued, or "שקט" and the last thing that finished. A tap opens the project.
 class ProjectRowV2 extends StatelessWidget {
@@ -275,8 +256,6 @@ class ProjectRowV2 extends StatelessWidget {
     final p = context.p;
     final d = StoreScope.of(context).data!;
     final l = line;
-    final project = d.projects.where((x) => x.id == l.id).firstOrNull;
-    final tone = d.teamTone(project?.teamId ?? l.id);
     String name(String id) => d.who(id).name;
     final who = l.who.isEmpty ? '' : (l.who.length == 1 ? name(l.who.first) : UiCopy.copy.more3(name(l.who.first), l.who.length - 1));
     final second = T.small.copyWith(color: p.text2, height: 19 / 13);
@@ -306,7 +285,7 @@ class ProjectRowV2 extends StatelessWidget {
           child: Padding(
             padding: const EdgeInsetsDirectional.fromSTEB(16, 12, 16, 12),
             child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              ProjectFace(symbol: l.symbol, tone: tone),
+              ProjectMark.of(d, l.id),
               const SizedBox(width: 12),
               Expanded(
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [

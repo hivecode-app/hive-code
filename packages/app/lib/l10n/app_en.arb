@@ -3987,5 +3987,30 @@
   "docEnlarge": "Enlarge the image",
   "linkNotOpened": "The link did not open",
   "linkPageFailed": "The page did not open",
-  "linkPageMissing": "This page was not found. You can ask for a new link in the chat"
+  "linkPageMissing": "This page was not found. You can ask for a new link in the chat",
+  "iconTitle": "Icon for {name}",
+  "@iconTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "iconLetter": "The first letter of the name",
+  "iconLooking": "Looking for icons that fit",
+  "iconNone": "No icons came. You can try again, or keep what there is.",
+  "iconNotSaved": "The choice was not saved. Try again.",
+  "iconDescribe": "Or describe the icon you want",
+  "iconExample": "A dog looking for a bone",
+  "iconSuggest": "Search",
+  "iconEdit": "Edit the icon",
+  "setupIconHint": "Every project you mark gets an icon. Tap its circle to change it.",
+  "iconChange": "Change the icon of {name}",
+  "@iconChange": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  }
 }

@@ -19,6 +19,7 @@ import '../home/home_screen.dart';
 import '../blocks/blocks.dart';
 import '../nav.dart';
 import 'convs_v2.dart' show WordFit;
+import '../project_mark.dart';
 
 /// One row of "בוער" or "מחכה לך".
 class HeadLine {
@@ -288,7 +289,7 @@ class _Face extends StatelessWidget {
       width: dim + 4,
       height: dim + 2,
       child: Stack(clipBehavior: Clip.none, children: [
-        Container(
+        if (ProjectMark.ofLead(d, id, size: dim) case final mark?) mark else Container(
           width: dim,
           height: dim,
           alignment: Alignment.center,

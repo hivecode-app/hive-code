@@ -21,6 +21,7 @@ import '../entity_link.dart';
 import '../nav.dart';
 import 'data.dart';
 import 'parts.dart';
+import '../project_mark.dart';
 
 const _kRow = 30.0;
 const _kBar = 18.0;
@@ -395,7 +396,7 @@ class _LaneRow extends StatelessWidget {
                 width: label,
                 height: _kRow,
                 child: Row(children: [
-                  Ic(lane.symbol, size: 16, color: p.text2),
+                  StoreScope.of(context).data == null ? ProjectMark(name: lane.name, size: 22) : ProjectMark.of(StoreScope.of(context).data!, lane.id, size: 22),
                   const SizedBox(width: 6),
                   Expanded(child: Text(lane.name, maxLines: 1, overflow: TextOverflow.ellipsis, textScaler: scaler, style: nameStyle.copyWith(color: p.text))),
                 ]),

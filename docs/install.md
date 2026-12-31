@@ -53,7 +53,21 @@ The installer prints each of its eight steps as it goes. Its output is in Hebrew
 
 If it stops halfway, fix what it reported and run the same command again. It continues from what is already installed.
 
-Workers run with full permissions, but seven kinds of commands are always refused, in every installation: a recursive delete of `/`, your home or a system directory, formatting a filesystem, writing directly to a disk, a fork bomb, shutting down or rebooting the server, deleting a git branch by force or removing a git worktree (another worker may be in it), and pushing directly to the main branch.
+Workers run with full permissions, except for [a few commands](#what-workers-cannot-run) that are always refused.
+
+## What workers cannot run
+
+The same in every installation and on every agent engine. The check runs before the command starts, and the refusal tells the worker what was blocked and what to do instead. Workers' instructions do not repeat this list.
+
+1. **Deleting the system or a home:** a recursive delete of `/`, a home directory or a system directory (`rm -rf /`, `~`, `/etc`).
+2. **Formatting a filesystem:** `mkfs*`.
+3. **Writing directly to a disk:** `dd of=/dev/sd*`, or a redirect to it.
+4. **A fork bomb.**
+5. **Shutting down or rebooting the server:** `shutdown`, `reboot`, `poweroff`, `halt`. It stops `hq` and every running shift.
+6. **Deleting a git branch by force, or removing a git worktree:** `git branch -D`, `git worktree remove`. Another worker may be in it. `hq` cleans up when a task closes, and `git branch -d` works.
+7. **Pushing directly to the main branch:** `git push origin main`. Code gets there through a pull request. Pushing another branch and `gh pr merge` work.
+
+It is a guard against mistakes, not a sandbox: a script file is not read. The code is `packages/hooks/src/authority.ts`. Two more checks run at the same point: no edits in the [main checkouts](architecture.md#the-company-repository), and no merge without an approving review and green CI.
 
 ## Pair your phone
 

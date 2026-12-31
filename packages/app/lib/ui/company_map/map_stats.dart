@@ -4,7 +4,9 @@ import 'package:agent_company/l10n/ui_copy.dart';
 import 'package:flutter/material.dart';
 
 import '../../theme/tokens.dart';
+import '../../data/store.dart';
 import '../common.dart';
+import '../project_mark.dart';
 import '../../model/map_day.dart';
 
 const _tab = [FontFeature.tabularFigures()];
@@ -51,8 +53,9 @@ class MapStats extends StatelessWidget {
   Widget _project(BuildContext context, String id) {
     final t = day.teams.where((t) => t.id == id).firstOrNull;
     if (t == null) return Text(id, style: T.row2.copyWith(color: context.p.text), textDirection: TextDirection.ltr);
+    final d = StoreScope.maybeOf(context)?.data;
     return Row(children: [
-      Monogram(letter: '', symbol: t.symbol, size: AvSize.xs, tone: t.tone, toned: true),
+      if (d != null && d.projects.any((p) => p.id == t.project)) ProjectMark.of(d, t.project!, size: 22) else Monogram(letter: '', symbol: t.symbol, size: AvSize.xs, tone: t.tone, toned: true),
       const SizedBox(width: 10),
       Flexible(child: Text(t.name, style: T.row2.copyWith(color: context.p.text))),
     ]);

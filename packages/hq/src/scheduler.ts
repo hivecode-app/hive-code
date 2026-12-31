@@ -19,7 +19,8 @@ import { areaOwnerOf, BaseFetchFailed, NOT_LINKED, WORKTREE_MISSING, noWorkers, 
 import { codexOf } from './codex-quota.ts';
 import { SUSPENDED, Suspensions } from './suspend.ts';
 import { markStuck, type PermissionMode } from './permission-mode.ts';
-import { checksNote } from './task-proof.ts';
+import { checksNote, type Found } from './task-proof.ts';
+import { noteOf } from './op-notes.ts';
 import { LOCAL, NEEDS_LOCAL, NodeUnreachable, TASK_TMP_TIMEOUT_MS, nodeCanHost, PORTABLE_AWAY_MS, nodeToggle, RemoteWorkspaces, type Nodes, type RemoteNode } from './nodes.ts';
 import type { TaskTmpResult } from '../../../scripts/disk-clean.mjs';
 import { execFile } from './spawner.ts';
@@ -222,6 +223,8 @@ export const BUSY_REASON = 'השרת עמוס';
 export const TURN_REASON = 'השרת עמוס, ומשימה דחופה אחרת עולה עכשיו';
 const turnReason = (machine: string): string => machine === LOCAL ? TURN_REASON : `${machine} עמוס, ומשימה דחופה אחרת עולה שם עכשיו`;
 
+export const ASK_HANDOFF = `Before the task closes, write a \`handoff\`: ${LAST_HANDOFF}. Only that: no message to anyone, and no \`status\` again. The task closes by itself right after it.`;
+
 export class Scheduler {
   /** Memory the company-run leases hold on this machine (hq sets it from the leases). */
   heldMb: () => number = () => 0;
@@ -237,6 +240,8 @@ export class Scheduler {
   taskContext: (t: TaskRow) => Promise<string | null> = async () => null;
   /** What keeps a task from closing on its worker's word (task-proof.ts), wired by hq; null = nothing. */
   missingProof: (t: TaskRow) => Promise<string | null> = async () => null;
+  /** The same look while the worker's `status` done still waits for its answer (ingest.ts). */
+  proofAtCall: (t: TaskRow, op: string, a: Record<string, unknown>) => Promise<Found> = async () => ({ missing: [], unverified: [], unmet: [] });
   afterFill: () => void = () => {};
   /** spin-watch.ts: a run that took its task ended; and a worker whose task is parked, which nothing wakes until its lead writes. */
   onTaskRunEnded: ((t: TaskRow, reason: string, next: string, row?: { id: string; started_at: number }) => void) | null = null;
@@ -1770,7 +1775,10 @@ export class Scheduler {
   }
 
   /** Tasks whose worker's status done waits for its turn: the latest call's op and onClose win. */
-  private finishing = new Map<number, { opId: string; doneAt: number; onClose?: () => void }>();
+  private finishing = new Map<number, { opId: string; doneAt: number; onClose?: () => void; held?: boolean }>();
+
+  /** A newer `status` done was refused in its call: the one that waits for the turn does not close the task, or say the same again. */
+  holdClose(id: number): void { const f = this.finishing.get(id); if (f) f.held = true; }
 
   /**
    * status done from the worker (#118). Its turn ends first: the text it is still writing may be his reply, and a stop
@@ -1793,6 +1801,7 @@ export class Scheduler {
         if (!t || t.state === 'done') return 'skipped';
         const waiting = this.mailbox.unanswered(identity, t.started_at ?? t.created_at);
         const last = this.finishing.get(id)!;
+        if (last.held) return 'skipped';
         if (waiting.length) {
           this.mailbox.tell({ msg_id: `${last.opId}-waiting`, from: 'hq', to: identity, kind: 'system', priority: 'now', ref: waiting.at(-1)!.id,
             body: `The task was not closed: ${waitingLine(waiting.map((m) => (this.shifts.closedByStop(m.id) ? { body: m.id } : m)), this.mailbox.names.owner.name, true)}. Answer ${g(this.mailbox.names.owner, 'him', 'her')} with \`tell\` to \`owner\`, then \`status\` with \`state: "done"\` again.` });
@@ -1803,8 +1812,7 @@ export class Scheduler {
         const gos = this.mailbox.openGos(identity, t.started_at ?? t.created_at);
         if (gos.length) {
           this.mailbox.tell({ msg_id: `${last.opId}-go-open`, from: 'hq', to: identity, kind: 'system', priority: 'now', ref: `inbox-${gos[0]!.id}`,
-            body: `The task was not closed: the GO request "${gos[0]!.headline ?? gos[0]!.title}" (inbox ${gos[0]!.id}) is still open with ${this.mailbox.names.owner.name}. `
-              + `Wait for the answer (it reaches you as a message), act on it, then \`status\` with \`state: "done"\` again.` });
+            body: this.goOpen(gos[0]!) });
           this.store.emit('task.close_waiting', identity, { id, go: gos.map((x) => x!.id) });
           return 'waiting';
         }
@@ -1832,15 +1840,33 @@ export class Scheduler {
     } finally { this.finishing.delete(id); }
   }
 
+  /** Why a task does not close while its worker's GO request waits. */
+  goOpen(go: NonNullable<ReturnType<Mailbox['openGos']>[number]>): string {
+    return `The task was not closed: the GO request "${go.headline ?? go.title}" (inbox ${go.id}) is still open with ${this.mailbox.names.owner.name}. `
+      + 'Wait for the answer (it reaches you as a message), act on it, then `status` with `state: "done"` again.';
+  }
+
+  /** The shift of a task worker that is about to close without a handoff, while its conversation is in the prompt cache; null = nothing to ask for. */
+  owesHandoff(identity: string): ShiftRow | null {
+    const cur = this.shifts.current(identity);
+    if (getIdentity(this.store, identity)?.team_kind !== 'task') return null;
+    if (cur?.kind !== 'work' || cur.state !== 'live' || cur.context_tokens == null || lastHandoff(this.store, identity, this.store.now())?.covers) return null;
+    return cur;
+  }
+
   /**
    * A task worker that closes without a handoff writes it now, while its conversation is in the prompt cache: later his
    * questions are answered from it (finished-brief.ts). Asked once per close, and the task closes with or without it.
    * True = asked, and it came or the wait is over.
    */
   private async askLastHandoff(id: number, identity: string, opId: string): Promise<boolean> {
-    const cur = this.shifts.current(identity);
-    if (getIdentity(this.store, identity)?.team_kind !== 'task') return false;
-    if (cur?.kind !== 'work' || cur.state !== 'live' || cur.context_tokens == null || lastHandoff(this.store, identity, this.store.now())?.covers) return false;
+    const cur = this.owesHandoff(identity);
+    if (!cur) return false;
+    // Its `status` was answered with this, and the turn ended without one: that was the one time.
+    if (noteOf(this.store, opId, 'handoff') && !this.mailbox.get(`${opId}-handoff`)) {
+      this.store.emit('task.no_handoff', identity, { id, shift: cur.id });
+      return false;
+    }
     await new Promise<void>((resolve) => {
       const over = () => { off(); this.shifts.off('ended', onEnded); clearTimeout(timer); resolve(); };
       const onEnded = (r: ShiftRow) => { if (r.id === cur.id) over(); };
@@ -1849,7 +1875,7 @@ export class Scheduler {
       timer.unref();
       this.shifts.on('ended', onEnded);
       this.mailbox.tell({ msg_id: `${opId}-handoff`, from: 'hq', to: identity, kind: 'system', priority: 'now',
-        body: `Before the task closes, write a \`handoff\`: ${LAST_HANDOFF}. Only that: no message to anyone, and no \`status\` again. The task closes by itself right after it.` });
+        body: ASK_HANDOFF });
     });
     return true;
   }

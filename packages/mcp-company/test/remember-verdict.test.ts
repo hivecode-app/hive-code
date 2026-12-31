@@ -4,7 +4,7 @@ import type { WalEntry } from '@company/shared';
 import { createServer } from '../src/rpc.ts';
 import { TOOLS } from '../src/tools.ts';
 
-test('remember with replaces, restores or review_at answers with the verdict of hq; without them it does not wait', async () => {
+test('remember with replaces, restores or review_at answers with the verdict of hq, like any other', async () => {
   const waited: string[] = [];
   const sent: WalEntry[] = [];
   const server = createServer({
@@ -13,14 +13,12 @@ test('remember with replaces, restores or review_at answers with the verdict of 
   });
   const call = async (extra: Record<string, unknown>) => JSON.parse((await server.handle(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
     params: { name: 'remember', arguments: { scope: 'company', kind: 'fact', text: 'x', ...extra } } })))!).result as { isError?: boolean; content: { text: string }[] };
-  assert.match((await call({})).content[0]!.text, /queued/);
-  assert.equal(waited.length, 0);
-  for (const extra of [{ replaces: ['eli-1:zz'] }, { restores: ['eli-1:zz'] }, { review_at: 'tomorrow' }]) {
+  for (const extra of [{}, { replaces: ['eli-1:zz'] }, { restores: ['eli-1:zz'] }, { review_at: 'tomorrow' }]) {
     const r = await call(extra);
     assert.equal(r.isError, true);
     assert.match(r.content[0]!.text, /נדחה ב-hq: אין רשומת זיכרון/);
   }
-  assert.equal(waited.length, 3);
+  assert.equal(waited.length, 4);
   assert.equal(sent.length, 4);
 });
 

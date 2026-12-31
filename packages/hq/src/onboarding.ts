@@ -127,9 +127,10 @@ export function onboardingRoutes(hq: Hq, route: Route): void {
   route('POST', '/api/setup/projects', async ({ body }) => {
     if (!setupPending(hq.cfg.companyDir) || hq.store.getMeta('setup.started') === '1') throw new AuthError(409, 'setup already started');
     if (!hasConsent(hq.store)) throw new AuthError(403, 'consent required');
-    const { selected } = await body();
+    const { selected, icons } = await body();
     if (!Array.isArray(selected) || !selected.length || selected.length > 500 || selected.some(r => typeof r !== 'string' || !/^[\w.-]+\/[\w.-]+$/.test(r))) throw new AuthError(400, 'invalid repositories');
     const unique = [...new Set(selected)];
+    if (icons && typeof icons === 'object') hq.icons.setSetup(icons as Record<string, unknown>, unique);
     const file = join(hq.cfg.companyDir, 'org.yaml');
     const doc = parseDocument(readFileSync(file, 'utf8'));
     doc.set('setup_repositories', unique);
