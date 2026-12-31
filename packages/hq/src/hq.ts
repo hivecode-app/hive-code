@@ -260,7 +260,7 @@ export class Hq {
     this.decisions = new Decisions(this.store, this.mailbox, cfg);
     // An answer is delivered whatever happens to its record: a start fills in what is missing (backfill).
     this.mailbox.onDecided = (d) => {
-      try { if ('ask' in d) this.decisions.recordAsk(this.mailbox.getAsk(d.ask)); else this.decisions.recordGo(d.go, d.message); }
+      try { if ('ask' in d) this.decisions.recordAsk(this.mailbox.getAsk(d.ask)); else this.decisions.recordGo(d.go); }
       catch (e) { this.store.emit('loop.error', null, { loop: 'decisions.record', error: e instanceof Error ? e.message : String(e) }); }
     };
     this.shifts.askFirst = (project) => this.decisions.askFirst(project);

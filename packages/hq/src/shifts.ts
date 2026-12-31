@@ -1207,10 +1207,10 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       ...(who?.project && e.hostMcp.includes(who.project) ? { companyMcp: 'host' as const } : {}) };
   }
 
-  /** L0 + L1 from the contract, rewritten on every (re)start so a merged contract change applies at the next run. */
   /** The owner's "ask me next time" rules, for a shift's instructions (hq.ts: decisions.ts). */
   askFirst: (project: string | null) => AskFirstRules = () => ({ company: [], project: [] });
 
+  /** L0 + L1 from the contract, rewritten on every (re)start so a merged contract change applies at the next run. */
   writeSystem(shiftId: string, identity: string, domain: TaskDomain | null = null, auto = false, brief?: string): string {
     const row = getIdentity(this.store, identity);
     if (!row) {

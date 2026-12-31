@@ -32,6 +32,8 @@ const line = (v: unknown, max: number): string => {
   return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
 };
 const idsIn = (v: unknown): string[] => s(v).split(/[\s,]+/).filter(Boolean);
+/** A copy passed on to whoever is responsible (mailbox.ts) stands for the message it copies. */
+const original = (id: string): string => id.replace(/(?:-fwd)+$/, '');
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
 const bad = (message: string, he: string): never => { throw new ReplaceError(`decision: ${message}`, he); };
 
@@ -134,19 +136,31 @@ export class Decisions {
       if (!r) continue;
       const old = JSON.parse(r.args) as Args;
       if (old.rule || old.changed) bad(`${id} was set by the owner in the app`, `את \`${id}\` הבעלים קבע באפליקציה, ורק משם משנים אותה. אם צריך לשנות: שואלים ב-\`ask\``);
-      if (old.kind !== 'decision' || this.row(r).basis !== 'said') continue;
-      if (!s(a.quote) || !s(a.source) || unverified(this.store, s(a.quote), s(a.source))) {
-        bad(`${id} is the owner's decision`, `\`${id}\` היא החלטה של הבעלים. מחליפים אותה רק עם \`quote\` מילה במילה ו-\`source\` של ההודעה שבה זה השתנה`);
+      if (old.kind !== 'decision' || old.file !== undefined) continue;
+      if (this.row(r).basis === 'said' && !this.saidSince(r, old, a)) {
+        bad(`${id} is the owner's decision`, `\`${id}\` היא החלטה של הבעלים. מחליפים אותה רק עם \`quote\` מילה במילה ו-\`source\` של הודעה מאוחרת יותר, שבה זה השתנה`);
       }
+      if (a.kind !== 'decision') bad(`${id} is a decision, only a decision replaces it`, `\`${id}\` היא החלטה, ורק החלטה מחליפה אותה (\`kind: "decision"\`): אחרת היא נעלמת לבעלים מהרשימה`);
     }
   }
 
+  /** The quote is from after the owner's decision [r]. Its own message counts too, to word it better, but not when hq recorded it: that is already the owner's answer as given. */
+  private saidSince(r: Op, old: Args, a: Args): boolean {
+    const at = (id: string) => this.mailbox.get(original(id))?.created_at ?? 0;
+    const stood = Math.max(0, ...idsIn(old.source).map(at)) || r.received_at;
+    const since = idsIn(a.source).filter((id) => (old.auto ? at(id) > stood : at(id) >= stood));
+    return !!s(a.quote) && !!since.length && !unverified(this.store, s(a.quote), since.join(','));
+  }
+
   // ── the end of a task ─────────────────────────────────────────────────────
-  /** `decisions` of a status done. One that is not whole goes back to the worker once; the second time it is kept as decided alone, marked. */
-  fromStatus(task: number, identity: string, op: string, items: unknown): void {
+  /**
+   * `decisions` of a status done. One that is not whole goes back to the worker once; the second time, or when the task closes with
+   * `stopped` and nothing is asked, it is kept as decided alone, marked. What still cannot be kept is told to the lead.
+   */
+  fromStatus(task: number, identity: string, op: string, items: unknown, stopped = false): void {
     const key = `task-decisions:${task}`;
     if (!Array.isArray(items)) { this.store.setMeta(key, JSON.stringify({ ...this.state(task), given: false, problems: [] })); return; }
-    const again = this.returned(task);
+    const last = stopped || this.returned(task);
     const have = new Set(this.rows().filter((d) => d.task === task).map((d) => line(d.text, MAX_TEXT)));
     const problems: string[] = [];
     for (const [n, x] of items.slice(0, MAX_ITEMS).entries()) {
@@ -158,10 +172,10 @@ export class Decisions {
       for (const k of ['basis', 'why', 'rejected', 'quote', 'source']) if (s(i[k])) a[k] = s(i[k]);
       if (i.options != null) a.options = i.options;
       const secret = secretIn(JSON.stringify(a));
-      if (secret) { problems.push(`${n + 1}. "${line(text, 80)}": looks like it has a secret in it (${secret}). It was not stored`); continue; }
+      if (secret) { problems.push(`${n + 1}. looks like it has a secret in it (${secret})`); continue; }
       try { this.checkOptions(a); this.checkBasis(a); } catch (e) {
         if (!(e instanceof ReplaceError)) throw e;
-        if (!again) { problems.push(`${n + 1}. "${line(text, 80)}": ${e.message.replace(/^decision: /, '')}`); continue; }
+        if (!last) { problems.push(`${n + 1}. "${line(text, 80)}": ${e.message.replace(/^decision: /, '')}`); continue; }
         a.unverified = e.message.replace(/^decision: /, '');
         a.basis = 'alone';
         delete a.quote;
@@ -174,6 +188,11 @@ export class Decisions {
     }
     if (items.length > MAX_ITEMS) problems.push(`only the first ${MAX_ITEMS} were read: keep the ones the owner might want to change`);
     this.store.setMeta(key, JSON.stringify({ ...this.state(task), given: true, problems }));
+    if (last && problems.length) {
+      const project = this.projectOf(task);
+      this.mailbox.tell({ msg_id: `${op}-decisions-lost`, from: 'hq', to: (project && projectLead(this.store, project)) || this.managerId, kind: 'system', priority: 'next', ref: op,
+        body: `\`${identity}\` closed t${task} with items in \`decisions\` that could not be stored, so ${this.mailbox.names.owner.name} does not see them:\n${problems.map((p) => `  ${p}`).join('\n')}\nFind out what they were, and record with \`remember\` what ${this.mailbox.names.owner.name} might want to change.` });
+    }
   }
 
   private state(task: number): { given?: boolean; problems?: string[]; asked?: string } {
@@ -206,7 +225,7 @@ export class Decisions {
     if (!ask || ask.state !== 'answered' || ask.from_identity === 'hq') return;
     const row = this.store.db.prepare('SELECT answered_by, answered_at FROM asks WHERE id = ?').get(ask.id) as { answered_by: string | null; answered_at: number | null };
     const answer = s(ask.answer), pressed = ask.options.some((o) => o.trim() === answer);
-    if (!answer || (!pressed && (NO_WORDS.has(answer) || /[?؟]\s*$/.test(answer)))) return;
+    if (!answer || (!pressed && (NO_WORDS.has(answer) || /^[^.,;:!\n]*[?؟]$/.test(answer)))) return;
     const m = this.store.db.prepare(`SELECT id FROM messages WHERE ref = ? AND kind = 'answer' ORDER BY rowid DESC LIMIT 1`).get(ask.id) as { id: string } | undefined;
     const asked = line(ask.headline ?? ask.question, 200), id = `${m?.id ?? `${ask.id}-answer`}-decision`;
     const at = row.answered_at ?? this.store.now();
@@ -232,20 +251,28 @@ export class Decisions {
   }
 
   /** A GO request the owner approved or turned down: on the card, in words, or in the conversation. One that was withdrawn is not a decision. */
-  recordGo(id: number, chatMessage?: string | null): void {
+  recordGo(id: number): void {
     const item = this.store.db.prepare(`SELECT title, headline, body, ref, from_identity, tasks, state, resolved_at FROM inbox WHERE id = ? AND kind = 'go'`).get(id) as
       { title: string; headline: string | null; body: string; ref: string | null; from_identity: string | null; tasks: string | null; state: string; resolved_at: number | null } | undefined;
     if (!item?.from_identity || item.state === 'open' || item.ref?.startsWith('acc-')) return;
+    if (this.op(`inbox-${id}-decision`)) return;
     const m = ['done', 'declined', 'reply'].map((k) => ({ k, id: `inbox-${id}-${k}` })).find((x) => ownWords(this.store, x.id) !== null);
     const words = m ? ownWords(this.store, m.id)!.trim() : '';
-    const chat = /(?:^|\n)אושר בשיחה: «([\s\S]*)»$/.exec(item.body)?.[1];
+    const chat = m ? null : this.approvedInChat(id);
     if (!m && !chat) return;
     const yes = !m || m.k === 'done' || (m.k === 'reply' && goVerdict(words) !== 'no');
-    const asked = line(item.headline ?? item.title, 200), quote = m ? words : chat!;
+    const asked = line(item.headline ?? item.title, 200), quote = m ? words : chat!.quote;
     const at = item.resolved_at ?? this.store.now(), where = this.where(item.from_identity, at);
     const tasks = item.tasks ? JSON.parse(item.tasks) as number[] : [];
     this.write(`inbox-${id}-decision`, OWNER, { ...where, ...(tasks.length ? { task: tasks[0], tasks } : {}), auto: 'go', asked, basis: 'said', text: `${asked}: ${yes ? 'אושר' : 'לא אושר'}`,
-      chose: yes ? 'אושר' : 'לא אושר', ...(quote && !NO_WORDS.has(quote) ? { quote } : {}), ...(m || chatMessage ? { source: m?.id ?? chatMessage } : {}) }, at);
+      chose: yes ? 'אושר' : 'לא אושר', ...(quote && !NO_WORDS.has(quote) ? { quote } : {}), source: m?.id ?? chat!.message }, at);
+  }
+
+  /** What hq wrote when it checked the owner's yes in the conversation (mailbox.ts closeGo). Never read from the card: its text is the worker's. */
+  private approvedInChat(id: number): { message: string; quote: string } | null {
+    const ev = this.store.db.prepare(`SELECT data FROM events WHERE type = 'inbox.completed' AND json_extract(data, '$.id') = ? ORDER BY seq DESC LIMIT 1`).get(id) as { data: string } | undefined;
+    const d = (ev ? JSON.parse(ev.data) : {}) as { how?: string; message?: string | null; quote?: string | null };
+    return d.how === 'chat' && d.message && d.quote && ownWords(this.store, d.message) !== null ? { message: d.message, quote: d.quote } : null;
   }
 
   /** At every start: what was answered before there was a log, or while a crash kept it out. What is there already is left as it is. */
@@ -320,9 +347,7 @@ export class Decisions {
   // ── reading ───────────────────────────────────────────────────────────────
   list(f: DecisionFilter = {}): { decisions: DecisionDTO[]; more: boolean; counts: Record<DecisionBasis, number>; projects: string[] } {
     const by = replacedBy(this.store.db), all = this.rows();
-    // The worker that asked wrote the answer down too: the owner sees it once, in the fuller record.
-    const told = new Set(all.filter((d) => !d.auto && d.basis === 'said' && d.source).map((d) => d.source!));
-    const now = all.filter((d) => !by.has(d.id) && !(d.auto && d.source && told.has(d.source)));
+    const now = all.filter((d) => !by.has(d.id));
     const here = now.filter((d) => (!f.project || d.project === f.project) && (f.task == null || d.task === f.task || d.tasks.includes(f.task)));
     const counts = Object.fromEntries(BASES.map((b) => [b, here.filter((d) => d.basis === b).length])) as Record<DecisionBasis, number>;
     const found = here.filter((d) => !f.basis || d.basis === f.basis);
@@ -383,18 +408,28 @@ export class Decisions {
       basis = quote && !why ? 'said' : 'alone';
       doubt = basis === 'said' ? null : why ?? 'the record does not say where it comes from';
     }
-    const pressed = a.auto || a.changed ? s(a.chose) || null : basis === 'said' ? this.pressed(source) : null;
+    const own = !!a.auto || a.changed === true, press = own || !quote || basis === 'alone' ? null : this.onlyPressed(quote, source);
+    const pressed = own ? s(a.chose) || null : basis === 'said' ? press : null;
     const d: Row = { id: o.id, text: s(a.text), basis, by: basis === 'said' ? OWNER : o.identity, recorded_by: o.identity, at: o.received_at,
       project: s(a.in_project) || s(a.project) || null, task: typeof a.task === 'number' ? a.task : null, tasks: Array.isArray(a.tasks) ? a.tasks as number[] : [],
-      quote: basis !== 'alone' && quote && (a.auto || !pressed) ? quote : null, chose: pressed, options: strings(a.options), asked: s(a.asked) || null, source: source || null,
+      quote: basis !== 'alone' && quote && !press ? quote : null, chose: pressed, options: strings(a.options), asked: s(a.asked) || null, source: source || null,
       why: s(a.why) || null, rejected: s(a.rejected) || null, unverified: doubt, auto: a.auto === 'ask' || a.auto === 'go' ? a.auto : null,
       changed: a.changed === true, replaces: strings(a.replaces) };
     this.seen.set(o.id, d);
     return d;
   }
 
-  /** The option the owner pressed, when [source] is that answer: the owner chose it and did not write it. */
-  private pressed(source: string): string | null {
+  /** The option the owner pressed, when [quote] is found only there and not in what the owner wrote. */
+  private onlyPressed(quote: string, source: string): string | null {
+    const from = idsIn(source).filter((id) => ownWords(this.store, id) !== null).map((id) => ({ id, option: this.pressed(id) }));
+    const wrote = from.filter((x) => x.option === null).map((x) => x.id);
+    if (wrote.length && !unverified(this.store, quote, wrote.join(','))) return null;
+    return from.find((x) => x.option !== null && !unverified(this.store, quote, x.id))?.option ?? from.find((x) => x.option !== null)?.option ?? null;
+  }
+
+  /** The option the owner pressed, when the message is that answer: the owner chose it and did not write it. */
+  private pressed(message: string): string | null {
+    const source = original(message);
     const change = /^(change-.+)-message$/.exec(source)?.[1], op = change ? this.op(change) : undefined;
     if (op) return this.row(op).chose;
     const id = /^(.+)-answer(?:-\d+)?$/.exec(source)?.[1], ask = id ? this.mailbox.getAsk(id) : undefined, answer = s(ask?.answer);

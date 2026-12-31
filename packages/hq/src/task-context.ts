@@ -56,7 +56,7 @@ export function ownWords(store: Store, id: string): string | null {
     if (card[2] === 'declined') return after(`: ${item.title}\n`) || after(`: ${item.headline ?? item.body}\n`);
     return '';
   }
-  return m.kind === 'answer' ? after(`תשובה לשאלה ${m.ref}: `) : unquoted(m.body);
+  return m.kind === 'answer' ? after(`תשובה לשאלה ${m.ref}: `) : unquoted(m.body).split('\n').filter((l) => !/^\s*>/.test(l)).join('\n').trim();
 }
 
 /** The owner's words are looked up in the messages they are said to be from. Parts joined with "...", or quoted one after the other («a» · «b»), are looked up one by one. */

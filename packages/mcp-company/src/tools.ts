@@ -89,7 +89,7 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       quote: s('Verbatim source quote. In a decision: only ' + O + '\'s own words, checked word for word against the message in source'),
       source: s('Source reference, e.g. m-8812'),
       basis: oneOf(['said', 'derived', 'alone'], 'With kind decision, where it comes from: said = ' + O + ' decided it (quote and source), derived = it follows from what ' + he + ' said or decided (source: the message, the decision or dir-…), alone = decided without ' + him + ' (why). '
-        + he.charAt(0).toUpperCase() + he.slice(1) + ' sees every decision in the app and can change it, so record only where there was more than one reasonable way and a real doubt between them, and write text, why and rejected in ' + his + ' language and words'),
+        + he.charAt(0).toUpperCase() + he.slice(1) + ' sees every decision in the app and can change it, so record only where there was more than one reasonable way and a real doubt between them, and write text, why and rejected in ' + his + ' language and words. What ' + he + ' answers to ask, and a GO, are recorded by hq: do not record them again'),
       why: s('With kind decision: the reason, one or two lines'),
       rejected: s('With kind decision: what else was considered and why not, one or two lines'),
       options: strs('With kind decision: the other ways that were reasonable, up to 5 short texts in ' + his + ' language, e.g. ["Blue", "Green"]. ' + He + ' sees each as a button, and pressing one changes the decision to it, so each must stand by itself and be possible'),

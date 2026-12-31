@@ -306,7 +306,7 @@ export class Mailbox {
   /** hq's own asks (account login): the answer goes straight here, in process: never the store, never the WS. */
   onHqAnswer: ((askId: string, answer: string) => void) | null = null;
   /** A question was answered, or a GO request decided (hq.ts: the decision log). */
-  onDecided: ((d: { ask: string } | { go: number; message?: string | null }) => void) | null = null;
+  onDecided: ((d: { ask: string } | { go: number }) => void) | null = null;
   /** Stale messages of a worker on a node that never took its task: true = handled there (the task moved here). */
   nodeFallback: ((identity: string) => Promise<boolean>) | null = null;
   /** #224: a stale task brief its worker never took: true = the scheduler took it back (the task starts again). */
@@ -1925,7 +1925,7 @@ export class Mailbox {
     }
     // `by` is never him: the card was closed for him, and what reads his own close (access.ts) must not mistake it for a click.
     this.store.emit('inbox.completed', requester, { id: item.id, declined: !approved, by, how: approved ? 'chat' : 'withdrawn', message: messageId ?? null, quote, note: note ?? null });
-    if (approved) this.onDecided?.({ go: item.id, message: messageId });
+    if (approved) this.onDecided?.({ go: item.id });
     // The asker hears it when someone else closed its card (a manager): it may be waiting on the answer.
     if (requester && by !== requester && getIdentity(this.store, requester)) {
       this.tell({ msg_id: `inbox-${item.id}-closed-by-${by}`, from: 'hq', to: requester, kind: 'tell', ref: item.ref ?? `inbox-${item.id}`, priority: 'next',

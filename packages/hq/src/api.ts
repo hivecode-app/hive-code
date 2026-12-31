@@ -252,7 +252,6 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
       throw new HttpError(/no inbox item/.test(why) ? 404 : /already handled/.test(why) ? 409 : 400, why);
     }
   });
-  // #219: "נכשל" on a finished task's card. No details here: he writes them in the conversation, if at all.
   // The decision log (decisions.ts). Only the owner's device changes a decision or sets "ask me next time": a worker never speaks for the owner.
   const decided = <T>(run: () => T): T => { try { return run(); } catch (e) { throw e instanceof DecisionError ? new HttpError(e.status, e.message) : e; } };
   route('GET', '/api/decisions', ({ url }) => {
@@ -277,6 +276,7 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     if (b.on !== undefined && typeof b.on !== 'boolean') throw new HttpError(400, 'on must be true or false');
     return decided(() => hq.decisions.askNext(decodeURIComponent(params[0]!), b.on !== false));
   });
+  // #219: "נכשל" on a finished task's card. No details here: he writes them in the conversation, if at all.
   route('POST', '/api/inbox/:id/failed', ({ params }) => awaitingOutcome(Number(params[0]), 'failed'));
   // #297: "לא רלוונטי": off the list without telling anyone it failed.
   route('POST', '/api/inbox/:id/irrelevant', ({ params }) => awaitingOutcome(Number(params[0]), 'irrelevant'));

@@ -323,7 +323,7 @@ export class Ingest {
             .get(e.identity) as { id: number } | undefined;
           if (t && taskSummary(a.summary)) this.hq.store.db.prepare('UPDATE tasks SET summary = ? WHERE id = ?').run(taskSummary(a.summary), t.id);
           if (t) recordClaim(this.hq.store, t.id, e.id, a);
-          if (t) this.hq.decisions.fromStatus(t.id, e.identity, e.id, a.decisions);
+          if (t) this.hq.decisions.fromStatus(t.id, e.identity, e.id, a.decisions, !!s(a.stopped)?.trim());
           // After its turn ends, and only if he isn't waiting for an answer from it (#118): else it stays open and hears why.
           if (t) this.hq.store.bg(this.hq.scheduler.finishByWorker(t.id, e.identity, e.id, () => { this.hq.awaiting.mark(t.id, a, e.identity); this.hq.estimates.close(e.identity, { all: true }); },
             doneAt(e.ts, this.hq.store.now())), 'task.complete');
@@ -694,7 +694,7 @@ export class Ingest {
       // Already told why it stays open (he waits, its GO, mail after its done, what is not proven): it is acting on that, and says done again.
       if ((a.state !== 'done' && a.state !== 'task_done') || ['waiting', 'go-open', 'mail-after', 'unproven'].some((x) => this.hq.mailbox.get(`${r.id}-${x}`))) continue;
       recordClaim(this.hq.store, r.task, r.id, a);
-      this.hq.decisions.fromStatus(r.task, r.identity, r.id, a.decisions);
+      this.hq.decisions.fromStatus(r.task, r.identity, r.id, a.decisions, !!s(a.stopped)?.trim());
       this.hq.store.bg(this.hq.scheduler.finishByWorker(r.task, r.identity, r.id, () => this.hq.awaiting.mark(r.task, a, r.identity), doneAt(r.ts, r.received_at)), 'task.complete');
       n++;
     }
