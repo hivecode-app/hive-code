@@ -2,16 +2,15 @@
 // server. Transport-free: feed it lines, it returns reply lines.
 import { randomBytes } from 'node:crypto';
 import { COMPANY_API_VERSION, OWNER } from '@company/shared';
-import type { OpName, OwnerLanguage, WalEntry } from '@company/shared';
+import type { OpName, OpNote, OwnerLanguage, WalEntry } from '@company/shared';
 import type { RecallQuery, RecallResult } from './recall.ts';
 import { languageProblem, TOOL_BY_NAME, TOOLS, validateArgs } from './tools.ts';
 import type { ToolDef } from './tools.ts';
 import type { Settled } from './wal.ts';
 
-/** Ops answered with hq's verdict instead of {queued:true}: their rejection must reach the caller in the same turn (#69). */
-const SYNC_OPS: ReadonlySet<OpName> = new Set(['open_team', 'compose_home', 'show', 'request_go']);
-/** request_go waits only for what hq knows about earlier faults: with no answer it is queued, as always. */
-const GO_WAIT_MS = 3000;
+/** How long a call waits for hq's verdict. Less than the 5 seconds a stopped shift gives its turn. Without one the op stays in the WAL and the worker hears {queued:true}. */
+const WAIT_MS = 4000, GO_WAIT_MS = 3000, FILES_WAIT_MS = 60_000;
+const QUEUED = 'hq did not answer yet. The action is saved and will be done once, when hq answers: do not send it again. If it is refused, you will get a message.';
 
 export const SERVER_NAME = 'company';
 export const SERVER_VERSION = '0.1.0';
@@ -26,9 +25,9 @@ export interface ServerDeps {
   language?: OwnerLanguage;
   /** Durable append; must not return before the entry is on disk. */
   append: (entry: WalEntry) => void;
-  /** Waits for hq to settle an appended entry (null on timeout). Used by ops whose rejection the caller must see now. */
+  /** Waits for hq to settle an appended entry (null on timeout). */
   waitSettled?: (id: string, timeoutMs: number) => Promise<Settled | null>;
-  /** How long a synchronous op waits for hq before answering {queued:true}. */
+  /** How long an op waits for hq before answering {queued:true}. */
   syncTimeoutMs?: number;
   recall: (req: RecallQuery) => Promise<RecallResult>;
   /** request_access: hq answers in the same call (it may wait for the owner's card or for a job, up to ~100s). */
@@ -135,21 +134,20 @@ export function createServer(deps: ServerDeps) {
       return text(`לא נשמר: כתיבה ל-WAL נכשלה (WAL write failed): ${e instanceof Error ? e.message : String(e)}`, true);
     }
     const files = entry.op === 'tell' && Array.isArray(args.files) && args.files.length > 0;
-    // A wrong id in `replaces` leaves the old record in force, and a quote that is not the owner's is refused, so the worker hears it now.
-    const checked = entry.op === 'remember' && (args.kind === 'decision' || (args.replaces ?? args.restores ?? args.review_at) != null);
-    if ((SYNC_OPS.has(entry.op) || files || checked) && deps.waitSettled) {
-      const r = await deps.waitSettled(entry.id, deps.syncTimeoutMs ?? (files || entry.op === 'show' ? 60_000 : entry.op === 'request_go' ? GO_WAIT_MS : 5000));
+    if (deps.waitSettled) {
+      const r = await deps.waitSettled(entry.id, deps.syncTimeoutMs ?? (files || entry.op === 'show' ? FILES_WAIT_MS : entry.op === 'request_go' ? GO_WAIT_MS : WAIT_MS));
       if (r?.outcome === 'fail') {
         const b = (r.body ?? {}) as { reason?: unknown; error?: unknown };
         const why = typeof b.reason === 'string' ? b.reason : typeof b.error === 'string' ? b.error : `HTTP ${r.status}`;
         return text(`\`${entry.op}\` נדחה ב-hq: ${why}`, true);
       }
       if (r?.outcome === 'ack') {
-        const b = (r.body ?? {}) as { ref?: unknown; result?: unknown };
-        return text({ ok: true, id: entry.id, ...(b.ref !== undefined ? { ref: b.ref } : {}), ...(b.result !== undefined ? { result: b.result } : {}) });
+        const b = (r.body ?? {}) as { ref?: unknown; result?: unknown; notes?: OpNote[] };
+        return text({ ok: true, id: entry.id, ...(b.ref !== undefined ? { ref: b.ref } : {}), ...(b.result !== undefined ? { result: b.result } : {}),
+          ...(b.notes?.length ? { notes: b.notes.map((n) => n.body) } : {}) });
       }
     }
-    return text({ queued: true, id: entry.id });
+    return text({ queued: true, id: entry.id, note: QUEUED });
   }
 
   async function dispatch(method: string, params: Record<string, unknown>): Promise<unknown> {

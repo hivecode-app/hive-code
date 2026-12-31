@@ -10,6 +10,7 @@ import { OWNER, type AskDTO, type DecisionBasis, type DecisionDTO, type Decision
 import { secretIn } from './memory-registry.ts';
 import { chainOf, replacedBy, ReplaceError } from './memory-replaced.ts';
 import { goVerdict, type Mailbox } from './mailbox.ts';
+import { wasTold } from './op-notes.ts';
 import { getIdentity, projectLead } from './org.ts';
 import type { Store } from './store.ts';
 import { CHANGE_MARK, ownWords, unverified } from './task-context.ts';
@@ -207,7 +208,7 @@ export class Decisions {
   /** The worker already got the question (it is sent only when nothing else kept the task open first). */
   private returned(task: number): boolean {
     const asked = this.state(task).asked;
-    return !!asked && !!this.mailbox.get(`${asked}-unproven`);
+    return !!asked && wasTold(this.store, this.mailbox, asked, 'unproven');
   }
 
   /** What is missing about decisions before a task closes (task-proof.ts), once per task: a session that cannot answer still closes. */

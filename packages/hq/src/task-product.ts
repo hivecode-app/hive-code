@@ -320,7 +320,7 @@ export class TaskCatalog {
   private opsByTask = new Map<number, string>();
   private opsRowid = 0;
   /** The open_team call that opened each task: the conversation puts the task's card under the message it was opened in,
-   *  also when the worker's tool heard only {queued, id} from hq (rpc.ts SYNC_OPS timeout). An open_team's ack is written
+   *  also when the worker's tool heard only {queued, id} from hq (rpc.ts, hq did not answer in time). An open_team's ack is written
    *  with its row (ingest.ts op), so only the rows added since the last read are kept. By ops_open_team, never by rowid
    *  (`+rowid`): from 0, as on every start, a range on the key reads all of `ops` (task 2545). */
   private openOps() {
