@@ -46,7 +46,8 @@ function search(db: Database.Database, companyHome: string, { queries, limit, sc
     hits.push({ words, item: () => ({ ref: rel, scope: rel.split('/')[1] ?? 'company', title: text.match(/^#\s+(.+)$/m)?.[1],
       text: (text.split('\n').find((l) => found(l).length) ?? text.slice(0, 200)).slice(0, 400) }) });
   }
-  const ops = db.prepare(`SELECT id, identity, op, args FROM ops WHERE op IN ('remember','handoff') ORDER BY received_at DESC LIMIT 2000`).all() as
+  // The owner's answers that hq logs by itself (decisions.ts) are for the owner's list: many, short, and already with whoever asked.
+  const ops = db.prepare(`SELECT id, identity, op, args FROM ops WHERE op IN ('remember','handoff') AND json_extract(args, '$.auto') IS NULL ORDER BY received_at DESC LIMIT 2000`).all() as
     { id: string; identity: string; op: string; args: string }[];
   const replaced = replacedBy(db);
   for (const o of ops) {

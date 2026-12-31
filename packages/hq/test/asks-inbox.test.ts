@@ -413,7 +413,7 @@ test('with the question about a fallen model open, his words in the chat still g
   } finally { await env.cleanup(); }
 });
 
-test('task 986: a fault of the system goes to the manager, never to him; his view is questions and GOs; 48 hours untaken go back', async () => {
+test('task 986: a fault of the system goes to the manager, never to him; his view is questions and GOs; 48 hours untaken reach the manager, and what work waits on stays his', async () => {
   const env = await makeEnv();
   try {
     const { hq, clock } = env;
@@ -439,15 +439,19 @@ test('task 986: a fault of the system goes to the manager, never to him; his vie
 
     const go = hq.inbox.add({ kind: 'go', from_identity: 'ac-ceo', title: 'GO: פריסה', headline: 'פריסה של hq', blocking: true });
     hq.mailbox.ask({ msg_id: 'ask-old', from: 'ac-ceo', question: 'איזה צבע?', options: ['כחול', 'ירוק'] });
-    assert.deepEqual(hq.inbox.mine().map((i) => i.kind).sort(), ['ask', 'go']);
+    hq.mailbox.ask({ msg_id: 'ask-stops', from: 'ac-ceo', question: 'למחוק את הישן?', blocking: true });
+    assert.deepEqual(hq.inbox.mine().map((i) => i.kind).sort(), ['ask', 'ask', 'go']);
     assert.deepEqual(hq.inbox.checks(), []);
 
     clock.advance(47 * 3600_000);
     assert.equal(hq.inbox.returnStale((i) => hq.mailbox.returnToManager(i)).length, 0, 'not yet');
     clock.advance(2 * 3600_000);
     const back = hq.inbox.returnStale((i) => hq.mailbox.returnToManager(i));
-    assert.equal(back.length, 2);
-    assert.equal(hq.inbox.mine().length, 0, 'out of his view');
+    assert.equal(back.length, 3);
+    assert.deepEqual(hq.inbox.mine().map((i) => i.ref ?? i.kind).sort(), ['ask-stops', 'go'], 'only the question that blocks nothing left his view');
+    const note = (ref: string) => hq.mailbox.get(`inbox-${back.find((i) => i.ref === ref)!.id}-returned`)!.body;
+    assert.match(note('ask-stops'), /still on the "Needs you" list[\s\S]*Do not ask it a second time/);
+    assert.match(note('ask-old'), /left the "Needs you" list[\s\S]*word it again/);
     assert.equal(hq.inbox.get(go.id)!.state, 'open', 'kept as it was');
     assert.equal(hq.mailbox.getAsk('ask-old')!.state, 'escalated', 'the manager can answer it now');
     assert.match(hq.mailbox.get(`inbox-${go.id}-returned`)!.body, /48 hours[\s\S]*פריסה של hq/);

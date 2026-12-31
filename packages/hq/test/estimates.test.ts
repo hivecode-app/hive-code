@@ -196,7 +196,7 @@ test('status done closes every open estimate of the worker as done', async () =>
     op(env, 'status', { state: 'working', eta_min: 40, eta_kind: 'report', eta_what: 'ב' });
     assert.equal(env.hq.estimates.list()[0]!.task, t.id);
     env.clock.advance(12 * MIN);
-    op(env, 'status', { state: 'done', summary: 'גמור' });
+    op(env, 'status', { state: 'done', decisions: [], summary: 'גמור' });
     await until(() => !env.hq.estimates.list({ state: 'open' }).length, 'the estimates closed'); // not a 2 s budget (task 2292)
     const rows = env.hq.estimates.list();
     assert.deepEqual(rows.map((x) => x.state), ['done', 'done']);

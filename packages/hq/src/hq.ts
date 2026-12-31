@@ -30,6 +30,7 @@ import { RemoteFiles } from './remote-files.ts';
 import { AppReleases } from './app-release.ts';
 import { Scheduler } from './scheduler.ts';
 import { taskContext } from './task-context.ts';
+import { Decisions } from './decisions.ts';
 import { ghApi, markUnverified, missingProof } from './task-proof.ts';
 import { Night, type IssueSource } from './night.ts';
 import { Watchdog } from './watchdog.ts';
@@ -182,6 +183,7 @@ export class Hq {
   readonly browserSessions: BrowserSessions;
   passkeys?: PasskeyVault;
   readonly home: Home;
+  readonly decisions: Decisions;
   /** The usage card's events, kept in memory (usage.ts, task 1505): GET /api/home never reads the log. */
   readonly usageFeed: UsageFeed;
   /** The WAL's checkpoints, off this event loop (checkpoint.ts). */
@@ -255,6 +257,13 @@ export class Hq {
     this.appReleases = new AppReleases(cfg.appReleaseDir);
     this.mailbox = new Mailbox(this.store, cfg, this.shifts, this.inbox, deps.foreign ?? noForeignInjector, this.uploads);
     this.artifacts = new Artifacts(this.store, cfg.stateDir, this.mailbox, cfg.auth.appUrl, cfg.artifactOrigin);
+    this.decisions = new Decisions(this.store, this.mailbox, cfg);
+    // An answer is delivered whatever happens to its record: a start fills in what is missing (backfill).
+    this.mailbox.onDecided = (d) => {
+      try { if ('ask' in d) this.decisions.recordAsk(this.mailbox.getAsk(d.ask)); else this.decisions.recordGo(d.go); }
+      catch (e) { this.store.emit('loop.error', null, { loop: 'decisions.record', error: e instanceof Error ? e.message : String(e) }); }
+    };
+    this.shifts.askFirst = (project) => this.decisions.askFirst(project);
     this.scheduler = new Scheduler(this.store, cfg, this.shifts, this.mailbox);
     this.shifts.worktreeOk = (id, opts) => this.scheduler.worktreeForSpawn(id, opts);
     this.scheduler.nodes = this.nodes;
@@ -372,6 +381,7 @@ export class Hq {
       try {
         return await missingProof({ store: this.store, retryMs: deps.ghApi ? 0 : undefined, gh: deps.ghApi ?? ghApi,
           held: (t) => this.scheduler.briefHeld(t.id),
+          decisions: (t, op) => this.decisions.missing(t.id, op),
           git: async (t, args) => {
             if (!t.machine || t.machine === LOCAL) return runGit(t.worktree!, args);
             const node = this.nodes.get(t.machine);
@@ -627,6 +637,7 @@ export class Hq {
     // #219: what waited on him before this version (and anything a crash left half-done) gets its card now.
     this.awaiting.sweep();
     this.awaiting.backfillPrRepos();
+    try { this.decisions.backfill(); } catch (e) { this.store.emit('loop.error', null, { loop: 'decisions.backfill', error: e instanceof Error ? e.message : String(e) }); }
     this.store.emit('hq.started', null, { pid: process.pid });
     this.reportFreeze();
     // task 986: a fault caught while the card was still his goes to the manager, as a new one does.

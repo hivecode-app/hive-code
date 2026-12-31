@@ -448,7 +448,7 @@ test('#53: a task\'s summary comes from status done, and close_team\'s overrides
     const stay = await post(sock, '/v1/ops', entry('status', { state: 'needs-local', note: 'kubectl' }, `${worker}-1:00`, worker));
     assert.equal(stay.json.result.moving, null);
     assert.equal(hq.scheduler.task(id)!.state, 'running');
-    const done = await post(sock, '/v1/ops', entry('status', { state: 'done', summary: '  התמונות עלו\nPR #12 מוזג' }, `${worker}-1:01`, worker));
+    const done = await post(sock, '/v1/ops', entry('status', { state: 'done', decisions: [], summary: '  התמונות עלו\nPR #12 מוזג' }, `${worker}-1:01`, worker));
     assert.equal(done.status, 200);
     await until(() => hq.scheduler.task(id)!.state === 'done', 'task done');
     assert.equal(hq.scheduler.task(id)!.summary, 'התמונות עלו', 'the first line, trimmed');
@@ -469,7 +469,7 @@ test('#108: status done marks what the task still waits for; close_team override
     const worker = `agent-company-t${id}`;
     await hq.scheduler.fill();
     await until(() => hq.shifts.current(worker)?.state === 'live', 'task worker live');
-    await post(sock, '/v1/ops', entry('status', { state: 'done', summary: 'התמונות עולות', awaiting: 'deploy',
+    await post(sock, '/v1/ops', entry('status', { state: 'done', decisions: [], summary: 'התמונות עולות', awaiting: 'deploy',
       awaiting_note: 'מחכה ל-GO\nשורה שנייה', pr: 'https://github.com/hivecode-app/hive-code/pull/77' }, `${worker}-1:01`, worker));
     await until(() => hq.scheduler.task(id)!.state === 'done', 'task done');
     let t = hq.scheduler.task(id)!;
@@ -510,7 +510,7 @@ test('a task with an open GO is not closed: status done waits, close_team is ref
     await post(sock, '/v1/ops', entry('request_go', { what: 'לפרוס את הקורא מסך', headline: 'קורא מסך' }, `${worker}-1:01`, worker));
     const go = hq.inbox.open().find((i) => i.kind === 'go' && i.from_identity === worker)!;
 
-    await post(sock, '/v1/ops', entry('status', { state: 'done', summary: 'x' }, `${worker}-1:02`, worker));
+    await post(sock, '/v1/ops', entry('status', { state: 'done', decisions: [], summary: 'x' }, `${worker}-1:02`, worker));
     await until(() => !!hq.mailbox.get(`${worker}-1:02-go-open`), 'the worker hears why the task stays');
     assert.match(hq.mailbox.get(`${worker}-1:02-go-open`)!.body, /קורא מסך/);
     assert.equal(hq.scheduler.task(id)!.state, 'running');
@@ -542,13 +542,13 @@ test('status done from a standing worker with no task rests its shift now; a mes
     await until(() => hq.mailbox.get('rd-1')!.state === 'delivered', 'eli up');
     hq.mailbox.markHandled('rd-1');
     await until(() => !hq.shifts.get('eli-1')!.in_turn, 'eli idle');
-    const r = await post(sock, '/v1/ops', entry('status', { state: 'done', summary: 'סיימתי' }, 'eli-1:60'));
+    const r = await post(sock, '/v1/ops', entry('status', { state: 'done', decisions: [], summary: 'סיימתי' }, 'eli-1:60'));
     assert.equal(r.json.result.task_done, null);
     await until(() => hq.shifts.get('eli-1')!.state === 'ended', 'eli rested');
     assert.equal(hq.shifts.get('eli-1')!.end_reason, 'rest');
 
     // The manager is a resident: done does not rest it.
-    await post(sock, '/v1/ops', entry('status', { state: 'done' }, 'yoav-1:60', 'yoav'));
+    await post(sock, '/v1/ops', entry('status', { state: 'done', decisions: [] }, 'yoav-1:60', 'yoav'));
     await quiet(env);
     assert.equal(hq.shifts.get('yoav-1')!.state, 'live');
 
@@ -558,7 +558,7 @@ test('status done from a standing worker with no task rests its shift now; a mes
     hq.mailbox.markHandled('rd-2');
     await until(() => !hq.shifts.get('ac-ceo-1')!.in_turn, 'ac-ceo idle');
     hq.mailbox.tell({ msg_id: 'rd-3', to: 'ac-ceo', body: 'עוד משהו' });
-    await post(sock, '/v1/ops', entry('status', { state: 'done' }, 'ac-ceo-1:60', 'ac-ceo'));
+    await post(sock, '/v1/ops', entry('status', { state: 'done', decisions: [] }, 'ac-ceo-1:60', 'ac-ceo'));
     await quiet(env);
     assert.equal(hq.shifts.get('ac-ceo-1')!.state, 'live');
   } finally { await env.cleanup(); }

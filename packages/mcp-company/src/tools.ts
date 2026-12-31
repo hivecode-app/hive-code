@@ -78,7 +78,7 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
         + 'e.g. "App update: photos in the chat"'),
       question: s('The question with the details (folded under the headline)'),
       blocking: { type: 'boolean', description: 'Whether work stops until answered' },
-      options: strs('Suggested answers'),
+      options: strs('The answers ' + he + ' can press: give them whenever the answer is one of a few (yes and no, colours, ways to go), 2 to 5, each short and in ' + his + ' language. ' + He + ' can always write something else. Without: only when the answer is free text'),
       ref: s('Context: a related message or task id'),
     }, ['headline', 'question']),
     tool('remember', 'Store knowledge in company memory. When it changes or cancels something already recorded (a decision that was reversed, a fact that is no longer true, "waiting for X" once X is done), '
@@ -86,8 +86,13 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       scope: oneOf(['company', 'project', 'personal'], 'Scope'),
       kind: oneOf(['directive', 'lesson', 'decision', 'fact', 'trap', 'command'], 'Kind'),
       text: s('The knowledge itself'),
-      quote: s('Verbatim source quote'),
+      quote: s('Verbatim source quote. In a decision: only ' + O + '\'s own words, checked word for word against the message in source'),
       source: s('Source reference, e.g. m-8812'),
+      basis: oneOf(['said', 'derived', 'alone'], 'With kind decision, where it comes from: said = ' + O + ' decided it (quote and source), derived = it follows from what ' + he + ' said or decided (source: the message, the decision or dir-…), alone = decided without ' + him + ' (why). '
+        + he.charAt(0).toUpperCase() + he.slice(1) + ' sees every decision in the app and can change it, so record only where there was more than one reasonable way and a real doubt between them, and write text, why and rejected in ' + his + ' language and words. What ' + he + ' answers to ask, and a GO, are recorded by hq: do not record them again'),
+      why: s('With kind decision: the reason, one or two lines'),
+      rejected: s('With kind decision: what else was considered and why not, one or two lines'),
+      options: strs('With kind decision: the other ways that were reasonable, up to 5 short texts in ' + his + ' language, e.g. ["Blue", "Green"]. ' + He + ' sees each as a button, and pressing one changes the decision to it, so each must stand by itself and be possible'),
       replaces: strs('Ids of records this one replaces, the ref recall returned (e.g. "noa-1:example-id"). The whole old record leaves recall and the start of a shift, so repeat in text whatever in it still holds. '
         + 'It is kept: recall with its id shows it and what replaced it. Not for memory files (use file) or dir-… directives (a PR to the contract)'),
       restores: strs('Undo: ids of replaced records that are in force again; text says why. If the record that replaced them is wrong, name it in replaces in the same call'),
@@ -143,6 +148,8 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       summary: s('With done: one line in ' + his + ' words on what changed for ' + him + ', no PR or task numbers.' + WORDS + 'e.g. "Photos in the chat upload from the phone too"'),
       proof: { type: 'array', items: { type: 'object' }, description: 'With done, when the task has "Done when": one item for each, in the same order or with its exact text in check: {proven: true, how: "how you know"} or {proven: false, how: "why not"}. A condition you got later, not in that list, also goes with its text in check. In ' + his + ' words, one line each: ' + he + ' sees it' },
       not_checked: strs('With done: what you did not check, one short line each, in ' + his + ' words, e.g. "Not tried on a real phone". ' + He + ' sees it when the task closes'),
+      decisions: { type: 'array', items: { type: 'object' }, description: 'With done: the decisions you made in the task that ' + he + ' might want to change and that are not recorded yet, each {what, basis: "said"|"derived"|"alone", why, rejected, options, quote, source} as in remember. '
+        + 'Only where there was more than one reasonable way and a real doubt between them: something asked for that was given up, something ' + he + ' will see or feel, a choice that is hard to go back from. Not how the code is written, and not what was done. In ' + his + ' words, up to 10. [] = there were none, and that is a good answer' },
       stopped: s('With done, only when the work ends on purpose without being finished or merged (dropped, or an experiment): why, one line in ' + his + ' words. Without it hq keeps the task open while files are uncommitted or its PR is not merged'),
       ...awaitingArgs,
       ...etaArgs,
@@ -353,6 +360,13 @@ export function languageProblem(def: ToolDef, args: Record<string, unknown>, lan
     const texts = (args[k] as unknown[]).flatMap((x) => (x && typeof x === 'object' ? [(x as { how?: unknown }).how, (x as { check?: unknown }).check] : [x])).filter((v): v is string => typeof v === 'string');
     const bad = texts.flatMap((v) => wrongLanguageLines(v, language));
     if (bad.length) return languageReason(`${def.name}.${k}`, bad, language);
+  }
+  // The owner reads decisions in the app.
+  const decisions = def.name === 'remember' && args.kind === 'decision' && args.file === undefined ? [args] : def.name === 'status' && Array.isArray(args.decisions) ? args.decisions as (Record<string, unknown> | null)[] : [];
+  for (const d of decisions) {
+    const bad = [d?.text, d?.why, d?.rejected].filter((v): v is string => typeof v === 'string').flatMap((v) => wrongLanguageLines(v, language));
+    bad.push(...[d?.what, ...(Array.isArray(d?.options) ? d.options as unknown[] : [])].filter((v): v is string => typeof v === 'string' && isWrongLanguageTitle(v, language)));
+    if (bad.length) return languageReason(def.name === 'status' ? 'status.decisions' : 'remember (decision)', bad, language);
   }
   if (def.name === 'compose_home' && Array.isArray(args.blocks)) {
     for (const [i, b] of (args.blocks as Record<string, unknown>[]).entries()) {

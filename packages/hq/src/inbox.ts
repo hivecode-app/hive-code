@@ -5,7 +5,9 @@
 // his: a question, a GO, a sign-in (`forOwner`). The system's faults (an incident, a failed delivery or shift, a fault
 // the error-catcher caught) go to the manager the moment they come in (`setRouter`), and the manager brings him only
 // what is his. A task to check is a card in its worker's conversation (awaiting.ts), not here. What he left 48 hours
-// goes back to the manager (`returnStale`). Nothing is deleted: the rows stay, out of his view.
+// reaches the manager (`returnStale`). What work waits on (a blocking question, a GO) stays his until he answers. A question that
+// blocks nothing leaves his view: the work went on without it, and a list of old ones is what he could not stand (task 986). The
+// manager decides it, and he can change that decision (decisions.ts). Nothing is deleted: the rows stay.
 import type { InboxItemDTO, InboxLink, InboxKind, Urgency } from '@company/shared';
 import type { Store } from './store.ts';
 
@@ -31,8 +33,13 @@ interface InboxRow { id: number; kind: InboxKind; title: string; body: string; f
 
 export const URGENCY_RANK: Record<Urgency, number> = { urgent: 0, normal: 1, low: 2 };
 
-/** He left it this long: it goes back to the manager, who decides it or words it again (task 986). */
+/** He left it this long: the manager hears of it (task 986). Only a question that blocks nothing also leaves his view (LEFT_HIM). */
 export const RETURN_AFTER_MS = 48 * 3600_000;
+
+/** SQL on `inbox`: went back to the manager and is no longer his. What work waits on never is. */
+const LEFT_HIM = `(returned_at IS NOT NULL AND kind = 'ask' AND blocking = 0)`;
+/** Work waits on his answer, so it stays his however long it takes. */
+export const staysHis = (i: Pick<InboxItemDTO, 'kind' | 'blocking'>): boolean => i.kind !== 'ask' || i.blocking;
 
 /** The id of the question about a worker that fell to the lowest model (model-switch.ts): pushed, though the work goes on without his answer. */
 export const LOW_ASK = 'model-low-';
@@ -130,9 +137,9 @@ export class Inbox {
     return rows.map(toDTO);
   }
 
-  /** What is his to decide now (task 986): a question, a GO, a sign-in, the manager's own fall; not gone back to the manager. In open()'s order. */
+  /** What is his to decide now (task 986): a question, a GO, a sign-in, the manager's own fall; not LEFT_HIM. In open()'s order. */
   mine(): InboxItemDTO[] {
-    const rows = this.store.db.prepare(`SELECT * FROM inbox WHERE state = 'open' AND returned_at IS NULL AND kind IN ('ask', 'go', 'login', 'delivery_failure', 'shift_failure', 'incident')
+    const rows = this.store.db.prepare(`SELECT * FROM inbox WHERE state = 'open' AND NOT ${LEFT_HIM} AND kind IN ('ask', 'go', 'login', 'delivery_failure', 'shift_failure', 'incident')
       ORDER BY snoozed_at IS NOT NULL, blocking DESC, CASE urgency WHEN 'urgent' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, created_at ASC, id ASC`).all() as InboxRow[];
     return rows.map(toDTO).filter((i) => this.isHis(i));
   }
@@ -144,8 +151,8 @@ export class Inbox {
   }
 
   /**
-   * What he left RETURN_AFTER_MS goes back to the manager (task 986): out of his view, kept open as it is, and [back] tells
-   * the manager, who decides it if it is theirs or words it again. Once per item. Returns what went back.
+   * What he left RETURN_AFTER_MS reaches the manager (task 986): [back] tells the manager, once per item. It is kept open as it
+   * is, and in his view when work waits on it (staysHis). Returns what the manager was told of.
    */
   returnStale(back: (item: InboxItemDTO) => void): InboxItemDTO[] {
     const now = this.store.now();

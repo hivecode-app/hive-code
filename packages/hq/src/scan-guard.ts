@@ -32,6 +32,10 @@ export const ALLOWED: { sql: string; why: string }[] = [
     why: 'the task list (task-product.ts openOps): walks only ops_open_team, which holds the task too, so no row is read (2,537 calls, 11 ms on a cold disk on 24/11)' },
   { sql: `SELECT id, args FROM ops INDEXED BY ops_replaces`,
     why: 'which memory records were replaced (memory-replaced.ts): walks only ops_replaces, the records that replace or restore another' },
+  { sql: `SELECT id, identity, args, received_at FROM ops INDEXED BY ops_decisions`,
+    why: 'the decision log (decisions.ts rows): walks only ops_decisions, the recorded decisions' },
+  { sql: `SELECT id, args FROM ops INDEXED BY ops_rules`,
+    why: 'the "ask me next time" rules (decisions.ts rules): walks only ops_rules, the few the owner set' },
 ];
 
 /**

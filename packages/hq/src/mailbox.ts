@@ -11,7 +11,7 @@ import { hostname } from 'node:os';
 import { g, loadNames, OWNER, englishLines, hebrewLines, ownerLanguageReminder, type OwnerLanguage, type CompanyNames, type AskDTO, type InboxItemDTO, type AskRequest, type DeliveryState, type MessageKind, type MessageState, type Priority, type TellRequest, type Urgency, type WaitingOn } from '@company/shared';
 import type { Store } from './store.ts';
 import type { HqConfig } from './config.ts';
-import { ASKER_WAITS, LOW_ASK, OWN_WORDS, type Inbox } from './inbox.ts';
+import { ASKER_WAITS, LOW_ASK, OWN_WORDS, staysHis, type Inbox } from './inbox.ts';
 import { QuotaParked, type ChatRefusal, type ShiftManager, type ShiftRow } from './shifts.ts';
 import { closedTs } from './finished-brief.ts';
 import { CACHE_TTL_MS, turnMiss, type MissReason } from './cache-use.ts';
@@ -305,6 +305,8 @@ export class Mailbox {
 
   /** hq's own asks (account login): the answer goes straight here, in process: never the store, never the WS. */
   onHqAnswer: ((askId: string, answer: string) => void) | null = null;
+  /** A question was answered, or a GO request decided (hq.ts: the decision log). */
+  onDecided: ((d: { ask: string } | { go: number }) => void) | null = null;
   /** Stale messages of a worker on a node that never took its task: true = handled there (the task moved here). */
   nodeFallback: ((identity: string) => Promise<boolean>) | null = null;
   /** #224: a stale task brief its worker never took: true = the scheduler took it back (the task starts again). */
@@ -1621,6 +1623,7 @@ export class Mailbox {
       body: `${target === requester ? '' : `${this.closedNote(requester)}\n`}${body}${opts.note ? `\n${opts.note}` : ''}${target === requester ? '' : this.closedContext(requester, itemId)}`,
     });
     this.store.emit('inbox.completed', requester, { id: itemId, declined: !!opts.declined, by, message: message.id });
+    if (item.kind === 'go' && byOwner) this.onDecided?.({ go: itemId });
     return { item: this.inbox.get(itemId), message };
   }
 
@@ -1668,6 +1671,7 @@ export class Mailbox {
       body: `${lead}תשובה של ${this.names.owner.name} ${what} "${item.headline ?? item.title}": ${text}`,
     });
     this.store.emit('inbox.completed', requester, { id: itemId, declined: item.kind === 'go' && goVerdict(text) === 'no', by: OWNER, message: message.id });
+    if (item.kind === 'go') this.onDecided?.({ go: itemId });
     return { item: this.inbox.get(itemId), message };
   }
 
@@ -1700,8 +1704,8 @@ export class Mailbox {
   }
 
   /**
-   * He left it 48 hours (inbox.ts returnStale): it is off his view, and the manager hears it, to decide it if it is theirs
-   * or word it again for him. An ask becomes escalated, so the manager can answer it ("החלטתי במקומך"); a GO stays open
+   * He left it 48 hours (inbox.ts returnStale): the manager hears it, to decide it if it is theirs. What work waits on is still
+   * on his list; a question that blocks nothing is not, so the manager words it again when it is his. An ask becomes escalated, so the manager can answer it ("החלטתי במקומך"); a GO stays open
    * as it is, for its asker to close (withdraw_go) once the manager asks again.
    */
   returnToManager(item: InboxItemDTO): void {
@@ -1710,13 +1714,16 @@ export class Mailbox {
     const who = item.from_identity ? this.label(item.from_identity) : 'the system';
     const owner = this.names.owner.name;
     const what = item.headline ?? item.title;
+    const stays = staysHis(item);
+    const again = stays ? `leave it, it stays on the "Needs you" list until ${g(this.names.owner, 'he answers', 'she answers')}. Do not ask it a second time.`
+      : `word it again for ${owner}, one line of what is asked of ${g(this.names.owner, 'him', 'her')}.`;
     const how = a && item.from_identity && item.from_identity !== this.cfg.managerId
-      ? `If it is within your authority: tell(to="${item.from_identity}", ref="${a.id}", body="החלטתי במקומך: X, כי Y") (the opening "החלטתי במקומך:" is a fixed marker, keep it as is). If not: word it again for ${owner}, one line of what is asked of ${g(this.names.owner, 'him', 'her')}.`
+      ? `If it is within your authority: tell(to="${item.from_identity}", ref="${a.id}", body="החלטתי במקומך: X, כי Y") (the opening "החלטתי במקומך:" is a fixed marker, keep it as is). If not: ${again}`
       : item.kind === 'go'
         ? `If it still needs a GO: combine it with whatever else waits in the project into one GO request, and ${who} closes the old one (withdraw_go).`
-        : `If it is still ${g(this.names.owner, 'his', 'hers')}: word it again, one line of what is asked of ${g(this.names.owner, 'him', 'her')}.`;
+        : `If it is still ${g(this.names.owner, 'his', 'hers')}: ${again}`;
     this.tell({ msg_id: `inbox-${item.id}-returned`, from: 'hq', to: this.cfg.managerId, kind: 'system', ref: item.ref ?? `inbox-${item.id}`, priority: 'next',
-      body: [`A ${item.kind === 'go' ? 'GO request' : 'question'} from ${who} waited 48 hours for ${owner} with no answer, so it left the "Needs you" list and came back to you: "${what}"`,
+      body: [`A ${item.kind === 'go' ? 'GO request' : 'question'} from ${who} waited 48 hours for ${owner} with no answer${stays ? '. It is still on the "Needs you" list, and this is a reminder' : ', so it left the "Needs you" list and came back to you'}: "${what}"`,
         item.body && item.body !== what ? item.body.slice(0, 1500) : '', how].filter(Boolean).join('\n') });
   }
 
@@ -1806,6 +1813,7 @@ export class Mailbox {
     }
     const out = this.getAsk(id)!;
     this.store.emit('ask.answered', a.from_identity, out);
+    this.onDecided?.({ ask: id });
     return out;
   }
 
@@ -1917,6 +1925,7 @@ export class Mailbox {
     }
     // `by` is never him: the card was closed for him, and what reads his own close (access.ts) must not mistake it for a click.
     this.store.emit('inbox.completed', requester, { id: item.id, declined: !approved, by, how: approved ? 'chat' : 'withdrawn', message: messageId ?? null, quote, note: note ?? null });
+    if (approved) this.onDecided?.({ go: item.id });
     // The asker hears it when someone else closed its card (a manager): it may be waiting on the answer.
     if (requester && by !== requester && getIdentity(this.store, requester)) {
       this.tell({ msg_id: `inbox-${item.id}-closed-by-${by}`, from: 'hq', to: requester, kind: 'tell', ref: item.ref ?? `inbox-${item.id}`, priority: 'next',
