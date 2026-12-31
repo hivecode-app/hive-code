@@ -24,7 +24,7 @@ gh secret set ANDROID_KEY_PROPERTIES -R hivecode-app/hive-code < key.properties
 - **Another key is another app for Android.** A phone with the old app must uninstall it first. The new hash goes into `HIVECODE_APK_KEY_HASH`, and each server needs `install.sh` again after the update: it replaces the app's passkey origin in `hq` with the new key's, so passkeys stop working in an app signed with the old one.
 - **Anyone with write access to the repository can run a workflow that reads repository secrets.** An admin can narrow that: move both secrets to an environment that only `main` and `v*` tags may use, and add `environment: <name>` to the `build` job.
 
-The APK is the generic app (`app.hivecode`, without Firebase), so no `google-services.json` is needed.
+The APK is the generic app (`app.hivecode`, without Firebase), so no `google-services.json` is needed. Its notifications use the server's own Web Push key ([0003](decisions/0003-notifications-without-firebase.md)).
 
 ## A build between releases
 

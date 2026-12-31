@@ -14,6 +14,8 @@ class ActionPlannerTest {
     @Test fun quietModesStillShowOwnerEmergencies() {
         assertEquals(false, ActionPlanner.pushWorthy("go", "urgent", true, true))
         assertEquals(true, ActionPlanner.pushWorthy("go", "normal", true, false))
+        assertEquals(false, ActionPlanner.pushWorthy("ask", "normal", false, false, "x"))
+        assertEquals(true, ActionPlanner.pushWorthy("ask", "normal", false, false, "model-low-eli"))
         assertEquals(true, ActionPlanner.pushWorthy("incident", "urgent", true, true, "accounts-all-full"))
         assertEquals(true, ActionPlanner.pushWorthy("incident", "urgent", true, true, "owner-when-full:shop/api"))
         assertEquals(true, ActionPlanner.pushWorthy("shift_failure", "urgent", true, true))

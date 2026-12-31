@@ -65,6 +65,7 @@ test('alerts: a worker message alerts with name and team; muted, on screen, focu
     assert.equal(a[0]!.body, 'העדכון עלה');
     const payload = JSON.parse(env.webPushes[0]!.payload) as Record<string, string>;
     assert.equal(payload.kind, 'message');
+    assert.ok(!env.webPushes[0]!.payload.includes('העדכון עלה'), 'what the message says never leaves through a push service');
     assert.equal(payload.url, '/?chat=eli', 'a tap opens the conversation');
     assert.ok(hq.conversations.get('eli').alert_at! <= clock.t);
     assert.equal(env.telegrams.length, 0, 'messages never go to Telegram');

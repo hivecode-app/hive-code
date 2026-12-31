@@ -15,6 +15,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'auth_client.dart';
 import 'backend.dart';
 import 'hq_backend.dart';
+import '../native/web_push.dart' show webPushOff;
 
 const kHqUrl = 'hq.url';
 const kHqToken = 'hq.token';
@@ -90,6 +91,7 @@ Future<void> saveSession(Session s) async {
 
 Future<void> clearSession() async {
   final p = await SharedPreferences.getInstance();
+  if (kIsWeb) await webPushOff().catchError((_) {}); // signed out: this browser hears nothing more of that hq
   await p.remove(kHqUrl);
   await p.remove(kHqToken);
   await p.remove(HqBackend.kCacheKey); // the last snapshot was this device's view of that hq

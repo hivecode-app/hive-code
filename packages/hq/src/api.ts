@@ -620,10 +620,13 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
       url.searchParams.get('identity') ?? undefined, url.searchParams.get('tail') === '1'),
   }));
 
-  route('GET', '/api/push/vapid', () => ({ publicKey: hq.pusher.publicKey }));
-  route('POST', '/api/push/subscribe', async ({ body }) => {
+  // registered: this device gets notifications; a phone that finds it false registers again.
+  route('GET', '/api/push/vapid', ({ caller }) => ({ publicKey: hq.pusher.publicKey,
+    ...(caller.kind === 'device' && caller.id ? { registered: hq.pusher.registered(caller.id) } : {}) }));
+  route('DELETE', '/api/push/subscribe', ({ caller }) => { hq.pusher.unsubscribeDevice(deviceOf(caller)); return { ok: true }; });
+  route('POST', '/api/push/subscribe', async ({ body, caller }) => {
     const b = await body();
-    try { hq.pusher.subscribe(b as never); } catch (e) { throw new HttpError(400, (e as Error).message); }
+    try { hq.pusher.subscribe(b as never, caller.kind === 'device' ? caller.id : null); } catch (e) { throw new HttpError(400, (e as Error).message); }
     return { ok: true };
   });
   // FCM (task 1474): the Android app's token, per device; ack: the phone got a push (push.ts fcmReachable).
@@ -635,6 +638,13 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
     const id = deviceOf(caller);
     try { hq.pusher.registerFcm(id, str((await body()).token, 'token')!); } catch (e) { throw e instanceof HttpError ? e : new HttpError(400, (e as Error).message); }
     return { ok: true };
+  });
+  // The app without a Firebase project: a Play Services registration made with this hq's VAPID key (push.ts WEB_TOKEN).
+  route('POST', '/api/push/phone', async ({ body, caller }) => {
+    const id = deviceOf(caller);
+    const token = str((await body()).token, 'token')!;
+    if (!/^[\w:-]{20,2000}$/.test(token)) throw new HttpError(400, 'invalid token');
+    return { ok: true, works: await hq.pusher.registerPhone(id, token) };
   });
   route('DELETE', '/api/push/fcm', ({ caller }) => { hq.pusher.unregisterFcm(deviceOf(caller)); return { ok: true }; });
   route('POST', '/api/push/fcm/ack', ({ caller }) => { hq.pusher.ackFcm(deviceOf(caller)); return { ok: true }; });

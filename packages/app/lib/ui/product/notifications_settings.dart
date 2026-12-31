@@ -2,11 +2,13 @@
 // Every line here is what hq does, not a wish: `alertLevel` in packages/hq/src/conversations.ts for a worker's
 // message, `pushWorthy` in inbox.ts for what waits on him, and the 20 seconds of ALERT_DELAY_MS
 // (docs/product/notifications-policy.md). A change there changes this page in the same PR.
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 
 import '../../data/store.dart';
 import '../../l10n/app_localizations.dart';
 import '../../native/native_bridge.dart';
+import '../../native/web_push.dart';
 import '../../theme/tokens.dart';
 import '../common.dart';
 
@@ -77,6 +79,7 @@ class NotificationsSettings extends StatelessWidget {
                 Expanded(child: Text(l.notifNightOn, style: T.row2.copyWith(color: p.text))),
               ]),
             ),
+          if (kIsWeb || NativeBridge.instance.supported) const ThisDevicePush(),
           if (NativeBridge.instance.supported)
             InkWell(
               onTap: () => NativeBridge.instance.openNotificationSettings(),
@@ -112,5 +115,97 @@ class NotificationsSettings extends StatelessWidget {
       para(l.notifBadgeTitle, l.notifBadgeBody),
       para(l.notifTogetherTitle, l.notifTogetherBody),
     ]);
+  }
+}
+
+/// Whether notifications reach this device while the app is closed. A phone registers by itself, so there it only says;
+/// a browser asks him first, so there it is a switch.
+class ThisDevicePush extends StatefulWidget {
+  const ThisDevicePush({super.key, this.web = webPushState, this.phone = phoneRegistered, this.turnOn = webPushOn});
+  final Future<WebPushState> Function() web;
+  final Future<bool?> Function() phone;
+  final Future<WebPushState> Function() turnOn;
+
+  @override
+  State<ThisDevicePush> createState() => _ThisDevicePushState();
+}
+
+class _ThisDevicePushState extends State<ThisDevicePush> {
+  WebPushState _web = WebPushState.unsupported;
+  bool? _phone;
+  bool _busy = false, _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final web = await widget.web();
+    final phone = web == WebPushState.unsupported && NativeBridge.instance.supported ? await widget.phone() : null;
+    if (mounted) {
+      setState(() {
+        _web = web;
+        _phone = phone;
+      });
+    }
+  }
+
+  Future<void> _toggle() async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _failed = false;
+    });
+    var next = _web, failed = false;
+    try {
+      if (_web == WebPushState.on) {
+        await webPushOff();
+        next = WebPushState.off;
+      } else {
+        next = await widget.turnOn();
+      }
+    } catch (_) {
+      failed = true;
+    }
+    if (mounted) {
+      setState(() {
+        _web = next;
+        _busy = false;
+        _failed = failed;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l = AppLocalizations.of(context), p = context.p;
+    final browser = _web != WebPushState.unsupported;
+    if (!browser && _phone == null) return const SizedBox.shrink();
+    final title = browser ? l.notifBrowser : l.notifPhone;
+    final hint = !browser
+        ? (_phone! ? l.notifPhoneOn : l.notifPhoneOff)
+        : _failed
+            ? l.notifBrowserFailed
+            : _web == WebPushState.denied
+                ? l.notifBrowserDenied
+                : l.notifBrowserHint;
+    final row = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      child: Row(children: [
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(title, style: T.body.copyWith(color: p.text)),
+            Text(hint, style: T.small.copyWith(color: p.text2)),
+          ]),
+        ),
+        if (browser && _web != WebPushState.denied) ...[
+          const SizedBox(width: 16),
+          Toggle(on: _web == WebPushState.on, onTap: _toggle, label: title),
+        ],
+      ]),
+    );
+    return browser && _web != WebPushState.denied ? InkWell(key: const Key('notif-browser'), onTap: _toggle, child: row) : row;
   }
 }

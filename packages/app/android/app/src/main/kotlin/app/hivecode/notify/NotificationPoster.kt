@@ -40,7 +40,7 @@ object NotificationPoster {
     fun shortcutId(identityId: String) = "worker-$identityId"
 
     @SuppressLint("MissingPermission") // areNotificationsEnabled() is checked first.
-    fun post(context: Context, snap: Snapshot) {
+    fun post(context: Context, snap: Snapshot, quiet: Boolean = false) {
         Channels.ensure(context)
         val nm = NotificationManagerCompat.from(context)
         if (!nm.areNotificationsEnabled()) return
@@ -71,7 +71,7 @@ object NotificationPoster {
             val id = notifId(wid)
             posted += id
             if (PendingSends.isBusy(id)) continue // showing a countdown or a result; leave it alone
-            val silent = many || items.none { it.id !in alerted }
+            val silent = quiet || many || items.none { it.id !in alerted }
             nm.notify(id, worker(context, identity(snap, wid), items, snap, silent))
         }
         for (stale in prefs.postedNotifIds - posted) if (!PendingSends.isBusy(stale)) nm.cancel(stale)
@@ -81,7 +81,7 @@ object NotificationPoster {
         // One badge source (§5.6): the app's own counter while Flutter runs, else hq's open items.
         val count = WaitingCount.flutter ?: snap.items.size
         summary(context, count, byWorker.map { (wid, items) -> identity(snap, wid).name to messageText(items.first(), snap) },
-            alert = many && anyNew)
+            alert = many && anyNew && !quiet)
     }
 
     /** The group summary carries the launcher badge number = waiting count. Never posted without a conversation under it. */

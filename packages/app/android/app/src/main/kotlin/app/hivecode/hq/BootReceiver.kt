@@ -4,7 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 
-/** After a reboot or an app update: the server watch, and hq holding this phone's FCM token. */
+/** After a reboot or an app update: the server watch, and hq holding this phone's registration. */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {

@@ -19,12 +19,13 @@ import java.util.concurrent.Executors
 object HqSync {
     private val exec = Executors.newSingleThreadExecutor { r -> Thread(r, "company-sync") }
 
-    fun refresh(context: Context, fetch: Boolean = true, done: (() -> Unit)? = null) {
+    /** [quiet]: he is in the app or just came to it, so what piled up meanwhile shows without a sound or a banner. */
+    fun refresh(context: Context, fetch: Boolean = true, quiet: Boolean = false, done: (() -> Unit)? = null) {
         val app = context.applicationContext
         exec.execute {
             try {
                 if (fetch) fetchIntoCache(app)
-                render(app, snapshot(app))
+                render(app, snapshot(app), quiet)
             } catch (_: Exception) {
                 // A broken payload must not take the service down; the next event refreshes again.
             } finally {
@@ -94,9 +95,9 @@ object HqSync {
         } else Snapshot.EMPTY
     }
 
-    private fun render(app: Context, snap: Snapshot) {
-        NotificationPoster.post(app, snap)
-        MessagePoster.post(app, snap)
+    private fun render(app: Context, snap: Snapshot, quiet: Boolean = false) {
+        NotificationPoster.post(app, snap, quiet)
+        MessagePoster.post(app, snap, quiet)
         WaitingWidget.store(app, snap)
         WaitingWidget.updateAll(app)
         for (cls in listOf(FocusTileService::class.java, NightTileService::class.java)) {

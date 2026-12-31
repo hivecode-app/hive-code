@@ -23,14 +23,14 @@ object MessagePoster {
     fun notifId(identityId: String): Int = 3_000_000 + (identityId.hashCode() and 0x7ffff)
 
     @SuppressLint("MissingPermission") // areNotificationsEnabled() is checked first.
-    fun post(context: Context, snap: Snapshot) {
+    fun post(context: Context, snap: Snapshot, quiet: Boolean = false) {
         val nm = NotificationManagerCompat.from(context)
         if (!nm.areNotificationsEnabled()) return
         Channels.ensure(context)
         val prefs = Prefs(context)
         // Forget a swipe once its conversation is read or has a newer alert: the map stays small.
         prefs.updateMsgDismissed { d -> d.filter { (id, at) -> snap.convs.any { it.identity == id && (it.alertAt ?: 0) <= at && it.readAt < at } } }
-        val (show, alerted) = MessagePlan.plan(snap.convs, prefs.msgAlerted, prefs.msgDismissed)
+        val (show, alerted) = MessagePlan.plan(snap.convs, prefs.msgAlerted, prefs.msgDismissed, quiet)
         val posted = mutableSetOf<Int>()
         for (n in show) {
             val id = notifId(n.conv.identity)

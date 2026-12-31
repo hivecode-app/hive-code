@@ -4,7 +4,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show mapEquals;
+import 'package:flutter/foundation.dart' show kIsWeb, mapEquals, setEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
@@ -21,6 +21,7 @@ import '../ui/decisions/decisions_screen.dart' show DecisionStack, openDecisions
 import '../ui/nav.dart';
 import 'app_update.dart';
 import 'native_bridge.dart';
+import 'web_push.dart';
 
 /// The running app's glue (settings and the system strip read it).
 NativeGlue? kGlue;
@@ -42,6 +43,15 @@ class NativeGlue {
 
   Future<void> start() async {
     final b = NativeBridge.instance;
+    if (kIsWeb) {
+      store.addListener(_syncWeb);
+      onWebPushTap(open);
+      final route = webPushRoute(Uri.base);
+      if (route != null) WidgetsBinding.instance.addPostFrameCallback((_) => open(route));
+      // On already: says it to hq again, which may have lost it.
+      if (await webPushState() == WebPushState.on) await webPushOn(again: true).catchError((_) => WebPushState.off);
+      return;
+    }
     if (!b.supported) return;
     store.addListener(_syncCount);
     store.addListener(syncReplies);
@@ -94,10 +104,20 @@ class NativeGlue {
     _life?.dispose();
     update.dispose();
     store.removeListener(_syncCount);
+    store.removeListener(_syncWeb);
     store.removeListener(syncReplies);
     for (final s in _subs) {
       s.cancel();
     }
+  }
+
+  Set<String>? _webTags;
+  void _syncWeb() {
+    final d = store.data;
+    if (d == null) return;
+    final tags = webPushTags(d.conversations, d.waiting.map((w) => w.inboxId).nonNulls);
+    if (setEquals(tags, _webTags)) return;
+    webPushKeep(_webTags = tags);
   }
 
   void _syncCount() {

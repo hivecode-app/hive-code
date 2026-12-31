@@ -36,6 +36,22 @@ class MessagePlanTest {
         assertEquals(false, newer[0].silent)
     }
 
+    @Test fun severalAtOnceSoundOnceAndOpeningTheAppNever() {
+        val convs = listOf(conv("dana", alertAt = 100), conv("eli", alertAt = 300), conv("adi", alertAt = 200))
+        val (show, alerted) = MessagePlan.plan(convs, emptyMap())
+        assertEquals(listOf("eli"), show.filter { !it.silent }.map { it.conv.identity })
+        assertEquals(3, show.size)
+        assertEquals(emptyList<String>(), MessagePlan.plan(convs, alerted).first.filter { !it.silent }.map { it.conv.identity })
+        val (opened, seen) = MessagePlan.plan(convs, emptyMap(), quiet = true)
+        assertEquals(3, opened.count { it.silent })
+        assertEquals("what he saw on opening does not sound later", alerted, seen)
+    }
+
+    @Test fun readingUpToAnEarlierMessageKeepsItAndReadingTheAlertedOneClosesIt() {
+        assertEquals(1, MessagePlan.plan(listOf(conv("dana", alertAt = 100, readAt = 99)), mapOf("dana" to 100L)).first.size)
+        assertEquals(0, MessagePlan.plan(listOf(conv("dana", alertAt = 100, readAt = 100)), mapOf("dana" to 100L)).first.size)
+    }
+
     @Test fun readMutedOrNeverAlertedAreNotShown() {
         val (show, alerted) = MessagePlan.plan(
             listOf(
