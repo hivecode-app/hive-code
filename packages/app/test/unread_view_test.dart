@@ -189,4 +189,31 @@ void main() {
     expect(chat.unread.length, lessThan(left));
     expect(_number(chat.unread.length), findsOneWidget);
   });
+
+  testWidgets('he was away and the new messages land after he is back: the line is before them, not where it was', (tester) async {
+    final (store, chat) = await _open(tester, [for (var i = 1; i <= 4; i++) _told(i, lines: 2)], 3);
+    expect(chat.unread, isEmpty);
+    expect(find.text('חדש'), findsOneWidget);
+    store.backend.setVisible(false);
+    await tester.pumpAndSettle();
+    store.backend.setVisible(true);
+    await tester.pumpAndSettle();
+    store.data!.chats['dana'] = Conversation(identityId: 'dana', items: [for (var i = 1; i <= 5; i++) _told(i, lines: 2)])..continueFrom(chat);
+    store.touch();
+    await tester.pumpAndSettle();
+    final line = tester.getRect(find.text('חדש')).top;
+    expect(line, greaterThan(tester.getRect(find.textContaining('הודעה 4 שורה 0')).top));
+    expect(line, lessThan(tester.getRect(find.textContaining('הודעה 5 שורה 0')).top));
+  });
+
+  testWidgets('a reload at the end does not pull him up to messages he went over', (tester) async {
+    final (store, chat) = await _open(tester, [for (var i = 1; i <= 20; i++) _told(i)], 5);
+    _position(tester).jumpTo(_position(tester).minScrollExtent);
+    await tester.pumpAndSettle();
+    final left = chat.unread.length;
+    store.data!.chats['dana'] = Conversation(identityId: 'dana', items: [for (var i = 1; i <= 20; i++) _told(i)])..continueFrom(chat);
+    store.touch();
+    await tester.pumpAndSettle();
+    expect((_atEnd(tester), store.data!.chats['dana']!.unread.length), (true, left));
+  });
 }

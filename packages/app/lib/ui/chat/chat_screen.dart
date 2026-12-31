@@ -196,12 +196,15 @@ class _ChatScreenState extends State<ChatScreen> {
       loaded = true;
     }
     if (!_arriving && !loaded || !_readKnown) return;
-    final came = _arriving || _newSince == null;
+    // What an earlier visit had new is not new now, also when this visit's messages land only with the next load.
+    if (_arriving) _newSince = null;
+    final jump = _arriving || !_unreadAbove; // a reconnect does not pull him back to what he went over
+    final came = _newSince == null;
     _arriving = false;
     final first = chat.unread.firstOrNull;
     if (first == null) return;
     if (came) _newSince = chat.readAt;
-    if (scroll.atEnd && _target == null) _goTo = came ? _kNew : first.firstId ?? first.id;
+    if (jump && scroll.atEnd && _target == null) _goTo = came ? _kNew : first.firstId ?? first.id;
   }
 
   /// The item the line goes before.
