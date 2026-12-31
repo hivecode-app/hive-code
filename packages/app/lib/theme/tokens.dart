@@ -142,12 +142,17 @@ class Palette extends ThemeExtension<Palette> {
     dark: true,
   );
 
-  /// Identity tone for a team or project (language-v2 §3): a muted container and the letter on it,
-  /// 7.6:1 or more in both modes. [tone] is org.yaml's `teams[].tone` (hq sends it on the board); none,
-  /// or one this app doesn't know, is slate. Identity only: a state is never told by these.
+  /// The colour of a project or team: its dot and its face. [tone] is org.yaml's `teams[].tone`;
+  /// none, or one this app doesn't know, is slate. Identity only: a state is never told by it.
+  Color project(String? tone) {
+    final (light, night) = kTones[tone] ?? kTones['slate']!;
+    return dark ? night : light;
+  }
+
+  /// A face filled with that colour, and the letter or icon on it: white or near-black, whichever reads (4.5:1).
   (Color, Color) identity(String? tone) {
-    final t = kTones[tone] ?? kTones['slate']!;
-    return dark ? (t.$3, t.$4) : (t.$1, t.$2);
+    final fill = project(tone);
+    return (fill, fill.computeLuminance() > .19 ? const Color(0xFF141517) : const Color(0xFFFFFFFF));
   }
 
   /// The soft 1px drop under bubbles and cards (`box-shadow:0 1px 0 rgba(0,0,0,.05)`).
@@ -160,18 +165,24 @@ class Palette extends ThemeExtension<Palette> {
   Palette lerp(ThemeExtension<Palette>? other, double t) => t < 0.5 ? this : (other as Palette? ?? this);
 }
 
-/// The eight identity tones (language-v2 §3), from HCT at chroma 22 (slate 8) in fixed tones: light container
-/// 92 and letter 30, dark 25 and 88 (tool/palette_v2.dart). By org.yaml's names, in the table's order.
-const kTones = <String, (Color, Color, Color, Color)>{
-  'blue': (Color(0xFFDCE9FF), Color(0xFF354860), Color(0xFF2A3D54), Color(0xFFCADEFC)),
-  'teal': (Color(0xFFC6F1EB), Color(0xFF254D4A), Color(0xFF18423E), Color(0xFFBAE5E0)),
-  'clay': (Color(0xFFFFE3D1), Color(0xFF613F26), Color(0xFF54341B), Color(0xFFFFD4B8)),
-  'green': (Color(0xFFD4F0CC), Color(0xFF364C32), Color(0xFF2A4127), Color(0xFFC9E5C1)),
-  'rose': (Color(0xFFFFE1E3), Color(0xFF633C41), Color(0xFF563136), Color(0xFFFFD2D6)),
-  'sky': (Color(0xFFCAEEFE), Color(0xFF294B58), Color(0xFF1C404C), Color(0xFFBFE2F2)),
-  // Olive in coral's place (21/10): coral and clay read as one. HCT hue 115, short of gold.
-  'olive': (Color(0xFFEAECB8), Color(0xFF474923), Color(0xFF3B3E19), Color(0xFFDEE0AE)),
-  'slate': (Color(0xFFE3E9F0), Color(0xFF41484D), Color(0xFF363C42), Color(0xFFD7DDE4)),
+/// The project and team colours, light and dark: the one source for every screen, by org.yaml's names. Any two given by
+/// default are far enough apart to tell in an 8px dot, and none is a red or pink that reads as an error (test/project_tones_test.dart).
+const kTones = <String, (Color, Color)>{
+  'blue': (Color(0xFF384BE5), Color(0xFF5775F8)),
+  'clay': (Color(0xFFE06A08), Color(0xFFFE8927)),
+  'green': (Color(0xFF01701E), Color(0xFF489409)),
+  'violet': (Color(0xFFB357F5), Color(0xFFD9BAF7)),
+  'plum': (Color(0xFF7A1191), Color(0xFFC75ED6)),
+  'sky': (Color(0xFF094D71), Color(0xFF20B7EC)),
+  'navy': (Color(0xFF777BDE), Color(0xFF9A93FC)),
+  'brown': (Color(0xFF703C21), Color(0xFF9C817A)),
+  'olive': (Color(0xFF7D9405), Color(0xFFA9C43A)),
+  'teal': (Color(0xFF0D9096), Color(0xFF34F7DD)),
+  'yellow': (Color(0xFFF5B800), Color(0xFFFFD033)), // the main manager only
+  // Names org.yaml may already have; never given out by default.
+  'ochre': (Color(0xFF8A5D0B), Color(0xFFB99057)),
+  'rose': (Color(0xFFE06A08), Color(0xFFFE8927)),
+  'slate': (Color(0xFF5B6470), Color(0xFFA3ABB6)),
 };
 
 /// Font families bundled in assets/fonts (Heebo, JetBrains Mono), APP-SPEC §7.3.
@@ -227,18 +238,4 @@ Palette productPalette(Brightness brightness) {
   );
 }
 
-Color projectColor(BuildContext context, String? tone) {
-  final dark = context.p.dark;
-  return switch (tone) {
-    'teal' => Color(dark ? 0xFF4FC2B8 : 0xFF0A6A63),
-    'sky' => Color(dark ? 0xFF5FA0BF : 0xFF136E90),
-    'blue' => Color(dark ? 0xFF9A9EF2 : 0xFF4A4FC4),
-    'violet' => Color(dark ? 0xFFA986E3 : 0xFF7A4FB7),
-    'plum' => Color(dark ? 0xFFD778B0 : 0xFFA83C81),
-    'clay' || 'rose' => Color(dark ? 0xFFE8A060 : 0xFF9A4A0C),
-    'ochre' => Color(dark ? 0xFFB99057 : 0xFF8A5D0B),
-    'olive' => Color(dark ? 0xFF9A9C55 : 0xFF696901),
-    'green' => Color(dark ? 0xFF5DA861 : 0xFF0A7520),
-    _ => Color(dark ? 0xFFA3ABB6 : 0xFF5B6470),
-  };
-}
+Color projectColor(BuildContext context, String? tone) => context.p.project(tone);

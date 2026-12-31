@@ -20,17 +20,17 @@ class ProjectMonogram extends StatelessWidget {
   factory ProjectMonogram.person(CompanyData d, String id, {double size = 36}) => ProjectMonogram(name: d.who(id).name, tone: d.toneOf(id), size: size);
   @override
   Widget build(BuildContext context) {
-    final color = projectColor(context, tone);
+    final (fill, ink) = context.p.identity(tone);
     return ExcludeSemantics(
       child: Container(
         width: size,
         height: size,
         alignment: Alignment.center,
-        decoration: BoxDecoration(shape: BoxShape.circle, color: Color.alphaBlend(color.withValues(alpha: .14), context.p.surface)),
+        decoration: BoxDecoration(shape: BoxShape.circle, color: fill),
         child: Text(
           twoLetters(name),
           textScaler: TextScaler.noScaling,
-          style: TextStyle(fontFamily: kFont, fontSize: size == 36 ? 14 : size * .41, fontWeight: FontWeight.w600, height: 1, color: color),
+          style: TextStyle(fontFamily: kFont, fontSize: size == 36 ? 14 : size * .41, fontWeight: FontWeight.w600, height: 1, color: ink),
         ),
       ),
     );

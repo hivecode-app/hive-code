@@ -233,7 +233,7 @@ export interface ProjectRow { id: string; name: string | null; status: string; t
  * so the board shows the same thing; org.yaml's status is the fallback when the charter is missing.
  */
 /** Each team's tone (org.yaml `teams[].tone`, language-v2 §3), and through `projects[].team` each project's. A tone
- *  outside the eight is dropped (the contract check refuses it). */
+ *  outside TONES is dropped (the contract check refuses it). */
 export function listTones(companyDir: string): { teams: Map<string, Tone>; projects: Map<string, Tone> } {
   const teams = new Map<string, Tone>();
   const projects = new Map<string, Tone>();

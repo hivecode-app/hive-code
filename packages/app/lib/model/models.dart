@@ -65,7 +65,7 @@ class Team {
   final String id;
   final String name;
 
-  /// org.yaml's `tone` (language-v2 §3), the hue on its workers' faces; null draws slate.
+  /// org.yaml's `tone` (language-v2 §3), the hue on its workers' faces; null = the app gives one (`CompanyData.toneOf`).
   final String? tone;
 
   /// Material Symbols name (APP-SPEC §6.1 table), e.g. `local_shipping`.

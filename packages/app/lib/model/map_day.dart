@@ -13,9 +13,12 @@ class MapTeam {
 enum MapRole { owner, system, lead, member, task }
 
 class MapPerson {
-  MapPerson(this.id, this.name, this.mono, this.team, this.role);
+  MapPerson(this.id, this.name, this.mono, this.team, this.role, [this.tone]);
   final String id, name, mono, team;
   final MapRole role;
+
+  /// Its own tone; null = its team's.
+  final String? tone;
   bool get satellite => role == MapRole.member || role == MapRole.task;
 }
 
@@ -114,6 +117,15 @@ class MapDay {
     );
   }
 
+  /// The same day in the colours of every other screen: each team in the tone [team] gives it and each person in the one
+  /// [person] gives, where they give one.
+  MapDay toned(String? Function(String teamId) team, String? Function(String id, String teamId) person) => MapDay._(
+      day,
+      upTo,
+      [for (final t in teams) MapTeam(t.id, t.name, t.symbol, team(t.id) ?? t.tone, t.lead, t.project)],
+      {for (final x in people.values) x.id: MapPerson(x.id, x.name, x.mono, x.team, x.role, person(x.id, x.team))},
+      presence, messages, marks, workers, projects, estimates);
+
   /// The same day with the people who are not leads named by [name], and its first letter on their faces.
   MapDay named(String Function(String id) name) => MapDay._(
         day,
@@ -128,7 +140,7 @@ class MapDay {
         estimates,
       );
 
-  static MapPerson _named(MapPerson x, String name) => MapPerson(x.id, name, name.isEmpty ? '' : String.fromCharCode(name.runes.first), x.team, x.role);
+  static MapPerson _named(MapPerson x, String name) => MapPerson(x.id, name, name.isEmpty ? '' : String.fromCharCode(name.runes.first), x.team, x.role, x.tone);
 
   MapTeam team(String id) => teams.firstWhere((t) => t.id == id);
 

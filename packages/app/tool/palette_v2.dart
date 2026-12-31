@@ -1,6 +1,6 @@
 // ignore_for_file: avoid_print
-// Prints the v2 tonal palettes (docs/design/language-v2.md §2) from M3's HCT: brand, neutral, and the
-// identity hues for avatars. Run: dart run tool/palette_v2.dart
+// Prints the v2 tonal palettes (docs/design/language-v2.md §2) from M3's HCT: brand and
+// neutral. Run: dart run tool/palette_v2.dart
 // ignore: depend_on_referenced_packages
 import 'package:material_color_utilities/material_color_utilities.dart';
 
@@ -16,10 +16,4 @@ void main() {
   row('neutralVariant', TonalPalette.of(90, 3));
   row('grey', TonalPalette.of(0, 0)); // the neutral alternative to the paper (language-v2 §2)
   row('error', TonalPalette.of(25, 84));
-  // Identity hues: one per project/team, muted (chroma 36), used as avatar container (light 92/30, dark 25/88) + on-container.
-  const hues = {'blue': 255.0, 'sky': 225.0, 'teal': 190.0, 'green': 145.0, 'clay': 55.0, 'olive': 115.0, 'rose': 10.0, 'slate': 240.0};
-  for (final e in hues.entries) {
-    final p = TonalPalette.of(e.value, e.key == 'slate' ? 8 : 22);
-    print('id-${e.key}: light bg=${hex(p.get(92))} fg=${hex(p.get(30))} | dark bg=${hex(p.get(25))} fg=${hex(p.get(88))}');
-  }
 }

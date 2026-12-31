@@ -82,7 +82,7 @@ test('a local disk probe at the cleaning threshold is a warning: it must not sto
   }
 });
 
-test('a team tone from the eight passes, though "blue" is a colour word', () => {
+test('a team tone from the set passes, though "blue" is a colour word', () => {
   const dir = copy();
   try {
     edit(dir, 'company/org.yaml', '    symbol: tune\n', '    symbol: tune\n    tone: blue\n');
@@ -148,7 +148,7 @@ const cases = [
   ['unquoted ": " in a charter value (#70)', 'company/projects/shop.md:', (d) => edit(d, 'company/projects/shop.md', 'worktree_dir: .worktrees', 'worktree_dir: a: b')],
   ['charter YAML that yaml rejects', 'invalid YAML', (d) => edit(d, 'company/projects/shop.md', 'worktree_dir: .worktrees', 'worktree_dir: "a" b')],
   ['broken YAML in org.yaml', 'company/org.yaml:', (d) => edit(d, 'company/org.yaml', 'home: srv1', 'home: srv1: x')],
-  ['team tone outside the eight', 'tone "purple" is not one of', (d) => edit(d, 'company/org.yaml', '    symbol: tune\n', '    symbol: tune\n    tone: purple\n')],
+  ['team tone outside the set', 'tone "purple" is not one of', (d) => edit(d, 'company/org.yaml', '    symbol: tune\n', '    symbol: tune\n    tone: purple\n')],
   ['tone on an identity, not its team', 'colour value', (d) => edit(d, 'company/org.yaml', '    symbol: shield\n', '    symbol: shield\n    tone: blue\n')],
   ['access grant without a quote', 'access grant is missing "quote"', (d) => edit(d, 'company/projects/shop.md', 'grants: []', "grants: []\naccess:\n  - resource: kube:shop-dev\n    date: '2026-10-22'")],
   ['access grant on a resource that is not ours', 'is not kube:<name>', (d) => edit(d, 'company/projects/shop.md', 'grants: []', "grants: []\naccess:\n  - resource: env:shop\n    quote: x\n    date: '2026-10-22'")],

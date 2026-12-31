@@ -7,7 +7,6 @@ import 'package:agent_company/model/models.dart';
 import 'package:agent_company/theme/theme.dart';
 import 'package:agent_company/theme/tokens.dart';
 import 'package:agent_company/ui/blocks/blocks.dart';
-import 'package:agent_company/ui/common.dart';
 import 'package:agent_company/ui/convs/home_v2.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -82,20 +81,23 @@ void main() {
     expect(Palette.lightV2.identity('purple'), Palette.lightV2.identity('slate'));
   });
 
-  // The seven projects of org.yaml with the tones decided on 21/10, by the icons the app draws for them today, so
-  // the close ones are judged side by side. The second row has coral back in olive's place, the way it was
-  // before 21/10: coral and clay read as one (language-v2 §3).
-  const projects = [
-    ('החברה', 'architecture', 'blue'),
-    ('האפליקציה לומו', 'local_shipping', 'teal'),
-    ('לומו בוט', 'smart_toy', 'green'),
-    ('הבוט הקולי', 'graphic_eq', 'sky'),
-    ('טיקי בוט', 'directions_car', 'clay'),
-    ('פינטו', 'build', 'rose'),
-    ('מה חדש בעיר', 'campaign', 'olive'),
-    ('הצוותים הקבועים', 'folder_shared', 'slate'),
+  // Every tone a team gets, side by side on the icons the app draws.
+  const tones = [
+    ('architecture', 'blue'),
+    ('directions_car', 'clay'),
+    ('smart_toy', 'green'),
+    ('graphic_eq', 'violet'),
+    ('campaign', 'plum'),
+    ('local_shipping', 'sky'),
+    ('build', 'navy'),
+    ('architecture', 'brown'),
+    ('campaign', 'olive'),
+    ('folder_shared', 'teal'),
+    ('folder_shared', 'yellow'),
+    ('build', 'ochre'),
+    ('build', 'rose'),
+    ('folder_shared', 'slate'),
   ];
-  const coral = (Color(0xFFFFE2DA), Color(0xFF643D31), Color(0xFF573226), Color(0xFFFFD3C7));
   for (final dark in [false, true]) {
     testWidgets('the project tones side by side (${dark ? 'dark' : 'light'})', (tester) async {
       await loadFonts();
@@ -103,20 +105,13 @@ void main() {
       tester.view.devicePixelRatio = 2;
       addTearDown(tester.view.reset);
       final p = dark ? Palette.darkV2 : Palette.lightV2;
-      Widget face(String symbol, String tone) {
-        if (tone != 'coral') return ProjectFace(symbol: symbol, tone: tone, size: 56);
-        final (bg, fg) = dark ? (coral.$3, coral.$4) : (coral.$1, coral.$2);
-        return Container(width: 56, height: 56, alignment: Alignment.center, decoration: BoxDecoration(shape: BoxShape.circle, color: bg), child: Ic(symbol, size: 28, color: fg));
-      }
-
-      Widget row(List<(String, String, String)> list) => Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-            for (final (name, symbol, tone) in list)
+      Widget row(Iterable<(String, String)> list) => Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+            for (final (symbol, tone) in list)
               SizedBox(
                 width: 108,
                 child: Column(mainAxisSize: MainAxisSize.min, children: [
-                  face(symbol, tone),
+                  ProjectFace(symbol: symbol, tone: tone, size: 56),
                   const SizedBox(height: 8),
-                  Text(name, textAlign: TextAlign.center, style: T.small.copyWith(color: p.text)),
                   Text(tone, style: T.meta.copyWith(color: p.text2)),
                 ]),
               ),
@@ -129,9 +124,9 @@ void main() {
           child: Scaffold(
             backgroundColor: p.bg,
             body: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-              row(projects),
+              row(tones.take(8)),
               const SizedBox(height: 20),
-              row([for (final x in projects) x.$3 == 'olive' ? (x.$1, x.$2, 'coral') : x]),
+              row(tones.skip(8)),
             ]),
           ),
         ),

@@ -7,7 +7,7 @@ import '../../data/store.dart';
 import '../../l10n/app_localizations.dart';
 import '../../model/models.dart';
 import '../../model/task_progress.dart';
-import '../../theme/tokens.dart' show projectColor;
+import '../../theme/tokens.dart' show PaletteX;
 import '../common.dart';
 import '../convs/conversations_screen.dart' show WordFit, newChat, pickMute, whenV2;
 import '../keep_place.dart';
@@ -239,8 +239,8 @@ class _Face extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final k = Kit.of(context), main = id == d.managerId, name = d.who(id).name;
-    final ink = main ? k.onInk : projectColor(context, d.toneOf(id));
+    final main = id == d.managerId, name = d.who(id).name;
+    final (fill, ink) = context.p.identity(d.toneOf(id));
     final byRole = d.switchOn(CompanyData.kNamesManagersOnly) && !d.isManager(id);
     return ExcludeSemantics(
       child: Container(
@@ -248,7 +248,7 @@ class _Face extends StatelessWidget {
         height: _face,
         alignment: Alignment.center,
         decoration: BoxDecoration(
-          color: main ? k.ink : Color.alphaBlend(ink.withValues(alpha: .14), k.surface),
+          color: fill,
           borderRadius: BorderRadius.circular(main ? 13 : _face / 2),
         ),
         child: main || byRole

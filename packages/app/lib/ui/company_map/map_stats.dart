@@ -205,7 +205,7 @@ class _WorkersState extends State<_Workers> {
       final x = d.people[w.id]!;
       final team = d.team(x.team);
       return Row(children: [
-        x.role == MapRole.owner ? Monogram(letter: x.mono, size: AvSize.xs) : Monogram(letter: x.mono, size: AvSize.xs, tone: team.tone, toned: true),
+        x.role == MapRole.owner ? Monogram(letter: x.mono, size: AvSize.xs) : Monogram(letter: x.mono, size: AvSize.xs, tone: x.tone ?? team.tone, toned: true),
         const SizedBox(width: 10),
         Flexible(child: Text(x.name, maxLines: 1, overflow: TextOverflow.visible, softWrap: false, style: T.row2.copyWith(color: p.text))),
         const SizedBox(width: 6),
