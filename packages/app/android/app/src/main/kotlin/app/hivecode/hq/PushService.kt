@@ -86,35 +86,26 @@ object PushRegistration {
      */
     private fun webRegister(app: Context, force: Boolean) {
         val hq = HqClient.from(app) ?: return
-        try {
-            val state = JSONObject(hq.pushJson())
-            // An hq from before this has no "registered", and could not send to such a phone.
-            if (!state.has("registered") || (state.getBoolean("registered") && !force)) return
-            val vapid = state.getString("publicKey")
-            val rpc = Rpc(app)
-            for (attempt in 1..WEB_TRIES) {
-                try {
-                    if (hq.registerPhone(newRegistration(app, rpc, vapid))) return
-                    Log.w(TAG, "registration $attempt: Google does not know it")
-                } catch (e: HqError) {
-                    throw e
-                } catch (e: Exception) {
-                    // Also a phone that just started: Play Services answers SERVICE_NOT_AVAILABLE until it is ready.
-                    Log.w(TAG, "registration $attempt failed", e)
-                    if (attempt < WEB_TRIES) Thread.sleep(attempt * 10_000L)
-                }
+        for (attempt in 1..WEB_TRIES) {
+            try {
+                val state = JSONObject(hq.pushJson())
+                // An hq from before this has no "registered", and could not send to such a phone.
+                if (!state.has("registered") || (state.getBoolean("registered") && !force)) return
+                if (hq.registerPhone(newRegistration(app, state.getString("publicKey")))) return
+                Log.w(TAG, "registration $attempt: Google does not know it")
+            } catch (e: Exception) {
+                if (e is HqError && (e.code == 401 || e.code == 403)) return authFailed(app)
+                // A phone that just started or just got a network: hq, or Play Services (SERVICE_NOT_AVAILABLE), is not
+                // reached yet. After the last try ServerWatch still fetches every 15 minutes, and the next sync tries again.
+                Log.w(TAG, "registration $attempt failed", e)
+                if (attempt < WEB_TRIES) Thread.sleep(attempt * 10_000L)
             }
-        } catch (e: HqError) {
-            Log.w(TAG, "registration: hq answered ${e.code}")
-            if (e.code == 401 || e.code == 403) authFailed(app)
-        } catch (e: Exception) {
-            // No Play Services: ServerWatch still fetches every 15 minutes, and the next sync tries again.
-            Log.w(TAG, "registration failed", e)
         }
     }
 
     /** Play Services answers the same id with the same registration, also a dead one: each one is made with a new id. */
-    private fun newRegistration(app: Context, rpc: Rpc, vapid: String): String {
+    private fun newRegistration(app: Context, vapid: String): String {
+        val rpc = Rpc(app)
         val prefs = Prefs(app)
         prefs.pushInstance?.let { old ->
             try { Tasks.await(rpc.send(webExtras(vapid, old).apply { putString("delete", "1") }), 10, TimeUnit.SECONDS) } catch (_: Exception) {}
