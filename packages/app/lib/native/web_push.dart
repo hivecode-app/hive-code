@@ -12,8 +12,19 @@ enum WebPushState { on, off, denied, unsupported }
 
 Future<WebPushState> webPushState() => impl.state();
 
-/// The browser forgets its subscription; hq drops it on the next send.
-Future<void> webPushOff() => impl.unsubscribe();
+/// The browser forgets its subscription, and hq is told. When hq does not answer it drops it on the next send.
+Future<void> webPushOff({http.Client? client}) async {
+  final p = await SharedPreferences.getInstance();
+  await impl.unsubscribe();
+  final c = client ?? http.Client();
+  try {
+    await c.delete(Uri.parse('${(p.getString(kHqUrl) ?? '').trim()}/api/push/subscribe'),
+        headers: {'Authorization': 'Bearer ${(p.getString(kHqToken) ?? '').trim()}'}).timeout(const Duration(seconds: 5));
+  } catch (_) {
+  } finally {
+    if (client == null) c.close();
+  }
+}
 
 /// A tap on a notification while a window is open, as the route [webPushRoute] gives.
 void onWebPushTap(void Function(String route) open) => impl.onTap((q) {
@@ -44,8 +55,9 @@ Future<bool?> phoneRegistered({http.Client? client}) async {
   }
 }
 
-/// Asks the browser and tells hq. Call it from a tap. Throws when hq did not take it.
-Future<WebPushState> webPushOn({http.Client? client}) async {
+/// Asks the browser and tells hq. Call it from a tap. Throws when hq did not take it. [again]: it is on already and hq
+/// is only told once more, so an hq that is restarting does not turn it off.
+Future<WebPushState> webPushOn({http.Client? client, bool again = false}) async {
   final p = await SharedPreferences.getInstance();
   final url = (p.getString(kHqUrl) ?? '').trim(), auth = {'Authorization': 'Bearer ${(p.getString(kHqToken) ?? '').trim()}'};
   final c = client ?? http.Client();
@@ -56,7 +68,7 @@ Future<WebPushState> webPushOn({http.Client? client}) async {
     if (sub.isEmpty) return await impl.state();
     final r = await c.post(Uri.parse('$url/api/push/subscribe'), headers: {...auth, 'Content-Type': 'application/json'}, body: sub);
     if (r.statusCode != 200) {
-      await impl.unsubscribe(); // not "on" when hq does not know it
+      if (!again) await impl.unsubscribe(); // not "on" when hq does not know it
       throw http.ClientException('push subscribe: ${r.statusCode}');
     }
     return WebPushState.on;

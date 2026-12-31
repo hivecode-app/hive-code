@@ -260,3 +260,37 @@ test('browser: "gone" right after it subscribed is tried again, and later it is 
     assert.equal(hq.store.db.prepare('SELECT COUNT(*) FROM push_subscriptions').pluck().get(), 0);
   } finally { await env.cleanup(); }
 });
+
+test('phone: quiet syncs that fail do not use up an alert\'s retries, and a long outage still ends with the alert', async () => {
+  let down = true, high = 0;
+  const env = await makeEnv({ deps: { fcm: null, webPush: async (_s, _p, o) => {
+    if (down) throw Object.assign(new Error('no route'), { statusCode: 0 });
+    if (o?.urgency === 'high') high++;
+  } } });
+  try {
+    const { hq, clock } = env;
+    phone(env);
+    hq.pusher.registerFcm('phone', 'wp:reg-1');
+    const failures = () => hq.store.db.prepare('SELECT failures FROM fcm_tokens').pluck().get();
+    await hq.pusher.notifyMessage({ identity: 'eli', title: 'אלי', body: '', message: 'm1' });
+    assert.equal(failures(), 1);
+    hq.store.emit('inbox.test', null, {});
+    await new Promise((r) => setTimeout(r, 1200));
+    assert.equal(failures(), 1, 'a failed sync is not a failed alert');
+    for (let i = 0; i < 40; i++) { clock.advance(30_000); await hq.pusher.sweepUnacked(); }
+    assert.ok((failures() as number) < 25, 'slower after a while');
+    down = false;
+    clock.advance(10 * 60_000);
+    await hq.pusher.sweepUnacked();
+    assert.equal(high, 1);
+  } finally { await env.cleanup(); }
+});
+
+test('an event after the pusher stopped starts no sync', async () => {
+  const env = await makeEnv({ deps: { fcm: null, webPush: async () => {} } });
+  try {
+    env.hq.pusher.stop();
+    env.hq.pusher.onEvent('inbox.created');
+    assert.equal((env.hq.pusher as unknown as { syncTimer: unknown }).syncTimer, null);
+  } finally { await env.cleanup(); }
+});

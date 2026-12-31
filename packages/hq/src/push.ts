@@ -45,8 +45,9 @@ export const WEB_TOKEN = 'wp:';
 const PHONE_ENDPOINT = 'https://fcm.googleapis.com/fcm/send/';
 /** A phone that was off gets the alert when it is back: it carries nothing, and the phone fetches what is true then. */
 const ALERT_TTL_SEC = 24 * 3600;
-/** A phone's failed alert is sent again by the 30 s sweep, this many times. */
-const MAX_RESENDS = 20;
+/** A phone's failed alert is sent again by the 30 s sweep, and after this many failures only every SLOW_RESEND_MS. */
+const FAST_RESENDS = 20;
+const SLOW_RESEND_MS = 10 * 60_000;
 /** Google can answer "gone" for seconds after a registration was made (seen up to 7 s): until this age it is not dropped. */
 const FRESH_MS = 2 * 60_000;
 const gone = (status?: number): boolean => status === 403 || status === 404 || status === 410;
@@ -73,6 +74,8 @@ export class Pusher {
   private telegram: TelegramSend | null;
   private auth: Auth;
   private fcm: FcmSend | null;
+  private stopped = false;
+  private resentAt = 0;
   private syncTimer: ReturnType<typeof setTimeout> | null = null;
   /** The conversation's title for a Telegram line ("דנה · מנכ"לית לומו"); hq sets it. */
   titleOf: (identity: string) => string = (identity) => identity;
@@ -174,7 +177,7 @@ export class Pusher {
       } catch (e) {
         errors.push(`fcm ${(e as Error).message}`);
         if (e instanceof FcmError && e.unregistered && !(t.token.startsWith(WEB_TOKEN) && this.fresh(t.created_at))) this.unregisterFcm(t.device);
-        else this.store.db.prepare('UPDATE fcm_tokens SET failures = failures + 1 WHERE device = ?').run(t.device);
+        else if (msg.priority === 'high') this.store.db.prepare('UPDATE fcm_tokens SET failures = failures + 1 WHERE device = ?').run(t.device);
       }
     }
     return { subs: tokens.length, delivered, errors };
@@ -183,7 +186,7 @@ export class Pusher {
   /** Every change the phone shows (the events its socket refreshed on), coalesced into one quiet sync a second later. */
   static readonly SYNC_EVENTS = /^(inbox\.|ask\.|conv\.|toggle\.changed$|shift\.state$)/;
   onEvent(type: string): void {
-    if (!Pusher.SYNC_EVENTS.test(type) || this.syncTimer) return;
+    if (this.stopped || !Pusher.SYNC_EVENTS.test(type) || this.syncTimer) return;
     this.syncTimer = setTimeout(() => {
       this.syncTimer = null;
       if (!this.phones().length) return;
@@ -192,7 +195,9 @@ export class Pusher {
     this.syncTimer.unref?.();
   }
 
+  /** For good: the rest of hq's shutdown still emits events. */
   stop(): void {
+    this.stopped = true;
     if (this.syncTimer) clearTimeout(this.syncTimer);
     this.syncTimer = null;
   }
@@ -207,8 +212,7 @@ export class Pusher {
     try {
       const title = notificationTitle(item, productPreferences(this.cfg.companyDir).owner_language);
       const payload = JSON.stringify({ id: item.id, kind: item.kind, title, url: `/?inbox=${item.id}` });
-      const { subs, delivered, errors } = this.merge(await this.sendAll(payload),
-        await this.sendFcm({ data: { type: 'inbox', id: String(item.id), kind: item.kind }, priority: 'high', ttlSec: ALERT_TTL_SEC }));
+      const { subs, delivered, errors } = this.merge(...await Promise.all([this.sendAll(payload), this.sendFcm({ data: { type: 'inbox', id: String(item.id), kind: item.kind }, priority: 'high', ttlSec: ALERT_TTL_SEC })]));
       this.inbox.markPushed(item.id, delivered ? null : subs ? errors.join('; ') : 'no phone or browser is registered for notifications');
       if (subs) this.store.emit(delivered ? 'push.sent' : 'push.failed', item.from_identity, { inbox: item.id, delivered, errors });
       await this.sweepItems(item.id);
@@ -223,13 +227,13 @@ export class Pusher {
       this.store.db.prepare(`UPDATE conversations SET telegram_owed = ? WHERE identity = ? AND (telegram_at IS NULL OR telegram_at <= read_at)`)
         .run(m.message, m.identity);
     }
-    const subs = (this.store.db.prepare('SELECT COUNT(*) n FROM push_subscriptions').get() as { n: number }).n;
-    const web = subs ? await this.sendAll(JSON.stringify({ kind: 'message', identity: m.identity, message: m.message, title: m.title,
-      silent: m.level === 'silent', tag: `chat-${m.identity}`, url: `/?chat=${encodeURIComponent(m.identity)}` })) : { subs: 0, delivered: 0, errors: [] };
-    // A silent one is still a notification on the phone, so it goes high too: normal may wait out Doze for hours.
-    const fcm = await this.sendFcm({ data: { type: 'message', identity: m.identity, message: m.message }, priority: 'high', ttlSec: ALERT_TTL_SEC });
-    const { delivered, errors } = this.merge(web, fcm);
-    if ((web.subs || fcm.subs) && !delivered) this.store.emit('push.failed', m.identity, { message: m.message, delivered, errors });
+    const { subs, delivered, errors } = this.merge(...await Promise.all([
+      this.sendAll(JSON.stringify({ kind: 'message', identity: m.identity, message: m.message, title: m.title,
+        silent: m.level === 'silent', tag: `chat-${m.identity}`, url: `/?chat=${encodeURIComponent(m.identity)}` })),
+      // A silent one is still a notification on the phone, so it goes high too: normal may wait out Doze for hours.
+      this.sendFcm({ data: { type: 'message', identity: m.identity, message: m.message }, priority: 'high', ttlSec: ALERT_TTL_SEC }),
+    ]));
+    if (subs && !delivered) this.store.emit('push.failed', m.identity, { message: m.message, delivered, errors });
     await this.sweepMessages();
   }
 
@@ -278,7 +282,9 @@ export class Pusher {
     // Quiet modes leave the item in the inbox. Once they end, an unhandled item gets its first push.
     for (const item of this.inbox.mine()) if (item.pushed_at == null && item.acked_at == null && item.snoozed_at == null) await this.notify(item);
     // An alert that did not get out (no route to Google, its server down) is tried again; to the phone it says only "fetch".
-    const failed = this.phones().filter((p) => p.failures > 0 && p.failures <= MAX_RESENDS && p.pending_since != null);
+    const slow = this.store.now() - this.resentAt >= SLOW_RESEND_MS;
+    const failed = this.phones().filter((p) => p.failures > 0 && (slow || p.failures <= FAST_RESENDS) && p.pending_since != null);
+    if (slow && failed.length) this.resentAt = this.store.now();
     if (failed.length) await this.sendFcm({ data: { type: 'sync' }, priority: 'high', ttlSec: ALERT_TTL_SEC }, failed);
     await this.sweepItems();
     await this.sweepMessages();

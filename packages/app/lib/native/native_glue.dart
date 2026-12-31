@@ -48,7 +48,7 @@ class NativeGlue {
       final route = webPushRoute(Uri.base);
       if (route != null) WidgetsBinding.instance.addPostFrameCallback((_) => open(route));
       // On already: says it to hq again, which may have lost it.
-      if (await webPushState() == WebPushState.on) await webPushOn().catchError((_) => WebPushState.off);
+      if (await webPushState() == WebPushState.on) await webPushOn(again: true).catchError((_) => WebPushState.off);
       return;
     }
     if (!b.supported) return;

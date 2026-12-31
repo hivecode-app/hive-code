@@ -2,7 +2,15 @@
 // lands in a window already open.
 (function () {
   var supported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
-  function reg() { return navigator.serviceWorker.getRegistration(); }
+  // A scope of its own: Flutter's loader replaces any worker registered for the page itself, on every load.
+  var SCOPE = 'push/';
+  function reg() { return navigator.serviceWorker.getRegistration(SCOPE); }
+  function active(r) {
+    return r.active ? Promise.resolve(r) : new Promise(function (ok, no) {
+      var w = r.installing || r.waiting;
+      w.addEventListener('statechange', function () { if (w.state === 'activated') ok(r); else if (w.state === 'redundant') no(new Error('service worker')); });
+    });
+  }
   function b64u(buf) { return btoa(String.fromCharCode.apply(null, new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
 
   window.companyPush = {
@@ -16,8 +24,7 @@
     // The subscription as JSON, or '' when he did not allow it. Call it from a tap: browsers ask only then.
     subscribe: async function (key) {
       if (await Notification.requestPermission() !== 'granted') return '';
-      await navigator.serviceWorker.register('sw.js');
-      var r = await navigator.serviceWorker.ready;
+      var r = await active(await navigator.serviceWorker.register('sw.js', { scope: SCOPE }));
       var cur = await r.pushManager.getSubscription();
       // Made with another key (hq was reinstalled): it can never deliver.
       if (cur && b64u(cur.options.applicationServerKey) !== key) { await cur.unsubscribe(); cur = null; }
