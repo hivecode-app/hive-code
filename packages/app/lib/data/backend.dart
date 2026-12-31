@@ -228,8 +228,11 @@ class CompanyData {
   /// The main manager's, and everyone's outside the projects.
   static const kManagerTone = 'yellow', kCompanyTone = 'teal';
 
+  /// With the paused ones, which keep their place, so pausing one moves no other's colour.
+  List<ProjectInfo> get _placed => projects.isNotEmpty ? projects : activeProjects;
+
   String? projectTone(String projectId) {
-    final list = activeProjects;
+    final list = _placed;
     final i = list.indexWhere((p) => p.id == projectId);
     if (i < 0) return null;
     return teams[list[i].teamId ?? projectId]?.tone ?? kProjectTones[i % kProjectTones.length];
@@ -237,7 +240,7 @@ class CompanyData {
 
   /// A team's hue: its project's, else its own in org.yaml, else the main manager's or the company's.
   String? teamTone(String teamId) {
-    final project = activeProjects.where((p) => (p.teamId ?? p.id) == teamId).firstOrNull;
+    final project = _placed.where((p) => (p.teamId ?? p.id) == teamId).firstOrNull;
     if (project != null) return projectTone(project.id);
     final team = teams[teamId];
     return team?.tone ?? (teamId == identities[managerId]?.teamId ? kManagerTone : team?.permanent == true ? kCompanyTone : null);
@@ -249,9 +252,12 @@ class CompanyData {
     final project = projectOf(identityId), who = identities[identityId];
     if (project != null) return projectTone(project);
     if (who == null) return null;
-    final team = who.host ?? who.teamId;
-    return identityId != managerId && team == identities[managerId]?.teamId ? kCompanyTone : teamTone(team);
+    return toneIn(identityId, who.host ?? who.teamId);
   }
+
+  /// The hue of [identityId] as a worker of [teamId], also when it is no longer in the company (an earlier day of the map).
+  String? toneIn(String identityId, String teamId) =>
+      identityId != managerId && teamId == identities[managerId]?.teamId ? kCompanyTone : teamTone(teamId);
 
   /// A finished task worker (APP-SPEC §4.3): its conversation shows "סיים" and goes below the live ones.
   bool isDone(String identityId) => who(identityId).temp && presence[identityId]?.status == WorkerStatus.done;

@@ -165,8 +165,8 @@ class Palette extends ThemeExtension<Palette> {
   Palette lerp(ThemeExtension<Palette>? other, double t) => t < 0.5 ? this : (other as Palette? ?? this);
 }
 
-/// The project and team colours, light and dark: the one source for every screen, by org.yaml's names. Any two are far
-/// enough apart to tell in an 8px dot, and none is a red or pink that reads as an error (test/project_tones_test.dart).
+/// The project and team colours, light and dark: the one source for every screen, by org.yaml's names. Any two given by
+/// default are far enough apart to tell in an 8px dot, and none is a red or pink that reads as an error (test/project_tones_test.dart).
 const kTones = <String, (Color, Color)>{
   'blue': (Color(0xFF384BE5), Color(0xFF5775F8)),
   'clay': (Color(0xFFE06A08), Color(0xFFFE8927)),

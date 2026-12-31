@@ -40,7 +40,7 @@ class CompanyMapPage extends StatelessWidget {
     Future<MapDay?> load(String date) async {
       final day = await backend.companyDay(date), d = store.data;
       if (d == null) return day;
-      final toned = day?.toned(d.teamTone);
+      final toned = day?.toned(d.teamTone, d.toneIn);
       return d.switchOn(CompanyData.kNamesManagersOnly) ? toned?.named((id) => d.who(id).name) : toned;
     }
 
@@ -553,7 +553,7 @@ class _Face extends StatelessWidget {
     UiCopy.watch(context);
     final p = context.p;
     final neutral = person.role == MapRole.owner || person.role == MapRole.system;
-    final tone = neutral ? null : team.tone;
+    final tone = neutral ? null : person.tone ?? team.tone;
     final (_, letter) = tone == null ? (null, p.text) : p.identity(tone);
     final font = dim * 0.4;
     final circle = Container(

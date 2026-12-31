@@ -4,6 +4,7 @@ import 'dart:math' as math;
 
 import 'package:agent_company/data/backend.dart';
 import 'package:agent_company/data/hq_backend.dart' show mapSnapshot;
+import 'package:agent_company/model/map_day.dart';
 import 'package:agent_company/theme/tokens.dart';
 import 'package:agent_company/ui/company_map/map_ink.dart' show contrast;
 import 'package:flutter/material.dart';
@@ -68,7 +69,7 @@ void main() {
 
   Map<String, dynamic> lead(String id, String team, {String? project, String? tone}) =>
       {'id': id, 'name': id, 'team': team, 'team_kind': project == null ? 'permanent' : 'project', 'project': project, 'lifecycle': id == 'boss' ? 'resident' : 'lead', 'tone': tone};
-  CompanyData company(List<String> standing) => mapSnapshot(
+  CompanyData company(List<String> standing, {String? paused}) => mapSnapshot(
     manager: 'boss',
     board: [
       lead('boss', 'management'),
@@ -77,7 +78,7 @@ void main() {
       {'id': 'errand', 'name': 'errand', 'team': 'errand', 'team_kind': 'task', 'reports_to': 'boss', 'lifecycle': 'ephemeral'},
     ],
     inbox: const [], asks: const [], toggles: const [],
-    projects: [for (final x in ['one', 'two', 'three']) {'id': x, 'name': x, 'status': 'active', 'team': x}],
+    projects: [for (final x in ['one', 'two', 'three']) {'id': x, 'name': x, 'status': x == paused ? 'paused' : 'active', 'team': x}],
   );
 
   test('the manager is yellow, the standing teams share a colour of their own, and a new team moves no project', () {
@@ -87,6 +88,26 @@ void main() {
     expect(CompanyData.kProjectTones, isNot(anyOf(contains('yellow'), contains('ochre'), contains('teal'))));
     final more = company(['another', 'watch', 'lessons']);
     expect([for (final x in ['one', 'two', 'three']) more.projectTone(x)], [for (final x in ['one', 'two', 'three']) d.projectTone(x)]);
+  });
+
+  test('a paused project keeps its colour, and moves no other', () {
+    final d = company(['watch'], paused: 'one');
+    expect([for (final x in ['one', 'two', 'three']) d.projectTone(x)], ['blue', 'clay', 'navy']);
+    expect([for (final x in ['one', 'two']) d.toneOf('$x-lead')], ['blue', 'clay']);
+  });
+
+  test('the map gives a team and each of its people the same colours, also a worker who is gone', () {
+    final d = company(['watch']);
+    Map<String, dynamic> person(String id, String team, String role) => {'id': id, 'name': id, 'team': team, 'role': role};
+    final day = MapDay.fromJson({
+      'day': '2026-12-31',
+      'teams': [for (final x in ['management', 'two']) {'id': x, 'name': x, 'symbol': 'hub', 'lead': null, 'project': null}],
+      'people': [person('boss', 'management', 'lead'), person('errand', 'management', 'task'), person('gone', 'management', 'task'), person('two-lead', 'two', 'lead')],
+      'presence': [], 'messages': [], 'marks': [],
+      'stats': {'workers': [], 'projects': [], 'estimates': []},
+    }).toned(d.teamTone, d.toneIn).named((id) => id);
+    expect([for (final t in day.teams) t.tone], ['yellow', 'clay']);
+    expect([for (final x in day.people.values) x.tone], ['yellow', 'teal', 'teal', 'clay']);
   });
 
   test('names org.yaml may already have still draw, and an unknown one is slate', () {

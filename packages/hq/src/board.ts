@@ -11,7 +11,7 @@ import { FALLBACK_TIME_ZONE, hhmm } from './timezone.ts';
 export interface BoardEntry {
   id: string; name: string; title: string; symbol: string; team: string | null; team_kind: string | null; project: string | null;
   reports_to: string | null; lifecycle: string;
-  /** Its team's tone (org.yaml), for a task worker its project's; null = none set, the app draws slate. */
+  /** Its team's tone (org.yaml), for a task worker its project's; null = none set, the app gives one. */
   tone: Tone | null;
   status: DerivedStatus; status_symbol: string; blocked_on: string | null; live: boolean;
   /** Stuck: since when (ms), its last event or the last ping it answered; null otherwise. The app says "תקועה 40 דקות". */
