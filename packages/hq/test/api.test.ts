@@ -455,6 +455,17 @@ test('API: a conversation\'s questions and GO requests come with what was answer
       ['g-gone', false, null, null],
     ]);
     assert.deepEqual([cards[0]!.body, cards[0]!.options, typeof cards[0]!.answered_at], ['הפרטים', ['כן', 'לא'], 'number']);
+
+    // A yes in the conversation is kept after its event is gone (30 days).
+    const old = await go('g-chat-old');
+    hq.mailbox.tell({ msg_id: 'o-yes', from: 'owner', to: 'eli', body: 'אשר' });
+    hq.mailbox.closeGo(`inbox-${old}`, 'approved_in_chat', 'eli', 'o-yes');
+    hq.store.db.prepare('UPDATE events SET ts = ts - ?').run(31 * 86_400_000);
+    await hq.store.pruneEvents();
+    assert.equal((hq.store.db.prepare(`SELECT count(*) n FROM events WHERE type = 'inbox.completed'`).get() as { n: number }).n, 0);
+    const last = ((await call('GET', '/api/cards?identity=eli', undefined, device)).json.cards as { answer: string | null; answered_by: string | null }[]).at(-1)!;
+    assert.deepEqual([last.answer, last.answered_by], ['GO', 'owner']);
+
     assert.deepEqual((await call('GET', '/api/cards?identity=rotem', undefined, device)).json.cards, []);
     assert.equal((await call('GET', '/api/cards', undefined, device)).status, 400);
   } finally { await env.cleanup(); }

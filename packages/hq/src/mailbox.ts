@@ -1815,7 +1815,10 @@ export class Mailbox {
     return ownWords(this.store, `inbox-${id}-reply`) || (state === 'resolved' && this.approvedInChat(id) ? 'GO' : null);
   }
 
+  /** The event goes after 30 days (store.ts pruneEvents); the decision log keeps his yes (decisions.ts recordGo). */
   private approvedInChat(id: number): boolean {
+    const kept = this.store.db.prepare(`SELECT json_extract(args, '$.chose') chose FROM ops WHERE id = ? AND op = 'remember' AND identity = ?`).get(`inbox-${id}-decision`, OWNER) as { chose: string | null } | undefined;
+    if (kept) return kept.chose === 'אושר';
     const ev = this.store.db.prepare(`SELECT data FROM events WHERE type = 'inbox.completed' AND json_extract(data, '$.id') = ? ORDER BY seq DESC LIMIT 1`).get(id) as { data: string } | undefined;
     return !!ev && (JSON.parse(ev.data) as { how?: string }).how === 'chat';
   }

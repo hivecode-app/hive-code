@@ -13,7 +13,7 @@ class _Hq {
   late HttpServer server;
   WebSocket? ws;
   bool cardsKnown = true, silent = false;
-  List<Map<String, dynamic>> cards = [];
+  List<Map<String, dynamic>> cards = [], inbox = [];
   final events = <Map<String, dynamic>>[];
 
   Future<void> start() async {
@@ -29,8 +29,8 @@ class _Hq {
       final body = switch (path) {
         '/api/board' => sample('board'),
         '/api/toggles' => sample('toggles'),
-        '/api/inbox' => {'items': []},
-        '/api/asks' => {'asks': []},
+        '/api/inbox' => {'items': inbox},
+        '/api/asks' => {'asks': [for (final i in inbox) {'id': i['ref'], 'question': i['body'], 'options': i['options'], 'state': 'open'}]},
         '/api/messages' => {
             'messages': [
               {'id': 'last', 'from_identity': 'yoav', 'to_identity': 'owner', 'kind': 'tell', 'body': 'אחרונה', 'created_at': 9000, 'state': 'handled'},
@@ -117,6 +117,20 @@ void main() {
     await until(() => _cards(b).single.answer != null);
     expect(_cards(b).single.state, AskState.answered);
     expect(_chosen(_cards(b).single), 'לא');
+  }, timeout: const Timeout(Duration(seconds: 20)));
+
+  test('a question the inbox did not have yet asks again once it has it', () async {
+    final hq = await _hq();
+    hq.cards = [_row(1, open: true)];
+    final b = await _app(hq);
+    addTearDown(b.dispose);
+    await until(() => hq.ws != null && b.data != null);
+    b.showConversation('yoav');
+    await b.openConversation('yoav');
+    hq.inbox = [{..._row(1), 'from_identity': 'yoav', 'state': 'open'}];
+    hq.ws!.add(jsonEncode({'seq': 101, 'type': 'inbox.new', 'identity': 'yoav', 'data': hq.inbox.single}));
+    await until(() => _cards(b).single.state == AskState.open);
+    expect(_cards(b).single.state, AskState.open);
   }, timeout: const Timeout(Duration(seconds: 20)));
 
   test('the app opened again shows it before hq answers', () async {

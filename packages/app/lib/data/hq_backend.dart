@@ -3238,6 +3238,8 @@ void syncAskCards(Conversation chat, String identityId, CompanyData d) {
   var added = false;
   for (final card in chat.items.whereType<AskCard>()) {
     if (card.state == AskState.open && card.askId != null && !open.containsKey(card.askId)) card.state = AskState.answered;
+    // Closed above by a snapshot from before it was asked. One that was answered always says with what.
+    if (card.state == AskState.answered && card.answer == null && open.containsKey(card.askId)) card.state = AskState.open;
   }
   // By the key it is open under: a check's own askId is null, and comparing that added the same card again on
   // every snapshot, two rows with one key, and the list behind the chat broke (error 802d88feff).
