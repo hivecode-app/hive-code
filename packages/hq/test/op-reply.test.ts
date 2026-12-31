@@ -82,7 +82,9 @@ test('hq is down: the worker hears it is kept, and it is done once when hq is ba
   const env = await makeEnv();
   const c = await client(env, 'eli', { up: false });
   try {
+    const t = performance.now();
     const [good, bad] = await Promise.all([c.call('tell', { to: 'yoav', body: 'שלום' }), c.call('tell', { to: 'יואב', body: 'שלום' })]);
+    assert.ok(performance.now() - t < 4000, 'a stop of the shift gives a turn 5 seconds: a dead hq may not take them');
     for (const r of [good, bad]) { assert.deepEqual([r.error, r.body.queued], [false, true]); assert.match(r.body.note!, /do not send it again/); }
     await c.up();
     await until(() => c.pending() === 0, 40_000, 'delivered');
@@ -119,6 +121,7 @@ test('the call gave up while hq was answering: what the reply had goes as one me
       await until(() => wal.pending().length === 0, 5000, 'settled');
       assert.deepEqual(sent, [true, undefined]);
       assert.deepEqual(from(env, r.body.id).map((m) => m.id), [`${r.body.id}-${suffix}`]);
+      assert.equal(env.hq.store.eventsAfter(0, 5000).filter((e) => e.type === 'op.rejected' && (e.data as { id: string }).id === r.body.id).length, suffix === 'rejected' ? 1 : 0);
     }
     // The reply was lost on the way while the call still waits: the same op again, one message out, and the answer in the call.
     lose = true;
@@ -188,21 +191,43 @@ test('status done while its GO request is open: refused in the call', async () =
   } finally { await w.cleanup(); }
 });
 
+test('a done that passed and then one that is refused in the same turn: the first one does not close the task or say it again; a third one closes', async () => {
+  for (const why of ['proof', 'go'] as const) {
+    const w = await taskWorker();
+    try {
+      let endTurn = () => {};
+      const turn = new Promise<void>((r) => { endTurn = r; });
+      const { shifts } = w.env.hq, wait = shifts.waitTurnEnd;
+      shifts.waitTurnEnd = (async () => { await turn; }) as typeof wait;
+      assert.equal((await w.c.call('status', DONE)).body.notes, undefined);
+      if (why === 'go') await w.c.call('request_go', { headline: 'Release it?', what: 'details' });
+      assert.equal((await w.c.call('status', why === 'go' ? DONE : { ...DONE, proof: undefined })).body.notes!.length, 1);
+      endTurn();
+      await new Promise((r) => { setTimeout(r, 300); });
+      assert.equal(w.state(), 'running');
+      assert.deepEqual(w.notes(), []);
+      if (why === 'proof') { await w.c.call('status', DONE); await until(() => w.state() === 'done', 5000, 'closed'); }
+    } finally { await w.cleanup(); }
+  }
+});
+
 test('a look that takes too long does not hold the call: the answer comes as a message after the turn, as before', async () => {
   const w = await taskWorker();
   try {
     w.env.hq.ingest.lookMs = 20;
     const look = w.env.hq.scheduler.proofAtCall;
     w.env.hq.scheduler.proofAtCall = async (...a) => { await new Promise((r) => { setTimeout(r, 400); }); return look(...a); };
-    const r = await w.c.call('status', { ...DONE, proof: undefined });
+    const r = await w.c.call('status', { ...DONE, proof: undefined, decisions: undefined });
     assert.deepEqual([r.body.ok, r.body.notes], [true, undefined]);
     await until(() => !!w.env.hq.mailbox.get(`${r.body.id}-unproven`), 5000, 'the message');
+    assert.match(w.env.hq.mailbox.get(`${r.body.id}-unproven`)!.body, /`proof` does not say about[^]*Which decisions did you make/, 'all of it at once');
     assert.equal(w.state(), 'running');
   } finally { await w.cleanup(); }
 });
 
 test('no handoff before done: asked for in the call and not again; the task closes after the turn, with it or without it', async () => {
-  for (const writes of [true, false]) {
+  for (const mode of ['writes', 'silent', 'owner waits'] as const) {
+    const writes = mode === 'writes';
     const env = await makeEnv();
     const { hq, launcher } = env;
     hq.cfg.timers.handoffGraceMs = 60_000;
@@ -218,7 +243,14 @@ test('no handoff before done: asked for in the call and not again; the task clos
     hq.shifts.waitTurnEnd = (async () => { await turn; }) as typeof hq.shifts.waitTurnEnd;
     const c = await client(env, 'w1');
     try {
+      if (mode === 'owner waits') hq.mailbox.tell({ from: 'owner', to: 'w1', body: 'why?' });
       const r = await c.call('status', { state: 'done', decisions: [], summary: 'It is done' });
+      if (mode === 'owner waits') {
+        assert.equal(r.body.notes, undefined, 'not told that the task closes by itself');
+        endTurn();
+        await until(() => !!hq.mailbox.get(`${r.body.id}-waiting`), 5000, 'told to answer him');
+        continue;
+      }
       assert.match(r.body.notes![0]!, /write a `handoff`/);
       if (writes) await c.call('handoff', { state: 'finished' });
       assert.equal(hq.scheduler.task(task.id)!.state, 'running', 'its turn is not over');

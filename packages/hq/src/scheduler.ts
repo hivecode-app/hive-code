@@ -1736,7 +1736,10 @@ export class Scheduler {
   }
 
   /** Tasks whose worker's status done waits for its turn: the latest call's op and onClose win. */
-  private finishing = new Map<number, { opId: string; doneAt: number; onClose?: () => void }>();
+  private finishing = new Map<number, { opId: string; doneAt: number; onClose?: () => void; held?: boolean }>();
+
+  /** A newer `status` done was refused in its call: the one that waits for the turn does not close the task, or say the same again. */
+  holdClose(id: number): void { const f = this.finishing.get(id); if (f) f.held = true; }
 
   /**
    * status done from the worker (#118). Its turn ends first: the text it is still writing may be his reply, and a stop
@@ -1759,6 +1762,7 @@ export class Scheduler {
         if (!t || t.state === 'done') return 'skipped';
         const waiting = this.mailbox.unanswered(identity, t.started_at ?? t.created_at);
         const last = this.finishing.get(id)!;
+        if (last.held) return 'skipped';
         if (waiting.length) {
           this.mailbox.tell({ msg_id: `${last.opId}-waiting`, from: 'hq', to: identity, kind: 'system', priority: 'now', ref: waiting.at(-1)!.id,
             body: `The task was not closed: ${waitingLine(waiting.map((m) => (this.shifts.closedByStop(m.id) ? { body: m.id } : m)), this.mailbox.names.owner.name, true)}. Answer ${g(this.mailbox.names.owner, 'him', 'her')} with \`tell\` to \`owner\`, then \`status\` with \`state: "done"\` again.` });

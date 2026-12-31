@@ -8,8 +8,8 @@ import { languageProblem, TOOL_BY_NAME, TOOLS, validateArgs } from './tools.ts';
 import type { ToolDef } from './tools.ts';
 import type { Settled } from './wal.ts';
 
-/** How long a call waits for hq's verdict. Without one the op stays in the WAL and the worker hears {queued:true}. */
-const WAIT_MS = 5000, GO_WAIT_MS = 3000, FILES_WAIT_MS = 60_000;
+/** How long a call waits for hq's verdict. Less than the 5 seconds a stopped shift gives its turn. Without one the op stays in the WAL and the worker hears {queued:true}. */
+const WAIT_MS = 4000, GO_WAIT_MS = 3000, FILES_WAIT_MS = 60_000;
 const QUEUED = 'hq did not answer yet. The action is saved and will be done once, when hq answers: do not send it again. If it is refused, you will get a message.';
 
 export const SERVER_NAME = 'company';

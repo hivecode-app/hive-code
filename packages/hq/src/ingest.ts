@@ -98,7 +98,7 @@ export class Ingest {
   /** The notes of the op being applied (op() is synchronous). */
   private notes: OpNote[] = [];
   /** How long the look at the call may hold the reply: less than the caller waits (mcp-company rpc.ts WAIT_MS). */
-  lookMs = 3500;
+  lookMs = 3000;
   private checked(raw: unknown): { entry: WalEntry; args: Record<string, unknown>; previous?: OpAck } {
     const e = raw as Partial<WalEntry>;
     if (!e || typeof e !== 'object') throw new IngestError(400, 'body must be a WalEntry');
@@ -181,8 +181,10 @@ export class Ingest {
       store.emit('task.close_waiting', e.identity, { id: task, go: gos.map((x) => x!.id) });
       return true;
     }
+    // No look in time: the end of the turn says all of it at once.
+    if (!found) return false;
     const decisions = s(a.stopped)?.trim() ? null : this.hq.decisions.missing(task, e.id);
-    const missing = [...(found?.missing ?? []), ...(decisions ? [decisions] : [])];
+    const missing = [...found.missing, ...(decisions ? [decisions] : [])];
     if (!missing.length) return false;
     this.note(e, 'unproven', notClosed(missing), 'now');
     store.emit('task.close_unproven', e.identity, { id: task, missing: notClosed(missing) });
@@ -377,8 +379,13 @@ export class Ingest {
           if (t) recordClaim(this.hq.store, t.id, e.id, a, found);
           if (t) this.hq.decisions.fromStatus(t.id, e.identity, e.id, a.decisions, !!s(a.stopped)?.trim());
           if (t && e.listening) {
-            if (this.staysOpen(e, a, t.id, found)) return { ok: true, id: e.id, result: { stored: true, task_done: null, task_open: t.id, ...(estimate ? { estimate } : {}), ...(wake ? { wake } : {}) } };
-            if (this.hq.scheduler.owesHandoff(e.identity)) this.note(e, 'handoff', ASK_HANDOFF, 'now');
+            if (this.staysOpen(e, a, t.id, found)) {
+              this.hq.scheduler.holdClose(t.id);
+              return { ok: true, id: e.id, result: { stored: true, task_done: null, task_open: t.id, ...(estimate ? { estimate } : {}), ...(wake ? { wake } : {}) } };
+            }
+            // While he waits for an answer the task may not close at all, so what to write last is left for the end of the turn.
+            const since = this.hq.scheduler.task(t.id)!;
+            if (!mailbox.unanswered(e.identity, since.started_at ?? since.created_at).length && this.hq.scheduler.owesHandoff(e.identity)) this.note(e, 'handoff', ASK_HANDOFF, 'now');
           }
           // After its turn ends, and only if he isn't waiting for an answer from it (#118): else it stays open and hears why.
           if (t) this.hq.store.bg(this.hq.scheduler.finishByWorker(t.id, e.identity, e.id, () => { this.hq.awaiting.mark(t.id, a, e.identity); this.hq.estimates.close(e.identity, { all: true }); },
@@ -719,6 +726,7 @@ export class Ingest {
    * without retrying, so the sender gets it in its mailbox, or it would vanish (#69). The board gets an event.
    * Idempotent on the op id: a resend of the same rejected op does not repeat the message.
    */
+  private refused = new Set<string>();
   private rejected(e: WalEntry, err: IngestError): void {
     const msgId = `${e.id}-rejected`;
     try {
@@ -726,7 +734,9 @@ export class Ingest {
       const body = `\`${e.op}\` נדחה ב-hq: ${err.he ?? err.message}`;
       // A shift from before `listening` got the rejection of its open_team as the tool result too: no need to interrupt.
       if (!e.listening) this.hq.mailbox.tell({ msg_id: msgId, from: 'hq', to: e.identity, kind: 'system', priority: e.op === 'open_team' ? 'next' : 'now', ref: e.id, body });
-      this.hq.store.emit('op.rejected', e.identity, { id: e.id, shift: e.shift ?? null, op: e.op, status: err.status, error: err.message, reason: body });
+      // One event for an op whose caller gave up on the reply and that came again.
+      if (!this.refused.delete(e.id)) this.hq.store.emit('op.rejected', e.identity, { id: e.id, shift: e.shift ?? null, op: e.op, status: err.status, error: err.message, reason: body });
+      if (e.listening) this.refused.add(e.id);
     } catch (x) {
       this.hq.store.emit('loop.error', null, { loop: 'op.rejected', error: x instanceof Error ? x.message : String(x) });
     }
