@@ -12,6 +12,7 @@ import { projectSlug } from '@company/adapter';
 import { HostClient, type HostConnection } from './host-client.ts';
 import { procStart, sessionIdFor } from './proc.ts';
 import type { Store } from './store.ts';
+import type { AskFirstRules } from './decisions.ts';
 import type { HqConfig } from './config.ts';
 import { getIdentity, isStandingWorker, teamOf, type IdentityRow } from './org.ts';
 import { domainOf } from './domains.ts';
@@ -1206,6 +1207,9 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       ...(who?.project && e.hostMcp.includes(who.project) ? { companyMcp: 'host' as const } : {}) };
   }
 
+  /** The owner's "ask me next time" rules, for a shift's instructions (hq.ts: decisions.ts). */
+  askFirst: (project: string | null) => AskFirstRules = () => ({ company: [], project: [] });
+
   /** L0 + L1 from the contract, rewritten on every (re)start so a merged contract change applies at the next run. */
   writeSystem(shiftId: string, identity: string, domain: TaskDomain | null = null, auto = false, brief?: string): string {
     const row = getIdentity(this.store, identity);
@@ -1214,7 +1218,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       this.store.emit('shift.no_identity', identity, { shift: shiftId });
     }
     return writeSystemPrompt(shiftDir(this.paths, shiftId), buildSystemPrompt(this.cfg.companyDir, row ?? unknownIdentity(identity), this.cfg.managerId,
-      row?.reports_to ? getIdentity(this.store, row.reports_to) : undefined, domain, auto, brief));
+      row?.reports_to ? getIdentity(this.store, row.reports_to) : undefined, domain, auto, brief, this.askFirst(row?.project ?? null)));
   }
 
   /** Bounded, read-only handover. Original sessions and the full mailbox remain intact. */

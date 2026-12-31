@@ -39,6 +39,7 @@ import { isCancelled, type TaskRow } from './scheduler.ts';
 import { replyTimes, replyTimesByWorker } from './reply-times.ts';
 import { cacheUse } from './cache-use.ts';
 import { modeStats } from './permission-mode.ts';
+import { DecisionError } from './decisions.ts';
 
 export function loadOrCreateToken(stateDir: string, name = 'api-token'): string {
   if (name === 'api-token' && process.env.HQ_TOKEN) return process.env.HQ_TOKEN;
@@ -250,6 +251,30 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
       const why = (e as Error).message;
       throw new HttpError(/no inbox item/.test(why) ? 404 : /already handled/.test(why) ? 409 : 400, why);
     }
+  });
+  // The decision log (decisions.ts). Only the owner's device changes a decision or sets "ask me next time": a worker never speaks for the owner.
+  const decided = <T>(run: () => T): T => { try { return run(); } catch (e) { throw e instanceof DecisionError ? new HttpError(e.status, e.message) : e; } };
+  route('GET', '/api/decisions', ({ url }) => {
+    const p = url.searchParams, whole = (k: string) => {
+      const v = p.get(k);
+      if (v !== null && !/^\d+$/.test(v)) throw new HttpError(400, `${k} must be a number`);
+      return v === null ? undefined : Number(v);
+    };
+    return decided(() => hq.decisions.list({ project: p.get('project') ?? undefined, basis: oneOf(p.get('basis'), ['said', 'derived', 'alone'] as const, 'basis'),
+      task: whole('task'), before: p.get('before') ?? undefined, limit: whole('limit') }));
+  });
+  route('GET', '/api/decisions/:id', ({ params }) => decided(() => hq.decisions.get(decodeURIComponent(params[0]!))));
+  route('POST', '/api/decisions/:id/change', async ({ params, body, caller }) => {
+    ownerOnly(caller);
+    const b = await body(), key = str(b.msg_id, 'msg_id', false);
+    if (key && !/^[\w-]{1,80}$/.test(key)) throw new HttpError(400, 'msg_id must be letters, digits, - or _');
+    return decided(() => hq.decisions.change(decodeURIComponent(params[0]!), str(b.text, 'text')!, key));
+  });
+  route('POST', '/api/decisions/:id/ask-next', async ({ params, body, caller }) => {
+    ownerOnly(caller);
+    const b = await body();
+    if (b.on !== undefined && typeof b.on !== 'boolean') throw new HttpError(400, 'on must be true or false');
+    return decided(() => hq.decisions.askNext(decodeURIComponent(params[0]!), b.on !== false));
   });
   // #219: "נכשל" on a finished task's card. No details here: he writes them in the conversation, if at all.
   route('POST', '/api/inbox/:id/failed', ({ params }) => awaitingOutcome(Number(params[0]), 'failed'));

@@ -10,6 +10,7 @@ import { LANGUAGE_NAME, loadNames, OWNER } from '@company/shared';
 import type { CompanyNames } from '@company/shared';
 import { isStandingWorker } from './org.ts';
 import type { IdentityRow } from './org.ts';
+import type { AskFirstRules } from './decisions.ts';
 import { domainSection } from './domains.ts';
 import { readTimeZone } from './timezone.ts';
 import { readCharter } from './workspace.ts';
@@ -70,7 +71,7 @@ function howWeTalk(managerId: string, n: CompanyNames, tz: string): string {
     '- To show the user something = `show`, instead of a link to `/qa/`.',
     '- A message from `hq` is a system message (a reminder, a ticket that was opened, a message that was not delivered). Act on it, do not answer it.',
     '- **The server is shared by all shifts.** In normal work run focused tests (a file or a test name). Before a full `build`, a full `flutter test`, `docker build`/`compose up` or a smoke run: `reserve`, then run it with `company-run`. While an urgent (p0) task waits for the machine, a new `reserve` of lower priority waits behind it; when hq tells you one waits, finish soon or stop your run and `release`. Read `hq.db` in place (`sqlite3 "file:$COMPANY_STATE_DIR/hq.db?mode=ro"`); a copy only with `company db-copy`, not to `/tmp`. A task\'s scratch files go in `$TMPDIR`, which hq deletes when the task closes; stop what you started there first.',
-    '- Knowledge that should last: `remember` (with `file` for a memory file: what is open on your side, a log, lessons). When it changes something recorded before, `replaces` names the old record. Before the end of a shift: `handoff`.',
+    `- Knowledge that should last: \`remember\` (with \`file\` for a memory file: what is open on your side, a log, lessons). When it changes something recorded before, \`replaces\` names the old record. **A decision ${o.name} might want to change** (there was more than one reasonable way and a real doubt between them: something asked for that was given up, something ${P.he} will see or feel, a choice that is hard to go back from) is recorded when it is made, with \`kind: "decision"\`, where it comes from (\`basis\`) and the other ways as buttons (\`options\`). How the code is written, or a fix with one right answer, is not. Before the end of a shift: \`handoff\`.`,
     '- Do not edit files in the main checkouts, the company\'s (`$COMPANY_HOME`, outside the setup conversation) and the engine\'s (`$COMPANY_REPO`). The contract changes in a PR from a worktree of the company repo.',
     `- The company manager is \`${managerId}\`.`,
     ...(he ? ['', he] : []),
@@ -120,7 +121,8 @@ export function taskSteps(project: string | null, companyDir: string, o: { stand
   const lang = LANGUAGE_NAME[names.language];
   const done = `one line, in ${P.his} words and in ${lang}, on what changed for ${P.him}, without PR numbers ("chat images upload from the phone too"). `
     + `If something still truly waits on ${P.him} and blocks, add \`awaiting\` (\`deploy\`, \`check\` or \`verify\`, as the tool describes), \`awaiting_note\` and \`pr\`. `
-    + 'A suggestion or an "if you feel like it" check goes in the `tell` instead.';
+    + 'A suggestion or an "if you feel like it" check goes in the `tell` instead. '
+    + `Add \`decisions\`: those you made that ${P.he} might want to change and that are not recorded yet, \`[]\` when there are none.`;
   const steps = [
     'Work in the worktree from the task message ("Where you work"): hq opened it for you from the charter\'s checkout, on its own branch, and it is your cwd. Do not open another worktree, do not remove it (hq preserves and removes it on close), and do not touch the main checkout. Only if the message has no worktree: `git fetch origin <default_branch>` then `git worktree add -b <branch> .worktrees/<task> origin/<default_branch>` from inside the repo, not from the local `main`, which may lag.',
     'A PR with `gh`. The PR title and body in English.',
@@ -243,7 +245,14 @@ You do not run in \`bypassPermissions\`. This replaces what the Authority block 
 - When a block holds up work that was approved, \`tell\` whoever gave you the task before your turn ends: the exact action, the reason you got, and what waits for it. Then \`status\` with \`state: "blocked"\` and the same in \`note\`. Try again only after they answer and ask for that action by name.
 - Never end a turn after a block without saying so.`;
 
-export function buildSystemPrompt(companyDir: string, i: IdentityRow, managerId: string, opener?: IdentityRow, domain?: TaskDomain | null, auto = false, brief?: string): string {
+/** The decisions the owner pressed "ask me next time" on (decisions.ts). */
+function askFirstPart(rules: string[], where: string, n: CompanyNames): string {
+  const P = pronouns(n.owner);
+  return [`# Ask ${n.owner.name} first, ${where}`, '', `Workers decided these without ${P.him}, and ${P.he} asked to be asked next time. Before you decide something of the same kind, \`ask\` ${P.him}, with \`blocking: true\` only when nothing can go on without the answer. This comes before the table of who decides.`,
+    ...rules.map((r) => `- ${r}`)].join('\n');
+}
+
+export function buildSystemPrompt(companyDir: string, i: IdentityRow, managerId: string, opener?: IdentityRow, domain?: TaskDomain | null, auto = false, brief?: string, askFirst?: AskFirstRules): string {
   const parts: string[] = [];
   const names = loadNames(companyDir, managerId);
   const company = read(join(companyDir, 'company.md'));
@@ -251,10 +260,12 @@ export function buildSystemPrompt(companyDir: string, i: IdentityRow, managerId:
   const directives = read(join(companyDir, 'directives.md'));
   if (directives) parts.push(directives);
   parts.push(howWeTalk(managerId, names, readTimeZone(companyDir)));
+  if (askFirst?.company.length) parts.push(askFirstPart(askFirst.company, 'in the whole company', names));
   if (i.project) {
     const file = join(companyDir, 'projects', `${i.project}.md`);
     const charter = read(file);
     if (charter) parts.push(charterForPrompt(charter, file));
+    if (askFirst?.project.length) parts.push(askFirstPart(askFirst.project, 'in this project', names));
   }
   const boss = `You report to \`${i.reports_to ?? OWNER}\`.`;
   const own = isStandingWorker(i, managerId) ? `${STANDING} ${ASSIGNED}` : STANDING;
