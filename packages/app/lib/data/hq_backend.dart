@@ -35,7 +35,10 @@ import 'engine_model.dart';
 import 'error_report.dart';
 
 class HqBackend extends Backend {
-  HqBackend({required this.baseUrl, required this.token, http.Client? client}) : _http = client ?? http.Client();
+  HqBackend({required this.baseUrl, required this.token, http.Client? client, this.openSocket = WebSocketChannel.connect}) : _http = client ?? http.Client();
+
+  /// Tests pass one that needs no network.
+  final WebSocketChannel Function(Uri) openSocket;
 
   @override
   Future<List<SearchHit>> search(String query) async {
@@ -773,7 +776,7 @@ class HqBackend extends Backend {
       notifyListeners();
     });
     try {
-      _ws = WebSocketChannel.connect(ws);
+      _ws = openSocket(ws);
       // A failed handshake also reaches the stream's onError below, which retries.
       _ws!.ready.catchError((_) {});
     } catch (_) {
