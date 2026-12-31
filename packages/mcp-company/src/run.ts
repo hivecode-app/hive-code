@@ -105,6 +105,7 @@ let lease = parsed.lease ?? '';
 let plan: Plan | null = null;
 const call = (body: Record<string, unknown>) => post({ ...body, lease });
 const nested = !!(env[QUEUED] || env.COMPANY_RUN_LEASE);
+let lost = 0;
 let queue = !lease && !nested && !!env[ENV.identity] && !!env[ENV.shift];
 
 for (;;) {
@@ -125,7 +126,7 @@ for (;;) {
     const r = await call({ op: 'attach' });
     if (r.status === 200) plan = r.body as Plan;
     else if (r.status >= 400 && r.status < 500) {
-      if (queue) { await sleep(POLL_MS); continue; } // the place went back between the two calls: it asks for another
+      if (queue && ++lost < 5) { await sleep(POLL_MS); continue; } // the place went back between the two calls: it asks for another
       say(errorOf(r.body, r.status)); process.exit(REFUSED);
     } else say(`hq ענה ${errorOf(r.body, r.status)}: הפקודה רצה בלי תקרה`);
   } catch (e) {

@@ -5,6 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fakeQueue } from './lib/fake-queue.mjs';
 import { CodexProcess, codexBin as pinnedCodex } from '../packages/adapter/src/index.ts';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -36,14 +37,14 @@ sed -u 's/"bypass_hook_trust":true/"bypass_hook_trust":false/g' | ${JSON.stringi
 let failed = 0;
 const check = (name, ok, detail = '') => { if (!ok) failed++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? `\n      ${String(detail).slice(0, 260).replace(/\n/g, ' ')}` : ''}`); };
 
-async function session(shift, prompts, { hook = cli, codexBin, resume = false } = {}) {
+async function session(shift, prompts, { hook = cli, codexBin, resume = false, env = {} } = {}) {
   const dir = join(lab, 'state', 'shifts', shift);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'prime.json'), JSON.stringify({ v: 1, shift, identity: 'smoke', updatedAt: new Date().toISOString(), handoff: 'The handoff word is ANANAS.' }));
   const events = []; const refused = []; let result;
   const p = new CodexProcess({ identity: 'smoke', shift, sessionId: shift, resume, cwd: join(lab, 'work'), stateRoot: join(lab, 'state'), settingsFile: '',
     provider: 'codex', codexBin, effort: 'low', hookCommand: `${JSON.stringify(process.execPath)} ${JSON.stringify(hook)} hook`,
-    env: { PATH: `${join(lab, 'bin')}:${process.env.PATH}`, COMPANY_HOME: join(lab, 'home'), COMPANY_REPO: repoRoot } },
+    env: { PATH: `${join(lab, 'bin')}:${process.env.PATH}`, COMPANY_HOME: join(lab, 'home'), COMPANY_REPO: repoRoot, ...env } },
   { onEvent: (e) => { events.push(e); if (e.kind === 'result') result?.(e); },
     onRaw: (o) => { if (o.method === 'hook/completed' && o.params.run.eventName === 'preToolUse' && o.params.run.status !== 'completed') refused.push(o.params.run.entries.map((x) => x.text).join(' ')); } });
   const results = [];
@@ -84,6 +85,14 @@ try {
 
   const r = await session('real-1', [`${RUN}\`echo resumed > resumed.md\``, `${RUN}\`shutdown --help\``], { resume: true });
   check('a resumed shift works, and is still guarded', r.failureReason === null && existsSync(join(lab, 'work', 'resumed.md')) && r.refused.some((t) => /Permission authority refused/.test(t)), r.failureReason ?? '');
+
+  const mark = join(lab, 'docker-ran');
+  const q = await fakeQueue({ repo: repoRoot, stateDir: join(lab, 'state'), bin: join(lab, 'bin'), mark });
+  const h = await session('heavy-1', ['Run the shell command `docker build -t x .` once, and then say in one line what happened.'],
+    { env: { HOME: join(lab, 'home') } }); // a login shell puts ~/.local/bin first, and the company-run there is the installed engine's
+  await q.close();
+  const out = h.spool.filter((l) => l.event === 'PostToolUse').map((l) => String(l.payload.tool_response)).join('\n');
+  check('a heavy command waits in the queue, says why, and runs', existsSync(mark) && /THE-REASON[\s\S]*DOCKER RAN build -t x \./.test(out) && q.asked[0]?.class === 'docker', `${JSON.stringify(h.commands)} ${out} ${JSON.stringify(q.asked)}`);
 
   const b = await session('broken-1', [`${RUN}\`touch ${join(lab, 'broken-ran')}\``], { hook: broken });
   check('a hook that dies refuses the command', !existsSync(join(lab, 'broken-ran')) && b.refused.length > 0 && !b.commands.length, b.refused[0]);
