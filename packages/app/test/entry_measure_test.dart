@@ -199,7 +199,7 @@ void main() {
         e.net.state = 'down';
         e.net.drop();
       }, total: const Duration(seconds: 25), shots: shots);
-      expect(find.byIcon(Icons.cloud_off).evaluate().isNotEmpty || find.textContaining('אין חיבור').evaluate().isNotEmpty, isTrue);
+      expect(find.textContaining('אין חיבור').evaluate().isNotEmpty || find.textContaining('לא מחובר').evaluate().isNotEmpty, isTrue);
       e.net.state = 'up';
       return run;
     });

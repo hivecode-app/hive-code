@@ -180,7 +180,7 @@ class HqBackend extends Backend {
     _holdRedraws = true;
     if (entering) {
       _entering ??= Completer<void>();
-      updating.value = true;
+      _behind();
     }
     _replayGuard?.cancel();
     _replayGuard = Timer(_kGuard, () {
@@ -195,8 +195,28 @@ class HqBackend extends Backend {
     _replayGuard?.cancel();
     _entering?.complete();
     _entering = null;
-    if (!_disposed) updating.value = false;
   }
+
+  /// What is on screen may be old, from now until [_caughtUp]. Longer than [kGrace], and he is told, whatever the link
+  /// itself looks like: a network that swallows requests never fails.
+  void _behind() {
+    updating.value = true;
+    if (_saidDown || (_grace?.isActive ?? false)) return;
+    _grace = Timer(kGrace, () {
+      if (_disposed || !updating.value) return;
+      _sayDown();
+      super.notifyListeners();
+    });
+  }
+
+  void _caughtUp() {
+    _grace?.cancel();
+    _pausedAt = null;
+    updating.value = false;
+  }
+
+  /// When the app left the screen with what was current then.
+  DateTime? _pausedAt;
 
   /// Reads the screens ask for themselves, on their way now.
   final _reads = <Future<void>>{};
@@ -335,11 +355,14 @@ class HqBackend extends Backend {
     }
     try {
       await _load(opened: true);
+      if (_disposed) return;
       _release();
+      _caughtUp();
       notifyListeners(); // the snapshot shows at once; the WebSocket only adds what is new
       _connect();
       _startHomeTick();
     } catch (_) {
+      if (_disposed) return;
       _setDown();
       _scheduleRetry();
       notifyListeners();
@@ -378,8 +401,17 @@ class HqBackend extends Backend {
   void _setDown() {
     _replaying = false; // a failed connection must still say so on screen
     _release();
+    _downSince ??= _fromCache ?? _pausedAt ?? company_time.CompanyTime.now();
+    // With nothing to show there is nothing to protect: say it now.
+    if (_data == null || _saidDown) return _sayDown();
+    _status = const SystemStatus(LinkState.connecting);
+    _behind();
+  }
+
+  void _sayDown() {
+    _saidDown = true;
     // On data from the device cache, "since" is when that data was current, not when the link failed.
-    _downSince ??= _fromCache ?? company_time.CompanyTime.now();
+    _downSince ??= _fromCache ?? _pausedAt ?? company_time.CompanyTime.now();
     final t = _downSince!;
     final hm = company_time.hm(t);
     // Cached data can be days old: "אתמול 22:10" or "18/10 22:10", never a bare time that reads as today.
@@ -388,20 +420,9 @@ class HqBackend extends Backend {
       1 => UiCopy.copy.yesterday4(hm),
       _ => '${company_time.dm(t)} $hm',
     };
-    _downStatus = SystemStatus(LinkState.offline, since: since);
-    // With nothing to show there is nothing to protect: say it now.
-    if (_data == null) _saidDown = true;
-    _status = _saidDown ? _downStatus! : const SystemStatus(LinkState.connecting);
-    if (_saidDown || (_grace?.isActive ?? false)) return;
-    _grace = Timer(kGrace, () {
-      if (_disposed || _downSince == null) return;
-      _saidDown = true;
-      _status = _downStatus!;
-      super.notifyListeners();
-    });
+    _status = SystemStatus(LinkState.offline, since: since);
   }
 
-  SystemStatus? _downStatus;
   int _tries = 0;
 
   void _scheduleRetry() {
@@ -440,9 +461,12 @@ class HqBackend extends Backend {
   static const _kTogether = Duration(seconds: 1);
   int _loads = 0, _loaded = 0;
 
+  /// What he did that hq took: a board asked for before the last one is old.
+  int _acts = 0;
+
   /// [opened]: as in [_readHome].
   Future<void> _load({bool opened = false}) async {
-    final n = ++_loads;
+    final n = ++_loads, acts = _acts;
     final ready = <bool Function()>[];
     var shown = false;
     Future<void> part(Future<bool Function()?> read) => read.then((apply) {
@@ -459,6 +483,8 @@ class HqBackend extends Backend {
     shown = true;
     // A reload that started later is already on screen.
     if (_disposed || n < _loaded) return;
+    // He did something meanwhile, and hq took it: this board is from before, and would open it again.
+    if (acts != _acts) return _load();
     _loaded = n;
     final board = (results[0]['identities'] as List).cast<Map<String, dynamic>>();
     final inbox = inboxOf(results[1]);
@@ -504,7 +530,11 @@ class HqBackend extends Backend {
     _data!.home = prev?.home;
     _data!.estimates = _estimates;
     for (final apply in ready) {
-      apply();
+      try {
+        apply();
+      } catch (_) {
+        // One answer that can't be read is not the whole reload.
+      }
     }
     _fromCache = null;
     if (!_fresh.isCompleted) _fresh.complete();
@@ -1029,7 +1059,10 @@ class HqBackend extends Backend {
     _skipEngineReplay = first;
     // Coming back: what the screen shows is asked for now, beside the socket, not after it. Whatever happens from here
     // on comes over the socket.
-    _again = back ? _reload() : null;
+    // While hq answers and the socket doesn't, not on every try.
+    _again = back && _tries <= 2 ? _reload() : null;
+    final had = _loaded;
+    _reloaded = () => _loaded > had;
     try {
       _ws = openSocket(ws);
       // A failed handshake also reaches the stream's onError below, which retries.
@@ -1063,6 +1096,9 @@ class HqBackend extends Backend {
   }
 
   Future<bool>? _again;
+
+  /// A board came in since the last [_connect].
+  bool Function() _reloaded = () => false;
 
   /// The board, the tasks and the open conversation. False: hq did not answer.
   Future<bool> _reload() async {
@@ -1122,8 +1158,6 @@ class HqBackend extends Backend {
       final resync = wasDown || _resync;
       _resync = false;
       _downSince = null;
-      _grace?.cancel();
-      _tries = 0;
       final said = _saidDown;
       _saidDown = false;
       _status = said ? SystemStatus(LinkState.reconnected, updated: _replayed) : const SystemStatus(LinkState.online);
@@ -1141,6 +1175,7 @@ class HqBackend extends Backend {
       final open = openIdentity;
       if (!resync || _data == null) {
         _release();
+        _caughtUp();
         if (open != null && _openFailed.contains(open)) unawaited(openConversation(open));
         notifyListeners();
         return;
@@ -1150,7 +1185,16 @@ class HqBackend extends Backend {
       unawaited(() async {
         if (!(await (_again ?? Future.value(false)))) await _reload();
         if (_disposed || gen != _linkGen) return;
-        _release();
+        if (_reloaded()) {
+          _tries = 0;
+          _release();
+          _caughtUp();
+          _refreshConvs(); // the replay was not counted, and hq's count may be from before it
+        } else {
+          // The socket is up and hq doesn't answer: that is no connection either.
+          _setDown();
+          _scheduleRetry();
+        }
         notifyListeners();
       }());
       return;
@@ -1470,8 +1514,16 @@ class HqBackend extends Backend {
     _homeTick = null;
     _heartbeat = null;
     _replaying = false;
+    if (!updating.value) _pausedAt = company_time.CompanyTime.now();
     _release();
     _grace?.cancel();
+    updating.value = false;
+    if (_saidDown && _data != null) {
+      // Coming back is a new try, with its own time before he is told.
+      _saidDown = false;
+      _status = const SystemStatus(LinkState.connecting);
+    }
+    _tries = 0;
     _wsSub?.cancel(); // before the close, so its onDone doesn't take the closing for a drop and retry
     _wsSub = null;
     _ws?.sink.close();
@@ -1644,9 +1696,11 @@ class HqBackend extends Backend {
     final prev = i >= 0 ? d.conversations[i] : null;
     // The first replay's tail is old news (the snapshot already counted it): only a live message adds one.
     final read = (openIdentity == id && _visible) || (_skipEngineReplay && _replaying);
-    final unread = read ? (openIdentity == id ? 0 : prev?.unread ?? 0) : (prev?.unread ?? 0) + 1;
     final st = _convs?[id];
-    if (st != null) st['unread'] = unread; // so a reload before hq's next count doesn't take it back
+    // In a later replay hq's own count, read beside it, has the message or will after it.
+    final counted = _replaying && !_skipEngineReplay && _convs != null;
+    final unread = read ? (openIdentity == id ? 0 : prev?.unread ?? 0) : counted ? ((st?['unread'] as int?) ?? prev?.unread ?? 0) : (prev?.unread ?? 0) + 1;
+    if (st != null && !counted) st['unread'] = unread; // so a reload before hq's next count doesn't take it back
     final c = ConversationSummary(
       identityId: id,
       lastLine: line.split('\n').first,
@@ -1861,9 +1915,11 @@ class HqBackend extends Backend {
   Future<CommandResult> _snooze(WaitItem item, bool on) async {
     final was = item.state;
     item.state = on ? WaitState.notNow : WaitState.open;
+    _acts++;
     notifyListeners();
     if (item.inboxId == null) return const CommandResult.ok();
     final r = await _send('POST', '/api/inbox/${item.inboxId}/snooze', {'on': on});
+    _acts++;
     if (!r.ok && item.state == (on ? WaitState.notNow : WaitState.open)) {
       item.state = was;
       notifyListeners();
@@ -1923,7 +1979,10 @@ class HqBackend extends Backend {
   Future<CommandResult> pinAccount(String? name) => _send('PUT', '/api/accounts/pinned', {'name': name});
 
   CommandResult _after(CommandResult r) {
-    if (r.ok) _refreshSoon();
+    if (r.ok) {
+      _acts++;
+      _refreshSoon();
+    }
     return r;
   }
 

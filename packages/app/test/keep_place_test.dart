@@ -1,3 +1,5 @@
+import 'package:agent_company/data/fake_backend.dart';
+import 'package:agent_company/data/store.dart';
 import 'package:agent_company/ui/keep_place.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -106,6 +108,22 @@ void main() {
     }
     await tester.pump();
     expect(y(tester, 'second'), 0);
+  });
+
+  testWidgets('what he came in for shows at the top however long it takes to come', (tester) async {
+    final store = AppStore(FakeBackend(simulate: false));
+    store.backend.updating.value = true;
+    await tester.pumpWidget(StoreScope(store: store, version: 0, child: const _Page()));
+    final p = tester.state<_PageState>(find.byType(_Page));
+    await tester.pump(const Duration(seconds: 9));
+    store.backend.updating.value = false;
+    p.change(() => p.rows.insert(0, 'first'));
+    await tester.pump();
+    expect(y(tester, 'first'), 0);
+    await tester.pump(const Duration(seconds: 2));
+    p.change(() => p.rows.insert(0, 'second'));
+    await tester.pump();
+    expect(y(tester, 'first'), 0);
   });
 
   testWidgets('what he opens grows from where he touched', (tester) async {

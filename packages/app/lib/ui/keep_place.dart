@@ -3,15 +3,32 @@
 // [KeepMark]; the page scrolls with a [KeepPlaceController], and what it scrolls is in a [KeepPlace].
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
+
+import '../data/store.dart' show StoreScope;
 
 class KeepPlaceController extends ScrollController {
   final _marks = <_RenderMark>{};
   _RenderKeepPlace? _place;
 
   /// He just came in and touched nothing yet: at the top the page shows the top, with what is new on it.
-  final _arriving = _Moment(const Duration(seconds: 5))..start();
+  /// However long what is new takes to come.
+  bool _arriving = true;
+  Timer? _settle;
+  ValueListenable<bool>? _updating;
+
+  void _settleIn(Duration d) {
+    _settle?.cancel();
+    _settle = Timer(d, () {
+      if (_updating?.value != true) _arriving = false;
+    });
+  }
+
+  void _updated() {
+    if (_arriving && _updating?.value == false && _settle?.isActive != true) _settleIn(const Duration(seconds: 1));
+  }
 
   /// What he touched is opening or closing: that is his, and it grows from where he touched.
   final _touching = _Moment(const Duration(milliseconds: 500));
@@ -23,12 +40,15 @@ class KeepPlaceController extends ScrollController {
   double? _slid;
 
   void _touched() {
-    _arriving.end();
+    _arriving = false;
     _touching.start();
     _slid = null;
   }
 
-  void _arrive() => _arriving.start();
+  void _arrive() {
+    _arriving = true;
+    _settleIn(const Duration(seconds: 5));
+  }
 
   void _leave() {
     if (_slid != null && hasClients && position.pixels == _slid) jumpTo(0);
@@ -37,9 +57,9 @@ class KeepPlaceController extends ScrollController {
 
   @override
   void dispose() {
-    for (final m in [_arriving, _touching, _moved]) {
-      m.end();
-    }
+    _settle?.cancel();
+    _touching.end();
+    _moved.end();
     super.dispose();
   }
 
@@ -111,7 +131,7 @@ class _KeepPosition extends ScrollPositionWithSingleContext {
   bool applyContentDimensions(double minScrollExtent, double maxScrollExtent) {
     final now = _measure(), had = _tops.isNotEmpty && hasContentDimensions, top = _at <= minScrollExtent + 1;
     final shift = had ? _shift(now) : 0.0;
-    if (shift.abs() > 0.5 && !(top && owner._arriving.on)) {
+    if (shift.abs() > 0.5 && !(top && owner._arriving)) {
       final to = (_at + shift).clamp(minScrollExtent, maxScrollExtent);
       if (top) owner._slid = to;
       correctPixels(to);
@@ -135,15 +155,21 @@ class KeepPlace extends StatefulWidget {
 
 class _KeepPlaceState extends State<KeepPlace> {
   late final AppLifecycleListener _life;
+  ValueListenable<bool>? get _updating => widget.controller._updating;
 
   @override
   void initState() {
     super.initState();
+    widget.controller
+      .._updating = StoreScope.maybeRead(context)?.backend.updating
+      .._arrive();
+    _updating?.addListener(widget.controller._updated);
     _life = AppLifecycleListener(onHide: () => widget.controller._leave(), onShow: () => widget.controller._arrive());
   }
 
   @override
   void dispose() {
+    _updating?.removeListener(widget.controller._updated);
     _life.dispose();
     super.dispose();
   }
