@@ -11,7 +11,7 @@ import 'package:flutter/material.dart';
 import '../data/backend.dart';
 import '../data/error_report.dart';
 import '../model/models.dart';
-import '../native/open_url.dart';
+import 'links.dart';
 import '../theme/icon_set.dart';
 import '../theme/motion.dart';
 import '../theme/tokens.dart';
@@ -679,15 +679,6 @@ class Rich extends StatelessWidget {
     if (i < s.length) out.add(TextSpan(text: plain(s.substring(i))));
     return out;
   }
-}
-
-/// Opens a link from a message in the browser (a new tab on the web). Only https links open.
-Future<void> openLink(String url) async {
-  final u = Uri.tryParse(url);
-  if (u == null || u.scheme != 'https') return;
-  try {
-    await openExternalUrl(u.toString());
-  } catch (_) {}
 }
 
 /// Top app bar of the main screens (`.tbar`).

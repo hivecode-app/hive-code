@@ -20,8 +20,9 @@ import 'doc_parse.dart';
 import 'doc_view.dart';
 
 /// The screen that shows what a worker sent with `show`: a document, or a page of its own.
-Widget artifactScreen(Map<String, dynamic> info) {
-  final id = info['id'] as String, version = info['latest'] as int;
+Widget artifactScreen(Map<String, dynamic> info, {int? version}) {
+  final id = info['id'] as String;
+  version ??= info['latest'] as int;
   return info['kind'] == 'doc' ? DocumentScreen(id: id, version: version, initialInfo: info) : ArtifactScreen(id: id, version: version, initialInfo: info);
 }
 

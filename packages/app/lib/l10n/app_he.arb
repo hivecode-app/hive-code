@@ -1413,7 +1413,7 @@
       }
     }
   },
-  "mediaExpired": "תוקף התוכן פג. הכרטיס נשאר בשיחה.",
+  "mediaExpired": "הדף נמחק. הכרטיס נשאר בשיחה.",
   "mediaAskAgain": "לבקש מחדש",
   "mediaKeep": "לשמור",
   "mediaKept": "נשמר ללא תוקף",
@@ -1810,5 +1810,8 @@
   "docFailed": "המסמך לא נפתח",
   "docNoImage": "התמונה לא זמינה",
   "docHasNote": "הערה",
-  "docEnlarge": "הגדלת התמונה"
+  "docEnlarge": "הגדלת התמונה",
+  "linkNotOpened": "הקישור לא נפתח",
+  "linkPageFailed": "הדף לא נפתח",
+  "linkPageMissing": "הדף הזה לא נמצא. אפשר לבקש קישור חדש בשיחה"
 }

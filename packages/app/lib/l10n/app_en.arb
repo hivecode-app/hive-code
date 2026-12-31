@@ -3140,7 +3140,7 @@
       }
     }
   },
-  "mediaExpired": "Content expired. The card remains in your chat.",
+  "mediaExpired": "The page was deleted. The card remains in your chat.",
   "mediaAskAgain": "Ask for a new copy",
   "mediaKeep": "Keep",
   "mediaKept": "Kept without expiration",
@@ -3971,5 +3971,8 @@
   "docFailed": "The document did not open",
   "docNoImage": "The image is not available",
   "docHasNote": "Note",
-  "docEnlarge": "Enlarge the image"
+  "docEnlarge": "Enlarge the image",
+  "linkNotOpened": "The link did not open",
+  "linkPageFailed": "The page did not open",
+  "linkPageMissing": "This page was not found. You can ask for a new link in the chat"
 }
