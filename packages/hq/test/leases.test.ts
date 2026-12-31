@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { makeEnv, until } from './helpers.ts';
+import { startIngestSocket } from '../src/ingest.ts';
 import { CpuMeter, parseCpuStat } from '../src/proc.ts';
 import { RemoteNode } from '../src/nodes.ts';
 import { ABANDONED_MS, BEAT_LOST_MS, LeaseError, RUN_LOST_MS, RUN_PATH, UNCLAIMED_MS } from '../src/leases.ts';
@@ -552,6 +556,33 @@ test('company-run on a server smaller than the class takes the whole budget; a m
     assert.equal(env.hq.leases.row(1)!.mem_mb, 6000);
     assert.equal((await a({ class: 'smoke', run: 'r2', machine: 'mars' })).unknown_machine, true);
   } finally { await env.cleanup(); }
+});
+
+test('company-run itself, against a real hq: two shifts, the second waits for the first and says so, and both places come back', async () => {
+  const { env, events } = await setup();
+  const state = env.hq.cfg.stateDir; const bin = join(state, 'no-systemd');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'systemd-run'), '#!/bin/sh\nexit 1\n'); chmodSync(join(bin, 'systemd-run'), 0o755);
+  const server = await startIngestSocket(env.hq.ingest, join(state, 'hq.sock'), () => () => {});
+  const start = (identity: string, shift: string, script: string) => {
+    const child = spawn(process.execPath, [join(import.meta.dirname, '../../mcp-company/src/run.ts'), '--class', 'test-full', '--', 'sh', '-c', script],
+      { env: { HOME: state, PATH: `${bin}:${process.env.PATH}`, COMPANY_STATE_DIR: state, COMPANY_IDENTITY: identity, COMPANY_SHIFT: shift, COMPANY_RUN_POLL_MS: '50' }, stdio: ['ignore', 'ignore', 'pipe'] });
+    let err = ''; child.stderr.on('data', (d) => { err += d; });
+    return { err: () => err, done: new Promise<number | null>((r) => child.on('exit', r)) };
+  };
+  const log = join(state, 'order'); const go = join(state, 'go');
+  try {
+    const one = start('ac-ceo', 'a-1', `echo one >> ${log}; while [ ! -e ${go} ]; do sleep 0.05; done; echo one-end >> ${log}; exit 3`);
+    await until(() => existsSync(log), 20_000);
+    const two = start('amit', 'b-1', `echo two >> ${log}`);
+    await until(() => /מחכה לתור/.test(two.err()), 20_000);
+    assert.match(two.err(), /test-full · מקום 1/);
+    writeFileSync(go, '');
+    assert.deepEqual(await Promise.all([one.done, two.done]), [3, 0]);
+    assert.equal(readFileSync(log, 'utf8'), 'one\none-end\ntwo\n');
+    assert.equal(env.hq.leases.list().length, 0);
+    assert.deepEqual(events('lease.released').map((e) => e.reason), ['exited', 'exited']);
+  } finally { writeFileSync(go, ''); await new Promise((r) => { server.close(r); server.closeAllConnections?.(); }); await env.cleanup(); }
 });
 
 test('company-run: a lease of another identity is not found', async () => {
