@@ -17,7 +17,8 @@ import 'package:agent_company/l10n/ui_copy.dart';
 // the upload is the slow part: 109 s of PCM once took over two minutes to leave the phone, past the
 // single 45 s timeout this used to have, and the text came back to nobody. A piece that fails keeps
 // the recording, and "לנסות שוב" sends only what was not transcribed yet. It is not kept for ever: after
-// DictationJobs.maxTries failed taps, or DictationJobs.keepFor from the recording, it is deleted, and he is told.
+// DictationJobs.maxTries failed taps, or DictationJobs.keepFor from the recording, it is deleted. He is told,
+// unless its failure was already on his screen ([PendingDictation.told]).
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';

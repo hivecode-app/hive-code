@@ -116,6 +116,11 @@ class ManagerTalk extends ChangeNotifier {
     _set(TalkPhase.off);
   }
 
+  /// He went on to something else: only a failure goes away.
+  void endFailure() {
+    if (phase case TalkPhase.kept || TalkPhase.nothing || TalkPhase.failed) hide();
+  }
+
   /// [idle]: no words for a while, so he may have forgotten it. It is not sent; what there is waits in the conversation.
   Future<void> _finish({bool idle = false}) async {
     if (!recording) return;

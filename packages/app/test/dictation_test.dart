@@ -590,19 +590,38 @@ void main() {
         await tester.pumpWidget(const SizedBox());
         await failed(tester, newDesign: fresh);
         await tester.enterText(find.byType(TextField), 'בלי הקלטה');
-        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
         await tester.tap(find.bySemanticsLabel('שליחה'));
         await settle(tester);
         expect(find.byType(KitPassing), findsNothing);
 
         await tester.pumpWidget(const SizedBox());
         await failed(tester, newDesign: fresh);
+        await tester.pump(const Duration(seconds: 1));
         await tester.tap(find.bySemanticsLabel('הכתבה'));
         await settle(tester);
         expect(find.byType(KitPassing), findsNothing);
         await tester.pump(const Duration(seconds: 3));
       });
     }
+
+    testWidgets('a second failure that was not on the screen yet is said after the recording he started', (tester) async {
+      await failed(tester);
+      final d = Dictation.instance;
+      final job = await d.jobs.add('ido', Uint8List(kDictateRate * 2));
+      await expectLater(d.jobs.run(job, d.client!), throwsA(isA<DictationError>()));
+      await tester.pump(const Duration(seconds: 1));
+      await tester.tap(find.bySemanticsLabel('הכתבה'));
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump(const Duration(seconds: 20));
+      expect(find.byType(KitPassing), findsNothing);
+      expect(job.told, isFalse);
+      await tester.tap(find.text('ביטול'));
+      await settle(tester);
+      expect(find.text('לנסות שוב'), findsOneWidget);
+      await tester.pump(KitPassing.time);
+      expect(find.text('לנסות שוב'), findsNothing);
+    });
 
     testWidgets('a try that he asked for and that fails is said again', (tester) async {
       final (_, _, calls) = await failed(tester);

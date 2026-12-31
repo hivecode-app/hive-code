@@ -19,6 +19,7 @@ import '../media/upload_strip.dart';
 import '../../data/backend.dart';
 import '../../data/dictation.dart';
 import '../../data/live_dictation.dart';
+import '../../data/manager_talk.dart';
 import '../../data/store.dart';
 import '../../model/models.dart';
 import '../../native/paste.dart';
@@ -100,12 +101,10 @@ class _ComposerState extends State<Composer> {
     _showFailure();
   }
 
-  /// He goes on: a new recording, or a message.
+  /// He goes on, with a new recording or a message: what he saw goes away. What he did not see yet is still said.
   void _endFailures() {
-    for (final n in _failures) {
-      _jobs.told(n.job);
-    }
-    _failures.clear();
+    ManagerTalk.instance.endFailure();
+    _failures.removeWhere((n) => n.job.told);
     _showFailure();
   }
 
@@ -983,7 +982,8 @@ class _ComposerState extends State<Composer> {
             child: OverlayPortal.overlayChildLayoutBuilder(
               controller: _toast,
               overlayChildBuilder: (_, at) {
-                if (_failures.isEmpty) return const SizedBox.shrink();
+                // Nothing can be tried again while he records, so its time does not start.
+                if (_failures.isEmpty || recording) return const SizedBox.shrink();
                 final corner = MatrixUtils.transformPoint(at.childPaintTransform, Offset.zero), notice = _failures.first;
                 final failed = _DictationFailed(
                   notice: notice,

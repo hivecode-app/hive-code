@@ -683,6 +683,27 @@ void main() {
     }
   });
 
+  testWidgets('it fails while the message waits for its last words: the message goes, and the failure is still said', (tester) async {
+    final store = await open(tester);
+    await start(tester);
+    hq.noFallback();
+    hq.text('חצי משפט', '');
+    await settle(tester);
+    await stop(tester);
+    await tester.tap(find.bySemanticsLabel('שליחה'));
+    await tester.pump(const Duration(milliseconds: 500));
+    hq.failed('service');
+    hq.drop();
+    await settle(tester);
+    await settle(tester);
+    expect(store.data!.chats['ido']!.items.whereType<UserMsg>().last.text, 'חצי משפט');
+    expect(find.text('לנסות שוב'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 4));
+    expect(find.text('לנסות שוב'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('לנסות שוב'), findsNothing);
+  });
+
   testWidgets('refused while he records: not asked again, and said as soon as he stops', (tester) async {
     await dictate(tester);
     hq.failed('refused');

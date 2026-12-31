@@ -238,6 +238,23 @@ void main() {
     }
   });
 
+  ours('a failure goes away when he sends a message in a chat', (tester) async {
+    final store = await open(tester);
+    mic.refuse = DictationError('No microphone', fault: false);
+    await letGo(tester, await hold(tester));
+    expect(talk.phase, TalkPhase.failed);
+    unawaited(tester.state<NavigatorState>(find.byType(Navigator).first).push(MaterialPageRoute<void>(builder: (_) => ChatScreen(identityId: store.data!.managerId))));
+    await settle(tester);
+    await settle(tester);
+    await tester.enterText(find.byType(EditableText).last, 'typed instead');
+    await settle(tester);
+    expect(talk.phase, TalkPhase.failed);
+    await tester.tap(find.bySemanticsLabel('Send'));
+    await settle(tester);
+    expect(mine(store).last.text, 'typed instead');
+    expect(talk.phase, TalkPhase.off);
+  });
+
   ours('what was not sent leads to the conversation where it waits', (tester) async {
     final store = await open(tester);
     answer = http.Response('no', 502);
@@ -245,7 +262,7 @@ void main() {
     await letGo(tester, g);
     await hq.close();
     await settle(tester);
-    expect(find.textContaining('This was not sent'), findsOneWidget);
+    expect(find.textContaining('Not sent'), findsOneWidget);
     await tester.tap(find.text('Open chat'));
     await settle(tester);
     await settle(tester);
@@ -276,7 +293,7 @@ void main() {
     expect(jobs.take(store.data!.managerId), isEmpty, reason: 'on its way as a message, no field takes it');
     await hq.close();
     await settle(tester);
-    expect(find.textContaining('This was not sent'), findsOneWidget);
+    expect(find.textContaining('Not sent'), findsOneWidget);
     expect(mine(store).length, before);
     expect(jobs.take(store.data!.managerId).single.text, 'half a sen');
   });

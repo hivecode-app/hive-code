@@ -3847,7 +3847,7 @@
   "talkDrop": "Cancel the recording",
   "talkSending": "Sending",
   "talkSent": "Sent",
-  "talkKept": "This was not sent. What was recorded waits in the conversation",
+  "talkKept": "Not sent. It waits in the chat",
   "talkBusy": "Another recording is still on. Finish it first",
   "tasksPutOff": "Put off",
   "tasksUndecided": "Waiting for a decision",
