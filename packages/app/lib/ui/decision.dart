@@ -166,7 +166,9 @@ class DecidedHead extends StatelessWidget {
   const DecidedHead({super.key, required this.icon, required this.text, required this.question, required this.open, required this.onTap, this.onUndo});
   final String icon;
   final String text;
-  final String question;
+
+  /// Null: the details under it start with it.
+  final String? question;
   final bool open;
   final VoidCallback onTap;
   final VoidCallback? onUndo;
@@ -190,19 +192,22 @@ class DecidedHead extends StatelessWidget {
                     mainAxisAlignment: MainAxisAlignment.center,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Rich(question, style: T.row2.copyWith(color: p.text2), maxLines: open ? null : 2, links: false),
-                      const SizedBox(height: 4),
+                      if (question != null) ...[
+                        Rich(question!, style: T.row2.copyWith(color: p.text2), maxLines: open ? null : 2, links: false),
+                        const SizedBox(height: 4),
+                      ],
                       Semantics(
                         liveRegion: onUndo != null,
                         child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
                           FirstLine(Ic(icon, size: 18, color: p.text2)),
-                          const SizedBox(width: 6),
+                          const SizedBox(width: 8),
                           Expanded(
                             child: Text(
                               text,
-                              maxLines: open ? null : 3,
-                              overflow: open ? null : TextOverflow.ellipsis,
-                              style: T.row2.copyWith(color: p.text, fontWeight: FontWeight.w500),
+                              // Whole while it can be taken back: that is when he checks what he tapped.
+                              maxLines: open || onUndo != null ? null : 3,
+                              overflow: open || onUndo != null ? null : TextOverflow.ellipsis,
+                              style: T.row2.copyWith(color: p.text, fontWeight: FontWeight.w700),
                             ),
                           ),
                         ]),

@@ -1611,13 +1611,13 @@ class _AskCardViewState extends State<AskCardView> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             mainAxisSize: MainAxisSize.min,
             children: [
-              DecidedHead(icon: icon, text: text, question: card.headline ?? card.question.split('\n').first, open: details, onUndo: undo, onTap: () => setState(() => details = !details)),
+              DecidedHead(icon: icon, text: text, question: card.headline ?? (details ? null : card.question.split('\n').first), open: details, onUndo: undo, onTap: () => setState(() => details = !details)),
               AnimatedSize(
                 duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : _fold,
                 alignment: Alignment.topCenter,
                 child: details
                     ? Padding(
-                        padding: const EdgeInsets.only(top: 4, bottom: 2),
+                        padding: const EdgeInsets.only(top: 12, bottom: 2),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [

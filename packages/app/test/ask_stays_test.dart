@@ -4,6 +4,7 @@ import 'package:agent_company/model/models.dart';
 import 'package:agent_company/ui/chat/chat_screen.dart';
 import 'package:agent_company/ui/decision.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter_test/flutter_test.dart';
 
 import 'decisions_test.dart' show pumpScreen;
@@ -81,6 +82,24 @@ void main() {
     expect(find.byType(DecisionButton), findsNothing);
   });
 
+  testWidgets('a narrow screen with large text: what he tapped shows whole beside "ביטול"', (tester) async {
+    final store = await pumpApp(tester, textScale: 2, size: const Size(320, 800), home: const SizedBox());
+    const label = 'בודק נפרד, אבל רק כשמשהו משתנה על המסך ולא בכל שינוי';
+    store.data!.chats['dana'] = Conversation(identityId: 'dana', items: [
+      AskCard(id: 'ask:1', ts: _at(13, 0), askId: '1', from: 'dana', question: 'מי בודק?', options: const [AskOption(id: 'a', label: label)]),
+    ]);
+    await pumpScreen(tester, store, const ChatScreen(identityId: 'dana'));
+    store.answerCard(store.data!.chats['dana']!.items.single as AskCard, const AskOption(id: 'a', label: label));
+    await tester.pumpAndSettle();
+    expect(find.text('ביטול'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    final head = find.byType(DecidedHead);
+    final line = tester.renderObjectList<RenderParagraph>(find.descendant(of: head, matching: find.byType(RichText))).firstWhere((r) => r.text.toPlainText().contains('ענית'));
+    expect(line.didExceedMaxLines, isFalse);
+    await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/decisions/answered-undo-narrow-text2.png'));
+    await tester.pump(const Duration(seconds: 6));
+  });
+
   for (final (look, width, scale, dark) in [('phone', null, 1.0, false), ('dark', null, 1.0, true), ('narrow-text2', 320.0, 2.0, false)]) {
     testWidgets('what he answered, folded and open ($look)', (tester) async {
       final store = await pumpApp(tester, dark: dark, textScale: scale, home: const SizedBox());
@@ -94,7 +113,7 @@ void main() {
           ..answeredAt = _at(13, 5),
       ]);
       await pumpScreen(tester, store, const ChatScreen(identityId: 'dana'), dark: dark);
-      await tester.tap(find.byWidgetPredicate((w) => w is DecidedHead && w.question.startsWith('מי בודק')));
+      await tester.tap(find.byWidgetPredicate((w) => w is DecidedHead && w.question?.startsWith('מי בודק') == true));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/decisions/answered-$look.png'));
