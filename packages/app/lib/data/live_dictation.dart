@@ -312,8 +312,9 @@ class LiveDictation extends ChangeNotifier {
         'timeout' => DictationReason.noAnswer,
         _ => DictationReason.service,
       };
-      // While he records the service may be back in a moment; a refusal is not asked again.
-      if (_ending || _said == DictationReason.refused) _fell(_said!, true);
+      // While he records the service may be back in a moment; a refusal is not asked again. A service that went quiet
+      // gets the sound once more after the end too: a new connection usually answers.
+      _fell(_said!, _said == DictationReason.refused || (_ending && _said != DictationReason.noAnswer));
     } else if (m['type'] == 'done') {
       final whole = word('text');
       if (whole.isNotEmpty) {

@@ -39,9 +39,13 @@
     },
   };
 
-  // He is looking at the app now: what waited in the notification centre is on the screen.
-  window.addEventListener('focus', async function () {
-    var r = supported && await reg();
-    if (r) (await r.getNotifications()).forEach(function (n) { n.close(); });
-  });
+  // What still waits for him, by notification tag (keep). One he read or answered, here or elsewhere, is closed; a push
+  // that was on its way when he did is caught when he comes back to the window.
+  var waiting = null;
+  async function sweep() {
+    var r = supported && waiting && await reg();
+    if (r) (await r.getNotifications()).forEach(function (n) { if (waiting.indexOf(n.tag) < 0) n.close(); });
+  }
+  window.companyPush.keep = function (tags) { waiting = JSON.parse(tags); return sweep(); };
+  window.addEventListener('focus', sweep);
 })();

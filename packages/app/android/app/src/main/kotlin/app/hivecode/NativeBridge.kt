@@ -17,6 +17,7 @@ import android.provider.OpenableColumns
 import android.provider.MediaStore
 import android.content.ContentUris
 import android.webkit.MimeTypeMap
+import android.view.accessibility.AccessibilityManager
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -144,6 +145,15 @@ class NativeBridge(private val activity: Activity, messenger: BinaryMessenger) :
                         main.post { result.success(payload) }
                     }
                 }
+            }
+            "timeToAct" -> {
+                val usual = call.argument<Int>("ms") ?: 0
+                val access = ctx.getSystemService(AccessibilityManager::class.java)
+                result.success(
+                    if (Build.VERSION.SDK_INT >= 29 && access != null)
+                        access.getRecommendedTimeoutMillis(usual, AccessibilityManager.FLAG_CONTENT_TEXT or AccessibilityManager.FLAG_CONTENT_CONTROLS)
+                    else usual,
+                )
             }
             "setWaitingCount" -> {
                 HqSync.setWaitingCount(ctx, call.argument<Int>("count") ?: 0)

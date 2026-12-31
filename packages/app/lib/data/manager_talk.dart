@@ -20,6 +20,8 @@ class ManagerTalk extends ChangeNotifier {
 
   /// hq's limit for one live dictation (composer.dart `maxRecSeconds`).
   static const maxSeconds = 13 * 60;
+
+  /// How long the end of it shows. What failed goes away as any other failure does (manager_button.dart).
   static const shown = Duration(seconds: 4);
 
   TalkPhase phase = TalkPhase.off;
@@ -114,6 +116,11 @@ class ManagerTalk extends ChangeNotifier {
     _set(TalkPhase.off);
   }
 
+  /// He went on to something else: only a failure goes away.
+  void endFailure() {
+    if (phase case TalkPhase.kept || TalkPhase.nothing || TalkPhase.failed) hide();
+  }
+
   /// [idle]: no words for a while, so he may have forgotten it. It is not sent; what there is waits in the conversation.
   Future<void> _finish({bool idle = false}) async {
     if (!recording) return;
@@ -152,7 +159,7 @@ class ManagerTalk extends ChangeNotifier {
 
   void _end(TalkPhase p) {
     _set(p);
-    if (p != TalkPhase.off) _hide = Timer(shown, hide);
+    if (p == TalkPhase.sent || p == TalkPhase.waiting) _hide = Timer(shown, hide);
   }
 
   void _set(TalkPhase p) {

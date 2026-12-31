@@ -294,3 +294,22 @@ test('an event after the pusher stopped starts no sync', async () => {
     assert.equal((env.hq.pusher as unknown as { syncTimer: unknown }).syncTimer, null);
   } finally { await env.cleanup(); }
 });
+
+test('phone: a registration Google never knew is said to be dead when it is made, and the phone\'s next one takes its place', async (t) => {
+  const waits = Pusher.verifyMs;
+  Pusher.verifyMs = [0, 1];
+  t.after(() => { Pusher.verifyMs = waits; });
+  const env = await makeEnv({ deps: { fcm: null, webPush: async (sub) => {
+    if (sub.endpoint.endsWith('dead')) throw Object.assign(new Error('gone'), { statusCode: 410 });
+    if (sub.endpoint.endsWith('away')) throw new Error('no route');
+  } } });
+  try {
+    const { hq } = env;
+    phone(env);
+    const tokens = () => hq.store.db.prepare('SELECT token FROM fcm_tokens').pluck().all();
+    assert.equal(await hq.pusher.registerPhone('phone', 'dead'), false);
+    assert.equal(await hq.pusher.registerPhone('phone', 'good'), true);
+    assert.deepEqual(tokens(), ['wp:good']);
+    assert.equal(await hq.pusher.registerPhone('phone', 'away'), true, 'no route to Google says nothing about it');
+  } finally { await env.cleanup(); }
+});

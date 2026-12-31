@@ -129,6 +129,22 @@ export class Pusher {
         acked_at = CASE WHEN fcm_tokens.token = excluded.token THEN fcm_tokens.acked_at ELSE NULL END`).run(device, token, this.store.now());
   }
 
+  /** Google can hand out a registration that never works (410 for good, seen on 1 of 2 fresh phones). So it is tried at once:
+   *  false = Google calls it gone, and the phone makes another. No longer than the app waits for an answer (8 s). */
+  static verifyMs = [0, 2_000, 3_000];
+  async registerPhone(device: string, id: string): Promise<boolean> {
+    const token = WEB_TOKEN + id;
+    this.registerFcm(device, token);
+    for (const wait of Pusher.verifyMs) {
+      if (wait) await new Promise((r) => { setTimeout(r, wait); });
+      try { await this.sendPhone(token, { data: { type: 'sync' }, priority: 'normal', collapseKey: 'sync' }); return true; } catch (e) {
+        if (!(e instanceof FcmError && e.unregistered)) return true; // no answer about the registration: the sends will tell
+      }
+    }
+    this.store.emit('push.registration_dead', null, { device });
+    return false;
+  }
+
   unregisterFcm(device: string): void {
     this.store.db.prepare('DELETE FROM fcm_tokens WHERE device = ?').run(device);
   }

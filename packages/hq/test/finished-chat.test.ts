@@ -675,7 +675,7 @@ async function workingWorker(graceMs: number) {
 test('it closes with no handoff: hq asks for one while the conversation is warm, and the task closes after it by itself', async () => {
   const { env, op, state, asked } = await workingWorker(60_000);
   try {
-    op('w1-1:done', 'status', { state: 'done', summary: 'x' });
+    op('w1-1:done', 'status', { state: 'done', decisions: [], summary: 'x' });
     await until(() => asked()?.state === 'delivered', 'asked');
     assert.match(asked()!.body, /`rejected`[^]*no `status` again/);
     assert.equal(state(), 'running');
@@ -688,7 +688,7 @@ test('it closes with no handoff: hq asks for one while the conversation is warm,
 test('a handoff that never comes does not hold the task, nor does a shift that dies; one already written is not asked for again', async () => {
   const late = await workingWorker(50);
   try {
-    late.op('w1-1:done', 'status', { state: 'done' });
+    late.op('w1-1:done', 'status', { state: 'done', decisions: [] });
     await until(() => late.state() === 'done', 'closed after the grace');
     assert.ok(late.asked());
     assert.ok(late.env.hq.store.eventsAfter(0, 5000).some((e) => e.type === 'task.no_handoff'));
@@ -696,7 +696,7 @@ test('a handoff that never comes does not hold the task, nor does a shift that d
 
   const dead = await workingWorker(60_000);
   try {
-    dead.op('w1-1:done', 'status', { state: 'done' });
+    dead.op('w1-1:done', 'status', { state: 'done', decisions: [] });
     await until(() => dead.asked()?.state === 'delivered', 'asked');
     await dead.env.hq.shifts.stop('w1-1', 'owner_stop');
     await until(() => dead.state() === 'done', 'closed when the shift ended');
@@ -705,7 +705,7 @@ test('a handoff that never comes does not hold the task, nor does a shift that d
   const written = await workingWorker(60_000);
   try {
     written.op('w1-1:h', 'handoff', HANDOFF);
-    written.op('w1-1:done', 'status', { state: 'done' });
+    written.op('w1-1:done', 'status', { state: 'done', decisions: [] });
     await until(() => written.state() === 'done', 'closed');
     assert.equal(written.asked(), undefined);
   } finally { await written.env.cleanup(); }

@@ -32,6 +32,7 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import org.json.JSONObject
@@ -87,9 +88,19 @@ object PushRegistration {
             val state = JSONObject(hq.pushJson())
             // An hq from before this has no "registered", and could not send to such a phone.
             if (!state.has("registered") || (state.getBoolean("registered") && !force)) return
-            val res = Tasks.await(Rpc(app).send(webExtras(state.getString("publicKey"))), 30, TimeUnit.SECONDS)
-            val token = res.getString("registration_id") ?: return
-            hq.registerPhone(token)
+            val vapid = state.getString("publicKey")
+            val rpc = Rpc(app)
+            val prefs = Prefs(app)
+            // Play Services answers the same id with the same registration, also a dead one: each try is a new id.
+            repeat(WEB_TRIES) {
+                prefs.pushInstance?.let { old ->
+                    try { Tasks.await(rpc.send(webExtras(vapid, old).apply { putString("delete", "1") }), 10, TimeUnit.SECONDS) } catch (_: Exception) {}
+                }
+                val id = UUID.randomUUID().toString()
+                prefs.pushInstance = id
+                val token = Tasks.await(rpc.send(webExtras(vapid, id)), 30, TimeUnit.SECONDS).getString("registration_id") ?: return
+                if (hq.registerPhone(token)) return
+            }
         } catch (e: HqError) {
             if (e.code == 401 || e.code == 403) authFailed(app)
         } catch (_: Exception) {
@@ -97,10 +108,12 @@ object PushRegistration {
         }
     }
 
-    private fun webExtras(vapid: String) = Bundle().apply {
+    private const val WEB_TRIES = 3
+
+    private fun webExtras(vapid: String, id: String) = Bundle().apply {
         putString("scope", "GCM")
         for (k in listOf("sender", "subscription", "X-subscription")) putString(k, vapid)
-        for (k in listOf("subtype", "X-subtype")) putString(k, "wp:hq")
+        for (k in listOf("subtype", "X-subtype")) putString(k, "wp:$id")
     }
 
     fun register(context: Context, token: String) {

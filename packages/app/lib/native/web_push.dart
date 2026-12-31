@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../data/backend_select.dart';
+import '../model/models.dart' show ConversationSummary;
 import 'web_push_io.dart' if (dart.library.js_interop) 'web_push_web.dart' as impl;
 
 enum WebPushState { on, off, denied, unsupported }
@@ -31,6 +32,13 @@ void onWebPushTap(void Function(String route) open) => impl.onTap((q) {
       final r = webPushRoute(Uri.tryParse(q));
       if (r != null) open(r);
     });
+
+/// Closes the browser notifications of what no longer waits: a message he read, an item that was answered.
+void webPushKeep(Set<String> tags) => impl.keep(jsonEncode(tags.toList()));
+
+/// The tags hq's push.ts and web/sw.js give: a conversation with something unread, and an open item.
+Set<String> webPushTags(Iterable<ConversationSummary> convs, Iterable<int> inbox) =>
+    {for (final c in convs) if (c.unread > 0) 'chat-${c.identityId}', for (final i in inbox) 'inbox-$i'};
 
 /// `?chat=<worker>` and `?inbox=<item>` (hq's push.ts) as the routes of a phone notification.
 String? webPushRoute(Uri? u) {

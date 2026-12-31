@@ -937,6 +937,9 @@ const ADDITIONS: { name: string; sql: string }[] = [
   // The records that replace or restore another (memory-replaced.ts replacedBy), which every recall reads: only they are walked.
   { name: 'replaced-records', sql: `CREATE INDEX IF NOT EXISTS ops_replaces ON ops(received_at)
      WHERE op = 'remember' AND (json_extract(args, '$.replaces') IS NOT NULL OR json_extract(args, '$.restores') IS NOT NULL);` },
+  // The decision log and the owner's "ask me next time" rules (decisions.ts), which the app's list and every shift's start read.
+  { name: 'decision-log', sql: `CREATE INDEX IF NOT EXISTS ops_decisions ON ops(received_at) WHERE op = 'remember' AND json_extract(args, '$.kind') = 'decision';
+     CREATE INDEX IF NOT EXISTS ops_rules ON ops(received_at) WHERE op = 'remember' AND json_extract(args, '$.rule') IS NOT NULL;` },
 ];
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */

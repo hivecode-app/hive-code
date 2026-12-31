@@ -47,6 +47,11 @@ class MessagePlanTest {
         assertEquals("what he saw on opening does not sound later", alerted, seen)
     }
 
+    @Test fun readingUpToAnEarlierMessageKeepsItAndReadingTheAlertedOneClosesIt() {
+        assertEquals(1, MessagePlan.plan(listOf(conv("dana", alertAt = 100, readAt = 99)), mapOf("dana" to 100L)).first.size)
+        assertEquals(0, MessagePlan.plan(listOf(conv("dana", alertAt = 100, readAt = 100)), mapOf("dana" to 100L)).first.size)
+    }
+
     @Test fun readMutedOrNeverAlertedAreNotShown() {
         val (show, alerted) = MessagePlan.plan(
             listOf(

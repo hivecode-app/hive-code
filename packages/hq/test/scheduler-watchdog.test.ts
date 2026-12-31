@@ -274,7 +274,7 @@ test('task lifecycle: rest parks the task (no restart loop), a message wakes it,
     await until(() => hq.mailbox.get('wake-1')!.state === 'delivered', 'wake-1 delivered');
     hq.mailbox.markHandled('wake-1');
 
-    hq.ingest.op({ id: `${sid}:done`, v: 1, ts: '', identity: `agent-company-t${t.id}`, shift: sid, sessionId: null, op: 'status', args: { state: 'done' } });
+    hq.ingest.op({ id: `${sid}:done`, v: 1, ts: '', identity: `agent-company-t${t.id}`, shift: sid, sessionId: null, op: 'status', args: { state: 'done', decisions: [] } });
     await until(() => hq.scheduler.task(t.id)!.state === 'done', 'done');
     await until(() => hq.shifts.get(sid)!.state === 'ended', 'shift ended');
     assert.equal(hq.shifts.get(sid)!.end_reason, 'task_done');

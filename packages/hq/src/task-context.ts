@@ -4,6 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { OWNER, type RecallResponse } from '@company/shared';
+import { unquoted } from './mailbox.ts';
 import type { Store } from './store.ts';
 import type { TaskRow } from './scheduler.ts';
 
@@ -20,6 +21,9 @@ export interface TaskSource { kind: SourceKind | null; text: string | null; ref:
   /** Why a quote could not be matched to the owner's messages; null = it is there word for word, or there is nothing to match. */
   unverified: string | null }
 
+/** What comes before the owner's own words in the message about a decision the owner changed (decisions.ts change). */
+export const CHANGE_MARK = '\nבמקום זה: ';
+
 const metaKey = (id: number): string => `task-source:${id}`;
 const line = (v: unknown, max: number): string => {
   const t = typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : '';
@@ -33,11 +37,13 @@ const plain = (text: string): string => ` ${text.toLowerCase().replace(/[^\p{L}\
  * What the owner wrote in a message sent in his name, without what hq wrote around it: the title of the card he answered, or the note
  * that it was passed on. The wording is mailbox.ts's (answer, reply, complete, forwardToResponsible); a wrapper that is not found leaves nothing.
  */
-function ownWords(store: Store, id: string): string | null {
+export function ownWords(store: Store, id: string): string | null {
   const m = store.db.prepare('SELECT body, kind, ref FROM messages WHERE id = ? AND from_identity = ?').get(id, OWNER) as { body: string; kind: string; ref: string | null } | undefined;
   if (!m) return null;
   if (id.endsWith('-fwd')) return ownWords(store, id.slice(0, -4)) ?? '';
-  const after = (mark: string): string => { const at = m.body.indexOf(mark); return at < 0 ? '' : m.body.slice(at + mark.length); };
+  // A closed worker's card goes to its lead with what the card asked under the owner's words (mailbox.ts closedContext).
+  const after = (mark: string): string => { const at = m.body.indexOf(mark); return at < 0 ? '' : m.body.slice(at + mark.length).split('\n\nהמשימה: ')[0]!; };
+  if (/^change-.+-message$/.test(id)) return after(CHANGE_MARK);
   const card = /^inbox-(\d+)-(reply|note|done|declined|failed|irrelevant)(?:-|$)/.exec(id);
   if (card) {
     const item = store.db.prepare('SELECT title, body, headline FROM inbox WHERE id = ?').get(Number(card[1])) as { title: string; body: string; headline: string | null } | undefined;
@@ -50,17 +56,17 @@ function ownWords(store: Store, id: string): string | null {
     if (card[2] === 'declined') return after(`: ${item.title}\n`) || after(`: ${item.headline ?? item.body}\n`);
     return '';
   }
-  return m.kind === 'answer' ? after(`תשובה לשאלה ${m.ref}: `) : m.body;
+  return m.kind === 'answer' ? after(`תשובה לשאלה ${m.ref}: `) : unquoted(m.body).split('\n').filter((l) => !/^\s*>/.test(l)).join('\n').trim();
 }
 
-/** The owner's words are looked up in the messages they are said to be from. Parts joined with "..." are looked up one by one. */
-function unverified(store: Store, quote: string, ref: string): string | null {
+/** The owner's words are looked up in the messages they are said to be from. Parts joined with "...", or quoted one after the other («a» · «b»), are looked up one by one. */
+export function unverified(store: Store, quote: string, ref: string): string | null {
   const ids = ref.split(/[\s,]+/).filter(Boolean);
   const bodies = ids.map((id) => ownWords(store, id));
   const gone = ids.filter((_, i) => bodies[i] === null);
   if (gone.length) return `there is no message of the owner with the id ${gone.join(', ')}`;
   const said = bodies.map((b) => plain(b!));
-  const parts = quote.split(/\.{3}|…/).map(plain).filter((p) => p.trim());
+  const parts = quote.split(/\.{3}|…|»[\s·,;]*«/).map(plain).filter((p) => p.trim());
   return parts.length && parts.every((p) => said.some((b) => b.includes(p))) ? null : `the quote is not word for word in ${ids.join(', ')}`;
 }
 

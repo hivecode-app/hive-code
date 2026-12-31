@@ -42,6 +42,8 @@ class Prefs(context: Context) {
 
     /** The FCM token hq has for this phone, and when it took it (PushRegistration). */
     var fcmRegistered: String? by string(K_FCM)
+    /** The Play Services registration made last without Firebase (PushRegistration.webRegister). */
+    var pushInstance: String? by string(K_PUSH_INSTANCE)
     var fcmRegisteredAt: Long
         get() = p.getLong(K_FCM_AT, 0L)
         set(v) = p.edit { putLong(K_FCM_AT, v) }
@@ -128,6 +130,7 @@ class Prefs(context: Context) {
         const val K_TOKEN = "token"
         const val K_SEQ = "last_seq" // the old socket's cursor (HqLinkService, gone): only removed
         const val K_FCM = "fcm_registered"
+        const val K_PUSH_INSTANCE = "push_instance"
         const val K_FCM_AT = "fcm_registered_at"
         const val K_NONCE = "intent_nonce"
         const val K_INBOX = "inbox_json"

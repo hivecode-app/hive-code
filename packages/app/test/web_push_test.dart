@@ -1,4 +1,5 @@
 import 'package:agent_company/l10n/app_localizations.dart';
+import 'package:agent_company/model/models.dart';
 import 'package:agent_company/native/web_push.dart';
 import 'package:agent_company/theme/theme.dart';
 import 'package:agent_company/theme/tokens.dart';
@@ -13,6 +14,12 @@ void main() {
     expect(webPushRoute(Uri.parse('/?inbox=../x')), isNull);
     expect(webPushRoute(Uri.parse('/?pair=ABCD')), isNull);
     expect(webPushRoute(null), isNull);
+  });
+
+  test('a browser notification stays while its message is unread, though others in the conversation were read', () {
+    ConversationSummary c(String id, int unread) =>
+        ConversationSummary(identityId: id, lastLine: '', time: '', unread: unread);
+    expect(webPushTags([c('eli', 1), c('dana', 0)], [62]), {'chat-eli', 'inbox-62'});
   });
 
   Future<void> pump(WidgetTester tester, Widget w) async {

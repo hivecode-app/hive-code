@@ -154,12 +154,33 @@ test('API: conversations, read, mute, presence', async () => {
     r = await call('POST', '/api/conversations/eli/read');
     assert.equal(r.json.conversation.unread, 0);
 
+    // Up to the message that appeared on his screen: the ones after it stay unread, on every device.
+    env.clock.advance(1000);
+    env.hq.mailbox.tell({ msg_id: 'e2', from: 'eli', to: 'owner', body: 'ראשונה' });
+    env.clock.advance(1000);
+    env.hq.mailbox.tell({ msg_id: 'e3', from: 'eli', to: 'owner', body: 'שנייה' });
+    const [first, second] = ['e2', 'e3'].map((id) => env.hq.mailbox.get(id)!.created_at) as [number, number];
+    env.clock.advance(1000);
+    env.hq.mailbox.tell({ msg_id: 'e4', from: 'eli', to: 'owner', body: 'שלישית' });
+    r = await call('POST', '/api/conversations/eli/read', { at: first });
+    assert.equal(r.json.conversation.unread, 2);
+    r = await call('POST', '/api/conversations/eli/read', { at: second });
+    assert.deepEqual([r.json.conversation.unread, r.json.conversation.read_at], [1, second]);
+    r = await call('POST', '/api/conversations/eli/read', { at: first });
+    assert.deepEqual([r.json.conversation.unread, r.json.conversation.read_at], [1, second], 'never back');
+    assert.equal((await call('POST', '/api/conversations/eli/read', { at: 'now' })).status, 400);
+    r = await call('POST', '/api/conversations/eli/read', { at: env.clock.t + 60_000 });
+    assert.deepEqual([r.json.conversation.unread, r.json.conversation.read_at], [0, env.clock.t], 'not past now: what comes next is unread');
+    env.clock.advance(1000);
+    flush(env);
+    const alerted = alerts(env).length;
+
     assert.equal((await call('PUT', '/api/presence', { identity: 'rotem', device: 'x' })).status, 200);
     env.hq.mailbox.tell({ msg_id: 'r1', from: 'rotem', to: 'owner', body: 'פתוח אצלך' });
-    assert.equal(alerts(env).length, 1, 'only eli\'s first message');
+    assert.equal(alerts(env).length, alerted, 'open on his screen: no alert');
     await call('PUT', '/api/presence', { identity: null, device: 'x' });
     env.hq.mailbox.tell({ msg_id: 'r2', from: 'rotem', to: 'owner', body: 'סגור אצלך' });
-    assert.equal(alerts(env).length, 2);
+    assert.equal(alerts(env).length, alerted + 1);
   } finally { await env.cleanup(); }
 });
 

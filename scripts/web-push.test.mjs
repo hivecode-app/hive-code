@@ -36,3 +36,15 @@ test('a tap: the open window is told where to go, and without one the app opens 
   assert.deepEqual(told, ['?chat=eli']);
   assert.equal(opened.length, 1);
 });
+
+test('a notification closes when what it is about no longer waits, not when the window comes forward', async () => {
+  const on = {}, closed = [];
+  const shown = ['chat-eli', 'inbox-7'].map((tag) => ({ tag, close: () => closed.push(tag) }));
+  const window = { PushManager: 1, Notification: 1, addEventListener: (n, f) => { on[n] = f; } };
+  const navigator = { serviceWorker: { getRegistration: async () => ({ getNotifications: async () => shown }) } };
+  vm.runInNewContext(file('push.js'), { window, navigator, Notification: { permission: 'granted' }, btoa, Uint8Array });
+  await on.focus();
+  assert.deepEqual(closed, []);
+  await window.companyPush.keep('["chat-eli"]');
+  assert.deepEqual(closed, ['inbox-7']);
+});

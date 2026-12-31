@@ -11,6 +11,7 @@ extension type _Api(JSObject _) implements JSObject {
   external JSPromise<JSString> subscribe(JSString key);
   external JSPromise<JSAny?> unsubscribe();
   external void onTap(JSFunction cb);
+  external JSPromise<JSAny?> keep(JSString tags);
 }
 
 Future<WebPushState> state() async {
@@ -26,3 +27,5 @@ Future<void> unsubscribe() async {
 }
 
 void onTap(void Function(String query) cb) => _api?.onTap(((JSString q) => cb(q.toDart)).toJS);
+
+void keep(String tags) => _api?.keep(tags.toJS);

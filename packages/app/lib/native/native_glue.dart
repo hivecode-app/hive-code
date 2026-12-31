@@ -4,7 +4,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show kIsWeb, mapEquals;
+import 'package:flutter/foundation.dart' show kIsWeb, mapEquals, setEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
@@ -44,6 +44,7 @@ class NativeGlue {
   Future<void> start() async {
     final b = NativeBridge.instance;
     if (kIsWeb) {
+      store.addListener(_syncWeb);
       onWebPushTap(open);
       final route = webPushRoute(Uri.base);
       if (route != null) WidgetsBinding.instance.addPostFrameCallback((_) => open(route));
@@ -103,10 +104,20 @@ class NativeGlue {
     _life?.dispose();
     update.dispose();
     store.removeListener(_syncCount);
+    store.removeListener(_syncWeb);
     store.removeListener(syncReplies);
     for (final s in _subs) {
       s.cancel();
     }
+  }
+
+  Set<String>? _webTags;
+  void _syncWeb() {
+    final d = store.data;
+    if (d == null) return;
+    final tags = webPushTags(d.conversations, d.waiting.map((w) => w.inboxId).nonNulls);
+    if (setEquals(tags, _webTags)) return;
+    webPushKeep(_webTags = tags);
   }
 
   void _syncCount() {

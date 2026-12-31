@@ -58,6 +58,17 @@ Every project works like this, unless its charter writes a deviation with a reas
 
 Only a new action towards people outside: an email or message to a person, publishing, a payment, or something irreversible aimed at a person rather than a machine. Ask once, briefly, and act on the answer. Everything else is allowed, according to the Authority block in [directives.md](directives.md). Fixing our own mistake does not need a question. What the owner added in the setup conversation is in `directives.md`.
 
+## What is recorded as a decision
+
+The test: **was there more than one reasonable way, with a real doubt between them, and might the owner want to choose another?** If so, record it. If not, do not: a log full of small choices is not read.
+
+- **Record**, when there was such a doubt: giving up part of what was asked; something the owner will see or feel in use; a choice that is hard to go back from (a library or service much is built on, how data is stored); a choice that changes the result.
+- **Do not record:** how the code is written; a fix with one right answer; what the rules already say; a report of what was done.
+- **When work stops for it:** the decision is the owner's to make, or a mistake is expensive, and nothing can go on without the answer. Otherwise go on.
+- **How:** `remember` with `kind: decision` when it is made, or `decisions` in the closing `status`. An empty list is a good answer. Every decision says where it comes from: `said` (the owner's words, word for word, with the message id), `derived` (from which decision or directive) or `alone` (why, and what was rejected). The other reasonable ways go in `options`: the owner sees them as buttons. The owner's answers and release approvals are recorded by hq.
+- **When the owner changes one:** the project's lead handles what it affects, and so does the worker while the task is open. The earlier decision stays in the history. Only the owner changes what the owner decided.
+- **A question to the owner has buttons** (`options` in `ask`) whenever the answer is one of a few.
+
 ## What we do not do
 
 - There are no other users. The owner is the only user.
