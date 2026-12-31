@@ -30,7 +30,7 @@ front_hand=hand progress_activity=loader-circle block=ban autorenew=refresh-cw b
 check_circle=circle-check expand_more=chevron-down history=history edit_square=square-pen arrow_forward=arrow-right
 done_all=check-check schedule=clock error=circle-alert description=file-text edit=pencil open_in_new=external-link
 call_merge=git-merge checklist=list-checks content_copy=copy content_paste=clipboard-paste forward=forward
-attach_file=paperclip photo_camera=camera mic=mic mic_off=mic-off send=send stop_circle=circle-stop add=plus dns=server
+attach_file=paperclip photo_camera=camera mic=mic mic_off=mic-off send=send-horizontal stop_circle=circle-stop add=plus dns=server
 close=x lock=lock sms=message-square-text dark_mode=moon light_mode=sun settings=settings sync=refresh-cw
 wifi_off=wifi-off notifications_off=bell-off cloud_off=cloud-off image=image picture_as_pdf=file-type draft=file
 reply=reply arrow_downward=arrow-down keyboard_arrow_down=chevron-down chevron_left=chevron-left nights_stay=moon-star
@@ -44,18 +44,18 @@ chevron_right=chevron-right task_alt=circle-check-big list=list pending=circle-e
 campaign=megaphone dashboard=layout-dashboard fact_check=clipboard-check forum=messages-square hub=waypoints
 lan=ethernet-port psychology=brain receipt_long=receipt-text record_voice_over=speech rocket_launch=rocket route=route
 smartphone=smartphone animation=sparkles done=check hourglass_bottom=hourglass running_with_errors=clock-alert
-forward_to_inbox=mail-send arrow_back=arrow-left data_usage=chart-pie bookmark_add=bookmark-plus
+forward_to_inbox=mails arrow_back=arrow-left data_usage=chart-pie bookmark_add=bookmark-plus
 manage_search=text-search group_add=user-plus account_circle=circle-user notifications=bell
 notifications_active=bell-ring translate=languages contrast=contrast key=key rule=scan-eye memory=cpu
-radio_button_checked=circle-dot rate_review=scan-eye contact_support=message-circle-question-mark
+radio_button_checked=circle-check rate_review=scan-eye contact_support=message-circle-question-mark
 hourglass_top=hourglass arrow_upward=arrow-up add_task=list-plus merge=git-merge hourglass_empty=hourglass
-science=flask-conical flag=flag menu_book=book-open space_dashboard=layout-panel-left fitness_center=dumbbell travel_explore=earth hive=hive
+science=flask-conical flag=flag menu_book=book-open space_dashboard=layout-panel-left fitness_center=dumbbell travel_explore=earth draw=pen-line storefront=store verified=badge-check bolt=zap hive=hive
 """.split())
 
 # These point along the reading direction, so Flutter mirrors them in Hebrew. Not arrow_back, arrow_forward and the
 # chevrons: the screens choose those by direction (backIcon, flowIcon, chevronIcon). Not a check mark, a magnifier or a
 # question mark either: they look the same in Hebrew.
-MIRRORED = set("""send reply quickreply forward undo forward_to_inbox open_in_new logout list add_task sort content_paste
+MIRRORED = set("""send reply quickreply forward undo open_in_new logout list add_task sort content_paste
 call_merge merge""".split())
 
 # Drawn by Android itself, in notifications and quick settings.
@@ -66,14 +66,6 @@ smart_toy""".split()
 # The logo (make_icons.mjs has its shape), in the 24 units of the others.
 HIVE = """<g transform="translate(-1 -1) scale(.26)"><path stroke-width="5" stroke-linejoin="round" stroke="#000" d="M38.5,14.64 L38.5,37.5
 L61.5,37.5 L61.5,14.64 L86.373,29 L86.373,71 L61.5,85.36 L61.5,62.5 L38.5,62.5 L38.5,85.36 L13.627,71 L13.627,29 Z"/></g>"""
-
-
-def glyph(svg: str):
-    pen = TTGlyphPen(None)
-    draw = TransformPen(Cu2QuPen(pen, 0.6, reverse_direction=True), (1000 / 24, 0, 0, -1000 / 24, 0, 1000))
-    for shape in SVG.fromstring(svg).topicosvg().shapes():
-        parse_path(shape.as_path().d, draw)
-    return pen.glyph()
 
 
 def load() -> dict[str, str]:

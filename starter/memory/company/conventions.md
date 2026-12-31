@@ -24,4 +24,4 @@
 
 ## Interface
 
-- Symbols, not colours. Icons from one set, Material Symbols, no emoji.
+- Symbols, not colours. Icons from one set, Lucide, no emoji.

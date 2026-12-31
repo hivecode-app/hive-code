@@ -24,10 +24,18 @@ void main() {
     }
   });
 
-  testWidgets('a team symbol of org.yaml keeps its icon, and an unknown one shows a question mark', (tester) async {
-    for (final name in ['account_tree', 'local_shipping', 'architecture', 'campaign', 'no_such_symbol']) {
-      await tester.pumpWidget(Directionality(textDirection: TextDirection.rtl, child: Ic(name)));
-      expect(tester.widget<Icon>(find.byType(Icon)).icon, kIcons[name] ?? kIcons['help'], reason: name);
+  test('a symbol of org.yaml has an icon of its own', () {
+    final starter = RegExp(r'^\s*symbol: *(\w+)', multiLine: true).allMatches(File('../../starter/company/org.yaml').readAsStringSync()).map((m) => m[1]!).toSet();
+    expect(starter, isNotEmpty);
+    const inUse = ['account_tree', 'architecture', 'bolt', 'build', 'call', 'campaign', 'dns', 'domain', 'draw', 'edit', 'explore', 'fitness_center', 'folder_shared', 'forum', 'graphic_eq', 'local_shipping', 'mic', 'receipt_long', 'shield', 'smart_toy', 'storefront', 'travel_explore', 'verified'];
+    for (final name in {...starter, ...inUse}) {
+      expect(kIcons[name], isNotNull, reason: name);
+      expect(kIcons[name], isNot(kIcons['help']), reason: name);
     }
+  });
+
+  testWidgets('an unknown symbol shows a question mark', (tester) async {
+    await tester.pumpWidget(const Directionality(textDirection: TextDirection.rtl, child: Ic('no_such_symbol')));
+    expect(tester.widget<Icon>(find.byType(Icon)).icon, kIcons['help']);
   });
 }
