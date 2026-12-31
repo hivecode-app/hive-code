@@ -75,6 +75,55 @@ export interface InboxItemDTO {
   snoozed_at: number | null;
 }
 
+/** The owner said it, it follows from what the owner said, or it was decided without the owner. */
+export type DecisionBasis = 'said' | 'derived' | 'alone';
+
+/** A recorded decision (hq decisions.ts), GET /api/decisions. */
+export interface DecisionDTO {
+  id: string;
+  text: string;
+  basis: DecisionBasis;
+  /** Who decided: `owner` when the owner said it, else the worker that recorded it. */
+  by: IdentityId;
+  by_name: string;
+  recorded_by: IdentityId;
+  at: number;                  // epoch ms
+  project: string | null;
+  task: number | null;
+  /** A GO about several tasks: all of them. */
+  tasks: number[];
+  task_title: string | null;
+  /** The owner's words, checked word for word. Never a worker's. */
+  quote: string | null;
+  /** The option the owner pressed on a question or a GO: the owner's choice, in the asker's words. */
+  chose: string | null;
+  /** The question or the GO it answers. */
+  asked: string | null;
+  /** The message, decision or directive it comes from. */
+  source: string | null;
+  why: string | null;
+  rejected: string | null;
+  /** The other ways that were reasonable, as buttons: pressing one changes the decision to it. Empty when there was none. */
+  options: string[];
+  /** Why it could not be checked where the decision comes from; null = it was. */
+  unverified: string | null;
+  /** hq recorded it from an answer. */
+  auto: 'ask' | 'go' | null;
+  /** The owner changed an earlier decision to this one. */
+  changed: boolean;
+  replaces: string[];
+  /** The record that replaced it; null = in force. */
+  replaced_by: string | null;
+  /** The owner asked to be asked before something like it is decided again. */
+  ask_next: boolean;
+}
+
+export interface DecisionPage {
+  decision: DecisionDTO;
+  /** What it replaced, and what replaced it since, oldest first. */
+  history: DecisionDTO[];
+}
+
 export interface AskDTO {
   id: string;                  // ask-<n> or caller-supplied msg_id
   from_identity: IdentityId;

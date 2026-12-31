@@ -422,7 +422,14 @@ abstract class Backend extends ChangeNotifier {
 
   /// The app came to the front or went to the background: an open conversation is read only while he sees it,
   /// and a message there alerts him only when he doesn't.
-  void setVisible(bool visible) {}
+  void setVisible(bool visible) => looking.value = visible;
+
+  /// The app is in front, as [setVisible] last said.
+  final looking = ValueNotifier(true);
+
+  /// [shown] are on screen in [identityId]'s conversation now (none: something else changed). He reads a message when it
+  /// appears, not when its conversation opens. A screen may say this on every frame: it costs a request only when he read on.
+  void messagesInView(String identityId, List<TextMsg> shown) {}
 
   /// The app went to the background ([AppForeground]) or came back: in the background no socket, no polling, no
   /// timers (alerts come through FCM); back in front it connects again and catches up on what happened meanwhile.

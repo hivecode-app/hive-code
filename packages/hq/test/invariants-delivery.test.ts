@@ -794,7 +794,7 @@ test('what reaches a task worker as it closes is acted on or passed on, never lo
       };
       // Through ingest: the op carries the time of its call, and hq reads it only now, after his GO.
       hq.ingest.op({ id: 'done-1', v: 1, ts: new Date(doneAt).toISOString(), identity: worker, shift: `${worker}-1`, sessionId: null,
-        op: 'status', args: { state: 'done', summary: 'שעון ישראל' } } as Parameters<typeof hq.ingest.op>[0]);
+        op: 'status', args: { state: 'done', decisions: [], summary: 'שעון ישראל' } } as Parameters<typeof hq.ingest.op>[0]);
       await until(() => !!hq.mailbox.get('done-1-mail-after') || hq.scheduler.task(id)!.state === 'done', 'done-1 decided');
       assert.doesNotMatch(hq.mailbox.get('done-1-mail-after')!.body, /before/, 'what it took before done holds nothing');
       assert.equal(hq.scheduler.task(id)!.state, 'running');

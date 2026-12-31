@@ -370,7 +370,7 @@ test('close_team on a standing worker: it is asked for a handoff, closes itself,
     assert.equal(hq.scheduler.task(a.id)!.state, 'running');
     // It writes a handoff and closes with status done.
     await post(sock, '/v1/ops', { id: 'gal-1:h', v: 1, ts: new Date().toISOString(), identity: 'gal', shift: 'gal-1', sessionId: null, op: 'handoff', args: { state: 'נסגר באמצע' } });
-    await post(sock, '/v1/ops', { id: 'gal-1:d', v: 1, ts: new Date().toISOString(), identity: 'gal', shift: 'gal-1', sessionId: null, op: 'status', args: { state: 'done' } });
+    await post(sock, '/v1/ops', { id: 'gal-1:d', v: 1, ts: new Date().toISOString(), identity: 'gal', shift: 'gal-1', sessionId: null, op: 'status', args: { state: 'done', decisions: [] } });
     await until(() => hq.scheduler.task(a.id)!.state === 'done', 'closed by the worker');
 
     // It never answers: the sweep closes it once the grace is over.
@@ -496,7 +496,7 @@ test('task-1676: a standing worker that takes its assigned task in its own sessi
     }
 
     // Done closes the bound task, like any task of its.
-    await op('gal', 'gal-1', 'gal-1:d', 'status', { state: 'done', summary: 'הפורמט מסודר' });
+    await op('gal', 'gal-1', 'gal-1:d', 'status', { state: 'done', decisions: [], summary: 'הפורמט מסודר' });
     await until(() => hq.scheduler.task(t.id)!.state === 'done', 'closed by the worker');
     assert.equal(hq.scheduler.task(t.id)!.summary, 'הפורמט מסודר');
   } finally { await env.cleanup(); r.cleanup(); }

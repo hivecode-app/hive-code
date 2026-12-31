@@ -220,9 +220,17 @@ class FakeBackend extends Backend {
     return const CommandResult.ok();
   }
 
-  /// Opening a conversation reads it, as on hq.
+  /// The demo's conversations have no `read_at`: opening one reads it.
   @override
-  void showConversation(String identityId) => _setConv(identityId, (c) => c.copyWith(unread: 0));
+  void showConversation(String identityId) {
+    if (_data?.chats[identityId]?.readAt == null) _setConv(identityId, (c) => c.copyWith(unread: 0));
+  }
+
+  @override
+  void messagesInView(String identityId, List<TextMsg> shown) {
+    final chat = _data?.chats[identityId];
+    if (looking.value && chat != null && chat.appeared(shown)) _setConv(identityId, (c) => c.copyWith(unread: chat.unread.length));
+  }
 
   @override
   Future<CommandResult> mute(String identityId, MuteFor duration) async {

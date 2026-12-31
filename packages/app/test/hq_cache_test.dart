@@ -37,6 +37,10 @@ class _Hq {
                 {'id': '1', 'from_identity': 'yoav', 'to_identity': 'owner', 'body': 'קיבלתי', 'created_at': 1000, 'state': 'handled', 'kind': 'fyi'},
               ],
               'events': [],
+              'conversations': [
+                {'identity': 'rotem', 'unread': 1, 'read_at': 1500},
+                {'identity': 'yoav', 'unread': 3, 'read_at': 500},
+              ],
             });
       req.response.headers.contentType = ContentType.json;
       req.response.write(body);
@@ -115,6 +119,21 @@ void main() {
     expect(prefs.getString(HqBackend.kChatsKey), isNull);
     expect(prefs.getString(HqBackend.kCacheKey), isNull);
   }, timeout: const Timeout(Duration(seconds: 40)));
+
+  test('the last messages kept know what is unread only when all of it is in them', () async {
+    SharedPreferences.setMockInitialValues({'language': 'he'});
+    final hq = _Hq();
+    await hq.start();
+    addTearDown(() => hq.server.close(force: true));
+    final b = HqBackend(baseUrl: 'http://127.0.0.1:${hq.server.port}', token: 't');
+    addTearDown(b.dispose);
+    await b.start();
+    unawaited(b.openConversation('rotem'));
+    expect(b.data!.chats['rotem']!.unread.map((m) => m.text), ['בוקר טוב']);
+    unawaited(b.openConversation('yoav'));
+    expect(b.data!.chats['yoav']!.items, isNotEmpty);
+    expect(b.data!.chats['yoav']!.readAt, isNull, reason: 'two more are further back');
+  }, timeout: const Timeout(Duration(seconds: 20)));
 
   test('a reload keeps the conversation order (no board-order flash)', () async {
     SharedPreferences.setMockInitialValues({'language': 'he'});

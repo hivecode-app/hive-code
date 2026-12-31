@@ -17,7 +17,8 @@ import 'package:agent_company/l10n/ui_copy.dart';
 // the upload is the slow part: 109 s of PCM once took over two minutes to leave the phone, past the
 // single 45 s timeout this used to have, and the text came back to nobody. A piece that fails keeps
 // the recording, and "לנסות שוב" sends only what was not transcribed yet. It is not kept for ever: after
-// DictationJobs.maxTries failed taps, or DictationJobs.keepFor from the recording, it is deleted, and he is told.
+// DictationJobs.maxTries failed taps, or DictationJobs.keepFor from the recording, it is deleted. He is told,
+// unless its failure was already on his screen ([PendingDictation.told]).
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
@@ -365,6 +366,9 @@ class PendingDictation {
   /// It had its one try of [DictationJobs.recover] before [DictationJobs.keepFor].
   bool recovered = false;
 
+  /// Its failure was on his screen. It is not said again, unless he tries again: the recording waits for its end in silence.
+  bool told = false;
+
   /// Left by an earlier run of the app, and not tried by itself since.
   bool get left => _loaded && !recovered;
   bool _loaded = false;
@@ -407,7 +411,7 @@ class PendingDictation {
   String toJson() => jsonEncode({
         'identity': identityId, 'at': at.millisecondsSinceEpoch, 'seconds': seconds, 'texts': texts,
         if (heard.isNotEmpty) 'heard': heard, if (placed.isNotEmpty) 'placed': placed, 'heard_to': ?heardTo, if (offset > 0) 'offset': offset,
-        if (reason != null) 'reason': reason!.name, if (tries > 0) 'tries': tries, if (recovered) 'recovered': true,
+        if (reason != null) 'reason': reason!.name, if (tries > 0) 'tries': tries, if (recovered) 'recovered': true, if (told) 'told': true,
       });
 
   static PendingDictation? fromJson(String id, String raw) {
@@ -428,7 +432,8 @@ class PendingDictation {
         ..reason = DictationReason.values.asNameMap()[m['reason']]
         ..tries = m['tries'] as int? ?? 0
         .._loaded = true
-        ..recovered = m['recovered'] == true;
+        ..recovered = m['recovered'] == true
+        ..told = m['told'] == true;
     } catch (_) {
       return null;
     }
@@ -485,10 +490,10 @@ class DictationJobs extends ChangeNotifier {
 
   List<PendingDictation> of(String identityId) => [for (final p in pending) if (p.identityId == identityId) p];
 
-  /// The failed ones of this chat that he can still try again: said again when he comes back to it.
+  /// The failed ones of this chat that he can still try again and was not told of.
   List<DictationNotice> kept(String identityId) => [
         for (final p in of(identityId))
-          if (!p.running && !p.adding && !p.done && !p.left && !_old(p) && (p.reason ?? DictationReason.unknown).again) DictationNotice(p, deleted: false),
+          if (!p.told && !p.running && !p.adding && !p.done && !p.left && !_old(p) && (p.reason ?? DictationReason.unknown).again) DictationNotice(p, deleted: false),
       ];
 
   /// What to say on the screen of this chat: its own failures, and a recording of any chat that was deleted.
@@ -497,6 +502,13 @@ class DictationJobs extends ChangeNotifier {
     final out = notices.where(here).toList();
     notices.removeWhere(here);
     return [for (final n in out) if (n.deleted || pending.contains(n.job)) n];
+  }
+
+  /// The failure of [p] was on his screen, or he went on without it.
+  void told(PendingDictation p) {
+    if (p.told) return;
+    p.told = true;
+    if (pending.contains(p)) unawaited(_save(p));
   }
 
   /// One try, by itself, for each recording that an earlier run of the app left, and for each that is past [keepFor].
@@ -574,6 +586,7 @@ class DictationJobs extends ChangeNotifier {
       ..live = live
       ..sent = 0;
     notifyListeners();
+    if (again && !auto) p.told = false;
     var doneTo = 0; // the seconds whose pieces are done
     Future<void> failed(DictationError e) {
       live?.cancel();
@@ -680,9 +693,8 @@ class DictationJobs extends ChangeNotifier {
   }
 
   void _tell(PendingDictation p, {required bool deleted}) {
-    notices
-      ..removeWhere((n) => identical(n.job, p))
-      ..add(DictationNotice(p, deleted: deleted));
+    notices.removeWhere((n) => identical(n.job, p));
+    if (!p.told) notices.add(DictationNotice(p, deleted: deleted));
     notifyListeners();
   }
 

@@ -41,7 +41,7 @@ async function env() {
     const t = e.hq.scheduler.task(id)!, worker = t.identity!;
     /** status done; what came of it: 'done', or the message that came back. */
     const done = async (a: Record<string, unknown> = {}): Promise<string> => {
-      const r = op(worker, 'status', { state: 'done', summary: 'תמונות עולות גם מהטלפון', ...a });
+      const r = op(worker, 'status', { state: 'done', decisions: [], summary: 'תמונות עולות גם מהטלפון', ...a });
       await until(() => e.hq.scheduler.task(id)!.state === 'done' || !!e.hq.mailbox.get(`${r.id}-unproven`), 5000, 'an answer to done');
       return e.hq.mailbox.get(`${r.id}-unproven`)?.body ?? 'done';
     };

@@ -311,7 +311,10 @@ class _Talk extends StatelessWidget {
               TalkPhase.held => _held(context, talk),
               TalkPhase.locked => _locked(context, talk),
               // Above the button, which is free for the next one.
-              _ => Padding(padding: const EdgeInsets.only(bottom: ManagerButton.size + 10), child: _after(context, talk)),
+              final phase => Padding(
+                padding: const EdgeInsets.only(bottom: ManagerButton.size + 10),
+                child: phase == TalkPhase.sending || phase == TalkPhase.sent || phase == TalkPhase.waiting ? _after(context, talk) : _notSent(context, talk),
+              ),
             },
           ),
         ),
@@ -375,37 +378,51 @@ class _Talk extends StatelessWidget {
     );
   }
 
+  void _toChat(BuildContext context, ManagerTalk talk) {
+    talk.hide();
+    Nav.chat(context, talk.to);
+  }
+
+  Widget _notSent(BuildContext context, ManagerTalk talk) {
+    final l = AppLocalizations.of(context), kept = talk.phase == TalkPhase.kept;
+    return Align(
+      alignment: AlignmentDirectional.centerEnd,
+      heightFactor: 1,
+      child: KitPassing(
+        onGone: talk.hide,
+        child: KitToast(
+          icon: talk.phase == TalkPhase.nothing ? 'mic_off' : 'error',
+          text: switch (talk.phase) { TalkPhase.nothing => l.noSpeechDetected, TalkPhase.failed => talk.problem, _ => l.talkKept },
+          action: kept ? l.openChat : null,
+          onAction: kept ? () => _toChat(context, talk) : null,
+          onClose: talk.hide,
+        ),
+      ),
+    );
+  }
+
   Widget _after(BuildContext context, ManagerTalk talk) {
     final k = Kit.of(context), l = AppLocalizations.of(context), sending = talk.phase == TalkPhase.sending;
     final said = talk.sentText.isNotEmpty ? talk.sentText : talk.live?.text ?? '';
     return _Bubble(
       child: KitTap(
         minHeight: 0,
-        onTap: sending
-            ? null
-            : () {
-                final failed = talk.phase == TalkPhase.failed;
-                talk.hide();
-                if (!failed) Nav.chat(context, talk.to);
-              },
+        onTap: sending ? null : () => _toChat(context, talk),
         child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, spacing: 6, children: [
-          if (said.isNotEmpty && talk.phase != TalkPhase.nothing) Text(said, maxLines: 3, overflow: TextOverflow.ellipsis, textDirection: firstStrongDirection(said), style: Kt.body.copyWith(color: k.text)),
+          if (said.isNotEmpty) Text(said, maxLines: 3, overflow: TextOverflow.ellipsis, textDirection: firstStrongDirection(said), style: Kt.body.copyWith(color: k.text)),
           Semantics(
             liveRegion: true,
             child: Row(spacing: 6, children: [
               if (sending)
                 SizedBox.square(dimension: 14, child: CircularProgressIndicator(strokeWidth: 2, color: k.muted))
               else
-                Ic(switch (talk.phase) { TalkPhase.sent => 'check', TalkPhase.waiting => 'schedule', _ => 'error' }, size: 16, color: k.muted),
+                Ic(talk.phase == TalkPhase.sent ? 'check' : 'schedule', size: 16, color: k.muted),
               Expanded(
                 child: Text(
                   switch (talk.phase) {
                     TalkPhase.sending => l.talkSending,
                     TalkPhase.sent => l.talkSent,
-                    TalkPhase.waiting => l.waitingConnection,
-                    TalkPhase.nothing => l.noSpeechDetected,
-                    TalkPhase.failed => talk.problem,
-                    _ => l.talkKept,
+                    _ => l.waitingConnection,
                   },
                   style: Kt.sub.copyWith(color: k.muted),
                 ),

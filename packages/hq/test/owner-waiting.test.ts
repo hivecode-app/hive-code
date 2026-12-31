@@ -38,7 +38,7 @@ test('#118: status done mid-turn waits for the turn; the text after it is his re
     const { t, worker, sid, host } = await workerOnHisMessage(env, 'תבטל להם את המיזוג תשלח לי מה הבעיה אני אשלח למשה');
     const waiters = hq.shifts.listenerCount('ended');
     host.event({ kind: 'tool_use', toolUseId: 't1', name: 'mcp__company__status', input: { state: 'done' } });
-    op(env, 'status', { state: 'done', summary: 'מצב אוטומטי חזר למשה' }, `${sid}:01`, worker);
+    op(env, 'status', { state: 'done', decisions: [], summary: 'מצב אוטומטי חזר למשה' }, `${sid}:01`, worker);
     host.event({ kind: 'tool_result', toolUseId: 't1', isError: false, preview: '{"queued":true}' });
     // hq has read all of it, and the close waits on the turn's end (task 2292: a 100 ms sleep is no signal on a loaded machine).
     await until(() => hq.shifts.get(host.spec.shiftId)!.host_seq === host.log.at(-1)!.seq, 'every frame read');
@@ -64,7 +64,7 @@ test('#118: a turn that ends without answering him keeps the task open, and the 
   try {
     const { hq } = env;
     const { t, worker, sid, host } = await workerOnHisMessage(env, 'תשלח לי מה הבעיה');
-    op(env, 'status', { state: 'done', summary: 'נגמר', awaiting: 'check', awaiting_note: 'לבדוק' }, `${sid}:01`, worker);
+    op(env, 'status', { state: 'done', decisions: [], summary: 'נגמר', awaiting: 'check', awaiting_note: 'לבדוק' }, `${sid}:01`, worker);
     // Its only text went to someone else: nothing reached him.
     host.event({ kind: 'tool_use', toolUseId: 't1', name: 'mcp__company__tell', input: { to: 'ac-ceo', body: 'העברתי לרן' } });
     host.event({ kind: 'tool_result', toolUseId: 't1', isError: false, preview: '' });
@@ -79,7 +79,7 @@ test('#118: a turn that ends without answering him keeps the task open, and the 
 
     // It answers him with tell, closes again: done.
     op(env, 'tell', { to: 'owner', body: 'הבעיות: הפענוח בתוך ה-webhook, ה-Secret חובה' }, `${sid}:02`, worker);
-    op(env, 'status', { state: 'done', summary: 'נגמר', awaiting: 'check', awaiting_note: 'לבדוק' }, `${sid}:03`, worker);
+    op(env, 'status', { state: 'done', decisions: [], summary: 'נגמר', awaiting: 'check', awaiting_note: 'לבדוק' }, `${sid}:03`, worker);
     await until(() => hq.scheduler.task(t.id)!.state === 'done', 'done after the answer');
     assert.equal(hq.awaiting.get(t.id)?.awaiting, 'check');
   } finally { await env.cleanup(); }
@@ -188,8 +188,8 @@ test('#118: a second status done while the first waits: its awaiting wins', asyn
   try {
     const { hq } = env;
     const { t, worker, sid, host } = await workerOnHisMessage(env, 'מה המצב?');
-    op(env, 'status', { state: 'done', summary: 'א', awaiting: 'check', awaiting_note: 'ישן' }, `${sid}:01`, worker);
-    op(env, 'status', { state: 'done', summary: 'ב', awaiting: 'deploy', awaiting_note: 'חדש' }, `${sid}:02`, worker);
+    op(env, 'status', { state: 'done', decisions: [], summary: 'א', awaiting: 'check', awaiting_note: 'ישן' }, `${sid}:01`, worker);
+    op(env, 'status', { state: 'done', decisions: [], summary: 'ב', awaiting: 'deploy', awaiting_note: 'חדש' }, `${sid}:02`, worker);
     host.event({ kind: 'text', text: 'הכול מוזג', messageId: 'msg_1' });
     host.event({ kind: 'result', subtype: 'success', isError: false, text: 'הכול מוזג' });
     await until(() => hq.scheduler.task(t.id)!.state === 'done', 'done');
@@ -204,7 +204,7 @@ test('#118: an hq restart while status done waited: start finishes it from the o
     const env2 = await workerOnHisMessage(env, 'ועוד משהו');
     hq.mailbox.tell({ msg_id: 'r-1', from: env2.worker, to: 'owner', body: 'עניתי' });
     hq.store.db.prepare(`INSERT INTO ops (id, identity, shift, session_id, op, args, ts, received_at, ack) VALUES (?, ?, ?, NULL, 'status', ?, NULL, ?, '{}')`)
-      .run(`${env2.sid}:09`, env2.worker, env2.sid, JSON.stringify({ state: 'done', summary: 'ג' }), hq.store.now() + 1);
+      .run(`${env2.sid}:09`, env2.worker, env2.sid, JSON.stringify({ state: 'done', decisions: [], summary: 'ג' }), hq.store.now() + 1);
     env2.host.event({ kind: 'result', subtype: 'success', isError: false, text: '' });
     assert.equal(hq.ingest.resumePendingDone(), 1);
     await until(() => hq.scheduler.task(env2.t.id)!.state === 'done', 'finished after restart');

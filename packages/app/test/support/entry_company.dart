@@ -96,7 +96,7 @@ class EntryCompany {
     '/api/messages' when q['identity'] == 'owner' => {'messages': [for (final c in ['gal', 'tamar', 'mika', 'w2']) ..._chat(c)]..sort((a, b) => (b['created_at'] as int).compareTo(a['created_at'] as int))},
     '/api/messages' => {'messages': _chat(q['identity']!)},
     '/api/events' => {'events': []},
-    '/api/conversations' => {'conversations': [for (final c in ['gal', 'tamar', 'mika', 'w2']) {'identity': c, 'unread': later && c == 'gal' ? 2 : 0}]},
+    '/api/conversations' => {'conversations': [for (final c in ['gal', 'tamar', 'mika', 'w2']) {'identity': c, 'unread': later && c == 'gal' ? 2 : 0, 'read_at': _ago(40)}]},
     '/api/seen' => {'seen': {'status': _ago(240), 'chats': _ago(240)}},
     '/api/estimates' => {'estimates': []},
     '/api/setup' => {'pending': false},
