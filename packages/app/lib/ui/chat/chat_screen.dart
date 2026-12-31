@@ -61,7 +61,9 @@ class _ChatScreenState extends State<ChatScreen> {
   String query = '';
   int match = 0;
   bool showJump = false;
-  int seenCount = 0;
+
+  /// Messages to him he has not read that are below the screen: the number on the arrow.
+  int _below = 0;
 
   /// The desktop's tabs over the conversation (a-he-chat-desktop): 0 the chat, 1 its tasks, 2 its notes.
   int _tab = 0;
@@ -75,14 +77,129 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void initState() {
     super.initState();
-    scroll.addListener(_updateJump);
+    scroll.addListener(_lookSoon);
   }
 
-  /// "למטה" when he is well above the end: on his scroll, and when messages pile up below him.
-  void _updateJump() {
-    if (!mounted) return;
-    final up = !scroll.atEnd && scroll.fromEnd > 240;
-    if (up != showJump) setState(() => showJump = up);
+  bool _lookDue = false;
+
+  /// After the frame, when the rows are where he sees them.
+  void _lookSoon() {
+    if (_lookDue) return;
+    _lookDue = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _lookDue = false;
+      _look();
+    });
+  }
+
+  /// What is on screen now: the messages that appeared are read, and the arrow ("למטה") shows when he is well above the
+  /// end, or with the count of the unread ones below him.
+  void _look() {
+    final chat = _store?.data?.chats[widget.identityId];
+    if (!mounted || !scroll.hasClients) return;
+    var below = 0;
+    if (chat != null) {
+      // Under another screen or a sheet he does not see it.
+      if (_front) _backend?.messagesInView(widget.identityId, [for (final m in chat.unseen) if (_isRead(_place(m.id))) m]);
+      below = _unreadBelow(chat).length;
+    }
+    final up = !scroll.atEnd && (scroll.fromEnd > 240 || below > 0);
+    if (up != showJump || below != _below) {
+      setState(() {
+        showJump = up;
+        _below = below;
+      });
+    }
+  }
+
+  /// Where a row is on the screen, and the screen's height; null when it is not built (far from the screen).
+  ({double top, double bottom, double height})? _place(String key) {
+    final box = _rowKeys[key]?.currentContext?.findRenderObject();
+    final view = scroll.hasClients ? scroll.position.context.notificationContext?.findRenderObject() : null;
+    if (box is! RenderBox || view is! RenderBox || !box.attached || !box.hasSize || !view.hasSize) return null;
+    final top = box.localToGlobal(Offset.zero, ancestor: view).dy;
+    return (top: top, bottom: top + box.size.height, height: view.size.height);
+  }
+
+  /// A message is read once its end was on screen, or once it filled the screen.
+  static bool _isRead(({double top, double bottom, double height})? at) =>
+      at != null && (at.bottom > 20 && at.bottom <= at.height + 1 || at.top <= 1 && at.bottom >= at.height - 1);
+
+  List<TextMsg> _unreadBelow(Conversation chat) {
+    final unread = chat.unread;
+    if (unread.isEmpty) return unread;
+    int? last;
+    bool isBelow(TextMsg m) {
+      final at = _place(m.id);
+      if (at != null) return at.bottom > at.height + 1;
+      last ??= _lastOnScreen();
+      return (_entryIndex[m.id] ?? -1) > last!;
+    }
+
+    return unread.where(isBelow).toList();
+  }
+
+  int _lastOnScreen() {
+    var last = -1;
+    for (final key in _rowKeys.keys) {
+      final at = _place(key), i = _entryIndex[key] ?? -1;
+      if (at != null && at.top < at.height && at.bottom > 0 && i > last) last = i;
+    }
+    return last;
+  }
+
+  /// The arrow: the next message he has not read and is not on it yet, and after the last one, the end.
+  void _toNext() {
+    final chat = _store?.data?.chats[widget.identityId];
+    bool reached(String id) => switch (_place(id)) { final at? => at.top < at.height, _ => false };
+    for (final m in chat == null ? const <TextMsg>[] : _unreadBelow(chat)) {
+      for (final id in [m.firstId ?? m.id, m.id]) {
+        if (_entryIndex.containsKey(id) && !reached(id)) return setState(() => _goTo = id);
+      }
+    }
+    _toBottom();
+  }
+
+  /// This screen is the one in front.
+  bool _front = true;
+
+  /// He just came to the conversation (it opened, its history landed, the app is back in front): with something unread,
+  /// the "חדש" line goes before it, and a view that was at the end opens there.
+  bool _arriving = true;
+  bool _readKnown = false;
+
+  /// Everything up to here was read when he came; the line is before the first message after it.
+  DateTime? _newSince;
+
+  /// The row to bring near the top at the next build.
+  String? _goTo;
+
+  void _onLooking() {
+    if (mounted && _backend!.looking.value) setState(() => _arriving = true);
+  }
+
+  void _arrive(Conversation chat) {
+    if (!identical(chat, _seenChat) || _readKnown != (chat.readAt != null)) {
+      _seenChat = chat;
+      _readKnown = chat.readAt != null;
+      _arriving = true;
+    }
+    if (!_arriving || !_readKnown) return;
+    _arriving = false;
+    if (chat.unread.isEmpty) return;
+    _newSince = chat.readAt;
+    if (scroll.atEnd && _target == null) _goTo = _kNew;
+  }
+
+  /// The item the line goes before.
+  String? _firstNew(Conversation chat) {
+    final since = _newSince;
+    if (since == null) return null;
+    TextMsg? first;
+    for (final m in chat.items) {
+      if (m is TextMsg && m.sentAt != null && m.sentAt!.isAfter(since) && (first == null || m.sentAt!.isBefore(first.sentAt!))) first = m;
+    }
+    return first == null ? null : first.firstId ?? first.id;
   }
 
   bool _opened = false;
@@ -103,7 +220,7 @@ class _ChatScreenState extends State<ChatScreen> {
       _opened = true;
       final chat = store.data?.chats[widget.identityId];
       if (chat != null && controller.text.isEmpty && chat.draft.isNotEmpty) controller.text = chat.draft;
-      seenCount = chat?.items.length ?? 0;
+      store.backend.looking.addListener(_onLooking);
       store.backend.showConversation(widget.identityId);
       store.backend.openConversation(widget.identityId);
     }
@@ -227,18 +344,22 @@ class _ChatScreenState extends State<ChatScreen> {
     return true;
   }
 
+  void _anchorAt(List<_Entry> rows, int t) {
+    _centerLast = t == 0 ? _kTop : rows[t - 1].key;
+    scroll.showAnchor(fraction: 0.8, relayout: false);
+    WidgetsBinding.instance.addPostFrameCallback((_) => scroll.settle());
+  }
+
   /// Brings the sought row into view in one jump: the anchor goes right above it, and the view puts it a
   /// fifth of the screen from the top (chat_scroll.dart). It is built at once, however far up it is.
   void _showTarget(List<_Entry> rows) {
     final id = _targetId!;
     final t = _entryIndex[_groupOf[id] ?? id];
     if (t == null) return;
-    _centerLast = t == 0 ? _kTop : rows[t - 1].key;
-    scroll.showAnchor(fraction: 0.8, relayout: false);
+    _anchorAt(rows, t);
     final lit = _flashNext ? id : null;
     _target = null;
     _flashNext = false;
-    WidgetsBinding.instance.addPostFrameCallback((_) => scroll.settle());
     if (lit != null) {
       // Lit for a moment, so the eye finds the card it was brought to (#258).
       _flash = lit;
@@ -256,7 +377,9 @@ class _ChatScreenState extends State<ChatScreen> {
       store.backend.closeConversation(old.identityId);
       store.backend.showConversation(widget.identityId);
       final chat = store.data?.chats[widget.identityId];
-      seenCount = chat?.items.length ?? 0;
+      _seenChat = null;
+      _newSince = null;
+      _goTo = null;
       store.backend.openConversation(widget.identityId);
       controller.text = chat?.draft ?? '';
       quote = ChatScreen.pendingQuote.remove(widget.identityId);
@@ -274,6 +397,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   @override
   void dispose() {
+    _backend?.looking.removeListener(_onLooking);
     _backend?.closeConversation(widget.identityId);
     // Typing doesn't notify the store; leaving the chat does, so the list shows the draft.
     final store = _store;
@@ -390,11 +514,8 @@ class _ChatScreenState extends State<ChatScreen> {
     final p = context.p;
     if (d == null) return const SizedBox.shrink();
     final chat = d.chats[widget.identityId] ?? Conversation(identityId: widget.identityId, items: []);
-    // A freshly loaded history is not "new": count from the copy on screen now.
-    if (!identical(chat, _seenChat)) {
-      _seenChat = chat;
-      seenCount = chat.items.length;
-    }
+    _front = ModalRoute.isCurrentOf(context) ?? true;
+    _arrive(chat);
     final who = d.who(widget.identityId);
     final presence = d.presence[widget.identityId] ?? const Presence(status: WorkerStatus.free);
     final superseded = supersededGos(chat.items);
@@ -420,15 +541,18 @@ class _ChatScreenState extends State<ChatScreen> {
     };
     if (_targetId != null && _target != null) {
       _showTarget(rows);
+    } else if (_goTo != null && _entryIndex[_goTo] != null) {
+      _anchorAt(rows, _entryIndex[_goTo]!);
     } else if (_holdChangedCard(rows, looks)) {
       // A card that folds (an answer, here or elsewhere) keeps its top where it was.
     } else if (scroll.atEnd && !scroll.held && rows.length - _split(rows) > 40) {
       // At the end, a long run below the anchor goes back above it: nothing moves, the view follows the end.
       _centerLast = _endAnchor(rows);
     }
+    _goTo = null;
     _cardLooks = looks;
     final split = _split(rows);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _updateJump());
+    _lookSoon();
     final convTasks = allTasks == null ? null : conversationTasks(allTasks, widget.identityId);
     _taskCards = _resolveCards(chat, allTasks);
     _checkRowDeps([Theme.of(context), MediaQuery.textScalerOf(context), chat, d, _targetId, Localizations.localeOf(context)]);
@@ -472,7 +596,10 @@ class _ChatScreenState extends State<ChatScreen> {
                 wide: wide,
                 tab: _tab,
                 openTasks: convTasks?.where(isOpenTask).length,
-                onTab: (t) => setState(() => _tab = t),
+                onTab: (t) => setState(() {
+                  _tab = t;
+                  _arriving = t == 0;
+                }),
                 onInfo: besideList ? () => setState(() => _info = !_info) : null,
                 infoOpen: _info,
                 onStop: () => _stop(chat, who),
@@ -531,7 +658,12 @@ class _ChatScreenState extends State<ChatScreen> {
         child: Container(
           color: p.chatBg,
           child: Stack(children: [
-            CustomScrollView(
+            NotificationListener<ScrollMetricsNotification>(
+              onNotification: (_) {
+                _lookSoon();
+                return false;
+              },
+              child: CustomScrollView(
               controller: scroll,
               reverse: true,
               center: _kCenter,
@@ -563,15 +695,13 @@ class _ChatScreenState extends State<ChatScreen> {
                 ),
                 const SliverToBoxAdapter(child: SizedBox(height: 6)),
               ],
+              ),
             ),
             if (showJump)
               PositionedDirectional(
                 start: 12,
                 bottom: 10,
-                child: _JumpButton(count: (chat.items.length - seenCount).clamp(0, 99), onTap: () {
-                  seenCount = chat.items.length;
-                  _toBottom();
-                }),
+                child: _JumpButton(count: _below.clamp(0, 99), onTap: _toNext),
               ),
           ]),
         ),
@@ -584,7 +714,6 @@ class _ChatScreenState extends State<ChatScreen> {
         quote: quote,
         onClearQuote: quote == null ? null : () => setState(() => quote = null),
         onSent: () {
-          seenCount = chat.items.length;
           if (scroll.hasClients) _toBottom();
         },
       )),
@@ -671,7 +800,8 @@ class _ChatScreenState extends State<ChatScreen> {
   List<_Entry> _entries(Conversation chat) {
     final items = chat.items;
     // The zone too: day separators follow org.yaml's `timezone` once hq sends it (#121).
-    final sig = (items.length, items.firstOrNull?.id, items.lastOrNull?.id, CompanyTime.stamp);
+    final firstNew = _firstNew(chat);
+    final sig = (items.length, items.firstOrNull?.id, items.lastOrNull?.id, CompanyTime.stamp, firstNew);
     if (identical(items, _entryItems) && _entrySig == sig && _entryCache != null) return _entryCache!;
     final out = <_Entry>[];
     // Row keys of our own start with \u0000, so they can never equal an item id.
@@ -684,6 +814,7 @@ class _ChatScreenState extends State<ChatScreen> {
         // Unique even when items arrive out of order and a day shows up twice.
         out.add(_Entry('\u0000day:${dd.millisecondsSinceEpoch}:${it.id}', day: dd));
       }
+      if (it.id == firstNew) out.add(const _Entry(_kNew));
       if (it is ShiftMarker || it is EventLine && !it.strong && !it.keep) {
         final run = out.lastOrNull;
         if (run?.system != null) { run!.system!.add(it); continue; }
@@ -772,6 +903,7 @@ class _ChatScreenState extends State<ChatScreen> {
       final who = d.who(widget.identityId);
       return LiveIndicator(live: chat.live, name: who.name, gender: who.gender);
     }
+    if (e.key == _kNew) return const _NewLine();
     if (e.day != null) return ServiceLine(text: _dayLabel(e.day!));
     if (e.system != null) {
       final l = AppLocalizations.of(context);
@@ -1256,6 +1388,24 @@ class _SearchBar extends StatelessWidget {
   }
 }
 
+/// Before the first message he had not read when he came.
+class _NewLine extends StatelessWidget {
+  const _NewLine();
+  @override
+  Widget build(BuildContext context) {
+    final p = context.p;
+    final line = Expanded(child: Divider(height: 1, color: p.line));
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+      child: Row(children: [
+        line,
+        Padding(padding: const EdgeInsets.symmetric(horizontal: 10), child: Text(AppLocalizations.of(context).chatNew, style: T.small.copyWith(color: p.text2))),
+        line,
+      ]),
+    );
+  }
+}
+
 class _JumpButton extends StatelessWidget {
   const _JumpButton({required this.count, required this.onTap});
   final int count;
@@ -1327,6 +1477,7 @@ class _SelectableState extends State<_Selectable> {
 }
 
 const _kLive = '\u0000live';
+const _kNew = '\u0000new';
 
 /// The anchor key when every row is below the anchor.
 const _kTop = '\u0000top';

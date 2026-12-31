@@ -912,6 +912,7 @@
   "previous": "Previous",
   "next": "Next",
   "jumpLatest": "Jump to latest",
+  "chatNew": "New",
   "dictationUnavailableThis": "Dictation is unavailable in this version. You can use your keyboard microphone.",
   "recordingTooShort": "The recording is too short. Tap, speak, then tap again.",
   "delete": "Delete",

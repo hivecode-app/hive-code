@@ -599,9 +599,16 @@ String? imageMime(Uint8List b) {
 typedef CacheMiss = ({String reason, int tokens});
 
 class TextMsg extends ChatItem {
-  TextMsg({required super.id, required super.ts, required this.text, this.streaming = false, this.author, this.artifact, this.attachments = const [], this.cacheMiss, super.seq});
+  TextMsg({required super.id, required super.ts, required this.text, this.streaming = false, this.author, this.artifact, this.attachments = const [], this.cacheMiss, this.sentAt, super.seq});
 
   Map<String, dynamic>? artifact;
+
+  /// hq's time of the stored message to him that ends in this bubble: what `read_at` is compared with. Null while it
+  /// streams, for the earlier texts of a turn, and for a `note`, which hq does not count either.
+  DateTime? sentAt;
+
+  /// The first bubble of that message, when its turn wrote it in several.
+  String? firstId;
 
   /// Writing it loaded the conversation again instead of reading it from the prompt cache (hq `cache_miss`).
   CacheMiss? cacheMiss;
@@ -965,6 +972,48 @@ class Conversation {
   final Map<String, RefMessage> refs;
   LiveState live;
   String draft;
+
+  /// He has read every message to him up to here, on any device (hq `read_at`). Null: not known yet, so nothing counts.
+  DateTime? readAt;
+  final _appeared = <String>{};
+
+  /// The messages to him after [readAt], oldest first: the ones hq counts.
+  List<TextMsg> get unread {
+    final from = readAt;
+    if (from == null) return const [];
+    return [
+      for (final m in items)
+        if (m is TextMsg && m.sentAt != null && m.sentAt!.isAfter(from)) m,
+    ]..sort((a, b) => a.sentAt!.compareTo(b.sentAt!));
+  }
+
+  /// The finished texts that have not been on his screen and may still count, now or once hq stores them.
+  Iterable<TextMsg> get unseen => items.whereType<TextMsg>().where(
+    (m) => !m.streaming && !_appeared.contains(m.id) && (m.sentAt == null || readAt != null && m.sentAt!.isAfter(readAt!)),
+  );
+
+  /// [shown] were on his screen. [readAt] moves up to the last message before the first one that was not, so a message
+  /// he jumped over stays unread. True when it moved.
+  bool appeared(Iterable<TextMsg> shown) {
+    _appeared.addAll(shown.map((m) => m.id));
+    final left = unread;
+    final stop = left.where((m) => !_appeared.contains(m.id)).firstOrNull?.sentAt;
+    final to = left.where((m) => stop == null || m.sentAt!.isBefore(stop)).lastOrNull?.sentAt;
+    return to != null && readTo(to);
+  }
+
+  /// Never back.
+  bool readTo(DateTime at) {
+    if (readAt != null && !at.isAfter(readAt!)) return false;
+    readAt = at;
+    return true;
+  }
+
+  /// A fresh copy of [old] was loaded: what he has seen in it stays seen.
+  void continueFrom(Conversation old) {
+    _appeared.addAll(old._appeared);
+    if (old.readAt != null) readTo(old.readAt!);
+  }
 }
 
 class RefMessage {
