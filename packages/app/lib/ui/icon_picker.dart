@@ -98,11 +98,13 @@ class _PickerState extends State<_Picker> {
       child: KitTap(
         key: ValueKey('icon:${icon ?? 'letter'}'),
         button: true,
-        radius: 32,
+        radius: 24,
         onTap: () => _pick(icon),
-        child: Container(
-          padding: const EdgeInsets.all(3),
-          decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(width: 3, color: _picked == icon ? k.text : Colors.transparent)),
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            boxShadow: [if (_picked == icon) ...[BoxShadow(color: k.text, spreadRadius: 6), BoxShadow(color: k.surface, spreadRadius: 3)]],
+          ),
           child: ProjectMark(name: widget.name, tone: widget.tone, icon: icon, size: 48),
         ),
       ),
@@ -112,27 +114,27 @@ class _PickerState extends State<_Picker> {
     final send = ListenableBuilder(listenable: _text, builder: (_, _) => KitButton(l.iconSuggest, onTap: _loading || _text.text.trim().isEmpty ? null : _describe));
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       const SizedBox(height: 16),
-      Wrap(spacing: 8, runSpacing: 8, children: [choice(null), for (final icon in icons) choice(icon)]),
+      Wrap(spacing: 16, runSpacing: 16, children: [choice(null), for (final icon in icons) choice(icon)]),
       if (_loading)
         Semantics(
           liveRegion: true,
-          child: Padding(padding: const EdgeInsets.only(top: 12), child: Row(children: [
+          child: Padding(padding: const EdgeInsets.only(top: 16), child: Row(children: [
             SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: k.text)),
-            const SizedBox(width: 10),
+            const SizedBox(width: 8),
             Expanded(child: Text(l.iconLooking, style: Kt.sub.copyWith(color: k.muted))),
           ])),
         ),
       if (_failed)
         Semantics(
           liveRegion: true,
-          child: Padding(padding: const EdgeInsets.only(top: 12), child: Row(children: [
+          child: Padding(padding: const EdgeInsets.only(top: 16), child: Row(children: [
             Expanded(child: Text(l.iconNone, style: Kt.sub.copyWith(color: k.text))),
             const SizedBox(width: 8),
             KitButton(l.retry, small: true, onTap: () => _ask(_asked)),
           ])),
         ),
       if (_notSaved)
-        Semantics(liveRegion: true, child: Padding(padding: const EdgeInsets.only(top: 12), child: Text(l.iconNotSaved, style: Kt.sub.copyWith(color: k.red)))),
+        Semantics(liveRegion: true, child: Padding(padding: const EdgeInsets.only(top: 16), child: Text(l.iconNotSaved, style: Kt.sub.copyWith(color: k.red)))),
       const SizedBox(height: 20),
       Text(l.iconDescribe, style: Kt.sub.copyWith(color: k.muted)),
       const SizedBox(height: 8),
