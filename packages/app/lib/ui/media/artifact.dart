@@ -361,7 +361,7 @@ class _ArtifactScreenState extends State<ArtifactScreen> {
                         if (widget.comparing) Text(l.mediaVersion('$_version'), style: T.meta),
                         Text(l.mediaPrivate, style: T.meta),
                         Text(current?['network'] == true ? l.mediaNetwork : l.mediaNoNetwork, style: T.meta),
-                        Text(info['pinned'] == true ? l.mediaKept : l.mediaExpires(_date(context, info['expires_at'] as int)), style: T.meta),
+                        if (!_expired) Text(info['pinned'] == true ? l.mediaKept : l.mediaExpires(_date(context, info['expires_at'] as int)), style: T.meta),
                       ],
                     ),
                     if (_version != null && (info['latest'] as int) > _version!) TextButton(onPressed: () => _open(info['latest'] as int), child: Text(l.mediaNewVersion)),
@@ -381,7 +381,7 @@ class _ArtifactScreenState extends State<ArtifactScreen> {
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Text(l.mediaExpired),
+                            Text(l.mediaExpired, textAlign: TextAlign.center),
                             if (info != null) TextButton(onPressed: () => artifactDraft(context, info, _version!, copy: true), child: Text(l.mediaAskAgain)),
                           ],
                         ),
