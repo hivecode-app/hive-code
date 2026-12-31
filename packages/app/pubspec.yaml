@@ -14,7 +14,6 @@ dependencies:
     sdk: flutter
   flutter_localizations:
     sdk: flutter
-  material_symbols_icons: ^4.2960.0
   http: ^1.6.0
   web_socket_channel: ^3.0.3
   shared_preferences: ^2.5.6
@@ -63,7 +62,7 @@ flutter:
           weight: 400
         - asset: assets/fonts/Rubik-600.ttf
           weight: 600
-    # Built by tool/gen_new_icons.py from Hugeicons, see assets/fonts/HiveIcons-LICENSE.txt.
+    # Built by tool/gen_icons.py from Lucide, see assets/fonts/HiveIcons-LICENSE.txt.
     - family: HiveIcons
       fonts:
         - asset: assets/fonts/HiveIcons.ttf
