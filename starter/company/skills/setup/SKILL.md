@@ -34,7 +34,7 @@ Before the manager wakes up, the app saves consent with `POST /api/consent` (ver
 
 One message, not a card, in plain words:
 
-> Before we start: the workers in the company run with full access to this machine, the browser and your repos. They can delete files, deploy and browse on your behalf. The only blocks are seven kinds of actions (deleting the system, formatting, writing to a disk, a fork bomb, shutting down the machine, deleting another worker's git branch or worktree, pushing directly to the main branch), and every action towards people outside (email, publishing, payment) waits for your approval. You approved this at install. If anything here does not suit you, say so now and we will write it as a directive.
+> Before we start: the workers in the company run with full access to this machine, the browser and your repos. They can delete files, deploy and browse on your behalf. The only blocks are a few actions that would destroy the machine or another worker's work, or change the main branch without a pull request, and every action towards people outside (email, publishing, payment) waits for your approval. You approved this at install. If anything here does not suit you, say so now and we will write it as a directive.
 
 If the owner does not agree to the access itself, stop and explain that without `bypassPermissions` the engine does not work. Do not continue setting up.
 
@@ -124,7 +124,7 @@ Two cards:
 
 ### 5. What is forbidden, and what needs a question
 
-One card. In `question`, summarize the default in the owner's terms: the seven kinds of actions above are blocked; email, a message to a person, publishing and payment wait for approval; production waits for GO. `options: ["That is enough", "There is more, I will write"]`.
+One card. In `question`, summarize the default in the owner's terms: the few actions above are blocked; email, a message to a person, publishing and payment wait for approval; production waits for GO. `options: ["That is enough", "There is more, I will write"]`.
 
 Everything the owner adds ("do not touch repo X", "do not deploy on Friday", "do not spend money at all") becomes a directive of its own in `directives.md`, with the owner's exact quote. **Do not reword what the owner said**, and do not add restrictions the owner did not say.
 

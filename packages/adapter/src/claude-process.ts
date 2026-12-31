@@ -229,7 +229,7 @@ export class ClaudeProcess {
       response = await this.h.preToolUse(req.input) ?? {};
     } catch (e) {
       response = { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
-        permissionDecisionReason: `Blocked: the company's guard failed (${(e as Error).message}), and nothing runs unchecked.` } };
+        permissionDecisionReason: `Blocked: the company's guard failed (${(e as Error).message}), and nothing runs unchecked. Try again; if it repeats, report it, and do not work around it.` } };
     }
     this.write({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
   }

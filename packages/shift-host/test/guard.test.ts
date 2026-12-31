@@ -112,7 +112,7 @@ test('a heavy command gets the reminder and is not blocked', async () => {
 test('a guard that throws refuses the call: the CLI would let an error answer through', async () => {
   const s = open(tmp(), async () => { throw new Error('boom'); });
   const r = await s.call(bash('echo hi'));
-  assert.equal(r.ran, false); assert.match(r.text, /guard failed \(boom\)/);
+  assert.equal(r.ran, false); assert.match(r.text, /guard failed \(boom\).*Try again; if it repeats, report it/);
   await s.p.stop(500);
 });
 

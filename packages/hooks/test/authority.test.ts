@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { checkAuthority } from '../src/index.ts';
+import { checkAuthority, REFUSE } from '../src/index.ts';
 
 const bash = (command: string) => checkAuthority({ tool_name: 'Bash', tool_input: { command } }, '/home/u');
 
@@ -60,6 +60,25 @@ test('a long line does not hold the check up: it runs inside shift-host, where i
     assert.ok(performance.now() - t0 < 3000, command.slice(0, 20));
   }
   assert.match(checkAuthority({ tool_name: 'Bash', tool_input: { command: `echo\n${start}:|:& };:` } })!, /fork bomb/);
+});
+
+test('every refusal says what was blocked, that nothing ran, and what to do instead', () => {
+  const said = new Map<string, [string, RegExp]>([
+    [REFUSE.rm, ['rm -rf ~', /Delete only the directories you mean/]],
+    [REFUSE.mkfs, ['mkfs.ext4 /dev/sdb1', /use a directory in `\$TMPDIR`/]],
+    [REFUSE.dd, ['dd if=x of=/dev/sda', /Write to a regular file/]],
+    [REFUSE.fork, [':(){ :|:& };:', /a fixed number of processes/]],
+    [REFUSE.power, ['sudo reboot', /Restart only the service/]],
+    [REFUSE.branch, ['git branch -D x', /Leave the branch/]],
+    [REFUSE.worktree, ['git worktree remove x', /Leave the worktree/]],
+    [REFUSE.main, ['git push origin main', /gh pr create/]],
+  ]);
+  assert.deepEqual([...said.keys()].sort(), Object.values(REFUSE).sort(), 'a new class needs a line here');
+  for (const [why, [command, instead]] of said) {
+    const r = bash(command) ?? '';
+    assert.ok(r.startsWith(`Permission authority refused this: ${why}. Nothing in this command ran. `), r);
+    assert.match(r, instead);
+  }
 });
 
 /** A repo whose checkout is on `branch`: the check reads only its HEAD file. */

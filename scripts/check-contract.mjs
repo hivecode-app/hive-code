@@ -100,11 +100,12 @@ const AUTHORITY_SHA256 = '56ec6097c8334b54d9450898aeeaa08570d6f5bd0237eb79028a4c
 const GENERIC_AUTHORITY_HEADING = '# Authority: read this before you decide you are not allowed';
 const DOSSIER_SECTIONS = [['## Personality', '## אישיות'], ['## Role', '## תפקיד'], ['## Authority', '## סמכות'], ['## Automations', '## אוטומציות'], ['## Escalation', '## הסלמה']];
 const GENERIC_AUTHORITY_END = '<!-- /AUTHORITY -->';
-// The blocks of earlier engines: v0.3.0, and main from #29 on. A company's contract changes only in a PR of its own, after the engine is
+// The blocks of earlier engines: v0.3.0, main from #29 on, and main from #126 on. A company's contract changes only in a PR of its own, after the engine is
 // updated, so until then the old text is a warning: an error would stop the update itself (company-update.sh, deploy.sh).
 const PREVIOUS_AUTHORITY_SHA256 = [
   '854f0e7d9a72a12b40a61f2846a3e74dfe6f283fae1a475fa6f107b9d089c84a',
   'e507d55a49abbdd4fd3ed0d6164baa8c921bc61addeba345dd27e2d5c8a01c27',
+  '0d15184e1c9e08f89f8caf3b29a22595df374ab3f541c1609ae212d7218d6e18',
 ];
 const STARTER_DIRECTIVES = join(dirname(fileURLToPath(import.meta.url)), '..', 'starter', 'company', 'directives.md');
 
