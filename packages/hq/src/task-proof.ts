@@ -65,9 +65,13 @@ export function checksNote(store: Pick<Store, 'getMeta'>, id: number, o: { words
   return parts.length ? parts.join('\n\n') : null;
 }
 
-/** Keeps what the worker said with status done. Only the last one counts, and hq checks again. */
-export function recordClaim(store: Meta, id: number, op: string, a: Record<string, unknown>): void {
-  const claim: Claim = {
+/** Keeps what the worker said with status done. Only the last one counts, and hq checks again. `found`: what a check at the call already saw. */
+export function recordClaim(store: Meta, id: number, op: string, a: Record<string, unknown>, found?: Found | null): void {
+  store.setMeta(claimKey(id), JSON.stringify({ ...claimOf(op, a), ...(found ? { unverified: found.unverified, unmet: found.unmet } : {}) }));
+}
+
+function claimOf(op: string, a: Record<string, unknown>): Claim {
+  return {
     op, pr: prNumber(a.pr) ? String(a.pr).trim() : null, not_checked: lines(a.not_checked), stopped: line(a.stopped) || null, unverified: [], unmet: [],
     proof: (Array.isArray(a.proof) ? a.proof as unknown[] : []).map((x) => {
       const p = (x && typeof x === 'object' ? x : {}) as Record<string, unknown>, how = line(p.how);
@@ -75,7 +79,6 @@ export function recordClaim(store: Meta, id: number, op: string, a: Record<strin
       return { check: line(p.check), proven: typeof p.proven === 'boolean' && (how || !p.proven) ? p.proven : null, how };
     }),
   };
-  store.setMeta(claimKey(id), JSON.stringify(claim));
 }
 
 /** The conditions are shown to the worker with a number, and it may copy that too, or close the line with a period. */
@@ -199,6 +202,39 @@ export function markUnverified(store: Meta, id: number): void {
   if (c) store.setMeta(claimKey(id), JSON.stringify({ ...c, unverified: ['pr', 'files'], unmet: [] }));
 }
 
+/** What one look at the task found: what is missing, what could not be read, and what of the change is not in yet. */
+export interface Found { missing: string[]; unverified: Unverified[]; unmet: Unverified[] }
+
+/** The look at the call itself, before the status is stored: the same checks as at the end of the turn, but the decisions. */
+export async function proofAtCall(d: ProofDeps, t: TaskRow, op: string, a: Record<string, unknown>): Promise<Found> {
+  const c = claimOf(op, a);
+  return c.stopped ? { missing: [], unverified: [], unmet: [] } : look(d, t, c);
+}
+
+async function look(d: ProofDeps, t: TaskRow, c: Claim): Promise<Found> {
+  const { checks, no_code } = checksOf(d.store, t.id);
+  const missing: string[] = [], unverified: Unverified[] = [], unmet: Unverified[] = [];
+  const check = async (what: Unverified, run: () => Promise<string | null>) => {
+    try { const m = await run(); if (m) { missing.push(m); unmet.push(what); } } catch { unverified.push(what); }
+  };
+  if (t.worktree && !no_code) await check('files', () => uncommitted(d, t));
+  // A merged PR says nothing about commits made after it, so the worktree's own are looked up too.
+  await check('pr', async () => (c.pr ? await reportedPr(d, t, c.pr) : null) ?? (t.worktree && !no_code ? await commitsInPr(d, t) : null));
+  const { answers, rest } = match(checks, c.proof);
+  const held = d.held?.(t) ?? false;
+  const silent = checks.flatMap((text, i) => (typeof answers[i]?.proven === 'boolean' ? [] : [`  ${i + 1}. ${held ? '(text left out)' : text}`]));
+  if (silent.length) {
+    missing.push(`\`proof\` does not say about:\n${silent.join('\n')}\n${held ? `${HELD}\n` : ''}Give one item for each of the ${checks.length}, in order${held ? ' and without `check`' : ' or with its exact text in `check`'}: \`{"proven": true, "how": "..."}\`, or \`{"proven": false, "how": "why not"}\`.`);
+  }
+  const unnamed = rest.filter((x) => !x.check).length, unsaid = rest.filter((x) => x.check && x.proven === null);
+  if (unnamed) missing.push(`${unnamed} item(s) in \`proof\` are about a condition that is not recorded in the task. Name it: \`{"check": "what had to be true", "proven": true, "how": "..."}\`.`);
+  if (unsaid.length) missing.push(`These items in \`proof\` do not say whether it was proven and how:\n${unsaid.map((x) => `  "${x.check}"`).join('\n')}\nAdd \`"proven": true\` with \`how\`, or \`"proven": false\`.`);
+  return { missing, unverified, unmet };
+}
+
+export const notClosed = (missing: string[]): string => `The task was not closed. What is missing:\n${missing.map((m) => `- ${m}`).join('\n')}\n\n`
+  + 'Then send `status` with `state: "done"` again, with all its fields. If the PR waits for someone else to merge it, wait and send it once it is merged. If the work ends here on purpose without this (it was dropped, or an experiment that is not merged), send it with `stopped`: one line on why, in the owner\'s language. The owner sees it.';
+
 /**
  * What keeps a task from closing on its worker's word, as the message to the worker; null = it may close. What could not be read
  * does not hold the task: it is kept in the proof, and the owner sees that it was not verified.
@@ -207,30 +243,13 @@ export async function missingProof(d: ProofDeps, t: TaskRow): Promise<string | n
   for (;;) {
     const c = read<Claim>(d.store, claimKey(t.id));
     if (!c || c.stopped) return null;
-    const { checks, no_code } = checksOf(d.store, t.id);
-    const missing: string[] = [], unverified: Unverified[] = [], unmet: Unverified[] = [];
-    const check = async (what: Unverified, run: () => Promise<string | null>) => {
-      try { const m = await run(); if (m) { missing.push(m); unmet.push(what); } } catch { unverified.push(what); }
-    };
-    if (t.worktree && !no_code) await check('files', () => uncommitted(d, t));
-    // A merged PR says nothing about commits made after it, so the worktree's own are looked up too.
-    await check('pr', async () => (c.pr ? await reportedPr(d, t, c.pr) : null) ?? (t.worktree && !no_code ? await commitsInPr(d, t) : null));
-    const { answers, rest } = match(checks, c.proof);
-    const held = d.held?.(t) ?? false;
-    const silent = checks.flatMap((text, i) => (typeof answers[i]?.proven === 'boolean' ? [] : [`  ${i + 1}. ${held ? '(text left out)' : text}`]));
-    if (silent.length) {
-      missing.push(`\`proof\` does not say about:\n${silent.join('\n')}\n${held ? `${HELD}\n` : ''}Give one item for each of the ${checks.length}, in order${held ? ' and without `check`' : ' or with its exact text in `check`'}: \`{"proven": true, "how": "..."}\`, or \`{"proven": false, "how": "why not"}\`.`);
-    }
-    const unnamed = rest.filter((x) => !x.check).length, unsaid = rest.filter((x) => x.check && x.proven === null);
-    if (unnamed) missing.push(`${unnamed} item(s) in \`proof\` are about a condition that is not recorded in the task. Name it: \`{"check": "what had to be true", "proven": true, "how": "..."}\`.`);
-    if (unsaid.length) missing.push(`These items in \`proof\` do not say whether it was proven and how:\n${unsaid.map((x) => `  "${x.check}"`).join('\n')}\nAdd \`"proven": true\` with \`how\`, or \`"proven": false\`.`);
+    const { missing, unverified, unmet } = await look(d, t, c);
     const decisions = d.decisions?.(t, c.op);
     if (decisions) missing.push(decisions);
     // A newer status done came in meanwhile: that one is checked.
     if (read<Claim>(d.store, claimKey(t.id))?.op !== c.op) continue;
     d.store.setMeta(claimKey(t.id), JSON.stringify({ ...c, unverified, unmet }));
     if (!missing.length) return null;
-    return `The task was not closed. What is missing:\n${missing.map((m) => `- ${m}`).join('\n')}\n\n`
-      + 'Then send `status` with `state: "done"` again, with all its fields. If the PR waits for someone else to merge it, wait and send it once it is merged. If the work ends here on purpose without this (it was dropped, or an experiment that is not merged), send it with `stopped`: one line on why, in the owner\'s language. The owner sees it.';
+    return notClosed(missing);
   }
 }

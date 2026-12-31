@@ -17,6 +17,7 @@ import '../system_bar.dart';
 import 'home_data.dart';
 import 'manager_button.dart';
 import 'workspace_nav.dart';
+import '../project_mark.dart';
 import 'workspace_parts.dart';
 
 /// Who is in which part of the list.
@@ -231,7 +232,7 @@ class _ChatRow extends StatelessWidget {
   }
 }
 
-/// The main manager has the sign of the hive; anyone else the first letter, in the colour of the project.
+/// The main manager has the sign of the hive; a project's manager its mark; anyone else the first letter, in the colour of the project.
 class _Face extends StatelessWidget {
   const _Face(this.d, this.id);
   final CompanyData d;
@@ -239,6 +240,7 @@ class _Face extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (ProjectMark.ofLead(d, id, size: _face) case final mark?) return mark;
     final main = id == d.managerId, name = d.who(id).name;
     final (fill, ink) = context.p.identity(d.toneOf(id));
     final byRole = d.switchOn(CompanyData.kNamesManagersOnly) && !d.isManager(id);

@@ -1,3 +1,4 @@
+import { ProjectIcons, type IconAsk } from './project-icons.ts';
 import { applyWorkSettings, setupCommand, type SetupCommand } from './onboarding.ts';
 // `company hq` composition root: one process (B.1) wiring store, mailboxes, inbox, scheduler,
 // watchdog, probe-runner, push, backups and the API. Timers are plain intervals; every loop is
@@ -31,7 +32,7 @@ import { AppReleases } from './app-release.ts';
 import { Scheduler } from './scheduler.ts';
 import { taskContext } from './task-context.ts';
 import { Decisions } from './decisions.ts';
-import { ghApi, markUnverified, missingProof } from './task-proof.ts';
+import { ghApi, markUnverified, missingProof, proofAtCall, type ProofDeps } from './task-proof.ts';
 import { Night, type IssueSource } from './night.ts';
 import { Watchdog } from './watchdog.ts';
 import { Rotator } from './rotation.ts';
@@ -122,6 +123,8 @@ export interface HqDeps {
   /** Reads Codex's rate limits (codex-quota.ts; default: a short-lived `codex app-server`). */
   codexLimits?: CodexLimitsReader;
   setupCommand?: SetupCommand;
+  /** Asks Claude for a project's icon (project-icons.ts); tests inject one. */
+  iconAsk?: IconAsk;
   /** What production runs (live.ts): GitHub, and the charters' `live:` commands. */
   liveGit?: LiveGit;
   liveRun?: LiveRun;
@@ -148,6 +151,7 @@ function lazyTemplateLauncher(cfg: HqConfig): Launcher {
 
 export class Hq {
   readonly setupCommand: SetupCommand;
+  readonly icons: ProjectIcons;
   readonly store: Store;
   readonly auth: Auth;
   readonly inbox: Inbox;
@@ -237,6 +241,7 @@ export class Hq {
   readonly cfg: HqConfig;
   constructor(cfg: HqConfig, deps: HqDeps = {}) {
     this.setupCommand = deps.setupCommand ?? setupCommand;
+    this.icons = new ProjectIcons(this, deps.iconAsk);
     this.cfg = cfg;
     this.orgWas = orgDefaults(cfg.companyDir);
     this.store = new Store(cfg.dbPath, { now: deps.now, managerName: loadNames(cfg.companyDir, cfg.managerId).manager.name });
@@ -377,23 +382,23 @@ export class Hq {
     this.awaiting.defaultRepoOf = (project) => readCharter(this.cfg.companyDir, project)?.checkouts[0]?.repo ?? null;
     this.awaiting.checkoutsOf = (project) => (readCharter(this.cfg.companyDir, project)?.checkouts ?? []).map((c) => ({ name: c.name, repo: c.repo }));
     this.awaiting.prLinksOf = (id) => recordedTaskPrs(this.store, id);
+    const proofDeps: ProofDeps = { store: this.store, retryMs: deps.ghApi ? 0 : undefined, gh: deps.ghApi ?? ghApi,
+      held: (t) => this.scheduler.briefHeld(t.id),
+      decisions: (t, op) => this.decisions.missing(t.id, op),
+      git: async (t, args) => {
+        if (!t.machine || t.machine === LOCAL) return runGit(t.worktree!, args);
+        const node = this.nodes.get(t.machine);
+        if (!node) throw new Error(`no node ${t.machine}`);
+        return node.exec(['git', '-C', t.worktree!, ...args].map(q).join(' '), undefined, 30_000);
+      },
+      prRepo: (t, pr) => this.awaiting.resolvePrRepo(t.id, pr),
+      base: (t) => {
+        const ch = t.project ? readCharter(this.cfg.companyDir, t.project) : null, repo = repoOfWorktree(ch, t.worktree);
+        return { repo, branch: (ch?.checkouts.find((c) => c.repo === repo) ?? ch?.checkouts[0])?.defaultBranch ?? 'main' };
+      } };
+    this.scheduler.proofAtCall = (task, op, a) => proofAtCall(proofDeps, task, op, a);
     this.scheduler.missingProof = async (task) => {
-      try {
-        return await missingProof({ store: this.store, retryMs: deps.ghApi ? 0 : undefined, gh: deps.ghApi ?? ghApi,
-          held: (t) => this.scheduler.briefHeld(t.id),
-          decisions: (t, op) => this.decisions.missing(t.id, op),
-          git: async (t, args) => {
-            if (!t.machine || t.machine === LOCAL) return runGit(t.worktree!, args);
-            const node = this.nodes.get(t.machine);
-            if (!node) throw new Error(`no node ${t.machine}`);
-            return node.exec(['git', '-C', t.worktree!, ...args].map(q).join(' '), undefined, 30_000);
-          },
-          prRepo: (t, pr) => this.awaiting.resolvePrRepo(t.id, pr),
-          base: (t) => {
-            const ch = t.project ? readCharter(this.cfg.companyDir, t.project) : null, repo = repoOfWorktree(ch, t.worktree);
-            return { repo, branch: (ch?.checkouts.find((c) => c.repo === repo) ?? ch?.checkouts[0])?.defaultBranch ?? 'main' };
-          } }, task);
-      } catch (e) {
+      try { return await missingProof(proofDeps, task); } catch (e) {
         // A fault in the check itself never keeps a task open; he sees that it was not verified.
         markUnverified(this.store, task.id);
         this.store.emit('task.proof_failed', task.identity, { id: task.id, error: (e as Error).message });
@@ -644,6 +649,7 @@ export class Hq {
     this.mailbox.caughtFaultsToManager();
     this.mailbox.tellOldUnread((ts) => dateOf(ts, this.timeZone()));
     if (opts.timers !== false) {
+      this.icons.live = true;
       const T = this.cfg.timers;
       this.loopWatch.start();
       // The usage card's first read of the log, on its own thread: ready before the app that reconnects asks for it.

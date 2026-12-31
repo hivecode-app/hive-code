@@ -4,12 +4,15 @@ import 'package:agent_company/l10n/ui_copy.dart';
 import 'package:flutter/material.dart';
 
 import '../../data/store.dart';
+import '../../l10n/app_localizations.dart';
 import '../../model/models.dart';
 import '../../theme/tokens.dart';
 import '../common.dart';
 import '../blocks/estimate.dart';
 import '../entity_link.dart';
+import '../icon_picker.dart';
 import '../nav.dart';
+import '../project_mark.dart';
 import '../status/status_screen.dart';
 import '../workspace/manager_button.dart';
 
@@ -56,6 +59,7 @@ class _ProjectScreenState extends State<ProjectScreen> {
           TopBar(title: proj?.name ?? team?.name ?? '', leading: IBtn(backIcon(context), tip: UiCopy.copy.back2, onTap: () => Navigator.of(context).maybePop())),
           Expanded(
             child: WithManager(child: ListView(padding: EdgeInsets.only(bottom: managerGap(context)), children: [
+              if (proj != null) _Icon(project: proj),
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
                 child: Text(
@@ -87,6 +91,52 @@ class _ProjectScreenState extends State<ProjectScreen> {
             ])),
           ),
         ]),
+      ),
+    );
+  }
+}
+
+/// The project's circle; a tap chooses its icon.
+class _Icon extends StatelessWidget {
+  const _Icon({required this.project});
+  final ProjectInfo project;
+
+  @override
+  Widget build(BuildContext context) {
+    final store = StoreScope.of(context), d = store.data!, p = context.p, l = AppLocalizations.of(context);
+    final mark = ProjectMark.of(d, project.id, size: 64);
+    return Align(
+      alignment: AlignmentDirectional.centerStart,
+      child: Padding(
+        padding: const EdgeInsetsDirectional.fromSTEB(12, 0, 16, 8),
+        child: Semantics(
+          button: true,
+          label: l.iconChange(project.name),
+          excludeSemantics: true,
+          child: InkWell(
+            key: const Key('project-icon'),
+            borderRadius: BorderRadius.circular(36),
+            onTap: () => showIconPicker(
+              context,
+              name: project.name,
+              tone: d.projectTone(project.id),
+              icon: project.icon,
+              chosen: project.iconSaved || mark.symbol == null,
+              suggest: (text) => store.backend.suggestIcons(text == null ? project.id : 'text', text ?? project.name),
+              onPick: (icon) async => (await store.backend.setProjectIcon(project.id, icon)).ok,
+            ),
+            child: Padding(
+              padding: const EdgeInsets.all(4),
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                mark,
+                const SizedBox(width: 12),
+                Ic('edit', size: 18, color: p.text2),
+                const SizedBox(width: 4),
+                Flexible(child: Text(l.iconEdit, style: T.secondary.copyWith(color: p.text2))),
+              ]),
+            ),
+          ),
+        ),
       ),
     );
   }

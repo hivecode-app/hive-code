@@ -2,13 +2,15 @@
 # requires-python = ">=3.11"
 # dependencies = ["picosvg==0.22.3", "fonttools==4.59.0"]
 # ///
-"""The app's icons: assets/fonts/HiveIcons.ttf, lib/theme/icons.dart, and Android's own drawables.
+"""The app's icons: assets/fonts/HiveIcons.ttf, lib/theme/icons.dart, and Android's own drawables. And every Lucide icon,
+for the circle of a project: assets/fonts/ProjectIcons.ttf and lucide-names.txt, here and in hq.
 
 Lucide (ISC), by the Material Symbols names that the screens and org.yaml `symbol` use. To add an icon, add
 name=lucide-name to ICONS and run: uv run tool/gen_icons.py. The lines are turned into outlines, since a font has no
 strokes.
 """
 import io, json, tarfile, urllib.request
+from multiprocessing import Pool
 from pathlib import Path
 
 from fontTools.fontBuilder import FontBuilder
@@ -93,7 +95,8 @@ def glyph(svg: str):
 def build_font(svgs: dict[str, str], family: str, target: Path) -> dict[str, int]:
     """Writes a font with a glyph for each icon, and returns their code points."""
     codes = {name: 0xE000 + i for i, name in enumerate(sorted(svgs))}
-    glyphs = {".notdef": TTGlyphPen(None).glyph()} | {name: glyph(svgs[name]) for name in codes}
+    with Pool(4) as pool:
+        glyphs = {".notdef": TTGlyphPen(None).glyph()} | dict(zip(codes, pool.map(glyph, [svgs[name] for name in codes], chunksize=16)))
     fb = FontBuilder(1000, isTTF=True)
     fb.setupGlyphOrder(list(glyphs))
     fb.setupCharacterMap({code: name for name, code in codes.items()})
@@ -131,6 +134,16 @@ def main():
         "import 'package:flutter/widgets.dart';\n\nconst Map<String, IconData> kIcons = {\n" + "".join(map(line, ICONS)) + "};\n")
     for name in DRAWABLES:
         (APP / f"android/app/src/main/res/drawable/ic_ms_{name}.xml").write_text(drawable(name, svgs[ICONS[name]]))
+
+    # Read only when a project has an icon, so it is not in pubspec's fonts. The icon on line i is the code point U+E000 + i.
+    # An alias is the same drawing under another name: once is enough.
+    del svgs["hive"]
+    first: dict[str, str] = {}
+    for name, svg in svgs.items():
+        first.setdefault(svg, name)
+    codes = build_font({name: svg for svg, name in first.items()}, "ProjectIcons", APP / "assets/fonts/ProjectIcons.ttf")
+    for target in [APP / "assets/lucide-names.txt", APP.parent / "hq/src/lucide-names.txt"]:
+        target.write_text("\n".join(codes) + "\n")
 
 
 if __name__ == "__main__":

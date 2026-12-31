@@ -1,5 +1,5 @@
 // Tool catalogue of the `company` MCP server (B.4, B.3, B.6). Every tool but
-// recall is a write: it goes to the local WAL and is answered {queued:true}.
+// recall is a write: it goes to the local WAL, and is answered with hq's verdict, or {queued:true} when hq does not answer in time (rpc.ts).
 import { DEFAULT_NAMES, g, isWrongLanguageTitle, languageReason, wrongLanguageLines, UI_TERMS, uiTermsLine } from '@company/shared';
 import type { CompanyNames, OpName, OwnerLanguage } from '@company/shared';
 

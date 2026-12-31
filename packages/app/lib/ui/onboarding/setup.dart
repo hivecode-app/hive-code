@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter/material.dart';
@@ -8,6 +9,9 @@ import '../../l10n/app_localizations.dart';
 import '../../native/native_bridge.dart';
 import '../../theme/tokens.dart';
 import '../common.dart';
+import '../icon_picker.dart';
+import '../kit/kit_theme.dart';
+import '../project_mark.dart';
 import '../chat/chat_screen.dart';
 
 /// Wraps the existing navigation. Pairing an existing company never enters setup.
@@ -83,10 +87,14 @@ class _SetupScreenState extends State<SetupScreen> {
   final checking = <String>{};
   final selected = <String>{};
   final repos = <Map<String, dynamic>>[];
+  /// The icon of each repository that has one, null for the letter. No entry: hq suggests one later.
+  final icons = <String, String?>{};
+  final asked = <String>{};
+  Timer? asking;
   String query = '';
   final search = TextEditingController();
   @override
-  void dispose() { search.dispose(); super.dispose(); }
+  void dispose() { asking?.cancel(); search.dispose(); super.dispose(); }
   @override
   void initState() {
     super.initState();
@@ -110,17 +118,59 @@ class _SetupScreenState extends State<SetupScreen> {
       final saved = jsonDecode(raw) as Map;
       setState(() {
         selected..clear()..addAll((saved['selected'] as List? ?? []).cast<String>());
+        icons.addAll((saved['icons'] as Map? ?? {}).cast<String, String?>());
         query = saved['query'] as String? ?? '';
         search.text = query;
         if (widget.initial['consent'] == true && saved['step'] == 2) step = 2;
       });
-      if (step == 2) await loadRepos();
+      if (step == 2) { await loadRepos(); askIcons(); }
     } catch (_) { /* An old draft does not block the authoritative server state. */ }
   }
   Future<void> saveDraft() async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(draftKey, jsonEncode({'step': step, 'selected': selected.toList(), 'query': query}));
+    await prefs.setString(draftKey, jsonEncode({'step': step, 'selected': selected.toList(), 'query': query, 'icons': icons}));
   }
+  String shortName(String repo) => repo.split('/').last;
+  /// What is known of a repository, for a suggestion.
+  String about(String repo) {
+    final description = repos.where((r) => r['name'] == repo).firstOrNull?['description'] as String? ?? '';
+    final text = [shortName(repo), if (description.isNotEmpty) description].join(': ');
+    return text.length > 300 ? text.substring(0, 300) : text;
+  }
+  Future<List<String>?> suggest(String key, String text) async =>
+      ((await widget.client.request('/api/icons/suggest', {'items': {key: text}}, _suggestTimeout))['icons'][key] as List).cast<String>();
+  /// hq gives Claude 25 seconds.
+  static const _suggestTimeout = Duration(seconds: 30);
+  /// One question for everything he marks in a row. Without an answer the letters stay.
+  void askIcons() {
+    asking?.cancel();
+    asking = Timer(const Duration(milliseconds: 700), () async {
+      final items = {for (final repo in selected.where((r) => !icons.containsKey(r) && !asked.contains(r)).take(40)) repo: about(repo)};
+      if (items.isEmpty) return;
+      asked.addAll(items.keys);
+      try {
+        final got = (await widget.client.request('/api/icons/suggest', {'items': items}, _suggestTimeout))['icons'] as Map;
+        if (!mounted) return;
+        setState(() {
+          for (final repo in items.keys) {
+            final names = (got[repo] as List? ?? []).cast<String>();
+            if (names.isEmpty || icons.containsKey(repo)) continue;
+            icons[repo] = names.where((n) => !icons.containsValue(n)).firstOrNull ?? names.first;
+          }
+        });
+        await saveDraft();
+      } catch (_) { /* hq suggests again once they are projects */ }
+    });
+  }
+  Widget repoIcon(AppLocalizations l, String repo) {
+    final on = selected.contains(repo), k = Kit.of(context);
+    final mark = Padding(padding: const EdgeInsets.all(4), child: ProjectMark(name: shortName(repo), icon: on ? icons[repo] : null, size: 40, neutral: on ? null : (k.tonal, k.muted)));
+    return !on ? mark : Semantics(button: true, label: l.iconChange(shortName(repo)), excludeSemantics: true,
+      child: InkWell(key: ValueKey('repo-icon:$repo'), customBorder: const CircleBorder(), onTap: () => chooseIcon(repo), child: mark));
+  }
+  void chooseIcon(String repo) => showIconPicker(context, name: shortName(repo), tone: null, icon: icons[repo],
+    suggest: (text) => suggest(repo, text ?? about(repo)),
+    onPick: (icon) async { setState(() => icons[repo] = icon); await saveDraft(); return true; });
   Future<void> run(Future<void> Function() operation) async {
     if (busy) return;
     setState(() { busy = true; error = false; });
@@ -158,7 +208,7 @@ class _SetupScreenState extends State<SetupScreen> {
   });
   Future<void> persistSelection() async {
     if (selected.isEmpty) return;
-    await widget.client.request('/api/setup/projects', {'selected': selected.toList()});
+    await widget.client.request('/api/setup/projects', {'selected': selected.toList(), 'icons': {for (final repo in selected) if (icons.containsKey(repo)) repo: icons[repo]}});
   }
   Future<void> start() => run(() async {
     await persistSelection();
@@ -185,7 +235,7 @@ class _SetupScreenState extends State<SetupScreen> {
     }
     final primary = switch (step) {
       0 => FilledButton(key: const Key('setup-continue'), onPressed: accepted && !busy ? consent : null, child: Text(l.setupContinue)),
-      1 => FilledButton(onPressed: !busy && checks.values.every((v) => v == true) ? () { setState(() => step = 2); saveDraft(); if (page == 0) loadRepos(); } : null, child: Text(l.setupContinue)),
+      1 => FilledButton(onPressed: !busy && checks.values.every((v) => v == true) ? () { setState(() => step = 2); saveDraft(); if (page == 0) { loadRepos(); } askIcons(); } : null, child: Text(l.setupContinue)),
       2 => FilledButton(key: const Key('setup-start'), onPressed: selected.isEmpty || busy ? null : start, child: Text(l.setupStart)),
       _ => FilledButton(onPressed: openConversation, child: Text(l.setupOpenConversation)),
     };
@@ -223,9 +273,13 @@ class _SetupScreenState extends State<SetupScreen> {
           if (step == 2) ...[
             TextField(decoration: InputDecoration(labelText: l.setupFindRepo, prefixIcon: const Ic('search')), controller: search, onChanged: (v) { query = v; saveDraft(); setState(() {}); }),
             const SizedBox(height: 12),
+            Text(l.setupIconHint, style: T.secondary.copyWith(color: p.text2)),
+            const SizedBox(height: 8),
             if (page > 0 && visible.isEmpty) Text(repos.isEmpty ? l.setupNoRepos : l.setupNoResults),
-            for (final repo in visible) CheckboxListTile(contentPadding: EdgeInsets.zero, title: Text(repo['name'] as String), subtitle: (repo['description'] as String).isEmpty ? null : Text(repo['description'] as String), value: selected.contains(repo['name']), onChanged: busy ? null : (v) {
-              setState(() { v == true ? selected.add(repo['name'] as String) : selected.remove(repo['name']); }); saveDraft();
+            for (final repo in visible) CheckboxListTile(contentPadding: EdgeInsets.zero,
+              secondary: repoIcon(l, repo['name'] as String),
+              title: Text(repo['name'] as String), subtitle: (repo['description'] as String).isEmpty ? null : Text(repo['description'] as String), value: selected.contains(repo['name']), onChanged: busy ? null : (v) {
+              setState(() { v == true ? selected.add(repo['name'] as String) : selected.remove(repo['name']); }); saveDraft(); askIcons();
             }),
             if (more) TextButton(onPressed: busy ? null : loadRepos, child: Text(repoError ? l.retry : l.setupMore)),
           ],

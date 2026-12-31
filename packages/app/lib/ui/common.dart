@@ -17,6 +17,7 @@ import '../theme/motion.dart';
 import '../theme/tokens.dart';
 import 'bidi.dart';
 import 'system_bar.dart';
+import 'project_mark.dart';
 
 export '../model/company_time.dart' show CompanyTime, wall, dayStart, hourStart, daysAgo, hm, dm;
 
@@ -72,7 +73,7 @@ bool statusLoud(WorkerStatus s) => s == WorkerStatus.waiting || s == WorkerStatu
 enum AvSize { md, sm, xs }
 
 class Monogram extends StatelessWidget {
-  const Monogram({super.key, required this.letter, this.displayName, this.size = AvSize.md, this.temp = false, this.teamSymbol, this.ringColor, this.symbol, this.tone, this.toned = false});
+  const Monogram({super.key, required this.letter, this.mark, this.displayName, this.size = AvSize.md, this.temp = false, this.teamSymbol, this.ringColor, this.symbol, this.tone, this.toned = false});
   final String letter;
   final String? displayName;
 
@@ -84,6 +85,9 @@ class Monogram extends StatelessWidget {
   /// A symbol instead of the letter (the system sender, #55).
   final String? symbol;
   final AvSize size;
+
+  /// Of the project this person leads, instead of the letters.
+  final ProjectMark? mark;
   final bool temp;
   final String? teamSymbol;
 
@@ -94,15 +98,17 @@ class Monogram extends StatelessWidget {
     final who = d.who(identityId);
     if (identityId == kSystemId) return Monogram(letter: '', symbol: 'dns', size: size);
     final team = d.teamOf(identityId);
-    return Monogram(letter: who.initial, displayName: who.name, size: size, temp: who.temp, teamSymbol: team?.symbol, ringColor: ring, tone: d.toneOf(identityId), toned: true);
+    return Monogram(letter: who.initial, displayName: who.name, size: size, temp: who.temp, teamSymbol: team?.symbol, ringColor: ring, tone: d.toneOf(identityId), toned: true, mark: ProjectMark.ofLead(d, identityId, size: _dim(size)));
   }
+
+  static double _dim(AvSize size) => switch (size) { AvSize.md => 36, AvSize.sm => 28, AvSize.xs => 22 };
 
   @override
   Widget build(BuildContext context) {
     UiCopy.watch(context);
     final p = context.p;
     if (symbol == null) {
-      return ProjectMonogram(name: displayName ?? letter, tone: tone, size: switch(size) {AvSize.md => 36, AvSize.sm => 28, AvSize.xs => 22});
+      return ProjectMonogram(name: displayName ?? letter, tone: tone, size: _dim(size), mark: mark);
     }
     final (dim, font) = switch (size) { AvSize.md => (42.0, 17.0), AvSize.sm => (34.0, 14.5), AvSize.xs => (22.0, 11.0) };
     final (bg, fg) = toned ? p.identity(tone) : (p.surface3, p.text);

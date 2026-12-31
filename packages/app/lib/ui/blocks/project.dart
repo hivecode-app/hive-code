@@ -11,6 +11,7 @@ import '../entity_link.dart';
 import '../nav.dart';
 import 'data.dart';
 import 'parts.dart';
+import '../project_mark.dart';
 
 class ProjectBlock extends StatelessWidget {
   const ProjectBlock({super.key, required this.data, this.now});
@@ -72,7 +73,7 @@ class ProjectBlock extends StatelessWidget {
           child: Padding(
             padding: EdgeInsets.fromLTRB(16, 10, 16, l.note == null && to != null ? 0 : 10),
             child: Row(children: [
-              BlockSymbol(l.symbol),
+              SizedBox(width: 40, child: Align(alignment: AlignmentDirectional.centerStart, child: d == null ? ProjectMark(name: l.name, size: 36) : ProjectMark.of(d, l.id, size: 36))),
               const SizedBox(width: 12),
               Expanded(
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [

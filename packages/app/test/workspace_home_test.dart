@@ -70,8 +70,8 @@ class _Company extends FakeBackend {
       'w3': const Presence(status: WorkerStatus.working),
     },
     projects: [
-      const ProjectInfo(id: 'orchard', name: 'Orchard', active: true),
-      ProjectInfo(id: 'field', name: t('יומן שטח', 'Field log'), active: true),
+      const ProjectInfo(id: 'orchard', name: 'Orchard', active: true, icon: 'apple', iconSaved: true),
+      ProjectInfo(id: 'field', name: t('יומן שטח', 'Field log'), active: true, icon: 'notebook-pen', iconSaved: true),
       ProjectInfo(id: 'reader', name: t('קורא', 'Reader'), active: true),
     ],
     waiting: quiet
