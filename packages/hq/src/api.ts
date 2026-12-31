@@ -156,10 +156,15 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
   // open_tasks: "בעבודה ובתור" (#128), every task not done, queued ones too, with its opener, worker, state and place in line.
   route('GET', '/api/board', () => {
     const identities = hq.board();
+    hq.icons.fill();
     return { identities, tasks: forApp(hq.scheduler.tasks()), open_tasks: hq.openTasks(identities), awaiting: hq.awaiting.list(), asked: hq.home.asked(),
-      projects: hq.projects(), slots: { ...hq.scheduler.slots(), nodes: hq.scheduler.nodeSlots() }, probes: hq.probes.summary(), timezone: hq.clock(), manager: hq.cfg.managerId,
+      projects: hq.icons.projects(), slots: { ...hq.scheduler.slots(), nodes: hq.scheduler.nodeSlots() }, probes: hq.probes.summary(), timezone: hq.clock(), manager: hq.cfg.managerId,
       names: hq.mailbox.names, ...productPreferences(hq.cfg.companyDir) };
   });
+
+  // A project's icon (project-icons.ts): his choice, null for the letters; and suggestions by a name or a description.
+  route('PUT', '/api/projects/:id/icon', async ({ params, body }) => hq.icons.set(decodeURIComponent(params[0]!), (await body()).icon));
+  route('POST', '/api/icons/suggest', async ({ body }) => ({ icons: await hq.icons.suggest((await body()).items) }));
 
   // The head of the conversations screen (home.ts): the recipe in force, and a new one. The app says
   // ?opened=1 when he opens it (start, back to the front): a new visit, for "מאז שהיית פה". ?looking=1 from the
