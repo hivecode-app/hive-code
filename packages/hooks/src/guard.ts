@@ -455,6 +455,7 @@ const WRAPPERS: Record<string, Set<string>> = {
   env: new Set(['-u', '-C', '-S']),
   xargs: new Set(['-I', '-i', '-n', '-P', '-L', '-l', '-s', '-d', '-E', '-a']),
   timeout: new Set(['-s', '-k', '--signal', '--kill-after']),
+  'company-run': new Set(['--lease', '--class', '--machine', '--status-fd']),
 };
 
 /** Past assignments, keywords and wrappers (`sudo -u root`, `timeout 5`, `env X=1`, `xargs -0`): the real command, as written. */
@@ -475,7 +476,8 @@ export function realCommand(words: string[]): string[] {
   }
 }
 
-export interface Tok { w?: string; op?: string; subs?: string[] }
+/** `doc`: on the word after `<<`, the heredoc's text. */
+export interface Tok { w?: string; op?: string; subs?: string[]; doc?: string }
 
 const OPS = /^(&&|\|\||;;|\|&|&>>|&>|>>|>\||>&|<<<|<<-|<<|<&|<>|[;|&<>()])/;
 
@@ -539,17 +541,19 @@ const BEFORE_COMMAND = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'un
 /**
  * Words (quotes removed) and operators. A digit fd prefix (`2>`) folds into its operator; heredoc bodies are skipped;
  * `$(…)`, backticks, `((…))` and `[[…]]` stay inside one opaque word; what runs inside them is in its `subs`.
+ * `starts` is filled with where each token begins in the text.
  */
-export function lex(s: string): Tok[] {
+export function lex(s: string, starts: number[] = []): Tok[] {
   scanned(s.length);
   const out: Tok[] = [];
-  const heredocs: string[] = [];
+  let wordAt = 0;
+  const heredocs: Tok[] = [];
   let cur = ''; let inWord = false; let wantDelim = false; let i = 0;
   let subs: string[] = [];
   const flush = (): void => {
     if (!inWord) return;
-    out.push(subs.length ? { w: cur, subs } : { w: cur });
-    if (wantDelim) { heredocs.push(cur); wantDelim = false; }
+    out.push(subs.length ? { w: cur, subs } : { w: cur }); starts.push(wordAt);
+    if (wantDelim) { heredocs.push(out.at(-1)!); wantDelim = false; }
     cur = ''; inWord = false; subs = [];
   };
   /** What runs inside `((…))` or `[[…]]`. */
@@ -578,6 +582,7 @@ export function lex(s: string): Tok[] {
   };
   while (i < s.length) {
     const c = s[i]!;
+    if (!inWord) wordAt = i;
     if (c === "'") {
       const j = s.indexOf("'", i + 1); const end = j < 0 ? s.length : j;
       cur += s.slice(i + 1, end); inWord = true; i = end + 1; continue;
@@ -587,7 +592,7 @@ export function lex(s: string): Tok[] {
     if (!inWord && (isArithmetic(s, i) || (/^\[\[\s/.test(s.slice(i, i + 3)) && commandStart()))) {
       const e = c === '(' ? groupEnd(s, i + 1, '(', ')') + 1 : groupEnd(s, i, '[[', ']]');
       const inner = inside(s.slice(i + 2, e - 2));
-      out.push(inner.length ? { w: s.slice(i, e), subs: inner } : { w: s.slice(i, e) }); i = e; continue;
+      out.push(inner.length ? { w: s.slice(i, e), subs: inner } : { w: s.slice(i, e) }); starts.push(i); i = e; continue;
     }
     if (c === '"') {
       let j = i + 1;
@@ -604,14 +609,16 @@ export function lex(s: string): Tok[] {
       i += 2; continue;
     }
     if (c === '\n') {
-      flush(); out.push({ op: ';' }); i++;
+      flush(); out.push({ op: ';' }); starts.push(i); i++;
       while (heredocs.length) {
-        const delim = heredocs.shift()!;
+        const word = heredocs.shift()!; const from = i; let to = s.length;
         while (i < s.length) {
           const nl = s.indexOf('\n', i); const end = nl < 0 ? s.length : nl;
-          const line = s.slice(i, end); i = end + 1;
-          if (line.replace(/^\t+/, '') === delim) break;
+          const line = s.slice(i, end);
+          if (line.replace(/^\t+/, '') === word.w) { to = i; i = end + 1; break; }
+          i = end + 1;
         }
+        word.doc = s.slice(from, to);
       }
       continue;
     }
@@ -619,8 +626,9 @@ export function lex(s: string): Tok[] {
     if (c === '#' && !inWord) { while (i < s.length && s[i] !== '\n') i++; continue; }
     const m = OPS.exec(s.slice(i, i + 3));
     if (m) {
-      if (inWord && /^\d+$/.test(cur) && (c === '>' || c === '<')) { cur = ''; inWord = false; } else flush();
-      out.push({ op: m[1]! }); i += m[1]!.length;
+      let at = i;
+      if (inWord && /^\d+$/.test(cur) && (c === '>' || c === '<')) { cur = ''; inWord = false; at = wordAt; } else flush();
+      out.push({ op: m[1]! }); starts.push(at); i += m[1]!.length;
       if (m[1] === '<<' || m[1] === '<<-') wantDelim = true;
       continue;
     }

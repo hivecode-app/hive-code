@@ -1,2 +1,2 @@
 { "extends": "../../tsconfig.base.json", "include": ["src"],
-  "compilerOptions": { "rootDir": "src", "outDir": "dist", "types": ["node"] }, "references": [{ "path": "../shared" }] }
+  "compilerOptions": { "rootDir": "src", "outDir": "dist", "types": ["node"] }, "references": [{ "path": "../shared" }, { "path": "../hooks" }] }

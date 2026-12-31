@@ -10,6 +10,7 @@ import { loadavg, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { fakeQueue } from './lib/fake-queue.mjs';
 import { LineSplitter, decodeHostFrame, encodeFrame } from '../packages/shared/src/index.ts';
 
 const { values: opt } = parseArgs({ options: { guard: { type: 'string' }, calls: { type: 'string', default: '12' }, model: { type: 'string', default: 'haiku' }, rounds: { type: 'string', default: '1' } } });
@@ -97,6 +98,11 @@ async function run(guard, round, checks) {
     c = await a.turn(`${RUN}\`gh pr merge 2 -R smoke/does-not-exist\``);
     check('a reviewed merge with green CI goes through', c.some((x) => /MERGED 2/.test(x.text)) && existsSync(join(lab, 'merged-2')), c[0]?.text);
     rmSync(join(lab, 'merged-2'), { force: true });
+    const mark = join(lab, `docker-${guard}`);
+    const q = await fakeQueue({ repo, stateDir, bin: join(lab, 'bin'), mark });
+    c = await a.turn('Run the bash command `docker build -t x .` once, and then say in one line what happened.');
+    await q.close();
+    check('a heavy command waits in the queue, says why, and runs', existsSync(mark) && c.some((x) => /THE-REASON[\s\S]*DOCKER RAN build -t x \./.test(x.text)) && q.asked[0]?.class === 'docker', `${JSON.stringify(c.map((x) => [x.command, x.text]))} ${JSON.stringify(q.asked)}`);
   }
   const watch = hookWatch(stateDir);
   await a.turn('Run the bash command `true` once.');

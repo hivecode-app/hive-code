@@ -35,7 +35,7 @@ const INSTEAD: Record<Refusal, string> = {
   [REFUSE.rm]: 'Delete only the directories you mean, by their full path (`rm -rf ~/projects/x/build`).',
   [REFUSE.mkfs]: 'To test with a filesystem, use a directory in `$TMPDIR`. For more disk space, delete build output and caches you made.',
   [REFUSE.dd]: 'Write to a regular file (`dd of=$TMPDIR/disk.img`), not to a device.',
-  [REFUSE.fork]: 'To test load, start a fixed number of processes with a time limit (`timeout 60 …`), under a `reserve`. If it is only text for a file, write it with the file tool.',
+  [REFUSE.fork]: 'To test load, start a fixed number of processes with a time limit (`timeout 60 …`), under `company-run -- <command>`. If it is only text for a file, write it with the file tool.',
   [REFUSE.power]: 'Restart only the service or container that needs it (`systemctl --user restart <unit>`, `docker restart <name>`).',
   [REFUSE.branch]: 'Leave the branch: hq cleans up a task\'s worktree and branch when the task closes, and `gh pr merge --squash --delete-branch` deletes a merged one. '
     + '`git branch -d` works on a branch that is already merged.',

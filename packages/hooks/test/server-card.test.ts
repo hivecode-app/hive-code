@@ -149,9 +149,9 @@ test('with no list, a broken list or a state that cannot be written, the call go
   writeFileSync(join(d.state, 'shifts'), 'a file where the directory should be');
   assert.deepEqual(await hook(d, bash('ssh box-1 uptime')), { code: 0, out: '', card: null });
   assert.ok(existsSync(join(d.state, 'hooks-errors.log')), 'silent to the worker, logged for us');
-  // The heavy reminder and the card come together.
+  // The queue's note and the card come together.
   const both = (await hook(company(), bash('ssh box-1 "docker build -t x ."'))).card!;
-  assert.match(both, /reserve/); assert.match(both, /the web server/);
+  assert.match(both, /company-run/); assert.match(both, /the web server/);
 });
 
 const SETTLED = `

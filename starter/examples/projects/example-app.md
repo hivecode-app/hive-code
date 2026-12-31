@@ -31,7 +31,7 @@ monitoring:                   # probes: GET only, no tokens. They run when the p
     expect: 200
     max_latency: 3s
     fail_after: 3             # three failed checks in a row before monitoring is woken
-heavy:                        # what is heavy in this project: a worker does `reserve` first, and runs through `company-run`. A class here wins over the company default of the same name
+heavy:                        # what is heavy in this project: how much each kind of command weighs in the queue. Heavy commands enter it by themselves; a script of the project enters it with `company-run --class <class> -- <command>` inside. A class here wins over the company default of the same name
   - class: build
     mem: 4GB
     cpu: 2

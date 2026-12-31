@@ -11,7 +11,7 @@
   "scripts": {
     "build": "tsc -b packages/*/tsconfig.json",
     "pretest": "node scripts/check-shared-resolution.mjs",
-    "test": "HQ_SCAN_GUARD=1 node --import ./scripts/lib/test-tmp.mjs --test --experimental-strip-types 'packages/*/test/**/*.test.ts'",
+    "test": "HQ_SCAN_GUARD=1 scripts/company-run --class test-full -- node --import ./scripts/lib/test-tmp.mjs --test --experimental-strip-types 'packages/*/test/**/*.test.ts'",
     "typecheck": "tsc -b packages/*/tsconfig.json",
     "check:contract": "node scripts/check-contract.mjs starter && node scripts/check-contract.mjs fixtures/company-home && node scripts/check-contract.mjs --home",
     "check:starter": "node scripts/check-contract.mjs starter",

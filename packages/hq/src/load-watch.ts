@@ -118,7 +118,7 @@ export class LoadWatch {
     if (project) st.project = project;
     mailbox.tell({ msg_id: `load-${st.since}`, from: 'hq', to, kind: 'system', priority: 'next', body:
       `השרת עמוס כבר ${mins} דקות (עומס ${load.toFixed(1)} על ${cpus} ליבות), ומשימות חדשות מחכות. ${project ? `הכי הרבה מעבד לוקח ${this.hq.projectName(project)}: ${cores(top![1])} ליבות.` : 'רוב העומס לא שייך לאף פרויקט רשום.'}${lines.length ? `\n${lines.join('\n')}` : ''}
-לבדוק מה מזה נחוץ עכשיו: לעצור ריצות מיותרות או כפולות, ולהעביר בדיקות ובניות ל-\`reserve\` ו-\`company-run\`. hq לא עוצר כלום. אם העומס לא יורד תוך ${SOLVE_MS / 60_000} דקות, ${mailbox.names.owner.name} מקבל על זה הודעה אחת.` });
+לבדוק מה מזה נחוץ עכשיו: לעצור ריצות מיותרות או כפולות, ולהריץ סקריפט כבד דרך \`company-run -- <הסקריפט>\`, כדי שיחכה בתור. hq לא עוצר כלום. אם העומס לא יורד תוך ${SOLVE_MS / 60_000} דקות, ${mailbox.names.owner.name} מקבל על זה הודעה אחת.` });
     store.emit('load.lead', to, { load, cpus, project: project ?? null, since: st.since });
   }
 

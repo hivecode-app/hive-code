@@ -85,8 +85,8 @@ unset HIVECODE_ANDROID_CONFIG
 build="$(git rev-list --count "$sha")"
 (cd "$work/src/packages/app" \
   && "$FLUTTER" pub get >/dev/null \
-  && "$FLUTTER" build web --release --base-href / --no-web-resources-cdn --no-wasm-dry-run >/dev/null \
-  && "$FLUTTER" build apk --release --split-per-abi --build-number="$build" --build-name="$version" >/dev/null) \
+  && "$repo_root/scripts/company-run" --class build -- "$FLUTTER" build web --release --base-href / --no-web-resources-cdn --no-wasm-dry-run >/dev/null \
+  && "$repo_root/scripts/company-run" --class build -- "$FLUTTER" build apk --release --split-per-abi --build-number="$build" --build-name="$version" >/dev/null) \
   || die "flutter build נכשל"
 web="$work/src/packages/app/build/web"
 apk="$work/src/packages/app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk"

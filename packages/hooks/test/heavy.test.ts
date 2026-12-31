@@ -4,7 +4,8 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describeState, heavyReminder, scan, serverState } from '../src/index.ts';
+import { detectMerges, heavyCall, queued, scan } from '../src/index.ts';
+import { kindOf } from '../src/heavy.ts';
 
 const what = (c: string) => scan(c)?.what ?? null;
 
@@ -59,9 +60,7 @@ test('flutter build, and a heavy command run over ssh, are found with the machin
   assert.equal(what('ssh hq-host uptime'), null);
   assert.equal(what('ssh hq-host'), null, 'an interactive ssh runs nothing yet');
   assert.equal(what(`ssh hq-host '~/projects/agent-company/scripts/company-run --lease lease-9 -- flutter build apk'`), null);
-  const r = heavyReminder(cmd, { memAvailMb: 4096, memTotalMb: 16384, load1: 2, cpus: 8 })!;
-  assert.match(r.text, /machine: "hq-host"/);
-  assert.match(r.text, /ssh hq-host '~\/projects\/agent-company\/scripts\/company-run --lease <lease> -- <command>'/);
+  assert.match(queued(cmd)!.command!, /^9>&2 company-run --status-fd 9 --class build --machine hq-host -- ssh hq-host /);
 });
 
 // Task 2269: what ran unreserved on hq-host on 17–19/11 (the transcripts of the shifts), word for word.
@@ -137,6 +136,10 @@ test('tsx and ts-node with --test are node --test; three test files or more are 
   assert.equal(what('npx tsx scripts/seed.ts'), null, 'no --test: a script');
   assert.equal(what('node --test --test-concurrency=3 test/start-guard.test.ts test/nodes.test.ts test/leases.test.ts test/resources.test.ts'), 'node --test');
   assert.equal(what('node --test test/a.test.ts test/b.test.ts'), null, 'two files');
+  assert.equal(scan('npx jest src/a.test.ts src/b.test.ts src/c.test.ts')?.class, 'test-files', 'a few files do not wait for a full run to end');
+  assert.equal(scan('flutter test test/a_test.dart test/b_test.dart test/c_test.dart')?.class, 'test-files');
+  assert.equal(scan(`node --test ${Array.from({ length: 11 }, (_, i) => `test/f${i}.test.ts`).join(' ')}`)?.class, 'test-full', 'eleven files weigh as the full run');
+  assert.equal(scan("npx jest a.test.ts b.test.ts c.test.ts 'src/**/*.test.ts'")?.class, 'test-full');
   assert.equal(what('node --test test/a.test.ts test/b.test.ts test/c.test.ts --test-name-pattern x'), null, 'a test name narrows it, wherever it stands');
   assert.equal(what('npx jest src/a.test.ts src/b.test.ts src/c.test.ts'), 'jest');
   assert.equal(what('npm test -- a.test.ts b.test.ts c.test.ts'), 'npm test');
@@ -169,15 +172,73 @@ test('a value after an unknown flag does not make a full run focused; package ma
   assert.equal(what('yarn workspace web build'), null);
 });
 
-test('the reminder says there is no reservation and what the server looks like; unreadable numbers are not guessed', () => {
-  const r = heavyReminder('docker build .', { memAvailMb: 6144, memTotalMb: 16384, load1: 2.5, cpus: 8 })!;
-  assert.match(r.text, /it has no reservation/);
-  assert.match(r.text, /6\.0GB of 16\.0GB memory free, load 2\.5 on 8 cores/);
-  assert.match(r.text, /`class: "docker"`/);
-  assert.equal(heavyReminder('ls'), null);
-  assert.match(describeState({ memAvailMb: null, memTotalMb: null, load1: null, cpus: 4 }), /memory not read, load not read/);
-  const s = serverState((p) => (p.endsWith('meminfo') ? 'MemTotal: 2097152 kB\nMemAvailable: 1048576 kB\n' : '0.50 0.4 0.3 1/2 3'));
-  assert.deepEqual([s.memTotalMb, s.memAvailMb, s.load1], [2048, 1024, 0.5]);
+const RUN = (cls: string) => `9>&2 company-run --status-fd 9 --class ${cls} -- `;
+const put = (c: string) => queued(c)?.command;
+
+test('every heavy part of a command goes into the queue where it stands, and nothing else changes', () => {
+  assert.equal(put('npm test 2>&1 | tail -5'), `${RUN('test-full')}npm test 2>&1 | tail -5`);
+  assert.equal(put('cd a && FOO=1 timeout 20m ./gradlew assembleDebug > x.log 2>&1 && echo ok'),
+    `cd a && FOO=1 ${RUN('build')}timeout 20m ./gradlew assembleDebug > x.log 2>&1 && echo ok`, 'the wait is not in the timeout');
+  assert.equal(put('for d in a b; do npx jest; done'), `for d in a b; do ${RUN('test-full')}npx jest; done`);
+  assert.equal(put('if ! flutter test; then npm run e2e; fi'), `if ! ${RUN('test-full')}flutter test; then ${RUN('smoke')}npm run e2e; fi`);
+  assert.equal(put('out=$(npm test 2>&1); echo "x $(docker build .)"'), `out=$(${RUN('test-full')}npm test 2>&1); echo "x $(${RUN('docker')}docker build .)"`);
+  assert.equal(put('bash -lc "cd x; flutter test"'), `${RUN('test-full')}bash -lc "cd x; flutter test"`);
+  assert.equal(put('time npm test'), `time ${RUN('test-full')}npm test`, '`time` is the shell\'s own');
+  assert.equal(put('ls | xargs -n 3 npx jest'), `ls | ${RUN('test-full')}xargs -n 3 npx jest`);
+  assert.equal(put('cat <<EOF\nnpm test\nEOF\nnpm test'), `cat <<EOF\nnpm test\nEOF\n${RUN('test-full')}npm test`, 'the text of a heredoc is not a command');
+  for (const c of ['ls', 'npx jest a.test.ts', 'git commit -m "npm test"', './gradlew --stop', 'bash run.sh', 'company-run --lease lease-3 -- npm test']) assert.equal(queued(c), null, c);
+});
+
+test('a command the worker put under company-run itself stays as it is (the class is company-run\'s to set), and gets the time to wait', () => {
+  for (const c of ['company-run -- npm test', 'cd a; company-run --class smoke -- ./gradlew build', 'company-run --class=mine -- npm test', 'company-run -- ./load.sh', 'company-run -- ssh h "docker build ."']) {
+    const r = heavyCall({ command: c }, false)!;
+    assert.deepEqual(r.input, { command: c, timeout: 600_000 }, c);
+  }
+  assert.equal(queued('company-run -- npx jest a.test.ts'), null, 'it does not wait');
+});
+
+test('kindOf: what company-run was given, by its arguments', () => {
+  assert.equal(kindOf(['jest', 'a.test.ts'])!.class, 'focused');
+  assert.equal(kindOf(['jest', 'a.test.ts', 'b.test.ts', 'c.test.ts'])!.class, 'test-files');
+  assert.equal(kindOf(['node', '--test', 'packages/*/test/**/*.test.ts', 'a.test.ts'])!.class, 'test-full', 'a glob is the full run');
+  assert.equal(kindOf(['flutter', 'test', 'test/a_test.dart'])!.class, 'focused');
+  assert.equal(kindOf(['go', 'test', './pkg'])!.class, 'focused');
+  assert.deepEqual(kindOf(['ssh', 'h', 'docker build .']), { class: 'docker', what: 'docker build', host: 'h' });
+  assert.equal(kindOf(['./all-tests.sh']), null);
+});
+
+test('other ways to write a heavy command go into the queue too; `--help` does not', () => {
+  assert.equal(put('function f { npm test; }; f'), `function f { ${RUN('test-full')}npm test; }; f`);
+  assert.equal(put('bash <<EOF\nnpm test\nEOF\nls'), `${RUN('test-full')}bash <<EOF\nnpm test\nEOF\nls`);
+  assert.equal(put("sudo bash -s <<'EOF'\ndocker build .\nEOF"), `${RUN('docker')}sudo bash -s <<'EOF'\ndocker build .\nEOF`);
+  assert.equal(put('ssh h2 <<EOF\ndocker build .\nEOF'), `9>&2 company-run --status-fd 9 --class docker --machine h2 -- ssh h2 <<EOF\ndocker build .\nEOF`);
+  assert.equal(put("ssh h2 bash -s <<'EOF'\ndocker build .\nEOF"), `9>&2 company-run --status-fd 9 --class docker --machine h2 -- ssh h2 bash -s <<'EOF'\ndocker build .\nEOF`);
+  for (const c of ["ssh h2 'bash -s' <<'EOF'\ndocker build .\nEOF", 'ssh h2 bash -se <<EOF\ndocker build .\nEOF']) assert.equal(put(c), `9>&2 company-run --status-fd 9 --class docker --machine h2 -- ${c}`);
+  for (const c of ['bash -euo pipefail <<EOF\nnpm test\nEOF', 'find . -name "*.test.ts" -exec npx jest {} +', 'find . -name "*.test.ts" -exec npx jest {} \\;']) assert.equal(put(c), RUN('test-full') + c);
+  assert.equal(put('company-run -- echo $(npm test)'), `company-run -- echo $(${RUN('test-full')}npm test)`);
+  assert.equal(put('find . -name pubspec.yaml -execdir flutter test \\;'), `${RUN('test-full')}find . -name pubspec.yaml -execdir flutter test \\;`);
+  for (const c of ['docker build --help', 'flutter test --help', 'cat <<EOF | tee x\nnpm test\nEOF', 'bash run.sh <<EOF\nnpm test\nEOF', 'ssh h2 "cat > x" <<EOF\nnpm test\nEOF', 'find . -name "*.ts"']) assert.equal(queued(c), null, c);
+});
+
+test('a heavy command that cannot be put in the queue is refused, with the line to run', () => {
+  assert.equal(put('eval "npm test"'), null);
+  const r = heavyCall({ command: 'eval "npm test"' }, false)!;
+  assert.equal(r.input, null);
+  assert.match(r.text, /`company-run --class test-full -- <command>`/);
+});
+
+test('the call keeps its other fields; Claude gets time for the wait, Codex is told to stay until the end', () => {
+  const fg = heavyCall({ command: 'npm test', description: 'x', timeout: 5000 }, false)!;
+  assert.deepEqual(fg.input, { command: `${RUN('test-full')}npm test`, description: 'x', timeout: 600_000 });
+  assert.equal(heavyCall({ command: 'npm test', run_in_background: true }, false)!.input!.timeout, 7_200_000);
+  const codex = heavyCall({ command: 'npm test' }, true)!;
+  assert.deepEqual(codex.input, { command: `${RUN('test-full')}npm test` });
+  assert.match(codex.text, /Keep polling/);
+});
+
+test('company-run hides nothing from the merge gate and the guard', () => {
+  assert.equal(detectMerges('company-run --class build -- gh pr merge 7 -R a/b --squash', '/w').length, 1);
+  assert.equal(detectMerges('/x/scripts/company-run -- gh pr merge 7 -R a/b --squash', '/w').length, 1);
 });
 
 const CLI = new URL('../src/cli.ts', import.meta.url).pathname;
@@ -192,19 +253,22 @@ function runCli(stdin: string, e: Record<string, string>): Promise<{ code: numbe
   });
 }
 
-test('CLI: a heavy Bash gets the reminder as context (no deny) and a spool event; company-run is silent', async () => {
+test('CLI: a heavy Bash comes back changed, with a spool event; company-run is silent; Codex gets its allow', async () => {
   const state = mkdtempSync(join(tmpdir(), 'heavy-test-'));
   const e = { COMPANY_STATE_DIR: state, COMPANY_SHIFT: 'ron-2', COMPANY_REPO: '/nonexistent/repo', HOME: tmpdir() };
-  const call = (command: string) => runCli(JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, cwd: tmpdir() }), e);
+  const call = (command: string, more = {}, env: Record<string, string> = e) => runCli(JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, cwd: tmpdir(), ...more }), env);
+  const out = (r: { stdout: string }) => (JSON.parse(r.stdout) as { hookSpecificOutput: { permissionDecision?: string; permissionDecisionReason?: string; updatedInput?: { command: string }; additionalContext: string } }).hookSpecificOutput;
   const hit = await call('flutter test');
   assert.equal(hit.code, 0);
-  const out = JSON.parse(hit.stdout) as { hookSpecificOutput: { permissionDecision?: string; additionalContext: string } };
-  assert.equal(out.hookSpecificOutput.permissionDecision, undefined, 'a reminder, not a block');
-  assert.match(out.hookSpecificOutput.additionalContext, /it has no reservation/);
-  const quiet = await call('company-run --lease lease-1 -- flutter test');
-  assert.equal(quiet.stdout, '');
+  assert.equal(out(hit).permissionDecision, undefined, 'an allow would skip the checks of auto mode');
+  assert.equal(out(hit).updatedInput!.command, `${RUN('test-full')}flutter test`);
+  assert.match(out(hit).additionalContext, /waits for its turn/);
+  assert.equal(out(await call('flutter test', { turn_id: 't' })).permissionDecision, 'allow');
+  assert.equal((await call('company-run --lease lease-1 -- flutter test')).stdout, '');
+  assert.equal(out(await call('eval "flutter test"')).permissionDecision, 'deny');
+  assert.equal((await call('flutter test', {}, { COMPANY_STATE_DIR: state, HOME: tmpdir() })).stdout, '', 'outside a shift there is no queue');
   const spool = join(state, 'shifts', 'ron-2', 'spool');
   const lines = readdirSync(spool).flatMap((f) => readFileSync(join(spool, f), 'utf8').split('\n').filter(Boolean)).map((l) => JSON.parse(l));
-  assert.deepEqual(lines.map((l) => l.event), ['PreToolUse.heavy-unreserved']);
+  assert.deepEqual(lines.map((l) => l.event), Array(3).fill('PreToolUse.heavy-queued'));
   assert.equal(lines[0].payload.class, 'test-full');
 });

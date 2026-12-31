@@ -99,7 +99,7 @@ identities:
         when: every minute
         enabled: true
       - id: unreserved-watch
-        what: Tells a worker that runs heavy work without a reservation, and 2 minutes later gives it less processor until it calms down. Nothing is stopped
+        what: Gives a worker that runs heavy work outside the queue less processor until it calms down. Nothing is stopped, and nobody gets a message
         when: every 15 seconds
         enabled: true
 

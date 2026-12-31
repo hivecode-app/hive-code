@@ -61,6 +61,7 @@ export function detectMerges(command: string, cwd0: string): MergeTarget[] {
         const w = words[i] ?? '';
         const asg = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(w);
         if (asg) { if (asg[1] === 'GH_REPO') envRepo = asg[2]; i++; continue; }
+        if (/(^|\/)company-run$/.test(w)) { const run = words.indexOf('--', i); if (run < 0) return; i = run + 1; continue; }
         if (WRAPPERS.has(w)) { i++; while (words[i] && (words[i]!.startsWith('-') || /^\d+[smhd]?$/.test(words[i]!))) i++; continue; }
         break;
       }

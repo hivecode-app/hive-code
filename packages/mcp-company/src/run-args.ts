@@ -1,23 +1,38 @@
 // company-run: the parts that need no process (args, and the systemd-run line), so a test can read them.
 
-export interface RunArgs { lease: string; cmd: string[] }
+export interface RunArgs {
+  cmd: string[];
+  /** a lease `reserve` already gave; without it company-run waits for its own turn */
+  lease?: string;
+  /** the weight of the command (the hook and the project's scripts write it) */
+  class?: string;
+  machine?: string;
+  /** where the waiting lines go: the command's own stderr may be a file or a pipe */
+  statusFd?: number;
+}
 
-/** `--lease lease-N -- cmd args…` (also `--lease=lease-N`). Returns the problem as a sentence when the line is not that. */
+/** `[--class C] [--machine M] -- cmd args…`, or `--lease lease-N -- cmd args…` (also `--flag=value`). Returns the problem as a sentence when the line is not that. */
 export function parseRunArgs(argv: string[]): RunArgs | string {
-  let lease = '';
+  const flags: Record<string, string> = {};
   let i = 0;
   for (; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === '--') { i++; break; }
-    if (a === '--lease') lease = argv[++i] ?? '';
-    else if (a.startsWith('--lease=')) lease = a.slice('--lease='.length);
-    else return `דגל לא מוכר: ${a}`;
+    const m = /^--(lease|class|machine|status-fd)(?:=(.*))?$/.exec(a);
+    if (!m) return `דגל לא מוכר: ${a}`;
+    flags[m[1]!] = m[2] ?? argv[++i] ?? '';
   }
   const cmd = argv.slice(i);
-  if (!/^lease-\d+$/.test(lease)) return 'חסר --lease lease-N (המספר חוזר מ-`reserve`)';
-  if (!cmd.length) return 'חסרה הפקודה אחרי --: company-run --lease lease-N -- <הפקודה>';
-  return { lease, cmd };
+  const { lease, machine } = flags;
+  if (lease !== undefined && !/^lease-\d+$/.test(lease)) return `--lease צריך להיות lease-N, ולא ${JSON.stringify(lease)}`;
+  if (flags.class !== undefined && !/^[a-z][a-z0-9-]{0,31}$/.test(flags.class)) return `--class צריך שם של מחלקה, ולא ${JSON.stringify(flags.class)}`;
+  if (flags['status-fd'] !== undefined && !/^\d+$/.test(flags['status-fd'])) return '--status-fd צריך מספר';
+  if (!cmd.length) return 'חסרה הפקודה אחרי --: company-run -- <הפקודה>';
+  return { cmd, ...(lease ? { lease } : {}), ...(flags.class ? { class: flags.class } : {}), ...(machine ? { machine } : {}), ...(flags['status-fd'] ? { statusFd: Number(flags['status-fd']) } : {}) };
 }
+
+/** In the environment of what company-run runs: a company-run inside it goes straight through, its place is already held. */
+export const QUEUED = 'COMPANY_RUN_QUEUED';
 
 /** cpuQuota: absent from an hq older than task 2278, and then the scope has a weight only. */
 export interface ScopePlan { memoryMax: string; cpuWeight: number; cpuQuota?: string; remainingMs?: number }
@@ -40,7 +55,7 @@ export function mergeEnv(base: NodeJS.ProcessEnv, add: Record<string, string>): 
  */
 export function runEnv(base: NodeJS.ProcessEnv, lease: string, task: number | null | undefined, shimDir: string): NodeJS.ProcessEnv {
   const path = (base.PATH ?? '').split(':').filter((d) => d && d !== shimDir);
-  return { ...base, PATH: [shimDir, ...path].join(':'), COMPANY_RUN_LEASE: lease, COMPANY_RUN_SHIM: shimDir, ...(task != null ? { COMPANY_RUN_TASK: String(task) } : {}) };
+  return { ...base, PATH: [shimDir, ...path].join(':'), COMPANY_RUN_LEASE: lease, [QUEUED]: '1', COMPANY_RUN_SHIM: shimDir, ...(task != null ? { COMPANY_RUN_TASK: String(task) } : {}) };
 }
 
 /** The command line of the scope: the ceiling of the class around the worker's command. */
