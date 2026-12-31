@@ -215,6 +215,21 @@ class HqBackend extends Backend {
     updating.value = false;
   }
 
+  void _sayUp() {
+    final said = _saidDown;
+    _saidDown = false;
+    _downSince = null;
+    _status = said ? SystemStatus(LinkState.reconnected, updated: _replayed) : const SystemStatus(LinkState.online);
+    if (!said) return;
+    _onlineAgain?.cancel();
+    _onlineAgain = Timer(const Duration(seconds: 3), () {
+      if (!_disposed && _status.state == LinkState.reconnected) {
+        _status = const SystemStatus(LinkState.online);
+        notifyListeners();
+      }
+    });
+  }
+
   /// When the app left the screen with what was current then.
   DateTime? _pausedAt;
 
@@ -1160,19 +1175,7 @@ class HqBackend extends Backend {
       final wasDown = _downSince != null;
       final resync = wasDown || _resync;
       _resync = false;
-      _downSince = null;
-      final said = _saidDown;
-      _saidDown = false;
-      _status = said ? SystemStatus(LinkState.reconnected, updated: _replayed) : const SystemStatus(LinkState.online);
-      if (said) {
-        _onlineAgain?.cancel();
-        _onlineAgain = Timer(const Duration(seconds: 3), () {
-          if (!_disposed && _status.state == LinkState.reconnected) {
-            _status = const SystemStatus(LinkState.online);
-            notifyListeners();
-          }
-        });
-      }
+      _sayUp();
       if (_readOwed.isNotEmpty) _readsSoon();
       // What happened while the link was gone (a delivery, a shift that ended, a tool that finished) is
       // in hq's state, not only in the replay: the board and the open conversation are fetched again.
@@ -1193,6 +1196,7 @@ class HqBackend extends Backend {
           _tries = 0;
           _release();
           _caughtUp();
+          if (_saidDown) _sayUp(); // said while the reload was still on its way
           _refreshConvs(); // the replay was not counted, and hq's count may be from before it
         } else {
           // The socket is up and hq doesn't answer: that is no connection either.

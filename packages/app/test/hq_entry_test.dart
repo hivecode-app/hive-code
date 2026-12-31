@@ -18,7 +18,7 @@ class _Net {
   final company = EntryCompany(DateTime(2026, 12, 30, 14).millisecondsSinceEpoch);
 
   /// Requests and the socket are swallowed, and nothing ever fails.
-  bool hang = false, socketFails = false, badMessage = false, httpFails = false, done = false;
+  bool hang = false, socketFails = false, badMessage = false, httpFails = false, httpHangs = false, done = false;
   Map<String, int> ms = {};
   List<Map<String, dynamic>> replay = [];
   int replayAt = 300;
@@ -28,7 +28,7 @@ class _Net {
   http.Client client() => MockClient((r) async {
     final path = r.url.path.replaceFirst('/hq', '');
     if (r.method == 'GET') gets.add(path);
-    if (hang) await Completer<void>().future;
+    if (hang || httpHangs) await Completer<void>().future;
     if (httpFails) return http.Response('{}', 502);
     if (r.method == 'POST' && path == '/api/inbox/11/done') done = true;
     Object? body = r.method == 'GET' ? company.get(path, r.url.queryParameters) : <String, dynamic>{};
@@ -119,6 +119,41 @@ void main() {
     for (var s = 0; s < 12; s++) {
       await t.pump(const Duration(seconds: 1));
     }
+    expect(hq.status.state, LinkState.online);
+    expect(hq.updating.value, isFalse);
+  });
+
+  entry('a reload that lands after "no connection" was said takes it back: a drop, then a slow board', (t, net, hq) async {
+    net
+      ..socketFails = true
+      ..ms = {'/api/board': 8000};
+    net.sockets.last.drop();
+    await t.pump(const Duration(seconds: 5));
+    net.socketFails = false;
+    final seen = <LinkState>{};
+    for (var s = 0; s < 40; s++) {
+      net.sockets.last.add({'type': 'ping', 'seq': 0});
+      await t.pump(const Duration(seconds: 1));
+      seen.add(hq.status.state);
+    }
+    expect(seen, contains(LinkState.offline));
+    expect(hq.status.state, LinkState.online);
+    expect(hq.updating.value, isFalse);
+  });
+
+  entry('a reload that lands after "no connection" was said takes it back: the first requests lost', (t, net, hq) async {
+    await away(t, hq);
+    net.httpHangs = true;
+    back(hq);
+    await t.pump(const Duration(seconds: 2));
+    net.httpHangs = false;
+    final seen = <LinkState>{};
+    for (var s = 0; s < 60; s++) {
+      net.sockets.last.add({'type': 'ping', 'seq': 0});
+      await t.pump(const Duration(seconds: 1));
+      seen.add(hq.status.state);
+    }
+    expect(seen, contains(LinkState.offline));
     expect(hq.status.state, LinkState.online);
     expect(hq.updating.value, isFalse);
   });
