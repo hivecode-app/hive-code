@@ -15,7 +15,6 @@
   "people": "People",
   "tasks": "Tasks",
   "messages": "Messages",
-  "notes": "Notes",
   "noResults": "No results",
   "searchFailed": "Search could not load. Try again.",
   "loading": "Loading",
@@ -3453,14 +3452,24 @@
       }
     }
   },
-  "chatNotesTab": "Notes · {count}",
-  "@chatNotesTab": {
+  "chatPagesTab": "Pages",
+  "chatPagesTabCount": "Pages · {count}",
+  "@chatPagesTabCount": {
     "placeholders": {
       "count": {
         "type": "int"
       }
     }
   },
+  "chatPages": "{count, plural, =1{1 page} other{{count} pages}}",
+  "@chatPages": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "chatPagesTitle": "Pages in this chat",
   "chatWorkersCount": "{count, plural, =1{1 worker} other{{count} workers}}",
   "@chatWorkersCount": {
     "placeholders": {
@@ -3470,7 +3479,7 @@
     }
   },
   "chatNoTasks": "No tasks in this conversation",
-  "chatNoNotes": "No notes or documents in this conversation yet",
+  "chatNoPages": "No pages or documents in this conversation yet",
   "chatTasksFailed": "Tasks didn't load",
   "taskOwner": "Owner",
   "taskOpenedBy": "Opened by",

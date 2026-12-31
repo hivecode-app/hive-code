@@ -125,6 +125,7 @@ class HistoryMedia extends FakeBackend {
   @override
   Future<List<Map<String, dynamic>>> files({String? chat, int? task, String? kind}) {
     expect(chat, 'dana');
+    if (kind == null) return Future.value([]); // the title's list of pages
     expect(kind, 'images');
     return history.future;
   }
