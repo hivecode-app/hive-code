@@ -384,6 +384,7 @@ void main() {
       expect(findShown(l.progressLoadFailed), findsOneWidget);
       expect(findShown(l.homeCalm), findsNothing);
       backend.fails = false;
+      await tester.pump(const Duration(milliseconds: 300));
       await tester.tap(find.text(l.progressRefresh));
       await tester.pumpAndSettle();
       expect(findShown(l.homeCalm), findsOneWidget);

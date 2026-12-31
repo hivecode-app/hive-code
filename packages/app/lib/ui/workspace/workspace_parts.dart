@@ -14,6 +14,7 @@ import '../kit/kit.dart';
 import '../nav.dart';
 import '../product/approval.dart' show showApproval;
 import '../product/search_screen.dart';
+import '../system_bar.dart' show LinkHint;
 import '../tasks/task_screen.dart';
 import 'home_data.dart';
 
@@ -34,7 +35,13 @@ class WorkspaceHead extends StatelessWidget {
     return Padding(
       padding: EdgeInsetsDirectional.fromSTEB(side ?? (wide ? 32 : 16), wide ? 20 : 8, wide ? side ?? 32 : 4, wide ? 6 : 0),
       child: Row(children: [
-        Expanded(child: Semantics(header: true, child: Text(title, style: Kt.h1.copyWith(color: Kit.of(context).text)))),
+        Expanded(
+          child: Row(children: [
+            Flexible(child: Semantics(header: true, child: Text(title, style: Kt.h1.copyWith(color: Kit.of(context).text)))),
+            const SizedBox(width: 10),
+            const LinkHint(),
+          ]),
+        ),
         ...tools,
         if (!wide) ...[
           HeadButton('search', l.search, () => openProductSearch(context)),

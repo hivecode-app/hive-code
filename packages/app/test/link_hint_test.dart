@@ -37,8 +37,10 @@ void main() {
 
     final first = find.text('מחכה לך').first;
     final y0 = tester.getTopLeft(first).dy;
-    expect(find.text('מתעדכן'), findsNothing, reason: 'not before half a second');
-    await tester.pump(const Duration(milliseconds: 600));
+    expect(find.text('מתעדכן'), findsNothing, reason: 'a link that comes at once says nothing');
+    await tester.pump(const Duration(milliseconds: 2900));
+    expect(find.text('מתעדכן'), findsNothing);
+    await tester.pump(const Duration(milliseconds: 200));
     expect(find.text('מתעדכן'), findsOneWidget);
     expect(tester.getTopLeft(first).dy, y0);
 

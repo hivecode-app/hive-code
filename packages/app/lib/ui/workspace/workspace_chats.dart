@@ -10,6 +10,7 @@ import '../../model/task_progress.dart';
 import '../../theme/tokens.dart' show projectColor;
 import '../common.dart';
 import '../convs/conversations_screen.dart' show WordFit, newChat, pickMute, whenV2;
+import '../keep_place.dart';
 import '../kit/kit.dart';
 import '../nav.dart';
 import '../system_bar.dart';
@@ -84,7 +85,7 @@ class WorkspaceChats extends StatefulWidget {
 }
 
 class _WorkspaceChatsState extends State<WorkspaceChats> {
-  final _scroll = ScrollController();
+  final _scroll = KeepPlaceController();
 
   @override
   void dispose() {
@@ -110,7 +111,7 @@ class _WorkspaceChatsState extends State<WorkspaceChats> {
             key: const PageStorageKey('workspace-chats'),
             controller: _scroll,
             padding: EdgeInsets.fromLTRB(16, 8, 16, 16 + (widget.compact ? 0 : managerGap(context))),
-            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, spacing: 24, children: [
+            child: KeepPlace(controller: _scroll, child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, spacing: 24, children: [
               if (c.managers.isNotEmpty) section(l.chatsManagers, c.managers),
               if (c.working.isNotEmpty) section(l.chatsWorking, c.working),
               KitSection(
@@ -122,7 +123,7 @@ class _WorkspaceChatsState extends State<WorkspaceChats> {
                   _inset(KitRow(leading: const KitMark('edit_square', size: _face), title: l.newChat, chevron: false, onTap: () => newChat(context, c.d))),
                 ]),
               ),
-            ]),
+            ])),
           ),
         ),
       ]),
@@ -160,7 +161,7 @@ class _ChatRow extends StatelessWidget {
     final open = NavScope.of(context).wide && !store.homeOpen && store.currentConversation == id;
     final large = MediaQuery.textScalerOf(context).scale(1) >= 1.5, muted = Kt.sub.copyWith(color: k.muted);
     final line = _line(l, store), unread = chat?.unread ?? 0;
-    return MergeSemantics(child: GestureDetector(
+    return KeepMark(id, child: MergeSemantics(child: GestureDetector(
       onLongPress: () => pickMute(context, id),
       child: DecoratedBox(
         decoration: BoxDecoration(color: open ? k.tonal : null, borderRadius: BorderRadius.circular(14)),
@@ -208,7 +209,7 @@ class _ChatRow extends StatelessWidget {
           ),
         ),
       ),
-    ));
+    )));
   }
 
   /// Who works: the task and the step it is in. A manager, and whoever finished: the last thing said.

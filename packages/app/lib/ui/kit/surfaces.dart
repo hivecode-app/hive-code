@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 
 import '../../l10n/app_localizations.dart';
 import '../common.dart';
+import '../keep_place.dart';
 import 'controls.dart';
 import 'kit_theme.dart';
 import 'state.dart';
@@ -160,7 +161,7 @@ class KitRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final k = Kit.of(context);
     final quiet = Kt.sub.copyWith(color: k.muted);
-    return KitTap(
+    return KeepMark(title, child: KitTap(
       onTap: onTap,
       minHeight: 56,
       selected: selected,
@@ -179,7 +180,7 @@ class KitRow extends StatelessWidget {
           if (onTap != null && chevron) ...[const SizedBox(width: 4), Ic(chevronIcon(context), size: 22, color: k.muted)],
         ]),
       ),
-    );
+    ));
   }
 }
 
@@ -291,7 +292,7 @@ class KitNeedsYou extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final k = Kit.of(context);
-    return KitCard(
+    return KeepMark('$title ${question ?? ''}', child: KitCard(
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         KitTap(
           onTap: onOpen,
@@ -311,7 +312,7 @@ class KitNeedsYou extends StatelessWidget {
         ),
         KitActions(actions, answers: true),
       ]),
-    );
+    ));
   }
 }
 
