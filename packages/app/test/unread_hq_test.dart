@@ -94,6 +94,28 @@ Future<void> until(bool Function() ok, {int ms = 5000, String what = 'condition'
 int unreadOf(HqBackend hq, String id) => hq.data!.conversation(id)?.unread ?? -1;
 
 void main() {
+  test('hq backend: a message with a page or a file refreshes the lists of pages, a plain one does not', () async {
+    final fake = _FakeHq();
+    await fake.start();
+    addTearDown(() => fake.server.close(force: true));
+    final hq = HqBackend(baseUrl: fake.url, token: 't');
+    addTearDown(hq.dispose);
+    await hq.start();
+    await until(() => hq.status.state == LinkState.online && unreadOf(hq, 'adi') == 2);
+    final start = hq.artifactRevision.value;
+    void message(int seq, Map<String, dynamic> more) => fake.send({'seq': seq, 'type': 'message.new', 'identity': 'owner', 'data': {
+      'id': 'p$seq', 'from_identity': 'adi', 'to_identity': 'owner', 'kind': 'tell', 'body': 'x', 'created_at': 3000 + seq, ...more}});
+    message(101, {});
+    await until(() => unreadOf(hq, 'adi') == 3, what: 'the plain message');
+    expect(hq.artifactRevision.value, start);
+    message(102, {'artifact': {'id': 'a', 'title': 'Page', 'latest': 1, 'versions': <Object>[]}});
+    await until(() => unreadOf(hq, 'adi') == 4, what: 'the page');
+    expect(hq.artifactRevision.value, start + 1);
+    message(103, {'attachments': [{'id': 'u', 'name': 'r.pdf', 'mime': 'application/pdf', 'bytes': 3}]});
+    await until(() => unreadOf(hq, 'adi') == 5, what: 'the file');
+    expect(hq.artifactRevision.value, start + 2);
+  });
+
   test('hq backend: counts, a new message counts up and goes first, open reads it, presence, read elsewhere, mute', () async {
     final fake = _FakeHq();
     await fake.start();
