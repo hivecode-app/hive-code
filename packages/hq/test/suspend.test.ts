@@ -138,9 +138,60 @@ test('the lead that decides is still in its turn, or starting: the slot it freed
       op(hq.scheduler.task(a.id)!.identity!, 'handoff', { done: ['x'], next: ['y'] });
       await running(hq, u.id);
       assert.equal(state(hq, a.id), 'interrupted');
-      assert.equal(hq.scheduler.slots().free, 0, 'it counts again');
+      assert.equal(hq.scheduler.slots().decidedFor, undefined, 'it counts again');
     } finally { await e.done(); }
   }
+});
+
+test('the room past a deciding lead is the urgent task’s alone', async () => {
+  const e = await env(1);
+  try {
+    const { hq, op, launcher, clock, cfg } = e;
+    const a = add(hq, 'רגילה', 2);
+    await running(hq, a.id);
+    const u = add(hq, 'דחופה', 0);
+    await until(() => hq.mailbox.get(`task-${u.id}-urgent-wait`)?.state === 'delivered', 'the lead is up');
+    op('proj-ceo', 'suspend_team', { team: `t${a.id}`, for: `t${u.id}` });
+    await until(() => hq.mailbox.list(hq.scheduler.task(a.id)!.identity!).some((m) => m.id.startsWith(`task-${a.id}-suspend-`) && m.state === 'delivered'), 'delivered');
+    read(e, a.id);
+    hq.store.db.prepare(`UPDATE shifts SET state = 'live', in_turn = 1 WHERE identity = 'proj-ceo'`).run();
+    launcher.fail = true;
+    op(hq.scheduler.task(a.id)!.identity!, 'handoff', { done: ['x'], next: ['y'] });
+    await until(() => !!hq.scheduler.lastStartError && !hq.scheduler.isStarting(u.id), 'its launch failed');
+    launcher.fail = false;
+    const other = add(hq, 'רגילה אחרת', 2);
+    await hq.scheduler.fill();
+    assert.equal(state(hq, other.id), 'queued');
+    assert.equal(hq.scheduler.isStarting(other.id), false);
+    clock.advance(cfg.timers.taskRetryMs * 10);
+    await hq.scheduler.fill();
+    await running(hq, u.id);
+    assert.equal(state(hq, other.id), 'queued');
+  } finally { await e.done(); }
+});
+
+test('a suspend message the worker never read is not delivered again after its return', async () => {
+  const e = await env(1);
+  try {
+    const { hq, op, clock, cfg } = e;
+    const a = add(hq, 'רגילה', 2);
+    await running(hq, a.id);
+    const who = hq.scheduler.task(a.id)!.identity!;
+    const u = add(hq, 'דחופה', 0);
+    await hq.scheduler.fill();
+    op('proj-ceo', 'suspend_team', { team: `t${a.id}`, for: `t${u.id}` });
+    const ask = () => hq.mailbox.list(who).find((m) => m.id.startsWith(`task-${a.id}-suspend-`))!;
+    await until(() => ask().state === 'delivered', 'delivered');
+    clock.advance(cfg.timers.handoffGraceMs);
+    await hq.scheduler.sweep();
+    await running(hq, u.id);
+    assert.equal(ask().state, 'failed');
+    clock.advance(cfg.timers.taskRetryMs);
+    await hq.scheduler.completeTask(u.id);
+    await running(hq, a.id);
+    await hq.mailbox.sweep();
+    assert.equal(ask().state, 'failed');
+  } finally { await e.done(); }
 });
 
 test('a return whose launch fails: still shown as suspended, and the next try has the note', async () => {
@@ -153,10 +204,9 @@ test('a return whose launch fails: still shown as suspended, and the next try ha
     const u = add(hq, 'דחופה', 0);
     await hq.scheduler.fill();
     op('proj-ceo', 'suspend_team', { team: `t${a.id}`, for: `t${u.id}` });
-    op(who, 'handoff', { done: ['x'], next: ['y'] });
     await until(() => hq.mailbox.list(who).some((m) => m.id.startsWith(`task-${a.id}-suspend-`) && m.state === 'delivered'), 'delivered');
     read(e, a.id);
-    await hq.scheduler.sweep();
+    op(who, 'handoff', { done: ['x'], next: ['y'] });
     await running(hq, u.id);
     clock.advance(cfg.timers.taskRetryMs);
     launcher.fail = true;

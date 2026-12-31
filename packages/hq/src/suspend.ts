@@ -78,13 +78,13 @@ export class Suspensions {
 
   /**
    * Leads awake over an urgent task that still waits: told of it, or suspended a task for it. Their turn does not count
-   * against maxSlots meanwhile, or the slot they free goes to them and the urgent task waits for the end of their turn.
+   * against maxSlots for that task (and only for it), or the slot they free goes to them and it waits for the end of their turn.
    */
-  deciding(): Set<string> {
+  deciding(): { lead: string; task: number }[] {
     const by = new Map<number, string>();
     for (const id of this.ids()) { const r = this.get(id); if (r) by.set(r.for, r.by); }
-    return new Set(this.s.queue().flatMap((t) => [by.get(t.id), t.priority === 0 ? this.mailbox.get(`task-${t.id}-urgent-wait`)?.to_identity : undefined])
-      .filter((x): x is string => !!x));
+    return this.s.queue().flatMap((t) => [by.get(t.id), t.priority === 0 ? this.mailbox.get(`task-${t.id}-urgent-wait`)?.to_identity : undefined]
+      .flatMap((lead) => (lead ? [{ lead, task: t.id }] : [])));
   }
 
   /** The suspended task of this worker: its mail waits for the task's return, except the owner's (mailbox.waitsForStart). */
@@ -182,6 +182,10 @@ export class Suspensions {
     const r = this.get(t.id);
     if (!r || r.heldAt) return;
     this.set(t.id, { ...r, heldAt: this.store.now() });
+    // Not read before the stop: it must not reach the worker after its return, telling it to stop again.
+    const ask = `task-${t.id}-suspend-${r.at}`;
+    this.mailbox.dropBrief(ask, 'the shift stopped before it was read');
+    if (t.identity) this.mailbox.dropTaskPrompts(t.identity, t.id, 'the shift stopped before it was read', ask);
     this.s.onTaskFrozen?.(t.id, r.by);
     this.store.emit('task.suspended', t.identity, { id: t.id, for: r.for, by: r.by });
   }

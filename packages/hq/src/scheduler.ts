@@ -374,8 +374,6 @@ export class Scheduler {
     const leadShifts = live.filter((s) => s.standing && s.task_id == null);
     const idle = leadShifts.filter((s) => s.state === 'live' && !s.in_turn).length;
     const active = leadShifts.length - idle;
-    const deciding = active ? this.suspensions.deciding() : null;
-    const excused = deciding ? leadShifts.filter((s) => !(s.state === 'live' && !s.in_turn) && deciding.has(s.identity)).length : 0;
     // A shift that just started has not grown to its working size, so MemAvailable still shows its memory as free:
     // for its first minutes a working shift holds RSS_work in full (else every sweep would start another on the same free memory).
     const rampSince = this.store.now() - RAMP_MS;
@@ -392,19 +390,23 @@ export class Scheduler {
     const mem = this.memInfo();
     const starting = [...this.starting.values()].filter((m) => m === LOCAL).length;
     const held = this.heldMb() + Math.max(young, starting) * this.cfg.capacity.rssWorkMb;
-    const c = capacity(this.cfg, mem, tasks + active - excused, held);
+    const c = capacity(this.cfg, mem, tasks + active, held);
     // #224: the machine itself, whatever loads it (a CI runner, a build outside the shifts): over the load or short of
     // memory for one more shift, nothing starts, and the queue says why.
     const { load1, cpus } = this.loadInfo();
     const load = cpus > 0 ? Math.round((load1 / cpus) * 100) / 100 : null;
     const overLoad = load != null && load > this.cfg.capacity.maxLoad;
     const mp = memPressure(this.cfg.capacity, mem);
-    const shortMem = c.free === 0 && tasks + active - excused < this.cfg.capacity.maxSlots && (mp.stalled || mem.availableMb - held - mp.reserveMb < this.cfg.capacity.rssWorkMb);
+    const shortMem = c.free === 0 && tasks + active < this.cfg.capacity.maxSlots && (mp.stalled || mem.availableMb - held - mp.reserveMb < this.cfg.capacity.rssWorkMb);
     const pressure: 'load' | 'memory' | null = overLoad ? 'load' : shortMem ? 'memory' : null;
     // Why memory is short, for the queue's words (pressure-watch): stalling, swap gone, or just not enough free. Over the load too: a p0 waits for it.
+    const awake = new Set(leadShifts.filter((s) => s.state !== 'live' || s.in_turn).map((s) => s.identity));
+    const deciding = awake.size && c.free === 0 && !shortMem ? this.suspensions.deciding().filter((d) => awake.has(d.lead)) : [];
+    const past = deciding.length ? capacity(this.cfg, mem, tasks + active - new Set(deciding.map((d) => d.lead)).size, held).free : 0;
     const memWhy: 'stalled' | 'swap' | null = !shortMem ? null : mp.stalled ? 'stalled' : mp.swapLow ? 'swap' : null;
     return { ...c, free: overLoad ? 0 : c.free, pressure, load, availableMb: Math.round(mem.availableMb), tasks, leads: { active, idle, resting },
-      ...(overLoad ? this.urgentRoom(LOCAL, c.free, shortMem) : {}),
+      ...(overLoad ? this.urgentRoom(LOCAL, c.free || past, shortMem) : {}),
+      ...(past > 0 && !overLoad ? { decidedFor: { free: past, tasks: [...new Set(deciding.map((d) => d.task))] } } : {}),
       ...(memWhy ? { memWhy, psi: mem.psiSome10 ?? null, swapFreeMb: mem.swapFreeMb != null ? Math.round(mem.swapFreeMb) : null } : {}) };
   }
 
@@ -668,7 +670,9 @@ export class Scheduler {
         const nodeFree = new Map(nodes.map((n) => [n.name, n.free]));
         // Task 3602: a machine over its load, for a p0 that has not started: 1 or 0 (urgentRoom).
         const urgentFree = new Map([[LOCAL, here.urgentFree ?? 0], ...nodes.map((n): [string, number] => [n.name, n.urgentFree ?? 0])]);
-        const room = (t: TaskRow, m: string) => Math.max(m === LOCAL ? free : nodeFree.get(m) ?? 0, p0PastLoad(t) ? urgentFree.get(m) ?? 0 : 0);
+        // The lead awake over an urgent task does not hold the slot against it (suspend.ts deciding).
+        let decided = here.decidedFor?.free ?? 0;
+        const room = (t: TaskRow, m: string) => Math.max(m === LOCAL ? free : nodeFree.get(m) ?? 0, m === LOCAL && here.decidedFor?.tasks.includes(t.id) ? decided : 0, p0PastLoad(t) ? urgentFree.get(m) ?? 0 : 0);
         // A standing worker takes one task at a time: one starting in this fill holds it too.
         const busy = new Set([...this.starting.keys()].map((id) => this.task(id)?.identity).filter((x): x is string => !!x));
         let queue = this.queue();
@@ -702,7 +706,7 @@ export class Scheduler {
           this.noRoomSince.delete(t.id);
           if (this.reading.size && [...this.reading.keys()].some((n) => this.couldGoTo(t, n))) continue;
           // The queue is in the order of priority: past the p0s, the room over the load is nobody's.
-          if (free <= 0 && ![...nodeFree.values()].some((n) => n > 0) && !(t.priority === 0 && [...urgentFree.values()].some((n) => n > 0))) break;
+          if (free <= 0 && decided <= 0 && ![...nodeFree.values()].some((n) => n > 0) && !(t.priority === 0 && [...urgentFree.values()].some((n) => n > 0))) break;
           let machine = this.placeFor(t, nodeFree);
           // No room here even past the load (memory, slots): a node that is only over its load takes it.
           if (machine === LOCAL && p0PastLoad(t) && room(t, LOCAL) <= 0) machine = this.placeFor(t, urgentFree);
@@ -731,6 +735,7 @@ export class Scheduler {
           this.lastStartAt.set(t.id, this.store.now());
           this.starting.set(t.id, machine);
           if (t.priority === 0) this.p0Tried.set(machine, { id: t.id, at: this.store.now() });
+          if (machine === LOCAL) decided--;
           if ((machine === LOCAL ? free : nodeFree.get(machine) ?? 0) <= 0) urgentFree.set(machine, 0);
           else if (machine === LOCAL) free--; else nodeFree.set(machine, nodeFree.get(machine)! - 1);
           starts.push(this.start(t, machine).then((ok) => {
