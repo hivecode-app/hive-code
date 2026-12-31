@@ -331,29 +331,34 @@ class _ChatScreenState extends State<ChatScreen> {
   final _rowKeys = <String, GlobalKey>{};
 
   /// What each card showed at the last build: open, answered, replaced, a decision on its way.
-  Map<String, Object> _cardLooks = const {};
+  Map<String, (AskState, String?, bool, bool)> _cardLooks = const {};
 
-  /// A card on screen above the anchor that changed since the last build (answered, here or elsewhere).
-  bool _holdChangedCard(List<_Entry> rows, Map<String, Object> looks) {
+  /// A card on screen that changed since the last build (answered, here or elsewhere).
+  bool _holdChangedCard(List<_Entry> rows, Map<String, (AskState, String?, bool, bool)> looks) {
     for (final MapEntry(:key, :value) in looks.entries) {
       final before = _cardLooks[key];
-      if (before != null && before != value && _holdCard(rows, key)) return true;
+      if (before != null && before != value && _holdCard(rows, key, tapped: value.$4)) return true;
     }
     return false;
   }
 
   /// The anchor goes right above a card on screen, at the place its top is now, so it folds or opens in place
   /// and nothing above it moves. Below the anchor a card keeps its top anyway; at the end the view follows
-  /// the end, as everywhere.
-  bool _holdCard(List<_Entry> rows, String key) {
+  /// the end, as everywhere. One he [tapped] an answer on with its top above the screen (a long question) comes to the top of the screen: folded where it was, it would be out of sight.
+  bool _holdCard(List<_Entry> rows, String key, {bool tapped = false}) {
     if (!scroll.hasClients || scroll.atEnd) return false;
     final t = _entryIndex[key];
-    if (t == null || t >= _split(rows)) return false;
+    if (t == null || !tapped && t >= _split(rows)) return false;
     final box = _rowKeys[key]?.currentContext?.findRenderObject();
     final view = scroll.position.context.notificationContext?.findRenderObject();
     if (box is! RenderBox || view is! RenderBox || !box.attached || !box.hasSize || !view.hasSize) return false;
-    final top = box.localToGlobal(Offset.zero, ancestor: view).dy;
+    var top = box.localToGlobal(Offset.zero, ancestor: view).dy;
     final h = view.size.height;
+    if (tapped && top < 0 && top + box.size.height > 0) {
+      top = 0;
+    } else if (t >= _split(rows)) {
+      return false;
+    }
     if (top < 0 || top >= h || h <= 0) return false;
     _centerLast = t == 0 ? _kTop : rows[t - 1].key;
     scroll.showAnchor(pixels: h - top, relayout: false);
