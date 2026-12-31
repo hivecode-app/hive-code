@@ -385,8 +385,8 @@ class _LineRow extends StatelessWidget {
         Padding(
           padding: EdgeInsetsDirectional.fromSTEB(pending == null ? 68 : 16, pending == null ? 0 : 6, 16, pending == null ? 12 : 6),
           child: pending != null
-              ? DecisionLine(icon: pendingIcon(pending), text: pendingLine(pending), subject: l.text, onUndo: () => store.cancelUndo(AppStore.decisionKey(item!.askId, item.id)))
-              : DecisionKeys(keys: keys!),
+              ? DecisionLine(icon: pendingIcon(pending), text: pendingLine(pending), subject: l.text, onUndo: undoOf(store, pending))
+              : Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [NotTaken(item!.askId, item.id), DecisionKeys(keys: keys!)]),
         ),
       ]);
     }

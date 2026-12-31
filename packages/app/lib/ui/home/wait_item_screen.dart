@@ -73,12 +73,16 @@ class WaitItemScreen extends StatelessWidget {
               if (item.state == WaitState.answered)
                 DoneLine(item.answerLine ?? item.doneLine ?? UiCopy.copy.handled2, icon: item.failed ? 'close' : 'check')
               else if (decided != null)
-                DecisionLine(icon: pendingIcon(decided), text: pendingLine(decided), onUndo: () => store.cancelUndo(AppStore.decisionKey(item.askId, item.id)))
+                DecisionLine(icon: pendingIcon(decided), text: pendingLine(decided), onUndo: undoOf(store, decided))
+              else if (pending != null && !pending.canUndo)
+                DecisionLine(icon: pendingIcon(pending), text: pendingLine(pending))
               else if (pending != null)
                 UndoLine(label: pending.label, onCancel: () => store.cancelUndo(pending.key))
               else if (keys != null) ...[
+                NotTaken(item.askId, item.id),
                 DecisionKeys(keys: keys),
               ] else ...[
+                NotTaken(item.askId, item.id),
                 if (isAsk) AnswerField(item: item, autofocus: item.options.isEmpty),
                 if (isAsk) const SizedBox(height: 12),
                 Wrap(spacing: 8, runSpacing: 8, children: [

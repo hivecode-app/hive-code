@@ -18,7 +18,11 @@ import 'error_report.dart';
 import 'uploads.dart';
 import 'upload_files.dart';
 
-/// One answer waiting out its 3 seconds. The UI renders [label] in place of the buttons.
+/// Where a one-tap answer is: it can still be taken back, on its way, not received yet and going again by itself, or
+/// received by hq.
+enum AnswerPhase { undo, sending, again, taken }
+
+/// One answer from the tap on. The UI renders its line in place of the buttons, until hq's own data says it is closed.
 class PendingAnswer {
   PendingAnswer(this.key, this.to, this.isGo, this.secondsLeft, this.fire, [this.text, String? line]) : _line = line, at = company_time.CompanyTime.now();
   final String key;
@@ -32,7 +36,10 @@ class PendingAnswer {
   final String to;
   final bool isGo;
   int secondsLeft;
-  final Future<void> Function() fire;
+  final Future<CommandResult> Function() fire;
+  void Function()? onFailed;
+  AnswerPhase phase = AnswerPhase.undo;
+  bool get canUndo => phase == AnswerPhase.undo;
   Timer? timer;
 
   /// Its own line instead of "יישלח ל…" (closing a card: "ייסגר בעוד 3 שנ'").
@@ -49,7 +56,7 @@ class PendingAnswer {
 enum ConvSort { recent, working, waiting, name }
 
 class AppStore extends ChangeNotifier {
-  AppStore(this.backend, {this.undoSeconds = 3, this.decisionUndoSeconds = 5, this._prefs, UploadFiles? uploadFiles}) {
+  AppStore(this.backend, {this.undoSeconds = 3, this.decisionUndoSeconds = 5, this.answerAgainFor = kAnswerAgainFor, this._prefs, UploadFiles? uploadFiles}) {
     // ignore: prefer_initializing_formals
     uploads = MediaUploads(backend, files: uploadFiles);
     uploads.addListener(_mediaChanged);
@@ -87,6 +94,7 @@ class AppStore extends ChangeNotifier {
     if (on && !_wasOnline && !_restoring) unawaited(flushOutbox());
     _wasOnline = on;
     _takeProgress();
+    _applyTaken();
     if (data != null) unawaited(refreshPipeline());
     notifyListeners();
   }
@@ -354,37 +362,106 @@ class AppStore extends ChangeNotifier {
     String Function()? lineBuilder,
     String? answerId,
     int? seconds,
+    void Function()? onFailed,
   }) {
-    cancelUndo(key, notify: false);
-    final p = PendingAnswer(
-      key,
-      to,
-      isGo,
-      seconds ?? undoSeconds,
-      () async {
-        final r = await action();
-        if (!r.ok) _failed(r);
-      },
-      text,
-      line,
-    );
-    p.lineBuilder = lineBuilder;
-    p.answerId = answerId;
+    // A second tap before the buttons are gone, here or on another screen of the same item: it is answered already.
+    if (_pending.containsKey(key)) return;
+    _notTaken.remove(key);
+    final p = PendingAnswer(key, to, isGo, seconds ?? undoSeconds, action, text, line)
+      ..lineBuilder = lineBuilder
+      ..answerId = answerId
+      ..onFailed = onFailed;
     _pending[key] = p;
     p.timer = Timer.periodic(const Duration(seconds: 1), (t) {
       p.secondsLeft--;
       if (p.secondsLeft <= 0) {
-        t.cancel();
-        _pending.remove(key);
-        p.fire().whenComplete(notifyListeners);
+        unawaited(_fire(p));
+      } else {
+        notifyListeners();
       }
-      notifyListeners();
     });
     notifyListeners();
   }
 
+  /// How long an answer hq did not get goes again by itself: longer than hq takes to restart.
+  static const kAnswerAgainFor = Duration(seconds: 60);
+  final Duration answerAgainFor;
+
+  /// The answer's time to be taken back is over. It holds the buttons' place until hq has it; what never got to hq
+  /// (no link, hq restarting) goes again, and what hq did not take brings the buttons back and says so.
+  Future<void> _fire(PendingAnswer p) async {
+    if (!p.canUndo) return;
+    p.timer?.cancel();
+    p.phase = AnswerPhase.sending;
+    notifyListeners();
+    // Counted by tries and not by the clock: a phone asleep in the middle did not try all that time.
+    var spent = Duration.zero;
+    var tries = 0;
+    CommandResult r;
+    while (true) {
+      final took = Stopwatch()..start();
+      try {
+        r = await p.fire();
+      } catch (_) {
+        r = CommandResult.localized(() => UiCopy.copy.serverDidNotAccept);
+      }
+      if (_disposed) return;
+      if (r.ok || !r.transient) break;
+      final wait = Duration(seconds: switch (tries++) { 0 => 1, 1 => 2, _ => 4 });
+      spent += wait + (took.elapsed < const Duration(seconds: 12) ? took.elapsed : const Duration(seconds: 12));
+      if (spent > answerAgainFor) break;
+      p.phase = AnswerPhase.again;
+      notifyListeners();
+      final next = Completer<void>();
+      p.timer = Timer(wait, next.complete);
+      await next.future;
+    }
+    if (r.ok) {
+      p.phase = AnswerPhase.taken;
+      _applyTaken();
+    } else {
+      _pending.remove(p.key);
+      if (!r.gone) _notTaken.add(p.key);
+      p.onFailed?.call();
+      _failed(r);
+    }
+    notifyListeners();
+  }
+
+  /// The app is going away: what he tapped goes now, since a closed app has no timer to send it later.
+  void sendAnswersNow() {
+    for (final p in [..._pending.values]) {
+      unawaited(_fire(p));
+    }
+  }
+
+  final _notTaken = <String>{};
+
+  /// His last answer to this item did not get to hq, and its buttons are back.
+  bool notTaken(String? askId, String id) => _notTaken.contains(decisionKey(askId, id)) || _notTaken.contains(id);
+
+  /// What hq took is closed in the data on screen, also when that data is from before (a reload that failed because hq
+  /// restarted). Forgotten once hq's data no longer has the item.
+  void _applyTaken() {
+    final d = data;
+    if (d == null || _pending.isEmpty && _notTaken.isEmpty) return;
+    final here = <String>{};
+    for (final w in [...d.waiting, ...d.checks]) {
+      final keys = [decisionKey(w.askId, w.id), w.id];
+      here.addAll(keys);
+      final p = keys.map((k) => _pending[k]).where((p) => p?.phase == AnswerPhase.taken).firstOrNull;
+      if (p == null || w.state == WaitState.answered) continue;
+      w.state = WaitState.answered;
+      w.failed = p.answerId == 'failed';
+      w.outcome ??= p.answerId;
+      w.answerLineBuilder ??= () => p.line ?? UiCopy.copy.sent;
+    }
+    _pending.removeWhere((k, p) => p.phase == AnswerPhase.taken && !here.contains(k));
+    _notTaken.removeWhere((k) => !here.contains(k));
+  }
+
   void cancelUndo(String key, {bool notify = true}) {
-    _pending.remove(key)?.timer?.cancel();
+    if (_pending[key]?.canUndo ?? false) _pending.remove(key)?.timer?.cancel();
     if (notify) notifyListeners();
   }
 
@@ -392,111 +469,79 @@ class AppStore extends ChangeNotifier {
 
   /// One undo per decision, wherever he tapped it ("מחכה לך" or the card in the conversation): the
   /// same question shows the same folded line and the same "ביטול" in both (#258).
-  static String decisionKey(String? askId, String id) => 'decide:${askId ?? id}';
+  /// A task to check is `check:<n>` on its card and `inbox:<n>` in the lists.
+  static String decisionKey(String? askId, String id) {
+    final k = askId ?? id;
+    return 'decide:${k.startsWith('check:') ? 'inbox:${k.substring(6)}' : k}';
+  }
 
-  /// The decision on its way for this question, if any (within its 5 seconds).
+  /// The decision he took on this question, if any, until hq's data has it too.
   PendingAnswer? decision(String? askId, String id) => _pending[decisionKey(askId, id)];
 
   /// The folded line of a decision: "אישרת" for a GO, "ענית: X" for an answer.
   static String decidedLine(AskOption option) => option.id == 'go' ? UiCopy.copy.approved2('') : UiCopy.copy.answered2('', option.label);
 
-  void answerWait(WaitItem item, AskOption option) {
-    final to = nameOf(item.from);
-    final key = decisionKey(item.askId, item.id);
-    final card = _cardOf(item.from, item.askId);
-    final at = company_time.CompanyTime.now();
-    if (item.kind == WaitKind.awaiting) {
-      // A finished task (#219): "עובד", "לא עובד" or "לא רלוונטי" (#297) folds like any decision, with the same 5 seconds.
-      startUndo(
-        key,
-        to,
-        () async {
+  static String _lineOf(AskOption option, {required bool check}) => check ? kAwaitingOptions.firstWhere((o) => o.id == option.id).label : decidedLine(option);
+
+  /// [onFailed]: it did not get to hq, and waits for him again.
+  void answerWait(WaitItem item, AskOption option, {void Function()? onFailed}) {
+    final to = nameOf(item.from), at = company_time.CompanyTime.now();
+    final check = item.kind == WaitKind.awaiting, go = !check && option.id == 'go';
+    startUndo(
+      decisionKey(item.askId, item.id),
+      to,
+      () async {
+        final r = check
+            ? await backend.awaitingOutcome(item, option.id)
+            : go
+            ? await backend.go(item)
+            : await backend.answerAsk(item.askId ?? item.id, option, from: item.from);
+        if (r.gone) {
+          item.state = WaitState.answered;
+          item.answerLineBuilder = () => r.error ?? UiCopy.copy.handled2;
+        }
+        if (!r.ok) return r;
+        // The item he tapped: a screen can still hold it when the data has a newer copy.
+        item.state = WaitState.answered;
+        if (check) {
+          // "עובד", "לא עובד" or "לא רלוונטי" (#219, #297).
           item.failed = option.id == 'failed';
           item.outcome = option.id;
-          final r = await backend.awaitingOutcome(item, option.id);
-          item.answerLineBuilder = () => kAwaitingOptions.firstWhere((o) => o.id == option.id).label;
-          return r;
-        },
-        lineBuilder: () => kAwaitingOptions.firstWhere((o) => o.id == option.id).label,
-        answerId: option.id,
-        seconds: decisionUndoSeconds,
-      );
-    } else if (option.id == 'go') {
-      startUndo(
-        key,
-        to,
-        () async {
-          final r = await backend.go(item);
-          item.answerLineBuilder = () => UiCopy.copy.approvalSent;
-          _closeCard(card, 'GO', at);
-          return r;
-        },
-        isGo: true,
-        lineBuilder: () => decidedLine(option),
-        seconds: decisionUndoSeconds,
-      );
-    } else {
-      startUndo(
-        key,
-        to,
-        () async {
-          final r = await backend.answerAsk(item.askId ?? item.id, option, from: item.from);
-          item.answerLineBuilder = () => UiCopy.copy.answeredContinues(option.label, to);
-          _closeCard(card, option.label, at);
-          return r;
-        },
-        lineBuilder: () => decidedLine(option),
-        seconds: decisionUndoSeconds,
-      );
-    }
+        }
+        item.answerLineBuilder = () => check
+            ? _lineOf(option, check: true)
+            : go
+            ? UiCopy.copy.approvalSent
+            : UiCopy.copy.answeredContinues(option.label, to);
+        _closeCard(_cardOf(item.from, check ? checkAskId(item) : item.askId), go ? 'GO' : option.label, at);
+        return r;
+      },
+      isGo: go,
+      lineBuilder: () => _lineOf(option, check: check),
+      answerId: check ? option.id : null,
+      seconds: decisionUndoSeconds,
+      onFailed: onFailed,
+    );
   }
 
   void answerCard(AskCard card, AskOption option) {
-    final to = nameOf(card.from);
-    final key = decisionKey(card.askId, card.id);
+    final check = card is CheckCard;
+    final w = check ? data?.checks.where((w) => checkAskId(w) == card.askId).firstOrNull : data?.waiting.where((w) => w.askId != null && w.askId == card.askId).firstOrNull;
+    if (w != null) return answerWait(w, option);
+    if (check) return;
     final at = company_time.CompanyTime.now();
-    if (card is CheckCard) {
-      // A task to check (task 986): its outcome, through the same call as on the task's item.
-      final w = data?.checks.where((w) => checkAskId(w) == card.askId).firstOrNull;
-      if (w == null) return;
-      startUndo(
-        key,
-        to,
-        () async {
-          final r = await backend.awaitingOutcome(w, option.id);
-          _closeCard(card, option.label, at);
-          return r;
-        },
-        lineBuilder: () => kAwaitingOptions.firstWhere((o) => o.id == option.id).label,
-        answerId: option.id,
-        seconds: decisionUndoSeconds,
-      );
-    } else if (option.id == 'go') {
-      startUndo(
-        key,
-        to,
-        () async {
-          final w = data?.waiting.where((w) => w.askId == card.askId).firstOrNull;
-          _closeCard(card, 'GO', at);
-          if (w != null) return backend.go(w);
-          return backend.answerAsk(card.askId ?? card.id, option);
-        },
-        isGo: true,
-        lineBuilder: () => decidedLine(option),
-        seconds: decisionUndoSeconds,
-      );
-    } else {
-      startUndo(
-        key,
-        to,
-        () async {
-          _closeCard(card, option.label, at);
-          return backend.answerAsk(card.askId ?? card.id, option, from: card.from);
-        },
-        lineBuilder: () => decidedLine(option),
-        seconds: decisionUndoSeconds,
-      );
-    }
+    startUndo(
+      decisionKey(card.askId, card.id),
+      nameOf(card.from),
+      () async {
+        final r = await backend.answerAsk(card.askId ?? card.id, option, from: card.from);
+        if (r.ok) _closeCard(_cardOf(card.from, card.askId) ?? card, option.id == 'go' ? 'GO' : option.label, at);
+        return r;
+      },
+      isGo: option.id == 'go',
+      lineBuilder: () => decidedLine(option),
+      seconds: decisionUndoSeconds,
+    );
   }
 
   AskCard? _cardOf(String from, String? askId) => askId == null ? null : data?.chats[from]?.items.whereType<AskCard>().where((c) => c.askId == askId).lastOrNull;
@@ -523,7 +568,8 @@ class AppStore extends ChangeNotifier {
   Future<void> resume(WaitItem item) async => _check(await backend.resume(item));
 
   /// Closing is for good and wakes the worker: it waits the same 3 seconds as any one-tap answer.
-  void dismiss(WaitItem item) => startUndo(item.id, nameOf(item.from), () => backend.dismiss(item), text: (s) => UiCopy.copy.closesS(s));
+  void dismiss(WaitItem item, {void Function()? onFailed}) =>
+      startUndo(item.id, nameOf(item.from), () => backend.dismiss(item), text: (s) => UiCopy.copy.closesS(s), lineBuilder: () => UiCopy.copy.closed, onFailed: onFailed);
 
   Future<void> _check(CommandResult r) async {
     if (!r.ok) {
@@ -789,8 +835,10 @@ class AppStore extends ChangeNotifier {
     if (askId == null) return CommandResult.localized(() => UiCopy.copy.thereNoQuestion);
     final r = await backend.freeAnswer(askId, text);
     if (r.ok) {
-      item.state = WaitState.answered;
-      item.answerLineBuilder = () => UiCopy.copy.answered3(text);
+      for (final w in {item, ...?data?.waiting.where((w) => w.askId == askId)}) {
+        w.state = WaitState.answered;
+        w.answerLineBuilder = () => UiCopy.copy.answered3(text);
+      }
     } else {
       _failed(r);
     }

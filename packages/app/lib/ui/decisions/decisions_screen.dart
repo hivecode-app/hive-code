@@ -157,6 +157,18 @@ class DecisionQueue extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// hq did not get what he decided: it waits for him again, and comes up if nothing else is on the screen.
+  void back(String id) {
+    if (done.remove(id) == null) return;
+    if (lastId == id) {
+      _lastTimer?.cancel();
+      lastId = null;
+      _undo = null;
+    }
+    current ??= id;
+    notifyListeners();
+  }
+
   /// The pile closed: what he decided leaves it, so the next visit counts from one ("1 מתוך 2", not "4 מתוך 5"). The
   /// last one stays while its "ביטול" lasts.
   void close() {
@@ -241,7 +253,7 @@ typedef StackActs = ({StackAct? yes, StackAct? no, List<StackAct> more});
 StackActs actsOf(BuildContext context, WaitItem item) {
   final store = StoreScope.read(context);
   void answer(AskOption o) {
-    store.answerWait(item, o);
+    store.answerWait(item, o, onFailed: () => decisionQueue.back(item.id));
     final key = AppStore.decisionKey(item.askId, item.id);
     decisionQueue.decided(item, AppStore.decidedLine(o), undo: () => store.cancelUndo(key));
   }
@@ -260,7 +272,7 @@ StackActs actsOf(BuildContext context, WaitItem item) {
       return (
         yes: opt(item.options.first, primary: true),
         no: StackAct(UiCopy.copy.no, 'close', () {
-          store.dismiss(item);
+          store.dismiss(item, onFailed: () => decisionQueue.back(item.id));
           decisionQueue.decided(item, UiCopy.copy.deferred3, icon: 'do_not_disturb_on', undo: () => store.cancelUndo(item.id));
         }),
         more: const [],
@@ -394,6 +406,7 @@ class _DecisionStackState extends State<DecisionStack> {
                                       child: _Pile(key: _pile, item: item, next: next, acts: acts!),
                                     ),
                             ),
+                            if (item != null) Padding(padding: const EdgeInsets.symmetric(horizontal: 16), child: NotTaken(item.askId, item.id)),
                             if (item != null) _Foot(acts: acts!, onAct: _act),
                             const _LastLine(),
                           ]),

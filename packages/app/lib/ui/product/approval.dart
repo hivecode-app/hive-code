@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../data/store.dart';
 import '../../l10n/app_localizations.dart';
+import '../../l10n/ui_copy.dart';
 import '../../model/models.dart';
 import '../../native/open_url.dart';
 import '../../theme/tokens.dart';
@@ -46,22 +47,44 @@ Future<void> showApproval(BuildContext context, WaitItem item) => showModalBotto
   ),
 );
 
-class ApprovalSheet extends StatelessWidget {
+class ApprovalSheet extends StatefulWidget {
   const ApprovalSheet({super.key, required this.item});
   final WaitItem item;
   @override
+  State<ApprovalSheet> createState() => _ApprovalSheetState();
+}
+
+class _ApprovalSheetState extends State<ApprovalSheet> {
+  WaitItem get item => widget.item;
+
+  /// He approved it here: once hq has it there is nothing left to do on this page.
+  bool _approved = false;
+
+  void _closeWhenTaken() {
+    if (!_approved || item.state != WaitState.answered) return;
+    _approved = false;
+    WidgetsBinding.instance.addPostFrameCallback((_) => _close());
+  }
+
+  /// A tap on "close" while the page is already going must not take the screen under it too.
+  void _close() {
+    if (mounted && (ModalRoute.of(context)?.isCurrent ?? false)) Navigator.pop(context);
+  }
+
+  @override
   Widget build(BuildContext context) {
     final store = StoreScope.of(context), p = context.p, l = AppLocalizations.of(context);
+    _closeWhenTaken();
     final d = store.data!;
     final parts = approvalParts(item);
     final pending = store.decision(item.askId, item.id);
-    final unavailable = pending != null || item.state == WaitState.answered || d.superseded(item);
+    final superseded = d.superseded(item);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Row(
           children: [
-            IBtn('close', tip: l.close, onTap: () => Navigator.pop(context)),
+            IBtn('close', tip: l.close, onTap: _close),
             const Spacer(),
             TextButton(
               onPressed: () {
@@ -122,15 +145,6 @@ class ApprovalSheet extends StatelessWidget {
                     child: Btn(l.pullRequest, icon: 'call_merge', height: 40, fontSize: 13.5, hpad: 14, onTap: () => openExternalUrl(parts.pr!)),
                   ),
                 ],
-                if (pending != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 20),
-                    child: DecisionLine(
-                      icon: 'check_circle',
-                      text: pendingLine(pending),
-                      onUndo: () => store.cancelUndo(AppStore.decisionKey(item.askId, item.id)),
-                    ),
-                  ),
               ],
             ),
           ),
@@ -144,9 +158,30 @@ class ApprovalSheet extends StatelessWidget {
             top: false,
             child: Builder(
               builder: (context) {
+                // What he chose stands where the button was, and "ביטול" where "לא עכשיו" was: a second quick tap on the
+                // same place does nothing.
+                if (pending != null || item.state == WaitState.answered) {
+                  final said = Container(
+                    constraints: const BoxConstraints(minHeight: 48),
+                    alignment: AlignmentDirectional.centerStart,
+                    child: Semantics(
+                      liveRegion: true,
+                      child: DecisionLine(
+                        icon: pending == null ? 'check_circle' : pendingIcon(pending),
+                        text: pending == null ? item.answerLine ?? UiCopy.copy.handled2 : pendingLine(pending),
+                      ),
+                    ),
+                  );
+                  if (pending == null || !pending.canUndo) return said;
+                  final undo = OutlinedButton(onPressed: () => store.cancelUndo(pending.key), style: OutlinedButton.styleFrom(minimumSize: const Size(0, 48)), child: Text(l.cancel));
+                  if (MediaQuery.textScalerOf(context).scale(1) >= 1.5) {
+                    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [undo, const SizedBox(height: 10), said]);
+                  }
+                  return Row(children: [Expanded(flex: 5, child: undo), const SizedBox(width: 10), Expanded(flex: 7, child: said)]);
+                }
                 final buttons = [
                   OutlinedButton(
-                    onPressed: unavailable
+                    onPressed: superseded
                         ? null
                         : () {
                             store.notNow(item);
@@ -155,7 +190,12 @@ class ApprovalSheet extends StatelessWidget {
                     child: Text(l.notNow),
                   ),
                   FilledButton(
-                    onPressed: unavailable ? null : () => store.answerWait(item, AskOption(id: 'go', label: l.approve, primary: true)),
+                    onPressed: superseded
+                        ? null
+                        : () {
+                            _approved = true;
+                            store.answerWait(item, AskOption(id: 'go', label: l.approve, primary: true));
+                          },
                     style: FilledButton.styleFrom(minimumSize: const Size(0, 48)),
                     child: Text(item.action == 'release' ? l.releaseToUsers : l.approve),
                   ),
@@ -164,16 +204,17 @@ class ApprovalSheet extends StatelessWidget {
                   return Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     mainAxisSize: MainAxisSize.min,
-                    children: [buttons[0], const SizedBox(height: 10), buttons[1]],
+                    children: [NotTaken(item.askId, item.id), buttons[0], const SizedBox(height: 10), buttons[1]],
                   );
                 }
-                return Row(
+                final row = Row(
                   children: [
                     Expanded(flex: 5, child: buttons[0]),
                     const SizedBox(width: 10),
                     Expanded(flex: 7, child: buttons[1]),
                   ],
                 );
+                return Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [NotTaken(item.askId, item.id), row]);
               },
             ),
           ),

@@ -174,11 +174,39 @@ String _oneLine(String answer) {
   return '${paragraphDirection(a) == TextDirection.rtl ? kRLI : kLRI}$a$kPDI';
 }
 
-/// The line while it can still be taken back: "אישרת · 02:14".
-String pendingLine(PendingAnswer p) => '${p.line ?? UiCopy.copy.sent} · ${hm(p.at)}';
+/// What he decided, from the tap on: "אישרת · 02:14". It says so when hq does not have it yet.
+String pendingLine(PendingAnswer p) => p.phase == AnswerPhase.again ? UiCopy.copy.answerAgain : '${p.line ?? UiCopy.copy.sent} · ${hm(p.at)}';
+
+/// "ביטול" beside the line, only while nothing was sent.
+VoidCallback? undoOf(AppStore store, PendingAnswer p) => p.canUndo ? () => store.cancelUndo(p.key) : null;
+
+/// Over the buttons that came back: his answer did not get to hq. Nothing when it did, or there was none.
+class NotTaken extends StatelessWidget {
+  const NotTaken(this.askId, this.id, {super.key});
+  final String? askId;
+  final String id;
+
+  @override
+  Widget build(BuildContext context) {
+    UiCopy.watch(context);
+    if (!StoreScope.of(context).notTaken(askId, id)) return const SizedBox.shrink();
+    final p = context.p;
+    return Semantics(
+      liveRegion: true,
+      child: Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Ic('error', size: 18, color: p.text),
+          const SizedBox(width: 6),
+          Expanded(child: Text(UiCopy.copy.answerNotTaken, style: T.small.copyWith(color: p.text))),
+        ]),
+      ),
+    );
+  }
+}
 
 /// Its icon: `close` for "לא עובד" (#219), `do_not_disturb_on` for "לא רלוונטי" (#297), `check_circle` for the rest.
-String pendingIcon(PendingAnswer p) => switch (p.answerId) {
+String pendingIcon(PendingAnswer p) => p.phase == AnswerPhase.again ? 'autorenew' : switch (p.answerId) {
   'failed' => 'close', 'irrelevant' => 'do_not_disturb_on',
   _ => switch (p.line) { InputCopy.v8 => 'close', InputCopy.v9 => 'do_not_disturb_on', _ => 'check_circle' },
 };
