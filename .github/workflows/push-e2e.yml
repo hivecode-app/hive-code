@@ -6,6 +6,15 @@ on:
 permissions:
   contents: read
 jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: subosito/flutter-action@v2
+        with: { flutter-version: 3.47.2, channel: stable, cache: true }
+      - run: cd packages/app && flutter build apk --config-only && cd android && ./gradlew :app:testDebugUnitTest
   web:
     runs-on: ubuntu-24.04
     timeout-minutes: 8
@@ -25,13 +34,17 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 24, cache: npm }
       - run: npm ci --no-audit --no-fund
+      - id: apk
+        uses: actions/cache@v4
+        with: { path: packages/app/build/app/outputs/flutter-apk/app-release.apk, key: "apk-${{ hashFiles('packages/app/android/**', 'packages/app/lib/**', 'packages/app/pubspec.lock') }}" }
       - uses: subosito/flutter-action@v2
+        if: steps.apk.outputs.cache-hit != 'true'
         with: { flutter-version: 3.47.2, channel: stable, cache: true }
-      - name: build (R8 release, cleartext only here, so the test can sign it in)
+      - if: steps.apk.outputs.cache-hit != 'true'
+        name: build (R8 release, cleartext only here, so the test can sign it in)
         run: |
           sed -i 's/android:allowBackup="false"/android:allowBackup="false" android:usesCleartextTraffic="true"/' packages/app/android/app/src/main/AndroidManifest.xml
           cd packages/app && flutter build apk --release --target-platform android-x64
-          cd android && ./gradlew :app:testReleaseUnitTest -q
       - name: kvm
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
