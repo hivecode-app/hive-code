@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, createVerify } from 'node:crypto';
+import { Pusher } from '../src/push.ts';
 import { makeEnv, until } from './helpers.ts';
 import { quiet } from './quiet.ts';
 import { FcmError, fcmSender, type FcmMessage } from '../src/fcm.ts';
@@ -207,7 +208,16 @@ test('phone without Firebase: an empty Web Push with hq\'s own key, tried again 
     await hq.pusher.sweepUnacked();
     assert.equal(alerts().length, 2, 'once');
 
+    // Just registered: Google may say "gone" for some seconds, so it stays and the sweep sends again.
+    fail = 410;
+    await hq.pusher.notifyMessage({ identity: 'eli', title: 'אלי', body: '', message: 'm1' });
+    assert.equal(hq.pusher.registered('phone'), true);
+    fail = 0;
+    await hq.pusher.sweepUnacked();
+    assert.equal(alerts().length, 3);
+
     // Registered with another key, or gone: hq says so, and the phone registers again.
+    clock.advance(3 * 60_000);
     fail = 403;
     await hq.pusher.notifyMessage({ identity: 'eli', title: 'אלי', body: '', message: 'm1' });
     assert.equal(hq.pusher.registered('phone'), false);
@@ -229,5 +239,24 @@ test('browser: one subscription per device, gone when the device is revoked; an 
     const go = hq.inbox.add({ kind: 'go', from_identity: 'adi', title: 'GO', blocking: true });
     await until(() => hq.inbox.get(go.id)!.pushed_at != null, 'notify ran');
     assert.match(hq.store.db.prepare('SELECT push_error FROM inbox WHERE id = ?').pluck().get(go.id) as string, /no phone or browser/);
+  } finally { await env.cleanup(); }
+});
+
+test('browser: "gone" right after it subscribed is tried again, and later it is dropped', async (t) => {
+  const waits = Pusher.freshRetryMs;
+  Pusher.freshRetryMs = [1, 1];
+  t.after(() => { Pusher.freshRetryMs = waits; });
+  let gone = 2, got = 0;
+  const env = await makeEnv({ deps: { webPush: async () => { if (gone-- > 0) throw Object.assign(new Error('gone'), { statusCode: 410 }); got++; } } });
+  try {
+    const { hq, clock } = env;
+    const say = () => hq.pusher.notifyMessage({ identity: 'eli', title: 'אלי', body: '', message: 'm1' });
+    hq.pusher.subscribe({ endpoint: 'https://push.example/1', keys: { p256dh: 'p', auth: 'a' } });
+    await say();
+    assert.equal(got, 1);
+    clock.advance(3 * 60_000);
+    gone = 1;
+    await say();
+    assert.equal(hq.store.db.prepare('SELECT COUNT(*) FROM push_subscriptions').pluck().get(), 0);
   } finally { await env.cleanup(); }
 });

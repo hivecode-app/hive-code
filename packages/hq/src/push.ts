@@ -47,6 +47,9 @@ const PHONE_ENDPOINT = 'https://fcm.googleapis.com/fcm/send/';
 const ALERT_TTL_SEC = 24 * 3600;
 /** A phone's failed alert is sent again by the 30 s sweep, this many times. */
 const MAX_RESENDS = 20;
+/** Google can answer "gone" for seconds after a registration was made (seen up to 7 s): until this age it is not dropped. */
+const FRESH_MS = 2 * 60_000;
+const gone = (status?: number): boolean => status === 403 || status === 404 || status === 410;
 export type TelegramSend = (text: string) => Promise<void>;
 
 export function telegramVia(cmd: string, chat: string): TelegramSend {
@@ -58,7 +61,7 @@ export function telegramVia(cmd: string, chat: string): TelegramSend {
   });
 }
 
-interface PhoneRow { device: string; token: string; failures: number; acked_at: number | null; pending_since: number | null }
+interface PhoneRow { device: string; token: string; created_at: number; failures: number; acked_at: number | null; pending_since: number | null }
 
 export class Pusher {
   private webSend: WebPushSend;
@@ -119,6 +122,7 @@ export class Pusher {
     this.store.db.prepare('DELETE FROM fcm_tokens WHERE token = ? AND device != ?').run(token, device);
     this.store.db.prepare(`INSERT INTO fcm_tokens (device, token, created_at) VALUES (?, ?, ?)
       ON CONFLICT(device) DO UPDATE SET token = excluded.token, failures = 0, pending_since = NULL,
+        created_at = CASE WHEN fcm_tokens.token = excluded.token THEN fcm_tokens.created_at ELSE excluded.created_at END,
         acked_at = CASE WHEN fcm_tokens.token = excluded.token THEN fcm_tokens.acked_at ELSE NULL END`).run(device, token, this.store.now());
   }
 
@@ -139,7 +143,7 @@ export class Pusher {
 
   /** The phones hq can push to: a Firebase token only when hq has the Firebase key. */
   private phones(): PhoneRow[] {
-    const rows = this.store.db.prepare('SELECT device, token, failures, acked_at, pending_since FROM fcm_tokens').all() as PhoneRow[];
+    const rows = this.store.db.prepare('SELECT device, token, created_at, failures, acked_at, pending_since FROM fcm_tokens').all() as PhoneRow[];
     return this.fcm ? rows : rows.filter((r) => r.token.startsWith(WEB_TOKEN));
   }
 
@@ -150,7 +154,7 @@ export class Pusher {
     } catch (e) {
       const status = (e as { statusCode?: number }).statusCode ?? 0;
       // 403: registered with another VAPID key. Gone either way: the phone sees it is not registered and does it again.
-      throw new FcmError(`web push ${status} ${(e as Error).message}`, status, status === 403 || status === 404 || status === 410);
+      throw new FcmError(`web push ${status} ${(e as Error).message}`, status, gone(status));
     }
   }
 
@@ -169,7 +173,7 @@ export class Pusher {
           .run(this.store.now(), msg.priority === 'high' ? 1 : 0, t.device); // a quiet sync that got out does not settle an alert that did not
       } catch (e) {
         errors.push(`fcm ${(e as Error).message}`);
-        if (e instanceof FcmError && e.unregistered) this.unregisterFcm(t.device);
+        if (e instanceof FcmError && e.unregistered && !(t.token.startsWith(WEB_TOKEN) && this.fresh(t.created_at))) this.unregisterFcm(t.device);
         else this.store.db.prepare('UPDATE fcm_tokens SET failures = failures + 1 WHERE device = ?').run(t.device);
       }
     }
@@ -233,19 +237,33 @@ export class Pusher {
     return { subs: a.subs + b.subs, delivered: a.delivered + b.delivered, errors: [...a.errors, ...b.errors] };
   }
 
+  private fresh(createdAt: number): boolean { return this.store.now() - createdAt < FRESH_MS; }
+
+  /** The waits before a browser just registered is tried again; a phone has the sweep for that. */
+  static freshRetryMs = [5_000, 15_000];
+  private async sendBrowser(s: { endpoint: string; keys: string; created_at: number }, payload: string): Promise<void> {
+    for (let i = 0; ; i++) {
+      try { await this.webSend({ endpoint: s.endpoint, keys: JSON.parse(s.keys) as PushSubscriptionJSON['keys'] }, payload); return; } catch (e) {
+        const wait = Pusher.freshRetryMs[i];
+        if (wait == null || !gone((e as { statusCode?: number }).statusCode) || !this.fresh(s.created_at)) throw e;
+        await new Promise((r) => { setTimeout(r, wait); });
+      }
+    }
+  }
+
   private async sendAll(payload: string): Promise<{ subs: number; delivered: number; errors: string[] }> {
-    const subs = this.store.db.prepare('SELECT endpoint, keys FROM push_subscriptions').all() as { endpoint: string; keys: string }[];
+    const subs = this.store.db.prepare('SELECT endpoint, keys, created_at FROM push_subscriptions').all() as { endpoint: string; keys: string; created_at: number }[];
     let delivered = 0;
     const errors: string[] = [];
     for (const s of subs) {
       try {
-        await this.webSend({ endpoint: s.endpoint, keys: JSON.parse(s.keys) as PushSubscriptionJSON['keys'] }, payload);
+        await this.sendBrowser(s, payload);
         delivered++;
         this.store.db.prepare('UPDATE push_subscriptions SET last_ok_at = ?, failures = 0 WHERE endpoint = ?').run(this.store.now(), s.endpoint);
       } catch (e) {
         const status = (e as { statusCode?: number }).statusCode;
         errors.push(`${status ?? ''} ${(e as Error).message}`.trim());
-        if (status === 404 || status === 410) this.unsubscribe(s.endpoint);
+        if (gone(status) && !this.fresh(s.created_at)) this.unsubscribe(s.endpoint);
         else this.store.db.prepare('UPDATE push_subscriptions SET failures = failures + 1 WHERE endpoint = ?').run(s.endpoint);
       }
     }
