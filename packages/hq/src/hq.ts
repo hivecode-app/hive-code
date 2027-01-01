@@ -38,9 +38,11 @@ import { Watchdog } from './watchdog.ts';
 import { workerLoad } from './worker-load.ts';
 import { Rotator } from './rotation.ts';
 import { ProbeRunner, registerProbeKinds } from './probes.ts';
+import { setProbeSshDir } from './probe-ssh.ts';
 import { loadProbeKinds } from './probe-kit.ts';
 import { backupKind } from './backup-probe.ts';
 import { tlsExpiryKind } from './tls-expiry.ts';
+import { tlsValidKind } from './tls-valid.ts';
 import { Pusher, loadOrCreateVapid, telegramVia, type TelegramSend, type WebPushSend } from './push.ts';
 import { fcmFromFile, type FcmSend } from './fcm.ts';
 import { backupOnce } from './backup.ts';
@@ -300,6 +302,7 @@ export class Hq {
       await this.pollNode(n);
       return n.status;
     };
+    setProbeSshDir(cfg.stateDir);
     this.probes = new ProbeRunner(this.store, cfg, this.mailbox, this.inbox);
     this.pusher = new Pusher(this.store, this.inbox, this.auth, cfg, loadOrCreateVapid(cfg.stateDir, cfg.pushContact),
       deps.telegram ?? (cfg.telegramChat ? telegramVia(cfg.telegramCmd, cfg.telegramChat) : null), deps.webPush,
@@ -638,7 +641,7 @@ export class Hq {
     if (this.cfg.codexLean && this.store.getMeta('codex.lean_active') !== '1') this.store.setMeta('codex.lean_since', String(this.store.now()));
     this.store.setMeta('codex.lean_active', this.cfg.codexLean ? '1' : '0');
     // The company's own probe kinds (probe-kit.ts), before the charters are read: a probe of a kind not loaded is unsupported, and told.
-    registerProbeKinds([backupKind, tlsExpiryKind]);  // the engine's own kinds on the same hooks (backup-probe.ts, tls-expiry.ts)
+    registerProbeKinds([backupKind, tlsExpiryKind, tlsValidKind]);  // the engine's own kinds on the same hooks (backup-probe.ts, tls-expiry.ts, tls-valid.ts)
     const pk = await loadProbeKinds(this.cfg.probeKindsDir ?? probeKindsDir(this.cfg.stateDir, this.cfg.companyDir));
     if (pk.kinds.length || pk.ownerWhenFull.length || pk.errors.length) this.store.emit('probes.kinds', this.cfg.monitoringLeadId, { ...pk, ownerWhenFull: pk.ownerWhenFull.map((r) => r.probe) });
     this.ownerWhenFull.rules = pk.ownerWhenFull;

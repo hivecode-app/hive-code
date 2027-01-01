@@ -38,6 +38,20 @@ export function overTargetPct(percentiles: Map<number, number>, targetNs = TARGE
   return 0;
 }
 
+/** The time the loop is frozen past TARGET_MS from now on, until the returned function is called: it stops the clock and answers in ms. */
+export function watchFreezes(): () => number {
+  let last = performance.now(), frozen = 0;
+  const look = () => {
+    const now = performance.now(), late = now - last - TICK_MS;
+    last = now;
+    if (late >= TARGET_MS) frozen += late;
+  };
+  const t = setInterval(look, TICK_MS);
+  t.unref();
+  // The last look too: what waited on the freeze may run before the interval does.
+  return () => { clearInterval(t); look(); return Math.round(frozen); };
+}
+
 interface Activity { what: string; start: number; end: number | null }
 export interface StallReport {
   ms: number;

@@ -5,7 +5,8 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse } from 'yaml';
 import { HANG_MS, makeEnv, until, wakesFor } from './helpers.ts';
-import { ProbeRunner, loadProbes, parseCharterProbes, parseDuration, runHttpProbe, cachedLookup, DNS_SLOW_MS, DNS_TTL_MS, DNS_STALE_MS, runDiskProbe, runLatencyProbe, parsePing, pingBreaches, sshWitness, sshPingWitness, jitterDigest, backfillLatencyRows, parsePingEvidence, runKubeletProbe, parseKubeletVersions, runRunnersProbe } from '../src/probes.ts';
+import { watchFreezes } from '../src/loop-watch.ts';
+import { type ProbeOutcome, ProbeRunner, loadProbes, parseCharterProbes, parseDuration, runHttpProbe, cachedLookup, DNS_SLOW_MS, DNS_TTL_MS, DNS_STALE_MS, runDiskProbe, runLatencyProbe, parsePing, pingBreaches, sshWitness, sshPingWitness, jitterDigest, backfillLatencyRows, parsePingEvidence, runKubeletProbe, parseKubeletVersions, runRunnersProbe } from '../src/probes.ts';
 import { parseRunners, runnersCommand, runnersRound, durationText } from '../src/runners.ts';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, chmodSync } from 'node:fs';
@@ -849,6 +850,49 @@ test('backfill: rows from before v32 get jitter/loss/avg/mdev from their error t
     hq.probes.reload();
     assert.equal((hq.store.db.prepare(`SELECT jitter FROM probe_results WHERE probe_id = 'tiki-bot-go/net-vmi1001'`).get() as { jitter: number }).jitter, 1);
   } finally { await env.cleanup(); }
+});
+
+test('hq frozen in the middle of an http probe: asked again, and frozen again it is unknown, never a failure of the service', async () => {
+  const env = await makeEnv({ projects: { 'tiki-bot-go': `---
+project: tiki-bot-go
+status: active
+monitoring:
+  - { id: api, http: 'http://127.0.0.1:1/health', every: 60s, fail_after: 1, max_latency: 2s }
+---
+` } });
+  try {
+    const { hq, clock } = env;
+    hq.probes.witness = null;
+    const key = 'tiki-bot-go/api';
+    let runs = 0, frozen: number[] = [], out: ProbeOutcome[] = [];
+    hq.probes.freezes = () => { const ms = frozen.shift() ?? 0; return () => ms; };
+    hq.probes.run = async () => { runs++; return out.shift()!; };
+    const timeout: ProbeOutcome = { ok: false, status: null, latencyMs: 10_000, error: 'timeout' };
+    const slow: ProbeOutcome = { ok: false, status: 200, latencyMs: 6000, slow: true, error: '6000ms' };
+    const fine: ProbeOutcome = { ok: true, status: 200, latencyMs: 40, error: null };
+    const round = async (f: number[], o: ProbeOutcome[]) => { clock.advance(61_000); runs = 0; frozen = f; out = o; await hq.probes.tick(); return hq.probes.state(key)!.consecutive_failures; };
+    const faults = () => (hq.store.db.prepare(`SELECT data FROM events WHERE type = 'probe.measurer_fault' ORDER BY seq`).all() as { data: string }[]).map((r) => JSON.parse(r.data));
+    assert.equal(await round([12_000, 0], [timeout, fine]), 0);
+    assert.equal(runs, 2, 'asked again at once');
+    assert.equal(await round([5000, 1500], [slow, timeout]), 0, 'frozen both times: unknown');
+    assert.deepEqual(faults().map((f) => [f.kind, f.probes]), [['hq_stall', [{ probe: key, ms: 12_000 }]], ['hq_stall', [{ probe: key, ms: 5000 }, { probe: key, ms: 1500 }]]]);
+    assert.equal(hq.probes.state(key)!.anomaly_open, 0);
+    // What a freeze doesn't explain counts as ever: an answer with a wrong status, a failure with the loop free, one that comes back so.
+    assert.equal(await round([5000], [{ ok: false, status: 500, latencyMs: 9000, error: 'status 500' }]), 1);
+    assert.equal(runs, 1);
+    await round([0], [fine]);
+    assert.equal(await round([900], [timeout]), 1);
+    await round([0], [fine]);
+    assert.equal(await round([5000, 0], [timeout, timeout]), 1, 'down also with the loop free');
+  } finally { await env.cleanup(); }
+});
+
+test('watchFreezes: a loop held shows, also when what waited runs first; a free one does not', async () => {
+  const held = watchFreezes();
+  const until = performance.now() + 600;
+  while (performance.now() < until) { /* the loop is held */ }
+  assert.ok(held() >= 500);
+  assert.equal(watchFreezes()(), 0);
 });
 
 test('sshPingWitness: all hosts in one ssh, a summary per host; ssh failure or nothing readable = unavailable', async () => {
