@@ -132,7 +132,7 @@ export interface ProbeKind {
   run(p: ProbeSpec, ctx: ProbeContext): Promise<ProbeOutcome>;
   /** Not run by the tick: its `tick` starts its own reads (a long one doesn't hold the other probes) and records them (ctx.record). */
   alone?: boolean;
-  /** The probe as the tick runs it (what it learned since the charter, say). */
+  /** The probe as it is run, by the tick and by ctx.run (what it learned since the charter, say). */
   prepare?(p: ProbeSpec, ctx: ProbeContext): ProbeSpec;
   /** Every tick, before the tick's own runs, with this kind's probes. Not awaited. */
   tick?(probes: ProbeSpec[], ctx: ProbeContext, now: number): void;
