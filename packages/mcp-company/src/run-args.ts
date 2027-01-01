@@ -65,8 +65,13 @@ export function runEnv(base: NodeJS.ProcessEnv, lease: string, task: number | nu
   return { ...base, PATH: [shimDir, ...path].join(':'), COMPANY_RUN_LEASE: lease, [QUEUED]: '1', COMPANY_RUN_SHIM: shimDir, ...(task != null ? { COMPANY_RUN_TASK: String(task) } : {}) };
 }
 
+/** Under the shifts (Nice=5). An ssh from another machine starts at 0, and its build ran level with hq. Only up: a user cannot
+ *  lower a nice, and systemd-run refuses to start when asked to. */
+export const RUN_NICE = 10;
+
 /** The command line of the scope: the ceiling of the class around the worker's command. No `--collect`: a scope the kernel
- *  stopped at its ceiling stays, so company-run can read why it ended, and removes it. No swap: with it a command went past its ceiling into the disk. */
-export function systemdRunArgs(lease: string, plan: ScopePlan, cmd: string[]): string[] {
-  return ['--user', '--scope', '--quiet', `--unit=${unitOf(lease)}`, '-p', `MemoryMax=${plan.memoryMax}`, '-p', 'MemorySwapMax=0', '-p', `CPUWeight=${plan.cpuWeight}`, ...(plan.cpuQuota ? ['-p', `CPUQuota=${plan.cpuQuota}`] : []), ...runtimeMax(plan), '--', ...cmd];
+ *  stopped at its ceiling stays, so company-run can read why it ended, and removes it. No swap: with it a command went past its ceiling into the disk.
+ *  nice: the one company-run has now. */
+export function systemdRunArgs(lease: string, plan: ScopePlan, cmd: string[], nice = 0): string[] {
+  return ['--user', '--scope', '--quiet', `--nice=${Math.max(RUN_NICE, nice)}`, `--unit=${unitOf(lease)}`, '-p', `MemoryMax=${plan.memoryMax}`, '-p', 'MemorySwapMax=0', '-p', `CPUWeight=${plan.cpuWeight}`, ...(plan.cpuQuota ? ['-p', `CPUQuota=${plan.cpuQuota}`] : []), ...runtimeMax(plan), '--', ...cmd];
 }
