@@ -2930,7 +2930,7 @@
   "setupCommandAccess": "Run commands and read, change or delete files on this server",
   "setupTermsBody": "MIT License. This software is provided as is, without warranty. You are solely responsible for all actions on your server and accounts. Token usage is high and may exhaust your subscription sooner.",
   "workSettingsTitle": "Work settings",
-  "workParallelAuto": "How many workers run at once follows the server: its free memory and its load.",
+  "workParallelAuto": "The server's free memory and load set how many workers run.",
   "workAutoAccounts": "Switch Claude accounts automatically",
   "workAutoMode": "Auto permission mode for new tasks",
   "workAutoModeAbout": "Claude checks each action of the worker and can block it. When off, workers have full access. Tasks that already started do not change.",

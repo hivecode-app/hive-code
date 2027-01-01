@@ -481,7 +481,17 @@ export class Scheduler {
    * somebody to finish. What the leases have of it comes off (heldMb counts what they may still take).
    */
   runsKeptMb(machine: string): number {
-    return Math.max(0, this.sized(machine).runsMb - this.runsHeldMb(machine));
+    return Math.max(0, this.runsShareMb(machine) - this.runsHeldMb(machine));
+  }
+
+  /** All the memory a machine keeps for heavy runs, with what they hold of it. */
+  runsShareMb(machine: string): number { return this.sized(machine).runsMb; }
+
+  /** The machine is over its load (its load average per core), or a node's is not known. */
+  overLoad(machine: string): boolean {
+    const n = machine === LOCAL ? undefined : this.nodes?.get(machine);
+    const { load1, cpus } = machine === LOCAL ? this.loadInfo() : n?.status ?? { load1: Infinity, cpus: 1 };
+    return cpus > 0 && load1 / cpus > (n?.def.maxLoad ?? this.cfg.capacity.maxLoad);
   }
 
   /** The queue of heavy runs is long, and one more worker only makes it longer: a new task that is not urgent waits. In minutes, or null. */
@@ -890,15 +900,17 @@ export class Scheduler {
         return t.identity && this.shifts.current(t.identity) ? `${t.machine} כבוי` : 'מתחילה עכשיו';
       }
       if (!there?.up) return `מחכה ל-${t.machine}, שלא עונה`;
+      const runs = there.free > 0 ? this.runsHold(t, t.machine) : null;
+      if (runs != null) return runsReason(runs);
       if (there.free > 0 || (p0 && there.urgentFree)) return 'מתחילה עכשיו';
-      if (p0 && there.urgentHeld === 'turn') return turn(t.machine);
+      if (p0 && there.urgentHeld === 'turn' && !there.ramp) return turn(t.machine);
       if (there.ramp) return RAMP_REASON;
       return there.busy && !(p0 && there.urgentHeld === 'slots') ? `${t.machine} עמוס` : capReason(t.machine);
     }
     const runs = free > 0 || (there?.free ?? 0) > 0 ? this.runsHold(t, (there?.free ?? 0) > 0 ? there!.name : LOCAL) : null;
     if (runs != null) return runsReason(runs);
     if (free > 0 || (there?.free ?? 0) > 0 || (p0 && (slots.urgentFree || there?.urgentFree))) return 'מתחילה עכשיו';
-    if (p0 && slots.urgentHeld === 'turn') return turn(LOCAL);
+    if (p0 && slots.urgentHeld === 'turn' && !slots.ramp) return turn(LOCAL);
     if (slots.ramp) return RAMP_REASON;
     return slots.pressure && !(p0 && slots.urgentHeld === 'slots') ? BUSY_REASON : CAP_REASON;
   }
@@ -914,7 +926,7 @@ export class Scheduler {
   waitsForMachine(t: TaskRow, slots: SlotsView): { machine: string; ready: boolean; turn?: boolean } | null {
     const why = this.waitReason(t, slots);
     if (why === BUSY_REASON) return { machine: LOCAL, ready: false };
-    if (why === turnReason(t.machine ?? LOCAL)) return { machine: t.machine ?? LOCAL, ready: false, turn: true };
+    if (why === turnReason(t.machine ?? LOCAL) || (why === RAMP_REASON && p0PastLoad(t))) return { machine: t.machine ?? LOCAL, ready: false, turn: true };
     if (t.machine && t.machine !== LOCAL && why === `${t.machine} עמוס`) return { machine: t.machine, ready: false };
     if (why !== 'מתחילה עכשיו') return null;
     const at = this.starting.get(t.id);

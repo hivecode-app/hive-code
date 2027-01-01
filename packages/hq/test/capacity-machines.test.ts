@@ -114,47 +114,98 @@ test('the most the shifts that still run held together is remembered for half an
   } finally { await m.env.cleanup(); }
 });
 
-test('thirty workers, most ask to test at once: the runs go on one after the other, no new task joins, an urgent one does', async () => {
+type Asked = { lease: string; status: string; position?: number };
+const worker = (m: Awaited<ReturnType<typeof machine>>) => {
+  const all = m.hq.store.db.prepare(`SELECT identity, id FROM shifts WHERE state IN ('starting','live') AND task_id IS NOT NULL`).all() as { identity: string; id: string }[];
+  const ask = (w: { identity: string; id: string }, more: object) => m.hq.leases.request({ identity: w.identity, shift: w.id, wait: 0, ...more }) as Promise<Asked>;
+  const state = (lease: string) => m.hq.leases.row(Number(lease.slice(6)))!.state;
+  return { all, ask, state };
+};
+
+test('thirty workers, most ask to test at once: the runs go on in order, no new task joins, an urgent one does', async () => {
   const m = await machine();
   try {
     m.add(30);
     const up = await m.settle(20);
     assert.ok(up > 20, `${up} quiet workers`);
-    const by = m.hq.store.db.prepare(`SELECT identity, id FROM shifts WHERE state IN ('starting','live') AND task_id IS NOT NULL`).all() as { identity: string; id: string }[];
-    const ask = (w: { identity: string; id: string }, more: object) => m.hq.leases.request({ identity: w.identity, shift: w.id, wait: 0, ...more }) as Promise<{ lease: string; status: string; position?: number }>;
-    const asked: { w: typeof by[number]; lease: string }[] = [];
-    for (const w of by.slice(0, 24)) { m.clock.t += 10; asked.push({ w, lease: (await ask(w, { class: 'test-full', run: `r-${w.id}` })).lease }); }
-    const row = (lease: string) => m.hq.leases.row(Number(lease.slice(6)))!;
-    assert.equal(row(asked[0]!.lease).state, 'granted', 'the first starts at once, with all the workers up');
+    m.hq.leases.cpuNow = () => ({ idlePct: 30, cpus: 8 }); // the cores hold the queue: two runs at once
+    const { all, ask, state } = worker(m);
+    const asked: { w: typeof all[number]; lease: string }[] = [];
+    for (const w of all.slice(0, 24)) { m.clock.t += 10; asked.push({ w, lease: (await ask(w, { class: 'test-files', minutes: 10, run: `r-${w.id}` })).lease }); }
+    const running = () => asked.filter((a) => state(a.lease) === 'granted');
+    assert.ok(running().length >= 1 && running().length < 10, `${running().length} start at once, with all the workers up`);
 
     const late = m.hq.scheduler.addTask({ title: 'עוד אחת', project: 'agent-company' });
     assert.match(m.reason(late.id)!, /^התור לבדיקות ולבניות ארוך, כ-\d+ דקות$/);
-    m.sim.load1 = 1; m.clock.t += 3 * MIN;
-    for (const a of asked.slice(1)) await ask(a.w, { lease: a.lease });
     await m.fill();
     assert.equal(m.hq.scheduler.task(late.id)!.state, 'queued');
     const urgent = m.hq.scheduler.addTask({ title: 'דחוף', project: 'agent-company', priority: 0 });
     await m.fill();
     assert.equal(m.hq.scheduler.task(urgent.id)!.state, 'running');
 
-    // The last in line gives up waiting after 20 minutes, comes back 25 minutes later and is still where it was.
+    // The last in line gives up waiting after 20 minutes, comes back later and is still where it was.
     const last = asked.at(-1)!;
     await ask(last.w, { lease: last.lease, keep: 'same' });
-    const served: string[] = [];
-    for (let i = 0; i < 23; i++) {
-      const now = asked.find((a) => row(a.lease).state === 'granted')!;
+    const served: string[] = running().map((a) => a.lease);
+    for (let i = 0; served.length < 23 && i < 40; i++) {
+      const now = running()[0];
       assert.ok(now, `the queue does not stop (${i})`);
-      served.push(now.lease);
       assert.ok(m.available() >= m.reserveMb, 'the reserve is untouched');
       m.clock.t += 20_000;
       await m.hq.leases.request({ op: 'finish', lease: now.lease, code: 0 });
-      for (const a of asked.slice(0, 23)) if (row(a.lease).state === 'queued') await ask(a.w, { lease: a.lease });
+      for (const a of asked.slice(0, 23)) if (state(a.lease) === 'queued') await ask(a.w, { lease: a.lease });
       m.read(); m.hq.leases.sweep();
+      for (const a of running()) if (!served.includes(a.lease)) served.push(a.lease);
     }
     assert.deepEqual(served, asked.slice(0, 23).map((a) => a.lease), 'in the order they asked');
     m.clock.t += 15 * MIN;
-    const back = await ask(last.w, { class: 'test-full', run: 'again', again: 'same' });
+    for (const a of running()) await m.hq.leases.request({ op: 'finish', lease: a.lease, code: 0 });
+    const back = await ask(last.w, { class: 'test-files', run: 'again', again: 'same' });
     assert.deepEqual([back.lease, back.status], [last.lease, 'granted']);
+  } finally { await m.env.cleanup(); }
+});
+
+test('full test runs that wait for one another do not hold new tasks: another run would start at once', async () => {
+  const m = await machine();
+  try {
+    m.add(5);
+    await m.settle(4);
+    const { all, ask } = worker(m);
+    for (const w of all.slice(0, 3)) await ask(w, { class: 'test-full', minutes: 25, run: `r-${w.id}` });
+    const t = m.hq.scheduler.addTask({ title: 'עוד אחת', project: 'agent-company' });
+    assert.equal(m.reason(t.id), 'מתחילה עכשיו');
+    assert.equal((await ask(all[3]!, { class: 'test-files', run: 'r' })).status, 'granted');
+  } finally { await m.env.cleanup(); }
+});
+
+test('an urgent task that waits for memory and the runs do not wait for each other', async () => {
+  const m = await machine();
+  try {
+    m.sim.each = 700;
+    m.add(30);
+    await m.settle();
+    const urgent = m.hq.scheduler.addTask({ title: 'דחוף', project: 'agent-company', priority: 0 });
+    assert.equal(m.reason(urgent.id), BUSY_REASON);
+    const { all, ask } = worker(m);
+    m.sim.load1 = 13;
+    assert.equal((await ask(all[0]!, { class: 'build', run: 'r0' })).status, 'queued', 'over the load runs wait behind it, as before');
+    m.sim.load1 = 1;
+    m.hq.leases.sweep();
+    const held = m.hq.store.db.prepare(`SELECT id, identity FROM leases WHERE state = 'granted'`).all() as { id: number; identity: string }[];
+    assert.equal(held.length, 1, 'the build starts in the memory kept for runs');
+    assert.equal(m.hq.mailbox.get(`lease-${held[0]!.id}-urgent-t${urgent.id}-${m.hq.scheduler.task(urgent.id)!.updated_at}`), undefined, 'and is not asked to stop');
+    assert.equal((await ask(all[1]!, { class: 'test-files', run: 'r1' })).status, 'queued', 'past that memory it waits behind the urgent task');
+  } finally { await m.env.cleanup(); }
+});
+
+test('a second urgent task during the ramp does not hear that the server is busy', async () => {
+  const m = await machine();
+  try {
+    m.add(14);
+    await m.fill();
+    const [, second] = m.add(2, 0);
+    await m.fill();
+    assert.equal(m.reason(second!.id), RAMP_REASON);
   } finally { await m.env.cleanup(); }
 });
 

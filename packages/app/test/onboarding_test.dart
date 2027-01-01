@@ -100,7 +100,7 @@ void main() {
       expect(find.text(language == 'en' ? 'Scheduled night work' : 'עבודת לילה מתוזמנת'), findsNothing);
       expect(find.text('23:00'), findsNothing);
       expect(find.text('07:00'), findsNothing);
-      expect(find.textContaining(language == 'en' ? 'follows the server' : 'נקבע לפי השרת'), findsOneWidget);
+      expect(find.textContaining(language == 'en' ? 'set how many workers run' : 'נקבע לפי השרת'), findsOneWidget);
       await tester.tap(find.byKey(const Key('auto-accounts')));
       await tester.pumpAndSettle();
       final save = find.text(language == 'en' ? 'Save work settings' : 'שמירת הגדרות העבודה');

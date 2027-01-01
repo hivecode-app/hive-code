@@ -339,11 +339,15 @@ export class Leases {
     return this.granted(machine).reduce((n, r) => n + r.mem_mb, 0) + this.waitingMb(machine);
   }
 
-  /** How long a run that joins the queue now would wait, by how long each class takes here and how many run side by side now. 0: nobody waits. */
+  /**
+   * How long a run that joins the queue now would wait, by how long each class takes here and how many run side by side now.
+   * One that waits only for its exclusive key does not count: others pass it (promote). 0: nobody waits.
+   */
   queueMs(machine: string): number {
-    const queue = this.queue(machine);
-    if (!queue.length) return 0;
     const held = this.granted(machine);
+    const keys = new Set(held.map((h) => h.exclusive));
+    const queue = this.queue(machine).filter((q) => !q.exclusive || !keys.has(q.exclusive));
+    if (!queue.length) return 0;
     const work = held.reduce((n, h) => n + Math.max(0, this.endsAt(h) - this.now()), 0) + queue.reduce((n, q) => n + this.expectedMs(q), 0);
     return work / Math.max(1, held.length);
   }
@@ -359,6 +363,16 @@ export class Leases {
     // each waits for the other). Checked by SQL alone: the p0 gate reads the scheduler's slots, which read this.
     if (first && first.priority > 0 && this.p0Waiting()) return 0;
     return first && this.blockedBy(first, this.granted(machine), false) === 'memory' ? first.mem_mb * this.hq.cfg.heavy.liveSharePct / 100 : 0;
+  }
+
+  /**
+   * These runs, and one more of `addMb`, stay inside the memory kept for runs (scheduler.ts runsKeptMb), and the machine is not
+   * over its load: they take nothing a p0 waits for, which is not let in on that memory either. Without this the two wait for
+   * each other with the memory free. One run alone is inside it also when its ceiling is higher.
+   */
+  private inKept(machine: string, held: LeaseRow[], addMb = 0): boolean {
+    const keep = this.hq.scheduler.runsShareMb(machine);
+    return keep > 0 && !this.hq.scheduler.overLoad(machine) && (held.length + (addMb ? 1 : 0) <= 1 || held.reduce((n, h) => n + h.mem_mb, addMb) <= keep);
   }
 
   private granted(machine: string): LeaseRow[] {
@@ -382,7 +396,7 @@ export class Leases {
    * the memory of the machine now (`memory`), its CPU now (`cpu`), or null when it fits.
    */
   private blockedBy(r: LeaseRow, held: LeaseRow[], urgent = true): LeaseRow | null | 'budget' | 'memory' | 'cpu' | 'urgent' {
-    if (urgent && r.priority > 0 && this.urgentFor(r.machine)) return 'urgent';
+    if (urgent && r.priority > 0 && !this.inKept(r.machine, held, r.mem_mb) && this.urgentFor(r.machine)) return 'urgent';
     if (r.exclusive) {
       const same = held.find((h) => h.exclusive === r.exclusive);
       if (same) return same;
@@ -813,7 +827,9 @@ export class Leases {
       if (u.ready) { this.hq.store.bg(this.hq.scheduler.fill(), 'leases.urgent'); continue; }
       // It waits only for the p0 before it (task 3602): a lease that ends now would not start it sooner. New ones still wait behind it.
       if (u.turn) continue;
-      const lower = this.granted(m).filter((r) => r.priority > 0);
+      const held = this.granted(m);
+      if (this.inKept(m, held)) continue; // they hold nothing it could have
+      const lower = held.filter((r) => r.priority > 0);
       const task = u.ref ?? `משימה ${u.id}`;
       const late: LeaseRow[] = [];
       for (const r of lower) {

@@ -65,7 +65,7 @@ export class PressureWatch {
       const why = scheduler.heldFor(t, slots) === 'load' ? `העומס על השרת גבוה (${slots.load ?? '?'} למעבד)`
         : slots.memWhy === 'stalled' ? `השרת נתקע על זיכרון: ב-${slots.psi}% מהזמן תהליכים מחכים לזיכרון (נשארו ${gb(slots.availableMb)}GB פנויים)`
           : slots.memWhy === 'swap' ? `ה-swap כמעט מלא (נשארו ${slots.swapFreeMb ?? '?'}MB), ולכן צריך יותר זיכרון פנוי כדי להתחיל משימה. נשארו ${gb(slots.availableMb)}GB`
-            : keptForOthers(this.hq.cfg, slots) ? `נשארו ${gb(slots.availableMb)}GB פנויים, אבל ${gb(slots.heldMb ?? 0)}GB מהם שמורים לבדיקות, לבניות ולעובדים שכבר רצים`
+            : keptForOthers(this.hq.cfg, slots) ? `נשארו ${gb(slots.availableMb)}GB פנויים, ו-${gb(slots.heldMb ?? 0)}GB צריכים להישאר לבדיקות, לבניות ולעובדים שכבר רצים`
               : `נשאר זיכרון פנוי של ${gb(slots.availableMb)}GB, פחות ממה שצריך להתחיל משימה`;
       const holders = this.hq.resources.holdersLine();
       const top = procs.length ? procs.map((p) => `- ${(p.rssMb / 1024).toFixed(1)}GB · pid ${p.pid} · ${p.cmd}`).join('\n') : 'לא הצלחתי לקרוא את רשימת התהליכים';

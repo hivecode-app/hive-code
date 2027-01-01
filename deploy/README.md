@@ -49,7 +49,7 @@ The runbook: [docs/RUNBOOK.md](../docs/RUNBOOK.md).
 | Setting | What it is | Default |
 |---|---|---|
 | `reserveMb` | Free memory that no worker and no heavy run is let into | a sixth of the memory |
-| `runsMb` | Kept for heavy runs (builds, tests), also while none runs | a third of the memory |
+| `runsMb` | Kept for heavy runs (builds, tests), also while none runs. No worker is let in on it, but those that already run can grow into it | a third of the memory |
 | `burstMb` | Kept for the growth of all the running workers together | a twelfth of the memory |
 | `workerMb` | What one more worker takes. Measured on real workers, so it does not follow the machine | 450 |
 | `maxLoad` | No new worker while the load average per core is over this | 1.5 |
