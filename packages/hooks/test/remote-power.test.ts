@@ -6,10 +6,10 @@ const bash = (command: string) => ({ tool_name: 'Bash', tool_input: { command } 
 
 // A restart of another server by mistake: every form that reaches it over ssh.
 for (const c of [
-  'ssh x reboot', "ssh x 'reboot -h'", 'ssh x reboot --help', "ssh x 'halt'", "ssh x 'poweroff -f'", "ssh x 'shutdown -c'",
+  'ssh x reboot', "ssh x 'reboot -h'", 'ssh x reboot --help', "ssh x 'halt'", "ssh x 'poweroff -f'", "ssh x 'shutdown -c; reboot'",
   "ssh x 'init 0'", "ssh x 'init 6'", "ssh x 'telinit 0'", "ssh x 'telinit 6'",
   "ssh x 'systemctl reboot'", "ssh x 'systemctl --no-wall poweroff'", "ssh x 'systemctl halt'", "ssh x 'systemctl kexec'",
-  "ssh x 'sysctl kernel.panic; reboot -h >/dev/null 2>&1; uname -r'",
+  "ssh x 'uptime; reboot -h >/dev/null 2>&1; uname -r'",
   "ssh x 'reboot>/dev/null 2>&1'",
   'ssh -o ConnectTimeout=5 -i ~/.ssh/k root@$ip sudo shutdown -r now',
   'ssh -tt root@1.2.3.4 reboot', 'ssh -p22 root@1.2.3.4 reboot', 'ssh -oBatchMode=yes x reboot',
@@ -31,21 +31,21 @@ for (const c of [
 });
 
 for (const c of [
-  'REBOOT_OK=x:kernel-trial ssh x reboot', 'REBOOT_OK="x:kernel trial" ssh x reboot', 'cd /tmp && REBOOT_OK=x:kernel ssh x reboot',
-  'export REBOOT_OK=x:kernel; ssh x reboot',
-  'ssh x last reboot', "ssh x 'last -x reboot | head; last reboot; uptime'", "ssh x 'journalctl -g reboot'",
+  'REBOOT_OK=x:maintenance ssh x reboot', 'REBOOT_OK="x:planned maintenance" ssh x reboot', 'cd /tmp && REBOOT_OK=x:maintenance ssh x reboot',
+  'export REBOOT_OK=x:maintenance; ssh x reboot',
+  "ssh x 'shutdown -c'", 'ssh x last reboot', "ssh x 'last -x reboot | head; last reboot; uptime'", "ssh x 'journalctl -g reboot'",
   "ssh x \"journalctl --grep='reboot|shutdown'\"", "ssh x 'journalctl -b -1 | grep -i -e \"reboot\" -e \"shutdown\"'",
   "ssh x 'echo reboot'", "ssh x 'echo \"reboot history\"; last'",
   "ssh x 'man reboot | head; which reboot; ls -la /sbin/reboot'", "ssh x 'command -v reboot'", 'ssh x command -V reboot',
-  "ssh x 'systemctl status systemd-reboot.service; systemctl list-units | grep shutdown'", "ssh x 'systemctl restart k3s-agent'",
+  "ssh x 'systemctl status systemd-reboot.service; systemctl list-units | grep shutdown'", "ssh x 'systemctl restart nginx'",
   "ssh x 'sudo -n grep reboot /var/log/syslog'", "ssh x 'init 3'", 'ssh x', 'ssh reboot uptime',
   'ssh x uptime; echo "reboot done"', 'ssh x uptime && git commit -m "ssh x reboot"', 'grep -rn "ssh x reboot" docs',
-  "git commit -F- <<'EOF'\nssh x reboot -h was the incident\nEOF", "ssh x 'cat > /etc/motd' <<'EOF'\nreboot\nEOF",
+  "git commit -F- <<'EOF'\nssh x reboot -h was a mistake\nEOF", "ssh x 'cat > /etc/motd' <<'EOF'\nreboot\nEOF",
   "ssh x 'bash /opt/read.sh' <<'EOF'\nreboot\nEOF",
 ]) test(`passes: ${c}`, () => assert.equal(checkRemotePower(bash(c)), null));
 
 test('the mark does not open a restart of this machine', () => {
-  for (const c of ['REBOOT_OK=x:kernel reboot', 'REBOOT_OK=x:kernel ssh x reboot; reboot', 'REBOOT_OK=x:kernel systemctl reboot'])
+  for (const c of ['REBOOT_OK=x:maintenance reboot', 'REBOOT_OK=x:maintenance ssh x reboot; reboot', 'REBOOT_OK=x:maintenance systemctl reboot'])
     assert.match(checkAuthority(bash(c)) ?? '', /Permission authority/, c);
 });
 

@@ -1,5 +1,6 @@
 // PreToolUse check: a delete by pattern in the shared /tmp (or /var/tmp) is stopped before it runs, since every shift keeps
-// its files there. A guard against a slip, not a class of authority.ts: a path hidden in a variable or a script is not chased.
+// its files there. A guard against a slip, not a class of authority.ts: a path hidden in a variable or a script is not chased,
+// nor a list that reaches `xargs rm` from anything but `find` or `ls`.
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { SEPARATORS } from './authority.ts';
@@ -15,41 +16,65 @@ const TMP_GLOB_REASON = (what: string, task: string | undefined): string =>
 const underTmp = (path: string): string | null => /^\/(?:var\/)?tmp(?:\/([^/]*)|$)/.exec(path)?.[1] ?? (/^\/(?:var\/)?tmp$/.test(path) ? '' : null);
 
 /** What in the command line deletes by pattern straight under the shared temp directory, or null. */
-function scan(command: string, cwd0: string, task: string | undefined, depth = 0): string | null {
+function scan(command: string, cwd0: string, task: string | undefined, depth = 0, stdin = ''): string | null {
   if (depth > 4) return null;
   let cwd = cwd0; let seg: Tok[] = [];
-  const stack: string[] = [];
+  const stack: string[] = []; const pushed: string[] = [];
+  /** The heredoc this command is fed, and what earlier in its pipeline lists the shared directory. */
+  let input = stdin; let listed: string | null = null;
   /** `/tmp/*x`, `/tmp/a?/b`: the pattern picks among everyone's files. `/tmp/my-dir/*` and `/tmp/t<own>-*` do not.
    *  An expansion (`${f%.*}`, `$?`) is not a pattern: its characters are the shell's. */
   const shared = (t: Tok): boolean => {
-    const first = t.glob && !t.w!.startsWith('$') ? underTmp(resolve(cwd, t.w!.replace(/\$\{[^}]*\}|\$[?*]/g, '$v'))) : null;
+    const first = t.glob && !t.w!.startsWith('$') ? underTmp(resolve(cwd, t.w!.replace(/\$\{[^{}]*\}|\$[?*]/g, '$v'))) : null;
     return !!first && /[*?[]/.test(first) && !(task && first.startsWith(`t${task}-`));
   };
   const check = (): string | null => {
     const [cmd, ...args] = named(seg.map((t) => t.w!));
     const toks = seg.slice(seg.length - args.length);
+    if (cmd === 'pushd') pushed.push(cwd);
+    if (cmd === 'popd') cwd = pushed.pop() ?? cwd;
     if (cmd === 'cd' || cmd === 'pushd') cwd = resolve(cwd, (args.find((a) => !a.startsWith('-')) ?? '~').replace(/^~(?=\/|$)/, homedir()));
-    if (cmd === 'rm') { const hit = toks.find(shared); return hit ? `\`rm ${hit.w}\`` : null; }
+    if (cmd === 'rm') {
+      if (listed && seg.some((t) => /^(?:.*\/)?xargs$/.test(t.w!))) return `\`${listed} | xargs rm\``;
+      const hit = toks.find(shared); return hit ? `\`rm ${hit.w}\`` : null;
+    }
+    if (cmd === 'ls') {
+      const dirs = toks.filter((t) => !t.w!.startsWith('-'));
+      const hit = (dirs.length ? dirs : [{ w: '.' } as Tok]).find((t) => underTmp(resolve(cwd, t.w!)) === '' || shared(t));
+      if (hit) listed = `ls ${hit.w}`;
+      return null;
+    }
     if (cmd === 'find') {
       const deletes = args.some((a, i) => a === '-delete' || (/^-(?:exec|ok)(?:dir)?$/.test(a) && /^(?:.*\/)?rm$/.test(args[i + 1] ?? '')));
-      const from = args.findIndex((a) => !/^-[HLP]$/.test(a));
+      const from = args.findIndex((a, i) => !/^-(?:[HLP]|O\d*|D)$/.test(a) && args[i - 1] !== '-D');
       const end = args.findIndex((a, i) => i >= from && /^[-(!]/.test(a));
       const roots = end < 0 ? toks.slice(from) : toks.slice(from, end);
       const hit = (roots.length ? roots : [{ w: '.' } as Tok]).find((t) => underTmp(resolve(cwd, t.w!)) === '' || shared(t));
-      return deletes && hit ? `\`find ${hit.w}\` with a delete` : null;
+      // `find /tmp -maxdepth 1 -name 't<own>-*'`: the own task, as with rm.
+      const own = task && args[args.indexOf('-maxdepth') + 1] === '1' && !args.some((a) => /^-o(?:r)?$|^,$/.test(a)) && args[args.indexOf('-name') + 1]?.startsWith(`t${task}-`);
+      if (!hit || own) return null;
+      if (!deletes) listed = `find ${hit.w}`;
+      return deletes ? `\`find ${hit.w}\` with a delete` : null;
     }
-    if (cmd === 'ssh') { const r = sshCommand(args); return r && scan(r.command, homedir(), task, depth + 1); }
-    const c = cmd && /^(?:ba|z|da|k)?sh$/.test(cmd) ? args.findIndex((a) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a)) : -1;
-    return c >= 0 ? scan(args[c + 1] ?? '', cwd, task, depth + 1) : null;
+    // With no command, ssh gives its stdin to the login shell.
+    if (cmd === 'ssh') return scan(sshCommand(args)?.command || 'sh', homedir(), task, depth + 1, input);
+    if (!cmd || !/^(?:ba|z|da|k)?sh$/.test(cmd)) return null;
+    const c = args.findIndex((a) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a));
+    if (c >= 0) return scan(args[c + 1] ?? '', cwd, task, depth + 1, input);
+    return args.includes('-s') || args.every((a) => a.startsWith('-')) ? scan(input, cwd, task, depth + 1) : null;
   };
-  let redirect = false;
+  let redirect = '';
   for (const t of [...lex(command), { op: ';' } as Tok]) {
     for (const sub of t.subs ?? []) { const r = scan(sub, cwd, task, depth + 1); if (r) return r; }
-    if (t.w !== undefined) { if (!redirect) seg.push(t); redirect = false; continue; }
-    redirect = !SEPARATORS.has(t.op!); // `2>/dev/null`: the next word is where, not an argument
-    if (redirect) continue;
+    if (t.w !== undefined) {
+      if (!redirect) seg.push(t);
+      else if (redirect.startsWith('<<')) input = t.doc ?? t.w; // a heredoc's text, or the word of `<<<`
+      redirect = ''; continue;
+    }
+    if (!SEPARATORS.has(t.op!)) { redirect = t.op!; continue; } // `2>/dev/null`: the next word is where, not an argument
     const r = check(); if (r) return r;
-    seg = [];
+    seg = []; input = stdin;
+    if (t.op !== '|' && t.op !== '|&') listed = null;
     if (t.op === '(') stack.push(cwd);
     if (t.op === ')') cwd = stack.pop() ?? cwd;
   }

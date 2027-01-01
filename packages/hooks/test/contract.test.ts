@@ -79,7 +79,7 @@ test('companyRepo reads the origin of a checkout; a directory that is not one is
   assert.equal(await companyRepo('/'), null);
 });
 
-// The tree from the company's own git repo (task 3995).
+// The tree from the company's own git repo.
 const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
 /** An `origin` with the fixture company on main, and `home`, a clone of it. `commit` adds one on a new branch of `dir`. */
 function repos() {

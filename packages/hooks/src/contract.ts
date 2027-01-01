@@ -4,7 +4,7 @@
 // merge a worker makes, so it runs the same checker on the PR's head: the tree of that commit, read without touching any
 // checkout, and `scripts/check-contract.mjs` of this engine on it. The tree comes from the company's own checkout
 // (`localTree`), and from `gh api …/tarball/<sha>` only when that fails: on a loaded server the download alone took most
-// of the gate's 8 seconds, and merges were blocked for time (task 3995).
+// of the gate's 8 seconds, and merges were blocked for time.
 import { execFile } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -41,14 +41,14 @@ export const ghTarball: Tarball = async (repo, sha, dest, signal) => {
 export function localTree(home: string, fallback: Tarball = ghTarball): Tarball {
   // No replace refs: they would put another tree under the same id. No prompt: there is no one to answer it.
   const env = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0' };
-  const git = (args: string[], signal?: AbortSignal) => run('git', ['-C', home, ...args], { env, signal });
+  const git = (args: string[], signal?: AbortSignal, timeout?: number) => run('git', ['-C', home, ...args], { env, signal, timeout });
   return async (repo, sha, dest, signal) => {
     try {
       try { await git(['cat-file', '-e', `${sha}^{commit}`], signal); }
       catch {
         signal?.throwIfAborted();
         await git(['-c', 'gc.auto=0', '-c', 'maintenance.auto=false', 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head',
-          '--no-recurse-submodules', '--refmap=', 'origin', sha], signal);
+          '--no-recurse-submodules', '--refmap=', 'origin', sha], signal, 3000); // leaves the download most of the gate's 8 seconds
       }
       const file = join(dest, '..', 'tree.tar');
       await git(['archive', '--format=tar', '-o', file, sha], signal);

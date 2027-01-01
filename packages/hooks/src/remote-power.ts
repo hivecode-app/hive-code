@@ -6,7 +6,8 @@ import { isPower, SEPARATORS } from './authority.ts';
 import { lex, realCommand, type Tok } from './guard.ts';
 import { sshCommand } from './heavy.ts';
 
-/** `REBOOT_OK=<server>:<why>` where a command starts: a deliberate restart. */
+/** `REBOOT_OK=<server>:<why>` where a command starts: a deliberate restart. The name is for whoever reads it: it is not compared
+ *  with the ssh host (an alias, an address), and one mark covers the whole command. */
 const DELIBERATE = /(?:^|[;&\n])[ \t]*(?:export[ \t]+)?REBOOT_OK=["']?[\w.-]+:[^\s"']/;
 
 const REMOTE_POWER_REASON = (what: string): string =>
@@ -22,7 +23,7 @@ function scan(command: string, remote: boolean, stdin = '', depth = 0): string |
   let words: string[] = []; let input = stdin; let redirect = '';
   const check = (): string | null => {
     const real = named(words); const [cmd, ...args] = real;
-    if (remote && isPower(real)) return real.join(' ');
+    if (remote && isPower(real) && !(cmd === 'shutdown' && args.length === 1 && args[0] === '-c')) return real.join(' '); // `-c` cancels one
     // With no command, ssh gives its stdin to the login shell.
     if (cmd === 'ssh') return scan(sshCommand(args)?.command || 'sh', true, input, depth + 1);
     if (!cmd || !/^(?:ba|z|da|k)?sh$/.test(cmd)) return null;
