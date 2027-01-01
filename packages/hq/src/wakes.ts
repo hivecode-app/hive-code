@@ -9,8 +9,8 @@
 //              too: Codex never echoes), or at once when it failed: whoever opened the task (or the worker's manager)
 //              hears it, once. Never the owner.
 //   estimate · an open estimate's reminder, at due − lead (estimates.ts remindLead). Its own escalation is the estimate's.
-//   rest     · a task whose worker rested is woken once restWakeMs later, at most REST_WAKES times (was
-//              scheduler.wakeResting). Not while the worker has a wake of its own pending: it said when it wants up.
+//   rest     · a task whose worker rested is woken once restWakeMs later (was scheduler.wakeResting). After restWakes such
+//              wakes with no one writing to it in between, the next one goes to its team lead instead, once. Not while the worker has a wake of its own pending: it said when it wants up.
 // The pending-mail check (#555) is not asked of a worker's wake: other mail that waits does not stand in for it.
 // A worker's wake whose message went into a turn Claude refused for quota (task 3396, quota-stops.ts) was not taken:
 // `requeue` fires it again, on an open account now or when the first one reopens, and whoever it escalates to hears it, once.
@@ -32,9 +32,7 @@ export interface WakeRow {
 
 /** No turn took the wake this long after it was sent: whoever opened the task hears it. */
 export const ESCALATE_MS = 10 * 60_000;
-/** #175: how many times hq wakes one task whose worker rested before it leaves it for a message. */
-export const REST_WAKES = 6;
-/** A closed wake is kept this long, then deleted (REST_WAKES counts within it, and a task does not rest for a week). */
+/** A closed wake is kept this long, then deleted (restWakes counts within it, and a task does not rest for a week). */
 export const KEEP_CLOSED_MS = 7 * 24 * 3600_000;
 
 const oneLine = (v: string, max = 200): string => (v.split('\n').map((x) => x.trim()).find(Boolean) ?? '').replace(/\s+/g, ' ').slice(0, max);
@@ -53,6 +51,8 @@ export interface WakeDeps {
   /** The zone the times in the messages to workers are written in (org.yaml `timezone`, the one they write wake_at in). */
   tz: () => string;
   restWakeMs: number;
+  /** #175: how many times hq wakes one task whose worker rested before its team lead hears of it. */
+  restWakes: number;
   managerId: string;
   /** Its task is suspended (suspend.ts): its wake waits, and goes once the task is back. */
   suspended?: (identity: string) => boolean;
@@ -125,7 +125,7 @@ export class Wakes {
 
   /**
    * #175: the task rested (no one on it, nothing waiting for it). It is woken restWakeMs later, unless the worker set a
-   * wake of its own, and at most REST_WAKES times per task. The message id is fixed per rest (the task's updated_at).
+   * wake of its own; its team lead is told instead once the wakes did not help (fire), and then it waits for a message. The message id is fixed per rest (the task's updated_at).
    */
   onRest(taskId: number): number | null {
     const t = this.db.prepare('SELECT id, identity, updated_at FROM tasks WHERE id = ?').get(taskId) as { id: number; identity: string | null; updated_at: number } | undefined;
@@ -133,10 +133,16 @@ export class Wakes {
     if (this.pending(t.identity, 'worker').length) return null;
     const ref = `task-${t.id}-rest-wake-${t.updated_at}`;
     if (this.db.prepare('SELECT 1 FROM wakes WHERE ref = ?').get(ref)) return null;
-    const n = (this.db.prepare(`SELECT COUNT(*) n FROM wakes WHERE task = ? AND source = 'rest' AND outcome = 'fired'`).get(t.id) as { n: number }).n;
-    if (n >= REST_WAKES) return null;
+    if (this.restWakesOf(t.id, t.identity).escalated) return null;
     for (const w of this.pending(t.identity, 'rest')) this.close(w.id, 'cancelled', this.d.store.now());
     return insertWake(this.d.store, { identity: t.identity, task: t.id, at: this.d.store.now() + this.d.restWakeMs, reason: 'המשימה נחה באמצע', source: 'rest', ref });
+  }
+
+  /** The rest wakes of a task since anyone but hq last wrote to its worker: a word from its lead starts the count again. */
+  private restWakesOf(task: number, identity: string): { fired: number; escalated: number } {
+    return this.db.prepare(`SELECT COUNT(CASE WHEN outcome = 'fired' THEN 1 END) fired, COUNT(CASE WHEN outcome = 'escalated' THEN 1 END) escalated
+      FROM wakes WHERE task = ? AND source = 'rest' AND fired_at > COALESCE((SELECT MAX(created_at) FROM messages WHERE to_identity = ? AND from_identity <> 'hq'), 0)`)
+      .get(task, identity) as { fired: number; escalated: number };
   }
 
   private close(id: number, outcome: WakeOutcome, now: number, extra: { escalated_to?: string } = {}): void {
@@ -208,6 +214,7 @@ export class Wakes {
       // The question about a fallen model does not hold it: the rest of the work goes on without his answer (model-switch.ts).
       if (db.prepare(`SELECT 1 FROM asks WHERE from_identity = ? AND ${ASKER_WAITS}`).get(w.identity)) return false;
       const mins = Math.round(this.d.restWakeMs / 60_000);
+      if (w.task != null && this.restWakesOf(w.task, w.identity).fired >= this.d.restWakes) return this.tellLead(w, now);
       return this.send(w, w.ref!, [`You rested in the middle of the task for ${mins} minutes, and no one worked on it. Check what you were waiting for and carry on.`,
         'Work you ran in the background before you rested is no longer running, and the notice that it finished will not come: check the result yourself (for example `gh pr checks`), or run it again.',
         'If the task is finished, close it with `status`. If you are waiting for someone, write to them with `tell` or `ask`. If you are waiting for a time, set it with `status` and `wake_at`, and hq wakes you then.'].join('\n'), 'next', now, 'fired');
@@ -216,6 +223,22 @@ export class Wakes {
     return this.send(w, w.tries ? `wake-${w.id}-${w.tries}` : `wake-${w.id}`, [`הגיעה השעה שקבעת, ${hhmm(w.at, tz)}: ${w.reason}.`,
       'ההשכמה נשמרה ב-hq ולא בסשן, ולכן היא מגיעה גם אחרי מנוחה או החלפת משמרת. עבודה שהרצת ברקע לפני כן כבר לא רצה: לבדוק את התוצאה בעצמך, או להריץ שוב.',
       `אם אף turn לא ייקח את ההודעה הזו תוך ${Math.round(ESCALATE_MS / 60_000)} דקות, מי שפתח את המשימה ישמע על זה.`].join('\n'), 'now', now, null);
+  }
+
+  /** The wakes did not help: the task's team lead decides what happens with it. */
+  private tellLead(w: WakeRow, now: number): boolean {
+    const t = this.db.prepare('SELECT ref, title, project FROM tasks WHERE id = ?').get(w.task) as { ref: string | null; title: string; project: string | null };
+    const lead = t.project ? projectLead(this.d.store, t.project) : undefined;
+    const to = lead && lead !== w.identity ? lead : this.escalationTarget(w);
+    const n = this.d.restWakes;
+    this.db.prepare('UPDATE wakes SET fired_at = ? WHERE id = ?').run(now, w.id);
+    this.close(w.id, 'escalated', now, to ? { escalated_to: to } : {});
+    if (!to) return false;
+    this.d.mailbox.tell({ msg_id: `${w.ref}-lead`, from: 'hq', to, kind: 'system', priority: 'next',
+      body: [`משימה ${t.ref ?? `#${w.task}`} (${t.title}) עומדת: ${this.d.mailbox.label(w.identity)} נח באמצע, ${n ? `hq העיר אותו ${n === 1 ? 'פעם אחת' : `${n} פעמים`}, והוא נח שוב בלי לסיים` : 'ואף אחד לא עובד עליה'}. hq לא יעיר אותו שוב מעצמו.`,
+        `כדאי לבדוק על מה הוא מחכה, ולכתוב לו ב-\`tell\` (\`${w.identity}\`) איך להמשיך: הודעה ממך מעירה אותו. אם המשימה כבר לא נחוצה, לסגור אותה ב-\`close_team\`.`].join('\n') });
+    this.d.store.emit('wake.escalated', w.identity, { id: w.id, to, task: w.task, rests: n });
+    return true;
   }
 
   private send(w: WakeRow, msgId: string, body: string, priority: 'now' | 'next', now: number, outcome: WakeOutcome | null): boolean {

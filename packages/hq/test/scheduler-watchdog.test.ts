@@ -182,6 +182,10 @@ test('liveness (bet 4): claude not answering pings → warning "לא עונה" o
     assert.equal(eli.stuck_since, null);
     assert.ok(eli.last_seen_at && eli.derived_at >= eli.last_seen_at, 'freshness stamp');
 
+    hq.scheduler.loadInfo = () => ({ load1: 1, cpus: 8 });
+    const host = launcher.hosts.get('eli-1')!;
+    host.deaf.add('context');
+    void hq.shifts.pingAll().catch(() => {});
     clock.advance(16_000); // > 3 × 5s without a ping answer
     eli = hq.board().find((b) => b.id === 'eli')!;
     assert.equal(eli.status, 'stuck');

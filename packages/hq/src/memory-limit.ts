@@ -80,6 +80,9 @@ export async function readCgroup(dir: string): Promise<CgroupMem | null> {
   }
 }
 
+/** Part of the last minute, or of the last 10 seconds, it stood waiting for memory. */
+export const isThrottled = (m: CgroupMem): boolean => Math.max(m.psi60 ?? 0, m.psi10 ?? 0) >= THROTTLED_PCT;
+
 const atLimit = (m: CgroupMem) => m.limitMb != null && m.currentMb >= m.limitMb * 0.95;
 
 /** Needs more than the base: by what it holds, or (a build that reads many files) by page cache it stalls without. */
@@ -108,6 +111,11 @@ export class MemoryLimit {
   constructor(hq: Hq) { this.hq = hq; }
 
   private get store() { return this.hq.store; }
+
+  /** The cgroup of a shift on this machine; null = not managed here. */
+  dirOf(s: Pick<ShiftRow, 'id' | 'unit' | 'machine'>): string | null {
+    return this.slice && s.machine === LOCAL ? `${this.slice}/${s.unit ?? shiftUnit(s.id)}` : null;
+  }
 
   async sweep(): Promise<void> {
     if (!this.slice) return;

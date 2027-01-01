@@ -214,6 +214,9 @@ function systemctl(args: string[]): Promise<{ code: number | null; err: string }
 /** How Codex words a turn that ran out of quota ("You've hit your usage limit…", a 429). */
 export const CODEX_LIMIT = /usage limit|rate limit reached|\b429\b.*too many requests/i;
 
+/** Over the 15 seconds the adapter gives the agent, so that the adapter's answer, or its refusal, is the one that counts. */
+const PING_WAIT_MS = 20_000;
+
 export const shiftUnit = (shiftId: string) => `company-shift@${shiftId}.service`;
 
 /** The flags hq passes to the shift-host (shift-host cli.ts --args-file). shift-no comes from the store. */
@@ -1131,11 +1134,28 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     return restored;
   }
 
-  /** bet 4 liveness: a cheap control_request every few seconds; the board reads last_ping_ok_at. */
+  /** The first question of pingAll with no answer since, per shift. Not in the store: while hq was down nobody asked. */
+  private asked = new Map<string, number>();
+  private asking = new Set<string>();
+
+  /** Since when the agent of this shift does not answer; null = it answered the last question, or was not asked. */
+  unansweredSince(id: string): number | null { return this.asked.get(id) ?? null; }
+
+  /**
+   * bet 4 liveness: a cheap control_request every few seconds; the board reads last_ping_ok_at. An agent short of memory or
+   * CPU answers in 4 to 15 seconds (measured on both engines), so a late answer counts. One question per shift at a time.
+   */
   async pingAll(): Promise<void> {
     await Promise.all([...this.conns.entries()].map(async ([id, c]) => {
-      if (!c.connected || !c.isLive) return;
-      if (await c.claudePing(3000)) this.patch(id, { last_ping_ok_at: this.store.now() });
+      if (!c.connected || !c.isLive) { this.asked.delete(id); return; }
+      if (this.asking.has(id)) return;
+      this.asking.add(id);
+      if (!this.asked.has(id)) this.asked.set(id, this.store.now());
+      try {
+        if (!await c.claudePing(PING_WAIT_MS)) return;
+        this.asked.delete(id);
+        this.patch(id, { last_ping_ok_at: this.store.now() });
+      } finally { this.asking.delete(id); }
     }));
   }
 
