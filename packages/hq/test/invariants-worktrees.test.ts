@@ -868,7 +868,7 @@ test('a side directory in the middle of a rebase or a bisect is still its branch
       for (const n of [1, 2, 3]) { writeFileSync(join(p, 'a.txt'), `${n}\n`); git(p, 'add', '.'); git(p, 'commit', '--quiet', '-m', `${n}`); }
       return p;
     }) as [string, string, string];
-    const env = { ...process.env, GIT_SEQUENCE_EDITOR: 'sed -i s/^pick/edit/', GIT_EDITOR: 'true' };
+    const env = { ...process.env, GIT_SEQUENCE_EDITOR: 'sed -i s/^pick/edit/', GIT_EDITOR: 'true', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com' };
     execFileSync('git', ['rebase', '--quiet', '-i', 'HEAD~2'], { cwd: rebase, env, stdio: 'ignore' });
     assert.throws(() => execFileSync('git', ['rebase', '--quiet', '--apply', '--onto', 'HEAD~3', 'HEAD~1'], { cwd: apply, env, stdio: 'ignore' }), 'a conflict');
     git(bisect, 'bisect', 'start', 'HEAD', 'HEAD~2');
