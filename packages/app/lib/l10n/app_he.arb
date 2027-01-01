@@ -388,12 +388,7 @@
   "team2": "צוות",
   "reports": "ממונה",
   "technicalDetails": "פרטים טכניים",
-  "openDecisions": "{p0} החלטות פתוחות",
-  "firstTime": "לראשונה",
-  "request2": "לבקשה",
-  "blockingQuestion": "שאלה חוסמת",
   "question": "שאלה",
-  "question2": "לשאלה",
   "quote": "ציטוט",
   "copy": "העתקה",
   "selectText": "בחירת טקסט",
@@ -1828,5 +1823,10 @@
   "iconSuggest": "חיפוש",
   "iconEdit": "עריכת האייקון",
   "setupIconHint": "כל פרויקט שמסמנים מקבל אייקון. לחיצה על העיגול שלו מחליפה אותו.",
+  "chatDecisionsWaiting": "{count, plural, =1{החלטה אחת מחכה לך} other{{count} החלטות מחכות לך}}",
+  "chatDecisionAt": "{at} מתוך {count}",
+  "chatDecisionOf": "החלטה {at} מתוך {count}",
+  "chatDecisionNext": "מעבר להחלטה הבאה",
+  "chatDecisionShow": "מעבר להחלטה",
   "iconChange": "החלפת האייקון של {name}"
 }

@@ -16,8 +16,8 @@ class ChatScrollController extends ScrollController {
   bool _end = false;
 
   /// Puts the anchor at the next layout (as far as the history allows) [fraction] of the screen above the
-  /// bottom, or [pixels] above it: the bottom stays put when the screen above the list changes (the banner
-  /// goes), so a place on screen is kept in pixels from it.
+  /// bottom, or [pixels] above it: the bottom stays put when the screen above the list changes (a strip
+  /// there goes), so a place on screen is kept in pixels from it.
   /// From a build, [relayout] false: the rows that moved around the anchor lay the list out anyway, and
   /// [settle] after the frame covers a jump where none moved.
   void showAnchor({double? fraction, double? pixels, bool relayout = true}) {
@@ -38,6 +38,15 @@ class ChatScrollController extends ScrollController {
     _anchorAt = null;
     _anchorPx = null;
     _relayout();
+  }
+
+  bool _keepTop = false;
+
+  /// A row under the list comes, goes or changes its height in this frame: what he reads stays where it is on the screen.
+  /// At the end the view follows the end.
+  void keepTop() {
+    _keepTop = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) => _keepTop = false);
   }
 
   // The list lays out again even when nothing in it was rebuilt.
@@ -119,6 +128,15 @@ class _ChatPosition extends ScrollPositionWithSingleContext {
     _track();
   }
 
+  /// How much taller the list became in this layout, when its top is the side to keep ([ChatScrollController.keepTop]).
+  double _taller = 0;
+
+  @override
+  bool applyViewportDimension(double viewportDimension) {
+    if (owner._keepTop && hasViewportDimension) _taller += viewportDimension - this.viewportDimension;
+    return super.applyViewportDimension(viewportDimension);
+  }
+
   @override
   bool applyContentDimensions(double minScrollExtent, double maxScrollExtent) {
     // The viewport lets the view go up to the anchor at the bottom of the screen (0) even when there is less
@@ -128,7 +146,10 @@ class _ChatPosition extends ScrollPositionWithSingleContext {
     final grew = !hasContentDimensions || minScrollExtent != this.minScrollExtent;
     final ok = super.applyContentDimensions(minScrollExtent, maxScrollExtent);
     double? to;
-    final lift = owner._anchorPx ?? (owner._anchorAt == null ? null : owner._anchorAt! * viewportDimension);
+    final taller = _taller;
+    _taller = 0;
+    final px = owner._anchorPx;
+    final lift = px != null ? px + taller : owner._anchorAt == null ? null : owner._anchorAt! * viewportDimension;
     if (lift != null) {
       // The reverse list's anchor edge is the bottom at 0: a negative offset lifts it up the screen.
       to = (-lift).clamp(minScrollExtent, maxScrollExtent);
@@ -142,6 +163,9 @@ class _ChatPosition extends ScrollPositionWithSingleContext {
     } else if (pinned && grew && activity is! DragScrollActivity) {
       // Something below grew (a new message, a streaming reply): stay at the end.
       to = minScrollExtent;
+    } else if (taller != 0 && !pinned) {
+      to = (pixels - taller).clamp(minScrollExtent, maxScrollExtent);
+      pinned = to <= minScrollExtent + 1.5;
     }
     if (to != null && (to - pixels).abs() > 0.01) {
       // In this layout, before the frame is painted: no frame where the view sits in the wrong place.

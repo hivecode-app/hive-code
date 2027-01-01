@@ -1515,7 +1515,7 @@ class AskCardView extends StatefulWidget {
   /// A GO with a newer one open from the same worker.
   final bool superseded;
 
-  /// Lit for a moment: "לבקשה" in the banner just brought it here.
+  /// Lit for a moment: the row of what waits for him just brought it here.
   final bool flash;
 
   @override
@@ -1525,12 +1525,15 @@ class AskCardView extends StatefulWidget {
 class _AskCardViewState extends State<AskCardView> {
   late bool details = widget.flash;
 
-  /// "לבקשה" in the banner opens the card whole, not only brings it into view (#1499).
+  /// The row of what waits for him opens the card whole, not only brings it into view (#1499).
   @override
   void didUpdateWidget(AskCardView old) {
     super.didUpdateWidget(old);
     if (widget.flash && !old.flash) details = true;
   }
+
+  Widget _lit(Palette p, Widget child) =>
+      AnimatedContainer(duration: const Duration(milliseconds: 400), color: widget.flash ? p.accentSoft : Colors.transparent, child: child);
 
   @override
   Widget build(BuildContext context) {
@@ -1556,41 +1559,44 @@ class _AskCardViewState extends State<AskCardView> {
     if (go && wait != null && !closed && pending == null) {
       final l = AppLocalizations.of(context);
       final parts = approvalParts(wait);
-      return Bubble(
-        out: false,
-        wide: true,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(approvalTitle(context, wait), style: T.name.copyWith(color: p.text)),
-            const SizedBox(height: 4),
-            Text('${store.nameOf(card.from)} · ${store.data!.roleLine(card.from)}', style: T.small.copyWith(color: p.text2)),
-            // The whole request, hq's text and not the card's, folded with "עוד" when long (#1499).
-            if (parts.text.isNotEmpty) ...[const SizedBox(height: 8), DecisionBody(parts.text, open: widget.flash)],
-            if (parts.pr != null)
-              Align(
-                alignment: AlignmentDirectional.centerStart,
-                child: InkWell(
-                  onTap: () => openExternalUrl(parts.pr!),
-                  borderRadius: BorderRadius.circular(8),
-                  child: Container(
-                    constraints: const BoxConstraints(minHeight: 44),
-                    alignment: AlignmentDirectional.centerStart,
-                    child: Row(mainAxisSize: MainAxisSize.min, children: [
-                      Ic('call_merge', size: 18, color: p.accent),
-                      const SizedBox(width: 4),
-                      Text(l.pullRequest, style: T.small.copyWith(color: p.accent, fontWeight: FontWeight.w700)),
-                    ]),
+      return _lit(
+        p,
+        Bubble(
+          out: false,
+          wide: true,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(approvalTitle(context, wait), style: T.name.copyWith(color: p.text)),
+              const SizedBox(height: 4),
+              Text('${store.nameOf(card.from)} · ${store.data!.roleLine(card.from)}', style: T.small.copyWith(color: p.text2)),
+              // The whole request, hq's text and not the card's, folded with "עוד" when long (#1499).
+              if (parts.text.isNotEmpty) ...[const SizedBox(height: 8), DecisionBody(parts.text, open: widget.flash)],
+              if (parts.pr != null)
+                Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: InkWell(
+                    onTap: () => openExternalUrl(parts.pr!),
+                    borderRadius: BorderRadius.circular(8),
+                    child: Container(
+                      constraints: const BoxConstraints(minHeight: 44),
+                      alignment: AlignmentDirectional.centerStart,
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        Ic('call_merge', size: 18, color: p.accent),
+                        const SizedBox(width: 4),
+                        Text(l.pullRequest, style: T.small.copyWith(color: p.accent, fontWeight: FontWeight.w700)),
+                      ]),
+                    ),
                   ),
                 ),
+              const SizedBox(height: 10),
+              NotTaken(card.askId, card.id),
+              Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: FilledButton(onPressed: () => showApproval(context, wait), child: Text(wait.action == 'release' ? l.reviewAndRelease : l.approve)),
               ),
-            const SizedBox(height: 10),
-            NotTaken(card.askId, card.id),
-            Align(
-              alignment: AlignmentDirectional.centerStart,
-              child: FilledButton(onPressed: () => showApproval(context, wait), child: Text(wait.action == 'release' ? l.reviewAndRelease : l.approve)),
-            ),
-          ],
+            ],
+          ),
         ),
       );
     }
@@ -1697,10 +1703,9 @@ class _AskCardViewState extends State<AskCardView> {
     return Semantics(
       container: true,
       label: label,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 400),
-        color: widget.flash ? p.accentSoft : Colors.transparent,
-        child: Bubble(
+      child: _lit(
+        p,
+        Bubble(
           out: false,
           wide: true,
           child: Column(

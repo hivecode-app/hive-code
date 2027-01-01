@@ -32,7 +32,7 @@ void main() {
     d.waiting.add(WaitItem(id: 'w-long', kind: WaitKind.softAsk, from: 'dana', time: '13:00', kicker: '', body: '', askId: 'long', createdAt: _at(13, 0)));
     await pumpScreen(tester, store, const ChatScreen(identityId: 'dana'));
     final list = find.byType(CustomScrollView).first;
-    await tester.tap(find.text('לשאלה'));
+    await tester.tap(find.text('החלטה אחת מחכה לך'));
     await tester.pumpAndSettle(const Duration(milliseconds: 100));
     await tester.pump(const Duration(seconds: 2));
     // It opened whole: down to its buttons, and its headline is above the screen.

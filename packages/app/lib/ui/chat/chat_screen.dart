@@ -21,6 +21,7 @@ import 'chat_scroll.dart';
 import 'composer.dart';
 import 'conversation_pages.dart';
 import 'conversation_tasks.dart';
+import 'decisions_row.dart';
 import 'items.dart';
 import '../media/files_screen.dart';
 import 'markdown.dart';
@@ -111,8 +112,10 @@ class _ChatScreenState extends State<ChatScreen> {
       above = unread > 0 && _unreadBelow(chat).isEmpty;
     }
     final up = !scroll.atEnd && scroll.fromEnd > 240 || unread > 0;
-    if (up != showJump || unread != _unread || above != _unreadAbove) {
+    final below = _nextAskId != null && _isBelow(_nextAskId!);
+    if (up != showJump || unread != _unread || above != _unreadAbove || below != _askBelow) {
       setState(() {
+        _askBelow = below;
         showJump = up;
         _unread = unread;
         _unreadAbove = above;
@@ -380,6 +383,7 @@ class _ChatScreenState extends State<ChatScreen> {
     final t = _entryIndex[_groupOf[id] ?? id];
     if (t == null) return;
     _anchorAt(rows, t);
+    if (rows[t].item is AskCard) _askAt = id;
     final lit = _flashNext ? id : null;
     _target = null;
     _flashNext = false;
@@ -410,6 +414,7 @@ class _ChatScreenState extends State<ChatScreen> {
       selected = null;
       searching = false;
       _tab = 0;
+      _askAt = null;
       _scrolledToHit = null;
       _rowCache.clear();
       _rowKeys.clear();
@@ -447,21 +452,41 @@ class _ChatScreenState extends State<ChatScreen> {
     scroll.showEnd();
   }
 
-  /// The card the banner names, wherever it is in the history: the list is lazy, so a card far up is not
+  /// The decision he was last brought to, and where the row is in them: the next tap goes on from it, also after he answered it.
+  String? _askAt;
+  (int, int)? _decisionsRow;
+  String? _nextAskId;
+
+  /// The next decision is further down than what is on the screen: the row's arrow points down.
+  bool _askBelow = false;
+
+  /// The open decision after the last one he was brought to; after the newest, the oldest again.
+  AskCard? _nextAsk(List<AskCard> open) {
+    final last = _askAt == null ? null : _entryIndex[_askAt];
+    return (last == null ? null : open.where((a) => (_entryIndex[a.id] ?? -1) > last).firstOrNull) ?? open.firstOrNull;
+  }
+
+  bool _isBelow(String id) {
+    final at = _place(id);
+    return at != null ? at.top > 0 && at.bottom > at.height + 1 : (_entryIndex[id] ?? -1) > _lastOnScreen();
+  }
+
+  /// The card the row leads to, wherever it is in the history: the list is lazy, so a card far up is not
   /// built yet and has no context to scroll to. Seek it like a target from "מחכה לך", and light it (#258).
-  /// A GO opens its approval whole, over the card it brought into view (#1499); a question opens its details.
-  void _toAsk(AskCard card) {
+  /// A GO that is the only one open opens its approval whole, over the card it brought into view (#1499); with more, a
+  /// sheet over the chat would stand between one tap and the next.
+  void _toAsk(AskCard card, {required bool alone}) {
     setState(() {
       _target = card.id;
       _targetText = null;
       _targetSince = DateTime.now();
       _flashNext = true;
     });
-    final wait = card is GoCard ? StoreScope.read(context).data?.waiting.where((w) => w.askId != null && w.askId == card.askId).firstOrNull : null;
+    final wait = alone && card is GoCard ? StoreScope.read(context).data?.waiting.where((w) => w.askId != null && w.askId == card.askId).firstOrNull : null;
     if (wait != null) showApproval(context, wait).ignore();
   }
 
-  /// The card lit for a moment after the banner brought it into view.
+  /// The card lit for a moment after the row brought it into view.
   String? _flash;
   bool _flashNext = false;
 
@@ -674,10 +699,18 @@ class _ChatScreenState extends State<ChatScreen> {
       return KeyedSubtree(key: ValueKey(e.key), child: w);
     }
 
+    final next = _nextAsk(open), at = open.indexWhere((a) => a.id == _askAt);
+    final row = (open.length, at);
+    if (row != _decisionsRow) scroll.keepTop();
+    _decisionsRow = row;
+    _nextAskId = next?.id;
+    final decisions = next == null
+        ? null
+        : DecisionsRow(count: open.length, at: at < 0 ? null : at + 1, below: _askBelow, onTap: () => _toAsk(next, alone: open.length == 1));
+
     List<Widget> conversation() => [
       if (_sourceMissing) Semantics(liveRegion: true, child: Padding(padding: const EdgeInsets.all(12), child: Text(AppLocalizations.of(context).progressSourceMissing))),
       if (presence.finished != null && selectedItem == null) _FinishedBar(who: who, work: presence.finished!),
-      if (open.isNotEmpty && selectedItem == null) _PinBar(open: open, onTap: () => _toAsk(open.first)),
       Expanded(
         child: Container(
           color: p.chatBg,
@@ -730,11 +763,18 @@ class _ChatScreenState extends State<ChatScreen> {
           ]),
         ),
       ),
-      if (d.talksThrough(widget.identityId) case final lead? when quote?.askId == null) ComposerSpace(child: TalkThrough(lead: lead))
+      if (d.talksThrough(widget.identityId) case final lead? when quote?.askId == null)
+        ComposerSpace(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            if (decisions != null) Container(color: p.chatBg, padding: const EdgeInsets.fromLTRB(8, 6, 8, 8), child: decisions),
+            TalkThrough(lead: lead),
+          ]),
+        )
       else ComposerSpace(child: Composer(
         identityId: widget.identityId,
         controller: controller,
         focus: focus,
+        above: decisions,
         quote: quote,
         onClearQuote: quote == null ? null : () => setState(() => quote = null),
         onSent: () {
@@ -1302,57 +1342,6 @@ class _FinishedBar extends StatelessWidget {
               ),
               const SizedBox(width: 8),
               Text(UiCopy.copy.toTheTask, style: TextStyle(fontFamily: kFont, fontSize: 13.5, fontWeight: FontWeight.w700, color: p.accent)),
-            ]),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// "מחכה לך" strip: what is open for him here can never scroll away unseen. A tap anywhere on it brings the
-/// card into view and lights it; with more than one, the first. With nothing open, there is no strip (#258).
-class _PinBar extends StatelessWidget {
-  const _PinBar({required this.open, required this.onTap});
-  final List<AskCard> open;
-  final VoidCallback onTap;
-  @override
-  Widget build(BuildContext context) {
-    UiCopy.watch(context);
-    final p = context.p;
-    final ask = open.first;
-    final many = open.length > 1;
-    final (what, link) = many
-        ? (UiCopy.copy.openDecisions(open.length), UiCopy.copy.firstTime)
-        : ask is GoCard
-            ? (AppLocalizations.of(context).approve, UiCopy.copy.request2)
-            : (ask.blocking ? UiCopy.copy.blockingQuestion : UiCopy.copy.question, UiCopy.copy.question2);
-    return Semantics(
-      button: true,
-      label: many ? what : UiCopy.copy.since2(what, hm(ask.ts)),
-      hint: link,
-      excludeSemantics: true,
-      child: Material(
-        color: p.surface,
-        child: InkWell(
-          onTap: onTap,
-          child: Container(
-            constraints: const BoxConstraints(minHeight: 48),
-            decoration: BoxDecoration(border: Border(bottom: BorderSide(color: p.line))),
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-            child: Row(children: [
-              Ic('front_hand', size: 18, fill: true, color: p.text),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text.rich(
-                  TextSpan(children: [
-                    TextSpan(text: what, style: const TextStyle(fontWeight: FontWeight.w700)),
-                    if (!many) TextSpan(text: ' · ${hm(ask.ts)}'),
-                  ]),
-                  style: TextStyle(fontFamily: kFont, fontSize: 13.5, height: 1.4, color: p.text),
-                ),
-              ),
-              Text(link, style: TextStyle(fontFamily: kFont, fontSize: 13.5, fontWeight: FontWeight.w700, color: p.accent)),
             ]),
           ),
         ),

@@ -879,19 +879,7 @@
   "team2": "Team",
   "reports": "Reports to",
   "technicalDetails": "Technical details",
-  "openDecisions": "{p0} open decisions",
-  "@openDecisions": {
-    "placeholders": {
-      "p0": {
-        "type": "Object"
-      }
-    }
-  },
-  "firstTime": "First time",
-  "request2": "Request",
-  "blockingQuestion": "Blocking question",
   "question": "Question",
-  "question2": "Question",
   "quote": "Quote",
   "copy": "Copy",
   "selectText": "Select text",
@@ -4003,6 +3991,38 @@
   "iconSuggest": "Search",
   "iconEdit": "Edit the icon",
   "setupIconHint": "Every project you mark gets an icon. Tap its circle to change it.",
+  "chatDecisionsWaiting": "{count, plural, =1{1 decision waiting for you} other{{count} decisions waiting for you}}",
+  "@chatDecisionsWaiting": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "chatDecisionAt": "{at} of {count}",
+  "@chatDecisionAt": {
+    "placeholders": {
+      "at": {
+        "type": "int"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "chatDecisionOf": "Decision {at} of {count}",
+  "@chatDecisionOf": {
+    "placeholders": {
+      "at": {
+        "type": "int"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "chatDecisionNext": "Go to the next decision",
+  "chatDecisionShow": "Go to the decision",
   "iconChange": "Change the icon of {name}",
   "@iconChange": {
     "placeholders": {
