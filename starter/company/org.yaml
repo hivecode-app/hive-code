@@ -72,7 +72,7 @@ identities:
         when: when it is silent for 45 seconds
         enabled: true
       - id: leftovers-gc
-        what: Closes worktrees that no task holds and nothing changed for 24 hours. Uncommitted work is kept in git, but files git ignores (.env, a local database) are deleted
+        what: Closes worktrees that no task holds and nothing changed for 24 hours, on this server and on every machine in `nodes` that is not portable, also one with a user of its own (`ownLogin`). Uncommitted work is kept in git, but files git ignores (.env, a local database) are deleted
         when: every hour
         enabled: false
       - id: load-watch

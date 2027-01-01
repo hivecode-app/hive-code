@@ -17,6 +17,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { BaseFetchFailed, FETCH_FAILED, type Charter, type Checkout, type CloseResult, type Worktree } from './workspace.ts';
 import type { TaskTmpResult } from '../../../scripts/disk-clean.mjs';
+import type { SweepInput, WorktreeSweep } from './leftovers-gc.ts';
 import type { Launcher, LaunchSpec } from './shifts.ts';
 import { hostArgs, NodeGone, shiftUnit, TokenDrift } from './shifts.ts';
 import { CpuMeter, parseCpuStat } from './proc.ts';
@@ -160,6 +161,9 @@ export const runSsh: SshRun = (args, input, timeoutMs = 60_000) => new Promise((
 
 /** The /tmp/t<N> of a closed task (task 3209): a du and an rm of one directory, here or on a node. */
 export const TASK_TMP_TIMEOUT_MS = 10 * 60_000;
+/** The leftovers sweep of a node: it starts nothing new after the first, and ssh gives up at the second. */
+export const SWEEP_DEADLINE_MS = 8 * 60_000;
+export const SWEEP_TIMEOUT_MS = 15 * 60_000;
 /** A worker's files from a node (remote-files.ts): 20 files of up to 200MB over the master. */
 export const PULL_TIMEOUT_MS = 10 * 60_000;
 /** One argument for the remote shell. */
@@ -549,6 +553,14 @@ export class RemoteWorkspaces {
     delete r.branch;
     delete r.repo;
     return r;
+  }
+
+  /**
+   * leftovers-gc's rule there (workspace-cli `sweep`). What a close keeps stays there, unlike a task's close: a side
+   * directory's name is not unique between machines (a library repo is on all of them), and a fetch would overwrite a ref here.
+   */
+  sweep(input: SweepInput): Promise<WorktreeSweep> {
+    return this.op({ op: 'sweep', sweep: { deadlineMs: SWEEP_DEADLINE_MS, ...input } }, SWEEP_TIMEOUT_MS);
   }
 
   /** The task's /tmp/t<N> there (task 3209): scripts/task-tmp-clean.mjs, at the same path on the node as here. */

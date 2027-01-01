@@ -1,15 +1,18 @@
 // The node half of RemoteWorkspaces (nodes.ts): hq sends one op as JSON on stdin, this runs it with the same
 // Workspaces code on this machine's checkouts, and prints {ok, result | error} as the last line.
 //   {op: 'create', project, checkout, task} · {op: 'ensure', path, checkout, project} · {op: 'close', path, defaultBranch, keepBranch}
-// Every op first moves this machine's copy of the company (companyHome) to hq's commit, so it reads the same charter.
+//   · {op: 'sweep', sweep}: the machine's leftover worktrees against hq's tasks (leftovers-gc.ts)
+// Every op but `sweep` first moves this machine's copy of the company (companyHome) to hq's commit, so it reads the same charter.
 import { dirname, resolve } from 'node:path';
 import { existsSync } from 'node:fs';
+import { processCwds, sweepWorktrees, type SweepInput } from './leftovers-gc.ts';
 import { readCharter, runGit, withLock, Workspaces, type Git } from './workspace.ts';
 
 export interface WorkspaceOp {
-  op: 'create' | 'ensure' | 'close';
+  op: 'create' | 'ensure' | 'close' | 'sweep';
   companyHome: string; companySha?: string | null;
   project?: string | null; checkout?: string | null; task?: string; path?: string; defaultBranch?: string; keepBranch?: boolean;
+  sweep?: SweepInput;
 }
 
 /** The company checkout here at hq's commit (fetched when missing; origin's main when hq's is not on origin). */
@@ -26,6 +29,8 @@ async function sync(home: string, sha: string | null | undefined, git: Git): Pro
 }
 
 export async function runOp(o: WorkspaceOp, git: Git = runGit, ws?: Workspaces): Promise<unknown> {
+  // hq sends the checkouts and the tasks: no charter is read here, and the company's checkout stays where it is.
+  if (o.op === 'sweep') return sweepWorktrees(o.sweep!, { git, workspaces: ws ?? new Workspaces(git), cwds: () => processCwds() });
   await syncCompany(o.companyHome, o.companySha, git);
   const companyDir = resolve(o.companyHome, 'company');
   const charter = (p: string | null | undefined) => {

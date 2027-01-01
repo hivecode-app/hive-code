@@ -84,6 +84,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - The merge gate reads reviews the way people write them, does not block commands that merge nothing, and does not read the word "reviewed" in a sentence as a review.
 - A review comment with a long run of spaces no longer holds `hq` or the merge check for seconds, and an artifact or an image the client stopped reading midway no longer leaves its file open in `hq`.
 - The app reports "stuck" only for time it was on screen, and a slow image shows its preview meanwhile.
+- The cleaning of worktrees no task holds (`leftovers-gc`, off by default) no longer removes a second worktree of an open task when the task's number is only in its branch name, also in the middle of a rebase. A worktree with another worktree or git repository inside it stays and is reported: what was inside used to be lost. Whether a task is open again, and whether a process is inside, is checked right before each removal.
 - An update of the Android app that loses its connection goes on from where it stopped instead of starting over. When it fails, `hq` logs the step and the reason.
 - When a worker's subagent compacts its conversation, its summary no longer replaces the worker's compaction summary, and the subagent no longer gets the worker's opening context ([#49](https://github.com/hivecode-app/hive-code/issues/49)).
 - A message a worker had not read yet when its shift was stopped or died is sent again to its next shift, once, and the app shows it as queued until then.
@@ -126,6 +127,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - A task's temporary directory (`/tmp/t<N>`) goes when the task closes, and only when `hq` created it for that task: it carries a mark with the task's worktree. A directory with that name that was there before is left alone. The cleaning of the whole machine (`"diskClean": "machine"`) still goes by the name, a day after the task closed.
 - Engine events are kept for a week, not a month.
 - Effort set for a team (`engine.effortByTeam`) also holds for its task workers.
+- With `leftovers-gc` on, worktrees no task holds are cleaned on every machine in `nodes` that is not portable too, every hour and when its disk reaches 80%. Uncommitted work is kept in git there, but **files that git ignores (`.env`, a local database) are deleted with the worktree, now on those machines too**. Worktrees of a repository inside a checkout are cleaned once their task has ended. The automation's owner is told after three rounds in a row that failed on a machine, and how many commits of a branch are not on the remote.
 
 ### Removed
 - `hq` no longer answers a time estimate with a suggestion of a different time. The estimate, the reminder before it and the real time are kept as before.

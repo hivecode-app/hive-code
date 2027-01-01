@@ -768,8 +768,8 @@ export class Hq {
       this.every(10 * 60_000, 'codemagic-minutes', () => this.codemagicWatch.sweep());
       // task-382: the disk at 80% → scripts/disk-clean.mjs now; at 92% after it → one urgent item with the biggest consumers.
       this.every(5 * 60_000, 'disk-watch', () => this.diskWatch.sweep());
-      // task-1531: worktrees no task holds (workers open their own), a task's close that keeps failing, copies of hq.db.
-      this.every(60 * 60_000, 'leftovers-gc', () => this.leftovers.sweep());
+      // Worktrees no task holds (workers open their own), a task's close that keeps failing, copies of hq.db. The worktrees on the nodes too.
+      this.every(60 * 60_000, 'leftovers-gc', () => Promise.all([this.leftovers.sweep(), this.leftovers.sweepNodes()]));
       // resources stage 1: disk, memory, cgroups and docker of each machine, by project (reads a node only while its poll says it is up).
       this.every(SAMPLE_EVERY_MS, 'resources', () => this.resources.sample());
       // task-2479: a shift or a scope with no lease over 3 cores (1.5 on a machine over its maxLoad), 16 running threads or 4GB for a minute → it hears; 2 minutes
