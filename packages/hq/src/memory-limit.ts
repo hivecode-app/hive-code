@@ -4,11 +4,17 @@
 //   limit  — a shift that nears 4GB may grow into the memory that is free over hq's reserve; when that is gone it grows no more,
 //            and its limit follows what it frees back down to 4GB.
 //   notice — a shift that is throttled anyway for NOTICE_AFTER_MS gets one message per incident, and shows in "משאבים".
+//   stop   — STOP_AFTER_MS later, still at its limit: hq stops the heaviest command in it, and nothing else of the shift
+//            (heavy-run.ts). The command itself answers why. On 31/12 a test run that filled 10GB took its
+//            shift down three minutes after the message, three times: an agent that is throttled does not read messages.
+//            The same command again, after it was stopped once, is stopped with no message first.
 // Why not only a higher number in the unit, with the slice's ceiling (65%) over all: measured, one hog that brings the slice to
 // its ceiling throttles every shift in it (a neighbour's 15 seconds of work did not end in 60), so a hog has to meet its own
 // limit first. The slice stays the ceiling over everything here, also while hq is down.
 import { readFileSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
+import { memoryStopText } from '@company/shared';
+import { heaviestRun, stopRun, type Run } from './heavy-run.ts';
 import type { Hq } from './hq.ts';
 import { LOCAL } from './nodes.ts';
 import { memPressure } from './scheduler.ts';
@@ -28,17 +34,26 @@ const SLACK_MB = 64;
 /** `some avg60` of the shift's memory.pressure: part of the last minute something in it waited for memory. */
 const THROTTLED_PCT = 20;
 export const NOTICE_AFTER_MS = 60_000;
+/** After the message. The shift of 31/12 was dead 3 minutes after it. */
+export const STOP_AFTER_MS = 2 * 60_000;
+/** A command that holds less is not what fills a shift: nothing is stopped for it. */
+const HEAVY_MB = 1024;
+/** `avg60` still shows the stall of a run that was stopped: for this long the last 10 seconds have to show one too. */
+const SETTLE_MS = 2 * 60_000;
+/** Stops of the same command in this long are counted together. */
+const SAME_RUN_MS = 24 * 3_600_000;
+export const STOPPED_EVENT = 'memory_limit.stopped';
 /** Calm this long ends the incident: a build that stalls on and off is one incident, not a message each time. */
 export const CALM_AFTER_MS = 5 * 60_000;
 const MB = 1024 ** 2;
 const PREFIX = 'memory_limit.';
 
 /** usedMb: anon + shmem, what the kernel cannot give back without swap. limitMb: null = `max`. psi60: null = no PSI here. */
-export interface CgroupMem { usedMb: number; currentMb: number; limitMb: number | null; psi60: number | null }
+export interface CgroupMem { usedMb: number; currentMb: number; limitMb: number | null; psi60: number | null; psi10?: number | null }
 export interface Throttled { shift: string; name: string; title: string | null; mem_mb: number; limit_mb: number | null; since_min: number }
 
-/** since: this stretch over THROTTLED_PCT; null = calm now, from calmSince. told: the message of the incident went out. */
-interface Incident { since: number | null; calmSince: number | null; told: boolean; usedMb: number; limitMb: number | null }
+/** since: this stretch over THROTTLED_PCT; null = calm now, from calmSince. told: the message of the incident went out. run: the command that is stopped next, and since when. */
+interface Incident { since: number | null; calmSince: number | null; told: boolean; usedMb: number; limitMb: number | null; msg?: string; run?: string; runAt?: number; stoppedAt?: number }
 
 /** hq's own unit and the shifts' slice are siblings in app.slice. An hq that runs any other way (tests, a dev run) touches no shift. */
 export function shiftsSlice(self = () => readFileSync('/proc/self/cgroup', 'utf8')): string | null {
@@ -55,9 +70,9 @@ export async function readCgroup(dir: string): Promise<CgroupMem | null> {
       readFile(`${dir}/memory.high`, 'utf8'), readFile(`${dir}/memory.current`, 'utf8'), readFile(`${dir}/memory.stat`, 'utf8'),
       readFile(`${dir}/memory.pressure`, 'utf8').catch(() => '')]);
     const bytes = (k: string) => Number(new RegExp(`^${k} (\\d+)$`, 'm').exec(stat)?.[1] ?? 0);
-    const some = /^some .*\bavg60=([\d.]+)/m.exec(psi);
+    const some = (k: string) => { const v = new RegExp(`^some .*\\b${k}=([\\d.]+)`, 'm').exec(psi)?.[1]; return v ? Number(v) : null; };
     return { usedMb: (bytes('anon') + bytes('shmem')) / MB, currentMb: Number(current) / MB,
-      limitMb: high.trim() === 'max' ? null : Number(high) / MB, psi60: some ? Number(some[1]) : null };
+      limitMb: high.trim() === 'max' ? null : Number(high) / MB, psi60: some('avg60'), psi10: some('avg10') };
   } catch (e) {
     if (['ENOENT', 'ENODEV'].includes((e as NodeJS.ErrnoException).code ?? '')) return null;
     throw e;
@@ -85,6 +100,10 @@ export class MemoryLimit {
   private hq: Hq;
   /** Where the shifts' cgroups are; null = not managed here. Replaced in tests. */
   slice: string | null = shiftsSlice();
+  /** Replaced in tests, which do not fill a gigabyte. */
+  heavyMb = HEAVY_MB;
+  /** Shifts with a stop under way: cpu-priority and unreserved-watch call sweep() too, and one stop is one. */
+  private stopping = new Set<string>();
   constructor(hq: Hq) { this.hq = hq; }
 
   private get store() { return this.hq.store; }
@@ -95,7 +114,7 @@ export class MemoryLimit {
     const [slice, ...read] = await Promise.all([this.slice, ...shifts.map((s) => `${this.slice}/${s.unit ?? shiftUnit(s.id)}`)].map(readCgroup));
     const live = shifts.flatMap((s, i) => (read[i] ? [{ s, dir: `${this.slice}/${s.unit ?? shiftUnit(s.id)}`, m: read[i]! }] : []));
     await this.limits(live, this.room(slice ?? null));
-    for (const { s, m } of live) this.notice(s, m);
+    await Promise.all(live.map(({ s, dir, m }) => this.notice(s, dir, m)));
     const keep = new Set(live.map(({ s }) => PREFIX + s.id));
     for (const { key } of this.incidents()) if (!keep.has(key)) this.forget(key);
   }
@@ -128,30 +147,69 @@ export class MemoryLimit {
     }));
   }
 
-  private notice(s: ShiftRow, m: CgroupMem): void {
+  private async notice(s: ShiftRow, dir: string, m: CgroupMem): Promise<void> {
     const key = PREFIX + s.id;
     const now = this.store.now();
     const was = this.incident(key);
     const pct = m.psi60 ?? 0;
-    const hot = pct >= THROTTLED_PCT;
+    const settling = was?.stoppedAt != null && now - was.stoppedAt < SETTLE_MS;
+    const hot = pct >= THROTTLED_PCT && (!settling || (m.psi10 ?? pct) >= THROTTLED_PCT);
     if (!was && !hot) return;
-    const inc: Incident = { told: was?.told ?? false, since: hot ? (was?.since ?? now) : null, calmSince: hot ? null : (was?.calmSince ?? now),
+    const inc: Incident = { ...was, told: was?.told ?? false, since: hot ? (was?.since ?? now) : null, calmSince: hot ? null : (was?.calmSince ?? now),
       usedMb: Math.round(m.usedMb), limitMb: m.limitMb == null ? null : Math.round(m.limitMb) };
     if (inc.calmSince != null && now - inc.calmSince >= CALM_AFTER_MS) return this.forget(key);
-    if (!inc.told && inc.since != null && now - inc.since >= NOTICE_AFTER_MS) {
-      inc.told = true;
-      this.hq.mailbox.tell({ msg_id: `memory-${s.id}-${inc.since}`, from: 'hq', to: s.identity, kind: 'system', priority: 'next', body: this.body(m, now - inc.since) });
-      this.store.emit('memory_limit.throttled', s.identity, { shift: s.id, used_mb: inc.usedMb, limit_mb: inc.limitMb, psi60: pct });
+    if (inc.since != null && now - inc.since >= NOTICE_AFTER_MS) {
+      // Only at its own limit: one that waits because the server is short may hold little, and stopping it frees nothing.
+      const run = atLimit(m) ? await heaviestRun(dir, this.heavyMb) : null;
+      if (run) {
+        const before = this.stops(s.identity, run.key);
+        if (before || (inc.run === run.key && now - inc.runAt! >= STOP_AFTER_MS)) {
+          if (this.stopping.has(s.id)) return;
+          this.stopping.add(s.id);
+          try { await this.stop(s, dir, m, run, before + 1, inc.msg); } finally { this.stopping.delete(s.id); }
+          return this.store.setMeta(key, JSON.stringify({ since: null, calmSince: now, told: false, usedMb: inc.usedMb, limitMb: inc.limitMb, stoppedAt: now } satisfies Incident));
+        }
+        if (inc.run !== run.key) { inc.run = run.key; inc.runAt = now; }
+      }
+      if (!inc.told) {
+        inc.told = true;
+        inc.msg = `memory-${s.id}-${inc.since}`;
+        this.hq.mailbox.tell({ msg_id: inc.msg, from: 'hq', to: s.identity, kind: 'system', priority: 'next', body: this.body(m, now - inc.since, run) });
+        this.store.emit('memory_limit.throttled', s.identity, { shift: s.id, used_mb: inc.usedMb, limit_mb: inc.limitMb, psi60: pct });
+      }
     }
     this.store.setMeta(key, JSON.stringify(inc));
   }
 
-  private body(m: CgroupMem, ms: number): string {
+  /** The text is the command's own answer. A message only when nobody waits for that answer: a command left running after its shell ended. */
+  private async stop(s: ShiftRow, dir: string, m: CgroupMem, run: Run, times: number, notice: string | undefined): Promise<void> {
+    const text = memoryStopText({ command: run.command, usedMb: run.mb, limitMb: m.limitMb, where: 'shift', times });
+    const answered = await stopRun(dir, run, text);
+    this.stopped(s.identity, run.key, { shift: s.id, used_mb: Math.round(run.mb), limit_mb: m.limitMb == null ? null : Math.round(m.limitMb), answered });
+    // The warning it did not get to read is about a run that is gone.
+    if (notice && this.hq.mailbox.get(notice)?.state === 'queued') this.hq.mailbox.markHandled(notice);
+    if (!answered) this.hq.mailbox.tell({ msg_id: `memory-stop-${s.id}-${this.store.now()}`, from: 'hq', to: s.identity, kind: 'system', priority: 'next', body: text });
+  }
+
+  /** How many times this worker's run was stopped for memory in the last day, by hq or by its ceiling under company-run. */
+  private stops(identity: string, run: string): number {
+    return (this.store.db.prepare(`SELECT COUNT(*) n FROM events WHERE identity = ? AND type = ? AND ts > ? AND json_extract(data, '$.run') = ?`)
+      .get(identity, STOPPED_EVENT, this.store.now() - SAME_RUN_MS, run) as { n: number }).n;
+  }
+
+  /** Records a stop; returns which one of the same run it is. */
+  stopped(identity: string, run: string, data: Record<string, unknown>): number {
+    this.store.emit(STOPPED_EVENT, identity, { run, ...data });
+    return this.stops(identity, run);
+  }
+
+  private body(m: CgroupMem, ms: number, run: Run | null): string {
     const gb = (mb: number) => `${(mb / 1024).toFixed(1)}GB`;
     const why = atLimit(m) ? `התהליכים שלך מחזיקים ${gb(m.usedMb)} זיכרון, והמגבלה כרגע היא ${gb(m.limitMb!)}. אין בשרת מספיק מקום פנוי כדי להרים אותה.`
       : `הזיכרון בשרת או של כל העובדים יחד כמעט נגמר. התהליכים שלך מחזיקים ${gb(m.usedMb)}.`;
     const min = Math.round(ms / 60_000);
-    return `העבודה שלך מואטת כבר ${min < 2 ? 'יותר מדקה' : `${min} דקות`} בגלל זיכרון. ${why} המערכת לא עוצרת תהליכים, רק מאטה אותם, ולכן בנייה או בדיקות יכולות להיראות תקועות.\n\n`
+    const next = run ? `אם זה יימשך עוד ${STOP_AFTER_MS / 60_000} דקות, השרת יעצור את הריצה הכבדה, ורק אותה: \`${run.command.replace(/\s+/g, ' ').slice(0, 120)}\` (${gb(run.mb)}).` : 'השרת רק מאט את התהליכים, ולא עוצר אותם.';
+    return `העבודה שלך מואטת כבר ${min < 2 ? 'יותר מדקה' : `${min} דקות`} בגלל זיכרון. ${why} בנייה או בדיקות יכולות להיראות תקועות. ${next}\n\n`
       + 'מה לעשות: לסגור דפדפן ותהליכים שהפעלת ולא צריך עכשיו. בנייה או בדיקות כבדות: לעצור ולהריץ דרך `company-run -- <הפקודה>`: הן מחכות לתור, ויש להן שם מגבלה משלהן.';
   }
 

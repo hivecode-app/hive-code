@@ -1,10 +1,12 @@
 // Issue #59: a worker's memory limit follows the room on the machine, and one that is throttled anyway hears it once.
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { chmodSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { makeEnv as make } from './helpers.ts';
-import { BASE_MB, CALM_AFTER_MS, MemoryLimit, NOTICE_AFTER_MS, nextLimit, shiftsSlice, type CgroupMem } from '../src/memory-limit.ts';
+import { BASE_MB, CALM_AFTER_MS, MemoryLimit, NOTICE_AFTER_MS, STOP_AFTER_MS, STOPPED_EVENT, nextLimit, shiftsSlice, type CgroupMem } from '../src/memory-limit.ts';
+import { heaviestRun, runKey } from '../src/heavy-run.ts';
 import { shiftUnit } from '../src/shifts.ts';
 
 const envs: Awaited<ReturnType<typeof make>>[] = [];
@@ -19,18 +21,18 @@ async function setup(availableMb = 13_000) {
   await hq.shifts.request('ac-ceo', { reason: 'message' });
   const slice = join(env.dir, 'app-shifts.slice');
   const shift = hq.shifts.current('ac-ceo')!;
-  const put = (dir: string, m: { used: number; current?: number; limit?: number | 'max'; psi?: number }) => {
+  const put = (dir: string, m: { used: number; current?: number; limit?: number | 'max'; psi?: number; psi10?: number }) => {
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'memory.stat'), `anon ${m.used * MB}\nfile 0\nshmem 0\ninactive_anon 5\n`);
     writeFileSync(join(dir, 'memory.current'), `${(m.current ?? m.used) * MB}\n`);
     if (m.limit !== undefined) writeFileSync(join(dir, 'memory.high'), m.limit === 'max' ? 'max\n' : `${m.limit * MB}\n`);
-    writeFileSync(join(dir, 'memory.pressure'), `some avg10=0.00 avg60=${(m.psi ?? 0).toFixed(2)} avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n`);
+    writeFileSync(join(dir, 'memory.pressure'), `some avg10=${(m.psi10 ?? m.psi ?? 0).toFixed(2)} avg60=${(m.psi ?? 0).toFixed(2)} avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n`);
   };
   const dir = join(slice, shiftUnit(shift.id));
   put(slice, { used: 5000, limit: 15_000 });
   hq.memoryLimit.slice = slice;
   hq.scheduler.memInfo = () => ({ totalMb: 24_000, availableMb });
-  return { ...env, slice, dir, shift, put,
+  return { ...env, cfgDir: env.dir, slice, dir, shift, put,
     room: (mb: number) => { hq.scheduler.memInfo = () => ({ totalMb: 24_000, availableMb: mb }); },
     high: () => { const v = readFileSync(join(dir, 'memory.high'), 'utf8').trim(); return v.endsWith('M') ? Number(v.slice(0, -1)) : Number(v) / MB; },
     notices: () => (hq.store.db.prepare(`SELECT body FROM messages WHERE to_identity = 'ac-ceo' AND id LIKE 'memory-%'`).all() as { body: string }[]).map((r) => r.body) };
@@ -204,4 +206,161 @@ test('a failed read forgets nothing, and a failed write is a loop.error (error-w
   chmodSync(join(t.dir, 'memory.high'), 0o400);
   await t.hq.memoryLimit.sweep();
   assert.equal((t.hq.store.db.prepare(`SELECT COUNT(*) n FROM events WHERE type = 'loop.error'`).get() as { n: number }).n, process.getuid?.() === 0 ? 0 : 1);
+});
+
+// ── stopping the run that fills the memory ──────────────────────────────────────────────────────────────────────
+
+const hog = (mb: number) => `${JSON.stringify(process.execPath)} -e 'globalThis.a=Buffer.alloc(${mb}e6,1);setInterval(()=>{},1e3)' hog`;
+const alive = (pid: number) => { try { process.kill(pid, 0); return !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, 'utf8')); } catch { return false; } };
+const until = async (what: string, ok: () => boolean) => { for (let i = 0; i < 200; i++) { if (ok()) return; await new Promise((r) => { setTimeout(r, 50); }); } assert.fail(`never: ${what}`); };
+
+/**
+ * A shift of real processes, a few MB each: an agent (`claude` by its name) with an MCP server in its own session that holds
+ * the most memory of all, and commands started as the agents start them, each in a session of its own.
+ */
+async function shiftProcesses(dir: string, mark: string) {
+  const pids = () => readdirSync('/proc').filter((p) => /^\d+$/.test(p)).filter((p) => {
+    try { return readFileSync(`/proc/${p}/environ`, 'utf8').includes(`T142_MARK=${mark}`) && !/^State:\s+Z/m.test(readFileSync(`/proc/${p}/status`, 'utf8')); } catch { return false; }
+  }).map(Number);
+  const agent = spawn(process.execPath, ['-e', `
+    const { spawn } = require('node:child_process');
+    spawn('bash', ['-c', ${JSON.stringify(`exec ${hog(90)}`)}], { stdio: 'ignore' });
+    process.on('message', ({ command, out, env }) => {
+      const fd = require('node:fs').openSync(out, 'w');
+      const c = spawn('bash', ['-c', command], { detached: true, stdio: ['ignore', fd, fd], env: { ...process.env, ...env } });
+      process.send({ started: c.pid });
+      c.on('exit', (code, signal) => process.send({ ended: c.pid, signal, code }));
+    });`], { argv0: 'claude', stdio: ['ignore', 'ignore', 'ignore', 'ipc'], env: { PATH: process.env.PATH ?? '', T142_MARK: mark } }) as ChildProcess;
+  const ended = new Map<number, string | null>();
+  agent.on('message', (m: { ended?: number; signal?: string }) => { if (m.ended) ended.set(m.ended, m.signal ?? null); });
+  mkdirSync(dir, { recursive: true });
+  const sync = () => writeFileSync(join(dir, 'cgroup.procs'), `${pids().join('\n')}\n`);
+  const hogs = () => pids().filter((p) => { try { return readFileSync(`/proc/${p}/cmdline`, 'utf8').endsWith('\0hog\0') && Number(/^RssAnon:\s+(\d+)/m.exec(readFileSync(`/proc/${p}/status`, 'utf8'))![1]) > 45_000; } catch { return false; } });
+  await until('the MCP server is up', () => hogs().length === 1);
+  const [mcp] = hogs();
+  return {
+    agent: agent.pid!, mcp: mcp!, ended, sync, hogs,
+    run: async (command: string, out: string, env: Record<string, string> = {}): Promise<number> => {
+      const n = hogs().length;
+      const started = new Promise<number>((r) => { const on = (m: { started?: number }) => { if (m.started) { agent.off('message', on); r(m.started); } }; agent.on('message', on); });
+      agent.send({ command, out, env });
+      const pid = await started;
+      await until('the run holds its memory', () => hogs().length > n);
+      sync();
+      return pid;
+    },
+    end: () => { for (const p of pids()) try { process.kill(p, 'SIGKILL'); } catch { /* gone */ } },
+  };
+}
+
+test('a run that fills the memory: one message, and with no response hq stops it alone; the command answers why, and the second time it says not to repeat it', async () => {
+  const t = await setup(4_000);
+  const p = await shiftProcesses(t.dir, `a${process.pid}`);
+  t.hq.memoryLimit.heavyMb = 40;
+  const stops = () => (t.hq.store.db.prepare(`SELECT data FROM events WHERE type = ?`).all(STOPPED_EVENT) as { data: string }[]).map((r) => JSON.parse(r.data));
+  const step = async (psi: number, ms: number, psi10 = psi) => { t.put(t.dir, { used: 4090, limit: BASE_MB, psi, psi10 }); await t.hq.memoryLimit.sweep(); t.clock.t += ms; };
+  try {
+    const out = join(t.cfgDir, 'out');
+    const command = `echo before; ${hog(60)} > ${join(t.cfgDir, 'log')} 2>&1; echo after`;
+    const shell = await p.run(command, out);
+    const small = await p.run(`${hog(50)}; true`, join(t.cfgDir, 'small'));
+    await step(60, NOTICE_AFTER_MS);
+    await step(60, STOP_AFTER_MS - 10_000);
+    assert.equal(t.notices().length, 1);
+    assert.match(t.notices()[0]!, /עוד 2 דקות, השרת יעצור את הריצה הכבדה, ורק אותה: `.*hog`/);
+    await step(60, 10_000);
+    assert.ok(alive(shell), 'two minutes to respond');
+    // Two at once, as cpu-priority calls it: one stop.
+    t.put(t.dir, { used: 4090, limit: BASE_MB, psi: 60 });
+    await Promise.all([t.hq.memoryLimit.sweep(), t.hq.memoryLimit.sweep()]);
+    await until('the agent heard it ended', () => p.ended.has(shell));
+    assert.equal(p.ended.get(shell), 'SIGKILL');
+    assert.deepEqual([alive(p.agent), alive(p.mcp), alive(small), p.hogs().length], [true, true, true, 2], 'only the run');
+    const text = readFileSync(out, 'utf8');
+    assert.match(text, /^before\n\nהשרת עצר את הריצה הזאת בגלל זיכרון\. זו לא בדיקה שנכשלה/);
+    assert.doesNotMatch(text, /after/);
+    assert.match(text, /תפסה 0\.1GB, והמגבלה של כל העבודה שלך הייתה 4\.0GB/);
+    assert.match(text, /company-run -- /);
+    assert.equal(stops().length, 1);
+    assert.equal(stops()[0].answered, true);
+    assert.equal(t.notices().length, 1, 'no message about the stop: the command answered');
+    process.kill(-small, 'SIGKILL');
+
+    // avg60 still remembers the run that is gone; then the same command again: stopped after a minute, with no message first.
+    await step(60, NOTICE_AFTER_MS, 0);
+    await step(60, NOTICE_AFTER_MS, 0);
+    const again = await p.run(command, out);
+    await step(60, NOTICE_AFTER_MS);
+    assert.ok(alive(again));
+    await step(60, 10_000);
+    await until('the second one ended', () => p.ended.has(again));
+    assert.match(readFileSync(out, 'utf8'), /זו הפעם ה-2 .*לא להריץ אותה שוב כמו שהיא[^]*test_cache/);
+    assert.equal(t.notices().length, 1);
+    assert.ok(alive(p.agent) && alive(p.mcp));
+  } finally { p.end(); }
+});
+
+test('a worker that closes its run after the message: nothing is stopped; one left running after its shell ended is, and the worker hears it', async () => {
+  const t = await setup(4_000);
+  const p = await shiftProcesses(t.dir, `b${process.pid}`);
+  t.hq.memoryLimit.heavyMb = 40;
+  const step = async (psi: number, ms: number) => { t.put(t.dir, { used: 4090, limit: BASE_MB, psi }); await t.hq.memoryLimit.sweep(); t.clock.t += ms; };
+  const shellEnv = { CLAUDE_CODE_CHILD_SESSION: '1' };
+  try {
+    const shell = await p.run(`${hog(60)}; true`, join(t.cfgDir, 'out'));
+    await step(60, NOTICE_AFTER_MS);
+    await step(60, 10_000);
+    process.kill(-shell, 'SIGKILL');
+    await until('closed by the worker', () => p.hogs().length === 1);
+    p.sync();
+    await step(60, STOP_AFTER_MS);
+    await step(60, CALM_AFTER_MS);
+    assert.ok(alive(p.agent) && alive(p.mcp), 'what is left is not a run, however much it holds');
+    await step(0, CALM_AFTER_MS);
+    await step(0, CALM_AFTER_MS);
+
+    const log = join(t.cfgDir, 'left.log');
+    await p.run(`setsid ${hog(61)} > ${log} 2>&1 & exit 0`, join(t.cfgDir, 'out'), shellEnv);
+    await until('its shell ended', () => p.ended.size === 2);
+    p.sync();
+    await step(60, NOTICE_AFTER_MS);
+    await step(60, STOP_AFTER_MS);
+    await step(60, 0);
+    await until('stopped', () => p.hogs().length === 1);
+    assert.match(readFileSync(log, 'utf8'), /השרת עצר את הריצה/);
+    assert.ok(t.notices().some((b) => b.startsWith('השרת עצר את הריצה הזאת')), 'nobody waits for its output: a message');
+    assert.ok(alive(p.agent) && alive(p.mcp));
+  } finally { p.end(); }
+});
+
+test('under its own limit no run is stopped: the server is short, and it may not be this one that fills it', async () => {
+  const t = await setup(500);
+  const p = await shiftProcesses(t.dir, `c${process.pid}`);
+  t.hq.memoryLimit.heavyMb = 40;
+  try {
+    const shell = await p.run(`${hog(60)}; true`, join(t.cfgDir, 'out'));
+    for (let i = 0; i < 6; i++) { t.put(t.dir, { used: 800, limit: BASE_MB, psi: 50 }); await t.hq.memoryLimit.sweep(); t.clock.t += NOTICE_AFTER_MS; }
+    assert.ok(alive(shell));
+    assert.equal(t.notices().length, 1);
+    assert.equal((await heaviestRun(t.dir, 40))!.leader, shell);
+    assert.equal(await heaviestRun(t.dir, 4000), null);
+  } finally { p.end(); }
+});
+
+test('the same run has one key, in a shift and under company-run; fewer files or another directory is another run', () => {
+  const k = runKey(['flutter', 'test', 'a'], '/w');
+  assert.equal(runKey(['bash', '/opt/flutter/bin/flutter', 'test', 'a'], '/w'), k);
+  assert.equal(runKey(['node', '/e/packages/mcp-company/src/run.ts', '--class', 'test-full', '--', 'flutter', 'test', 'a'], '/w'), k);
+  assert.notEqual(runKey(['flutter', 'test', 'b'], '/w'), k);
+  assert.notEqual(runKey(['flutter', 'test', 'a'], '/w2'), k);
+  assert.equal(runKey(['npm', 'test'], '/w'), runKey(['npm test'], '/w'));
+});
+
+test('a run its class\'s ceiling stopped counts with the ones hq stopped', async () => {
+  const t = await setup();
+  const l = await t.hq.leases.request({ op: 'reserve', identity: 'ac-ceo', shift: t.shift.id, class: 'test-files', wait: 0 }) as { lease: string };
+  await t.hq.leases.request({ op: 'attach', lease: l.lease });
+  t.hq.memoryLimit.stopped('ac-ceo', runKey(['flutter', 'test'], '/w'), {});
+  const memory = { cmd: ['flutter', 'test'], cwd: '/w' };
+  assert.deepEqual(await t.hq.leases.request({ op: 'finish', lease: l.lease, exit_code: 137, memory }), { ok: true, times: 2 });
 });

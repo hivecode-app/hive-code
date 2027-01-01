@@ -58,7 +58,8 @@ export function runEnv(base: NodeJS.ProcessEnv, lease: string, task: number | nu
   return { ...base, PATH: [shimDir, ...path].join(':'), COMPANY_RUN_LEASE: lease, [QUEUED]: '1', COMPANY_RUN_SHIM: shimDir, ...(task != null ? { COMPANY_RUN_TASK: String(task) } : {}) };
 }
 
-/** The command line of the scope: the ceiling of the class around the worker's command. */
+/** The command line of the scope: the ceiling of the class around the worker's command. No `--collect`: a scope the kernel
+ *  stopped at its ceiling stays, so company-run can read why it ended, and removes it. */
 export function systemdRunArgs(lease: string, plan: ScopePlan, cmd: string[]): string[] {
-  return ['--user', '--scope', '--quiet', '--collect', `--unit=${unitOf(lease)}`, '-p', `MemoryMax=${plan.memoryMax}`, '-p', `CPUWeight=${plan.cpuWeight}`, ...(plan.cpuQuota ? ['-p', `CPUQuota=${plan.cpuQuota}`] : []), ...runtimeMax(plan), '--', ...cmd];
+  return ['--user', '--scope', '--quiet', `--unit=${unitOf(lease)}`, '-p', `MemoryMax=${plan.memoryMax}`, '-p', `CPUWeight=${plan.cpuWeight}`, ...(plan.cpuQuota ? ['-p', `CPUQuota=${plan.cpuQuota}`] : []), ...runtimeMax(plan), '--', ...cmd];
 }
