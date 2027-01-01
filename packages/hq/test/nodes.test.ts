@@ -599,6 +599,22 @@ test('task-288: local under load, the head of the queue cannot go to the node: a
   } finally { await env.cleanup(); r.cleanup(); }
 });
 
+test('a node with a long queue of heavy runs: a task that is not urgent is placed here in the same pass', async () => {
+  const r = repo();
+  const env = await makeEnv({ projects: { proj: charter(r.checkout) }, cfg: { nodes: [NODE] }, deps: { ssh: fakeSsh([]) }, noStart: true });
+  try {
+    const { hq } = env;
+    hq.scheduler.fill = async () => []; // only where it would go
+    const t = hq.scheduler.addTask({ title: 'יכולה לצאת', project: 'proj' });
+    const free = new Map([['n2', 3]]);
+    assert.equal(hq.scheduler.placeFor(t, free), 'n2');
+    hq.scheduler.runsWaitMs = (m) => (m === 'n2' ? 3 * 3_600_000 : 0);
+    assert.equal(hq.scheduler.placeFor(t, free), 'local');
+    const urgent = hq.scheduler.addTask({ title: 'דחוף', project: 'proj', priority: 0 });
+    assert.equal(hq.scheduler.placeFor(urgent, free), 'n2', 'an urgent one does not look at the queue of runs');
+  } finally { await env.cleanup(); r.cleanup(); }
+});
+
 test('task 1596: the main server full, a p0 and a task that needs what the node has go there; one that needs what it lacks waits here', async () => {
   const r = repo();
   const calls: string[][] = [];

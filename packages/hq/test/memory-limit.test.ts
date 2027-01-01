@@ -5,7 +5,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { chmodSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { makeEnv as make } from './helpers.ts';
-import { BASE_MB, CALM_AFTER_MS, MemoryLimit, NOTICE_AFTER_MS, STOP_AFTER_MS, STOPPED_EVENT, nextLimit, shiftsSlice, type CgroupMem } from '../src/memory-limit.ts';
+import { BASE_MB, CALM_AFTER_MS, MemoryLimit, NOTICE_AFTER_MS, STOP_AFTER_MS, STOPPED_EVENT, lockedLimit, nextLimit, shiftsSlice, type CgroupMem } from '../src/memory-limit.ts';
 import { heaviestRun, runKey } from '../src/heavy-run.ts';
 import { shiftUnit } from '../src/shifts.ts';
 
@@ -67,7 +67,7 @@ test('nextLimit: part of the room, no growth without room, and down to the base 
   assert.equal(nextLimit(m(2500, { currentMb: 6000, limitMb: 7000 }), 9000, 4500), 7000);
 });
 
-test('room on the server: the limit goes up; the server fills: no more growth, and back to 4GB; a small worker is not touched', async () => {
+test('room on the server: the limit goes up; the server fills: no more growth, and back to 4GB with room; a small worker is not touched', async () => {
   const t = await setup();
   t.put(t.dir, { used: 500, limit: BASE_MB });
   await t.hq.memoryLimit.sweep();
@@ -81,6 +81,10 @@ test('room on the server: the limit goes up; the server fills: no more growth, a
   await t.hq.memoryLimit.sweep();
   assert.equal(t.high(), 7064);
   t.put(t.dir, { used: 2000, limit: 7064 });
+  await t.hq.memoryLimit.sweep();
+  assert.equal(t.high(), 2512, 'still no room: under 4GB, with what a quiet worker needs');
+  t.put(t.dir, { used: 2000, limit: 2512 });
+  t.room(13_000);
   await t.hq.memoryLimit.sweep();
   assert.equal(t.high(), BASE_MB);
 });
@@ -206,6 +210,253 @@ test('a failed read forgets nothing, and a failed write is a loop.error (error-w
   chmodSync(join(t.dir, 'memory.high'), 0o400);
   await t.hq.memoryLimit.sweep();
   assert.equal((t.hq.store.db.prepare(`SELECT COUNT(*) n FROM events WHERE type = 'loop.error'`).get() as { n: number }).n, process.getuid?.() === 0 ? 0 : 1);
+});
+
+// ── the memory kept for heavy runs (issue #163) ─────────────────────────────────────────────────────────────────
+
+test('lockedLimit: a part of the room, never less than a quiet agent needs; held: what it has, and only down', () => {
+  const m = (usedMb: number, over: Partial<CgroupMem> = {}): CgroupMem => ({ usedMb, currentMb: usedMb, limitMb: BASE_MB, psi60: 0, ...over });
+  const free = { held: false, grows: false }, held = { held: true, grows: true };
+  assert.equal(lockedLimit(m(300), 9000, free), BASE_MB);
+  assert.equal(lockedLimit(m(300), 1500, free), 1800);
+  assert.equal(lockedLimit(m(300), -800, free), 812);
+  assert.equal(lockedLimit(m(300, { currentMb: 2000 }), 0, free), 2064, 'the page cache of a quiet one stays');
+  assert.equal(lockedLimit(m(300, { currentMb: 2000 }), 0, { ...free, grows: true }), 1068);
+  assert.equal(lockedLimit(m(2000), -800, held), 2064);
+  assert.equal(lockedLimit(m(2060, { limitMb: 2064 }), -800, held), 2064);
+  assert.equal(lockedLimit(m(1700, { limitMb: 2064 }), -800, held), 1764);
+  assert.equal(lockedLimit(m(100, { limitMb: 600 }), -800, held), 512);
+});
+
+/** Three workers and a machine where `roomMb` is free over the reserve and the 8000MB kept for runs, less what a run of `runMb` took. */
+async function three() {
+  const t = await setup();
+  const { hq } = t;
+  t.cfg.capacity.runsMb = 8000;
+  const shifts = ['a', 'b', 'c'].map((n) => ({ ...t.shift, id: `x-${n}`, unit: `x-${n}.service` }));
+  hq.shifts.active = () => shifts;
+  const dir = (n: string) => join(t.slice, `x-${n}.service`);
+  const limit = (n: string) => { const v = readFileSync(join(dir(n), 'memory.high'), 'utf8').trim(); return v.endsWith('M') ? Number(v.slice(0, -1)) : Number(v) / MB; };
+  for (const n of ['a', 'b', 'c']) t.put(dir(n), { used: 300, limit: BASE_MB });
+  const sweep = async (roomMb: number, used: Record<string, number>, runMb = 0, l = hq.memoryLimit) => {
+    for (const [n, mb] of Object.entries(used)) t.put(dir(n), { used: mb });
+    for (const n of ['a', 'b', 'c']) writeFileSync(join(dir(n), 'memory.high'), `${limit(n) * MB}\n`); // as the kernel shows it
+    t.room(t.cfg.capacity.reserveMb + 8000 - runMb + roomMb);
+    t.clock.t += 3000;
+    await l.sweep();
+  };
+  const events = (type: string) => (hq.store.db.prepare('SELECT data FROM events WHERE type = ?').all(type) as { data: string }[]).map((e) => JSON.parse(e.data).shift);
+  const lease = async (cls: string, attach = true) => {
+    const l = await hq.leases.request({ op: 'reserve', identity: 'ac-ceo', shift: t.shift.id, class: cls, wait: 0 }) as { lease: string; status: string };
+    assert.equal(l.status, 'granted');
+    if (attach) await hq.leases.request({ op: 'attach', lease: l.lease });
+    return { scope: join(t.slice, '..', `company-run-${l.lease}.scope`), id: Number(l.lease.slice(6)) };
+  };
+  return { ...t, dirOf: dir, limit, sweep, events, lease };
+}
+
+test('the room over the kept memory is gone: the largest worker that grows is held, also far under 4GB, and the others are not', async () => {
+  const t = await three();
+  await t.sweep(20_000, { a: 300, b: 1900, c: 900 });
+  assert.deepEqual(['a', 'b', 'c'].map(t.limit), [BASE_MB, BASE_MB, BASE_MB], 'room for all');
+  // b is the largest and does not grow; c grows the most.
+  await t.sweep(500, { a: 400, b: 1900, c: 1400 });
+  assert.deepEqual(t.events('memory_limit.held'), ['x-c']);
+  assert.deepEqual(['a', 'b', 'c'].map(t.limit), [912, 2412, 1464]);
+  // It does not creep up, and with still no room the next one that grows is held too.
+  await t.sweep(300, { a: 400, b: 2200, c: 1464 });
+  assert.deepEqual(t.events('memory_limit.held'), ['x-c', 'x-b']);
+  assert.deepEqual([t.limit('b'), t.limit('c')], [2264, 1464]);
+  // Room again: they go on by it, and with enough of it at the usual limit.
+  await t.sweep(4000, { a: 400, b: 2200, c: 1464 });
+  assert.ok(t.limit('c') >= 1464 + 1000, `${t.limit('c')}`);
+  await t.sweep(20_000, { c: 2400 });
+  assert.deepEqual(['a', 'b', 'c'].map(t.limit), [BASE_MB, BASE_MB, BASE_MB]);
+  assert.equal(t.hq.store.getMeta('memory_lowered'), '{}');
+});
+
+test('a held worker that gave its memory back works on, also with no room', async () => {
+  const t = await three();
+  await t.sweep(3000, { c: 300 });
+  await t.sweep(500, { c: 1400 });
+  assert.equal(t.limit('c'), 1464);
+  await t.sweep(500, { c: 400 });
+  assert.equal(t.limit('c'), 912);
+});
+
+test('one that gave back a quarter and still holds over 512MB is let go too, and is held again only when it grows again', async () => {
+  const t = await three();
+  await t.sweep(3000, { c: 300 });
+  await t.sweep(500, { c: 300 });
+  await t.sweep(500, { c: 800 });
+  assert.equal(t.limit('c'), 812);
+  await t.sweep(500, { c: 590 });
+  await t.sweep(500, { c: 600 });
+  assert.deepEqual([t.events('memory_limit.held'), t.events('memory_limit.released')], [['x-c'], ['x-c']]);
+  assert.equal(t.limit('c'), 1102);
+  await t.sweep(500, { c: 700 });
+  assert.equal(t.limit('c'), 764);
+});
+
+test('no limit is set under what a worker holds: two that grow into their page cache', async () => {
+  const t = await three();
+  const two = async (b: number, c: number) => {
+    for (const [n, used] of [['b', b], ['c', c]] as const) t.put(t.dirOf(n), { used, current: 1068 });
+    await t.sweep(500, {});
+  };
+  await t.sweep(3000, {});
+  await two(300, 300);
+  assert.deepEqual([t.limit('b'), t.limit('c')], [1068 + 64, 1068 + 64]);
+  // Both fill their limits, and only one is held on each sweep.
+  for (let i = 0; i < 4; i++) {
+    await two(1060, 1040);
+    assert.ok(t.limit('b') >= 1060 && t.limit('c') >= 1040, `${t.limit('b')} ${t.limit('c')}`);
+  }
+  assert.ok(t.limit('b') <= 1132 && t.limit('c') <= 1132, `and they do not creep up: ${t.limit('b')} ${t.limit('c')}`);
+  assert.deepEqual(t.events('memory_limit.held'), ['x-b', 'x-c']);
+});
+
+test('no worker can take the kept memory between two sweeps: together they may grow by the room, and no more', async () => {
+  const t = await three();
+  await t.sweep(3000, { a: 300, b: 300, c: 300 });
+  await t.sweep(3000, { a: 300, b: 800, c: 800 });
+  assert.deepEqual(['a', 'b', 'c'].map((n) => t.limit(n)), [1300, 1800, 1800]);
+});
+
+test('a queued run that fills the kept memory holds nobody: not the worker that runs it, and not by an old reading of the run', async () => {
+  const t = await three();
+  await t.sweep(3000, { c: 300 });
+  const { scope, id } = await t.lease('test-files');
+  // Nothing of it is in hq.resources yet: that is read every 30 seconds.
+  t.put(scope, { used: 2900, limit: 'max' });
+  await t.sweep(3000, { c: 1000 }, 2900);
+  assert.deepEqual(t.events('memory_limit.held'), []);
+  assert.equal(t.limit('c'), 2500, 'as with no run');
+  assert.equal(t.hq.leases.heldMb('local'), 3072 - 2900);
+  // The worker itself still does not grow into what the run left.
+  await t.sweep(500, { c: 1500 }, 2900);
+  assert.deepEqual(t.events('memory_limit.held'), ['x-c']);
+  // The run ended, and its place is kept again.
+  await t.hq.leases.request({ op: 'finish', lease: `lease-${id}`, exit_code: 0 });
+  rmSync(scope, { recursive: true });
+  await t.sweep(500, { c: 1500 });
+  assert.equal(t.limit('c'), 1564);
+});
+
+test('a run whose memory no scope shows counts as all of its ceiling: docker, and one inside its worker, which is not held for it', async () => {
+  const t = await three();
+  await t.sweep(3000, { c: 300 });
+  const docker = await t.lease('docker');
+  t.put(docker.scope, { used: 20, limit: 'max' });
+  await t.sweep(3000, { c: 1000 }, 4096);
+  assert.deepEqual(t.events('memory_limit.held'), []);
+  await t.hq.leases.request({ op: 'finish', lease: `lease-${docker.id}`, exit_code: 0 });
+
+  const inside = await t.lease('test-files');
+  t.hq.store.db.prepare('UPDATE leases SET shift = ? WHERE id = ?').run('x-c', inside.id);
+  t.clock.t += 20_000;
+  await t.sweep(0, { a: 300, c: 2500 }, 3072);
+  assert.deepEqual(t.events('memory_limit.held'), []);
+  assert.equal(t.limit('c'), BASE_MB);
+});
+
+test('a run whose memory nobody measured opens no place for a new worker', async () => {
+  const t = await three();
+  const { scope } = await t.lease('docker');
+  t.put(scope, { used: 20, limit: 'max' });
+  await t.sweep(0, {});
+  assert.equal(t.hq.leases.heldMb('local'), 4096 - 20);
+  await t.hq.leases.request({ op: 'finish', lease: 'lease-1', exit_code: 0 });
+  await t.lease('test-files');
+  t.clock.t += 20_000;
+  await t.sweep(0, {});
+  assert.equal(t.hq.leases.heldMb('local'), 3072);
+});
+
+test('a worker that grows slowly, or a little at a time, does not creep into the kept memory', async () => {
+  for (const [step, times] of [[5, 700], [60, 60], [100, 40]] as const) {
+    const t = await three();
+    let used = 600;
+    for (let i = 0; i < times; i++) {
+      await t.sweep(900 - (used - 600), { a: used });
+      used = Math.min(used + step, t.limit('a'));
+    }
+    assert.ok(used <= 600 + 512 + 64, `+${step}MB each time: ${used}`);
+    assert.deepEqual(t.events('memory_limit.held'), ['x-a']);
+  }
+});
+
+test('the moment before a run has its scope, and after it lost it, releases nobody', async () => {
+  const t = await three();
+  await t.sweep(3000, { c: 300 });
+  await t.sweep(500, { c: 1400 });
+  const { scope, id } = await t.lease('test-files');
+  t.hq.store.db.prepare('UPDATE leases SET shift = ? WHERE id = ?').run('x-c', id);
+  await t.sweep(500, { c: 1400 });
+  assert.equal(t.limit('c'), 1464);
+  t.put(scope, { used: 1000, limit: 'max' });
+  t.clock.t += 20_000;
+  await t.sweep(500, { c: 1400 }, 1000);
+  rmSync(scope, { recursive: true });
+  for (let i = 0; i < 2; i++) await t.sweep(500, { c: 1400 });
+  assert.equal(t.limit('c'), 1464);
+  assert.deepEqual(t.events('memory_limit.released'), []);
+});
+
+test('after a restart hq still knows the limits it lowered, and leaves one set by hand', async () => {
+  const t = await three();
+  t.put(t.dirOf('a'), { used: 300, limit: 1000 });
+  await t.sweep(3000, { c: 300 });
+  await t.sweep(500, { c: 1400 });
+  assert.equal(t.limit('c'), 1464);
+  const again = new MemoryLimit(t.hq);
+  again.slice = t.slice;
+  await t.sweep(500, { c: 1464 }, 0, again);
+  assert.equal(t.limit('c'), 1464, 'still held');
+  await t.sweep(20_000, { c: 1464 }, 0, again);
+  assert.deepEqual(['a', 'b', 'c'].map(t.limit), [1000, BASE_MB, BASE_MB]);
+});
+
+test('a worker that is away from the list for a moment does not keep a low limit for good; one that is gone is forgotten', async () => {
+  const t = await setup();
+  const step = async (used: number, room: number) => { t.put(t.dir, { used, limit: t.high() }); t.room(t.cfg.capacity.reserveMb + room); t.clock.t += 3000; await t.hq.memoryLimit.sweep(); };
+  t.put(t.dir, { used: 300, limit: BASE_MB });
+  await step(300, 0);
+  assert.equal(t.high(), 812);
+  const active = t.hq.shifts.active;
+  t.hq.shifts.active = () => [];
+  await step(300, 0);
+  t.hq.shifts.active = active;
+  await step(300, 13_000);
+  assert.equal(t.high(), BASE_MB);
+  await step(300, 0);
+  rmSync(t.dir, { recursive: true });
+  await t.hq.memoryLimit.sweep();
+  assert.equal(t.hq.store.getMeta('memory_lowered'), '{}');
+});
+
+test('a held worker that stays stuck: only its heavy command is stopped, also one under 1GB, and the message says what is kept', async () => {
+  const t = await setup();
+  t.cfg.capacity.runsMb = 8000;
+  const p = await shiftProcesses(t.dir, `f${process.pid}`);
+  const step = async (used: number, psi: number, ms: number) => {
+    t.put(t.dir, { used, psi, limit: t.high() }); t.room(t.cfg.capacity.reserveMb + 8000); await t.hq.memoryLimit.sweep(); t.clock.t += ms;
+  };
+  try {
+    const shell = await p.run(`${hog(290)}; true`, join(t.cfgDir, 'out'));
+    await until('it holds all of it', () => p.hogs().some((x) => Number(/^RssAnon:\s+(\d+)/m.exec(readFileSync(`/proc/${x}/status`, 'utf8'))![1]) > 270_000));
+    t.put(t.dir, { used: 300, limit: BASE_MB });
+    await step(300, 0, 3000);
+    await step(800, 0, 3000);
+    assert.equal(t.high(), 812);
+    await step(812, 60, NOTICE_AFTER_MS);
+    await step(812, 60, STOP_AFTER_MS);
+    assert.match(t.notices()[0]!, /המגבלה כרגע היא 0\.8GB.*שמור לבדיקות ולבניות שרצות דרך התור/);
+    assert.ok(alive(shell));
+    await step(812, 60, 0);
+    await until('the command ended', () => p.ended.has(shell));
+    assert.ok(alive(p.agent) && alive(p.mcp));
+  } finally { p.end(); }
 });
 
 // ── stopping the run that fills the memory ──────────────────────────────────────────────────────────────────────

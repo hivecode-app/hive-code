@@ -348,7 +348,7 @@ export class Leases {
     const granted = this.granted(machine);
     if (!granted.length) return 0;
     const used = new Map(this.hq.resources.units(machine)?.rows.flatMap((u) => (u.lease != null ? [[u.lease, u.memMb] as const] : [])));
-    return granted.reduce((n, r) => n + Math.max(0, r.mem_mb - (used.get(r.id) ?? 0)), 0);
+    return granted.reduce((n, r) => n + Math.max(0, r.mem_mb - ((machine === LOCAL ? this.hq.memoryLimit.runMb(r.id) : undefined) ?? used.get(r.id) ?? 0)), 0);
   }
 
   /** What the runs of a machine have of the memory kept for them (scheduler.ts runsKeptMb): the ceilings of the granted, and the one that waits for memory. */
@@ -874,7 +874,8 @@ export class Leases {
       // It waits only for the p0 before it (task 3602): a lease that ends now would not start it sooner. New ones still wait behind it.
       if (u.turn) continue;
       const held = this.granted(m);
-      if (this.inKept(m, held)) continue; // they hold nothing it could have
+      // They hold nothing it could have, unless the machine stalls on memory: then it waits for the stall, and they may be the cause.
+      if (this.inKept(m, held) && !(m === LOCAL && this.stalled())) continue;
       const lower = held.filter((r) => r.priority > 0);
       const task = u.ref ?? `משימה ${u.id}`;
       const late: LeaseRow[] = [];
@@ -895,6 +896,10 @@ export class Leases {
           `\nhq לא עוצר הזמנות בעצמו. אפשר לדבר עם העובד, או לעצור את הריצה שלו.`,
       });
     }
+  }
+
+  private stalled(): boolean {
+    try { return memPressure(this.hq.cfg.capacity, this.hq.scheduler.memInfo()).stalled; } catch { return false; } // not Linux
   }
 
   /** What it asked passed and company-run still beats: the lease goes on, up to its upper ceiling. Whoever waits sees it in what the queue says. */

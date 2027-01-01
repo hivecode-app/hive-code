@@ -190,7 +190,11 @@ test('an urgent task that waits for memory and the runs do not wait for each oth
     const held = m.hq.store.db.prepare(`SELECT id, identity FROM leases WHERE state = 'granted'`).all() as { id: number; identity: string }[];
     assert.equal(held.length, 1, 'the build starts in the memory kept for runs');
     assert.equal(m.hq.mailbox.get(`lease-${held[0]!.id}-urgent-t${urgent.id}-${m.hq.scheduler.task(urgent.id)!.updated_at}`), undefined, 'and is not asked to stop');
+    const told = () => m.hq.mailbox.get(`lease-${held[0]!.id}-urgent-t${urgent.id}-${m.hq.scheduler.task(urgent.id)!.updated_at}`);
     assert.equal((await ask(all[1]!, { class: 'test-files', run: 'r1' })).status, 'queued', 'past that memory it waits behind the urgent task');
+    m.hq.scheduler.memInfo = () => ({ totalMb: 24_031, availableMb: m.available(), psiSome10: 40 });
+    m.hq.leases.sweep();
+    assert.ok(told(), 'the machine stalls on memory, and the run may be why: it is asked');
   } finally { await m.env.cleanup(); }
 });
 
