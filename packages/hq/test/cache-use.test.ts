@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeEnv, until, type TestEnv } from './helpers.ts';
-import { cacheUse, recordTurn, ttlOf } from '../src/cache-use.ts';
+import { usualCost } from '../src/cost-watch.ts';
+import { modeStats } from '../src/permission-mode.ts';
+import { cacheLeft, cacheUse, recordTurn, ttlOf } from '../src/cache-use.ts';
 import { ensureRuntimeIdentity } from '../src/org.ts';
 import type { EngineEvent } from '@company/shared';
 
@@ -99,5 +101,77 @@ test('a task worker woken into a fresh shift that names no task: its turns count
     env.launcher.hosts.get('w1-1')!.event(turn(10_000, 20_000, 31_000));
     await until(() => rows(env).length === 1);
     assert.equal(hq.store.db.prepare('SELECT task_id FROM turn_cache').pluck().get(), task.id);
+  } finally { await env.cleanup(); }
+});
+
+test('turns older than a month become one row per shift, task and account, and nothing that reads them changes', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, clock } = env;
+    const { db } = hq.store;
+    const DAY = 86_400_000;
+    const now = clock.now();
+    const task = db.prepare(`INSERT INTO tasks (title, state, identity, permission_mode, started_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`);
+    for (let i = 1; i <= 24; i++) task.run(`t${i}`, i % 3 ? 'done' : 'running', `w${i}`, i % 2 ? 'auto' : 'bypassPermissions', now - 60 * DAY, now - 60 * DAY, now - i);
+    const ids = db.prepare('SELECT id FROM tasks ORDER BY id').pluck().all() as number[];
+    const ins = db.prepare(`INSERT INTO turn_cache (shift, seq, identity, task_id, account, ts, input_tokens, cache_read_input_tokens, cache_creation_input_tokens,
+      context_tokens, miss, output_tokens, ttl_ms, cost_total, cost_usd) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    // Each worker's turns run from day 60 to day 2, over two accounts, some about no task, some with no cost or output reported.
+    for (let w = 1; w <= 24; w++) for (let k = 0; k < 60; k++) {
+      ins.run(`w${w}-${k % 2 + 1}`, k + 1, `w${w}`, k % 7 === 3 ? null : ids[w - 1], k < 25 ? 'a' : k < 40 ? 'b' : null, now - (60 - k) * DAY + (k < 59 ? 0 : -DAY),
+        w + k, 1000 * w + k, 10 * k, 5000 + k, k % 5 ? null : 'idle', w % 4 && k % 3 ? k : null, 3_600_000, w * k, w === 5 ? null : w * 0.25);
+    }
+    const count = () => db.prepare('SELECT COUNT(*) FROM turn_cache').pluck().get() as number;
+    const sums = (by: string) => db.prepare(`SELECT ${by} k, SUM(input_tokens) i, SUM(cache_read_input_tokens) r, SUM(cache_creation_input_tokens) w,
+      SUM(output_tokens) o, SUM(cost_usd) c FROM turn_cache GROUP BY ${by} ORDER BY ${by}`).all();
+    const read = () => ({
+      month: cacheUse(hq.store, now - 30 * DAY), one: cacheUse(hq.store, now - 30 * DAY, 'w3'), modes: modeStats(hq.store), usual: usualCost(hq.store),
+      left: cacheLeft(hq.store, { id: 'w3-2', context_tokens: 1 }), by: ['task_id', 'account', 'identity', 'shift'].map(sums),
+      shifts: db.prepare('SELECT DISTINCT task_id, shift FROM turn_cache ORDER BY 1, 2').all(),
+      recent: db.prepare('SELECT * FROM turn_cache WHERE ts >= ? ORDER BY shift, seq').all(now - 31 * DAY),
+      last: db.prepare('SELECT * FROM turn_cache c WHERE seq IN (SELECT seq FROM turn_cache WHERE shift = c.shift ORDER BY seq DESC LIMIT 2) ORDER BY shift, seq').all(),
+    });
+    const before = read();
+    assert.ok(before.usual! > 0 && before.modes.every((m) => m.input_tokens > 0 && m.avg_ms! > 0));
+    const all = count();
+    const gone = await hq.store.foldTurnCache();
+    assert.ok(gone > 300, `${gone} rows went`);
+    assert.equal(count(), all - gone);
+    assert.deepEqual(read(), before);
+    const folded = db.prepare('SELECT * FROM turn_cache ORDER BY shift, seq').all();
+    assert.equal(await hq.store.foldTurnCache(), 0);
+    db.prepare(`DELETE FROM meta WHERE key = 'turn_cache.folded'`).run();
+    assert.equal(await hq.store.foldTurnCache(), 0, 'also when it reads from the start');
+    assert.deepEqual(db.prepare('SELECT * FROM turn_cache ORDER BY shift, seq').all(), folded);
+
+    // Ten days later the next ones join the row of the first ones.
+    clock.advance(10 * DAY);
+    const { by, modes, usual, last } = read();
+    assert.ok(await hq.store.foldTurnCache() > 0);
+    const after = read();
+    assert.deepEqual([after.by, after.modes, after.usual, after.last], [by, modes, usual, last]);
+    assert.ok(db.prepare(`SELECT MAX(n) FROM (SELECT COUNT(*) n FROM turn_cache WHERE ts < ? GROUP BY shift, task_id, account)`).pluck().get(clock.now() - 31 * DAY) === 1);
+
+    // A shift whose turns are all old: its last two stay, whatever they are.
+    clock.advance(100 * DAY);
+    await hq.store.foldTurnCache();
+    assert.deepEqual(read().last, last);
+    assert.deepEqual(read().by, by);
+  } finally { await env.cleanup(); }
+});
+
+test('a fold that stops in the middle of a shift changes nothing of it', async () => {
+  const env = await makeEnv();
+  try {
+    const { db } = env.hq.store;
+    const ins = db.prepare(`INSERT INTO turn_cache (shift, seq, identity, ts, input_tokens, cache_read_input_tokens, cache_creation_input_tokens) VALUES ('eli-1', ?, 'eli', ?, 1, 1, 1)`);
+    for (let k = 1; k <= 10; k++) ins.run(k, k);
+    const all = () => db.prepare('SELECT * FROM turn_cache ORDER BY seq').all();
+    const before = all();
+    db.exec(`CREATE TEMP TRIGGER full BEFORE DELETE ON turn_cache WHEN OLD.seq = 5 BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+    await assert.rejects(env.hq.store.foldTurnCache(), /disk full/);
+    assert.deepEqual(all(), before);
+    db.exec('DROP TRIGGER full');
+    assert.equal(await env.hq.store.foldTurnCache(), 7);
   } finally { await env.cleanup(); }
 });

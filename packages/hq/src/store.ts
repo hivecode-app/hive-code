@@ -994,6 +994,8 @@ export const ENGINE_KEEP_MS = 7 * 86_400_000;
 /** A step of a prune: how long it may hold the event loop, and how many rows the first one takes. */
 const STEP_MS = 50;
 const FIRST_STEP = 10;
+/** meta: the turns from before this time are folded (foldTurnCache). */
+const FOLDED = 'turn_cache.folded';
 
 export class Store {
   readonly db: DB;
@@ -1142,6 +1144,55 @@ export class Store {
       const ms = performance.now() - t;
       size = ms > STEP_MS ? Math.max(1, Math.floor(size / 2)) : ms < STEP_MS / 3 ? Math.min(batch, size * 2) : size;
       await new Promise((r) => setTimeout(r, Math.min(ms, 1000)));
+    }
+    return n;
+  }
+
+  /**
+   * Turns older than `maxAgeMs` (past the longest window /api/cache answers for, 30 days) become one row for each shift,
+   * task and account, with their sums: what a task cost and used so far (cost-watch.ts, permission-mode.ts) stays the same,
+   * and the table grows with the shifts and not with their turns. The row is the last of them; the last two turns of a shift
+   * stay as they are, for its next one (cache-use.ts recordTurn). A shift is one transaction, so a second run changes
+   * nothing, and after STEP_MS the event loop gets as long as the step took. Returns how many rows went.
+   */
+  async foldTurnCache(maxAgeMs = 31 * 86_400_000): Promise<number> {
+    const cutoff = this.now() - maxAgeMs;
+    // What was folded before is not read again: only what grew old since.
+    let at = { ts: Number(this.getMeta(FOLDED) ?? 0), id: 0 };
+    const old = this.db.prepare('SELECT rowid AS id, ts, shift FROM turn_cache WHERE (ts, rowid) > (?, ?) AND ts < ? ORDER BY ts, rowid LIMIT 500');
+    const sums = this.db.prepare(`SELECT MAX(seq) seq, identity, task_id, account, MAX(ts) ts, SUM(input_tokens) input, SUM(cache_read_input_tokens) read,
+        SUM(cache_creation_input_tokens) write, SUM(output_tokens) output, SUM(cost_usd) cost FROM turn_cache
+      WHERE shift = @shift AND ts < @cutoff AND seq < (SELECT seq FROM turn_cache WHERE shift = @shift ORDER BY seq DESC LIMIT 1 OFFSET 1)
+      GROUP BY identity, task_id, account HAVING COUNT(*) > 1`);
+    const keep = this.db.prepare(`UPDATE turn_cache SET ts = @ts, input_tokens = @input, cache_read_input_tokens = @read,
+      cache_creation_input_tokens = @write, output_tokens = @output, cost_usd = @cost WHERE shift = @shift AND seq = @seq`);
+    const drop = this.db.prepare(`DELETE FROM turn_cache WHERE shift = @shift AND seq < @seq AND ts < @cutoff
+      AND identity = @identity AND task_id IS @task_id AND account IS @account`);
+    const fold = this.db.transaction((shift: string) => {
+      let n = 0;
+      for (const g of sums.all({ shift, cutoff }) as Record<string, unknown>[]) {
+        keep.run({ ...g, shift });
+        n += drop.run({ ...g, shift, cutoff }).changes;
+      }
+      return n;
+    });
+    const seen = new Set<string>();
+    let n = 0;
+    let t = performance.now();
+    while (!this.closed) {
+      const rows = old.all(at.ts, at.id, cutoff) as { id: number; ts: number; shift: string }[];
+      if (!rows.length) { this.setMeta(FOLDED, String(cutoff)); break; }
+      at = rows.at(-1)!;
+      for (const { shift } of rows) {
+        if (seen.has(shift)) continue;
+        seen.add(shift);
+        n += fold.immediate(shift);
+        const ms = performance.now() - t;
+        if (ms < STEP_MS) continue;
+        await new Promise((r) => setTimeout(r, Math.min(ms, 1000)));
+        if (this.closed) return n;
+        t = performance.now();
+      }
     }
     return n;
   }

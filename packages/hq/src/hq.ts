@@ -787,6 +787,7 @@ export class Hq {
         // Task 2361: a worker's turns after a week.
         await this.store.pruneEngineEvents();
         await this.store.pruneEvents();
+        await this.store.foldTurnCache();
         await this.probes.prune();
         await this.resources.prune();
         if (!this.store.toggle('backup')) return;

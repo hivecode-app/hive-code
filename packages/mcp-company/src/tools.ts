@@ -277,7 +277,8 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       + 'Call it after something got stuck on "the server is busy". A part that was not measured says so, and must not be read as healthy. Memory by project is the cgroup\'s anon memory (no page cache), so the sum is close to "used".', {}, []),
     tool('reserve', 'A place in the queue of heavy commands, by hand. A heavy command on your machine needs none of this: it enters the queue by itself. '
       + 'Use it only for a command that runs on another machine over ssh and should be held to its limits there. The answer is granted (with the line to run), queued (with who holds it and an estimate; come back with `lease` to keep the place) or unavailable (with the reason). '
-      + 'The place is released by itself when the command ends.', {
+      + 'The place is released by itself when the command ends. A container it started (`docker run -d`, `docker compose up -d`) keeps running after that: '
+      + 'remove it when done (`docker rm -f`, `compose down`), or run what still needs it under a new reservation. hq tells you about one left running without a reservation.', {
       class: s('The class: build | test-full | test-files | docker | smoke, or a class the project charter defines in its heavy block'),
       machine: s('The machine (default: your shift\'s), local or a node name'),
       note: s('What you run, one line in the owner\'s language: shown to whoever waits'),
