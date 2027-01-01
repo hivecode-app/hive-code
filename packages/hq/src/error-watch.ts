@@ -54,6 +54,10 @@ const KNOWN: { type?: string; re: RegExp }[] = [
   { re: /rate.?limit|\b429\b|overloaded|\b529\b|credit balance/i },
   { re: /interrupted|aborted by user|request was aborted/i },
   { type: 'message.undelivered', re: /המשימה כבר נסגרה/ },
+  // The app's dictationNoConnection (app_he.arb, app_en.arb): the phone's request got no answer from hq at all. Every time
+  // it was looked into hq and dictate-server were up; the recording waits on the phone with "לנסות שוב".
+  // A failure of the service itself does get an answer from hq (dictate.ts, 502 and 503), has other words, and is asked.
+  { type: 'client.error', re: /אין חיבור לשירות ההכתבה|^No connection to the dictation service\b/ },
 ];
 
 /** One error, out of an event. from: the sender of a message that was not delivered. */

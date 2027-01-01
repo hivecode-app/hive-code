@@ -11,7 +11,7 @@ import { homedir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { lex, realCommand, scanned, type Tok } from './guard.ts';
 
-const SEPARATORS = new Set(['&&', '||', ';', ';;', '|', '|&', '&', '(', ')']);
+export const SEPARATORS = new Set(['&&', '||', ';', ';;', '|', '|&', '&', '(', ')']);
 const WRITE_REDIRECTS = new Set(['>', '>>', '>|', '&>', '&>>', '>&']);
 /** A disk, not a file: what a raw write may never target. */
 const BLOCK_DEVICE = /^\/dev\/(?:sd|nvme|vd|hd|xvd|mmcblk|dm-|mapper\/|disk\/)/;
@@ -130,6 +130,13 @@ function checkGit(args: string[], place: Place, home: string): Refusal | null {
   return hits ? REFUSE.main : null;
 }
 
+/** A command (its name without the directory) that restarts or stops the machine it runs on, whatever its flags: `reboot -h` restarts. */
+export function isPower([cmd, ...args]: string[]): boolean {
+  if (['shutdown', 'reboot', 'poweroff', 'halt'].includes(cmd ?? '')) return true;
+  if (cmd === 'systemctl') return ['poweroff', 'reboot', 'halt', 'kexec'].includes(args.find(a => !a.startsWith('-')) ?? '');
+  return (cmd === 'init' || cmd === 'telinit') && ['0', '6'].includes(args[0] ?? '');
+}
+
 function checkSimple(words: string[], home: string, depth: number, place: Place): Refusal | null {
   const [path, ...args] = realCommand(words);
   if (!path) return null;
@@ -147,13 +154,7 @@ function checkSimple(words: string[], home: string, depth: number, place: Place)
   }
   if (/^mkfs(?:\.\w+)?$/.test(cmd)) return REFUSE.mkfs;
   if (cmd === 'dd') return args.some(a => a.startsWith('of=') && BLOCK_DEVICE.test(a.slice(3))) ? REFUSE.dd : null;
-  if (['shutdown', 'reboot', 'poweroff', 'halt'].includes(cmd)) return REFUSE.power;
-  if (cmd === 'systemctl') {
-    const verb = args.find(a => !a.startsWith('-'));
-    return verb && ['poweroff', 'reboot', 'halt', 'kexec'].includes(verb) ? REFUSE.power : null;
-  }
-  if ((cmd === 'init' || cmd === 'telinit') && ['0', '6'].includes(args[0] ?? '')) return REFUSE.power;
-  return null;
+  return isPower([cmd, ...args]) ? REFUSE.power : null;
 }
 
 function checkLine(command: string, home: string, place: Place, depth = 0): Refusal | null {

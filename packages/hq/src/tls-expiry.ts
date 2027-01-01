@@ -25,10 +25,11 @@
 import { X509Certificate } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { connect } from 'node:tls';
+import { connect, type ConnectionOptions } from 'node:tls';
 import { isIP } from 'node:net';
 import { pre } from '@company/shared';
-import { q, runSsh, type SshRun } from './nodes.ts';
+import { q, type SshRun } from './nodes.ts';
+import { probeSsh } from './probe-ssh.ts';
 import { charterTime, isIdentityId, parseDuration, stringList, type ProbeContext, type ProbeKind, type ProbeOutcome, type ProbeSpec } from './probes.ts';
 
 const DAY = 86_400_000;
@@ -40,7 +41,7 @@ const REPEAT_MS = 20 * 3_600_000;
 /** A certificate renewed by itself is late when less than this part of its renewal window is left. */
 const RENEW_LATE = 0.75;
 /** A certificate that lives no longer than this is renewed by software (ACME: 90 days at most), a third of its life before the end. */
-const SHORT_LIFE_DAYS = 100;
+export const SHORT_LIFE_DAYS = 100;
 const CNPG_WINDOW_DAYS = 7;
 export const K3S_FILES = ['/var/lib/rancher/k3s/server/tls/*.crt', '/var/lib/rancher/k3s/server/tls/etcd/*.crt', '/var/lib/rancher/k3s/agent/*.crt'];
 
@@ -159,18 +160,23 @@ say(done=True)
 const PEM = /-----BEGIN (?:TRUSTED )?CERTIFICATE-----[A-Za-z0-9+/=\s]+-----END (?:TRUSTED )?CERTIFICATE-----/g;
 
 const daysLeft = (until: number, now: number): number => (until - now) / DAY;
-const errorText = (e: unknown): string => ((e as NodeJS.ErrnoException)?.code ? `${(e as NodeJS.ErrnoException).code}: ` : '') + String((e as Error)?.message ?? e).trim().split('\n').slice(-2).join(' ').slice(0, 300);
+export const errorText = (e: unknown): string => ((e as NodeJS.ErrnoException)?.code ? `${(e as NodeJS.ErrnoException).code}: ` : '') + String((e as Error)?.message ?? e).trim().split('\n').slice(-2).join(' ').slice(0, 300);
 
 /** In place of the addresses of `http_probes` when the charters have none: unread, not "nothing expires". */
 const NO_SITES = 'http_probes';
-/** The certificates a server sends, in PEM or DER. Whatever the client thinks of them, and also when the server then ends the handshake
- *  (a client certificate it asked for): they were already sent. */
+/** The certificates a server sends, in DER, the leaf first. Whatever the client thinks of them, and also when the server then ends the
+ *  handshake (a client certificate it asked for): they were already sent. */
 export function readEndpoint(target: string, timeoutMs: number): Promise<{ certs: Buffer[] } | { error: string }> {
   const at = parseEndpoint(target);
   if (!at) return Promise.resolve({ error: target === NO_SITES ? 'אין באמנות אף probe של http על https' : 'לא כתובת של host:port' });
-  const { host, port } = at;
+  return handshake({ ...at, ...(isIP(at.host) ? {} : { servername: at.host }) }, timeoutMs);
+}
+
+/** One TLS handshake that never refuses the server's certificates. `broke`: why it didn't end, though they were sent. `chain`: why
+ *  they don't lead to a CA of `opts` (null: they do), meaningless when it broke. The name is the caller's to check (tls-valid.ts). */
+export function handshake(opts: ConnectionOptions, timeoutMs: number): Promise<{ certs: Buffer[]; broke: string | null; chain: string | null } | { error: string }> {
   return new Promise((res) => {
-    const s = connect({ host, port, ...(isIP(host) ? {} : { servername: host }), rejectUnauthorized: false });
+    const s = connect({ ...opts, rejectUnauthorized: false, checkServerIdentity: () => undefined });
     let done = false;
     const end = (error: string | null) => {
       if (done) return;
@@ -180,8 +186,9 @@ export function readEndpoint(target: string, timeoutMs: number): Promise<{ certs
       try {
         for (let c = s.getPeerCertificate(true); c?.raw && !seen.has(c.fingerprint256); c = c.issuerCertificate) { seen.add(c.fingerprint256); certs.push(c.raw); }
       } catch { /* no handshake */ }
+      const chain = s.authorized ? null : String(s.authorizationError ?? 'UNKNOWN');
       s.destroy();
-      res(certs.length ? { certs } : { error: error ?? 'השרת לא שלח תעודה' });
+      res(certs.length ? { certs, broke: error, chain } : { error: error ?? 'השרת לא שלח תעודה' });
     };
     const timer = setTimeout(() => end(`לא ענה תוך ${Math.round(timeoutMs / 1000)} שניות`), timeoutMs);
     s.once('secureConnect', () => end(null));
@@ -197,7 +204,7 @@ export function parseEndpoint(s: string): { host: string; port: number } | null 
 }
 
 /** One reading of everything the charter names. Each source fails on its own. */
-export async function readTls(s: TlsExpirySpec, timeoutMs: number, ssh: SshRun = runSsh, endpointTimeoutMs = 15_000): Promise<TlsReading> {
+export async function readTls(s: TlsExpirySpec, timeoutMs: number, ssh: SshRun = probeSsh, endpointTimeoutMs = 15_000): Promise<TlsReading> {
   const certs = new Map<string, Expiring>();
   const unread: TlsReading['unread'] = [];
   const add = (raw: string | Buffer, p: Place) => {
@@ -243,7 +250,7 @@ export async function readTls(s: TlsExpirySpec, timeoutMs: number, ssh: SshRun =
   return { certs: [...certs.values()], unread };
 }
 
-const certName = (c: X509Certificate): string => {
+export const certName = (c: X509Certificate): string => {
   const f = (k: string) => new RegExp(`^${k}=(.+)$`, 'm').exec(c.subject ?? '')?.[1];
   return f('CN') ?? c.subjectAltName?.split(',')[0]?.replace(/^DNS:/, '') ?? f('O') ?? '(בלי שם)';
 };
@@ -278,11 +285,11 @@ export interface TlsState {
   open: Record<string, { level: number; told: number; warn: number[]; cert: Expiring }>;
   blind: Record<string, { since: number; tries: number; told: boolean; error: string }>;
 }
-export interface TlsMessage { id: string; anomaly: boolean; urgent: boolean; body: string; event: string }
+export interface TlsMessage { id: string; anomaly: boolean; urgent: boolean; low?: boolean; body: string; event: string }
 
 const dateFmt = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Jerusalem', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-const when = (ts: number): string => dateFmt.format(ts).replace(',', '');
-const left = (until: number, now: number): string => {
+export const when = (ts: number): string => dateFmt.format(ts).replace(',', '');
+export const left = (until: number, now: number): string => {
   const d = Math.floor(Math.abs(daysLeft(until, now)));
   const text = d === 0 ? 'פחות מיום' : d === 1 ? 'יום' : d === 2 ? 'יומיים' : `${d} ימים`;
   return until <= now ? `פגה ב-${when(until)}, לפני ${text}` : `פגה ב-${when(until)}, בעוד ${text}`;
@@ -360,6 +367,19 @@ export function tlsRound(key: string, s: TlsExpirySpec, prev: TlsState, r: TlsRe
 
 /** A source not seen in this reading: unread itself, or under one that is. */
 const hidden = (src: string, unread: { src: string }[]): boolean => unread.some((u) => src === u.src || src.startsWith(`${u.src}:`));
+
+/** The messages of a round to the monitoring lead and to `cc`, and an event for each. */
+export function tellTls(p: ProbeSpec, messages: TlsMessage[], ccs: string[], ctx: ProbeContext, counts: Record<string, number>): void {
+  const cc = ccs.filter((x) => x !== ctx.lead), unknownCc = cc.filter((x) => !ctx.known(x));
+  for (const m of messages) {
+    const body = unknownCc.length ? `${m.body}\n(cc שלא קיים ב-org.yaml ולא קיבל: ${unknownCc.join(', ')})` : m.body;
+    for (const to of [ctx.lead, ...cc.filter((x) => ctx.known(x))]) {
+      ctx.mailbox.tell({ msg_id: to === ctx.lead ? m.id : `${m.id}-${to}`, from: 'hq', to, kind: m.anomaly ? 'probe_anomaly' : 'system', priority: m.urgent ? 'now' : m.low ? 'later' : 'next', fyi: m.event === 'probe.recovered' || m.event === 'probe.reads', ...(m.urgent ? { urgency: 'urgent' as const } : m.low ? { urgency: 'low' as const } : {}),
+        body: to === ctx.lead ? `${body}${cc.length > unknownCc.length ? `\nנשלח גם ${pre('ל', cc.filter((x) => ctx.known(x)).join(', '))}.` : ''}` : body });
+    }
+    ctx.store.emit(m.event, ctx.lead, { probe: p.key, ...counts });
+  }
+}
 
 const metaKey = (key: string) => `probes.tls_expiry.${key}`;
 const readState = (ctx: ProbeContext, key: string): TlsState => {
@@ -453,15 +473,7 @@ export const tlsExpiryKind: ProbeKind = {
     // The read itself broke: every source of the charter is unread, so it is told as they are.
     const reading = (o as Outcome).tls ?? { certs: [], unread: [...s.endpoints.map((e) => `endpoint:${e}`), ...s.localFiles.map((f) => `local:${f}`), ...(s.cluster ? ['cluster'] : []), ...Object.keys(s.dates).map((d) => `date:${d}`)].map((src) => ({ src, error: o.error ?? '(אין)' })) };
     const { state, messages, due } = tlsRound(p.key, s, prev, reading, p.failAfter, now);
-    const cc = s.cc.filter((x) => x !== ctx.lead), unknownCc = cc.filter((x) => !ctx.known(x));
-    for (const m of messages) {
-      const body = unknownCc.length ? `${m.body}\n(cc שלא קיים ב-org.yaml ולא קיבל: ${unknownCc.join(', ')})` : m.body;
-      for (const to of [ctx.lead, ...cc.filter((x) => ctx.known(x))]) {
-        ctx.mailbox.tell({ msg_id: to === ctx.lead ? m.id : `${m.id}-${to}`, from: 'hq', to, kind: m.anomaly ? 'probe_anomaly' : 'system', priority: m.urgent ? 'now' : 'next', fyi: m.event === 'probe.recovered' || m.event === 'probe.reads', ...(m.urgent ? { urgency: 'urgent' as const } : {}),
-          body: to === ctx.lead ? `${body}${cc.length > unknownCc.length ? `\nנשלח גם ${pre('ל', cc.filter((x) => ctx.known(x)).join(', '))}.` : ''}` : body });
-      }
-      ctx.store.emit(m.event, ctx.lead, { probe: p.key, open: Object.keys(state.open).length, blind: Object.keys(state.blind).length });
-    }
+    tellTls(p, messages, s.cc, ctx, { open: Object.keys(state.open).length, blind: Object.keys(state.blind).length });
     ctx.store.setMeta(metaKey(p.key), JSON.stringify(state));
     if ((o as Outcome).tls) last.set(p.key, { read_at: now, certs: reading.certs.length, due: due.map((c) => ({ name: c.name, until: c.until, places: c.places.map((x) => x.place) })) });
   },

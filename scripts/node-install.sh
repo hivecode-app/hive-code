@@ -44,6 +44,14 @@ if [[ "$mode" == "--token" ]]; then
   exit 2
 fi
 
+# The engine a node gets is this checkout's commit, fetched there from its own origin: both are the repo the company runs
+# from (lib/engine-repo.sh). --keys brings no code.
+# shellcheck source=lib/engine-repo.sh
+source "$here/lib/engine-repo.sh"
+if [[ "$mode" != "--keys" ]]; then
+  engine_repo_expected "$CONFIG" && engine_repo_check "$(git -C "$repo" remote get-url origin 2>/dev/null || true)" "$repo" \
+    || { echo "node-install: $ENGINE_REPO_ERR" >&2; exit 1; }
+fi
 # shellcheck source=lib/shift-unit.sh
 source "$here/lib/shift-unit.sh"
 
@@ -74,6 +82,12 @@ ours() { # <path>: dies when it is there and is not ours (ownLogin only)
 
 update_engine() {
   ours "$ENGINE"
+  if [[ -n "$ENGINE_REPO" ]]; then
+    local url rc=0
+    url="$(on "git -C $ENGINE remote get-url origin 2>/dev/null || true" </dev/null)" || rc=$?
+    ((rc == 0)) || { echo "node-install: $name does not answer (ssh)" >&2; exit 1; }
+    engine_repo_check "$url" "$ENGINE ב-$name" || { echo "node-install: $ENGINE_REPO_ERR" >&2; exit 1; }
+  fi
   on "set -e; cd $ENGINE; git fetch --quiet origin; before=\$(git rev-parse HEAD); git checkout --quiet --detach $sha
       if [ ! -d node_modules ] || ! git diff --quiet \$before $sha -- package-lock.json; then npm ci --no-audit --no-fund >/dev/null; fi"
   # `company-run` (reserve, resources-design.md): on the PATH of a shift here, which is /usr/local/bin and not ~/.local/bin.
@@ -277,7 +291,7 @@ clone() { # <owner/name> <path> [branch or commit]; stdin closed: inside `while 
         [ -z '$to' ] || git -C $2 checkout --quiet '$to' || echo 'node-install: $2 not at $to (missing in origin?)' >&2; fi" </dev/null
 }
 # A repo as it is here: its origin, and its branch (or commit, when detached).
-slug() { git -C "$1" remote get-url origin 2>/dev/null | sed -nE 's#^(git@github\.com:|https://github\.com/)##p' | sed -E 's#\.git$##'; }
+slug() { engine_repo_slug "$(git -C "$1" remote get-url origin 2>/dev/null)"; }
 # Repos inside a checkout that git there does not track (a project's server/ and reference/*): the same, at the same path
 # and commit (scripts/repo-sync.sh; nodes.ts nestedRepos finds the same ones).
 pins=()
