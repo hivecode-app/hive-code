@@ -133,7 +133,8 @@ export function taskSteps(project: string | null, companyDir: string, o: { stand
   ];
   // Not a numbered step of its own: the steps keep their numbers (the project rules and the app refer to them).
   const eta = 'A time estimate ("ready in an hour") goes in the `eta_*` fields of `tell` or `status`, not only in the text, and `eta_done: true` when it is ready. '
-    + 'A time you commit to ("I\'ll run the tests at 06:00") goes in `status` with `wake_at` and `wake_reason`: hq keeps it and wakes you then. A timer inside the session dies when the session rests or rotates.';
+    + 'A time you commit to ("I\'ll run the tests at 06:00") goes in `status` with `wake_at` and `wake_reason`: hq keeps it and wakes you then. A timer inside the session dies when the session rests or rotates. '
+    + 'The checks of your PR on GitHub are not a time to guess: no timer, no loop and no `gh pr checks --watch`. Push, do what does not depend on them, and end your turn. hq watches the latest commit and sends you one message when they all finished, with what failed, or when they are stuck or did not start.';
   steps[steps.length - 1] += ` ${eta}`;
   return steps.map((x, n) => `${n + 1}. ${x}`);
 }
