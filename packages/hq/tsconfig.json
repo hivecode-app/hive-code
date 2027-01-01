@@ -2,6 +2,7 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
     "composite": false, "declaration": false, "noEmit": true,
+    "incremental": true, "tsBuildInfoFile": "tsconfig.tsbuildinfo",
     "allowImportingTsExtensions": true, "rootDir": "../..",
     "types": ["node"]
   },

@@ -23,13 +23,16 @@ npm ci
 | What | Command |
 |---|---|
 | Type check | `npm run typecheck` |
+| The checks and tests near your change, in about two minutes | `node scripts/test-changed.mjs` |
 | Tests | `npm test` |
 | Contract check (the starter company and the fixtures) | `npm run check:contract` |
 | Installer and deploy scripts | `npm run test:deploy` |
 | App analysis | `cd packages/app && flutter analyze` |
 | App tests | `cd packages/app && flutter test` |
 
-The app's screen tests are golden tests. If you change a screen on purpose, update its images with `flutter test --update-goldens <test file>` and look at every changed image before you commit.
+The app's screen tests are golden tests. If you change a screen on purpose, update its images with `node scripts/test-changed.mjs --update-goldens` (every picture near your change) or `flutter test --update-goldens <test file>` and look at every changed image before you commit.
+
+`scripts/test-changed.mjs` finds the tests by what they import and read, and runs the closest first. What passed is not run again until something it could read changes. It ends with what it did not run: the full run is CI's. `--list` shows what it would run, and a test file as an argument runs to its end.
 
 [Architecture](docs/architecture.md) explains how the packages fit together.
 
