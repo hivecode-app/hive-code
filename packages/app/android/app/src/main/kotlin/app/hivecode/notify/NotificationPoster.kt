@@ -64,7 +64,7 @@ object NotificationPoster {
             .filter { (_, items) -> items.any { it.id !in dismissed } }
         // Above three items only the summary makes a sound (§5.3).
         val many = byWorker.values.sumOf { it.size } > 3
-        val anyNew = byWorker.values.flatten().any { it.id !in alerted }
+        val new = byWorker.values.flatten().filter { it.id !in alerted }
 
         val posted = mutableSetOf<Int>()
         for ((wid, items) in byWorker) {
@@ -81,12 +81,12 @@ object NotificationPoster {
         // One badge source (§5.6): the app's own counter while Flutter runs, else hq's open items.
         val count = WaitingCount.flutter ?: snap.items.size
         summary(context, count, byWorker.map { (wid, items) -> identity(snap, wid).name to messageText(items.first(), snap) },
-            alert = many && anyNew && !quiet)
+            alert = many && new.isNotEmpty() && !quiet, channel = Channels.forSummary(new.map { it.kind to it.urgency }, Channels.isBlocked(context, Channels.URGENT_PROD)))
     }
 
     /** The group summary carries the launcher badge number = waiting count. Never posted without a conversation under it. */
     @SuppressLint("MissingPermission")
-    private fun summary(context: Context, count: Int, lines: List<Pair<String, String>>, alert: Boolean) {
+    private fun summary(context: Context, count: Int, lines: List<Pair<String, String>>, alert: Boolean, channel: String) {
         val nm = NotificationManagerCompat.from(context)
         if (!nm.areNotificationsEnabled()) return
         if (count <= 0 || lines.isEmpty()) {
@@ -97,7 +97,7 @@ object NotificationPoster {
         val text = Wording.summary(count)
         val style = NotificationCompat.InboxStyle().setSummaryText(text)
         lines.take(5).forEach { (name, line) -> style.addLine("$name: $line") }
-        val n = NotificationCompat.Builder(context, Channels.BLOCKING)
+        val n = NotificationCompat.Builder(context, channel)
             .setSmallIcon(R.drawable.ic_ms_front_hand)
             .setContentTitle(text)
             .setContentText(lines.joinToString(" · ") { it.first })
@@ -289,9 +289,10 @@ object NotificationPoster {
     fun showState(context: Context, call: ActionCall, state: UndoState) {
         val nm = NotificationManagerCompat.from(context)
         if (!nm.areNotificationsEnabled()) return
+        Channels.ensure(context, removeOld = false)
         val who = Identity(call.identityId, call.name, "", call.symbol, null,
             if (call.ephemeral) "ephemeral" else "resident", null, false)
-        val b = NotificationCompat.Builder(context, call.channel)
+        val b = NotificationCompat.Builder(context, Channels.current(call.channel))
             .setSmallIcon(R.drawable.ic_ms_front_hand)
             .setLargeIcon(Monogram.bitmap(context, who.name, who.symbol, call.ephemeral))
             .setShortcutId(shortcutId(call.identityId))
