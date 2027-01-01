@@ -9,10 +9,10 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "tsc -b packages/shared packages/hooks packages/adapter packages/mcp-company packages/shift-host && tsc -p packages/hq",
+    "build": "tsc -b packages/*/tsconfig.json",
     "pretest": "node scripts/check-shared-resolution.mjs",
     "test": "HQ_SCAN_GUARD=1 scripts/company-run --class test-full -- node --import ./scripts/lib/test-tmp.mjs --test --experimental-strip-types 'packages/*/test/**/*.test.ts'",
-    "typecheck": "tsc -b packages/shared packages/hooks packages/adapter packages/mcp-company packages/shift-host && tsc -p packages/hq",
+    "typecheck": "tsc -b packages/*/tsconfig.json",
     "check:contract": "node scripts/check-contract.mjs starter && node scripts/check-contract.mjs fixtures/company-home && node scripts/check-contract.mjs --home",
     "check:starter": "node scripts/check-contract.mjs starter",
     "test:contract": "node --import ./scripts/lib/test-tmp.mjs --test scripts/check-contract.test.mjs",

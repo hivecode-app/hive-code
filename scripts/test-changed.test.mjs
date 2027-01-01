@@ -3,12 +3,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { SUITES, testFiles } from './ci-tests.mjs';
 import { changes, graph, reach, related, repoFiles } from './lib/related-tests.mjs';
-import { failing, keys, noTester, olderNode, take } from './test-changed.mjs';
+import { failing, keys, noTester, olderNode, take, TYPES } from './test-changed.mjs';
 
 const REPO = join(import.meta.dirname, '..');
 const put = (dir, files) => { for (const [f, text] of Object.entries(files)) { mkdirSync(dirname(join(dir, f)), { recursive: true }); writeFileSync(join(dir, f), text); } };
@@ -226,13 +226,22 @@ test('the app: an error after a test ended, and a run that ended badly, are not 
   } finally { process.env.PATH = before.PATH; delete process.env.CODE; }
 });
 
-test('the type check covers every package, and not by the times of the files for the one that is not built', () => {
-  const { scripts } = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8'));
+test('the type check covers every package, and finds what a change of another package broke, also with what it learned before', (t) => {
   const inRepo = repoFiles(REPO).map((f) => /^packages\/([^/]+)\/tsconfig\.json$/.exec(f)?.[1]).filter(Boolean).sort();
-  for (const name of ['typecheck', 'build']) {
-    assert.deepEqual([...scripts[name].matchAll(/packages\/([\w-]+)/g)].map((m) => m[1]).sort(), inRepo);
-    assert.match(scripts[name], /tsc -p packages\/hq$/);
-  }
+  assert.deepEqual([...new Set([...TYPES.matchAll(/packages\/([\w-]+)/g)].map((m) => m[1]))].sort(), inRepo);
+
+  const config = (more) => JSON.stringify({ compilerOptions: { strict: true, module: 'NodeNext', types: [], skipLibCheck: true, ...more }, include: ['src'] });
+  const dir = repo(t, { ...Object.fromEntries(inRepo.map((p) => [`packages/${p}/src/x.ts`, 'export const x: number = 1;\n'])),
+    ...Object.fromEntries(inRepo.map((p) => [`packages/${p}/tsconfig.json`, config(p === 'hq' ? { noEmit: true, allowImportingTsExtensions: true } : { composite: true, outDir: 'dist', rootDir: 'src' })])),
+    'packages/hq/src/a.ts': "import { x } from '../../shared/src/x.ts';\nexport const a: number = x;\n" });
+  symlinkSync(join(REPO, 'node_modules'), join(dir, 'node_modules'));
+  const types = () => spawnSync('sh', ['-c', TYPES], { cwd: dir, encoding: 'utf8' });
+  let r = types();
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  put(dir, { 'packages/shared/src/x.ts': "export const x: string = '1';\n" });
+  r = types();
+  assert.match(r.stdout, /packages\/hq\/src\/a\.ts.*TS2322/);
+  assert.notEqual(r.status, 0);
 });
 
 test('a test that failed and then passed is not counted as passed, and is named', (t) => {

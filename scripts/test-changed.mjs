@@ -23,6 +23,7 @@ const GRACE_MS = 30_000;
 /** The tests give way to the type check beside them: it is one process, and with the same share it was the last to end. */
 const NICE = 5;
 const COMPILE_MS = 180_000;
+const AGAIN_MS = 180_000;
 const suiteOf = (f) => Object.keys(SUITES).find((name) => SUITES[name].files.test(f));
 const sha = (...parts) => { const h = createHash('sha256'); for (const p of parts) h.update(p).update('\0'); return h.digest('hex'); };
 const read = (path) => { try { return readFileSync(path); } catch { return ''; } };
@@ -53,10 +54,19 @@ export function keys(root, files, edges, tests) {
   }));
 }
 
+/**
+ * hq is most of the type check. Here it checks what changed and who imports that, in a quarter of the time, and not who imports them:
+ * that is for CI. So what it learns is in a file of its own, which `npm run typecheck` does not read. `-p` and not `-b`, which goes by
+ * the times of hq's own files and passes what a change of another package broke.
+ */
+const LEARNED = 'packages/hq/near.tsbuildinfo';
+const BUILT = ['shared', 'hooks', 'adapter', 'mcp-company', 'shift-host'];
+export const TYPES = `PATH="$PWD/node_modules/.bin:$PATH"; tsc -b ${BUILT.map((p) => `packages/${p}`).join(' ')} && tsc -p packages/hq --incremental --tsBuildInfoFile ${LEARNED} --assumeChangesOnlyAffectDirectDependencies`;
+
 /** The checks that are not tests, each with the changes it is for. Everything that can change its result is in `reads`. */
 const CHECKS = [
   { name: 'contract check', stage: 'node', cmd: ['sh', '-c', 'node scripts/check-contract.mjs starter && node scripts/check-contract.mjs fixtures/company-home'], when: /^(starter\/|fixtures\/company-home\/|packages\/hooks\/src\/|packages\/shared\/src\/|scripts\/(check-contract|disk-clean)\.mjs)/, reads: /^(starter|fixtures|packages\/(?!app\/)|scripts)\// },
-  { name: 'type check', stage: 'node', cmd: ['npm', 'run', '--silent', 'typecheck'], learned: 'packages/hq/tsconfig.tsbuildinfo', when: /^(packages\/(?!app\/).*(\.[cm]?ts|\.json)|scripts\/.*\.d\.[cm]?ts|tsconfig\.base\.json|package(-lock)?\.json)$/, reads: /^(packages\/(?!app\/).*|scripts\/.*\.[cm]?[jt]s|[^/]*\.json)$/ },
+  { name: 'type check', stage: 'node', cmd: ['sh', '-c', TYPES], learned: LEARNED, when: /^(packages\/(?!app\/).*(\.[cm]?ts|\.json)|scripts\/.*\.d\.[cm]?ts|tsconfig\.base\.json|package(-lock)?\.json)$/, reads: /^(packages\/(?!app\/).*|scripts\/.*\.[cm]?[jt]s|[^/]*\.json)$/ },
   { name: 'flutter analyze', stage: 'app', cmd: ['flutter', 'analyze'], cwd: 'packages/app', when: /^packages\/app\/(.*\.(dart|arb)|[^/]*\.(yaml|lock))$/, reads: /^packages\/app\/(.*\.(dart|arb)|[^/]*\.(yaml|lock))$/ },
 ];
 
@@ -221,8 +231,9 @@ export async function main(root, argv) {
   const doubt = [];
   const again = async () => {
     for (const { file, go } of doubt) {
-      const r = failed.length ? null : await go({});
-      if (r?.code === 0) flaky.push(file); else fail(file, r ? 'It failed again by itself.' : 'Not run again: something else failed.');
+      const from = Date.now();
+      const r = failed.length ? null : await go({ until: () => from + AGAIN_MS });
+      if (r?.code === 0) flaky.push(file); else fail(file, r ? (r.code === null ? `By itself it did not end in ${secs(AGAIN_MS)}.` : 'It failed again by itself.') : 'Not run again: something else failed.');
     }
   };
 
@@ -298,7 +309,7 @@ export async function main(root, argv) {
     if (now.some((f) => failed.includes(f))) say(r.out.split('\n').filter((l) => !/^\d\d:\d\d \+\d+( ~\d+)?( -\d+)?: (?!.*\[E\])/.test(l)).join('\n'));
   };
 
-  keep = () => { passed.save(); times.save(); };
+  keep = () => { passed.save(); times.save(); rmSync(tmp, { recursive: true, force: true }); };
   const full = resolve(root, git('rev-parse', '--git-dir'), 'test-changed-last.log');
   writeFileSync(full, '');
   log = (text) => appendFileSync(full, text);
@@ -311,7 +322,6 @@ export async function main(root, argv) {
     if (!failed.length && (left.app.length || app.length)) await appMade();
     if (failed.length) { cut.push(...left.app.map((t) => t.file)); skipped.push(...app.map((c) => c.name)); } else await Promise.all([...app.map(check), appTests()]);
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
     keep();
     keep = () => {};
   }
@@ -320,13 +330,14 @@ export async function main(root, argv) {
   if (failed.length) for (const n of new Set(names)) say(`  ✖ ${n}`);
   if (ok.length + failed.length) say(`All output: ${full}`);
   if (before.length) say(`Not run again, passed before and nothing they read has changed: ${before.length}.`);
-  if (cut.length) say(`NOT CHECKED HERE: ${count(cut.length, 'related test file')}, ${failed.length ? 'stopped at the first failure' : 'the time was over'}: ${some(cut)}.`);
+  if (cut.length) say(`NOT CHECKED HERE: ${count(cut.length, 'related test file')}, ${failed.length ? 'stopped at the first failure' : doubt.length >= ENOUGH ? `stopped after ${ENOUGH} files failed` : 'the time was over'}: ${some(cut)}.`);
   if (flaky.length) say(`NOT CHECKED HERE: ${flaky.join(', ')}: did not start, or failed and then passed by itself. A busy machine does that, and so does a test that is not stable.`);
   if (older.length) say(`NOT CHECKED HERE: ${older.join(', ')}: a test in it waits on something that never comes. Node ${process.versions.node} ends such a wait and CI's node ${ciNode} may not, but a change that hangs looks the same.`);
   const undrawn = goldens || named.length || ![...changed.keys()].some((f) => /^packages\/app\/lib\//.test(f)) ? [] : left.app.filter((t) => cut.includes(t.file) && draws(t.file)).map((t) => t.file);
   if (undrawn.length) say(`If the change alters how something looks, CI fails on ${count(undrawn.length, 'test file')} with pictures that were not drawn here. The closest: node scripts/test-changed.mjs ${undrawn.slice(0, 3).join(' ')}`);
   const own = cut.filter((f) => changed.has(f));
   if (own.length) say(`Changed by you, and not checked here. To run to the end: node scripts/test-changed.mjs ${own.join(' ')}`);
+  if (ok.includes('type check') || before.includes('type check')) say('NOT CHECKED HERE: types of hq files that only reach a changed file through another file.');
   if (skipped.length) say(`NOT CHECKED HERE: ${skipped.join(', ')}, stopped at the first failure.`);
   if (!named.length && !goldens) {
     const idle = CHECKS.filter((c) => !checks.includes(c)).map((c) => c.name);
