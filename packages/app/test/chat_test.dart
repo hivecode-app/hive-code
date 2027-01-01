@@ -1,6 +1,7 @@
 import 'package:agent_company/l10n/app_localizations_he.dart';
 import 'package:agent_company/model/models.dart';
 import 'package:agent_company/ui/chat/chat_screen.dart';
+import 'package:agent_company/ui/chat/decisions_row.dart';
 import 'package:agent_company/ui/chat/composer.dart';
 import 'package:agent_company/ui/chat/items.dart';
 import 'package:agent_company/ui/product/approval.dart';
@@ -207,15 +208,15 @@ void main() {
 
   testWidgets('answering in the chat: the card folds at once with "ביטול" for 5s, and the pin goes', (tester) async {
     final store = await pumpApp(tester, size: const Size(342, 2300), home: const ChatScreen(identityId: 'ido'));
-    expect(find.text('לשאלה'), findsOneWidget);
+    expect(find.text('החלטה אחת מחכה לך'), findsOneWidget);
     await tester.tap(find.text('ביטול המנוי מיד'));
     await tester.pump();
     expect(findShown('ענית: ביטול המנוי מיד · 14:06'), findsOneWidget);
-    expect(find.text('לשאלה'), findsNothing);
+    expect(find.byType(DecisionsRow), findsNothing);
     await tester.pump(const Duration(seconds: 5));
     await tester.pump();
     expect(findShown('ענית ב-14:06: ביטול המנוי מיד'), findsOneWidget);
-    expect(find.text('לשאלה'), findsNothing);
+    expect(find.byType(DecisionsRow), findsNothing);
     expect(store.data!.waiting.firstWhere((w) => w.from == 'ido').state, WaitState.answered);
   });
 

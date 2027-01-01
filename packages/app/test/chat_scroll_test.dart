@@ -6,6 +6,7 @@ import 'package:agent_company/data/store.dart';
 import 'package:agent_company/main.dart';
 import 'package:agent_company/model/models.dart';
 import 'package:agent_company/ui/chat/chat_screen.dart';
+import 'package:agent_company/ui/chat/decisions_row.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -50,23 +51,19 @@ void main() {
       CheckCard(id: 'check:7', ts: _at(11, 0), askId: 'check:7', from: 'dana', details: 'לבדוק'),
     ]);
     await pumpScreen(tester, store, const ChatScreen(identityId: 'dana'));
-    expect(find.textContaining('החלטות פתוחות'), findsNothing);
-    expect(find.text('לראשונה'), findsNothing);
-    expect(find.text('לשאלה'), findsNothing);
-    expect(find.text('לבקשה'), findsNothing);
+    expect(find.byType(DecisionsRow), findsNothing);
 
     // Two of them open in hq: two.
     store.data!.waiting.addAll([_wait('ask-3'), _wait('inbox:105', kind: WaitKind.go)]);
     store.touch();
     await tester.pump();
-    expect(find.text('2 החלטות פתוחות'), findsOneWidget);
+    expect(find.text('2 החלטות מחכות לך'), findsOneWidget);
 
     // hq closes one: the count follows, though the card in the history still reads open.
     store.data!.waiting.removeWhere((w) => w.askId == 'ask-3');
     store.touch();
     await tester.pump();
-    expect(find.textContaining('החלטות פתוחות'), findsNothing);
-    expect(find.text('לבקשה'), findsOneWidget);
+    expect(find.text('החלטה אחת מחכה לך'), findsOneWidget);
   });
 
   testWidgets('the banner lands on a card far up in one move, a fifth of the screen from the top', (tester) async {
@@ -81,7 +78,7 @@ void main() {
     final pos = _position(tester);
     final seen = <double>[];
     pos.addListener(() => seen.add(pos.pixels));
-    await tester.tap(find.text('לשאלה'));
+    await tester.tap(find.text('החלטה אחת מחכה לך'));
     await tester.pump();
     // The first frame after the tap: there, not on the way.
     final card = findShown('הכרטיס הרחוק');
@@ -203,7 +200,7 @@ void main() {
     ], after: 100);
     store.data!.waiting.add(_wait('ask-first'));
     await pumpScreen(tester, store, const ChatScreen(identityId: 'dana'));
-    await tester.tap(find.text('לשאלה'));
+    await tester.tap(find.text('החלטה אחת מחכה לך'));
     await tester.pump();
     final list = _list(tester);
     final card = findShown('הכרטיס הראשון');

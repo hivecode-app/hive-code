@@ -31,13 +31,16 @@ import 'composer_field.dart';
 import 'items.dart';
 
 class Composer extends StatefulWidget {
-  const Composer({super.key, required this.identityId, required this.controller, required this.focus, this.quote, this.onClearQuote, this.onSent});
+  const Composer({super.key, required this.identityId, required this.controller, required this.focus, this.quote, this.onClearQuote, this.onSent, this.above});
   final String identityId;
   final TextEditingController controller;
   final FocusNode focus;
   final Quote? quote;
   final VoidCallback? onClearQuote;
   final VoidCallback? onSent;
+
+  /// A row at the top of the box: a failure that floats over the chat stands above it too.
+  final Widget? above;
 
   @override
   State<Composer> createState() => _ComposerState();
@@ -1010,6 +1013,7 @@ class _ComposerState extends State<Composer> {
           Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              if (widget.above case final row?) Padding(padding: const EdgeInsets.only(bottom: 8), child: row),
               if (images.isNotEmpty)
                 Padding(
                   padding: const EdgeInsets.only(bottom: 6),

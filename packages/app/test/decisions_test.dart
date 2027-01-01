@@ -7,6 +7,7 @@ import 'package:agent_company/data/store.dart';
 import 'package:agent_company/main.dart';
 import 'package:agent_company/model/models.dart';
 import 'package:agent_company/ui/chat/chat_screen.dart';
+import 'package:agent_company/ui/chat/decisions_row.dart';
 import 'package:agent_company/ui/decisions/decisions_screen.dart';
 import 'package:agent_company/ui/home/home_screen.dart';
 import 'package:agent_company/ui/home/wait_item_screen.dart';
@@ -168,17 +169,16 @@ void main() {
     // Open in hq too: the banner counts what hq has open (task 1014).
     store.data!.waiting.add(WaitItem(id: 'w-dq', kind: WaitKind.softAsk, from: 'dana', time: '13:45', kicker: 'שאלה', body: 'q', askId: 'ask-dq', inboxId: 45, createdAt: _at(13, 45)));
     await pumpScreen(tester, store, const ChatScreen(identityId: 'dana'));
-    expect(find.text('2 החלטות פתוחות'), findsOneWidget);
+    expect(find.text('2 החלטות מחכות לך'), findsOneWidget);
     expect(find.text('אישור'), findsNothing);
-    await tester.tap(find.text('לראשונה'));
+    await tester.tap(find.byType(DecisionsRow));
     for (var i = 0; i < 30; i++) {
       await tester.pump(const Duration(milliseconds: 50));
     }
     await tester.pumpAndSettle();
-    // The first is a GO: it opens whole, over its card, which is now on screen (#1499).
-    expect(find.byType(ApprovalSheet), findsOneWidget);
-    Navigator.of(tester.element(find.byType(ApprovalSheet))).pop();
-    await tester.pumpAndSettle();
+    // The first is a GO: with more waiting, its sheet does not open over the chat, so the next tap goes on.
+    expect(find.byType(ApprovalSheet), findsNothing);
+    expect(find.text('1 מתוך 2'), findsOneWidget);
     expect(find.text('אישור'), findsOneWidget, reason: 'the open GO is on screen');
   });
 
@@ -251,7 +251,7 @@ void main() {
     expect(find.text('פחות'), findsOneWidget);
   });
 
-  testWidgets('a question\'s whole text shows in the card, and "לשאלה" opens its details', (tester) async {
+  testWidgets('a question\'s whole text shows in the card, and the row over the message field opens its details', (tester) async {
     final store = await pumpApp(tester, home: const SizedBox());
     final chat = Conversation(identityId: 'dana', items: [
       AskCard(id: 'dq', ts: _at(13, 45), askId: 'ask-dq', from: 'dana', headline: 'לשלוח לרוני את רשימת השינויים?',
@@ -262,7 +262,7 @@ void main() {
     store.data!.waiting.removeWhere((w) => w.from == 'dana');
     store.data!.waiting.add(WaitItem(id: 'w-dq', kind: WaitKind.softAsk, from: 'dana', time: '13:45', kicker: 'שאלה', body: 'q', askId: 'ask-dq', inboxId: 45, createdAt: _at(13, 45)));
     await pumpScreen(tester, store, const ChatScreen(identityId: 'dana'));
-    await tester.tap(find.text('לשאלה'));
+    await tester.tap(find.text('החלטה אחת מחכה לך'));
     for (var i = 0; i < 30; i++) {
       await tester.pump(const Duration(milliseconds: 50));
     }
@@ -306,8 +306,7 @@ void main() {
     _danaWithHistory(store);
     store.data!.chats['dana']!.items.removeWhere((i) => i.id == 'dg1' || i.id == 'g-mid');
     await pumpScreen(tester, store, const ChatScreen(identityId: 'dana'));
-    expect(find.text('לבקשה'), findsNothing);
-    expect(find.text('לשאלה'), findsNothing);
+    expect(find.byType(DecisionsRow), findsNothing);
   });
 
   testWidgets('the stack decides in place: the same folded line, and the card in the chat agrees', (tester) async {
