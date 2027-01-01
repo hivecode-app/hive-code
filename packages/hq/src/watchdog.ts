@@ -32,7 +32,7 @@ export class Watchdog {
   /** hq: a node's state, polled now (one poll per node at a time); null = no such node. */
   nodeStatus: ((machine: string) => Promise<NodeStatus | null>) | null = null;
   /** worker-load.ts (set by hq): what could make a worker slow to answer, and what ran in it. */
-  load: (s: ShiftRow) => Promise<WorkerLoad> = async () => ({ slow: null });
+  load: (s: ShiftRow) => Promise<WorkerLoad> = async () => ({ slow: null, tools: [] });
   /** Hosts that do not answer, since when; and the silence each worker was last said to be given more time in. */
   private hostSilent = new Map<string, number>();
   private waitSaid = new Map<string, number>();
@@ -217,11 +217,14 @@ export class Watchdog {
     if (!s.interrupted_at && now - s.nudged_at >= step / 2) {
       try { await this.shifts.interrupt(s.id); } catch { /* falls through to a new shift next round */ }
       this.shifts.setFields(s.id, { interrupted_at: now });
-      this.store.emit('watchdog.interrupt', s.identity, { shift: s.id });
+      this.store.emit('watchdog.interrupt', s.identity, { shift: s.id, ...await this.load(s) });
       return;
     }
     if (s.interrupted_at && now - s.interrupted_at >= step / 2) {
-      this.store.emit('watchdog.new_shift', s.identity, { shift: s.id });
+      const load = await this.load(s);
+      const fresh = this.shifts.get(s.id);
+      if (fresh?.started_at !== s.started_at || fresh.interrupted_at == null || this.shifts.stopDone(s.id)) return; // it moved meanwhile
+      this.store.emit('watchdog.new_shift', s.identity, { shift: s.id, ...load });
       // A task shift is simply ended: the scheduler re-picks the task at the head of the queue (new shift, handoff).
       if (s.task_id != null) await this.shifts.stop(s.id, 'stuck', s.started_at);
       else await this.shifts.request(s.identity, { reason: 'stuck', forceNew: true });

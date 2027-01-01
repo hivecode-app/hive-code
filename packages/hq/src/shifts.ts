@@ -10,7 +10,7 @@ import { createInterface } from 'node:readline';
 import { statePaths, WAKE_HOOK_EVENT, shiftLogPath, shiftSocketPath, shiftDir, PRIME_BUDGETS, loadNames, ownerLanguageReminder, type EngineDelta, type LoggedFrame, type HostInfo, type PrimeFile } from '@company/shared';
 import { projectSlug } from '@company/adapter';
 import { HostClient, type HostConnection } from './host-client.ts';
-import { procStart, sessionIdFor } from './proc.ts';
+import { procStart, sessionIdFor, safeCommand } from './proc.ts';
 import type { Store } from './store.ts';
 import type { AskFirstRules } from './decisions.ts';
 import type { HqConfig } from './config.ts';
@@ -213,6 +213,10 @@ function systemctl(args: string[]): Promise<{ code: number | null; err: string }
 
 /** How Codex words a turn that ran out of quota ("You've hit your usage limit…", a 429). */
 export const CODEX_LIMIT = /usage limit|rate limit reached|\b429\b.*too many requests/i;
+
+/** The first program of a shell line, past a `cd`. Only its first line: what follows may be the text of a heredoc. */
+const shellProgram = (line: string): string =>
+  (line.trim().split('\n')[0] ?? '').split(/&&|\|\||[;|]/).map((c) => c.trim()).filter((c) => !/^(cd|export|set)\b/.test(c)).map((c) => safeCommand([c])).find(Boolean) ?? '';
 
 /** Over the 15 seconds the adapter gives the agent, so that the adapter's answer, or its refusal, is the one that counts. */
 const PING_WAIT_MS = 20_000;
@@ -722,6 +726,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     c.on('hello', (info: HostInfo) => {
       if (this.closed) return;
       const row = this.get(id);
+      this.openTools.set(id, new Set(info.activeTools));
       const fields: Partial<ShiftRow> = {
         host_pid: info.hostPid, pid: info.claudePid, host_log_id: info.logId,
         proc_start: info.claudeProcStart ?? (info.claudePid ? procStart(info.claudePid) : null),
@@ -820,11 +825,11 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       }
       if (row.denied && ev.kind === 'tool_result' && !ev.isError && this.reportedBlock(row, ev.toolUseId)) fields.denied = null;
       // A tool call in flight is not "stuck" (B.5): long builds and subagents legitimately stay quiet.
-      if (ev.kind === 'tool_use') { fields.in_turn = 1; fields.long_tool = 1; }
-      else if (ev.kind === 'tool_result') fields.long_tool = 0;
+      if (ev.kind === 'tool_use') { fields.in_turn = 1; fields.long_tool = 1; this.openOf(id).add(ev.toolUseId); }
+      else if (ev.kind === 'tool_result') { const open = this.openOf(id); open.delete(ev.toolUseId); fields.long_tool = open.size ? 1 : 0; }
       else if (ev.kind === 'text' || ev.kind === 'text_delta' || ev.kind === 'thinking_delta' || ev.kind === 'user_echo') fields.in_turn = 1;
       else if (ev.kind === 'result') {
-        fields.in_turn = 0; fields.long_tool = 0;
+        fields.in_turn = 0; fields.long_tool = 0; this.openOf(id).clear();
         if (row.denied) { fields.denied = null; deniedStop = row.denied; }
         const ctx = contextTokens(ev.usage);
         // A compaction's own result reports the summary call, which read the whole conversation: the boundary said what is left.
@@ -1134,6 +1139,28 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     return restored;
   }
 
+  /** The tool calls with no result yet, per shift: several may run at once. */
+  private openTools = new Map<string, Set<string>>();
+  private openOf(id: string): Set<string> {
+    let open = this.openTools.get(id);
+    if (!open) this.openTools.set(id, open = new Set());
+    return open;
+  }
+
+  /** What the worker's open tool calls are: the tool, and for a command the program it starts, with nothing that could hold a secret. */
+  runningTools(s: Pick<ShiftRow, 'id' | 'identity'>, max = 3): { tool: string; command?: string }[] {
+    const use = this.store.db.prepare(`SELECT data FROM events WHERE identity = ? AND type = 'engine.tool_use'
+      AND json_extract(data, '$.shift') = ? AND json_extract(data, '$.ev.toolUseId') = ? ORDER BY seq DESC LIMIT 1`);
+    return [...this.openOf(s.id)].slice(-max).flatMap((tool) => {
+      const r = use.get(s.identity, s.id, tool) as { data: string } | undefined;
+      if (!r) return [];
+      const ev = JSON.parse(r.data).ev as { name: string; input?: { command?: unknown } | null };
+      const line = ev.input?.command;
+      const command = typeof line === 'string' ? shellProgram(line) : '';
+      return [{ tool: ev.name, ...(command ? { command } : {}) }];
+    });
+  }
+
   /** The first question of pingAll with no answer since, per shift. Not in the store: while hq was down nobody asked. */
   private asked = new Map<string, number>();
   private asking = new Set<string>();
@@ -1152,7 +1179,11 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       this.asking.add(id);
       if (!this.asked.has(id)) this.asked.set(id, this.store.now());
       try {
-        if (!await c.claudePing(PING_WAIT_MS)) return;
+        if (!await c.claudePing(PING_WAIT_MS)) {
+          // The connection went, and with it the question: that says nothing about the agent.
+          if (!c.connected) this.asked.delete(id);
+          return;
+        }
         this.asked.delete(id);
         this.patch(id, { last_ping_ok_at: this.store.now() });
       } finally { this.asking.delete(id); }

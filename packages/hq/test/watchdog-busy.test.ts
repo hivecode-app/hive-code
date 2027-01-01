@@ -51,7 +51,7 @@ test('an agent that is silent for no reason is interrupted after 2 minutes and r
 for (const [name, set, why] of [
   ['a command of its runs', (env: TestEnv, h: { event(e: never): unknown }) => { h.event({ kind: 'tool_use', toolUseId: 't1', name: 'Bash', input: { command: 'npm run build' } } as never); calm(env); }, 'command'],
   ['the server is loaded', (env: TestEnv) => { env.hq.scheduler.loadInfo = () => ({ load1: 20, cpus: 8 }); }, 'server'],
-  ['its own memory is throttled', (env: TestEnv) => { env.hq.watchdog.load = async (): Promise<WorkerLoad> => ({ slow: 'memory' }); }, 'memory'],
+  ['its own memory is throttled', (env: TestEnv) => { env.hq.watchdog.load = async (): Promise<WorkerLoad> => ({ slow: 'memory', tools: [] }); }, 'memory'],
 ] as const) {
   test(`no restart before 10 minutes while ${name}, and a frozen one still ends`, async () => {
     const env = await makeEnv();
@@ -132,7 +132,7 @@ test('a host that is up and does not answer gets the same time; one whose proces
     hq.store.db.prepare(`UPDATE shifts SET host_pid = 77 WHERE id = 'eli-1'`).run();
     let hostUp = true;
     hq.watchdog.procCheck = (pid) => (pid === 77 && !hostUp ? null : hq.shifts.get('eli-1')!.proc_start ?? '1');
-    hq.watchdog.load = async () => ({ slow: 'memory' });
+    hq.watchdog.load = async () => ({ slow: 'memory', tools: [] });
     await launcher.hosts.get('eli-1')!.close();
     for (let i = 0; i < 4; i++) { assert.equal(await sweep(env), 'suspect'); clock.advance(2 * MIN); }
     assert.equal(events(env, 'watchdog.waiting').length, 1);
@@ -165,5 +165,73 @@ test('what is read about a worker: its own memory first, then the load of the se
     assert.equal((await hq.watchdog.load(s)).slow, 'server');
     calm(env);
     assert.equal((await hq.watchdog.load(s)).slow, null);
+  } finally { await env.cleanup(); }
+});
+
+/** eli up and answering. */
+async function up(env: TestEnv) {
+  const { hq, launcher } = env;
+  hq.mailbox.tell({ msg_id: 'm1', to: 'eli', body: 'שלום' });
+  await until(() => hq.mailbox.get('m1')!.state === 'delivered' && hq.shifts.get('eli-1')?.state === 'live', 'eli up');
+  hq.watchdog.procCheck = () => hq.shifts.get('eli-1')!.proc_start ?? '1';
+  return launcher.hosts.get('eli-1')!;
+}
+const bash = (id: string, command: string) => ({ kind: 'tool_use', toolUseId: id, name: 'Bash', input: { command } }) as never;
+const ended = (id: string) => ({ kind: 'tool_result', toolUseId: id, isError: false, preview: '' }) as never;
+
+test('a long command beside a short one that ended is still a running command: no interrupt in 30 minutes', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, clock } = env;
+    const h = await up(env);
+    h.event(bash('long', 'npm run build')); h.event(bash('short', 'ls')); const last = h.event(ended('short'));
+    await until(() => hq.shifts.get('eli-1')!.host_seq >= last.seq, 'read');
+    assert.equal(hq.shifts.get('eli-1')!.long_tool, 1);
+    for (let m = 0; m < 30; m++) { clock.advance(MIN); await hq.shifts.pingAll(); await hq.watchdog.sweep(); }
+    assert.equal(h.received.filter((f) => f.t === 'interrupt').length, 0);
+    h.event(ended('long'));
+    await until(() => hq.shifts.get('eli-1')!.long_tool === 0, 'both ended');
+  } finally { await env.cleanup(); }
+});
+
+test('a worker whose process is gone: the restart names the command it ran, without what could be a secret', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    const h = await up(env);
+    h.event(bash('long', 'cd /x && npm test --token=s3cret'));
+    await until(() => hq.shifts.get('eli-1')!.long_tool === 1, 'runs');
+    hq.watchdog.procCheck = () => null;
+    await h.close();
+    await hq.watchdog.sweep();
+    const [d] = events(env, 'watchdog.dead');
+    assert.deepEqual(d.tools, [{ tool: 'Bash', command: 'npm test' }]);
+    assert.equal(typeof d.load1, 'number');
+  } finally { await env.cleanup(); }
+});
+
+test('a turn stuck with no event: its interrupt and its new shift record the load too', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, clock } = env;
+    const h = await up(env);
+    h.event({ kind: 'text', text: 'עובד', messageId: 'x' } as never);
+    await until(() => hq.shifts.get('eli-1')!.in_turn === 1, 'in a turn');
+    for (let m = 0; m < 22 && !events(env, 'watchdog.new_shift').length; m++) { clock.advance(MIN); await hq.shifts.pingAll(); await hq.watchdog.sweep(); }
+    for (const type of ['watchdog.interrupt', 'watchdog.new_shift']) assert.equal(typeof events(env, type)[0]?.load1, 'number', type);
+  } finally { await env.cleanup(); }
+});
+
+test('a question lost with its connection is not silence of the agent', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, clock } = env;
+    const { host, interrupts } = await deaf(env);
+    for (const s of host.sockets) s.destroy();
+    await until(() => !hq.shifts.connection('eli-1') && hq.shifts.unansweredSince('eli-1') == null, 'lost');
+    host.deaf.clear();
+    clock.advance(5 * MIN);
+    await hq.watchdog.sweep();
+    assert.equal(interrupts(), 0);
   } finally { await env.cleanup(); }
 });

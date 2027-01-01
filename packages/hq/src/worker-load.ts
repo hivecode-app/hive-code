@@ -25,6 +25,8 @@ export interface WorkerLoad {
   shift_psi60?: number | null;
   /** What ran in it, the heaviest first, with no arguments that could hold a secret. */
   commands?: { command: string; mb: number }[];
+  /** Its open tool calls, by what the agent said: known also when its processes are gone, or on a node. */
+  tools: { tool: string; command?: string }[];
 }
 
 const COMMANDS = 3;
@@ -37,11 +39,12 @@ const within = <T>(p: Promise<T>, otherwise: T): Promise<T> => new Promise((reso
 });
 
 export async function workerLoad(hq: Hq, s: ShiftRow): Promise<WorkerLoad> {
+  const tools = hq.shifts.runningTools(s);
   if (s.machine !== LOCAL) {
     const n = hq.nodes.get(s.machine);
-    if (!n?.status?.up) return { slow: null };
+    if (!n?.status?.up) return { slow: null, tools };
     const { load1, cpus, availableMb } = n.status;
-    return { slow: load1 / cpus > n.def.maxLoad ? 'server' : null, load1, cpus, free_mb: Math.round(availableMb) };
+    return { slow: load1 / cpus > n.def.maxLoad ? 'server' : null, load1, cpus, free_mb: Math.round(availableMb), tools };
   }
   const { load1, cpus } = hq.scheduler.loadInfo();
   const mem = hq.scheduler.memInfo();
@@ -53,5 +56,6 @@ export async function workerLoad(hq: Hq, s: ShiftRow): Promise<WorkerLoad> {
     load1, cpus, free_mb: Math.round(mem.availableMb), ...(mem.psiSome10 != null ? { psi: mem.psiSome10 } : {}),
     ...(own ? { shift_mb: Math.round(own.usedMb), shift_limit_mb: own.limitMb == null ? null : Math.round(own.limitMb), shift_psi60: own.psi60 } : {}),
     commands: runs.map((r) => ({ command: safeCommand([r.command]) || '?', mb: Math.round(r.mb) })),
+    tools,
   };
 }

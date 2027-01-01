@@ -152,6 +152,9 @@ function lazyTemplateLauncher(cfg: HqConfig): Launcher {
   return { launch: (s) => get().launch(s), kill: (id, u) => get().kill(id, u) };
 }
 
+/** A worker short of memory answers up to 20 seconds late, and not every time: the board says "לא עונה" only after this. */
+const UNANSWERED_SHOWN_MS = 60_000;
+
 export class Hq {
   readonly setupCommand: SetupCommand;
   readonly icons: ProjectIcons;
@@ -527,7 +530,7 @@ export class Hq {
 
   board() {
     return this.memo('board', () => {
-      const all = board(this.store, this.cfg.timers.livenessMs * 3, this.timeZone(), this.tones());
+      const all = board(this.store, Math.max(this.cfg.timers.livenessMs * 3, UNANSWERED_SHOWN_MS), this.timeZone(), this.tones());
       const finished = this.mailbox.finished(all.filter((b) => b.status === 'done').map((b) => b.id));
       return all.map((b) => ({ ...b, finished: finished.get(b.id) ?? null }));
     });

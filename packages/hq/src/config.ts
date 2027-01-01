@@ -356,6 +356,11 @@ export function loadConfig(overrides: Partial<HqConfig> = {}): HqConfig {
     console.warn(`[hq] costWatch.times ${JSON.stringify(cfg.costWatch.times)} is not a number over 1; using the default`);
     delete cfg.costWatch.times;
   }
+  for (const k of ['unresponsiveActMs', 'unresponsiveBusyMs'] as const) {
+    if (Number.isFinite(cfg.timers[k]) && cfg.timers[k] > 0) continue;
+    console.warn(`[hq] timers.${k} ${JSON.stringify(cfg.timers[k])} is not a number over 0; using the default`);
+    cfg.timers[k] = base.timers[k];
+  }
   if (!Number.isInteger(cfg.timers.restWakes) || cfg.timers.restWakes < 0) {
     console.warn(`[hq] timers.restWakes ${JSON.stringify(cfg.timers.restWakes)} is not a whole number from 0 up; using the default`);
     cfg.timers.restWakes = base.timers.restWakes;
