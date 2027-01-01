@@ -14,7 +14,7 @@ String? projectOf(CompanyData d, String identityId) {
     if (t.doneAt == null && t.assigneeId == identityId && t.project.isNotEmpty) return t.project;
   }
   final team = d.identities[identityId]?.teamId;
-  if (team == null) return null;
+  if (team == null || d.teams[team]?.permanent == true) return null; // a standing team works for no project
   for (final p in _projects(d)) {
     if (p.teamId == team || p.id == team) return p.id;
   }

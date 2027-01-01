@@ -1,11 +1,24 @@
 // The projects he goes in by (app-gap §1, §9): on the real board every task worker has a team of its own named
 // after its host ("החברה" sixteen times). The directory, the chips and the faces read org.yaml's projects instead.
 import 'package:agent_company/data/backend.dart';
+import 'package:agent_company/data/fake_backend.dart';
 import 'package:agent_company/data/hq_backend.dart';
 import 'package:agent_company/l10n/app_localizations_he.dart';
 import 'package:agent_company/model/models.dart';
+import 'package:agent_company/ui/blocks/data.dart' as blocks;
 import 'package:agent_company/ui/product/shell.dart';
+import 'package:agent_company/ui/projects/project_screen.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import 'helpers.dart' show kDemoNow;
+import 'product_test.dart' show productApp;
+
+class _Backend extends FakeBackend {
+  _Backend(this._d) : super(simulate: false, now: kDemoNow);
+  final CompanyData _d;
+  @override
+  CompanyData get data => _d;
+}
 
 Map<String, dynamic> _id(String id, String name, String team, String kind, String lifecycle, String status, {String? project, String? reportsTo, String? tone}) =>
     {'id': id, 'name': name, 'title': '', 'symbol': '', 'team': team, 'team_kind': kind, 'project': project, 'lifecycle': lifecycle, 'status': status, 'shift': null, 'reports_to': reportsTo, 'tone': tone};
@@ -48,6 +61,63 @@ void main() {
     expect(d.projectOf('lumo-t41'), 'lumo', reason: 'an errand takes its host\'s project');
     expect(d.projectOf('yoav'), isNull);
     expect(d.projectOf('personal-t9'), isNull);
+  });
+
+  group('a standing team that holds a project with no team of its own yet', () {
+    final held = mapSnapshot(
+      board: [
+        ...board,
+        _id('noa', 'נועה', 'management', 'permanent', 'on-call', 'resting'),
+        _id('tom', 'תום', 'care', 'permanent', 'lead', 'resting'),
+        _id('gil', 'גיל', 'care', 'permanent', 'on-call', 'resting', project: 'clinic'),
+        // An errand the manager opened, with no project.
+        _id('yoav-t7', 'טל', 'yoav-t7', 'task', 'ephemeral', 'working', reportsTo: 'yoav'),
+      ],
+      inbox: const [], asks: const [], toggles: const [], tasks: const [], manager: 'yoav', now: DateTime(2026, 11, 7, 12),
+      projects: [...projects, {'id': 'new-shop', 'name': 'חנות חדשה', 'status': 'active', 'team': 'management'}, {'id': 'clinic', 'name': 'מרפאה', 'status': 'active', 'team': 'care'}],
+    );
+
+    test('its people and their errands are in no project', () {
+      for (final id in ['yoav', 'noa', 'yoav-t7']) {
+        expect(held.projectOf(id), isNull, reason: id);
+        expect(blocks.projectOf(held, id), isNull, reason: id);
+      }
+      expect(held.projectOf('adi'), 'agent-company');
+      expect(held.project('new-shop')?.name, 'חנות חדשה');
+    });
+
+    test('its lead leads no project, and who works for the project by name is in it', () {
+      expect(held.leads('tom'), isNull);
+      expect(held.projectOf('tom'), isNull);
+      expect(held.projectOf('gil'), 'clinic');
+      expect(held.leads('adi'), 'agent-company');
+    });
+
+    testWidgets('the page of its project lists only who works for it by name', (tester) async {
+      await productApp(tester, language: 'he', backend: _Backend(held), home: const ProjectScreen(projectId: 'clinic'));
+      expect(find.text('גיל'), findsOneWidget);
+      expect(find.textContaining('תום'), findsNothing);
+    });
+
+    test('it keeps its own name, hue and group', () {
+      expect(held.teams['management']!.name, d.teams['management']!.name);
+      expect(held.toneOf('yoav'), CompanyData.kManagerTone);
+      expect(held.toneIn('yoav', 'management'), CompanyData.kManagerTone);
+      expect(held.toneOf('noa'), CompanyData.kCompanyTone);
+      expect(held.projectTone('new-shop'), isNotNull);
+      expect(standingTeams(held).map((t) => t.id), contains('management'));
+    });
+
+    for (final (what, screen, shown) in [
+      ('the project', const ProjectScreen(projectId: 'new-shop'), findsNothing),
+      ('the team', const ProjectScreen(teamId: 'management'), findsOneWidget),
+    ]) {
+      testWidgets('the page of $what: its people ${shown == findsNothing ? 'are not listed' : 'are listed'}', (tester) async {
+        await productApp(tester, language: 'he', backend: _Backend(held), home: screen);
+        expect(find.text('נועה'), shown);
+        expect(find.text('חנות חדשה'), shown == findsNothing ? findsWidgets : findsNothing);
+      });
+    }
   });
 
   test('each project has its own hue on its workers\' faces; neighbours never share one', () {

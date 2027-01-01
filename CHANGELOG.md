@@ -84,6 +84,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - An update of the Android app that loses its connection goes on from where it stopped instead of starting over. When it fails, `hq` logs the step and the reason.
 - When a worker's subagent compacts its conversation, its summary no longer replaces the worker's compaction summary, and the subagent no longer gets the worker's opening context ([#49](https://github.com/hivecode-app/hive-code/issues/49)).
 - A message a worker had not read yet when its shift was stopped or died is sent again to its next shift, once, and the app shows it as queued until then.
+- When a standing team holds a project that has no team of its own yet, its workers, the main manager first, no longer show with that project's name and colour or as its members, and the team keeps its own name.
 - Shifts on another machine (`nodes`) have the limits of the ones on `hq`'s own machine. `scripts/node-install.sh` wrote a unit there with no limit at all, and one shift could take all of its memory and swap. Now each holds up to 8GB (a third of the memory on a machine under 24GB) and all of them together 40% of the memory, with 1GB and 2GB of swap, and a deploy of `hq` brings a changed limit there. On every machine, when the memory really ends only the process that took it is stopped, not the conversation. Heavy runs go at a lower priority than the shifts, also when they came over `ssh`.
 
 ### Changed
