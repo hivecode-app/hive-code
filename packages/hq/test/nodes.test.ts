@@ -1,8 +1,8 @@
 // Task shifts on another machine (nodes.ts): placement, the worktree there (workspace-cli.ts, run for real over a
 // fake ssh that executes here), the forward of the shift's socket, the switch, and the remote launcher's commands.
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -26,6 +26,15 @@ test('nodeCanHost: a need goes only to a node that has it; needs-local never lea
   assert.equal(nodeCanHost({ has: ['emulator', 'browser'] }, ['needs-local']), false);
   assert.equal(nodeCanHost({}, ['needs-browser']), false, 'no has: the baseline only');
 });
+
+/** The ssh master: a process that only stays up. One opened as its hq stops is never closed by it, and would hold this file open until it ends. */
+const masters: ChildProcess[] = [];
+const fakeMaster = (): ChildProcess => {
+  const m = spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  masters.push(m);
+  return m;
+};
+after(() => { for (const m of masters) m.kill(); });
 
 const NODE: NodeDef = { name: 'n2', ssh: 'root@n2.test', projects: ['proj'], maxSlots: 2, maxLoad: 0.85, identityFile: null };
 
@@ -62,7 +71,7 @@ test('nodes: a task worker\'s task goes to the node, its worktree is made and cl
     git(env.dir, 'init', '--quiet', '--initial-branch=main');
     git(env.dir, 'add', 'company');
     git(env.dir, 'commit', '--quiet', '-m', 'company');
-    hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    hq.nodes.list[0]!.spawnMaster = fakeMaster;
     const fetched: string[] = [];
     (hq.scheduler.workspacesFor('n2') as RemoteWorkspaces).fetch = async (repoPath, ref) => { fetched.push(`${repoPath} ${ref}`); };
     await hq.start({ listen: false, timers: false });
@@ -143,7 +152,7 @@ test('nodes: a node that does not answer gets no task, and its load caps it', as
   try {
     const { hq } = env;
     const n = hq.nodes.list[0]!;
-    n.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    n.spawnMaster = fakeMaster;
     await hq.start({ listen: false, timers: false });
     assert.equal(hq.scheduler.nodeSlots()[0]!.free, 0, 'load 0.94 per CPU is over 0.85');
     health.load1 = 1;
@@ -165,7 +174,7 @@ test('task 3602: a p0 placed on a node over its load starts there; a p1 waits, a
     git(env.dir, 'init', '--quiet', '--initial-branch=main');
     git(env.dir, 'add', 'company');
     git(env.dir, 'commit', '--quiet', '-m', 'company');
-    hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    hq.nodes.list[0]!.spawnMaster = fakeMaster;
     await hq.start({ listen: false, timers: false });
     hq.store.setToggle('scheduler', false);
     const add = (priority: number) => {
@@ -199,7 +208,7 @@ test('task 3602: a p0 with no memory here goes to a node that is only over its l
     git(env.dir, 'init', '--quiet', '--initial-branch=main');
     git(env.dir, 'add', 'company');
     git(env.dir, 'commit', '--quiet', '-m', 'company');
-    hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    hq.nodes.list[0]!.spawnMaster = fakeMaster;
     await hq.start({ listen: false, timers: false });
     hq.scheduler.loadInfo = () => ({ load1: 30, cpus: 8 });
     const here = hq.scheduler.addTask({ title: 'כאן', project: 'proj', priority: 0 });
@@ -218,7 +227,7 @@ test('RemoteLauncher: the shift\'s files go to the same paths there, then its un
   // The ssh control socket is local: a temp dir, never the real state dir of this machine.
   const state = mkdtempSync(join(tmpdir(), 'rl-'));
   const node = new RemoteNode(NODE, state, run);
-  node.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  node.spawnMaster = fakeMaster;
   try {
     const l = new RemoteLauncher(node, '/home/ran/.local/state/agent-company');
     const spec: LaunchSpec = { shiftId: 'p-t1-1', identity: 'p-t1', shiftNo: 1, sessionId: 's', resume: false, kind: 'work', cwd: '/w',
@@ -272,7 +281,7 @@ test('nodes: a worker there that never takes its task: the task runs here, and h
     git(env.dir, 'init', '--quiet', '--initial-branch=main');
     git(env.dir, 'add', 'company');
     git(env.dir, 'commit', '--quiet', '-m', 'company');
-    hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    hq.nodes.list[0]!.spawnMaster = fakeMaster;
     (hq.scheduler.workspacesFor('n2') as RemoteWorkspaces).fetch = async () => {};
     await hq.start({ listen: false, timers: false });
     launcher.mode = 'mute'; // the CLI there never accepts the prompt
@@ -312,7 +321,7 @@ test('task 2218: a message that goes stale while the task\'s worktree is still b
     git(env.dir, 'init', '--quiet', '--initial-branch=main');
     git(env.dir, 'add', 'company');
     git(env.dir, 'commit', '--quiet', '-m', 'company');
-    hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    hq.nodes.list[0]!.spawnMaster = fakeMaster;
     const ws = hq.scheduler.workspacesFor('n2') as RemoteWorkspaces;
     ws.fetch = async () => {};
     // The worktree there and its repo-sync took 90 seconds on 18/11 (nws 2214): held here until released.
@@ -354,7 +363,7 @@ test('task 2218: a task that moves while its worktree is made there does not spa
     git(env.dir, 'init', '--quiet', '--initial-branch=main');
     git(env.dir, 'add', 'company');
     git(env.dir, 'commit', '--quiet', '-m', 'company');
-    hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    hq.nodes.list[0]!.spawnMaster = fakeMaster;
     const ws = hq.scheduler.workspacesFor('n2') as RemoteWorkspaces;
     ws.fetch = async () => {};
     let release!: () => void;
@@ -392,7 +401,7 @@ test('task 2218: a launch that fails there (after its worktree was made) still m
     git(env.dir, 'init', '--quiet', '--initial-branch=main');
     git(env.dir, 'add', 'company');
     git(env.dir, 'commit', '--quiet', '-m', 'company');
-    hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    hq.nodes.list[0]!.spawnMaster = fakeMaster;
     (hq.scheduler.workspacesFor('n2') as RemoteWorkspaces).fetch = async () => {};
     const launch = launcher.launch.bind(launcher);
     // systemd-run there fails (ssh, TokenDrift…); here it works.
@@ -414,7 +423,7 @@ test('nodes: a worker there that finds it needs the main server (status needs-lo
     git(env.dir, 'init', '--quiet', '--initial-branch=main');
     git(env.dir, 'add', 'company');
     git(env.dir, 'commit', '--quiet', '-m', 'company');
-    hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    hq.nodes.list[0]!.spawnMaster = fakeMaster;
     (hq.scheduler.workspacesFor('n2') as RemoteWorkspaces).fetch = async () => {};
     await hq.start({ listen: false, timers: false });
     const t = hq.scheduler.addTask({ title: 'צריכה .env', project: 'proj' });
@@ -455,7 +464,7 @@ test('#224: memory and load there are read again right before a start: a node th
     git(env.dir, 'init', '--quiet', '--initial-branch=main');
     git(env.dir, 'add', 'company');
     git(env.dir, 'commit', '--quiet', '-m', 'company');
-    hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    hq.nodes.list[0]!.spawnMaster = fakeMaster;
     await hq.start({ listen: false, timers: false });
     assert.equal(hq.scheduler.nodeSlots()[0]!.free, 2, 'fine at the last poll');
     health.load1 = 52;
@@ -479,7 +488,7 @@ test('#224: a task placed on a node that is switched off, or whose worktree ther
     git(env.dir, 'init', '--quiet', '--initial-branch=main');
     git(env.dir, 'add', 'company');
     git(env.dir, 'commit', '--quiet', '-m', 'company');
-    hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    hq.nodes.list[0]!.spawnMaster = fakeMaster;
     (hq.scheduler.workspacesFor('n2') as RemoteWorkspaces).fetch = async () => {};
     await hq.start({ listen: false, timers: false });
 
@@ -546,7 +555,7 @@ test('#224: a fill never waits on a node\'s ssh: tasks for here start now, a tas
     git(env.dir, 'init', '--quiet', '--initial-branch=main');
     git(env.dir, 'add', 'company');
     git(env.dir, 'commit', '--quiet', '-m', 'company');
-    hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    hq.nodes.list[0]!.spawnMaster = fakeMaster;
     await hq.start({ listen: false, timers: false });
     let release!: () => void;
     let reads = 0;
@@ -576,7 +585,7 @@ test('task-288: local under load, the head of the queue cannot go to the node: a
     git(env.dir, 'init', '--quiet', '--initial-branch=main');
     git(env.dir, 'add', 'company');
     git(env.dir, 'commit', '--quiet', '-m', 'company');
-    hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    hq.nodes.list[0]!.spawnMaster = fakeMaster;
     await hq.start({ listen: false, timers: false });
     hq.scheduler.loadInfo = () => ({ load1: 16, cpus: 8 });
     const head = hq.scheduler.addTask({ title: 'ראש התור', project: 'proj', labels: ['needs-local'] });
@@ -599,7 +608,7 @@ test('task 1596: the main server full, a p0 and a task that needs what the node 
     git(env.dir, 'init', '--quiet', '--initial-branch=main');
     git(env.dir, 'add', 'company');
     git(env.dir, 'commit', '--quiet', '-m', 'company');
-    hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    hq.nodes.list[0]!.spawnMaster = fakeMaster;
     await hq.start({ listen: false, timers: false });
     hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 4_500 }); // memory: the load alone does not hold a p0 (task 3602)
     const browser = hq.scheduler.addTask({ title: 'צריכה דפדפן', project: 'proj', priority: 0, labels: ['needs-browser'] });
@@ -626,7 +635,7 @@ test('task 1596: a node set up with the keys goes first, though another has more
     git(env.dir, 'init', '--quiet', '--initial-branch=main');
     git(env.dir, 'add', 'company');
     git(env.dir, 'commit', '--quiet', '-m', 'company');
-    for (const n of hq.nodes.list) n.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    for (const n of hq.nodes.list) n.spawnMaster = fakeMaster;
     await hq.start({ listen: false, timers: false });
     hq.scheduler.loadInfo = () => ({ load1: 16, cpus: 8 });
     const first = hq.scheduler.addTask({ title: 'ראשונה', project: 'proj' });
@@ -653,7 +662,7 @@ test('task-288: a task handed to a standing worker goes to the node like a task 
     git(env.dir, 'init', '--quiet', '--initial-branch=main');
     git(env.dir, 'add', 'company');
     git(env.dir, 'commit', '--quiet', '-m', 'company');
-    hq.nodes.list[0]!.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    hq.nodes.list[0]!.spawnMaster = fakeMaster;
     await hq.start({ listen: false, timers: false });
     const free = new Map([['n2', 2]]);
     const worker = hq.scheduler.addTask({ title: 'לעובד קבוע', project: 'proj', identity: 'amit' });
@@ -712,7 +721,7 @@ test('RemoteLauncher ownLogin: a machine with a user of its own runs the shift a
   };
   const state = mkdtempSync(join(tmpdir(), 'rl-'));
   const node = new RemoteNode({ ...NODE, ssh: 'ran@laptop.test', ownLogin: true }, state, run);
-  node.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  node.spawnMaster = fakeMaster;
   const launch = (provider?: 'codex') => new RemoteLauncher(node, '/home/ran/.local/state/agent-company').launch({ shiftId: 'p-t1-1', identity: 'p-t1', shiftNo: 1,
     sessionId: 's', resume: false, kind: 'work', cwd: '/w', socketPath: '/s.sock', taskId: 1, unit: 'company-shift@p-t1-1.service',
     account: provider ?? 'main', provider, machine: 'n2' });
@@ -742,7 +751,7 @@ test('RemoteLauncher ownLogin: a machine with a user of its own runs the shift a
   // A node with no user of its own and no token file has nothing to run on.
   const state2 = mkdtempSync(join(tmpdir(), 'rl-'));
   const root = new RemoteNode(NODE, state2, run);
-  root.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  root.spawnMaster = fakeMaster;
   try {
     calls.length = 0;
     await assert.rejects(new RemoteLauncher(root, '/root/.local/state/agent-company').launch({ shiftId: 'p-t1-1', identity: 'p-t1', shiftNo: 1,
@@ -764,7 +773,7 @@ test('nodes: a laptop on battery takes no new task; its own reserve is kept; wit
     git(env.dir, 'add', 'company');
     git(env.dir, 'commit', '--quiet', '-m', 'company');
     const n = hq.nodes.list[0]!;
-    n.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    n.spawnMaster = fakeMaster;
     (hq.scheduler.workspacesFor('n2') as RemoteWorkspaces).fetch = async () => {};
     await hq.start({ listen: false, timers: false });
     assert.equal(n.status?.onBattery, false);
@@ -995,7 +1004,7 @@ test('#398 RemoteLauncher: a shift runs on the token hq holds for its account, w
     return JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(out) as Record<string, string>).map(([f, v]) => [f.slice(root.length), v])));
   };
   const node = new RemoteNode({ ...NODE, ownLogin: true }, here, run);
-  node.spawnMaster = () => spawn('sleep', ['60'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  node.spawnMaster = fakeMaster;
   const launch = (account: string, file: string, tokenSha: string) => new RemoteLauncher(node, STATE).launch({ shiftId: 'p-t1-1', identity: 'p-t1', shiftNo: 1,
     sessionId: 's', resume: true, kind: 'work', cwd: '/w', socketPath: '/s.sock', taskId: 1, unit: 'company-shift@p-t1-1.service', account,
     oauthTokenFile: file, tokenSha, machine: 'n2' });
