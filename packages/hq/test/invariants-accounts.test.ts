@@ -587,7 +587,7 @@ async function pastWindows(e: TestEnv) {
   for (let i = 0; i < 4; i++) { e.clock.advance(70_000); await e.hq.mailbox.sweep(); await quiet(e); }
 }
 
-test('every account blocked by the meter: a message still goes into a turn, nothing parks (רן 26/11)', async () => {
+test('every account blocked by the meter: a message still goes into a turn, nothing parks', async () => {
   for (const live of [false, true]) {
     const e = await env();
     try {
