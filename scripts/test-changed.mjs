@@ -304,7 +304,8 @@ export async function main(root, argv) {
       if (x?.failed && noTester(r.out, f)) flaky.push(f);
       else if (x?.failed || broken) fail(f, x?.failed ? '' : `flutter test ended with code ${r.code}`);
       else if (x?.whole) pass(f, x.ms, x.skipped ? `, ${x.skipped} of ${x.tests} skipped here` : '');
-      else if (r.code === null) cut.push(f);
+      // It is long: the next time the shorter ones go before it, or it would take the time of every run and never end.
+      else if (r.code === null) { cut.push(f); times.data[f] = Math.max(room * PARALLEL, times.data[f] ?? 0); }
       else fail(f, 'it did not run to its end');
     }
     names.push(...failing(r.out));
