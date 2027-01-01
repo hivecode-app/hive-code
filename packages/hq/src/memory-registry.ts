@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
+import type { OpNote } from '@company/shared';
 import type { Hq } from './hq.ts';
 import { applyUpdate, PENDING_MEMORY_OPS, type FileMode, type Run } from './memory-files.ts';
 
@@ -265,11 +266,37 @@ export class MemoryRegistry {
     throw new Error(`memory-registry: ${o.file}: push failed ${PUSH_ATTEMPTS} times: ${lastErr?.message ?? ''}`);
   }
 
+  /** The `remember` calls still waiting to hear whether their write went in, by op. */
+  private waiting = new Map<string, (refused: OpNote | null) => void>();
+
+  /** For a call that waits: why its write was refused. Null when it went in, or is not known after `ms` (a message then says it). */
+  refusedInTime(op: string, ms: number): Promise<OpNote | null> {
+    const settled = this.db.prepare('SELECT 1 FROM memory_file_ops WHERE op_id = ?').get(op);
+    if (settled || !this.host.enabled()) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const end = (note: OpNote | null) => { clearTimeout(timer); this.waiting.delete(op); resolve(note); };
+      const timer = setTimeout(end, ms, null);
+      timer.unref();
+      this.waiting.set(op, end);
+    });
+  }
+
+  /** The op came again with nobody waiting: the first call may be gone, so a refusal goes as a message. */
+  stopWaiting(op: string): void { this.waiting.get(op)?.(null); }
+
+  private refused(o: RegistryOp, suffix: string, body: string): void {
+    const note: OpNote = { id: `${o.id}-${suffix}`, body, priority: 'now', ref: o.id };
+    const waiting = this.waiting.get(o.id);
+    if (waiting) waiting(note);
+    else this.hq.mailbox.tell({ msg_id: note.id, from: 'hq', to: o.identity, kind: 'system', priority: 'now', ref: o.id, body });
+  }
+
   private done(o: RegistryOp, outcome: Outcome, sha: string | null): void {
     this.db.prepare('INSERT OR IGNORE INTO memory_file_ops (op_id, pr, flushed_at, sha, outcome) VALUES (?, NULL, ?, ?, ?)')
       .run(o.id, this.hq.store.now(), sha, outcome);
     // The journal: who wrote what, and the commit it landed in.
     this.hq.store.emit('memory_files.registry', o.identity, { op: o.id, file: o.file, mode: o.mode, outcome, sha });
+    if (outcome === 'committed' || outcome === 'unchanged') this.waiting.get(o.id)?.(null);
   }
 
   private conflict(o: RegistryOp, text: string | null, sha: string): void {
@@ -278,11 +305,11 @@ export class MemoryRegistry {
     const toOwner = streak >= CONFLICTS_TO_OWNER;
     const owner = this.host.owner();
     const fence = '~~~~~';
-    this.hq.mailbox.tell({ msg_id: `${o.id}-conflict`, from: 'hq', to: o.identity, kind: 'system', priority: 'now', ref: o.id,
-      body: [`ה-\`replace\` שלך ל-\`${o.file}\` לא נכנס: ${o.base_sha ? `הקובץ השתנה מאז שקראת אותו (\`base_sha\` ${o.base_sha.slice(0, 12)})` : 'לא צירפת `base_sha`'}.`,
+    this.refused(o, 'conflict',
+      [`ה-\`replace\` שלך ל-\`${o.file}\` לא נכנס: ${o.base_sha ? `הקובץ השתנה מאז שקראת אותו (\`base_sha\` ${o.base_sha.slice(0, 12)})` : 'לא צירפת `base_sha`'}.`,
         toOwner ? `זה הניסיון ה-${streak} ברצף, ולכן זה עבר ל-${owner ? this.hq.mailbox.label(owner) : "הבעלים של הזיכרון"}. לא לנסות שוב.`
           : `זה התוכן הנוכחי. כתוב את הגרסה החדשה על בסיסו, ושלח שוב \`remember\` עם \`base_sha: "${sha}"\`.`,
-        '', fence, text ?? '(הקובץ עוד לא קיים)', fence].join('\n') });
+        '', fence, text ?? '(הקובץ עוד לא קיים)', fence].join('\n'));
     if (toOwner) this.host.notifyOwner(`registry-conflict-${o.id}`,
       `${this.hq.mailbox.label(o.identity)} (\`${o.identity}\`) ניסה ${streak} פעמים ברצף להחליף את \`${o.file}\`, ובכל פעם הקובץ השתנה בינתיים. `
         + 'הטקסט האחרון שלו שמור ב-op `' + o.id + '`. צריך להחליט מה נכנס.', 'now');
@@ -290,8 +317,7 @@ export class MemoryRegistry {
 
   private invalid(o: RegistryOp, why: string): void {
     this.done(o, 'invalid', null);
-    this.hq.mailbox.tell({ msg_id: `${o.id}-invalid`, from: 'hq', to: o.identity, kind: 'system', priority: 'now', ref: o.id,
-      body: `העדכון ל-\`${o.file}\` לא נכנס: ${why}. לתקן ולשלוח שוב.` });
+    this.refused(o, 'invalid', `העדכון ל-\`${o.file}\` לא נכנס: ${why}. לתקן ולשלוח שוב.`);
   }
 
   /** The conflicts in a row, newest first, of one worker on one file (the one just marked included). */

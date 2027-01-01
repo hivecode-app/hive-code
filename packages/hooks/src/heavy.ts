@@ -366,7 +366,7 @@ export function heavyCall(input: Record<string, unknown> & { command: string }, 
   const time = codex ? {} : { timeout: input.run_in_background === true ? BACKGROUND_MS : FOREGROUND_MS };
   return {
     hit, input: { ...input, command: q.command, ...time },
-    text: `\`${hit.what}\` is a heavy run, so it went into the queue (\`company-run\`): it waits for its turn, says what it waits for, and then runs. Exit code 75 means its turn did not come in 20 minutes and it did not run: the same command again goes on from its place. It is stopped after an hour, so a watcher or a server does not belong in it. `
+    text: `\`${hit.what}\` is a heavy run, so it went into the queue (\`company-run\`): it waits for its turn, says what it waits for, and then runs. Exit code 75 means its turn did not come in 20 minutes and it did not run: the same command again goes on from its place. Exit code 137 means it was stopped because it filled its memory, not that a test failed: read what its output says before you run it again. It is stopped after an hour, so a watcher or a server does not belong in it. `
       + (codex ? 'Keep polling it until it ends, and do not end the turn before: nothing wakes you when it ends.' : 'If it moves to the background, do not start it again: you are called back when it ends.'),
   };
 }

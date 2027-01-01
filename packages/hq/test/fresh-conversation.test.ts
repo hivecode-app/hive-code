@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import type { EngineEvent } from '@company/shared';
+import type { EngineEvent, OpAck } from '@company/shared';
 import { makeEnv, until, type TestEnv } from './helpers.ts';
 import { FRESH_MSG, LOW_ASK } from '../src/inbox.ts';
 import { askedList } from '../src/asked.ts';
@@ -319,7 +319,8 @@ test('he asks in the chat: the worker\'s own handoff starts it when the turn end
   try {
     const { hq, launcher } = e;
     const own = () => op(e, 'amit', 'handoff', { state: 'THE-SUMMARY', new_conversation: true });
-    const refusals = () => hq.store.db.prepare('SELECT body FROM messages WHERE to_identity = ? AND id GLOB ?').pluck().all('amit', `${FRESH_MSG}refused-*`) as string[];
+    const refusals = () => (hq.store.db.prepare(`SELECT ack FROM ops WHERE identity = 'amit' AND op = 'handoff' ORDER BY rowid`).pluck().all() as string[])
+      .flatMap((x) => (JSON.parse(x) as OpAck).notes ?? []).filter((n) => n.id.endsWith('-fresh-refused')).map((n) => n.body);
     await read(e, 'amit', 'q-before', 'owner', 'מה המצב?');
     e.clock.advance(MIN);
     const old = await stoppedWorker(e);
@@ -426,6 +427,7 @@ test('a host that never reported its exit: what came after the handoff and may n
     await delivered(e, 'm-late', 'AFTER-THE-HANDOFF');
     e.clock.advance(MIN);
     launcher.hosts.get(old)!.silentExit = true;
+    hq.shifts.stopWaitMs = 1000;
     launcher.kill = async (id) => { await launcher.hosts.get(id)?.close(); }; // gone, with no `exited`
     await says(e, old, { kind: 'text', text: 'עובדת', messageId: 't1' } as EngineEvent, endTurn);
     await until(() => { const s = hq.shifts.current('amit'); return !!s && s.id !== old && s.state === 'live'; }, 'the new conversation');

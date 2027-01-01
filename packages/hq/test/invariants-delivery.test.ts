@@ -250,7 +250,7 @@ test('no message stays delivered after its shift ended: one read without its ech
 test('no message stays delivered after its shift ended: what waited in the CLI as it stopped reaches the worker once, what was read does not come back', async () => {
   type Exit = 'reported' | 'unreported' | 'systemd' | 'host killed';
   const exits: Exit[] = ['reported', 'unreported', 'systemd', 'host killed'];
-  // Lost a second time: mailbox.test.ts (#26). All at once: an unreported exit is waited for by the clock (15 seconds).
+  // Lost a second time: mailbox.test.ts (#26). All at once: an unreported exit is waited for by the clock.
   const cases = exits.flatMap((exit) => [false, true].flatMap((newMessage) => (['resume', 'new session'] as const).map((next) => ({ exit, newMessage, next }))));
   await Promise.all(cases.map(async ({ exit, newMessage, next }) => {
     const restarted = exit === 'systemd' || exit === 'host killed'; // systemd starts it again on the same session, under a shift hq sees up
@@ -289,7 +289,7 @@ test('no message stays delivered after its shift ended: what waited in the CLI a
         await until(() => hq.shifts.connection('eli-1')?.isLive === true, `${name}: attached`);
       }
       else {
-        if (exit === 'unreported') first.silentExit = true;
+        if (exit === 'unreported') { first.silentExit = true; hq.shifts.stopWaitMs = 1000; }
         hq.mailbox.deliveryPaused = true;
         await hq.shifts.stop('eli-1', 'rest', row.started_at);
         for (const id of ['read', 'queued', 'late']) assert.notEqual(hq.mailbox.get(id)!.state, 'delivered', `${name}: ${id} waits on a run that ended`);
@@ -374,6 +374,8 @@ test('no message stays delivered after its shift ended: hq\'s own note about the
       }
       if (held) launcher.disks.get('eli-1')!.cliQueue = ['nudge-eli-1-1', 'rotate-eli-1-1'];
       launcher.hosts.get('eli-1')!.silentExit = silent;
+      assert.equal(hq.shifts.stopWaitMs, 15_000, 'the wait of a real server');
+      if (silent) hq.shifts.stopWaitMs = 1000;
       await hq.shifts.stop('eli-1', 'stuck', hq.shifts.get('eli-1')!.started_at);
       await hq.mailbox.sweep(); await quiet(env);
       for (const id of ['nudge-eli-1-1', 'rotate-eli-1-1']) assert.equal(hq.mailbox.get(id)!.state, 'failed', `held ${held}, silent ${silent}`);
@@ -389,6 +391,7 @@ test('no message stays delivered after its shift ended: hq\'s own note about the
     await until(() => hq.mailbox.get('c-1')!.state === 'delivered', 'c-1 delivered');
     hq.shifts.setFields('eli-1', { account: 'codex' });
     launcher.hosts.get('eli-1')!.silentExit = true;
+    hq.shifts.stopWaitMs = 1000;
     await hq.shifts.stop('eli-1', 'rest', hq.shifts.get('eli-1')!.started_at);
     assert.deepEqual(hq.store.db.prepare(`SELECT state, held_by_cli FROM messages WHERE id = 'c-1'`).get(), { state: 'queued', held_by_cli: 0 }, 'codex: held by no one');
   } finally { await cx.cleanup(); }
@@ -1087,6 +1090,7 @@ test('a question open when its task ends passes to the one responsible, however 
       const { id, worker } = openWorker(env, 'צבע הכפתור', 'eli', way.state);
       hq.mailbox.ask({ msg_id: 'q-color', from: worker, headline: 'איזה צבע לכפתור?', question: 'הכפתור במסך הבית', options: ['כחול', 'ירוק'] });
       hq.mailbox.ask({ msg_id: `model-low-${worker}`, from: worker, question: 'ירידת מודל. איך להמשיך?' });
+      if (!way.go) hq.mailbox.ask({ msg_id: 'q-stops', from: worker, question: 'העבודה עצרה על זה', blocking: true });
       hq.mailbox.ask({ msg_id: 'q-other', from: 'amit', question: 'של עובד אחר' });
       if (way.go) hq.inbox.add({ kind: 'go', from_identity: worker, title: 'GO: פריסה', blocking: true, ref: 'go-1' });
       await way.close(env, id, worker);
@@ -1095,6 +1099,11 @@ test('a question open when its task ends passes to the one responsible, however 
       if (way.go) assert.equal(hq.mailbox.get(`task-${id}-go-handover`)?.to_identity, 'eli', `${way.name}: an open GO too`);
       const h = hq.mailbox.get('q-color-handover-eli')!;
       assert.equal(h.to_identity, 'eli', way.name);
+      assert.equal(h.fyi, 1, way.name);
+      if (!way.go) {
+        assert.equal(hq.mailbox.get('q-stops-handover-eli')!.fyi, 0, `${way.name}: one that stopped work wakes eli`);
+        hq.mailbox.withdrawAsk('q-stops', 'eli');
+      }
       for (const part of [worker, 'איזה צבע לכפתור?', 'הכפתור במסך הבית', 'כחול / ירוק', 'צבע הכפתור', 'withdraw_ask(ask="q-color")']) assert.ok(h.body.includes(part), `${way.name}: the handover says ${part}`);
       assert.equal(hq.mailbox.getAsk('q-color')!.state, 'open', `${way.name}: still his to answer`);
       assert.ok(hq.inbox.mine().some((i) => i.ref === 'q-color'));

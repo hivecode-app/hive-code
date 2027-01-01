@@ -465,7 +465,7 @@ test('a gathered message rides along with a shift that comes up, and with a turn
   } finally { await env.cleanup(); }
 });
 
-test('fyi: never wakes a resting worker, goes in with the next shift; never with his words, hq\'s or an urgent one', async () => {
+test('fyi: never wakes a resting worker, goes in with the next shift; never with his words, a fault or an urgent one', async () => {
   const env = await makeEnv();
   try {
     const { hq, launcher } = env;
@@ -481,9 +481,11 @@ test('fyi: never wakes a resting worker, goes in with the next shift; never with
     assert.equal(launcher.launches.length, 1);
     assert.deepEqual(launcher.hosts.get('eli-1')!.sent.map((x) => x.msgId), ['f-1', 'f-2'], 'in the order they came');
 
-    // His words, hq's notes, `now`: fyi is ignored, they go in at once.
+    // His words, a fault, `now`: fyi is ignored, they go in at once. hq's own note may wait for the next turn.
     assert.equal(hq.mailbox.tell({ msg_id: 'f-3', to: 'eli', body: 'תודה', fyi: true }).fyi, 0);
-    assert.equal(hq.mailbox.tell({ msg_id: 'f-4', from: 'hq', to: 'eli', kind: 'system', body: 'תזכורת', fyi: true }).fyi, 0);
+    assert.equal(hq.mailbox.tell({ msg_id: 'f-4', from: 'hq', to: 'eli', kind: 'system', body: 'תזכורת', fyi: true }).fyi, 1);
+    assert.equal(hq.mailbox.tell({ msg_id: 'f-4b', from: 'hq', to: 'eli', kind: 'probe_anomaly', body: 'תקלה', fyi: true }).fyi, 0);
+    assert.equal(hq.mailbox.tell({ msg_id: 'f-4c', from: 'hq', to: 'eli', kind: 'system', body: 'תזכורת' }).fyi, 0);
     assert.equal(hq.mailbox.tell({ msg_id: 'f-5', from: 'amit', to: 'eli', body: 'עצור', priority: 'now', fyi: true }).fyi, 0);
     // A reply to what eli itself sent ("אפשר למזג?" → "תודה"): eli may be waiting on it, so it is never held.
     hq.store.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, body, state, created_at) VALUES ('f-q', 'eli', 'amit', 'אפשר למזג?', 'handled', ?)`).run(env.clock.now());
@@ -513,6 +515,41 @@ test('fyi: an idle live shift is not woken; a turn that begins takes it; queued 
     await until(() => hq.shifts.current('eli')!.in_turn === 1, 'in a turn');
     await hq.mailbox.sweep();
     await until(() => hq.mailbox.get('i-1')!.state === 'delivered', 'into the running turn');
+  } finally { await env.cleanup(); }
+});
+
+test('fyi from hq: wakes nobody, not after a restart nor a send that was cut off, never expires, and goes in with the next turn marked with its age', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher, clock } = env;
+    hq.mailbox.tell({ msg_id: 'n-0', from: 'amit', to: 'eli', body: 'אפשר למזג?' });
+    await until(() => hq.mailbox.get('n-0')!.state === 'delivered', 'delivered');
+    const host = launcher.hosts.get('eli-1')!;
+    host.event({ kind: 'result', subtype: 'success', isError: false } as never);
+    await until(() => hq.shifts.current('eli')!.in_turn === 0, 'turn over');
+    hq.mailbox.markHandled('n-0');
+
+    hq.mailbox.tell({ msg_id: 'n-1', from: 'hq', to: 'eli', kind: 'system', body: 'משימה יקרה מהרגיל', fyi: true });
+    // What `live` does when hq comes back and finds the shift idle.
+    await hq.mailbox.flush('eli');
+    assert.equal(hq.mailbox.get('n-1')!.state, 'queued', 'a restart is no turn');
+    // Sent, and the host went away before it took it.
+    hq.store.db.prepare(`UPDATE messages SET attempts = 1, last_attempt_at = ? WHERE id = 'n-1'`).run(clock.now());
+    clock.advance(hq.cfg.timers.deliveryTimeoutMs + 1);
+    await hq.mailbox.sweep();
+    assert.deepEqual([hq.mailbox.get('n-1')!.state, hq.mailbox.get('n-1')!.last_attempt_at], ['queued', null], 'it waits again');
+    assert.deepEqual(host.sent.map((x) => x.msgId), ['n-0']);
+    clock.advance(3 * hq.cfg.timers.fyiExpireMs);
+    await hq.mailbox.sweep();
+    assert.equal(hq.mailbox.get('n-1')!.state, 'queued', 'not lost while its worker rests');
+    assert.equal(launcher.launches.length, 1);
+
+    hq.mailbox.tell({ msg_id: 'n-2', from: 'amit', to: 'eli', body: 'מה עם הסקירה?' });
+    await until(() => ['n-1', 'n-2'].every((id) => hq.mailbox.get(id)!.state === 'delivered'), 'with the next turn');
+    const all = [...launcher.hosts.values()].flatMap((h) => h.sent);
+    const text = JSON.stringify(all.find((x) => x.msgId === 'n-1'));
+    assert.match(text, /Written 72 hours ago, and waited for your next turn/);
+    assert.doesNotMatch(JSON.stringify(all.find((x) => x.msgId === 'n-2')), /waited for your next turn/);
   } finally { await env.cleanup(); }
 });
 

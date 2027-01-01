@@ -2,7 +2,9 @@
 # The signing key exists only as repository secrets, never on a company's server (docs/releasing.md).
 #   manual run on main   -> an artifact of the run, named vX.Y.Z-next.<sha>
 #   a pushed tag vX.Y.Z  -> the artifact, and a draft GitHub Release
-# Never on pull_request: the job holds the signing key.
+# Never on pull_request: the run holds the signing key.
+# Two jobs. `build` runs Flutter, Gradle and everything they download, with a cache and without any secret. `sign` holds the
+# key, and runs only apksigner and this repository's scripts: no cache, no packages, no build (docs/releasing.md).
 name: release-build
 
 on:
@@ -21,7 +23,7 @@ jobs:
     outputs:
       tag: ${{ steps.version.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -32,14 +34,63 @@ jobs:
           if [ "$GITHUB_REF_TYPE" = tag ]; then tag="$GITHUB_REF_NAME"
           else tag="$(git describe --tags --abbrev=0 --match 'v*')-next.$(git rev-parse --short=7 HEAD)"; fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      # Pinned to a commit (v2.24.0): it runs in the job that holds the signing key.
-      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           flutter-version: 3.47.2
           channel: stable
+          cache: true
+          cache-key: "release-build-flutter-:os:-:channel:-:version:-:arch:-:hash:"
+          pub-cache-key: "release-build-pub-:os:-:channel:-:version:-:arch:-:hash:"
+      # Only a run on main saves a cache that other runs can restore, and company-ci runs on main with `cache-mode: read`:
+      # what lands in an APK that is then signed comes from an earlier run of this workflow, or from a fresh download.
+      # The Flutter caches have their own key for that: company-ci saved caches on main under the default one, before it
+      # became read-only.
+      - name: gradle cache
+        id: gradle
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          key: &gradle-key gradle-${{ hashFiles('.github/workflows/release-build.yml', 'packages/app/pubspec.lock', 'packages/app/android/**/*.gradle.kts', 'packages/app/android/gradle.properties', 'packages/app/android/gradle/wrapper/gradle-wrapper.properties') }}
+          path: &gradle-path |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+      - name: build
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          FLUTTER="$(command -v flutter)"
+          export FLUTTER
+          scripts/release.sh "${TAG#v}" --build-app "$RUNNER_TEMP/app"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unsigned-app
+          path: ${{ runner.temp }}/app
+          if-no-files-found: error
+          retention-days: 1
+      - name: save the gradle cache
+        if: github.ref == 'refs/heads/main' && steps.gradle.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          key: *gradle-key
+          path: *gradle-path
+
+  sign:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    cache-mode: none
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # gh and not another action: nothing new runs next to the key. An artifact of this run comes only from its own jobs.
+      - name: the unsigned app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n unsigned-app -D "$RUNNER_TEMP/app"
       - name: signing key
         env:
           KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -51,24 +102,23 @@ jobs:
           base64 -di <<<"$KEYSTORE" > "$RUNNER_TEMP/android/release.jks"
           # The last storeFile wins over the path on the machine the key came from.
           printf '%s\nstoreFile=%s\n' "$PROPERTIES" "$RUNNER_TEMP/android/release.jks" > "$RUNNER_TEMP/android/key.properties"
-      - name: build
+      - name: sign and pack
         env:
-          TAG: ${{ steps.version.outputs.tag }}
+          TAG: ${{ needs.build.outputs.tag }}
           AGENT_COMPANY_KEY_PROPERTIES: ${{ runner.temp }}/android/key.properties
           # The key of the published APKs since v0.3.0. Android installs an update only when it is signed with the same key.
           HIVECODE_APK_KEY_HASH: _DkDtX7iKEw8RE1Mgnpt6uVgNcI4kURollSlOOQtyTA
         run: |
-          FLUTTER="$(command -v flutter)"
-          export FLUTTER APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner" AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
-          scripts/release.sh "${TAG#v}" --no-publish --out dist
+          export APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner" AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
+          scripts/release.sh "${TAG#v}" --app "$RUNNER_TEMP/app" --no-publish --out dist
           tar -xzf "dist/agent-company-$TAG.tar.gz" -C dist --strip-components=1 "agent-company-$TAG/apk"
           { echo "### $TAG"; echo '```json'; cat dist/apk/app-release.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: remove the signing key
         if: always()
         run: rm -rf "$RUNNER_TEMP/android"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: agent-company-${{ steps.version.outputs.tag }}
+          name: agent-company-${{ needs.build.outputs.tag }}
           path: dist
           if-no-files-found: error
           compression-level: 0
@@ -76,7 +126,7 @@ jobs:
   # Its own job: the token that can write releases never meets the signing key.
   draft-release:
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [build, sign]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

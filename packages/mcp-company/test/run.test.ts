@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mergeEnv, parseRunArgs, systemdRunArgs, unitOf } from '../src/run-args.ts';
@@ -24,7 +24,7 @@ test('company-run args: --lease and the command after --', () => {
 test('company-run: the scope carries the ceiling of the class and a unit of its own', () => {
   const a = systemdRunArgs('lease-7', { memoryMax: '8192M', cpuWeight: 100 }, ['./gradlew', 'build']);
   assert.deepEqual(a.slice(0, 3), ['--user', '--scope', '--quiet']);
-  assert.ok(a.includes('MemoryMax=8192M') && a.includes('CPUWeight=100'));
+  assert.ok(a.includes('MemoryMax=8192M') && a.includes('MemorySwapMax=0') && a.includes('CPUWeight=100'));
   assert.ok(a.includes(`--unit=${unitOf('lease-7')}`));
   assert.deepEqual(a.slice(a.indexOf('--') + 1), ['./gradlew', 'build']);
 });
@@ -333,4 +333,49 @@ test('what company-run loads from the build uses nothing node 18 lacks (import.m
     }
   }
   assert.deepEqual(bad, []);
+});
+
+const scopes = spawnSync('systemd-run', ['--user', '--scope', '--quiet', '--collect', '--', 'true']).status === 0;
+
+test('company-run: a command that met its memory ceiling ends with 137 and says what happened, where the worker reads it', { skip: !scopes && 'no systemd for the user here' }, async () => {
+  const lease = `lease-${process.pid}${Date.now() % 100_000}`;
+  let times = 1;
+  const hq = await fakeHq((b) => b.op === 'attach' ? { status: 200, body: { lease: b.lease, class: 'test-full', memoryMax: '90M', cpuWeight: 5, env: {}, remainingMs: 60_000 } }
+    : { status: 200, body: b.op === 'finish' ? { ok: true, times } : {} });
+  const env = { PATH: process.env.PATH ?? '', HOME: tmpdir(), COMPANY_HQ_URL: hq.url, COMPANY_STATE_DIR: stateDir(), ...(process.env.XDG_RUNTIME_DIR ? { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR } : {}) };
+  // A test runner whose worker fills the memory and that itself would end with 1, as a failed test does.
+  const fill = `const a = []; for (let i = 0; i < 300; i++) a.push(Buffer.alloc(1e6, 1))`;
+  const cmd = `sh -c '"${process.execPath}" -e "${fill}"; echo FAILED; exit 1'`;
+  // As Claude runs a command: a shell that leads a session of its own, with its output in a file.
+  const go = (line: string) => new Promise<string>((res) => {
+    const file = join(stateDir(), 'out'), fd = openSync(file, 'w');
+    const c = spawn('bash', ['-c', line, process.execPath, RUN], { env, detached: true, stdio: ['ignore', fd, fd] });
+    c.on('close', () => { closeSync(fd); res(readFileSync(file, 'utf8')); });
+  });
+  const TEXT = /השרת עצר את הריצה הזאת בגלל זיכרון\. זו לא בדיקה שנכשלה/g;
+  try {
+    const direct = await go(`"$0" "$1" --lease ${lease} -- ${cmd} 2>&1; echo "code $?"`);
+    assert.match(direct, /code 137/);
+    assert.equal(direct.match(TEXT)?.length, 1, 'once');
+    assert.match(direct, /לתקרת הזיכרון שלה בתור, 0\.1GB/);
+    const fin = hq.seen.find((s) => s.body.op === 'finish').body;
+    assert.equal(fin.exit_code, 137);
+    assert.deepEqual([fin.memory.cwd, fin.memory.cmd[0]], [process.cwd(), 'sh']);
+
+    times = 2;
+    const log = join(env.COMPANY_STATE_DIR, 'log');
+    const hidden = await go(`"$0" "$1" --lease ${lease} -- ${cmd} > ${log} 2>&1; true`);
+    assert.match(hidden, /זו הפעם ה-2 .*לא להריץ אותה שוב כמו שהיא/);
+    assert.match(readFileSync(log, 'utf8'), TEXT, 'and the log, which is read later');
+    const piped = await go(`"$0" "$1" --lease ${lease} -- ${cmd} 2>&1 | grep nothing; true`);
+    assert.equal(piped.match(TEXT)?.length, 1);
+
+    const calm = await go(`"$0" "$1" --lease ${lease} -- sh -c 'trap "exit 0" TERM; "${process.execPath}" -e "${fill}"; sleep 5; exit 0' 2>&1; echo "code $?"`);
+    assert.match(calm, /code 137/, 'it ended with 0 on the stop, and did not pass');
+
+    const fine = await go(`"$0" "$1" --lease ${lease} -- sh -c 'exit 1' 2>&1; echo "code $?"`);
+    assert.equal(fine, 'code 1\n', 'a test that failed is a test that failed');
+    const left = spawnSync('systemctl', ['--user', 'list-units', '--all', '--no-legend', '--plain', `${unitOf(lease)}.scope`]).stdout.toString();
+    assert.equal(left.trim(), '', 'no failed unit stays');
+  } finally { hq.close(); }
 });

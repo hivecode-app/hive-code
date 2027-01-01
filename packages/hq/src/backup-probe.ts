@@ -177,7 +177,7 @@ function blindness(p: Probe, o: ProbeOutcome, ctx: ProbeContext, now: number): v
   })();
   const s = p.backup!;
   if (!o.unknown) {
-    if (st?.told) ctx.mailbox.tell({ msg_id: `probe-${p.key}-reads-${now}`, from: 'hq', to: ctx.lead, kind: 'system', priority: 'next',
+    if (st?.told) ctx.mailbox.tell({ msg_id: `probe-${p.key}-reads-${now}`, from: 'hq', to: ctx.lead, kind: 'system', priority: 'next', fyi: true,
       body: `${p.key} קורא שוב את ${s.target}${o.ok ? ', והגיבוי טרי' : ''}.` });
     if (st) ctx.store.setMeta(key, '');
     return;

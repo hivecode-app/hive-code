@@ -1,5 +1,5 @@
 import { onboardingRoutes, workSettings } from './onboarding.ts';
-import { TaskCatalog, orgTree } from './task-product.ts';
+import { orgTree } from './task-product.ts';
 import { Tickets } from './tickets.ts';
 import { search } from './search.ts';
 import { artifactInfo, ARTIFACT_LINK_TTL, isHtmlUpload, HTML_VIEW_MAX_BYTES, withLinksOut } from './artifacts.ts';
@@ -140,7 +140,7 @@ export function health(hq: Hq) {
 
 export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
   const r: [string, RegExp, Handler][] = [];
-  const catalog = new TaskCatalog(hq);
+  const catalog = hq.catalog;
   const tickets = new Tickets(hq);
   const route = (method: string, path: string, h: Handler) => r.push([method, new RegExp(`^${path.replace(/:\w+/g, '([^/]+)')}$`), h]);
 

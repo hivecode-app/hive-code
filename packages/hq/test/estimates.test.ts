@@ -84,7 +84,7 @@ test('#301: eta_at and wake_at without a zone are read in org.yaml\'s timezone; 
   } finally { await env.cleanup(); }
 });
 
-test('tell with eta: recorded with message_id, the calibration line comes back in Hebrew and the worker\'s number is untouched', async () => {
+test('tell with eta: recorded with message_id, and hq suggests no other time', async () => {
   const env = await makeEnv();
   try {
     const ack = op(env, 'tell', { to: 'yoav', body: 'שחרור 1.2 ל-Play', eta_min: 60, eta_kind: 'release', eta_what: '1.2 ב-Play' });
@@ -94,25 +94,23 @@ test('tell with eta: recorded with message_id, the calibration line comes back i
     assert.equal(e!.estimated_min, 60);
     assert.equal(e!.project, 'agent-company');
     assert.equal(e!.state, 'open');
-    assert.equal((ack.result as any).estimate.suggestion.minutes, 120);
-    assert.equal(said(env, `${ack.id}-estimate`), 'שחרורים יוצאים פי 2. אולי 120 דקות?');
+    assert.deepEqual(mail(env, 'ac-ceo'), []);
+    assert.equal(ack.notes, undefined);
+    assert.doesNotMatch(JSON.stringify(ack), /suggestion|אולי/);
     // Shape of the API row.
     assert.equal(env.hq.estimates.list({ message_id: ack.id }).length, 1);
     assert.equal(env.hq.estimates.list({ message_id: 'nope' }).length, 0);
   } finally { await env.cleanup(); }
 });
 
-test('status with eta: message_id is null; a short non-release promise gets 0.33 and +10 minutes', async () => {
+test('status with eta: message_id is null, and no message comes back', async () => {
   const env = await makeEnv();
   try {
     const ack = op(env, 'status', { state: 'working', eta_min: 30, eta_kind: 'feature', eta_what: 'הפיצ\'ר מוכן' });
     const [e] = env.hq.estimates.list();
     assert.equal(e!.message_id, null);
-    assert.equal(said(env, `${ack.id}-estimate`), 'עבודה כזו נגמרת בחברה פי 3 מהר. אולי 20 דקות?');
-    // 120 min deploy: ×0.33, over 30 so no padding; build ×1.5 without data.
-    assert.equal(env.hq.estimates.suggest('agent-company', 'deploy', 120).minutes, 40);
-    assert.equal(env.hq.estimates.suggest('agent-company', 'build', 20).line, 'תהליכי בנייה יוצאים פי 1.5. אולי 40 דקות?');
-    assert.equal(env.hq.estimates.suggest(null, 'report', 3).minutes, 11, 'padding comes after the factor');
+    assert.equal(ack.notes, undefined);
+    assert.deepEqual(mail(env, 'ac-ceo'), []);
   } finally { await env.cleanup(); }
 });
 
@@ -231,40 +229,6 @@ test('missed is computed: past due and open; the sweep is idempotent', async () 
     assert.equal(env.hq.estimates.sweepMissed(), 0);
     assert.equal(env.hq.estimates.list({ state: 'missed' }).length, 1);
     assert.equal(env.hq.estimates.list({ state: 'open' }).length, 0);
-  } finally { await env.cleanup(); }
-});
-
-test('the factor moves from the default to the project\'s data at 8 closed estimates of the kind', async () => {
-  const env = await makeEnv();
-  try {
-    const { estimates } = env.hq;
-    // Seven builds that took 3× what was promised: still the default ×1.5.
-    for (let i = 0; i < 7; i++) {
-      op(env, 'status', { state: 'working', eta_min: 10, eta_kind: 'build', eta_what: `בילד ${i}` });
-      env.clock.advance(30 * MIN);
-      op(env, 'status', { state: 'working', eta_done: true, eta_what: `בילד ${i}` });
-    }
-    let s = estimates.suggest('agent-company', 'build', 40);
-    assert.deepEqual([s.source, s.samples, s.factor], ['default', 7, 1.5]);
-    // The eighth: the median of 3, 3, ... is 3.
-    op(env, 'status', { state: 'working', eta_min: 10, eta_kind: 'build', eta_what: 'בילד 7' });
-    env.clock.advance(30 * MIN);
-    op(env, 'status', { state: 'working', eta_done: true, eta_what: 'בילד 7' });
-    s = estimates.suggest('agent-company', 'build', 40);
-    assert.deepEqual([s.source, s.samples, s.factor, s.minutes], ['data', 8, 3, 120]);
-    assert.equal(s.line, 'תהליכי בנייה יוצאים פי 3. אולי 120 דקות?');
-    // Other kinds and other projects are not mixed in; cancelled and updated ones do not count.
-    assert.equal(estimates.suggest('agent-company', 'release', 60).source, 'default');
-    assert.equal(estimates.suggest('lumo', 'build', 40).source, 'default');
-    // Data that says the worker is faster than promised: the "מהר" wording, with the padding for a short promise.
-    for (let i = 0; i < 8; i++) {
-      op(env, 'status', { state: 'working', eta_min: 60, eta_kind: 'report', eta_what: `דוח ${i}` });
-      env.clock.advance(15 * MIN);
-      op(env, 'status', { state: 'working', eta_done: true, eta_what: `דוח ${i}` });
-    }
-    s = estimates.suggest('agent-company', 'report', 20);
-    assert.equal(s.factor, 0.25);
-    assert.equal(s.line, 'עבודה כזו נגמרת בחברה פי 4 מהר. אולי 15 דקות?');
   } finally { await env.cleanup(); }
 });
 
@@ -425,6 +389,7 @@ test('past due: missed, one more message to the worker, nothing to the owner, th
     const esc = mail(env, (env.hq.store.db.prepare(`SELECT reports_to r FROM identities WHERE id = 'ac-ceo'`).get() as { r: string }).r).filter((m) => m.id.endsWith('-escalation'));
     assert.equal(esc.length, 1);
     assert.match(esc[0]!.body, /ac-ceo.*"בילד".*עבר לפני 10 דקות/);
+    assert.deepEqual([env.hq.mailbox.get(esc[0]!.id)!.fyi, env.hq.mailbox.get(toWorker[0]!.id)!.fyi], [1, 0], 'the lead hears it with its next turn, the worker at once');
     for (let i = 0; i < 3; i++) { env.clock.advance(MIN); await env.hq.scheduler.sweep(); }
     assert.equal(mail(env, 'ac-ceo').filter((m) => m.id.endsWith('-missed')).length, 1, 'once');
   } finally { await env.cleanup(); }

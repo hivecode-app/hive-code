@@ -51,6 +51,8 @@ import { MemoryFiles, type Run } from './memory-files.ts';
 import { CompanySync, EVERY_MS as COMPANY_SYNC_EVERY_MS, type ContractCheck } from './company-sync.ts';
 import { PressureWatch } from './pressure-watch.ts';
 import { CostWatch } from './cost-watch.ts';
+import { CI_WATCH_EVERY_MS, CiWatch } from './ci-watch.ts';
+import { TaskCatalog } from './task-product.ts';
 import { UnreservedWatch } from './unreserved-watch.ts';
 import { LoadWatch } from './load-watch.ts';
 import { MemoryLimit, SWEEP_MS as MEMORY_LIMIT_EVERY_MS } from './memory-limit.ts';
@@ -206,6 +208,8 @@ export class Hq {
   readonly unreservedWatch: UnreservedWatch;
   readonly loadWatch: LoadWatch;
   readonly costWatch: CostWatch;
+  readonly catalog: TaskCatalog;
+  readonly ciWatch: CiWatch;
   readonly unidentifiedWatch: UnidentifiedWatch;
   readonly codemagicWatch: CodemagicWatch;
   readonly diskWatch: DiskWatch;
@@ -346,6 +350,8 @@ export class Hq {
     this.unreservedWatch = new UnreservedWatch(this);
     this.loadWatch = new LoadWatch(this);
     this.costWatch = new CostWatch(this);
+    this.catalog = new TaskCatalog(this);
+    this.ciWatch = new CiWatch(this);
     this.unidentifiedWatch = new UnidentifiedWatch(this);
     this.codemagicWatch = new CodemagicWatch(this);
     this.diskWatch = new DiskWatch(this);
@@ -448,7 +454,7 @@ export class Hq {
     this.scheduler.onTaskDone = (id) => { this.estimates.cancelForTask(id); this.awaiting.followUpDone(id); this.store.db.prepare('UPDATE tasks SET owner_done_at = COALESCE(owner_done_at, ?) WHERE id = ? AND for_owner = 1').run(this.store.now(), id); };
     this.scheduler.onTaskFrozen = (id, by) => this.estimates.freezeForTask(id, by);
     this.wakes = new Wakes({ store: this.store, mailbox: this.mailbox, tz: () => this.timeZone(), restWakeMs: this.cfg.timers.restWakeMs,
-      get managerId() { return cfg.managerId; }, suspended: (id) => this.scheduler.suspensions.heldFor(id) != null, estimateReminder: (id) => this.estimates.reminder(id, this.timeZone(), this.mailbox.names.owner.name) });
+      get managerId() { return cfg.managerId; }, suspended: (id) => this.scheduler.suspensions.heldFor(id) != null, ciWaiting: (task) => this.ciWatch.waiting(task), estimateReminder: (id) => this.estimates.reminder(id, this.timeZone(), this.mailbox.names.owner.name) });
     this.scheduler.onTaskRested = (id) => { this.wakes.onRest(id); };
     // A CronCreate or ScheduleWakeup the worker called, turned by the hook into a wake here (packages/hooks/src/wake.ts).
     this.shifts.on('wakeHook', (row, payload) => { this.wakes.fromHook(row.identity, payload); });
@@ -466,7 +472,7 @@ export class Hq {
     };
     this.scheduler.onSweep = () => {
       if (!this.store.toggle('scheduler')) return;
-      this.estimates.remind((to, msg_id, body) => { this.mailbox.tell({ msg_id, from: 'hq', to, kind: 'system', priority: 'next', body }); }, this.timeZone(),
+      this.estimates.remind((to, msg_id, body, fyi) => { this.mailbox.tell({ msg_id, from: 'hq', to, kind: 'system', priority: 'next', fyi, body }); }, this.timeZone(),
         (id) => { const m = getIdentity(this.store, id)?.reports_to ?? this.cfg.managerId; return m === 'owner' || m === id ? null : m; }, this.mailbox.names.owner.name);
     };
     this.conversations = new Conversations(this.store, (id, row) => this.conversationTitle(id, row));
@@ -741,6 +747,8 @@ export class Hq {
       this.every(SAMPLE_EVERY_MS / 2, 'unreserved-watch', () => this.unreservedWatch.sweep());
       this.every(SAMPLE_EVERY_MS / 2, 'load-watch', () => this.loadWatch.sweep());
       this.every(60_000, 'cost-watch', () => this.costWatch.sweep());
+      // task-144: the checks of a PR its worker waits for ended, or will not → one message to the worker.
+      this.every(CI_WATCH_EVERY_MS, 'ci-watch', () => this.ciWatch.sweep());
       this.every(T.backupMs, 'backup', async () => {
         // Task 1547: the probe results leave the log whatever the backup does (off, or failing): they are what grew hq.db.
         // Task 2287: so do the tools' hooks and everything past the month, which waited on a backup that succeeded.
