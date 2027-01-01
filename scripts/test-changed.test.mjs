@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { testFiles } from './ci-tests.mjs';
 import { changes, graph, reach, related, repoFiles } from './lib/related-tests.mjs';
-import { failing, keys, olderNode, take } from './test-changed.mjs';
+import { failing, keys, noTester, olderNode, take } from './test-changed.mjs';
 
 const REPO = join(import.meta.dirname, '..');
 const put = (dir, files) => { for (const [f, text] of Object.entries(files)) { mkdirSync(dirname(join(dir, f)), { recursive: true }); writeFileSync(join(dir, f), text); } };
@@ -149,6 +149,14 @@ test('the order: the closest, or the closest for the time it takes', () => {
   const list = left();
   assert.equal(take(list, true, ms).file, 'quick');
   assert.deepEqual(list.map((t) => t.file), ['long', 'far']);
+  assert.equal(take([...left(), { file: 'far', score: 1, changed: true }], true, ms).changed, true, 'a test that is in the change');
+});
+
+test('the app: a file whose process did not start is told from one that failed', () => {
+  const out = '00:32 +12 -2: loading /r/packages/app/test/a_test.dart [E]\n  Failed to load "/r/packages/app/test/a_test.dart": Unable to connect to flutter_tester process: WebSocketException\n';
+  assert.equal(noTester(out, 'packages/app/test/a_test.dart'), true);
+  assert.equal(noTester(out, 'packages/app/test/b_test.dart'), false);
+  assert.equal(noTester('  Failed to load "/r/packages/app/test/a_test.dart": Compilation failed', 'packages/app/test/a_test.dart'), false);
 });
 
 test('an older node: only a file in which nothing else failed is put down to it', () => {

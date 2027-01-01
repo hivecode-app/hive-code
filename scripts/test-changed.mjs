@@ -114,7 +114,8 @@ export function take(left, cheap, ms) {
   if (cheap) for (let i = 1; i < left.length; i++) if (worth(left[i], ms) > worth(left[best], ms)) best = i;
   return left.splice(best, 1)[0];
 }
-const worth = (t, ms) => ((t.score ?? 0) + (t.changed ? CHANGED : 0)) / (ms(t.file) + 2000);
+/** With what a file costs before its first test: an app test file is compiled, one after the other. */
+const worth = (t, ms) => ((t.score ?? 0) + (t.changed ? CHANGED : 0)) / (ms(t.file) + (suiteOf(t.file) === 'app' ? 10_000 : 2000));
 
 const secs = (ms) => `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`;
 const some = (list, n = 8) => list.slice(0, n).join(', ') + (list.length > n ? ` and ${list.length - n} more` : '');
@@ -218,13 +219,13 @@ export async function main(root, argv) {
         const suite = SUITES[suiteOf(file)];
         const report = join(tmp, file.replaceAll('/', '-'));
         const { cmd, args, cwd } = suite.command(root, [file], report);
-        const go = (more) => runCommand([cmd, ...more, ...args], { cwd, env: { ...env, ...suite.env }, until: () => { over(); return end + GRACE_MS; }, nice: NICE });
+        const go = (more, nice = NICE) => runCommand([cmd, ...more, ...args], { cwd, env: { ...env, ...suite.env }, until: () => { over(); return end + GRACE_MS; }, nice });
         let r = await go([]);
         if (r.code === null) { cut.push(file); times.data[file] = Math.max(r.ms, times.data[file] ?? 0); continue; }
         const ran = suite.ran(String(read(report)), root).find((x) => x.file === file);
-        // Once more, only what failed in it: under load a test of times fails, and then the change is not why.
+        // Once more, only what failed in it, and now without giving way: under load a test of times fails, and then the change is not why.
         const again = r.code ? failing(r.out) : [];
-        if (again.length) { const first = r; r = await go(again.map((n) => `--test-name-pattern=^${n.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&')}$`)); if (r.code === null) r = first; }
+        if (again.length) { const first = r; r = await go(again.map((n) => `--test-name-pattern=^${n.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&')}$`), 0); if (r.code === null) r = first; }
         if (!again.length && r.code === 0 && ran?.tests) times.data[file] = r.ms;
         if (!again.length && r.code === 0 && ran?.tests) pass(file, r.ms, ran.skipped ? `, ${ran.skipped} of ${ran.tests} skipped here` : '');
         else if (again.length && r.code === 0) flaky.push(file);
@@ -253,8 +254,9 @@ export async function main(root, argv) {
     const room = Math.max(share, checks.some((c) => c.stage === 'app' && !done(c.name)) ? times.data['flutter analyze'] ?? 0 : 0);
     for (let total = 0; queue.length;) {
       const { file } = take(queue, now.length % PARALLEL > 0, took);
+      if (now.length && (total + took(file)) / PARALLEL > room) { cut.push(file); continue; }
       total += took(file);
-      if (now.length && total / PARALLEL > room) cut.push(file); else now.push(file);
+      now.push(file);
     }
     const cache = join(root, 'packages/app/build/test_cache');
     // Kept between runs: without it the app compiles for a minute and more, with it 13 seconds. One that went bad took over 10GB.
@@ -296,6 +298,8 @@ export async function main(root, argv) {
   if (cut.length) say(`NOT CHECKED HERE: ${count(cut.length, 'related test file')}, ${failed.length ? 'stopped at the first failure' : 'the time was over'}: ${some(cut)}.`);
   if (flaky.length) say(`NOT CHECKED HERE: ${flaky.join(', ')}: did not start, or failed and then passed when what failed ran again. A busy machine does that, and so does a test that is not stable.`);
   if (older.length) say(`NOT CHECKED HERE: ${older.join(', ')}: needs node ${ciNode}, as in CI, and this is ${process.versions.node}.`);
+  const undrawn = goldens || named.length || ![...changed.keys()].some((f) => /^packages\/app\/lib\//.test(f)) ? [] : left.app.filter((t) => cut.includes(t.file) && draws(t.file)).map((t) => t.file);
+  if (undrawn.length) say(`If the change alters how something looks, CI fails on ${count(undrawn.length, 'test file')} with pictures that were not drawn here. The closest: node scripts/test-changed.mjs ${undrawn.slice(0, 3).join(' ')}`);
   const own = cut.filter((f) => changed.has(f));
   if (own.length) say(`Changed by you, and not checked here. To run to the end: node scripts/test-changed.mjs ${own.join(' ')}`);
   if (skipped.length) say(`NOT CHECKED HERE: ${skipped.join(', ')}, stopped at the first failure.`);
