@@ -37,6 +37,13 @@ test('company-run: a CPUQuota from hq goes on the scope; an older hq without one
   assert.ok(!systemdRunArgs('lease-7', { memoryMax: '1M', cpuWeight: 10 }, ['x']).some((x) => x.startsWith('CPUQuota')));
 });
 
+test('company-run: the command runs at a lower priority than the shifts and hq, also when it came over ssh at 0; never asked to go up', () => {
+  const nice = (n?: number) => systemdRunArgs('lease-7', { memoryMax: '1M', cpuWeight: 10 }, ['x'], n).find((x) => x.startsWith('--nice='));
+  assert.equal(nice(0), '--nice=10');
+  assert.equal(nice(5), '--nice=10');
+  assert.equal(nice(15), '--nice=15', 'a user cannot lower it: systemd-run would refuse to start');
+});
+
 test('company-run: the scope ends by itself when the lease does, even if company-run is gone', () => {
   const a = systemdRunArgs('lease-7', { memoryMax: '1M', cpuWeight: 10, remainingMs: 600_000 }, ['x']);
   assert.ok(a.includes('RuntimeMaxSec=660'));
@@ -109,6 +116,11 @@ test('company-run: hq that does not answer is no reason to stop the work', async
   assert.equal(r.code, 4);
   assert.match(r.stdout, /ran/);
   assert.match(r.stderr, /hq לא עונה/);
+});
+
+test('company-run: with no scope to give it to, the command still runs at the lower priority', async () => {
+  const r = await run({ COMPANY_HQ_URL: 'http://127.0.0.1:1', COMPANY_STATE_DIR: mkdtempSync(join(tmpdir(), 'run-')) }, ['--lease', 'lease-3', '--', 'nice']);
+  assert.ok(Number(r.stdout.trim()) >= 10, r.stdout);
 });
 
 test('company-run: when hq says the lease ended, the command is stopped and hq is told', async () => {

@@ -1129,3 +1129,68 @@ test('watch, the narrow review of #705: a crash loop is told once, not a restart
   const s = snap(`${out({ ts, pods: [live, evicted] })}@@ df web/web-5c4577cd5-4z96d\n${DF(12)}\n`);
   assert.ok(!evaluate(null, s, none, [], new Set(), {}, {}, dep).unknown.some((u) => u.startsWith('disk/web/')), 'the evicted pod does not make the live disk unknown');
 });
+
+/** CLUSTER_SCRIPT against a kubectl that pretends: the datastore's RV, the cache's per call (the last repeats), the two lists of the pods, /metrics. */
+function runCluster(o: { stored?: string; rvs: string[]; cache?: unknown; jq?: boolean }): { out: string; calls: string[] } {
+  const dir = mkdtempSync(join(tmpdir(), 'cluster-rv-'));
+  try {
+    writeFileSync(join(dir, 'rvs'), o.rvs.join('\n') + '\n');
+    writeFileSync(join(dir, 'cache'), typeof o.cache === 'string' ? o.cache : JSON.stringify(o.cache ?? { items: [] }));
+    writeFileSync(join(dir, 'metrics'), 'apiserver_request_total{verb="GET"} 100\napiserver_request_total{verb="WATCH"} 7\napiserver_request_total{verb="CONNECT"} 9\n'
+      + 'kubelet_node_name{node="m1"} 1\nrest_client_requests_total{code="200"} 40\nrest_client_requests_total{code="404"} 2\n');
+    writeFileSync(join(dir, 'kubectl'), `#!/bin/bash
+echo "$*" >> ${dir}/log
+case "$*" in
+  *"get nodes"*) printf 'm1\\tv1.33.6+k3s1\\t10.0.0.1\\tTrue\\t{}\\nw1\\tv1.33.6+k3s1\\t10.0.0.2\\tTrue\\t{}\\n' ;;
+  *"namespaces/kube-public/pods?limit=1"*) echo '{"metadata":{"resourceVersion":"${o.stored ?? '100'}"},"items":[]}' ;;
+  *"namespaces/kube-public/pods?resourceVersion=0"*) r=$(head -1 ${dir}/rvs); [ "$r" != hangs ] || exec /bin/sleep 60; [ $(wc -l < ${dir}/rvs) -le 1 ] || sed -i 1d ${dir}/rvs; [ -n "$r" ] && echo "{\\"metadata\\":{\\"resourceVersion\\":\\"$r\\"},\\"items\\":[]}" ;;
+  *"/api/v1/pods?resourceVersion=0"*) cat ${dir}/cache ;;
+  *"get pods -A"*) printf 'default\\tstored\\tw1\\tReplicaSet\\t2026-12-27T10:00:00Z\\tRunning\\tc,0,,,,true;\\tc=1Gi;\\n' ;;
+  *"nodes/w1/proxy/metrics"*) echo 'rest_client_requests_total{code="200"} 5' ;;
+  *"nodes/m1/proxy/metrics"*) echo 'rest_client_requests_total{code="200"} 999' ;;
+  *"--raw /metrics"*) cat ${dir}/metrics ;;
+esac`);
+    writeFileSync(join(dir, 'sleep'), '#!/bin/sh\n');
+    chmodSync(join(dir, 'kubectl'), 0o755); chmodSync(join(dir, 'sleep'), 0o755);
+    if (o.jq === false) { writeFileSync(join(dir, 'jq'), '#!/bin/sh\nexit 127\n'); chmodSync(join(dir, 'jq'), 0o755); }
+    const out = execFileSync('bash', ['-c', CLUSTER_SCRIPT], { env: { PATH: `${dir}:${process.env.PATH}` } }).toString();
+    return { out, calls: readFileSync(join(dir, 'log'), 'utf8').trim().split('\n') };
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+test('CLUSTER_SCRIPT: the pods come from the watch cache only when it holds all the datastore had when the round began; behind, frozen, not ready or cut short, from the datastore', () => {
+  const cache = { items: [
+    { metadata: { namespace: 'default', name: 'cached', ownerReferences: [{ kind: 'DaemonSet' }] }, spec: { nodeName: 'w1', containers: [{ name: 'a', resources: { limits: { memory: '1Gi' } } }, { name: 'b' }] },
+      status: { phase: 'Running', startTime: '2026-12-27T10:00:00Z', containerStatuses: [
+        { name: 'a', restartCount: 4, ready: false, state: { waiting: { reason: 'CrashLoopBackOff' } }, lastState: { terminated: { reason: 'OOMKilled', finishedAt: '2026-12-27T11:00:00Z' } } },
+        { name: 'b', restartCount: 0, ready: true, state: { running: {} }, lastState: {} }] } },
+    { metadata: { namespace: 'default', name: 'new' }, spec: { containers: [{ name: 'a' }] }, status: { phase: 'Pending' } }] };
+  const names = (r: { out: string }) => parseSnapshot(r.out, 0)!.pods!.map((p) => p.pod);
+  const moving = runCluster({ rvs: ['98', '99', '103'], cache });
+  assert.deepEqual(names(moving), ['cached', 'new'], 'the cache caught up on the third look');
+  assert.ok(!moving.calls.some((c) => c.startsWith('get pods -A')), 'the datastore is not read');
+  const s = parseSnapshot(moving.out, 0)!;
+  assert.deepEqual(s.containers.map((c) => [c.container, c.owner, c.restarts, c.waiting, c.lastReason, c.lastFinishedAt, c.ready, c.memLimit]), [
+    ['a', 'DaemonSet', 4, 'CrashLoopBackOff', 'OOMKilled', Date.parse('2026-12-27T11:00:00Z'), false, '1Gi'], ['b', 'DaemonSet', 0, '', '', null, true, '']]);
+  assert.deepEqual(s.pods!.map((p) => [p.node, p.phase, p.containers]), [['w1', 'Running', 2], ['', 'Pending', 1]]);
+  assert.deepEqual(names(runCluster({ rvs: ['100'], cache })), ['cached', 'new'], 'a quiet cluster: the RV stands, level with the datastore');
+  assert.deepEqual(names(runCluster({ stored: '200', rvs: ['100', '103', '106', '109', '112', '115'], cache })), ['stored'], 'moving, but behind the datastore');
+  const frozen = runCluster({ rvs: ['99'], cache });
+  assert.deepEqual(names(frozen), ['stored'], 'a frozen cache is not believed');
+  assert.ok(!frozen.calls.some((c) => c.includes('/api/v1/pods?resourceVersion=0')));
+  assert.deepEqual(names(runCluster({ rvs: [''], cache })), ['stored'], 'a cache that is not ready');
+  const t0 = Date.now();
+  assert.deepEqual(names(runCluster({ rvs: ['hangs'], cache })), ['stored'], 'not ready, and kubectl keeps trying');
+  assert.ok(Date.now() - t0 < 30_000, `${Date.now() - t0}ms`);
+  assert.deepEqual(names(runCluster({ rvs: ['100', '103'], cache: JSON.stringify(cache).slice(0, 300) })), ['stored'], 'a list cut short');
+  assert.deepEqual(names(runCluster({ rvs: ['100', '103'], cache, jq: false })), ['stored'], 'no jq');
+});
+
+test('CLUSTER_SCRIPT: one read of /metrics gives the apiserver total and its own node\'s requests; the other nodes are read as before', () => {
+  const r = runCluster({ rvs: ['100', '101'] });
+  const s = parseSnapshot(r.out, 0)!;
+  assert.equal(s.apiTotal, 100, 'without WATCH and CONNECT');
+  assert.deepEqual(s.nodes.map((n) => [n.name, n.requests]), [['m1', 42], ['w1', 5]]);
+  assert.equal(r.calls.filter((c) => c === 'get --raw /metrics').length, 1);
+  assert.ok(!r.calls.some((c) => c.includes('nodes/m1/proxy')), 'the apiserver\'s own node is not read again');
+});

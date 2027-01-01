@@ -52,6 +52,15 @@ test('signature: the same error with other ids, numbers and paths is one; anothe
   assert.equal(known({ type: 'turn.error', message: 'Prompt is too long' }), false);
 });
 
+test('dictation: no connection from the phone is known, in the words of the app; a failure of the service is not', () => {
+  for (const lang of ['he', 'en']) {
+    const words = JSON.parse(readFileSync(join(import.meta.dirname, `../../app/lib/l10n/app_${lang}.arb`), 'utf8')) as Record<string, string>;
+    const shown = (key: string) => { assert.ok(words[key], key); return known({ type: 'client.error', message: words[key]! }); };
+    assert.equal(shown('dictationNoConnection'), true, lang);
+    for (const key of ['dictationNoAnswer', 'dictationServiceError', 'dictationRefused']) assert.equal(shown(key), false, `${lang} ${key}`);
+  }
+});
+
 test('a new error is one item for him after the first wait; again → the same item, the count goes up', async () => {
   const e = await env();
   try {

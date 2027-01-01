@@ -12,7 +12,8 @@
 # Every run: refuses unless it runs from ~/projects/agent-company on a clean main that is (or
 # fast-forwards to) origin/main, or the requested sha; runs the checks (contract, typecheck, tests; flutter analyze and
 # tests for the app); builds; installs; then verifies production end to end (scripts/verify-prod.mjs).
-# Anything that fails rolls back what this run changed, and the exit code is non-zero. The last
+# Anything that fails, and a stop (TERM, INT), rolls back what this run changed, and the exit code is non-zero. hq goes
+# back to the version it really ran (deploy/hq.sha), not to where the checkout happened to stand. The last
 # line is a Hebrew summary (also in ~/.local/state/agent-company/deploy/last-summary.txt).
 set -Eeuo pipefail
 
@@ -78,7 +79,9 @@ say() { summary+=("$1"); echo "• $1"; }
 step() { echo; echo "── $1"; }
 
 # What this run changed, for the rollback.
-prev_sha=""; sha=""; caddy_stage=""; range_log=""; lease=""; moved_checkout=0; company_prev=""; moved_company=0; lock_changed=1; hq_restarted=0; app_swapped=0; prev_release=""; caddy_changed=0; config_changed=0; company_installed=0
+prev_sha=""; sha=""; caddy_stage=""; range_log=""; lease=""; moved_checkout=0; company_prev=""; moved_company=0; lock_changed=1; hq_restarted=0; app_swapped=0; prev_release=""; caddy_changed=0; config_changed=0; company_installed=0; npm_touched=0; fail_rc=1
+# From the environment only in a re-exec: fail() reads them.
+[[ "${DEPLOY_REEXEC:-}" == 1 ]] || unset DEPLOY_PREV DEPLOY_SHA_TO DEPLOY_MOVED
 
 finish() {
   local rc=$1
@@ -132,6 +135,7 @@ rollback() {
       say "החברה ב-$CHOME לא חזרה: היא עדיין על $(git -C "$CHOME" rev-parse --short HEAD), צריך לבדוק ידנית (git -C $CHOME status)"
     fi
   fi
+  local back=1
   if ((moved_checkout)); then
     # The tests chmod tracked fixtures (same mode, new ctime): without a refresh, --keep sees a stale stat as a local
     # change and refuses ("not uptodate", 22/11, a fixture changed in the range).
@@ -139,12 +143,17 @@ rollback() {
     # hq is not restarted: it would come up on the new code and report the old sha.
     git update-index -q --refresh || true
     if git reset -q --keep "$prev_sha"; then
-      if ! git diff --quiet "$prev_sha" "$sha" -- package-lock.json; then npm ci --no-audit --no-fund >/dev/null; rm -f "$DSTATE/npm-lock.sha256"; fi
+      git diff --quiet "$prev_sha" "$sha" -- package-lock.json || npm_touched=1
       say "ה-checkout חזר ל-${prev_sha:0:7}"
     else
       say "ה-checkout לא חזר: הוא עדיין על $(git rev-parse --short HEAD), ולא ${prev_sha:0:7}. צריך לבדוק ידנית (git status), ו-hq לא הופעל מחדש"
-      hq_restarted=0
+      hq_restarted=0; back=0
     fi
+  fi
+  # node_modules as prev_sha has it: also when only this run's `npm ci` was cut. Empty: the next run installs again.
+  if ((npm_touched && back)); then
+    if npm ci --no-audit --no-fund >/dev/null; then sha256sum package-lock.json | cut -c1-64 >"$DSTATE/npm-lock.sha256"
+    else : >"$DSTATE/npm-lock.sha256"; say "npm ci אחרי החזרה נכשל: node_modules לא תואם ל-${prev_sha:0:7}, צריך להריץ npm ci ב-$repo"; fi
   fi
   if ((hq_restarted)); then
     systemctl --user restart agent-company-hq
@@ -155,19 +164,40 @@ rollback() {
 # The checks' lease (task 2497), given back when the run stops before or during them: else it holds the place of whoever
 # waits for 5 minutes. After company-run it is already released, and this is a no-op.
 release_lease() { [[ "$lease" != lease-* ]] || node "$repo/scripts/lib/deploy-lease.mjs" --release "$lease" || true; }
+# What the move left, for the rollback and the summary: DEPLOY_PREV, DEPLOY_SHA_TO and DEPLOY_MOVED (deploy_sha_move). For hq
+# the version to go back to is the one it runs (deploy_prev_running).
+take_move() {
+  DEPLOY_PREV_NOTE=""
+  if [[ "$target" == hq || "$target" == all ]]; then deploy_prev_running "$DSTATE/hq.sha"; fi
+  # One command, so a trap cannot land between them.
+  prev_sha="$DEPLOY_PREV" sha="$DEPLOY_SHA_TO" moved_checkout="$DEPLOY_MOVED"
+  [[ -z "$DEPLOY_PREV_NOTE" ]] || say "$DEPLOY_PREV_NOTE"
+}
 fail() {
   # The ERR trap also fires inside $(...) subshells (set -E): only the main shell rolls back.
   [[ $BASHPID == "$$" ]] || exit 1
+  # A second stop does not cut the rollback, nor what it runs.
+  trap '' TERM INT
   trap - ERR
   set +e
+  # Stopped after git moved HEAD and before the move was taken.
+  if [[ -z "$prev_sha" && -n "${DEPLOY_PREV:-}" && "$(git rev-parse HEAD)" != "$DEPLOY_PREV" ]]; then
+    DEPLOY_SHA_TO="$(git rev-parse HEAD)"; DEPLOY_MOVED=1
+    take_move
+  fi
   say "נכשל: $1"
   release_lease
   # The Caddy stage holds copies of other projects' sites, secrets included (scripts/lib/caddy-stage.sh).
   [[ -z "$caddy_stage" ]] || rm -rf "$caddy_stage"
   rollback
-  finish 1
-  exit 1
+  finish "$fail_rc"
+  exit "$fail_rc"
 }
+# A stop: the scope of the deploy stopped (systemd sends TERM to all of it, and KILL only after TimeoutStopSec,
+# scripts/lib/deploy-detach.sh), or Ctrl-C. Bash runs this when the command it waits for ends, and that one got the signal
+# too. The same way back as a failure, whatever was already replaced.
+trap 'fail_rc=143; fail "הפריסה נעצרה באמצע (TERM)"' TERM
+trap 'fail_rc=130; fail "הפריסה נעצרה באמצע (INT)"' INT
 trap 'fail "פקודה נכשלה בשורה $LINENO: $BASH_COMMAND"' ERR
 # A refusal in the preflight: nothing to undo, unless this is a re-exec whose old copy already moved the checkout.
 refuse() {
@@ -189,10 +219,14 @@ fi
 source "$repo/scripts/lib/hq-restart.sh"
 # shellcheck source=lib/deploy-sha.sh
 source "$repo/scripts/lib/deploy-sha.sh"
+# shellcheck source=lib/engine-repo.sh
+source "$repo/scripts/lib/engine-repo.sh"
 # shellcheck source=lib/company-installed.sh
 source "$repo/scripts/lib/company-installed.sh"
 # shellcheck source=lib/caddy-stage.sh
 source "$repo/scripts/lib/caddy-stage.sh"
+# Here and not only after the move: the old copy, which may be without that, handed over where the checkout stood.
+if [[ -n "$prev_sha" ]]; then take_move; fi
 
 # ── preflight: only the production checkout, clean main, at origin/main (or the sha asked for) ──
 step "בדיקה מקדימה"
@@ -200,6 +234,10 @@ step "בדיקה מקדימה"
 cd "$repo"
 [[ "$(git rev-parse --abbrev-ref HEAD)" == main ]] || refuse "ה-checkout לא על main."
 [[ -z "$(git status --porcelain)" ]] || refuse "ה-checkout לא נקי:" "$(git status --short)"
+# Only from the repo the company runs from, before the fetch. A re-exec checks too: the old copy may not have.
+CHOME="$(node scripts/company-home.mjs "$STATE")" || refuse "לא ידוע איפה החברה (scripts/company-home.mjs נכשל), ולכן גם לא מאיזה מאגר לפרוס."
+engine_repo_expected "$CHOME/company/hq.config.json" || refuse "$ENGINE_REPO_ERR."
+engine_repo_check "$(git remote get-url origin 2>/dev/null || true)" "$repo" || refuse "$ENGINE_REPO_ERR."
 # A re-exec already has origin/main from the old copy's fetch.
 [[ "${DEPLOY_REEXEC:-}" == 1 ]] || git fetch -q origin main
 # The checks' lease (task 2497), before the checkout moves: a wait in the queue changes nothing in production, and a stop
@@ -211,7 +249,7 @@ export DEPLOY_LEASE="$lease_line"
 deploy_move_or_reexec "$repo/scripts/deploy.sh" "${orig_args[@]}" || refuse "$DEPLOY_SHA_ERR."
 export -n DEPLOY_LEASE
 if [[ "$lease" == lease-* ]]; then say "הבדיקות רצות תחת $lease (test-full)"; else say "הבדיקות רצות בלי הזמנה: ${lease_line#none }"; fi
-prev_sha="$DEPLOY_PREV"; sha="$DEPLOY_SHA_TO"; moved_checkout="$DEPLOY_MOVED"
+[[ -n "$prev_sha" ]] || take_move
 range_log="$(git log --oneline "$prev_sha..$sha")"
 if [[ -n "$range_log" ]]; then echo "הטווח שנפרס (${prev_sha:0:7}..${sha:0:7}):"; sed 's/^/  /' <<<"$range_log"; fi
 if [[ -n "$want_sha" ]]; then
@@ -238,8 +276,9 @@ if [[ "$CHOME" != "$repo" ]]; then
   company_prev="$(git -C "$CHOME" rev-parse HEAD)"
   if [[ "$company_prev" != "$(git -C "$CHOME" rev-parse origin/main)" ]]; then
     git -C "$CHOME" merge-base --is-ancestor HEAD origin/main || fail "main של החברה ב-$CHOME התפצל מ-origin/main"
-    git -C "$CHOME" merge -q --ff-only origin/main
+    # Before the merge: a stop right after it still puts it back. The merge itself is not cut (deploy_sha_move).
     moved_company=1
+    (trap '' TERM INT; exec git -C "$CHOME" merge -q --ff-only origin/main)
   fi
   say "החברה מ-$CHOME ($(git -C "$CHOME" rev-parse --short HEAD))"
 fi
@@ -268,6 +307,8 @@ checks_failed="$DSTATE/checks-failed"
 rm -f "$checks_failed"
 checks=(env DSTATE="$DSTATE" FLUTTER="$FLUTTER" NPM_CI="$lock_changed" DEPLOY_CHECKS_FAILED="$checks_failed" bash scripts/lib/deploy-checks.sh "$target")
 if [[ "$lease" == lease-* ]]; then checks=(scripts/company-run --lease "$lease" -- "${checks[@]}"); fi
+# From here node_modules may be half installed: the rollback installs again, and after a KILL the next run does.
+if ((lock_changed)); then npm_touched=1; : >"$DSTATE/npm-lock.sha256"; fi
 rc=0
 "${checks[@]}" || rc=$?
 if ((rc)); then
@@ -366,7 +407,7 @@ deploy_hq() {
   local n nout
   for n in $(node -e 'for (const x of JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).nodes || []) console.log(x.name)' "$STATE/hq.config.json"); do
     if nout="$(timeout 600 bash "$repo/scripts/node-install.sh" "$n" --update 2>&1)"; then say "$(tail -1 <<<"$nout")"
-    else say "השרת $n לא עודכן (המשמרות שם רצות על הגרסה הקודמת; כיבוי: המתג node:$n): $(tail -1 <<<"$nout")"; fi
+    else say "השרת $n לא עודכן עד הסוף (ייתכן שהמשמרות שם על הגרסה או ההגבלות הקודמות; כיבוי: המתג node:$n): $(tail -1 <<<"$nout")"; fi
   done
   # ssh between them, for a lease on one from a shift on another (task 3704): a node that was off when it was installed gets it here.
   if nout="$(timeout 300 bash "$repo/scripts/node-peers.sh" 2>&1)"; then say "$(tail -1 <<<"$nout")"
@@ -477,8 +518,8 @@ deploy_app() {
   prev_release="$(readlink -e "$WWW/current" 2>/dev/null || true)"
   if [[ "$prev_release" != "$WWW"/releases/* ]]; then prev_release=""; fi
   sudo -n ln -sfn "$rel" "$WWW/.current.new"
-  sudo -n mv -T "$WWW/.current.new" "$WWW/current"
   app_swapped=1
+  sudo -n mv -T "$WWW/.current.new" "$WWW/current"
   # Keep the live release, the one before it, and the newest three.
   local keep
   keep="$(printf '%s\n%s\n' "$rel" "$prev_release"; ls -1dt "$WWW"/releases/*/ 2>/dev/null | head -3 | sed 's:/$::')"
@@ -545,12 +586,15 @@ else
   fail "אימות מקצה לקצה: $(grep -c '^✗' "$DSTATE/last-verify.txt" || true) בדיקות נכשלו ($DSTATE/last-verify.txt)"
 fi
 trap - ERR
-# What runs now, for drift-check: written only after the end-to-end check passed.
+# Production is the new version: a stop from here rolls nothing back, and does not cut the record of what runs.
+trap '' TERM INT
+# What runs now, for drift-check and the next deploy's way back: written only after the end-to-end check passed.
 if [[ "$target" == hq || "$target" == all ]]; then
   echo "$sha" >"$DSTATE/hq.sha"
   if ((company_installed)); then git -C "$CHOME" rev-parse HEAD >"$DSTATE/company.sha"; fi
 fi
 if [[ "$target" == caddy || "$target" == all ]]; then echo "$sha" >"$DSTATE/caddy.sha"; fi
+trap - TERM INT
 # "מה לבדוק" (#108): hq hears which merged PRs are now live. Production is already verified: a failure here is said, not fatal.
 if out="$(node scripts/deploy-report.mjs "$target" "$sha" 2>&1)"; then say "$out"; else say "$out (הפריסה עצמה הצליחה. לשלוח שוב: node scripts/deploy-report.mjs $target $sha)"; fi
 
