@@ -35,8 +35,8 @@ async function world(run: (w: {
     await run({
       host: (onExit = () => {}) => {
         const h = new ShiftHost({
-          spec: { identity: 't', shift: 'cq-1', sessionId: 'sess-cq-1', resume: false, cwd, settingsFile: '', stateRoot: root, claudeBin: FAKE,
-            env: { FAKE_CLAUDE_TURN_MS: hosts.length ? '20' : '4000' } },
+          spec: { identity: 't', shift: 'cq-1', sessionId: 'sess-cq-1', resume: false, cwd, configDir: join(root, 'claude-config'), settingsFile: '', stateRoot: root, claudeBin: FAKE,
+            env: { FAKE_CLAUDE_TURN_MS: hosts.length ? '20' : '4000', FAKE_CLAUDE_TRANSCRIPT: '1' } },
           lingerMs: 10, onExit,
         });
         hosts.push(h);
@@ -123,5 +123,33 @@ test('#26: a host that died with its claude settles the queue on its next start'
     await h2.start();
     assert.equal(of('m-1', 'failed')[0]!.resend, undefined);
     assert.deepEqual(of('m-2', 'failed').map((f) => [f.error, f.resend]), [['host restarted', true]]);
+  });
+});
+
+test('a message claude read without our knowing is sent again under its own uuid, and is not answered twice', async () => {
+  await world(async ({ host, log, of, send, transcript }) => {
+    let exited = (): void => {};
+    const gone = new Promise<void>((r) => { exited = r; });
+    const h1 = host(() => exited());
+    await h1.start();
+    send(h1, 'm-1', 'first');
+    send(h1, 'm-2', 'second');
+    await until(() => of('m-1', 'started').length === 1 && of('m-2', 'delivered').length === 1);
+    h1.claude!.killGroup('SIGKILL');
+    await gone;
+    assert.equal(of('m-2', 'failed')[0]!.resend, true);
+    const uuid = (id: string) => of(id, 'written').map((f) => f.uuid!);
+    transcript([user(uuid('m-1')[0]!, 'first'), user(uuid('m-2')[0]!, 'second')]);   // it was read after all
+
+    const h2 = host();
+    await h2.start();
+    const before = log().length;
+    send(h2, 'm-2', 'second', true);
+    send(h2, 'm-1', 'first', true);
+    await until(() => of('m-2', 'completed').length === 1 && of('m-1', 'completed').length === 1);
+    assert.equal(uuid('m-2')[1], uuid('m-2')[0]);
+    assert.notEqual(uuid('m-1')[1], uuid('m-1')[0], 'cut in the middle of its turn: a new line, which claude must not skip');
+    const turns = log().slice(before).filter((f) => f.t === 'event' && (f as { ev?: { kind: string } }).ev?.kind === 'result');
+    assert.equal(turns.length, 1, 'only the first one has a turn');
   });
 });

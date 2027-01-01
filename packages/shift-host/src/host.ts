@@ -31,7 +31,8 @@ export interface HostOptions {
   openCompany?: () => CompanyServer;
 }
 
-interface Delivery { uuid: string; state: DeliveryState; text?: string }
+/** resend: failed after claude accepted it, and never seen read: it goes again under the same uuid. */
+interface Delivery { uuid: string; state: DeliveryState; text?: string; resend?: boolean }
 
 const SIDE_EFFECT = /\b(git\s+push|gh\s+pr\s+merge|deploy|publish|release|upload|play-upload|pay|transfer|kubectl\s+apply|npm\s+publish|send)\b/i;
 interface Client { sock: Socket; live: boolean; buffer: HostToHq[]; name: string }
@@ -225,6 +226,7 @@ export class ShiftHost {
     if (d.state === 'failed' || d.state === 'completed') return;
     if (state !== 'failed' && RANK[state] <= RANK[d.state]) return;
     d.state = state;
+    d.resend = resend;
     this.record({ t: 'delivery', msgId, uuid: d.uuid, state, ...(error ? { error } : {}), ...(resend ? { resend } : {}), ...(live ? { live } : {}), ...(late ? { late } : {}) }, true);
   }
 
@@ -256,7 +258,7 @@ export class ShiftHost {
       if (f.t !== 'delivery') continue;
       const prev = this.deliveries.get(f.msgId);
       if (f.state === 'written') this.deliveries.delete(f.msgId);   // a re-send: back of the line, as in send()
-      this.deliveries.set(f.msgId, { uuid: f.uuid, state: f.state, text: f.text ?? prev?.text });
+      this.deliveries.set(f.msgId, { uuid: f.uuid, state: f.state, text: f.text ?? prev?.text, resend: f.resend });
       this.byUuid.set(f.uuid, f.msgId);
     }
     // Our own log shows this session already started: a restart (systemd, boot)
@@ -325,7 +327,9 @@ export class ShiftHost {
     // The CLI takes a `now` line by ending the open turn (error_during_execution): that end is ours.
     // Codex reads it inside the turn and ends nothing, so an error there is a real one.
     if (wire === 'now' && this.spec.provider !== 'codex' && this.turnOpen) this.nowLines.add(msgId);
-    const uuid = this.claude.sendUser(text, wire);
+    // Claude skips a line whose uuid already opened a turn: had it read this one without our knowing (the transcript could
+    // not be read, or was written late), it is not answered twice. Any other retry is a new line.
+    const uuid = this.claude.sendUser(text, wire, existing?.resend && this.spec.provider !== 'codex' ? existing.uuid : undefined);
     if (existing) { this.byUuid.delete(existing.uuid); this.deliveries.delete(msgId); }
     this.deliveries.set(msgId, { uuid, state: 'written', text });
     this.byUuid.set(uuid, msgId);

@@ -45,6 +45,7 @@
 // - `send` is idempotent on msgId within a log: a repeat replies with the
 //   current `{state, uuid}` and writes nothing. `retry:true` forces a new
 //   stdin line with a fresh uuid (B.4 "no delivered within 60s -> retry").
+//   One that failed with `resend` keeps its uuid, which claude skips if it had read it after all.
 
 import type { IdentityId, ShiftId } from './index.ts';
 
