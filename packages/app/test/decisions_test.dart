@@ -341,15 +341,15 @@ void main() {
     final d = store.data!;
     d.waiting.removeWhere((w) => w.from == 'dana');
     final before = d.waitingCount;
-    d.waiting.addAll([go(3129, 'להעביר את הבוטים?', _at(13, 0)), go(3130, 'לשחרר את האפליקציה?', _at(13, 5))]);
+    d.waiting.addAll([go(101, 'להעביר את הבוטים?', _at(13, 0)), go(102, 'לשחרר את האפליקציה?', _at(13, 5))]);
     expect(d.waitingCount, before + 2);
-    expect([for (final w in d.needsYou) if (w.from == 'dana') w.inboxId], [3129, 3130]);
+    expect([for (final w in d.needsYou) if (w.from == 'dana') w.inboxId], [101, 102]);
     expect(d.waiting.where((w) => w.from == 'dana').every((w) => DecisionQueue.open(d, w)), isTrue);
     // Put off: still open, and out of the count (Kotlin's WaitingCount counts the same).
     d.waiting.last.state = WaitState.notNow;
     expect(d.waitingCount, before + 1);
     // Withdrawn by its worker: hq no longer lists it.
-    d.waiting.removeWhere((w) => w.inboxId == 3129);
+    d.waiting.removeWhere((w) => w.inboxId == 101);
     expect(d.waitingCount, before);
   });
 
@@ -357,10 +357,10 @@ void main() {
     final store = await pumpApp(tester, home: const SizedBox());
     store.data!.waiting
       ..clear()
-      ..addAll([go(3129, 'להעביר את הבוטים?', _at(13, 0)), go(3130, 'לשחרר את האפליקציה?', _at(13, 5))]);
+      ..addAll([go(101, 'להעביר את הבוטים?', _at(13, 0)), go(102, 'לשחרר את האפליקציה?', _at(13, 5))]);
     await pumpScreen(tester, store, const Scaffold(body: WaitingList()));
-    expect(find.byKey(const ValueKey('inbox:3129')), findsOneWidget);
-    expect(find.byKey(const ValueKey('inbox:3130')), findsOneWidget);
+    expect(find.byKey(const ValueKey('inbox:101')), findsOneWidget);
+    expect(find.byKey(const ValueKey('inbox:102')), findsOneWidget);
     expect(find.text('אישור'), findsNWidgets(2));
   });
 
@@ -370,11 +370,11 @@ void main() {
       final d = store.data!;
       d.waiting.removeWhere((w) => w.from == 'dana');
       d.chats['dana'] = Conversation(identityId: 'dana', items: [
-        goCard(3129, 'להעביר את הבוטים?', _at(13, 0)),
+        goCard(101, 'להעביר את הבוטים?', _at(13, 0)),
         TextMsg(id: 'between', ts: _at(13, 3), text: 'ובנושא אחר:'),
-        goCard(3130, 'לשחרר את האפליקציה?', _at(13, 5)),
+        goCard(102, 'לשחרר את האפליקציה?', _at(13, 5)),
       ]);
-      d.waiting.addAll([go(3129, 'להעביר את הבוטים?', _at(13, 0)), go(3130, 'לשחרר את האפליקציה?', _at(13, 5))]);
+      d.waiting.addAll([go(101, 'להעביר את הבוטים?', _at(13, 0)), go(102, 'לשחרר את האפליקציה?', _at(13, 5))]);
       await pumpScreen(tester, store, const ChatScreen(identityId: 'dana'), dark: dark);
       expect(find.widgetWithText(FilledButton, 'אישור'), findsNWidgets(2));
       await _shot(tester, 'two-open-$look');
@@ -387,25 +387,25 @@ void main() {
     expect(closedLine(withdrawn..answer = 'GO').icon, 'check_circle');
   });
 
-  // The order of 3138 and 3139 on 01/01: the new one comes, the old one is approved, and the worker writes on.
+  // In this order: the new one comes, the old one is approved, and the worker writes on.
   testWidgets('a new GO comes, the old one is approved, more is written: each has its button while it is open', (tester) async {
     final store = await pumpApp(tester, size: const Size(342, 1100), home: const SizedBox());
     final d = store.data!;
     d.waiting.removeWhere((w) => w.from == 'dana');
-    final chat = d.chats['dana'] = Conversation(identityId: 'dana', items: [goCard(3138, 'לפרוס את השרת?', _at(13, 40))]);
-    d.waiting.add(go(3138, 'לפרוס את השרת?', _at(13, 40)));
+    final chat = d.chats['dana'] = Conversation(identityId: 'dana', items: [goCard(104, 'לפרוס את השרת?', _at(13, 40))]);
+    d.waiting.add(go(104, 'לפרוס את השרת?', _at(13, 40)));
     await pumpScreen(tester, store, const ChatScreen(identityId: 'dana'));
     final approve = find.widgetWithText(FilledButton, 'אישור');
     expect(approve, findsOneWidget);
 
-    chat.items.add(goCard(3139, 'לשחרר את האפליקציה?', _at(13, 55)));
-    d.waiting.add(go(3139, 'לשחרר את האפליקציה?', _at(13, 55)));
+    chat.items.add(goCard(105, 'לשחרר את האפליקציה?', _at(13, 55)));
+    d.waiting.add(go(105, 'לשחרר את האפליקציה?', _at(13, 55)));
     store.touch();
     await tester.pumpAndSettle();
     expect(approve, findsNWidgets(2), reason: 'the new one does not close the old one');
     expect(find.text('2 החלטות מחכות לך'), findsOneWidget);
 
-    await tester.tap(find.descendant(of: find.byWidgetPredicate((w) => w is AskCardView && w.card.id == 'go:3138'), matching: approve));
+    await tester.tap(find.descendant(of: find.byWidgetPredicate((w) => w is AskCardView && w.card.id == 'go:104'), matching: approve));
     await tester.pumpAndSettle();
     expect(inSheet(find.textContaining('לפרוס את השרת', findRichText: true)), findsWidgets, reason: 'the old one opens, and can be approved');
     await tester.tap(inSheet(approve));
@@ -418,6 +418,6 @@ void main() {
     expect(chat.items.whereType<GoCard>().map((g) => g.state), [AskState.answered, AskState.open]);
     expect(approve, findsOneWidget, reason: 'the other one still asks');
     expect(find.text('החלטה אחת מחכה לך'), findsOneWidget, reason: 'the strip');
-    expect([for (final w in d.needsYou) if (w.from == 'dana') w.inboxId], [3139]);
+    expect([for (final w in d.needsYou) if (w.from == 'dana') w.inboxId], [105]);
   });
 }

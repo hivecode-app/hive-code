@@ -69,11 +69,11 @@ class WordingAndMonogramTest {
     /** The phone's number when the app is closed = the app's own (backend.dart needsYou): all of one worker's requests, without what he put off. */
     @Test fun waitingCountsEveryOpenItemExceptPutOff() {
         val items = HqJson.inbox(
-            """{"items":[{"id":3129,"kind":"go","title":"a","from_identity":"dana","created_at":1000,"snoozed_at":null},
-            {"id":3130,"kind":"go","title":"b","from_identity":"dana","created_at":2000},
-            {"id":3131,"kind":"go","title":"c","from_identity":"dana","created_at":3000,"snoozed_at":4000}]}""",
+            """{"items":[{"id":101,"kind":"go","title":"a","from_identity":"dana","created_at":1000,"snoozed_at":null},
+            {"id":102,"kind":"go","title":"b","from_identity":"dana","created_at":2000},
+            {"id":103,"kind":"go","title":"c","from_identity":"dana","created_at":3000,"snoozed_at":4000}]}""",
         )
-        assertEquals(listOf(3129L, 3130L), WaitingCount.waiting(items).map { it.id })
+        assertEquals(listOf(101L, 102L), WaitingCount.waiting(items).map { it.id })
     }
 
     @Test fun parsesHqPayloads() {
