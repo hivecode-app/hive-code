@@ -150,16 +150,44 @@ export class CiWatch {
       AND CAST(substr(key, ${META.length + 1}) AS INTEGER) IN (SELECT id FROM tasks WHERE state IN ('done','closed'))`).run();
     const tasks = store.db.prepare(`SELECT * FROM tasks WHERE state IN ('running','resting') AND identity IS NOT NULL`).all() as TaskRow[];
     const work = tasks.map((task) => ({ task, all: this.load(task.id), ...catalog.watched(task) }));
-    // `gh pr create` inside a longer command is not recorded: a worker that stopped with no PR known may have one on its branch.
-    const look = new Set(work.filter((x) => !x.prs.length && this.idle(x.task)).flatMap((x) => x.repos));
-    await Promise.all([...look].map((r) => catalog.findPrs(r)));
-    for (const x of work) if (!x.prs.length) x.prs = catalog.watched(x.task).prs;
+    // `gh pr create` inside a longer command is not recorded, so a worker that stopped may have a PR only its branch tells of,
+    // also next to one that is known. One read per repo, at most every two minutes.
+    const stopped = work.filter((x) => this.idle(x.task));
+    const unread = new Set<string>();
+    await Promise.all([...new Set(stopped.flatMap((x) => x.repos))].map(async (r) => { if (!await catalog.findPrs(r)) unread.add(r); }));
+    for (const x of stopped) {
+      x.prs = catalog.watched(x.task).prs;
+      for (const r of x.repos) this.lookRepo(x.task, x.all, r, !x.prs.length && unread.has(r));
+    }
     const jobs = work.flatMap((x) => x.prs.filter((p) => !x.all[p.url]?.merged).map((p) => ({ ...x, ...p })));
     const age = Math.max(READ_MS, Math.ceil(jobs.length / READS_PER_MIN) * 60_000);
     const done = await Promise.allSettled(jobs.map((j) => this.look(j.task, j.all, j.url, j.check, age)));
     for (const { task, all } of work) this.save(task.id, all);
     const bad = done.find((r) => r.status === 'rejected');
     if (bad) throw bad.reason;
+  }
+
+  /** No PR is known, and the repo's list cannot be read: the worker may wait for checks hq does not know of. */
+  private lookRepo(task: TaskRow, all: Watches, repo: string, failed: boolean): void {
+    const key = `repo:${repo}`, now = this.hq.store.now();
+    if (!failed) { delete all[key]; return; }
+    const w = (all[key] ??= fresh('', now));
+    w.unreadSince ??= now;
+    if (w.unreadTold || now - w.unreadSince < UNREAD_MS || !this.ready(task, w)) return;
+    this.tell(task, all, `ci-t${task.id}-${repo.replace('/', '-')}-unread-${w.unreadSince}`, { url: repo, head: '', kind: 'unread' },
+      `hq could not read the PRs of \`${repo}\` from GitHub for ${Math.round((now - w.unreadSince) / 60_000)} minutes. If you wait for the checks of a PR there, look once yourself (\`gh pr checks <n>\`), `
+      + 'and if GitHub does not answer you either, tell whoever gave you the task. hq keeps trying, and tells you the result when it can read it.', () => { w.unreadTold = true; });
+  }
+
+  /** The message and what is kept of it, together: one that failed to go is tried again on the next pass. */
+  private tell(task: TaskRow, all: Watches, id: string, what: { url: string; head: string; kind: Kind }, body: string, mark: () => void): void {
+    const { store, mailbox } = this.hq;
+    store.db.transaction(() => {
+      mailbox.tell({ msg_id: id, from: 'hq', to: task.identity!, kind: 'system', priority: 'next', body });
+      mark();
+      this.save(task.id, all);
+      store.emit('ci.told', task.identity, { task: task.id, ...what, msg: id });
+    })();
   }
 
   private async look(task: TaskRow, all: Watches, url: string, check: string | null, age: number): Promise<void> {
@@ -181,14 +209,11 @@ export class CiWatch {
     const mins = Math.round((store.now() - news.at) / 60_000);
     const [repo, n] = [url.split('/').at(-3)!, url.split('/').pop()!];
     const body = ciMessage(news.kind, p, check, mins);
-    if (news.kind === 'unread') w.unreadTold = true;
-    else { w.told = news.key; w.waiting = false; w.due = null; }
-    const kind = news.kind, id = `ci-t${task.id}-${repo}-${n}-${p.head.slice(0, 7)}-${kind}-${news.at}`;
-    store.db.transaction(() => {
-      this.hq.mailbox.tell({ msg_id: id, from: 'hq', to: task.identity!, kind: 'system', priority: 'next', body });
-      this.save(task.id, all);
-      store.emit('ci.told', task.identity, { task: task.id, url, head: p.head, kind, msg: id });
-    })();
+    const { kind, key, at } = news;
+    this.tell(task, all, `ci-t${task.id}-${repo}-${n}-${p.head.slice(0, 7)}-${kind}-${at}`, { url, head: p.head, kind }, body, () => {
+      if (kind === 'unread') w.unreadTold = true;
+      else { w.told = key; w.waiting = false; w.due = null; }
+    });
   }
 
   private idle(task: TaskRow): boolean {

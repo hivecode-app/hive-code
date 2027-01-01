@@ -38,7 +38,7 @@ Per the default charter in `company/company.md`. If the project has a deviation 
   - **Failed:** the message names what failed, with a link. Read the log (`gh run view <run> --log-failed`), fix, push, and end your turn again.
   - **Cancelled, stuck or did not start:** not a pass, and the message says what to do. Do not merge. If CI runs on a local runner, it is probably down (`systemctl --user status` of the runner in the charter). If a new run does not help, report to whoever sent the task.
   - **hq could not read GitHub:** look once yourself, `gh pr checks <n>`.
-  - **A PR that is not your task's** (hq does not watch it): `gh pr checks <n> --watch --interval 20`.
+  - **A PR hq does not watch:** one that is not your task's, or one from a branch you opened yourself (hq knows your task's PR by its branch, `company-t<id>`): `gh pr checks <n> --watch --interval 20`.
   - **The charter says `ci: none`:** there is nothing to wait for. The review is the gate.
 - **The worker merges by itself, only when the check is green:** `gh pr merge <n> --squash --delete-branch`.
 - **The merge hook checks this too.** It refuses the merge while any check on the latest commit failed, is still running or was cancelled, and its reason says what to do. It does not know the charter's `ci_check`, so a missing check is still yours to catch (above).

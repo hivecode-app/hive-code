@@ -189,8 +189,11 @@ export function prEvidence(j: Record<string, any>, now: number, requiredCheck: s
   ].sort((a, b) => a.at - b.at);
   const done = ci === 'passed' || ci === 'failed' ? checks.map((c: any) => ms(c.completedAt) ?? ms(c.startedAt)).filter((v: number | null): v is number => v != null) : [];
   const rollup = (j.statusCheckRollup ?? []) as Check[];
+  // A summary check comes only after its parts: the one of an older run of the workflow does not answer for a newer run.
+  const runOf = (c: Check) => Number(/\/actions\/runs\/(\d+)/.exec(c.detailsUrl ?? '')?.[1] ?? 0);
+  const newest = (c: Check) => Math.max(...rollup.filter((x) => (x.workflowName ?? '') === (c.workflowName ?? '')).map(runOf));
   const ended = rollup.map((c) => ms(c.completedAt) ?? 0).filter((t) => t > 0);
-  return { checks: { runs: ciRuns(rollup), required: requiredCheck ? checks.length > 0 : null, last: ended.length ? Math.max(...ended) : null, conflict: j.mergeable === 'CONFLICTING' },
+  return { checks: { runs: ciRuns(rollup), required: requiredCheck ? checks.some((c: Check) => runOf(c) === newest(c)) : null, last: ended.length ? Math.max(...ended) : null, conflict: j.mergeable === 'CONFLICTING' },
     url: j.url, head: j.headRefOid, state: j.state, draft: j.isDraft === true, merged: !!j.mergedAt,
     review, ci, quote: reviewQuote(current), checked_at: now, reviews,
     number: typeof j.number === 'number' ? j.number : undefined, opened_at: ms(j.createdAt), merged_at: ms(j.mergedAt),
@@ -309,8 +312,8 @@ export class TaskCatalog {
     const own = new Set(repos.map((r) => r.toLowerCase()));
     return { repos, prs: urls().map((url) => ({ url, check: own.has(new URL(url).pathname.split('/').slice(1, 3).join('/').toLowerCase()) ? check : null })) };
   }
-  /** Looks for PRs by the tasks' branches, when that was not done in the last two minutes. */
-  async findPrs(repo: string): Promise<void> { await this.refreshBranches(repo); }
+  /** Looks for PRs by the tasks' branches, when that was not done in the last two minutes. False when the last look failed. */
+  async findPrs(repo: string): Promise<boolean> { await this.refreshBranches(repo); return !this.branches(repo)?.error; }
   /** What is known of a PR without reading GitHub: the cache, or "not checked yet". */
   private knownOrPending(url: string, check: string | null): PrEvidence {
     return this.known(url, check) ?? { url, head: '', state: '', draft: false, merged: false, review: 'pending', ci: 'unknown', quote: null, checked_at: 0 };

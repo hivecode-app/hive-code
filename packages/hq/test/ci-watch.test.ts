@@ -284,6 +284,52 @@ run('the PR of a worker that stopped is found by its branch when its creation wa
   assert.equal(told().length, 1);
 });
 
+run('a second PR of the task, next to one that is known, is found by the branch', async ({ gh, told, pass, hq, task }) => {
+  gh.checks = [done('all', 'SUCCESS')];
+  await pass();
+  hq.catalog.readBranches = async () => [{ url: URL7.replace('/7', '/8'), head: `company-t${task.id}-b` }];
+  await pass(3 * MIN);
+  assert.equal(told().length, 2);
+  assert.match(told()[1]!.body, /PR #8/);
+});
+
+run('the list of PRs cannot be read and none is known: the worker hears it once', async ({ gh, told, pass, hq, task, link }) => {
+  link();
+  hq.catalog.readBranches = async () => { throw new Error('gh: timeout'); };
+  await pass(3 * MIN);
+  await pass(UNREAD_MS - MIN);
+  assert.deepEqual(told(), []);
+  await pass(2 * MIN);
+  await pass(30 * MIN);
+  assert.equal(told().length, 1);
+  assert.match(told()[0]!.body, /could not read the PRs of `acme\/shop`/);
+  hq.catalog.readBranches = async () => [{ url: URL7, head: `company-t${task.id}` }];
+  gh.checks = [done('all', 'SUCCESS')];
+  await pass(3 * MIN);
+  assert.equal(told().length, 2);
+});
+
+run('the summary check of an older run on the same commit does not answer for the new run', async ({ gh, told, pass }) => {
+  gh.checks = [done('all', 'CANCELLED', 1), done('server', 'SUCCESS', 2)];
+  await pass();
+  assert.deepEqual(told(), []);
+  gh.checks.push(done('all', 'SUCCESS', 2, '2026-10-20T09:10:00Z'));
+  gh.checks[2]!.startedAt = '2026-10-20T09:09:00Z';
+  await pass();
+  assert.equal(told().length, 1);
+  assert.match(told()[0]!.body, /all of them passed/);
+});
+
+run('a message that failed to go is tried again', async ({ gh, told, pass, hq }) => {
+  gh.checks = [done('all', 'SUCCESS')];
+  const real = hq.mailbox.tell.bind(hq.mailbox);
+  hq.mailbox.tell = () => { throw new Error('disk'); };
+  await assert.rejects(pass(), /disk/);
+  hq.mailbox.tell = real;
+  await pass();
+  assert.equal(told().length, 1);
+});
+
 run('many PRs are read less often', async ({ gh, pass }) => {
   gh.checks = [going('all')];
   await pass();
