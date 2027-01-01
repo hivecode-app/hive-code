@@ -322,7 +322,7 @@ export async function main(root, argv) {
   if (before.length) say(`Not run again, passed before and nothing they read has changed: ${before.length}.`);
   if (cut.length) say(`NOT CHECKED HERE: ${count(cut.length, 'related test file')}, ${failed.length ? 'stopped at the first failure' : 'the time was over'}: ${some(cut)}.`);
   if (flaky.length) say(`NOT CHECKED HERE: ${flaky.join(', ')}: did not start, or failed and then passed by itself. A busy machine does that, and so does a test that is not stable.`);
-  if (older.length) say(`NOT CHECKED HERE: ${older.join(', ')}: needs node ${ciNode}, as in CI, and this is ${process.versions.node}.`);
+  if (older.length) say(`NOT CHECKED HERE: ${older.join(', ')}: a test in it waits on something that never comes. Node ${process.versions.node} ends such a wait and CI's node ${ciNode} may not, but a change that hangs looks the same.`);
   const undrawn = goldens || named.length || ![...changed.keys()].some((f) => /^packages\/app\/lib\//.test(f)) ? [] : left.app.filter((t) => cut.includes(t.file) && draws(t.file)).map((t) => t.file);
   if (undrawn.length) say(`If the change alters how something looks, CI fails on ${count(undrawn.length, 'test file')} with pictures that were not drawn here. The closest: node scripts/test-changed.mjs ${undrawn.slice(0, 3).join(' ')}`);
   const own = cut.filter((f) => changed.has(f));
