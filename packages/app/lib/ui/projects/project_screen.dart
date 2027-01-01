@@ -37,7 +37,8 @@ class _ProjectScreenState extends State<ProjectScreen> {
     final d = StoreScope.of(context).data!;
     final p = context.p;
     final proj = d.projects.where((x) => x.id == widget.projectId).firstOrNull;
-    final team = d.teams[proj?.teamId ?? widget.teamId];
+    // A project held by a standing team has no team of its own yet: that team's people are not its members.
+    final found = d.teams[proj?.teamId ?? widget.teamId], team = proj != null && found?.permanent == true ? null : found;
     final leadId = team?.leadId;
     final members = [for (final i in d.identities.values) if (team != null && i.teamId == team.id) i.id];
     int rank(String id) {
@@ -63,12 +64,14 @@ class _ProjectScreenState extends State<ProjectScreen> {
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
                 child: Text(
-                  [if (lead != null) UiCopy.copy.teamLead2(lead.name), members.length == 1 ? UiCopy.copy.oneStandingWorker : UiCopy.copy.standingWorkers(members.length), if (proj != null) openTasksLineShort(open.length)].join(' · '),
+                  [if (lead != null) UiCopy.copy.teamLead2(lead.name), if (members.isNotEmpty) members.length == 1 ? UiCopy.copy.oneStandingWorker : UiCopy.copy.standingWorkers(members.length), if (proj != null) openTasksLineShort(open.length)].join(' · '),
                   style: T.secondary.copyWith(color: p.text2),
                 ),
               ),
-              Section(UiCopy.copy.team3, count: '${members.length}', top: 10),
-              ListBlock(children: [for (final id in members) _MemberRow(id: id, lead: id == leadId)]),
+              if (members.isNotEmpty) ...[
+                Section(UiCopy.copy.team3, count: '${members.length}', top: 10),
+                ListBlock(children: [for (final id in members) _MemberRow(id: id, lead: id == leadId)]),
+              ],
               if (proj != null) ...[
                 Section(UiCopy.copy.openTasks, count: open.isEmpty ? null : '${open.length}'),
                 ListBlock(children: [

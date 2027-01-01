@@ -318,10 +318,10 @@ class ProjectDot extends StatelessWidget {
   );
 }
 
-/// Standing teams outside any project (management, monitoring, personal…): after the projects, by their own names.
+/// Standing teams (management, monitoring, personal…): after the projects, by their own names, also one that holds a project.
 List<Team> standingTeams(CompanyData d) => [
   for (final t in d.teams.values)
-    if (t.permanent && !d.activeProjects.any((x) => (x.teamId ?? x.id) == t.id)) t,
+    if (t.permanent) t,
 ];
 
 class ProductDirectory extends StatelessWidget {
