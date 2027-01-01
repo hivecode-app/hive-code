@@ -61,7 +61,7 @@ class DecisionQueue extends ChangeNotifier {
   /// The way the next one comes in: forward after a decision or a skip, back after "ביטול" or K.
   bool forward = true;
 
-  static bool open(CompanyData d, WaitItem w) => (w.state == WaitState.open || w.state == WaitState.pending) && !d.superseded(w);
+  static bool open(CompanyData d, WaitItem w) => w.state == WaitState.open || w.state == WaitState.pending;
 
   /// Brings the order up to the data: new items at the end (most urgent first among them), items closed
   /// elsewhere out. Called on every build; changes nothing that is on screen.

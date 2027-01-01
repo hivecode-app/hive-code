@@ -1814,7 +1814,6 @@
   },
   "answer3": "Answer",
   "otherAnswer": "Other answer",
-  "replacedNewRequest": "Replaced by a new request",
   "decided": "decided",
   "decided2": "decided",
   "yourBehalf": "{p0} {p1} on your behalf: {p2}",

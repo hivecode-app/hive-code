@@ -576,7 +576,7 @@ test('the loops of every few seconds find their rows by an index, not by reading
   } finally { await env.cleanup(); }
 });
 
-test("a worker's mail is found by its state, its 20 oldest open messages in their order, and a turn's window by its types", async () => {
+test("a worker's mail is found by its state, its 20 oldest open messages in their order", async () => {
   const env = await makeEnv();
   try {
     const { hq } = env, { db } = hq.store;
@@ -606,12 +606,10 @@ test("a worker's mail is found by its state, its 20 oldest open messages in thei
     const oldest = (db.prepare(`SELECT id FROM messages WHERE +to_identity = 'eli' AND +state = 'seen' ORDER BY created_at, rowid LIMIT 20`).pluck().all() as string[]);
     assert.deepEqual([...inbox.matchAll(/^- (p-\d+) from/gm)].map((m) => m[1]), oldest);
 
-    const box = hq.mailbox as unknown as { firstWord: (r: unknown) => void; onTurnEnd: (r: unknown, ev: unknown) => void };
+    const box = hq.mailbox as unknown as { firstWord: (r: unknown) => void };
     const word = plan(() => box.firstWord({ id: 'eli-1', identity: 'eli' }), /message\.state|UPDATE messages SET first_word_at/);
     assert.match(word, /events_identity_type \(identity=\? AND type=\? AND seq>\?\)/);
     assert.match(word, /messages USING INDEX sqlite_autoindex_messages_1 \(id=\?\)/);
-    hq.store.emit('engine.result', 'eli', { shift: 'eli-1' });
-    assert.match(plan(() => box.onTurnEnd({ id: 'eli-1', identity: 'eli' }, { isError: false }), /^SELECT seq, type, data FROM events/), /events_identity_type \(identity=\? AND type=\? AND seq>\? AND seq<\?\)/);
   } finally { await env.cleanup(); }
 });
 
@@ -634,6 +632,18 @@ test('the GOs are read once for all the deploys that wait, a page at a time, and
     try { await hq.awaiting.sweep(); } finally { db.prepare = prepare as typeof db.prepare; }
     assert.equal(reads, 1);
     assert.deepEqual(told, ids.slice(0, 4), 'the last one is in the 120th GO');
+  } finally { await env.cleanup(); }
+});
+
+test('the end of a turn reads only the types of event it needs, by their index', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    hq.store.emit('engine.result', 'eli', { shift: 'eli-1' });
+    const box = hq.mailbox as unknown as { onTurnEnd: (r: unknown, ev: unknown) => void };
+    const plans = [...plansOf(hq.store.db, () => box.onTurnEnd({ id: 'eli-1', identity: 'eli' }, { isError: false }))];
+    const plan = plans.find(([sql]) => sql.startsWith('SELECT seq, ts, type, data FROM events'))?.[1] ?? '';
+    assert.match(plan, /events_identity_type \(identity=\? AND type=\? AND seq>\? AND seq<\?\)/);
   } finally { await env.cleanup(); }
 });
 

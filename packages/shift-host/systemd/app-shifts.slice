@@ -4,10 +4,13 @@
 # on hq-host 15.6G and 19.2G of 24G, against a measured peak of 9.4G for all of them at once (17 shifts). What stays
 # out of the slice is hq, the reserved builds (company-run scopes, each with its ceiling) and the system.
 # CPU: the default weight (100) against hq's 1000, so hq gets its turn when the machine is at load 107.
-# Installed by `scripts/deploy.sh hq` as a symlink, like hq's unit.
+# Swap: 2G for all of them together (the most measured at once was 1.5G), so the machine's swap is never theirs alone.
+# Installed by `scripts/deploy.sh hq` as a symlink, like hq's unit; on another machine by scripts/node-install.sh, with the lower
+# ceiling of app-shifts.node.conf.
 [Unit]
 Description=agent-company shifts
 
 [Slice]
 MemoryHigh=65%
 MemoryMax=80%
+MemorySwapMax=2G

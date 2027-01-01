@@ -44,6 +44,7 @@ class EngineModel {
   final _turnTexts = <TextMsg>[];
   int? _toldAt; // how many of [_turnTexts] existed when the turn first reached the owner through a tool
   bool _ownerTurn = false; // his message is in this turn: its text is the reply, and nothing to him cuts it (07/11, 08/11)
+  bool _cutOwnerTurn = false; // a turn with his message was cut (an error, quota, a stop, a restart), and no turn that worked came after it
   bool _safetyStop = false; // the turn's text was the CLI's word on a safeguards' stop: its line says so in his language
   final _narration = <TextMsg>{}; // narration after a tell or card to him, cut before his message joined the turn
 
@@ -65,6 +66,8 @@ class EngineModel {
         _safetyStop = false;
         _turnTexts.clear();
         _toldAt = null;
+        // The same shift started again (another account, a restart) in a turn with his message: it was cut, as by an error.
+        _cutOwnerTurn = id == _runShift && (_ownerTurn || _cutOwnerTurn);
         _ownerTurn = false;
         _narration.clear();
         for (final s in _streams.values) {
@@ -206,6 +209,7 @@ class EngineModel {
         if (drop.isNotEmpty) items.removeWhere(drop.contains);
         _turnTexts.clear();
         _toldAt = null;
+        _cutOwnerTurn = ev['isError'] == true && (_ownerTurn || _cutOwnerTurn);
         _ownerTurn = false;
         _narration.clear();
         final safety = failed && (_safetyStop || _safetyError.hasMatch(ev['text'] as String? ?? ''));
@@ -218,7 +222,9 @@ class EngineModel {
         onLive?.call(const LiveState());
       case 'user_echo':
         // Delivery acks arrive as message.state; the echo itself is not a chat line.
-        if (!_ownerHeader.hasMatch(ev['text'] as String? ?? '')) break;
+        // hq's word that sends the worker back to work that was cut on his message counts as his message: same turn, same reply.
+        final echo = ev['text'] as String? ?? '';
+        if (!_ownerHeader.hasMatch(echo) && !(_cutOwnerTurn && _goesOn.hasMatch(echo))) break;
         _ownerTurn = true;
         // His message joined after a tell or a card: what follows is the reply to it (hq stores it), only the text before stays cut.
         if (_toldAt != null) {
@@ -261,6 +267,10 @@ class EngineModel {
 
 /// The header hq puts on his message (mailbox.ts `[הודעה מ-<שם> (owner) · …]`), on any line: messages read together share one echo.
 final _ownerHeader = RegExp(r'^\[[^\]\n]*\(owner\) · ', multiLine: true);
+
+/// The header of hq's message after a cut: the move to another account, the end of a stop on quota. The same ids as hq's
+/// `goesOn` (mailbox.ts), which decides what is stored as the reply: change both.
+final _goesOn = RegExp(r'^\[[^\]\n]*\(hq\) · [^\]\n]* · (account-switch-|quota-stop-[^\s\]]*-resume[\s\]])', multiLine: true);
 
 /// No tool row for these: the owner sees their result as its own item, or they are bookkeeping.
 /// browser-memory's hand-over to him (B.9): a [HandoffCard] in the conversation.

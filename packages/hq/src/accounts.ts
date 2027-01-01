@@ -576,7 +576,7 @@ export class AccountManager {
    * returned. Not "no account to run on" (invariant 12, watchNone): with no capacity at all this is null.
    */
   parkedUntil(): number | null {
-    // רן 26/11: work never parks on the meter. At 100% he adds credit and the runs go on, as before #611.
+    // Work never parks on the meter. At 100% he adds credit and the runs go on, as before #611.
     return null;
   }
 

@@ -66,6 +66,34 @@ void main() {
     expect(find.text('החלטה אחת מחכה לך'), findsOneWidget);
   });
 
+  // "לא רואה כרטיס", a minute after a non-blocking question whose worker went on writing under it.
+  testWidgets('a question that came into the open chat, with more written under it: off the screen, and the strip still says it waits', (tester) async {
+    final store = await pumpApp(tester, home: const SizedBox());
+    final chat = _chat(store, after: 6);
+    await pumpScreen(tester, store, const ChatScreen(identityId: 'dana'));
+    // The snapshot after `inbox.new` brings the card, at the time it was asked.
+    store.data!.waiting.add(_wait('ask-pub'));
+    chat.items.add(AskCard(id: 'ask:ask-pub', ts: _at(13, 13), askId: 'ask-pub', from: 'dana', headline: 'לפרסם את המאמר?', question: 'הטקסט מוכן ונבדק.', blocking: false, options: const [AskOption(id: 'y', label: 'כן'), AskOption(id: 'n', label: 'לא')]));
+    store.touch();
+    await tester.pumpAndSettle();
+    expect(findShown('לפרסם את המאמר?').hitTestable(), findsOneWidget, reason: 'he is at the end: it shows as it comes');
+    // The turn after it: a long answer, then hq's word opened one more turn, with commands and another text.
+    chat.items.addAll([
+      TextMsg(id: 't:1', ts: _at(13, 14), text: List.filled(9, 'שורה של תשובה ארוכה על מה שנבדק ומה שתוקן, ומה עוד פתוח.').join('\n')),
+      ToolGroup(id: 'g:1', ts: _at(13, 14), summary: 'הריץ 3 פקודות', tools: [], outcome: Outcome.ok, seq: 1),
+      TextMsg(id: 't:2', ts: _at(13, 15), text: List.filled(6, 'עוד עדכון קצר על המצב. הכרטיס על הפרסום מחכה לך.').join('\n')),
+    ]);
+    store.touch();
+    await tester.pumpAndSettle();
+    expect(findShown('לפרסם את המאמר?').hitTestable(), findsNothing, reason: 'the view followed the text: the card is above the screen');
+    expect(find.text('החלטה אחת מחכה לך').hitTestable(), findsOneWidget, reason: 'the strip');
+    await tester.tap(find.text('החלטה אחת מחכה לך'));
+    await tester.pumpAndSettle();
+    expect(findShown('לפרסם את המאמר?').hitTestable(), findsOneWidget);
+    // The card is lit for 1.2s after the jump (_showTarget): let it go out before the test ends.
+    await tester.pump(const Duration(milliseconds: 1300));
+  });
+
   testWidgets('the banner lands on a card far up in one move, a fifth of the screen from the top', (tester) async {
     final store = await pumpApp(tester, home: const SizedBox());
     _chat(store, before: [

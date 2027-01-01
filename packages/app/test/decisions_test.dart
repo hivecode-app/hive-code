@@ -1,6 +1,6 @@
 // #258: decisions in one tap. A GO or a question shows its buttons, always; a tap on the card opens its
 // details and never starts an answer; one tap decides and folds the card to "אישרת · 14:06" with "ביטול"
-// for 5 seconds; older GO requests from the same worker fold to one line; the banner leads to the card;
+// for 5 seconds; every open GO asks by itself, also when its worker asked again; the banner leads to the card;
 // and the "החלטות" tab decides with the same buttons.
 import 'package:agent_company/data/fake_backend.dart';
 import 'package:agent_company/data/store.dart';
@@ -8,6 +8,8 @@ import 'package:agent_company/main.dart';
 import 'package:agent_company/model/models.dart';
 import 'package:agent_company/ui/chat/chat_screen.dart';
 import 'package:agent_company/ui/chat/decisions_row.dart';
+import 'package:agent_company/ui/chat/items.dart';
+import 'package:agent_company/ui/decision.dart';
 import 'package:agent_company/ui/decisions/decisions_screen.dart';
 import 'package:agent_company/ui/home/home_screen.dart';
 import 'package:agent_company/ui/home/wait_item_screen.dart';
@@ -19,8 +21,8 @@ import 'helpers.dart';
 
 DateTime _at(int h, int m) => DateTime(2026, 10, 20, h, m);
 
-/// Dana's conversation for the shots (a fixture): a GO approved this morning, one replaced by a newer
-/// request, and the newest, open.
+/// Dana's conversation for the shots (a fixture): a GO approved this morning, one she
+/// withdrew when she asked again, and the newest, open.
 void _danaWithHistory(AppStore store) {
   final d = store.data!;
   d.chats['dana'] = Conversation(identityId: 'dana', items: [
@@ -28,7 +30,7 @@ void _danaWithHistory(AppStore store) {
     GoCard(id: 'g-old', ts: _at(11, 30), askId: 'inbox:30', from: 'dana', headline: 'עדכון ללומו: תמונות בצ\'אט', details: 'גרסה 1.1.19', state: AskState.answered, answer: 'GO')
       ..answeredAt = _at(11, 58),
     TextMsg(id: 'dt1', ts: _at(12, 40), text: 'מצאתי עוד שבירה בטקסט בטלפון. מכינה גרסה מתוקנת.'),
-    GoCard(id: 'g-mid', ts: _at(12, 50), askId: 'inbox:31', from: 'dana', headline: 'עדכון ללומו: הטקסט בטלפון', details: 'גרסה 1.1.20-rc1'),
+    GoCard(id: 'g-mid', ts: _at(12, 50), askId: 'inbox:31', from: 'dana', headline: 'עדכון ללומו: הטקסט בטלפון', details: 'גרסה 1.1.20-rc1', state: AskState.answered),
     TextMsg(id: 'dt2', ts: _at(13, 24), text: 'מוכן. שירה בדקה על CPH2653, הטקסט תקין בעברית ובאנגלית.'),
     GoCard(
       id: 'dg1',
@@ -41,7 +43,6 @@ void _danaWithHistory(AppStore store) {
           '**חזרה:** `deploy.sh rollback 1.1.19`, כדקה',
     ),
   ]);
-  d.waiting.insert(0, WaitItem(id: 'w-dana-old', kind: WaitKind.go, from: 'dana', time: '12:50', kicker: 'GO לפרודקשן', body: 'גרסה 1.1.20-rc1', askId: 'inbox:31', inboxId: 31, createdAt: _at(12, 50)));
 }
 
 /// Three decisions (a fixture): Dana's GO, Ido's question with options, and Noga's GO.
@@ -80,10 +81,10 @@ void main() {
       final store = await pumpApp(tester, dark: dark, textScale: scale, home: const SizedBox());
       _danaWithHistory(store);
       await pumpScreen(tester, store, const ChatScreen(identityId: 'dana'), dark: dark);
-      expect(find.text('אישור'), findsOneWidget, reason: 'only the newest GO asks');
+      expect(find.text('אישור'), findsOneWidget, reason: 'only the open GO asks');
       await _shot(tester, 'a-open-$look');
       // The two folded ones are up in the conversation.
-      for (final folded in ['הוחלפה בבקשה חדשה', 'אישרת ב-11:58']) {
+      for (final folded in ['הבקשה נסגרה', 'אישרת ב-11:58']) {
         for (var i = 0; i < 10 && findShown(folded).evaluate().isEmpty; i++) {
           await tester.drag(find.byType(CustomScrollView).first, const Offset(0, 150));
           await tester.pumpAndSettle();
@@ -329,24 +330,94 @@ void main() {
     expect(card.answer, 'ביטול המנוי מיד');
   });
 
-  test('an older GO from the same worker is replaced, and leaves the count', () async {
+  // A request was hidden because its worker had asked about something else after it.
+  WaitItem go(int id, String headline, DateTime at) => WaitItem(id: 'inbox:$id', kind: WaitKind.go, from: 'dana', time: '', kicker: 'GO', headline: headline, body: 'פרטים על $headline',
+      options: const [AskOption(id: 'go', label: 'GO', primary: true)], askId: 'inbox:$id', inboxId: id, createdAt: at);
+  GoCard goCard(int id, String headline, DateTime at) => GoCard(id: 'go:$id', ts: at, askId: 'inbox:$id', from: 'dana', headline: headline, details: 'פרטים על $headline');
+
+  test('a newer GO of the same worker hides nothing: both are counted, in "מחכה לך" and in the decisions', () async {
     final store = AppStore(FakeBackend(simulate: false, now: kDemoNow));
     await store.start();
     final d = store.data!;
+    d.waiting.removeWhere((w) => w.from == 'dana');
     final before = d.waitingCount;
-    d.waiting.add(WaitItem(id: 'w-dana-new', kind: WaitKind.go, from: 'dana', time: '14:05', kicker: 'GO', body: 'x', askId: 'inbox:99', inboxId: 99, createdAt: _at(14, 5)));
-    expect(d.superseded(d.waiting.firstWhere((w) => w.id == 'w-dana')), isTrue);
-    expect(d.superseded(d.waiting.last), isFalse);
+    d.waiting.addAll([go(101, 'להעביר את הבוטים?', _at(13, 0)), go(102, 'לשחרר את האפליקציה?', _at(13, 5))]);
+    expect(d.waitingCount, before + 2);
+    expect([for (final w in d.needsYou) if (w.from == 'dana') w.inboxId], [101, 102]);
+    expect(d.waiting.where((w) => w.from == 'dana').every((w) => DecisionQueue.open(d, w)), isTrue);
+    // Put off: still open, and out of the count (Kotlin's WaitingCount counts the same).
+    d.waiting.last.state = WaitState.notNow;
+    expect(d.waitingCount, before + 1);
+    // Withdrawn by its worker: hq no longer lists it.
+    d.waiting.removeWhere((w) => w.inboxId == 101);
     expect(d.waitingCount, before);
   });
 
-  testWidgets('the desktop\'s "מחכה לך" leaves out a GO that was replaced', (tester) async {
+  testWidgets('the desktop\'s "מחכה לך" shows every open GO of a worker', (tester) async {
     final store = await pumpApp(tester, home: const SizedBox());
-    store.data!.waiting.add(WaitItem(id: 'w-dana-new', kind: WaitKind.go, from: 'dana', time: '14:05', kicker: 'GO · גרסה חדשה', body: 'x', options: const [AskOption(id: 'go', label: 'GO', primary: true)], askId: 'inbox:99', inboxId: 99, createdAt: _at(14, 5)));
+    store.data!.waiting
+      ..clear()
+      ..addAll([go(101, 'להעביר את הבוטים?', _at(13, 0)), go(102, 'לשחרר את האפליקציה?', _at(13, 5))]);
     await pumpScreen(tester, store, const Scaffold(body: WaitingList()));
-    expect(find.byKey(const ValueKey('w-dana')), findsNothing);
-    expect(find.byKey(const ValueKey('w-dana-new')), findsOneWidget);
-    expect(find.text('אישור'), findsOneWidget);
+    expect(find.byKey(const ValueKey('inbox:101')), findsOneWidget);
+    expect(find.byKey(const ValueKey('inbox:102')), findsOneWidget);
+    expect(find.text('אישור'), findsNWidgets(2));
   });
 
+  for (final (look, dark) in [('light', false), ('dark', true)]) {
+    testWidgets('two open GOs of one worker in the chat, each with its button ($look)', (tester) async {
+      final store = await pumpApp(tester, dark: dark, home: const SizedBox());
+      final d = store.data!;
+      d.waiting.removeWhere((w) => w.from == 'dana');
+      d.chats['dana'] = Conversation(identityId: 'dana', items: [
+        goCard(101, 'להעביר את הבוטים?', _at(13, 0)),
+        TextMsg(id: 'between', ts: _at(13, 3), text: 'ובנושא אחר:'),
+        goCard(102, 'לשחרר את האפליקציה?', _at(13, 5)),
+      ]);
+      d.waiting.addAll([go(101, 'להעביר את הבוטים?', _at(13, 0)), go(102, 'לשחרר את האפליקציה?', _at(13, 5))]);
+      await pumpScreen(tester, store, const ChatScreen(identityId: 'dana'), dark: dark);
+      expect(find.widgetWithText(FilledButton, 'אישור'), findsNWidgets(2));
+      await _shot(tester, 'two-open-$look');
+    });
+  }
+
+  test('a GO closed without his answer does not look approved', () {
+    final withdrawn = goCard(1, 'x', _at(13, 0))..state = AskState.answered;
+    expect(closedLine(withdrawn).icon, 'history');
+    expect(closedLine(withdrawn..answer = 'GO').icon, 'check_circle');
+  });
+
+  // In this order: the new one comes, the old one is approved, and the worker writes on.
+  testWidgets('a new GO comes, the old one is approved, more is written: each has its button while it is open', (tester) async {
+    final store = await pumpApp(tester, size: const Size(342, 1100), home: const SizedBox());
+    final d = store.data!;
+    d.waiting.removeWhere((w) => w.from == 'dana');
+    final chat = d.chats['dana'] = Conversation(identityId: 'dana', items: [goCard(104, 'לפרוס את השרת?', _at(13, 40))]);
+    d.waiting.add(go(104, 'לפרוס את השרת?', _at(13, 40)));
+    await pumpScreen(tester, store, const ChatScreen(identityId: 'dana'));
+    final approve = find.widgetWithText(FilledButton, 'אישור');
+    expect(approve, findsOneWidget);
+
+    chat.items.add(goCard(105, 'לשחרר את האפליקציה?', _at(13, 55)));
+    d.waiting.add(go(105, 'לשחרר את האפליקציה?', _at(13, 55)));
+    store.touch();
+    await tester.pumpAndSettle();
+    expect(approve, findsNWidgets(2), reason: 'the new one does not close the old one');
+    expect(find.text('2 החלטות מחכות לך'), findsOneWidget);
+
+    await tester.tap(find.descendant(of: find.byWidgetPredicate((w) => w is AskCardView && w.card.id == 'go:104'), matching: approve));
+    await tester.pumpAndSettle();
+    expect(inSheet(find.textContaining('לפרוס את השרת', findRichText: true)), findsWidgets, reason: 'the old one opens, and can be approved');
+    await tester.tap(inSheet(approve));
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpAndSettle();
+    expect(find.byType(ApprovalSheet), findsNothing, reason: 'it closes by itself');
+    chat.items.addAll([for (var i = 0; i < 3; i++) TextMsg(id: 'after$i', ts: _at(13, 56 + i), text: 'עדכון $i על הפריסה')]);
+    store.touch();
+    await tester.pumpAndSettle();
+    expect(chat.items.whereType<GoCard>().map((g) => g.state), [AskState.answered, AskState.open]);
+    expect(approve, findsOneWidget, reason: 'the other one still asks');
+    expect(find.text('החלטה אחת מחכה לך'), findsOneWidget, reason: 'the strip');
+    expect([for (final w in d.needsYou) if (w.from == 'dana') w.inboxId], [105]);
+  });
 }

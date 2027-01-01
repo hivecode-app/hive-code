@@ -8,3 +8,7 @@
 -keep class kotlin.Result { *; }
 -keep class kotlin.Result$Failure { *; }
 -keep class kotlin.jvm.functions.** { *; }
+
+# hq groups app errors by the exception's class name (AppUpdater.kt). R8 renames OkHttp's (StreamResetException)
+# differently in every build, so the same fault would come back as a new one.
+-keepnames class * extends java.lang.Throwable

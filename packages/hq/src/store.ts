@@ -986,6 +986,9 @@ export const defaultToggles = (manager: string): { key: string; enabled: boolean
 
 type Listener = (e: HqEvent) => void;
 
+/** How long the `engine.*` events are kept: what is older may be missing, a turn's result too. */
+export const ENGINE_KEEP_MS = 7 * 86_400_000;
+
 /** A step of a prune: how long it may hold the event loop, and how many rows the first one takes. */
 const STEP_MS = 50;
 const FIRST_STEP = 10;
@@ -1176,7 +1179,7 @@ export class Store {
    * as the hooks (a tool's result is as big): the log grew about 85k rows a day on 08/11, all types, so the three weeks
    * the first runs find go within about a day and a half, and after that one run a hour takes what aged in it.
    */
-  async pruneEngineEvents(maxAgeMs = 7 * 86_400_000, batch = 500, maxRows = 50_000): Promise<number> {
+  async pruneEngineEvents(maxAgeMs = ENGINE_KEEP_MS, batch = 500, maxRows = 50_000): Promise<number> {
     const next = this.db.prepare(`SELECT type FROM events WHERE type > ? AND type < 'engine/' ORDER BY type LIMIT 1`).pluck();
     let n = 0;
     for (let type = next.get('engine.') as string | undefined; type && n < maxRows; type = next.get(type) as string | undefined) {

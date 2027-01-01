@@ -9,9 +9,9 @@ import { ownerSystemCopy } from './system-copy.ts';
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { g, loadNames, OWNER, englishLines, hebrewLines, ownerLanguageReminder, type OwnerLanguage, type CompanyNames, type AskDTO, type CardDTO, type InboxItemDTO, type AskRequest, type DeliveryState, type MessageKind, type MessageState, type Priority, type TellRequest, type Urgency, type WaitingOn } from '@company/shared';
-import type { Store } from './store.ts';
+import { ENGINE_KEEP_MS, type Store } from './store.ts';
 import type { HqConfig } from './config.ts';
-import { ASKER_WAITS, LOW_ASK, OWN_WORDS, staysHis, type Inbox } from './inbox.ts';
+import { ASKER_WAITS, LOW_ASK, OWN_WORDS, QUOTA_STOP_MSG, staysHis, type Inbox } from './inbox.ts';
 import { QuotaParked, type ChatRefusal, type ShiftManager, type ShiftRow } from './shifts.ts';
 import type { TaskRow } from './scheduler.ts';
 import { closedTs } from './finished-brief.ts';
@@ -162,6 +162,15 @@ interface CardRow { id: number; kind: 'ask' | 'go'; ref: string | null; title: s
 /** A `result` error of a turn that never started: no text, no turns, no time (a refused resume). */
 export function neverRan(ev: { subtype: string; text?: string; numTurns?: number; durationMs?: number }): boolean {
   return ev.subtype === 'error_during_execution' && !ev.text && ev.numTurns === 0 && ev.durationMs === 0;
+}
+
+/**
+ * hq's own message that sends a worker back to work that was cut: the move to another account (accounts.ts, also its
+ * `-wake`), and the end of a stop on quota (quota-stops.ts). The turn that reads one goes on with the turn that was cut
+ * (onTurnEnd). The app decides by the same ids, from the echo's header (engine_model.dart `_goesOn`): change both.
+ */
+export function goesOn(msgId: string): boolean {
+  return msgId.startsWith('account-switch-') || (msgId.startsWith(QUOTA_STOP_MSG) && msgId.endsWith('-resume'));
 }
 
 /** A `result` error that never reached the model: no text and no token in or out (the API refused or dropped the request). */
@@ -951,6 +960,10 @@ export class Mailbox {
    * identity, seq). Its triggers are his messages dequeued (`seen`) inside that window and still unanswered, so a
    * message left over from an errored turn never turns a later, unrelated turn's text into a reply. Everything
    * comes from the store, so a result replayed after an hq restart still yields exactly one reply (`<msg>-reply`).
+   * A turn that goes on with work that was cut is the same turn (the quota ran out on his message, the shift
+   * moved to another account, and the whole answer written there was lost, behind an ask): one that read hq's message that
+   * says so ({@link goesOn}), right after what was cut ({@link cutTurns}). His messages read there are its triggers too, and
+   * what it wrote to him before the cut is in the reply. No other turn reaches back past the shift's last start or result.
    */
   private onTurnEnd(row: Pick<ShiftRow, 'id' | 'identity'>, ev: { isError: boolean; text?: string }, logSeq: number): void {
     const db = this.store.db;
@@ -959,17 +972,25 @@ export class Mailbox {
       .all(row.identity) as Ev[]).filter((r) => shiftOf(r.data) === row.id);
     if (!results.length) return;
     const cur = results[0]!;
-    // First turn of the shift: the window starts at its `starting`, never at the start of the worker's history.
-    const start = results[1] ?? (db.prepare(`SELECT seq, ts, data FROM events WHERE identity = ? AND type = 'shift.state' ORDER BY seq DESC LIMIT 50`)
-      .all(row.identity) as Ev[]).find((r) => shiftOf(r.data) === row.id && (JSON.parse(r.data) as { state?: string }).state === 'starting');
+    // Where the shift's runs started and ended. A turn starts at the last of these: its run's `starting`, or the result before it.
+    const states = (db.prepare(`SELECT seq, ts, data FROM events WHERE identity = ? AND type = 'shift.state' AND seq < ? ORDER BY seq DESC LIMIT 50`)
+      .all(row.identity, cur.seq) as Ev[]).filter((r) => shiftOf(r.data) === row.id)
+      .map((r) => ({ ...r, ...(JSON.parse(r.data) as { state?: string; reason?: string }) }));
+    const starts = states.filter((r) => r.state === 'starting');
+    const bounds = [...results.slice(1).map((r) => ({ ...r, result: true })), ...starts.map((r) => ({ ...r, result: false }))].sort((a, b) => b.seq - a.seq);
+    const start = bounds[0];
     // Only the types read below and in saveNote, by events_identity_type: the rest of a turn (each hook with a tool's whole output,
     // the results) is most of its bytes, and was read and parsed here for nothing.
-    const window = (db.prepare(`SELECT seq, type, data FROM events WHERE identity = ? AND type IN ('engine.text','engine.tool_use','message.state')
+    const read = (from: number, to: number) => (db.prepare(`SELECT seq, ts, type, data FROM events WHERE identity = ? AND type IN ('engine.text','engine.tool_use','message.state')
       AND seq > ? AND seq < ? ORDER BY +seq`)
-      .all(row.identity, start?.seq ?? 0, cur.seq) as { seq: number; type: string; data: string }[])
-      .map((r) => ({ seq: r.seq, type: r.type, data: JSON.parse(r.data) as Record<string, any> }))
+      .all(row.identity, from, to) as { seq: number; ts: number; type: string; data: string }[])
+      .map((r) => ({ seq: r.seq, ts: r.ts, type: r.type, data: JSON.parse(r.data) as Record<string, any> }))
       // The CLI's own words on a safeguards' stop are not the worker's: his conversation has a line of its own for it.
       .filter((e) => e.type !== 'engine.text' || !errorStop(e.data.ev?.text));
+    const window = read(start?.seq ?? 0, cur.seq);
+    const isSeen = (e: { type: string; data: Record<string, any> }) => e.type === 'message.state' && e.data.state === 'seen';
+    const resumedAt = window.find((e) => isSeen(e) && e.data.from === 'hq' && goesOn(String(e.data.id)))?.seq;
+    const cut = resumedAt == null ? [] : this.cutTurns(row, bounds, read, (from, to) => states.find((r) => r.state !== 'starting' && r.state !== 'live' && r.seq > from && r.seq < to)?.reason);
     // Tool calls of the turn that reached him (its op may be ingested after the result).
     const reaching = window.filter((e) => {
       if (e.type !== 'engine.tool_use' || e.data.shift !== row.id || e.data.ev?.parentToolUseId) return false;
@@ -981,16 +1002,20 @@ export class Mailbox {
       return to === OWNER || (to !== 'hq' && !getIdentity(this.store, to));
     });
     const seenSeq = new Map<string, number>();
-    for (const e of window) if (e.type === 'message.state' && e.data.state === 'seen' && e.data.from === OWNER) seenSeq.set(String(e.data.id), e.seq);
+    for (const e of [...cut, ...window]) if (isSeen(e) && e.data.from === OWNER) seenSeq.set(String(e.data.id), e.seq);
     const triggers = [...seenSeq.keys()]
       .map((id) => this.get(id))
       // A tell to him with `ref` marked his message handled on the spot; the turn's text is still the reply to it.
-      .filter((m): m is MessageRow => !!m && m.shift_id === row.id && (m.state === 'seen' || (m.state === 'handled' && !!db.prepare(
+      .filter((m): m is MessageRow => !!m && m.shift_id === row.id && (m.state === 'seen' || (m.state === 'handled' && (!!db.prepare(
         `SELECT 1 FROM messages WHERE from_identity = ? AND to_identity = ? AND kind = 'tell' AND ref = ? AND id != ? LIMIT 1`)
-        .get(row.identity, OWNER, m.id, `${m.id}-reply`))));
+        .get(row.identity, OWNER, m.id, `${m.id}-reply`)
+        // A card sent before the cut marked it handled at the error: the text after it is still the reply, as in one turn.
+        || (seenSeq.get(m.id)! <= (start?.seq ?? 0) && !this.get(`${m.id}-reply`))))));
     if (!triggers.length) { this.saveNote(row, cur.seq, window, reaching.length > 0, start?.ts ?? 0); return; }
-    // Text of work that began before his message arrived mid-turn is not part of the reply to it.
-    const firstTriggerSeq = Math.min(...triggers.map((t) => seenSeq.get(t.id)!));
+    // Text of work that began before his message arrived mid-turn is not part of the reply to it. In a turn that goes on
+    // with a cut one, his part begins where it read that it does.
+    const carried = triggers.some((t) => seenSeq.get(t.id)! <= (start?.seq ?? 0));
+    const firstTriggerSeq = Math.min(...triggers.map((t) => seenSeq.get(t.id)!).filter((q) => q > (start?.seq ?? 0)), ...(carried ? [resumedAt!] : []));
     // What it wrote before his message came mid-turn is not the reply to it, and stays in his conversation as such a note.
     const before = window.filter((e) => e.seq < firstTriggerSeq);
     if (before.length) this.saveNote(row, cur.seq, before, reaching.some((e) => e.seq < firstTriggerSeq), start?.ts ?? 0);
@@ -1001,8 +1026,8 @@ export class Mailbox {
       .get(row.identity, OWNER, ...triggers.map((t) => `${t.id}-reply`), Math.min(...triggers.map((t) => t.seen_at ?? t.created_at))) as number | null) ?? 0;
     if (!ev.isError) {
       // All the text the worker wrote to him after his message was read, in order: nothing he saw stream in is cut.
-      const blocks = window
-        .filter((e) => e.type === 'engine.text' && e.data.shift === row.id && e.seq > firstTriggerSeq)
+      const blocks = [...(carried ? cut : []), ...window.filter((e) => e.seq > firstTriggerSeq)]
+        .filter((e) => e.type === 'engine.text' && e.data.shift === row.id)
         .map((e) => ({ seq: e.seq, ...(e.data.ev as { text?: string; messageId?: string }) }))
         .filter((b) => (b.text ?? '').trim());
       // The result's own text only when the log has no text of the turn at all; else it is a block from before his message.
@@ -1023,6 +1048,40 @@ export class Mailbox {
       if (this.get(t.id)!.state !== 'seen') continue;
       if (lastReachSeq > seenSeq.get(t.id)! || lastStoredAt >= (t.seen_at ?? t.created_at)) this.setState(t.id, 'handled');
     }
+  }
+
+  /**
+   * What the turns cut right before this one hold of his: from where the first of his messages was read in each (or where
+   * it went on with the one before). `bounds`: the shift's results and starts before this turn, newest first. A turn was cut
+   * when it ended in an error, or its run was killed or stopped before a result. The walk ends at one that worked: what it
+   * left unanswered is not what was cut. A run that rested was not cut, so a turn there with no result is one whose result
+   * was pruned; what is older than the results are kept ({@link ENGINE_KEEP_MS}) is not read either. The error's own words
+   * (Claude's refusal, streamed as a text block and repeated in the result) are not the worker's.
+   */
+  private cutTurns<B extends { seq: number; ts: number; data: string; result: boolean }, E extends { seq: number; ts: number; type: string; data: Record<string, any> }>(
+    row: Pick<ShiftRow, 'id'>, bounds: B[], read: (from: number, to: number) => E[], endedBy: (from: number, to: number) => string | undefined): E[] {
+    const since = this.store.now() - ENGINE_KEEP_MS;
+    const seen = (e: E) => e.type === 'message.state' && e.data.state === 'seen';
+    const cut: { events: E[]; said: string }[] = [];
+    for (const [i, b] of bounds.entries()) {
+      const prev = bounds[i + 1];
+      if (!prev || b.ts < since) break; // before the shift's first start there is no turn
+      const ev = b.result ? (JSON.parse(b.data) as { ev?: { isError?: boolean; text?: string } }).ev : undefined;
+      if (b.result && !ev?.isError) break;
+      const events = read(prev.seq, b.seq);
+      if (!b.result && events.some(seen) && ['rest', 'task_done'].includes(endedBy(prev.seq, b.seq) ?? '')) break;
+      cut.push({ events, said: (ev?.text ?? '').trim() });
+    }
+    const out: E[] = [];
+    let his = false;
+    for (const { events, said } of cut.reverse()) {
+      const at = events.find((e) => seen(e) && e.ts >= since
+        && (e.data.from === OWNER ? this.get(String(e.data.id))?.shift_id === row.id : his && e.data.from === 'hq' && goesOn(String(e.data.id))));
+      if (!at) continue;
+      his = true;
+      out.push(...events.filter((e) => e.seq >= at.seq && !(e.type === 'engine.text' && said && String(e.data.ev?.text ?? '').trim() === said)));
+    }
+    return out;
   }
 
   /**

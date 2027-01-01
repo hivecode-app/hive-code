@@ -2,12 +2,14 @@
 // shift-host answers Claude's hook_callback with it, inside its own process (docs/decisions/0002).
 import { companyDirOf, ENV, ownerReviewsOfRepo, readServersData, serversDirOf, shiftCompanyHome, shiftDir, statePaths, WAKE_HOOK_EVENT } from '@company/shared';
 import { checkAuthority } from './authority.ts';
-import { companyRepo, contractGate } from './contract.ts';
+import { companyRepo, contractGate, localTree } from './contract.ts';
 import { bounded, checkToolUse, companySetupPending, PATCH_TOOL, patchTargets, TooComplex } from './guard.ts';
 import { HEAVY_EVENT, heavyCall } from './heavy.ts';
 import { checkMerge, detectMerges, type GhRun, type OwnersFor } from './merge.ts';
 import { CARD_EVENT, serverCard, SETTLED_EVENT, settledAsk } from './server-card.ts';
+import { checkRemotePower } from './remote-power.ts';
 import { appendSpool, logHookError, UNKNOWN_SHIFT } from './spool.ts';
+import { checkTmpGlob } from './tmp-glob.ts';
 import { wakeFromTool } from './wake.ts';
 
 export interface PreToolUseOutput {
@@ -87,7 +89,7 @@ async function mergeGate(payload: unknown, o: PreToolUseOptions): Promise<string
       ? (repo) => ({ ...ownerReviewsOfRepo(companyDirOf(home), repo), self: o.env[ENV.identity] || undefined })
       : undefined;
     // A PR in the company's own repo (COMPANY_HOME's origin): check:contract on its head too.
-    const contract = home ? contractGate(() => companyRepo(home), undefined, deadline.signal) : undefined;
+    const contract = home ? contractGate(() => companyRepo(home), localTree(home), deadline.signal) : undefined;
     try { return await Promise.race([checkMerge(command, cwd, o.gh, undefined, owners, contract), late]); } finally { clearTimeout(timer); }
   } catch (e) {
     logHookError(o.stateRoot, 'merge-gate', e);
@@ -126,6 +128,9 @@ function guardReason(payload: unknown, o: PreToolUseOptions): string | null {
     reason = bounded(() => checkToolUse(input, { repo: o.env[ENV.repo], company: o.env[ENV.home], identity: o.env[ENV.identity],
       setupPending: companySetupPending(o.env[ENV.home]) }));
   } catch (e) { reason = failed('guard', e); }
+  // A delete by pattern in the /tmp every shift shares, and a restart of another server over ssh that does not say it is deliberate.
+  if (!reason) try { reason = bounded(() => checkTmpGlob(input, o.env.TMPDIR)); } catch (e) { reason = failed('tmp-glob', e); }
+  if (!reason) try { reason = bounded(() => checkRemotePower(input)); } catch (e) { reason = failed('remote-power', e); }
   return reason;
 }
 

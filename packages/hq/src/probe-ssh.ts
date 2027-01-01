@@ -90,9 +90,9 @@ export const remoteSeconds = (timeoutMs: number): number => Math.max(1, Math.flo
 /** `cmd` under `timeout` on the server: TERM to everything it started there (the whole pipe: `timeout` leads their process group), so a
  *  script's own cleanup runs, and KILL a second later if the shell itself didn't end. A process in the pipe that ignores TERM (kubectl and
  *  awk don't) would stay. In the login shell, as ssh would have run it. A server with no `timeout`, or one without `-k` (macOS, BSD, an
- *  old busybox), runs the command as ssh alone would. All of it inside `sh`, since the login shell may be fish or csh. */
+ *  old busybox), runs the command as ssh alone would. One too busy to answer that check (124, 137) has it. All of it inside `sh`, since the login shell may be fish or csh. */
 export const boundedCommand = (cmd: string, seconds: number): string =>
-  `sh -c ${q('s=${SHELL:-sh}; if timeout -k 1 1 true >/dev/null 2>&1 </dev/null; then exec timeout -k 1 "$1" "$s" -c "$2"; fi; exec "$s" -c "$2"')} sh ${seconds} ${q(cmd)}`;
+  `sh -c ${q('s=${SHELL:-sh}; timeout -k 1 5 true >/dev/null 2>&1 </dev/null; case $? in 0|124|137) exec timeout -k 1 "$1" "$s" -c "$2";; esac; exec "$s" -c "$2"')} sh ${seconds} ${q(cmd)}`;
 
 /** runSsh whose command ends by itself on the server when its time is up. Each run by its own time: a second one (sharedSsh) has less. */
 export const bounded = (run: SshRun): SshRun => async (args, input, timeoutMs = 60_000) => {

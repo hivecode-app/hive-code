@@ -88,6 +88,12 @@ test('probe ssh: a server with no `timeout`, or one without -k, runs the command
       assert.deepEqual([r.status, r.stdout, r.stderr], [3, 'got in\n', "it's\n"], timeout ?? 'none');
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
+  // A `timeout` whose check ran out is there: the server is only slow.
+  const slow = mkdtempSync(join(tmpdir(), 'probe-ssh-'));
+  try {
+    writeFileSync(join(slow, 'timeout'), '#!/bin/sh\n[ "$4" = true ] && exit 124\necho limited\n', { mode: 0o755 });
+    assert.equal(spawnSync('/bin/sh', ['-c', boundedCommand('echo plain', 5)], { encoding: 'utf8', env: { PATH: `${slow}:${process.env.PATH}`, SHELL: '/bin/sh' } }).stdout, 'limited\n');
+  } finally { rmSync(slow, { recursive: true, force: true }); }
   // fish and csh have no ${x:-y}: outside the single quotes there is nothing for the login shell to expand.
   assert.doesNotMatch(boundedCommand('df -P /', 5).replace(/'[^']*'/g, ''), /[$`{}"]/);
 });
@@ -261,15 +267,23 @@ test('unread: a kind whose `prepare` throws is a round with no answer, and the o
 test('unread: what a given-up round of the root signals reads later is dropped', async () => {
   const env = await makeEnv({ projects: charter(entry('roots', 'cluster: root@h1')) });
   try {
-    const { roots } = env.hq.probes;
-    const was = roots.collect;
-    let observed = 0;
-    roots.observe = () => { observed++; return []; };
-    roots.collect = async () => { throw new Error('late'); };
-    assert.equal(await roots.round('lumo/roots', {} as never, 1, () => true), 'unknown');
-    assert.equal(env.hq.store.getMeta('roots.unknown.lumo/roots') ?? null, null, 'not counted');
-    assert.equal(observed, 0);
-    roots.collect = was;
+    const { hq } = env, { roots } = hq.probes;
+    hq.probes.reload();
+    const answers: ((text: string) => void)[] = [];
+    let judged = 0;
+    roots.observe = () => { judged++; return []; };
+    roots.collect = () => new Promise((r) => { answers.push(r); });
+    hq.probes.limitMs = () => 5;
+    await hq.probes.clusterRound(hq.probes.probes[0]!);
+    answers[0]!('');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(hq.store.getMeta('roots.unknown.lumo/roots') ?? null, null, 'not counted');
+    assert.equal(judged, 0);
+    hq.probes.limitMs = () => 20_000;
+    const inTime = hq.probes.clusterRound(hq.probes.probes[0]!);
+    answers[1]!('');
+    await inTime;
+    assert.equal(hq.store.getMeta('roots.unknown.lumo/roots'), '1', 'the same answer in time is');
   } finally { await env.cleanup(); }
 });
 

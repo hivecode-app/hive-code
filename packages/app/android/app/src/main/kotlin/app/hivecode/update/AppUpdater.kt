@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import androidx.core.content.IntentCompat
@@ -15,6 +16,8 @@ import androidx.core.content.pm.PackageInfoCompat
 import androidx.core.net.toUri
 import app.hivecode.hq.HqClient
 import okhttp3.Call
+import java.io.EOFException
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.lang.ref.WeakReference
@@ -28,7 +31,7 @@ import kotlin.concurrent.thread
  * committed; Android shows its own install confirmation and replaces the app.
  *
  * Events to Dart (NativeBridge "update"): {state: downloading, received, total}, {state: installing},
- * {state: cancelled}, {state: aborted} (he closed Android's dialog), {state: failed, reason}.
+ * {state: cancelled}, {state: aborted} (he closed Android's dialog), {state: failed, reason, error, detail}.
  */
 object AppUpdater {
     private const val TAG = "AppUpdater"
@@ -89,12 +92,12 @@ object AppUpdater {
         val installer = ctx.packageManager.packageInstaller
         var sessionId = -1
         var committed = false
+        var got = 0L
+        var opens = 0
+        val began = SystemClock.elapsedRealtime()
         try {
-            val c = HqClient.from(ctx)?.download(path) ?: throw UpdateFailure("not_configured")
-            call = c
-            c.execute().use { res ->
-                if (!res.isSuccessful) throw UpdateFailure("download")
-                val body = res.body ?: throw UpdateFailure("download")
+            val hq = HqClient.from(ctx) ?: throw UpdateFailure("not_configured")
+            val opened = step("session") {
                 val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
                     setAppPackageName(ctx.packageName)
                     setSize(bytes)
@@ -106,15 +109,21 @@ object AppUpdater {
                 installer.mySessions.forEach { runCatching { installer.abandonSession(it.sessionId) } }
                 sessionId = installer.createSession(params)
                 liveSession = sessionId
-                installer.openSession(sessionId).use { session ->
+                installer.openSession(sessionId)
+            }
+            opened.use { session ->
+                step("write") {
                     session.openWrite("base.apk", 0, bytes).use { out ->
-                        ApkStream.copyVerified(body.byteStream(), out, bytes, sha256, { cancelled }) { received ->
+                        ApkStream.copyVerified({ from -> opens++; open(hq, path, from) }, out, bytes, sha256, { cancelled }) { received ->
+                            got = received
                             emit(mapOf("state" to "downloading", "received" to received, "total" to bytes))
                         }
                         session.fsync(out)
                     }
-                    if (cancelled) throw UpdateCancelled()
-                    emit(mapOf("state" to "installing"))
+                }
+                if (cancelled) throw UpdateCancelled()
+                emit(mapOf("state" to "installing"))
+                step("commit") {
                     val intent = Intent(ctx, UpdateReceiver::class.java).setPackage(ctx.packageName)
                     // Mutable: the installer adds the status extras to it.
                     val pi = PendingIntent.getBroadcast(ctx, sessionId, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
@@ -123,22 +132,68 @@ object AppUpdater {
                     committed = true
                 }
             }
-        } catch (e: UpdateFailure) {
-            awaiting = false
-            emit(mapOf("state" to "failed", "reason" to e.reason))
         } catch (e: Exception) {
             awaiting = false
             // A cancel closes the socket under the read: that is a cancel, not a failure.
             if (cancelled) emit(mapOf("state" to "cancelled"))
             else {
                 Log.w(TAG, "update failed", e)
-                emit(mapOf("state" to "failed", "reason" to "download"))
+                val f = e as? UpdateFailure ?: UpdateFailure("unexpected", cause = e)
+                val secs = (SystemClock.elapsedRealtime() - began) / 1000
+                emitFailed(f.reason, f.error, listOfNotNull(f.cause?.toString(), "$got of $bytes bytes", "${secs}s", "requests: $opens").joinToString(" · "))
             }
         } finally {
             call = null
             busy = false
             if (sessionId >= 0 && !committed) runCatching { installer.abandonSession(sessionId) }
         }
+    }
+
+    /** [reason] is the step that failed, [error] what failed it, [detail] the rest: both go to hq, not to the screen. */
+    private fun emitFailed(reason: String, error: String?, detail: String?) =
+        emit(mapOf("state" to "failed", "reason" to reason, "error" to error, "detail" to detail))
+
+    /** Any exception in [block] is a failure of this step, unless it already says which one. */
+    private inline fun <T> step(reason: String, block: () -> T): T = try {
+        block()
+    } catch (e: UpdateFailure) {
+        throw e
+    } catch (e: UpdateCancelled) {
+        throw e
+    } catch (e: Exception) {
+        throw UpdateFailure(reason, cause = e)
+    }
+
+    /** The APK from byte [from] on. An IOException is worth another try; an [UpdateFailure] is not. */
+    private fun open(hq: HqClient, path: String, from: Long): InputStream {
+        val c = hq.download(path, from) ?: throw UpdateFailure("not_configured")
+        call = c
+        // A cancel that came just before reached the call of the previous try.
+        if (cancelled) c.cancel()
+        val res = c.execute()
+        val body = res.body
+        if (!res.isSuccessful || body == null) {
+            res.close()
+            // 5xx: hq is restarting (Caddy answers for it). 4xx: this version is gone, or the token is.
+            if (res.code >= 500) throw IOException("http ${res.code}")
+            throw UpdateFailure("download", when (res.code) {
+                // Words: hq groups the same error with other numbers as one.
+                401, 403 -> "not allowed"
+                404 -> "version gone"
+                else -> "http ${res.code}"
+            })
+        }
+        val input = body.byteStream()
+        // Not a part (206): the whole file again, so what is already written is skipped.
+        if (from > 0 && res.code != 206) {
+            try {
+                ApkStream.skip(input, from)
+            } catch (e: IOException) {
+                res.close()
+                throw e
+            }
+        }
+        return input
     }
 
     /**
@@ -172,6 +227,16 @@ object AppUpdater {
         return info.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
     }
 
+    /** A word, not the number: hq groups the same error with other numbers as one. */
+    private fun statusName(status: Int): String = when (status) {
+        PackageInstaller.STATUS_FAILURE_BLOCKED -> "blocked"
+        PackageInstaller.STATUS_FAILURE_CONFLICT -> "conflict"
+        PackageInstaller.STATUS_FAILURE_INCOMPATIBLE -> "incompatible"
+        PackageInstaller.STATUS_FAILURE_INVALID -> "invalid"
+        PackageInstaller.STATUS_FAILURE_STORAGE -> "storage"
+        else -> "failure"
+    }
+
     /** From [UpdateReceiver]: what Android did with the committed session. */
     internal fun onStatus(ctx: Context, intent: Intent) {
         // A late answer about a session a newer tap replaced: not about this install.
@@ -183,7 +248,7 @@ object AppUpdater {
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
                 val c = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_INTENT, Intent::class.java)
                 if (c == null) {
-                    emit(mapOf("state" to "failed", "reason" to "install"))
+                    emitFailed("install", "no confirm intent", null)
                     return
                 }
                 confirm = c
@@ -194,8 +259,9 @@ object AppUpdater {
             PackageInstaller.STATUS_SUCCESS -> Unit
             PackageInstaller.STATUS_FAILURE_ABORTED -> emit(mapOf("state" to "aborted"))
             else -> {
-                Log.w(TAG, "install failed: $status ${intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)}")
-                emit(mapOf("state" to "failed", "reason" to "install"))
+                val message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
+                Log.w(TAG, "install failed: $status $message")
+                emitFailed("install", statusName(status), "status $status: $message")
             }
         }
     }
@@ -206,35 +272,85 @@ class UpdateReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) = AppUpdater.onStatus(context, intent)
 }
 
-class UpdateFailure(val reason: String) : Exception(reason)
+/** [reason]: the step that failed. [error]: what failed it, short and the same every time (hq groups by it). */
+class UpdateFailure(val reason: String, error: String? = null, cause: Throwable? = null) : Exception(reason, cause) {
+    val error: String? = error ?: cause?.javaClass?.simpleName
+}
 class UpdateCancelled : Exception("cancelled")
 
 /** The download loop, apart from Android so a JVM test can run it. */
 object ApkStream {
+    /** Waits before asking again after a break. Any new byte starts the count over. */
+    private val WAITS_MS = longArrayOf(1_000, 3_000, 6_000, 12_000)
+
     /**
-     * Copies exactly [bytes] bytes, reporting progress at most once per percent, and throws
-     * [UpdateFailure] ("integrity") when the size or sha256 differ from what hq announced.
+     * Copies exactly [bytes] bytes, reporting progress at most once per percent. [open] gives the file
+     * from an offset: a phone network drops a download of 30 MB midway, so a read that breaks goes on
+     * from the byte it reached, and fails ("download") only after [WAITS_MS] tries in a row with nothing new.
+     * A failed write to the phone is "write", a size or sha256 other than hq announced is "integrity".
      */
-    fun copyVerified(input: InputStream, out: OutputStream, bytes: Long, sha256: String, cancelled: () -> Boolean, progress: (Long) -> Unit) {
+    fun copyVerified(
+        open: (Long) -> InputStream,
+        out: OutputStream,
+        bytes: Long,
+        sha256: String,
+        cancelled: () -> Boolean,
+        sleep: (Long) -> Unit = Thread::sleep,
+        progress: (Long) -> Unit,
+    ) {
         val md = MessageDigest.getInstance("SHA-256")
         val buf = ByteArray(64 * 1024)
         var received = 0L
         var lastPct = -1L
-        while (true) {
-            if (cancelled()) throw UpdateCancelled()
-            val n = input.read(buf)
-            if (n < 0) break
-            received += n
-            if (received > bytes) throw UpdateFailure("integrity")
-            md.update(buf, 0, n)
-            out.write(buf, 0, n)
-            val pct = received * 100 / bytes
-            if (pct != lastPct) {
-                lastPct = pct
-                progress(received)
+        var tries = 0
+        while (received < bytes) {
+            val from = received
+            try {
+                if (cancelled()) throw UpdateCancelled()
+                open(from).use { input ->
+                    while (true) {
+                        if (cancelled()) throw UpdateCancelled()
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        received += n
+                        if (received > bytes) throw UpdateFailure("integrity", "too long")
+                        md.update(buf, 0, n)
+                        try {
+                            out.write(buf, 0, n)
+                        } catch (e: IOException) {
+                            throw UpdateFailure("write", cause = e)
+                        }
+                        val pct = received * 100 / bytes
+                        if (pct != lastPct) {
+                            lastPct = pct
+                            progress(received)
+                        }
+                    }
+                }
+                if (received < bytes) throw EOFException("ended early")
+            } catch (e: IOException) {
+                if (received > from) tries = 0
+                if (received == bytes) break // Everything is here; only the close failed.
+                if (tries == WAITS_MS.size) throw UpdateFailure("download", cause = e)
+                var left = WAITS_MS[tries++]
+                while (left > 0 && !cancelled()) {
+                    sleep(minOf(left, 250))
+                    left -= 250
+                }
             }
         }
         val hex = md.digest().joinToString("") { "%02x".format(it) }
-        if (received != bytes || hex != sha256) throw UpdateFailure("integrity")
+        if (hex != sha256) throw UpdateFailure("integrity", "sha256")
+    }
+
+    /** Reads past [count] bytes. */
+    fun skip(input: InputStream, count: Long) {
+        val buf = ByteArray(64 * 1024)
+        var left = count
+        while (left > 0) {
+            val n = input.read(buf, 0, minOf(left, buf.size.toLong()).toInt())
+            if (n < 0) throw EOFException("ended early")
+            left -= n
+        }
     }
 }
