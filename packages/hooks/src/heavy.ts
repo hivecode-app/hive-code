@@ -281,13 +281,13 @@ function classify(words: string[], doc?: string): Found | null {
 /** How many xargs runs at once: `-P 4`, `-P4`, `--max-procs=4`; 0 is as many as there are. */
 function xargsProcs(words: string[]): number {
   for (let i = 0; i < words.length; i++) {
-    const m = /^(?:-P|--max-procs=?)(\d*)$/.exec(words[i]!);
+    const m = /^(?:-[a-zA-Z0-9]*P|--max-procs=?)(\d*)$/.exec(words[i]!);
     if (m) return Number(m[1] || words[i + 1]) || MANY_FILES;
   }
   return 1;
 }
 
-const LOOP_LIST = (w: string): number => (/[*$`?]/.test(w) ? MANY_FILES : /\{([^{}]*,[^{}]*)\}/.exec(w)?.[1]!.split(',').length ?? 1);
+const LOOP_LIST = (w: string): number => (/[*$`?]|\{\w+\.\.\w+/.test(w) ? MANY_FILES : /\{([^{}]*,[^{}]*)\}/.exec(w)?.[1]!.split(',').length ?? 1);
 
 /**
  * On 01/01 one worker had 12 test files at 4 at a time, 15 processes of node and 1.5GB, outside the queue: each run was of one
@@ -482,7 +482,7 @@ export function heavyCall(input: Record<string, unknown> & { command: string }, 
   const time = codex ? {} : { timeout: background ? BACKGROUND_MS : FOREGROUND_MS };
   return {
     hit, input: { ...input, command: q.command, ...time },
-    text: `\`${hit.what}\` is a heavy run, so it went into the queue (\`company-run\`): it waits for its turn for as long as it takes, says what it waits for, and then runs. Exit code 75 is not a failure: this terminal was about to end, and the command goes on without it, in its place in the queue or running. Do not start it again; its exit code and the end of its output reach you in a message, also after you ended the turn. Exit code 137 means it was stopped because it filled its memory, not that a test failed: read what its output says before you run it again. It is stopped after an hour of running, so a watcher or a server does not belong in it. `
+    text: `\`${hit.what}\` is a heavy run, so it went into the queue (\`company-run\`): it waits for its turn for as long as it takes, says what it waits for, and then runs. Exit code 75 is not a failure: this terminal was about to end, and the command goes on without it, in its place in the queue or running. Do not start it again; its exit code and the end of its output reach you in a message, also after you ended the turn. What came after it with \`&&\` did not run: that part is yours to run when the message comes. Exit code 137 means it was stopped because it filled its memory, not that a test failed: read what its output says before you run it again. It is stopped after an hour of running, so a watcher or a server does not belong in it. `
       + (/ side by side$/.test(hit.what) ? 'All of it runs in one place, in a shell of its own: a `cd` or a variable in it does not reach your next command. ' : '')
       + (codex ? 'Keep polling it until it ends or says 75, which takes 10 minutes at the most, and do not end the turn before.' : 'If it moves to the background, do not start it again: you are called back when it ends.'),
   };

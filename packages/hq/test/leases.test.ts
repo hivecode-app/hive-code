@@ -636,7 +636,7 @@ test('a run without a terminal leaves the queue when its worker cancels it, when
     await leave(env, two.lease);
     const gone = await c({ class: 'build', run: 'r4' });
     await leave(env, gone.lease, 'same', 'eli');
-    db.prepare(`UPDATE tasks SET state = 'done' WHERE identity = 'amit'`).run();
+    db.prepare(`UPDATE tasks SET state = 'closed' WHERE identity = 'amit'`).run();
     leases.sweep();
     assert.deepEqual([reason(two.lease), mail(db, two.lease)], ['task-closed', undefined]);
     assert.equal(reason(gone.lease), null);
@@ -716,14 +716,14 @@ test('company-run whose terminal ends while it waits: the command runs when its 
 test('company-run whose terminal ends while the command runs: it runs on, and its worker gets the end of it; the terminal showed what there was', async () => {
   const { db, start, log, go, hold, close } = await real();
   try {
-    const one = start('ac-ceo', 'a-1', `echo begins; ${hold}; echo ends; exit 5`, 4);
+    const one = start('ac-ceo', 'a-1', `echo begins; ${hold}; echo ends; seq 1000 9999 >&2; echo broke >&2; exit 5`, 4);
     assert.equal(await one.done, 75);
     assert.equal(one.out(), 'begins\n');
     assert.match(one.err(), /ממשיכה ברקע/);
     writeFileSync(go, '');
     await until(() => !!mail(db, 'lease-1'), 20_000);
     assert.equal(readFileSync(log, 'utf8'), 'one\none-end\n');
-    assert.match(mail(db, 'lease-1')!.body, /קוד יציאה 5[\s\S]*begins\nends/);
+    assert.match(mail(db, 'lease-1')!.body, /קוד יציאה 5[\s\S]*lease-1\.log`[\s\S]*lease-1\.err`[\s\S]*begins\nends\nstderr:[\s\S]*broke$/);
   } finally { await close(); }
 });
 

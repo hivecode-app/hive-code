@@ -248,6 +248,8 @@ test('many runs of one test file at once take a place together; a few, or one af
     `for f in a b c d; do ${T} test/$f.test.ts & done; wait`,
     `T="${T}"; ($T a.test.ts | tail -3) & ($T b.test.ts | tail -3) & $T c.test.ts; wait`,
     `t() { ${T} "$1" | tail -3; }; t a.test.ts & t b.test.ts & t c.test.ts & wait`,
+    `for i in {1..12}; do ${T} a.test.ts & done; wait`,
+    `ls | xargs -n1P4 -I{} sh -c '${T} {}.test.ts'`,
     `npx jest a.test.ts & npx jest b.test.ts & npx jest c.test.ts & wait`,
   ]) {
     const q = queued(c, NOW)!;

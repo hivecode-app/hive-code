@@ -143,7 +143,7 @@ function startDetached(of: string, followed: boolean): ReturnType<typeof spawn> 
   const out = openSync(fileOf(of, 'log'), 'a', 0o600); const err = followed ? openSync(fileOf(of, 'err'), 'a', 0o600) : out;
   const self = [process.execPath, ...process.execArgv, process.argv[1]!, '--detached', key, '--lease', of, ...(followed ? ['--follower', String(process.pid)] : []), '--', ...cmd];
   const scope = spawnSync('systemd-run', ['--user', '--scope', '--quiet', '--collect', '--', 'true'], { stdio: 'ignore', timeout: 15_000 }).status === 0
-    ? ['systemd-run', '--user', '--scope', '--quiet', '--collect', `--unit=company-detached-${of}`, '--'] : [];
+    ? ['systemd-run', '--user', '--scope', '--quiet', '--collect', `--unit=company-detached-${of}-${process.pid}`, '--'] : [];
   const [file, ...args] = [...scope, ...self];
   const child = spawn(file!, args, { detached: true, stdio: [isatty(0) ? 'ignore' : 'inherit', out, err] });
   child.unref();
@@ -182,7 +182,7 @@ async function follow(of: string): Promise<never> {
       const left = await detach(of).catch(() => null);
       if (left && left.status !== 'released') {
         await show();
-        say(`הפקודה עוד רצה, והיא ממשיכה ברקע: התוצאה תגיע בהודעה (${of}, קוד ${BUSY}). לא להריץ אותה שוב. הפלט: ${fileOf(of, 'log')}. לביטול: \`release\` עם \`lease: "${of}"\``);
+        say(`הפקודה עוד רצה, והיא ממשיכה ברקע: התוצאה תגיע בהודעה (${of}, קוד ${BUSY}). לא להריץ אותה שוב. הפלט: ${fileOf(of, 'log')}, והשגיאות ב-${fileOf(of, 'err')}. לביטול: \`release\` עם \`lease: "${of}"\``);
         process.exit(BUSY);
       }
     }
@@ -307,18 +307,26 @@ function answer(text: string): void {
 }
 
 /** The last lines of what it wrote, for the message. */
-function tail(file: string): string {
-  try { return readFileSync(file, 'utf8').slice(-4000).split('\n').slice(-20).join('\n').slice(-TAIL).trim(); } catch { return ''; }
+function tail(file: string, chars: number): string {
+  try {
+    const fd = openSync(file, 'r');
+    try {
+      const size = fstatSync(fd).size; const buf = Buffer.alloc(Math.min(size, 16_384));
+      readSync(fd, buf, 0, buf.length, size - buf.length);
+      return buf.toString('utf8').split('\n').slice(-20).join('\n').slice(-chars).trim();
+    } finally { closeSync(fd); }
+  } catch { return ''; }
 }
 
 /** The end of a run in a process of its own: to the terminal that shows it, when there is one, and to hq, also when it is down for now: the worker waits for this. */
 async function finishDetached(code: number, body: Record<string, unknown>, text: (times: number) => string): Promise<void> {
   let orphan = false;
   if (parsed.follower) try { process.kill(parsed.follower, 0); } catch { orphan = true; }
-  const output = [tail(fileOf(lease, 'log')), tail(fileOf(lease, 'err'))].filter(Boolean).join('\n').slice(-TAIL);
+  const errors = tail(fileOf(lease, 'err'), TAIL / 2); // a share of its own: a long stderr does not push the summary of the tests out
+  const output = [tail(fileOf(lease, 'log'), TAIL), errors && `stderr:\n${errors}`].filter(Boolean).join('\n');
   let shown = false;
   for (const since = Date.now(); Date.now() - since < 3600_000; await sleep(POLL_MS)) {
-    const r = await call({ op: 'finish', ...body, output, ...(orphan ? { orphan } : {}) }).catch(() => null);
+    const r = await call({ op: 'finish', ...body, output, ...(errors ? { errors: true } : {}), ...(orphan ? { orphan } : {}) }).catch(() => null);
     const done = !!r && r.status < 500;
     if (!shown) { // one try of hq first: what the terminal says counts the stops
       shown = true;

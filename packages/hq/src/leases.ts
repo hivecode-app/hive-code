@@ -745,8 +745,9 @@ export class Leases {
   }
 
   /** What came of a run that went on without a terminal, to whoever asked for it. */
-  private tellRun(r: LeaseRow, what: string, more: string): void {
-    const log = r.attached_at ? ` הפלט המלא: \`${join(this.hq.cfg.stateDir, LOG_DIR, `${leaseName(r.id)}.log`)}\`${r.machine === LOCAL ? '' : ', במכונה של העבודה'}.` : '';
+  private tellRun(r: LeaseRow, what: string, more: string, errors = false): void {
+    const file = join(this.hq.cfg.stateDir, LOG_DIR, leaseName(r.id));
+    const log = r.attached_at ? ` הפלט המלא: \`${file}.log\`${errors ? `, והשגיאות (stderr): \`${file}.err\`` : ''}${r.machine === LOCAL ? '' : ', במכונה של העבודה'}.` : '';
     this.hq.mailbox.tell({
       msg_id: `${leaseName(r.id)}-ended`, from: 'hq', to: r.identity, kind: 'system', priority: 'next', ...(r.task ? { ref: `task-${r.task}` } : {}),
       body: `הריצה שהמשיכה ברקע ${what}. ${r.note ? `\`${r.note}\` ` : ''}(${leaseName(r.id)}, ${r.class}).${log}\n${more}`,
@@ -828,7 +829,7 @@ export class Leases {
     if (ended && (detached(r) || b.orphan === true)) {
       const out = (asS(b.output) ?? '').trim();
       this.tellRun(r, `הסתיימה עם קוד יציאה ${code ?? 'לא ידוע'}, אחרי ${mins((r.granted_at ?? r.created_at) - r.created_at)} דקות בתור ו-${mins(this.now() - (r.granted_at ?? this.now()))} דקות ריצה`,
-        `${cmd ? `${memoryStopText({ command: cmd.join(' '), limitMb: r.mem_mb, where: 'queue', times: times! })}\n` : ''}${out ? `סוף הפלט:\n${out}` : 'היא לא כתבה פלט.'}`);
+        `${cmd ? `${memoryStopText({ command: cmd.join(' '), limitMb: r.mem_mb, where: 'queue', times: times! })}\n` : ''}${out ? `סוף הפלט:\n${out}` : 'היא לא כתבה פלט.'}`, b.errors === true);
     }
     return { ok: true, ...(times ? { times } : {}) };
   }
@@ -841,7 +842,7 @@ export class Leases {
     const now = this.now();
     // After hq itself was down the beats could not arrive: the clock of a beat starts when hq did.
     for (const r of this.list()) {
-      if (detached(r) && r.task && (this.db.prepare('SELECT state FROM tasks WHERE id = ?').get(r.task) as { state: string } | undefined)?.state === 'done') { this.end(r.id, 'task-closed'); continue; }
+      if (detached(r) && r.task && ['done', 'closed'].includes((this.db.prepare('SELECT state FROM tasks WHERE id = ?').get(r.task) as { state: string } | undefined)?.state ?? '')) { this.end(r.id, 'task-closed'); continue; }
       if (r.state === 'queued') {
         // A run could not ask while hq was down: its silence counts from when hq is up.
         if (r.run_key ? now - Math.max(r.polled_at, this.startedAt) > RUN_LOST_MS : now - r.polled_at > ABANDONED_MS) this.end(r.id, 'abandoned');
