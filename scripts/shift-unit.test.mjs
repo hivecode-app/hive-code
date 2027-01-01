@@ -18,7 +18,7 @@ const OWN = /^(Description|WorkingDirectory|ExecStart|WantedBy|Slice|MemoryHigh|
 const shared = (text) => lines(text).filter((l) => !OWN.test(l));
 
 /** node-install.sh <node> --update against a home that is also the node, its engine step stubbed: what it leaves there. */
-function update({ own }) {
+function update({ own, gb = 24 }) {
   const h = mkdtempSync(join(tmpdir(), 'shift-unit-'));
   const units = own ? join(h, '.config/systemd/user') : join(h, 'etc-systemd-system');
   const log = join(h, 'systemctl.log');
@@ -30,6 +30,7 @@ function update({ own }) {
   writeFileSync(join(h, 'bin/ssh'), `#!/bin/bash
 c="\${@: -1}"
 case "$c" in
+  *"/proc/meminfo"*) printf '${gb * 1024 * 1024}' ;;
   *"bash -lc"*) printf '/opt/its/own/bin:/usr/bin' ;;
   *"tar -C"*|*"bash -s"*) c="\${c//\\/etc\\/systemd\\/system/${units}}"; exec bash -c "export PATH=${h}/bin:$PATH; \${c#*; }" ;;
   *) [ -t 0 ] || true ;;
@@ -49,7 +50,7 @@ for (const own of [true, false]) {
     const n = update({ own });
     const main = readFileSync(TEMPLATE, 'utf8');
     assert.deepEqual(shared(n.unit), shared(main));
-    for (const l of [`Slice=${SLICE[own ? 'user' : 'system']}`, 'MemoryHigh=8G', 'MemorySwapMax=1G', 'OOMPolicy=continue', 'OOMScoreAdjust=500', 'Nice=5']) assert.ok(lines(n.unit).includes(l), l);
+    for (const l of [`Slice=${SLICE[own ? 'user' : 'system']}`, 'MemoryHigh=8192M', 'MemorySwapMax=1G', 'OOMPolicy=continue', 'OOMScoreAdjust=500', 'Nice=5']) assert.ok(lines(n.unit).includes(l), l);
     assert.equal(n.slice, readFileSync(join(SRC, 'app-shifts.slice'), 'utf8'), 'the slice: the same file');
     assert.equal(n.node, readFileSync(join(SRC, 'app-shifts.node.conf'), 'utf8'));
     assert.match(n.log, own ? /^--user daemon-reload$/m : /^daemon-reload$/m);
@@ -77,10 +78,25 @@ test("a node's ceiling is under the main server's, and on 24G holds one shift at
   assert.ok(pct('app-shifts.node.conf', 'MemoryHigh') / 100 * 24 >= 8 + 1.5);
 });
 
+test('on a small node a shift meets its own limit before the ceiling of all of them', () => {
+  const pct = Number(/^MemoryHigh=(\d+)%$/m.exec(readFileSync(join(SRC, 'app-shifts.node.conf'), 'utf8'))[1]);
+  for (const [gb, want] of [[8, 2730], [16, 5461], [24, 8192], [64, 8192]]) {
+    const high = Number(/^MemoryHigh=(\d+)M$/m.exec(update({ own: true, gb }).unit)[1]);
+    assert.equal(high, want, `${gb}G`);
+    assert.ok(high < gb * 1024 * pct / 100, `${gb}G`);
+  }
+});
+
+test('a node whose memory was not read gets no unit with a guessed limit', () => {
+  const r = spawnSync('bash', ['-c', `source "${REPO}/scripts/lib/shift-unit.sh"; shift_memory_high_node ""`], { encoding: 'utf8' });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /was not read/);
+});
+
 test('a template that lost a line the node needs is refused, not written half', () => {
   const bad = join(mkdtempSync(join(tmpdir(), 'shift-unit-')), 't.service');
   writeFileSync(bad, readFileSync(TEMPLATE, 'utf8').replace(/^ExecStart=.*$/m, ''));
-  const r = spawnSync('bash', ['-c', `source "${REPO}/scripts/lib/shift-unit.sh"; shift_unit_node "$1" n1 /h /e /s /bin user`, '_', bad], { encoding: 'utf8' });
+  const r = spawnSync('bash', ['-c', `source "${REPO}/scripts/lib/shift-unit.sh"; shift_unit_node "$1" n1 /h /e /s /bin user 8192M`, '_', bad], { encoding: 'utf8' });
   assert.equal(r.status, 1);
   assert.match(r.stderr, /not as expected/);
 });

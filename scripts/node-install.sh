@@ -93,7 +93,7 @@ update_engine() {
 # The unit of a shift there and the slice of all of them: this machine's own files (lib/shift-unit.sh), so the limits are the
 # same, but for the nodes' lower ceiling (app-shifts.node.conf). With --update too, so a deploy of hq brings a changed limit.
 install_units() {
-  local src="$repo/packages/shift-host/systemd" dir sc kind=system SPATH=/usr/local/bin:/usr/bin:/bin tmp slice live=""
+  local src="$repo/packages/shift-host/systemd" dir sc kind=system SPATH=/usr/local/bin:/usr/bin:/bin tmp slice mem high live=""
   if [[ "$own" == 1 ]]; then
     # The shifts' PATH is its user's login PATH (~/.local/bin, ~/go/bin, /usr/local/go/bin, ~/flutter/bin), after $BIN: a tool
     # its user has is a tool the shifts have.
@@ -105,9 +105,11 @@ install_units() {
   else
     dir=/etc/systemd/system sc=systemctl
   fi
+  mem="$(on "awk '/^MemTotal:/ { print \$2 }' /proc/meminfo" </dev/null)" || mem=""
+  high="$(shift_memory_high_node "$mem")" || exit 1
   tmp="$(mktemp -d)" slice="$(shift_slice_node "$kind")"
   mkdir "$tmp/$slice.d"
-  shift_unit_node "$src/company-shift@.service" "$name" "$H" "$ENGINE" "$NSTATE" "$SPATH" "$kind" >"$tmp/company-shift@.service"
+  shift_unit_node "$src/company-shift@.service" "$name" "$H" "$ENGINE" "$NSTATE" "$SPATH" "$kind" "$high" >"$tmp/company-shift@.service"
   cp "$src/app-shifts.slice" "$tmp/$slice"
   cp "$src/app-shifts.node.conf" "$tmp/$slice.d/node.conf"
   tar -C "$tmp" --mode=u=rwX,go=rX -cf - company-shift@.service "$slice" "$slice.d" \
@@ -116,8 +118,11 @@ install_units() {
   # daemon-reload gives the shifts already running their memory limits; Nice and OOMScoreAdjust are set per process.
   if [[ "$own" == 1 ]]; then
     live="$({ cat "$here/lib/shift-limits.sh"; echo "SHIFT_TEMPLATE=$dir/company-shift@.service XDG_RUNTIME_DIR=/run/user/\$(id -u) shift_limits_live"; } | on "bash -s")" || live=""
+    live="${live:-Nice ו-OOMScoreAdjust לא עודכנו במשמרות שכבר רצות שם, רק בחדשות}"
+  else
+    live="Nice ו-OOMScoreAdjust חלים שם רק על משמרות חדשות"
   fi
-  say "יחידות המשמרת (company-shift@ וה-slice שלהן) על ${sha:0:7}${live:+; $live}"
+  say "יחידות המשמרת (company-shift@ וה-slice שלהן) על ${sha:0:7}; $live"
 }
 
 if [[ "$mode" == "--update" ]]; then update_engine; install_units; exit 0; fi

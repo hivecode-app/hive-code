@@ -260,8 +260,9 @@ if (plan && !scopeWorks) say('אין systemd למשתמש במכונה הזו: �
 const childEnv = !lease ? { ...env, ...(focused && !nested ? {} : { [QUEUED]: '1' }) } : runEnv(mergeEnv(env, plan?.env ?? {}), lease, plan?.task, new URL('../shim', import.meta.url).pathname);
 // Before the command starts: a stop in between would end company-run alone.
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(sig, () => { child.kill(sig); });
-// No scope to give a nice to: company-run's own, which the command inherits. A focused run stays at the worker's priority.
-if (lease && !(plan && scopeWorks) && getPriority() < RUN_NICE) { try { setPriority(RUN_NICE); } catch { /* the command matters more */ } }
+// No scope to give a nice to: company-run's own, which the command inherits. A focused run stays at the worker's priority;
+// a heavy one that goes on without a lease, as when hq is down, does not.
+if ((lease || (!focused && !nested)) && !(plan && scopeWorks) && getPriority() < RUN_NICE) { try { setPriority(RUN_NICE); } catch { /* the command matters more */ } }
 const child = plan && scopeWorks
   ? spawn('systemd-run', systemdRunArgs(lease, plan, cmd, getPriority()), { stdio: 'inherit', env: childEnv })
   : spawn(cmd[0]!, cmd.slice(1), { stdio: 'inherit', env: childEnv });
