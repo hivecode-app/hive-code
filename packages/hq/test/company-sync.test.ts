@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { WalEntry } from '@company/shared';
@@ -241,6 +241,25 @@ test('an error that names a path in the copy is told once, as a path in the chec
     }
     assert.equal(e.told().length, 1);
     assert.ok(e.told()[0]!.body.includes(`${e.home}/company/skills/nope/SKILL.md`));
+  } finally { await e.cleanup(); }
+});
+
+test('company/local partly in git: what git does not hold is there for the check, and a file the commit removes is not', async () => {
+  let seen: string[] = [];
+  const e = await env(async (dir) => { seen = ['kept.md', 'gone.md', 'mine.env', 'sub/mine.env'].filter((f) => existsSync(join(dir, 'company', 'local', f))); return seen.includes('gone.md') ? null : 'a link to gone.md'; });
+  try {
+    e.merge('company/local/kept.md', 'kept\n');
+    e.merge('company/local/sub/kept.md', 'kept\n');
+    e.merge('company/local/gone.md', 'gone\n');
+    assert.equal((await e.hq.companySync.sync()).state, 'advanced');
+    for (const f of ['mine.env', 'sub/mine.env']) writeFileSync(join(e.home, 'company', 'local', f), 'mine\n');
+    const was = e.head();
+    rmSync(join(e.other, 'company', 'local', 'gone.md'));
+    e.merge('company/company.md', '# New\n');
+    assert.equal((await e.hq.companySync.sync()).state, 'invalid');
+    assert.deepEqual(seen, ['kept.md', 'mine.env', 'sub/mine.env']);
+    assert.equal(e.head(), was);
+    assert.equal(e.told().length, 1);
   } finally { await e.cleanup(); }
 });
 

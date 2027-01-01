@@ -4,10 +4,10 @@
 // and a restart of hq read what is checked out, and a broken org.yaml there keeps hq from coming up at all.
 // Nodes need nothing here: each op there first moves their copy to this one's commit (workspace-cli.ts syncCompany).
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { ENGINE_ROOT } from '@company/shared';
 import type { Hq } from './hq.ts';
 import { setupPending } from './onboarding.ts';
@@ -185,11 +185,12 @@ export class CompanySync {
     const dir = mkdtempSync(join(tmpdir(), 'company-check-'));
     try {
       await run('bash', ['-c', 'set -o pipefail; git archive "$1" | tar -x -C "$2"', 'bash', sha, dir], repoDir);
-      // The machine's own part, what git ignores of it (install.sh): the contract may link to it.
-      const [from, to] = [repoDir, dir].map((d) => join(d, 'company', 'local')) as [string, string];
-      if (existsSync(join(dir, 'company')) && existsSync(from)) {
-        mkdirSync(to, { recursive: true });
-        for (const name of readdirSync(from)) if (!existsSync(join(to, name))) symlinkSync(join(from, name), join(to, name));
+      // The machine's own part, what git does not hold of it (install.sh): the contract may link to it. A file the commit removes is not brought back.
+      const own = existsSync(join(dir, 'company')) ? await run('git', ['ls-files', '--others', '--directory', '-z', '--', 'company/local'], repoDir) : '';
+      for (const path of own.split('\0').map((l) => l.replace(/\/$/, '')).filter(Boolean)) {
+        if (existsSync(join(dir, path))) continue;
+        mkdirSync(dirname(join(dir, path)), { recursive: true });
+        symlinkSync(join(repoDir, path), join(dir, path));
       }
       // An error may name a path in the copy. It is told once, so it reads the same every time: as in the checkout.
       return (await this.check(dir))?.replaceAll(dir, repoDir) ?? null;
