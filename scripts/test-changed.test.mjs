@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { testFiles } from './ci-tests.mjs';
@@ -171,4 +171,21 @@ test('a test that failed and then passed is not counted as passed, and is named'
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /Passed: 0\. Failed: 0\.[^]*NOT CHECKED HERE: scripts\/a\.test\.mjs: failed, and passed/);
   assert.match(spawnRun(dir).out, /✔ scripts\/a\.test\.mjs/, 'it runs again the next time');
+});
+
+test('the app: texts changed after they were made into Dart are made again first, and only then', (t) => {
+  const dir = repo(t, { 'packages/app/pubspec.yaml': '', 'packages/app/lib/l10n/app_en.arb': '{}', 'packages/app/test/a_test.dart': '', '.gitignore': '.dart_tool\napp_localizations*.dart\nbin\ncalls\n' });
+  // A flutter that only writes down what it was asked.
+  put(dir, { 'bin/flutter': `#!/bin/sh\necho "$1 $2" >> ${dir}/calls\nexit 1\n`, 'packages/app/.dart_tool/package_config.json': '{}', 'packages/app/lib/l10n/app_localizations.dart': '', 'packages/app/test/a_test.dart': '// x\n' });
+  chmodSync(join(dir, 'bin/flutter'), 0o755);
+  const old = new Date(Date.now() - 60_000);
+  for (const f of ['pubspec.yaml', 'lib/l10n/app_en.arb']) utimesSync(join(dir, 'packages/app', f), old, old);
+  const calls = () => { const r = spawnRun(dir, 'packages/app/test/a_test.dart'); const c = readFileSync(join(dir, 'calls'), 'utf8'); rmSync(join(dir, 'calls')); return [r.code, c.split('\n')[0]]; };
+  const PATH = process.env.PATH;
+  process.env.PATH = `${join(dir, 'bin')}:${PATH}`;
+  try {
+    assert.deepEqual(calls(), [1, 'test -j']);
+    utimesSync(join(dir, 'packages/app/lib/l10n/app_localizations.dart'), new Date(old - 60_000), new Date(old - 60_000));
+    assert.deepEqual(calls(), [1, 'gen-l10n ']);
+  } finally { process.env.PATH = PATH; }
 });

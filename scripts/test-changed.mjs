@@ -220,6 +220,17 @@ export async function main(root, argv) {
     await Promise.all(Array.from({ length: PARALLEL }, worker));
   };
 
+  /** The app's packages and its texts in Dart are made, not in git: after a rebase or a new text they are of the code before it. */
+  const appMade = async () => {
+    const age = (f) => statSync(join(root, 'packages/app', f), { throwIfNoEntry: false })?.mtimeMs ?? 0;
+    const arb = files.filter((f) => f.endsWith('.arb')).map((f) => age(relative('packages/app', f)));
+    for (const [name, made, from] of [['pub get', '.dart_tool/package_config.json', [age('pubspec.yaml'), age('pubspec.lock')]], ['gen-l10n', 'lib/l10n/app_localizations.dart', [...arb, age('l10n.yaml')]]]) {
+      if (age(made) >= Math.max(...from)) continue;
+      const r = await runCommand(['flutter', ...name.split(' ')], { cwd: join(root, 'packages/app'), env });
+      if (r.code) return fail(`flutter ${name}`, r.out);
+    }
+  };
+
   const appTests = async () => {
     if (!left.app.length) return;
     // As many as fit by how long each took the last time.
@@ -255,6 +266,7 @@ export async function main(root, argv) {
   try {
     await Promise.all([...checks.filter((c) => c.stage === 'node').map(check), nodeTests()]);
     const app = checks.filter((c) => c.stage === 'app');
+    if (!failed.length && (left.app.length || app.length)) await appMade();
     if (failed.length) { cut.push(...left.app.map((t) => t.file)); skipped.push(...app.map((c) => c.name)); } else await Promise.all([...app.map(check), appTests()]);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
