@@ -45,8 +45,12 @@ export const staysHis = (i: Pick<InboxItemDTO, 'kind' | 'blocking'>): boolean =>
 export const LOW_ASK = 'model-low-';
 /** Ids of what hq says about a new conversation after a stop (fresh-conversation.ts). To him it is in the worker's name, and answers nothing he asked the worker. */
 export const FRESH_MSG = 'model-fresh-';
+/** Ids of what hq says about a shift that stopped on quota (quota-stops.ts). To him it is in the worker's name too ("did not get to your message"). */
+export const QUOTA_STOP_MSG = 'quota-stop-';
+/** Ids of "we are back" after every account was full (accounts.ts), in the manager's name. */
+const ALL_FULL_BACK_MSG = 'accounts-all-full-back-';
 /** SQL: the message of this id column is the worker's own, not one hq wrote in its name. Every query that takes a worker's message for an answer, a report or its work goes by it. */
-export const OWN_WORDS = (id: string): string => `${id} NOT GLOB '${FRESH_MSG}*'`;
+export const OWN_WORDS = (id: string): string => `(${[FRESH_MSG, QUOTA_STOP_MSG, ALL_FULL_BACK_MSG].map((p) => `${id} NOT GLOB '${p}*'`).join(' AND ')})`;
 /** SQL on `asks`: a question its asker waits on. The one about a fallen model is not: hq asked it, and the work goes on. */
 export const ASKER_WAITS = `state IN ('open','escalated') AND id NOT LIKE '${LOW_ASK}%'`;
 
