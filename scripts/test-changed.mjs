@@ -1,4 +1,4 @@
-// The tests that the change of this branch can break, in about two minutes. The full run is company-ci's.
+// The tests that the change of this branch can break, in a few minutes. The full run is company-ci's.
 //   node scripts/test-changed.mjs                    the checks and the tests near the change, and what was left for CI
 //   node scripts/test-changed.mjs --list             only says what it would run
 //   node scripts/test-changed.mjs <test files>       these tests, to their end
@@ -21,7 +21,7 @@ const BESIDE = 2;
 /** After so many failures the change is broken, and more of them say nothing new. */
 const ENOUGH = 3;
 /** Given to a test that started inside the time, and then stopped. */
-const GRACE_MS = 30_000;
+const grace = (seconds) => Math.min(30_000, seconds * 3000);
 /** The tests give way to the type check beside them: it is one process, and with the same share it was the last to end. */
 const NICE = 5;
 const COMPILE_MS = 180_000;
@@ -137,6 +137,20 @@ export function take(left, cheap, ms) {
 const worth = (t, ms) => ((t.score ?? 0) + (t.changed ? CHANGED : 0)) / (ms(t.file) + (suiteOf(t.file) === 'app' ? 10_000 : 2000));
 
 const shown = (out) => out.slice(Math.max(0, out.lastIndexOf('✖ failing tests:'))).trimEnd();
+/** The app test files for one run of `room`: as many as fit, by how long each took. One that alone fills it goes only when there is no other. */
+export function plan(tests, room, ms) {
+  const long = (t) => ms(t.file) >= room * PARALLEL;
+  const queue = tests.filter((t) => !long(t)); const now = []; const later = tests.filter(long).map((t) => t.file);
+  if (!queue.length && later.length) now.push(later.shift());
+  for (let total = 0; queue.length;) {
+    const { file } = take(queue, now.length % PARALLEL > 0, ms);
+    if (now.length && (total + ms(file)) / PARALLEL > room) { later.push(file); continue; }
+    total += ms(file);
+    now.push(file);
+  }
+  return { now, later };
+}
+
 const secs = (ms) => `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`;
 const some = (list, n = 8) => list.slice(0, n).join(', ') + (list.length > n ? ` and ${list.length - n} more` : '');
 const count = (n, what) => `${n} ${what}${n === 1 ? '' : 's'}`;
@@ -153,6 +167,7 @@ export async function main(root, argv) {
     else { console.error(`unknown flag: ${a}`); return 2; }
   }
   if (!opts.base || !(opts.seconds > 0)) { console.error('--base needs a ref, and --seconds a number'); return 2; }
+  const GRACE_MS = grace(opts.seconds);
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
   const goldens = opts['update-goldens'];
   const say = console.log;
@@ -277,14 +292,9 @@ export async function main(root, argv) {
   const appTests = async () => {
     if (!left.app.length) return;
     // As many as fit by how long each took the last time.
-    const queue = [...left.app]; const now = [];
     const room = Math.max(share, checks.some((c) => c.stage === 'app' && !done(c.name)) ? times.data['flutter analyze'] ?? 0 : 0);
-    for (let total = 0; queue.length;) {
-      const { file } = take(queue, now.length % PARALLEL > 0, took);
-      if (now.length && (total + took(file)) / PARALLEL > room) { cut.push(file); continue; }
-      total += took(file);
-      now.push(file);
-    }
+    const { now, later } = plan(left.app, room, took);
+    cut.push(...later);
     const cache = join(root, 'packages/app/build/test_cache');
     // Kept between runs: without it the app compiles for a minute and more, with it 13 seconds. One that went bad took over 10GB.
     if (sizeOf(cache) > MAX_CACHE) rmSync(cache, { recursive: true, force: true });
@@ -304,8 +314,11 @@ export async function main(root, argv) {
       if (x?.failed && noTester(r.out, f)) flaky.push(f);
       else if (x?.failed || broken) fail(f, x?.failed ? '' : `flutter test ended with code ${r.code}`);
       else if (x?.whole) pass(f, x.ms, x.skipped ? `, ${x.skipped} of ${x.tests} skipped here` : '');
-      // It is long: the next time the shorter ones go before it, or it would take the time of every run and never end.
-      else if (r.code === null) { cut.push(f); times.data[f] = Math.max(room * PARALLEL, times.data[f] ?? 0); }
+      else if (r.code === null) {
+        cut.push(f);
+        // It began and did not end: `plan` lets the shorter ones go first the next time, or it would take the time of every run.
+        if (x && room < Infinity) times.data[f] = Math.max(room * PARALLEL, times.data[f] ?? 0);
+      }
       else fail(f, 'it did not run to its end');
     }
     names.push(...failing(r.out));

@@ -23,7 +23,7 @@ npm ci
 | What | Command |
 |---|---|
 | Type check | `npm run typecheck` |
-| The checks and tests near your change, in about two minutes | `node scripts/test-changed.mjs` |
+| The checks and tests near your change, in a few minutes | `node scripts/test-changed.mjs` |
 | Tests | `npm test` |
 | Contract check (the starter company and the fixtures) | `npm run check:contract` |
 | Installer and deploy scripts | `npm run test:deploy` |

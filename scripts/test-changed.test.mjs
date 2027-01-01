@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { SUITES, testFiles } from './ci-tests.mjs';
 import { changes, graph, reach, related, repoFiles } from './lib/related-tests.mjs';
-import { failing, keys, noTester, olderNode, take, TYPES } from './test-changed.mjs';
+import { failing, keys, noTester, olderNode, plan, take, TYPES } from './test-changed.mjs';
 
 const REPO = join(import.meta.dirname, '..');
 const put = (dir, files) => { for (const [f, text] of Object.entries(files)) { mkdirSync(dirname(join(dir, f)), { recursive: true }); writeFileSync(join(dir, f), text); } };
@@ -154,6 +154,15 @@ test('the order: the closest, or the closest for the time it takes', () => {
   assert.equal(take([...left(), { file: 'far', score: 1, changed: true }], true, ms).changed, true, 'a test that is in the change');
 });
 
+test('the app: a file that fills the time by itself goes only when no other is left, also when it is the closest', () => {
+  const ms = (f) => ({ long: 270_000, mid: 200_000, a: 1000, b: 1000 })[f];
+  const files = (...names) => names.map((file, i) => ({ file, score: 9 - i }));
+  assert.deepEqual(plan(files('long', 'a', 'b'), 90_000, ms), { now: ['a', 'b'], later: ['long'] });
+  assert.deepEqual(plan(files('long'), 90_000, ms), { now: ['long'], later: [] });
+  assert.deepEqual(plan(files('mid', 'mid', 'a'), 90_000, ms), { now: ['mid', 'a'], later: ['mid'] });
+  assert.deepEqual(plan(files('long', 'a'), Infinity, ms).now.sort(), ['a', 'long']);
+});
+
 test('the app: a file whose process did not start is told from one that failed', () => {
   const out = '00:32 +12 -2: loading /r/packages/app/test/a_test.dart [E]\n  Failed to load "/r/packages/app/test/a_test.dart": Unable to connect to flutter_tester process: WebSocketException\n';
   assert.equal(noTester(out, 'packages/app/test/a_test.dart'), true);
@@ -224,6 +233,24 @@ test('the app: an error after a test ended, and a run that ended badly, are not 
     process.env.CODE = '0';
     assert.equal(spawnRun(dir, 'packages/app/test/a_test.dart').code, 0);
   } finally { process.env.PATH = before.PATH; delete process.env.CODE; }
+});
+
+test('the app: only a file that began and did not end is remembered as long', (t) => {
+  const dir = repo(t, { 'packages/app/pubspec.yaml': '', 'packages/app/lib/x.dart': '// 1\n', '.gitignore': 'bin\n.dart_tool\nl10n\n', ...Object.fromEntries(['a', 'b'].map((n) => [`packages/app/test/${n}_test.dart`, "import '../lib/x.dart';\n"])) });
+  const events = [{ type: 'suite', suite: { id: 1, path: 'test/a_test.dart' } }, { type: 'group', group: { suiteID: 1, parentID: null, testCount: 2 } },
+    { type: 'testStart', time: 1, test: { id: 2, suiteID: 1, name: 't' } }, { type: 'testDone', time: 2, testID: 2, result: 'success' }];
+  put(dir, { 'packages/app/lib/x.dart': '// 2\n', 'packages/app/.dart_tool/package_config.json': '{}', 'packages/app/lib/l10n/app_localizations.dart': '',
+    'bin/flutter': `#!/bin/sh\n[ "$1" = analyze ] && exit 0\nfor a; do case "$a" in json:*) cat > "\${a#json:}" <<'E'\n${events.map((e) => JSON.stringify(e)).join('\n')}\nE\n;; esac; done\nexec sleep 100\n` });
+  chmodSync(join(dir, 'bin/flutter'), 0o755);
+  const PATH = process.env.PATH;
+  process.env.PATH = `${join(dir, 'bin')}:${PATH}`;
+  try {
+    const r = spawnRun(dir, '--seconds', '1');
+    assert.match(r.out, /NOT CHECKED HERE: 2 related test files, the time was over/);
+    const times = JSON.parse(readFileSync(join(dir, '.git/test-changed-times.json'), 'utf8'));
+    assert.ok(times['packages/app/test/a_test.dart'] >= 3000);
+    assert.equal(times['packages/app/test/b_test.dart'], undefined);
+  } finally { process.env.PATH = PATH; }
 });
 
 test('the type check covers every package, and finds what a change of another package broke, also with what it learned before', (t) => {
