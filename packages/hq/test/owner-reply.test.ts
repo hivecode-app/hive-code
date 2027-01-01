@@ -258,6 +258,169 @@ test('his message left from an errored turn does not make a later, unrelated tur
   } finally { await env.cleanup(); }
 });
 
+/** hq's or a teammate's message goes into a turn of eli. */
+async function into(env: TestEnv, id: string, from: string) {
+  const { hq, launcher } = env;
+  hq.mailbox.tell({ msg_id: id, from, to: 'eli', body: 'המשך מאיפה שעצרת.', priority: 'next' });
+  await until(() => hq.mailbox.get(id)!.state === 'delivered', `${id} delivered`);
+  launcher.hosts.get('eli-1')!.deliveryState(id, 'started');
+  await until(() => hq.mailbox.get(id)!.state === 'seen', `${id} seen`);
+}
+const turns = (env: TestEnv) => (env.hq.store.db.prepare(`SELECT COUNT(*) n FROM events WHERE type = 'engine.result'`).get() as { n: number }).n;
+const LIMIT = "You've hit your weekly limit · resets Jan 3, 1pm (Asia/Jerusalem)";
+/** A turn that ends on Claude's refusal: its words come as a text block and again in the result. */
+async function refused(env: TestEnv, n: number) {
+  const host = env.launcher.hosts.get('eli-1')!;
+  host.event({ kind: 'text', text: LIMIT, messageId: `msg_limit${n}` });
+  host.event({ kind: 'result', subtype: 'success', isError: true, text: LIMIT });
+  await until(() => turns(env) === n && env.hq.shifts.get('eli-1')!.in_turn === 0, `turn ${n} over`);
+}
+
+test('the quota ran out on his message, and the turn after the account switch asks and answers: its text is the reply', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    const host = await ownerTurn(env, 'm-cut', 'המייל הזה לא נכון');
+    host.event({ kind: 'text', text: 'אני בודק מה כתוב שם.', messageId: 'msg_1' });
+    host.event({ kind: 'tool_use', toolUseId: 't1', name: 'Bash', input: { command: 'grep' } });
+    await refused(env, 1);
+    // hq tells him in the worker's name that his message was not reached: that is not the worker's answer.
+    hq.mailbox.tell({ msg_id: 'quota-stop-eli-1-owner', from: 'eli', to: 'owner', body: 'אלי לא הגיע להודעה שלך' });
+    assert.deepEqual(hq.mailbox.unanswered('eli').map((m) => m.id), ['m-cut'], 'still waits');
+    // A system message opens a turn of its own on the empty account, and it is refused too.
+    await into(env, 'eli-1:x-estimate', 'hq');
+    await refused(env, 2);
+    await into(env, 'account-switch-eli-1-1798715556299', 'hq');
+    host.event({ kind: 'tool_use', toolUseId: 't2', name: 'mcp__company__ask', input: { question: 'לפרסם?' } });
+    hq.mailbox.ask({ from: 'eli', question: 'לפרסם?', options: [{ label: 'כן' }, { label: 'לא' }], blocking: false } as never);
+    host.event({ kind: 'text', text: 'צדקת לגבי המייל. שאלתי בכרטיס על הפרסום.', messageId: 'msg_2' });
+    host.event({ kind: 'result', subtype: 'success', isError: false, text: 'צדקת לגבי המייל. שאלתי בכרטיס על הפרסום.' });
+    await until(() => !!hq.mailbox.get('m-cut-reply'), 'reply stored');
+    const r = hq.mailbox.get('m-cut-reply')!;
+    assert.equal(r.body, 'אני בודק מה כתוב שם.\n\nצדקת לגבי המייל. שאלתי בכרטיס על הפרסום.', 'one turn, without Claude\'s refusal');
+    assert.equal(r.ref, 'm-cut');
+    assert.equal(r.text_ref, 'msg_2');
+    assert.equal(hq.mailbox.get('m-cut')!.state, 'handled');
+    // What comes after it is answered: another message of hq's that sends it on makes no second reply.
+    await into(env, 'quota-stop-eli-1-resume', 'hq');
+    host.event({ kind: 'text', text: 'ממשיך בעבודה.', messageId: 'msg_3' });
+    host.event({ kind: 'result', subtype: 'success', isError: false, text: 'ממשיך בעבודה.' });
+    await until(() => turns(env) === 4, 'fourth turn over');
+    await quiet(env);
+    assert.deepEqual(toOwner(env).filter((m) => m.id.endsWith('-reply')).map((m) => m.id), ['m-cut-reply']);
+  } finally { await env.cleanup(); }
+});
+
+test('a turn cut on purpose or by an error after a card to him: the turn that goes on is the reply, on the end of a quota stop too', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    const host = await ownerTurn(env, 'm-card', 'מה המצב?');
+    host.event({ kind: 'tool_use', toolUseId: 't1', name: 'mcp__company__ask', input: { question: 'לפרסם?' } });
+    host.event({ kind: 'result', subtype: 'error_during_execution', isError: true, interrupted: true });
+    await until(() => turns(env) === 1 && hq.shifts.get('eli-1')!.in_turn === 0, 'turn over');
+    assert.equal(hq.mailbox.get('m-card')!.state, 'handled', 'the card reached him');
+    await into(env, 'quota-stop-eli-5-resume', 'hq');
+    host.event({ kind: 'text', text: 'המצב: X.', messageId: 'msg_x' });
+    host.event({ kind: 'result', subtype: 'success', isError: false, text: 'המצב: X.' });
+    await until(() => !!hq.mailbox.get('m-card-reply'), 'reply stored');
+    assert.equal(hq.mailbox.get('m-card-reply')!.body, 'המצב: X.');
+  } finally { await env.cleanup(); }
+});
+
+test('only the turn hq sends back to the cut work is the reply: not a teammate\'s in between, nor one after a turn that worked', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    const host = await ownerTurn(env, 'm-old', 'היי');
+    await refused(env, 1);
+    await into(env, 'r-9', 'rotem');
+    host.event({ kind: 'text', text: 'בודק לרותם.', messageId: 'msg_g' });
+    host.event({ kind: 'result', subtype: 'success', isError: false, text: 'בודק לרותם.' });
+    await until(() => turns(env) === 2, 'rotem\'s turn over');
+    await into(env, 'account-switch-eli-1-7', 'hq');
+    host.event({ kind: 'text', text: 'ממשיך עם רותם.', messageId: 'msg_h' });
+    host.event({ kind: 'result', subtype: 'success', isError: false, text: 'ממשיך עם רותם.' });
+    await until(() => turns(env) === 3, 'third turn over');
+    await quiet(env);
+    assert.equal(hq.mailbox.get('m-old-reply'), undefined);
+    assert.deepEqual(hq.mailbox.unanswered('eli').map((m) => m.id), ['m-old']);
+  } finally { await env.cleanup(); }
+});
+
+/** The run of eli's shift ends with no result, and the same shift starts again. */
+function again(env: TestEnv, reason: string) {
+  env.hq.store.emit('shift.state', 'eli', { shift: 'eli-1', state: 'ended', reason });
+  env.hq.store.emit('shift.state', 'eli', { shift: 'eli-1', state: 'starting' });
+}
+
+test('a run killed on his message, with no result: the turn hq sent on is the reply, one a teammate opened is not', async () => {
+  for (const from of ['hq', 'rotem']) for (const first of [true, false]) {
+    const env = await makeEnv();
+    try {
+      const { hq } = env;
+      if (!first) {
+        const h = await ownerTurn(env, 'm-0', 'בוקר טוב');
+        h.event({ kind: 'text', text: 'בוקר טוב.', messageId: 'msg_0' });
+        h.event({ kind: 'result', subtype: 'success', isError: false, text: 'בוקר טוב.' });
+        await until(() => !!hq.mailbox.get('m-0-reply') && hq.shifts.get('eli-1')!.in_turn === 0, 'answered');
+      }
+      const h = await ownerTurn(env, 'm-kill', 'היי');
+      h.event({ kind: 'text', text: 'בודק.', messageId: 'msg_1' });
+      await until(() => !!hq.store.db.prepare(`SELECT 1 FROM events WHERE type = 'engine.text' AND data LIKE '%msg_1%'`).get(), 'text logged');
+      again(env, 'account_switch');
+      const n = turns(env);
+      await into(env, from === 'hq' ? 'account-switch-eli-1-5' : 'r-9', from);
+      h.event({ kind: 'text', text: 'הכול תקין.', messageId: 'msg_2' });
+      h.event({ kind: 'result', subtype: 'success', isError: false, text: 'הכול תקין.' });
+      await until(() => turns(env) === n + 1, 'turn over');
+      await quiet(env);
+      if (from === 'hq') assert.equal(hq.mailbox.get('m-kill-reply')?.body, 'בודק.\n\nהכול תקין.');
+      else {
+        assert.equal(hq.mailbox.get('m-kill-reply'), undefined, `first ${first}: a teammate's turn is no reply`);
+        assert.equal(hq.mailbox.get('m-kill')!.state, 'seen');
+      }
+    } finally { await env.cleanup(); }
+  }
+});
+
+test('an old message of his, its turn\'s result pruned: neither a teammate\'s turn nor one hq sends on after a rest answers it', async () => {
+  for (const [id, from] of [['r-9', 'rotem'], ['quota-stop-eli-5-resume', 'hq']] as const) {
+    const env = await makeEnv();
+    try {
+      const { hq } = env;
+      const host = await ownerTurn(env, 'm-old', 'תעצור');
+      host.event({ kind: 'result', subtype: 'error_during_execution', isError: true, interrupted: true });
+      await until(() => turns(env) === 1 && hq.shifts.get('eli-1')!.in_turn === 0, 'turn over');
+      // The log keeps shift.state and message.state after the engine events are gone.
+      hq.store.db.prepare(`DELETE FROM events WHERE type = 'engine.result'`).run();
+      again(env, 'rest');
+      await into(env, id, from);
+      host.event({ kind: 'text', text: 'בודק לרותם.', messageId: 'msg_g' });
+      host.event({ kind: 'result', subtype: 'success', isError: false, text: 'בודק לרותם.' });
+      await until(() => turns(env) === 1, 'second turn over');
+      await quiet(env);
+      assert.equal(hq.mailbox.get('m-old-reply'), undefined, id);
+      assert.equal(hq.mailbox.get('m-old')!.state, 'seen', id);
+    } finally { await env.cleanup(); }
+  }
+});
+
+test('refused on his message, rested until the quota is back, and hq sent it on: the reply', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    const host = await ownerTurn(env, 'm-night', 'מה המצב?');
+    await refused(env, 1);
+    again(env, 'rest');
+    await into(env, 'quota-stop-eli-5-resume', 'hq');
+    host.event({ kind: 'text', text: 'המצב: X.', messageId: 'msg_x' });
+    host.event({ kind: 'result', subtype: 'success', isError: false, text: 'המצב: X.' });
+    await until(() => !!hq.mailbox.get('m-night-reply'), 'reply stored');
+    assert.equal(hq.mailbox.get('m-night-reply')!.body, 'המצב: X.');
+  } finally { await env.cleanup(); }
+});
+
 test('lumo-t552 25/10: the text of a turn he did not start, that he saw stream in, stays in his conversation as a quiet note', async () => {
   const env = await makeEnv();
   try {

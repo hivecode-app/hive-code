@@ -16,8 +16,7 @@ import { ETA_KINDS } from './estimates.ts';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { outliveProxy } from './keep-alive.ts';
 import { timingSafeEqual, randomBytes } from 'node:crypto';
-import { createReadStream, statSync, existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
-import type { ReadStream } from 'node:fs';
+import { createReadStream, type ReadStream, statSync, existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join, resolve, sep, basename } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
@@ -42,7 +41,17 @@ import { cacheUse } from './cache-use.ts';
 import { modeStats } from './permission-mode.ts';
 import { DecisionError } from './decisions.ts';
 
-/** A file as the answer. pipe() alone leaves the file open when the client hangs up midway. */
+/** The bytes a Range header asks for (inclusive); the whole file without one, null when it cannot be served (416). */
+function byteRange(header: string | undefined, size: number): { start: number; end: number } | null {
+  if (!header) return { start: 0, end: size - 1 };
+  const m = /^bytes=(\d*)-(\d*)$/.exec(header);
+  if (!m || (!m[1] && !m[2])) return null;
+  const start = m[1] ? Number(m[1]) : Math.max(0, size - Number(m[2]));
+  const end = m[1] && m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
+  return Number.isSafeInteger(start) && Number.isSafeInteger(end) && start < size && end >= start ? { start, end } : null;
+}
+
+/** A file as the answer. pipe() alone leaves the file open when the phone hangs up midway. */
 function sendStream(file: ReadStream, res: ServerResponse): void {
   file.on('error', () => res.destroy());
   res.on('close', () => file.destroy());
@@ -963,14 +972,9 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
         if (!path || !existsSync(path)) return json(res, 404, { error: 'no thumbnail' });
         const mime = up[2] ? 'image/jpeg' : upload.mime;
         const size=statSync(path).size, range=!up[2] ? req.headers.range : undefined;
-        let start=0,end=size-1;
-        if(range){
-          const parsed=/^bytes=(\d*)-(\d*)$/.exec(range);
-          if(!parsed||!parsed[1]&&!parsed[2]){res.writeHead(416,{'content-range':`bytes */${size}`});res.end();return;}
-          if(!parsed[1]){const count=Number(parsed[2]);start=size-count;start=Math.max(0,start);}
-          else{start=Number(parsed[1]);if(parsed[2])end=Math.min(Number(parsed[2]),size-1);}
-          if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||start>=size||end<start){res.writeHead(416,{'content-range':`bytes */${size}`});res.end();return;}
-        }
+        const part = byteRange(range, size);
+        if (!part) { res.writeHead(416, { 'content-range': `bytes */${size}` }); res.end(); return; }
+        const { start, end } = part;
         res.writeHead(range?206:200, { 'content-type': mime, 'cache-control': 'private, max-age=31536000, immutable', 'accept-ranges':'bytes','content-length':range?end-start+1:size,...(range?{'content-range':`bytes ${start}-${end}/${size}`}:{ }),
           'x-content-type-options': 'nosniff', ...(url.searchParams.has('download') || !mime.startsWith('image/') ? { 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(upload.name)}` } : {}) });
         return sendStream(createReadStream(path,range?{start,end}:{}), res);
@@ -979,9 +983,13 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
       if (apk) {
         const r = hq.appReleases.apk(Number(apk[1]));
         if (!r) return json(res, 404, { error: 'no such version' });
-        res.writeHead(200, { 'content-type': 'application/vnd.android.package-archive', 'content-length': r.release.bytes,
+        // A part: the app goes on from where a broken download stopped (AppUpdater.kt).
+        const size = r.release.bytes, range = req.headers.range, part = byteRange(range, size);
+        if (!part) { res.writeHead(416, { 'content-range': `bytes */${size}` }); res.end(); return; }
+        res.writeHead(range ? 206 : 200, { 'content-type': 'application/vnd.android.package-archive', 'content-length': part.end - part.start + 1,
+          'accept-ranges': 'bytes', ...(range ? { 'content-range': `bytes ${part.start}-${part.end}/${size}` } : {}),
           'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
-        return sendStream(createReadStream(r.file), res);
+        return sendStream(createReadStream(r.file, part), res);
       }
       if (await hq.ingest.handle(req, res, () => readBody(req))) return;
       if (await dispatch(routes, req, res, url, c)) return;

@@ -701,6 +701,26 @@ test('POST /v1/deploys on hq.sock: a deploy on a node reports with no token, as 
   } finally { await env.cleanup(); }
 });
 
+test('request_go: the worker hears which GO requests of its own are still open, and nothing closes by itself', async () => {
+  const env = await ingestEnv();
+  try {
+    const { hq, sock } = env;
+    const go = async (id: string, headline: string) => (await post(sock, '/v1/ops', entry('request_go', { headline, what: 'פרטים' }, id))).json;
+    const open = () => hq.inbox.mine().filter((i) => i.kind === 'go' && i.from_identity === 'eli').map((i) => `inbox-${i.id}`);
+    const a = await go('eli-1:h1', 'להעביר את הבוטים?');
+    assert.equal(a.result, undefined, 'the only one: nothing to say');
+    // Another worker's, and an access request of its own (closed only on its card), are not named.
+    hq.inbox.add({ kind: 'go', title: 'של אחר', from_identity: 'yoav' });
+    const access = hq.inbox.add({ kind: 'go', title: 'גישה', from_identity: 'eli', ref: 'acc-1' });
+    const b = await go('eli-1:h2', 'לשחרר את האפליקציה?');
+    assert.deepEqual(b.result.open_gos, [{ ref: a.ref, headline: 'להעביר את הבוטים?' }]);
+    assert.match(b.result.open_gos_note, /withdraw_go/);
+    assert.deepEqual(open().sort(), [a.ref, b.ref, `inbox-${access.id}`].sort(), 'both stay open for him');
+    await post(sock, '/v1/ops', entry('withdraw_go', { ref: a.ref, outcome: 'withdrawn' }, 'eli-1:h3'));
+    assert.deepEqual((await go('eli-1:h4', 'עוד אחת')).result.open_gos, [{ ref: b.ref, headline: 'לשחרר את האפליקציה?' }]);
+  } finally { await env.cleanup(); }
+});
+
 test('request_go: what already happened goes first on the card and back to the worker; no match, no list and a broken list change nothing (task 3770)', async () => {
   const env = await ingestEnv();
   try {
@@ -722,7 +742,7 @@ test('request_go: what already happened goes first on the card and back to the w
     assert.equal(body(hit.ref), `${hit.result.past}\n\n${move}`);
     assert.deepEqual((await go('eli-1:g2', move)), hit, 'replay → same ack');
     const miss = await go('eli-1:g3', 'לשחרר גרסה ל-box-1');
-    assert.equal(miss.result, undefined);
+    assert.equal(miss.result.past, undefined);
     assert.equal(body(miss.ref), 'לשחרר גרסה ל-box-1', 'nothing is said when nothing matches');
 
     writeFileSync(join(dir, 'faults.yaml'), 'faults: [');

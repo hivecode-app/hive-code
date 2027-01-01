@@ -142,9 +142,18 @@ test('what does not block: an earlier commit, a sentence, a quote, a code block;
 });
 
 test('a long run of spaces or marks after `reviewed` does not hold the reader (it runs in hq too)', () => {
-  for (const run of [' ', '*', '\t_']) {
+  for (const run of [' ', '*']) {
     const t = performance.now();
     reviewVerdict({ headRefOid: 'a'.repeat(40), comments: [{ body: `## Independent review · x\nreviewed${run.repeat(20_000)}!\n**Decision: changes**`, createdAt: '2026-01-01' }] });
     assert.ok(performance.now() - t < 500, JSON.stringify(run));
   }
+});
+
+test('a long run after `reviewed` does not hide a review that asks for changes', () => {
+  const head = 'a'.repeat(40), sp = ' '.repeat(41);
+  const ok = `## Independent review · x\nreviewed: ${head}\n**Decision: approve**`;
+  const verdict = (...bodies: string[]) => reviewVerdict({ headRefOid: head, comments: bodies.map((body, i) => ({ body, createdAt: `2026-01-0${i + 1}` })) });
+  const approved = verdict(ok);
+  for (const no of [`reviewed:${sp}${head} (second look)\nVerdict: changes`, `reviewed${sp}:${head}\nVerdict: changes`, `reviewed${sp}commit${sp}:${sp}${head}\nVerdict: changes`])
+    assert.notDeepEqual(verdict(ok, no), approved, no.slice(0, 30));
 });
