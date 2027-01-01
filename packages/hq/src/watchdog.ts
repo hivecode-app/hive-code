@@ -20,8 +20,8 @@ export type Health = 'alive' | 'progressing' | 'stuck' | 'dead' | 'suspect';
 
 export class Watchdog {
   procCheck: (pid: number) => string | null = procStart;
-  /** rotation.ts (set by hq): asks a big lead for its handoff before the rest, and compacts it in a quiet moment. */
-  rotator: { beforeRest(s: ShiftRow): boolean; compactIfDue(s: ShiftRow): boolean } | null = null;
+  /** rotation.ts (set by hq): compacts a big conversation in a quiet moment, and a resting one before its cache expires. */
+  rotator: { compactIfDue(s: ShiftRow): boolean; compactResting(): void } | null = null;
   /** model-switch.ts (set by hq): a run below the configured model, or on an old Claude Code, starts again in a quiet moment. */
   modelSwitch: { due(s: ShiftRow): boolean; resting(s: ShiftRow): void; back(s: ShiftRow): Promise<void> } | null = null;
   /** hq: a node's state, polled now (one poll per node at a time); null = no such node. */
@@ -50,6 +50,7 @@ export class Watchdog {
       if (this.cfg.codexLean && s.account !== 'codex') continue;
       out[s.id] = await this.check(s);
     }
+    this.rotator?.compactResting();
     return out;
   }
 
@@ -138,8 +139,6 @@ export class Watchdog {
       return 'alive';
     }
     if (!s.in_turn && !bg && s.kind !== 'resident' && (lower || quiet >= this.cfg.timers.restAfterMs) && !this.hasPending(s.identity)) {
-      // A big context writes its handoff first, and rests after that turn (rotation.ts).
-      if (this.rotator?.beforeRest(s)) return 'alive';
       await this.shifts.stop(s.id, 'rest', s.started_at);
       if (lower) this.modelSwitch!.resting(s);
       this.store.emit('watchdog.rest', s.identity, { shift: s.id });

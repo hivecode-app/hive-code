@@ -107,7 +107,7 @@ function compact(seq: number, ts: number, type: string, identity: string | null,
   if (type === 'account.changed') return { seq, ts, type, identity, data: pick('name', 'seven_day_pct', 'snapshot_at') };
   if (type === 'shift.state') return { seq, ts, type, identity, data: pick('shift', 'state') };
   const ev = (d.ev && typeof d.ev === 'object' ? d.ev : {}) as { costUsd?: unknown };
-  return { seq, ts, type, identity, data: { shift: d.shift, ev: { costUsd: ev.costUsd } } };
+  return { seq, ts, type, identity, data: { ...pick('shift', 'at_rest'), ev: { costUsd: ev.costUsd } } };
 }
 
 /** One read of the log from `since` up to `until` (a seq), through events_type (v44): only the four types, never the rest of the day. */
@@ -265,10 +265,11 @@ export function usageOf(store: Store, rows: UsageRow[], accounts: string[], name
       continue;
     }
     // Spend: costUsd is the run's running total, so a turn costs the step from the run's previous result.
-    const d = r.data as { shift?: string; ev?: { costUsd?: unknown } };
+    const d = r.data as { shift?: string; at_rest?: boolean; ev?: { costUsd?: unknown } };
     const c = typeof d.ev?.costUsd === 'number' ? d.ev.costUsd : null;
     if (!d.shift || c == null) continue;
-    const prev = lastCost.get(d.shift);
+    // hq's compaction of a resting conversation (rotation.ts) is a run of its own, with no `starting`.
+    const prev = d.at_rest ? undefined : lastCost.get(d.shift);
     lastCost.set(d.shift, c);
     if (r.ts < t0) continue;
     const step = prev != null && c >= prev ? c - prev : c;

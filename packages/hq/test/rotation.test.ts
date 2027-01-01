@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { makeEnv, until, type TestEnv } from './helpers.ts';
 import { quiet } from './quiet.ts';
-import { contextTokens } from '../src/rotation.ts';
+import { contextTokens, restStarts } from '../src/rotation.ts';
 import type { EngineEvent } from '@company/shared';
 
 /** A result whose last model call read `ctx` tokens (usage.iterations, as the CLI reports it). */
@@ -110,53 +110,6 @@ test('cap: an open GO of its own defers it too', async () => {
   } finally { await env.cleanup(); }
 });
 
-test('rest: a big lead writes a handoff before it rests; woken within the hour it resumes, after it a clean shift starts', async () => {
-  const env = await makeEnv();
-  try {
-    const { hq, clock, launcher } = env;
-    hq.watchdog.procCheck = (pid) => hq.store.db.prepare('SELECT proc_start FROM shifts WHERE pid = ? LIMIT 1').pluck().get(pid) as string;
-    await liveEli(env, 200_000);
-    clock.advance(21 * 60_000);
-    await hq.shifts.pingAll();
-    await hq.watchdog.sweep();
-    assert.equal(hq.shifts.get('eli-1')!.state, 'live', 'not rested before the handoff');
-    assert.equal(rotateAsk(env, 'eli').length, 1);
-    hq.mailbox.markHandled(rotateAsk(env, 'eli')[0]!.id);
-    handoff(env, 'eli', 'eli-1:h1');
-    launcher.hosts.get('eli-1')!.event(result(205_000));
-    await until(() => hq.shifts.get('eli-1')!.state === 'ended', 'rested');
-    assert.equal(hq.shifts.get('eli-1')!.end_reason, 'rest');
-    assert.ok(hq.shifts.get('eli-1')!.rest_handoff_at);
-
-    // Within the hour: the cache is still warm, same session.
-    clock.advance(30 * 60_000);
-    hq.mailbox.tell({ msg_id: 'm-2', to: 'eli', body: 'שאלה קטנה' });
-    await until(() => hq.mailbox.get('m-2')?.state === 'delivered');
-    assert.equal(launcher.launches.at(-1)!.shiftId, 'eli-1');
-    assert.equal(launcher.launches.at(-1)!.resume, true);
-    assert.equal(hq.shifts.get('eli-1')!.context_tokens, 205_000, 'kept across the resume');
-    hq.mailbox.markHandled('m-2');
-
-    // Rests again (a new handoff), then sleeps past the hour: the wake is a clean shift.
-    clock.advance(21 * 60_000);
-    await hq.shifts.pingAll();
-    await hq.watchdog.sweep();
-    assert.equal(rotateAsk(env, 'eli').length, 2);
-    hq.mailbox.markHandled(rotateAsk(env, 'eli')[1]!.id);
-    handoff(env, 'eli', 'eli-1:h2');
-    launcher.hosts.get('eli-1')!.event(result(206_000));
-    await until(() => hq.shifts.get('eli-1')!.state === 'ended', 'rested again');
-    clock.advance(61 * 60_000);
-    hq.mailbox.tell({ msg_id: 'm-3', to: 'eli', body: 'בוקר' });
-    await until(() => hq.mailbox.get('m-3')?.state === 'delivered');
-    assert.equal(launcher.launches.at(-1)!.shiftId, 'eli-2');
-    assert.equal(launcher.launches.at(-1)!.resume, false);
-    const rotated = events(env, 'shift.rotated');
-    assert.equal(rotated.length, 1);
-    assert.deepEqual([rotated[0]!.trigger, rotated[0]!.shift, rotated[0]!.next, rotated[0]!.context_tokens], ['rest', 'eli-1', 'eli-2', 206_000]);
-  } finally { await env.cleanup(); }
-});
-
 test('rest: a small context rests as always, and a late wake resumes', async () => {
   const env = await makeEnv();
   try {
@@ -168,54 +121,13 @@ test('rest: a small context rests as always, and a late wake resumes', async () 
     await hq.watchdog.sweep();
     assert.equal(hq.shifts.get('eli-1')!.end_reason, 'rest');
     assert.equal(rotateAsk(env, 'eli').length, 0);
+    clock.advance(34 * 60_000);
+    await hq.watchdog.sweep();
+    assert.equal(launcher.launches.length, 1, 'small: nothing to compact');
     clock.advance(3 * 60 * 60_000);
     hq.mailbox.tell({ msg_id: 'm-2', to: 'eli', body: 'בוקר' });
     await until(() => hq.mailbox.get('m-2')?.state === 'delivered');
     assert.equal(launcher.launches.at(-1)!.shiftId, 'eli-1');
-    assert.equal(launcher.launches.at(-1)!.resume, true);
-  } finally { await env.cleanup(); }
-});
-
-test('rest: a big lead with an open ask rests without a handoff, and its late wake resumes', async () => {
-  const env = await makeEnv();
-  try {
-    const { hq, clock, launcher } = env;
-    hq.watchdog.procCheck = (pid) => hq.store.db.prepare('SELECT proc_start FROM shifts WHERE pid = ? LIMIT 1').pluck().get(pid) as string;
-    await liveEli(env, 300_000);
-    hq.store.db.prepare(`INSERT INTO asks (id, from_identity, question, created_at) VALUES ('ask-1', 'eli', 'לשלם?', ?)`).run(clock.now());
-    clock.advance(21 * 60_000);
-    await hq.shifts.pingAll();
-    await hq.watchdog.sweep();
-    assert.equal(hq.shifts.get('eli-1')!.end_reason, 'rest');
-    assert.equal(rotateAsk(env, 'eli').length, 0);
-    assert.deepEqual(events(env, 'shift.rotation_deferred').map((e) => [e.why, e.for]), [['ask', 'rest']]);
-    clock.advance(2 * 60 * 60_000);
-    hq.mailbox.tell({ msg_id: 'm-2', to: 'eli', body: 'התשובה: כן' });
-    await until(() => hq.mailbox.get('m-2')?.state === 'delivered');
-    assert.equal(launcher.launches.at(-1)!.resume, true);
-  } finally { await env.cleanup(); }
-});
-
-test('rest: no handoff within handoffWaitMs → it rests as before, and resumes later', async () => {
-  const env = await makeEnv();
-  try {
-    const { hq, clock, launcher } = env;
-    hq.watchdog.procCheck = (pid) => hq.store.db.prepare('SELECT proc_start FROM shifts WHERE pid = ? LIMIT 1').pluck().get(pid) as string;
-    await liveEli(env, 200_000);
-    clock.advance(21 * 60_000);
-    await hq.shifts.pingAll();
-    await hq.watchdog.sweep();
-    assert.equal(rotateAsk(env, 'eli').length, 1);
-    hq.mailbox.markHandled(rotateAsk(env, 'eli')[0]!.id);
-    clock.advance(21 * 60_000);
-    await hq.shifts.pingAll();
-    await hq.watchdog.sweep();
-    assert.equal(hq.shifts.get('eli-1')!.end_reason, 'rest');
-    assert.equal(hq.shifts.get('eli-1')!.rest_handoff_at, null);
-    assert.equal(events(env, 'shift.rotation_skipped').length, 1);
-    clock.advance(2 * 60 * 60_000);
-    hq.mailbox.tell({ msg_id: 'm-2', to: 'eli', body: 'בוקר' });
-    await until(() => hq.mailbox.get('m-2')?.state === 'delivered');
     assert.equal(launcher.launches.at(-1)!.resume, true);
   } finally { await env.cleanup(); }
 });
@@ -237,25 +149,6 @@ test('cap: an ask opened in the handoff turn holds the rotation; it goes with th
     await until(() => hq.shifts.get('eli-1')!.state === 'ended', 'rotated');
     assert.equal(hq.shifts.get('eli-1')!.end_reason, 'rotation');
     assert.equal(rotateAsk(env, 'eli').length, 1, 'the handoff already written is the one used');
-  } finally { await env.cleanup(); }
-});
-
-test('rest: background work started in the handoff turn keeps the shift up', async () => {
-  const env = await makeEnv();
-  try {
-    const { hq, clock, launcher } = env;
-    hq.watchdog.procCheck = (pid) => hq.store.db.prepare('SELECT proc_start FROM shifts WHERE pid = ? LIMIT 1').pluck().get(pid) as string;
-    await liveEli(env, 200_000);
-    clock.advance(21 * 60_000);
-    await hq.shifts.pingAll();
-    await hq.watchdog.sweep();
-    assert.equal(rotateAsk(env, 'eli').length, 1);
-    handoff(env, 'eli', 'eli-1:h1');
-    hq.shifts.setFields('eli-1', { bg_tasks: '["b1"]' });
-    launcher.hosts.get('eli-1')!.event(result(205_000));
-    await quiet(env);
-    assert.equal(hq.shifts.get('eli-1')!.state, 'live');
-    assert.equal(hq.shifts.get('eli-1')!.rest_handoff_at, null);
   } finally { await env.cleanup(); }
 });
 
@@ -377,5 +270,230 @@ test('compact: a task\'s shift compacts too, with what its task needs kept', asy
     await hq.watchdog.sweep();
     await until(() => host.sent.some((x) => x.text.startsWith('/compact ')), 'compact sent');
     assert.match(host.sent.find((x) => x.text.startsWith('/compact '))!.text, /המשימה כמו שנשלחה/);
+  } finally { await env.cleanup(); }
+});
+
+const MIN = 60_000;
+const COMPACTED = { kind: 'compact', trigger: 'manual', preTokens: 200_000, postTokens: 12_000 } as EngineEvent;
+const compactLines = (env: TestEnv) => env.launcher.all.flatMap((h) => h.sent.filter((x) => x.text.startsWith('/compact ')));
+const shiftRow = (env: TestEnv, id = 'eli-1') => env.hq.shifts.get(id)!;
+
+/** eli rests with a context of `ctx`, its last turn 21 minutes ago. */
+async function restingEli(env: TestEnv, ctx = 200_000) {
+  const { hq, clock } = env;
+  hq.watchdog.procCheck = (pid) => hq.store.db.prepare('SELECT proc_start FROM shifts WHERE pid = ? LIMIT 1').pluck().get(pid) as string;
+  await liveEli(env, ctx);
+  clock.advance(21 * MIN);
+  await hq.shifts.pingAll();
+  await hq.watchdog.sweep();
+  assert.deepEqual([shiftRow(env).state, shiftRow(env).end_reason], ['ended', 'rest']);
+}
+
+/** ... and at minute 54 its conversation is up to compact, with the line sent and not answered yet. */
+async function compactingEli(env: TestEnv, ctx?: number) {
+  await restingEli(env, ctx);
+  env.clock.advance(34 * MIN);
+  await env.hq.watchdog.sweep();
+  await until(() => compactLines(env).length === 1, 'compact sent');
+  return env.launcher.hosts.get('eli-1')!;
+}
+
+const ended = (env: TestEnv, type: string) => until(() => events(env, type).length === 1 && env.hq.rotator.resting === 0, type);
+
+test('rest: no handoff is asked; at minute 54 the conversation compacts while its worker stays at rest, and a late wake goes on in it', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, clock, launcher } = env;
+    await restingEli(env);
+    assert.equal(rotateAsk(env, 'eli').length, 0, 'no handoff asked before the rest');
+    clock.advance(32 * MIN); // minute 53
+    await hq.watchdog.sweep();
+    await quiet(env);
+    assert.equal(launcher.launches.length, 1, 'not before its time');
+    clock.advance(2 * MIN);
+    const seq = hq.store.db.prepare('SELECT COALESCE(MAX(seq), 0) FROM events').pluck().get() as number;
+    const before = shiftRow(env);
+    await hq.watchdog.sweep();
+    await until(() => compactLines(env).length === 1, 'compact sent');
+    assert.equal(launcher.launches.at(-1)!.resume, true);
+    assert.equal(launcher.launches.at(-1)!.systemPromptFile, launcher.launches[0]!.systemPromptFile);
+    const host = launcher.hosts.get('eli-1')!;
+    host.push({ t: 'lifecycle', ts: host.iso(), state: 'busy' } as never);
+    host.event({ kind: 'text', text: 'summary', messageId: 's' } as EngineEvent);
+    await until(() => shiftRow(env).host_seq === host.log.at(-1)!.seq, 'folded'); // not quiet(): the compaction itself is running
+    assert.deepEqual([shiftRow(env).state, shiftRow(env).in_turn, shiftRow(env).last_event_at], ['ended', 0, before.last_event_at], 'not awake');
+    assert.equal(hq.shifts.current('eli'), undefined, 'takes no place');
+    host.event(COMPACTED);
+    host.event({ ...result(200_500), costUsd: 0.31 } as EngineEvent);
+    await ended(env, 'shift.compacted');
+    const done = events(env, 'shift.compacted')[0]!;
+    assert.deepEqual([done.trigger, done.post_tokens, done.cost_usd], ['rest', 12_000, 0.31]);
+    assert.ok(host.closed, 'stopped after it');
+    assert.deepEqual([shiftRow(env).state, shiftRow(env).end_reason, shiftRow(env).context_tokens], ['ended', 'rest', 12_000]);
+    const types = new Set(hq.store.eventsAfter(seq, 5000).map((e) => e.type));
+    for (const t of ['shift.state', 'engine.text', 'engine.init', 'engine.user_echo', 'inbox.added', 'watchdog.rest']) assert.ok(!types.has(t), `no ${t}`);
+    clock.advance(MIN);
+    await hq.watchdog.sweep();
+    await quiet(env);
+    assert.equal(compactLines(env).length, 1, 'once a rest');
+
+    clock.advance(5 * 60 * MIN);
+    hq.mailbox.tell({ msg_id: 'm-2', to: 'eli', body: 'בוקר' });
+    await until(() => hq.mailbox.get('m-2')?.state === 'delivered');
+    assert.deepEqual([launcher.launches.at(-1)!.shiftId, launcher.launches.at(-1)!.resume, launcher.launches.at(-1)!.sessionId],
+      ['eli-1', true, launcher.launches[0]!.sessionId]);
+    assert.equal(shiftRow(env).rest_compact_at, null, 'its next rest may compact again');
+  } finally { await env.cleanup(); }
+});
+
+test('rest compaction: an open question, an open GO and a message not answered yet do not hold it, and are put beside the summary', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, clock } = env;
+    await liveEli(env, 200_000);
+    hq.store.db.prepare(`INSERT INTO asks (id, from_identity, question, created_at) VALUES ('ask-1', 'eli', 'לשלם לספק?', ?)`).run(clock.now());
+    hq.inbox.add({ kind: 'go', title: 'פריסה של האתר', from_identity: 'eli', blocking: true });
+    hq.store.db.prepare(`UPDATE messages SET state = 'handled', handled_at = NULL WHERE id = 'm-1'`).run();
+    await hq.shifts.stop('eli-1', 'rest', shiftRow(env).started_at);
+    clock.advance(55 * MIN);
+    await hq.watchdog.sweep();
+    await until(() => compactLines(env).length === 1, 'compact sent');
+    assert.match(compactLines(env)[0]!.text, /ask-1: לשלם לספק\?/);
+    const prime = JSON.parse(readFileSync(`${env.cfg.stateDir}/shifts/eli-1/prime.json`, 'utf8')) as { waiting?: string };
+    assert.match(prime.waiting!, /ask-1: לשלם לספק\?/);
+    assert.match(prime.waiting!, /GO · פריסה של האתר/);
+    const host = env.launcher.hosts.get('eli-1')!;
+    host.event(COMPACTED);
+    host.event(result(200_500));
+    await ended(env, 'shift.compacted');
+    hq.mailbox.answer('ask-1', 'כן', 'owner');
+    await until(() => env.launcher.hosts.get('eli-1') !== host && !!env.launcher.hosts.get('eli-1')!.sent.some((x) => x.text.includes('ask-1')), 'the answer wakes the same conversation');
+    assert.equal(env.launcher.launches.at(-1)!.resume, true);
+  } finally { await env.cleanup(); }
+});
+
+test('rest compaction: a message in the middle ends it, wakes the worker, and is delivered once', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher } = env;
+    const host = await compactingEli(env);
+    hq.mailbox.tell({ msg_id: 'm-mid', to: 'eli', body: 'דחוף' });
+    await until(() => hq.mailbox.get('m-mid')?.state === 'delivered', 'delivered');
+    assert.ok(host.closed);
+    assert.ok(host.received.some((f) => f.t === 'interrupt'), 'given up, not cut');
+    assert.deepEqual(events(env, 'shift.rest_compact_failed').map((e) => e.why), ['wanted']);
+    assert.equal(launcher.all.flatMap((h) => h.sent).filter((x) => x.msgId === 'm-mid').length, 1);
+    assert.equal(launcher.launches.at(-1)!.resume, true);
+    assert.equal(shiftRow(env).state, 'live');
+    assert.equal(shiftRow(env).context_tokens, 200_000);
+  } finally { await env.cleanup(); }
+});
+
+test('rest compaction: a message after the boundary waits for its end, and is delivered once', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher } = env;
+    const host = await compactingEli(env);
+    host.event(COMPACTED);
+    await until(() => shiftRow(env).context_tokens === 12_000, 'boundary');
+    hq.mailbox.tell({ msg_id: 'm-mid', to: 'eli', body: 'דחוף' });
+    await new Promise((r) => setTimeout(r, 100));
+    assert.ok(!host.received.some((f) => f.t === 'interrupt'), 'left to end');
+    host.event(result(200_500));
+    await until(() => hq.mailbox.get('m-mid')?.state === 'delivered', 'delivered');
+    assert.equal(events(env, 'shift.compacted').length, 1);
+    assert.equal(launcher.all.flatMap((h) => h.sent).filter((x) => x.msgId === 'm-mid').length, 1);
+    assert.equal(host.sent.some((x) => x.msgId === 'm-mid'), false, 'not into the run that compacts');
+  } finally { await env.cleanup(); }
+});
+
+test('rest compaction: one that fails, hangs, dies or does not launch leaves the worker at rest, and its wake works', async () => {
+  for (const how of ['error', 'timeout', 'died', 'launch'] as const) {
+    const env = await makeEnv({ cfg: { rotation: { restCompactMs: how === 'timeout' ? 300 : 60_000 } } as never });
+    try {
+      const { hq, clock, launcher } = env;
+      await restingEli(env);
+      clock.advance(34 * MIN);
+      if (how === 'launch') launcher.fail = true;
+      await hq.watchdog.sweep();
+      if (how !== 'launch') await until(() => compactLines(env).length === 1, 'compact sent');
+      const host = launcher.hosts.get('eli-1')!;
+      if (how === 'error') host.event({ ...result(200_000), isError: true, text: 'API Error' } as unknown as EngineEvent);
+      if (how === 'died') { host.exitFrames(1); await host.close(); }
+      await ended(env, 'shift.rest_compact_failed');
+      assert.deepEqual([shiftRow(env).state, shiftRow(env).end_reason], ['ended', 'rest'], how);
+      assert.ok(launcher.hosts.get('eli-1')!.closed, how);
+      const launches = launcher.launches.length;
+      await hq.watchdog.sweep();
+      await quiet(env);
+      assert.equal(launcher.launches.length, launches, `${how}: not tried again`);
+      launcher.fail = false;
+      clock.advance(60 * MIN);
+      hq.mailbox.tell({ msg_id: 'm-2', to: 'eli', body: 'בוקר' });
+      await until(() => hq.mailbox.get('m-2')?.state === 'delivered', how);
+      assert.deepEqual([shiftRow(env).state, launcher.launches.at(-1)!.resume], ['live', true], how);
+    } finally { await env.cleanup(); }
+  }
+});
+
+test('rest compaction: not when the cache is already gone, was short, is turned off, or the agent has no measured cache', async () => {
+  const cases: [string, number, (env: TestEnv) => void][] = [
+    ['hq came back after the cache expired', 39, () => {}],
+    ['overage: a 5 minute cache', 34, (env) => { env.hq.store.db.prepare('UPDATE turn_cache SET ttl_ms = 300000').run(); }],
+    ['rotation off', 34, (env) => { env.hq.cfg.rotation.enabled = false; }],
+    ['no value for the agent', 34, (env) => { env.hq.shifts.setFields('eli-1', { account: 'codex' }); }],
+    ['an older Claude Code', 34, (env) => { env.hq.rotator.oldCli = () => true; }],
+    ['short of memory', 34, (env) => { env.hq.rotator.busy = () => true; }],
+  ];
+  for (const [what, min, set] of cases) {
+    const env = await makeEnv();
+    try {
+      await restingEli(env);
+      set(env);
+      env.clock.advance(min * MIN);
+      await env.hq.watchdog.sweep();
+      await quiet(env);
+      assert.equal(env.launcher.launches.length, 1, what);
+    } finally { await env.cleanup(); }
+  }
+});
+
+test('rest compaction: hq stopped in the middle leaves a unit that the next hq stops, and it is not tried again', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    const host = await compactingEli(env);
+    await hq.shifts.drain();
+    await until(() => hq.rotator.resting === 0);
+    assert.equal(host.closed, false, 'hq going down does not wait for it');
+    assert.equal(shiftRow(env).unit_released_at, null);
+    assert.ok(shiftRow(env).rest_compact_at);
+    await hq.shifts.releaseEnded(); // what the next hq's first round does
+    assert.ok(host.closed);
+    assert.ok(shiftRow(env).unit_released_at);
+  } finally { await env.cleanup(); }
+});
+
+test('restStarts: a crowd starts earlier, two at a time, and no one after its own time', () => {
+  assert.deepEqual(restStarts([100 * MIN, 30 * MIN]), [100 * MIN, 30 * MIN]);
+  const at = restStarts(Array.from({ length: 7 }, () => 54 * MIN)).map((x) => x / MIN).sort((a, b) => a - b);
+  assert.deepEqual(at, [48, 50, 50, 52, 52, 54, 54]);
+});
+
+test('a worker that does not rest compacts before its cache expires too, also with a question open', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, launcher, clock } = env;
+    await liveEli(env, 200_000);
+    hq.shifts.setFields('eli-1', { kind: 'resident' });
+    hq.store.db.prepare(`INSERT INTO asks (id, from_identity, question, created_at) VALUES ('ask-1', 'eli', 'לשלם?', ?)`).run(clock.now());
+    const host = launcher.hosts.get('eli-1')!;
+    for (const [advance, sent] of [[50, 0], [5, 1]] as const) {
+      clock.advance(advance * MIN);
+      pinged(env);
+      await hq.watchdog.sweep();
+      await quiet(env);
+      assert.equal(host.sent.filter((x) => x.text.startsWith('/compact ')).length, sent);
+    }
   } finally { await env.cleanup(); }
 });

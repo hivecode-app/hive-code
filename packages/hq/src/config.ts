@@ -7,12 +7,15 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parse } from 'yaml';
+import { CACHE_TTL_MS } from './cache-use.ts';
 import { parsedFile } from './file-cache.ts';
 import { COMPANY_HOME_ENV, ENGINE_ROOT, companyDirOf, expandHome } from '@company/shared';
 import type { TabConfig } from './tab/handoffs.ts';
 import type { SiteSession } from './tab/sessions.ts';
 import type { DictateConfig } from './dictate.ts';
 import type { NodeDef } from './nodes.ts';
+
+export type Engine = 'claude' | 'codex';
 import { DEFAULT_HEAVY } from './heavy.ts';
 import type { CodemagicConfig } from './codemagic-watch.ts';
 import { APP_PACKAGE } from './pairing.ts';
@@ -73,11 +76,12 @@ export interface HqConfig {
     turnEndWaitMs: number;       // status done mid-turn: the turn ends first (its text may be his reply, #118), at most this long
     accountsMs: number;          // B.7: quota read per account (get_usage), 10 min
   };
-  /** rotation.ts: a clean shift from the handoff instead of a resume that re-reads (or re-writes to the cache) a whole long conversation. */
+  /** rotation.ts: what keeps a long conversation from being read, or written to the cache, whole again. */
   rotation: {
     enabled: boolean;
-    restIdleMs: number;          // a lead woken after resting this long (the prompt cache is gone) starts clean, from its handoff
-    restContextTokens: number;   // ... when its context was over this; it is asked for that handoff before it rests
+    restContextTokens: number;   // a worker that is still idle when its cache is about to expire compacts, when its context is over this
+    cacheMs: Partial<Record<Engine, number>>; // how long each agent's prompt cache lives; the compaction comes at 90% of it. An agent not here does not compact at rest
+    restCompactMs: number;       // ... and is given up after this long
     maxContextTokens: number;    // safety net: a working shift over this rotates at the end of its turn (0 = never)
     handoffWaitMs: number;       // the handoff hq asked for comes within this, or the shift goes on (rests / keeps working) as before
     compactContextTokens: number; // a shift (standing, or a task's) over this compacts in its next quiet moment, while its cache is warm (0 = never)
@@ -291,7 +295,7 @@ export function loadConfig(overrides: Partial<HqConfig> = {}): HqConfig {
       turnEndWaitMs: 3 * 60_000,
       accountsMs: 10 * 60_000,
     },
-    rotation: { enabled: true, restIdleMs: 60 * 60_000, restContextTokens: 150_000, maxContextTokens: 600_000, handoffWaitMs: 10 * 60_000,
+    rotation: { enabled: true, restContextTokens: 150_000, cacheMs: { claude: CACHE_TTL_MS }, restCompactMs: 4 * 60_000, maxContextTokens: 600_000, handoffWaitMs: 10 * 60_000,
       compactContextTokens: 250_000, compactQuietMs: 2 * 60_000 },
     engine: { model: 'claude-opus-5-5', effort: null, modelByIdentity: {}, effortByTeam: { personal: 'medium' }, hostGuard: [], hostMcp: [] },
     batching: { enabled: true, gatherMs: 10 * 60_000 },
@@ -331,7 +335,8 @@ export function loadConfig(overrides: Partial<HqConfig> = {}): HqConfig {
     ...base, ...fromFile, ...overrides,
     timers: { ...base.timers, ...fromFile.timers, ...overrides.timers },
     capacity: { ...base.capacity, ...fromFile.capacity, ...overrides.capacity },
-    rotation: { ...base.rotation, ...fromFile.rotation, ...overrides.rotation },
+    rotation: { ...base.rotation, ...fromFile.rotation, ...overrides.rotation,
+      cacheMs: { ...base.rotation.cacheMs, ...fromFile.rotation?.cacheMs, ...overrides.rotation?.cacheMs } },
     batching: { ...base.batching, ...fromFile.batching, ...overrides.batching },
     engine: { ...base.engine, ...fromFile.engine, ...overrides.engine },
     backups: { ...base.backups, ...fromFile.backups, ...overrides.backups },

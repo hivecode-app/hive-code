@@ -22,7 +22,8 @@ import { prMergedFrom, recordPrMerged } from './merged.ts';
 import { noWorkers, readCharter, Workspaces, WorktreeMissing } from './workspace.ts';
 import { cacheLeft, recordTurn } from './cache-use.ts';
 import { finishedBrief, handoffYaml, writeWorkLog } from './finished-brief.ts';
-import { contextTokens, restRotationDue } from './rotation.ts';
+import { contextTokens } from './rotation.ts';
+import { ASKER_WAITS } from './inbox.ts';
 import { lowerModel } from './model-switch.ts';
 import { codexOf } from './codex-quota.ts';
 import { autoEnvironment, launchMode, recordDenial } from './permission-mode.ts';
@@ -51,8 +52,8 @@ export interface ShiftRow {
   bg_tasks: string;
   /** The session's context at its last turn's end (rotation.ts contextTokens); kept across resumes. */
   context_tokens: number | null;
-  /** This run rested after writing the handoff hq asked for (rotation.ts): a late wake starts clean from it. */
-  rest_handoff_at: number | null;
+  /** When hq began to compact this run's conversation while it rests (rotation.ts). */
+  rest_compact_at: number | null;
   /** Auto mode: the last blocked action, until the worker reports it or its turn ends (permission-mode.ts). */
   denied: string | null;
   /** The model this run fell to after a safeguards' stop (model-switch.ts); null = on the one hq started it with. */
@@ -366,6 +367,8 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
   }
 
   request(identity: string, opts: RequestOpts): Promise<ShiftRow> {
+    // Wanted now: a compaction of its resting conversation gives way, and the whole one goes on, its cache still warm.
+    this.resting.get(identity)?.giveWay('wanted');
     return this.locked(identity, () => this.requestUnlocked(identity, opts));
   }
 
@@ -420,11 +423,9 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     const ownTask = opts.taskId == null ? this.standingTask(identity) : undefined;
     // A shift number whose session never ran (launch/stop failed before any frame) is reused as new.
     const neverRan = !!last && last.host_seq === 0 && last.run_start_seq == null;
-    // A lead that rested past its prompt cache with a big context: a resume would write all of it to the cache again (rotation.ts).
-    const restRotate = !!last && !opts.forceNew && !neverRan && !cur && !this.keepConversation?.(identity) && restRotationDue(this.cfg, this.store, last, this.store.now());
     // A conversation goes on in the full session only while its prompt cache is warm; else a new one starts from the summary.
     const wouldResume = opts.chat ? !!this.chatCache(last!) : !!last && last.kind !== 'chat' && (last.account === 'codex') === onCodex && !neverRan && !opts.forceNew && !NEW_SHIFT_REASONS.has(last.end_reason ?? '')
-      && !restRotate && !this.pastTask(identity, last.task_id) && (!ownTask || last.task_id === ownTask.id);
+      && !this.pastTask(identity, last.task_id) && (!ownTask || last.task_id === ownTask.id);
     let cwd = (opts.chat ? last!.cwd : null) ?? opts.cwd ?? this.taskCwd(opts.taskId ?? ownTask?.id ?? (wouldResume ? last!.task_id : null), identity) ?? this.projectCwd(identity) ?? this.cfg.defaultCwd;
     // A task placed on a node (nodes.ts) runs there, every run; everything else runs here.
     const taskMachine = this.taskMachine(opts.taskId ?? ownTask?.id ?? (wouldResume ? last!.task_id : null), identity);
@@ -451,13 +452,9 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
         end_reason=NULL, last_event_at=excluded.last_event_at, in_turn=0, long_tool=0, stuck_since=NULL, nudged_at=NULL,
         interrupted_at=NULL, dead_signals=0, pid=NULL, host_pid=NULL, proc_start=NULL, last_ping_ok_at=NULL,
         unit_released_at=NULL, run_start_seq=NULL, bg_tasks='[]', task_id=excluded.task_id, cwd=excluded.cwd, machine=excluded.machine,
-        context_tokens=CASE WHEN ? THEN shifts.context_tokens END, rest_handoff_at=NULL, lower_model=NULL, cli_version=NULL`)
+        context_tokens=CASE WHEN ? THEN shifts.context_tokens END, rest_compact_at=NULL, lower_model=NULL, cli_version=NULL`)
       .run(shiftId, identity, shiftNo, sessionId, kind, socketPath, taskId, now, now, cwd, machine, resume ? 1 : 0);
     const row = this.get(shiftId)!;
-    if (restRotate) {
-      this.store.emit('shift.rotated', identity, { shift: last!.id, next: shiftId, trigger: 'rest', context_tokens: last!.context_tokens,
-        idle_ms: now - (last!.ended_at ?? now) });
-    }
     this.store.emit('shift.state', identity, { shift: shiftId, state: 'starting', resume, reason: opts.reason,
       ...(machine !== LOCAL ? { machine } : {}), ...(moved && wouldResume ? { moved_from: last!.cwd, cwd } : {}) });
     const unit = shiftUnit(shiftId);
@@ -783,6 +780,8 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     if (!row) return;
     if (f.seq <= row.host_seq) return; // already folded (replay overlap)
     const now = this.store.now();
+    // hq compacts its conversation while it rests (compactAtRest): what the run leaves behind is its cost and its new size.
+    const at = this.resting.get(row.identity), atRest = !!at?.up && at.shift === id;
     const fields: Partial<ShiftRow> = { host_seq: f.seq };
     let deniedStop: string | null = null;
     // Progress = the engine doing something. Our own deliveries and their echoes are not progress (B.5 stuck).
@@ -858,7 +857,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       }
       // Deltas are live-only (never persisted by hq); everything else is a fact in the event log.
       if (ev.kind === 'text_delta' || ev.kind === 'thinking_delta') this.emit('delta', row, ev);
-      else this.store.emit(`engine.${ev.kind}`, row.identity, { shift: id, seq: f.seq, ev });
+      else if (!atRest || ev.kind === 'result' || ev.kind === 'compact') this.store.emit(`engine.${ev.kind}`, row.identity, { shift: id, seq: f.seq, ev, ...(atRest ? { at_rest: true } : {}) });
     } else if (f.t === 'lifecycle') {
       // A shift keeps one log across runs (resume, systemd restart, boot). The latest `starting` is the
       // current run; frames before it belong to older runs. Clock-independent.
@@ -871,6 +870,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       // A new run (resume, restart) or an exit: the old process's background work died with it. A new one is on hq's model.
       if (fields.run_start_seq != null || (ours && f.state === 'exited')) fields.bg_tasks = '[]';
       if (fields.run_start_seq != null) { fields.lower_model = null; fields.cli_version = null; }
+      if (atRest) stillResting(fields);
       this.noteTurnStart(row, fields);
       this.patch(id, fields);
       // Only from a host older than `resend` (shift-protocol.ts): sent again at the next start.
@@ -885,6 +885,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       this.emit('frame', this.get(id)!, f, live);
       return;
     }
+    if (atRest) stillResting(fields);
     this.noteTurnStart(row, fields);
     this.patch(id, fields);
     this.emit('frame', this.get(id)!, f, live);
@@ -924,6 +925,122 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     this.store.emit('shift.state', row.identity, { shift: id, state, reason });
     this.emit('ended', this.get(id)!, reason, row.state);
     if (row.denied && !['task_done', 'account_switch'].includes(reason)) this.emit('deniedStop', row, row.denied, row.host_seq, reason);
+  }
+
+  /** Resting conversations to compact, by identity, from before the lock is theirs; `up` = the lock is, and the host may run. */
+  private resting = new Map<string, { shift: string; up: boolean; giveWay: (why: string) => void }>();
+
+  /** A message to it would go on in this same conversation, with what its prompt cache holds: requestUnlocked's own conditions. */
+  resumesAsIs(s: ShiftRow): boolean {
+    const own = this.standingTask(s.identity);
+    return s.state === 'ended' && !['foreign', 'chat'].includes(s.kind) && !this.cfg.codexLean && !!s.cwd && !s.lower_model
+      && this.last(s.identity)?.id === s.id && !this.taskClosed(s.identity, s.task_id) && !this.pastTask(s.identity, s.task_id)
+      && (!own || own.id === s.task_id) && !this.keepConversation?.(s.identity);
+  }
+
+  /**
+   * Compact the conversation of a run that rests, and leave it resting (rotation.ts): the host comes up as it last ran
+   * (system prompt, model, tools, account, directory: the prompt cache is theirs), takes [line] and is stopped. All under
+   * the identity's lock, and the row stays `ended`: a message waits in hq, and no one sees a worker that is up. A start
+   * that waits for the lock ends it early (`giveWay`). Null = compacted; else why not, and the conversation is as it was.
+   */
+  compactAtRest(s: ShiftRow, line: string, opts: { until: number; maxMs: number }): Promise<string | null> {
+    let end!: (why: string | null) => void;
+    let compacted = false, done = false;
+    const result = new Promise<string | null>((r) => { end = (why) => { done = true; r(why); }; });
+    const me = { shift: s.id, up: false, giveWay: (why: string) => { if (!compacted || why === 'hq_stopped') end(why); } };
+    this.resting.set(s.identity, me);
+    return this.locked(s.identity, async () => {
+      const row = this.get(s.id);
+      if (!row || row.started_at !== s.started_at || this.closed || this.draining || this.suspendStarts || !this.resumesAsIs(row)) return 'not_resting';
+      if (this.store.now() >= opts.until) return 'cache_expired';
+      if (this.quotaParked?.()) return 'quota';
+      const machine = row.machine ?? LOCAL, remote = machine !== LOCAL;
+      const acct: AccountChoice | null = onNodeLogin(row.account) ? { name: row.account!, tokenFile: null, tokenSha: null, configDir: null }
+        : this.chooseAccount?.(row.identity, row.account ?? undefined) ?? null;
+      if (acct?.name !== row.account) return 'account'; // the cache is the account's
+      if (done) return result; // wanted while it waited for the lock
+      let sent = false, c: ReturnType<ConnectionFactory> | null = null;
+      me.up = true;
+      const timer = setTimeout(() => end('timeout'), opts.maxMs);
+      let killed = false, why: string | null = null;
+      try {
+        await this.checkTaskCwd(row.cwd!);
+        if (row.unit) await this.launcher.kill(row.id, row.unit, machine);
+        await this.writePrime(row.id, row.identity, !!await this.taskDomain(row.task_id, row.identity));
+        // From here its unit may be up: releaseEnded stops it, also after a restart of hq in the middle.
+        this.patch(row.id, { rest_compact_at: this.store.now(), unit_released_at: null });
+        await this.launcher.launch({
+          shiftId: row.id, identity: row.identity, shiftNo: row.shift_no, sessionId: row.session_id ?? sessionIdFor(row.identity, row.shift_no), resume: true,
+          kind: row.kind, cwd: row.cwd!, socketPath: row.socket_path ?? shiftSocketPath(this.paths, row.id), taskId: row.task_id, unit: row.unit ?? shiftUnit(row.id),
+          account: row.account, oauthTokenFile: acct?.tokenFile ?? null, tokenSha: acct?.tokenSha ?? null, configDir: acct?.configDir ?? null, machine,
+          ...this.engineFor(row.identity), ...this.lastLaunch(row.id, row.identity),
+        });
+        const onLive = (host: HostConnection) => {
+          sent = true;
+          host.send(`compact-rest-${row.id}-${this.store.now()}`, line, 'next').then((r) => { if (r?.state === 'failed') end('not_taken'); }, (e: Error) => end(e.message));
+        };
+        const onFrame = (f: LoggedFrame) => {
+          if (this.closed) return;
+          this.onFrame(row.id, f, false);
+          if (!sent) return; // the replay of older runs
+          if (f.t === 'event' && f.ev.kind === 'compact') compacted = true;
+          else if (f.t === 'event' && f.ev.kind === 'result') end(compacted && !f.ev.isError ? null : `not_compacted: ${(f.ev.text ?? f.ev.subtype ?? '').slice(0, 300)}`);
+          else if (f.t === 'lifecycle' && f.state === 'exited') end('exited');
+        };
+        const path = row.socket_path ?? shiftSocketPath(this.paths, row.id);
+        while (!c && !done) {
+          const t = this.factory(row.id, path, remote ? { remote } : undefined);
+          t.on('hello', (info: HostInfo) => {
+            if (this.closed) return;
+            const at = this.get(row.id)!;
+            this.patch(row.id, { host_log_id: info.logId, ...(at.host_log_id !== info.logId || info.lastSeq < at.host_seq ? { host_seq: 0 } : {}) });
+          });
+          t.on('live', () => onLive(t));
+          t.on('frame', onFrame);
+          try {
+            if (remote) {
+              if (!this.nodes) throw new Error(`shift ${row.id} runs on ${machine}, and no nodes are configured`);
+              await this.nodes.forward(machine, path);
+            }
+            const at = this.get(row.id)!;
+            await t.open(at.host_seq, at.host_log_id);
+            c = t;
+            t.on('close', () => end('disconnected'));
+          } catch {
+            t.removeAllListeners();
+            await Promise.race([result, new Promise((r) => setTimeout(r, 250))]);
+          }
+        }
+        why = await result;
+      } catch (e) {
+        why = (e as Error).message;
+      } finally {
+        clearTimeout(timer);
+        // hq itself stops: the host goes on alone, and the next hq's releaseEnded (or the next start) stops it.
+        if (!this.draining) {
+          if (c?.connected) {
+            // The CLI gives up a compaction on an interrupt and keeps the conversation; only then is it stopped.
+            if (why && why !== 'exited') await c.interrupt().catch(() => {});
+            const host = c, gone = new Promise<void>((r) => { host.on('close', () => r()); });
+            let t: NodeJS.Timeout | undefined;
+            await host.stop('rest').then(() => Promise.race([gone, new Promise<void>((r) => { t = setTimeout(r, STOP_WAIT_MS); })]), () => {});
+            clearTimeout(t);
+          }
+          killed = await this.launcher.kill(row.id, row.unit, machine).then(() => true, (e: Error) => {
+            this.store.emit('shift.kill_failed', row.identity, { shift: row.id, reason: 'rest_compact', error: e.message });
+            return false;
+          });
+        }
+        c?.removeAllListeners();
+        c?.close();
+        this.heldExits.delete(row.id);
+        this.compacted.delete(row.id);
+        if (killed) this.patch(row.id, { unit_released_at: this.store.now() });
+        me.up = false;
+      }
+      return why;
+    }).finally(() => { if (this.resting.get(s.identity) === me) this.resting.delete(s.identity); });
   }
 
   /** Stop a run and start the next one under a single lock (B.7 account switch: same session, other account). */
@@ -1297,6 +1414,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     let mem: PrimeMemory = { others: [] };
     try { if (query && this.primeRecall) mem = await this.primeRecall(identity, query); } catch { /* prime still gets written */ }
     const pending = msgs(`'seen'`); // after the wait above: as they are when it is written
+    const waiting = openWithOwner(this.store, identity);
     const names = loadNames(this.cfg.companyDir, this.cfg.managerId);
     const prime: PrimeFile = {
       v: 1, shift: shiftId, identity, updatedAt: new Date(this.store.now()).toISOString(),
@@ -1306,6 +1424,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       ...(mem.top && !hasDomain ? { topRecord: cut(`[${mem.top.ref}]\n${mem.top.body}`, PRIME_BUDGETS.topRecord) } : {}),
       ...(mem.others.length ? { memoryIndex: cut(mem.others.map((r) => `- ${r}`).join('\n'), PRIME_BUDGETS.memoryIndex) } : {}),
       ...(pending.length ? { inbox: cut(pending.map((m) => `- ${m.id} from ${m.from_identity}${m.dictated ? ' (dictated)' : ''}: ${m.closed ? '(read in the previous conversation, which the safeguards stopped: its text is not repeated here, go by the handoff)' : m.body.replace(/\s+/g, ' ').slice(0, 200)}`).join('\n'), PRIME_BUDGETS.inbox) } : {}),
+      ...(waiting ? { waiting: cut(waiting, PRIME_BUDGETS.waiting) } : {}),
       ...(mem.others.length ? { pointers: 'To read a record in the index: `recall` with its ref.' } : {}),
     };
     const file = `${dir}/prime.json`;
@@ -1321,6 +1440,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     const rows = this.store.db.prepare(`SELECT * FROM shifts WHERE state IN ('ended','dead') AND unit IS NOT NULL
       AND unit_released_at IS NULL AND kind != 'foreign'`).all() as ShiftRow[];
     for (const r of rows) {
+      if (this.resting.get(r.identity)?.up) continue; // its unit is up to compact, and is released after it
       try {
         await this.locked(r.identity, async () => {
           const now = this.get(r.id);
@@ -1358,9 +1478,12 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
   }
 
   private closed = false;
+  private draining = false;
 
   /** Wait for in-flight launches/stops (hq shutdown). */
   async drain(): Promise<void> {
+    this.draining = true;
+    for (const r of this.resting.values()) r.giveWay('hq_stopped');
     await Promise.allSettled([...this.locks.values()]);
   }
 
@@ -1371,6 +1494,21 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       if (this.closed) return;}); c.close(); }
     this.conns.clear();
   }
+}
+
+/** The run of a resting conversation's compaction does not make the worker awake: only what was measured of it stays. */
+function stillResting(f: Partial<ShiftRow>): void {
+  for (const k of ['in_turn', 'long_tool', 'last_event_at', 'stuck_since', 'nudged_at', 'interrupted_at', 'bg_tasks', 'rate_limited_until'] as const) delete f[k];
+}
+
+/** What it asked the owner for and was not answered, one line each. The answer names only the id. */
+export function openWithOwner(store: Store, identity: string): string {
+  const line = (id: string, text: string) => `- ${id}: ${text.replace(/\s+/g, ' ').trim().slice(0, 300)}`;
+  const asks = store.db.prepare(`SELECT id, headline, question FROM asks WHERE from_identity = ? AND ${ASKER_WAITS} ORDER BY created_at LIMIT 10`)
+    .all(identity) as { id: string; headline: string | null; question: string }[];
+  const gos = store.db.prepare(`SELECT id, ref, title FROM inbox WHERE kind = 'go' AND state = 'open' AND from_identity = ? ORDER BY id LIMIT 10`)
+    .all(identity) as { id: number; ref: string | null; title: string }[];
+  return [...asks.map((a) => line(a.id, [a.headline, a.question].filter(Boolean).join(' · '))), ...gos.map((g) => line(g.ref ?? `inbox-${g.id}`, `GO · ${g.title}`))].join('\n');
 }
 
 function unknownIdentity(id: string): IdentityRow {

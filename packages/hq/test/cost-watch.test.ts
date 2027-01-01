@@ -174,7 +174,7 @@ test('a store that ran #92 as v52 goes back to 51 with its costs and on from the
     oldTurns(s, 51);
     s.db.pragma('user_version = 69');
     migrate(s); // the costs, as #92 filled them
-    s.db.exec(`DELETE FROM meta WHERE key LIKE 'addition:%' AND key NOT IN ('addition:documents','addition:lease-run-key')`);
+    s.db.exec(`DELETE FROM meta WHERE key LIKE 'addition:%' AND key NOT IN ('addition:documents','addition:lease-run-key','addition:rest-compact')`);
     s.db.pragma('user_version = 53');
     assert.throws(() => migrate(s), /schema 53 .*#92/);
     s.db.pragma('user_version = 52');
