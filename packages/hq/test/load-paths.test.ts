@@ -571,6 +571,18 @@ test('the loops of every few seconds find their rows by an index, not by reading
   } finally { await env.cleanup(); }
 });
 
+test('the end of a turn reads only the types of event it needs, by their index', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env;
+    hq.store.emit('engine.result', 'eli', { shift: 'eli-1' });
+    const box = hq.mailbox as unknown as { onTurnEnd: (r: unknown, ev: unknown) => void };
+    const plans = [...plansOf(hq.store.db, () => box.onTurnEnd({ id: 'eli-1', identity: 'eli' }, { isError: false }))];
+    const plan = plans.find(([sql]) => sql.startsWith('SELECT seq, ts, type, data FROM events'))?.[1] ?? '';
+    assert.match(plan, /events_identity_type \(identity=\? AND type=\? AND seq>\? AND seq<\?\)/);
+  } finally { await env.cleanup(); }
+});
+
 test('resources: what is past a day goes for every machine, also one no longer sampled', async () => {
   const env = await makeEnv();
   try {

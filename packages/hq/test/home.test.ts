@@ -295,11 +295,17 @@ test('facts: as the app counts; the one GO among many is named when it is first 
     assert.equal(f.gos, 1);
     assert.equal(f.decision!.text, 'GO: להעביר את כל הנהגים לגרסה שמתקנת את "ממתין להודעה", כולל…', 'at a word');
     assert.equal(sentence(f), 'בראש התור: להעביר את כל הנהגים לגרסה שמתקנת את "ממתין להודעה", כולל…');
-    // A newer GO from the same worker replaces the old one (#258): the app does not count it, nor does this.
+    // A newer GO from the same worker hides nothing: every open one counts, here as in the app.
     clock.advance(1000);
     hq.inbox.add({ kind: 'go', title: 'GO: להעביר את כל הנהגים שלנו לגרסה החדשה שמתקנת את "ממתין להודעה" בכל הטווחים', from_identity: 'ac-ceo' });
     f = hq.home.facts();
-    assert.equal(f.waiting, 2, 'the replaced GO is not counted');
+    assert.equal(f.waiting, 3);
+    assert.equal(f.gos, 2);
+    // Withdrawn by their worker: only what is left counts.
+    const gos = hq.inbox.open().filter((i) => i.kind === 'go');
+    for (const i of gos.slice(0, -1)) hq.mailbox.closeGo(`inbox-${i.id}`, 'withdrawn', 'ac-ceo');
+    f = hq.home.facts();
+    assert.equal(f.waiting, 2);
     assert.equal(f.gos, 1);
     assert.equal(f.decision!.first, false, 'the question is first in line: the GO is not "בראש התור"');
     assert.equal(sentence(f), 'אחת מהן היא בקשת אישור: להעביר את כל הנהגים שלנו לגרסה החדשה שמתקנת את…');

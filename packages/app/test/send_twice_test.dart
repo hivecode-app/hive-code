@@ -57,7 +57,7 @@ void main() {
         final c = AskCard(id: 'ask:a', ts: kDemoNow, askId: 'a', from: 'noa', question: 'q', options: const [])
           ..state = AskState.answered
           ..answer = answer;
-        final line = closedLine(c, superseded: false);
+        final line = closedLine(c);
         await pumpApp(tester, home: Scaffold(body: Center(child: SizedBox(width: 300, child: DecisionLine(icon: line.icon, text: line.text, subject: 'השמות')))));
         final rt = tester.widgetList<RichText>(find.descendant(of: find.byType(DecisionLine), matching: find.byType(RichText))).last;
         final raw = rt.text.toPlainText(), shown = stripBidi(raw);

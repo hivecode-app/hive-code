@@ -54,7 +54,8 @@ object NotificationPoster {
         prefs.dismissed = dismissed
         val alerted = prefs.alerted intersect openIds
 
-        val visible = snap.items.filter {
+        // What he put off is not counted, so it has no line here either.
+        val visible = WaitingCount.waiting(snap.items).filter {
             ActionPlanner.pushWorthy(it.kind, it.urgency, it.blocking, snap.quiet, it.ref) && it.id !in snoozed &&
                 // A login handoff is worthless after its 10 minutes; it stays in the app, not in the shade.
                 !(it.kind == "login" && Channels.handoffRemainingMs(it.createdAt, now) <= 0)
@@ -79,7 +80,7 @@ object NotificationPoster {
         prefs.alerted = alerted + visible.map { it.id }
 
         // One badge source (§5.6): the app's own counter while Flutter runs, else hq's open items.
-        val count = WaitingCount.flutter ?: snap.items.size
+        val count = WaitingCount.flutter ?: WaitingCount.waiting(snap.items).size
         summary(context, count, byWorker.map { (wid, items) -> identity(snap, wid).name to messageText(items.first(), snap) },
             alert = many && new.isNotEmpty() && !quiet, channel = Channels.forSummary(new.map { it.kind to it.urgency }, Channels.isBlocked(context, Channels.URGENT_PROD)))
     }
