@@ -109,7 +109,7 @@ test('stopped while it waits in the queue: the place goes back at once', async (
   assert.ok(hq.seen.some((b) => b.op === 'release' && b.lease === 'lease-8'), JSON.stringify(hq.seen.slice(-3)));
 });
 
-test('stopped before hq answered the first request: the lease hq made for it goes back too', async () => {
+for (const status of ['queued', 'granted']) test(`stopped before hq answered the first request (${status}): the lease hq made for it goes back too`, async () => {
   const seen = [];
   let asked;
   const first = new Promise((resolve) => { asked = resolve; });
@@ -119,7 +119,7 @@ test('stopped before hq answered the first request: the lease hq made for it goe
     req.on('end', () => {
       const b = JSON.parse(body);
       seen.push(b);
-      if (b.op === 'reserve') { asked(); setTimeout(() => res.end(JSON.stringify({ status: 'queued', lease: 'lease-3', message: '' })), 500); } else res.end('{}');
+      if (b.op === 'reserve') { asked(); setTimeout(() => res.end(JSON.stringify({ status, lease: 'lease-3', message: '' })), 500); } else res.end('{}');
     });
   });
   await new Promise((resolve) => s.listen(0, '127.0.0.1', resolve));

@@ -305,7 +305,7 @@ exec bash "$PWD/scripts/deploy.sh" "$@"
 `;
 
 /**
- * The state of 29/12: hq runs A (hq.sha), the checkout stands on B, origin/main is C. The real deploy.sh runs from B, with
+ * After a deploy that was stopped: hq runs A (hq.sha), the checkout stands on B, origin/main is C. The real deploy.sh runs from B, with
  * `code` in place of its checks. old: B has the old copy. sameScripts: C changes no script, so there is no re-exec.
  * lockAt: the commit that changes package-lock.json. gitBody: what a `git` on PATH does before the real one. systemctl, curl and npm are fakes that log to `calls`, with HEAD at that moment.
  */
