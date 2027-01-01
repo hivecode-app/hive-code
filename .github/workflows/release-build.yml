@@ -39,8 +39,8 @@ jobs:
           flutter-version: 3.47.2
           channel: stable
           cache: true
-          cache-key: release-build-flutter-:os:-:channel:-:version:-:arch:-:hash:
-          pub-cache-key: release-build-pub-:os:-:channel:-:version:-:arch:-:hash:
+          cache-key: "release-build-flutter-:os:-:channel:-:version:-:arch:-:hash:"
+          pub-cache-key: "release-build-pub-:os:-:channel:-:version:-:arch:-:hash:"
       # Only a run on main saves a cache that other runs can restore, and company-ci runs on main with `cache-mode: read`:
       # what lands in an APK that is then signed comes from an earlier run of this workflow, or from a fresh download.
       # The Flutter caches have their own key for that: company-ci saved caches on main under the default one, before it

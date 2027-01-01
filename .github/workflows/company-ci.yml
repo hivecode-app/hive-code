@@ -58,8 +58,8 @@ jobs:
           channel: stable
           # The keys release-build saves under.
           cache: true
-          cache-key: release-build-flutter-:os:-:channel:-:version:-:arch:-:hash:
-          pub-cache-key: release-build-pub-:os:-:channel:-:version:-:arch:-:hash:
+          cache-key: "release-build-flutter-:os:-:channel:-:version:-:arch:-:hash:"
+          pub-cache-key: "release-build-pub-:os:-:channel:-:version:-:arch:-:hash:"
       - name: flutter analyze
         if: steps.app.outputs.run == 'true'
         working-directory: packages/app

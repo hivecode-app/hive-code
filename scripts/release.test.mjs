@@ -123,5 +123,5 @@ test('release-build: the job with the key restores no cache, builds nothing and 
     assert.doesNotMatch(text, /^ +cache-mode: *write/m, `${f} can write caches on main`);
   }
   // What company-ci saved on main before that, under the default keys of flutter-action, is not restored.
-  assert.match(jobs.build, /\n          cache-key: release-build-.*\n          pub-cache-key: release-build-/);
+  assert.match(jobs.build, /\n          cache-key: "release-build-.*\n          pub-cache-key: "release-build-/);
 });
