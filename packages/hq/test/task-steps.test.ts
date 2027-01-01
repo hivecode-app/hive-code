@@ -7,7 +7,7 @@ import type { StepsChange } from '@company/shared';
 import { makeEnv, until } from './helpers.ts';
 import { hostArgs } from '../src/shifts.ts';
 import { TaskCatalog } from '../src/task-product.ts';
-import { taskSteps } from '../src/task-steps.ts';
+import { tasksSteps } from '../src/task-steps.ts';
 
 const CHARTER = '---\nproject: agent-company\nstatus: active\n---\n';
 
@@ -27,7 +27,7 @@ async function running() {
     return { shift, say };
   };
   await until(() => !!e.hq.shifts.current(id));
-  const steps = () => taskSteps(e.hq.store, t.id).map((s) => `${s.state} ${s.title}`);
+  const steps = () => (tasksSteps(e.hq.store, [t.id]).get(t.id) ?? []).map((s) => `${s.state} ${s.title}`);
   const launch = () => e.launcher.launches.filter((l) => l.identity === id).at(-1)!;
   return { ...e, t, id, live, steps, launch };
 }
@@ -42,6 +42,7 @@ test('Claude Code: the steps are in the task, in order, and every change is a li
       { op: 'change', id: '1', state: 'done' }, { op: 'change', id: '2', state: 'active', title: 'לבנות את השרת' }, { op: 'drop', id: '3' }, { op: 'change', id: '9', state: 'done' });
     const want = [{ title: 'להבין', active: 'מבין', state: 'done' }, { title: 'לבנות את השרת', active: null, state: 'active' }];
     assert.deepEqual(await item(), want);
+    assert.deepEqual((await new TaskCatalog(e.hq).list()).pipeline.find((x) => x.id === e.t.id)!.steps, want);
     const events = e.hq.store.db.prepare(`SELECT identity, data FROM events WHERE type = 'task.steps' ORDER BY seq`).all() as { identity: string; data: string }[];
     assert.equal(events.length, 6, 'a change of an unknown step says nothing');
     assert.equal(events.at(-1)!.identity, e.id);

@@ -21,7 +21,12 @@ function saved(store: Store, task: number): SavedStep[] {
 }
 const shown = (steps: SavedStep[]): TaskStep[] => steps.map(({ title, active, state }) => ({ title, active, state }));
 
-export const taskSteps = (store: Store, task: number): TaskStep[] => shown(saved(store, task));
+/** Of these tasks, the ones that have a list: one read, however many tasks the list shows. */
+export function tasksSteps(store: Store, tasks: number[]): Map<number, TaskStep[]> {
+  const rows = store.db.prepare(`SELECT j.value AS task, m.value AS steps FROM json_each(?) j JOIN meta m ON m.key = 'task-steps:' || j.value`)
+    .all(JSON.stringify(tasks)) as { task: number; steps: string }[];
+  return new Map(rows.map((r) => [r.task, shown(JSON.parse(r.steps) as SavedStep[])]));
+}
 
 /** The task whose steps a shift of this worker writes; null = none (a lead, the manager). */
 export function stepsTask(store: Store, identity: string, taskId: number | null): number | null {
