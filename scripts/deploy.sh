@@ -391,13 +391,19 @@ build_app() {
   # No hq address goes into the APK: one app for every server, which it learns from a pairing link or
   # its sign-in screen (packages/app/lib/data/backend_select.dart). One APK per ABI keeps the download small; the owner's phone (OnePlus 13) is arm64.
   # The build number is the commit count of main, so every deploy has a higher versionCode than the
-  # one before (Android adds 1000 x ABI on top); the in-app update compares exactly that number.
+  # one before (Android adds 1000 x ABI on top, and the owner's buildNumberOffset comes before it); the in-app update compares exactly that number.
   [[ "$(git rev-parse --is-shallow-repository)" == false ]] || fail "ה-checkout רדוד, ולכן מספר ה-build לא אמין"
   local app_build
   app_build="$(git rev-list --count HEAD)"
   # The owner's own Android values (applicationId, google-services.json), outside the engine: packages/app/android/app/build.gradle.kts.
   local android_cfg="${HIVECODE_ANDROID_CONFIG:-$CHOME/company/local/android}"
   if [[ -d "$android_cfg" ]]; then export HIVECODE_ANDROID_CONFIG="$android_cfg"; else unset HIVECODE_ANDROID_CONFIG; fi
+  # buildNumberOffset in android.properties: for a phone whose app was built from a repository with more commits than this
+  # one. Android installs only a higher number, so the count starts above it.
+  local offset
+  offset="$(sed -nE 's/^[[:space:]]*buildNumberOffset[[:space:]]*=[[:space:]]*([^[:space:]]*)[[:space:]]*$/\1/p' "$android_cfg/android.properties" 2>/dev/null | tail -1 || true)"
+  [[ "${offset:=0}" =~ ^(0|[1-9][0-9]{0,6})$ ]] || fail "buildNumberOffset ב-$android_cfg/android.properties הוא לא מספר שלם: $offset"
+  app_build=$((app_build + offset))
   local line cmd rc=0
   line="$(node scripts/lib/deploy-lease.mjs build "פריסה ($target): build של האפליקציה")" || line="none deploy-lease.mjs נכשל"
   lease="${line%% *}"
