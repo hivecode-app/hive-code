@@ -24,7 +24,7 @@ test('company-run args: --lease and the command after --', () => {
 test('company-run: the scope carries the ceiling of the class and a unit of its own', () => {
   const a = systemdRunArgs('lease-7', { memoryMax: '8192M', cpuWeight: 100 }, ['./gradlew', 'build']);
   assert.deepEqual(a.slice(0, 3), ['--user', '--scope', '--quiet']);
-  assert.ok(a.includes('MemoryMax=8192M') && a.includes('CPUWeight=100'));
+  assert.ok(a.includes('MemoryMax=8192M') && a.includes('MemorySwapMax=0') && a.includes('CPUWeight=100'));
   assert.ok(a.includes(`--unit=${unitOf('lease-7')}`));
   assert.deepEqual(a.slice(a.indexOf('--') + 1), ['./gradlew', 'build']);
 });
@@ -369,6 +369,9 @@ test('company-run: a command that met its memory ceiling ends with 137 and says 
     assert.match(readFileSync(log, 'utf8'), TEXT, 'and the log, which is read later');
     const piped = await go(`"$0" "$1" --lease ${lease} -- ${cmd} 2>&1 | grep nothing; true`);
     assert.equal(piped.match(TEXT)?.length, 1);
+
+    const calm = await go(`"$0" "$1" --lease ${lease} -- sh -c 'trap "exit 0" TERM; "${process.execPath}" -e "${fill}"; sleep 5; exit 0' 2>&1; echo "code $?"`);
+    assert.match(calm, /code 137/, 'it ended with 0 on the stop, and did not pass');
 
     const fine = await go(`"$0" "$1" --lease ${lease} -- sh -c 'exit 1' 2>&1; echo "code $?"`);
     assert.equal(fine, 'code 1\n', 'a test that failed is a test that failed');

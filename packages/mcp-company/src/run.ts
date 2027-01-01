@@ -213,7 +213,7 @@ async function finish(code: number): Promise<void> {
   let memory = false;
   if (plan && scopeWorks) {
     await stopScope(); // whatever the command left behind goes with the scope
-    const result = code || ended ? await scopeResult() : 'success';
+    const result = await scopeResult(); // also after a 0: a command may end well on the SIGTERM that follows
     memory = result === 'oom-kill' && !ended;
     if (result !== 'success') await run('systemctl', ['--user', 'reset-failed', `${unitOf(lease)}.scope`]);
   }

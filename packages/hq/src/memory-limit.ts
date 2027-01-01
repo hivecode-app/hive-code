@@ -3,7 +3,8 @@
 // On 25/12 a build beside its own Chrome stood 25 minutes that way, with 13GB free. Now, every 10 seconds:
 //   limit  — a shift that nears 4GB may grow into the memory that is free over hq's reserve; when that is gone it grows no more,
 //            and its limit follows what it frees back down to 4GB.
-//   notice — a shift that is throttled anyway for NOTICE_AFTER_MS gets one message per incident, and shows in "משאבים".
+//   notice — a shift that is throttled anyway for NOTICE_AFTER_MS gets one message per incident, and shows in "משאבים". Another
+//            one only for another command that fills it: each is named before it is stopped.
 //   stop   — STOP_AFTER_MS later, still at its limit: hq stops the heaviest command in it, and nothing else of the shift
 //            (heavy-run.ts). The command itself answers why. On 31/12 a test run that filled 10GB took its
 //            shift down three minutes after the message, three times: an agent that is throttled does not read messages.
@@ -52,8 +53,8 @@ const PREFIX = 'memory_limit.';
 export interface CgroupMem { usedMb: number; currentMb: number; limitMb: number | null; psi60: number | null; psi10?: number | null }
 export interface Throttled { shift: string; name: string; title: string | null; mem_mb: number; limit_mb: number | null; since_min: number }
 
-/** since: this stretch over THROTTLED_PCT; null = calm now, from calmSince. told: the message of the incident went out. run: the command that is stopped next, and since when. */
-interface Incident { since: number | null; calmSince: number | null; told: boolean; usedMb: number; limitMb: number | null; msg?: string; run?: string; runAt?: number; stoppedAt?: number }
+/** since: this stretch over THROTTLED_PCT; null = calm now, from calmSince. told: a message of the incident went out. runs: the commands a message named, by key: that message, and when. */
+interface Incident { since: number | null; calmSince: number | null; told: boolean; usedMb: number; limitMb: number | null; runs?: Record<string, { at: number; msg: string }>; stoppedAt?: number }
 
 /** hq's own unit and the shifts' slice are siblings in app.slice. An hq that runs any other way (tests, a dev run) touches no shift. */
 export function shiftsSlice(self = () => readFileSync('/proc/self/cgroup', 'utf8')): string | null {
@@ -161,20 +162,22 @@ export class MemoryLimit {
     if (inc.since != null && now - inc.since >= NOTICE_AFTER_MS) {
       // Only at its own limit: one that waits because the server is short may hold little, and stopping it frees nothing.
       const run = atLimit(m) ? await heaviestRun(dir, this.heavyMb) : null;
+      const named = run ? inc.runs?.[run.key] : undefined;
       if (run) {
         const before = this.stops(s.identity, run.key);
-        if (before || (inc.run === run.key && now - inc.runAt! >= STOP_AFTER_MS)) {
+        if (before || (named && now - named.at >= STOP_AFTER_MS)) {
           if (this.stopping.has(s.id)) return;
           this.stopping.add(s.id);
-          try { await this.stop(s, dir, m, run, before + 1, inc.msg); } finally { this.stopping.delete(s.id); }
-          return this.store.setMeta(key, JSON.stringify({ since: null, calmSince: now, told: false, usedMb: inc.usedMb, limitMb: inc.limitMb, stoppedAt: now } satisfies Incident));
+          try { await this.stop(s, dir, m, run, before + 1, named?.msg); } finally { this.stopping.delete(s.id); }
+          const { [run.key]: _, ...runs } = inc.runs ?? {};
+          return this.store.setMeta(key, JSON.stringify({ since: null, calmSince: now, told: false, usedMb: inc.usedMb, limitMb: inc.limitMb, runs, stoppedAt: now } satisfies Incident));
         }
-        if (inc.run !== run.key) { inc.run = run.key; inc.runAt = now; }
       }
-      if (!inc.told) {
+      if (run ? !named : !inc.told) {
         inc.told = true;
-        inc.msg = `memory-${s.id}-${inc.since}`;
-        this.hq.mailbox.tell({ msg_id: inc.msg, from: 'hq', to: s.identity, kind: 'system', priority: 'next', body: this.body(m, now - inc.since, run) });
+        const msg = `memory-${s.id}-${inc.since}${run ? `-${run.key}` : ''}`;
+        if (run) inc.runs = { ...inc.runs, [run.key]: { at: now, msg } };
+        this.hq.mailbox.tell({ msg_id: msg, from: 'hq', to: s.identity, kind: 'system', priority: 'next', body: this.body(m, now - inc.since, run) });
         this.store.emit('memory_limit.throttled', s.identity, { shift: s.id, used_mb: inc.usedMb, limit_mb: inc.limitMb, psi60: pct });
       }
     }

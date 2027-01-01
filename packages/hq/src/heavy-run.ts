@@ -35,7 +35,7 @@ async function readProc(proc: string, pid: number): Promise<Proc | null> {
     const f = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
     if (f[0] === 'Z') return null;
     const kb = (k: string) => Number(new RegExp(`^${k}:\\s+(\\d+)`, 'm').exec(status)?.[1] ?? 0);
-    return { pid, ppid: Number(f[1]), sid: Number(f[3]), mb: (kb('RssAnon') + kb('RssShmem')) / 1024 };
+    return { pid, ppid: Number(f[1]), sid: Number(f[3]), mb: (kb('RssAnon') + kb('RssShmem') + kb('VmSwap')) / 1024 };
   } catch { return null; } // gone
 }
 
@@ -47,10 +47,12 @@ async function readProcs(dir: string, proc: string): Promise<Map<number, Proc>> 
   return new Map((await Promise.all(pids.map((p) => readProc(proc, p)))).flatMap((p) => (p ? [[p.pid, p]] : [])));
 }
 
-/** The same run however it was started: `bash /opt/flutter/bin/flutter test` is `flutter test`, and company-run is not part of it. */
+/** The same run however it was started: `bash /opt/flutter/bin/flutter test`, and the Dart program it turns into, are `flutter test`, and company-run is not part of it. */
 export function runKey(argv: string[], cwd: string): string {
   let a = argv;
   if (a.some((x) => /mcp-company\/(src|dist)\/run\.[tj]s$/.test(x)) && a.includes('--')) a = a.slice(a.indexOf('--') + 1);
+  const flutter = a.findIndex((x) => /(^|\/)flutter_tools\.(snapshot|dill)$/.test(x));
+  if (flutter >= 0) a = ['flutter', ...a.slice(flutter + 1)];
   if (a.length > 1 && /^((ba|da|z)?sh|node|python[\d.]*)$/.test(basename(a[0]!)) && !a[1]!.startsWith('-')) a = a.slice(1);
   const text = [basename(a[0] ?? ''), ...a.slice(1)].join(' ').replace(/\s+/g, ' ').trim();
   return createHash('sha256').update(`${cwd}\0${text}`).digest('hex').slice(0, 16);
@@ -89,9 +91,10 @@ export async function heaviestRun(dir: string, minMb: number, proc = '/proc'): P
   const first = here.get(id) ?? procs.find((p) => !here.has(p.ppid))!;
   // The agent's shell wraps the command in lines of its own: the command is the child of it that the memory is under.
   let main = procs.reduce((a, b) => (b.mb > a.mb ? b : a));
-  const [shell = '', flag = ''] = await argvOf(proc, first.pid);
-  const wrapper = /^(ba|da|z|k)?sh$/.test(basename(shell)) && /^-\w*c$/.test(flag);
-  while (main.pid !== first.pid && here.has(main.ppid) && !(main.ppid === first.pid && wrapper)) main = here.get(main.ppid)!;
+  // A subshell, `( … )`, is a copy of that shell with the same words, and those differ from call to call.
+  const words = await argvOf(proc, first.pid);
+  const wrapper = /^(ba|da|z|k)?sh$/.test(basename(words[0] ?? '')) && /^-\w*c$/.test(words[1] ?? '') ? words.join('\0') : null;
+  while (main.pid !== first.pid && here.has(main.ppid) && (wrapper == null || (await argvOf(proc, main.ppid)).join('\0') !== wrapper)) main = here.get(main.ppid)!;
   const argv = await argvOf(proc, main.pid);
   const cwd = await readlink(`${proc}/${main.pid}/cwd`).catch(() => '');
   // Left running after its shell ended, its parent is systemd, outside the shift.

@@ -351,6 +351,7 @@ test('the same run has one key, in a shift and under company-run; fewer files or
   const k = runKey(['flutter', 'test', 'a'], '/w');
   assert.equal(runKey(['bash', '/opt/flutter/bin/flutter', 'test', 'a'], '/w'), k);
   assert.equal(runKey(['node', '/e/packages/mcp-company/src/run.ts', '--class', 'test-full', '--', 'flutter', 'test', 'a'], '/w'), k);
+  assert.equal(runKey(['/opt/flutter/bin/cache/dart-sdk/bin/dart', '--packages=/x.json', '/opt/flutter/bin/cache/flutter_tools.snapshot', 'test', 'a'], '/w'), k);
   assert.notEqual(runKey(['flutter', 'test', 'b'], '/w'), k);
   assert.notEqual(runKey(['flutter', 'test', 'a'], '/w2'), k);
   assert.equal(runKey(['npm', 'test'], '/w'), runKey(['npm test'], '/w'));
@@ -363,4 +364,49 @@ test('a run its class\'s ceiling stopped counts with the ones hq stopped', async
   t.hq.memoryLimit.stopped('ac-ceo', runKey(['flutter', 'test'], '/w'), {});
   const memory = { cmd: ['flutter', 'test'], cwd: '/w' };
   assert.deepEqual(await t.hq.leases.request({ op: 'finish', lease: l.lease, exit_code: 137, memory }), { ok: true, times: 2 });
+});
+
+test('a run is stopped only after a message that named it, and two that take turns as the heaviest do not hold each other\'s clock back', async () => {
+  const t = await setup(4_000);
+  const p = await shiftProcesses(t.dir, `d${process.pid}`);
+  t.hq.memoryLimit.heavyMb = 40;
+  const step = async (ms: number) => { t.put(t.dir, { used: 4090, limit: BASE_MB, psi: 60 }); await t.hq.memoryLimit.sweep(); t.clock.t += ms; };
+  try {
+    // Nothing heavy yet: the message says that nothing is stopped.
+    p.sync();
+    await step(NOTICE_AFTER_MS);
+    await step(STOP_AFTER_MS);
+    assert.match(t.notices()[0]!, /ולא עוצר אותם/);
+    const a = await p.run(`${hog(60)}; true`, join(t.cfgDir, 'a'));
+    await step(10_000);
+    assert.ok(alive(a), 'it was not named before');
+    assert.equal(t.notices().length, 2);
+    const b = await p.run(`${hog(75)}; true`, join(t.cfgDir, 'b'));
+    const procs = readFileSync(join(t.dir, 'cgroup.procs'), 'utf8');
+    const onlyA = procs.split('\n').filter((x) => { try { return !readFileSync(`/proc/${x}/cmdline`, 'utf8').includes('75e6'); } catch { return true; } }).join('\n');
+    for (let i = 0; i < 12 && alive(a) && alive(b); i++) {
+      writeFileSync(join(t.dir, 'cgroup.procs'), i % 2 ? onlyA : procs);
+      await step(10_000);
+      if (i < 10) assert.ok(alive(a) && alive(b), 'two minutes each');
+    }
+    await until('one of them was stopped', () => p.ended.size === 1);
+    assert.equal(t.notices().length, 3, 'one message for each');
+  } finally { p.end(); }
+});
+
+test('a command in a subshell is the same run on every call, whatever the agent\'s own lines around it', async () => {
+  const t = await setup(4_000);
+  const p = await shiftProcesses(t.dir, `e${process.pid}`);
+  try {
+    const keys: string[] = [];
+    for (const call of ['one', 'two']) {
+      const shell = await p.run(`(cd / && ${hog(60)}; true); pwd > /dev/null # ${call}`, join(t.cfgDir, call));
+      const run = (await heaviestRun(t.dir, 40))!;
+      assert.match(run.command, / hog$/);
+      keys.push(run.key);
+      process.kill(-shell, 'SIGKILL');
+      await until('gone', () => p.hogs().length === 1);
+    }
+    assert.equal(keys[0], keys[1]);
+  } finally { p.end(); }
 });
