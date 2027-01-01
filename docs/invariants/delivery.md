@@ -21,7 +21,7 @@ Rotation leaves out hq's own request for a handoff (`exceptRotate`).
 - Test: `every pending-mail check agrees on the same messages` (it finds copies of the old query, not every private check)
 
 **3. No message stays `delivered` after its shift ended.** What was read becomes `seen` and is never sent again. What was not read goes back to `queued` and reaches the next run once, even when no new message comes.
-- `--resume` does not bring back what waited in the CLI's queue (`queue_lost_on_crash` in `adapter/contract.yaml`). So when the CLI exits, the host compares its open lines with the transcript, or with the rollout file for Codex. A line found there is reported `started`. One that was accepted but not read is `failed` with `resend`, and hq queues it again.
+- `--resume` does not bring back what waited in the CLI's queue (`queue_lost_on_crash` in `adapter/contract.yaml`). So when the CLI exits, the host compares its open lines with the transcript, or with the rollout file for Codex. A line found there is reported `started`. One that was accepted but not read is `failed` with `resend`, and hq queues it again. The transcript decides. As a second guard the line goes again under the same uuid: if it had opened a turn of its own after all, for example when the transcript could not be read, Claude skips it, and the worker is idle again. One that joined an open turn, or was merged with other lines, is not skipped, and can then be answered twice. The uuid is kept within one shift: a new shift sends under a new one.
 - A host that was killed reports this on its next start. If nobody starts it, hq reads the rest of its log, and only once its unit is gone, because a shift marked `dead` may still be running.
 - If the host never said, `delivery-read.ts` decides. For Claude only an answer from the worker counts as read. For Codex, work after the delivery counts too.
 - A message lost twice fails visibly. An `fyi` goes back to waiting for a turn. If a Codex turn fails before it read the message and the worker is still up, hq sends it once more to the same shift.
@@ -41,6 +41,8 @@ Tests:
 - Test: `hq asks to resume a session that has no transcript: a new conversation, and its first line is taken` (`packages/shift-host/test/lifecycle.test.ts`)
 - Test: `a restart after an init with no transcript (killed before the first turn) starts a new conversation` (same file)
 - Test: `Codex turn that failed before it read the message: sent once more to the same shift, which is never stopped, then a visible failure` (`stop-resend.test.ts`)
+- Test: `a message claude read without our knowing is sent again under its own uuid, and is not answered twice` (`packages/shift-host/test/crash-queue.test.ts`)
+- Test: `a message claude skips, because it had read it, is seen and leaves no turn open`, and `while another turn runs, a message claude skips does not end it` (`held-e2e.test.ts`)
 - More cases: `stop-resend.test.ts`, `held-e2e.test.ts` (with a real shift-host), and `crash-queue.test.ts` and `codex-queue.test.ts` in `packages/shift-host/test/`.
 
 **4. Only what reached nobody is `message.undelivered`.** A message passed on to the one responsible is `message.forwarded`. A worker's message returned to its sender is `message.bounced`. The error watch does not listen to those two.

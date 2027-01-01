@@ -288,14 +288,14 @@ rows:
     evidence: "probe 2.1.303; bet 2: queued p95 0.11s over 100 messages (max 1.19s), delivered = queued"
 
   - id: queue_lost_on_crash
-    internal: "a line waiting in the CLI's input queue when claude dies is NOT answered after --resume (the transcript keeps its queue-operation enqueue, nothing reads it)"
-    use: no lost and no duplicated messages after a crash. shift-host fails such a line with `resend` and hq sends it again; if the CLI starts to re-inject it, each one is answered twice
+    internal: "a line waiting in the CLI's input queue when claude dies is NOT answered after --resume (the transcript keeps its queue-operation enqueue, nothing reads it). A user line whose uuid already opened a turn in the conversation is skipped: after a restart its echo and `completed` come, and no `started` and no result (in the process that answered it, only the echo)"
+    use: no lost and no duplicated messages after a crash. shift-host fails such a line with `resend` and hq sends it again under the same uuid, a second guard after the transcript; if the CLI starts to re-inject it, each one is answered twice
     stability: low
-    canary: "kill -9 during a tool with 2 queued messages; --resume -> silence; send both again -> each read once"
-    check: [queue_lost_on_crash]
+    canary: "kill -9 during a tool with 2 queued messages; --resume -> silence; send both again under their own uuids -> each read once; restart and send an answered one again under its uuid -> `completed`, no `started`, no answer"
+    check: [queue_lost_on_crash, answered_uuid_skipped]
     fast: true
     disables: resend after a crash
-    evidence: "#26: 7 of 7 runs in the SDK spike, and 2 more (during a tool, during text), on 2.1.303 and 2.1.358. Bet 2 had read the opposite from one run"
+    evidence: "#26: 7 of 7 runs in the SDK spike, and 2 more (during a tool, during text), on 2.1.303 and 2.1.358. Bet 2 had read the opposite from one run. The uuid: 10 runs on 2.1.303 and 2.1.357; it is skipped only when it opened a turn of its own, and one folded into an open turn or merged with other lines is answered again"
 
   - id: transcript_line_uuid
     internal: "a user record keeps the uuid of our stdin line; attachment queued_command keeps it as source_uuid; lines that waited together become ONE user record, joined by newlines, under the uuid of the last"

@@ -27,7 +27,7 @@ const GUARD_CALLBACK = 'pre-tool-use';
 const GUARDED = new Set(PRE_TOOL_USE_MATCHER.split('|'));
 /** The CLI answers `initialize` once it is up; on a loaded server that takes a while. */
 const HOST_READY_MS = 60_000;
-const TURN_EVENTS = new Set(['user_echo', 'text', 'text_delta', 'thinking_delta', 'tool_use', 'tool_result']);
+const TURN_EVENTS = new Set(['text', 'text_delta', 'thinking_delta', 'tool_use', 'tool_result']);
 
 export function procStartOf(pid: number): string | null {
   try {
@@ -76,6 +76,8 @@ export class ClaudeProcess {
   /** Lines the CLI has not started on, and whether a turn is open: stop() waits for them (closeAfterTurn). */
   private readonly waiting = new Set<string>();
   private turnOpen = false;
+  /** Echoed lines whose turn has not ended. One the CLI skips, because it already took its uuid, has only an echo and `completed`. */
+  private readonly echoed = new Set<string>();
   private stopping = false;
   private onIdle: (() => void) | null = null;
 
@@ -159,10 +161,12 @@ export class ClaudeProcess {
     if (n.lifecycle) {
       if (n.lifecycle.state === 'started') this.turnOpen = true;
       if (n.lifecycle.state !== 'queued') this.waiting.delete(n.lifecycle.commandUuid);
+      if (n.lifecycle.state === 'completed') this.echoed.delete(n.lifecycle.commandUuid);
       this.h.onLifecycle?.(n.lifecycle);
     }
     for (const ev of n.events) {
-      if (ev.kind === 'result') this.turnOpen = false;
+      if (ev.kind === 'result') { this.turnOpen = false; this.echoed.clear(); }
+      else if (ev.kind === 'user_echo') this.echoed.add(ev.uuid);
       else if (TURN_EVENTS.has(ev.kind)) this.turnOpen = true;
     }
     if (!this.busy) this.onIdle?.();
@@ -316,7 +320,7 @@ export class ClaudeProcess {
 
   waitExit(): Promise<void> { return this.exitPromise; }
 
-  private get busy(): boolean { return this.turnOpen || this.waiting.size > 0; }
+  private get busy(): boolean { return this.turnOpen || this.echoed.size > 0 || this.waiting.size > 0; }
 
   /** The guard and the MCP servers answer over stdin. Closed in the middle of a turn, the CLI refuses the turn's next call and
    *  tells the model that the user stopped it. So stdin closes when the turn and the lines before it end, or at the end of the grace. */

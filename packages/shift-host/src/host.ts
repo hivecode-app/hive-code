@@ -31,7 +31,12 @@ export interface HostOptions {
   openCompany?: () => CompanyServer;
 }
 
-interface Delivery { uuid: string; state: DeliveryState; text?: string }
+/** resend: claude accepted it and was never seen to read it, so it goes again under the same uuid ({@link sameUuid}). began: claude started on it. */
+interface Delivery { uuid: string; state: DeliveryState; text?: string; resend?: boolean; began?: boolean }
+
+/** Does a line that is now `state` go again under its uuid? One that failed as unread does, also when that resend was not accepted either. */
+const sameUuid = (prev: Delivery | undefined, uuid: string, state: DeliveryState, resend?: boolean): boolean =>
+  state === 'failed' ? !!resend || (prev?.state === 'written' && !!prev.resend) : prev?.uuid === uuid && !!prev.resend;
 
 const SIDE_EFFECT = /\b(git\s+push|gh\s+pr\s+merge|deploy|publish|release|upload|play-upload|pay|transfer|kubectl\s+apply|npm\s+publish|send)\b/i;
 interface Client { sock: Socket; live: boolean; buffer: HostToHq[]; name: string }
@@ -179,8 +184,12 @@ export class ShiftHost {
     const msgId = this.byUuid.get(uuid);
     if (!msgId) return;
     if (st === 'queued') this.advance(msgId, 'delivered');
-    else if (st === 'started') { this.advance(msgId, 'started'); this.setState('busy'); this.turnOpen = true; }
-    else if (st === 'completed') this.advance(msgId, 'completed');
+    else if (st === 'started') { this.deliveries.get(msgId)!.began = true; this.advance(msgId, 'started'); this.setState('busy'); this.turnOpen = true; }
+    else if (st === 'completed') {
+      this.advance(msgId, 'completed');
+      // Skipped (send()): its echo opened a turn for hq, and no `result` comes to end it. Said also when already idle.
+      if (!this.deliveries.get(msgId)!.began && !this.turnOpen) { this.state = 'idle'; this.record({ t: 'lifecycle', state: 'idle' }); }
+    }
     // Codex: its turn failed before the conversation held the line. hq sends it again once, then gives up out loud.
     else if (st === 'unread') this.advance(msgId, 'failed', 'the turn failed before it was read', true, true);
     else if (st === 'cancelled' || st === 'failed' || st === 'discarded') this.advance(msgId, 'failed', `lifecycle ${st}`);
@@ -224,6 +233,7 @@ export class ShiftHost {
     if (!d) return;
     if (d.state === 'failed' || d.state === 'completed') return;
     if (state !== 'failed' && RANK[state] <= RANK[d.state]) return;
+    d.resend = sameUuid(d, d.uuid, state, resend);
     d.state = state;
     this.record({ t: 'delivery', msgId, uuid: d.uuid, state, ...(error ? { error } : {}), ...(resend ? { resend } : {}), ...(live ? { live } : {}), ...(late ? { late } : {}) }, true);
   }
@@ -256,7 +266,7 @@ export class ShiftHost {
       if (f.t !== 'delivery') continue;
       const prev = this.deliveries.get(f.msgId);
       if (f.state === 'written') this.deliveries.delete(f.msgId);   // a re-send: back of the line, as in send()
-      this.deliveries.set(f.msgId, { uuid: f.uuid, state: f.state, text: f.text ?? prev?.text });
+      this.deliveries.set(f.msgId, { uuid: f.uuid, state: f.state, text: f.text ?? prev?.text, resend: sameUuid(prev, f.uuid, f.state, f.resend) });
       this.byUuid.set(f.uuid, f.msgId);
     }
     // Our own log shows this session already started: a restart (systemd, boot)
@@ -325,9 +335,11 @@ export class ShiftHost {
     // The CLI takes a `now` line by ending the open turn (error_during_execution): that end is ours.
     // Codex reads it inside the turn and ends nothing, so an error there is a real one.
     if (wire === 'now' && this.spec.provider !== 'codex' && this.turnOpen) this.nowLines.add(msgId);
-    const uuid = this.claude.sendUser(text, wire);
+    // Claude skips a line whose uuid already opened a turn: had it read this one without our knowing (the transcript could
+    // not be read, or was written late), it is not answered twice. Any other retry is a new line.
+    const uuid = this.claude.sendUser(text, wire, existing?.resend && this.spec.provider !== 'codex' ? existing.uuid : undefined);
     if (existing) { this.byUuid.delete(existing.uuid); this.deliveries.delete(msgId); }
-    this.deliveries.set(msgId, { uuid, state: 'written', text });
+    this.deliveries.set(msgId, { uuid, state: 'written', text, resend: existing?.uuid === uuid });
     this.byUuid.set(uuid, msgId);
     this.record({ t: 'delivery', msgId, uuid, state: 'written', text }, true);
     return { uuid, state: 'written' };
