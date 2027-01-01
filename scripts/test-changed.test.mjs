@@ -169,7 +169,7 @@ test('a test that failed and then passed is not counted as passed, and is named'
   put(dir, { 'scripts/a.test.mjs': "import { test } from 'node:test'; import { existsSync, writeFileSync } from 'node:fs'; import './a.mjs';\ntest('o.k', () => {}); test('once (x)', () => { if (existsSync('.git/ran')) return; writeFileSync('.git/ran', ''); throw new Error('no'); });\n" });
   const r = spawnRun(dir);
   assert.equal(r.code, 0, r.out);
-  assert.match(r.out, /Passed: 0\. Failed: 0\.[^]*NOT CHECKED HERE: scripts\/a\.test\.mjs: failed, and passed/);
+  assert.match(r.out, /Passed: 0\. Failed: 0\.[^]*NOT CHECKED HERE: scripts\/a\.test\.mjs: did not start, or failed and then passed/);
   assert.match(spawnRun(dir).out, /✔ scripts\/a\.test\.mjs/, 'it runs again the next time');
 });
 

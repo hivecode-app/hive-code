@@ -91,6 +91,9 @@ export function olderNode(out, ours, ci) {
   const pending = failing.match(/'Promise resolution is still pending but the event loop has already resolved'/g)?.length;
   return ours < ci && !!pending && pending === failing.match(/^test at /gm)?.length;
 }
+/** The process that runs an app test file did not start, which happens on a busy machine: no test of the file ran. */
+export const noTester = (out, file) => out.split('\n').some((l) => l.includes(`${file}": Unable to connect to flutter_tester process`));
+
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => { for (const kill of running) kill(); process.exit(1); });
 
 /** A JSON file next to git's own, so it is never in a commit. */
@@ -98,6 +101,9 @@ const saved = (path) => ({
   data: (() => { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return {}; } })(),
   save() { const t = `${path}.${process.pid}`; writeFileSync(t, JSON.stringify(this.data)); renameSync(t, path); },
 });
+
+/** What a test that is itself in the change is worth, next to its score: as much as the only test of a changed file. */
+const CHANGED = 5;
 
 /**
  * Takes the next test out of `left`: the closest, or (`cheap`) the closest for the time it takes. With the closest alone, three long
@@ -108,7 +114,7 @@ export function take(left, cheap, ms) {
   if (cheap) for (let i = 1; i < left.length; i++) if (worth(left[i], ms) > worth(left[best], ms)) best = i;
   return left.splice(best, 1)[0];
 }
-const worth = (t, ms) => (t.score ?? 0) / (ms(t.file) + 2000);
+const worth = (t, ms) => ((t.score ?? 0) + (t.changed ? CHANGED : 0)) / (ms(t.file) + 2000);
 
 const secs = (ms) => `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`;
 const some = (list, n = 8) => list.slice(0, n).join(', ') + (list.length > n ? ` and ${list.length - n} more` : '');
@@ -184,26 +190,35 @@ export async function main(root, argv) {
   /** How long it took the last time. Not known: by its size, which is right only for most. */
   const took = (file) => times.data[file] ?? statSync(join(root, file)).size / 4;
 
+  /** While a check still runs, tests beside it cost no more time: they go on after their share is over. */
+  let checking = 0; let checked = 0;
   const check = async (c) => {
     if (done(c.name)) { before.push(c.name); return; }
+    checking++;
+    checked = Math.max(checked, Date.now() + (times.data[c.name] ?? 0));
+    try { await checkNow(c); } finally { checking--; }
+  };
+  const checkNow = async (c) => {
     // What the compiler learned in another worktree of this repo. It checks every file by its content, so it is never stale.
     if (c.learned && !existsSync(join(root, c.learned)) && existsSync(learned(c))) copyFileSync(learned(c), join(root, c.learned));
     const r = await runCommand(c.cmd, { cwd: join(root, c.cwd ?? ''), env });
+    times.data[c.name] = r.ms;
     if (c.learned && r.code === 0 && existsSync(join(root, c.learned))) { copyFileSync(join(root, c.learned), `${learned(c)}.${process.pid}`); renameSync(`${learned(c)}.${process.pid}`, learned(c)); }
     if (r.code === 0) pass(c.name, r.ms); else fail(c.name, r.out);
   };
 
   /** One process for each file, so the closest run first and the rest can wait for CI when the time is over. */
   const nodeTests = async () => {
-    const end = Date.now() + share; const queue = [...left.node];
+    let end = Date.now() + share; const queue = [...left.node];
+    const over = (ms = 0) => { if (checking) end = Math.max(end, Date.now()); return Date.now() + ms > Math.max(end, checking ? checked : 0); };
     const worker = async (_, lane) => {
       while (queue.length) {
         const { file } = take(queue, lane > 0, took);
-        if (failed.length || Date.now() > end || Date.now() + (times.data[file] ?? 0) > end + GRACE_MS) { cut.push(file); continue; }
+        if (failed.length || over() || over((times.data[file] ?? 0) - GRACE_MS)) { cut.push(file); continue; }
         const suite = SUITES[suiteOf(file)];
         const report = join(tmp, file.replaceAll('/', '-'));
         const { cmd, args, cwd } = suite.command(root, [file], report);
-        const go = (more) => runCommand([cmd, ...more, ...args], { cwd, env: { ...env, ...suite.env }, until: () => end + GRACE_MS, nice: NICE });
+        const go = (more) => runCommand([cmd, ...more, ...args], { cwd, env: { ...env, ...suite.env }, until: () => { over(); return end + GRACE_MS; }, nice: NICE });
         let r = await go([]);
         if (r.code === null) { cut.push(file); times.data[file] = Math.max(r.ms, times.data[file] ?? 0); continue; }
         const ran = suite.ran(String(read(report)), root).find((x) => x.file === file);
@@ -235,10 +250,11 @@ export async function main(root, argv) {
     if (!left.app.length) return;
     // As many as fit by how long each took the last time.
     const queue = [...left.app]; const now = [];
+    const room = Math.max(share, checks.some((c) => c.stage === 'app' && !done(c.name)) ? times.data['flutter analyze'] ?? 0 : 0);
     for (let total = 0; queue.length;) {
       const { file } = take(queue, now.length % PARALLEL > 0, took);
       total += took(file);
-      if (now.length && total / PARALLEL > share) cut.push(file); else now.push(file);
+      if (now.length && total / PARALLEL > room) cut.push(file); else now.push(file);
     }
     const cache = join(root, 'packages/app/build/test_cache');
     // Kept between runs: without it the app compiles for a minute and more, with it 13 seconds. One that went bad took over 10GB.
@@ -248,13 +264,14 @@ export async function main(root, argv) {
     const { cmd, args, cwd } = suite.command(root, now, report, PARALLEL);
     // The time begins when the app has compiled, which a worktree's first run does from nothing.
     let end = Date.now() + (share === Infinity ? share : COMPILE_MS); let compiled = false;
-    const until = () => { if (!compiled && /"type":"testDone"/.test(read(report))) { compiled = true; end = Date.now() + share + GRACE_MS; } return end; };
+    const until = () => { if (!compiled && /"type":"testDone"/.test(read(report))) { compiled = true; end = Date.now() + room + GRACE_MS; } return end; };
     const r = await runCommand([cmd, ...args, ...(goldens ? ['--update-goldens'] : [])], { cwd, env: { ...env, ...suite.env }, until, nice: NICE });
     const ran = new Map(suite.ran(String(read(report)).replace(/[^\n]*$/, ''), root).map((x) => [x.file, x]));
     for (const f of now) {
       const x = ran.get(f);
       if (x?.whole && !x.failed) times.data[f] = x.ms;
-      if (x?.failed) fail(f, '');
+      if (x?.failed && noTester(r.out, f)) flaky.push(f);
+      else if (x?.failed) fail(f, '');
       else if (x?.whole) pass(f, x.ms, x.skipped ? `, ${x.skipped} of ${x.tests} skipped here` : '');
       else if (r.code === null) cut.push(f);
       else fail(f, 'it did not run to its end');
@@ -277,7 +294,7 @@ export async function main(root, argv) {
   say(`\n${secs(Date.now() - started)}. Passed: ${ok.length}. Failed: ${failed.length}${failed.length ? ` (${failed.join(', ')})` : ''}.`);
   if (before.length) say(`Not run again, passed before and nothing they read has changed: ${before.length}.`);
   if (cut.length) say(`NOT CHECKED HERE: ${count(cut.length, 'related test file')}, ${failed.length ? 'stopped at the first failure' : 'the time was over'}: ${some(cut)}.`);
-  if (flaky.length) say(`NOT CHECKED HERE: ${flaky.join(', ')}: failed, and passed when what failed ran again. A busy machine does that, and so does a test that is not stable.`);
+  if (flaky.length) say(`NOT CHECKED HERE: ${flaky.join(', ')}: did not start, or failed and then passed when what failed ran again. A busy machine does that, and so does a test that is not stable.`);
   if (older.length) say(`NOT CHECKED HERE: ${older.join(', ')}: needs node ${ciNode}, as in CI, and this is ${process.versions.node}.`);
   const own = cut.filter((f) => changed.has(f));
   if (own.length) say(`Changed by you, and not checked here. To run to the end: node scripts/test-changed.mjs ${own.join(' ')}`);
