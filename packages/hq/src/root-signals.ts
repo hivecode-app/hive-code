@@ -730,6 +730,28 @@ export class RootWatch {
     };
   }
 
+  /** What this round will ask of the past, read one question at a time with a turn of the event loop between two. A round asks some
+   *  220 of them, and in one go, from a disk that had none of it cached, they held hq 1.4 seconds. evaluate() is pure, so
+   *  a run of it over an empty history says what it asks; what only the answers lead to is read when it is asked, as before. */
+  private async readAhead(cluster: string, snap: Snapshot, spec: ClusterSpec): Promise<History> {
+    const db = this.history(cluster);
+    const asked = new Map<string, () => void>();
+    const stats = new Map<string, ReturnType<History['stats']>>();
+    const sums = new Map<string, number>();
+    const id = (key: string, from: number, to: number) => `${from}\t${to}\t${key}`;
+    const open = new Set((this.store.db.prepare('SELECT key FROM root_findings WHERE cluster = ?').pluck().all(cluster) as string[]));
+    evaluate(this.last.get(cluster) ?? null, snap, {
+      stats: (...q) => { asked.set(`stats\t${id(...q)}`, () => stats.set(id(...q), db.stats(...q))); return { median: 0, n: 0 }; },
+      sum: (...q) => { asked.set(`sum\t${id(...q)}`, () => sums.set(id(...q), db.sum(...q))); return 0; },
+    }, spec.ignore ?? [], open, spec.queues ?? {}, spec.side ?? {}, spec.watch ?? {});
+    for (const read of asked.values()) {
+      if (this.store.closed) break;
+      read();
+      await new Promise((r) => setImmediate(r));
+    }
+    return { stats: (...q) => stats.get(id(...q)) ?? db.stats(...q), sum: (...q) => sums.get(id(...q)) ?? db.sum(...q) };
+  }
+
   /** One round on one cluster. An ssh failure or garbage is unknown: nothing opens, nothing closes. UNKNOWN_ROUNDS of them in a
    *  row tell רותם once that the cluster's signals are blind (and once when they see again). */
   async round(cluster: string, spec: ClusterSpec, timeoutMs: number, over: () => boolean = () => false): Promise<'ok' | 'unknown'> {
@@ -750,19 +772,19 @@ export class RootWatch {
     if (streak >= UNKNOWN_ROUNDS) this.mailbox.tell({ msg_id: `roots-${cluster}-sees-${this.store.now()}`, from: 'hq', to: this.lead, kind: 'system', priority: 'next', fyi: true,
       body: `אותות השורש של ${cluster} חזרו לראות, אחרי ${streak} סבבים בלי תשובה.` });
     if (streak) this.store.setMeta(key, '0');
-    await this.stmtTexts(cluster, spec, snap, timeoutMs);
+    const h = await this.readAhead(cluster, snap, spec);
+    await this.stmtTexts(cluster, spec, snap, timeoutMs, h);
     if (over()) return 'unknown';
-    this.observe(cluster, snap, spec.ignore, spec.queues, spec.side, spec.watch);
+    this.observe(cluster, snap, spec.ignore, spec.queues, spec.side, spec.watch, h);
     return 'ok';
   }
 
   /** Fills the text of the statements that jumped this round: from what was read before, the rest in one more read per CNPG
    *  cluster. Most rounds have none, and read no text at all. A failed read leaves the text empty and is tried again next round:
    *  the finding still opens, for רותם only (`textless`). */
-  private async stmtTexts(cluster: string, spec: ClusterSpec, snap: Snapshot, timeoutMs: number): Promise<void> {
+  private async stmtTexts(cluster: string, spec: ClusterSpec, snap: Snapshot, timeoutMs: number, h: History): Promise<void> {
     const prev = this.last.get(cluster);
     const prevDb = new Map(prev?.pg.map((d) => [`${d.cluster}/${d.db}`, d]) ?? []);
-    const h = this.history(cluster);
     const k = (d: PgDb, id: string) => `${cluster}\t${d.cluster}/${d.db}/${id}`;
     const want = new Map<string, { db: string; id: string }[]>();
     for (const d of snap.pg) for (const j of stmtRound(prevDb.get(`${d.cluster}/${d.db}`), d, h, snap.ts)) {
@@ -797,11 +819,11 @@ export class RootWatch {
   }
 
   /** Evaluate a snapshot and move the findings along: open, last, tell, close. */
-  observe(cluster: string, snap: Snapshot, ignore: string[] = [], queues: Record<string, QueueRule> = {}, side: Record<string, string> = {}, watch: Record<string, WatchRule> = {}): Finding[] {
+  observe(cluster: string, snap: Snapshot, ignore: string[] = [], queues: Record<string, QueueRule> = {}, side: Record<string, string> = {}, watch: Record<string, WatchRule> = {}, h: History = this.history(cluster)): Finding[] {
     const prev = this.last.get(cluster) ?? null;
     const db = this.store.db;
     const rows = new Map((db.prepare('SELECT * FROM root_findings WHERE cluster = ?').all(cluster) as FindingRow[]).map((r) => [r.key, r]));
-    const { findings, samples, unknown } = evaluate(prev, snap, this.history(cluster), ignore, new Set(rows.keys()), queues, side, watch);
+    const { findings, samples, unknown } = evaluate(prev, snap, h, ignore, new Set(rows.keys()), queues, side, watch);
     // Off the service path this round (side_tables): what is told goes only by rows seen this round, so this round's findings say it.
     const offPath = new Set(findings.filter((f) => f.side).map((f) => f.key));
     // …and a statement whose text was not read this round may be off it: it waits for its text before it goes to the owner.

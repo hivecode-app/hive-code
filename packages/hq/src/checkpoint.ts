@@ -67,6 +67,8 @@ export class Checkpointer {
       alive();
       const due = c.frames > (c.ms <= this.foldMs ? this.foldPages : this.capPages) && c.checkpointed === c.frames;
       if (due && !this.store.closed) this.store.db.pragma('wal_checkpoint(PASSIVE)');
+      // Only now: a round of the worker's own while hq folds would refuse hq's. Never after a stop: it would hold the thread for one more.
+      if (this.worker === w) w.postMessage('next');
       this.onRound?.(c);
     });
     w.once('error', (e) => { why = e.message; });

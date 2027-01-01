@@ -25,7 +25,9 @@ export async function dbCopy({ state, identity, now = new Date(), free } = {}) {
   if (left < need) throw new Error(`אין מקום לעותק: צריך ${Math.ceil(need / 1024 ** 3)}GB (כולל ${RESERVE / 1024 ** 3}GB רזרבה), יש ${Math.floor(left / 1024 ** 3)}GB. לקריאה בלבד אין צורך בעותק: sqlite3 "file:${src}?mode=ro"`);
   const out = join(dir, `hq-${now.toISOString().replace(/[-:]/g, '').slice(0, 15)}Z.db`);
   const db = new Database(src, { readonly: true, fileMustExist: true });
-  try { await db.backup(out); } catch (e) { rmSync(out, { force: true }); throw e; } finally { db.close(); }
+  // Every page in one step after the first: SQLite starts a backup over whenever another connection writes between two steps, and
+  // hq writes all the time. In steps of 100 pages a copy of 1.6GB did not end in 10 minutes.
+  try { await db.backup(out, { progress: () => 0x7fffffff }); } catch (e) { rmSync(out, { force: true }); throw e; } finally { db.close(); }
   chmodSync(out, 0o600); // same privacy as hq.db
   return out;
 }

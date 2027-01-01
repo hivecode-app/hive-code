@@ -375,3 +375,26 @@ test('over the load a p0 starts, and a second one holds the lease gate until its
     assert.equal(env.hq.leases.urgentFor('local'), null);
   } finally { await env.cleanup(); }
 });
+
+test('a sweep reads the queue once while a p0 waits, not once for each lease and machine; what it read is not kept after it', async () => {
+  const { env, a, b, db, run, idOf, calm, p0 } = await urgentSetup();
+  try {
+    const held = await a({ class: 'smoke' });
+    await run(held.lease).attach();
+    const urgent = p0();
+    await new Promise((r) => setImmediate(r));
+    const low = await b({ class: 'smoke' });
+    assert.equal(low.status, 'queued');
+    const s = env.hq.scheduler, queue = s.queue.bind(s);
+    let reads = 0;
+    s.queue = () => { reads++; return queue(); };
+    env.hq.leases.sweep();
+    assert.equal(reads, 1);
+    assert.equal(env.hq.leases.row(idOf(low.lease))!.state, 'queued', 'still behind the p0');
+    assert.ok(env.hq.store.db.prepare(`SELECT 1 FROM messages WHERE id LIKE ?`).get(`lease-${idOf(held.lease)}-urgent-t${urgent.id}-%`), 'and its holder still hears it');
+    // Between sweeps every question is answered from now.
+    calm();
+    db.prepare(`UPDATE tasks SET state = 'running' WHERE id = ?`).run(urgent.id);
+    assert.equal(env.hq.leases.urgentFor('local'), null);
+  } finally { await env.cleanup(); }
+});

@@ -4,7 +4,7 @@
 // and an OR that sorted every message of a worker), and the tools' hooks were a third of hq.db.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
@@ -12,13 +12,15 @@ import { charter, makeEnv, until } from './helpers.ts';
 import { Checkpointer, AUTO_PAGES, type Checkpoint } from '../src/checkpoint.ts';
 import { Store } from '../src/store.ts';
 import { Recaller } from '../src/recall.ts';
+import { scan, search, searchApart } from '../src/search.ts';
 import { ownerCompletions } from '../src/owner-completions.ts';
+import { hasPendingMail, pendingFor } from '../src/mailbox.ts';
 import { askedList } from '../src/asked.ts';
 import { execFile, MAX_CRASHES, onSpawnerDown, run, setSpawnerChild, setSpawnerEnabled, spawnerCommandPids, spawnerPid } from '../src/spawner.ts';
 import { parsedFile } from '../src/file-cache.ts';
 import { forLog, HOOK_TEXT_MAX } from '../src/shifts.ts';
 import { overTargetPct, LoopWatch, type LoopSummary } from '../src/loop-watch.ts';
-import { TaskCatalog } from '../src/task-product.ts';
+import { orgTree, TaskCatalog } from '../src/task-product.ts';
 import { buildRoutes } from '../src/api.ts';
 import { readCharter } from '../src/workspace.ts';
 
@@ -320,11 +322,13 @@ test('/api/messages: newest first across what it sent and got, each side by its 
 });
 
 /** Put together at run time (`${filter}`, a column list…). None says `created_at > 0`, and SQLite uses a partial index
- *  only for a WHERE that holds its condition word for word: they cannot reach the new indexes. */
+ *  only for a WHERE that holds its condition word for word: they cannot reach the new indexes. The prime's
+ *  (shifts.ts) has its own check below. */
 const SKIPPED_SQL: string[] = [
   'files.ts: SELECT m.id AS message, m.from_identity AS sender, m.created',
   'mailbox.ts: UPDATE messages SET 1 WHERE id = @id',
   'mailbox.ts: SELECT m.id, 1 AS read FROM messages m WHERE m.shift_id = ? ',
+  "shifts.ts: SELECT id, from_identity, dictated, CASE WHEN 1 THEN '' WHEN",
   'task-product.ts: SELECT 1 FROM messages WHERE ((from_identity = ? AND to_iden',
 ];
 
@@ -562,12 +566,74 @@ test('the loops of every few seconds find their rows by an index, not by reading
     expect('ended shifts', () => void hq.shifts.releaseEnded(), 'shifts_unit');
     expect('his finished tasks', () => ownerCompletions(hq.store, hq.mailbox), 'tasks_owner_done');
     expect('his requests', () => void askedList(hq.store), 'messages_from_at');
-    expect('a sample of the servers', () => (hq.resources as unknown as { store: (...a: unknown[]) => void }).store('local', { unmeasured: [] }, [], null), 'resource_usage_at');
+    const sampled = plansOf(hq.store.db, () => (hq.resources as unknown as { store: (...a: unknown[]) => void }).store('local', { unmeasured: [] }, [], null));
+    assert.deepEqual([...sampled.keys()].filter((q) => /^DELETE/.test(q)), [], 'a sample only writes: what is old goes once an hour');
     expect("a project's last news", () => (hq.stallWatch as unknown as { lastNews: (p: string, ids: string[]) => number }).lastNews('lumo', ['eli']), 'tasks_news');
     const task = hq.store.db.prepare(`SELECT 'eli' AS identity, 1 AS created_at`).get();
     expect('a worker that never took its task', () => void (hq.scheduler as unknown as { neverTook: (t: unknown) => boolean }).neverTook(task), 'messages_to_at');
     const placed = plansOf(hq.store.db, () => hq.store.db.prepare(`SELECT 1 FROM tasks WHERE machine = ? AND (state != 'done' OR worktree IS NOT NULL) LIMIT 1`));
     assert.match([...placed.values()][0]!, /tasks_placed/); // pollNodeOnce, which needs a node
+  } finally { await env.cleanup(); }
+});
+
+test("a worker's mail is found by its state, its 20 oldest open messages in their order, and a turn's window by its types", async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env, { db } = hq.store;
+    const plan = (fn: () => void, sql: RegExp) => [...plansOf(db, fn)].filter(([q]) => sql.test(q)).map(([, p]) => p).join(' || ');
+    // One worker with a long past: all of it read and handled, and a few open.
+    const ins = db.prepare(`INSERT INTO messages (id, from_identity, to_identity, kind, body, state, created_at, delivered_at, shift_id) VALUES (?, ?, 'eli', 'tell', ?, ?, ?, ?, ?)`);
+    const states = ['handled', 'seen', 'delivered', 'handled', 'seen'];
+    db.transaction(() => { for (let i = 0; i < 500; i++) ins.run(`p-${i}`, i % 2 ? 'owner' : 'noa', `b${i}`, states[i % 5], 1000 + i, 2000, 'gone-1'); })();
+
+    assert.match(plan(() => void hasPendingMail(db, 'eli'), /EXISTS/), /messages_to \(to_identity=\? AND state=\?\)/);
+    // The same answer as the rule without the two states named apart.
+    const loose = () => (db.prepare(`SELECT ${pendingFor('?').replace("m.state IN ('queued','delivered') AND ", '')} p`).get('eli') as { p: number }).p === 1;
+    assert.deepEqual([hasPendingMail(db, 'eli'), loose()], [false, false], 'delivered to a shift that is over');
+    ins.run('fyi', 'noa', 'x', 'queued', 5000, null, null);
+    db.prepare(`UPDATE messages SET fyi = 1 WHERE id = 'fyi'`).run();
+    assert.deepEqual([hasPendingMail(db, 'eli'), loose()], [false, false], 'for the record only');
+    ins.run('waits', 'noa', 'x', 'queued', 5001, null, null);
+    assert.deepEqual([hasPendingMail(db, 'eli'), loose()], [true, true]);
+
+    let prime: Promise<void>;
+    const primes = plan(() => { prime = hq.shifts.writePrime('eli-1', 'eli'); }, /FROM messages WHERE to_identity/);
+    await prime!;
+    assert.match(primes, /messages_to \(to_identity=\? AND state=\?\)/);
+    assert.match(primes, /SEARCH messages USING INTEGER PRIMARY KEY \(rowid=\?\)/, 'the text of those only');
+    assert.equal(primes.match(/TEMP B-TREE/g)?.length, primes.split(' || ').length, `only the rows found are sorted, not all that is open: ${primes}`);
+    const inbox = (JSON.parse(readFileSync(join(env.cfg.stateDir, 'shifts', 'eli-1', 'prime.json'), 'utf8')) as { inbox: string }).inbox;
+    const oldest = (db.prepare(`SELECT id FROM messages WHERE +to_identity = 'eli' AND +state = 'seen' ORDER BY created_at, rowid LIMIT 20`).pluck().all() as string[]);
+    assert.deepEqual([...inbox.matchAll(/^- (p-\d+) from/gm)].map((m) => m[1]), oldest);
+
+    const box = hq.mailbox as unknown as { firstWord: (r: unknown) => void; onTurnEnd: (r: unknown, ev: unknown) => void };
+    const word = plan(() => box.firstWord({ id: 'eli-1', identity: 'eli' }), /message\.state|UPDATE messages SET first_word_at/);
+    assert.match(word, /events_identity_type \(identity=\? AND type=\? AND seq>\?\)/);
+    assert.match(word, /messages USING INDEX sqlite_autoindex_messages_1 \(id=\?\)/);
+    hq.store.emit('engine.result', 'eli', { shift: 'eli-1' });
+    assert.match(plan(() => box.onTurnEnd({ id: 'eli-1', identity: 'eli' }, { isError: false }), /^SELECT seq, type, data FROM events/), /events_identity_type \(identity=\? AND type=\? AND seq>\? AND seq<\?\)/);
+  } finally { await env.cleanup(); }
+});
+
+test('the GOs are read once for all the deploys that wait, a page at a time, and one in a later page counts', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, clock } = env, { db } = hq.store;
+    const ids: number[] = [], told: number[] = [];
+    hq.awaiting.onStuck = (t) => { told.push(t.id); };
+    for (let i = 0; i < 5; i++) {
+      const t = hq.scheduler.addTask({ title: `t${i}`, project: 'agent-company', identity: 'eli' });
+      db.prepare(`UPDATE tasks SET awaiting = 'deploy', awaiting_at = ? WHERE id = ?`).run(hq.store.now(), t.id);
+      ids.push(t.id);
+    }
+    for (let i = 0; i < 120; i++) hq.inbox.add({ kind: 'go', from_identity: 'noa', title: `GO ${i}`, body: 'x', ...(i === 119 ? { tasks: [ids[4]!] } : {}) });
+    clock.advance(7 * 3600_000);
+    const prepare = db.prepare.bind(db);
+    let reads = 0;
+    db.prepare = ((sql: string) => { if (/FROM inbox g/.test(sql)) reads++; return prepare(sql); }) as typeof db.prepare;
+    try { await hq.awaiting.sweep(); } finally { db.prepare = prepare as typeof db.prepare; }
+    assert.equal(reads, 1);
+    assert.deepEqual(told, ids.slice(0, 4), 'the last one is in the 120th GO');
   } finally { await env.cleanup(); }
 });
 
@@ -580,6 +646,7 @@ test('resources: what is past a day goes for every machine, also one no longer s
     put('gone'); put('local');
     clock.advance(25 * 3600_000);
     put('local');
+    await hq.resources.prune();
     const n = (t: string) => (hq.store.db.prepare(`SELECT machine, COUNT(*) n FROM ${t} GROUP BY machine`).all() as { machine: string; n: number }[]).map((r) => [r.machine, r.n]);
     assert.deepEqual(n('resource_usage'), [['local', 1]]);
     assert.deepEqual(n('resource_machine'), [['local', 1]]);
@@ -610,6 +677,102 @@ test("recall searches on its own thread: hq's loop reads no memory file and none
     await assert.rejects(queued.search({ queries: ['alpha'], limit: 8, scope: '', now: clock.t }), /to this question/);
     assert.ok((queued as unknown as { worker: unknown }).worker);
     await queued.stop();
+  } finally { await env.cleanup(); }
+});
+
+test("search: the tasks' and his messages' text is read on its own thread, never by hq's loop; the answer is the same", async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, clock } = env;
+    const t = hq.scheduler.addTask({ title: 'zebra first', project: 'agent-company' });
+    for (let i = 0; i < 25; i++) { clock.advance(1); hq.mailbox.tell({ msg_id: `z-${i}`, from: 'eli', to: 'owner', body: `Zebra ${i}` }); }
+    hq.mailbox.tell({ msg_id: 'z-inner', from: 'eli', to: 'mira', body: 'zebra between workers' });
+    const seen: string[] = [];
+    const { db } = hq.store;
+    const prepare = db.prepare.bind(db);
+    db.prepare = ((sql: string) => { seen.push(sql); return prepare(sql); }) as typeof db.prepare;
+    let apart;
+    try { apart = await searchApart(hq, ' ZEBRA ', new TaskCatalog(hq)); } finally { db.prepare = prepare; }
+    assert.deepEqual(seen.filter((sql) => /instr\(/.test(sql)), [], 'no text is matched on the loop');
+    assert.deepEqual(apart, search(hq, 'zebra'));
+    assert.deepEqual(apart.results.filter((r) => r.kind === 'message').map((r) => r.id), Array.from({ length: 20 }, (_, i) => `z-${24 - i}`), 'the newest, his only');
+    assert.ok(apart.results.some((r) => r.kind === 'task' && r.id === String(t.id)));
+    // What is left on the loop goes in steps: other work gets its turn between them.
+    let turn = 0, on = true;
+    const count = () => { turn++; if (on) setImmediate(count); };
+    count();
+    const cat = new TaskCatalog(hq), at: number[] = [];
+    const board = hq.board.bind(hq), context = cat.projectContext.bind(cat), stage = cat.knownStage.bind(cat);
+    hq.board = (...a) => { at.push(turn); return board(...a); };
+    cat.projectContext = (...a) => { at.push(turn); const n = at.length, c = context(...a); at.length = n; return c; }; // it reads a board of its own
+    cat.knownStage = (...a) => { at.push(turn); return stage(...a); };
+    try { await searchApart(hq, 'zebra', cat); } finally { on = false; hq.board = board; }
+    assert.ok(at.length >= 3 && at.every((t, i) => !i || t > at[i - 1]!), at.join(' '));
+    // The list of his messages comes from the indexes alone: only the text of the newest is read.
+    const plans = [...plansOf(db, () => void scan(db, 'zebra'))].filter(([sql]) => /UNION SELECT rowid/.test(sql));
+    assert.equal(plans.length, 1);
+    assert.equal(plans[0]![1].match(/COVERING INDEX/g)?.length, 2, plans[0]![1]);
+    // A search whose asker left while another ran is not scanned.
+    const asked = hq.searcher.ask.bind(hq.searcher), jobs: string[] = [];
+    hq.searcher.ask = (job) => { jobs.push(job); return asked(job); };
+    const [, left, last] = await Promise.all([hq.searcher.scan('zebra'), hq.searcher.scan('gone', () => true), hq.searcher.scan('zebra 7')]);
+    assert.deepEqual([jobs, left.messages, last.messages.length], [['zebra', 'zebra 7'], [], 1]);
+    // A thread that dies fails the search that waited, and the next one is answered.
+    const w = (hq.searcher as unknown as { worker: { terminate(): Promise<number> } }).worker;
+    void w.terminate();
+    await assert.rejects(asked('zebra'), /search: the worker ended/);
+    assert.equal((await hq.searcher.scan('zebra')).messages.length, 20);
+  } finally { await env.cleanup(); }
+});
+
+test('a start: the port answers reads while the nodes are still asked and the first fill has not run; what writes waits for the shifts', async () => {
+  const env = await makeEnv({ noStart: true });
+  try {
+    const { hq, cfg } = env;
+    let nodes!: () => void, fill!: () => void;
+    const asked = new Promise<void>((r) => { nodes = r; }), filled = new Promise<void>((r) => { fill = r; });
+    hq.pollNodes = () => asked;
+    hq.scheduler.sweep = async () => { await filled; return undefined as never; };
+    const started = hq.start();
+    const up = async (yes: () => unknown) => { for (let i = 0; i < 400 && !yes(); i++) await new Promise((r) => setTimeout(r, 25)); assert.ok(yes()); };
+    await up(() => hq.port);
+    const headers = { authorization: `Bearer ${readFileSync(join(cfg.stateDir, 'api-token'), 'utf8').trim()}`, 'content-type': 'application/json' };
+    const base = `http://127.0.0.1:${hq.port}`;
+    assert.equal((await fetch(`${base}/api/org`, { headers })).status, 200);
+    let wrote = false;
+    const write = fetch(`${base}/api/messages/tell`, { method: 'POST', headers, body: JSON.stringify({ from: 'yoav', to: 'eli', body: 'שלום' }) }).then((r) => { wrote = true; return r; });
+    assert.equal((await fetch(`${base}/api/home`, { headers })).status, 200, 'a read after it is answered');
+    assert.equal(wrote, false, 'the write waits');
+    assert.equal(existsSync(join(cfg.stateDir, 'hq.sock')), false, 'and so do the workers');
+    nodes();
+    assert.equal((await write).status, 200);
+    await up(() => existsSync(join(cfg.stateDir, 'hq.sock')));
+    // The sweep that /health reads may be the last process's: it says ok only when this start has ended.
+    hq.store.setMeta('last_sweep_at', String(hq.store.now()));
+    assert.equal((await fetch(`${base}/health`)).status, 503);
+    fill();
+    await started;
+    hq.store.setMeta('last_sweep_at', String(hq.store.now()));
+    assert.equal((await fetch(`${base}/health`)).status, 200);
+  } finally { await env.cleanup(); }
+});
+
+test("the board and the org tree read the tasks from an index alone, never the rows with their whole text; the change is made once, by its name", async () => {
+  const env = await makeEnv();
+  try {
+    const { hq } = env, { db } = hq.store;
+    hq.scheduler.addTask({ title: 'zebra', project: 'agent-company', identity: 'eli' });
+    for (const [what, run] of [['board', () => void hq.board()], ['org tree', () => void orgTree(hq)]] as const) {
+      const all = [...plansOf(db, run)].filter(([sql]) => /FROM tasks WHERE identity IS NOT NULL/.test(sql));
+      assert.equal(all.length, 1, what);
+      assert.match(all[0]![1], /COVERING INDEX tasks_board/, what);
+    }
+    assert.ok(Number(hq.store.getMeta('addition:tasks-board-stuck')) > 0);
+    // A store that has it opens as it is; the version stays the numbered migrations' own.
+    const at = hq.store.getMeta('addition:tasks-board-stuck'), version = hq.store.schemaVersion;
+    const again = new Store(db.name);
+    try { assert.deepEqual([again.getMeta('addition:tasks-board-stuck'), again.schemaVersion], [at, version]); } finally { again.close(); }
+    assert.ok((db.pragma('cache_size', { simple: true }) as number) <= -256 * 1024, "the pages hq reads stay in its own memory");
   } finally { await env.cleanup(); }
 });
 
@@ -662,6 +825,52 @@ test('the checkpoints: writes that never pause do not keep the WAL from starting
     while (overs() < 5 && rounds.length < 60 && Date.now() < until) { store.emit('test.fill', null, { x: 'x'.repeat(4000) }); await new Promise((r) => setTimeout(r, 1)); }
     await c.stop();
     assert.ok(overs() >= 5, `the WAL started over ${overs()} times in rounds of ${rounds.join(', ')} frames`);
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the checkpoints: a round of the worker waits for hq to fold what is left of the one before', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 't3946-turn-'));
+  const store = new Store(join(dir, 'hq.db'));
+  try {
+    // Every round is longer than the time between two: on a busy disk (as in CI) they came back to back, and each fold of hq was refused.
+    const c = new Checkpointer(store, { everyMs: 1, foldPages: 50, foldMs: 60_000 });
+    let folds = 0, refused = 0;
+    const pragma = store.db.pragma.bind(store.db);
+    store.db.pragma = ((sql: string, o?: never) => {
+      const r = pragma(sql, o);
+      if (sql.startsWith('wal_checkpoint')) { folds++; refused += (r as { busy: number }[])[0]!.busy; }
+      return r;
+    }) as typeof store.db.pragma;
+    c.start();
+    const until = Date.now() + 20_000;
+    while (folds < 5 && Date.now() < until) { for (let i = 0; i < 5; i++) store.emit('test.fill', null, { x: 'x'.repeat(4000) }); await new Promise((r) => setImmediate(r)); }
+    await c.stop();
+    assert.ok(folds >= 5, `${folds} folds`);
+    assert.equal(refused, 0, `of ${folds} folds`);
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the checkpoints: a stop that crosses a round on its way to hq ends the worker at once', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 't3946-stop-'));
+  const store = new Store(join(dir, 'hq.db'));
+  try {
+    const everyMs = 3000;
+    const c = new Checkpointer(store, { everyMs });
+    c.start();
+    const w = (c as unknown as { worker: import('node:worker_threads').Worker }).worker;
+    const errors: string[] = [];
+    w.on('error', (e: Error) => errors.push(e.message));
+    await new Promise((r) => w.once('online', r));
+    // The loop is held past the worker's first round, so its result is still unread when the stop goes out.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, everyMs + 1500);
+    let rounds = 0;
+    c.onRound = () => { rounds++; };
+    const from = performance.now();
+    await c.stop();
+    const ms = performance.now() - from;
+    assert.equal(rounds, 1, 'the round came in after the stop');
+    assert.deepEqual(errors, []);
+    assert.ok(ms < everyMs / 2, `${Math.round(ms)}ms`);
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 

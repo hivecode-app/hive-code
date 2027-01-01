@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeEnv } from './helpers.ts';
+import { listFiles } from '../src/files.ts';
 
 test('files API authenticates, filters conversations and kinds, and excludes internal mail', async () => {
   const env = await makeEnv({ noStart: true });
@@ -96,4 +97,57 @@ test('task filters keep historical shift boundaries, stable artifact ownership a
     assert.equal(page1.total,201);assert.equal(page1.files.length,200);assert.equal(page1.next,200);
     assert.equal(page2.files.length,1);assert.equal(page2.next,null);assert.ok(!page1.files.some((a:any)=>a.message===page2.files[0].message));
   }finally{await env.cleanup();}
+});
+
+test('the list is read from the index of messages with files: only the shown page reads a body', async () => {
+  const env = await makeEnv({ noStart: true });
+  try {
+    const { hq, clock } = env;
+    const pdf = hq.uploads.save(Buffer.from('%PDF-1.4\nfixture'), 'report.pdf'), other = hq.uploads.save(Buffer.from('unknown'), 'sample.xyz');
+    const add = hq.store.db.prepare(`INSERT INTO messages(id, from_identity, to_identity, body, state, created_at, attachments, kind, priority, urgency)
+      SELECT @id, @from, @to, @body, state, @at, @files, kind, priority, urgency FROM messages WHERE id = 'first'`);
+    hq.mailbox.tell({ msg_id: 'first', from: 'dana', to: 'owner', body: 'no file' });
+    for (let i = 0; i < 230; i++) {
+      clock.advance(1);
+      add.run({ id: `m-${i}`, from: i % 2 ? 'owner' : 'dana', to: i % 2 ? 'dana' : 'owner', body: `body ${i}`, at: clock.t, files: JSON.stringify([{ id: i % 10 ? pdf.id : other.id }]) });
+      add.run({ id: `plain-${i}`, from: 'dana', to: 'owner', body: 'no file', at: clock.t, files: null });
+    }
+    // An upload that is gone is not listed; two files of one message keep their order.
+    add.run({ id: 'gone', from: 'dana', to: 'owner', body: 'gone', at: clock.t + 1, files: JSON.stringify([{ id: 'u-none' }]) });
+    add.run({ id: 'two', from: 'dana', to: 'owner', body: 'two', at: clock.t + 2, files: JSON.stringify([{ id: pdf.id }, { id: other.id }]) });
+
+    const real = hq.store.db.prepare.bind(hq.store.db);
+    const sql: string[] = [];
+    let captions = 0;
+    hq.store.db.prepare = ((s: string) => {
+      sql.push(s);
+      const st = real(s);
+      if (!/substr\(body/.test(s)) return st;
+      return { pluck: () => { const p = st.pluck(); return { get: (id: string) => { captions++; return p.get(id); } }; } };
+    }) as typeof hq.store.db.prepare;
+    const first = await listFiles(hq.store, hq.uploads), second = await listFiles(hq.store, hq.uploads, { offset: 200 });
+    hq.store.db.prepare = real as typeof hq.store.db.prepare;
+
+    assert.deepEqual([first.total, first.files.length, first.next, second.files.length, second.next], [232, 200, 200, 32, null]);
+    assert.deepEqual(first.files.slice(0, 3).map((f) => [f.message, f.id]), [['two', pdf.id], ['two', other.id], ['m-229', pdf.id]]);
+    assert.equal((first.files[2] as { caption: string }).caption, 'body 229');
+    assert.equal(second.files.at(-1)!.message, 'm-0');
+    assert.equal(captions, 232, 'one body for each file shown, none for the others');
+    assert.equal((await listFiles(hq.store, hq.uploads, { kind: 'other' })).total, 24);
+
+    // A slow disk: every read of an upload takes 5ms. hq goes on in between, and the list is the same.
+    const slow = { get: (id: string) => { const until = performance.now() + 5; while (performance.now() < until); return hq.uploads.get(id); } } as typeof hq.uploads;
+    let turns = 0, on = true;
+    const turn = () => { turns++; if (on) setImmediate(turn); };
+    setImmediate(turn);
+    const slowly = await listFiles(hq.store, slow);
+    on = false;
+    assert.ok(turns >= 10, `a second of reads let the loop go on ${turns} times`);
+    const shown = (l: typeof first) => [l.total, l.next, l.files.map((f) => [f.message, f.id, f.kind, f.created_at])];
+    assert.deepEqual(shown(slowly), shown(first));
+
+    const list = sql.find((s) => s.includes('messages_files'))!;
+    const steps = (hq.store.db.prepare(`EXPLAIN QUERY PLAN ${list}`).all() as { detail: string }[]).map((r) => r.detail);
+    assert.ok(steps.some((d) => /COVERING INDEX messages_files/.test(d)), `the messages themselves are not read: ${steps.join(' | ')}`);
+  } finally { await env.cleanup(); }
 });

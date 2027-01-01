@@ -186,17 +186,17 @@ test('task 986: a deploy is never his card; stuck 6 hours with no GO about it, i
     const declined = inbox.add({ kind: 'go', from_identity: 'aviv', title: `GO: משימה ${f}`, blocking: true });
     inbox.resolve(declined.id, 'dismissed');
     inbox.add({ kind: 'go', from_identity: 'other-t1', title: 'GO: other', body: '#56', blocking: true });
-    awaiting.sweep();
+    await awaiting.sweep();
     assert.deepEqual(heard, [], 'not yet');
     env.clock.advance(3 * 3600_000);
     awaiting.mark(a, { awaiting: 'deploy', awaiting_note: 'תיקון של ההערה' }, 'lead');
     env.clock.advance(3 * 3600_000);
-    awaiting.sweep();
+    await awaiting.sweep();
     assert.deepEqual(heard.sort((x, y) => x - y), [a, f, h], 'stuck with no GO about it (a declined one is none; a PR of another project is not this one)');
     for (const id of [a, b, c, e, f, h]) assert.equal(card(id), undefined, 'never his card');
     awaiting.deployed({ project: 'shop', sha: 'x', prs: ['51'] });
     heard.splice(0);
-    awaiting.sweep();
+    await awaiting.sweep();
     assert.ok(!(heard as number[]).includes(a), 'deployed: nothing to remind');
   } finally { await env.cleanup(); }
 });
@@ -220,7 +220,7 @@ test('task 2145: a GO that bundles a release names its tasks in `tasks`; they ar
     inbox.add({ kind: 'go', from_identity: 'inbal', title: 'להחליט אם לשחרר את גרסה 1.2.95', body: 'שיפורים בבוט', blocking: true,
       links: [{ kind: 'pr', url: 'https://github.com/o/bot/pull/664' }], tasks: [a, b] });
     env.clock.advance(7 * 3600_000);
-    awaiting.sweep();
+    await awaiting.sweep();
     assert.deepEqual(heard, [out], 'listed in the GO: not stuck; not listed: stuck');
     assert.deepEqual(awaiting.waitingDeploy('bot').tasks.map((t) => t.id).sort((x, y) => x - y), [a, b, out].sort((x, y) => x - y));
     // waitingDeploy counts a listed task that no longer waits as covered by the GO.
@@ -251,8 +251,8 @@ test('task 986: the opener hears about a stuck deploy once, however many sweeps'
     scheduler.setTaskState(t.id, 'done');
     awaiting.mark(t.id, { awaiting: 'deploy', pr: '70' }, 'w');
     env.clock.advance(7 * 3600_000);
-    awaiting.sweep();
-    awaiting.sweep();
+    await awaiting.sweep();
+    await awaiting.sweep();
     const sent = env.hq.store.db.prepare(`SELECT to_identity, body FROM messages WHERE id LIKE ?`).all(`task-${t.id}-deploy-stuck-%`) as { to_identity: string; body: string }[];
     assert.equal(sent.length, 1);
     assert.match(sent[0]!.body, /בקשת GO אחת/);

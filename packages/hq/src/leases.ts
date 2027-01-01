@@ -173,23 +173,32 @@ export class Leases {
   /**
    * Task 3367: the p0 task that waits to start on this machine for its load or memory, or has room there now and has not
    * started yet (Scheduler.waitsForMachine), else null. Read on every call: one SQL when no p0 waits, which is nearly
-   * always. Tests swap it.
+   * always. Only a sweep, which asks for every machine and every lease in line, reads it once (sweepWaits).
    */
-  urgentFor: (machine: string) => UrgentWait | null = (machine) => {
-    if (!this.p0Waiting()) return null;
+  urgentFor(machine: string): UrgentWait | null {
+    const waits = this.sweepWaits ? (this.sweepWaits.read ??= this.urgentWaits()) : this.urgentWaits();
+    return waits.get(machine) ?? null;
+  }
+
+  /** What a sweep read of the waiting p0 tasks. Set only inside the synchronous end of sweep(), and read again after a grant or a start. */
+  private sweepWaits: { read: Map<string, UrgentWait> | null } | null = null;
+
+  private urgentWaits(): Map<string, UrgentWait> {
+    const waits = new Map<string, UrgentWait>();
+    if (!this.p0Waiting()) return waits;
     const s = this.hq.scheduler;
     const slots = s.slots();
-    let turn: UrgentWait | null = null; // one that needs the room itself comes before it
     for (const t of s.queue()) {
       if (t.priority !== 0) continue;
       const w = s.waitsForMachine(t, slots);
-      if (w?.machine !== machine) continue;
-      const wait: UrgentWait = { id: t.id, title: t.title, ref: t.ref, ready: w.ready, since: t.updated_at };
-      if (!w.turn) return wait;
-      turn ??= { ...wait, turn: true };
+      if (!w) continue;
+      // The first on each machine, but one that needs the room itself comes before one that waits for its turn.
+      const first = waits.get(w.machine);
+      if (first && (!first.turn || w.turn)) continue;
+      waits.set(w.machine, { id: t.id, title: t.title, ref: t.ref, ready: w.ready, since: t.updated_at, ...(w.turn ? { turn: true } : {}) });
     }
-    return turn;
-  };
+    return waits;
+  }
 
   /** A p0 task that has not started (or stopped and waits again). One SQL, with nothing of the scheduler's. */
   private p0Waiting(): boolean {
@@ -520,6 +529,7 @@ export class Leases {
       this.db.prepare(`UPDATE leases SET state = 'granted', granted_at = ?, polled_at = ? WHERE id = ? AND state = 'queued'`).run(now, now, q.id);
       this.hq.store.emit('lease.granted', q.identity, { lease: leaseName(q.id), class: q.class, machine, waited_ms: now - q.created_at });
       given.push(this.row(q.id)!);
+      if (this.sweepWaits) this.sweepWaits.read = null; // the lease took room a p0 may wait for
     }
     return given;
   }
@@ -855,8 +865,11 @@ export class Leases {
       else if (!r.attached_at && now - Math.max(r.granted_at ?? now, r.run_key ? this.startedAt : 0) > (r.run_key ? RUN_LOST_MS : UNCLAIMED_MS)) this.end(r.id, 'unclaimed');
       else if (r.attached_at && !r.renewed_at && now - (r.granted_at ?? now) > r.timeout_ms) this.renewed(r);
     }
-    for (const m of this.machines()) this.promote(m);
-    this.yieldToUrgent();
+    this.sweepWaits = { read: null };
+    try {
+      for (const m of this.machines()) this.promote(m);
+      this.yieldToUrgent();
+    } finally { this.sweepWaits = null; }
   }
 
   /**
@@ -870,7 +883,11 @@ export class Leases {
       const u = this.urgentFor(m);
       if (!u) continue;
       // There is room for it now: start it, not in the scheduler's next minute. Until it starts the gate keeps the room.
-      if (u.ready) { this.hq.store.bg(this.hq.scheduler.fill(), 'leases.urgent'); continue; }
+      if (u.ready) {
+        this.hq.store.bg(this.hq.scheduler.fill(), 'leases.urgent');
+        if (this.sweepWaits) this.sweepWaits.read = null;
+        continue;
+      }
       // It waits only for the p0 before it (task 3602): a lease that ends now would not start it sooner. New ones still wait behind it.
       if (u.turn) continue;
       const held = this.granted(m);

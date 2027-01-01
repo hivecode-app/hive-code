@@ -1,7 +1,7 @@
 import { onboardingRoutes, workSettings } from './onboarding.ts';
 import { orgTree } from './task-product.ts';
 import { Tickets } from './tickets.ts';
-import { search } from './search.ts';
+import { searchApart } from './search.ts';
 import { artifactInfo, ARTIFACT_LINK_TTL, isHtmlUpload, HTML_VIEW_MAX_BYTES, withLinksOut } from './artifacts.ts';
 import { listFiles } from './files.ts';
 import { productPreferences } from './i18n.ts';
@@ -134,8 +134,9 @@ export function health(hq: Hq) {
   const lastSweep = Number(hq.store.getMeta('last_sweep_at') ?? 0);
   const age = lastSweep ? hq.store.now() - lastSweep : null;
   const live = (hq.store.db.prepare(`SELECT COUNT(*) n FROM shifts WHERE state = 'live'`).get() as { n: number }).n;
-  const ok = age != null && age < hq.cfg.timers.schedulerMs * 3;
-  return { ok, last_sweep_at: lastSweep || null, sweep_age_ms: age, live_shifts: live, schema: hq.store.schemaVersion };
+  // The last sweep may be the process's before this one: a deploy that waits for ok waits for this start to end (hq-restart.sh).
+  const ok = !hq.starting && age != null && age < hq.cfg.timers.schedulerMs * 3;
+  return { ok, starting: hq.starting, last_sweep_at: lastSweep || null, sweep_age_ms: age, live_shifts: live, schema: hq.store.schemaVersion };
 }
 
 export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
@@ -147,7 +148,7 @@ export function buildRoutes(hq: Hq): [string, RegExp, Handler][] {
   onboardingRoutes(hq, route);
 
   // timezone: org.yaml's (#121), so the app shows his hours wherever the phone thinks it is.
-  route('GET', '/api/search', ({ url }) => search(hq, url.searchParams.get('q') ?? '', catalog));
+  route('GET', '/api/search', ({ req, url }) => searchApart(hq, url.searchParams.get('q') ?? '', catalog, () => req.socket.destroyed));
   route('GET', '/api/org/tree', () => orgTree(hq));
   route('GET', '/api/org', () => ({ identities: hq.board(), teams: hq.teams(), timezone: hq.clock() }));
   // awaiting: "מה לבדוק" (#108), finished tasks that wait for a deploy or for him to check (awaiting.ts).
@@ -854,6 +855,8 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
       const c = caller(req, url);
       if (!c) return json(res, 401, { error: 'unauthorized' });
       if (c.kind === 'accounts' && !accountsKeyAllows(req.method, url.pathname)) return json(res, 403, { error: 'the accounts key opens choose and refused only' });
+      // hq just started: a read is answered now, what changes something waits until the shifts are held again (Hq.start).
+      if (req.method !== 'GET') await hq.attached;
       const artifactThumb = req.method === 'GET' ? /^\/api\/artifacts\/([^/]+)\/thumb$/.exec(url.pathname) : null;
       if (artifactThumb) {
         const path = hq.artifacts.get(artifactThumb[1]!)?.thumb;
@@ -917,7 +920,7 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
         if (task != null && !/^[1-9]\d*$/.test(task)) return json(res, 400, { error: 'invalid task' });
         if (kind && !['images', 'documents', 'audio', 'apps', 'other'].includes(kind)) return json(res, 400, { error: 'invalid file kind' });
         if (!Number.isSafeInteger(offset) || offset < 0) return json(res, 400, { error: 'invalid offset' });
-        return json(res, 200, listFiles(hq.store, hq.uploads, { chat: url.searchParams.get('chat') ?? undefined, task: task == null ? undefined : Number(task), kind: kind ?? undefined, offset }));
+        return json(res, 200, await listFiles(hq.store, hq.uploads, { chat: url.searchParams.get('chat') ?? undefined, task: task == null ? undefined : Number(task), kind: kind ?? undefined, offset }));
       }
       const derived = req.method === 'GET' ? /^\/api\/uploads\/([^/]+)\/(preview|entries|entry|transcript)$/.exec(url.pathname) : null;
       if (derived) {

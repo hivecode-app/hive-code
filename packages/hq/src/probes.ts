@@ -56,6 +56,7 @@ import { getIdentity } from './org.ts';
 import { parse } from 'yaml';
 import type { HqConfig } from './config.ts';
 import type { Store } from './store.ts';
+import { AskWorker } from './ask-worker.ts';
 import type { Mailbox } from './mailbox.ts';
 import type { Inbox } from './inbox.ts';
 import { RootWatch, WATCH_DISK_PERCENT, isSshTarget, type ClusterSpec, type QueueRule, type WatchRule } from './root-signals.ts';
@@ -777,11 +778,14 @@ export const lossFailed = (p: ProbeSpec, o: ProbeOutcome): boolean => p.kind ===
 const SERVICE_KINDS = new Set<ProbeSpec['kind']>(['http', 'alertmanager']);
 const isService = (kind: string): boolean => SERVICE_KINDS.has(kind) || !!kinds.get(kind)?.service;
 
+/** What the digest and the jitter's impact read of a probe: plain data, so it can be sent to the digest's thread. */
+export type JitterProbe = Pick<ProbeSpec, 'key' | 'project' | 'id' | 'kind' | 'prod' | 'latency' | 'everyMs'>;
+
 /** Rounds in (from, to] where more than SHARED_MIN_NODES latency probes jittered together: a shared event, the measurer or a
  *  shared path, not any one node (08/12: all 18 nodes of a cluster jittered in the same rounds, and each was listed as chronic).
  *  Their jitter isn't counted to the nodes: not in the digest, not in a sustained run, and a failure in them is no node's impact.
  *  A round is one tick, so its samples share a ts. */
-export function sharedJitterRounds(db: Store['db'], probes: ProbeSpec[], from: number, to: number): number[] {
+export function sharedJitterRounds(db: Store['db'], probes: JitterProbe[], from: number, to: number): number[] {
   const keys = probes.filter((x) => x.kind === 'latency').map((x) => x.key);
   if (keys.length <= SHARED_MIN_NODES) return [];
   return (db.prepare(`SELECT ts FROM probe_results WHERE jitter = 1 AND ts > ? AND ts <= ? AND probe_id IN (${keys.map(() => '?').join(', ')})
@@ -792,7 +796,7 @@ export function sharedJitterRounds(db: Store['db'], probes: ProbeSpec[], from: n
  *  false dirty (the measurer or its path), null no reading (before the control existed, or its ping didn't answer). A round's
  *  controls share its ts; with more than one host (charters that name different ones) it is clean only when every one was.
  *  By the (probe_id, ts) index: a range of `control:` ids, not LIKE. */
-export function sharedJitterKinds(db: Store['db'], probes: ProbeSpec[], from: number, to: number): { ts: number; control: boolean | null }[] {
+export function sharedJitterKinds(db: Store['db'], probes: JitterProbe[], from: number, to: number): { ts: number; control: boolean | null }[] {
   const rounds = sharedJitterRounds(db, probes, from, to);
   if (!rounds.length) return [];
   const ctl = new Map((db.prepare(`SELECT ts, MIN(ok) ok FROM probe_results WHERE probe_id >= ? AND probe_id < ? AND ts > ? AND ts <= ? GROUP BY ts`)
@@ -806,14 +810,14 @@ const inRound = (rounds: number[], t: number, everyMs: number): boolean => round
 /** What jitter on `p` could have done in (from, to]: a failure of a service probe in its project (not one with `prod: false`), or its node not Ready in a
  *  `cluster:` probe's rounds (root-signals.ts, `ready:<node>`; the node by the vmi name in the probe's id). Oldest first.
  *  Not what happened in a shared jitter round (sharedJitterRounds): that is the event's, not the node's. */
-export function jitterImpact(db: Store['db'], probes: ProbeSpec[], p: ProbeSpec, from: number, to: number): { ts: number; what: string }[] {
+export function jitterImpact(db: Store['db'], probes: JitterProbe[], p: JitterProbe, from: number, to: number, service = isService): { ts: number; what: string }[] {
   const shared = sharedJitterRounds(db, probes, from - p.everyMs - ROUND_SLACK_MS, to + ROUND_SLACK_MS);
-  return ownImpact(db, probes, p, from, to).filter((x) => !inRound(shared, x.ts, p.everyMs));
+  return ownImpact(db, probes, p, from, to, service).filter((x) => !inRound(shared, x.ts, p.everyMs));
 }
 
-function ownImpact(db: Store['db'], probes: ProbeSpec[], p: ProbeSpec, from: number, to: number): { ts: number; what: string }[] {
+function ownImpact(db: Store['db'], probes: JitterProbe[], p: JitterProbe, from: number, to: number, service = isService): { ts: number; what: string }[] {
   const out: { ts: number; what: string }[] = [];
-  const services = probes.filter((x) => x.project === p.project && isService(x.kind) && x.prod !== false).map((x) => x.key);
+  const services = probes.filter((x) => x.project === p.project && service(x.kind) && x.prod !== false).map((x) => x.key);
   if (services.length) {
     const rows = db.prepare(`SELECT probe_id, ts FROM probe_results WHERE ok = 0 AND ts > ? AND ts <= ? AND probe_id IN (${services.map(() => '?').join(', ')})`)
       .all(from, to, ...services) as { probe_id: string; ts: number }[];
@@ -834,36 +838,6 @@ const impactText = (xs: { what: string }[]): string => {
   return [...n].map(([w, k]) => `${w} ${k === 1 ? 'פעם אחת' : `${k} פעמים`}`).join(', ');
 };
 
-/** A failed latency sample's `error` as runLatencyProbe writes it (pingEvidence). null when it isn't one. */
-export function parsePingEvidence(error: string): PingStats | null {
-  const none = /: אין אף תשובה, אובדן (\d+(?:\.\d+)?)%/.exec(error);
-  if (none) return { transmitted: 20, received: 0, lossPercent: Number(none[1]), min: null, avg: null, max: null, mdev: null };
-  const m = /: min\/avg\/max\/mdev (\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?|—)ms, אובדן (\d+(?:\.\d+)?)%/.exec(error);
-  if (!m) return null;
-  return { transmitted: 20, received: 1, lossPercent: Number(m[5]), min: Number(m[1]), avg: Number(m[2]), max: Number(m[3]), mdev: m[4] === '—' ? null : Number(m[4]) };
-}
-
-/** Failed latency samples from before v32 carry no jitter/loss/avg/mdev, so the digest saw no jitter in them. Fills them from
- *  their `error` text by the same rule as jitterOnly, against the probe's max_loss_percent in the charter today. Idempotent: only
- *  rows with no loss_percent, and a filled row has one; a text it can't read stays as it is and is read again on the next reload.
- *  `received` is only "some came back or none", which is all jitterOnly asks. */
-export function backfillLatencyRows(db: Store['db'], probes: ProbeSpec[]): number {
-  const read = db.prepare('SELECT id, error FROM probe_results WHERE probe_id = ? AND ok = 0 AND loss_percent IS NULL AND error IS NOT NULL');
-  const set = db.prepare('UPDATE probe_results SET jitter = ?, loss_percent = ?, avg_ms = ?, mdev_ms = ? WHERE id = ? AND loss_percent IS NULL');
-  let n = 0;
-  db.transaction(() => {
-    for (const p of probes.filter((x) => x.kind === 'latency')) {
-      for (const r of read.all(p.key) as { id: number; error: string }[]) {
-        const s = parsePingEvidence(r.error);
-        if (!s) continue;
-        const jitter = jitterOnly(p, { ok: false, status: null, latencyMs: null, error: r.error, ping: s });
-        n += set.run(jitter ? 1 : 0, s.lossPercent, s.avg, s.mdev, r.id).changes;
-      }
-    }
-  })();
-  return n;
-}
-
 /** `25/10` and the hour, in Israel time. */
 export function israel(ts: number): { date: string; day: string; hour: number } {
   const f = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Jerusalem', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' })
@@ -872,13 +846,15 @@ export function israel(ts: number): { date: string; day: string; hour: number } 
 }
 
 const utc = (ts: number): string => `${new Date(ts).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
-const vpsName = (p: ProbeSpec): string => /vmi\d+/.exec(p.id)?.[0] ?? p.id;
+const vpsName = (p: JitterProbe): string => /vmi\d+/.exec(p.id)?.[0] ?? p.id;
 
 interface DigestRow { ok: number; jitter: number; loss_percent: number | null; avg_ms: number | null; mdev_ms: number | null; latency_ms: number | null; ts: number }
 
 /** The daily digest (spec §4): the last 24 hours by node; a node with chronic jitter is "למעקב", or listed with its
- *  impact when the jitter had one (jitterImpact) in the days counted. Measurement only: it recommends no contact with the provider. null = no latency probes. */
-export function jitterDigest(db: Store['db'], probes: ProbeSpec[], now: number): string | null {
+ *  impact when the jitter had one (jitterImpact) in the days counted. Measurement only: it recommends no contact with the provider. null = no latency probes.
+ *  It reads a week of every latency probe, spread over the whole table: 7 and 14 seconds from a cold disk. hq asks
+ *  it of Digester, never on its loop. `service`: which kinds are a service (the registered kinds are known to hq's thread only). */
+export function jitterDigest(db: Store['db'], probes: JitterProbe[], now: number, service = isService): string | null {
   const latency = probes.filter((p) => p.kind === 'latency');
   if (!latency.length) return null;
   const lines: string[] = ['סיכום jitter יומי, 24 השעות האחרונות לפי נוד:'];
@@ -903,7 +879,7 @@ export function jitterDigest(db: Store['db'], probes: ProbeSpec[], now: number):
     const days = perDay.slice(0, streak).reverse();
     // An impact counts while the node jittered: within a round of one of its jitter samples.
     const jitTs = days.flat().map((r) => r.ts);
-    const impact = jitterImpact(db, probes, p, now - streak * DAY_MS - p.everyMs - ROUND_SLACK_MS, now)
+    const impact = jitterImpact(db, probes, p, now - streak * DAY_MS - p.everyMs - ROUND_SLACK_MS, now, service)
       .filter((x) => jitTs.some((t) => x.ts >= t - ROUND_SLACK_MS && x.ts <= t + p.everyMs + ROUND_SLACK_MS));
     if (!impact.length) { watch.push(`- ${vpsName(p)} (${p.latency!.host}), ${streak} ימים ברצף, בלי כשל שירות ובלי נוד לא Ready בזמן ה-jitter.`); continue; }
     const worst = days.flat().sort((a, b) => (avg(b) ?? 0) - (avg(a) ?? 0)).slice(0, 3);
@@ -918,9 +894,31 @@ export function jitterDigest(db: Store['db'], probes: ProbeSpec[], now: number):
   return lines.join('\n');
 }
 
+/** What the digest's thread is asked: the probes as plain data, and the kinds among them that are a service. */
+export interface DigestJob { probes: JitterProbe[]; services: string[]; now: number }
+
+export const digestJob = (probes: ProbeSpec[], now: number): DigestJob => ({
+  probes: probes.map(({ key, project, id, kind, prod, latency, everyMs }) => ({ key, project, id, kind, prod, latency, everyMs })),
+  services: [...new Set(probes.map((p) => p.kind))].filter(isService), now });
+
+/** One job, where it is called: the worker's side, and a store in memory (tests). */
+export const answerDigest = (db: Store['db'], job: DigestJob): string | null => jitterDigest(db, job.probes, job.now, (kind) => job.services.includes(kind));
+
+/** No one waits for the digest, and one given up on starts over: well above the 14 seconds it took from a cold, loaded disk. */
+const DIGEST_WAIT_MS = 5 * 60_000;
+
+/** `jitterDigest` on its own thread (digest-worker.ts). */
+export class Digester extends AskWorker<DigestJob> {
+  constructor(store: Store) {
+    super({ name: 'jitter digest', url: new URL('./digest-worker.ts', import.meta.url), silentMs: DIGEST_WAIT_MS, askMs: DIGEST_WAIT_MS, here: answerDigest }, store);
+  }
+
+  digest(probes: ProbeSpec[], now: number): Promise<string | null> { return this.ask(digestJob(probes, now)) as Promise<string | null>; }
+}
+
 /** The digest's part on shared jitter rounds: a line per what the control saw (clean, dirty, no reading), for 24 hours and 7 days,
  *  and the days, nodes and worst samples when the clean ones were most of the rounds CHRONIC_DAYS days in a row. */
-function sharedLines(db: Store['db'], probes: ProbeSpec[], now: number): string[] {
+function sharedLines(db: Store['db'], probes: JitterProbe[], now: number): string[] {
   const kinds = sharedJitterKinds(db, probes, now - 7 * DAY_MS, now);
   const rounds = (n: number) => n === 1 ? 'סבב משותף אחד' : `${n} סבבים משותפים`;
   const count = (c: boolean | null) => {
@@ -1019,6 +1017,10 @@ export class ProbeRunner {
   readonly ctx: ProbeContext;
   /** Root signals of the `cluster:` probes: their own findings and messages, not probe_results. */
   readonly roots: RootWatch;
+  /** The daily digest's thread. */
+  readonly digester: Digester;
+  private digesting = false;
+  private stopping = false;
   private measurerEpisode = false;
   private outageLoaded: SharedOutage | null | undefined;
   private inflight = new Set<string>();
@@ -1033,6 +1035,7 @@ export class ProbeRunner {
     this.cfg = cfg;
     this.mailbox = mailbox;
     this.inbox = inbox;
+    this.digester = new Digester(store);
     this.witness = cfg.probeWitness ? sshWitness(cfg.probeWitness) : null;
     this.pingWitness = cfg.probeWitness ? sshPingWitness(cfg.probeWitness) : null;
     this.witnessName = cfg.probeWitness?.name ?? cfg.probeWitness?.ssh.replace(/^.*@/, '') ?? 'נקודה שנייה';
@@ -1073,8 +1076,6 @@ export class ProbeRunner {
     this.store.setMeta(KEPT_META, JSON.stringify(kept));
     // A clock of a probe that no longer has fail_for (or is gone) would keep its retries going.
     for (const k of this.failFor.keys()) if (!this.probes.some((p) => p.key === k && p.failForMs != null)) this.failFor.delete(k);
-    const backfilled = opts.live ? 0 : backfillLatencyRows(this.store.db, this.probes);
-    if (backfilled) this.store.emit('probes.backfilled', this.cfg.monitoringLeadId, { rows: backfilled });
     const bad = this.probes.filter((p) => p.kind === 'unsupported');
     this.store.emit('probes.loaded', this.cfg.monitoringLeadId, { count: this.probes.length, unsupported: bad.map((p) => p.key), ...(Object.keys(kept).length ? { kept: Object.keys(kept) } : {}) });
     // Not silent: a probe of a kind this hq doesn't have (its module not loaded) is told once to the monitoring lead (the msg_id keeps
@@ -1130,12 +1131,16 @@ export class ProbeRunner {
     if (stalled.length) this.store.emit('probe.measurer_fault', this.cfg.monitoringLeadId, { kind: 'hq_stall', machine: this.machine, probes: stalled });
     // Recorded once the whole tick is in, so a slowness shared by several projects is seen as one before any of them counts it.
     const outcomes = await this.sharedSlow(ran);
-    for (const { p, retry, o } of outcomes) {
-      if (p.kind === 'latency') round.push({ p, o });
-      const r = this.record(p, o, true, now, retry);
-      if (r === 'crossed') crossed.push(p);
-      else if (r === 'sustained') sustained.push(p);
-    }
+    // And written as one: each outcome is three rows or more, and each row on its own was a transaction with its own pages in the
+    // WAL: 750 writes to the file for 35 probes, now about 165.
+    this.store.together(() => {
+      for (const { p, retry, o } of outcomes) {
+        if (p.kind === 'latency') round.push({ p, o });
+        const r = this.record(p, o, true, now, retry);
+        if (r === 'crossed') crossed.push(p);
+        else if (r === 'sustained') sustained.push(p);
+      }
+    });
     this.tellUnread(now);
     await control;
     if (round.length) await this.sharedRound(round, now);
@@ -1293,17 +1298,26 @@ export class ProbeRunner {
     } finally { this.inflight.delete(p.key); }
   }
 
-  /** The daily jitter digest to רותם, once a day from DIGEST_HOUR Israel time (part of prod-probes, its switch). */
+  /** The daily jitter digest to the monitoring lead, once a day from DIGEST_HOUR Israel time (part of prod-probes, its switch). Read on its own thread:
+   *  the tick doesn't wait for it, and while one is read the next ticks start no other. */
   private digest(now: number): void {
     const il = israel(now);
-    if (il.hour < DIGEST_HOUR) return;
+    if (il.hour < DIGEST_HOUR || this.digesting || this.stopping) return;
     const key = `probes.jitter_digest.${il.date}`;
     if (this.store.getMeta(key)) return;
-    const body = jitterDigest(this.store.db, this.probes, now);
-    if (body) this.mailbox.tell({ msg_id: `probe-jitter-digest-${il.date}`, from: 'hq', to: this.cfg.monitoringLeadId, kind: 'system', priority: 'later', body });
-    this.store.setMeta(key, String(now)); // after it went out: a failure tries again next tick (the msg_id keeps it to one)
-    if (body) this.store.emit('probe.jitter_digest', this.cfg.monitoringLeadId, { date: il.date });
+    this.digesting = true;
+    this.store.bg(this.sendDigest(now, il.date, key).finally(() => { this.digesting = false; }), 'probes.digest');
   }
+
+  private async sendDigest(now: number, date: string, key: string): Promise<void> {
+    let body: string | null;
+    try { body = await this.digester.digest(this.probes, now); } catch (e) { if (this.stopping) return; throw e; }  // the next start sends it
+    if (body) this.mailbox.tell({ msg_id: `probe-jitter-digest-${date}`, from: 'hq', to: this.cfg.monitoringLeadId, kind: 'system', priority: 'later', body });
+    this.store.setMeta(key, String(now)); // after it went out: a failure tries again next tick (the msg_id keeps it to one)
+    if (body) this.store.emit('probe.jitter_digest', this.cfg.monitoringLeadId, { date });
+  }
+
+  async stop(): Promise<void> { this.stopping = true; await this.digester.stop(); }
 
   private get outage(): SharedOutage | null {
     if (this.outageLoaded === undefined) {
