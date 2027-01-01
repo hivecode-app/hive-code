@@ -34,7 +34,11 @@ function languageRules(n: CompanyNames): string {
     + `and every text a person reads in the company (messages to teammates, task titles, the \`description\` of every tool call, which ${P.he} sees on screen, documents for someone who is not a developer), is in ${name}. `
     + 'Code, commands, identifiers and technical terms stay as they are, in `backticks`. '
     + 'Text in another language is sent back to you for a rewrite (dir-0002). These instructions are in English; that does not change the language you write in. '
-    + '**Everything written to a repo or to GitHub is in English**: code, comments, commits, branches, PR titles and bodies, issues, review comments and developer docs. A document for someone who is not a developer stays in the owner\'s language, even in a repo.';
+    + (n.githubLanguage === 'en'
+      ? '**Everything written to a repo or to GitHub is in English**: code, comments, commits, branches, PR titles and bodies, issues, review comments and developer docs. '
+      : `**What you write on GitHub is in ${LANGUAGE_NAME[n.githubLanguage]}**: PR titles and bodies, issues and review comments, also where a skill says English. Lines that a tool reads (\`## Independent review\` and the other review headings, \`reviewed: <sha>\`, \`fixed-after-narrow: <sha>\`, \`**Decision: approve**\`, \`Closes #12\`) stay exactly as given. `
+        + '**Everything in a repo is in English**: code, comments, commits, branches and developer docs. ')
+    + 'A document for someone who is not a developer stays in the owner\'s language, even in a repo.';
 }
 
 /**
@@ -125,7 +129,7 @@ export function taskSteps(project: string | null, companyDir: string, o: { stand
     + `Add \`decisions\`: those you made that ${P.he} might want to change and that are not recorded yet, \`[]\` when there are none.`;
   const steps = [
     'Work in the worktree from the task message ("Where you work"): hq opened it for you from the charter\'s checkout, on its own branch, and it is your cwd. Do not open another worktree, do not remove it (hq preserves and removes it on close), and do not touch the main checkout. Only if the message has no worktree: `git fetch origin <default_branch>` then `git worktree add -b <branch> .worktrees/<task> origin/<default_branch>` from inside the repo, not from the local `main`, which may lag.',
-    'A PR with `gh`. The PR title and body in English.',
+    `A PR with \`gh\`. The PR title and body in ${LANGUAGE_NAME[names.githubLanguage]}.`,
     ...review,
     o.standing
       ? `Report in a sentence or two with \`tell\` ${to} (with the PR link), write a \`handoff\` (what was done, what is left, what you learned), then \`status\` with \`state: "done"\` and \`summary\`: ${done} That closes the task and the shift. Your next task starts in a clean session, from your dossier, the memory and the handoff.`

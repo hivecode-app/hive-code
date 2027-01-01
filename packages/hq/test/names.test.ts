@@ -110,6 +110,25 @@ test('another org: its names, its genders, none of ours', () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('github_language: what goes to GitHub is in it, the repo stays English; absent, en or unknown changes nothing', () => {
+  const at = (line: string) => {
+    const dir = company(DANA_ORG + line);
+    try { return texts(dir, 'mira'); } finally { rmSync(dir, { recursive: true, force: true }); }
+  };
+  const plain = at('');
+  assert.deepEqual(at('github_language: en\n'), plain);
+  assert.deepEqual(at('github_language: xx\n'), plain);
+  const t = at('github_language: he\n');
+  assert.match(t.plain, /\*\*What you write on GitHub is in Hebrew\*\*: PR titles and bodies, issues and review comments/);
+  assert.match(t.plain, /\*\*Everything in a repo is in English\*\*: code, comments, commits, branches and developer docs\. A document for someone/);
+  assert.doesNotMatch(t.plain, /or to GitHub is in English/);
+  assert.match(t.plain, /\*\*Write every message to the owner in English\.\*\*/, 'the owner\'s language is a setting of its own');
+  assert.match(t.worker, /The PR title and body in Hebrew\./);
+  const ticket = (x: typeof t) => x.tools.find((d) => d.name === 'open_ticket')!.description;
+  assert.equal(ticket(t), 'Open an issue in a repo, its title and body in Hebrew.');
+  assert.equal(ticket(plain), 'Open an issue in a repo.');
+});
+
 test('names.ts: defaults, the manager and composer from their identities, prefixes', () => {
   assert.deepEqual(namesFromOrg({}), DEFAULT_NAMES);
   assert.deepEqual(namesFromOrg(null, 'boss').manager, { id: 'boss', name: DEFAULT_NAMES.manager.name, gender: 'male' });

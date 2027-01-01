@@ -136,6 +136,7 @@ const cases = [
   ['unknown home machine', 'home "', (d) => edit(d, 'company/org.yaml', 'home: srv1', 'home: mars')],
   ['machine dropped from the list', 'home "srv1" is not one of', (d) => edit(d, 'company/org.yaml', 'machines: [srv1, srv2, laptop]', 'machines: [srv2, laptop]')],
   ['manager is not an identity', '"manager" "nobody"', (d) => edit(d, 'company/org.yaml', 'manager: gal\n', 'manager: nobody\n')],
+  ['github language is not en|he', '"github_language" "hebrew" is not one of en|he', (d) => edit(d, 'company/org.yaml', 'owner_gender: female\n', 'owner_gender: female\ngithub_language: hebrew\n')],
   ['owner gender is not male|female', '"owner_gender" "f"', (d) => edit(d, 'company/org.yaml', 'owner_gender: female\n', 'owner_gender: f\n')],
   ['monitoring lead is not an identity', '"monitoring_lead" "nobody"', (d) => edit(d, 'company/org.yaml', 'monitoring_lead: hadar\n', 'monitoring_lead: nobody\n')],
   ['unknown time zone', '"timezone" must be an IANA', (d) => edit(d, 'company/org.yaml', 'timezone: Asia/Bangkok', 'timezone: Bangkok')],

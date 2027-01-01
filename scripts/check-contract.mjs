@@ -269,7 +269,9 @@ export function main() {
     // The names in texts (packages/shared/src/names.ts): a misspelt gender would quietly bend every text to male.
     if ((org.owner_name != null || org.setup !== 'pending') && (typeof org.owner_name !== 'string' || !org.owner_name.trim())) err(`${W}: "owner_name" must be a non-empty name`);
     const GENDERS = ['male', 'female'];
+    const LANGUAGES = ['en', 'he'];
     if (org.owner_gender != null && !GENDERS.includes(org.owner_gender)) err(`${W}: "owner_gender" "${org.owner_gender}" is not one of ${GENDERS.join('|')}`);
+    if (org.github_language != null && !LANGUAGES.includes(org.github_language)) err(`${W}: "github_language" "${org.github_language}" is not one of ${LANGUAGES.join('|')}`);
     for (const p of org.identities ?? []) {
       if (p?.gender != null && !GENDERS.includes(p.gender)) err(`${W}: identity "${p.id}" gender "${p.gender}" is not one of ${GENDERS.join('|')}`);
     }
