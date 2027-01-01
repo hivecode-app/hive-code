@@ -199,6 +199,16 @@ run('checks that never started: told once, and a conflict with the base is named
   assert.equal(told().length, 1);
 });
 
+run('every part passed and the summary check never appeared: still running at first, and then told as a stuck run', async ({ gh, told, pass, hq, task }) => {
+  gh.checks = [done('server', 'SUCCESS', 8), done('app', 'SUCCESS', 8)];
+  await pass();
+  await pass(NOT_STARTED_MS - MIN);
+  assert.deepEqual(told(), []);
+  assert.equal(hq.ciWatch.waiting(task.id), true);
+  await pass(MIN);
+  assert.match(told()[0]!.body, /`all` did not start[\s\S]*not a pass[\s\S]*probably stuck[\s\S]*gh run rerun 8/);
+});
+
 run('GitHub does not answer: told once, and the result comes when it is back', async ({ gh, told, pass, hq, task }) => {
   gh.checks = [going('all')];
   await pass();

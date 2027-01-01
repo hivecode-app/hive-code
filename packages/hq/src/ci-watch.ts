@@ -117,8 +117,9 @@ export function ciMessage(kind: Kind, p: PrEvidence, check: string | null, mins:
       `Look at the run, and if it is stuck: \`gh run cancel ${runId(of(c, 'running'))}\`, then \`gh run rerun\` with the same id. ${again} ${p.url}`].join('\n');
     case 'missing': {
       const ran = c.runs.filter((r) => r.verdict !== 'pass');
-      return [`The check \`${check}\` did not start on ${on}, ${mins} minutes after hq saw the commit. That is not a pass.`,
+      return [`The check \`${check}\` did not start on ${on}, and nothing changed there for ${mins} minutes. That is not a pass.`,
         ...(c.conflict ? ['The branch conflicts with its base, and GitHub starts no checks on it until that is solved: update the branch and push.']
+          : c.runs.length ? [`The other checks on it ended, and \`${check}\` did not come after them, so the run is probably stuck. Look at it, and run it again: \`gh run rerun ${runId(c.runs)}\`.`]
           : ['Look at the repo\'s runs (`gh run list`): GitHub may be late, the workflow may not run on this branch, or its runner may be down. If you cannot start it, tell whoever gave you the task.']),
         ...(ran.length ? ['What did run and did not pass:', list(ran)] : []), `${again} ${p.url}`].join('\n');
     }
