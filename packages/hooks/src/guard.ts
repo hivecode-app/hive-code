@@ -476,8 +476,8 @@ export function realCommand(words: string[]): string[] {
   }
 }
 
-/** `doc`: on the word after `<<`, the heredoc's text. */
-export interface Tok { w?: string; op?: string; subs?: string[]; doc?: string }
+/** `doc`: on the word after `<<`, the heredoc's text. `glob`: the word has a `*`, `?` or `[` outside quotes, which bash expands. */
+export interface Tok { w?: string; op?: string; subs?: string[]; doc?: string; glob?: true }
 
 const OPS = /^(&&|\|\||;;|\|&|&>>|&>|>>|>\||>&|<<<|<<-|<<|<&|<>|[;|&<>()])/;
 
@@ -549,12 +549,12 @@ export function lex(s: string, starts: number[] = []): Tok[] {
   let wordAt = 0;
   const heredocs: Tok[] = [];
   let cur = ''; let inWord = false; let wantDelim = false; let i = 0;
-  let subs: string[] = [];
+  let subs: string[] = []; let glob = false;
   const flush = (): void => {
     if (!inWord) return;
-    out.push(subs.length ? { w: cur, subs } : { w: cur }); starts.push(wordAt);
+    out.push({ w: cur, ...(subs.length ? { subs } : {}), ...(glob ? { glob } : {}) }); starts.push(wordAt);
     if (wantDelim) { heredocs.push(out.at(-1)!); wantDelim = false; }
-    cur = ''; inWord = false; subs = [];
+    cur = ''; inWord = false; subs = []; glob = false;
   };
   /** What runs inside `((…))` or `[[…]]`. */
   const inside = (text: string): string[] => lex(text).flatMap((t) => t.subs ?? []);
@@ -632,6 +632,7 @@ export function lex(s: string, starts: number[] = []): Tok[] {
       if (m[1] === '<<' || m[1] === '<<-') wantDelim = true;
       continue;
     }
+    if (c === '*' || c === '?' || c === '[') glob = true;
     cur += c; inWord = true; i++;
   }
   flush();

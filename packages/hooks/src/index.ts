@@ -9,5 +9,7 @@ export * from './contract.ts';
 export * from './heavy.ts';
 export * from './server-card.ts';
 export { checkAuthority, REFUSE } from './authority.ts';
+export { checkTmpGlob } from './tmp-glob.ts';
+export { checkRemotePower } from './remote-power.ts';
 export * from './pre-tool-use.ts';
 export * from './wake.ts';
