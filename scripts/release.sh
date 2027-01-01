@@ -83,10 +83,14 @@ unset HIVECODE_ANDROID_CONFIG
 # The commit count of main is the versionCode, as in scripts/deploy.sh app: a release and a deploy of the same
 # commit are the same build number, and a later one is always higher.
 build="$(git rev-list --count "$sha")"
+# In a shift each build waits for its turn, behind the installed engine's company-run. Elsewhere there is no queue, and
+# nothing here may need node_modules: release-build.yml installs no packages in the job that holds the signing key.
+queue=()
+if [[ -n "${COMPANY_IDENTITY:-}" && -n "${COMPANY_SHIFT:-}" ]]; then queue=(company-run --class build --); fi
 (cd "$work/src/packages/app" \
   && "$FLUTTER" pub get >/dev/null \
-  && "$repo_root/scripts/company-run" --class build -- "$FLUTTER" build web --release --base-href / --no-web-resources-cdn --no-wasm-dry-run >/dev/null \
-  && "$repo_root/scripts/company-run" --class build -- "$FLUTTER" build apk --release --split-per-abi --build-number="$build" --build-name="$version" >/dev/null) \
+  && "${queue[@]}" "$FLUTTER" build web --release --base-href / --no-web-resources-cdn --no-wasm-dry-run >/dev/null \
+  && "${queue[@]}" "$FLUTTER" build apk --release --split-per-abi --build-number="$build" --build-name="$version" >/dev/null) \
   || die "flutter build נכשל"
 web="$work/src/packages/app/build/web"
 apk="$work/src/packages/app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk"
