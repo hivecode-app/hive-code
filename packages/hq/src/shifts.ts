@@ -27,6 +27,7 @@ import { ASKER_WAITS } from './inbox.ts';
 import { lowerModel } from './model-switch.ts';
 import { codexOf } from './codex-quota.ts';
 import { autoEnvironment, launchMode, recordDenial } from './permission-mode.ts';
+import { foldSteps, stepsForNewShift, stepsTask } from './task-steps.ts';
 import type { PrimeMemory } from './recall.ts';
 
 /** `chat`: the owner talks to a task worker whose task is closed (RequestOpts.chat). */
@@ -78,6 +79,8 @@ export interface LaunchSpec {
   chatOnly?: boolean;
   /** Claude: who answers the `company` tools (config `engine.hostMcp`); absent = the stdio server. */
   companyMcp?: 'host';
+  /** Claude: the shift has a task, so the agent's step list is on (task-steps.ts). */
+  steps?: boolean;
   /** A task worker in Claude Code's auto mode: what its classifier is told about where it runs. Absent = bypassPermissions. */
   autoEnvironment?: string[];
   shiftId: string; identity: string; shiftNo: number; sessionId: string; resume: boolean;
@@ -238,6 +241,7 @@ export function hostArgs(spec: LaunchSpec, stateDir: string): Record<string, str
     ...(spec.guard && spec.provider !== 'codex' ? { guard: spec.guard } : {}),
     ...(spec.chatOnly ? { 'chat-only': true } : {}),
     ...(spec.companyMcp && spec.provider !== 'codex' ? { 'company-mcp': spec.companyMcp } : {}),
+    ...(spec.steps && spec.provider !== 'codex' ? { steps: true } : {}),
     ...(spec.autoEnvironment ? { 'permission-mode': 'auto', 'auto-environment': spec.autoEnvironment } : {}),
     ...(spec.systemPromptFile ? { 'append-system-prompt-file': spec.systemPromptFile } : {}),
     ...(spec.oauthTokenFile ? { 'oauth-token-file': spec.oauthTokenFile } : {}),
@@ -506,7 +510,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
             effort: this.engineFor(identity).effort,
             ...(this.cfg.engine.model ? { reviewModel: this.cfg.engine.model } : {}) }
           : before ?? this.engineFor(identity)),
-        ...(opts.chat ? { chatOnly: true } : {}),
+        ...(opts.chat ? { chatOnly: true } : stepsTask(this.store, identity, taskId) != null ? { steps: true } : {}),
         ...(auto ? { autoEnvironment: autoEnvironment(project ? readCharter(this.cfg.companyDir, project) : null, cwd, machine) } : {}),
       });
     } catch (e) {
@@ -564,7 +568,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
   }
 
   /** What a shift's last run was launched with: its system prompt file as it is on disk, and the model, effort, permission mode and place of the company tools (while its project still has them there) of host-args.json. */
-  private lastLaunch(shiftId: string, identity: string): Pick<LaunchSpec, 'systemPromptFile' | 'model' | 'effort' | 'companyMcp' | 'autoEnvironment'> {
+  private lastLaunch(shiftId: string, identity: string): Pick<LaunchSpec, 'systemPromptFile' | 'model' | 'effort' | 'companyMcp' | 'steps' | 'autoEnvironment'> {
     const dir = shiftDir(this.paths, shiftId);
     const file = join(dir, 'system.md');
     let args: Record<string, unknown> = {};
@@ -572,6 +576,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     return { ...(existsSync(file) ? { systemPromptFile: file } : {}),
       ...(typeof args.model === 'string' ? { model: args.model } : {}), ...(typeof args.effort === 'string' ? { effort: args.effort } : {}),
       ...(args['company-mcp'] === 'host' && this.engineFor(identity).companyMcp ? { companyMcp: 'host' as const } : {}),
+      ...(args.steps === true ? { steps: true } : {}),
       ...(Array.isArray(args['auto-environment']) ? { autoEnvironment: args['auto-environment'] as string[] } : {}) };
   }
 
@@ -825,6 +830,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       } else if (ev.kind === 'result') {
         for (const key of this.prCreates.keys()) if (key.startsWith(`${id}:`)) this.prCreates.delete(key);
       }
+      if (ev.kind === 'steps' && row.kind !== 'chat') foldSteps(this.store, row, ev.change);
       if (row.denied && ev.kind === 'tool_result' && !ev.isError && this.reportedBlock(row, ev.toolUseId)) fields.denied = null;
       // A tool call in flight is not "stuck" (B.5): long builds and subagents legitimately stay quiet.
       if (ev.kind === 'tool_use') { fields.in_turn = 1; fields.long_tool = 1; this.openOf(id).add(ev.toolUseId); }
@@ -870,6 +876,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       }
       // Deltas are live-only (never persisted by hq); everything else is a fact in the event log.
       if (ev.kind === 'text_delta' || ev.kind === 'thinking_delta') this.emit('delta', row, ev);
+      else if (ev.kind === 'steps') { /* said as task.steps */ }
       else if (!atRest || ev.kind === 'result' || ev.kind === 'compact') this.store.emit(`engine.${ev.kind}`, row.identity, { shift: id, seq: f.seq, ev, ...(atRest ? { at_rest: true } : {}) });
     } else if (f.t === 'lifecycle') {
       // A shift keeps one log across runs (resume, systemd restart, boot). The latest `starting` is the
@@ -1475,11 +1482,13 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     try { if (query && this.primeRecall) mem = await this.primeRecall(identity, query); } catch { /* prime still gets written */ }
     const pending = msgs(`'seen'`); // after the wait above: as they are when it is written
     const waiting = openWithOwner(this.store, identity);
+    const steps = stepsForNewShift(this.store, identity, shiftId);
     const names = loadNames(this.cfg.companyDir, this.cfg.managerId);
     const prime: PrimeFile = {
       v: 1, shift: shiftId, identity, updatedAt: new Date(this.store.now()).toISOString(),
       // SessionStart reads it on startup, resume and compact: after a compact his language is in the fresh context.
       language: ownerLanguageReminder(names.language, names.owner.name),
+      ...(steps ? { steps: cut(steps, PRIME_BUDGETS.steps) } : {}),
       ...(handoffArgs ? { handoff: cut(handoffYaml(handoffArgs), PRIME_BUDGETS.handoff) } : {}),
       ...(mem.top && !hasDomain ? { topRecord: cut(`[${mem.top.ref}]\n${mem.top.body}`, PRIME_BUDGETS.topRecord) } : {}),
       ...(mem.others.length ? { memoryIndex: cut(mem.others.map((r) => `- ${r}`).join('\n'), PRIME_BUDGETS.memoryIndex) } : {}),

@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
-import { LineSplitter, type EngineEvent, type Priority } from '@company/shared';
+import { LineSplitter, type EngineEvent, type Priority, type StepState } from '@company/shared';
 import { codexBin } from './binary.ts';
 import { procStartOf, type ClaudeProcessHandlers } from './claude-process.ts';
 import { buildEnv, type ShiftSpec } from './spec.ts';
@@ -14,6 +14,7 @@ import type { WorkerProcess } from './worker-process.ts';
 interface Pending { resolve: (v: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }
 interface Input { text: string; uuid: string; priority: Priority; seq: number }
 const RANK: Record<Priority, number> = { now: 0, next: 1, later: 2 };
+const STEP_STATE: Record<string, StepState> = { pending: 'pending', inProgress: 'active', completed: 'done' };
 const inOrder = (a: Input, b: Input): number => RANK[a.priority] - RANK[b.priority] || a.seq - b.seq;
 /** Codex is gone, so whatever was in flight has no answer: the host settles it on exit. */
 class CodexGone extends Error {}
@@ -330,7 +331,8 @@ export class CodexProcess implements WorkerProcess {
         model_auto_compact_token_limit: CodexProcess.autoCompactTokens,
         'agents.enabled': false,   // what turns subagents off on 0.180.0: with the feature flag alone, spawn_agent still worked
         ...codexHooksConfig(this.spec.hookCommand),
-        ...(this.spec.codexMode === 'task' ? { 'features.apps': false } : {}) },
+        // The plan tool is off by default on 0.180.0; hq shows it as the task's steps.
+        ...(this.spec.codexMode === 'task' ? { 'features.apps': false, 'tools.update_plan': { enabled: true } } : {}) },
     };
     let result: any, held = this.prompt;
     if (existsSync(this.threadFile)) {
@@ -461,6 +463,9 @@ export class CodexProcess implements WorkerProcess {
     if (o.method === 'turn/started') {
       this.turnId = p.turn?.id ?? null; this.checked.clear();
       this.turnBase = this.tokenUsage?.total ?? null;
+    } else if (o.method === 'turn/plan/updated') {
+      const plan = (Array.isArray(p.plan) ? p.plan : []).filter((s: any) => typeof s?.step === 'string' && s.step.trim());
+      this.emit({ kind: 'steps', change: { op: 'set', steps: plan.map((s: any) => ({ title: s.step, state: STEP_STATE[s.status] ?? 'pending' })) } });
     } else if (o.method === 'item/agentMessage/delta') {
       this.emit({ kind: 'text_delta', text: p.delta ?? '', messageId: p.itemId });
     } else if (o.method === 'item/reasoning/summaryTextDelta') {

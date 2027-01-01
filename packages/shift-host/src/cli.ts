@@ -41,6 +41,7 @@ const OPTIONS = {
     'chat-only': { type: 'boolean' },           // Claude: the task is closed, the worker only reads and answers (ENV.chatOnly)
     'company-mcp': { type: 'string' },          // Claude: `host` = this process answers the company tools; default `stdio` = a server process per shift
     'permission-mode': { type: 'string' },      // Claude: `auto`; default bypassPermissions
+    steps: { type: 'boolean' },                 // Claude: the worker has a task, so its step list is on
     'auto-environment': { type: 'string', multiple: true }, // auto mode: settings autoMode.environment
     'oauth-token-file': { type: 'string' },
     'config-dir': { type: 'string' },           // managed CLAUDE_CONFIG_DIR of the account hq picked (B.7)
@@ -140,6 +141,7 @@ const spec: ShiftSpec = {
   claudeBin: v['claude-bin'],
   provider: v.provider === 'codex' ? 'codex' : 'claude', codexBin: v['codex-bin'], codexModel: v['codex-model'],
   ...(v['codex-mode'] === 'task' ? { codexMode: 'task' as const } : {}), hookCommand: hookCmd, reviewModel: v['review-model'],
+  ...(v.steps ? { steps: true } : {}),
   ...(auto ? { permissionMode: 'auto' as const } : {}),
   env: {
     COMPANY_REPO: v['company-repo'] ?? process.env.COMPANY_REPO ?? repoRoot,

@@ -259,6 +259,17 @@ test('an interrupt also stops a command that started while it was asked, and fai
   });
 });
 
+test('the plan of a Codex worker is its step list, whole each time; another thread\'s is not', async () => {
+  await live(async ({ p, events, results }) => {
+    p.sendUser('plan');
+    await until(() => results().length === 1);
+    assert.deepEqual(events.flatMap((e) => (e.kind === 'steps' ? [e.change] : [])), [
+      { op: 'set', steps: [{ title: 'א', state: 'active' }, { title: 'ב', state: 'pending' }] },
+      { op: 'set', steps: [{ title: 'א', state: 'done' }, { title: 'ב', state: 'active' }] },
+    ]);
+  });
+});
+
 test('a text that never closes does not hold a line back once a tool runs', async () => {
   await live(async ({ p, events, states }) => {
     p.sendUser('open text', 'next', 'a');

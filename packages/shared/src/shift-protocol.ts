@@ -87,8 +87,20 @@ export type EngineDelta =
   | { kind: 'text_delta'; text: string; messageId?: string }
   | { kind: 'thinking_delta'; text: string; messageId?: string };
 
+export type StepState = 'pending' | 'active' | 'done';
+/**
+ * What the worker did to its own step list, the same for every agent. `set`: the whole list, in order (Codex). `add`,
+ * `change` and `drop`: one step, by the agent's own id (Claude Code). hq folds them per task (hq task-steps.ts).
+ */
+export type StepsChange =
+  | { op: 'set'; steps: { title: string; state: StepState }[] }
+  | { op: 'add'; id: string; title: string; active?: string }
+  | { op: 'change'; id: string; title?: string; active?: string; state?: StepState }
+  | { op: 'drop'; id: string };
+
 export type EngineEvent =
   | EngineDelta
+  | { kind: 'steps'; change: StepsChange }
   | { kind: 'init'; sessionId: string; model: string; cwd: string; tools: string[];
       permissionMode?: string; messagingSocketPath?: string; memoryPaths?: unknown;
       version?: string }

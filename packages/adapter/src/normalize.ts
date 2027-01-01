@@ -1,6 +1,6 @@
 // stream-json (CLI stdout) -> EngineEvent. The only place that knows the wire shapes.
 // Unknown shapes become `other` (never dropped, never fatal).
-import type { EngineEvent } from '@company/shared';
+import type { EngineEvent, StepsChange, StepState } from '@company/shared';
 
 type J = Record<string, any>;
 
@@ -41,7 +41,27 @@ const textOf = (content: unknown): string =>
  * instead of a second bubble (chat.md §2.3א: one reply, one bubble).
  * model: the main conversation's, from `init`, or the one it fell to since.
  */
-export interface StreamState { messageId?: string; model?: string }
+export interface StreamState { messageId?: string; model?: string; stepCalls?: Map<string, StepCall> }
+
+/** A TaskCreate or TaskUpdate that has no result yet. `sub`: a subagent's, which shares the CLI's list with the worker. */
+interface StepCall { name: string; input: J; sub: boolean }
+const STEP_STATE: Record<string, StepState> = { pending: 'pending', in_progress: 'active', completed: 'done' };
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v : undefined);
+
+/** Claude Code's task list, one call at a time and only once it succeeded: a new step has its id in the result's text. A step
+ *  that a subagent adds is not the worker's; a change it makes to one of the worker's is, as the worker sees it too. */
+function stepChange(call: StepCall, text: string): StepsChange | null {
+  const { input } = call, active = str(input.activeForm), title = str(input.subject);
+  if (call.name === 'TaskCreate') {
+    const id = /^Task #(\S+) created/.exec(text)?.[1];
+    return id && title && !call.sub ? { op: 'add', id, title, ...(active ? { active } : {}) } : null;
+  }
+  const id = String(input.taskId ?? '').replace(/^#/, '');
+  if (!id || !text.startsWith('Updated task')) return null;
+  if (input.status === 'deleted') return { op: 'drop', id };
+  const state = STEP_STATE[input.status];
+  return state || title || active ? { op: 'change', id, ...(title ? { title } : {}), ...(active ? { active } : {}), ...(state ? { state } : {}) } : null;
+}
 
 export function normalize(o: J, st: StreamState = {}): Normalized {
   const type = o?.type;
@@ -97,6 +117,7 @@ export function normalize(o: J, st: StreamState = {}): Normalized {
         else if (b.type === 'tool_use') {
           ev.push({ kind: 'tool_use', toolUseId: b.id, name: b.name, input: b.input,
             parentToolUseId: o.parent_tool_use_id ?? undefined });
+          if (b.name === 'TaskCreate' || b.name === 'TaskUpdate') (st.stepCalls ??= new Map()).set(b.id, { name: b.name, input: b.input ?? {}, sub: !!o.parent_tool_use_id });
         }
       }
       return { events: ev };
@@ -109,6 +130,10 @@ export function normalize(o: J, st: StreamState = {}): Normalized {
       for (const b of (Array.isArray(m.content) ? m.content : []) as J[]) {
         if (b.type === 'tool_result') {
           ev.push({ kind: 'tool_result', toolUseId: b.tool_use_id, isError: b.is_error === true, preview: preview(b.content) });
+          const call = st.stepCalls?.get(b.tool_use_id);
+          st.stepCalls?.delete(b.tool_use_id);
+          const change = call && b.is_error !== true ? stepChange(call, preview(b.content)) : null;
+          if (change) ev.push({ kind: 'steps', change });
         }
       }
       if (!ev.length) ev.push({ kind: 'other', type, raw: o });
