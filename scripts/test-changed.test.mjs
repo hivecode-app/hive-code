@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { testFiles } from './ci-tests.mjs';
 import { changes, graph, reach, related, repoFiles } from './lib/related-tests.mjs';
-import { keys } from './test-changed.mjs';
+import { failing, keys, olderNode, take } from './test-changed.mjs';
 
 const REPO = join(import.meta.dirname, '..');
 const put = (dir, files) => { for (const [f, text] of Object.entries(files)) { mkdirSync(dirname(join(dir, f)), { recursive: true }); writeFileSync(join(dir, f), text); } };
@@ -22,6 +22,13 @@ function repo(t, files) {
   put(dir, files);
   git(dir, 'add', '-A'); git(dir, 'commit', '--quiet', '-m', 'one'); git(dir, 'checkout', '--quiet', '-b', 'work');
   return dir;
+}
+function spawnRun(dir, ...args) {
+  const env = { ...process.env, TEST_CHANGED_IN: '1' };
+  delete env.NODE_TEST_CONTEXT;
+  const script = `import { main } from ${JSON.stringify(join(REPO, 'scripts/test-changed.mjs'))}; process.exitCode = await main(process.cwd(), ['--base', 'main', ...process.argv.slice(1)]);`;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', script, '--', ...args], { cwd: dir, env, encoding: 'utf8' });
+  return { code: r.status, out: r.stdout + r.stderr };
 }
 const near = (dir) => {
   const files = repoFiles(dir); const changed = changes(dir, 'main');
@@ -112,10 +119,7 @@ test('keys: another test does not change the key of a test, and all that it coul
 test('a run: what failed stops the rest and says so, what passed is not run again, and a change runs it again', (t) => {
   const dir = repo(t, { 'scripts/lib/test-tmp.mjs': '', 'scripts/a.mjs': 'export const a = 1;\n',
     'scripts/a.test.mjs': "import { test } from 'node:test'; import { a } from './a.mjs'; test('t', () => { if (a > 1) throw new Error(`a is ${a}`); });\n" });
-  const env = { ...process.env, TEST_CHANGED_IN: '1' };
-  delete env.NODE_TEST_CONTEXT;
-  const script = `import { main } from ${JSON.stringify(join(REPO, 'scripts/test-changed.mjs'))}; process.exitCode = await main(process.cwd(), ['--base', 'main', ...process.argv.slice(1)]);`;
-  const run = (...args) => { const r = spawnSync(process.execPath, ['--input-type=module', '-e', script, '--', ...args], { cwd: dir, env, encoding: 'utf8' }); return { code: r.status, out: r.stdout + r.stderr }; };
+  const run = (...args) => spawnRun(dir, ...args);
 
   put(dir, { 'scripts/a.mjs': 'export const a = 0;\n' });
   let r = run();
@@ -136,4 +140,35 @@ test('a run: what failed stops the rest and says so, what passed is not run agai
   assert.equal(r.code, 1, r.out);
   assert.match(r.out, /no test ran in it/);
   assert.equal(run('scripts/none.test.mjs').code, 2);
+});
+
+test('the order: the closest, or the closest for the time it takes', () => {
+  const ms = (f) => ({ long: 60_000, quick: 500, far: 500 })[f];
+  const left = () => [{ file: 'long', score: 9 }, { file: 'quick', score: 5 }, { file: 'far', score: 1 }];
+  assert.equal(take(left(), false, ms).file, 'long');
+  const list = left();
+  assert.equal(take(list, true, ms).file, 'quick');
+  assert.deepEqual(list.map((t) => t.file), ['long', 'far']);
+});
+
+test('an older node: only a file in which nothing else failed is put down to it', () => {
+  const pending = "test at a:1:1\n✖ one\n  'Promise resolution is still pending but the event loop has already resolved'\n";
+  assert.equal(olderNode(`✖ failing tests:\n\n${pending}${pending}`, 22, 24), true);
+  assert.equal(olderNode(`✖ failing tests:\n\n${pending}`, 24, 24), false);
+  assert.equal(olderNode(`✖ failing tests:\n\n${pending}test at a:2:1\n✖ two\n  AssertionError\n`, 22, 24), false);
+  assert.equal(olderNode('✖ failing tests:\n\ntest at a:2:1\n✖ two\n', 22, 24), false);
+});
+
+test('what failed, by name, for one more run of it', () => {
+  assert.deepEqual(failing('✖ x (1ms)\n✖ failing tests:\n\ntest at a.test.ts:1:1\n✖ one (two) (12.5ms)\n  E\n\ntest at a.test.ts:9:1\n✖ three\n'), ['one (two)', 'three']);
+  assert.deepEqual(failing('✖ failing tests:\n\ntest at a.test.ts:1:1\n✖ packages/hq/test/a.test.ts (9ms)\n'), []);
+});
+
+test('a test that failed and then passed is not counted as passed, and is named', (t) => {
+  const dir = repo(t, { 'scripts/lib/test-tmp.mjs': '', 'scripts/a.mjs': '1\n' });
+  put(dir, { 'scripts/a.test.mjs': "import { test } from 'node:test'; import { existsSync, writeFileSync } from 'node:fs'; import './a.mjs';\ntest('o.k', () => {}); test('once (x)', () => { if (existsSync('.git/ran')) return; writeFileSync('.git/ran', ''); throw new Error('no'); });\n" });
+  const r = spawnRun(dir);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /Passed: 0\. Failed: 0\.[^]*NOT CHECKED HERE: scripts\/a\.test\.mjs: failed, and passed/);
+  assert.match(spawnRun(dir).out, /✔ scripts\/a\.test\.mjs/, 'it runs again the next time');
 });

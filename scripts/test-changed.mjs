@@ -9,8 +9,8 @@
 // package, and here one package has 120 test files; `node --test` and `flutter test` have neither this nor "related".
 import { spawn, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { setPriority, tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { SUITES, testFiles } from './ci-tests.mjs';
 import { changes, graph, reach, related, repoFiles } from './lib/related-tests.mjs';
@@ -18,6 +18,9 @@ import { changes, graph, reach, related, repoFiles } from './lib/related-tests.m
 const PARALLEL = 3;
 /** Given to a test that started inside the time, and then stopped. */
 const GRACE_MS = 30_000;
+/** The tests give way to the type check beside them: it is one process, and with the same share it was the last to end. */
+const NICE = 5;
+const COMPILE_MS = 180_000;
 const suiteOf = (f) => Object.keys(SUITES).find((name) => SUITES[name].files.test(f));
 const sha = (...parts) => { const h = createHash('sha256'); for (const p of parts) h.update(p).update('\0'); return h.digest('hex'); };
 const read = (path) => { try { return readFileSync(path); } catch { return ''; } };
@@ -48,26 +51,46 @@ export function keys(root, files, edges, tests) {
 /** The checks that are not tests, each with the changes it is for. Everything that can change its result is in `reads`. */
 const CHECKS = [
   { name: 'contract check', stage: 'node', cmd: ['npm', 'run', '--silent', 'check:starter'], when: /^(starter\/|packages\/hooks\/src\/|packages\/shared\/src\/|scripts\/check-contract\.mjs)/, reads: /^(starter|packages\/(?!app\/)|scripts)\// },
-  { name: 'type check', stage: 'node', cmd: ['npm', 'run', '--silent', 'typecheck'], when: /^(packages\/(?!app\/).*(\.[cm]?ts|\.json)|scripts\/.*\.d\.[cm]?ts|tsconfig\.base\.json|package(-lock)?\.json)$/, reads: /^(packages\/(?!app\/).*|scripts\/.*\.[cm]?[jt]s|[^/]*\.json)$/ },
+  { name: 'type check', stage: 'node', cmd: ['npm', 'run', '--silent', 'typecheck'], learned: 'packages/hq/tsconfig.tsbuildinfo', when: /^(packages\/(?!app\/).*(\.[cm]?ts|\.json)|scripts\/.*\.d\.[cm]?ts|tsconfig\.base\.json|package(-lock)?\.json)$/, reads: /^(packages\/(?!app\/).*|scripts\/.*\.[cm]?[jt]s|[^/]*\.json)$/ },
   { name: 'flutter analyze', stage: 'app', cmd: ['flutter', 'analyze'], cwd: 'packages/app', when: /^packages\/app\/(.*\.(dart|arb)|[^/]*\.(yaml|lock))$/, reads: /^packages\/app\/(.*\.(dart|arb)|[^/]*\.(yaml|lock))$/ },
 ];
 
-/** Runs to its end, or until `until`. Its output comes back; a process it left behind goes with it. */
-function runCommand([cmd, ...args], { cwd, env, until = Infinity, live = false }) {
+/** Runs to its end, or until the time `until` says. Its output comes back; a process it left behind goes with it. */
+function runCommand([cmd, ...args], { cwd, env, until = () => Infinity, nice = 0 }) {
   return new Promise((done) => {
     const started = Date.now();
     const child = spawn(cmd, args, { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    try { if (nice) setPriority(child.pid, nice); } catch { /* it did not start */ }
     let out = ''; let stopped = false;
     const kill = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* it ended */ } };
-    const timer = until === Infinity ? null : setTimeout(() => { stopped = true; kill(); }, Math.max(0, until - Date.now()));
+    const timer = setInterval(() => { if (Date.now() > until()) { stopped = true; kill(); } }, 500);
     running.add(kill);
-    for (const s of [child.stdout, child.stderr]) s.setEncoding('utf8').on('data', (d) => { if (live) process.stdout.write(d); else out += d; });
-    const end = (code) => { clearTimeout(timer); kill(); running.delete(kill); done({ code: stopped ? null : code, out, ms: Date.now() - started }); };
+    for (const s of [child.stdout, child.stderr]) s.setEncoding('utf8').on('data', (d) => { out += d; });
+    const end = (code) => { clearInterval(timer); kill(); running.delete(kill); done({ code: stopped ? null : code, out, ms: Date.now() - started }); };
     child.on('error', (e) => { out += e.message; end(127); });
     child.on('exit', (code) => setTimeout(() => end(code ?? 1), 50));
   });
 }
 const running = new Set();
+
+const MAX_CACHE = 1024 ** 3;
+const sizeOf = (dir) => { try { return readdirSync(dir, { recursive: true }).reduce((n, f) => n + (statSync(join(dir, f), { throwIfNoEntry: false })?.size ?? 0), 0); } catch { return 0; } };
+
+/** The names of the tests that failed, from node's own list of them. None when the file itself failed: it is not a test to run by name. */
+export function failing(out) {
+  const list = [...out.slice(Math.max(0, out.lastIndexOf('✖ failing tests:'))).matchAll(/^test at .*\n✖ (.*?)(?: \([\d.]+ms\))?$/gm)].map((m) => m[1]);
+  return list.some((n) => /\.test\.[cm]?[jt]s$/.test(n)) ? [] : list;
+}
+
+/**
+ * Node before 24 ends a test that waits only on an unref'd timer, and CI's does not: such a file fails here whatever the change is.
+ * True when that is all that failed in it.
+ */
+export function olderNode(out, ours, ci) {
+  const failing = out.slice(Math.max(0, out.lastIndexOf('✖ failing tests:')));
+  const pending = failing.match(/'Promise resolution is still pending but the event loop has already resolved'/g)?.length;
+  return ours < ci && !!pending && pending === failing.match(/^test at /gm)?.length;
+}
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => { for (const kill of running) kill(); process.exit(1); });
 
 /** A JSON file next to git's own, so it is never in a commit. */
@@ -119,6 +142,7 @@ export async function main(root, argv) {
 
   const passed = saved(resolve(root, git('rev-parse', '--git-dir'), 'test-changed-passed.json'));
   const times = saved(resolve(root, git('rev-parse', '--git-common-dir'), 'test-changed-times.json'));
+  const learned = (c) => resolve(root, git('rev-parse', '--git-common-dir'), `test-changed-${c.learned.replaceAll('/', '-')}`);
   const key = keys(root, files, edges, wanted.map((t) => t.file));
   for (const c of named.length || goldens ? [] : CHECKS) key.set(c.name, sha(environment(root), ...files.filter((f) => c.reads.test(f)).map((f) => sha(f, read(join(root, f))))));
   const done = (name) => !opts.again && !goldens && passed.data[name] === key.get(name);
@@ -143,7 +167,8 @@ export async function main(root, argv) {
     });
   }
 
-  const ok = []; const failed = []; const cut = []; const skipped = []; const before = [];
+  const ok = []; const failed = []; const cut = []; const skipped = []; const before = []; const older = []; const flaky = [];
+  const ciNode = Number(/node-version: (\d+)/.exec(read(join(root, '.github/workflows/company-ci.yml')))?.[1]);
   const pass = (name, ms, more = '') => { ok.push(name); passed.data[name] = key.get(name); say(`✔ ${name} ${secs(ms)}${more}`); };
   const fail = (name, out) => { failed.push(name); delete passed.data[name]; say(`\n✖ ${name}\n${out.trimEnd()}\n`); };
   const limit = named.length || goldens ? Infinity : opts.seconds * 1000;
@@ -161,7 +186,10 @@ export async function main(root, argv) {
 
   const check = async (c) => {
     if (done(c.name)) { before.push(c.name); return; }
+    // What the compiler learned in another worktree of this repo. It checks every file by its content, so it is never stale.
+    if (c.learned && !existsSync(join(root, c.learned)) && existsSync(learned(c))) copyFileSync(learned(c), join(root, c.learned));
     const r = await runCommand(c.cmd, { cwd: join(root, c.cwd ?? ''), env });
+    if (c.learned && r.code === 0 && existsSync(join(root, c.learned))) { copyFileSync(join(root, c.learned), `${learned(c)}.${process.pid}`); renameSync(`${learned(c)}.${process.pid}`, learned(c)); }
     if (r.code === 0) pass(c.name, r.ms); else fail(c.name, r.out);
   };
 
@@ -170,16 +198,22 @@ export async function main(root, argv) {
     const end = Date.now() + share; const queue = [...left.node];
     const worker = async (_, lane) => {
       while (queue.length) {
-        const { file } = take(queue, lane === 0, took);
+        const { file } = take(queue, lane > 0, took);
         if (failed.length || Date.now() > end || Date.now() + (times.data[file] ?? 0) > end + GRACE_MS) { cut.push(file); continue; }
         const suite = SUITES[suiteOf(file)];
         const report = join(tmp, file.replaceAll('/', '-'));
         const { cmd, args, cwd } = suite.command(root, [file], report);
-        const r = await runCommand([cmd, ...args], { cwd, env: { ...env, ...suite.env }, until: end + GRACE_MS });
+        const go = (more) => runCommand([cmd, ...more, ...args], { cwd, env: { ...env, ...suite.env }, until: () => end + GRACE_MS, nice: NICE });
+        let r = await go([]);
         if (r.code === null) { cut.push(file); times.data[file] = Math.max(r.ms, times.data[file] ?? 0); continue; }
-        times.data[file] = r.ms;
         const ran = suite.ran(String(read(report)), root).find((x) => x.file === file);
-        if (r.code === 0 && ran?.tests) pass(file, r.ms, ran.skipped ? `, ${ran.skipped} of ${ran.tests} skipped here` : '');
+        // Once more, only what failed in it: under load a test of times fails, and then the change is not why.
+        const again = r.code ? failing(r.out) : [];
+        if (again.length) { const first = r; r = await go(again.map((n) => `--test-name-pattern=^${n.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&')}$`)); if (r.code === null) r = first; }
+        if (!again.length && r.code === 0 && ran?.tests) times.data[file] = r.ms;
+        if (!again.length && r.code === 0 && ran?.tests) pass(file, r.ms, ran.skipped ? `, ${ran.skipped} of ${ran.tests} skipped here` : '');
+        else if (again.length && r.code === 0) flaky.push(file);
+        else if (r.code && olderNode(r.out, parseInt(process.versions.node), ciNode)) older.push(file);
         else fail(file, r.code === 0 ? 'no test ran in it' : r.out.slice(Math.max(0, r.out.lastIndexOf('✖ failing tests:'))));
       }
     };
@@ -191,26 +225,30 @@ export async function main(root, argv) {
     // As many as fit by how long each took the last time.
     const queue = [...left.app]; const now = [];
     for (let total = 0; queue.length;) {
-      const { file } = take(queue, now.length % PARALLEL === PARALLEL - 1, took);
+      const { file } = take(queue, now.length % PARALLEL > 0, took);
       total += took(file);
       if (now.length && total / PARALLEL > share) cut.push(file); else now.push(file);
     }
     const cache = join(root, 'packages/app/build/test_cache');
-    try { if (Date.now() - statSync(cache).mtimeMs > 60 * 60_000) rmSync(cache, { recursive: true, force: true }); } catch { /* there is none */ }
+    // Kept between runs: without it the app compiles for a minute and more, with it 13 seconds. One that went bad took over 10GB.
+    if (sizeOf(cache) > MAX_CACHE) rmSync(cache, { recursive: true, force: true });
     const suite = SUITES.app;
     const report = join(tmp, 'app');
     const { cmd, args, cwd } = suite.command(root, now, report, PARALLEL);
-    const r = await runCommand([cmd, ...args, ...(goldens ? ['--update-goldens'] : [])], { cwd, env: { ...env, ...suite.env }, until: Date.now() + share + GRACE_MS, live: false });
+    // The time begins when the app has compiled, which a worktree's first run does from nothing.
+    let end = Date.now() + (share === Infinity ? share : COMPILE_MS); let compiled = false;
+    const until = () => { if (!compiled && /"type":"testDone"/.test(read(report))) { compiled = true; end = Date.now() + share + GRACE_MS; } return end; };
+    const r = await runCommand([cmd, ...args, ...(goldens ? ['--update-goldens'] : [])], { cwd, env: { ...env, ...suite.env }, until, nice: NICE });
     const ran = new Map(suite.ran(String(read(report)).replace(/[^\n]*$/, ''), root).map((x) => [x.file, x]));
     for (const f of now) {
       const x = ran.get(f);
-      if (x) times.data[f] = x.ms;
+      if (x?.whole && !x.failed) times.data[f] = x.ms;
       if (x?.failed) fail(f, '');
       else if (x?.whole) pass(f, x.ms, x.skipped ? `, ${x.skipped} of ${x.tests} skipped here` : '');
       else if (r.code === null) cut.push(f);
       else fail(f, 'it did not run to its end');
     }
-    if (r.code) say(r.out.split('\n').filter((l) => !/^\d\d:\d\d \+\d+( ~\d+)?( -\d+)?: (?!.*\[E\])/.test(l)).join('\n'));
+    if (now.some((f) => failed.includes(f))) say(r.out.split('\n').filter((l) => !/^\d\d:\d\d \+\d+( ~\d+)?( -\d+)?: (?!.*\[E\])/.test(l)).join('\n'));
   };
 
   const started = Date.now();
@@ -227,6 +265,8 @@ export async function main(root, argv) {
   say(`\n${secs(Date.now() - started)}. Passed: ${ok.length}. Failed: ${failed.length}${failed.length ? ` (${failed.join(', ')})` : ''}.`);
   if (before.length) say(`Not run again, passed before and nothing they read has changed: ${before.length}.`);
   if (cut.length) say(`NOT CHECKED HERE: ${count(cut.length, 'related test file')}, ${failed.length ? 'stopped at the first failure' : 'the time was over'}: ${some(cut)}.`);
+  if (flaky.length) say(`NOT CHECKED HERE: ${flaky.join(', ')}: failed, and passed when what failed ran again. A busy machine does that, and so does a test that is not stable.`);
+  if (older.length) say(`NOT CHECKED HERE: ${older.join(', ')}: needs node ${ciNode}, as in CI, and this is ${process.versions.node}.`);
   const own = cut.filter((f) => changed.has(f));
   if (own.length) say(`Changed by you, and not checked here. To run to the end: node scripts/test-changed.mjs ${own.join(' ')}`);
   if (skipped.length) say(`NOT CHECKED HERE: ${skipped.join(', ')}, stopped at the first failure.`);

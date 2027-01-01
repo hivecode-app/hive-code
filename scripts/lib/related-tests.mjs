@@ -70,7 +70,7 @@ export function graph(root, files, gone = []) {
       if (path.startsWith('..')) continue;
       if (known.has(path)) return [path];
       // A directory around the file itself is how it finds the others, not what it reads.
-      if (dirs.has(path) && !ELSEWHERE.test(before) && !from.startsWith(`${path}/`)) return TEST.test(from) || !dirs.get(path).some((f) => CODE.test(f)) ? dirs.get(path) : [];
+      if (dirs.has(path) && !ELSEWHERE.test(before) && !from.startsWith(`${path}/`)) return TEST.test(from) || !dirs.get(path).some((f) => CODE.test(f)) ? [`${path}/`] : [];
       if (/^[^*]*\w\//.test(glob) && path.includes('*')) {
         const dir = path.slice(0, path.indexOf('*')).replace(/\/?[^/]*$/, '');
         const like = new RegExp(`^${path.split('*').map(escape).join('.*')}$`);
@@ -81,7 +81,8 @@ export function graph(root, files, gone = []) {
     return [];
   };
 
-  const edges = new Map();
+  // A directory is a step of its own: a test that reads all of it is further from each file than one that names the file.
+  const edges = new Map([...dirs].map(([d, all]) => [`${d}/`, new Set(all)]));
   for (const f of files) {
     if (!CODE.test(f)) continue;
     const text = readFileSync(join(root, f), 'utf8').replace(COMMENT_LINE, '').replace(TYPE_ONLY, '')
