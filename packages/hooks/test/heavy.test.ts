@@ -174,6 +174,7 @@ test('a value after an unknown flag does not make a full run focused; package ma
 
 const RUN = (cls: string) => `9>&2 company-run --status-fd 9 --class ${cls} -- `;
 const put = (c: string) => queued(c)?.command;
+const NOW = 1_800_000_000_000;
 
 test('every heavy part of a command goes into the queue where it stands, and nothing else changes', () => {
   assert.equal(put('npm test 2>&1 | tail -5'), `${RUN('test-full')}npm test 2>&1 | tail -5`);
@@ -189,11 +190,12 @@ test('every heavy part of a command goes into the queue where it stands, and not
   for (const c of ['ls', 'npx jest a.test.ts', 'git commit -m "npm test"', './gradlew --stop', 'bash run.sh', 'company-run --lease lease-3 -- npm test']) assert.equal(queued(c), null, c);
 });
 
-test('a command the worker put under company-run itself stays as it is (the class is company-run\'s to set), and gets the time to wait', () => {
+test('a command the worker put under company-run itself keeps its class (company-run\'s to set), and gets the time to wait', () => {
   for (const c of ['company-run -- npm test', 'cd a; company-run --class smoke -- ./gradlew build', 'company-run --class=mine -- npm test', 'company-run -- ./load.sh', 'company-run -- ssh h "docker build ."']) {
-    const r = heavyCall({ command: c }, false)!;
-    assert.deepEqual(r.input, { command: c, timeout: 600_000 }, c);
+    const r = heavyCall({ command: c }, false, NOW)!;
+    assert.deepEqual(r.input, { command: c.replace('company-run', `company-run --until ${NOW / 1000 + 40 * 60}`), timeout: 600_000 }, c);
   }
+  assert.equal(heavyCall({ command: 'company-run --until 5 -- npm test' }, false, NOW)!.input!.command, 'company-run --until 5 -- npm test');
   assert.equal(queued('company-run -- npx jest a.test.ts'), null, 'it does not wait');
 });
 
@@ -227,13 +229,42 @@ test('a heavy command that cannot be put in the queue is refused, with the line 
   assert.match(r.text, /`company-run --class test-full -- <command>`/);
 });
 
-test('the call keeps its other fields; Claude gets time for the wait, Codex is told to stay until the end', () => {
-  const fg = heavyCall({ command: 'npm test', description: 'x', timeout: 5000 }, false)!;
-  assert.deepEqual(fg.input, { command: `${RUN('test-full')}npm test`, description: 'x', timeout: 600_000 });
-  assert.equal(heavyCall({ command: 'npm test', run_in_background: true }, false)!.input!.timeout, 7_200_000);
-  const codex = heavyCall({ command: 'npm test' }, true)!;
-  assert.deepEqual(codex.input, { command: `${RUN('test-full')}npm test` });
+test('the call keeps its other fields, and company-run knows when its terminal ends: of Claude in front, in the background, and of Codex', () => {
+  const at = (minutes: number) => `${RUN('test-full').replace('--class', `--until ${NOW / 1000 + minutes * 60} --class`)}npm test`;
+  const fg = heavyCall({ command: 'npm test', description: 'x', timeout: 5000 }, false, NOW)!;
+  assert.deepEqual(fg.input, { command: at(40), description: 'x', timeout: 600_000 });
+  assert.deepEqual(heavyCall({ command: 'npm test', run_in_background: true }, false, NOW)!.input, { command: at(120), run_in_background: true, timeout: 7_200_000 });
+  const codex = heavyCall({ command: 'npm test' }, true, NOW)!;
+  assert.deepEqual(codex.input, { command: at(10) });
   assert.match(codex.text, /Keep polling/);
+});
+
+// On 01/01 twelve test files ran four at a time outside the queue: each run was of one file.
+test('many runs of one test file at once take a place together; a few, or one after another, do not', () => {
+  const T = 'node --import ./t.mjs --test --experimental-strip-types';
+  for (const c of [
+    `printf '%s\\n' a b c | xargs -P4 -I{} sh -c '${T} test/{}.test.ts 2>&1 | tail -5'`,
+    `for f in test/a*.test.ts; do (${T} $f > /tmp/$(basename $f).log 2>&1) & done; wait`,
+    `for f in a b c d; do ${T} test/$f.test.ts & done; wait`,
+    `T="${T}"; ($T a.test.ts | tail -3) & ($T b.test.ts | tail -3) & $T c.test.ts; wait`,
+    `t() { ${T} "$1" | tail -3; }; t a.test.ts & t b.test.ts & t c.test.ts & wait`,
+    `npx jest a.test.ts & npx jest b.test.ts & npx jest c.test.ts & wait`,
+  ]) {
+    const q = queued(c, NOW)!;
+    assert.equal(q?.hit.class, 'test-files', c);
+    assert.equal(q.command, `9>&2 company-run --status-fd 9 --until ${NOW / 1000} --class test-files -- bash -c '${c.replace(/'/g, `'\\''`)}'`);
+    assert.equal(queued(q.command!)?.command, q.command, 'once');
+  }
+  for (const c of [
+    `${T} a.test.ts`, `${T} a.test.ts | tail -5`,
+    `for f in a b c d; do ${T} test/$f.test.ts; done`,
+    `${T} a.test.ts & ${T} b.test.ts & wait`,
+    `${T} a.test.ts & ${T} b.test.ts & wait; ${T} c.test.ts & ${T} d.test.ts & wait`,
+    `ls test/*.test.ts | xargs -I{} ${T} {}.test.ts`,
+    `for i in 1 2 3 4; do gh pr view $i & done; wait`,
+    `cat > x.sh <<'EOF'\nfor f in *; do ${T} $f & done\nEOF`,
+  ]) assert.equal(queued(c), null, c);
+  assert.match(heavyCall({ command: `for f in a b c; do ${T} test/$f.test.ts & done; wait` }, false)!.text, /one place/);
 });
 
 test('company-run hides nothing from the merge gate and the guard', () => {
@@ -261,7 +292,7 @@ test('CLI: a heavy Bash comes back changed, with a spool event; company-run is s
   const hit = await call('flutter test');
   assert.equal(hit.code, 0);
   assert.equal(out(hit).permissionDecision, undefined, 'an allow would skip the checks of auto mode');
-  assert.equal(out(hit).updatedInput!.command, `${RUN('test-full')}flutter test`);
+  assert.match(out(hit).updatedInput!.command, /^9>&2 company-run --status-fd 9 --until \d{10} --class test-full -- flutter test$/);
   assert.match(out(hit).additionalContext, /waits for its turn/);
   assert.equal(out(await call('flutter test', { turn_id: 't' })).permissionDecision, 'allow');
   assert.equal((await call('company-run --lease lease-1 -- flutter test')).stdout, '');

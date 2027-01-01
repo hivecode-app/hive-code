@@ -8,12 +8,17 @@
 // hq says the lease ended (released, over its ceiling, the shift closed) the scope is stopped.
 // A command that met the ceiling of memory was stopped by the kernel, and looks like a test that failed: it ends with 137, and
 // company-run says what happened, in the worker's own terminal also when the command is redirected or piped.
+// It never gives up its turn. A terminal of a worker ends at some moment (`--until`, written by the hook), and the run does not:
+// before that moment it is handed to a process of its own, outside the worker's shift, which waits, runs, and writes to a log.
+// The terminal ends with BUSY, and hq sends the worker the result. A run that may outlast its terminal starts in such a process
+// at once, and this one only shows its output. Without `--until` (inside a script) it waits as long as its terminal lives.
 // Straight through, with no queue: inside another company-run (it holds the place), and outside a shift (CI, a person).
 // hq that does not answer: a restart is waited out (HQ_DOWN_MS), and after it such runs go one at a time by a lock file.
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, openSync, readFileSync, readlinkSync, writeSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { isatty } from 'node:tty';
 import { kindOf } from '@company/hooks/heavy';
 import { ENV, MEMORY_STOP_CODE, memoryStopText, statePaths } from '@company/shared';
 import { postJson } from './hq-client.ts';
@@ -24,10 +29,14 @@ const BEAT_MS = Number(process.env.COMPANY_RUN_BEAT_MS) || 15_000;
 const HQ_TIMEOUT_MS = 10_000;
 const POLL_MS = Number(process.env.COMPANY_RUN_POLL_MS) || 2_000;
 const SAY_MS = 60_000;
-/** Its turn did not come in this long: it ends with BUSY, so nothing waits for ever. hq keeps its place half an hour for the same command. */
-const GIVE_UP_MS = Number(process.env.COMPANY_RUN_WAIT_MS) || 20 * 60_000;
+const FOLLOW_MS = 200;
+/** Characters of the end of the output that go into the message. */
+const TAIL = 1500;
+/** It leaves its terminal this long before the terminal ends. */
+const LEAVE_MS = Number(process.env.COMPANY_RUN_LEAVE_MS) || 2 * 60_000;
+const KEEP_LOGS_MS = 7 * 24 * 3600_000;
 const HQ_DOWN_MS = Number(process.env.COMPANY_RUN_HQ_DOWN_MS) || 2 * 60_000;
-/** sysexits' EX_TEMPFAIL: not a failure of the command, which did not run. */
+/** sysexits' EX_TEMPFAIL: not a result of the command, which still waits or runs. */
 const BUSY = 75;
 const REFUSED = 125;
 /** The company's classes: what they weigh is by the command. */
@@ -54,27 +63,22 @@ interface Plan extends ScopePlan { env: Record<string, string>; task?: number | 
 const run = (file: string, args: string[]) => new Promise<number>((resolve) => { execFile(file, args, { timeout: 15_000 }, (err) => resolve(err ? 1 : 0)); });
 
 /** hq's answer to `reserve`; `why` and `when` are missing from an older hq. */
-interface Place { status: string; lease?: string; message?: string; why?: string; when?: string; holder?: string; position?: number; eta_min?: number; alternative?: string; unknown_machine?: boolean }
+interface Place { status: string; lease?: string; message?: string; why?: string; when?: string; holder?: string; position?: number; max_ms?: number; eta_min?: number; alternative?: string; unknown_machine?: boolean }
 
-const KEPT_MIN = 30; // hq's KEPT_MS
 const waited = (since: number) => Math.max(1, Math.round((Date.now() - since) / 60_000));
 
 /** Waits for a place: its lease, or how to run without one. Ends the process when the command must not run. */
-async function takeTurn(): Promise<{ lease: string } | 'straight' | 'locked'> {
-  const key = randomUUID();
-  const again = createHash('sha256').update(JSON.stringify([cls, machine ?? '', process.cwd(), cmd])).digest('hex').slice(0, 32);
+async function takeTurn(): Promise<{ lease: string; maxMs: number } | 'straight' | 'locked'> {
   const since = Date.now();
   let lease = ''; let down = 0; let saidAt = 0; let said = '';
-  const late = () => Date.now() - since >= GIVE_UP_MS;
   const leave = async () => { if (lease) try { await post({ op: 'release', lease }); } catch { /* hq drops a place nobody asks about */ } };
   const stop = (sig: NodeJS.Signals) => { void leave().then(() => process.exit(128 + SIGNALS[sig as keyof typeof SIGNALS])); };
   for (const sig of Object.keys(SIGNALS)) process.on(sig, stop);
   try {
     for (;;) {
-      const asked = !!lease && late();
       let r: Awaited<ReturnType<typeof post>> | null = null; let error = '';
       try {
-        r = await post({ op: 'reserve', shift: env[ENV.shift], wait: 0, run: key, ...(lease ? { lease, ...(late() ? { keep: again } : {}) } : { class: cls, again, ...(machine ? { machine } : {}) }) });
+        r = await post({ op: 'reserve', shift: env[ENV.shift], wait: 0, run: key, ...(lease ? { lease } : { class: cls, again: again(), ...(machine ? { machine } : {}) }) });
         if (r.status >= 500) error = errorOf(r.body, r.status);
       } catch (e) { error = e instanceof Error ? e.message : String(e); }
       if (error || !r) {
@@ -86,7 +90,8 @@ async function takeTurn(): Promise<{ lease: string } | 'straight' | 'locked'> {
       down = 0;
       if (r.status !== 200) { say(`${errorOf(r.body, r.status)}. הפקודה לא רצה`); process.exit(REFUSED); }
       const p = r.body as Place;
-      if (p.status === 'granted' && p.lease) { if (saidAt) say(`התור הגיע אחרי כ-${waited(since)} דקות, הפקודה רצה`); return { lease: p.lease }; }
+      if (p.status === 'granted' && p.lease) { if (saidAt) say(`התור הגיע אחרי כ-${waited(since)} דקות, הפקודה רצה`); return { lease: p.lease, maxMs: p.max_ms ?? Infinity }; }
+      if (p.status === 'running') { say(`${p.message} (קוד ${BUSY})`); process.exit(BUSY); }
       // A machine that is not the company's has no queue.
       if (p.status === 'unavailable' && p.unknown_machine) return 'straight';
       if (p.status === 'unavailable') { say(`${[p.message, p.alternative].filter(Boolean).join(' ')} הפקודה לא רצה`); process.exit(REFUSED); }
@@ -99,13 +104,101 @@ async function takeTurn(): Promise<{ lease: string } | 'straight' | 'locked'> {
           say(`מחכה לתור · ${cls} · מקום ${p.position ?? '?'} · ${p.why ?? (p.holder ? `מחזיק: ${p.holder}` : 'השרת עמוס')} · ${p.when ?? (p.eta_min ? `הערכה: כ-${p.eta_min} דקות` : 'אין הערכה')}`);
         }
       }
-      if (asked && p.status === 'queued') {
-        say(`התור לא הגיע אחרי ${waited(since)} דקות, הפקודה לא רצה (קוד ${BUSY}). המקום בתור נשמר ${KEPT_MIN} דקות: אותה פקודה שוב ממשיכה ממנו`);
-        process.exit(BUSY);
+      if (lease && Date.now() >= leaveAt) {
+        const left = await detach(lease).catch(() => null); // hq is away for a moment: the next round
+        if (left && left.status !== 'released') {
+          startDetached(lease, false);
+          say(`הפקודה עוד לא רצה, והיא נשארת במקום שלה בתור: היא תרוץ לבד כשיגיע תורה, והתוצאה תגיע בהודעה (${lease}, קוד ${BUSY}). לא להריץ אותה שוב. לביטול: \`release\` עם \`lease: "${lease}"\``);
+          process.exit(BUSY);
+        }
       }
       await sleep(POLL_MS);
     }
   } finally { for (const sig of Object.keys(SIGNALS)) process.off(sig, stop); }
+}
+
+const leaveAt = parsed.until ? parsed.until * 1000 - LEAVE_MS : Infinity;
+const key = parsed.detached ?? randomUUID();
+
+const runsDir = `${paths.root}/runs`;
+const fileOf = (of: string, ext: 'log' | 'err' | 'exit') => `${runsDir}/${of}.${ext}`;
+
+/** The same command in the same directory: what goes on without a terminal is found by it. */
+const again = () => createHash('sha256').update(JSON.stringify([cls, machine ?? '', process.cwd(), cmd])).digest('hex').slice(0, 32);
+
+/** hq keeps the run for its worker from here on, without this terminal. */
+async function detach(of: string): Promise<Place | null> {
+  const r = await post({ op: 'detach', lease: of, again: again(), command: cmd.join(' ') });
+  return r.status === 200 ? r.body as Place : null;
+}
+
+/**
+ * The same company-run again, in a process that outlives this terminal and the shift: a session and a scope of its own.
+ * `followed`: this process shows what it writes, each stream to its own.
+ */
+function startDetached(of: string, followed: boolean): ReturnType<typeof spawn> {
+  mkdirSync(runsDir, { recursive: true, mode: 0o700 });
+  for (const f of readdirSync(runsDir)) try { if (Date.now() - statSync(`${runsDir}/${f}`).mtimeMs > KEEP_LOGS_MS) rmSync(`${runsDir}/${f}`); } catch { /* another company-run was first */ }
+  rmSync(fileOf(of, 'exit'), { force: true });
+  const out = openSync(fileOf(of, 'log'), 'a', 0o600); const err = followed ? openSync(fileOf(of, 'err'), 'a', 0o600) : out;
+  const self = [process.execPath, ...process.execArgv, process.argv[1]!, '--detached', key, '--lease', of, ...(followed ? ['--follower', String(process.pid)] : []), '--', ...cmd];
+  const scope = spawnSync('systemd-run', ['--user', '--scope', '--quiet', '--collect', '--', 'true'], { stdio: 'ignore', timeout: 15_000 }).status === 0
+    ? ['systemd-run', '--user', '--scope', '--quiet', '--collect', `--unit=company-detached-${of}`, '--'] : [];
+  const [file, ...args] = [...scope, ...self];
+  const child = spawn(file!, args, { detached: true, stdio: [isatty(0) ? 'ignore' : 'inherit', out, err] });
+  child.unref();
+  for (const fd of new Set([out, err])) closeSync(fd);
+  return child;
+}
+
+/** Shows the output of the run in its own process, and ends as it ended; before the terminal ends, leaves it to run on. */
+async function follow(of: string): Promise<never> {
+  const stop = (sig: NodeJS.Signals) => { void post({ op: 'release', lease: of }).catch(() => null).then(() => run('systemctl', ['--user', 'stop', `${unitOf(of)}.scope`])).then(() => process.exit(128 + SIGNALS[sig as keyof typeof SIGNALS])); };
+  for (const sig of Object.keys(SIGNALS)) process.on(sig, stop);
+  const child = startDetached(of, true);
+  let gone = false;
+  child.on('exit', () => { gone = true; }); child.on('error', () => { gone = true; });
+  const streams = ([['log', process.stdout], ['err', process.stderr]] as const).map(([ext, to]) => {
+    const s = { fd: openSync(fileOf(of, ext), 'r'), to, open: true };
+    to.on('error', () => { s.open = false; }); // whoever read it has enough (`| head`)
+    return s;
+  });
+  const buf = Buffer.alloc(65_536);
+  const show = async () => {
+    for (const s of streams) for (let n = readSync(s.fd, buf); n > 0; n = readSync(s.fd, buf)) {
+      if (s.open) await new Promise<void>((r) => { s.to.write(Buffer.from(buf.subarray(0, n)), () => r()); });
+    }
+  };
+  for (;;) {
+    const ended = existsSync(fileOf(of, 'exit')); const died = gone;
+    await show();
+    if (ended) {
+      const end = JSON.parse(readFileSync(fileOf(of, 'exit'), 'utf8')) as { code: number; text: string };
+      if (end.text) answer(end.text);
+      process.exit(end.code);
+    }
+    if (died) { say(`התהליך של הפקודה נעלם באמצע (${of})`); process.exit(1); }
+    if (Date.now() >= leaveAt) {
+      const left = await detach(of).catch(() => null);
+      if (left && left.status !== 'released') {
+        await show();
+        say(`הפקודה עוד רצה, והיא ממשיכה ברקע: התוצאה תגיע בהודעה (${of}, קוד ${BUSY}). לא להריץ אותה שוב. הפלט: ${fileOf(of, 'log')}. לביטול: \`release\` עם \`lease: "${of}"\``);
+        process.exit(BUSY);
+      }
+    }
+    await sleep(FOLLOW_MS);
+  }
+}
+
+/** Without a terminal: waits for its turn for as long as it takes, and ends quietly when hq says the place is not its own any more. */
+async function takeDetachedTurn(of: string): Promise<void> {
+  for (;;) {
+    const r = await post({ op: 'reserve', shift: env[ENV.shift], wait: 0, run: key, lease: of }).catch(() => null);
+    const status = r?.status === 200 ? (r.body as Place).status : null;
+    if (status === 'granted') return;
+    if (status === 'released' || (r && r.status >= 400 && r.status < 500)) process.exit(0);
+    await sleep(POLL_MS);
+  }
 }
 
 let lease = parsed.lease ?? '';
@@ -120,6 +213,7 @@ const own = !!parsed.class && !COMMON.has(parsed.class);
 const cls = own ? parsed.class! : kind && kind.class !== 'focused' ? kind.class : parsed.class ?? 'build'; // not known what it is: as the heaviest
 const machine = parsed.machine ?? (kind && kind.class !== 'focused' ? kind.host : undefined);
 const focused = !own && kind?.class === 'focused';
+if (parsed.detached) await takeDetachedTurn(parsed.lease!);
 let queue = !lease && !nested && !focused && !!env[ENV.identity] && !!env[ENV.shift];
 
 for (;;) {
@@ -132,21 +226,25 @@ for (;;) {
       say('hq לא עונה: ריצות כבדות רצות אחת אחת, בלי תקרה. הפקודה רצה, או מחכה שהקודמת תסתיים');
 // The lock is on this process's own open file: it goes when company-run ends, and nothing the command leaves behind holds it.
       const lock = openSync(`${paths.root}/company-run.lock`, 'a');
-      const code = await new Promise<number>((res) => { spawn('flock', ['-w', String(Math.ceil(GIVE_UP_MS / 1000)), '-E', String(BUSY), '3'], { stdio: ['ignore', 'ignore', 'ignore', lock] }).on('exit', (c) => res(c ?? 1)); });
-      if (code === BUSY) { say(`התור לא הגיע אחרי ${Math.ceil(GIVE_UP_MS / 60_000)} דקות, הפקודה לא רצה (קוד ${BUSY})`); process.exit(BUSY); }
+      const wait = leaveAt === Infinity ? [] : ['-w', String(Math.max(0, Math.ceil((leaveAt - Date.now()) / 1000)))];
+      const code = await new Promise<number>((res) => { spawn('flock', [...wait, '-E', String(BUSY), '3'], { stdio: ['ignore', 'ignore', 'ignore', lock] }).on('exit', (c) => res(c ?? 1)); });
+      if (code === BUSY) { say(`hq לא עונה, וריצה אחרת עוד לא נגמרה. הפקודה לא רצה ואין לה מקום בתור (קוד ${BUSY}): להריץ אותה שוב`); process.exit(BUSY); }
       break;
     }
     lease = turn.lease;
+    if (Date.now() + turn.maxMs > leaveAt) await follow(lease);
   }
   if (!lease) break;
   try {
-    const r = await call({ op: 'attach' });
+    const r = await call({ op: 'attach', ...(queue || parsed.detached ? { run: key } : {}) });
     if (r.status === 200) plan = r.body as Plan;
     else if (r.status >= 400 && r.status < 500) {
       if (queue && ++lost < 5) { await sleep(POLL_MS); continue; } // the place went back between the two calls: it asks for another
       say(errorOf(r.body, r.status)); process.exit(REFUSED);
-    } else say(`hq ענה ${errorOf(r.body, r.status)}: הפקודה רצה בלי תקרה`);
+    } else if (parsed.detached) { await sleep(POLL_MS); continue; } // it has no one to hurry for, and its worker waits for a run with its ceiling
+    else say(`hq ענה ${errorOf(r.body, r.status)}: הפקודה רצה בלי תקרה`);
   } catch (e) {
+    if (parsed.detached) { await sleep(POLL_MS); continue; }
     say(`hq לא עונה (${e instanceof Error ? e.message : String(e)}): הפקודה רצה בלי תקרה`);
   }
   break;
@@ -166,7 +264,7 @@ const child = plan && scopeWorks
   ? spawn('systemd-run', systemdRunArgs(lease, plan, cmd), { stdio: 'inherit', env: childEnv })
   : spawn(cmd[0]!, cmd.slice(1), { stdio: 'inherit', env: childEnv });
 
-const ENDED: Record<string, string> = { timeout: 'היא רצה עד התקרה העליונה של המחלקה שלה', released: 'המקום שלה שוחרר', 'shift-ended': 'המשמרת נסגרה', 'connection-lost': 'hq לא שמע ממנה' };
+const ENDED: Record<string, string> = { timeout: 'היא רצה עד התקרה העליונה של המחלקה שלה', released: 'המקום שלה שוחרר', 'shift-ended': 'המשמרת נסגרה', 'task-closed': 'המשימה נסגרה', 'connection-lost': 'hq לא שמע ממנה' };
 let ended: string | null = null;
 child.on('error', (e) => { say(`לא הצלחתי להריץ: ${e.message}`); void finish(127); });
 
@@ -208,6 +306,29 @@ function answer(text: string): void {
   if (!told || own.startsWith('/') && !own.startsWith('/dev/')) say(text);
 }
 
+/** The last lines of what it wrote, for the message. */
+function tail(file: string): string {
+  try { return readFileSync(file, 'utf8').slice(-4000).split('\n').slice(-20).join('\n').slice(-TAIL).trim(); } catch { return ''; }
+}
+
+/** The end of a run in a process of its own: to the terminal that shows it, when there is one, and to hq, also when it is down for now: the worker waits for this. */
+async function finishDetached(code: number, body: Record<string, unknown>, text: (times: number) => string): Promise<void> {
+  let orphan = false;
+  if (parsed.follower) try { process.kill(parsed.follower, 0); } catch { orphan = true; }
+  const output = [tail(fileOf(lease, 'log')), tail(fileOf(lease, 'err'))].filter(Boolean).join('\n').slice(-TAIL);
+  let shown = false;
+  for (const since = Date.now(); Date.now() - since < 3600_000; await sleep(POLL_MS)) {
+    const r = await call({ op: 'finish', ...body, output, ...(orphan ? { orphan } : {}) }).catch(() => null);
+    const done = !!r && r.status < 500;
+    if (!shown) { // one try of hq first: what the terminal says counts the stops
+      shown = true;
+      const exit = fileOf(lease, 'exit');
+      writeFileSync(`${exit}.tmp`, JSON.stringify({ code, text: text((r?.body as { times?: number } | undefined)?.times ?? 1) })); renameSync(`${exit}.tmp`, exit);
+    }
+    if (done) return;
+  }
+}
+
 async function finish(code: number): Promise<void> {
   if (beat) clearInterval(beat);
   let memory = false;
@@ -218,14 +339,17 @@ async function finish(code: number): Promise<void> {
     if (result !== 'success') await run('systemctl', ['--user', 'reset-failed', `${unitOf(lease)}.scope`]);
   }
   if (memory) code = MEMORY_STOP_CODE;
+  const body = { exit_code: code, ...(memory ? { memory: { cmd, cwd: process.cwd() } } : {}) };
+  const text = (times: number) => (memory ? memoryStopText({ command: cmd.join(' '), limitMb: Number(/^(\d+)M$/.exec(plan!.memoryMax)?.[1]) || null, where: 'queue', times }) : '');
+  if (parsed.detached) { await finishDetached(code, body, text); process.exit(code); }
   let times = 1;
   if (plan) {
     try {
-      const r = await call({ op: 'finish', exit_code: code, ...(memory ? { memory: { cmd, cwd: process.cwd() } } : {}) });
+      const r = await call({ op: 'finish', ...body });
       times = (r.body as { times?: number } | null)?.times ?? 1;
     } catch { /* hq sweeps a lease whose beats stopped */ }
   }
-  if (memory) answer(memoryStopText({ command: cmd.join(' '), limitMb: Number(/^(\d+)M$/.exec(plan!.memoryMax)?.[1]) || null, where: 'queue', times }));
+  if (memory) answer(text(times));
   process.exit(code);
 }
 

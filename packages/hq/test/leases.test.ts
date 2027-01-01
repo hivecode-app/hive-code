@@ -20,10 +20,10 @@ ${heavy}
 `;
 
 /** A machine with 10GB for leases; shifts `a`, `b` and `c` of three identities, each with its task (priority 2, `c`'s is p0). */
-async function setup(heavy = '', memMb = 10_000) {
+async function setup(heavy = '', memMb = 10_000, more: { cpus?: number; cpuPct?: number; classes?: unknown[] } = {}) {
   const env = await makeEnv({
     noStart: true, projects: { 'agent-company': CHARTER(heavy) },
-    cfg: { heavy: { classes: DEFAULT_HEAVY, budgetPct: 65, machines: { local: { memMb } }, liveSharePct: 50 } },
+    cfg: { heavy: { classes: more.classes ?? DEFAULT_HEAVY, budgetPct: 65, machines: { local: { memMb, ...(more.cpus ? { cpus: more.cpus } : {}) } }, liveSharePct: 50, ...(more.cpuPct ? { cpuPct: more.cpuPct } : {}) } },
   });
   await env.hq.start({ listen: false, timers: false });
   const db = env.hq.store.db;
@@ -559,44 +559,92 @@ test('company-run over ssh to a node by its address: it is that machine, not one
   } finally { await env.cleanup(); }
 });
 
-test('company-run that gave up: the same command goes on from its place; meanwhile it blocks nobody, and after half an hour it is gone', async () => {
-  const { env, a, b, c } = await setup();
+/** The run `lease` goes on without its terminal, as company-run says it. */
+const leave = (env: Awaited<ReturnType<typeof setup>>['env'], lease: string, again = 'same', identity = 'amit') =>
+  env.hq.leases.request({ op: 'detach', lease, again, command: 'npm test', identity }) as Promise<any>;
+const mail = (db: Awaited<ReturnType<typeof setup>>['db'], lease: string) =>
+  db.prepare('SELECT to_identity, priority, body FROM messages WHERE id = ?').get(`${lease}-ended`) as { to_identity: string; priority: string; body: string } | undefined;
+
+test('a run that waits for hours without its terminal and its shift keeps its place, starts when its turn comes, and its worker gets the result', async () => {
+  const { env, a, b, db } = await setup();
   try {
+    const { leases } = env.hq;
     const held = await a({ class: 'build', run: 'r1' });
-    await env.hq.leases.request({ op: 'attach', lease: held.lease });
+    await leases.request({ op: 'attach', lease: held.lease });
     const first = await b({ class: 'build', run: 'r2', again: 'same' });
     env.clock.t += 1000;
     const second = await a({ class: 'build', run: 'r3' });
-    assert.equal(second.position, 2);
-    assert.equal((await b({ lease: first.lease, keep: 'same' })).status, 'queued');
-    assert.equal((await a({ lease: second.lease })).position, 1, 'nobody waits behind it');
-    env.clock.t += 60_000;
-    await a({ op: 'beat', lease: held.lease });
-    await a({ lease: second.lease });
-    env.hq.leases.sweep();
-    assert.notEqual((await a({ class: 'build', run: 'r4', again: 'same' })).lease, first.lease, 'another shift does not take it');
-    assert.notEqual((await b({ class: 'build', run: 'r5', again: 'other' })).lease, first.lease, 'nor another command');
-    const back = await b({ class: 'build', run: 'r6', again: 'same' });
-    assert.deepEqual([back.lease, back.position], [first.lease, 1]);
-    await b({ lease: first.lease, keep: 'same' });
-    env.clock.t += 29 * 60_000;
-    env.hq.leases.sweep();
-    assert.equal(env.hq.leases.row(Number(first.lease.slice(6)))!.state, 'queued', 'its worker may be busy with something else for a while');
-    env.clock.t += 2 * 60_000;
-    env.hq.leases.sweep();
-    assert.equal(env.hq.leases.row(Number(first.lease.slice(6)))!.release_reason, 'abandoned');
-    assert.equal((await c({ class: 'test-files', run: 'r7' })).status, 'granted');
+    assert.equal((await leave(env, first.lease)).status, 'queued');
+    db.prepare(`UPDATE shifts SET state = 'ended' WHERE id = 'b-1'`).run();
+    leases.releaseShift('b-1');
+    db.prepare('UPDATE leases SET max_ms = ? WHERE id = ?').run(10 * 3600_000, Number(held.lease.slice(6)));
+    const ask = () => b({ lease: first.lease, run: 'r2' });
+    for (let min = 0; min < 180; min++) {
+      env.clock.t += 20_000; await ask(); await a({ lease: second.lease }); leases.sweep();
+      env.clock.t += 20_000; await ask(); await a({ lease: second.lease }); await a({ op: 'beat', lease: held.lease }); leases.sweep();
+      env.clock.t += 20_000; await ask(); await a({ lease: second.lease }); leases.sweep();
+    }
+    assert.deepEqual([(await ask()).status, (await ask()).position, (await a({ lease: second.lease })).position], ['queued', 1, 2]);
+    assert.equal(mail(db, first.lease), undefined);
+    await leases.request({ op: 'finish', lease: held.lease, exit_code: 0 });
+    assert.equal((await ask()).status, 'granted');
+    await leases.request({ op: 'attach', lease: first.lease, run: 'r2', identity: 'amit' });
+    env.clock.t += 5 * 60_000;
+    await leases.request({ op: 'finish', lease: first.lease, identity: 'amit', exit_code: 1, output: '2 tests failed' });
+    const m = mail(db, first.lease)!;
+    assert.deepEqual([m.to_identity, m.priority], ['amit', 'next']);
+    assert.match(m.body, /קוד יציאה 1, אחרי 180 דקות בתור ו-5 דקות ריצה\. `npm test`/);
+    assert.match(m.body, /2 tests failed/);
+    assert.equal(mail(db, held.lease), undefined, 'the one whose terminal saw the end gets no message');
   } finally { await env.cleanup(); }
 });
 
-test('company-run that gives up just as its turn came gets the place', async () => {
-  const { env, a } = await setup();
+test('the same command again: one that waits without a terminal comes back to this one, one that runs is not run twice', async () => {
+  const { env, a, b } = await setup();
   try {
-    const box = cpu(env, 15);
-    const waits = await a({ class: 'build', run: 'r1' });
-    assert.equal(waits.status, 'queued');
-    box.idle = 60; // nothing tells the queue: the call itself finds the place
-    assert.equal((await a({ lease: waits.lease, keep: 'same' })).status, 'granted');
+    const { leases } = env.hq;
+    const held = await a({ class: 'build', run: 'r1' });
+    const first = await b({ class: 'build', run: 'r2', again: 'same' });
+    await leave(env, first.lease);
+    assert.notEqual((await a({ class: 'build', run: 'r4', again: 'same' })).lease, first.lease, 'another worker does not take it');
+    assert.notEqual((await b({ class: 'build', run: 'r5', again: 'other' })).lease, first.lease, 'nor another command');
+    const back = await b({ class: 'build', run: 'r6', again: 'same' });
+    assert.deepEqual([back.lease, back.position], [first.lease, 1]);
+    assert.equal((await b({ lease: first.lease, run: 'r2' })).status, 'released', 'the process that waited for it ends');
+    await leave(env, first.lease);
+    await a({ op: 'release', lease: held.lease });
+    assert.equal((await b({ lease: first.lease, run: 'r6' })).status, 'granted');
+    await leases.request({ op: 'attach', lease: first.lease, run: 'r6' });
+    const again = await b({ class: 'build', run: 'r7', again: 'same' });
+    assert.deepEqual([again.status, again.lease], ['running', first.lease]);
+    assert.match(again.message, /כבר רצה/);
+  } finally { await env.cleanup(); }
+});
+
+test('a run without a terminal leaves the queue when its worker cancels it, when its task closes, and when its process is gone; only the last is news', async () => {
+  const { env, a, b, c, db } = await setup();
+  try {
+    const { leases } = env.hq;
+    const reason = (lease: string) => leases.row(Number(lease.slice(6)))!.release_reason;
+    await a({ class: 'build', run: 'r1' });
+    const one = await b({ class: 'build', run: 'r2' });
+    await leave(env, one.lease);
+    await b({ op: 'release', lease: one.lease });
+    assert.deepEqual([reason(one.lease), mail(db, one.lease)], ['cancelled', undefined]);
+
+    const two = await b({ class: 'build', run: 'r3' });
+    await leave(env, two.lease);
+    const gone = await c({ class: 'build', run: 'r4' });
+    await leave(env, gone.lease, 'same', 'eli');
+    db.prepare(`UPDATE tasks SET state = 'done' WHERE identity = 'amit'`).run();
+    leases.sweep();
+    assert.deepEqual([reason(two.lease), mail(db, two.lease)], ['task-closed', undefined]);
+    assert.equal(reason(gone.lease), null);
+
+    env.clock.t += RUN_LOST_MS + 1000;
+    leases.sweep();
+    assert.equal(reason(gone.lease), 'abandoned');
+    assert.match(mail(db, gone.lease)!.body, /לא רצה: התהליך שחיכה בשבילה נעלם/);
   } finally { await env.cleanup(); }
 });
 
@@ -610,21 +658,30 @@ test('company-run on a server smaller than the class takes the whole budget; a m
   } finally { await env.cleanup(); }
 });
 
-test('company-run itself, against a real hq: two shifts, the second waits for the first and says so, and both places come back', async () => {
-  const { env, events } = await setup();
+/** company-run itself against a real hq, on a machine with no systemd. `seconds`: how long its terminal lasts. */
+async function real() {
+  const s = await setup(); const { env } = s;
   const state = env.hq.cfg.stateDir; const bin = join(state, 'no-systemd');
   mkdirSync(bin);
-  writeFileSync(join(bin, 'systemd-run'), '#!/bin/sh\nexit 1\n'); chmodSync(join(bin, 'systemd-run'), 0o755);
+  for (const f of ['systemd-run', 'systemctl']) { writeFileSync(join(bin, f), '#!/bin/sh\nexit 1\n'); chmodSync(join(bin, f), 0o755); }
   const server = await startIngestSocket(env.hq.ingest, join(state, 'hq.sock'), () => () => {});
-  const start = (identity: string, shift: string, script: string) => {
-    const child = spawn(process.execPath, [join(import.meta.dirname, '../../mcp-company/src/run.ts'), '--class', 'test-full', '--', 'sh', '-c', script],
-      { env: { HOME: state, PATH: `${bin}:${process.env.PATH}`, COMPANY_STATE_DIR: state, COMPANY_IDENTITY: identity, COMPANY_SHIFT: shift, COMPANY_RUN_POLL_MS: '50' }, stdio: ['ignore', 'ignore', 'pipe'] });
+  const start = (identity: string, shift: string, script: string, seconds?: number) => {
+    const until = seconds === undefined ? [] : ['--until', String(Math.ceil(Date.now() / 1000) + seconds)];
+    const child = spawn(process.execPath, [join(import.meta.dirname, '../../mcp-company/src/run.ts'), ...until, '--class', 'test-full', '--', 'sh', '-c', script],
+      { env: { HOME: state, PATH: `${bin}:${process.env.PATH}`, COMPANY_STATE_DIR: state, COMPANY_IDENTITY: identity, COMPANY_SHIFT: shift, COMPANY_RUN_POLL_MS: '50', COMPANY_RUN_LEAVE_MS: '1', COMPANY_RUN_BEAT_MS: '100' }, stdio: ['ignore', 'pipe', 'pipe'] });
     let err = ''; child.stderr.on('data', (d) => { err += d; });
-    return { err: () => err, done: new Promise<number | null>((r) => child.on('exit', r)) };
+    let out = ''; child.stdout.on('data', (d) => { out += d; });
+    return { err: () => err, out: () => out, child, done: new Promise<number | null>((r) => child.on('close', r)) };
   };
   const log = join(state, 'order'); const go = join(state, 'go');
+  const hold = `echo one >> ${log}; while [ ! -e ${go} ]; do sleep 0.05; done; echo one-end >> ${log}`;
+  return { ...s, start, log, go, hold, close: async () => { writeFileSync(go, ''); await new Promise((r) => { server.close(r); server.closeAllConnections?.(); }); await env.cleanup(); } };
+}
+
+test('company-run itself, against a real hq: two shifts, the second waits for the first and says so, and both places come back', async () => {
+  const { env, events, start, log, go, hold, close } = await real();
   try {
-    const one = start('ac-ceo', 'a-1', `echo one >> ${log}; while [ ! -e ${go} ]; do sleep 0.05; done; echo one-end >> ${log}; exit 3`);
+    const one = start('ac-ceo', 'a-1', `${hold}; exit 3`);
     await until(() => existsSync(log), 20_000);
     const two = start('amit', 'b-1', `echo two >> ${log}`);
     await until(() => /מחכה לתור/.test(two.err()), 20_000);
@@ -634,7 +691,65 @@ test('company-run itself, against a real hq: two shifts, the second waits for th
     assert.equal(readFileSync(log, 'utf8'), 'one\none-end\ntwo\n');
     assert.equal(env.hq.leases.list().length, 0);
     assert.deepEqual(events('lease.released').map((e) => e.reason), ['exited', 'exited']);
-  } finally { writeFileSync(go, ''); await new Promise((r) => { server.close(r); server.closeAllConnections?.(); }); await env.cleanup(); }
+  } finally { await close(); }
+});
+
+test('company-run whose terminal ends while it waits: the command runs when its turn comes, once, and its worker gets the end of it', async () => {
+  const { env, db, start, log, go, hold, close } = await real();
+  try {
+    const one = start('ac-ceo', 'a-1', hold);
+    await until(() => existsSync(log), 20_000);
+    const two = start('amit', 'b-1', `echo two >> ${log}; echo said; echo loud >&2; exit 4`, 2);
+    assert.equal(await two.done, 75);
+    assert.match(two.err(), /נשארת במקום שלה בתור/);
+    db.prepare(`UPDATE shifts SET state = 'ended' WHERE id = 'b-1'`).run();
+    env.hq.leases.releaseShift('b-1');
+    assert.deepEqual(env.hq.leases.active().map((l) => l.state), ['granted', 'queued']);
+    writeFileSync(go, '');
+    assert.equal(await one.done, 0);
+    await until(() => !!mail(db, 'lease-2'), 20_000);
+    assert.equal(readFileSync(log, 'utf8'), 'one\none-end\ntwo\n');
+    assert.match(mail(db, 'lease-2')!.body, /קוד יציאה 4[\s\S]*said\nloud/);
+  } finally { await close(); }
+});
+
+test('company-run whose terminal ends while the command runs: it runs on, and its worker gets the end of it; the terminal showed what there was', async () => {
+  const { db, start, log, go, hold, close } = await real();
+  try {
+    const one = start('ac-ceo', 'a-1', `echo begins; ${hold}; echo ends; exit 5`, 4);
+    assert.equal(await one.done, 75);
+    assert.equal(one.out(), 'begins\n');
+    assert.match(one.err(), /ממשיכה ברקע/);
+    writeFileSync(go, '');
+    await until(() => !!mail(db, 'lease-1'), 20_000);
+    assert.equal(readFileSync(log, 'utf8'), 'one\none-end\n');
+    assert.match(mail(db, 'lease-1')!.body, /קוד יציאה 5[\s\S]*begins\nends/);
+  } finally { await close(); }
+});
+
+test('company-run that ends before its terminal: the output of each stream, the exit code, and no message', async () => {
+  const { db, start, close } = await real();
+  try {
+    const one = start('ac-ceo', 'a-1', 'echo out; echo err >&2; exit 6', 600);
+    assert.equal(await one.done, 6);
+    assert.equal(one.out(), 'out\n');
+    assert.match(one.err(), /(^|\n)err\n$/);
+    await until(() => !db.prepare(`SELECT 1 FROM leases WHERE state != 'released'`).get());
+    assert.equal(mail(db, 'lease-1'), undefined);
+  } finally { await close(); }
+});
+
+test('company-run that is stopped stops the command that runs in a process of its own', async () => {
+  const { env, db, start, log, hold, close } = await real();
+  try {
+    const one = start('ac-ceo', 'a-1', `echo $$; ${hold}`, 600);
+    await until(() => existsSync(log) && /\d/.test(one.out()), 20_000);
+    one.child.kill('SIGTERM');
+    assert.equal(await one.done, 143);
+    await until(() => { try { process.kill(Number(one.out()), 0); return false; } catch { return true; } }, 20_000);
+    assert.equal(env.hq.leases.row(1)!.release_reason, 'released');
+    assert.equal(mail(db, 'lease-1'), undefined);
+  } finally { await close(); }
 });
 
 test('company-run: a lease of another identity is not found', async () => {
@@ -648,66 +763,92 @@ test('company-run: a lease of another identity is not found', async () => {
   } finally { await env.cleanup(); }
 });
 
-// ── Task 2278: the CPU gate ─────────────────────────────────────────────────────────────────────────────────────────
+// ── the cpus the runs of a machine take together ───────────────────────────────────────────────────────────────
 
-/** The machine's CPU as the gate reads it: `idle` percent of 8 cpus, changeable mid-test. */
-function cpu(env: Awaited<ReturnType<typeof setup>>['env'], idle: number) {
-  const box = { idle };
-  env.hq.leases.cpuNow = () => ({ idlePct: box.idle, cpus: 8 });
-  return box;
+/** Memory for everything, so only the cpus decide: 8 of them here (helpers.ts). `ask` is another worker's company-run each time. */
+async function cores(more: Parameters<typeof setup>[2] = {}) {
+  const s = await setup('', 200_000, more);
+  s.env.hq.scheduler.memInfo = () => ({ totalMb: 256_000, availableMb: 200_000 });
+  let n = 0;
+  const ask = async (cls: string, who = s.a) => { s.env.clock.t += 1; return who({ class: cls, run: `k${++n}` }); };
+  const state = (r: { lease: string }) => s.env.hq.leases.row(Number(r.lease.slice(6)))!.state;
+  return { ...s, ask, state };
 }
 
-test('cpu gate: a full CPU holds a lease, says why and until when; a CPU that frees grants it', async () => {
-  const { env, a, events } = await setup();
+test('cpus: three runs of 2 share the 6 of 8, the fourth waits whatever the CPU does now, and starts when one ends', async () => {
+  const { env, ask, state, a } = await cores();
   try {
-    const box = cpu(env, 5); // 0.4 of 8 cpus idle; a build (4 cpus) needs half of its 4
-    const r = await a({ class: 'build' });
-    assert.equal(r.status, 'queued');
-    assert.match(r.message, /המעבד ב-local עמוס: בדקה האחרונה היו פנויות בממוצע 0\.4 ליבות מתוך 8/);
-    assert.match(r.message, /לכל המאוחר בעוד כ-20 דקות/);
-    assert.equal(r.eta_min, 20);
-    const view = env.hq.leases.active()[0]!;
-    assert.match(view.waiting_for ?? '', /המעבד ב-local עמוס/);
-    box.idle = 30; // 2.4 idle ≥ 2
-    const again = await a({ lease: r.lease });
-    assert.equal(again.status, 'granted');
-    assert.match(again.message, /4 ליבות/);
-    assert.equal(events('lease.granted').length, 1);
+    env.hq.leases.cpuNow = () => ({ idlePct: 100, cpus: 8 });
+    const three = [await ask('test-files'), await ask('test-files'), await ask('test-files')];
+    assert.deepEqual(three.map((r) => r.status), ['granted', 'granted', 'granted']);
+    const fourth = await ask('test-files');
+    assert.equal(fourth.status, 'queued');
+    assert.match(fourth.why, /הריצות שרצות תופסות 6 מתוך 6 הליבות שמוקצות לריצות/);
+    assert.match(env.hq.leases.active().at(-1)!.waiting_for!, /test-files/);
+    env.clock.t += 25 * 60_000;
+    for (const r of three) await env.hq.leases.request({ op: 'attach', lease: r.lease });
+    assert.equal((await a({ lease: fourth.lease })).status, 'queued', 'nothing starts because it waited long');
+    await env.hq.leases.request({ op: 'finish', lease: three[1]!.lease, exit_code: 0 });
+    assert.equal(state(fourth), 'granted', 'at once, with nobody asking again');
   } finally { await env.cleanup(); }
 });
 
-test('cpu gate: a p0 does not wait for CPU, and nobody waits for it past the ceiling', async () => {
-  const { env, a, c } = await setup();
+test('cpus: a build and a test run together; a build that waits is not overtaken; a p0 is first in line and does not go over', async () => {
+  const { env, ask, state, a, c } = await cores();
   try {
-    cpu(env, 0);
-    assert.equal((await c({ class: 'smoke' })).status, 'granted', 'p0');
-    const r = await a({ class: 'smoke' });
-    assert.equal(r.status, 'queued');
-    env.clock.advance(19 * 60_000);
-    assert.equal((await a({ lease: r.lease })).status, 'queued');
-    env.clock.advance(60_000);
-    const late = await a({ lease: r.lease });
-    assert.equal(late.status, 'granted', 'cpuMaxWaitMin: it runs, held to its CPUQuota');
+    const build = await ask('build'); const t = await ask('test-files');
+    assert.deepEqual([build.status, t.status], ['granted', 'granted']);
+    const next = await ask('build'); const small = await ask('test-files'); const p0 = await ask('test-files', c);
+    assert.deepEqual([next.status, small.status, p0.status], ['queued', 'queued', 'queued']);
+    await a({ op: 'release', lease: t.lease });
+    assert.deepEqual([state(p0), state(next), state(small)], ['granted', 'queued', 'queued']);
+    await c({ op: 'release', lease: p0.lease });
+    assert.deepEqual([state(next), state(small)], ['queued', 'queued'], '2 are free: the build waits for 4, and the small one behind it');
+    await a({ op: 'release', lease: build.lease });
+    assert.deepEqual([state(next), state(small)], ['granted', 'granted']);
   } finally { await env.cleanup(); }
 });
 
-test('cpu gate: leases granted in the last two minutes count as taking their share; an unknown CPU does not hold', async () => {
-  const { env, a, b } = await setup();
+test('cpus: a run that asks for more than the machine gives runs alone', async () => {
+  const { env, ask, state, a } = await cores({ cpus: 1 });
   try {
-    const box = cpu(env, 25); // 2 cpus idle; a smoke (2 cpus) needs 1
-    assert.equal((await a({ class: 'smoke' })).status, 'granted');
-    const second = await b({ class: 'smoke' });
-    assert.equal(second.status, 'granted', '2 − 1 young ≥ 1');
-    const third = await a({ class: 'docker' });
-    assert.equal(third.status, 'queued', '2 − 2 young < 1');
-    env.clock.advance(2 * 60_000 + 1000); // they have grown: the idle reading is the whole truth now
-    assert.equal((await a({ lease: third.lease })).status, 'granted');
-    box.idle = 0;
-    await b({ op: 'release', lease: second.lease }); // else the same request is the same lease
-    const last = await b({ class: 'smoke' });
-    assert.equal(last.status, 'queued');
-    env.hq.leases.cpuNow = () => null;
-    assert.equal((await b({ lease: last.lease })).status, 'granted', 'not known: memory alone, as before');
+    const t = await ask('test-files');
+    const build = await ask('build');
+    assert.deepEqual([t.status, build.status], ['granted', 'queued']);
+    await a({ op: 'release', lease: t.lease });
+    assert.equal(state(build), 'granted');
+    assert.equal(env.hq.leases.row(Number(build.lease.slice(6)))!.cpu, 1, 'held to what there is');
+    assert.equal((await ask('test-files')).status, 'queued');
+  } finally { await env.cleanup(); }
+});
+
+test('cpus: how many is a setting of each server, and without one a share of what it has', async () => {
+  const quota = async (more: Parameters<typeof setup>[2], cpus: number) => {
+    const { env } = await cores(more);
+    try { env.hq.scheduler.loadInfo = () => ({ load1: 0, cpus }); return env.hq.leases.cpuQuota('local'); } finally { await env.cleanup(); }
+  };
+  assert.deepEqual(await Promise.all([quota({}, 8), quota({}, 2), quota({}, 1), quota({}, 32)]), [6, 1, 1, 24]);
+  assert.deepEqual(await Promise.all([quota({ cpuPct: 50 }, 8), quota({ cpus: 7, cpuPct: 50 }, 8)]), [4, 7]);
+  const { env, ask } = await cores({ classes: [{ class: 'test-files', cpu: 3 }] });
+  try {
+    assert.deepEqual([(await ask('test-files')).status, (await ask('test-files')).status, (await ask('test-files')).status], ['granted', 'granted', 'queued']);
+    const row = env.hq.leases.row(1)!; const was = DEFAULT_HEAVY.find((d) => d.class === 'test-files')!;
+    assert.deepEqual([row.cpu, row.mem_mb], [3, parseSizeMb(was.mem)], 'what the setting does not say stays the engine\'s');
+  } finally { await env.cleanup(); }
+});
+
+test('cpus: a node\'s come from its poll, or from its own setting', async () => {
+  const { env } = await cores();
+  try {
+    const node = new RemoteNode({ name: 'n2', ssh: 'x@n2', projects: [], maxSlots: 2, maxLoad: 0.85, identityFile: null }, '/tmp/none');
+    (env.hq.nodes.list as unknown[]).push(node);
+    assert.equal(env.hq.leases.cpuQuota('n2'), null, 'not known: memory alone');
+    node.exec = async () => 'MemTotal: 1024000 kB\nMemAvailable: 512000 kB\n6.5\n4\nac:\ncpu  100 0 100 800 0 0 0 0 0 0\n';
+    await node.poll(0);
+    assert.equal(env.hq.leases.cpuQuota('n2'), 3);
+    env.hq.cfg.heavy.machines.n2 = { cpus: 2 };
+    assert.equal(env.hq.leases.cpuQuota('n2'), 2);
+    (env.hq.nodes.list as unknown[]).pop();
   } finally { await env.cleanup(); }
 });
 
@@ -730,7 +871,7 @@ test('cpu meter: idle share over the last minute from /proc/stat, steal as busy,
   assert.equal(m.idlePct(), null);
 });
 
-test('cpu gate: a node\'s CPU comes from its poll', async () => {
+test('cpu meter: a node\'s CPU comes from its poll', async () => {
   const node = new RemoteNode({ name: 'n2', ssh: 'x@n2', projects: [], maxSlots: 2, maxLoad: 0.85, identityFile: null }, '/tmp/none');
   let stat = 'cpu  100 0 100 800 0 0 0 0 0 0';
   node.exec = async () => `MemTotal: 1024000 kB\nMemAvailable: 512000 kB\n6.5\n8\nac:\n${stat}\n`;
@@ -740,19 +881,4 @@ test('cpu gate: a node\'s CPU comes from its poll', async () => {
   assert.equal(first.cpuIdlePct, null);
   stat = 'cpu  1000 0 1000 1000 0 0 0 0 0 0';
   assert.equal((await node.poll(30_000)).cpuIdlePct, 10, '200 idle of 2000');
-});
-
-test('cpu gate: the head of the queue that waits for CPU is not overtaken by a smaller lease behind it', async () => {
-  const { env, a, b } = await setup('', 20_000); // memory for both: only the CPU orders them
-  try {
-    const box = cpu(env, 15); // 1.2 cpus idle: a build (needs 2) waits, a smoke alone (needs 1) would fit
-    const head = await a({ class: 'build' });
-    assert.equal(head.status, 'queued');
-    const small = await b({ class: 'smoke' });
-    assert.equal(small.status, 'queued', 'FIFO, as for memory');
-    assert.equal(small.position, 2);
-    box.idle = 60;
-    assert.equal((await a({ lease: head.lease })).status, 'granted');
-    assert.equal((await b({ lease: small.lease })).status, 'granted');
-  } finally { await env.cleanup(); }
 });

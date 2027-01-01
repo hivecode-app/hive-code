@@ -107,7 +107,7 @@ test('a heavy command goes into the queue by itself, and the worker is told', as
   const out = await guardOf(root)({ tool_name: 'Bash', tool_input: { command: 'docker build .' }, cwd: root });
   assert.equal(out?.hookSpecificOutput.permissionDecision, undefined);
   assert.match(out?.hookSpecificOutput.additionalContext ?? '', /went into the queue/);
-  assert.equal((out?.hookSpecificOutput.updatedInput as { command: string }).command, '9>&2 company-run --status-fd 9 --class docker -- docker build .');
+  assert.match((out?.hookSpecificOutput.updatedInput as { command: string }).command, /^9>&2 company-run --status-fd 9 --until \d+ --class docker -- docker build \.$/);
 });
 
 test('a guard that throws refuses the call: the CLI would let an error answer through', async () => {

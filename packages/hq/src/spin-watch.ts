@@ -179,6 +179,6 @@ export class SpinWatch {
 
   /** Background work of its own still runs, or a reservation of it waits or is held: it looks again on purpose. */
   private waits(row: ShiftRow): boolean {
-    return row.bg_tasks !== '[]' || !!this.hq.store.db.prepare(`SELECT 1 FROM leases WHERE shift = ? AND state IN ('queued','granted') LIMIT 1`).get(row.id);
+    return row.bg_tasks !== '[]' || !!this.hq.store.db.prepare(`SELECT 1 FROM leases WHERE (shift = ? OR identity = ?) AND state IN ('queued','granted') LIMIT 1`).get(row.id, row.identity);
   }
 }

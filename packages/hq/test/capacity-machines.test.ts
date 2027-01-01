@@ -128,12 +128,12 @@ test('thirty workers, most ask to test at once: the runs go on in order, no new 
     m.add(30);
     const up = await m.settle(20);
     assert.ok(up > 20, `${up} quiet workers`);
-    m.hq.leases.cpuNow = () => ({ idlePct: 30, cpus: 8 }); // the cores hold the queue: two runs at once
+    m.hq.cfg.heavy.machines = { local: { ...m.hq.cfg.heavy.machines.local, cpus: 4 } }; // the cores hold the queue: two runs at once
     const { all, ask, state } = worker(m);
     const asked: { w: typeof all[number]; lease: string }[] = [];
     for (const w of all.slice(0, 24)) { m.clock.t += 10; asked.push({ w, lease: (await ask(w, { class: 'test-files', minutes: 10, run: `r-${w.id}` })).lease }); }
     const running = () => asked.filter((a) => state(a.lease) === 'granted');
-    assert.ok(running().length >= 1 && running().length < 10, `${running().length} start at once, with all the workers up`);
+    assert.equal(running().length, 2, 'as many as the cores kept for runs hold start at once, with all the workers up');
 
     const late = m.hq.scheduler.addTask({ title: 'עוד אחת', project: 'agent-company' });
     assert.match(m.reason(late.id)!, /^התור לבדיקות ולבניות ארוך, כ-\d+ דקות$/);
@@ -143,25 +143,21 @@ test('thirty workers, most ask to test at once: the runs go on in order, no new 
     await m.fill();
     assert.equal(m.hq.scheduler.task(urgent.id)!.state, 'running');
 
-    // The last in line gives up waiting after 20 minutes, comes back later and is still where it was.
+    // The last in line waits on without its terminal, and gets its turn as the others do.
     const last = asked.at(-1)!;
-    await ask(last.w, { lease: last.lease, keep: 'same' });
+    await ask(last.w, { op: 'detach', lease: last.lease, again: 'same' });
     const served: string[] = running().map((a) => a.lease);
-    for (let i = 0; served.length < 23 && i < 40; i++) {
+    for (let i = 0; served.length < asked.length && i < 40; i++) {
       const now = running()[0];
       assert.ok(now, `the queue does not stop (${i})`);
       assert.ok(m.available() >= m.reserveMb, 'the reserve is untouched');
       m.clock.t += 20_000;
       await m.hq.leases.request({ op: 'finish', lease: now.lease, code: 0 });
-      for (const a of asked.slice(0, 23)) if (state(a.lease) === 'queued') await ask(a.w, { lease: a.lease });
+      for (const a of asked) if (state(a.lease) === 'queued') await ask(a.w, { lease: a.lease, run: `r-${a.w.id}` });
       m.read(); m.hq.leases.sweep();
       for (const a of running()) if (!served.includes(a.lease)) served.push(a.lease);
     }
-    assert.deepEqual(served, asked.slice(0, 23).map((a) => a.lease), 'in the order they asked');
-    m.clock.t += 15 * MIN;
-    for (const a of running()) await m.hq.leases.request({ op: 'finish', lease: a.lease, code: 0 });
-    const back = await ask(last.w, { class: 'test-files', run: 'again', again: 'same' });
-    assert.deepEqual([back.lease, back.status], [last.lease, 'granted']);
+    assert.deepEqual(served, asked.map((a) => a.lease), 'in the order they asked');
   } finally { await m.env.cleanup(); }
 });
 

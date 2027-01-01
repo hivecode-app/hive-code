@@ -369,19 +369,21 @@ test('מסך המשאבים: הזמנות פעילות ותור, ומשימה ש
   await env.cleanup();
 });
 
-test('הכלי resources: ליבות פנויות לכל מכונה, והזמנה שמחכה למעבד אומרת זאת (task 2278)', async () => {
+test('הכלי resources: ליבות פנויות לכל מכונה, והזמנה שמחכה לליבות אומרת למי (task 2278)', async () => {
   const env = await makeEnv({ org: ORG, noStart: false, cfg: { heavy: { classes: DEFAULT_HEAVY, budgetPct: 65, machines: { local: { memMb: 10_000 } }, liveSharePct: 50 } } });
   const { hq, clock } = env;
   hq.resources.machines = () => [{ name: 'local', run: async (s) => (s.includes('docker-ps') ? DOCKER_OUT : FAST_OUT) }];
   await hq.resources.sample();
   assert.doesNotMatch(hq.resources.text(), /פנויות/, 'CPU not known: no figure');
   hq.leases.cpuNow = () => ({ idlePct: 5, cpus: 8 });
-  hq.store.db.prepare(`INSERT INTO leases (identity, shift, task, project, class, machine, note, priority, mem_mb, cpu, exclusive, timeout_ms, state, created_at, polled_at)
-    VALUES ('eli', 'c-1', 7, 'agent-company', 'build', 'local', NULL, 2, 2048, 4, NULL, 1800000, 'queued', ?, ?)`).run(clock.t - 3 * 60_000, clock.t);
+  const add = (task: number, state: string, at: number) => hq.store.db.prepare(`INSERT INTO leases (identity, shift, task, project, class, machine, note, priority, mem_mb, cpu, exclusive, timeout_ms, state, created_at, polled_at, granted_at)
+    VALUES ('eli', 'c-1', ?, 'agent-company', 'build', 'local', NULL, 2, 2048, 4, NULL, 1800000, ?, ?, ?, ?)`).run(task, state, at, clock.t, state === 'granted' ? at : null);
+  add(8, 'granted', clock.t - 4 * 60_000);
+  add(7, 'queued', clock.t - 3 * 60_000);
   assert.equal(hq.resources.view().machines[0]!.cpu_free, 0.4);
   const text = hq.resources.text();
   assert.match(text, /עומס [\d.]+ על \d+ ליבות, פנויות 0\.4 בדקה האחרונה/);
-  assert.match(text, /הזמנות בתור: lease-\d+ build ב-\S+ \(3 דקות, מחכה ל: המעבד ב-local עמוס/);
+  assert.match(text, /הזמנות בתור: lease-\d+ build ב-\S+ \(3 דקות, מחכה ל: build של [^)]*\(משימה 8\)/);
   await env.cleanup();
 });
 

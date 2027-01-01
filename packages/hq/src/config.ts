@@ -140,13 +140,11 @@ export interface HqConfig {
   backups: { hourly: number; daily: number };
   /** resources-design.md §1, `reserve`: the classes of heavy work (heavy.ts parseHeavy: class, mem, cpu, disk, timeout, max_minutes, exclusive, env), and
    *  the memory the leases of one machine may hold together: `machines.<name>.memMb` (`local` = this one), else `budgetPct` of its total. */
-  heavy: { classes: unknown[]; budgetPct: number; machines: Record<string, { memMb?: number }>;
+  heavy: { classes: unknown[]; budgetPct: number; machines: Record<string, { memMb?: number; cpus?: number }>;
     /** Task 1547: a lease here also needs this share of its ceiling free now, over the reserve (leases.ts blockedBy). */
     liveSharePct: number;
-    /** Task 2278: a lease also needs this share of its class's cpus idle on its machine now (leases.ts cpuShort) … */
-    cpuSharePct?: number;
-    /** … but not for longer than this: after it the lease is granted anyway, held to its CPUQuota. A p0 never waits for CPU. */
-    cpuMaxWaitMin?: number };
+    /** The cpus the leases of one machine may take together: `machines.<name>.cpus`, else this share of what it has (leases.ts cpuQuota). */
+    cpuPct?: number };
   /** cost-watch.ts: a task's lead hears when it cost this many times the usual task (over 1; 3 by default). */
   costWatch?: { times?: number };
   /** WebAuthn and device pairing (auth.ts). */
@@ -319,7 +317,7 @@ export function loadConfig(overrides: Partial<HqConfig> = {}): HqConfig {
     // back is enough to undo a bad hour; past that, one a day for a week.
     diskClean: 'company',
     backups: { hourly: 5, daily: 7 },
-    heavy: { classes: DEFAULT_HEAVY, budgetPct: 65, machines: {}, liveSharePct: 50, cpuSharePct: 50, cpuMaxWaitMin: 20 },
+    heavy: { classes: DEFAULT_HEAVY, budgetPct: 65, machines: {}, liveSharePct: 50, cpuPct: 75 },
     auth: {
       rpId: 'localhost',
       rpName: 'החברה',

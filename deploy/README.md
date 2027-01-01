@@ -59,6 +59,20 @@ The runbook: [docs/RUNBOOK.md](../docs/RUNBOOK.md).
 
 For example, 8GB for heavy runs on a 24GB server, and the rest by its size: `{"capacity": {"runsMb": 8192}}`. Keep `runsMb` at no less than half the ceiling of the heaviest class you run (`build` is 8GB), or that run waits until workers leave. An entry in `nodes` takes its own `reserveMb`, `runsMb`, `burstMb`, `maxSlots` and `maxLoad`.
 
+### How many heavy runs at once
+
+Builds and full test runs wait in a queue until the cpus and the memory kept for them have room ([how](../docs/architecture.md)). The numbers are under `heavy` in `hq.config.json`, and a change takes effect when `hq` restarts.
+
+| Setting | What it is | Default |
+|---|---|---|
+| `cpuPct` | The share of a machine's cpus that all its heavy runs take together | 75 |
+| `machines.<name>.cpus` | The same for one machine, in cpus. `local` is the one `hq` runs on, the others are the names in `nodes` | by `cpuPct` |
+| `budgetPct` | The share of a machine's memory that all its heavy runs may reach together | 65 |
+| `machines.<name>.memMb` | The same for one machine, in MB | by `budgetPct` |
+| `classes` | What one run of each kind takes: `build` 4 cpus and 8GB, `test-full` and `test-files` 2 and 3GB, `docker` 2 and 4GB, `smoke` 2 and 2GB. An entry says only what it changes | see `packages/hq/src/heavy.ts` |
+
+For example, 6 cpus for runs, and builds that take 2 instead of 4: `{"heavy": {"machines": {"local": {"cpus": 6}}, "classes": [{"class": "build", "cpu": 2}]}}`. A project sets its own classes in the `heavy:` block of its charter.
+
 ## Secrets
 
 - No secrets in git, and none in Caddy. hq checks every token itself.

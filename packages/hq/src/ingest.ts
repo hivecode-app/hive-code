@@ -2,7 +2,7 @@
 //   POST /v1/ops     WalEntry → OpAck   (idempotent on entry.id; 4xx = permanent reject, 5xx = retry)
 //   POST /v1/recall  RecallRequest → RecallResponse
 //   POST /v1/resources {} → {text}: the machines' resources as short lines (resources.ts, read-only)
-//   POST /v1/lease   {op: reserve|release|attach|beat|finish, …} → LeaseReply (leases.ts: a place for a heavy command)
+//   POST /v1/lease   {op: reserve|release|detach|attach|beat|finish, …} → LeaseReply (leases.ts: a place for a heavy command)
 //   POST /v1/reach   {identity, to} → {refused, reason?}: a tell that would only bounce (a closed task's worker), refused before it is written
 //   POST /v1/access  {identity, shift, resource, argv, why?, wait?} | {identity, shift, request|cancel} → AccessReply (access.ts: hq runs it in the worker's name)
 //   POST /v1/handoffs              {identity, target?, url?, what?, need?, ttl_min?} → {handoff, link, inbox_id} | 409 {busy}
