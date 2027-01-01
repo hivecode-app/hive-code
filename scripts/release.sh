@@ -2,6 +2,8 @@
 # An engine release (docs/generic/PLAN.md §5): one tarball the installer and `company update` deploy as engine/<tag>.
 #
 #   scripts/release.sh <X.Y.Z> [--ref REF] [--out DIR] [--no-publish]
+#   scripts/release.sh <X.Y.Z> --build-app DIR            only step 2 and the APK of step 3, without the release key
+#   scripts/release.sh <X.Y.Z> --app DIR --no-publish     the rest, from that DIR: signs the APK, never runs Flutter or Gradle
 #
 # From the commit REF (default HEAD, which must be on origin/main to publish):
 #   1. the engine tree, `git archive` of the commit, without what is not the engine (company/, memory/, research/,
@@ -17,8 +19,9 @@
 # the default of install.sh), not from agent-company. --no-publish only builds into --out.
 #
 # Built from a clean export of the commit, never from the working tree, so the release is exactly the tag.
-# GitHub Actions runs this with --no-publish, with the signing key from its secrets (.github/workflows/release-build.yml,
-# docs/releasing.md). There a build between releases is named <X.Y.Z>-next.<sha>; such a name is never published.
+# GitHub Actions runs the two halves in two jobs, so that the signing key is only where nothing is compiled and no cache
+# is restored (.github/workflows/release-build.yml, docs/releasing.md). There a build between releases is named
+# <X.Y.Z>-next.<sha>; such a name is never published.
 # Needs (hq-host): ~/flutter, the Android SDK, the release key (~/.local/state/agent-company/android/key.properties).
 # HIVECODE_APK_KEY_HASH=<b64url sha256>, when set, is the key the APK must be signed with.
 set -euo pipefail
@@ -36,18 +39,21 @@ EXCLUDE=(company memory research spikes docs)
 die() { echo "release: $*" >&2; exit 1; }
 say() { echo "• $*"; }
 
-version=""; ref=HEAD; out=""; publish=1
+version=""; ref=HEAD; out=""; publish=1; build_app=""; app=""
 while (($#)); do
   case "$1" in
     --ref) ref="${2:?}"; shift 2 ;;
     --out) out="${2:?}"; shift 2 ;;
     --no-publish) publish=0; shift ;;
-    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
+    --build-app) build_app="${2:?}"; publish=0; shift 2 ;;
+    --app) app="${2:?}"; shift 2 ;;
+    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
     -*) die "ארגומנט לא מוכר: $1" ;;
     *) [[ -z "$version" ]] || die "גרסה אחת בלבד"; version="$1"; shift ;;
   esac
 done
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ( $publish == 0 && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-next\.[0-9a-f]{7,40}$ ) ]] || die "שימוש: scripts/release.sh <X.Y.Z> [--ref REF] [--out DIR] [--no-publish]"
+[[ -z "$app" || ( $publish == 0 && -z "$build_app" ) ]] || die "‏--app הולך רק עם --no-publish, ובלי --build-app"
 tag="v$version"
 name="agent-company-$tag"
 repo_root="$(git rev-parse --show-toplevel)"
@@ -65,7 +71,10 @@ if ((publish)); then
   [[ -z "$remote_tag" || "$remote_tag" == "$sha" ]] || die "התג $tag כבר קיים ב-origin על ${remote_tag:0:7}, לא על ${sha:0:7}"
   if gh release view "$tag" >/dev/null 2>&1; then die "כבר יש GitHub Release בשם $tag"; fi
 fi
-for t in "$FLUTTER" "$APKSIGNER" "$AAPT2"; do [[ -x "$t" ]] || die "חסר $t"; done
+tools=("$APKSIGNER" "$AAPT2")
+[[ -n "$app" ]] || tools+=("$FLUTTER")
+[[ -z "$build_app" ]] || tools=("$FLUTTER")
+for t in "${tools[@]}"; do [[ -x "$t" ]] || die "חסר $t"; done
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -75,28 +84,52 @@ out="$(cd "$out" && pwd)"
 rm -f "$out/$name.tar.gz" "$out/SHA256SUMS"
 
 # ── the app, built from an export of the commit ───────────────────────────────
-say "בונה את האפליקציה מ-${sha:0:7} (web ו-APK)"
-mkdir "$work/src"
-git archive "$sha" packages/app | tar -x -C "$work/src"
-# The release is the same app for everyone: no owner's applicationId or Firebase project.
-unset HIVECODE_ANDROID_CONFIG
-# The commit count of main is the versionCode, as in scripts/deploy.sh app: a release and a deploy of the same
-# commit are the same build number, and a later one is always higher.
-build="$(git rev-list --count "$sha")"
-# In a shift each build waits for its turn, behind the installed engine's company-run. Elsewhere there is no queue, and
-# nothing here may need node_modules: release-build.yml installs no packages in the job that holds the signing key.
-queue=()
-if [[ -n "${COMPANY_IDENTITY:-}" && -n "${COMPANY_SHIFT:-}" ]]; then queue=(company-run --class build --); fi
-(cd "$work/src/packages/app" \
-  && "$FLUTTER" pub get >/dev/null \
-  && "${queue[@]}" "$FLUTTER" build web --release --base-href / --no-web-resources-cdn --no-wasm-dry-run >/dev/null \
-  && "${queue[@]}" "$FLUTTER" build apk --release --split-per-abi --build-number="$build" --build-name="$version" >/dev/null) \
-  || die "flutter build נכשל"
-web="$work/src/packages/app/build/web"
-apk="$work/src/packages/app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk"
+if [[ -z "$app" ]]; then
+  say "בונה את האפליקציה מ-${sha:0:7} (web ו-APK)"
+  mkdir "$work/src"
+  git archive "$sha" packages/app | tar -x -C "$work/src"
+  # The release is the same app for everyone: no owner's applicationId or Firebase project.
+  unset HIVECODE_ANDROID_CONFIG
+  # The commit count of main is the versionCode, as in scripts/deploy.sh app: a release and a deploy of the same
+  # commit are the same build number, and a later one is always higher.
+  build="$(git rev-list --count "$sha")"
+  # In a shift each build waits for its turn, behind the installed engine's company-run. Elsewhere there is no queue, and
+  # nothing here may need node_modules: release-build.yml installs no packages.
+  queue=()
+  if [[ -n "${COMPANY_IDENTITY:-}" && -n "${COMPANY_SHIFT:-}" ]]; then queue=(company-run --class build --); fi
+  (cd "$work/src/packages/app" \
+    && "$FLUTTER" pub get >/dev/null \
+    && "${queue[@]}" "$FLUTTER" build web --release --base-href / --no-web-resources-cdn --no-wasm-dry-run >/dev/null \
+    && "${queue[@]}" "$FLUTTER" build apk --release --split-per-abi --build-number="$build" --build-name="$version" >/dev/null) \
+    || die "flutter build נכשל"
+  web="$work/src/packages/app/build/web"
+  apk="$work/src/packages/app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk"
+else
+  web="$app/web"
+  apk="$work/app.apk"
+  cp "$app/app.apk" "$apk"
+fi
 [[ -f "$web/index.html" ]] || die "ה-build של web לא נוצר"
 size="$(stat -c %s "$apk")"
 ((size > 5 * 1024 * 1024)) || die "ה-APK קטן מדי ($size bytes)"
+if [[ -n "$build_app" ]]; then
+  mkdir -p "$build_app"
+  rm -rf "$build_app/web" "$build_app/app.apk"
+  cp -r "$web" "$build_app/web"
+  cp "$apk" "$build_app/app.apk"
+  say "$build_app: web ו-APK, בלי מפתח השחרור"
+  exit 0
+fi
+if [[ -n "$app" ]]; then
+  # Gradle signed it with the debug key, for want of another: this replaces that signature.
+  key="${AGENT_COMPANY_KEY_PROPERTIES:-$HOME/.local/state/agent-company/android/key.properties}"
+  [[ -f "$key" ]] || die "חסר $key"
+  prop() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$key" | tr -d '\r' | tail -1; }
+  # The passwords go through the environment: arguments are visible to every process.
+  KS_PASS="$(prop storePassword)" KEY_PASS="$(prop keyPassword)" "$APKSIGNER" sign --ks "$(prop storeFile)" --ks-key-alias "$(prop keyAlias)" \
+    --ks-pass env:KS_PASS --key-pass env:KEY_PASS "$apk" || die "החתימה על ה-APK נכשלה"
+  size="$(stat -c %s "$apk")"
+fi
 certs="$("$APKSIGNER" verify --print-certs "$apk")" || die "apksigner דחה את ה-APK"
 ! grep -q 'CN=Android Debug' <<<"$certs" || die "ה-APK חתום במפתח ה-debug: אין key.properties של מפתח השחרור"
 hex="$(sed -n 's/.*certificate SHA-256 digest: \([0-9a-f]\{64\}\).*/\1/p' <<<"$certs" | head -1)"
@@ -106,6 +139,7 @@ got="$(echo -n "$hex" | xxd -r -p | base64 -w0 | tr '+/' '-_' | tr -d '=')"
 code="$("$AAPT2" dump badging "$apk" | sed -n "s/^package: .* versionCode='\([0-9]*\)'.*/\1/p")"
 vname="$("$AAPT2" dump badging "$apk" | sed -n "s/^package: .* versionName='\([^']*\)'.*/\1/p")"
 [[ "$code" =~ ^[0-9]+$ ]] || die "לא הצלחתי לקרוא את ה-versionCode של ה-APK"
+[[ "$vname" == "$version" ]] || die "ה-APK הוא של גרסה $vname, לא $version"
 
 # ── the tarball ───────────────────────────────────────────────────────────────
 stage="$work/stage/$name"

@@ -14,6 +14,10 @@ concurrency:
   group: company-ci-${{ github.ref }}
   cancel-in-progress: true
 
+# It restores caches and never saves one: it runs npm packages, and release-build restores the caches of main into the app
+# that it then signs. release-build saves the Flutter caches this workflow restores (docs/releasing.md).
+cache-mode: read
+
 jobs:
   company-ci:
     runs-on: ubuntu-24.04
