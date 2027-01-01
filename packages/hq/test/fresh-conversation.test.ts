@@ -426,6 +426,7 @@ test('a host that never reported its exit: what came after the handoff and may n
     await delivered(e, 'm-late', 'AFTER-THE-HANDOFF');
     e.clock.advance(MIN);
     launcher.hosts.get(old)!.silentExit = true;
+    hq.shifts.stopWaitMs = 1000;
     launcher.kill = async (id) => { await launcher.hosts.get(id)?.close(); }; // gone, with no `exited`
     await says(e, old, { kind: 'text', text: 'עובדת', messageId: 't1' } as EngineEvent, endTurn);
     await until(() => { const s = hq.shifts.current('amit'); return !!s && s.id !== old && s.state === 'live'; }, 'the new conversation');

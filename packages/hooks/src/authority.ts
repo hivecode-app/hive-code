@@ -9,7 +9,7 @@
 import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, resolve } from 'node:path';
-import { lex, realCommand, type Tok } from './guard.ts';
+import { lex, realCommand, scanned, type Tok } from './guard.ts';
 
 const SEPARATORS = new Set(['&&', '||', ';', ';;', '|', '|&', '&', '(', ')']);
 const WRITE_REDIRECTS = new Set(['>', '>>', '>|', '&>', '&>>', '>&']);
@@ -98,7 +98,10 @@ function branchOf(dir: string): string | undefined {
   } catch { return undefined; }
 }
 
-const pathOf = (p: string, dir: string, home: string): string => resolve(dir, p.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, () => home));
+const pathOf = (p: string, dir: string, home: string): string => {
+  scanned(dir.length + p.length + 16); // a long run of `cd a;` makes the path longer each time
+  return resolve(dir, p.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, () => home));
+};
 
 /** The ordinary forms only, against a mistake: a name in a variable, an alias, `push --all` or a script is not looked for. */
 function checkGit(args: string[], place: Place, home: string): Refusal | null {
