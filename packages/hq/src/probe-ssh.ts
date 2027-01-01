@@ -88,8 +88,9 @@ export const sharedSsh = (run: SshRun): SshRun => async (args, input, timeoutMs 
 export const remoteSeconds = (timeoutMs: number): number => Math.max(1, Math.floor((timeoutMs - Math.min(5_000, timeoutMs / 5)) / 1000));
 
 /** The lines of a script that clean up when it ends, also when its time is up. `timeout` sends TERM to the shell and then to its whole
- *  group: with a trap on EXIT alone, the second TERM ended the cleanup that the first one had started. No single quote in `cleanup`. */
-export const cleanupOnEnd = (cleanup: string): string => `trap 'exit 143' TERM\ntrap 'trap "" TERM; ${cleanup}' EXIT`;
+ *  group, and sh runs nothing on EXIT when a signal ends it. So TERM ends the script itself, and from there another TERM is ignored: it
+ *  would end the cleanup in the middle, or start the exit over without it. No single quote in `cleanup`. */
+export const cleanupOnEnd = (cleanup: string): string => `trap 'trap "" TERM; exit 143' TERM\ntrap 'trap "" TERM; ${cleanup}' EXIT`;
 
 /** `cmd` under `timeout` on the server: TERM to everything it started there (the whole pipe: `timeout` leads their process group), so a
  *  script's own cleanup runs (cleanupOnEnd), and KILL a second later if the shell itself didn't end. A process in the pipe that ignores TERM (kubectl and

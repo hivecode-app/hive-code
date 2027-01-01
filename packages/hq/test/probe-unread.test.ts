@@ -3,13 +3,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { q, runSsh } from '../src/nodes.ts';
 import { setSpawnerEnabled } from '../src/spawner.ts';
 import { bounded, boundedCommand, cleanupOnEnd, probeSsh, remoteSeconds } from '../src/probe-ssh.ts';
 import { registerProbeKinds, runLimitMs, type ProbeOutcome, type ProbeSpec } from '../src/probes.ts';
+import { clusterScript } from '../src/root-signals.ts';
 import { makeEnv, until } from './helpers.ts';
 
 const ARGS = ['-o', 'BatchMode=yes', '-i', '/k', 'root@h'];
@@ -76,18 +77,25 @@ test('probe ssh: a script that is ended cleans up after itself (its EXIT trap ru
   });
 });
 
-test('probe ssh: the cleanup of a script that is ended is not ended with it, in bash or in sh', async () => {
+test('probe ssh: the cluster script that is ended in the middle deletes its temporary directory, in bash, and its two traps in sh', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'probe-ssh-'));
   try {
+    // A kubectl with one node, whose metrics never come: the script waits for its background reads, with its directory there.
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'kubectl'), `#!/bin/sh\ncase "$*" in *proxy/metrics*) : > "$TMPDIR.ready"; exec sleep 600 ;; "get nodes"*) printf 'n1\\tv1\\n' ;; *) exit 1 ;; esac\n`, { mode: 0o755 });
+    const reads = `T=$(mktemp -d)\n${cleanupOnEnd('rm -rf "$T"')}\nfor n in 1 2; do ( m=$(: > "$TMPDIR.ready"; sleep 600 | cat); printf x > "$T/$n" ) & done\nwait`;
     // `timeout` sends TERM twice, close together. Many at once, since a single run seldom shows it.
-    const left = await Promise.all(Array.from({ length: 40 }, async (_, i) => {
-      const t = join(dir, `scratch-${i}`);
-      const c = spawn('setsid', ['--wait', 'timeout', '-k', '10', '2', i % 2 ? 'sh' : 'bash', '-c', `mkdir ${t}\n${cleanupOnEnd(`rm -rf ${t}`)}\n: > ${t}.ready\nsleep 600 & sleep 600`], { stdio: 'ignore' });
+    const left = await Promise.all(Array.from({ length: 48 }, async (_, i) => {
+      const t = join(dir, `t${i}`);
+      mkdirSync(t);
+      const cmd = i % 2 ? ['sh', '-c', reads] : ['bash', '-c', clusterScript({ ssh: 'x', identityFile: null, ignore: [] })];
+      const c = spawn('setsid', ['--wait', 'timeout', '-k', '10', '3', ...cmd], { stdio: 'ignore', env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, TMPDIR: t } });
       await new Promise((r) => c.on('close', r));
-      return existsSync(`${t}.ready`) ? existsSync(t) : null; // null: its time was up before it set the trap
+      return existsSync(`${t}.ready`) ? readdirSync(t).length : null; // null: its time was up before it got there
     }));
-    assert.ok(left.includes(false), 'some ran');
-    assert.equal(left.filter(Boolean).length, 0);
+    for (const half of [0, 1]) assert.ok(left.some((n, i) => i % 2 === half && n !== null), 'some got there');
+    assert.deepEqual(left.map((n, i) => (n ? `${i % 2 ? 'sh' : 'bash'} ${i}` : null)).filter(Boolean), []);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
