@@ -1059,3 +1059,27 @@ test('#398 drift on a node: the launch fails, the account takes no run, its owne
     assert.ok(hq.store.db.prepare(`SELECT 1 FROM messages WHERE id LIKE 'account-token-drift-claude-%'`).get());
   } finally { await env.cleanup(); }
 });
+
+test('nodes: the sweep of leftover worktrees goes through the node\'s own workspace-cli; the company checkout there stays where it is', async () => {
+  const r = repo();
+  const env = await makeEnv({ projects: { proj: charter(r.checkout) }, cfg: { nodes: [NODE] }, deps: { ssh: fakeSsh([]) }, noStart: true });
+  try {
+    const { hq, clock } = env;
+    clock.t = Date.now() + 48 * 3600_000; // everything is two days quiet
+    hq.nodes.list[0]!.spawnMaster = fakeMaster;
+    hq.leftovers.enabled = () => true;
+    const t = hq.scheduler.addTask({ title: 'open', project: 'proj', state: 'resting' });
+    const add = (name: string, branch: string) => {
+      const p = join(r.checkout, '.worktrees', name);
+      git(r.checkout, 'worktree', 'add', '--quiet', '-b', branch, p, 'origin/main');
+      return p;
+    };
+    const old = add('old', 'old'), side = add('release', `t${t.id}-release`);
+    writeFileSync(join(old, 'wip.txt'), 'half done\n');
+    // env.dir is no git checkout here: an op that moved the company to hq's commit would fail.
+    const res = await hq.leftovers.sweepNode('n2');
+    assert.deepEqual(res?.removed.map((x) => [x.path, x.preserved]), [[old, 'refs/company/preserved/old']]);
+    assert.equal(git(r.checkout, 'show', 'refs/company/preserved/old:wip.txt'), 'half done');
+    assert.equal(existsSync(side), true, 'its task is open');
+  } finally { await env.cleanup(); r.cleanup(); }
+});

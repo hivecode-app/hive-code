@@ -10,7 +10,8 @@ import { join } from 'node:path';
 import { charter, git, makeEnv, repo, until, type TestEnv } from './helpers.ts';
 import { quiet } from './quiet.ts';
 import { CLOSE_TRIES, closeBackoffMs } from '../src/scheduler.ts';
-import { linkedWorktreeRepo } from '../src/leftovers-gc.ts';
+import { linkedWorktreeRepo, type SweepInput, type WorktreeSweep } from '../src/leftovers-gc.ts';
+import { runOp } from '../src/workspace-cli.ts';
 import { HQ_LOCK, Workspaces } from '../src/workspace.ts';
 
 
@@ -576,5 +577,200 @@ test('a closed task\'s /tmp/t<N> goes with its worktree, on its machine; one a p
     await quiet(env);
     assert.deepEqual(asked, [812]);
     assert.equal((events(env, 'task.tmp_removed', away.id)[0]!.data as { machine: string }).machine, 'ci-host');
+  } finally { await env.cleanup(); r.cleanup(); }
+});
+
+/** Everything in a worktree, and git's record of it, last touched `hours` ago. */
+function age(path: string, hours: number) {
+  const admin = /^gitdir: (.+)$/m.exec(readFileSync(join(path, '.git'), 'utf8'))![1]!;
+  execFileSync('find', [path, admin, '-exec', 'touch', '-h', '-d', `@${Date.now() / 1000 - hours * 3600}`, '{}', '+']);
+}
+
+test('leftovers-gc keeps an open task\'s side directory, by the number in its name or in its branch, and takes it once the task is done', async () => {
+  const r = repo();
+  const env = await makeEnv({ projects: { proj: charter(r.checkout) } });
+  try {
+    const { hq, clock } = env;
+    hq.store.setToggle('scheduler', false);
+    clock.t = Date.now();
+    hq.leftovers.cwds = () => [];
+    hq.leftovers.enabled = () => true;
+    const t = hq.scheduler.addTask({ title: 'open', project: 'proj', state: 'resting' });
+    const add = (name: string, branch: string) => {
+      const p = join(r.checkout, '.worktrees', name);
+      git(r.checkout, 'worktree', 'add', '--quiet', '-b', branch, p, 'origin/main');
+      return p;
+    };
+    // The first two by their names, the other two only by their branches.
+    const side = [add(`company-t${t.id}-fix`, 'second'), add(`company-t${t.id}-prod`, 'prod'), add('release-order', `t${t.id}-release-order`), add('app-covered', `fix/company-t${t.id}`)];
+    writeFileSync(join(side[2]!, 'new.txt'), 'x\n');
+    git(side[2]!, 'add', '.');
+    git(side[2]!, 'commit', '--quiet', '-m', 'not pushed');
+    const tip = git(side[2]!, 'rev-parse', 'HEAD');
+    for (const p of side) age(p, 48);
+    const res = (await hq.leftovers.sweep())!;
+    assert.deepEqual(res.removed, []);
+    for (const p of side) assert.equal(existsSync(p), true, p);
+
+    hq.store.db.prepare(`UPDATE tasks SET state = 'done' WHERE id = ?`).run(t.id);
+    const later = (await hq.leftovers.sweep())!;
+    assert.deepEqual(later.removed.map((x) => x.path).sort(), [...side].sort());
+    assert.equal(later.removed.find((x) => x.path === side[2])!.unpushed, 1);
+    assert.equal(git(r.checkout, 'rev-parse', `t${t.id}-release-order`), tip, 'a branch with commits nobody pushed stays, with them');
+  } finally { await env.cleanup(); r.cleanup(); }
+});
+
+test('leftovers-gc closes a worktree of a repository inside the checkout through that repository, only when its task is done', async () => {
+  const r = repo();
+  const env = await makeEnv({ projects: { proj: charter(r.checkout) } });
+  try {
+    const { hq, clock } = env;
+    hq.store.setToggle('scheduler', false);
+    clock.t = Date.now();
+    hq.leftovers.cwds = () => [];
+    hq.leftovers.enabled = () => true;
+    // A repository of its own inside the checkout, with its worktrees in the checkout's worktree dir.
+    const inner = join(r.checkout, 'server');
+    execFileSync('git', ['clone', '--quiet', join(r.dir, 'origin.git'), inner]);
+    const open = hq.scheduler.addTask({ title: 'open', project: 'proj', state: 'resting' });
+    const done = hq.scheduler.addTask({ title: 'done', project: 'proj', state: 'resting' });
+    hq.store.db.prepare(`UPDATE tasks SET state = 'done' WHERE id = ?`).run(done.id);
+    const add = (name: string) => {
+      const p = join(r.checkout, '.worktrees', name);
+      git(inner, 'worktree', 'add', '--quiet', '-b', name, p, 'origin/main');
+      writeFileSync(join(p, 'wip.txt'), `${name}\n`);
+      age(p, 48);
+      return p;
+    };
+    const [ofOpen, ofDone, nobody, unknown] = [add(`company-t${open.id}-fork`), add(`company-t${done.id}-fork`), add('fork'), add('company-t9999-fork')];
+    const res = (await hq.leftovers.sweep())!;
+    assert.deepEqual(res.removed.map((x) => x.path), [ofDone]);
+    assert.deepEqual(res.problems, [], 'none of them is "not a worktree"');
+    assert.equal(existsSync(ofDone!), false);
+    assert.equal(git(inner, 'show', `refs/company/preserved/company-t${done.id}-fork:wip.txt`), `company-t${done.id}-fork`, 'kept in the inner repository');
+    assert.doesNotMatch(git(inner, 'worktree', 'list'), new RegExp(`company-t${done.id}-fork`), 'its record went with it');
+    assert.match(git(inner, 'branch', '--list', `company-t${done.id}-fork`), /fork/, 'its branch stays');
+    for (const p of [ofOpen, nobody, unknown]) assert.equal(existsSync(p!), true, p);
+  } finally { await env.cleanup(); r.cleanup(); }
+});
+
+test('leftovers-gc runs the same rule on every node that is not portable; one that hangs or fails holds up nobody', async () => {
+  const r = repo();
+  const env = await makeEnv({ projects: { proj: charter(r.checkout) } });
+  try {
+    const { hq, clock } = env;
+    hq.store.setToggle('scheduler', false);
+    clock.t = Date.now();
+    hq.leftovers.enabled = () => true;
+    const open = hq.scheduler.addTask({ title: 'open', project: 'proj', state: 'resting' });
+    const done = hq.scheduler.addTask({ title: 'done', project: 'proj', state: 'resting' });
+    hq.store.db.prepare(`UPDATE tasks SET state = 'done' WHERE id = ?`).run(done.id);
+    const add = (name: string) => {
+      const p = join(r.checkout, '.worktrees', name);
+      git(r.checkout, 'worktree', 'add', '--quiet', '-b', name, p, 'origin/main');
+      writeFileSync(join(p, 'wip.txt'), 'half done\n');
+      return p;
+    };
+    const gone = add(`company-t${done.id}`), busy = add(`company-t${done.id}-busy`), fresh = add(`company-t${done.id}-fresh`), side = add(`company-t${open.id}-prod`);
+    for (const p of [gone, busy, side]) age(p, 48);
+    // The empty directory a live conversation with a finished worker runs in there: neither touched nor reported.
+    const talk = join(r.checkout, '.worktrees', 'company-t8');
+    mkdirSync(talk);
+    hq.store.db.prepare(`INSERT INTO shifts (id, identity, shift_no, state, kind, machine, started_at, cwd) VALUES ('yoav-99', 'yoav', 99, 'live', 'chat', 'node-a', ?, ?)`).run(clock.t, talk);
+
+    // What the node gets is the op itself, as JSON, run by workspace-cli's code on "its" checkouts.
+    const asked: string[] = [];
+    const ws = (name: string, sweep: (input: SweepInput) => Promise<WorktreeSweep>) =>
+      (hq.scheduler as unknown as { remoteWs: Map<string, unknown> }).remoteWs.set(name, { sweep: (i: SweepInput) => { asked.push(name); return sweep(i); } });
+    const child = spawn('sleep', ['60'], { cwd: busy });
+    try {
+      let free = () => {};
+      ws('hangs', () => new Promise((_res, rej) => { free = () => rej(new Error('ssh killed (SIGKILL)')); }));
+      ws('fails', async () => { throw new Error('unknown op sweep'); });
+      ws('laptop', async () => { throw new Error('never asked'); });
+      ws('down', async () => { throw new Error('never asked'); });
+      ws('node-a', async (i) => JSON.parse(JSON.stringify(await runOp(JSON.parse(JSON.stringify({ op: 'sweep', companyHome: '/nowhere', sweep: i }))))));
+      const node = (name: string, portable = false, up = true) => ({ def: { name, portable }, status: { up } });
+      const list = [node('hangs'), node('fails'), node('laptop', true), node('down', false, false), node('node-a')];
+      hq.scheduler.nodes = { list, get: (n: string) => list.find((x) => x.def.name === n) } as never;
+
+      const dry = await runOp({ op: 'sweep', companyHome: '/nowhere', sweep: { checkouts: [{ path: r.checkout, worktreeDir: '.worktrees', defaultBranch: 'main' }], facts: hq.leftovers.facts('node-a'), dryRun: true } }) as WorktreeSweep;
+      assert.deepEqual(dry.removed.map((x) => x.path), [gone]);
+      assert.deepEqual(dry.kept!.map((k) => k.path).sort(), [busy, fresh, side].sort());
+      assert.equal(existsSync(join(gone, 'wip.txt')), true, 'a dry run changes nothing');
+
+      const all = hq.leftovers.sweepNodes();
+      await until(() => !existsSync(gone), 'node-a cleaned while another node hangs');
+      await until(() => events(env, 'leftovers.swept').length === 1, 'told');
+      const res = events(env, 'leftovers.swept')[0]!.data as WorktreeSweep & { machine: string };
+      assert.equal(res.machine, 'node-a');
+      assert.deepEqual(res.removed.map((x) => x.path), [gone]);
+      assert.deepEqual(res.problems, [], 'a conversation\'s directory is no leftover');
+      for (const p of [busy, fresh, side, talk]) assert.equal(existsSync(p), true, p);
+      assert.equal(git(r.checkout, 'show', `refs/company/preserved/company-t${done.id}:wip.txt`), 'half done');
+      free();
+      await all;
+      assert.deepEqual(events(env, 'leftovers.node_failed').map((e) => (e.data as { machine: string }).machine).sort(), ['fails', 'hangs']);
+      assert.deepEqual(asked.sort(), ['fails', 'hangs', 'node-a'], 'not a portable one, and not a node that is down');
+    } finally { child.kill('SIGKILL'); }
+  } finally { await env.cleanup(); r.cleanup(); }
+});
+
+test('a sweep past its time limit starts nothing new', async () => {
+  const r = repo();
+  const env = await makeEnv({ projects: { proj: charter(r.checkout) } });
+  try {
+    env.clock.t = Date.now();
+    const old = join(r.checkout, '.worktrees', 'old');
+    git(r.checkout, 'worktree', 'add', '--quiet', '-b', 'old', old, 'origin/main');
+    age(old, 48);
+    const res = await runOp({ op: 'sweep', companyHome: '/nowhere', sweep: { checkouts: [{ path: r.checkout, worktreeDir: '.worktrees', defaultBranch: 'main' }], facts: env.hq.leftovers.facts('node-a'), deadlineMs: -1 } }) as WorktreeSweep;
+    assert.equal(res.partial, true);
+    assert.deepEqual(res.removed, []);
+    assert.equal(existsSync(old), true);
+  } finally { await env.cleanup(); r.cleanup(); }
+});
+
+test('a node whose sweep fails hour after hour: its owner hears once, at the third in a row', async () => {
+  const env = await makeEnv({});
+  try {
+    const { hq, clock } = env;
+    hq.leftovers.enabled = () => true;
+    hq.leftovers.owner = () => 'yoav';
+    let error: string | null = 'ssh killed (SIGKILL)';
+    const node = { def: { name: 'node-a' }, status: { up: true } };
+    hq.scheduler.nodes = { list: [node], get: () => node } as never;
+    (hq.scheduler as unknown as { remoteWs: Map<string, unknown> }).remoteWs.set('node-a', { sweep: async () => {
+      if (error) throw new Error(error);
+      return { removed: [], problems: [], skipped: [], partial: false };
+    } });
+    const told = () => hq.mailbox.list('yoav').filter((m) => m.id.startsWith('leftovers-gc-failed-node-a'));
+    const hours = async (n: number) => { for (let i = 0; i < n; i++) { clock.advance(3600_000); await hq.leftovers.sweepNodes(); } };
+    await hours(2);
+    assert.equal(told().length, 0);
+    await hours(5);
+    assert.equal(told().length, 1);
+    assert.match(told()[0]!.body, /node-a.*SIGKILL/s);
+    error = null; await hours(1);
+    error = 'again'; await hours(2);
+    assert.equal(told().length, 1, 'a sweep that worked starts the count again');
+    await hours(1);
+    assert.equal(told().length, 2);
+  } finally { await env.cleanup(); }
+});
+
+test('a process that comes into a worktree while the sweep runs keeps it', async () => {
+  const r = repo();
+  const env = await makeEnv({ projects: { proj: charter(r.checkout) } });
+  try {
+    const { hq, clock } = env;
+    clock.t = Date.now();
+    hq.leftovers.enabled = () => true;
+    const add = (name: string) => { const p = join(r.checkout, '.worktrees', name); git(r.checkout, 'worktree', 'add', '--quiet', '-b', name, p, 'origin/main'); age(p, 48); return p; };
+    const first = add('a-first'), second = add('b-second');
+    hq.leftovers.cwds = () => (existsSync(first) ? [] : [second]); // it came in once the first one was gone
+    const res = (await hq.leftovers.sweep())!;
+    assert.deepEqual(res.removed.map((x) => x.path), [first]);
+    assert.equal(existsSync(second), true);
   } finally { await env.cleanup(); r.cleanup(); }
 });
