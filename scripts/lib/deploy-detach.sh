@@ -33,9 +33,11 @@ deploy_detach() {
   # setsid: out of the caller's process group and session. The subshell exits at once, so the deploy is nobody's child here.
   # The scope moves it out of the caller's cgroup. Whether it started and whether it lives is what the wrapper itself
   # writes (its pid), not a systemctl call that may miss it or time out on a busy bus.
-  ( setsid systemd-run --user --scope --quiet --collect --unit="$unit" --description="agent-company deploy $*" -- \
+  # Stopping the scope sends TERM to all of it: the wrapper lives through it (`trap :`, which the deploy does not
+  # inherit) and writes the code, and the deploy has 5 minutes to roll back (npm ci, a restart of hq) before the KILL.
+  ( setsid systemd-run --user --scope --quiet --collect -p TimeoutStopSec=300 --unit="$unit" --description="agent-company deploy $*" -- \
       env DEPLOY_DETACHED=1 DEPLOY_RC_FILE="$rcf" DEPLOY_PID_FILE="$stf" \
-      bash -c 'echo $$ >"$DEPLOY_PID_FILE"; bash "$@"; echo $? >"$DEPLOY_RC_FILE"' deploy "$script" "$@" \
+      bash -c 'trap : TERM INT; echo $$ >"$DEPLOY_PID_FILE"; bash "$@"; echo $? >"$DEPLOY_RC_FILE"' deploy "$script" "$@" \
       >>"$log" 2>&1 </dev/null &
     echo $! >"$lpf" ) </dev/null >/dev/null 2>&1
 

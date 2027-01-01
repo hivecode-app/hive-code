@@ -97,7 +97,7 @@ function deployCaddy(validate) {
 say() { echo "• $1"; }; step() { :; }; release_lease() { :; }; rollback() { :; }; finish() { echo "finish $1"; }
 node() { if [[ "\${2:-}" == --site ]]; then cat "${f.src}/agent-company.caddy"; else cat; fi; }
 source "${LIB}"
-WWW="${www}"; DSTATE="${f.t}"; STATE="${f.t}"; caddy_stage=""
+WWW="${www}"; DSTATE="${f.t}"; STATE="${f.t}"; caddy_stage=""; prev_sha=""; fail_rc=1
 ${fn('fail')}
 ${fn('deploy_caddy')}
 trap 'fail "פקודה נכשלה בשורה $LINENO: $BASH_COMMAND"' ERR
