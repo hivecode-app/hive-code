@@ -79,6 +79,7 @@ const onEvent = (ev) => {
   if (ev.kind === 'peer_hold') peerHold = ev;
   for (const w of [...waiters]) if (w.pred(ev)) { waiters.splice(waiters.indexOf(w), 1); w.res(ev); }
 };
+const onLifecycle = (l) => { const a = lifecycle.get(l.commandUuid) ?? []; a.push(l.state); lifecycle.set(l.commandUuid, a); };
 const next = (pred, ms, what) => withTimeout(new Promise((res) => waiters.push({ pred, res })), ms, what);
 
 // On an account of the company, as a shift: the adapter drops the caller's CLAUDE_CODE_*. No account yet (a new install,
@@ -96,7 +97,7 @@ const p = new ClaudeProcess({
   onEvent,
   ...(opt.guard === 'host' ? { preToolUse: (input) => preToolUse(input, { env: process.env, stateRoot, shift, strict: true }) } : {}),
   ...(company ? { mcpServers: { company: company.handle } } : {}),
-  onLifecycle: (l) => { const a = lifecycle.get(l.commandUuid) ?? []; a.push(l.state); lifecycle.set(l.commandUuid, a); },
+  onLifecycle,
 });
 
 try {
@@ -176,7 +177,7 @@ try {
       hookCommand: `${JSON.stringify(process.execPath)} -e "throw new Error('canary')"`, preToolUseInHost: opt.guard === 'host',
     })));
     const evs = [];
-    const c = new ClaudeProcess({ identity: 'canary', shift, sessionId: randomUUID(), resume: false, cwd, settingsFile: f, stateRoot, claudeBin: bin, model: opt.model },
+    const c = new ClaudeProcess({ identity: 'canary', shift, sessionId: randomUUID(), resume: false, cwd, settingsFile: f, stateRoot, claudeBin: bin, model: opt.model, oauthToken },
       { onEvent: (ev) => { evs.push(ev); onEvent(ev); }, ...(opt.guard === 'host' ? { preToolUse: async () => null } : {}) });
     // The adapter turns an error into a deny; this answers with the error itself, to test the CLI's own net.
     c.answerGuard = async (id) => { c.write({ type: 'control_response', response: { subtype: 'error', request_id: id, error: 'canary' } }); };
@@ -237,19 +238,20 @@ try {
   const run = (resume) => {
     const evs = [];
     const c = new ClaudeProcess({ identity: 'canary', shift, sessionId: sid, resume, cwd, settingsFile, stateRoot, claudeBin: bin, model: opt.model, oauthToken },
-      { onEvent: (ev) => { evs.push(ev); onEvent(ev); } });
+      { onEvent: (ev) => { evs.push(ev); onEvent(ev); }, onLifecycle });
     return { c, evs };
   };
   const lines = ['Reply with the token GOLF.', 'Reply with the token HOTEL.'];
+  const uuids = [];
   const a = run(false);
   const tool = next((e) => e.kind === 'tool_use', 60_000, 'crash tool_use');
   a.c.sendUser("Run this exact bash command in the foreground and wait for it: python3 -c 'import time; time.sleep(25)' ; then reply DONE.");
-  try { await tool; for (const l of lines) a.c.sendUser(l); await new Promise((r) => setTimeout(r, 1500)); } finally { a.c.killGroup('SIGKILL'); await a.c.waitExit(); }
+  try { await tool; for (const l of lines) uuids.push(a.c.sendUser(l)); await new Promise((r) => setTimeout(r, 1500)); } finally { a.c.killGroup('SIGKILL'); await a.c.waitExit(); }
   const b = run(true);
   try {
     await new Promise((r) => setTimeout(r, 8000));
     const alone = b.evs.filter((e) => ['user_echo', 'text', 'result'].includes(e.kind)).length;
-    const sent = lines.map((text) => ({ uuid: b.c.sendUser(text), text }));
+    const sent = lines.map((text, i) => ({ uuid: b.c.sendUser(text, 'next', uuids[i]), text }));
     const reads = () => b.evs.filter((e) => e.kind === 'user_echo').map((e) => e.uuid);
     for (let i = 0; i < 300 && !(sent.every((l) => reads().includes(l.uuid)) && b.evs.at(-1)?.kind === 'result'); i++) await new Promise((r) => setTimeout(r, 200));
     const once = reads().length === 2 && sent.every((l) => reads().includes(l.uuid));
@@ -257,7 +259,17 @@ try {
     const seen = consumedLines(await readTranscript(sid, { cwd }), sent);
     mark('transcript_line_uuid', seen.size === 2, `${seen.size}/2 uuids in the transcript`);
   } finally { await b.c.stop(5000); }
-} catch (e) { for (const id of ['queue_lost_on_crash', 'transcript_line_uuid']) mark(id, false, e.message); }
+  // a line that opened a turn and was answered, sent again under its uuid after a restart: skipped, and it says so (the second guard of a resend)
+  const again = run(true);
+  try {
+    const before = lifecycle.get(uuids[0])?.length ?? 0;
+    again.c.sendUser(lines[0], 'next', uuids[0]);
+    await new Promise((r) => setTimeout(r, 8000));
+    const answers = again.evs.filter((e) => ['text', 'result'].includes(e.kind)).length;
+    const said = (lifecycle.get(uuids[0]) ?? []).slice(before);
+    mark('answered_uuid_skipped', answers === 0 && said.includes('completed') && !said.includes('started'), `answers=${answers}, lifecycle ${said.join('>') || 'none'}`);
+  } finally { await again.c.stop(5000); }
+} catch (e) { for (const id of ['queue_lost_on_crash', 'transcript_line_uuid', 'answered_uuid_skipped']) mark(id, false, e.message); }
 
 // ---- report
 const contract = readFileSync(join(repo, 'adapter/contract.yaml'), 'utf8');

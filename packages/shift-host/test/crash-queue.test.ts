@@ -153,3 +153,33 @@ test('a message claude read without our knowing is sent again under its own uuid
     assert.equal(turns.length, 1, 'only the first one has a turn');
   });
 });
+
+test('a message sent again and not accepted either keeps its uuid, also over a restart of the host', async () => {
+  await world(async ({ host, of, send }) => {
+    let exited = (): void => {};
+    let gone = new Promise<void>((r) => { exited = r; });
+    const h1 = host(() => exited());
+    await h1.start();
+    send(h1, 'm-1', 'first');
+    send(h1, 'm-2', 'second');
+    await until(() => of('m-1', 'started').length === 1 && of('m-2', 'delivered').length === 1);
+    h1.claude!.killGroup('SIGKILL');
+    await gone;
+
+    gone = new Promise<void>((r) => { exited = r; });
+    const h2 = host(() => exited());
+    await h2.start();
+    h2.claude!.killGroup('SIGSTOP');   // it takes the line and never says so
+    send(h2, 'm-2', 'second', true);
+    h2.claude!.killGroup('SIGKILL');
+    await gone;
+    assert.equal(of('m-2', 'failed').at(-1)!.error, 'claude exited before accepting');
+
+    const h3 = host();
+    await h3.start();
+    send(h3, 'm-2', 'second', true);
+    await until(() => of('m-2', 'completed').length === 1);
+    assert.equal(new Set(of('m-2', 'written').map((f) => f.uuid)).size, 1);
+    assert.equal(of('m-2', 'written').length, 3);
+  });
+});
