@@ -4,7 +4,7 @@
 // runs here once more, in that environment, so a new fixture that inherits it fails in CI and not in the next deploy.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { globSync, mkdtempSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -13,8 +13,9 @@ const REPO = join(import.meta.dirname, '..');
 
 test('test:deploy passes in the environment of a detached deploy', () => {
   const pkg = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8'));
-  const files = pkg.scripts['test:deploy'].split(/\s+/).filter((f) => f.endsWith('.test.mjs') && basename(f) !== basename(import.meta.filename));
-  assert.ok(files.length > 10, 'test:deploy lists its files');
+  const glob = /'([^']+\.test\.mjs)'$/.exec(pkg.scripts['test:deploy'])?.[1];
+  const files = globSync(glob ?? '', { cwd: REPO }).filter((f) => basename(f) !== basename(import.meta.filename));
+  assert.ok(files.length > 10, `test:deploy finds its files: ${glob}`);
   const t = mkdtempSync(join(tmpdir(), 'deploy-env-'));
   const env = {
     ...process.env,
