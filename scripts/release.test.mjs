@@ -8,6 +8,7 @@ import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { parse } from 'yaml';
 
 const REPO = join(import.meta.dirname, '..');
 const KEY = 'ab'.repeat(32);
@@ -109,19 +110,25 @@ test('the two halves: the build gets no key, and the signing runs no Flutter', (
 });
 
 test('release-build: the job with the key restores no cache, builds nothing and runs no unpinned action', () => {
-  const wf = readFileSync(join(REPO, '.github/workflows/release-build.yml'), 'utf8').replace(/^\s*#.*$/gm, '');
-  const jobs = Object.fromEntries(wf.slice(wf.indexOf('\njobs:')).split(/\n(?=  [a-z-]+:\n)/).slice(1).map((j) => [j.trim().split(':')[0], j]));
-  assert.deepEqual(Object.keys(jobs).filter((j) => jobs[j].includes('secrets.')), ['sign']);
-  assert.match(jobs.sign, /\n    cache-mode: none\n/);
-  assert.doesNotMatch(jobs.sign, /actions\/cache|cache: |flutter-action|npm |gradle/i);
-  for (const [, ref] of `${jobs.build}${jobs.sign}`.matchAll(/uses: (\S+)/g)) assert.match(ref, /@[0-9a-f]{40}$/);
-  // Any other workflow may run on main, and only release-build may write the caches it restores.
   const dir = join(REPO, '.github/workflows');
-  for (const f of readdirSync(dir).filter((f) => f !== 'release-build.yml')) {
-    const text = readFileSync(join(dir, f), 'utf8');
-    assert.match(text, /^cache-mode: (read|none)$/m, `${f} can write caches on main`);
-    assert.doesNotMatch(text, /^ +cache-mode: *write/m, `${f} can write caches on main`);
+  const workflows = Object.fromEntries(readdirSync(dir).map((f) => [f, parse(readFileSync(join(dir, f), 'utf8'))]));
+  const { 'release-build.yml': release, ...others } = workflows;
+  const { jobs } = release;
+  assert.deepEqual(Object.keys(jobs).filter((j) => JSON.stringify(jobs[j]).includes('secrets.')), ['sign']);
+  assert.equal(jobs.sign['cache-mode'], 'none');
+  assert.doesNotMatch(JSON.stringify(jobs.sign), /actions\/cache|"cache"|flutter-action|npm |gradle/i);
+  for (const { uses } of [...jobs.build.steps, ...jobs.sign.steps]) if (uses) assert.match(uses, /@[0-9a-f]{40}$/);
+
+  // Any other workflow may run on main, and only release-build may write the caches it restores.
+  for (const [f, w] of Object.entries(others)) {
+    for (const [name, job] of Object.entries(w.jobs)) {
+      assert.ok(['read', 'none'].includes(job['cache-mode'] ?? w['cache-mode']), `${f}: ${name} can write caches on main`);
+    }
   }
   // What company-ci saved on main before that, under the default keys of flutter-action, is not restored.
-  assert.match(jobs.build, /\n          cache-key: "release-build-.*\n          pub-cache-key: "release-build-/);
+  const flutter = (job) => job.steps.find((s) => s.uses?.startsWith('subosito/flutter-action@')).with;
+  for (const key of ['cache-key', 'pub-cache-key']) {
+    assert.match(flutter(jobs.build)[key], /^release-build-/);
+    assert.equal(flutter(others['company-ci.yml'].jobs.app)[key], flutter(jobs.build)[key], 'company-ci restores what release-build saves');
+  }
 });
