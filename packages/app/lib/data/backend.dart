@@ -199,12 +199,16 @@ class CompanyData {
 
   ProjectInfo? project(String? id) => id == null ? null : activeProjects.where((p) => p.id == id).firstOrNull;
 
-  /// The project [identityId] works for: its own (hq), else the project its team belongs to; null for a standing team.
+  /// The project [teamId] works for. A standing team works for none, also when it holds one that has no team of its own yet.
+  ProjectInfo? _heldBy(String? teamId, List<ProjectInfo> among) =>
+      teams[teamId]?.permanent == true ? null : among.where((p) => (p.teamId ?? p.id) == teamId).firstOrNull;
+
+  /// The project [identityId] works for: its own (hq), else the project its team works for; null in a standing team.
   String? projectOf(String identityId) {
     final who = identities[identityId];
     if (who == null) return null;
     if (who.project != null) return who.project;
-    return activeProjects.where((p) => (p.teamId ?? p.id) == who.teamId).firstOrNull?.id;
+    return _heldBy(who.teamId, activeProjects)?.id;
   }
 
   /// The tones projects without their own in org.yaml get, by their place there: the first six are the furthest apart. A
@@ -226,7 +230,7 @@ class CompanyData {
 
   /// A team's hue: its project's, else its own in org.yaml, else the main manager's or the company's.
   String? teamTone(String teamId) {
-    final project = _placed.where((p) => (p.teamId ?? p.id) == teamId).firstOrNull;
+    final project = _heldBy(teamId, _placed);
     if (project != null) return projectTone(project.id);
     final team = teams[teamId];
     return team?.tone ?? (teamId == identities[managerId]?.teamId ? kManagerTone : team?.permanent == true ? kCompanyTone : null);
@@ -246,9 +250,10 @@ class CompanyData {
       identityId != managerId && teamId == identities[managerId]?.teamId ? kCompanyTone : teamTone(teamId);
 
   /// The active project [identityId] leads; null for the main manager and anyone who leads none.
-  String? leads(String identityId) => identityId == managerId
-      ? null
-      : activeProjects.where((p) => teams[p.teamId ?? p.id]?.leadId == identityId).firstOrNull?.id;
+  String? leads(String identityId) {
+    final project = identityId == managerId ? null : this.project(projectOf(identityId));
+    return project != null && teams[project.teamId ?? project.id]?.leadId == identityId ? project.id : null;
+  }
 
   /// A finished task worker (APP-SPEC §4.3): its conversation shows "סיים" and goes below the live ones.
   bool isDone(String identityId) => who(identityId).temp && presence[identityId]?.status == WorkerStatus.done;

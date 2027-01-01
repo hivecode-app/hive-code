@@ -2668,10 +2668,12 @@ CompanyData mapSnapshot({
     for (final p in projects)
       if (p['id'] is String && p['name'] is String && (p['name'] as String).isNotEmpty) p['id'] as String: p['name'] as String,
   };
+  // A standing team that holds a project with no team of its own yet stays itself: its name, and its people in no project.
+  final standingIds = {for (final b in board) if (b['team_kind'] == 'permanent' && b['team'] is String) b['team'] as String};
   final teamNames = <String, String>{
     ...teamNamesBuiltIn,
     for (final p in projects)
-      if (p['team'] is String && projectNames.containsKey(p['id'])) p['team'] as String: projectNames[p['id']]!,
+      if (p['team'] is String && !standingIds.contains(p['team']) && projectNames.containsKey(p['id'])) p['team'] as String: projectNames[p['id']]!,
   };
   // The team badge on every monogram. The company's own teams take their fixed ones (hq's real ids and the
   // older short ones), a project's team its org.yaml symbol (hq sends it with the project), then a
@@ -2702,7 +2704,7 @@ CompanyData mapSnapshot({
     for (final p in projects)
       if (p['id'] is String) p['id'] as String: p['team'] is String ? p['team'] as String : p['id'] as String,
   };
-  final projectOfTeam = {for (final e in projectTeam.entries) e.value: e.key};
+  final projectOfTeam = {for (final e in projectTeam.entries) if (!standingIds.contains(e.value)) e.value: e.key};
   final byId = {for (final b in board) b['id'] as String: b};
   String? hostTeam(Map<String, dynamic> b, [int depth = 0]) {
     final project = b['project'] as String?;
