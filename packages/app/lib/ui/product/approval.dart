@@ -78,7 +78,6 @@ class _ApprovalSheetState extends State<ApprovalSheet> {
     final d = store.data!;
     final parts = approvalParts(item);
     final pending = store.decision(item.askId, item.id);
-    final superseded = d.superseded(item);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -181,21 +180,17 @@ class _ApprovalSheetState extends State<ApprovalSheet> {
                 }
                 final buttons = [
                   OutlinedButton(
-                    onPressed: superseded
-                        ? null
-                        : () {
-                            store.notNow(item);
-                            Navigator.pop(context);
-                          },
+                    onPressed: () {
+                      store.notNow(item);
+                      Navigator.pop(context);
+                    },
                     child: Text(l.notNow),
                   ),
                   FilledButton(
-                    onPressed: superseded
-                        ? null
-                        : () {
-                            _approved = true;
-                            store.answerWait(item, AskOption(id: 'go', label: l.approve, primary: true));
-                          },
+                    onPressed: () {
+                      _approved = true;
+                      store.answerWait(item, AskOption(id: 'go', label: l.approve, primary: true));
+                    },
                     style: FilledButton.styleFrom(minimumSize: const Size(0, 48)),
                     child: Text(item.action == 'release' ? l.releaseToUsers : l.approve),
                   ),

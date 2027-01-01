@@ -507,12 +507,9 @@ export class Home {
     const now = this.hq.store.now();
     const from = this.visitedFrom();
     const names = new Map(this.hq.projects().map((p) => [p.id, p.name ?? p.id]));
-    // As the app counts them (backend.dart waitingCount): not put off, and a GO with a newer one open from the same
-    // worker is replaced by it (#258), so the sentence never contradicts the count in front of it.
-    const open = this.hq.inbox.mine();
-    const superseded = (i: (typeof open)[number]) => i.kind === 'go'
-      && open.some((x) => x.id !== i.id && x.kind === 'go' && x.from_identity === i.from_identity && (x.created_at > i.created_at || (x.created_at === i.created_at && x.id > i.id)));
-    const waiting = open.filter((i) => !i.snoozed_at && !superseded(i));
+    // As the app counts them (backend.dart waitingCount): every open item that was not put off, so the sentence never
+    // contradicts the count in front of it.
+    const waiting = this.hq.inbox.mine().filter((i) => !i.snoozed_at);
     const running = this.hq.openTasks().filter((t) => t.state === 'running');
     const since = from ?? now - DAY_MS;
     const done = (this.db.prepare(`SELECT COUNT(*) AS n FROM tasks WHERE state = 'done' AND NOT ${CANCELLED_SQL} AND updated_at > ?`).get(since) as { n: number }).n;

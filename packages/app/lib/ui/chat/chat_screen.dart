@@ -334,14 +334,14 @@ class _ChatScreenState extends State<ChatScreen> {
 
   final _rowKeys = <String, GlobalKey>{};
 
-  /// What each card showed at the last build: open, answered, replaced, a decision on its way.
-  Map<String, (AskState, String?, bool, bool)> _cardLooks = const {};
+  /// What each card showed at the last build: open, answered, a decision on its way.
+  Map<String, (AskState, String?, bool)> _cardLooks = const {};
 
   /// A card on screen that changed since the last build (answered, here or elsewhere).
-  bool _holdChangedCard(List<_Entry> rows, Map<String, (AskState, String?, bool, bool)> looks) {
+  bool _holdChangedCard(List<_Entry> rows, Map<String, (AskState, String?, bool)> looks) {
     for (final MapEntry(:key, :value) in looks.entries) {
       final before = _cardLooks[key];
-      if (before != null && before != value && _holdCard(rows, key, tapped: value.$4)) return true;
+      if (before != null && before != value && _holdCard(rows, key, tapped: value.$3)) return true;
     }
     return false;
   }
@@ -567,8 +567,7 @@ class _ChatScreenState extends State<ChatScreen> {
     _arrive(chat);
     final who = d.who(widget.identityId);
     final presence = d.presence[widget.identityId] ?? const Presence(status: WorkerStatus.free);
-    final superseded = supersededGos(chat.items);
-    final open = chatDecisions(d, chat, superseded: superseded, pending: (a) => store.decision(a.askId, a.id) != null);
+    final open = chatDecisions(d, chat, pending: (a) => store.decision(a.askId, a.id) != null);
     _targetId = _targetItem(chat);
     if (_targetId == null && _target != null && DateTime.now().difference(_targetSince) > const Duration(seconds: 15)) _target = null;
 
@@ -586,7 +585,7 @@ class _ChatScreenState extends State<ChatScreen> {
       if (id != null && _groupOf[id] != null) _openGroups.add(_groupOf[id]!);
     }
     final looks = {
-      for (final a in chat.items.whereType<AskCard>()) a.id: (a.state, a.answer, superseded.contains(a.id), store.decision(a.askId, a.id) != null),
+      for (final a in chat.items.whereType<AskCard>()) a.id: (a.state, a.answer, store.decision(a.askId, a.id) != null),
     };
     if (_targetId != null && _target != null) {
       _showTarget(rows);
@@ -678,7 +677,7 @@ class _ChatScreenState extends State<ChatScreen> {
     // Desktop keeps lines readable: messages in a 780px column (mockup `.dmain .msgs`).
     Widget rowAt(int index) {
       final e = rows[index];
-      final row = _row(context, e, chat, d, superseded, hitId);
+      final row = _row(context, e, chat, d, hitId);
       // Desktop: text selects with the mouse like a page (APP-SPEC §3, #55). The phone
       // selects a whole message with a long press and copies it from the top bar, or
       // picks part of it in "בחירת טקסט" (_selectText).
@@ -943,7 +942,7 @@ class _ChatScreenState extends State<ChatScreen> {
         _ => null,
       };
 
-  Widget _row(BuildContext context, _Entry e, Conversation chat, CompanyData d, Set<String> superseded, String? hitId) {
+  Widget _row(BuildContext context, _Entry e, Conversation chat, CompanyData d, String? hitId) {
     final p = context.p;
     final it0 = e.item;
     final sig = it0 == null ? null : _rowSig(it0, hitId);
@@ -951,14 +950,14 @@ class _ChatScreenState extends State<ChatScreen> {
       final hit = _rowCache[e.key];
       if (hit != null && hit.$1 == sig) return hit.$2;
       if (_rowCache.length > 400) _rowCache.clear();
-      final w = _buildRow(context, e, chat, d, superseded, hitId, p);
+      final w = _buildRow(context, e, chat, d, hitId, p);
       _rowCache[e.key] = (sig, w);
       return w;
     }
-    return _buildRow(context, e, chat, d, superseded, hitId, p);
+    return _buildRow(context, e, chat, d, hitId, p);
   }
 
-  Widget _buildRow(BuildContext context, _Entry e, Conversation chat, CompanyData d, Set<String> superseded, String? hitId, Palette p) {
+  Widget _buildRow(BuildContext context, _Entry e, Conversation chat, CompanyData d, String? hitId, Palette p) {
     if (e.key == '\u0000empty') {
       final who = d.who(widget.identityId);
       return ServiceLine(text: '${who.name} · ${who.title}');
@@ -987,7 +986,7 @@ class _ChatScreenState extends State<ChatScreen> {
       );
     }
     final it = e.item!;
-    Widget w = _item(context, it, chat, d, superseded);
+    Widget w = _item(context, it, chat, d);
     // A card quotes the same way as a message: a long press or a swipe, never a tap (#258).
     if (it is UserMsg || it is TextMsg || it is AskCard) {
       w = _Selectable(
@@ -1020,7 +1019,7 @@ class _ChatScreenState extends State<ChatScreen> {
     return w;
   }
 
-  Widget _item(BuildContext context, ChatItem it, Conversation chat, CompanyData d, Set<String> superseded) {
+  Widget _item(BuildContext context, ChatItem it, Conversation chat, CompanyData d) {
     final store = StoreScope.read(context);
     return switch (it) {
       UserMsg() => UserBubble(
@@ -1049,7 +1048,6 @@ class _ChatScreenState extends State<ChatScreen> {
       PrCard() => PrCardView(card: it),
       AskCard() => AskCardView(
           card: it,
-          superseded: superseded.contains(it.id),
           flash: _flash == it.id,
           onOther: () {
             setState(() => quote = Quote(author: d.who(it.from).name, text: (it.headline ?? it.question).split('\n').first, itemId: it.id, askId: it.askId, go: it is GoCard));
@@ -1298,16 +1296,6 @@ class _ChatBar extends StatelessWidget {
 /// second one its tabs and full panel (a-he-chat-desktop, 320).
 const kChatPanelFrom = 560.0, kChatTabsFrom = 1000.0;
 
-/// The ids of GO cards with a newer one open from the same worker: only the newest asks him (#258).
-Set<String> supersededGos(List<ChatItem> items) {
-  final open = items.whereType<GoCard>().where((g) => g.state == AskState.open).toList();
-  final newest = <String, GoCard>{};
-  for (final g in open) {
-    if (!(newest[g.from]?.ts.isAfter(g.ts) ?? false)) newest[g.from] = g;
-  }
-  return {for (final g in open) if (!identical(newest[g.from], g)) g.id};
-}
-
 /// The worker finished: when, what it did, and its task.
 class _FinishedBar extends StatelessWidget {
   const _FinishedBar({required this.who, required this.work});
@@ -1503,11 +1491,11 @@ const _kNew = '\u0000new';
 const _kTop = '\u0000top';
 const _kCenter = ValueKey('\u0000center');
 
-/// What is his to decide in this conversation, oldest first (#258): the questions and the newest GO that hq
-/// still has open for him. hq is the source: a card the history shows as open, but that was closed, replaced
+/// What is his to decide in this conversation, oldest first (#258): every question and every GO that hq
+/// still has open for him. hq is the source: a card the history shows as open, but that was closed, withdrawn
 /// or handed back to the manager, is not counted, and a task to check is not a decision. Writing in the
 /// composer is a message, never an answer by itself: answering is a button, or a quote he chose.
-List<AskCard> chatDecisions(CompanyData d, Conversation chat, {required Set<String> superseded, required bool Function(AskCard) pending}) {
+List<AskCard> chatDecisions(CompanyData d, Conversation chat, {required bool Function(AskCard) pending}) {
   final his = {
     for (final w in d.waiting)
       if (w.askId != null && w.from == chat.identityId && (w.kind == WaitKind.go || w.kind == WaitKind.blockingAsk || w.kind == WaitKind.softAsk) && (w.state == WaitState.open || w.state == WaitState.pending))
@@ -1515,7 +1503,7 @@ List<AskCard> chatDecisions(CompanyData d, Conversation chat, {required Set<Stri
   };
   return [
     for (final a in chat.items.whereType<AskCard>())
-      if (a is! CheckCard && a.state == AskState.open && his.contains(a.askId) && !superseded.contains(a.id) && !pending(a)) a,
+      if (a is! CheckCard && a.state == AskState.open && his.contains(a.askId) && !pending(a)) a,
   ];
 }
 

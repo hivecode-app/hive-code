@@ -87,7 +87,6 @@ class HeadData {
     final waiting = <HeadLine>[];
     for (final w in d.waiting) {
       if (w.state != WaitState.open && w.state != WaitState.pending) continue;
-      if (d.superseded(w)) continue;
       (hot(w) ? burning : waiting).add(lineOf(w));
     }
     for (final who in d.identities.values) {
@@ -159,7 +158,7 @@ class WaitingBlock extends StatelessWidget {
   final DateTime? now;
 
   @override
-  Widget build(BuildContext context) { UiCopy.watch(context); return _Lines(lines: [for (final w in items) if ((w.state == WaitState.open || w.state == WaitState.pending) && !(StoreScope.of(context).data?.superseded(w) ?? false)) HeadData.lineOf(w)], now: now ?? CompanyTime.now()); }
+  Widget build(BuildContext context) { UiCopy.watch(context); return _Lines(lines: [for (final w in items) if (w.state == WaitState.open || w.state == WaitState.pending) HeadData.lineOf(w)], now: now ?? CompanyTime.now()); }
 }
 
 class _Lines extends StatefulWidget {

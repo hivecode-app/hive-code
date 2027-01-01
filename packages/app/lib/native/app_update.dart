@@ -140,9 +140,11 @@ class AppUpdate extends ChangeNotifier {
     }
   }
 
-  /// "העדכון לא הצליח." is shown, and so sent to hq (error_report.dart).
-  void _failed(String why) {
-    reportShown('screen', UiCopy.copy.updateFailed2(why), screen: UiCopy.copy.appUpdate);
+  /// "העדכון לא הצליח." is shown, and so sent to hq (error_report.dart). [why] and [detail] go only
+  /// there; [detail] (the exception, how much came down) sits with the stack, out of the signature.
+  void _failed(String why, {String? detail}) {
+    reportShown('screen', UiCopy.copy.updateFailed2(why),
+        screen: UiCopy.copy.appUpdate, stack: detail == null ? null : '$detail\n${StackTrace.current}');
     _set(UpdatePhase.failed);
   }
 
@@ -165,7 +167,9 @@ class AppUpdate extends ChangeNotifier {
       case 'cancelled' || 'aborted':
         _set(UpdatePhase.available);
       case 'failed':
-        _failed('${e['error'] ?? 'failed'}');
+        // AppUpdater.kt: reason is the step, error what failed it.
+        final error = e['error'], detail = e['detail'];
+        _failed('${e['reason'] ?? 'failed'}${error == null ? '' : ': $error'}', detail: detail is String ? detail : null);
     }
   }
 
