@@ -7,7 +7,7 @@
 // what had grown (worktrees workers opened in lumo, hourly backups of a 2.6GB hq.db, copies of hq.db in /tmp) was
 // outside it, and the consumers list did not even show the lumo worktrees (~/new-lumo-application is not under
 // ~/projects). The monitoring probe at 80% had told רותם once, on 01/11, and stayed open since. Now, here (not on a
-// node): at that threshold the leftovers of tasks go too (leftovers-gc.ts) and the backups are pruned to their policy; the
+// node): at that threshold the backups are pruned to their policy, and, here and on a node, the leftovers of tasks go too (leftovers-gc.ts); the
 // consumers list has every charter's worktree_dir, the backups and hq.db; and at 92%, and again at 97%, the
 // automation's owner gets a `now` message too, so a worker acts and not only an inbox item waits for him.
 // The automation is `disk-watch` in org.yaml; off, nothing is read and nothing is deleted.
@@ -142,6 +142,8 @@ export class DiskWatch {
   private hq: Hq;
   /** Replaced in tests. */
   machines: () => Machine[];
+  /** How long the cleaning of a node waits for its leftovers' sweep. */
+  leftoversWaitMs = 2 * 60_000;
   constructor(hq: Hq, machines?: () => Machine[]) {
     this.hq = hq;
     this.machines = machines ?? (() => [
@@ -183,6 +185,11 @@ export class DiskWatch {
       store.setMeta(lastKey, String(now));
       try {
         if (m.name === 'local') await this.cleanCompany();
+        else {
+          // Never throws. One that takes longer goes on by itself: a node that hangs does not hold up its cleaning and alert.
+          let t: NodeJS.Timeout;
+          await Promise.race([this.hq.leftovers.sweepNode(m.name), new Promise((res) => { t = setTimeout(res, this.leftoversWaitMs); })]).finally(() => clearTimeout(t));
+        }
         const r = await m.clean(this.closedTasks());
         cleaned = 'ok';
         store.emit('disk.cleaned', null, { machine: m.name, before: u.pct, freed: r.freed, steps: r.steps });

@@ -268,6 +268,7 @@ test('דגימה ל-DB, GET /api/resources והכלי: לפי פרויקט, "ל�
   // rolling: a few hours only
   clock.t += 7 * 3600_000;
   await hq.resources.sample();
+  await hq.resources.prune();
   assert.equal((hq.store.db.prepare(`SELECT COUNT(DISTINCT at) n FROM resource_machine WHERE machine = 'local'`).get() as { n: number }).n, 1);
   await env.cleanup();
 });

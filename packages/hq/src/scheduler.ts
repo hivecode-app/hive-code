@@ -23,6 +23,7 @@ import { checksNote, type Found } from './task-proof.ts';
 import { noteOf } from './op-notes.ts';
 import { LOCAL, NEEDS_LOCAL, NodeUnreachable, TASK_TMP_TIMEOUT_MS, nodeCanHost, PORTABLE_AWAY_MS, nodeToggle, RemoteWorkspaces, type Nodes, type RemoteNode } from './nodes.ts';
 import type { TaskTmpResult } from '../../../scripts/disk-clean.mjs';
+import type { SweepInput, WorktreeSweep } from './leftovers-gc.ts';
 import { execFile } from './spawner.ts';
 import { fileURLToPath } from 'node:url';
 
@@ -219,6 +220,11 @@ export interface WorktreeCheck {
   path: string | null; error?: string; cause?: Error;
 }
 
+/** The worktrees of a machine; what only a node's has (RemoteWorkspaces) is optional. */
+type MachineWorkspaces = Pick<Workspaces, 'checkout' | 'create' | 'ensure' | 'close'> & {
+  removeTaskTmp?: (task: number, worktree: string) => Promise<TaskTmpResult>;
+  sweep?: (input: SweepInput) => Promise<WorktreeSweep>;
+};
 const TASK_TMP_SCRIPT = fileURLToPath(new URL('../../../scripts/task-tmp-clean.mjs', import.meta.url));
 /** retryCloses: a done task's worktree that does not close is tried this many times in all, then left to its owner. */
 export const CLOSE_TRIES = 6;
@@ -288,10 +294,10 @@ export class Scheduler {
   workspaces = new Workspaces();
   /** Other machines that take task shifts (nodes.ts, set by hq); null = none. */
   nodes: Nodes | null = null;
-  private remoteWs = new Map<string, Pick<Workspaces, 'checkout' | 'create' | 'ensure' | 'close'> & { removeTaskTmp?: (task: number, worktree: string) => Promise<TaskTmpResult> }>();
+  private remoteWs = new Map<string, MachineWorkspaces>();
 
   /** The worktrees of a machine: here, or a node's (the same Workspaces, run there). */
-  workspacesFor(machine: string | null | undefined): Pick<Workspaces, 'checkout' | 'create' | 'ensure' | 'close'> & { removeTaskTmp?: (task: number, worktree: string) => Promise<TaskTmpResult> } {
+  workspacesFor(machine: string | null | undefined): MachineWorkspaces {
     if (!machine || machine === LOCAL) return this.workspaces;
     let w = this.remoteWs.get(machine);
     if (!w) {
@@ -1577,7 +1583,7 @@ export class Scheduler {
   /**
    * A done task's directory that is not a linked worktree (577, 619 and 750: 856 failures in three loops): marked, and
    * not tried again. The task lets go of the path (`task.worktree_not_linked` keeps it); here, leftovers-gc reports the
-   * directory (not_worktree). One on a node is told to the worktrees' owner, since nothing sweeps the node's.
+   * directory (not_worktree). One on a node is told to the worktrees' owner at once too: a node that is down or portable is not swept.
    */
   private notLinked(t: TaskRow, error: string): void {
     this.store.db.prepare('UPDATE tasks SET worktree = NULL WHERE id = ? AND worktree = ?').run(t.id, t.worktree);

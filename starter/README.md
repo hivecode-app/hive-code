@@ -17,4 +17,4 @@ What the installer copies to `COMPANY_HOME` (default `~/company`) for a new comp
 
 **The Authority block** in the kit ends with `<!-- /AUTHORITY -->`. In a company set up from it, `company check` compares it to the copy here. It does not list what the hook refuses: that list is in the engine's `docs/install.md`, "What workers cannot run".
 
-The kit is in English. Workers write to the owner in the owner's language (`owner_language` in `org.yaml`). The names in the examples are made up, and the manager proposes new names based on what the owner chooses.
+The kit is in English. Workers write to the owner in the owner's language (`owner_language` in `org.yaml`), and on GitHub in English, or in `github_language` when it is set there. The names in the examples are made up, and the manager proposes new names based on what the owner chooses.

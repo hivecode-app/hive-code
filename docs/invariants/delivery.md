@@ -117,7 +117,9 @@ Tests:
 - Test: `quoting the question or the GO itself answers it, also when others are open`
 
 **17. A message sent twice with the same `msg_id` changes nothing the second time, also across a restart.** If the first one became an answer, the resend returns that answer and is not decided again. Every path in `tell` that turns a message into an answer must go through `answerOnce`, which records the `msg_id` in `answered_by_message` in the same transaction.
+- While `hq` starts, a message sent to it waits until the shifts of before are held again. One whose client gave up meanwhile is not begun, and the client sends it again under the same id.
 - Test: `a message sent twice changes nothing after the first time, also across a restart of hq (#749)`
+- Test: `a start: the port answers reads while the nodes are still asked and the first fill has not run; what writes waits for the shifts` (`load-paths.test.ts`)
 
 **18. A question that is open when its asker's task ends passes to the one responsible.** They hear it once. If they close too, it goes on to the next one.
 - The question does not change, and none closes by itself. Who gets the answer is decided when the answer comes. An answer the asker never took before the close is forwarded with its question.

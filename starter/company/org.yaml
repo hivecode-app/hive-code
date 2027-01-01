@@ -17,6 +17,7 @@ version: 1
 setup: pending
 owner: owner
 owner_language: en      # en | he: the owner's language, set from the app's language. Every message to the owner is in it
+# github_language: he   # en | he: PR titles and bodies, issues and review comments on GitHub. Without it: en. Code, commits and branches are always in English
 owner_name:             # what the texts call the owner. Set by the first setup question
 owner_gender: male      # male | female: the grammatical forms in texts that address the owner
 manager: manager        # receives escalations and unanswered questions. Its name (name, gender) appears in texts
@@ -71,7 +72,7 @@ identities:
         when: when it is silent for 45 seconds
         enabled: true
       - id: leftovers-gc
-        what: Closes worktrees that no task holds and nothing changed for 24 hours. Uncommitted work is kept in git, but files git ignores (.env, a local database) are deleted
+        what: Closes worktrees that no task holds and nothing changed for 24 hours, on this server and on every machine in `nodes` that is not portable, also one with a user of its own (`ownLogin`). Uncommitted work is kept in git, but files git ignores (.env, a local database) are deleted
         when: every hour
         enabled: false
       - id: load-watch
