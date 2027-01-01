@@ -4,6 +4,10 @@
 //   stuck       — in a turn, no event for 10 min, no long tool running → nudge → interrupt → new shift with handoff
 //   dead        — needs TWO signals ("failed probes are not proof of death"): process gone AND host unreachable,
 //                 or the same single signal on two consecutive sweeps. Then: resurrect (resume) if it has work.
+//   no answer   — the agent does not answer hq for unresponsiveActMs → interrupt → half of that later, a restart. While a
+//                 command of its runs, its memory is throttled or its machine is loaded (worker-load.ts), it gets
+//                 unresponsiveBusyMs, and so does a host that is up and does not answer: on 25-31/12 seven of nine restarts
+//                 hit workers short of memory, whose late answers hq did not wait for.
 // Also: rest an idle non-resident shift after 20 min (B.2), unless background work of its own still runs (#175).
 // A shift on a node (nodes.ts) has no process here to look at: its host socket, through the ssh forward, is the signal.
 // While the node itself does not answer, that signal says nothing about the shift: it is suspect, not dead, for NODE_AWAY_MS.
@@ -15,6 +19,7 @@ import { QuotaParked, type ShiftManager, type ShiftRow } from './shifts.ts';
 import { procStart } from './proc.ts';
 import { markStuck, workerTask } from './permission-mode.ts';
 import { NODE_AWAY_MS, type NodeStatus } from './nodes.ts';
+import type { WorkerLoad } from './worker-load.ts';
 
 export type Health = 'alive' | 'progressing' | 'stuck' | 'dead' | 'suspect';
 
@@ -26,6 +31,11 @@ export class Watchdog {
   modelSwitch: { due(s: ShiftRow): boolean; resting(s: ShiftRow): void; back(s: ShiftRow): Promise<void> } | null = null;
   /** hq: a node's state, polled now (one poll per node at a time); null = no such node. */
   nodeStatus: ((machine: string) => Promise<NodeStatus | null>) | null = null;
+  /** worker-load.ts (set by hq): what could make a worker slow to answer, and what ran in it. */
+  load: (s: ShiftRow) => Promise<WorkerLoad> = async () => ({ slow: null, tools: [] });
+  /** Hosts that do not answer, since when; and the silence each worker was last said to be given more time in. */
+  private hostSilent = new Map<string, number>();
+  private waitSaid = new Map<string, number>();
   private nodesNow = new Map<string, Promise<NodeStatus | null>>();
 
   private store: Store;
@@ -45,7 +55,10 @@ export class Watchdog {
     const out: Record<string, Health> = {};
     // One poll per node a sweep, whatever the number of its shifts: in an outage each poll waits out its timeout.
     this.nodesNow = new Map();
-    for (const s of this.shifts.active()) {
+    const active = this.shifts.active();
+    const up = new Set(active.map((s) => s.id));
+    for (const m of [this.hostSilent, this.waitSaid]) for (const id of m.keys()) if (!up.has(id)) m.delete(id);
+    for (const s of active) {
       if (s.kind === 'foreign') continue;
       if (this.cfg.codexLean && s.account !== 'codex') continue;
       out[s.id] = await this.check(s);
@@ -83,6 +96,11 @@ export class Watchdog {
         return 'suspect';
       }
     }
+    if (hostOk) this.hostSilent.delete(s.id);
+    else if (!this.hostSilent.has(s.id)) this.hostSilent.set(s.id, now);
+    const act = this.cfg.timers.unresponsiveActMs;
+    const silent = (x: ShiftRow) => { const since = this.silentSince(x); return since != null && now - since >= act; };
+    const load = procOk === false || !hostOk || silent(s) ? await this.load(s) : null;
     // The awaits above can take seconds; another loop may have stopped or resumed this shift meanwhile.
     const fresh = this.shifts.get(s.id);
     if (!fresh || fresh.started_at !== s.started_at || this.shifts.stopDone(s.id) || (fresh.state !== 'starting' && fresh.state !== 'live')) return 'alive';
@@ -93,9 +111,15 @@ export class Watchdog {
       if (!hostOk && now - s.started_at > this.cfg.timers.deliveryTimeoutMs) return this.declareDead(s, 'never came up');
       return 'alive';
     }
+    // On a node its process is not seen from here: only a loaded node explains it there.
+    const hostUp = remote ? load?.slow != null : procOk === true && s.host_pid != null && this.procCheck(s.host_pid) != null;
+    if (!hostOk && hostUp && this.waits(s, this.hostSilent.get(s.id)!, load, 'host')) {
+      if (s.dead_signals) this.shifts.setFields(s.id, { dead_signals: 0 });
+      return 'suspect';
+    }
     const signals = (procOk === false ? 1 : 0) + (hostOk ? 0 : 1);
     if (signals === 2 || (signals === 1 && s.dead_signals >= 1)) {
-      return this.declareDead(s, procOk === false ? 'process gone' : 'host unreachable');
+      return this.declareDead(s, procOk === false ? 'process gone' : 'host unreachable', load);
     }
     if (signals === 1) {
       this.shifts.setFields(s.id, { dead_signals: s.dead_signals + 1 });
@@ -104,14 +128,17 @@ export class Watchdog {
     }
     if (s.dead_signals) this.shifts.setFields(s.id, { dead_signals: 0 });
 
-    // bet 4: claude not answering control pings while the host is fine = frozen. Act after unresponsiveActMs.
-    const lastPing = Math.max(s.last_ping_ok_at ?? 0, s.started_at);
-    if (s.state === 'live' && now - lastPing >= this.cfg.timers.unresponsiveActMs) {
-      this.store.emit('watchdog.unresponsive', s.identity, { shift: s.id, since: lastPing });
+    // bet 4: the agent does not answer while its host is fine = frozen, unless something explains the silence.
+    const since = this.silentSince(s);
+    if (s.state === 'live' && since != null && silent(s)) {
+      if (this.waits(s, since, load, 'agent')) return 'suspect';
+      const seen = { shift: s.id, since, silent_s: Math.round((now - since) / 1000), command: s.long_tool === 1, ...load };
       if (!s.interrupted_at) {
+        this.store.emit('watchdog.unresponsive', s.identity, seen);
         try { await this.shifts.interrupt(s.id); } catch { /* next round */ }
         this.shifts.setFields(s.id, { interrupted_at: now });
-      } else if (now - s.interrupted_at >= this.cfg.timers.unresponsiveActMs / 2) {
+      } else if (now - s.interrupted_at >= act / 2) {
+        this.store.emit('watchdog.restart', s.identity, seen);
         await this.shifts.stop(s.id, 'unresponsive', s.started_at);
         if (s.task_id == null) await this.shifts.request(s.identity, { reason: 'resurrect', kind: s.kind });
       }
@@ -147,6 +174,24 @@ export class Watchdog {
     return quiet < 60_000 ? 'progressing' : 'alive';
   }
 
+  /** Since when the agent gave no sign of life to an hq that asks; null = it answers, or hq has not asked since it started. */
+  private silentSince(s: ShiftRow): number | null {
+    const asked = this.shifts.unansweredSince(s.id);
+    return asked == null ? null : Math.max(asked, s.last_ping_ok_at ?? 0, s.last_event_at ?? 0, s.started_at);
+  }
+
+  /** Something explains the silence, and unresponsiveBusyMs of it have not passed: no restart yet. Said once per silence. */
+  private waits(s: ShiftRow, since: number, load: WorkerLoad | null, who: 'agent' | 'host'): boolean {
+    const why = load?.slow ?? (s.long_tool ? 'command' : null);
+    const silent = this.store.now() - since;
+    if (!why || silent >= this.cfg.timers.unresponsiveBusyMs) return false;
+    if (this.waitSaid.get(s.id) !== since) {
+      this.waitSaid.set(s.id, since);
+      this.store.emit('watchdog.waiting', s.identity, { shift: s.id, who, why, since, silent_s: Math.round(silent / 1000), command: s.long_tool === 1, ...load });
+    }
+    return true;
+  }
+
   private hasPending(identity: string): boolean {
     return hasPendingMail(this.store.db, identity);
   }
@@ -171,21 +216,24 @@ export class Watchdog {
     if (!s.interrupted_at && now - s.nudged_at >= step / 2) {
       try { await this.shifts.interrupt(s.id); } catch { /* falls through to a new shift next round */ }
       this.shifts.setFields(s.id, { interrupted_at: now });
-      this.store.emit('watchdog.interrupt', s.identity, { shift: s.id });
+      this.store.emit('watchdog.interrupt', s.identity, { shift: s.id, ...await this.load(s) });
       return;
     }
     if (s.interrupted_at && now - s.interrupted_at >= step / 2) {
-      this.store.emit('watchdog.new_shift', s.identity, { shift: s.id });
+      const load = await this.load(s);
+      const fresh = this.shifts.get(s.id);
+      if (fresh?.started_at !== s.started_at || fresh.interrupted_at == null || this.shifts.stopDone(s.id)) return; // it moved meanwhile
+      this.store.emit('watchdog.new_shift', s.identity, { shift: s.id, ...load });
       // A task shift is simply ended: the scheduler re-picks the task at the head of the queue (new shift, handoff).
       if (s.task_id != null) await this.shifts.stop(s.id, 'stuck', s.started_at);
       else await this.shifts.request(s.identity, { reason: 'stuck', forceNew: true });
     }
   }
 
-  private async declareDead(s: ShiftRow, why: string): Promise<Health> {
+  private async declareDead(s: ShiftRow, why: string, load: WorkerLoad | null = null): Promise<Health> {
     this.shifts.markEnded(s.id, 'dead', `crash: ${why}`, s.started_at);
     if (this.shifts.get(s.id)?.started_at !== s.started_at) return 'alive';
-    this.store.emit('watchdog.dead', s.identity, { shift: s.id, why });
+    this.store.emit('watchdog.dead', s.identity, { shift: s.id, why, command: s.long_tool === 1, ...load });
     // Resurrection (B.2): resume the same session if it still has work. To him this is just ↻.
     // Task shifts are re-picked by the scheduler (it listens to `ended`), so only mail/residents are woken here.
     if (s.task_id == null && (this.hasPending(s.identity) || s.kind === 'resident')) {

@@ -81,12 +81,21 @@ async function grouped(dir: string, proc: string): Promise<Map<number, Proc[]>> 
   return runs;
 }
 
+const sum = (ps: Proc[]) => ps.reduce((n, p) => n + p.mb, 0);
+
 /** The run that holds the most memory in a shift, when it holds at least minMb; null = none does. */
 export async function heaviestRun(dir: string, minMb: number, proc = '/proc'): Promise<Run | null> {
-  const sum = (ps: Proc[]) => ps.reduce((n, p) => n + p.mb, 0);
-  const [found] = [...await grouped(dir, proc)].sort((a, b) => sum(b[1]) - sum(a[1]));
-  if (!found || sum(found[1]) < minMb) return null;
-  const [id, procs] = found;
+  const [found] = await heaviestRuns(dir, minMb, 1, proc);
+  return found ?? null;
+}
+
+/** The runs in a shift that hold at least minMb, the heaviest first. */
+export async function heaviestRuns(dir: string, minMb: number, max: number, proc = '/proc'): Promise<Run[]> {
+  const found = [...await grouped(dir, proc)].filter(([, ps]) => sum(ps) >= minMb).sort((a, b) => sum(b[1]) - sum(a[1]));
+  return Promise.all(found.slice(0, max).map(([id, procs]) => asRun(dir, id, procs, proc)));
+}
+
+async function asRun(dir: string, id: number, procs: Proc[], proc: string): Promise<Run> {
   const here = new Map(procs.map((p) => [p.pid, p]));
   const first = here.get(id) ?? procs.find((p) => !here.has(p.ppid))!;
   // The agent's shell wraps the command in lines of its own: the command is the child of it that the memory is under.

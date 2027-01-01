@@ -53,6 +53,10 @@ export class FakeHost {
   sockets = new Set<Socket>();
   spool: { cursor: string; ts: string; event: string; payload: unknown }[] = [];
   spoolAcked: string | null = null;
+  /** Requests it takes in and does not answer: `context` = the agent is frozen, `ping` = the host itself. */
+  deaf = new Set<string>();
+  /** Answers `context` this late. */
+  lateMs = 0;
   claudePid: number = process.pid;
   mode: HostMode;
   readonly spec: LaunchSpec;
@@ -159,6 +163,8 @@ export class FakeHost {
           break;
         }
         case 'ping': case 'interrupt': case 'status': case 'usage': case 'context':
+          if (this.deaf.has(f.t)) break;
+          if (f.t === 'context' && this.lateMs) { setTimeout(() => write({ t: 'reply', re: f.id, ok: true }), this.lateMs); break; }
           write({ t: 'reply', re: f.id, ok: true });
           break;
         case 'spool_read':

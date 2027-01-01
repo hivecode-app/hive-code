@@ -203,6 +203,52 @@ test('a task that rested with no wake of its own still gets the rest wake, and o
   } finally { await env.cleanup(); }
 });
 
+test('a task that rests again after two wakes goes to its team lead, once; a word to the worker starts the count again', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, clock } = env;
+    const { t, who, sid } = await onTask(env);
+    const told = () => hq.store.db.prepare(`SELECT to_identity, body FROM messages WHERE id LIKE 'task-%-rest-wake-%-lead'`).all() as { to_identity: string; body: string }[];
+    const restAgain = async () => {
+      await until(() => hq.shifts.get(sid)?.state === 'live', 'up again');
+      hq.store.db.prepare(`UPDATE messages SET state = 'handled' WHERE to_identity = ?`).run(who);
+      await rest(env, t.id);
+      clock.advance(hq.cfg.timers.restWakeMs);
+      await hq.scheduler.sweep();
+    };
+    await restAgain();
+    await restAgain();
+    assert.equal(restWakes(env, who), 2);
+    assert.deepEqual(told(), []);
+    await restAgain();
+    assert.equal(restWakes(env, who), 2, 'not a third time');
+    assert.equal(told().length, 1);
+    assert.equal(told()[0]!.to_identity, 'ac-ceo');
+    assert.match(told()[0]!.body, /hq העיר אותו 2 פעמים/);
+    assert.equal(hq.wakes.onRest(t.id), null, 'said once');
+
+    hq.mailbox.tell({ msg_id: 'go-on', from: 'ac-ceo', to: who, body: 'להמשיך בלי זה' });
+    await until(() => hq.scheduler.task(t.id)!.state === 'running', 'the lead woke it');
+    clock.advance(1000);
+    await restAgain();
+    assert.equal(restWakes(env, who), 3, 'counted from the message');
+    assert.equal(told().length, 1);
+  } finally { await env.cleanup(); }
+});
+
+test('the number of wakes before the team lead is a setting: with 0 the lead hears first', async () => {
+  const env = await makeEnv({ cfg: { timers: { restWakes: 0 } as never } });
+  try {
+    const { hq, clock } = env;
+    const { t, who } = await onTask(env);
+    await rest(env, t.id);
+    clock.advance(hq.cfg.timers.restWakeMs);
+    await hq.scheduler.sweep();
+    assert.equal(restWakes(env, who), 0);
+    assert.equal(hq.store.db.prepare(`SELECT to_identity FROM messages WHERE id LIKE '%-lead'`).pluck().get(), 'ac-ceo');
+  } finally { await env.cleanup(); }
+});
+
 test('the rest wake waits for his answer to a question, but not for the one about a fallen model', async () => {
   for (const [id, wakes] of [['ask-1', 0], [`${LOW_ASK}x-1-owner`, 1]] as const) {
     const env = await makeEnv();

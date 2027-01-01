@@ -68,9 +68,11 @@ export interface HqConfig {
     chatRestMs: number;          // a finished worker he wrote to stays up this long after its last answer
     restBgMaxMs: number;         // #175: background work keeps a shift up, but not past this long without an event
     restWakeMs: number;          // #175: a task whose worker rested is woken this long after ("check what you waited for")
+    restWakes: number;           // a count, not a time: after this many such wakes, a task that rests again goes to its team lead
     restOnPressureMs: number;    // #128: a standing shift idle this long rests when a task waits for a slot
     livenessMs: number;          // bet 4: claude ping (get_context_usage) interval; unresponsive after 3 misses
-    unresponsiveActMs: number;   // unresponsive this long → interrupt, then a fresh process (resume)
+    unresponsiveActMs: number;   // unresponsive this long → interrupt, half of it later a fresh process (resume)
+    unresponsiveBusyMs: number;  // …this long instead, while a command of its runs, its memory is throttled or its machine is loaded
     taskRetryMs: number;         // a task whose shift just started is not restarted again within this window
     handoffGraceMs: number;      // this long to write a handoff before the stop: close_team on a standing worker's task, a task worker's done with none
     turnEndWaitMs: number;       // status done mid-turn: the turn ends first (its text may be his reply, #118), at most this long
@@ -301,9 +303,11 @@ export function loadConfig(overrides: Partial<HqConfig> = {}): HqConfig {
       chatRestMs: 5 * 60_000,
       restBgMaxMs: 3 * 60 * 60_000,
       restWakeMs: 10 * 60_000,
+      restWakes: 2,
       restOnPressureMs: 5 * 60_000,
       livenessMs: 5_000,
       unresponsiveActMs: 2 * 60_000,
+      unresponsiveBusyMs: 10 * 60_000,
       taskRetryMs: 60_000,
       handoffGraceMs: 5 * 60_000,
       turnEndWaitMs: 3 * 60_000,
@@ -370,6 +374,15 @@ export function loadConfig(overrides: Partial<HqConfig> = {}): HqConfig {
   if (cfg.costWatch?.times !== undefined && !(Number(cfg.costWatch.times) > 1)) {
     console.warn(`[hq] costWatch.times ${JSON.stringify(cfg.costWatch.times)} is not a number over 1; using the default`);
     delete cfg.costWatch.times;
+  }
+  for (const k of ['unresponsiveActMs', 'unresponsiveBusyMs'] as const) {
+    if (Number.isFinite(cfg.timers[k]) && cfg.timers[k] > 0) continue;
+    console.warn(`[hq] timers.${k} ${JSON.stringify(cfg.timers[k])} is not a number over 0; using the default`);
+    cfg.timers[k] = base.timers[k];
+  }
+  if (!Number.isInteger(cfg.timers.restWakes) || cfg.timers.restWakes < 0) {
+    console.warn(`[hq] timers.restWakes ${JSON.stringify(cfg.timers.restWakes)} is not a whole number from 0 up; using the default`);
+    cfg.timers.restWakes = base.timers.restWakes;
   }
   if (process.env.HQ_PORT) cfg.port = Number(process.env.HQ_PORT);
   if (process.env.HQ_HOST) cfg.host = process.env.HQ_HOST;

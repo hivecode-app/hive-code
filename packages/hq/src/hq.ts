@@ -35,6 +35,7 @@ import { Decisions } from './decisions.ts';
 import { ghApi, markUnverified, missingProof, proofAtCall, type ProofDeps } from './task-proof.ts';
 import { Night, type IssueSource } from './night.ts';
 import { Watchdog } from './watchdog.ts';
+import { workerLoad } from './worker-load.ts';
 import { Rotator } from './rotation.ts';
 import { ProbeRunner, registerProbeKinds } from './probes.ts';
 import { loadProbeKinds } from './probe-kit.ts';
@@ -150,6 +151,9 @@ function lazyTemplateLauncher(cfg: HqConfig): Launcher {
   const get = () => (l ??= new TemplateLauncher(cfg.stateDir, cfg.shiftTemplate));
   return { launch: (s) => get().launch(s), kill: (id, u) => get().kill(id, u) };
 }
+
+/** A worker short of memory answers up to 20 seconds late, and not every time: the board says "לא עונה" only after this. */
+const UNANSWERED_SHOWN_MS = 60_000;
 
 export class Hq {
   readonly setupCommand: SetupCommand;
@@ -287,6 +291,7 @@ export class Hq {
     this.watchdog = new Watchdog(this.store, cfg, this.shifts, this.mailbox, this.inbox);
     this.rotator = new Rotator(this.store, cfg, this.shifts, this.mailbox);
     this.watchdog.rotator = this.rotator;
+    this.watchdog.load = (s) => workerLoad(this, s);
     this.rotator.busy = () => this.scheduler.slots().pressure != null;
     this.rotator.oldCli = (s) => this.modelSwitch.oldCli(s);
     this.watchdog.nodeStatus = async (machine) => {
@@ -456,7 +461,7 @@ export class Hq {
     this.night.estimates = this.estimates;
     this.scheduler.onTaskDone = (id) => { this.estimates.cancelForTask(id); this.awaiting.followUpDone(id); this.store.db.prepare('UPDATE tasks SET owner_done_at = COALESCE(owner_done_at, ?) WHERE id = ? AND for_owner = 1').run(this.store.now(), id); };
     this.scheduler.onTaskFrozen = (id, by) => this.estimates.freezeForTask(id, by);
-    this.wakes = new Wakes({ store: this.store, mailbox: this.mailbox, tz: () => this.timeZone(), restWakeMs: this.cfg.timers.restWakeMs,
+    this.wakes = new Wakes({ store: this.store, mailbox: this.mailbox, tz: () => this.timeZone(), restWakeMs: this.cfg.timers.restWakeMs, restWakes: this.cfg.timers.restWakes,
       get managerId() { return cfg.managerId; }, suspended: (id) => this.scheduler.suspensions.heldFor(id) != null, ciWaiting: (task) => this.ciWatch.waiting(task), estimateReminder: (id) => this.estimates.reminder(id, this.timeZone(), this.mailbox.names.owner.name) });
     this.scheduler.onTaskRested = (id) => { this.wakes.onRest(id); };
     // A CronCreate or ScheduleWakeup the worker called, turned by the hook into a wake here (packages/hooks/src/wake.ts).
@@ -530,7 +535,7 @@ export class Hq {
 
   board() {
     return this.memo('board', () => {
-      const all = board(this.store, this.cfg.timers.livenessMs * 3, this.timeZone(), this.tones());
+      const all = board(this.store, Math.max(this.cfg.timers.livenessMs * 3, UNANSWERED_SHOWN_MS), this.timeZone(), this.tones());
       const finished = this.mailbox.finished(all.filter((b) => b.status === 'done').map((b) => b.id));
       return all.map((b) => ({ ...b, finished: finished.get(b.id) ?? null }));
     });
@@ -676,7 +681,8 @@ export class Hq {
       if (this.nodes.list.length) this.every(30_000, 'nodes', () => this.pollNodes());
       this.every(5_000, 'spool', () => this.shifts.collectSpools());
       this.every(T.watchdogMs, 'watchdog', async () => { await this.watchdog.sweep(); await this.shifts.releaseEnded(); this.modelSwitch.written(); await this.freshConversation.sweep(); });
-      this.every(T.livenessMs, 'liveness', () => this.shifts.pingAll());
+      // Not awaited: one worker that answers late does not hold back the questions to the others.
+      this.every(T.livenessMs, 'liveness', () => { this.store.bg(this.shifts.pingAll(), 'liveness'); });
       this.every(T.schedulerMs, 'scheduler', async () => {
         await this.scheduler.sweep();
         if (!this.cfg.codexLean) { await this.night.sweep(); this.home.watchAsked(); }
