@@ -42,6 +42,23 @@ The runbook: [docs/RUNBOOK.md](../docs/RUNBOOK.md).
 
 - **The company's checkout** (`COMPANY_HOME`, when it is a checkout of its own): hq fast-forwards it to its `origin/main` by itself after a merge, and `deploy.sh` does the same in its preflight. A contract change therefore does not wait for a deploy. These still do: `company/hq.config.json`, the local steps below and probe kinds in `company/local/hq-probes`. A rollback of a failed deploy does not hold the company back: hq moves it forward again as soon as it restarts. To hold it back, turn off the switch `company-sync` or revert the change in a PR. By hand: `company sync`. The details, and what stops it: [docs/architecture.md](../docs/architecture.md).
 
+### How many workers run
+
+`hq` decides by free memory and load ([how](../docs/architecture.md)). The numbers it goes by are under `capacity` in `hq.config.json`. What is not there follows the memory and the cores of the machine. A change takes effect when `hq` restarts.
+
+| Setting | What it is | Default |
+|---|---|---|
+| `reserveMb` | Free memory that no worker and no heavy run is let into | a sixth of the memory |
+| `runsMb` | Kept for heavy runs (builds, tests), also while none runs | a third of the memory |
+| `burstMb` | Kept for the growth of all the running workers together | a twelfth of the memory |
+| `workerMb` | What one more worker takes. Measured on real workers, so it does not follow the machine | 450 |
+| `maxLoad` | No new worker while the load average per core is over this | 1.5 |
+| `cpuWork` | Cores a worker that just started counts as, until the load shows it | 1 |
+| `runsWaitMaxMin` | A new heavy run would wait longer than this: new tasks that are not urgent wait too | 20 |
+| `maxSlots` | A stop for a fault that opens workers without end, not a limit for normal use | 8 per core |
+
+For example, 8GB for heavy runs on a 24GB server, and the rest by its size: `{"capacity": {"runsMb": 8192}}`. Keep `runsMb` at no less than half the ceiling of the heaviest class you run (`build` is 8GB), or that run waits until workers leave. An entry in `nodes` takes its own `reserveMb`, `runsMb`, `burstMb`, `maxSlots` and `maxLoad`.
+
 ## Secrets
 
 - No secrets in git, and none in Caddy. hq checks every token itself.

@@ -53,27 +53,26 @@ test('existing company pairs directly; device and admin access required', async 
   try {
     assert.equal((await env.call('/api/setup')).value.pending, false);
     assert.equal((await env.call('/api/setup', undefined, 'bad')).status, 401);
-    assert.deepEqual(workSettings(env.hq.store, env.cfg), { parallel: env.cfg.capacity.maxSlots, autoAccounts: true, autoMode: false });
+    assert.deepEqual(workSettings(env.hq.store, env.cfg), { autoAccounts: true, autoMode: false });
     assert.equal((await env.call('/api/setup/projects', { selected: ['owner/repo'] })).status, 409);
   } finally { await env.cleanup(); }
 });
 
-test('work settings validate, persist and apply capacity without changing access or telegram', async () => {
+test('work settings validate and persist; the number of workers an older app still sends changes nothing; without changing access or telegram', async () => {
   const env = await setupEnv();
   try {
     const { hq, cfg } = env;
-    assert.deepEqual(workSettings(hq.store, cfg), { parallel: cfg.capacity.maxSlots, autoAccounts: false, autoMode: false });
+    assert.deepEqual(workSettings(hq.store, cfg), { autoAccounts: false, autoMode: false });
     const body = { parallel: 2, autoAccounts: true, autoMode: false };
+    const stop = cfg.capacity.maxSlots;
     assert.equal((await env.call('/api/settings/work', body)).status, 200);
-    assert.equal(cfg.capacity.maxSlots, 2);
-    assert.equal(workSettings(hq.store, cfg).parallel, 2);
-    assert.equal((await env.call('/api/settings/work', { parallel: 0 })).status, 400);
+    assert.equal(cfg.capacity.maxSlots, stop);
     assert.equal((await env.call('/api/settings/work', { autoAccounts: 'yes' })).status, 400);
     assert.deepEqual((await env.call('/api/settings/work')).value.settings, {
-      ...body, nightEnabled: false, nightStart: '23:00', nightEnd: '07:00',
+      ...body, parallel: stop, nightEnabled: false, nightStart: '23:00', nightEnd: '07:00',
     });
     assert.equal(cfg.telegramChat, '');
-    assert.equal(hq.scheduler.slots().total <= 2, true);
+    assert.ok(hq.scheduler.slots().total > 2);
   } finally { await env.cleanup(); }
 });
 
@@ -119,16 +118,17 @@ for (const pending of [false, true]) {
     const env = await makeEnv({ noStart: true, org: `${ORG_YAML}\ntimezone: Asia/Jerusalem\n${pending ? 'setup: pending\n' : ''}` });
     try {
       const { hq, cfg, clock } = env;
-      const expected = { parallel: 2, autoAccounts: true, autoMode: false };
-      const response = { ...expected, nightEnabled: false, nightStart: '23:00', nightEnd: '07:00' };
-      const legacy = { ...response, nightEnabled: true };
+      const stop = cfg.capacity.maxSlots;
+      const expected = { autoAccounts: true, autoMode: false };
+      const response = { ...expected, parallel: stop, nightEnabled: false, nightStart: '23:00', nightEnd: '07:00' };
+      const legacy = { ...response, parallel: 2, nightEnabled: true };
       hq.store.setMeta('work.settings', JSON.stringify(legacy));
       clock.t = Date.UTC(2026, 10, 4, 20, 55); // Cross 23:00 in Jerusalem below.
       let schedulerTick: (() => unknown) | undefined;
       t.mock.method(hq as unknown as { every(ms: number, name: string, fn: () => unknown): void }, 'every',
         (_ms: number, name: string, fn: () => unknown) => { if (name === 'scheduler') schedulerTick = fn; });
       await hq.start({ listen: true });
-      assert.equal(cfg.capacity.maxSlots, 2);
+      assert.equal(cfg.capacity.maxSlots, stop);
       const token = readFileSync(join(cfg.stateDir, 'api-token'), 'utf8').trim();
       const request = async (body?: unknown) => {
         const r = await fetch(`http://127.0.0.1:${hq.port}/api/settings/work`, {

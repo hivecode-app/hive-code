@@ -6,7 +6,7 @@ Your subscription. Every worker is the real Claude Code CLI, signed in to your C
 
 ### How fast does it use up my plan?
 
-Faster than working alone, because several workers run at once and every task also gets a review. In the app's work settings you choose how many workers run in parallel, and see an estimate of how long your plan lasts at the current rate. When the plan limit is reached, work pauses and continues by itself when capacity is back.
+Faster than working alone, because several workers run at once and every task also gets a review. The server decides how many run in parallel, by its free memory and load. The app's work settings show an estimate of how long your plan lasts at the current rate. When the plan limit is reached, work pauses and continues by itself when capacity is back.
 
 ### Is this an official Anthropic product?
 

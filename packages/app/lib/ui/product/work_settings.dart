@@ -58,12 +58,7 @@ class _WorkSettingsScreenState extends State<WorkSettingsScreen> {
       if (draft != null && !loading) ...[
         Text(forecast == null ? l.workForecastUnknown : l.workForecast(DateFormat.yMMMMEEEEd(Localizations.localeOf(context).languageCode).format(wall(DateTime.fromMillisecondsSinceEpoch(forecast!))))),
         const SizedBox(height: 20),
-        Text(l.workParallel),
-        Row(children: [
-          IconButton(tooltip: l.workDecreaseParallel, onPressed: saving || draft!['parallel'] == 1 ? null : () => setState(() { draft!['parallel']--; saved = false; }), icon: const Ic('remove')),
-          Semantics(liveRegion: true, child: Text('${draft!['parallel']}')),
-          IconButton(tooltip: l.workIncreaseParallel, onPressed: saving || draft!['parallel'] == 32 ? null : () => setState(() { draft!['parallel']++; saved = false; }), icon: const Ic('add')),
-        ]),
+        Text(l.workParallelAuto), const SizedBox(height: 12),
         SwitchListTile(key: const Key('auto-accounts'), contentPadding: EdgeInsets.zero, title: Text(l.workAutoAccounts), value: draft!['autoAccounts'] as bool, onChanged: saving ? null : (v) => setState(() { draft!['autoAccounts'] = v; saved = false; })),
         if (draft!['autoMode'] is bool)
           SwitchListTile(key: const Key('auto-mode'), contentPadding: EdgeInsets.zero, title: Text(l.workAutoMode), subtitle: Text(draft!['autoModeNeeds'] is String ? l.workAutoModeNeeds(draft!['autoModeNeeds'] as String) : l.workAutoModeAbout), value: draft!['autoMode'] as bool, onChanged: saving || (draft!['autoModeNeeds'] is String && draft!['autoMode'] == false) ? null : (v) => setState(() { draft!['autoMode'] = v; saved = false; })),

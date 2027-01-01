@@ -55,8 +55,10 @@ export const UNCLAIMED_MS = 5 * 60_000;
 export const ABANDONED_MS = 5 * 60_000;
 /** A company-run that waits in the queue asks every two seconds: silent this long, it is gone. The same for a place it was given and did not take. */
 export const RUN_LOST_MS = 30_000;
-/** In `run_key`: a company-run that stopped waiting left its place for the same command (ABANDONED_MS); it blocks nobody meanwhile. */
+/** In `run_key`: a company-run that stopped waiting left its place for the same command (KEPT_MS); it blocks nobody meanwhile. */
 const KEPT = 'kept:';
+/** Longer than ABANDONED_MS: with many workers the queue outlasts company-run's wait, its worker may be in the middle of other work, and a kept place costs nobody. */
+export const KEPT_MS = 30 * 60_000;
 /** Task 3367: a lower-priority lease still held this long after its worker heard that a p0 waits goes to the manager. */
 export const URGENT_ESCALATE_MS = 5 * 60_000;
 
@@ -324,14 +326,31 @@ export class Leases {
     return { cls: all.get(name) ?? null, known: [...all.keys()] };
   }
 
-  /** Memory the granted leases of a machine hold together (their ceilings). */
+  /** What the granted leases of a machine may still take of its free memory: each ceiling, less what its run was last read to hold (that is not free any more). */
   heldMb(machine: string): number {
-    return this.granted(machine).reduce((n, r) => n + r.mem_mb, 0);
+    const granted = this.granted(machine);
+    if (!granted.length) return 0;
+    const used = new Map(this.hq.resources.units(machine)?.rows.flatMap((u) => (u.lease != null ? [[u.lease, u.memMb] as const] : [])));
+    return granted.reduce((n, r) => n + Math.max(0, r.mem_mb - (used.get(r.id) ?? 0)), 0);
+  }
+
+  /** What the runs of a machine have of the memory kept for them (scheduler.ts runsKeptMb): the ceilings of the granted, and the one that waits for memory. */
+  runsHeldMb(machine: string): number {
+    return this.granted(machine).reduce((n, r) => n + r.mem_mb, 0) + this.waitingMb(machine);
+  }
+
+  /** How long a run that joins the queue now would wait, by how long each class takes here and how many run side by side now. 0: nobody waits. */
+  queueMs(machine: string): number {
+    const queue = this.queue(machine);
+    if (!queue.length) return 0;
+    const held = this.granted(machine);
+    const work = held.reduce((n, h) => n + Math.max(0, this.endsAt(h) - this.now()), 0) + queue.reduce((n, q) => n + this.expectedMs(q), 0);
+    return work / Math.max(1, held.length);
   }
 
   /**
    * Task 1547: the lease first in line here that waits for the machine's memory (blockedBy `memory`), as the memory it waits
-   * for (its share of the ceiling). The scheduler counts it as held: else every MB that frees goes to the next shift (1300 over
+   * for (its share of the ceiling). The scheduler counts it as held: else every MB that frees goes to the next shift (workerMb over
    * the reserve) and never adds up to the build's share, and at night, with the queue full, the build waits for hours.
    */
   waitingMb(machine: string): number {
@@ -766,7 +785,7 @@ export class Leases {
     for (const r of this.list()) {
       if (r.state === 'queued') {
         // A run could not ask while hq was down: its silence counts from when hq is up.
-        if (r.run_key && !r.run_key.startsWith(KEPT) ? now - Math.max(r.polled_at, this.startedAt) > RUN_LOST_MS : now - r.polled_at > ABANDONED_MS) this.end(r.id, 'abandoned');
+        if (r.run_key && !r.run_key.startsWith(KEPT) ? now - Math.max(r.polled_at, this.startedAt) > RUN_LOST_MS : now - r.polled_at > (r.run_key ? KEPT_MS : ABANDONED_MS)) this.end(r.id, 'abandoned');
         continue;
       }
       const sh = r.shift ? this.db.prepare('SELECT state FROM shifts WHERE id = ?').get(r.shift) as { state: string } | undefined : undefined;

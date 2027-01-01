@@ -12,6 +12,7 @@ import { parse } from 'yaml';
 import { OWNER, pre } from '@company/shared';
 import type { HqConfig } from './config.ts';
 import type { Store } from './store.ts';
+import { LOCAL } from './nodes.ts';
 import { BUSY_REASON, isCancelled, type Scheduler, type TaskRow } from './scheduler.ts';
 import type { Mailbox, MessageRow } from './mailbox.ts';
 import type { Inbox } from './inbox.ts';
@@ -309,6 +310,7 @@ export class Night {
     if (this.accountsFull()) return 'כל החשבונות חסומים';
     if (slots.pressure === 'load') return BUSY_REASON;
     if (slots.total === 0 || slots.free <= 0) return 'אין זיכרון פנוי במחשב';
+    if (this.scheduler.runsHold({ priority: 2, started_at: null }, LOCAL) != null) return 'התור לבדיקות ולבניות ארוך';
     if (queue.every((t) => this.scheduler.inBackoff(t.id))) {
       return this.scheduler.lastStartError ? `הפעלה נכשלה: ${this.scheduler.lastStartError.slice(0, 120)}` : 'ממתין לניסיון חוזר אחרי הפעלה שנכשלה';
     }

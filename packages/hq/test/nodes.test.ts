@@ -755,7 +755,7 @@ test('RemoteLauncher ownLogin: a machine with a user of its own runs the shift a
 test('nodes: a laptop on battery takes no new task; its own reserve is kept; with no room 10 minutes (asleep, on battery), its task runs here', async () => {
   const r = repo();
   const calls: string[][] = [];
-  const health: Parameters<typeof fakeSsh>[1] = { totalMb: 24_000, availableMb: 9_000, load1: 0.4, cpus: 16, ac: '1' };
+  const health: Parameters<typeof fakeSsh>[1] = { totalMb: 24_000, availableMb: 8_000, load1: 0.4, cpus: 16, ac: '1' };
   const LAPTOP: NodeDef = { ...NODE, portable: true, ownLogin: true, maxSlots: 3, reserveMb: 6_000 };
   const env = await makeEnv({ projects: { proj: charter(r.checkout) }, cfg: { nodes: [LAPTOP] }, deps: { ssh: fakeSsh(calls, health) }, noStart: true });
   try {
@@ -768,7 +768,7 @@ test('nodes: a laptop on battery takes no new task; its own reserve is kept; wit
     (hq.scheduler.workspacesFor('n2') as RemoteWorkspaces).fetch = async () => {};
     await hq.start({ listen: false, timers: false });
     assert.equal(n.status?.onBattery, false);
-    // 9000 − its own 6000 reserve leaves room for 2 (rssWorkMb 1300), under maxSlots 3.
+    // 8000 − its own 6000 reserve leaves room for 2 (rssWorkMb 900), under maxSlots 3.
     assert.deepEqual(hq.scheduler.nodeSlots().map((s) => [s.free, s.busy]), [[2, false]]);
     health.ac = '0';
     await hq.pollNodes();

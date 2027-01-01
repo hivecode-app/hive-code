@@ -220,6 +220,7 @@ test('a class that sets no max_minutes stops at an hour; only one that sets it r
 async function urgentSetup() {
   const s = await setup();
   s.env.hq.leases.cpuNow = () => null;
+  s.env.hq.cfg.capacity.workerMb = 1300;
   s.env.hq.scheduler.memInfo = () => ({ totalMb: 64_000, availableMb: 40_000 });
   // Memory: 1104MB over the reserve, no room for a shift and enough for a smoke. The load alone no longer holds a p0 (task 3602).
   const busy = () => { s.env.hq.scheduler.memInfo = () => ({ totalMb: 64_000, availableMb: 5_200 }); };

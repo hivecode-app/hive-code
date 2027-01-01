@@ -272,7 +272,7 @@ export class Hq {
     this.scheduler = new Scheduler(this.store, cfg, this.shifts, this.mailbox);
     this.shifts.worktreeOk = (id, opts) => this.scheduler.worktreeForSpawn(id, opts);
     this.scheduler.nodes = this.nodes;
-    this.mailbox.chatBusy = () => this.scheduler.slots().pressure != null;
+    this.mailbox.chatBusy = () => this.scheduler.tooBusy();
     this.shifts.worktreeClosing = (task) => this.scheduler.closing.get(task ?? -1);
     this.scheduler.pollNode = (n) => this.pollNode(n);
     this.night = new Night(this.store, cfg, this.scheduler, this.mailbox, this.inbox, deps.issues);
@@ -438,7 +438,10 @@ export class Hq {
     this.estimates = new Estimates(this.store);
     this.access = new Access(this, deps.accessRunner);
     this.leases = new Leases(this);
-    this.scheduler.heldMb = () => this.leases.heldMb(LOCAL) + this.leases.waitingMb(LOCAL);
+    this.scheduler.heldMb = (m = LOCAL) => this.leases.heldMb(m) + this.leases.waitingMb(m);
+    this.scheduler.runsHeldMb = (m) => this.leases.runsHeldMb(m);
+    this.scheduler.runsWaitMs = (m) => this.leases.queueMs(m);
+    this.scheduler.shiftsMb = (m, ids) => this.resources.shiftsMb(m, ids);
     this.shifts.on('ended', (row) => this.leases.releaseShift(row.id));
     // A shift that ended (and a closed task's, whose shift ends with it) leaves no tab behind: its tabs close now, not in a minute.
     this.shifts.on('ended', () => { if (this.browserTabs.watching) this.store.bg(this.browserTabs.sweep(), 'browser-tabs'); });

@@ -559,7 +559,7 @@ test('company-run over ssh to a node by its address: it is that machine, not one
   } finally { await env.cleanup(); }
 });
 
-test('company-run that gave up: the same command goes on from its place; meanwhile it blocks nobody, and after five minutes it is gone', async () => {
+test('company-run that gave up: the same command goes on from its place; meanwhile it blocks nobody, and after half an hour it is gone', async () => {
   const { env, a, b, c } = await setup();
   try {
     const held = await a({ class: 'build', run: 'r1' });
@@ -579,7 +579,10 @@ test('company-run that gave up: the same command goes on from its place; meanwhi
     const back = await b({ class: 'build', run: 'r6', again: 'same' });
     assert.deepEqual([back.lease, back.position], [first.lease, 1]);
     await b({ lease: first.lease, keep: 'same' });
-    env.clock.t += 6 * 60_000;
+    env.clock.t += 29 * 60_000;
+    env.hq.leases.sweep();
+    assert.equal(env.hq.leases.row(Number(first.lease.slice(6)))!.state, 'queued', 'its worker may be busy with something else for a while');
+    env.clock.t += 2 * 60_000;
     env.hq.leases.sweep();
     assert.equal(env.hq.leases.row(Number(first.lease.slice(6)))!.release_reason, 'abandoned');
     assert.equal((await c({ class: 'test-files', run: 'r7' })).status, 'granted');

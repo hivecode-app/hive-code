@@ -33,8 +33,10 @@ export interface NodeDef {
   projects: string[];
   /** More repos to copy there at the same path, that a project needs beside its checkouts (scripts/node-install.sh), e.g. ~/projects/whatsmeow. */
   mirror?: string[];
-  /** Cap on task shifts there, whatever the memory says. */
-  maxSlots: number;
+  /** The safety stop there, and what is kept for heavy runs and for the workers' growth, instead of what follows its size (config.ts capacityFor). */
+  maxSlots?: number;
+  runsMb?: number;
+  burstMb?: number;
   /** No new shift while the 1-minute load average per CPU is above this. */
   maxLoad: number;
   /**
@@ -44,7 +46,7 @@ export interface NodeDef {
   ownLogin?: boolean;
   /** A laptop: it sleeps and leaves the network. On battery it takes no new shift; its tasks do not wait for it (PORTABLE_AWAY_MS). */
   portable?: boolean;
-  /** Memory kept free there for its own user, instead of capacity.reserveMb (the laptop: ran works on it). */
+  /** Memory kept free there for its own user, instead of what follows its size (the laptop: ran works on it). */
   reserveMb?: number;
   /**
    * What it has beyond the baseline every node has (the checkouts, the toolchains, the clusters, the registry, the

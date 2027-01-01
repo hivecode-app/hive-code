@@ -101,12 +101,13 @@ export class MemoryLimit {
   }
 
   /**
-   * Free over hq's reserve and the leases' ceilings, and under the slice's ceiling less the neighbours' part. Not memPressure's `stalled`: a throttled shift
+   * Free over hq's reserve, the leases' ceilings and what is kept for heavy runs, and under the slice's ceiling less the neighbours' part. Not memPressure's `stalled`: a throttled shift
    * is itself memory PSI of the whole machine, so it would hold back the very room that frees it.
    */
   private room(slice: CgroupMem | null): number {
     const mem = this.hq.scheduler.memInfo();
-    const free = mem.availableMb - memPressure(this.hq.cfg.capacity, mem).reserveMb - this.hq.scheduler.heldMb();
+    const { scheduler } = this.hq;
+    const free = mem.availableMb - memPressure(this.hq.cfg.capacity, mem).reserveMb - scheduler.heldMb() - scheduler.runsKeptMb(LOCAL);
     return slice?.limitMb == null ? 0 : Math.min(free, slice.limitMb * (1 - NEIGHBOURS) - slice.usedMb);
   }
 

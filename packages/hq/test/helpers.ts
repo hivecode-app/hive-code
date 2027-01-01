@@ -351,6 +351,8 @@ export async function makeEnv(opts: { cfg?: Partial<HqConfig>; deps?: HqDeps; pr
     taskTmp: { dir: join(dir, 'tmp'), dockerBin: join(dir, 'no-docker') },
     // Gathering (mailbox.ts heldUntil) is its own test: elsewhere a worker's message goes in at once, as the tests expect.
     batching: { enabled: false, gatherMs: 10 * 60_000 }, ...opts.cfg });
+  // Not by the size of the machine the tests run on. What is kept for heavy runs and growth has its own tests (capacity-machines.test.ts).
+  Object.assign(cfg.capacity, { reserveMb: 4096, workerMb: 900, runsMb: 0, burstMb: 0, maxSlots: 64 }, opts.cfg?.capacity);
   // The phone listener stays off unless a test asks for it (it would collide on 7422 across test files).
   cfg.tab.listen = opts.cfg?.tab?.listen ?? null;
   // Never the shared Chrome on 9222 from a test: its tabs are his (rotem 27/10: a run covered them with passkeys and hung).
@@ -478,14 +480,13 @@ grants: []
 `;
 
 /**
- * A fake memInfo with room for `n` work slots (reserve 4096, RSS_work 1300) that, like the real one, loses 1300MB for every
- * task shift that runs: MemAvailable has the running shifts in it.
+ * A fake memInfo with room for `n` work slots (reserve 4096, workerMb 900) that, like the real one, loses 900MB for every
+ * task shift that runs, and each is read as holding it: MemAvailable has the running shifts in it, and they grow no more.
  */
-export function memForSlots(hq: { store: { db: { prepare(sql: string): { get(): unknown } } } }, n: number): () => { totalMb: number; availableMb: number } {
-  return () => {
-    const running = (hq.store.db.prepare(`SELECT COUNT(*) n FROM shifts WHERE state IN ('starting','live') AND task_id IS NOT NULL`).get() as { n: number }).n;
-    return { totalMb: 23_000, availableMb: 4096 + n * 1300 + 100 - 1300 * running };
-  };
+export function memForSlots(hq: Pick<Hq, 'store' | 'scheduler'>, n: number): () => { totalMb: number; availableMb: number } {
+  const running = () => hq.store.db.prepare(`SELECT id FROM shifts WHERE state IN ('starting','live') AND task_id IS NOT NULL`).pluck().all() as string[];
+  hq.scheduler.shiftsMb = () => ({ now: new Map(running().map((id) => [id, 900])), peakMb: 0 });
+  return () => ({ totalMb: 23_000, availableMb: 4096 + n * 900 + 100 - 900 * running().length });
 }
 
 /** A paired device's token: the owner, where the api-token is only a worker or a script. */

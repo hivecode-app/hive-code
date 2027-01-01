@@ -54,25 +54,24 @@ export async function repositories(page: number, run: SetupCommand = setupComman
   return { repos, more: rows.length === 50, page };
 }
 
-export interface WorkSettings { parallel: number; autoAccounts: boolean; /** New Claude task workers start in auto permission mode (permission-mode.ts). */ autoMode: boolean }
+export interface WorkSettings { autoAccounts: boolean; /** New Claude task workers start in auto permission mode (permission-mode.ts). */ autoMode: boolean }
 export function workSettings(store: Store, cfg: HqConfig): WorkSettings {
   const saved = store.getMeta('work.settings');
   if (saved) {
-    const { parallel, autoAccounts, autoMode } = JSON.parse(saved) as WorkSettings;
-    return { parallel, autoAccounts, autoMode: autoMode === true };
+    const { autoAccounts, autoMode } = JSON.parse(saved) as WorkSettings;
+    return { autoAccounts, autoMode: autoMode === true };
   }
   const fresh = setupPending(cfg.companyDir);
-  return { parallel: cfg.capacity.maxSlots, autoAccounts: !fresh, autoMode: false };
+  return { autoAccounts: !fresh, autoMode: false };
 }
 export function saveWorkSettings(store: Store, cfg: HqConfig, body: Record<string, unknown>): WorkSettings {
   const v = { ...workSettings(store, cfg), ...body };
-  if (!Number.isInteger(v.parallel) || v.parallel < 1 || v.parallel > 32 ||
-      typeof v.autoAccounts !== 'boolean' || typeof v.autoMode !== 'boolean') {
+  if (typeof v.autoAccounts !== 'boolean' || typeof v.autoMode !== 'boolean') {
     throw new AuthError(400, 'invalid work settings');
   }
   const old = v.autoMode && !workSettings(store, cfg).autoMode ? autoModeRefusal(cfg) : null;
   if (old) throw new AuthError(409, `auto permission mode needs Claude Code ${old.min} or later; this server runs ${old.version}`);
-  const value: WorkSettings = { parallel: v.parallel, autoAccounts: v.autoAccounts, autoMode: v.autoMode };
+  const value: WorkSettings = { autoAccounts: v.autoAccounts, autoMode: v.autoMode };
   store.setMeta('work.settings', JSON.stringify(value));
   applyWorkSettings(store, cfg);
   store.emit('settings.changed', null, value);
@@ -83,17 +82,16 @@ export function applyWorkSettings(store: Store, cfg: HqConfig): void {
   const v = workSettings(store, cfg);
   // Persist defaults while setup is still pending; removing that marker must not change them.
   if (!store.getMeta('work.settings')) store.setMeta('work.settings', JSON.stringify(v));
-  cfg.capacity.maxSlots = v.parallel;
 }
 export function autoAccounts(store: Store): boolean {
   const saved = store.getMeta('work.settings');
   return saved ? (JSON.parse(saved) as WorkSettings).autoAccounts : true;
 }
-// APK 2328 reads these fields after both loading and saving. Remove this response-only
-// compatibility shim after the new APK is deployed; these values never schedule work.
+// Older APKs read these fields after both loading and saving (2328 the night ones, up to 0.3.0 `parallel`). Remove this
+// response-only compatibility shim after the new APK is deployed; these values never schedule work.
 function workSettingsResponse(settings: WorkSettings, cfg: HqConfig) {
   const old = autoModeRefusal(cfg);
-  return { settings: { ...settings, ...(old ? { autoModeNeeds: old.min } : {}), nightEnabled: false, nightStart: '23:00', nightEnd: '07:00' } };
+  return { settings: { ...settings, ...(old ? { autoModeNeeds: old.min } : {}), parallel: cfg.capacity.maxSlots, nightEnabled: false, nightStart: '23:00', nightEnd: '07:00' } };
 }
 
 type Context = { body: () => Promise<Record<string, unknown>>; caller: Caller; url: URL };

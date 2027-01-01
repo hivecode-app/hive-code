@@ -9,7 +9,7 @@ This guide picks up after the [install](install.md), when the app is open on you
 3. **Choose projects.** Pick the GitHub repositories the company may work in, then choose *Set up company*. You can add more projects later.
 4. **Your first task.** Choose *Open conversation* to continue in the conversation with the manager.
 
-How many workers run in parallel is in *Settings*, under *Work settings*. Each active worker uses about 5 GB of memory, so a 16 GB server is comfortable with two.
+The server decides how many workers run in parallel, by its free memory and load. With the defaults that is about six workers on a 16 GB server and about fourteen on a 24 GB one, by what workers usually take, fewer while they are all busy. The limits are [settings](../deploy/README.md#how-many-workers-run).
 
 ## 2. Meet the manager
 
