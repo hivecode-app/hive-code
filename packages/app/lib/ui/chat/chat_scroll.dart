@@ -16,8 +16,8 @@ class ChatScrollController extends ScrollController {
   bool _end = false;
 
   /// Puts the anchor at the next layout (as far as the history allows) [fraction] of the screen above the
-  /// bottom, or [pixels] above it: the bottom stays put when the screen above the list changes (the banner
-  /// goes), so a place on screen is kept in pixels from it.
+  /// bottom, or [pixels] above it: the bottom stays put when the screen above the list changes (a strip
+  /// there goes), so a place on screen is kept in pixels from it.
   /// From a build, [relayout] false: the rows that moved around the anchor lay the list out anyway, and
   /// [settle] after the frame covers a jump where none moved.
   void showAnchor({double? fraction, double? pixels, bool relayout = true}) {

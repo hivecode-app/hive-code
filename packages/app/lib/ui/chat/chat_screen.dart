@@ -457,7 +457,7 @@ class _ChatScreenState extends State<ChatScreen> {
   (int, int)? _decisionsRow;
   String? _nextAskId;
 
-  /// The next decision is below the middle of the screen: the row's arrow points down.
+  /// The next decision is further down than what is on the screen: the row's arrow points down.
   bool _askBelow = false;
 
   /// The open decision after the last one he was brought to; after the newest, the oldest again.
@@ -468,7 +468,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   bool _isBelow(String id) {
     final at = _place(id);
-    return at != null ? at.top > at.height / 2 : (_entryIndex[id] ?? -1) > _lastOnScreen();
+    return at != null ? at.top > 0 && at.bottom > at.height + 1 : (_entryIndex[id] ?? -1) > _lastOnScreen();
   }
 
   /// The card the row leads to, wherever it is in the history: the list is lazy, so a card far up is not

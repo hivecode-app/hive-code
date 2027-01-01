@@ -1,6 +1,7 @@
 // What waits for him in a conversation, in a row over the message field (01/01/2027): a tap goes to the next one, an answer
 // takes it off the count, and with nothing left the row is gone. It covers nothing, and what he reads does not move for it.
 import 'package:agent_company/model/models.dart';
+import 'package:agent_company/data/backend.dart';
 import 'package:agent_company/data/store.dart';
 import 'package:agent_company/ui/chat/chat_screen.dart';
 import 'package:agent_company/ui/chat/composer.dart';
@@ -69,7 +70,9 @@ void main() {
       await _tap(tester);
       _inView(tester, i);
       expect(find.text('${i + 1} מתוך 3'), findsOneWidget);
-      if (i != 1) expect(tester.widgetList<AskCardView>(find.byType(AskCardView)).where((c) => c.flash).single.card.id, 'q$i');
+      expect(tester.widgetList<AskCardView>(find.byType(AskCardView)).where((c) => c.flash).single.card.id, 'q$i');
+      final lit = tester.widget<AnimatedContainer>(find.descendant(of: _card(i), matching: find.byType(AnimatedContainer)).first).decoration! as BoxDecoration;
+      expect(lit.color, isNot(Colors.transparent), reason: 'a question and a release request are lit the same');
       expect(find.byType(ApprovalSheet), findsNothing);
     }
     await _rest(tester);
@@ -147,6 +150,23 @@ void main() {
     expect(tester.getSemantics(_row), isSemantics(label: '3 החלטות מחכות לך, 1 מתוך 3', hint: 'מעבר להחלטה הבאה', isButton: true, hasTapAction: true));
     await _rest(tester);
     handle.dispose();
+  });
+
+  testWidgets('it stands over the button that is there when he talks only with managers', (tester) async {
+    final store = await pumpApp(tester, home: const SizedBox());
+    store.data!.automations.add(Automation(key: CompanyData.kTalkManagersOnly, team: '', sentence: '', meta: '', enabled: true));
+    await pumpScreen(tester, store, const ChatScreen(identityId: 'ido'));
+    final row = tester.getRect(_row);
+    expect(row.top, greaterThanOrEqualTo(_list(tester).bottom));
+    expect(row.bottom, lessThanOrEqualTo(tester.getRect(find.byKey(const Key('talk-through'))).top));
+  });
+
+  testWidgets('a card that is all on the screen is never pointed down to', (tester) async {
+    final store = await pumpApp(tester, home: const SizedBox());
+    _three(store, count: 1, talk: 1);
+    await pumpScreen(tester, store, const ChatScreen(identityId: 'dana'));
+    await tester.pump();
+    expect(tester.widget<DecisionsRow>(_row).below, isFalse);
   });
 
   // The keyboard takes 300 of a small phone; the arrow to the end of the chat stays over the messages.

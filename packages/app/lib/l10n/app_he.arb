@@ -1825,6 +1825,7 @@
   "setupIconHint": "כל פרויקט שמסמנים מקבל אייקון. לחיצה על העיגול שלו מחליפה אותו.",
   "chatDecisionsWaiting": "{count, plural, =1{החלטה אחת מחכה לך} other{{count} החלטות מחכות לך}}",
   "chatDecisionAt": "{at} מתוך {count}",
+  "chatDecisionOf": "החלטה {at} מתוך {count}",
   "chatDecisionNext": "מעבר להחלטה הבאה",
   "chatDecisionShow": "מעבר להחלטה",
   "iconChange": "החלפת האייקון של {name}"

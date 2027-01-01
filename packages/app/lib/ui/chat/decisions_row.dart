@@ -51,7 +51,7 @@ class DecisionsRow extends StatelessWidget {
                   Expanded(
                     child: Wrap(alignment: WrapAlignment.spaceBetween, spacing: 12, children: [
                       if (!short) Text(what, style: style.copyWith(fontWeight: FontWeight.w600)),
-                      if (where != null) Text(where, style: short ? style.copyWith(fontWeight: FontWeight.w600) : style.copyWith(color: p.text2)),
+                      if (where != null) Text(short ? l.chatDecisionOf(at!, count) : where, style: short ? style.copyWith(fontWeight: FontWeight.w600) : style.copyWith(color: p.text2)),
                     ]),
                   ),
                   const SizedBox(width: 8),
