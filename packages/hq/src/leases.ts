@@ -23,6 +23,7 @@
 // Task 2482: a worker asks how long (`minutes`, up to the class's max_minutes; else the class's timeout), and the queue and
 // the estimates of whoever waits use it. A lease whose company-run still beats is not stopped when what it asked passes: it
 // is renewed, up to the upper ceiling (the worker hears so once). Only one that nobody runs under ends at what it asked.
+import { runKey } from './heavy-run.ts';
 import type { Hq } from './hq.ts';
 import { getIdentity } from './org.ts';
 import { readCharter } from './workspace.ts';
@@ -489,7 +490,7 @@ export class Leases {
     return given;
   }
 
-  async request(body: unknown): Promise<LeaseReply | RunPlan | { state: string; reason?: string; remaining_ms?: number } | { ok: true }> {
+  async request(body: unknown): Promise<LeaseReply | RunPlan | { state: string; reason?: string; remaining_ms?: number } | { ok: true; times?: number }> {
     const b = (body ?? {}) as Record<string, unknown>;
     switch (asS(b.op) ?? 'reserve') {
       case 'reserve': return this.reserve(b);
@@ -749,11 +750,13 @@ export class Leases {
     return { state: 'granted', remaining_ms: Math.max(0, this.hardMs(r) - (now - (r.granted_at ?? now))) };
   }
 
-  /** The command under company-run ended: the lease is released with its exit code. */
-  private finish(b: Record<string, unknown>): { ok: true } {
-    const id = this.ofRun(b, 'finish').id;
-    this.end(id, 'exited', typeof b.exit_code === 'number' ? b.exit_code : undefined);
-    return { ok: true };
+  /** The command under company-run ended: the lease is released with its exit code. `memory`: its ceiling stopped it; the answer says which time it is. */
+  private finish(b: Record<string, unknown>): { ok: true; times?: number } {
+    const r = this.ofRun(b, 'finish');
+    this.end(r.id, 'exited', typeof b.exit_code === 'number' ? b.exit_code : undefined);
+    const m = b.memory as { cmd?: unknown; cwd?: unknown } | undefined;
+    if (!m || !Array.isArray(m.cmd) || !m.cmd.length || typeof m.cwd !== 'string') return { ok: true };
+    return { ok: true, times: this.hq.memoryLimit.stopped(r.identity, runKey(m.cmd.map(String), m.cwd), { shift: r.shift, lease: leaseName(r.id), limit_mb: r.mem_mb }) };
   }
 
   // ── sweep ────────────────────────────────────────────────────────────────────────────────────────────────────

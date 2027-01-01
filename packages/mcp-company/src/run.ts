@@ -6,14 +6,16 @@
 // The command runs in a systemd scope with the class's MemoryMax/CPUWeight/CPUQuota, and the scope is stopped when the command
 // ends, so nothing it started (a Gradle daemon) stays behind holding memory. Every 15s a sign of life goes to hq; when
 // hq says the lease ended (released, over its ceiling, the shift closed) the scope is stopped.
+// A command that met the ceiling of memory was stopped by the kernel, and looks like a test that failed: it ends with 137, and
+// company-run says what happened, in the worker's own terminal also when the command is redirected or piped.
 // Straight through, with no queue: inside another company-run (it holds the place), and outside a shift (CI, a person).
 // hq that does not answer: a restart is waited out (HQ_DOWN_MS), and after it such runs go one at a time by a lock file.
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, fstatSync, openSync, writeSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readFileSync, readlinkSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { kindOf } from '@company/hooks/heavy';
-import { ENV, statePaths } from '@company/shared';
+import { ENV, MEMORY_STOP_CODE, memoryStopText, statePaths } from '@company/shared';
 import { postJson } from './hq-client.ts';
 import type { HqTarget } from './hq-client.ts';
 import { mergeEnv, parseRunArgs, QUEUED, runEnv, systemdRunArgs, unitOf, type RunArgs, type ScopePlan } from './run-args.ts';
@@ -182,10 +184,48 @@ const beat = plan ? setInterval(async () => {
 }, BEAT_MS) : null;
 beat?.unref();
 
+/** Why the scope ended, by systemd; `oom-kill` = it met its memory ceiling. A scope that ended well is already gone. */
+const scopeResult = () => new Promise<string>((resolve) => {
+  execFile('systemctl', ['--user', 'show', `${unitOf(lease)}.scope`, '-p', 'Result', '--value'], { timeout: 15_000 }, (_e, out) => resolve(String(out).trim()));
+});
+
+/** To the shell the worker's agent started for this command: its output is what the agent reads, whatever the command was redirected to. */
+function answer(text: string): void {
+  const target = (p: string) => { try { return readlinkSync(p); } catch { return ''; } };
+  let shell = '';
+  try {
+    const stat = readFileSync('/proc/self/stat', 'utf8');
+    const sid = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[3]!;
+    if (/^(?:\S*\/)?(?:ba|da|z|k)?sh$/.test(readFileSync(`/proc/${sid}/cmdline`, 'utf8').split('\0')[0]!)) shell = `/proc/${sid}/fd/1`;
+  } catch { /* no /proc, or the shell is gone */ }
+  const own = target('/proc/self/fd/2');
+  let told = false;
+  if (shell && target(shell) !== own) try {
+    const fd = openSync(shell, constants.O_WRONLY | constants.O_APPEND | constants.O_NONBLOCK | constants.O_NOCTTY);
+    try { writeSync(fd, `\n${text}\n`); told = true; } finally { closeSync(fd); }
+  } catch { /* a socket, or closed: its own stderr */ }
+  // A log file is read later, as the result of the run: it says so too.
+  if (!told || own.startsWith('/') && !own.startsWith('/dev/')) say(text);
+}
+
 async function finish(code: number): Promise<void> {
   if (beat) clearInterval(beat);
-  if (plan && scopeWorks) await stopScope(); // whatever the command left behind goes with the scope
-  if (plan) { try { await call({ op: 'finish', exit_code: code }); } catch { /* hq sweeps a lease whose beats stopped */ } }
+  let memory = false;
+  if (plan && scopeWorks) {
+    await stopScope(); // whatever the command left behind goes with the scope
+    const result = await scopeResult(); // also after a 0: a command may end well on the SIGTERM that follows
+    memory = result === 'oom-kill' && !ended;
+    if (result !== 'success') await run('systemctl', ['--user', 'reset-failed', `${unitOf(lease)}.scope`]);
+  }
+  if (memory) code = MEMORY_STOP_CODE;
+  let times = 1;
+  if (plan) {
+    try {
+      const r = await call({ op: 'finish', exit_code: code, ...(memory ? { memory: { cmd, cwd: process.cwd() } } : {}) });
+      times = (r.body as { times?: number } | null)?.times ?? 1;
+    } catch { /* hq sweeps a lease whose beats stopped */ }
+  }
+  if (memory) answer(memoryStopText({ command: cmd.join(' '), limitMb: Number(/^(\d+)M$/.exec(plan!.memoryMax)?.[1]) || null, where: 'queue', times }));
   process.exit(code);
 }
 
