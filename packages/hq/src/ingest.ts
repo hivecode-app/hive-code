@@ -899,7 +899,10 @@ export class Ingest {
       if (!e?.listening && err instanceof IngestError && err.status < 500 && s(e?.id) && s(e?.identity) && this.hq.identityExists(e.identity)) this.rejected(e, err);
       throw err;
     }
-    if (!e.listening) tellNotes(this.hq.mailbox, e, ack);
+    if (!e.listening) {
+      if (e.op === 'remember') this.hq.memoryFiles.registry.stopWaiting(ack.id);
+      tellNotes(this.hq.mailbox, e, ack);
+    }
     else if (e.op === 'remember' && !ack.notes && (ack.result as { commit?: string } | undefined)?.commit === 'queued') {
       const note = await this.hq.memoryFiles.registry.refusedInTime(ack.id, this.lookMs);
       if (note) {

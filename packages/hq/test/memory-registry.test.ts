@@ -239,6 +239,14 @@ test('a call that waits gets the refusal in its answer, with no message; a write
     assert.equal(hq.mailbox.get('w:2-conflict')!.body, conflict.notes![0]!.body);
 
     slow = true;
+    // The same, while the first call still waits: its client may be gone, so nobody may hear it there.
+    const first = call('w:5', OPEN, 'הכול מחדש', { mode: 'replace' });
+    await new Promise((r) => setTimeout(r, 50));
+    await hq.ingest.receive(entry({ scope: 'project', kind: 'fact', project: 'agent-company', file: OPEN, text: 'הכול מחדש', mode: 'replace' }, 'w:5', 'ac-dev'));
+    assert.equal((await first).notes, undefined);
+    await hq.memoryFiles.registry.kick();
+    assert.ok(hq.mailbox.get('w:5-conflict'));
+
     hq.ingest.lookMs = 20;
     assert.equal((await call('w:4', OPEN, 'הכול מחדש', { mode: 'replace' })).notes, undefined);
     await hq.memoryFiles.registry.kick();

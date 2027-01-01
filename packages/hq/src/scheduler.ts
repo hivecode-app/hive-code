@@ -143,7 +143,7 @@ const BRIEF_FAILED = 'brief_failed';
 /** #224: briefs not taken (or launches failed) in a row before the monitoring lead hears of the task, once. */
 const BRIEF_FAILS = 3;
 
-/** #408: a p0 or p1 not started this long after it was opened: its opener and its lead hear why. */
+/** #408: a p0 not started this long after it was opened: its opener and its lead hear why. */
 export const LATE_START_MS = 10 * 60_000;
 
 /** #224: a node's memory and load are read again before a start when the last read is older than this. */

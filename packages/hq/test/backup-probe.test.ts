@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { makeEnv, until } from './helpers.ts';
+import { makeEnv, until, wakesFor } from './helpers.ts';
 import { parseCharterProbes, registerProbeKinds, type ProbeSpec } from '../src/probes.ts';
 import { backupKind, parseSize, rcloneArgs, readBackups, runBackupProbe, type BackupSpec, type RcloneRun } from '../src/backup-probe.ts';
 
@@ -141,6 +141,7 @@ test('backup in hq: unknown in a row past max_age is told once as blindness, and
     await round();
     assert.equal(toRotem().length, 2);
     assert.match(toRotem()[1]!.body, /shop\/m קורא שוב את b2:mongo-bucket, והגיבוי טרי/);
+    assert.deepEqual(wakesFor(hq, 'probe-shop/m-%'), { waits: 1, wakes: 1 }, 'only the fault wakes');
   } finally { await env.cleanup(); }
 });
 
@@ -168,6 +169,7 @@ test('backup in hq: read on its own every 30 minutes, a stale backup reaches the
     await hq.probes.tick();
     await until(() => toRotem().length === 2);
     assert.match(toRotem()[1]!.body, /shop\/mongo חזר לתקין: הגיבוי השלם האחרון ב-b2:mongo-bucket הוא 2026-12-20_12-00, לפני 2h/);
+    assert.deepEqual(wakesFor(hq, 'probe-shop/mongo-%'), { waits: 1, wakes: 1 }, 'only the fault wakes');
     assert.equal((sum().last_backup as { age_ms: number }).age_ms, 2 * H);
   } finally { await env.cleanup(); }
 });

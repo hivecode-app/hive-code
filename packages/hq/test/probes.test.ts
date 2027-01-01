@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse } from 'yaml';
-import { HANG_MS, makeEnv, until } from './helpers.ts';
+import { HANG_MS, makeEnv, until, wakesFor } from './helpers.ts';
 import { ProbeRunner, loadProbes, parseCharterProbes, parseDuration, runHttpProbe, cachedLookup, DNS_SLOW_MS, DNS_TTL_MS, DNS_STALE_MS, runDiskProbe, runLatencyProbe, parsePing, pingBreaches, sshWitness, sshPingWitness, jitterDigest, backfillLatencyRows, parsePingEvidence, runKubeletProbe, parseKubeletVersions, runRunnersProbe } from '../src/probes.ts';
 import { parseRunners, runnersCommand, runnersRound, durationText } from '../src/runners.ts';
 import { execFileSync } from 'node:child_process';
@@ -101,6 +101,7 @@ test('fail_after consecutive failures → one urgent message to רותם with ev
     outcomes.length = 0; // all ok from here
     await hq.probes.tick();
     assert.ok(toRotem().some((m) => m.kind === 'system' && /api-health חזר לתקין/.test(m.body)));
+    assert.deepEqual(wakesFor(hq, 'probe-%api-health-%'), { waits: 1, wakes: 1 }, 'only the fault wakes');
     assert.equal(hq.inbox.open().length, 0, 'probes never go to the owner directly — רותם asks him');
 
     hq.store.setToggle('rotem/prod-probes', false);

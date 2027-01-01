@@ -281,6 +281,9 @@ export class MemoryRegistry {
     });
   }
 
+  /** The op came again with nobody waiting: the first call may be gone, so a refusal goes as a message. */
+  stopWaiting(op: string): void { this.waiting.get(op)?.(null); }
+
   private refused(o: RegistryOp, suffix: string, body: string): void {
     const note: OpNote = { id: `${o.id}-${suffix}`, body, priority: 'now', ref: o.id };
     const waiting = this.waiting.get(o.id);
