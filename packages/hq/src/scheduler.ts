@@ -562,14 +562,14 @@ export class Scheduler {
 
   /**
    * Where a task that has no machine yet would go (nodes.ts): a node, when the task can run there (a task worker's
-   * task of a project the node lists, whose needs the node has: nodeCanHost) and the node has a free slot; else here.
+   * task of a project the node lists, whose needs the node has: nodeCanHost) and the node has a free slot and no long queue of runs; else here.
    * A task with a machine stays on it: its worktree and session are there.
    */
   placeFor(t: TaskRow, nodeFree: Map<string, number>): string {
     if (t.machine) return t.machine;
     if (!this.nodes || !this.mayLeave(t)) return LOCAL;
     const best = this.nodes.list.filter((n) => this.fits(t, n) && this.store.toggle(nodeToggle(n.def.name))
-      && (nodeFree.get(n.def.name) ?? 0) > 0)
+      && (nodeFree.get(n.def.name) ?? 0) > 0 && this.runsHold(t, n.def.name) == null)
       // A node with the keys first (a task may need them, and a worker there without them moves back), then the most room.
       .sort((a, b) => Number(!!b.def.keys) - Number(!!a.def.keys) || (nodeFree.get(b.def.name) ?? 0) - (nodeFree.get(a.def.name) ?? 0))[0];
     return best?.def.name ?? LOCAL;
