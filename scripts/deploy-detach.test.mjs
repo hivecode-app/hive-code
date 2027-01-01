@@ -130,3 +130,19 @@ test('deploy.sh detaches before it takes the lock, so the detached run is the on
   assert.ok(detach > 0);
   assert.ok(detach < src.indexOf('exec 9>"$DSTATE/lock"'));
 });
+
+test('the scope is stopped: TERM reaches all of it, the deploy rolls back, and the caller gets its code', async () => {
+  const s = setup();
+  writeFileSync(s.deploy, readFileSync(s.deploy, 'utf8').replace('sleep "${WORK_S:-0}"', () => `trap 'sleep 1; echo back >"$FAKE_SD/back"; exit 143' TERM\necho $$ >"$FAKE_SD/deploy.pid"\nsleep "\${WORK_S:-0}"`));
+  const { done } = run(s, { WORK_S: '30' });
+  const pid = join(s.dir, 'deploy.pid');
+  assert.ok(await until(() => existsSync(pid) && readFileSync(pid, 'utf8').trim()));
+  const pgid = Number(readFileSync(`/proc/${readFileSync(pid, 'utf8').trim()}/stat`, 'utf8').split(') ')[1].split(' ')[2]);
+  process.kill(-pgid, 'SIGTERM');
+  const r = await done;
+  assert.equal(r.code, 143, r.out + r.err);
+  assert.ok(existsSync(join(s.dir, 'back')));
+  assert.doesNotMatch(r.err, /נהרגה מבחוץ/);
+  // Time for the rollback before systemd's KILL.
+  assert.match(readFileSync(join(s.dir, 'args'), 'utf8'), /^-p\nTimeoutStopSec=300$/m);
+});

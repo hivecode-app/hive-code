@@ -94,6 +94,46 @@ test('--release gives back the lease the deploy will not run under', async () =>
   assert.deepEqual(hq.seen, [{ op: 'release', identity: 'w', lease: 'lease-9' }]);
 });
 
+test('stopped while it waits in the queue: the place goes back at once', async () => {
+  const hq = await fakeHq([
+    [200, { status: 'queued', lease: 'lease-8', position: 1, message: '' }],
+    ...Array.from({ length: 5000 }, () => [200, { status: 'queued', lease: 'lease-8', position: 1, message: '' }]),
+  ]);
+  const code = await new Promise((resolve) => {
+    const p = spawn(process.execPath, [LEASE, 'test-full'], { env: { PATH: process.env.PATH, ...SHIFT, COMPANY_HQ_URL: hq.url } });
+    p.stderr.once('data', () => p.kill('SIGTERM'));
+    p.on('exit', resolve);
+  });
+  hq.close();
+  assert.equal(code, 143);
+  assert.ok(hq.seen.some((b) => b.op === 'release' && b.lease === 'lease-8'), JSON.stringify(hq.seen.slice(-3)));
+});
+
+test('stopped before hq answered the first request: the lease hq made for it goes back too', async () => {
+  const seen = [];
+  let asked;
+  const first = new Promise((resolve) => { asked = resolve; });
+  const s = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const b = JSON.parse(body);
+      seen.push(b);
+      if (b.op === 'reserve') { asked(); setTimeout(() => res.end(JSON.stringify({ status: 'queued', lease: 'lease-3', message: '' })), 500); } else res.end('{}');
+    });
+  });
+  await new Promise((resolve) => s.listen(0, '127.0.0.1', resolve));
+  const p = spawn(process.execPath, [LEASE, 'test-full'], { env: { PATH: process.env.PATH, ...SHIFT, COMPANY_HQ_URL: `http://127.0.0.1:${s.address().port}` } });
+  const exit = new Promise((resolve) => p.on('exit', resolve));
+  await first;
+  p.kill('SIGTERM');
+  assert.equal(await exit, 143);
+  s.close();
+  // A new lease is asked without a wait, so that its name is known at once.
+  assert.equal(seen[0].wait, 0);
+  assert.ok(seen.some((b) => b.op === 'release' && b.lease === 'lease-3'), JSON.stringify(seen));
+});
+
 test('deploy-checks.sh: the failing step is written for deploy.sh, and the app checks run only for app and all', () => {
   const t = mkdtempSync(join(tmpdir(), 'deploy-checks-'));
   const npm = join(t, 'npm');

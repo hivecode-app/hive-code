@@ -35,11 +35,23 @@ if (!identity || !shift) without('הפריסה לא רצה בתוך משמרת �
 const WAIT_S = Number(env.DEPLOY_LEASE_WAIT_S) || 90;
 
 let lease;
+let asking = null; // the request hq has not answered yet
+// Stopped while it waits: the place in the queue goes back now, not after hq's five minutes. hq makes the lease
+// when it is asked, so a stop before the first answer waits for it, to know which one to give back.
+for (const [sig, code] of [['SIGTERM', 143], ['SIGINT', 130]]) {
+  process.once(sig, async () => {
+    if (!lease) lease = (await asking?.catch(() => null))?.body?.lease;
+    if (lease) await postJson(target, '/v1/lease', { op: 'release', identity, lease }, 10_000).catch(() => {});
+    process.exit(code);
+  });
+}
 let anew = 0;
 for (;;) {
   let r;
   try {
-    r = await postJson(target, '/v1/lease', { op: 'reserve', identity, shift, wait: WAIT_S, ...(lease ? { lease } : { class: cls, note: note || null }) }, (WAIT_S + 30) * 1000);
+    // A new lease is asked without waiting: its name comes back at once, and the wait is on the asks after it.
+    asking = postJson(target, '/v1/lease', { op: 'reserve', identity, shift, ...(lease ? { wait: WAIT_S, lease } : { wait: 0, class: cls, note: note || null }) }, (WAIT_S + 30) * 1000);
+    r = await asking;
   } catch (e) {
     without(`hq לא עונה (${e instanceof Error ? e.message : String(e)})`);
   }
