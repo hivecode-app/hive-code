@@ -3,7 +3,7 @@
 import './lib/deploy-test-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -115,6 +115,13 @@ test('release-build: the job with the key restores no cache, builds nothing and 
   assert.match(jobs.sign, /\n    cache-mode: none\n/);
   assert.doesNotMatch(jobs.sign, /actions\/cache|cache: |flutter-action|npm |gradle/i);
   for (const [, ref] of `${jobs.build}${jobs.sign}`.matchAll(/uses: (\S+)/g)) assert.match(ref, /@[0-9a-f]{40}$/);
-  // The other workflows that run on main: only release-build may write the caches it restores.
-  for (const f of ['company-ci.yml', 'pages.yml']) assert.match(readFileSync(join(REPO, '.github/workflows', f), 'utf8'), /^cache-mode: (read|none)$/m, f);
+  // Any other workflow may run on main, and only release-build may write the caches it restores.
+  const dir = join(REPO, '.github/workflows');
+  for (const f of readdirSync(dir).filter((f) => f !== 'release-build.yml')) {
+    const text = readFileSync(join(dir, f), 'utf8');
+    assert.match(text, /^cache-mode: (read|none)$/m, `${f} can write caches on main`);
+    assert.doesNotMatch(text, /^ +cache-mode: *write/m, `${f} can write caches on main`);
+  }
+  // What company-ci saved on main before that, under the default keys of flutter-action, is not restored.
+  assert.match(jobs.build, /\n          cache-key: release-build-.*\n          pub-cache-key: release-build-/);
 });
