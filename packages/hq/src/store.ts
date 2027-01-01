@@ -1166,8 +1166,9 @@ export class Store {
       GROUP BY identity, task_id, account HAVING COUNT(*) > 1`);
     const keep = this.db.prepare(`UPDATE turn_cache SET ts = @ts, input_tokens = @input, cache_read_input_tokens = @read,
       cache_creation_input_tokens = @write, output_tokens = @output, cost_usd = @cost WHERE shift = @shift AND seq = @seq`);
+    // `+identity`: by the key (shift, seq), not by the index of everything the worker ever did.
     const drop = this.db.prepare(`DELETE FROM turn_cache WHERE shift = @shift AND seq < @seq AND ts < @cutoff
-      AND identity = @identity AND task_id IS @task_id AND account IS @account`);
+      AND +identity = @identity AND task_id IS @task_id AND account IS @account`);
     const fold = this.db.transaction((shift: string) => {
       let n = 0;
       for (const g of sums.all({ shift, cutoff }) as Record<string, unknown>[]) {
