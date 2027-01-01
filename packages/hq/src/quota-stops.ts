@@ -44,7 +44,7 @@ export interface QuotaStopDeps {
   store: Store;
   accounts: AccountManager;
   shifts: ShiftManager;
-  mailbox: Pick<Mailbox, 'tell' | 'label'>;
+  mailbox: Pick<Mailbox, 'tell' | 'label' | 'get'>;
   wakes: Pick<Wakes, 'requeue' | 'pending' | 'hasten'>;
   managerId: string;
   tz: () => string;
@@ -172,13 +172,21 @@ export class QuotaStops {
     }
   }
 
-  /** The stop is over: the worker gets what it did not handle and what to check, its wakes go now, and who heard hears. */
+  /**
+   * The stop is over: the worker gets what it did not handle and what to check, its wakes go now, and who heard hears.
+   * What it answered since (after the move to another account) is not quoted back, and when that is all a person or a
+   * worker wrote into the refused turn and a turn worked since, it already went on: no message, which would only open one more turn.
+   */
   private goOn(s: StopRow, label: string | null, how: 'worked' | 'resumed'): void {
     const tz = this.d.tz();
-    const msgs = JSON.parse(s.msgs) as Msg[];
+    const all = JSON.parse(s.msgs) as Msg[];
+    const msgs = all.filter((m) => this.d.mailbox.get(m.id)?.state !== 'handled');
+    const asked = (ms: Msg[]) => ms.some((m) => m.from !== 'hq');
+    // Only after a turn that worked since: a short `tell` handles a message too, and says nothing of what was cut.
+    const answered = how === 'worked' && asked(all) && !asked(msgs);
     const quoted = msgs.slice(-QUOTE_MAX).map((m) => `- ${this.d.mailbox.label(m.from)} (${m.id}): ${firstLine(m.body)}`);
     const on = label ? ` (${label})` : '';
-    this.d.mailbox.tell({ msg_id: `quota-stop-${s.identity}-${s.at}-resume`, from: 'hq', to: s.identity, kind: 'system', priority: 'now',
+    if (!answered) this.d.mailbox.tell({ msg_id: `quota-stop-${s.identity}-${s.at}-resume`, from: 'hq', to: s.identity, kind: 'system', priority: 'now',
       ...(s.stakes ? { urgency: 'urgent' as const } : {}),
       body: [`Claude סירב ל-turn שלך ב-${hhmm(s.at, tz)} כי ${s.text} נגמרה, והעבודה נעצרה באמצע. ${how === 'worked' ? `עכשיו יש שוב מכסה${on}` : `עכשיו יש חשבון עם מכסה${on}`}, וממשיכים על אותו סשן.`,
         ...(quoted.length ? ['', `הודעות שהגיעו ל-turn שנדחה ולא טופלו${msgs.length > quoted.length ? ` (${quoted.length} האחרונות מתוך ${msgs.length})` : ''}:`, ...quoted] : []),
@@ -186,11 +194,11 @@ export class QuotaStops {
     for (const to of JSON.parse(s.told) as string[]) {
       if (to === OWNER) continue;
       this.d.mailbox.tell({ msg_id: `quota-stop-${s.identity}-${s.at}-back-${to}`, from: 'hq', to, priority: 'later', fyi: true,
-        body: `${this.d.mailbox.label(s.identity)} ממשיך: יש שוב מכסה${on}, והוא קיבל את מה שלא טיפל בו.` });
+        body: `${this.d.mailbox.label(s.identity)} ממשיך: יש שוב מכסה${on}, ${answered ? 'וכבר ענה על מה שחיכה לו' : 'והוא קיבל את מה שלא טיפל בו'}.` });
     }
     this.d.wakes.hasten(s.identity);
     this.db.prepare('DELETE FROM quota_stops WHERE identity = ?').run(s.identity);
-    this.d.store.emit('quota.stop_over', s.identity, { how, since: s.at, account: label });
+    this.d.store.emit('quota.stop_over', s.identity, { how, since: s.at, account: label, ...(answered ? { answered } : {}) });
   }
 
   /** One line per stop, for the owner's "all full" item. */

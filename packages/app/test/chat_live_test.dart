@@ -104,6 +104,29 @@ void main() {
     expect(hq.requests.where((p) => p.contains('note-1')), isEmpty, reason: 'hq stored it handled');
   }, timeout: const Timeout(Duration(seconds: 20)));
 
+  // a question sent in the turn that went on after a move to another account, then text, a result and one more turn.
+  test('a question asked mid-turn comes into the open chat by itself, once, where it was asked', () async {
+    final (b, hq) = await up();
+    b.showConversation('yoav'); // as ChatScreen does
+    await b.openConversation('yoav');
+    Map<String, dynamic> e(int seq, String kind, Map<String, dynamic> body) =>
+        {'seq': seq, 'ts': seq * 100, 'type': 'engine.$kind', 'identity': 'yoav', 'data': {'shift': 'yoav-4', 'seq': seq, 'ev': {'kind': kind, ...body}}};
+    final item = {'id': 9, 'kind': 'ask', 'state': 'open', 'blocking': false, 'urgency': 'normal', 'from_identity': 'yoav', 'title': 'לפרסם?', 'body': 'לפרסם?', 'ref': 'q-9', 'created_at': 20250};
+    hq.send(e(201, 'user_echo', {'uuid': 'u', 'text': '[Message from hq (hq) · urgency: normal · account-switch-yoav-4-1]\nהמשך מאיפה שעצרת.'}));
+    hq.send(e(202, 'tool_use', {'toolUseId': 't1', 'name': 'mcp__company__ask', 'input': {'question': 'לפרסם?'}}));
+    hq.inbox = [item];
+    hq.asks = [{'id': 'q-9', 'question': 'לפרסם?', 'options': ['כן', 'לא'], 'from_identity': 'yoav', 'state': 'open'}];
+    hq.send({'seq': 203, 'ts': 20250, 'type': 'inbox.new', 'identity': 'yoav', 'data': item});
+    hq.send(e(204, 'text', {'text': 'ממשיך.', 'messageId': 'a'}));
+    hq.send(e(205, 'result', {'subtype': 'success', 'isError': false}));
+    hq.send(e(206, 'user_echo', {'uuid': 'u2', 'text': '[Message from hq (hq) · urgency: normal · quota-stop-yoav-1-resume]\nהמשך'}));
+    hq.send(e(207, 'text', {'text': 'הכרטיס מחכה לך.', 'messageId': 'b'}));
+    await until(() => ids(b).contains('ask:q-9'));
+    expect(ids(b).where((i) => i == 'ask:q-9'), hasLength(1));
+    expect(ids(b), containsAllInOrder(['ask:q-9', 't:b']));
+    expect(b.data!.waiting.any((w) => w.askId == 'q-9' && w.state == WaitState.open), isTrue, reason: 'the strip counts it');
+  }, timeout: const Timeout(Duration(seconds: 20)));
+
   test('a reply that arrives while the history loads is kept', () async {
     final (b, hq) = await up();
     hq.messagesDelay = const Duration(milliseconds: 400);

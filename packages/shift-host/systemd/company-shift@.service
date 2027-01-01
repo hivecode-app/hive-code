@@ -1,3 +1,6 @@
+# The one source of a shift's limits, on hq's machine and on every other one: scripts/node-install.sh writes the unit there from
+# this file (scripts/lib/shift-unit.sh), so a line added here reaches them with the next deploy of hq. scripts/install.sh, the
+# first install of a company, writes the same limits (install.test.mjs checks it).
 # One shift = one instance: company-shift@<shift>.service (e.g. company-shift@yoav-3).
 # Persistent template, NOT systemd-run: transient units do not survive a reboot
 # (bet 3). hq writes ~/.local/state/agent-company/shifts/<shift>/host-args.json,
@@ -37,6 +40,12 @@ OOMScoreAdjust=500
 # Applied by `daemon-reload` to the shifts already running too (MemoryHigh; Slice and Nice only to new ones).
 Slice=app-shifts.slice
 MemoryHigh=4G
+# Past MemoryHigh the kernel moves memory to swap, and with no limit one shift takes the machine's swap too: one that had none of
+# these limits held 21GB and 6.2GB of swap. Of 2,475 shifts measured over 12 days, it alone went over 1G (the next: 623MB).
+MemorySwapMax=1G
+# When the OOM killer takes a process of the shift (the slice's MemoryMax, or the whole machine), it is that process alone, and
+# the worker reads `Killed`. The default (stop) ends the whole shift there, conversation and all.
+OOMPolicy=continue
 # mixed: SIGTERM to the host only (it closes claude's stdin gracefully), SIGKILL to the rest on timeout
 KillMode=mixed
 TimeoutStopSec=20

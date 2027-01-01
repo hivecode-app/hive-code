@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Set up (or update) a node: another machine that takes task shifts over ssh (packages/hq/src/nodes.ts).
 #   scripts/node-install.sh <node>            full setup, idempotent: tools, checkouts, claude, gh, the shift unit
-#   scripts/node-install.sh <node> --update   the engine there to this checkout's commit (scripts/deploy.sh hq runs it)
+#   scripts/node-install.sh <node> --update   the engine there to this checkout's commit, and the shift units (scripts/deploy.sh hq runs it)
 #   scripts/node-install.sh <node> --projects  only the toolchains and the projects' checkouts (after adding a project)
 #   scripts/node-install.sh <node> --keys      what a task needs beyond code: ssh to the clusters, to this machine and to the other nodes, the registry login, the projects' keys (below)
 # <node> is a name in hq.config.json `nodes`. The node mirrors this machine's paths: $HOME is this machine's $HOME there too (a
 # directory, not a user: the shifts run as the node's existing user, root when there is no other), so worktrees,
 # sockets and shift dirs are the same paths on both sides. Nothing there is touched beyond those paths, /usr/local
-# (node, gh), and /etc/systemd/system/company-shift@.service. Never this machine's ~/.claude (dir-0016).
+# (node, gh), and /etc/systemd/system (company-shift@.service and its slice). Never this machine's ~/.claude (dir-0016).
 # A node with `ownLogin` (a machine with a user of its own: a laptop, a second server) is set up as that user, and only under
 # ~/.local/share/agent-company, ~/.local/state/agent-company, ~/.config/systemd/user and the checkouts: its packages,
 # ~/.claude (its login, CLAUDE.md), git identity and gh login stay as they are, and what is missing is only reported.
@@ -44,6 +44,17 @@ if [[ "$mode" == "--token" ]]; then
   exit 2
 fi
 
+# The engine a node gets is this checkout's commit, fetched there from its own origin: both are the repo the company runs
+# from (lib/engine-repo.sh). --keys brings no code.
+# shellcheck source=lib/engine-repo.sh
+source "$here/lib/engine-repo.sh"
+if [[ "$mode" != "--keys" ]]; then
+  engine_repo_expected "$CONFIG" && engine_repo_check "$(git -C "$repo" remote get-url origin 2>/dev/null || true)" "$repo" \
+    || { echo "node-install: $ENGINE_REPO_ERR" >&2; exit 1; }
+fi
+# shellcheck source=lib/shift-unit.sh
+source "$here/lib/shift-unit.sh"
+
 sha="$(git -C "$repo" rev-parse HEAD)"
 pinned="$(sed -n "s/^export const PINNED_VERSION = '\(.*\)';/\1/p" "$repo/packages/adapter/src/binary.ts")"
 current="$(readlink "$HOME/.local/share/agent-company/claude/current" 2>/dev/null || echo "$pinned")"
@@ -71,6 +82,12 @@ ours() { # <path>: dies when it is there and is not ours (ownLogin only)
 
 update_engine() {
   ours "$ENGINE"
+  if [[ -n "$ENGINE_REPO" ]]; then
+    local url rc=0
+    url="$(on "git -C $ENGINE remote get-url origin 2>/dev/null || true" </dev/null)" || rc=$?
+    ((rc == 0)) || { echo "node-install: $name does not answer (ssh)" >&2; exit 1; }
+    engine_repo_check "$url" "$ENGINE ב-$name" || { echo "node-install: $ENGINE_REPO_ERR" >&2; exit 1; }
+  fi
   on "set -e; cd $ENGINE; git fetch --quiet origin; before=\$(git rev-parse HEAD); git checkout --quiet --detach $sha
       if [ ! -d node_modules ] || ! git diff --quiet \$before $sha -- package-lock.json; then npm ci --no-audit --no-fund >/dev/null; fi"
   # `company-run` (reserve, resources-design.md): on the PATH of a shift here, which is /usr/local/bin and not ~/.local/bin.
@@ -87,7 +104,42 @@ update_engine() {
   say "המנוע על ${sha:0:7}, claude $current"
 }
 
-if [[ "$mode" == "--update" ]]; then update_engine; exit 0; fi
+# The unit of a shift there and the slice of all of them: this machine's own files (lib/shift-unit.sh), so the limits are the
+# same, but for the nodes' lower ceiling (app-shifts.node.conf). With --update too, so a deploy of hq brings a changed limit.
+install_units() {
+  local src="$repo/packages/shift-host/systemd" dir sc kind=system SPATH=/usr/local/bin:/usr/bin:/bin tmp slice mem high live=""
+  if [[ "$own" == 1 ]]; then
+    # The shifts' PATH is its user's login PATH (~/.local/bin, ~/go/bin, /usr/local/go/bin, ~/flutter/bin), after $BIN: a tool
+    # its user has is a tool the shifts have.
+    # With a fixed PATH, kubectl, go and flutter there were not found.
+    local login_path
+    login_path="$(on 'bash -lc '"'"'printf %s "$PATH"'"'"'' </dev/null | tr ':' '\n' | awk -v bin="$BIN" 'NF && $0 != bin && !seen[$0]++' | paste -sd: -)"
+    SPATH="$BIN:${login_path:-/usr/local/bin:/usr/bin:/bin}"
+    kind=user dir="$H/.config/systemd/user" sc="XDG_RUNTIME_DIR=/run/user/\$(id -u) systemctl --user"
+  else
+    dir=/etc/systemd/system sc=systemctl
+  fi
+  mem="$(on "awk '/^MemTotal:/ { print \$2 }' /proc/meminfo" </dev/null)" || mem=""
+  high="$(shift_memory_high_node "$mem")" || exit 1
+  tmp="$(mktemp -d)" slice="$(shift_slice_node "$kind")"
+  mkdir "$tmp/$slice.d"
+  shift_unit_node "$src/company-shift@.service" "$name" "$H" "$ENGINE" "$NSTATE" "$SPATH" "$kind" "$high" >"$tmp/company-shift@.service"
+  cp "$src/app-shifts.slice" "$tmp/$slice"
+  cp "$src/app-shifts.node.conf" "$tmp/$slice.d/node.conf"
+  tar -C "$tmp" --mode=u=rwX,go=rX -cf - company-shift@.service "$slice" "$slice.d" \
+    | on "install -d $dir && tar -C $dir --no-same-owner -xf - && $sc daemon-reload" || { rm -rf "$tmp"; echo "node-install: the shift units were not written on $name" >&2; exit 1; }
+  rm -rf "$tmp"
+  # daemon-reload gives the shifts already running their memory limits; Nice and OOMScoreAdjust are set per process.
+  if [[ "$own" == 1 ]]; then
+    live="$({ cat "$here/lib/shift-limits.sh"; echo "SHIFT_TEMPLATE=$dir/company-shift@.service XDG_RUNTIME_DIR=/run/user/\$(id -u) shift_limits_live"; } | on "bash -s")" || live=""
+    live="${live:-Nice ו-OOMScoreAdjust לא עודכנו במשמרות שכבר רצות שם, רק בחדשות}"
+  else
+    live="Nice ו-OOMScoreAdjust חלים שם רק על משמרות חדשות"
+  fi
+  say "יחידות המשמרת (company-shift@ וה-slice שלהן) על ${sha:0:7}; $live"
+}
+
+if [[ "$mode" == "--update" ]]; then update_engine; install_units; exit 0; fi
 
 # ── --keys: a task on the node runs end to end (build, push an image, deploy to dev, read the clusters) like here
 #    (task 1596, 08/11/2026: 70% of the tasks were kept on the main server, most for a key the node did not have).
@@ -239,7 +291,7 @@ clone() { # <owner/name> <path> [branch or commit]; stdin closed: inside `while 
         [ -z '$to' ] || git -C $2 checkout --quiet '$to' || echo 'node-install: $2 not at $to (missing in origin?)' >&2; fi" </dev/null
 }
 # A repo as it is here: its origin, and its branch (or commit, when detached).
-slug() { git -C "$1" remote get-url origin 2>/dev/null | sed -nE 's#^(git@github\.com:|https://github\.com/)##p' | sed -E 's#\.git$##'; }
+slug() { engine_repo_slug "$(git -C "$1" remote get-url origin 2>/dev/null)"; }
 # Repos inside a checkout that git there does not track (a project's server/ and reference/*): the same, at the same path
 # and commit (scripts/repo-sync.sh; nodes.ts nestedRepos finds the same ones).
 pins=()
@@ -320,71 +372,14 @@ if [[ "$own" == 1 ]]; then
 # ── the shift unit as a unit of its user (nodes.ts SC), like the shifts here; linger keeps it up with no login ──
 on "[ \"\$(loginctl show-user \$(id -un) -p Linger --value 2>/dev/null)\" = yes ] || sudo -n loginctl enable-linger \$(id -un)" \
   || { echo "node-install: linger is off there and sudo wants a password: loginctl enable-linger there first" >&2; exit 1; }
-# The shifts' PATH is its user's login PATH (~/.local/bin, ~/go/bin, /usr/local/go/bin, ~/flutter/bin), after $BIN: a tool
-# its user has is a tool the shifts have. Until 08/11/2026 it was $BIN:/usr/local/bin:/usr/bin:/bin, and kubectl, sops, go
-# and flutter on ci-host were there and not found, so tasks moved to the main server for tools it had (task 1596).
-login_path="$(on 'bash -lc '"'"'printf %s "$PATH"'"'"'' </dev/null | tr ':' '\n' | awk -v bin="$BIN" 'NF && $0 != bin && !seen[$0]++' | paste -sd: -)"
-SPATH="$BIN:${login_path:-/usr/local/bin:/usr/bin:/bin}"
-on "install -d $H/.config/systemd/user && cat > $H/.config/systemd/user/company-shift@.service && XDG_RUNTIME_DIR=/run/user/\$(id -u) systemctl --user daemon-reload" <<UNIT
-# Written by agent-company scripts/node-install.sh: one task shift of hq on the main server (nodes.ts). Do not edit here.
-[Unit]
-Description=agent-company shift %i (node $name)
-StartLimitIntervalSec=300
-StartLimitBurst=5
-
-[Service]
-Type=simple
-Environment=HOME=$H
-Environment=DISABLE_AUTOUPDATER=1
-Environment=PATH=$SPATH
-WorkingDirectory=$H
-UMask=0077
-ExecStart=/usr/bin/env node $ENGINE/packages/shift-host/src/cli.ts --args-file $NSTATE/shifts/%i/host-args.json
-Restart=on-failure
-RestartSec=1
-RestartPreventExitStatus=75 76 2
-KillMode=mixed
-TimeoutStopSec=20
-
-[Install]
-WantedBy=default.target
-UNIT
-say "company-shift@.service (systemd --user, linger)"
+install_units
 say "המשמרות רצות על הטוקן של החשבון ש-hq בוחר, וה-~/.claude שם לא משמש להתחברות"
 peers || say "לא כל ה-ssh בינו לשאר השרתים עובד (למעלה): להריץ שוב scripts/node-peers.sh $name"
 leftover_token
 exit 0
 fi
 
-# ── the shift unit: one instance per shift, like here, as a system unit of the node's user ──
-on "cat > /etc/systemd/system/company-shift@.service && systemctl daemon-reload" <<EOF
-# Written by agent-company scripts/node-install.sh: one task shift of hq on the main server (nodes.ts). Do not edit here.
-[Unit]
-Description=agent-company shift %i (node $name)
-StartLimitIntervalSec=300
-StartLimitBurst=5
-
-[Service]
-Type=simple
-Environment=HOME=$H
-Environment=DISABLE_AUTOUPDATER=1
-# The shifts run as root here (the node has no other user, and none is added: dir-0005). Claude Code refuses
-# bypassPermissions as root unless told this is a machine of its own; this node is one, for these shifts.
-Environment=IS_SANDBOX=1
-Environment=PATH=/usr/local/bin:/usr/bin:/bin
-WorkingDirectory=$H
-UMask=0077
-ExecStart=/usr/bin/env node $ENGINE/packages/shift-host/src/cli.ts --args-file $NSTATE/shifts/%i/host-args.json
-Restart=on-failure
-RestartSec=1
-RestartPreventExitStatus=75 76 2
-KillMode=mixed
-TimeoutStopSec=20
-
-[Install]
-WantedBy=multi-user.target
-EOF
-say "company-shift@.service"
+install_units
 
 peers || say "לא כל ה-ssh בינו לשאר השרתים עובד (למעלה): להריץ שוב scripts/node-peers.sh $name"
 leftover_token
