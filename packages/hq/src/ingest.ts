@@ -346,7 +346,13 @@ export class Ingest {
           links, tasks: taskIds(a.tasks),
           // The past goes first: the card folds a long text, and this is what he decides by.
           body: [past ? `${past}\n` : '', what, s(a.pr) && !links.some((l) => l.kind === 'pr') ? `שינוי בקוד: ${String(a.pr)}` : '', risk].filter(Boolean).join('\n') });
-        return { ok: true, id: e.id, ref: `inbox-${item.id}`, ...(past ? { result: { past } } : {}) };
+        // Every open GO asks him by itself, a newer one hides nothing. So the worker hears what else of its own is still
+        // open, and closes what this one replaces; hq closes nothing by itself. An access request is not its to close.
+        const others = inbox.open().filter((i) => i.kind === 'go' && i.from_identity === e.identity && i.id !== item.id && !i.ref?.startsWith('acc-'))
+          .map((i) => ({ ref: `inbox-${i.id}`, headline: i.headline ?? i.title }));
+        const result = { ...(past ? { past } : {}), ...(others.length ? { open_gos: others,
+          open_gos_note: 'These GO requests of yours are still open too, each asked on its own. If this one replaces any of them, close it now: withdraw_go(ref, outcome="withdrawn"). Leave open what is about something else.' } : {}) };
+        return { ok: true, id: e.id, ref: `inbox-${item.id}`, ...(Object.keys(result).length ? { result } : {}) };
       }
       case 'open_ticket':
         need('repo'); need('title');

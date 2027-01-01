@@ -1506,14 +1506,11 @@ class PrCardView extends StatelessWidget {
 /// buttons inside it, always there; a tap on the card itself opens or closes the details, and never starts an
 /// answer (quoting is a swipe or a long press). One tap decides: the card folds at once to what was asked and
 /// "אישרת · 02:14", with "ביטול" for 5 seconds, and stays so; a tap opens the whole question and all its options,
-/// the chosen one marked. A GO with a newer one from the same worker folds to "הוחלפה בבקשה חדשה". The same object as on home and in the notification.
+/// the chosen one marked. The same object as on home and in the notification.
 class AskCardView extends StatefulWidget {
-  const AskCardView({super.key, required this.card, required this.onOther, this.superseded = false, this.flash = false});
+  const AskCardView({super.key, required this.card, required this.onOther, this.flash = false});
   final AskCard card;
   final VoidCallback onOther;
-
-  /// A GO with a newer one open from the same worker.
-  final bool superseded;
 
   /// Lit for a moment: the row of what waits for him just brought it here.
   final bool flash;
@@ -1548,7 +1545,7 @@ class _AskCardViewState extends State<AskCardView> {
     final pending = decision?.phase == AnswerPhase.taken && card.state == AskState.answered ? null : decision;
     final wait = store.data?.waiting.where((w) => w.askId != null && w.askId == card.askId).firstOrNull;
     final notNow = go && wait?.state == WaitState.notNow && card.state == AskState.open;
-    final closed = widget.superseded || notNow || (card.state != AskState.open && card.state != AskState.pending);
+    final closed = notNow || (card.state != AskState.open && card.state != AskState.pending);
     final check = card is CheckCard;
     final label = go
         ? UiCopy.copy.approvalRequestFrom(from)
@@ -1601,7 +1598,7 @@ class _AskCardViewState extends State<AskCardView> {
       );
     }
     if (pending != null || closed) {
-      final (:icon, :text) = pending != null ? (icon: pendingIcon(pending), text: pendingLine(pending)) : closedLine(card, superseded: widget.superseded, notNow: notNow);
+      final (:icon, :text) = pending != null ? (icon: pendingIcon(pending), text: pendingLine(pending)) : closedLine(card, notNow: notNow);
       final VoidCallback? undo = pending != null
           ? undoOf(store, pending)
           : notNow

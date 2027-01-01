@@ -23,6 +23,8 @@ data class InboxItem(
     val goLabel: String? = null,
     /** The worker's line in his words (request_go / ask headline): what a notification says first. */
     val headline: String? = null,
+    /** He said "לא עכשיו" (hq `snoozed_at`): still open, but not counted, as in the app. */
+    val putOff: Boolean = false,
 )
 
 data class Ask(
@@ -104,6 +106,7 @@ object HqJson {
                 ref = o.optStringOrNull("ref"),
                 createdAt = o.optLong("created_at"),
                 headline = o.optStringOrNull("headline"),
+                putOff = !o.isNull("snoozed_at"),
             )
         }
     }

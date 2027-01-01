@@ -14,7 +14,7 @@ class TasksData {
   /// What he answered "not now": still his, below what waits.
   late final List<HomeWait> putOff = [
     for (final w in h.d.waiting)
-      if (w.state == WaitState.notNow && !h.d.superseded(w))
+      if (w.state == WaitState.notNow)
         if (h.waitOf(w) case final wait when h.project == null || wait.project == h.project) wait,
   ];
 
