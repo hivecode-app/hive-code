@@ -36,7 +36,7 @@ function languageRules(n: CompanyNames): string {
     + 'Text in another language is sent back to you for a rewrite (dir-0002). These instructions are in English; that does not change the language you write in. '
     + (n.githubLanguage === 'en'
       ? '**Everything written to a repo or to GitHub is in English**: code, comments, commits, branches, PR titles and bodies, issues, review comments and developer docs. '
-      : `**What you write on GitHub is in ${LANGUAGE_NAME[n.githubLanguage]}**: PR titles and bodies, issues and review comments, also where a skill says English. Lines that a tool reads (\`reviewed: <sha>\`, \`**Decision: approve**\`, \`Closes #12\`) stay exactly as given. `
+      : `**What you write on GitHub is in ${LANGUAGE_NAME[n.githubLanguage]}**: PR titles and bodies, issues and review comments, also where a skill says English. Lines that a tool reads (\`## Independent review\` and the other review headings, \`reviewed: <sha>\`, \`fixed-after-narrow: <sha>\`, \`**Decision: approve**\`, \`Closes #12\`) stay exactly as given. `
         + '**Everything in a repo is in English**: code, comments, commits, branches and developer docs. ')
     + 'A document for someone who is not a developer stays in the owner\'s language, even in a repo.';
 }
