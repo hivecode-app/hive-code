@@ -7,7 +7,8 @@ import androidx.core.app.NotificationManagerCompat
 /**
  * How each kind of notification vibrates, in ms: wait, on, off, on... The only place to tune it. Android never changes
  * the vibration of a channel that exists, so the pattern is part of the channel's id: a new number here is a new
- * channel, and [Channels.ensure] moves his settings to it.
+ * channel, and [Channels.ensure] moves his settings to it. Going back to numbers that were already in use brings that
+ * channel back as he left it then.
  */
 object Vibrations {
     /** One short pulse. */
@@ -47,12 +48,15 @@ object Channels {
     /** [id], or the channel that replaced it: a button on a notification from before an app update still names the old one. */
     fun current(id: String): String = current.entries.firstOrNull { (key, _) -> id == key || id.startsWith("$key-v") }?.value ?: id
 
-    /** One at a time: the sync thread and a button's receiver both call it. */
+    /**
+     * One at a time: the sync thread and a button's receiver both call it. Deleting a channel takes its notifications off
+     * the screen, so only a caller that posts them all again removes the replaced ones ([removeOld]).
+     */
     @Synchronized
-    fun ensure(context: Context) {
+    fun ensure(context: Context, removeOld: Boolean = true) {
         val nm = NotificationManagerCompat.from(context)
         val existing = nm.notificationChannelsCompat
-        fun ch(key: String, vibration: LongArray, name: String, desc: String) = replace(nm, existing, key, vibration) { id ->
+        fun ch(key: String, vibration: LongArray, name: String, desc: String) = replace(nm, existing, key, vibration, removeOld) { id ->
             NotificationChannelCompat.Builder(id, NotificationManagerCompat.IMPORTANCE_HIGH).setName(name).setDescription(desc)
         }
         ch(BLOCKING_KEY, Vibrations.WAITING, "מחכה לך", "שאלה חוסמת ובקשת אישור. שלושה רטטים קצרים")
@@ -73,27 +77,27 @@ object Channels {
      */
     private fun replace(
         nm: NotificationManagerCompat, existing: List<NotificationChannelCompat>, key: String, vibration: LongArray,
-        builder: (String) -> NotificationChannelCompat.Builder,
+        removeOld: Boolean, builder: (String) -> NotificationChannelCompat.Builder,
     ) {
         val id = id(key, vibration)
         val (conversations, channels) = existing.partition { it.conversationId != null }
         val old = channels.filter { it.id != id && current(it.id) == id }
 
         fun create(newId: String, from: NotificationChannelCompat?, conversation: String? = null) {
-            fun build() = builder(newId).setVibrationPattern(vibration)
+            fun build(withSound: Boolean) = builder(newId).setVibrationPattern(vibration)
                 // A channel from before the patterns never had vibration on, so there "off" was not his choice.
                 .setVibrationEnabled(from == null || !hadPattern(from, key) || from.shouldVibrate())
                 .apply {
                     if (conversation != null) setConversationId(id, conversation)
                     if (from != null) {
-                        setSound(from.sound, from.audioAttributes)
+                        if (withSound) setSound(from.sound, from.audioAttributes)
                         setLightsEnabled(from.shouldShowLights()).setLightColor(from.lightColor).setShowBadge(from.canShowBadge())
                     }
                 }
-            nm.createNotificationChannel(build().build())
+            val withSound = soundOrNot { nm.createNotificationChannel(build(it).build()) }
             // Lowered only now: Android goes back to the first importance when he turns a blocked channel on again.
             if (from != null && from.importance < NotificationManagerCompat.IMPORTANCE_HIGH) {
-                nm.createNotificationChannel(build().setImportance(from.importance).build())
+                nm.createNotificationChannel(build(withSound).setImportance(from.importance).build())
             }
         }
 
@@ -103,10 +107,22 @@ object Channels {
                 if (conversations.none { it.parentChannelId == id && it.conversationId == c.conversationId }) {
                     create("$id : ${c.conversationId}", c, c.conversationId)
                 }
-                nm.deleteNotificationChannel(c.id)
+                if (removeOld) nm.deleteNotificationChannel(c.id)
             }
-            nm.deleteNotificationChannel(o.id)
+            if (removeOld) nm.deleteNotificationChannel(o.id)
         }
+    }
+
+    /**
+     * Android can refuse a channel whose sound this app may not read, such as his own audio file. Then it is created with
+     * the default sound: without a channel there would be no notification at all. True when the sound was taken.
+     */
+    internal fun soundOrNot(create: (withSound: Boolean) -> Unit): Boolean = try {
+        create(true)
+        true
+    } catch (_: SecurityException) {
+        create(false)
+        false
     }
 
     private fun hadPattern(c: NotificationChannelCompat, key: String) = (c.parentChannelId ?: c.id) != key
@@ -118,6 +134,13 @@ object Channels {
         else -> BLOCKING
     }
 
-    /** The channel of the one summary that alerts for many items: an urgent incident among the new ones is felt as one. */
-    fun forSummary(newKinds: List<Pair<String, String>>): String = forKinds(newKinds).takeIf { it == URGENT_PROD } ?: BLOCKING
+    /**
+     * The channel of the one summary that alerts for many items: an urgent incident among the new ones is felt as one,
+     * unless he blocked that channel: the other items still have to reach him.
+     */
+    fun forSummary(newKinds: List<Pair<String, String>>, urgentBlocked: Boolean): String =
+        if (!urgentBlocked && forKinds(newKinds) == URGENT_PROD) URGENT_PROD else BLOCKING
+
+    fun isBlocked(context: Context, id: String): Boolean =
+        NotificationManagerCompat.from(context).getNotificationChannelCompat(id)?.importance == NotificationManagerCompat.IMPORTANCE_NONE
 }

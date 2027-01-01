@@ -39,8 +39,19 @@ class ChannelsTest {
 
     @Test
     fun `the summary of many items is felt as an incident only when a new one is`() {
-        assertEquals(Channels.URGENT_PROD, Channels.forSummary(listOf("ask" to "normal", "incident" to "urgent")))
-        assertEquals(Channels.BLOCKING, Channels.forSummary(listOf("login" to "normal", "ask" to "urgent")))
-        assertEquals(Channels.BLOCKING, Channels.forSummary(emptyList()))
+        assertEquals(Channels.URGENT_PROD, Channels.forSummary(listOf("ask" to "normal", "incident" to "urgent"), urgentBlocked = false))
+        assertEquals(Channels.BLOCKING, Channels.forSummary(listOf("ask" to "normal", "incident" to "urgent"), urgentBlocked = true))
+        assertEquals(Channels.BLOCKING, Channels.forSummary(listOf("login" to "normal", "ask" to "urgent"), urgentBlocked = false))
+        assertEquals(Channels.BLOCKING, Channels.forSummary(emptyList(), urgentBlocked = false))
+    }
+
+    @Test
+    fun `a sound Android refuses leaves a channel without it, not no channel`() {
+        val tries = mutableListOf<Boolean>()
+        assertEquals(false, Channels.soundOrNot { withSound -> tries += withSound; if (withSound) throw SecurityException("sound uri") })
+        assertEquals(listOf(true, false), tries)
+        tries.clear()
+        assertEquals(true, Channels.soundOrNot { tries += it })
+        assertEquals(listOf(true), tries)
     }
 }

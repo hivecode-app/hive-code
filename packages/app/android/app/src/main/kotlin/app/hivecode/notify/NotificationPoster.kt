@@ -81,7 +81,7 @@ object NotificationPoster {
         // One badge source (§5.6): the app's own counter while Flutter runs, else hq's open items.
         val count = WaitingCount.flutter ?: snap.items.size
         summary(context, count, byWorker.map { (wid, items) -> identity(snap, wid).name to messageText(items.first(), snap) },
-            alert = many && new.isNotEmpty() && !quiet, channel = Channels.forSummary(new.map { it.kind to it.urgency }))
+            alert = many && new.isNotEmpty() && !quiet, channel = Channels.forSummary(new.map { it.kind to it.urgency }, Channels.isBlocked(context, Channels.URGENT_PROD)))
     }
 
     /** The group summary carries the launcher badge number = waiting count. Never posted without a conversation under it. */
@@ -289,7 +289,7 @@ object NotificationPoster {
     fun showState(context: Context, call: ActionCall, state: UndoState) {
         val nm = NotificationManagerCompat.from(context)
         if (!nm.areNotificationsEnabled()) return
-        Channels.ensure(context)
+        Channels.ensure(context, removeOld = false)
         val who = Identity(call.identityId, call.name, "", call.symbol, null,
             if (call.ephemeral) "ephemeral" else "resident", null, false)
         val b = NotificationCompat.Builder(context, Channels.current(call.channel))
