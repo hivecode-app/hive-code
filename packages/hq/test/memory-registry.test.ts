@@ -217,6 +217,43 @@ test('replace with a stale base_sha fails, the worker gets the new text, and the
   } finally { await done(); }
 });
 
+test('a call that waits gets the refusal in its answer, with no message; a write that took too long sends one', async () => {
+  let slow = false;
+  const { hq, main, done } = await setup((base) => async (cmd, args, cwd) => {
+    if (slow && args[0] === 'fetch') await new Promise((r) => setTimeout(r, 300));
+    return base(cmd, args, cwd);
+  });
+  try {
+    hq.ingest.lookMs = 120_000; // a busy machine is slow, and that is not what is checked here
+    const call = (id: string, file: string, text: string, extra: Record<string, unknown> = {}) =>
+      hq.ingest.receive({ ...entry({ scope: 'project', kind: 'fact', project: 'agent-company', file, text, ...extra }, id, 'ac-dev'), listening: true });
+    assert.equal((await call('w:1', LOG, '- נכנס')).notes, undefined);
+    assert.equal(main(LOG), '# יומן\n- נכנס', 'in by the time the call is answered');
+    const conflict = await call('w:2', OPEN, 'הכול מחדש', { mode: 'replace' });
+    assert.match(conflict.notes![0]!.body, /לא צירפת `base_sha`/);
+    const invalid = await call('w:3', LOG, '- ראו [כאן](nope.md)');
+    assert.match(invalid.notes![0]!.body, /מצביע על קובץ שלא קיים/);
+    assert.deepEqual([hq.mailbox.get('w:2-conflict'), hq.mailbox.get('w:3-invalid')], [undefined, undefined]);
+    // The answer was lost on the way: the op comes again with nobody waiting, and the same words go as a message.
+    await hq.ingest.receive(entry({ scope: 'project', kind: 'fact', project: 'agent-company', file: OPEN, text: 'הכול מחדש', mode: 'replace' }, 'w:2', 'ac-dev'));
+    assert.equal(hq.mailbox.get('w:2-conflict')!.body, conflict.notes![0]!.body);
+
+    slow = true;
+    // The same, while the first call still waits: its client may be gone, so nobody may hear it there.
+    const first = call('w:5', OPEN, 'הכול מחדש', { mode: 'replace' });
+    await new Promise((r) => setTimeout(r, 50));
+    await hq.ingest.receive(entry({ scope: 'project', kind: 'fact', project: 'agent-company', file: OPEN, text: 'הכול מחדש', mode: 'replace' }, 'w:5', 'ac-dev'));
+    assert.equal((await first).notes, undefined);
+    await hq.memoryFiles.registry.kick();
+    assert.ok(hq.mailbox.get('w:5-conflict'));
+
+    hq.ingest.lookMs = 20;
+    assert.equal((await call('w:4', OPEN, 'הכול מחדש', { mode: 'replace' })).notes, undefined);
+    await hq.memoryFiles.registry.kick();
+    assert.ok(hq.mailbox.get('w:4-conflict'), 'not known in time: a message');
+  } finally { await done(); }
+});
+
 test('three conflicts in a row go to the owner of the automation (adi), not to Ran', async () => {
   const { hq, add, done } = await setup();
   try {

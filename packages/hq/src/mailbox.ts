@@ -344,7 +344,7 @@ export class Mailbox {
    * The stdin envelope (B.4): the worker knows who it's from and replies with `ref`. An attached image is
    * a path on this machine: Read on it shows the worker the image itself.
    */
-  envelope(m: Pick<MessageRow, 'id' | 'from_identity' | 'urgency' | 'body' | 'kind' | 'ref'> & { attachments?: AttachmentDTO[] | null; dictated?: number }): string {
+  envelope(m: Pick<MessageRow, 'id' | 'from_identity' | 'urgency' | 'body' | 'kind' | 'ref'> & { attachments?: AttachmentDTO[] | null; dictated?: number; fyi?: number; created_at?: number }): string {
     const ref = m.ref ? ` · ref: ${m.ref}` : '';
     const files = (m.attachments ?? []).map((a) => this.uploads?.description(a.id) ?? '[attached file: the file is not on the server]');
     // His messages end with a line in his language: the turn that answers him stays in it (ownerLanguageReminder).
@@ -352,7 +352,10 @@ export class Mailbox {
     // Answered from the notification of an item: the words alone do not say which one.
     const n = names && m.kind === 'tell' && !isQuoting(m.body) ? /^inbox-(\d+)$/.exec(m.ref ?? '')?.[1] : undefined;
     const item = n ? this.inbox.get(Number(n)) : undefined;
-    const body = [item && `> ${item.headline ?? item.title}\n`, m.body, m.dictated && DICTATED_NOTE, ...files, names && `\n${ownerLanguageReminder(names.language, names.owner.name)}`].filter(Boolean).join('\n');
+    // hq's note that waited for a turn: what came before it in this turn may be newer ("back to normal", then the next fault).
+    const waited = m.fyi && m.from_identity === 'hq' && m.created_at ? Math.round((this.store.now() - m.created_at) / 60_000) : 0;
+    const age = waited > 0 && `(Written ${waited < 120 ? `${waited} min` : `${Math.round(waited / 60)} hours`} ago, and waited for your next turn. Things may have changed since.)`;
+    const body = [age, item && `> ${item.headline ?? item.title}\n`, m.body, m.dictated && DICTATED_NOTE, ...files, names && `\n${ownerLanguageReminder(names.language, names.owner.name)}`].filter(Boolean).join('\n');
     return `[Message from ${this.label(m.from_identity)} (${m.from_identity}) · urgency: ${URGENCY_WORD[m.urgency]} · ${m.id}${ref}]\n${body}`;
   }
 
@@ -518,10 +521,11 @@ export class Mailbox {
     }
     const now = this.store.now();
     const priority = req.priority ?? (req.urgency === 'urgent' ? 'now' : 'next');
-    // For the record only: a worker's plain tell to another worker. His words, hq's notes, answers and `now` always wake.
-    // Nor a reply to what the recipient itself sent: it may be waiting on it (as in gathers()).
-    const fyi = req.fyi === true && from !== OWNER && from !== 'hq' && req.to !== OWNER && req.to !== 'hq'
-      && (req.kind ?? 'tell') === 'tell' && priority !== 'now' && !(req.ref && this.get(req.ref)?.from_identity === req.to);
+    // For the record only: a worker's plain tell to another worker, or a note of hq's that says so. His words, answers and `now` always wake.
+    // Nor a worker's reply to what the recipient itself sent: it may be waiting on it (as in gathers()).
+    const kind = req.kind ?? 'tell';
+    const fyi = req.fyi === true && from !== OWNER && req.to !== OWNER && req.to !== 'hq' && priority !== 'now'
+      && (from === 'hq' ? kind === 'tell' || kind === 'system' : kind === 'tell' && !(req.ref && this.get(req.ref)?.from_identity === req.to));
     this.store.db.prepare(`INSERT INTO messages (id, from_identity, to_identity, kind, body, urgency, priority, ref, text_ref, attachments, created_at, fyi, alert_hint, cache_miss, dictated)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, from, req.to, req.kind ?? 'tell', req.to === OWNER && req.kind === 'system' ? ownerSystemCopy(req.body ?? '', (id) => this.label(id), this.machineNames()) : req.body ?? '', req.urgency ?? 'normal',
       priority, req.ref ?? quoted, req.text_ref ?? null, files.length ? JSON.stringify(files) : null, now, fyi ? 1 : 0, req.to === OWNER && priority !== 'now' ? (req.alert_hint ?? (req.fyi ? 'fyi' : null)) : null,
@@ -784,11 +788,12 @@ export class Mailbox {
    * Invariant 7: a message for the record does not wait forever. It wakes no one, so a worker that rests for days never
    * gets it, and when it does, it is old news it would act on. After `fyiExpireMs` it is closed `failed` with why, in
    * the log and on the message, quietly: it asked nothing of anyone, so its sender is not told (as with a closed task).
+   * Not hq's own: a team lead that rests for days still gets it with its next turn, marked with its age (envelope).
    */
   private expireFyi(): void {
     const cut = this.store.now() - this.cfg.timers.fyiExpireMs;
     // Not one already on its way (sent, its ack awaited): if taken, it was read, and failing it would be a false record.
-    const old = this.store.db.prepare(`SELECT id FROM messages WHERE state = 'queued' AND fyi = 1 AND last_attempt_at IS NULL AND created_at <= ?`)
+    const old = this.store.db.prepare(`SELECT id FROM messages WHERE state = 'queued' AND fyi = 1 AND from_identity != 'hq' AND last_attempt_at IS NULL AND created_at <= ?`)
       .pluck().all(cut) as string[];
     const hours = Math.max(1, Math.round(this.cfg.timers.fyiExpireMs / 3_600_000));
     for (const id of old) this.setState(id, 'failed', { error: `לידיעה בלבד, ולא נמסרה תוך ${hours} שעות: ישנה מכדי למסור` });
@@ -801,11 +806,16 @@ export class Mailbox {
     for (const r of rows) await this.deliver(r.id, false, true);
   }
 
-  /** Deliver everything still queued for an identity (called when its shift goes live): what was gathered goes with it. */
+  /**
+   * Deliver everything still queued for an identity (called when its shift goes live): what was gathered goes with it.
+   * What is only for the record goes too when something else starts a turn. Alone it waits as before: `live` also comes
+   * when hq restarts and finds an idle shift, and that is no turn to join.
+   */
   async flush(identity: string): Promise<void> {
-    const rows = this.store.db.prepare(`SELECT id FROM messages WHERE to_identity = ? AND state = 'queued' ORDER BY created_at, rowid`)
-      .all(identity) as { id: string }[];
-    for (const r of rows) await this.deliver(r.id, false, true);
+    const rows = this.store.db.prepare(`SELECT id, fyi FROM messages WHERE to_identity = ? AND state = 'queued' ORDER BY created_at, rowid`)
+      .all(identity) as { id: string; fyi: number }[];
+    const turn = rows.some((r) => !r.fyi);
+    for (const r of rows) await this.deliver(r.id, false, turn);
   }
 
   /**
@@ -904,7 +914,7 @@ export class Mailbox {
     this.store.emit('message.late_ack', m.to_identity, { id: m.id, shift, from: m.from_identity, to: m.to_identity });
     this.reached(m);
     if (this.get(`${m.id}-failed`)) {
-      this.tell({ msg_id: `${m.id}-arrived`, from: 'hq', to: m.from_identity, kind: 'system', ref: m.id, priority: 'next',
+      this.tell({ msg_id: `${m.id}-arrived`, from: 'hq', to: m.from_identity, kind: 'system', ref: m.id, priority: 'next', fyi: true,
         body: `Your message ${m.id} to ${this.label(m.to_identity)} did arrive after all, late. No need to send it again.` });
     }
   }
@@ -1180,6 +1190,10 @@ export class Mailbox {
       return;
     }
     await this.shifts.sortDead(this.store.now() - this.cfg.timers.deliveryTimeoutMs);
+    // For the record only, and its try did not get through (the host went away under it): it waits for the next turn again.
+    // Never stale: that would bring its worker up for it, and then fail it.
+    this.store.db.prepare(`UPDATE messages SET last_attempt_at = NULL, error = NULL WHERE state = 'queued' AND fyi = 1 AND last_attempt_at <= ?`)
+      .run(this.store.now() - this.cfg.timers.deliveryTimeoutMs);
     // What was gathered and is due now (or rides with a turn that began): never attempted yet, so not stale either.
     const held = this.store.db.prepare(`SELECT id FROM messages WHERE state = 'queued' AND last_attempt_at IS NULL ORDER BY created_at, rowid`)
       .all() as { id: string }[];
@@ -1525,10 +1539,11 @@ export class Mailbox {
    * responsible knows whether the answer is still needed.
    */
   handOverAsks(): void {
-    for (const { id, from_identity: identity } of this.openAsks()) {
+    for (const { id, from_identity: identity, blocking, urgency } of this.openAsks()) {
       const to = this.taskClosed(identity) ? this.responsibleFor(identity) : null;
       if (!to) continue; // With nobody responsible his answer ends as a delivery failure he sees (failClosed), not in silence.
-      this.tell({ msg_id: `${id}-handover-${to}`, from: 'hq', to, kind: 'system', ref: id, priority: 'next',
+      // Only an urgent one wakes. A worker marks that with `blocking`; `urgency` is set on hq's own.
+      this.tell({ msg_id: `${id}-handover-${to}`, from: 'hq', to, kind: 'system', ref: id, priority: 'next', fyi: !blocking && urgency !== 'urgent',
         body: `${this.label(identity)} (\`${identity}\`) was closed while its question to ${this.names.owner.name} is still open. `
           + `${g(this.names.owner, 'His', 'Her')} answer on it will reach you, and acting on it is yours. If no answer is needed any more, close it: withdraw_ask(ask="${id}").`
           + this.closedContext(identity, this.askCard(id)) });

@@ -1,6 +1,6 @@
 // הערכות זמן: the live register of what a worker promised ("X יהיה מוכן תוך Y"), instead of guessing it from text.
-// A worker gives eta_min or eta_at, eta_kind and eta_what in `tell` or `status` (ingest.ts). hq stores it here, answers
-// with the company's calibration (memory/company/time-estimates.md) as a suggestion, and closes it with the real time:
+// A worker gives eta_min or eta_at, eta_kind and eta_what in `tell` or `status` (ingest.ts). hq stores it here
+// and closes it with the real time:
 //   status done / eta_done → done (closed_at = the real moment, even when it was late)
 //   the task closes any other way → cancelled, but one already past due stays missed (a promise that was not kept)
 //   the task is frozen (parked, needs-decision) → frozen, "הוקפא על ידי <מי>": not a promise that was broken, and no reminder
@@ -19,17 +19,7 @@ export type EtaKind = (typeof ETA_KINDS)[number];
 export type EstimateOutcome = 'missed' | 'done' | 'cancelled' | 'frozen';
 export type EstimateState = 'open' | EstimateOutcome;
 
-/** Closed estimates of one kind in one project that turn the default factor into the project's own data. */
-export const MIN_SAMPLES = 8;
-/** An estimate this short or shorter gets SHORT_PAD_MIN on top of the factor (a short promise is late by minutes). */
-export const SHORT_MIN = 30;
-export const SHORT_PAD_MIN = 10;
 const MAX_ETA_MIN = 14 * 24 * 60;
-/** Defaults until a kind has data (time-estimates.md): store releases ×2, builds ×1.5, everything else ×0.33. */
-export const DEFAULT_FACTOR: Record<EtaKind, number> = {
-  release: 2, build: 1.5, deploy: 0.33, report: 0.33, 'small-fix': 0.33, feature: 0.33, investigation: 0.33,
-};
-
 const PLURAL: Record<EtaKind, string> = {
   release: 'שחרורים', build: 'תהליכי בנייה', deploy: 'שחרורים לשרת', report: 'דוחות', 'small-fix': 'תיקונים קטנים', feature: 'יכולות חדשות', investigation: 'חקירות',
 };
@@ -64,17 +54,10 @@ export function remindLead(created: number, due: number): number | null {
 /** A worker still silent this long after the due time is reported to their manager. */
 export const ESCALATE_AFTER_MS = 10 * 60_000;
 
-/** Where `remind` sends: a system message to `to`, once per `msgId`. */
-export interface Say { (to: string, msgId: string, body: string): void }
+/** Where `remind` sends: a system message to `to`, once per `msgId`. `fyi`: it does not wake, and goes in with the next turn. */
+export interface Say { (to: string, msgId: string, body: string, fyi?: boolean): void }
 
-export interface Suggestion {
-  /** The Hebrew line the worker hears, e.g. «שחרורים יוצאים פי 2. אולי 120 דקות?». */
-  line: string;
-  minutes: number; factor: number;
-  source: 'data' | 'default'; samples: number;
-}
-
-export interface Registered { estimate: EstimateView; suggestion: Suggestion; updated: number | null }
+export interface Registered { estimate: EstimateView; updated: number | null }
 
 export class EstimateError extends Error {
   /** The reason in Hebrew, for the worker's mailbox. */
@@ -224,7 +207,7 @@ export class Estimates {
       if (db.prepare('UPDATE estimates SET escalated_at = ? WHERE id = ? AND escalated_at IS NULL').run(now, x.id).changes === 0) continue;
       const mgr = managerOf(x.identity);
       if (!mgr) continue;
-      say(mgr, `estimate-${x.id}-escalation`, `${x.identity} הבטיח ${toOwner} "${x.what}" עד ${hhmm(x.due_at, tz)}, והיעד עבר לפני ${Math.round((now - x.due_at) / 60_000)} דקות בלי סגירה ובלי הערכה חדשה. כדאי לבדוק מה קורה.`);
+      say(mgr, `estimate-${x.id}-escalation`, `${x.identity} הבטיח ${toOwner} "${x.what}" עד ${hhmm(x.due_at, tz)}, והיעד עבר לפני ${Math.round((now - x.due_at) / 60_000)} דקות בלי סגירה ובלי הערכה חדשה. כדאי לבדוק מה קורה.`, true);
       this.store.emit('estimate.escalated', x.identity, { id: x.id, to: mgr });
       out.escalated++;
     }
@@ -233,7 +216,7 @@ export class Estimates {
 
   /**
    * Records an estimate. The same worker's open estimate on the same `what` is replaced by it: kept as given, closed as
-   * cancelled with superseded_by. Returns the suggestion hq makes for it (the worker's own number is never changed).
+   * cancelled with superseded_by.
    */
   register(p: { identity: string; shift?: string | null; task?: number | null; project?: string | null; messageId?: string | null } & EtaFields): Registered {
     const db = this.store.db;
@@ -248,24 +231,7 @@ export class Estimates {
     if (lead != null) insertWake(this.store, { identity: p.identity, task: p.task ?? null, at: p.dueAt - lead, reason: p.what, source: 'estimate', ref: String(id) });
     const estimate = this.view(this.get(id)!);
     this.store.emit('estimate.registered', p.identity, { id, kind: p.kind, what: p.what, due_at: p.dueAt, message_id: p.messageId ?? null, updates: prev?.id ?? null });
-    return { estimate, suggestion: this.suggest(p.project ?? null, p.kind, estimate.estimated_min), updated: prev?.id ?? null };
-  }
-
-  /**
-   * The factor for a kind in a project and what it makes of `estimatedMin`. With MIN_SAMPLES closed (done) estimates of
-   * that kind in that project: the median of actual / estimated. Otherwise DEFAULT_FACTOR. A short promise gets SHORT_PAD_MIN on top.
-   */
-  suggest(project: string | null, kind: EtaKind, estimatedMin: number): Suggestion {
-    const rows = this.store.db.prepare(`SELECT created_at, due_at, closed_at FROM estimates
-      WHERE kind = ? AND project IS ? AND outcome = 'done' AND closed_at IS NOT NULL AND due_at > created_at`).all(kind, project) as
-      { created_at: number; due_at: number; closed_at: number }[];
-    const data = rows.length >= MIN_SAMPLES;
-    const factor = data ? median(rows.map((x) => (x.closed_at - x.created_at) / (x.due_at - x.created_at))) : DEFAULT_FACTOR[kind];
-    const pad = estimatedMin <= SHORT_MIN ? SHORT_PAD_MIN : 0;
-    const mins = Math.max(1, Math.round(estimatedMin * factor + pad));
-    const same = Math.abs(factor - 1) < 0.1;
-    const head = same ? `ההערכות האלה יוצאות מדויקות` : factor > 1 ? `${PLURAL[kind]} יוצאים פי ${num(factor)}` : `עבודה כזו נגמרת בחברה פי ${num(1 / factor)} מהר`;
-    return { line: `${head}. אולי ${minutes(mins)}?`, minutes: mins, factor: Number(factor.toFixed(2)), source: data ? 'data' : 'default', samples: rows.length };
+    return { estimate, updated: prev?.id ?? null };
   }
 
   /**

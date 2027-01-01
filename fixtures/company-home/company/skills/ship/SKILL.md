@@ -33,13 +33,9 @@ description: Take a finished task from branch to merged in the agent company, an
 ## 4. CI ומיזוג
 
 - **בדיקת ה-CI של הפרויקט** היא `ci_check` שבאמנה: השם של ה-check ב-GitHub שמיזוג מחכה לו.
-- מחכים לה עד שהיא נגמרת, ואז בודקים שהיא עברה על ה-commit האחרון של ה-PR:
-  ```bash
-  gh pr checks <n> --watch --interval 20
-  gh pr checks <n> --json name,state --jq '[.[] | select(.name == "<ci_check>")] | last | .state'   # חייב להיות SUCCESS
-  ```
-  - **FAILURE:** קוראים את הלוג (`gh run view <run> --log-failed`), מתקנים, דוחפים, ומחכים שוב.
-  - **אין בדיקה בשם הזה**, או שהיא תקועה ב-pending יותר מ-15 דקות: לא ממזגים. אם ה-CI רץ על runner מקומי, הוא כנראה למטה (`systemctl --user status` של ה-runner שבאמנה). מדווחים למי ששלח את המשימה.
+- **מי שמחכה לה הוא hq.** דוחפים, עושים מה שלא תלוי בבדיקות, ומסיימים את התור. hq עוקב אחרי ה-commit האחרון של ה-PR ושולח הודעה אחת כשכל הבדיקות שלו נגמרו. לא בודקים לפי שעון: בלי `wake_at`, בלי טיימר, בלי לולאה ובלי `gh pr checks --watch`.
+  - **נכשלה:** בהודעה כתוב מה נכשל, עם קישור. קוראים את הלוג (`gh run view <run> --log-failed`), מתקנים, דוחפים, ומסיימים שוב את התור.
+  - **בוטלה, נתקעה או לא התחילה:** לא עברה, ולא ממזגים. אם ה-CI רץ על runner מקומי, הוא כנראה למטה (`systemctl --user status` של ה-runner שבאמנה). מדווחים למי ששלח את המשימה.
   - **באמנה כתוב `ci: none`:** אין מה לחכות לו. הסקירה היא השער.
 - **העובד ממזג בעצמו, רק כשהבדיקה ירוקה:** `gh pr merge <n> --squash --delete-branch`.
 - **ניקוי:** את ה-worktree של המשימה hq פתח, ו-hq גם סוגר אותו כשהמשימה נסגרת (`status` עם `state: "done"`). הוא שומר עבודה לא מקומטת ל-`refs/company/preserved/<task>` ומסיר בלי `--force`. לא מסירים אותו בעצמך: הוא ה-cwd של המשמרת. worktree שפתחת בעצמך (כשלא קיבלת אחד מ-hq) מסירים באותה דרך.

@@ -7,6 +7,15 @@ A release is one file, `agent-company-vX.Y.Z.tar.gz`, with `SHA256SUMS` next to 
 | A manual run on `main` | `vX.Y.Z-next.<sha>`, after the latest tag | An artifact of the run |
 | Pushing a tag `vX.Y.Z` on a commit of `main` | `vX.Y.Z` | An artifact, and a draft GitHub Release |
 
+The workflow has two jobs, so that the signing key is never next to code from outside the repository:
+
+| Job | Runs | Key | Cache |
+|---|---|---|---|
+| `build` | Flutter, Gradle and all they download: the web app and an APK with a debug signature (`release.sh --build-app`) | No secrets | Flutter SDK, pub packages, `~/.gradle` |
+| `sign` | `apksigner` with the release key, the checks, and the packing (`release.sh --app`) | Yes | None (`cache-mode: none`) |
+
+Do not add an action, a package install or a cache to `sign`. The cache that `build` restores still decides what gets signed, so only this workflow may write caches on `main`: `company-ci` and any other workflow that runs on `main` must have `cache-mode: read` or `none` (a fixed value: GitHub rejects an expression there). [GitHub's rules](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache) keep the caches of pull requests and other branches out.
+
 The run fails when the APK is not signed with the expected key (`HIVECODE_APK_KEY_HASH` in the workflow), so an APK that phones would refuse never gets out. The run's summary shows `app-release.json`: the version code and the key's hash.
 
 ## The signing key
@@ -22,7 +31,7 @@ gh secret set ANDROID_KEY_PROPERTIES -R hivecode-app/hive-code < key.properties
 
 - **Keep a copy of both files outside GitHub.** Secrets cannot be read back, and without the key no update can be installed over the app people already have.
 - **Another key is another app for Android.** A phone with the old app must uninstall it first. The new hash goes into `HIVECODE_APK_KEY_HASH`, and each server needs `install.sh` again after the update: it replaces the app's passkey origin in `hq` with the new key's, so passkeys stop working in an app signed with the old one.
-- **Anyone with write access to the repository can run a workflow that reads repository secrets.** An admin can narrow that: move both secrets to an environment that only `main` and `v*` tags may use, and add `environment: <name>` to the `build` job.
+- **Anyone with write access to the repository can run a workflow that reads repository secrets.** An admin can narrow that: move both secrets to an environment that only `main` and `v*` tags may use, and add `environment: <name>` to the `sign` job.
 
 The APK is the generic app (`app.hivecode`, without Firebase), so no `google-services.json` is needed. Its notifications use the server's own Web Push key ([0003](decisions/0003-notifications-without-firebase.md)).
 
@@ -37,7 +46,7 @@ gh run watch <run id> -R hivecode-app/hive-code
 On the server that should get it:
 
 ```sh
-gh run download <run id> -R hivecode-app/hive-code -D ~/hive-install
+gh run download <run id> -R hivecode-app/hive-code -p 'agent-company-*' -D ~/hive-install
 company update --from-tarball ~/hive-install/agent-company-<version>/agent-company-<version>.tar.gz
 ```
 

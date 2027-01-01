@@ -36,7 +36,7 @@ async function setup(finished = MIN_TASKS, times?: number) {
   for (let i = 0; i < finished; i++) spend(hq.scheduler.addTask({ title: `t${i}`, project: 'lumo', state: 'done' }).id, i ? 6 : 90);
   ensureRuntimeIdentity(hq.store, { id: 'w1', name: 'w1', title: 'Developer', project: 'lumo', reports_to: 'dana' });
   const task = hq.scheduler.addTask({ title: 'מסך חדש', project: 'lumo', state: 'running', identity: 'w1' });
-  const told = () => hq.store.db.prepare(`SELECT to_identity, body FROM messages WHERE id LIKE 'cost-%'`).all() as { to_identity: string; body: string }[];
+  const told = () => hq.store.db.prepare(`SELECT to_identity, body, fyi FROM messages WHERE id LIKE 'cost-%'`).all() as { to_identity: string; body: string; fyi: number }[];
   return { env, hq, task, spend, told };
 }
 
@@ -54,7 +54,7 @@ test('at 3 times the usual the team lead hears once: the task, how much against 
     spend(task.id, 1);
     hq.costWatch.sweep();
     const [m] = told();
-    assert.equal(m!.to_identity, 'dana');
+    assert.deepEqual([m!.to_identity, m!.fyi], ['dana', 1], 'with her next turn');
     assert.match(m!.body, /\(מסך חדש\) צרכה עד עכשיו כ-18\$ במחירון, פי 3\.0 ממשימה רגילה \(כ-6\$\)/);
     assert.match(m!.body, /הדבר האחרון: מריץ בדיקות\n/);
     assert.doesNotMatch(m!.body, /hunter2/);

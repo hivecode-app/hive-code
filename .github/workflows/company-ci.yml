@@ -15,6 +15,10 @@ concurrency:
   group: company-ci-${{ github.ref }}
   cancel-in-progress: true
 
+# It restores caches and never saves one: it runs npm packages, and release-build restores the caches of main into the app
+# that it then signs. release-build saves the Flutter caches this workflow restores (docs/releasing.md).
+cache-mode: read
+
 # No part has an `if`: each runs on every change, so a part that was skipped is always a fault (ci-tests.test.mjs).
 jobs:
   checks:
@@ -85,6 +89,9 @@ jobs:
           flutter-version: 3.47.2
           channel: stable
           cache: true
+          # The keys release-build saves under.
+          cache-key: "release-build-flutter-:os:-:channel:-:version:-:arch:-:hash:"
+          pub-cache-key: "release-build-pub-:os:-:channel:-:version:-:arch:-:hash:"
       - run: flutter pub get
         working-directory: packages/app
       - name: flutter analyze

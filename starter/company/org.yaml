@@ -50,6 +50,10 @@ identities:
         what: Reads the quota of the Claude accounts and says when all of them are full. Moves workers between accounts only if that is on in the work settings
         when: every 10 minutes
         enabled: true
+      - id: ci-watch
+        what: Tells a worker once when the checks of its pull request on GitHub finished, with what failed, or that they are stuck or did not start
+        when: every 20 seconds while a task has an open pull request; each one is read from GitHub about once a minute
+        enabled: true
       - id: cost-watch
         what: Tells the team lead once when a task costs far more than the usual one, with what its worker does now. Nothing is stopped
         when: every minute; at 3 times the median task (costWatch.times in hq.config.json)

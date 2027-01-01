@@ -715,7 +715,7 @@ export class RootWatch {
         body: `אותות השורש של ${cluster} עיוורים: ${UNKNOWN_ROUNDS} סבבים ברצף בלי תשובה (${spec.ssh}). האחרונה: ${error}. מה שפתוח שם לא נסגר ולא נפתח עד שהם חוזרים.` });
       return 'unknown';
     }
-    if (streak >= UNKNOWN_ROUNDS) this.mailbox.tell({ msg_id: `roots-${cluster}-sees-${this.store.now()}`, from: 'hq', to: this.lead, kind: 'system', priority: 'next',
+    if (streak >= UNKNOWN_ROUNDS) this.mailbox.tell({ msg_id: `roots-${cluster}-sees-${this.store.now()}`, from: 'hq', to: this.lead, kind: 'system', priority: 'next', fyi: true,
       body: `אותות השורש של ${cluster} חזרו לראות, אחרי ${streak} סבבים בלי תשובה.` });
     if (streak) this.store.setMeta(key, '0');
     await this.stmtTexts(cluster, spec, snap, timeoutMs);
@@ -858,7 +858,7 @@ export class RootWatch {
   private recovered(cluster: string, closed: FindingRow[], now: number): void {
     // A restart is an event that was told; its window ending is not a recovery.
     const told = closed.filter((r) => r.lead_at && r.signal !== 'pod-restart');
-    if (told.length) this.mailbox.tell({ msg_id: `roots-${cluster}-recovered-${now}`, from: 'hq', to: this.lead, kind: 'system', priority: 'next',
+    if (told.length) this.mailbox.tell({ msg_id: `roots-${cluster}-recovered-${now}`, from: 'hq', to: this.lead, kind: 'system', priority: 'next', fyi: true,
       body: [`נסגרו בקלאסטר ${cluster} (${CLEAR_ROUNDS} סבבים בלי האות):`, ...told.map((r) => `- ${r.signal}: ${r.subject}, מ-${hhmm(r.first_seen)} עד ${hhmm(r.last_seen)} UTC`)].join('\n') });
     // His incident closes when the last root he was told of is over, with a line for each that closed on the way.
     const ownerClosed = closed.filter((x) => x.owner_at);

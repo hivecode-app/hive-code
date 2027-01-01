@@ -426,6 +426,10 @@ export function giveToken(hq: Hq, name: string, token = `sk-ant-oat01-test-${nam
  * machine is (task 2292: load 28 on 8 cores, and waits of 2-8 s failed tests that passed again unchanged). HANG_MS only
  * turns a test that will never get there into a failure that says what it waited for, instead of a hang.
  */
+/** What hq sent its workers about `like`, split by whether it waits for their next turn. */
+export const wakesFor = (hq: { store: { db: import('better-sqlite3').Database } }, like: string): { waits: number; wakes: number } =>
+  hq.store.db.prepare(`SELECT COALESCE(SUM(fyi), 0) AS waits, COALESCE(SUM(1 - fyi), 0) AS wakes FROM messages WHERE from_identity = 'hq' AND to_identity != 'owner' AND id LIKE ?`).get(like) as { waits: number; wakes: number };
+
 export async function until(cond: () => boolean, ...label: [what?: string] | [ms: number, what?: string]): Promise<void> {
   const what = label.find((l) => typeof l === 'string') ?? 'condition';
   const t0 = Date.now();
