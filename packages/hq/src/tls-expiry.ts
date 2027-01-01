@@ -457,7 +457,7 @@ export const tlsExpiryKind: ProbeKind = {
     for (const m of messages) {
       const body = unknownCc.length ? `${m.body}\n(cc שלא קיים ב-org.yaml ולא קיבל: ${unknownCc.join(', ')})` : m.body;
       for (const to of [ctx.lead, ...cc.filter((x) => ctx.known(x))]) {
-        ctx.mailbox.tell({ msg_id: to === ctx.lead ? m.id : `${m.id}-${to}`, from: 'hq', to, kind: m.anomaly ? 'probe_anomaly' : 'system', priority: m.urgent ? 'now' : 'next', ...(m.urgent ? { urgency: 'urgent' as const } : {}),
+        ctx.mailbox.tell({ msg_id: to === ctx.lead ? m.id : `${m.id}-${to}`, from: 'hq', to, kind: m.anomaly ? 'probe_anomaly' : 'system', priority: m.urgent ? 'now' : 'next', fyi: m.event === 'probe.recovered' || m.event === 'probe.reads', ...(m.urgent ? { urgency: 'urgent' as const } : {}),
           body: to === ctx.lead ? `${body}${cc.length > unknownCc.length ? `\nנשלח גם ${pre('ל', cc.filter((x) => ctx.known(x)).join(', '))}.` : ''}` : body });
       }
       ctx.store.emit(m.event, ctx.lead, { probe: p.key, open: Object.keys(state.open).length, blind: Object.keys(state.blind).length });

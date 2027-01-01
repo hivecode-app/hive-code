@@ -665,9 +665,11 @@ export class Ingest {
         }
         return { ok: true, id: e.id, result: { stored: true, file, pr: 'pending' } };
       }
-      case 'handoff':
-        if (a.new_conversation === true) this.hq.freshConversation.onHandoff(e.identity);
+      case 'handoff': {
+        const why = a.new_conversation === true ? this.hq.freshConversation.onHandoff(e.identity) : null;
+        if (why) this.note(e, 'fresh-refused', why, 'next');
         return { ok: true, id: e.id, result: { stored: true } };
+      }
       default:
         // remember / status: stored durably now (ops table),
         // consumed by memory consolidation, prime.json (handoff) and the board.
@@ -678,7 +680,7 @@ export class Ingest {
   /**
    * The `eta_*` fields of a tell or status (estimates.ts). `eta_done` and status done close the worker's open estimate with the real
    * time; eta_min|eta_at + eta_kind (+ eta_what) record a new one. The op itself is never rejected for them: a bad
-   * estimate comes back as a note (op-notes.ts), and the calibration as a message.
+   * estimate comes back as a note (op-notes.ts).
    */
   private estimate(e: WalEntry, a: Record<string, unknown>, fallbackWhat: string | null, taskDone: boolean): Record<string, unknown> | undefined {
     const { estimates, mailbox, store } = this.hq;
@@ -708,9 +710,7 @@ export class Ingest {
       const own = (store.db.prepare('SELECT project FROM identities WHERE id = ?').get(e.identity) as { project: string | null } | undefined)?.project;
       const r = estimates.register({ identity: e.identity, shift: e.shift ?? null, task: t?.id ?? null, project: t?.project ?? own ?? null,
         messageId: e.op === 'tell' ? e.id : null, ...eta });
-      // A suggestion that equals what the worker wrote is not worth a message.
-      if (r.suggestion.minutes !== r.estimate.estimated_min) say('estimate', r.suggestion.line);
-      out.id = r.estimate.id; out.suggestion = r.suggestion; out.updated = r.updated;
+      out.id = r.estimate.id; out.updated = r.updated;
       const long = longEtaWarning(a, eta, now, tz);
       if (long) { say('estimate-long', long); out.warning = long; }
     }
@@ -900,6 +900,13 @@ export class Ingest {
       throw err;
     }
     if (!e.listening) tellNotes(this.hq.mailbox, e, ack);
+    else if (e.op === 'remember' && !ack.notes && (ack.result as { commit?: string } | undefined)?.commit === 'queued') {
+      const note = await this.hq.memoryFiles.registry.refusedInTime(ack.id, this.lookMs);
+      if (note) {
+        ack = { ...ack, notes: [note] };
+        this.hq.store.db.prepare('UPDATE ops SET ack = ? WHERE id = ?').run(JSON.stringify(ack), ack.id);
+      }
+    }
     if ((raw as WalEntry).op !== 'show') return ack;
     const result = ack.result as ShowResult;
     const warnings = await this.hq.artifacts.finish(result.id, result.version);

@@ -55,7 +55,7 @@ export class CostWatch {
     const to = [t.project ? projectLead(store, t.project) : null, openedBy(t), cfg.managerId].find((id) => !!id && id !== t.identity && id !== OWNER);
     if (!to) return;
     const now = this.doing(t.id, t.identity!);
-    mailbox.tell({ msg_id: `cost-t${t.id}`, from: 'hq', to, kind: 'system', priority: 'next', ref: `task-${t.id}`,
+    mailbox.tell({ msg_id: `cost-t${t.id}`, from: 'hq', to, kind: 'system', priority: 'next', fyi: true, ref: `task-${t.id}`,
       body: `משימה ${t.ref ?? `#${t.id}`} (${t.title}) צרכה עד עכשיו כ-${usd(cost)} במחירון, פי ${(cost / usual).toFixed(1)} ממשימה רגילה (כ-${usd(usual)}).`
         + `${now ? `\n${now}` : ''}\nhq לא עצר ולא האט כלום, וההודעה הזאת נשלחת פעם אחת. אם העבודה התרחבה או תקועה, לכתוב ל-\`${t.identity}\`.` });
     store.setMeta(META(t.id), String(store.now()));

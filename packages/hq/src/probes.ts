@@ -1332,7 +1332,7 @@ export class ProbeRunner {
     this.store.setMeta(OUTAGE_LAST_META, JSON.stringify({ end: now, members: [...o.members] }));
     const minutes = Math.round((now - o.since) / 60_000);
     const body = `${o.measurer ? `אירוע המדידה על ${this.machine}` : 'הנפילה המשותפת ברשת'} נגמר${o.measurer ? '' : 'ה'} אחרי ${minutes} דקות: בסבב האחרון ${lost.length} מתוך ${known.length} נודים איבדו pings.`;
-    this.mailbox.tell({ msg_id: `probe-shared-${o.since}-recovered`, from: 'hq', to: lead, kind: 'system', priority: 'next', body });
+    this.mailbox.tell({ msg_id: `probe-shared-${o.since}-recovered`, from: 'hq', to: lead, kind: 'system', priority: 'next', fyi: true, body });
     if (o.owner) {
       this.mailbox.tell({ msg_id: `probe-shared-${o.since}-owner-recovered`, from: lead, to: OWNER, priority: 'next', body: `חזר לתקין. ${body}` });
       this.inbox?.resolveByRef('incident', `probe-shared-${o.since}`);
@@ -1497,7 +1497,7 @@ export class ProbeRunner {
       // Only a clean sample recovers: jitter after an anomaly is not "back to normal".
       this.store.db.prepare('UPDATE probe_state SET anomaly_open = 0 WHERE probe_id = ?').run(p.key);
       this.mailbox.tell({ msg_id: `probe-${p.key}-recovered-${now}`, from: 'hq', to: this.cfg.monitoringLeadId, kind: 'system',
-        priority: p.prod === false ? 'later' : 'next', body: p.kind === 'disk' ? `${p.key} חזר לתקין (${o.percent}% ב-${p.disk!.path} על ${p.disk!.host ?? 'local'}).`
+        priority: p.prod === false ? 'later' : 'next', fyi: true, body: p.kind === 'disk' ? `${p.key} חזר לתקין (${o.percent}% ב-${p.disk!.path} על ${p.disk!.host ?? 'local'}).`
           : p.kind === 'latency' && o.ping ? `${p.key} חזר לתקין (${p.latency!.host}: ${pingEvidence(o.ping)}).`
           : k?.recovered ? k.recovered(p, o)
           : `${p.key} חזר לתקין (status=${o.status}, ${o.latencyMs}ms).` });
@@ -1534,7 +1534,7 @@ export class ProbeRunner {
     }
     const fixed = Object.keys(open).filter((n) => !(n in off));
     if (fixed.length) {
-      this.mailbox.tell({ msg_id: `probe-${p.key}-recovered-${now}`, from: 'hq', to: lead, kind: 'system', priority: 'next',
+      this.mailbox.tell({ msg_id: `probe-${p.key}-recovered-${now}`, from: 'hq', to: lead, kind: 'system', priority: 'next', fyi: true,
         body: `${p.key}: ${fixed.map((n) => n in v.nodes ? `${n} חזר לגרסה של המאסטר (${v.master})` : `${n} כבר לא בקלאסטר`).join(', ')}.` });
       this.store.emit('probe.recovered', lead, { probe: p.key, nodes: fixed });
     }
@@ -1551,7 +1551,7 @@ export class ProbeRunner {
     const { state, messages } = runnersRound(p.key, p.runners!, prev, r, now);
     const lead = this.cfg.monitoringLeadId;
     for (const m of messages) {
-      this.mailbox.tell({ msg_id: m.id, from: 'hq', to: lead, kind: m.anomaly ? 'probe_anomaly' : 'system', priority: 'next', body: m.body });
+      this.mailbox.tell({ msg_id: m.id, from: 'hq', to: lead, kind: m.anomaly ? 'probe_anomaly' : 'system', priority: 'next', fyi: m.event === 'probe.recovered', body: m.body });
       this.store.emit(m.event, lead, { probe: p.key, units: m.anomaly ? Object.keys(state).filter((u) => !(u in prev)) : Object.keys(prev).filter((u) => !(u in state)) });
     }
     this.store.setMeta(key, JSON.stringify(state));
@@ -1576,9 +1576,10 @@ export class ProbeRunner {
     const cc = [...new Set(am.cc ?? [])].filter((id) => id !== to && known(id));
     const note = unknown.length ? `\n(באמנה ${unknown.length === 1 ? 'יש מזהה' : 'יש מזהים'} שלא פעילים ב-org.yaml: ${unknown.join(', ')}. ${am.notify && !known(am.notify) ? 'ההודעה הגיעה אלייך במקום. ' : ''}לתקן את notify/cc באמנה של ${p.project}.)` : '';
     for (const m of messages) {
-      this.mailbox.tell({ msg_id: m.id, from: 'hq', to, kind: m.anomaly ? 'probe_anomaly' : 'system',
+      const fyi = m.event === 'probe.recovered';
+      this.mailbox.tell({ msg_id: m.id, from: 'hq', to, fyi, kind: m.anomaly ? 'probe_anomaly' : 'system',
         ...(m.anomaly ? { urgency: 'urgent' as const } : m.priority === 'later' ? { urgency: 'low' as const } : {}), priority: m.priority, body: m.body + note });
-      for (const c of cc) this.mailbox.tell({ msg_id: `${m.id}-cc-${c}`, from: 'hq', to: c, kind: 'system', priority: m.priority === 'later' ? 'later' : 'next',
+      for (const c of cc) this.mailbox.tell({ msg_id: `${m.id}-cc-${c}`, from: 'hq', to: c, fyi, kind: 'system', priority: m.priority === 'later' ? 'later' : 'next',
         ...(m.priority === 'later' ? { urgency: 'low' as const } : {}),
         body: `העתק לידיעה: ההודעה נשלחה ${pre('ל', this.mailbox.label(to))} (${to}), והטיפול שם. אין צורך לפעול או לשלוח ask.\n${m.body}` });
       this.store.emit(m.event, to, { probe: p.key, msg: m.id, ...(cc.length ? { cc } : {}) });

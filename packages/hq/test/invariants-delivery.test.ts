@@ -1087,6 +1087,7 @@ test('a question open when its task ends passes to the one responsible, however 
       const { id, worker } = openWorker(env, 'צבע הכפתור', 'eli', way.state);
       hq.mailbox.ask({ msg_id: 'q-color', from: worker, headline: 'איזה צבע לכפתור?', question: 'הכפתור במסך הבית', options: ['כחול', 'ירוק'] });
       hq.mailbox.ask({ msg_id: `model-low-${worker}`, from: worker, question: 'ירידת מודל. איך להמשיך?' });
+      if (!way.go) hq.mailbox.ask({ msg_id: 'q-stops', from: worker, question: 'העבודה עצרה על זה', blocking: true });
       hq.mailbox.ask({ msg_id: 'q-other', from: 'amit', question: 'של עובד אחר' });
       if (way.go) hq.inbox.add({ kind: 'go', from_identity: worker, title: 'GO: פריסה', blocking: true, ref: 'go-1' });
       await way.close(env, id, worker);
@@ -1095,6 +1096,11 @@ test('a question open when its task ends passes to the one responsible, however 
       if (way.go) assert.equal(hq.mailbox.get(`task-${id}-go-handover`)?.to_identity, 'eli', `${way.name}: an open GO too`);
       const h = hq.mailbox.get('q-color-handover-eli')!;
       assert.equal(h.to_identity, 'eli', way.name);
+      assert.equal(h.fyi, 1, way.name);
+      if (!way.go) {
+        assert.equal(hq.mailbox.get('q-stops-handover-eli')!.fyi, 0, `${way.name}: one that stopped work wakes eli`);
+        hq.mailbox.withdrawAsk('q-stops', 'eli');
+      }
       for (const part of [worker, 'איזה צבע לכפתור?', 'הכפתור במסך הבית', 'כחול / ירוק', 'צבע הכפתור', 'withdraw_ask(ask="q-color")']) assert.ok(h.body.includes(part), `${way.name}: the handover says ${part}`);
       assert.equal(hq.mailbox.getAsk('q-color')!.state, 'open', `${way.name}: still his to answer`);
       assert.ok(hq.inbox.mine().some((i) => i.ref === 'q-color'));

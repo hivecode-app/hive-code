@@ -464,7 +464,7 @@ export class Hq {
     };
     this.scheduler.onSweep = () => {
       if (!this.store.toggle('scheduler')) return;
-      this.estimates.remind((to, msg_id, body) => { this.mailbox.tell({ msg_id, from: 'hq', to, kind: 'system', priority: 'next', body }); }, this.timeZone(),
+      this.estimates.remind((to, msg_id, body, fyi) => { this.mailbox.tell({ msg_id, from: 'hq', to, kind: 'system', priority: 'next', fyi, body }); }, this.timeZone(),
         (id) => { const m = getIdentity(this.store, id)?.reports_to ?? this.cfg.managerId; return m === 'owner' || m === id ? null : m; }, this.mailbox.names.owner.name);
     };
     this.conversations = new Conversations(this.store, (id, row) => this.conversationTitle(id, row));

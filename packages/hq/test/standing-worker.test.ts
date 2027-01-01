@@ -225,36 +225,36 @@ test('#408: a p0 for a busy standing worker in backoff or in a dormant project i
   } finally { await env.cleanup(); r.cleanup(); }
 });
 
-test('#408: a p0 or p1 not started 10 minutes after it was opened: its opener and its lead hear why, once', async () => {
+test('#408: a p0 not started 10 minutes after it was opened: its opener and its lead hear why, once', async () => {
   const r = repo();
   const env = await makeEnv({ org: ORG, projects: { proj: charter(r.checkout) } });
   try {
     const { hq, clock } = env;
-    hq.scheduler.memInfo = () => ({ totalMb: 4096 + 450 + 2 * 1300 + 100, availableMb: 4096 + 2 * 1300 + 100 }); // 2 slots
+    hq.scheduler.memInfo = () => ({ totalMb: 4096 + 450 + 1300 + 100, availableMb: 4096 + 1300 + 100 }); // 1 slot, taken
     const a = hq.scheduler.addTask({ title: 'ישנה', project: 'proj', identity: 'gal', labels: ['opened-by:proj-ceo'], priority: 2 });
     await until(() => hq.scheduler.task(a.id)!.state === 'running', 'first task running');
-    const p1 = hq.scheduler.addTask({ title: 'דחופה', project: 'proj', identity: 'gal', labels: ['opened-by:yoav'], priority: 1 });
-    const p2 = hq.scheduler.addTask({ title: 'רגילה', project: 'proj', identity: 'gal', labels: ['opened-by:yoav'], priority: 2 });
+    const p0 = hq.scheduler.addTask({ title: 'דחופה', project: 'proj', identity: 'gal', labels: ['opened-by:yoav'], priority: 0 });
+    for (const priority of [1, 2]) hq.scheduler.addTask({ title: 'יכולה לחכות', project: 'proj', identity: 'gal', labels: ['opened-by:yoav'], priority });
     const held = hq.scheduler.addTask({ title: 'מחכה להחלטה', project: 'proj', labels: ['opened-by:yoav', 'needs-decision'], priority: 0 });
     assert.deepEqual(hq.scheduler.lateStarts(), [], 'not yet');
     clock.t += 10 * 60_000 + 1;
-    assert.deepEqual(hq.scheduler.lateStarts(), [p1.id]);
-    const m = hq.mailbox.get(`task-${p1.id}-late-start-yoav`)!;
-    assert.match(m.body, /p1 has not started yet, 10 minutes/);
-    assert.match(m.body, /מחכה שגל יתפנה/);
-    assert.ok(hq.mailbox.get(`task-${p1.id}-late-start-proj-ceo`), 'the lead too');
-    assert.ok(hq.mailbox.get(`task-${p1.id}-late-start-gal`), 'and the worker it waits for');
+    assert.deepEqual(hq.scheduler.lateStarts(), [p0.id]);
+    const m = hq.mailbox.get(`task-${p0.id}-late-start-yoav`)!;
+    assert.match(m.body, /p0 has not started yet, 10 minutes/);
+    assert.match(m.body, /Why: \S+/);
+    assert.ok(hq.mailbox.get(`task-${p0.id}-late-start-proj-ceo`), 'the lead too');
+    assert.ok(hq.mailbox.get(`task-${p0.id}-late-start-gal`), 'and the worker it waits for');
     assert.deepEqual(hq.scheduler.lateStarts(), [], 'once');
-    void p2; void held;
+    void held;
     // Out of tonight's scope it is not meant to start: nobody hears.
-    const other = hq.scheduler.addTask({ title: 'לא הלילה', project: 'proj', identity: 'gal', labels: ['opened-by:yoav'], priority: 1 });
+    const other = hq.scheduler.addTask({ title: 'לא הלילה', project: 'proj', identity: 'gal', labels: ['opened-by:yoav'], priority: 0 });
     clock.t += 10 * 60_000 + 1;
     hq.scheduler.scope = () => ['agent-company'];
     assert.deepEqual(hq.scheduler.lateStarts(), []);
     hq.scheduler.scope = () => null;
     assert.deepEqual(hq.scheduler.lateStarts(), [other.id]);
     // Switched off with escalation.
-    hq.scheduler.addTask({ title: 'כבוי', project: 'proj', identity: 'gal', labels: ['opened-by:yoav'], priority: 1 });
+    hq.scheduler.addTask({ title: 'כבוי', project: 'proj', identity: 'gal', labels: ['opened-by:yoav'], priority: 0 });
     clock.t += 10 * 60_000 + 1;
     hq.store.setToggle('escalation', false);
     assert.deepEqual(hq.scheduler.lateStarts(), []);

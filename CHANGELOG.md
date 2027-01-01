@@ -72,6 +72,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - A message a worker had not read yet when its shift was stopped or died is sent again to its next shift, once, and the app shows it as queued until then.
 
 ### Changed
+- `hq` wakes a worker only for what cannot wait. A task that costs more than usual, a promised time that passed, a fault that is over and a question left open by a worker that finished (unless it was blocking) no longer open a turn for the team lead: they go in with its next turn, marked with their age, and are kept through a restart for as long as it takes. Faults, and stopped work that has to go on, still wake at once. A task that has not started is told only when it is a p0. A refused `new_conversation` and a memory registry write that did not go in answer in the call itself.
 - What came of a worker's action comes back in the call itself: a refusal and its reason, a `status` done that cannot close the task and what is missing, a `handoff` to write first, an estimate or a wake that was not recorded. No separate message is sent, so no turn is opened for it. When `hq` does not answer within a few seconds, the action is kept and done once, the worker is told so, and a refusal comes as a message. What is known only when the turn ends still comes as a message. Sessions that started before the update go on as before.
 - In a conversation, an internal message from the server to a worker no longer stands as a line of its own. It joins the quiet "server updates" line; tap it to see the messages, and tap one to read it whole. Messages from the server to you, questions, approval requests and errors show as before.
 - Every project has an icon in its circle, wherever its letters were, also on the face of who leads it. `hq` asks Claude (Haiku, on the account it chooses) once for icons that fit the projects' names and charters, out of the Lucide set. Tap the circle on the project's page to pick another, describe the one you want, or go back to the letter; in setup it is beside each repository you mark. An icon you pick wins over `symbol` in `org.yaml`.
@@ -101,6 +102,9 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - A task's temporary directory (`/tmp/t<N>`) goes when the task closes, and only when `hq` created it for that task: it carries a mark with the task's worktree. A directory with that name that was there before is left alone. The cleaning of the whole machine (`"diskClean": "machine"`) still goes by the name, a day after the task closed.
 - Engine events are kept for a week, not a month.
 - Effort set for a team (`engine.effortByTeam`) also holds for its task workers.
+
+### Removed
+- `hq` no longer answers a time estimate with a suggestion of a different time. The estimate, the reminder before it and the real time are kept as before.
 
 ### Security
 - The address of a page passed to the owner's phone is kept with its handoff without the query and the fragment, where a sign-in may leave a code or a token. Addresses kept by earlier versions are cut at the first start.

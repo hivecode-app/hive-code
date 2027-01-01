@@ -871,7 +871,7 @@ export class Scheduler {
   }
 
   /**
-   * #408: a p0 or p1 that has not started LATE_START_MS after it was opened is not silent: its opener, its lead and
+   * #408: a p0 that has not started LATE_START_MS after it was opened is not silent (any other can wait): its opener, its lead and
    * the standing worker it waits for hear once why it waits (waitReason). Out of the queue on purpose (needs-decision)
    * or out of tonight's scope is not waiting: that was told, or was his call.
    */
@@ -879,7 +879,7 @@ export class Scheduler {
     if (!this.store.toggle('escalation')) return [];
     // Out of tonight's scope (night.ts) it is not meant to start: his scope is the command (dir-0003).
     const scope = this.scope();
-    const rows = this.store.db.prepare(`SELECT * FROM tasks WHERE state = 'queued' AND started_at IS NULL AND priority <= 1 AND created_at <= @cutoff
+    const rows = this.store.db.prepare(`SELECT * FROM tasks WHERE state = 'queued' AND started_at IS NULL AND priority = 0 AND created_at <= @cutoff
       AND NOT EXISTS (SELECT 1 FROM json_each(labels) WHERE value IN ('needs-decision', '${CANCELLED}'))
       AND (@scope IS NULL OR project IN (SELECT value FROM json_each(@scope)))`).all({ cutoff: this.store.now() - LATE_START_MS, scope: scope ? JSON.stringify(scope) : null }) as TaskRow[];
     const told: number[] = [];
@@ -895,7 +895,7 @@ export class Scheduler {
       if (!ids.length || ids.every((id) => this.mailbox.get(id))) continue;
       const mins = Math.round((this.store.now() - t.created_at) / 60_000);
       const body = [`Task ${t.ref ?? `#${t.id}`} (${t.title}) at p${t.priority} has not started yet, ${mins} minutes after it was opened. Why: ${this.waitReason(t, slots)}.`,
-        `If it cannot wait: move it to p0, suspend a less urgent running task for it (\`suspend_team\` with \`for: "t${t.id}"\`), free whoever it waits for, or close it and open it again without \`assignee\`.`].join('\n');
+        `If it cannot wait: suspend a less urgent running task for it (\`suspend_team\` with \`for: "t${t.id}"\`), free whoever it waits for, or close it and open it again without \`assignee\`.`].join('\n');
       const own = `Task ${t.ref ?? `#${t.id}`} (${t.title}) at p${t.priority}, assigned to you, has waited ${mins} minutes for you to be free. If the task you are on is only waiting, close or hand it over, or write to the opener that you will not get to it soon.`;
       to.forEach((id, i) => { if (!this.mailbox.get(ids[i]!)) this.mailbox.tell({ msg_id: ids[i]!, from: 'hq', to: id, kind: 'system', priority: 'next', body: id === worker ? own : body }); });
       this.store.emit('task.late_start', t.identity, { id: t.id, minutes: mins, to });
