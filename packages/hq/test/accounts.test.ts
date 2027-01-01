@@ -72,7 +72,7 @@ test('two accounts registered; the global login has no config dir, the second ge
     assert.equal(e.acct.get('owner-account')!.email, PRIMARY.email);
 
     e.acct.prepareDir(rows[1]!.config_dir!);
-    for (const s of ['projects', 'sessions', 'skills', 'hooks', 'agents']) {
+    for (const s of ['projects', 'tasks', 'sessions', 'skills', 'hooks', 'agents']) {
       const link = join(rows[1]!.config_dir!, s);
       assert.ok(lstatSync(link).isSymbolicLink(), `${s} is shared`);
       assert.equal(readlinkSync(link), join(e.f.claudeHome, s));
@@ -554,6 +554,7 @@ test('an account that never had a token runs on its login, as before tokens; one
     // A managed one, connected: the config dir its login is in.
     hq.store.db.prepare(`UPDATE accounts SET health = 'ok' WHERE name = 'hive-owner'`).run();
     assert.equal(acct.choose('hive-owner')!.configDir, acct.get('hive-owner')!.config_dir);
+    assert.ok(lstatSync(join(acct.get('hive-owner')!.config_dir!, 'tasks')).isSymbolicLink(), 'a directory from before gets the shared step lists');
     // Off for a payment, with no token to probe it back: out for a while, not for good.
     acct.disable('hive-owner', 'Your organization has disabled Claude subscription access', null);
     assert.deepEqual([acct.get('hive-owner')!.health, acct.blocked(acct.get('hive-owner')!)], ['ok', true]);

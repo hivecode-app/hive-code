@@ -701,7 +701,7 @@ rows:
     use: "the steps of a task (packages/hq/src/task-steps.ts)"
     stability: medium
     canary: "a task of several steps gives turn/plan/updated with the whole list each time"
-    check: "-"
+    check: [codex_plan]
     fast: false
     disables: "the task's steps on Codex (the list stays empty). A change of the config's type refuses thread/start: every Codex shift fails"
     evidence: "0.180.0 on gpt-6.3-astra: without the setting the tool is missing and the model makes up one of its own; `true` instead of the struct fails the start"

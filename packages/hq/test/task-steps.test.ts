@@ -80,6 +80,17 @@ test('a rest, a compaction and a resume keep the list, and the same steps go on'
   } finally { await e.cleanup(); }
 });
 
+test('an agent that lost its list counts from 1 again: its new steps are not taken for the old ones', async () => {
+  const e = await running();
+  try {
+    const { say } = await e.live();
+    await say({ op: 'add', id: '1', title: 'א' }, { op: 'add', id: '2', title: 'ב' }, { op: 'add', id: '3', title: 'ג' },
+      { op: 'change', id: '1', state: 'done' }, { op: 'change', id: '2', state: 'active' });
+    await say({ op: 'add', id: '1', title: 'ב' }, { op: 'add', id: '2', title: 'ד' }, { op: 'change', id: '1', state: 'active' });
+    assert.deepEqual(e.steps(), ['done א', 'active ב', 'pending ד']);
+  } finally { await e.cleanup(); }
+});
+
 test('a new conversation: told what was left, its first step replaces what was open and keeps what is done', async () => {
   const e = await running();
   try {
@@ -91,7 +102,7 @@ test('a new conversation: told what was left, its first step replaces what was o
     assert.notEqual(two.shift.id, one.shift.id);
     assert.deepEqual(e.steps(), ['done א', 'pending ב'], 'until it writes its own');
     const prime = JSON.parse(readFileSync(join(e.cfg.stateDir, 'shifts', two.shift.id, 'prime.json'), 'utf8')) as { steps?: string };
-    assert.match(prime.steps ?? '', /- done: א\n- pending: ב$/);
+    assert.match(prime.steps ?? '', /- pending: ב\n- done: א$/);
     await two.say({ op: 'add', id: '1', title: 'ג' }, { op: 'change', id: '1', state: 'active' });
     assert.deepEqual(e.steps(), ['done א', 'active ג'], 'id 1 is the new conversation\'s own');
   } finally { await e.cleanup(); }

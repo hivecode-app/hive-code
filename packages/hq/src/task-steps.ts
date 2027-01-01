@@ -47,8 +47,11 @@ function changed(steps: SavedStep[], shift: string, c: StepsChange): SavedStep[]
   const at = steps.findIndex((s) => mine(s) && s.id === c.id);
   if (c.op === 'add') {
     const step: SavedStep = { id: c.id, shift, title: cut(c.title), active: c.active ? cut(c.active) : null, state: 'pending' };
+    if (at < 0) return [...before([step.title]), ...steps.filter(mine), step];
     // The same line of the log again (hq stopped between writing this and its place in the log).
-    return at >= 0 ? steps : [...before([step.title]), ...steps.filter(mine), step];
+    if (steps[at]!.title === step.title) return steps;
+    // The agent lost its list and counts from 1 again: from here on, the ids it had mean nothing.
+    return [...steps.slice(0, at), ...steps.slice(at).filter((s) => s.state === 'done' && s.title !== step.title).map((s) => ({ ...s, id: null })), step];
   }
   if (at < 0) return steps;
   if (c.op === 'drop') return steps.filter((_, n) => n !== at);
@@ -71,6 +74,8 @@ export function stepsForNewShift(store: Store, identity: string, shift: string):
   const task = stepsTask(store, identity, taskId);
   const steps = task == null ? [] : saved(store, task);
   if (!steps.some((s) => s.state !== 'done') || steps.some((s) => s.shift === shift)) return null;
+  // What is left comes first: prime cuts a long list at its end.
+  const inOrder = [...steps.filter((s) => s.state !== 'done'), ...steps.filter((s) => s.state === 'done')];
   return ['When this conversation began, your own list was empty. Going on with the task, add to it only what is left.',
-    ...steps.map((s) => `- ${s.state}: ${s.title}`)].join('\n');
+    ...inOrder.map((s) => `- ${s.state}: ${s.title}`)].join('\n');
 }

@@ -68,10 +68,10 @@ export interface AccountRow {
   token_path: string | null; token_sha: string | null; expires_at: number | null; expires_estimated: number; expiry_told_at: number | null;
 }
 
-/** Directories every account shares with ~/.claude: transcripts (resume), live sessions (ListAgents), skills,
+/** Directories every account shares with ~/.claude: transcripts and step lists (resume), live sessions (ListAgents), skills,
  *  hooks, agents. Not settings.json or CLAUDE.md: shifts load only project,local + the generated --settings and
  *  exclude ~/.claude/CLAUDE.md on purpose (adapter/spec.ts), so they behave the same on either account. */
-const SHARED = ['projects', 'sessions', 'skills', 'file-history', 'hooks', 'agents'];
+const SHARED = ['projects', 'tasks', 'sessions', 'skills', 'file-history', 'hooks', 'agents'];
 const PIN_KEY = 'accounts.pinned';
 const LOGIN_TTL_MS = 12 * 3600_000;
 /** "All accounts full" (23/10: both at 100% weekly, the company stood ~36 hours and nobody told him): one item, by ref. */
@@ -343,7 +343,11 @@ export class AccountManager {
     for (let i = 0; i <= this.cfg.accounts.length; i++) {
       const r = this.pick(want, skip);
       if (!r) { this.watchNone(); return null; }
-      if (!r.token_path) return { name: r.name, tokenFile: null, tokenSha: null, configDir: r.config_dir };
+      if (!r.token_path) {
+        // A directory from before a name was added to SHARED gets it here, not only at its next login.
+        if (r.config_dir) this.prepareDir(r.config_dir);
+        return { name: r.name, tokenFile: null, tokenSha: null, configDir: r.config_dir };
+      }
       let sha: string | null = null;
       try { sha = sha256(readFileSync(r.token_path)); } catch { /* gone: drift too */ }
       if (sha === r.token_sha) return { name: r.name, tokenFile: r.token_path, tokenSha: r.token_sha, configDir: null };

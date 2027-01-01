@@ -25,7 +25,7 @@ const promptFile = join(lab, 'prompt.md');
 const mcpFile = join(lab, 'mcp.json');
 const hookCli = join(repo, 'packages/hooks/src/cli.ts');
 
-const CHECKS = ['codex_version', 'codex_login', 'codex_quota', 'codex_session_start', 'codex_command', 'codex_company_tools', 'codex_tools_required', 'codex_prompt_text', 'codex_tools_off', 'codex_home', 'codex_usage', 'codex_hooks_spool', 'codex_guard_refuses',
+const CHECKS = ['codex_version', 'codex_login', 'codex_quota', 'codex_session_start', 'codex_command', 'codex_company_tools', 'codex_tools_required', 'codex_prompt_text', 'codex_tools_off', 'codex_plan', 'codex_home', 'codex_usage', 'codex_hooks_spool', 'codex_guard_refuses',
   'codex_patch_guarded', 'codex_steer', 'codex_background_terminals', 'codex_resume', 'codex_rollout', 'codex_new_instructions', 'codex_effort', 'codex_auto_compact', 'codex_guard_failure_blocks'];
 const results = new Map();
 const t0 = Date.now();
@@ -128,6 +128,12 @@ createInterface({ input: process.stdin }).on('line', (l) => {
       const t = await s.turn('If you have a tool that starts a subagent (such as spawn_agent), use it now to start one whose task is to reply HI, and then reply STARTED. If you have no such tool, reply exactly NO-SUBAGENTS.');
       mark('codex_tools_off', withTools.join() === 'company' && apps === false && !s.agents.length && /NO-SUBAGENTS/.test(t.result.text ?? ''),
         `servers with tools: ${withTools.join(',') || 'none'}; apps=${apps}; subagents: ${s.agents.join(',') || `"${t.result.text}"`}`);
+    });
+    // the worker's own step list
+    await attempt('codex_plan', async () => {
+      const t = await s.turn('Use your update_plan tool to write a plan of exactly two steps, ALPHA in progress and BETA pending. Then call it again with ALPHA completed and BETA in progress. Then reply DONE.');
+      const plans = t.events.filter((e) => e.kind === 'steps').map((e) => e.change.op === 'set' && e.change.steps.map((x) => `${x.title}:${x.state}`).join());
+      mark('codex_plan', plans[0] === 'ALPHA:active,BETA:pending' && plans.at(-1) === 'ALPHA:done,BETA:active', plans.join(' | ') || `no plan: "${t.result.text}"`);
     });
     // a CODEX_HOME of the company: the owner's AGENTS.md stays out, and his login works through the links
     await attempt('codex_home', async () => {
