@@ -140,3 +140,11 @@ test('what does not block: an earlier commit, a sentence, a quote, a code block;
     `${approved}\n### Decision\n\nChanges asked for in round one are in.\n`,
   ]) assert.equal(reviewVerdict(on(approved, body))?.verdict, 'approve', body);
 });
+
+test('a long run of spaces or marks after `reviewed` does not hold the reader (it runs in hq too)', () => {
+  for (const run of [' ', '*', '\t_']) {
+    const t = performance.now();
+    reviewVerdict({ headRefOid: 'a'.repeat(40), comments: [{ body: `## Independent review · x\nreviewed${run.repeat(20_000)}!\n**Decision: changes**`, createdAt: '2026-01-01' }] });
+    assert.ok(performance.now() - t < 500, JSON.stringify(run));
+  }
+});

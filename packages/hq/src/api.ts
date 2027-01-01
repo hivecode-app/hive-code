@@ -17,6 +17,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { outliveProxy } from './keep-alive.ts';
 import { timingSafeEqual, randomBytes } from 'node:crypto';
 import { createReadStream, statSync, existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import type { ReadStream } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join, resolve, sep, basename } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
@@ -40,6 +41,14 @@ import { replyTimes, replyTimesByWorker } from './reply-times.ts';
 import { cacheUse } from './cache-use.ts';
 import { modeStats } from './permission-mode.ts';
 import { DecisionError } from './decisions.ts';
+
+/** A file as the answer. pipe() alone leaves the file open when the client hangs up midway. */
+function sendStream(file: ReadStream, res: ServerResponse): void {
+  file.on('error', () => res.destroy());
+  res.on('close', () => file.destroy());
+  if (res.destroyed) { file.destroy(); return; }  // it hung up before: no 'close' is coming
+  file.pipe(res);
+}
 
 export function loadOrCreateToken(stateDir: string, name = 'api-token'): string {
   if (name === 'api-token' && process.env.HQ_TOKEN) return process.env.HQ_TOKEN;
@@ -838,7 +847,7 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
         try {file=decodeURIComponent(match[4]!);} catch {return json(res,404,{error:'invalid artifact path'});}
         const content = hq.artifacts.content(match[1]!, Number(match[2]), match[3]!, file);
         res.writeHead(200, { 'content-type': content.mime, ...content.headers });
-        const stream = createReadStream(content.path); stream.on('error', () => res.destroy()); stream.pipe(res); return;
+        return sendStream(createReadStream(content.path), res);
       }
       if (url.pathname.startsWith('/uploads/')) {
         const match = /^\/uploads\/(u-[0-9a-f-]+)\/([^/]+)\/index\.html$/.exec(url.pathname);
@@ -859,7 +868,7 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
         const path = hq.artifacts.get(artifactThumb[1]!)?.thumb;
         if (!path || !existsSync(path)) return json(res,404,{error:'no thumbnail'});
         res.writeHead(200,{'content-type':'image/jpeg','cache-control':'private, max-age=60'});
-        const stream = createReadStream(path); stream.on('error',()=>res.destroy()); stream.pipe(res); return;
+        return sendStream(createReadStream(path), res);
       }
       const artifactDetails = req.method === 'GET' ? /^\/api\/artifacts\/([^/]+)$/.exec(url.pathname) : null;
       if (artifactDetails) {
@@ -870,7 +879,7 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
       if (docImage) {
         const image = hq.artifacts.docImage(docImage[1]!, Number(url.searchParams.get('version')), url.searchParams.get('src') ?? '');
         res.writeHead(200, { 'content-type': image.mime, 'cache-control': 'private, max-age=86400', 'x-content-type-options': 'nosniff' });
-        const stream = createReadStream(image.path); stream.on('error', () => res.destroy()); stream.pipe(res); return;
+        return sendStream(createReadStream(image.path), res);
       }
       const artifactOpen = req.method === 'POST' ? /^\/api\/artifacts\/([^/]+)\/open$/.exec(url.pathname) : null;
       if (artifactOpen) {
@@ -943,7 +952,7 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
         }
         if (!path || !existsSync(path)) return json(res, 404, { error: 'preview unavailable' });
         res.writeHead(200, { 'content-type': derived[2] === 'preview' ? 'application/pdf' : derived[2] === 'transcript' ? 'text/plain; charset=utf-8' : 'application/octet-stream', 'x-content-type-options': 'nosniff', 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(basename(path))}`, 'cache-control': 'private, max-age=31536000, immutable' });
-        const stream = createReadStream(path); stream.on('error', () => res.destroy()); stream.pipe(res); return;
+        return sendStream(createReadStream(path), res);
       }
       const up = req.method === 'GET' ? /^\/api\/uploads\/([^/]+)(\/thumb)?$/.exec(url.pathname) : null;
       if (up) {
@@ -964,7 +973,7 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
         }
         res.writeHead(range?206:200, { 'content-type': mime, 'cache-control': 'private, max-age=31536000, immutable', 'accept-ranges':'bytes','content-length':range?end-start+1:size,...(range?{'content-range':`bytes ${start}-${end}/${size}`}:{ }),
           'x-content-type-options': 'nosniff', ...(url.searchParams.has('download') || !mime.startsWith('image/') ? { 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(upload.name)}` } : {}) });
-        const stream = createReadStream(path,range?{start,end}:{}); stream.on('error', () => res.destroy()); stream.pipe(res); return;
+        return sendStream(createReadStream(path,range?{start,end}:{}), res);
       }
       const apk = req.method === 'GET' ? /^\/api\/app\/apk\/(\d+)$/.exec(url.pathname) : null;
       if (apk) {
@@ -972,9 +981,7 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
         if (!r) return json(res, 404, { error: 'no such version' });
         res.writeHead(200, { 'content-type': 'application/vnd.android.package-archive', 'content-length': r.release.bytes,
           'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
-        const s = createReadStream(r.file);
-        s.on('error', () => res.destroy());
-        return void s.pipe(res);
+        return sendStream(createReadStream(r.file), res);
       }
       if (await hq.ingest.handle(req, res, () => readBody(req))) return;
       if (await dispatch(routes, req, res, url, c)) return;

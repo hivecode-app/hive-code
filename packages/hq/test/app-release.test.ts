@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { makeEnv } from './helpers.ts';
@@ -82,6 +82,29 @@ test('API: /api/app/latest and the APK download, behind the token', async () => 
     release(root, 'b', 2086);
     assert.equal((await get('/api/app/apk/2085')).status, 404, 'an older version is gone once a new one is live');
     assert.equal((await get('/api/app/apk/2086')).status, 200);
+  } finally {
+    await env.cleanup();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a client that hangs up midway leaves no file open in hq', { skip: process.platform !== 'linux' }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'app-release-cut-'));
+  const env = await makeEnv({ noStart: true, cfg: { appReleaseDir: join(root, 'current') } });
+  try {
+    await env.hq.start({ listen: true, timers: false });
+    const token = readFileSync(join(env.cfg.stateDir, 'api-token'), 'utf8').trim();
+    const big = release(root, 'big', 2090, Buffer.alloc(30_000_000, 7));
+    const open = () => readdirSync('/proc/self/fd').filter((fd) => {
+      try { return readlinkSync(`/proc/self/fd/${fd}`).endsWith('/big/agent-company.apk'); } catch { return false; }
+    }).length;
+    const stop = new AbortController();
+    const cut = await fetch(`http://127.0.0.1:${env.hq.port}/api/app/apk/2090`, { headers: { authorization: `Bearer ${token}` }, signal: stop.signal });
+    assert.equal(Number(cut.headers.get('content-length')), big.length);
+    assert.equal(open(), 1, 'the file is being sent');
+    stop.abort();
+    for (let i = 0; i < 100 && open() > 0; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(open(), 0, 'no file left open');
   } finally {
     await env.cleanup();
     rmSync(root, { recursive: true, force: true });

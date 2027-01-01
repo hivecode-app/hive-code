@@ -110,7 +110,8 @@ export function reviewItems(view: { comments?: ReviewItem[]; reviews?: ReviewIte
 // people write it (bold, a list mark, a heading, words after it, a range that ends there), asks for changes unless it says
 // approve: the wordings of "no" have no end, and those of approve do. Text that mentions a review is still not one.
 const LEAD = '^[ \\t]*(?:(?:[-+*]|#{1,6}|\\d+[.)])[ \\t]+)?[*_`]*';
-const LOOSE_REVIEWED = new RegExp(`${LEAD}reviewed(?:[ \\t]+(?:commit|head|sha|at))*[*_\`]*[ \\t]*:?[ \\t*_\`(<[]*(?:(?:commit|head|sha|at)[ \\t]*:?[ \\t*_\`(<[]*)?([0-9a-f]{7,40})(?:\\.{2,3}([0-9a-f]{7,40}))?(?![0-9a-z])`, 'gim');
+// The runs between the words are bounded: neighbours that match the same characters are tried in every split, and this runs in hq too.
+const LOOSE_REVIEWED = new RegExp(`${LEAD}reviewed(?:[ \\t]+(?:commit|head|sha|at))*[*_\`]{0,9}[ \\t]{0,20}:?[ \\t*_\`(<[]{0,40}(?:(?:commit|head|sha|at)[ \\t]{0,20}:?[ \\t*_\`(<[]{0,40})?([0-9a-f]{7,40})(?:\\.{2,3}([0-9a-f]{7,40}))?(?![0-9a-z])`, 'gim');
 const RANGE_END = /^[ \t*_`>\])]*(?:\.{2,3}|…|→|->|to\b)[ \t*_`<([]*([0-9a-f]{7,40})(?![0-9a-z])/i;
 const OPENS_REVIEWED = /^\s*[*_`]*reviewed[*_`]*:/i;
 /** A decision line, also with the word on the next line (`### Decision`), and what it says. */

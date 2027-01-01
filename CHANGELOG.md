@@ -74,6 +74,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - The app reports "stuck" only for time it was on screen, and a slow image shows its preview meanwhile.
 - When a worker's subagent compacts its conversation, its summary no longer replaces the worker's compaction summary, and the subagent no longer gets the worker's opening context ([#49](https://github.com/hivecode-app/hive-code/issues/49)).
 - A message a worker had not read yet when its shift was stopped or died is sent again to its next shift, once, and the app shows it as queued until then.
+- A review comment with a long run of spaces no longer holds `hq` or the merge check for seconds, and a download the client cut midway no longer leaves its file open in `hq`.
 
 ### Changed
 - What waits for you in a conversation is now in a row right above the message field, not under the title: "3 decisions waiting for you", and "2 of 3" once you are at one. Each tap goes to the next open decision, from the oldest to the newest and around again, and an answer takes it off the count. With more than one waiting, a tap on the row brings a release request into view without opening its approval page over the chat.
