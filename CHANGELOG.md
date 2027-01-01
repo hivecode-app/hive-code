@@ -65,6 +65,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - A message with one very long word (100,000 characters and up) no longer hangs the tool that sends it.
 - An answer sent as free text while a worker's question is open shows once in the chat, with its real state. It showed twice, one of them waiting for good. The answer on a closed question is cut at its end, not at its start.
 - Merges by workers are recorded again: `gh pr merge` prints nothing without a terminal, so the pull request state that follows it counts too.
+- A new GO request no longer hides another open one of the same worker. Both stay in the conversation and in what waits for you, each with its own button, and the worker is told which of its requests are still open.
 - `hq` no longer stops answering for seconds at a time: long reads of history are indexed, bounded or moved off the main thread, and it is not swapped out when the server is short of memory (run `install.sh` again to get that on an existing server).
 - A message that a session received and never read goes back to the queue when the session ends. The update does the same once for messages left from before it. One older than a day is not sent late: yours are listed for you in one message, and you choose what to send again. One that arrives while the worker is closing its task keeps the task open. A message sent twice is acted on once.
 - Alerts about undelivered messages are only about messages that were not delivered.
