@@ -337,7 +337,7 @@ export async function main(root, argv) {
   if (flaky.length) say(`NOT CHECKED HERE: ${flaky.join(', ')}: did not start, or failed and then passed by itself. A busy machine does that, and so does a test that is not stable.`);
   if (older.length) say(`NOT CHECKED HERE: ${older.join(', ')}: a test in it waits on something that never comes. Node ${process.versions.node} ends such a wait and CI's node ${ciNode} may not, but a change that hangs looks the same.`);
   const undrawn = goldens || named.length || ![...changed.keys()].some((f) => /^packages\/app\/lib\//.test(f)) ? [] : left.app.filter((t) => cut.includes(t.file) && draws(t.file)).map((t) => t.file);
-  if (undrawn.length) say(`If the change alters how something looks, CI fails on ${count(undrawn.length, 'test file')} with pictures that were not drawn here. The closest: node scripts/test-changed.mjs ${undrawn.slice(0, 3).join(' ')}`);
+  if (undrawn.length) say(`If the change alters how something looks, CI compares it with the pictures of ${count(undrawn.length, 'test file')} that did not run here. The closest: node scripts/test-changed.mjs ${undrawn.slice(0, 3).join(' ')}`);
   const own = cut.filter((f) => changed.has(f));
   if (own.length) say(`Changed by you, and not checked here. To run to the end: node scripts/test-changed.mjs ${own.join(' ')}`);
   if (skipped.length) say(`NOT CHECKED HERE: ${skipped.join(', ')}, stopped at the first failure.`);
