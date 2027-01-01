@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:agent_company/data/backend_select.dart';
+import 'package:agent_company/data/error_report.dart';
 import 'package:agent_company/native/app_update.dart';
 import 'package:agent_company/native/native_bridge.dart';
 import 'package:agent_company/ui/system_bar.dart';
@@ -147,6 +148,25 @@ void main() {
     await u.install();
     await fromNative({'state': 'failed', 'reason': 'integrity'});
     expect(u.phase, UpdatePhase.failed);
+    u.dispose();
+  });
+
+  test('a failure reaches hq with the step, the error and the details', () async {
+    ErrorReports.instance.reset();
+    addTearDown(ErrorReports.instance.reset);
+    final u = AppUpdate(fetch: () async => _rel(2085));
+    await u.check(force: true);
+    await u.install();
+    // What AppUpdater.kt sends.
+    await fromNative({
+      'state': 'failed',
+      'reason': 'download',
+      'error': 'SocketTimeoutException',
+      'detail': 'java.net.SocketTimeoutException: timeout · 4200000 of 21000000 bytes · 61s · requests: 5',
+    });
+    final r = ErrorReports.instance.queued.single;
+    expect(r['message'], contains('(download: SocketTimeoutException)'));
+    expect(r['stack'], startsWith('java.net.SocketTimeoutException: timeout · 4200000 of 21000000 bytes'));
     u.dispose();
   });
 

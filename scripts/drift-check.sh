@@ -63,7 +63,7 @@ shopt -u nullglob
 baks=${#our_baks[@]}
 ((baks == 0)) || d "$baks גיבויי Caddyfile.bak* עם אתרי החברה ב-/etc/caddy (שאריות של עריכות ידניות)" "נשארו בשרת שאריות של עריכות ידניות ב-Caddy"
 
-# The old secret path (docs/RUNBOOK.md, "המעבר לשורש") left Caddy on 01/11/2026, and deploy.sh caddy deletes its record.
+# The old secret path left Caddy on 01/11/2026, and deploy.sh caddy deletes its record.
 if grep -q '/[0-9a-f]\{32\}/hq/\*' /etc/caddy/sites/agent-company.caddy 2>/dev/null; then
   d "הנתיב הסודי הישן עדיין ב-Caddy" "הנתיב הסודי הישן של האפליקציה עדיין פעיל"
 fi
