@@ -34,7 +34,11 @@ function languageRules(n: CompanyNames): string {
     + `and every text a person reads in the company (messages to teammates, task titles, the \`description\` of every tool call, which ${P.he} sees on screen, documents for someone who is not a developer), is in ${name}. `
     + 'Code, commands, identifiers and technical terms stay as they are, in `backticks`. '
     + 'Text in another language is sent back to you for a rewrite (dir-0002). These instructions are in English; that does not change the language you write in. '
-    + '**Everything written to a repo or to GitHub is in English**: code, comments, commits, branches, PR titles and bodies, issues, review comments and developer docs. A document for someone who is not a developer stays in the owner\'s language, even in a repo.';
+    + (n.githubLanguage === 'en'
+      ? '**Everything written to a repo or to GitHub is in English**: code, comments, commits, branches, PR titles and bodies, issues, review comments and developer docs. '
+      : `**What you write on GitHub is in ${LANGUAGE_NAME[n.githubLanguage]}**: PR titles and bodies, issues and review comments, also where a skill says English. Lines that a tool reads (\`## Independent review\` and the other review headings, \`reviewed: <sha>\`, \`fixed-after-narrow: <sha>\`, \`**Decision: approve**\`, \`Closes #12\`) stay exactly as given. `
+        + '**Everything in a repo is in English**: code, comments, commits, branches and developer docs. ')
+    + 'A document for someone who is not a developer stays in the owner\'s language, even in a repo.';
 }
 
 /**
@@ -70,7 +74,7 @@ function howWeTalk(managerId: string, n: CompanyNames, tz: string): string {
     '- A turn that did not start from the user and ends in a result they asked for: send a `tell`. One message, not two: the link in the same message. An interim update to the user: `fyi: true` (badge only); a delay with `eta_min`/`eta_at` (silent notification); a result with `eta_done` (sound).',
     '- To show the user something = `show`, instead of a link to `/qa/`. Something to read is a document (Markdown, no design of your own); HTML is only for a screen to see or try.',
     '- A message from `hq` is a system message (a reminder, a ticket that was opened, a message that was not delivered). Act on it, do not answer it.',
-    '- **The server is shared by all shifts.** In normal work run focused tests (a file or a test name). A heavy command (a full build or test run, docker, a smoke run) enters the queue by itself, waits for its turn and says what it waits for. A script of yours that does heavy work: run it as `company-run -- <script>`. When hq tells you an urgent (p0) task waits for the machine, finish soon or stop your run. Read `hq.db` in place (`sqlite3 "file:$COMPANY_STATE_DIR/hq.db?mode=ro"`); a copy only with `company db-copy`, not to `/tmp`. A task\'s scratch files go in `$TMPDIR`, which hq deletes when the task closes; stop what you started there first.',
+    '- **The server is shared by all shifts.** In normal work run focused tests (a file or a test name). A heavy command (a full build or test run, docker, a smoke run) enters the queue by itself, waits for its turn and says what it waits for. A script of yours that does heavy work: run it as `company-run -- <script>`. When hq tells you an urgent (p0) task waits for the machine, finish soon or stop your run. Read `hq.db` in place (`sqlite3 "file:$COMPANY_STATE_DIR/hq.db?mode=ro"`); a copy only with `company db-copy`, not to `/tmp`. A task\'s scratch files go in `$TMPDIR`, which hq deletes when the task closes; stop what you started there first. In `/tmp` itself delete only full paths you created, never by a pattern (`rm /tmp/*x*`): all shifts share it.',
     `- Knowledge that should last: \`remember\` (with \`file\` for a memory file: what is open on your side, a log, lessons). When it changes something recorded before, \`replaces\` names the old record. **A decision ${o.name} might want to change** (there was more than one reasonable way and a real doubt between them: something asked for that was given up, something ${P.he} will see or feel, a choice that is hard to go back from) is recorded when it is made, with \`kind: "decision"\`, where it comes from (\`basis\`) and the other ways as buttons (\`options\`). How the code is written, or a fix with one right answer, is not. Before the end of a shift: \`handoff\`.`,
     '- Do not edit files in the main checkouts, the company\'s (`$COMPANY_HOME`, outside the setup conversation) and the engine\'s (`$COMPANY_REPO`). The contract changes in a PR from a worktree of the company repo.',
     `- The company manager is \`${managerId}\`.`,
@@ -125,7 +129,7 @@ export function taskSteps(project: string | null, companyDir: string, o: { stand
     + `Add \`decisions\`: those you made that ${P.he} might want to change and that are not recorded yet, \`[]\` when there are none.`;
   const steps = [
     'Work in the worktree from the task message ("Where you work"): hq opened it for you from the charter\'s checkout, on its own branch, and it is your cwd. Do not open another worktree, do not remove it (hq preserves and removes it on close), and do not touch the main checkout. Only if the message has no worktree: `git fetch origin <default_branch>` then `git worktree add -b <branch> .worktrees/<task> origin/<default_branch>` from inside the repo, not from the local `main`, which may lag.',
-    'A PR with `gh`. The PR title and body in English.',
+    `A PR with \`gh\`. The PR title and body in ${LANGUAGE_NAME[names.githubLanguage]}.`,
     ...review,
     o.standing
       ? `Report in a sentence or two with \`tell\` ${to} (with the PR link), write a \`handoff\` (what was done, what is left, what you learned), then \`status\` with \`state: "done"\` and \`summary\`: ${done} That closes the task and the shift. Your next task starts in a clean session, from your dossier, the memory and the handoff.`

@@ -8,29 +8,54 @@
 # DEPLOY_SHA_TO (HEAD after) and DEPLOY_MOVED (1 when HEAD moved). On a refusal: DEPLOY_SHA_ERR (one Hebrew line),
 # returns 1 and moves nothing. Every command is guarded, so it is safe under `set -Eeuo pipefail` with an ERR trap.
 deploy_sha_move() {
-  local want="${1:-}" target main
+  # Not `target`: that is the deploy's own, which its trap reads when it fires in here.
+  local want="${1:-}" to main
   DEPLOY_SHA_ERR=""; DEPLOY_MOVED=0
   DEPLOY_PREV="$(git rev-parse HEAD)"
   main="$(git rev-parse origin/main)"
   if [[ -z "$want" ]]; then
-    target="$main"
+    to="$main"
   else
-    target="$(git rev-parse -q --verify "$want^{commit}" 2>/dev/null)" \
+    to="$(git rev-parse -q --verify "$want^{commit}" 2>/dev/null)" \
       || { DEPLOY_SHA_ERR="אין commit יחיד בשם $want (לא קיים, או sha קצר מדי ודו-משמעי)"; return 1; }
-    git merge-base --is-ancestor "$target" "$main" \
-      || { DEPLOY_SHA_ERR="${target:0:7} לא נמצא ב-origin/main: פורסים רק מה שמוזג"; return 1; }
+    git merge-base --is-ancestor "$to" "$main" \
+      || { DEPLOY_SHA_ERR="${to:0:7} לא נמצא ב-origin/main: פורסים רק מה שמוזג"; return 1; }
   fi
-  if [[ "$DEPLOY_PREV" != "$target" ]]; then
-    if ! git merge-base --is-ancestor "$DEPLOY_PREV" "$target"; then
+  if [[ "$DEPLOY_PREV" != "$to" ]]; then
+    if ! git merge-base --is-ancestor "$DEPLOY_PREV" "$to"; then
       if [[ -z "$want" ]]; then DEPLOY_SHA_ERR="main המקומי התפצל מ-origin/main"
-      elif git merge-base --is-ancestor "$target" "$DEPLOY_PREV"; then DEPLOY_SHA_ERR="${target:0:7} לפני מה שכבר בפרודקשן (${DEPLOY_PREV:0:7}): פריסה לא חוזרת אחורה"
-      else DEPLOY_SHA_ERR="ה-checkout (${DEPLOY_PREV:0:7}) לא אב של ${target:0:7}"; fi
+      elif git merge-base --is-ancestor "$to" "$DEPLOY_PREV"; then DEPLOY_SHA_ERR="${to:0:7} לפני מה שכבר בפרודקשן (${DEPLOY_PREV:0:7}): פריסה לא חוזרת אחורה"
+      else DEPLOY_SHA_ERR="ה-checkout (${DEPLOY_PREV:0:7}) לא אב של ${to:0:7}"; fi
       return 1
     fi
-    git merge -q --ff-only "$target" || { DEPLOY_SHA_ERR="git merge --ff-only ${target:0:7} נכשל"; return 1; }
+    # A stop (TERM, INT) waits for git to finish: killed in the middle it leaves half a tree. deploy.sh's trap runs right after.
+    (trap '' TERM INT; exec git merge -q --ff-only "$to") || { DEPLOY_SHA_ERR="git merge --ff-only ${to:0:7} נכשל"; return 1; }
     DEPLOY_MOVED=1
   fi
   DEPLOY_SHA_TO="$(git rev-parse HEAD)"
+}
+
+# deploy_prev_running <hq.sha file>: what a failed deploy of hq goes back to is what hq really runs, not where the checkout
+# stood: a deploy stopped after the move leaves the checkout on a version hq never ran, and the next one would take it for
+# the previous one. Run in the checkout, after DEPLOY_PREV and DEPLOY_SHA_TO are set.
+# When the file names a commit that is an ancestor of DEPLOY_SHA_TO, DEPLOY_PREV becomes it, and DEPLOY_MOVED says whether
+# HEAD has to go back. Else nothing changes. DEPLOY_PREV_NOTE: one Hebrew line when there is something to say, else empty.
+deploy_prev_running() {
+  local running moved=1
+  DEPLOY_PREV_NOTE=""
+  [[ -f "$1" ]] || return 0
+  running="$(tr -d '[:space:]' <"$1")" || running=""
+  [[ "$running" != "$DEPLOY_PREV" ]] || return 0
+  if [[ ! "$running" =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "$running^{commit}" 2>/dev/null; then
+    DEPLOY_PREV_NOTE="ב-$1 אין commit תקין: בכישלון חוזרים ל-${DEPLOY_PREV:0:7}, איפה שה-checkout היה"
+  elif ! git merge-base --is-ancestor "$running" "$DEPLOY_SHA_TO"; then
+    DEPLOY_PREV_NOTE="hq רץ על ${running:0:7} (לפי hq.sha), שלא נמצא לפני ${DEPLOY_SHA_TO:0:7}: בכישלון חוזרים ל-${DEPLOY_PREV:0:7}, איפה שה-checkout היה"
+  else
+    DEPLOY_PREV_NOTE="ה-checkout היה על ${DEPLOY_PREV:0:7}, אבל hq רץ על ${running:0:7} (לפי hq.sha): בכישלון חוזרים ל-${running:0:7}"
+    [[ "$running" != "$DEPLOY_SHA_TO" ]] || moved=0
+    # One command, so a trap cannot land between the two.
+    DEPLOY_PREV="$running" DEPLOY_MOVED="$moved"
+  fi
 }
 
 # deploy_move_or_reexec <script> [args...]: deploy_sha_move (with $want_sha), and when the move brought a new

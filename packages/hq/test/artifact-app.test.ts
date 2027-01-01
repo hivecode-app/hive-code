@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, rmSync } from 'node:fs';
+import { readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeEnv } from './helpers.ts';
 import { ARTIFACT_LINK_TTL, ARTIFACT_TTL, HTML_VIEW_MAX_BYTES, withLinksOut } from '../src/artifacts.ts';
@@ -96,4 +96,24 @@ test('the link script lands after a doctype, also one behind a comment, so the p
   const comments='<!-- a -->\n'.repeat(40)+'<p>no doctype',started=performance.now();
   assert.match(withLinksOut(comments),/^<script>/);assert.ok(performance.now()-started<100,'leading comments stay linear');
   assert.match(withLinksOut('<p>no doctype'),/^<script>.*<\/script><p>no doctype$/);
+});
+
+test('a reader of an artifact that hangs up midway leaves no file open in hq', { skip: process.platform !== 'linux' }, async () => {
+  const env = await makeEnv({ noStart: true });
+  try {
+    await env.hq.start({ listen: true, timers: false });
+    const auth = { authorization: `Bearer ${readFileSync(join(env.cfg.stateDir, 'api-token'), 'utf8').trim()}` };
+    const a = env.hq.artifacts.stage('eli', { html: '<p>one</p>', title: 'Big' }, 'cut-show-1');
+    await env.hq.artifacts.finish(a.id, a.version);
+    const thumb = join(env.cfg.stateDir, 'big-thumb.jpg');
+    writeFileSync(thumb, Buffer.alloc(30_000_000, 7));
+    env.hq.store.db.prepare('UPDATE artifacts SET thumb = ? WHERE id = ?').run(thumb, a.id);
+    const open = () => readdirSync('/proc/self/fd').filter((fd) => { try { return readlinkSync(`/proc/self/fd/${fd}`) === thumb; } catch { return false; } }).length;
+    const stop = new AbortController();
+    assert.equal((await fetch(`http://127.0.0.1:${env.hq.port}/api/artifacts/${a.id}/thumb`, { headers: auth, signal: stop.signal })).status, 200);
+    assert.equal(open(), 1, 'the file is being sent');
+    stop.abort();
+    for (let i = 0; i < 100 && open() > 0; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(open(), 0, 'no file left open');
+  } finally { await env.cleanup(); }
 });

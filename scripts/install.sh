@@ -811,6 +811,8 @@ Nice=5
 OOMScoreAdjust=500
 Slice=app-shifts.slice
 MemoryHigh=4G
+MemorySwapMax=1G
+OOMPolicy=continue
 KillMode=mixed
 TimeoutStopSec=20
 

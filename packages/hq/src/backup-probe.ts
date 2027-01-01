@@ -20,8 +20,9 @@
 // not at a WAL archive, and keep `every` at the default 30m or more.
 import { execFile } from './spawner.ts';
 import { q } from './nodes.ts';
+import { boundedCommand, remoteSeconds } from './probe-ssh.ts';
 import { homedir } from 'node:os';
-import { parseDuration, type ProbeContext, type ProbeKind, type ProbeOutcome, type ProbeSpec } from './probes.ts';
+import { nextDue, parseDuration, type ProbeContext, type ProbeKind, type ProbeOutcome, type ProbeSpec } from './probes.ts';
 
 export interface BackupSpec {
   /** `<remote>:<path>`, as rclone names it. */
@@ -75,13 +76,14 @@ export function rcloneArgs(s: BackupSpec): string[] {
 
 export const runRclone: RcloneRun = (s, args, timeoutMs) => new Promise((res) => {
   const ssh = s.via ? ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10',
-    ...(s.identityFile ? ['-i', s.identityFile] : []), s.via, ['rclone', ...args].map(q).join(' ')] : null;
+    ...(s.identityFile ? ['-i', s.identityFile] : []), s.via, boundedCommand(['rclone', ...args].map(q).join(' '), remoteSeconds(timeoutMs))] : null;
   execFile(ssh ? 'ssh' : 'rclone', ssh ?? args, { timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 64 << 20 }, (e, out, stderr) => {
     if (!e) return res({ out });
     const error = stderr.trim().split('\n').slice(-3).join(' ').slice(0, 500) || e.message;
     // Too big to read is an answer, about the charter: the target lists more than the backups.
     if (e.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return res({ error: `הרשימה של ${s.target} גדולה מ-64MB: לכוון את היעד לתיקיית הגיבויים`, code: e.code, unknown: false });
-    if (e.killed || e.signal) return res({ error: `לא ענה תוך ${Math.round(timeoutMs / 1000)} שניות`, code: null, unknown: true });
+    // 124, 137: it was ended on `via` (probe-ssh.ts), a moment before ssh would be here.
+    if (e.killed || e.signal || (s.via && (e.code === 124 || e.code === 137))) return res({ error: `לא ענה תוך ${Math.round(timeoutMs / 1000)} שניות`, code: null, unknown: true });
     if (s.via && e.code === 255) return res({ error: `ssh אל ${s.via}: ${error}`, code: 255, unknown: true });
     if (e.code === 'ENOENT') return res({ error: 'rclone לא מותקן על המכונה של hq', code: 'ENOENT', unknown: false });
     res({ error, code: e.code ?? null, unknown: false });
@@ -230,12 +232,13 @@ export const backupKind: ProbeKind = {
     return { fields: { backup }, everyMs: 30 * 60_000, timeoutMs: 120_000 };
   },
   run: (p, ctx) => runBackupProbe(p as Probe, ctx.store.now()),
+  ownBlind: true,
   // A listing of a big bucket takes long: it doesn't hold the tick of the other probes.
   alone: true,
   tick(probes, ctx, now) {
     for (const p of probes) {
       const st = ctx.state(p.key);
-      if (ctx.inflight.has(p.key) || (st?.last_run_at && now - st.last_run_at < p.everyMs)) continue;
+      if (ctx.inflight.has(p.key) || (st?.last_run_at && now < nextDue(p, st.last_run_at))) continue;
       ctx.inflight.add(p.key);
       void ctx.run(p).then((o) => ctx.record(p, o, ctx.store.now()), (e: Error) => ctx.record(p, { ok: false, unknown: true, status: null, latencyMs: null, error: e.message }, ctx.store.now()))
         .finally(() => ctx.inflight.delete(p.key));

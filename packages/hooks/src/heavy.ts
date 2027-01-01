@@ -27,14 +27,15 @@ const SSH_VALUE_FLAGS = new Set('BbcDEeFIiJLlmOoPpQRSWw'.split('').map((c) => `-
 
 /** `ssh [flags] host <command…>` → the host and the command it runs there ('' when it names none), or null when there is no host. */
 export function sshCommand(args: string[]): { host: string; command: string } | null {
+  let host: string | undefined;
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (a === '--') continue;
     if (a.startsWith('-')) { if (SSH_VALUE_FLAGS.has(a)) i++; continue; }
-    const rest = args.slice(i + 1);
-    return { host: a.replace(/^[^@]*@/, ''), command: rest.join(' ') };
+    if (host !== undefined) return { host, command: args.slice(i).join(' ') };
+    host = a.replace(/^[^@]*@/, '');
   }
-  return null;
+  return host === undefined ? null : { host, command: '' };
 }
 
 /** `flutter build <target>` runs Gradle (apk, appbundle) or a native toolchain: a build, whatever the target. */

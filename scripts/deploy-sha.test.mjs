@@ -3,10 +3,11 @@
 import './lib/deploy-test-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 
 const REPO = join(import.meta.dirname, '..');
 const LIB = join(REPO, 'scripts/lib/deploy-sha.sh');
@@ -191,7 +192,7 @@ test('deploy.sh: DEPLOY_REEXEC=1 without the inherited lock fd is refused', () =
 function realDeploy(edit, base = 'true') {
   const home = mkdtempSync(join(tmpdir(), 'deploy-real-'));
   const origin = join(home, 'origin');
-  sh(home, `${git} init -q origin && mkdir -p origin/scripts && cp -r "${join(REPO, 'scripts/lib')}" "${join(REPO, 'scripts/deploy.sh')}" origin/scripts/`);
+  sh(home, `${git} init -q origin && mkdir -p origin/scripts origin/packages/shared && cp -r "${join(REPO, 'scripts/lib')}" "${join(REPO, 'scripts/deploy.sh')}" "${join(REPO, 'scripts/company-home.mjs')}" origin/scripts/ && cp -r "${join(REPO, 'packages/shared/src')}" origin/packages/shared/ && echo '{"type":"module"}' >origin/package.json`);
   sh(origin, `${base} && ${git} add -A && ${git} commit -qm B`);
   const B = sh(origin, 'git rev-parse HEAD');
   sh(origin, `${edit} && ${git} commit -qam C`);
@@ -206,7 +207,7 @@ function realDeploy(edit, base = 'true') {
 
 test('deploy.sh itself: the new copy takes over right after the move, with the original arguments', () => {
   const marker = `echo "NEW RUN $prev_sha $sha $moved_checkout args=\${orig_args[*]}"; exit 0`;
-  const r = realDeploy(`sed -i '/^prev_sha="\\$DEPLOY_PREV"/a ${marker.replace(/'/g, `'\\''`)}' scripts/deploy.sh`);
+  const r = realDeploy(`sed -i '/^\\[\\[ -n "\\$prev_sha" \\]\\] || take_move/a ${marker.replace(/'/g, `'\\''`)}' scripts/deploy.sh`);
   assert.equal(r.code, 0, r.out);
   assert.equal(r.out.match(/NEW RUN/g)?.length, 1, r.out);
   assert.match(r.out, new RegExp(`NEW RUN ${r.B} ${r.C} 1 args=hq --sha ${r.C.slice(0, 12)}`));
@@ -238,4 +239,198 @@ test('deploy.sh itself: a checkout that cannot go back is said as it is, not "ba
   assert.match(r.out, /ה-checkout לא חזר/);
   assert.doesNotMatch(r.out, /ה-checkout חזר ל-/);
   assert.equal(r.head, r.C);
+});
+
+// A failed or stopped deploy of hq goes back to the version hq really runs (deploy/hq.sha).
+/** deploy_prev_running with hq.sha = `running`, after a move from `prev` to `to`. */
+function prevRunning(prod, running, prev, to) {
+  const file = join(prod, '../hq.sha');
+  sh(prod, `rm -f "${file}"`);
+  if (running !== null) writeFileSync(file, `${running}\n`);
+  const r = spawnSync('bash', ['-c', `set -Eeuo pipefail
+trap 'echo "ERR trap: $BASH_COMMAND"; exit 9' ERR
+source "${LIB}"
+DEPLOY_PREV="$2"; DEPLOY_SHA_TO="$3"; DEPLOY_MOVED=0; [[ "$2" == "$3" ]] || DEPLOY_MOVED=1
+deploy_prev_running "$1"
+echo "$DEPLOY_PREV $DEPLOY_MOVED"; echo "note: $DEPLOY_PREV_NOTE"`, '_', file, prev, to], { cwd: prod, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const [got, note] = r.stdout.trim().split('\n');
+  return { got, note: note.replace(/^note: ?/, '') };
+}
+
+test('the version to go back to is hq.sha: when it is not where the checkout stood, and also when nothing moved', () => {
+  const { prod, shas } = fixture();
+  const s7 = (c) => shas[c].slice(0, 7);
+  let r = prevRunning(prod, shas.A, shas.B, shas.D);
+  assert.equal(r.got, `${shas.A} 1`);
+  assert.match(r.note, new RegExp(`ה-checkout היה על ${s7('B')}, אבל hq רץ על ${s7('A')}.*חוזרים ל-${s7('A')}`));
+  // The checkout already stood on the target: it still has to go back.
+  assert.equal(prevRunning(prod, shas.A, shas.D, shas.D).got, `${shas.A} 1`);
+  // hq runs the target, and the checkout was behind it: a failure leaves it there.
+  assert.equal(prevRunning(prod, shas.D, shas.B, shas.D).got, `${shas.D} 0`);
+  assert.deepEqual(prevRunning(prod, shas.B, shas.B, shas.D), { got: `${shas.B} 1`, note: '' });
+});
+
+test('hq.sha that is missing, broken, unknown or not before the target is not used, and that is said', () => {
+  const { prod, shas } = fixture();
+  assert.deepEqual(prevRunning(prod, null, shas.B, shas.D), { got: `${shas.B} 1`, note: '' });
+  for (const bad of ['', 'main', 'f'.repeat(40)]) {
+    const r = prevRunning(prod, bad, shas.B, shas.D);
+    assert.equal(r.got, `${shas.B} 1`);
+    assert.match(r.note, /אין commit תקין/);
+  }
+  for (const other of [shas.E, shas.X]) {
+    const r = prevRunning(prod, other, shas.B, shas.D);
+    assert.equal(r.got, `${shas.B} 1`);
+    assert.match(r.note, /שלא נמצא לפני/);
+  }
+});
+
+/** The code put into deploy.sh right after the move was taken: the place of the checks and everything after them. */
+const AFTER_MOVE = '# npm ci only when package-lock.json differs';
+const inject = (file, code) => {
+  const src = readFileSync(file, 'utf8');
+  assert.ok(src.includes(AFTER_MOVE));
+  writeFileSync(file, src.replace(AFTER_MOVE, () => `${code}\n${AFTER_MOVE}`));
+};
+/** The deploy.sh from before that, as far as the hand-over goes: it moves, and gives the new copy where the checkout stood. */
+const OLD_COPY = `set -Eeuo pipefail
+cd "$(dirname "$0")/.."
+exec 9>"$HOME/.local/state/agent-company/deploy/lock"; flock -n 9
+git fetch -q origin main
+DEPLOY_PREV="$(git rev-parse HEAD)"
+git merge -q --ff-only origin/main
+export DEPLOY_REEXEC=1 DEPLOY_PREV DEPLOY_SHA_TO="$(git rev-parse HEAD)" DEPLOY_MOVED=1 DEPLOY_LEASE="none x"
+exec bash "$PWD/scripts/deploy.sh" "$@"
+`;
+
+/**
+ * After a deploy that was stopped: hq runs A (hq.sha), the checkout stands on B, origin/main is C. The real deploy.sh runs from B, with
+ * `code` in place of its checks. old: B has the old copy. sameScripts: C changes no script, so there is no re-exec.
+ * lockAt: the commit that changes package-lock.json. gitBody: what a `git` on PATH does before the real one. systemctl, curl and npm are fakes that log to `calls`, with HEAD at that moment.
+ */
+function stuck({ code, old = false, sameScripts = false, lockAt = 'none', gitBody = null, env = {} }) {
+  const home = mkdtempSync(join(tmpdir(), 'deploy-stuck-'));
+  const origin = join(home, 'origin');
+  const calls = join(home, 'calls');
+  sh(home, `${git} init -q origin && mkdir -p origin/scripts origin/packages/shared origin/packages/mcp-company/src && cp -r "${join(REPO, 'scripts/lib')}" "${join(REPO, 'scripts/deploy.sh')}" "${join(REPO, 'scripts/company-home.mjs')}" origin/scripts/ && cp -r "${join(REPO, 'packages/shared/src')}" origin/packages/shared/ && cp "${join(REPO, 'packages/mcp-company/src/hq-client.ts')}" origin/packages/mcp-company/src/ && echo '{"type":"module"}' >origin/package.json && echo 1 >origin/package-lock.json`);
+  const script = join(origin, 'scripts/deploy.sh');
+  const real = readFileSync(script, 'utf8');
+  const shas = {};
+  for (const c of ['A', 'B', 'C']) {
+    writeFileSync(join(origin, 'f'), c);
+    if (c === lockAt) writeFileSync(join(origin, 'package-lock.json'), '2\n');
+    if (c === 'B' && old) writeFileSync(script, OLD_COPY);
+    if (c === (sameScripts ? 'B' : 'C')) { writeFileSync(script, real); inject(script, code); }
+    sh(origin, `${git} add -A && ${git} commit -qm ${c}`);
+    shas[c] = sh(origin, 'git rev-parse HEAD');
+  }
+  const prod = join(home, 'projects/agent-company');
+  sh(home, `mkdir -p projects && ${git} clone -q origin projects/agent-company && git -C projects/agent-company reset -q --hard ${shas.B}`);
+  const dstate = join(home, '.local/state/agent-company/deploy');
+  mkdirSync(dstate, { recursive: true });
+  writeFileSync(join(dstate, 'hq.sha'), `${shas.A}\n`);
+  const bin = join(home, 'bin');
+  mkdirSync(bin);
+  const exe = (name, body) => { writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}\n`); chmodSync(join(bin, name), 0o755); };
+  // No user bus: the deploy runs here, without a scope.
+  exe('systemctl', `[[ "$2" != show-environment ]] || exit 1\necho "systemctl $* @ $(git -C "${prod}" rev-parse HEAD)" >>"${calls}"`);
+  exe('curl', 'echo -n 200');
+  exe('npm', `echo "npm $* @ $(git -C "${prod}" rev-parse HEAD)" >>"${calls}"`);
+  if (gitBody) exe('git', `${gitBody}\nexec "${sh(home, 'command -v git')}" "$@"`);
+  return {
+    home, prod, shas, dstate,
+    calls: () => (existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n') : []),
+    head: () => sh(prod, 'git rev-parse HEAD'),
+    /** Runs it in a process group of its own; when `ready` shows in its output, `signal` goes to the whole group, as a stopped scope gets it. */
+    run: (target = 'hq', { ready, signal } = {}) => new Promise((resolve) => {
+      const p = spawn('bash', [join(prod, 'scripts/deploy.sh'), target], {
+        detached: true, env: { PATH: `${bin}:${process.env.PATH}`, HOME: home, XDG_RUNTIME_DIR: home, ...env },
+      });
+      let out = '';
+      let sent = false;
+      const on = (c) => {
+        out += c;
+        if (ready && !sent && out.includes(ready)) { sent = true; process.kill(-p.pid, signal); }
+      };
+      p.stdout.on('data', on);
+      p.stderr.on('data', on);
+      p.on('close', (code) => resolve({ code, out }));
+    }),
+  };
+}
+
+for (const [name, opts] of [
+  ['the old copy hands over where the checkout stood', { old: true }],
+  ['this copy hands over', {}],
+  ['no re-exec', { sameScripts: true }],
+]) {
+  test(`a deploy after one that was stopped, failing after the restart, goes back to what hq ran, not to where the checkout stood (${name})`, async () => {
+    const s = stuck({ ...opts, code: 'hq_restarted=1; false' });
+    const r = await s.run();
+    assert.equal(r.code, 1, r.out);
+    assert.equal(s.head(), s.shas.A, r.out);
+    assert.ok(s.calls().includes(`systemctl --user restart agent-company-hq @ ${s.shas.A}`), s.calls().join('\n'));
+    const [a, b, c] = ['A', 'B', 'C'].map((x) => s.shas[x].slice(0, 7));
+    assert.equal(r.out.match(new RegExp(`• ה-checkout היה על ${b}, אבל hq רץ על ${a}`, 'g'))?.length, 1, r.out);
+    const summary = readFileSync(join(s.dstate, 'last-summary.txt'), 'utf8');
+    assert.match(summary, new RegExp(`ה-checkout היה על ${b}, אבל hq רץ על ${a}`));
+    assert.match(summary, new RegExp(`ה-checkout חזר ל-${a}`));
+    assert.match(summary, new RegExp(`hq הופעל מחדש על ${a}`));
+    // The range is what hq did not have yet: B too.
+    assert.match(summary, new RegExp(`הטווח שנפרס \\(${a}\\.\\.${c}\\):\\n  ${c} C\\n  ${b} B`));
+    // package-lock.json did not change: node_modules stays.
+    assert.ok(!s.calls().some((l) => l.startsWith('npm')), s.calls().join('\n'));
+  });
+}
+
+test('package-lock.json is compared with what hq ran: a change the stopped deploy brought is installed back', async () => {
+  const s = stuck({ lockAt: 'B', code: 'false' });
+  const r = await s.run();
+  assert.equal(r.code, 1, r.out);
+  assert.deepEqual(s.calls(), [`npm ci --no-audit --no-fund @ ${s.shas.A}`]);
+  assert.equal(readFileSync(join(s.dstate, 'npm-lock.sha256'), 'utf8').trim(), sh(s.prod, 'sha256sum package-lock.json | cut -c1-64'));
+});
+
+test('a deploy of the app goes back to where the checkout stood: it does not touch what hq runs', async () => {
+  const s = stuck({ code: 'false' });
+  const r = await s.run('app');
+  assert.equal(r.code, 1, r.out);
+  assert.equal(s.head(), s.shas.B, r.out);
+});
+
+for (const [signal, code] of [['SIGTERM', 143], ['SIGINT', 130]]) {
+  test(`${signal} in the middle, before anything was replaced: the checkout goes back, the lease is released, hq is not restarted`, async () => {
+    const seen = [];
+    const hq = createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        const b = JSON.parse(body);
+        seen.push(b);
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify(b.op === 'reserve' ? { status: 'granted', lease: 'lease-5' } : { status: 'released' }));
+      });
+    });
+    await new Promise((resolve) => hq.listen(0, '127.0.0.1', resolve));
+    const s = stuck({ code: 'npm_touched=1; echo READY; sleep 30', env: { COMPANY_IDENTITY: 'w', COMPANY_SHIFT: 'w-1', COMPANY_HQ_URL: `http://127.0.0.1:${hq.address().port}` } });
+    const r = await s.run('hq', { ready: 'READY', signal });
+    hq.close();
+    assert.equal(r.code, code, r.out);
+    assert.match(r.out, /נכשל: הפריסה נעצרה באמצע/);
+    assert.equal(s.head(), s.shas.A, r.out);
+    assert.deepEqual(seen.map((b) => [b.op, b.lease ?? null]), [['reserve', null], ['release', 'lease-5']]);
+    // The npm ci that was cut runs again, on the version that went back; nothing else ran.
+    assert.deepEqual(s.calls(), [`npm ci --no-audit --no-fund @ ${s.shas.A}`]);
+    assert.match(readFileSync(join(s.dstate, 'last-summary.txt'), 'utf8'), new RegExp(`קוד ${code}`));
+  });
+}
+
+test('SIGTERM while git moves the checkout: git finishes, and the checkout goes back whole', async () => {
+  const s = stuck({ code: 'echo NOT-REACHED', sameScripts: true, gitBody: 'if [[ "$1" == merge ]]; then echo MOVING >&2; sleep 1; fi' });
+  const r = await s.run('hq', { ready: 'MOVING', signal: 'SIGTERM' });
+  assert.equal(r.code, 143, r.out);
+  assert.doesNotMatch(r.out, /NOT-REACHED/);
+  assert.equal(s.head(), s.shas.A, r.out);
+  assert.equal(sh(s.prod, 'git status --porcelain'), '');
 });

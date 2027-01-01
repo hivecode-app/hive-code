@@ -16,7 +16,8 @@
 // A namespace on the charter's `watch` (a single stateful service the others depend on, like the bots' Mongo) is also read pod by
 // pod: a pod not Ready, any restart, and the disks mounted in it (df inside its first container, a PVC or a hostPath alike).
 import { OWNER, pre } from '@company/shared';
-import { runSsh, type SshRun } from './nodes.ts';
+import type { SshRun } from './nodes.ts';
+import { probeSsh } from './probe-ssh.ts';
 import { isNamespace } from './alertmanager.ts';
 import type { Store } from './store.ts';
 import type { Mailbox } from './mailbox.ts';
@@ -65,10 +66,31 @@ export const CLUSTER_SCRIPT = String.raw`set +e
 K=kubectl; command -v kubectl >/dev/null 2>&1 || K="k3s kubectl"
 out() { printf '\n@@ %s\n%s\n' "$1" "$2"; }
 out now "$(date +%s)"
+# timeout: a cache that isn't ready answers 429, and kubectl tries that again by itself, for minutes.
+pods_rv() { timeout 5 $K get --raw "/api/v1/namespaces/kube-public/pods?$1" 2>/dev/null | jq -r '.metadata.resourceVersion // empty' 2>/dev/null; }
+RV0=''; command -v jq >/dev/null 2>&1 && RV0=$(pods_rv limit=1)
 out version "$($K version -o json 2>/dev/null | tr -d '\n ')"
 NODES=$($K get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.nodeInfo.kubeletVersion}{"\t"}{.status.addresses[?(@.type=="InternalIP")].address}{"\t"}{.status.conditions[?(@.type=="Ready")].status}{"\t"}{.metadata.labels}{"\n"}{end}' 2>/dev/null)
 out nodes "$NODES"
-PODS=$($K get pods -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.spec.nodeName}{"\t"}{.metadata.ownerReferences[0].kind}{"\t"}{.status.startTime}{"\t"}{.status.phase}{"\t"}{range .status.containerStatuses[*]}{.name}{","}{.restartCount}{","}{.state.waiting.reason}{","}{.lastState.terminated.reason}{","}{.lastState.terminated.finishedAt}{","}{.ready}{";"}{end}{"\t"}{range .spec.containers[*]}{.name}{"="}{.resources.limits.memory}{";"}{end}{"\n"}{end}' 2>/dev/null)
+# The pods from the apiserver's watch cache (resourceVersion=0), not from the datastore: the same list, for about half the CPU of the
+# master, k3s and kubectl together. A cache that is frozen or behind would hide the very pods that fail, so it is used only when it
+# holds everything the datastore had when this round began: its RV (a list of a namespace with no pods, ~100 bytes) reached the
+# datastore's at the start. Behind, not ready, no jq, or a list that failed: the list from the datastore, as before.
+PODS=''
+if [ -n "$RV0" ]; then
+  for i in 1 2 3 4 5; do
+    r=$(pods_rv resourceVersion=0)
+    [ -n "$r" ] || break
+    if [ "$r" -ge "$RV0" ] 2>/dev/null; then
+      PODS=$(timeout 30 $K get --raw '/api/v1/pods?resourceVersion=0' 2>/dev/null | jq -r '.items[] | [.metadata.namespace, .metadata.name, .spec.nodeName, .metadata.ownerReferences[0].kind, .status.startTime, .status.phase,
+        ([.status.containerStatuses[]? | [.name, .restartCount, .state.waiting.reason, .lastState.terminated.reason, .lastState.terminated.finishedAt, .ready] | map(if . == null then "" else tostring end) | join(",") + ";"] | join("")),
+        ([.spec.containers[] | .name + "=" + (.resources.limits.memory // "") + ";"] | join(""))] | map(. // "") | join("\t")' 2>/dev/null) || PODS=''
+      break
+    fi
+    sleep 2
+  done
+fi
+[ -n "$PODS" ] || PODS=$($K get pods -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.spec.nodeName}{"\t"}{.metadata.ownerReferences[0].kind}{"\t"}{.status.startTime}{"\t"}{.status.phase}{"\t"}{range .status.containerStatuses[*]}{.name}{","}{.restartCount}{","}{.state.waiting.reason}{","}{.lastState.terminated.reason}{","}{.lastState.terminated.finishedAt}{","}{.ready}{";"}{end}{"\t"}{range .spec.containers[*]}{.name}{"="}{.resources.limits.memory}{";"}{end}{"\n"}{end}' 2>/dev/null)
 [ -n "$PODS" ] || PODS='!failed'
 out pods "$PODS"
 # $WATCH: the charter's watched namespaces (clusterScript). df in the first container of each Running pod there: its mounts, a PVC
@@ -79,10 +101,19 @@ for ns in $WATCH; do
     out "df $ns/$pod" "$d"
   done
 done
-out apiserver "$($K get --raw /metrics 2>/dev/null | grep '^apiserver_request_total{' | grep -v 'verb="WATCH"' | grep -v 'verb="CONNECT"' | awk '{s+=$NF} END {if (NR) printf "%.0f", s}')"
+# One read of /metrics (14MB on a cluster of 2,000 pods, over a second of CPU). In k3s the apiserver and the kubelet of its node are one
+# process with one /metrics: kubelet_node_name says whose, and that node's own requests are taken from here and not read again.
+API=$($K get --raw /metrics 2>/dev/null | awk '/^apiserver_request_total\{/ && !/verb="WATCH"/ && !/verb="CONNECT"/ {s+=$NF; n++}
+  /^rest_client_requests_total\{/ {c+=$NF; m++} /^kubelet_node_name\{/ {if (match($0, /node="[^"]+"/)) node=substr($0, RSTART+6, RLENGTH-7)}
+  END {if (n) printf "%.0f", s; else printf "-"; if (m && node != "") printf " %s %.0f", node, c}')
+read -r TOTAL OWN OWNREQ <<EOF
+$API
+EOF
+out apiserver "$(printf '%s' "$TOTAL" | tr -d '-')"
 T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
 for n in $(printf '%s\n' "$NODES" | cut -f1); do
-  ( m=$($K get --raw "/api/v1/nodes/$n/proxy/metrics" --request-timeout=10s 2>/dev/null | grep '^rest_client_requests_total{' | awk '{s+=$NF} END {if (NR) printf "%.0f", s}')
+  ( if [ "$n" = "$OWN" ]; then m=$OWNREQ; else m=$($K get --raw "/api/v1/nodes/$n/proxy/metrics" --request-timeout=10s 2>/dev/null | grep '^rest_client_requests_total{' | awk '{s+=$NF} END {if (NR) printf "%.0f", s}'); fi
     p=$(printf '%s\n' "$PODS" | awk -F'\t' -v n="$n" '$3==n && $4=="DaemonSet" && $6=="Running" {print $1" "$2}' | head -3)
     c=""
     while read -r ns pod; do
@@ -654,11 +685,11 @@ export function evaluate(prev: Snapshot | null, cur: Snapshot, h: History, ignor
 
 // ---------- the watch ----------
 
-const sshScript = (c: ClusterSpec, script: string, timeoutMs: number, run: SshRun = runSsh): Promise<string> =>
+const sshScript = (c: ClusterSpec, script: string, timeoutMs: number, run: SshRun = probeSsh): Promise<string> =>
   run(['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10', ...(c.identityFile ? ['-i', c.identityFile] : []), c.ssh, 'bash -s'], script, timeoutMs);
 /** CLUSTER_SCRIPT with the charter's watched namespaces in $WATCH (names checked when the charter is read, isNamespace). */
 export const clusterScript = (c: ClusterSpec): string => `WATCH='${Object.keys(c.watch ?? {}).filter(isNamespace).join(' ')}'\n${CLUSTER_SCRIPT}`;
-export const collectCluster = (c: ClusterSpec, timeoutMs: number, run: SshRun = runSsh): Promise<string> => sshScript(c, clusterScript(c), timeoutMs, run);
+export const collectCluster = (c: ClusterSpec, timeoutMs: number, run: SshRun = probeSsh): Promise<string> => sshScript(c, clusterScript(c), timeoutMs, run);
 
 interface FindingRow { cluster: string; key: string; signal: Signal; subject: string; text: string; first_seen: number; last_seen: number; rounds: number; misses: number; alone: number; lead_at: number | null; owner_at: number | null }
 
@@ -701,9 +732,10 @@ export class RootWatch {
 
   /** One round on one cluster. An ssh failure or garbage is unknown: nothing opens, nothing closes. UNKNOWN_ROUNDS of them in a
    *  row tell רותם once that the cluster's signals are blind (and once when they see again). */
-  async round(cluster: string, spec: ClusterSpec, timeoutMs: number): Promise<'ok' | 'unknown'> {
+  async round(cluster: string, spec: ClusterSpec, timeoutMs: number, over: () => boolean = () => false): Promise<'ok' | 'unknown'> {
     let text: string | null = null, error = '';
     try { text = await this.collect(spec, timeoutMs); } catch (e) { error = (e as Error).message.slice(0, 300); }
+    if (over()) return 'unknown';  // the next round may be on its way already
     const snap = text == null ? null : parseSnapshot(text, this.store.now());
     if (text != null && !snap) error = `פלט לא מובן (אין nodes: kubectl לא ענה?): ${text.trim().slice(0, 120) || '(ריק)'}`;
     const key = `roots.unknown.${cluster}`;
@@ -719,6 +751,7 @@ export class RootWatch {
       body: `אותות השורש של ${cluster} חזרו לראות, אחרי ${streak} סבבים בלי תשובה.` });
     if (streak) this.store.setMeta(key, '0');
     await this.stmtTexts(cluster, spec, snap, timeoutMs);
+    if (over()) return 'unknown';
     this.observe(cluster, snap, spec.ignore, spec.queues, spec.side, spec.watch);
     return 'ok';
   }
