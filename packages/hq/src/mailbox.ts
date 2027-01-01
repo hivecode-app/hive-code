@@ -191,9 +191,11 @@ export function tokenless(ev: { text?: string; usage?: unknown }): boolean {
  *   message waits again (#260: an idle worker whose ack was lost no longer stays up for good).
  * `to` is a SQL expression for the identity (a column such as `s.identity`, or `?`). `exceptRotate` leaves out hq's own
  * ask for a handoff (rotation.ts), which must not hold off the rotation it asks for.
+ * The two states are named once more, outside the OR: only then does the index (messages_to) seek them. Without it every message
+ * the worker ever got was read, 8,000 rows for one of them and up to 2.8 seconds of a frozen hq.
  */
 export function pendingFor(to: string, opts: { exceptRotate?: boolean } = {}): string {
-  return `EXISTS (SELECT 1 FROM messages m WHERE m.to_identity = ${to} AND ((m.state = 'queued' AND m.fyi = 0
+  return `EXISTS (SELECT 1 FROM messages m WHERE m.to_identity = ${to} AND m.state IN ('queued','delivered') AND ((m.state = 'queued' AND m.fyi = 0
       AND (m.error IS NULL OR m.error NOT LIKE '${QUOTA_PARKED}%'))
     OR (m.state = 'delivered' AND EXISTS (SELECT 1 FROM shifts ps WHERE ps.id = m.shift_id AND ps.identity = m.to_identity
       AND ps.state IN ('starting','live') AND m.delivered_at >= COALESCE(ps.last_event_at, ps.started_at))))${
@@ -258,7 +260,6 @@ export class Mailbox {
           } else this.turnError(row.id, row.identity, err);
         }
         this.onTurnEnd(row, f.ev, f.seq);
-        this.turnEndAt.set(row.identity, this.store.now());
       }
     });
     shifts.on('ended', (row, reason, was) => {
@@ -930,18 +931,18 @@ export class Mailbox {
 
   /** identity → a message of his it read may still wait for its first word. Absent (after an hq restart): look once. */
   private awaitingWord = new Map<string, boolean>();
-  /** identity → when its last turn ended: a message it read before that and left unanswered ("תודה") gets no word of a
-   *  later turn. Absent (after an hq restart): the last `engine.result` in the log. */
-  private turnEndAt = new Map<string, number>();
   /** The first streamed word of a worker after it read his message: one UPDATE per message, not per token. */
   private firstWord(row: Pick<ShiftRow, 'id' | 'identity'>): void {
     if (this.awaitingWord.get(row.identity) === false) return;
     this.awaitingWord.set(row.identity, false);
-    // The newest by seq (it grows with ts), one row of events_identity_type: MAX(ts) read every result of the worker (task 2335).
-    const since = this.turnEndAt.get(row.identity) ?? (this.store.db.prepare(`SELECT ts FROM events WHERE identity = ? AND type = 'engine.result' ORDER BY seq DESC LIMIT 1`)
-      .pluck().get(row.identity) as number | undefined) ?? 0;
-    this.store.db.prepare(`UPDATE messages SET first_word_at = ? WHERE to_identity = ? AND from_identity = ? AND kind = 'tell'
-      AND state = 'seen' AND shift_id = ? AND first_word_at IS NULL AND seen_at > ?`).run(this.store.now(), row.identity, OWNER, row.id, since);
+    // What it read since its last turn ended, from the log (events_identity_type): a message it read before that and left unanswered
+    // ("תודה") gets no word of a later turn. Looked for in `messages` it was all he ever wrote it, and up to 717ms.
+    const { db } = this.store;
+    const end = (db.prepare(`SELECT seq FROM events WHERE identity = ? AND type = 'engine.result' ORDER BY seq DESC LIMIT 1`).pluck().get(row.identity) as number | undefined) ?? 0;
+    const read = (db.prepare(`SELECT data FROM events WHERE identity = ? AND type = 'message.state' AND seq > ?`).pluck().all(row.identity, end) as string[])
+      .map((d) => JSON.parse(d) as { id: string; state: string; from: string }).filter((e) => e.state === 'seen' && e.from === OWNER);
+    const said = db.prepare(`UPDATE messages SET first_word_at = ? WHERE id = ? AND kind = 'tell' AND state = 'seen' AND shift_id = ? AND first_word_at IS NULL`);
+    for (const { id } of read) said.run(this.store.now(), id, row.id);
   }
 
   /**

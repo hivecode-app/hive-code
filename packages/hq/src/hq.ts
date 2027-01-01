@@ -83,8 +83,9 @@ import { BrowserSessions, AUTOMATION as BROWSER_SESSIONS, type SessionsCdp } fro
 import { Cdp } from './tab/cdp.ts';
 import { clockOf, hhmm, readTimeZone } from './timezone.ts';
 import { dateOf } from './company-day.ts';
-import { LoopWatch } from './loop-watch.ts';
+import { LoopWatch, timeStatements } from './loop-watch.ts';
 import { UsageFeed } from './usage.ts';
+import { Searcher } from './search.ts';
 import { Checkpointer } from './checkpoint.ts';
 import { AUTOMATION as FREEZE_AUTOMATION, FREEZE_COUNT, FREEZE_REF, FreezeWatch, freezeItem } from './freeze-watch.ts';
 import { markStuck, workerTask } from './permission-mode.ts';
@@ -198,6 +199,8 @@ export class Hq {
   readonly decisions: Decisions;
   /** The usage card's events, kept in memory (usage.ts, task 1505): GET /api/home never reads the log. */
   readonly usageFeed: UsageFeed;
+  /** The search's own thread (search.ts). */
+  readonly searcher: Searcher;
   /** The WAL's checkpoints, off this event loop (checkpoint.ts). */
   readonly checkpointer: Checkpointer;
   readonly memoryFiles: MemoryFiles;
@@ -335,8 +338,10 @@ export class Hq {
       },
       log: tabLog,
     });
+    this.attached = new Promise((r) => { this.nowAttached = r; });
     this.ingest = new Ingest(this, deps.ticketer);
     this.usageFeed = new UsageFeed(this.store);
+    this.searcher = new Searcher(this.store);
     this.checkpointer = new Checkpointer(this.store);
     this.freezeWatch = new FreezeWatch(join(cfg.stateDir, 'freeze.json'));
     // After freezeWatch: loopWatch's onBegin marks it.
@@ -637,7 +642,11 @@ export class Hq {
     this.timers.push(t);
   }
 
+  /** A start that has not ended, or failed: the port already answers, /health does not say ok yet. */
+  starting = false;
+
   async start(opts: { listen?: boolean; timers?: boolean } = {}): Promise<void> {
+    this.starting = true;
     if (this.cfg.codexLean && this.store.getMeta('codex.lean_active') !== '1') this.store.setMeta('codex.lean_since', String(this.store.now()));
     this.store.setMeta('codex.lean_active', this.cfg.codexLean ? '1' : '0');
     // The company's own probe kinds (probe-kit.ts), before the charters are read: a probe of a kind not loaded is unsupported, and told.
@@ -652,14 +661,19 @@ export class Hq {
     this.accounts.sync();
     // The identity check runs once at start for every account (no inference; profile + cached oauthAccount).
     for (const a of this.accounts.rows()) this.store.bg(this.accounts.verify(a.name), 'accounts.verify');
-    // The nodes' health first: the first fill already knows what room they have, and their shifts can be reattached.
-    await this.pollNodes();
-    await this.shifts.reattachAll();
+    // From here the app reads: nothing of the rest is what a read waits for (once the port opened 3 minutes after the
+    // process, behind the nodes and the first fill). What writes waits for `attached` (startApi).
+    if (opts.listen !== false) await this.openApi();
+    // The nodes' health while the shifts here reattach, and before theirs: the first fill already knows what room they have.
+    const nodes = this.pollNodes();
+    await this.shifts.reattachAll((s) => s.machine === 'local');
+    await nodes;
+    await this.shifts.reattachAll((s) => s.machine !== 'local');
     if (!this.cfg.codexLean) await this.shifts.restoreLost(this.watchdog.procCheck);
     this.store.bg(this.ingest.drainPendingTickets(), 'open_ticket.drain');
     this.ingest.resumePendingDone();
     // #219: what waited on him before this version (and anything a crash left half-done) gets its card now.
-    this.awaiting.sweep();
+    this.store.bg(this.awaiting.sweep(), 'awaiting.sweep');
     this.awaiting.backfillPrRepos();
     try { this.decisions.backfill(); } catch (e) { this.store.emit('loop.error', null, { loop: 'decisions.backfill', error: e instanceof Error ? e.message : String(e) }); }
     this.store.emit('hq.started', null, { pid: process.pid });
@@ -667,9 +681,13 @@ export class Hq {
     // task 986: a fault caught while the card was still his goes to the manager, as a new one does.
     this.mailbox.caughtFaultsToManager();
     this.mailbox.tellOldUnread((ts) => dateOf(ts, this.timeZone()));
+    this.nowAttached();
+    // mcp-company and hooks write here (company-api.ts); 0600 socket, no token.
+    if (opts.listen !== false) this.ingestServer = await startIngestSocket(this.ingest, join(this.cfg.stateDir, 'hq.sock'), (w) => this.loopWatch.begin(w));
     if (opts.timers !== false) {
       this.icons.live = true;
       const T = this.cfg.timers;
+      timeStatements(this.store.db, (sql, ms) => this.loopWatch.statement(sql, ms));
       this.loopWatch.start();
       // The usage card's first read of the log, on its own thread: ready before the app that reconnects asks for it.
       void this.usageFeed.warm();
@@ -689,7 +707,7 @@ export class Hq {
       this.every(T.schedulerMs, 'scheduler', async () => {
         await this.scheduler.sweep();
         if (!this.cfg.codexLean) { await this.night.sweep(); this.home.watchAsked(); }
-        this.awaiting.sweep();
+        await this.awaiting.sweep();
         this.inbox.returnStale((i) => this.mailbox.returnToManager(i));
       });
       this.every(5_000, 'probes', () => this.probes.tick());
@@ -770,6 +788,7 @@ export class Hq {
         await this.store.pruneEngineEvents();
         await this.store.pruneEvents();
         await this.probes.prune();
+        await this.resources.prune();
         if (!this.store.toggle('backup')) return;
         await backupOnce(this.store, join(this.cfg.stateDir, 'backups'), this.cfg.backups, { isolate: true });
       });
@@ -779,17 +798,21 @@ export class Hq {
       this.scheduler.wakeNewLeads();
       await this.scheduler.sweep();
     }
-    if (opts.listen !== false) {
-      this.api = await startApi(this, loadOrCreateToken(this.cfg.stateDir), this.cfg.host, this.cfg.port,
-        loadOrCreateToken(this.cfg.stateDir, ACCOUNTS_KEY_FILE));
-      if (this.cfg.healthListen) this.healthServer = await this.startHealthListener(this.cfg.healthListen);
-      if (this.cfg.tab.listen) {
-        const i = this.cfg.tab.listen.lastIndexOf(':');
-        this.tabServer = await startTabServer(this.tab, this.cfg.tab.listen.slice(0, i), Number(this.cfg.tab.listen.slice(i + 1)),
-          tabLog);
-      }
-      // mcp-company and hooks write here (company-api.ts); 0600 socket, no token.
-      this.ingestServer = await startIngestSocket(this.ingest, join(this.cfg.stateDir, 'hq.sock'), (w) => this.loopWatch.begin(w));
+    this.starting = false;
+  }
+
+  /** Resolves once the shifts of before are held again (or known lost): what writes to hq waits for it (startApi). */
+  readonly attached: Promise<void>;
+  private nowAttached!: () => void;
+
+  private async openApi(): Promise<void> {
+    this.api = await startApi(this, loadOrCreateToken(this.cfg.stateDir), this.cfg.host, this.cfg.port,
+      loadOrCreateToken(this.cfg.stateDir, ACCOUNTS_KEY_FILE));
+    this.store.emit('hq.listening', null, { after_ms: Math.round(process.uptime() * 1000) });
+    if (this.cfg.healthListen) this.healthServer = await this.startHealthListener(this.cfg.healthListen);
+    if (this.cfg.tab.listen) {
+      const i = this.cfg.tab.listen.lastIndexOf(':');
+      this.tabServer = await startTabServer(this.tab, this.cfg.tab.listen.slice(0, i), Number(this.cfg.tab.listen.slice(i + 1)), tabLog);
     }
   }
 
@@ -912,7 +935,8 @@ export class Hq {
   async stop(): Promise<void> {
     await this.freezeWatch.stop();
     await this.usageFeed.stop();
-    await this.ingest.recaller.stop();
+    // What waited on these fails now. A thread in the middle of a long read ends only after it, so that is waited for last.
+    const threads = Promise.allSettled([this.searcher.stop(), this.probes.stop(), this.ingest.recaller.stop()]);
     this.loopWatch.stop();
     this.pusher.stop();
     for (const t of this.timers) clearInterval(t);
@@ -937,6 +961,7 @@ export class Hq {
     await this.artifacts.drain();
     await this.checkpointer.stop();
     this.store.close();
+    await threads;
   }
 }
 

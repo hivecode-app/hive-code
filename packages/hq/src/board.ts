@@ -83,7 +83,7 @@ export function board(store: Store, unresponsiveAfterMs?: number, tz?: string,
   const byWorker = new Map<string, { task?: T; current?: T; queued: number; stuck?: { reason: string; at: number } }>();
   const first = (a: T | undefined, b: T) => !a || (b.state === 'running' ? 0 : 1) < (a.state === 'running' ? 0 : 1)
     || ((b.state === 'running') === (a.state === 'running') && b.updated_at > a.updated_at);
-  for (const t of store.db.prepare(`SELECT id, ref, title, state, identity, updated_at, started_at, stuck_reason, stuck_at FROM tasks WHERE identity IS NOT NULL ORDER BY rowid`).all() as T[]) {
+  for (const t of store.db.prepare(`SELECT id, ref, title, state, identity, updated_at, started_at, stuck_reason, stuck_at FROM tasks WHERE identity IS NOT NULL ORDER BY +rowid`).all() as T[]) {
     let w = byWorker.get(t.identity);
     if (!w) byWorker.set(t.identity, w = { queued: 0 });
     if (first(w.task, t)) w.task = t;

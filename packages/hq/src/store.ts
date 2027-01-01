@@ -2,6 +2,7 @@
 // Every state change that a client may care about goes through `emit()` → events table (CDC, B.8) → WS.
 import Database from 'better-sqlite3';
 import { chmodSync, mkdirSync } from 'node:fs';
+import { totalmem } from 'node:os';
 import { dirname } from 'node:path';
 import { DEFAULT_NAMES, pre, type HqEvent, type IdentityId } from '@company/shared';
 import { ANSWERED, OLD_UNREAD, READ_WITHOUT_ECHO } from './delivery-read.ts';
@@ -953,7 +954,20 @@ const ADDITIONS: { name: string; sql: string }[] = [
   { name: 'rest-compact', sql: `ALTER TABLE shifts ADD COLUMN rest_compact_at INTEGER;` },
   // Which company-run waits or runs under a lease (leases.ts): two runs of one shift are two places in the queue.
   { name: 'lease-run-key', sql: `ALTER TABLE leases ADD COLUMN run_key TEXT;` },
+  // The board and the org tree read a few short columns of every task a worker ever had, off rows that hold the task's whole text:
+  // 4 to 6 seconds of a frozen hq from a cold disk. From this index alone it is a few dozen pages.
+  { name: 'tasks-board-stuck', sql: `DROP INDEX IF EXISTS tasks_board; -- some installs have one from before stuck_at and stuck_reason
+     CREATE INDEX tasks_board ON tasks(updated_at, identity, state, title, ref, started_at, stuck_at, stuck_reason) WHERE identity IS NOT NULL;` },
+  // The files screen read every message of his to find the 1% that carry files. All it needs of them is here (files.ts).
+  { name: 'messages-files', sql: `CREATE INDEX IF NOT EXISTS messages_files ON messages(created_at, id, from_identity, to_identity, attachments)
+     WHERE attachments IS NOT NULL;` },
 ];
+
+/** SQLite's own cache of hq's connection. Its default is 2MB, so every read went to the kernel's cache, which a loaded machine takes
+ *  away: in 70 minutes hq read 26GB again that it had already read, and stood still on the disk 9% of the time. These
+ *  pages are hq's own memory (it has no swap). Filled as it reads, up to this:
+ *  512MB, and on a machine under 8GB a sixteenth of its memory. */
+const CACHE_MB = Math.round(Math.min(512, totalmem() / 2 ** 20 / 16));
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */
 export const defaultToggles = (manager: string): { key: string; enabled: boolean; description: string }[] => [
@@ -998,6 +1012,7 @@ export class Store {
     this.db.pragma('synchronous = NORMAL');
     this.db.pragma('foreign_keys = ON');
     this.db.pragma('busy_timeout = 5000');
+    this.db.pragma(`cache_size = ${-CACHE_MB * 1024}`);
     this.now = opts.now ?? Date.now;
     this.migrate();
     this.seedToggles(opts.managerName ?? DEFAULT_NAMES.manager.name);
@@ -1044,6 +1059,16 @@ export class Store {
       'INSERT INTO toggles (key, enabled, description, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET description = excluded.description');
     // The description is the code's wording, so a store from before a copy change shows the new one too.
     for (const t of defaultToggles(manager)) ins.run(t.key, t.enabled ? 1 : 0, t.description, this.now());
+  }
+
+  /** Many small writes as one transaction: on its own, each is a commit that writes its pages to the WAL again, and on a busy disk each
+   *  of those waits. Synchronous only. When `fn` throws, what it wrote until then stays, as without it. */
+  together(fn: () => void): void {
+    let failed: { e: unknown } | null = null;
+    try {
+      this.db.transaction(() => { try { fn(); } catch (e) { failed = { e }; } }).immediate(); // the lock first: a read before the first write would make a busy one fail at once, not wait
+    } catch (e) { failed ??= { e }; } // the first error is the reason: a full disk ends the transaction, and the commit then fails for that
+    if (failed) throw (failed as { e: unknown }).e;
   }
 
   // ── events / CDC ──────────────────────────────────────────────────────────
@@ -1095,12 +1120,13 @@ export class Store {
    * probes: task 3809). A step is as many rows as fit in STEP_MS: with the disk busy every page is a wait on the event loop, and a
    * fixed step of 500 rows was 2.4 seconds (24/12). Between two steps the loop gets as long as the step took. At most `maxRows` a call.
    */
-  async pruneOldest(table: 'events' | 'probe_results' | 'root_samples', maxAgeMs: number, opts: { type?: string; batch?: number; maxRows?: number } = {}): Promise<number> {
+  async pruneOldest(table: 'events' | 'probe_results' | 'root_samples' | 'resource_usage' | 'resource_machine', maxAgeMs: number, opts: { type?: string; batch?: number; maxRows?: number } = {}): Promise<number> {
     const { type, batch = 5000, maxRows = Infinity } = opts;
     const key = table === 'events' ? 'seq' : 'rowid';
+    const ts = table.startsWith('resource_') ? 'at AS ts' : 'ts';
     const cutoff = this.now() - maxAgeMs;
     const of = type == null ? [] : [type];
-    const oldest = this.db.prepare(`SELECT ${key} AS k, ts FROM ${table}${type == null ? '' : ' WHERE type = ?'} ORDER BY ${key} LIMIT ?`);
+    const oldest = this.db.prepare(`SELECT ${key} AS k, ${ts} FROM ${table}${type == null ? '' : ' WHERE type = ?'} ORDER BY ${key} LIMIT ?`);
     const del = this.db.prepare(`DELETE FROM ${table} WHERE ${type == null ? '' : 'type = ? AND '}${key} <= ?`);
     let n = 0;
     let size = Math.min(FIRST_STEP, batch);

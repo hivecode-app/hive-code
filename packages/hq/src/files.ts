@@ -10,37 +10,72 @@ export function fileKind(mime: string): FileKind {
   return 'other';
 }
 
-/** Only owner conversations. Task membership is the shift active when the message was written. */
-export function listFiles(store: Store, uploads: Uploads, filters: { chat?: string; task?: number; kind?: string; offset?: number } = {}) {
-  const rows = store.db.prepare(`SELECT m.id AS message, m.from_identity AS sender, m.created_at, m.body AS caption,
-    CASE WHEN m.from_identity = 'owner' THEN m.to_identity ELSE m.from_identity END AS chat,
-    (SELECT s.task_id FROM shifts s WHERE s.identity = CASE WHEN m.from_identity = 'owner' THEN m.to_identity ELSE m.from_identity END
-      AND s.started_at <= m.created_at AND (s.ended_at IS NULL OR s.ended_at >= m.created_at)
-      ORDER BY s.started_at DESC LIMIT 1) AS task,
-    json_extract(a.value, '$.id') AS upload
-    FROM messages m, json_each(m.attachments) a
-    WHERE (m.from_identity = 'owner' OR m.to_identity = 'owner')
-      AND m.attachments IS NOT NULL
-      ${filters.chat ? `AND (CASE WHEN m.from_identity = 'owner' THEN m.to_identity ELSE m.from_identity END) = @chat` : ''}
-    ORDER BY m.created_at DESC, m.id DESC, a.key`).all(filters.chat ? { chat: filters.chat } : {}) as { message: string; sender: string; created_at: number; chat: string; task: number | null; upload: string; caption: string }[];
-  const files = [];
-  for (const row of rows) {
-    if (filters.kind === 'apps') continue;
-    if (filters.task != null && row.task !== filters.task) continue;
-    const upload = uploads.get(row.upload);
-    if (!upload || filters.kind && fileKind(upload.mime) !== filters.kind) continue;
-    files.push({ ...toDTO(upload), message: row.message, sender: row.sender, caption: row.caption.slice(0,240), created_at: row.created_at, chat: row.chat, task: row.task, kind: fileKind(upload.mime) });
-  }
-  if (!filters.kind || filters.kind === 'apps' || filters.kind === 'documents') {
-    const artifacts = store.db.prepare(`SELECT a.id, a.owner, a.task_id, m.created_at, a.message_id FROM artifacts a JOIN messages m ON m.id=a.message_id ORDER BY m.created_at DESC`).all() as {id:string; owner:string; task_id:number|null; created_at:number; message_id:string}[];
-    for (const a of artifacts) {
-      if (filters.chat && a.owner !== filters.chat || filters.task != null && a.task_id !== filters.task) continue;
-      const info = artifactInfo(store,a.id)!, kind = info.kind === 'doc' ? 'documents' as const : 'apps' as const;
-      if (filters.kind && filters.kind !== kind) continue;
-      files.push({id:a.id,name:info.title,mime:'application/x-company-artifact',bytes:0,message:a.message_id,sender:a.owner,created_at:a.created_at,chat:a.owner,task:a.task_id,kind,artifact:info});
+const CHAT = `CASE WHEN m.from_identity = 'owner' THEN m.to_identity ELSE m.from_identity END`;
+const PAGE = 200;
+
+/** Longest stretch without letting the rest of hq go on. */
+const SLICE_MS = 25;
+
+/** Only owner conversations. Task membership is the shift active when the message was written. The list comes from messages_files
+ *  alone; captions, tasks and apps are read only for the page that is shown. From a cold disk even that is half a second and
+ *  more of small reads, so whatever else waits for hq goes in between. */
+export async function listFiles(store: Store, uploads: Uploads, filters: { chat?: string; task?: number; kind?: string; offset?: number } = {}) {
+  const { chat, task, kind } = filters;
+  let since = performance.now();
+  const breathe = async () => {
+    if (performance.now() - since < SLICE_MS) return;
+    await new Promise((r) => setImmediate(r));
+    since = performance.now();
+  };
+  const taskOf = store.db.prepare(`SELECT task_id FROM shifts WHERE identity = ? AND started_at <= ? AND (ended_at IS NULL OR ended_at >= ?)
+    ORDER BY started_at DESC LIMIT 1`).pluck();
+  const taskAt = (who: string, at: number) => (taskOf.get(who, at, at) as number | null | undefined) ?? null;
+  // Only who ever had a shift on the task can have a file of it.
+  const workers = task == null ? null : new Set(store.db.prepare('SELECT DISTINCT identity FROM shifts WHERE task_id = ?').pluck().all(task) as string[]);
+  await breathe();
+
+  const found: { message: string; created_at: number; chat: string; file?: { upload: string; sender: string }; app?: { id: string; task: number | null; kind: FileKind } }[] = [];
+  if (kind !== 'apps') {
+    const rows = store.db.prepare(`SELECT m.id AS message, m.from_identity AS sender, m.created_at, json_extract(a.value, '$.id') AS upload, ${CHAT} AS chat
+      FROM messages m INDEXED BY messages_files, json_each(m.attachments) a
+      WHERE m.attachments IS NOT NULL AND (m.from_identity = 'owner' OR m.to_identity = 'owner')
+        ${chat ? `AND ${CHAT} = @chat` : ''}
+      ORDER BY m.created_at DESC, m.id DESC, a.key`).all(chat ? { chat } : {}) as { message: string; sender: string; created_at: number; upload: string; chat: string }[];
+    const mimeOf = store.db.prepare('SELECT mime FROM uploads WHERE id = ?').pluck();
+    for (const r of rows) {
+      await breathe();
+      const mime = mimeOf.get(r.upload) as string | undefined;
+      if (mime === undefined || kind && fileKind(mime) !== kind) continue;
+      if (workers && !(workers.has(r.chat) && taskAt(r.chat, r.created_at) === task)) continue;
+      found.push({ message: r.message, created_at: r.created_at, chat: r.chat, file: { upload: r.upload, sender: r.sender } });
     }
   }
-  files.sort((a,b) => b.created_at-a.created_at || b.message.localeCompare(a.message));
+  if (!kind || kind === 'apps' || kind === 'documents') {
+    const artifacts = store.db.prepare('SELECT id, owner, task_id, message_id, kind FROM artifacts').all() as { id: string; owner: string; task_id: number | null; message_id: string; kind: string }[];
+    const sentAt = store.db.prepare('SELECT created_at FROM messages WHERE id = ?').pluck();
+    for (const a of artifacts) {
+      if (chat && a.owner !== chat || task != null && a.task_id !== task) continue;
+      const shown: FileKind = a.kind === 'doc' ? 'documents' : 'apps';
+      if (kind && kind !== shown) continue;
+      await breathe();
+      const created_at = sentAt.get(a.message_id) as number | undefined;
+      if (created_at !== undefined) found.push({ message: a.message_id, created_at, chat: a.owner, app: { id: a.id, task: a.task_id, kind: shown } });
+    }
+  }
+  found.sort((a, b) => b.created_at - a.created_at || b.message.localeCompare(a.message));
+
   const offset = filters.offset ?? 0;
-  return { files: files.slice(offset, offset + 200), total: files.length, next: files.length > offset + 200 ? offset + 200 : null };
+  const caption = store.db.prepare('SELECT substr(body, 1, 240) FROM messages WHERE id = ?').pluck();
+  const files = [];
+  for (const { message, created_at, chat, file, app } of found.slice(offset, offset + PAGE)) {
+    await breathe();
+    if (app) {
+      const info = artifactInfo(store, app.id);
+      if (info) files.push({ id: app.id, name: info.title, mime: 'application/x-company-artifact', bytes: 0, message, sender: chat, created_at, chat, task: app.task, kind: app.kind, artifact: info });
+      continue;
+    }
+    const upload = uploads.get(file!.upload);
+    if (upload) files.push({ ...toDTO(upload), message, sender: file!.sender, caption: caption.get(message) as string, created_at, chat, task: taskAt(chat, created_at), kind: fileKind(upload.mime) });
+  }
+  return { files, total: found.length, next: found.length > offset + PAGE ? offset + PAGE : null };
 }

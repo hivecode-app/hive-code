@@ -737,6 +737,14 @@ test('a round reads statement text only for a jump, once while it lasts; a faile
     };
     for (let i = 0; i < 12; i++) await round(4);
     assert.equal(reads.length, 0, 'no jump, no text read');
+    // The past is read before the round is judged, a turn of the loop between two questions: none is left for observe().
+    const db = env.hq.store.db, prepare = db.prepare.bind(db), observe = w.observe.bind(w);
+    let past = 0, inObserve = 0;
+    db.prepare = ((sql: string) => { if (/FROM root_samples/.test(sql)) past++; return prepare(sql); }) as typeof db.prepare;
+    w.observe = (...a) => { const before = past; try { return observe(...a); } finally { inObserve += past - before; } };
+    try { await round(4); } finally { db.prepare = prepare as typeof db.prepare; w.observe = observe; }
+    assert.ok(past > 0);
+    assert.equal(inObserve, 0);
     for (let i = 0; i < 4; i++) await round(900);
     assert.equal(reads.length, 1, 'read once, then from what was read');
     assert.match(reads[0]!, /-n lumo-prod get clusters\.postgresql\.cnpg\.io lumo-db /);

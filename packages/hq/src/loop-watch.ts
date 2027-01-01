@@ -3,6 +3,7 @@
 // freeze of STALL_MS or more is one `hq.event_loop_stall` event: how long, and what was running around it (the loops of
 // `every()` and the API routes that began before it ended and had not finished before it began).
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
+import type Database from 'better-sqlite3';
 
 /** What check() reads: monitorEventLoopDelay's histogram (max in ns), or a test's (task 2292). */
 type Delays = Pick<ReturnType<typeof monitorEventLoopDelay>, 'max' | 'reset'>;
@@ -58,11 +59,47 @@ export interface StallReport {
   /** Overlapping the stall: the finished ones first (the likely cause is among them), longest first. `ms` is wall time
    *  (an async loop's includes its waits); `open`: still running, e.g. a loop awaiting a host. */
   ran: { what: string; ms: number; open: boolean }[];
+  /** What held the loop (most stalls had no long loop or route beside them). `cpu_ms`: the main thread's own work since the
+   *  check before the last, so up to a second from before the stall too; the rest it waited, for the disk or for a processor. `db_ms`: in statements
+   *  of hq.db, and the longest of them in `sql`, summed by their text. */
+  cpu_ms: number; db_ms: number; sql: { sql: string; ms: number; n: number }[];
   /** Handles alive in hq at the report (Timeout, TCPSocketWrap, …): process.getActiveResourcesInfo(), counted. */
   resources: Record<string, number>;
 }
 
+type Took = (sql: string, ms: number) => void;
+const timed = new WeakMap<Database.Database, Took>();
+let patched = false;
+/** Every statement of `db` run by all, get or run says how long it held the loop. One patch of the driver's Statement, for the
+ *  connections that asked: wrapping each prepared statement would cost at every one of hq's prepares. */
+export function timeStatements(db: Database.Database, took: Took): void {
+  timed.set(db, took);
+  if (patched) return;
+  patched = true;
+  const proto = Object.getPrototypeOf(db.prepare('SELECT 1')) as Record<string, (...a: unknown[]) => unknown>;
+  for (const m of ['all', 'get', 'run']) {
+    const real = proto[m]!;
+    proto[m] = function (this: Database.Statement, ...a: unknown[]) {
+      const t = timed.get(this.database);
+      if (!t) return real.apply(this, a);
+      const start = performance.now();
+      try { return real.apply(this, a); } finally { t(this.source, performance.now() - start); }
+    };
+  }
+}
+
+const SQL_SHOWN = 4;
+type Sums = Map<string, { ms: number; n: number }>;
+/** The main thread's own work in µs; of the whole process on a Node from before 22.19, which can't tell them apart. */
+const cpuUs = () => { const c = process.threadCpuUsage?.() ?? process.cpuUsage(); return c.user + c.system; };
+
 export class LoopWatch {
+  /** Since the last check, and between the two before it: a check that runs right after a stall may not see it in the histogram yet,
+   *  and the next one reports it. */
+  private took: Sums = new Map();
+  private tookWas: Sums = new Map();
+  private cpu = cpuUs();
+  private cpuWas = this.cpu;
   private h: Delays | null = null;
   private real: ReturnType<typeof monitorEventLoopDelay> | null = null;
   private timer: NodeJS.Timeout | null = null;
@@ -91,6 +128,31 @@ export class LoopWatch {
     this.checkMs = opts.checkMs ?? CHECK_MS;
   }
 
+  /** A statement of hq.db ended (timeStatements). */
+  statement(sql: string, ms: number): void {
+    const t = this.took.get(sql);
+    if (t) { t.ms += ms; t.n++; } else this.took.set(sql, { ms, n: 1 });
+  }
+
+  private nextWindow(): void {
+    this.tookWas = this.took; this.took = new Map();
+    this.cpuWas = this.cpu; this.cpu = cpuUs();
+  }
+
+  /** What ran on the main thread since the check before the last. */
+  private held(): Pick<StallReport, 'cpu_ms' | 'db_ms' | 'sql'> {
+    const us = cpuUs() - this.cpuWas;
+    const all: Sums = new Map(this.tookWas);
+    for (const [q, t] of this.took) { const w = all.get(q); all.set(q, w ? { ms: w.ms + t.ms, n: w.n + t.n } : t); }
+    let db = 0;
+    for (const t of all.values()) db += t.ms;
+    const sql = [...all].sort((a, b) => b[1].ms - a[1].ms).slice(0, SQL_SHOWN).filter(([, t]) => t.ms >= 50)
+      .map(([q, t]) => ({ sql: q.replace(/\s+/g, ' ').trim().slice(0, 160), ms: Math.round(t.ms), n: t.n }));
+    // Told once: neither window is part of the next stall.
+    this.nextWindow(); this.nextWindow();
+    return { cpu_ms: Math.round(us / 1000), db_ms: Math.round(db), sql };
+  }
+
   /** Marks the start of `what`; call the returned function when it ends. Cheap enough for every API call. */
   begin(what: string): () => void {
     const a: Activity = { what, start: this.now(), end: null };
@@ -111,6 +173,7 @@ export class LoopWatch {
       this.real.enable();
       this.h = this.real;
     }
+    this.nextWindow(); this.nextWindow();
     this.timer = setInterval(() => this.check(), this.checkMs);
     this.timer.unref();
     if (this.summary) {
@@ -165,7 +228,7 @@ export class LoopWatch {
     const h = this.h;
     if (!h) return;
     const ms = Math.round(h.max / 1e6);
-    if (ms < this.stallMs) return;
+    if (ms < this.stallMs) { this.nextWindow(); return; }
     // Only after a stall: a reset also forgets when the histogram's own timer last ran, so the delay it measures next
     // (a stall that ends right then) is not recorded. Resetting on every check lost every stall the check ran just before.
     h.reset();
@@ -179,6 +242,6 @@ export class LoopWatch {
       .slice(0, SHOWN);
     const resources: Record<string, number> = {};
     for (const r of process.getActiveResourcesInfo()) resources[r] = (resources[r] ?? 0) + 1;
-    try { this.report({ ms, ran, resources }); } catch { /* store closed (hq stopping) */ }
+    try { this.report({ ms, ...this.held(), ran, resources }); } catch { /* store closed (hq stopping) */ }
   }
 }

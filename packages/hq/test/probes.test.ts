@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { parse } from 'yaml';
 import { HANG_MS, makeEnv, until, wakesFor } from './helpers.ts';
 import { watchFreezes } from '../src/loop-watch.ts';
-import { type ProbeOutcome, ProbeRunner, loadProbes, parseCharterProbes, parseDuration, runHttpProbe, cachedLookup, DNS_SLOW_MS, DNS_TTL_MS, DNS_STALE_MS, runDiskProbe, runLatencyProbe, parsePing, pingBreaches, sshWitness, sshPingWitness, jitterDigest, backfillLatencyRows, parsePingEvidence, runKubeletProbe, parseKubeletVersions, runRunnersProbe } from '../src/probes.ts';
+import { type ProbeOutcome, ProbeRunner, loadProbes, parseCharterProbes, parseDuration, runHttpProbe, cachedLookup, DNS_SLOW_MS, DNS_TTL_MS, DNS_STALE_MS, runDiskProbe, runLatencyProbe, parsePing, pingBreaches, sshWitness, sshPingWitness, jitterDigest, runKubeletProbe, parseKubeletVersions, runRunnersProbe, registerProbeKinds } from '../src/probes.ts';
 import { parseRunners, runnersCommand, runnersRound, durationText } from '../src/runners.ts';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, chmodSync } from 'node:fs';
@@ -785,6 +785,7 @@ test('spec 5: 4 jitter samples a day for 3 days with an impact → listed with t
     await hq.probes.tick();
     clock.advance(60_000);
     await hq.probes.tick();
+    await hq.store.idle(); // the digest reads on its own thread
     const d = hq.store.db.prepare(`SELECT priority, body FROM messages WHERE to_identity = 'rotem' AND body LIKE 'סיכום jitter יומי%'`).all() as { priority: string }[];
     assert.equal(d.length, 1);
     assert.equal(d[0]!.priority, 'later');
@@ -811,44 +812,59 @@ test('spec 5: chronic jitter without an impact is "למעקב"; a node not Ready
   } finally { await env.cleanup(); }
 });
 
-test('backfill: rows from before v32 get jitter/loss/avg/mdev from their error text, by the jitterOnly rule; idempotent', async () => {
-  const env = await makeEnv({ projects: { 'tiki-bot-go': NODES(2) } });
+test("the daily digest is read on its own thread, never by hq's loop; two ticks over one read send it once, a failure tries again, and the text is the same", async () => {
+  registerProbeKinds([{ kind: 'svc_own', service: true, parse: () => ({ fields: { hook: () => 1 } }), run: async () => ({ ok: true, status: null, latencyMs: null, error: null }) }]);
+  const env = await makeEnv({ projects: { 'tiki-bot-go': NODES(2).replace('\n```\n', '\n  - {id: own, svc_own: x, every: 5m}\n```\n') } });
   try {
-    const { hq, clock } = env;
+    const { hq, clock } = env, { db } = hq.store;
     const now = clock.now();
-    const p = hq.probes.probes.find((x) => x.key === 'tiki-bot-go/net-vmi1000')!;
-    // The error texts come from the probe itself, so a change in its wording breaks this test, not the backfill silently.
-    const err = async (out: string) => (await runLatencyProbe(p, async () => out)).error!;
-    const jit = await err('20 packets transmitted, 20 received, 0% packet loss, time 3901ms\nrtt min/avg/max/mdev = 0.469/22.485/83.042/28.411 ms\n');
-    const small = await err('20 packets transmitted, 19 received, 5% packet loss, time 3901ms\nrtt min/avg/max/mdev = 0.4/30.5/90/25 ms\n');
-    const busybox = await err('20 packets transmitted, 20 received, 0% packet loss\nround-trip min/avg/max = 0.4/30.5/90 ms\n');
-    const lost = await err(lossOut(20));
-    const none = await err('20 packets transmitted, 0 received, 100% packet loss, time 3901ms\n');
-    const ins = hq.store.db.prepare('INSERT INTO probe_results (probe_id, ok, status, latency_ms, error, ts) VALUES (?, ?, NULL, ?, ?, ?)');
-    const rows = [[0, 22, jit], [0, 31, small], [0, 31, busybox], [0, 0, lost], [0, null, none], [1, 1, null], [0, null, 'פלט ping לא מובן: x']] as const;
-    rows.forEach(([ok, lat, e], i) => ins.run('tiki-bot-go/net-vmi1000', ok, lat, e, now - (i + 1) * 60_000));
-    ins.run('tiki-bot-go/api', 0, 5, jit, now - 60_000); // not a latency probe: untouched
-    assert.equal(backfillLatencyRows(hq.store.db, hq.probes.probes), 5);
-    const got = hq.store.db.prepare(`SELECT jitter, loss_percent, avg_ms, mdev_ms FROM probe_results WHERE probe_id = 'tiki-bot-go/net-vmi1000' ORDER BY ts DESC`).all()
-      .map((r) => ({ ...r as object }));
-    assert.deepEqual(got, [
-      { jitter: 1, loss_percent: 0, avg_ms: 22.485, mdev_ms: 28.411 },
-      { jitter: 1, loss_percent: 5, avg_ms: 30.5, mdev_ms: 25 },
-      { jitter: 1, loss_percent: 0, avg_ms: 30.5, mdev_ms: null },
-      { jitter: 0, loss_percent: 20, avg_ms: 0.4, mdev_ms: 0.1 },
-      { jitter: 0, loss_percent: 100, avg_ms: null, mdev_ms: null },
-      { jitter: 0, loss_percent: null, avg_ms: null, mdev_ms: null },
-      { jitter: 0, loss_percent: null, avg_ms: null, mdev_ms: null },
-    ]);
-    assert.equal((hq.store.db.prepare(`SELECT loss_percent FROM probe_results WHERE probe_id = 'tiki-bot-go/api'`).get() as { loss_percent: number | null }).loss_percent, null);
-    assert.equal(backfillLatencyRows(hq.store.db, hq.probes.probes), 0, 'a second run changes nothing');
-    const body = jitterDigest(hq.store.db, hq.probes.probes, now)!;
-    assert.match(body, /tiki-bot-go\/net-vmi1000 \(10\.0\.0\.1\): jitter 3, אובדן 2, avg מקסימלי 30\.5ms/);
-    assert.equal(parsePingEvidence('status 500, expected 200'), null);
-    // reload() runs it: a row written after the last reload is filled on the next one.
-    ins.run('tiki-bot-go/net-vmi1001', 0, 22, jit.replace('10.0.0.1', '10.0.0.2'), now - 60_000);
-    hq.probes.reload();
-    assert.equal((hq.store.db.prepare(`SELECT jitter FROM probe_results WHERE probe_id = 'tiki-bot-go/net-vmi1001'`).get() as { jitter: number }).jitter, 1);
+    const ins = db.prepare(`INSERT INTO probe_results (probe_id, ok, status, latency_ms, error, ts, jitter, loss_percent, avg_ms, mdev_ms) VALUES ('tiki-bot-go/net-vmi1000', 0, NULL, 50, NULL, ?, 1, 0, 50, 30)`);
+    for (let d = 0; d < 3; d++) for (let k = 0; k < 4; k++) ins.run(now - d * 86_400_000 - (k + 1) * 3_600_000);
+    // A registered kind that is a service failed in one of them: the thread has no registered kinds, and is told which they are.
+    db.prepare(`INSERT INTO probe_results (probe_id, ok, status, latency_ms, error, ts) VALUES ('tiki-bot-go/own', 0, NULL, NULL, 'down', ?)`).run(now - 3_600_000 + 60_000);
+    hq.probes.run = async (p) => p.kind === 'latency' ? runLatencyProbe(p, async () => PING_OK) : { ok: true, status: 200, latencyMs: 1, error: null };
+    const { digester } = hq.probes;
+    const read = digester.digest.bind(digester);
+    const sent = () => db.prepare(`SELECT body FROM messages WHERE id LIKE 'probe-jitter-digest-%'`).pluck().all() as string[];
+    const failed = () => db.prepare(`SELECT COUNT(*) FROM events WHERE type = 'loop.error' AND data LIKE '%probes.digest%'`).pluck().get();
+    // A read that fails sends nothing and marks nothing.
+    digester.digest = async () => { throw new Error('disk I/O error'); };
+    await hq.probes.tick();
+    await hq.store.idle();
+    assert.deepEqual([sent().length, failed()], [0, 1]);
+    // The next tick asks again. While it is read, another tick starts no second one, and ends without waiting for it.
+    let go!: () => void, asked = 0, at = 0;
+    const held = new Promise<void>((r) => { go = r; });
+    digester.digest = async (probes, t) => { asked++; at = t; await held; return read(probes, t); };
+    const seen: string[] = [];
+    const prepare = db.prepare.bind(db);
+    db.prepare = ((sql: string) => { seen.push(sql); return prepare(sql); }) as typeof db.prepare;
+    try {
+      clock.advance(5_000);
+      await hq.probes.tick();
+      clock.advance(5_000);
+      await hq.probes.tick();
+      assert.deepEqual([asked, sent().length], [1, 0]);
+      go();
+      await hq.store.idle();
+    } finally { db.prepare = prepare; }
+    assert.deepEqual(seen.filter((sql) => /FROM probe_results|FROM root_samples/.test(sql)), [], "nothing of it is read on hq's loop");
+    const [body, ...more] = sent();
+    assert.deepEqual(more, []);
+    assert.match(body!, /השפעה בזמן ה-jitter: tiki-bot-go\/own נכשל פעם אחת\./);
+    assert.equal(body, jitterDigest(db, hq.probes.probes, at), 'the same text as read here');
+    clock.advance(60_000);
+    await hq.probes.tick();
+    await hq.store.idle();
+    assert.deepEqual([asked, sent().length], [1, 1], 'once a day');
+    // A stop in the middle of a read is no error: the next start sends it.
+    db.prepare(`DELETE FROM meta WHERE key LIKE 'probes.jitter_digest.%'`).run();
+    digester.digest = read;
+    await hq.probes.tick();
+    await hq.probes.stop();
+    await hq.store.idle();
+    assert.equal(failed(), 1);
+    assert.equal(db.prepare(`SELECT COUNT(*) FROM meta WHERE key LIKE 'probes.jitter_digest.%'`).pluck().get(), 0);
   } finally { await env.cleanup(); }
 });
 
