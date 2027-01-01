@@ -158,10 +158,13 @@ export class Rotator {
     this.store.emit('shift.rest_compact_started', s.identity, { shift: s.id, context_tokens: s.context_tokens });
     this.resting++;
     const why = await this.shifts.compactAtRest(s, this.compactLine(s), { until, maxMs: this.cfg.rotation.restCompactMs }).finally(() => { this.resting--; });
-    // The CLI reports no usage for a `/compact`, so turn_cache has no row of it: what it cost is said here.
-    const cost = this.store.db.prepare(`SELECT json_extract(data, '$.ev.costUsd') FROM events WHERE identity = ? AND type = 'engine.result' AND ts >= ?
-      AND json_extract(data, '$.at_rest') = 1 ORDER BY seq DESC LIMIT 1`).pluck().get(s.identity, now) as number | null | undefined;
-    const spent = { ms: this.store.now() - now, cost_usd: cost ?? null };
+    // The CLI reports no usage for a `/compact`, so turn_cache has no row of it: what it cost is said here. costUsd is a
+    // running total that a resume goes on from, so it is the step from the result before.
+    const [last, before] = this.store.db.prepare(`SELECT json_extract(data, '$.ev.costUsd') cost, json_extract(data, '$.at_rest') rest, ts FROM events
+      WHERE identity = ? AND type = 'engine.result' AND json_extract(data, '$.shift') = ? ORDER BY seq DESC LIMIT 2`)
+      .all(s.identity, s.id) as { cost: number | null; rest: number | null; ts: number }[];
+    const cost = !last?.rest || last.ts < now || last.cost == null ? null : last.cost >= (before?.cost ?? 0) ? last.cost - (before?.cost ?? 0) : last.cost;
+    const spent = { ms: this.store.now() - now, cost_usd: cost };
     if (why != null) this.store.emit('shift.rest_compact_failed', s.identity, { shift: s.id, why, ...spent });
     else this.store.emit('shift.compacted', s.identity, { shift: s.id, trigger: 'rest', pre_tokens: s.context_tokens, post_tokens: this.shifts.get(s.id)?.context_tokens ?? null, ...spent });
   }

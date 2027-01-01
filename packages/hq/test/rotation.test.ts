@@ -305,6 +305,7 @@ test('rest: no handoff is asked; at minute 54 the conversation compacts while it
   try {
     const { hq, clock, launcher } = env;
     await restingEli(env);
+    hq.store.emit('engine.result', 'eli', { shift: 'eli-1', ev: { costUsd: 1.5 } });
     assert.equal(rotateAsk(env, 'eli').length, 0, 'no handoff asked before the rest');
     clock.advance(32 * MIN); // minute 53
     await hq.watchdog.sweep();
@@ -324,10 +325,10 @@ test('rest: no handoff is asked; at minute 54 the conversation compacts while it
     assert.deepEqual([shiftRow(env).state, shiftRow(env).in_turn, shiftRow(env).last_event_at], ['ended', 0, before.last_event_at], 'not awake');
     assert.equal(hq.shifts.current('eli'), undefined, 'takes no place');
     host.event(COMPACTED);
-    host.event({ ...result(200_500), costUsd: 0.31 } as EngineEvent);
+    host.event({ ...result(200_500), costUsd: 1.75 } as EngineEvent);
     await ended(env, 'shift.compacted');
     const done = events(env, 'shift.compacted')[0]!;
-    assert.deepEqual([done.trigger, done.post_tokens, done.cost_usd], ['rest', 12_000, 0.31]);
+    assert.deepEqual([done.trigger, done.post_tokens, done.cost_usd], ['rest', 12_000, 0.25], 'its own cost, not the running total');
     assert.ok(host.closed, 'stopped after it');
     assert.deepEqual([shiftRow(env).state, shiftRow(env).end_reason, shiftRow(env).context_tokens], ['ended', 'rest', 12_000]);
     const types = new Set(hq.store.eventsAfter(seq, 5000).map((e) => e.type));
