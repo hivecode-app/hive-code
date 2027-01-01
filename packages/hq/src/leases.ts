@@ -1,6 +1,7 @@
 // The queue of heavy commands (resources-design.md §1, §3). `company-run -- <cmd>` waits in it by itself, in the worker's
 // terminal: it asks here every two seconds with a key of its own (`run`), and a run that stops asking loses its place
-// (RUN_LOST_MS). `reserve` is the same queue by hand: for a deploy, for a command on another machine, and for shifts that
+// (RUN_LOST_MS). It never gives up: when its terminal is about to end it goes on without one (`detach`), and its worker gets
+// the result in a message. Such a run belongs to the worker and its task, not to the shift that asked. `reserve` is the same queue by hand: for a deploy, for a command on another machine, and for shifts that
 // began before company-run could wait. Nothing about a place is sent to a worker's mailbox: it is in the terminal.
 // reserve / release: a worker asks hq for a place before a heavy command (a build, a full test,
 // docker, a smoke) and gets one of three answers:
@@ -10,8 +11,8 @@
 //   unavailable  it will not fit in a reasonable time, or the class is not defined here; with an alternative
 // The queue is FIFO per machine in the order of B.16 (a p0 task first, then by when it asked). A lease behind a waiting p0 is
 // not granted even when it would fit: a p0 is not overtaken. hq never stops a lease that is held for a p0 (his decision, 22/10).
-// Task 2278: a lease also waits while its machine's CPU is full (cpuShort), up to cpuMaxWaitMin; then it runs anyway, held to
-// its class's CPUQuota by company-run. A p0 lease does not wait for CPU at all.
+// The cpus of the runs that run together stay within the machine's quota (cpuQuota), and company-run holds each to its own. What
+// the CPU does at the moment does not matter, and nothing starts over the quota, also not a p0: it is first in line.
 // Task 3367: that covered a p0's lease, not a p0 task. A p0 that has not started waits for the machine's load and memory
 // (the scheduler's gate, "השרת עמוס"), and p2 browser rounds of small-apps held hq-host while two p0s waited ~10 minutes
 // each. So while a p0 task waits for a machine's load or memory, and until it has started once there is room, no lease of a
@@ -31,7 +32,7 @@ import { classesFor, scopeProps, type HeavyClass } from './heavy.ts';
 import { LOCAL } from './nodes.ts';
 import { homedir, hostname, totalmem, userInfo } from 'node:os';
 import { join } from 'node:path';
-import { ENGINE_ROOT } from '@company/shared';
+import { ENGINE_ROOT, memoryStopText } from '@company/shared';
 import { memPressure } from './scheduler.ts';
 import { CpuMeter, readCpuTimes, type MemInfo } from './proc.ts';
 
@@ -56,10 +57,12 @@ export const UNCLAIMED_MS = 5 * 60_000;
 export const ABANDONED_MS = 5 * 60_000;
 /** A company-run that waits in the queue asks every two seconds: silent this long, it is gone. The same for a place it was given and did not take. */
 export const RUN_LOST_MS = 30_000;
-/** In `run_key`: a company-run that stopped waiting left its place for the same command (KEPT_MS); it blocks nobody meanwhile. */
-const KEPT = 'kept:';
-/** Longer than ABANDONED_MS: with many workers the queue outlasts company-run's wait, its worker may be in the middle of other work, and a kept place costs nobody. */
-export const KEPT_MS = 30 * 60_000;
+/** In `run_key`: a run that goes on without the terminal that asked for it, as `bg:<its command, hashed>:<the key it asks with>`. */
+const BG = 'bg:';
+const detached = (r: Pick<LeaseRow, 'run_key'>): boolean => !!r.run_key?.startsWith(BG);
+const keyOf = (r: Pick<LeaseRow, 'run_key'>): string | null => (detached(r) ? r.run_key!.slice(r.run_key!.indexOf(':', BG.length) + 1) : r.run_key);
+/** Where a run without a terminal writes, on its own machine (packages/mcp-company/src/run.ts). */
+const LOG_DIR = 'runs';
 /** Task 3367: a lower-priority lease still held this long after its worker heard that a p0 waits goes to the manager. */
 export const URGENT_ESCALATE_MS = 5 * 60_000;
 
@@ -80,7 +83,7 @@ export class LeaseError extends Error {
 }
 
 type State = 'queued' | 'granted' | 'released';
-type Reason = 'released' | 'exited' | 'timeout' | 'shift-ended' | 'connection-lost' | 'unclaimed' | 'abandoned' | 'cancelled';
+type Reason = 'released' | 'exited' | 'timeout' | 'shift-ended' | 'connection-lost' | 'unclaimed' | 'abandoned' | 'cancelled' | 'task-closed';
 
 export interface LeaseRow {
   id: number; identity: string; shift: string | null; task: number | null; project: string | null; class: string; machine: string; note: string | null;
@@ -95,7 +98,8 @@ export interface LeaseRow {
 
 /** What reserve answers. `message` is Hebrew and says what to do next. */
 export interface LeaseReply {
-  status: 'granted' | 'queued' | 'unavailable' | 'released';
+  /** running: the same command of this worker already runs without a terminal */
+  status: 'granted' | 'queued' | 'unavailable' | 'released' | 'running';
   lease?: string;
   machine?: string;
   message: string;
@@ -107,6 +111,10 @@ export interface LeaseReply {
   /** queued: what it waits for and until when, as phrases company-run prints */
   why?: string;
   when?: string;
+  /** the longest it may run: company-run knows by it whether its terminal will last */
+  max_ms?: number;
+  /** released: another company-run took this place over */
+  moved?: true;
   /** unavailable: no machine by this name is the company's */
   unknown_machine?: true;
 }
@@ -137,7 +145,7 @@ const mins = (ms: number) => Math.max(1, Math.round(ms / 60_000));
 
 const REASON_HE: Record<Reason, string> = {
   released: 'שוחררה', exited: 'הפקודה נגמרה', timeout: 'עברה התקרה של ההזמנה', 'shift-ended': 'המשמרת נסגרה',
-  'connection-lost': 'company-run הפסיק להשיב', unclaimed: 'אף פקודה לא רצה תחתיה', abandoned: 'לא חזרת לשאול', cancelled: 'בוטלה',
+  'connection-lost': 'company-run הפסיק להשיב', unclaimed: 'אף פקודה לא רצה תחתיה', abandoned: 'לא חזרת לשאול', cancelled: 'בוטלה', 'task-closed': 'המשימה נסגרה',
 };
 
 export class Leases {
@@ -149,8 +157,8 @@ export class Leases {
   wall = { now: (): number => Date.now(), sleep };
 
   /**
-   * Task 2278: the CPU of a machine now: the share idle over the last minute and its cpus; null = not known (the gate then
-   * does not hold). Here from /proc/stat, read on every call and by the sweep; a node's from its poll. Tests swap it.
+   * Task 2278: the CPU of a machine now, for the resources screen: the share idle over the last minute and its cpus; null = not
+   * known. Here from /proc/stat, read on every call and by the sweep; a node's from its poll. Tests swap it.
    */
   cpuNow: (machine: string) => { idlePct: number; cpus: number } | null = (machine) => {
     if (machine === LOCAL) {
@@ -221,7 +229,7 @@ export class Leases {
       const by = this.blockedBy(r, this.granted(r.machine));
       // Who holds the room, in a phrase the screen can put in a sentence: "build של לומו (משימה 351)".
       const who = typeof by === 'object' && by ? `${by.class} של ${by.project ? this.hq.projectName(by.project) : by.identity}${by.task ? ` (משימה ${by.task})` : ''}`
-        : by === 'memory' ? this.memoryWhy() : by === 'cpu' ? this.cpuWhy(r.machine) : by === 'urgent' ? this.urgentWhy(r.machine) : null;
+        : by === 'memory' ? this.memoryWhy() : by === 'urgent' ? this.urgentWhy(r.machine) : null;
       return { ...base, age_min: Math.max(0, Math.floor((this.now() - r.created_at) / 60_000)), eta_min: rep.eta_min ?? null, waiting_for: who };
     });
   }
@@ -321,6 +329,14 @@ export class Leases {
     return Math.floor(total * this.hq.cfg.heavy.budgetPct / 100);
   }
 
+  /** The cpus the runs of a machine may take together: `heavy.machines.<name>.cpus`, else `heavy.cpuPct` of what it has; null = not known, and memory alone decides. */
+  cpuQuota(machine: string): number | null {
+    const set = this.hq.cfg.heavy.machines[machine]?.cpus;
+    if (typeof set === 'number' && set > 0) return set;
+    const cpus = machine === LOCAL ? this.hq.scheduler.loadInfo().cpus : this.hq.nodes.get(machine)?.status?.cpus;
+    return cpus && cpus > 0 ? Math.max(1, Math.floor(cpus * (this.hq.cfg.heavy.cpuPct ?? 75) / 100)) : null;
+  }
+
   private classOf(project: string | null, name: string): { cls: HeavyClass | null; known: string[] } {
     const charter = project ? readCharter(this.hq.cfg.companyDir, project)?.heavy ?? [] : [];
     const all = classesFor(this.hq.cfg.heavy.classes, charter);
@@ -382,7 +398,7 @@ export class Leases {
 
   /** The queue of a machine in the order it is served: p0 first, then by when each asked. */
   private queue(machine: string): LeaseRow[] {
-    return this.db.prepare(`SELECT * FROM leases WHERE state = 'queued' AND machine = ? AND (run_key IS NULL OR run_key NOT LIKE '${KEPT}%') ORDER BY priority, created_at, id`).all(machine) as LeaseRow[];
+    return this.db.prepare(`SELECT * FROM leases WHERE state = 'queued' AND machine = ? ORDER BY priority, created_at, id`).all(machine) as LeaseRow[];
   }
 
   /** How long a class takes here: the average of its last ten finished leases, else a third of its ceiling. */
@@ -393,44 +409,35 @@ export class Leases {
   }
 
   /**
-   * Why `r` cannot start now: a p0 task that waits for the machine (`urgent`, task 3367), the lease it waits for, the budget,
-   * the memory of the machine now (`memory`), its CPU now (`cpu`), or null when it fits.
+   * Why `r` cannot start now: a p0 task that waits for the machine (`urgent`, task 3367), the lease it waits for (its key, or
+   * the memory and the cpus it holds), the budget, the memory of the machine now (`memory`), or null when it fits.
    */
-  private blockedBy(r: LeaseRow, held: LeaseRow[], urgent = true): LeaseRow | null | 'budget' | 'memory' | 'cpu' | 'urgent' {
+  private blockedBy(r: LeaseRow, held: LeaseRow[], urgent = true): LeaseRow | null | 'budget' | 'memory' | 'urgent' {
     if (urgent && r.priority > 0 && !this.inKept(r.machine, held, r.mem_mb) && this.urgentFor(r.machine)) return 'urgent';
     if (r.exclusive) {
       const same = held.find((h) => h.exclusive === r.exclusive);
       if (same) return same;
     }
-    const budget = this.budgetMb(r.machine);
-    if (budget === null) return 'budget';
-    if (held.reduce((n, h) => n + h.mem_mb, 0) + r.mem_mb > budget) {
-      // The one that frees the memory soonest.
-      return [...held].sort((a, b) => this.endsAt(a) - this.endsAt(b))[0] ?? 'budget';
+    if (this.budgetMb(r.machine) === null) return 'budget';
+    if (!this.fits(r, held)) {
+      // The one whose end makes room, when those that end before it do not.
+      const ends = [...held].sort((a, b) => this.endsAt(a) - this.endsAt(b));
+      return ends.find((_, i) => this.fits(r, ends.slice(i + 1))) ?? ends.at(-1) ?? 'budget';
     }
-    if (r.machine === LOCAL && this.shortNow(r, held)) return 'memory';
-    return this.cpuShort(r, held) ? 'cpu' : null;
+    return r.machine === LOCAL && this.shortNow(r, held) ? 'memory' : null;
   }
 
-  private cpuShare(): number { return (this.hq.cfg.heavy.cpuSharePct ?? 50) / 100; }
-  private cpuMaxWaitMs(): number { return (this.hq.cfg.heavy.cpuMaxWaitMin ?? 20) * 60_000; }
+  /** The memory budget and the cpu quota of the machine hold `r` beside `held`. A run that asks for more than there is runs alone. */
+  private fits(r: LeaseRow, held: LeaseRow[]): boolean {
+    const budget = this.budgetMb(r.machine);
+    if (budget === null) return false;
+    if (!held.length) return r.mem_mb <= budget || !!r.run_key;
+    return held.reduce((n, h) => n + h.mem_mb, r.mem_mb) <= budget && !this.overCpus(r, held);
+  }
 
-  /**
-   * Task 2278: on 19/11 the load on ci-host reached 65–78 on 8 cores, probes fell and hq's release tests timed out, while the queue
-   * counted only memory. So a lease also needs cpuSharePct of its class's cpus idle on its machine now (idle over the last
-   * minute), less what the leases granted in the last two minutes will take (they have not started to use it yet). Two
-   * limits, so the gate never stops the work: a p0 does not wait for CPU, and no lease waits for it longer than cpuMaxWaitMin;
-   * then it runs, and its CPUQuota keeps it to its class's cpus. A machine whose CPU is not known does not hold.
-   * Unlike memory (waitingMb), a lease that waits for CPU holds no shift back: shifts start by maxLoad as before. So on a
-   * machine that stays full it may well go in at the ceiling; that is on purpose here, and the ceiling bounds the wait.
-   */
-  private cpuShort(r: LeaseRow, held: LeaseRow[]): boolean {
-    if (r.priority === 0 || this.now() - r.created_at >= this.cpuMaxWaitMs()) return false;
-    const c = this.cpuNow(r.machine);
-    if (!c) return false;
-    const share = this.cpuShare();
-    const young = held.filter((h) => this.now() - (h.granted_at ?? 0) < RAMP_MS).reduce((n, h) => n + h.cpu * share, 0);
-    return (c.idlePct / 100) * c.cpus - young < Math.min(r.cpu, c.cpus) * share;
+  private overCpus(r: LeaseRow, held: LeaseRow[]): boolean {
+    const quota = this.cpuQuota(r.machine);
+    return quota !== null && held.length > 0 && held.reduce((n, h) => n + h.cpu, Math.min(r.cpu, quota)) > quota;
   }
 
   /** Why a p0 holds a lease back, as a phrase. */
@@ -438,12 +445,6 @@ export class Leases {
     const u = this.urgentFor(machine);
     const what = u ? `: ${u.ref ?? `משימה ${u.id}`} (${u.title})` : '';
     return u?.ready ? `משימה דחופה (p0) עולה עכשיו ב-${machine}${what}` : `משימה דחופה (p0) מחכה להתחיל ב-${machine} כי השרת עמוס${what}`;
-  }
-
-  /** Why the machine's CPU holds a lease, as a phrase. */
-  private cpuWhy(machine: string): string {
-    const c = this.cpuNow(machine);
-    return c ? `המעבד ב-${machine} עמוס: בדקה האחרונה היו פנויות בממוצע ${((c.idlePct / 100) * c.cpus).toFixed(1)} ליבות מתוך ${c.cpus}` : `המעבד ב-${machine} עמוס`;
   }
 
   /**
@@ -503,13 +504,13 @@ export class Leases {
     return [h.task ? `משימה ${h.task}` : null, h.project ?? h.identity, h.class, time].filter(Boolean).join(' · ');
   }
 
-  /** Grants the queue of a machine in order while it fits; the first that waits for memory or for CPU holds back all behind it. */
+  /** Grants the queue of a machine in order while it fits; the first that waits for memory or for cpus holds back all behind it. */
   promote(machine: string): LeaseRow[] {
     const given: LeaseRow[] = [];
     for (const q of this.queue(machine)) {
       const blocked = this.blockedBy(q, this.granted(machine));
       if (blocked !== null) {
-        // One that waits for memory or for CPU holds back all behind it (FIFO: a small one does not slip in front of it). One that waits only for its exclusive key (one flutter test at a time)
+        // One that waits for memory or for cpus holds back all behind it (FIFO: a small one does not slip in front of it). One that waits only for its exclusive key (one flutter test at a time)
         // takes nothing from the others, unless it is a p0: a p0 is not overtaken.
         const waitsOnKey = q.priority > 0 && typeof blocked === 'object' && q.exclusive !== null && blocked.exclusive === q.exclusive;
         if (waitsOnKey) continue;
@@ -528,6 +529,7 @@ export class Leases {
     switch (asS(b.op) ?? 'reserve') {
       case 'reserve': return this.reserve(b);
       case 'release': return this.releaseCall(b);
+      case 'detach': return this.detach(b);
       case 'attach': return this.attach(b);
       case 'beat': return this.beat(b);
       case 'finish': return this.finish(b);
@@ -538,6 +540,15 @@ export class Leases {
   private async reserve(b: Record<string, unknown>): Promise<LeaseReply> {
     const identity = asS(b.identity), shift = asS(b.shift);
     if (!identity || !shift) throw new LeaseError(400, 'reserve: identity and shift are required');
+    const cur = asS(b.lease) ? this.row(this.idOf(b.lease)) : undefined;
+    if (cur && cur.identity === identity && cur.run_key) {
+      if (asS(b.run) && b.run !== keyOf(cur)) return { status: 'released', lease: leaseName(cur.id), machine: cur.machine, moved: true, message: `${leaseName(cur.id)} עברה לפקודה אחרת.` };
+      if (detached(cur)) {
+        // It asks with no shift: the one it came from may have ended. Without its key it is its worker, who only looks.
+        if (cur.state === 'queued' && b.run) { this.db.prepare('UPDATE leases SET polled_at = ? WHERE id = ?').run(this.now(), cur.id); this.promote(cur.machine); }
+        return this.reply(this.row(cur.id)!);
+      }
+    }
     const who = this.caller(identity, shift);
     const waitS = Math.min(MAX_WAIT_S, Math.max(0, typeof b.wait === 'number' ? b.wait : DEFAULT_WAIT_S));
     if (b.minutes !== undefined && b.minutes !== null && !(typeof b.minutes === 'number' && Number.isFinite(b.minutes) && b.minutes > 0)) {
@@ -548,17 +559,7 @@ export class Leases {
     const t0 = this.wall.now();
     let row: LeaseRow;
     if (asS(b.lease)) {
-      const cur = this.row(this.idOf(b.lease));
       if (!cur || cur.identity !== identity) throw new LeaseError(404, `reserve: no lease ${b.lease} of ${identity}`);
-      if (asS(b.keep) && cur.state === 'queued') {
-        this.promote(cur.machine);
-        if (this.row(cur.id)!.state === 'queued') {
-          const reply = this.reply(this.row(cur.id)!);
-          this.db.prepare('UPDATE leases SET run_key = ?, polled_at = ? WHERE id = ?').run(KEPT + asS(b.keep), this.now(), cur.id);
-          this.promote(cur.machine);
-          return reply;
-        }
-      }
       const changed = this.askAgain(cur, askedMs);
       if (changed) return changed;
       row = this.row(cur.id)!;
@@ -569,7 +570,12 @@ export class Leases {
       // A retry (the reply was lost) is the same lease: one that waits, or was granted and nobody ran under yet.
       const run = asS(b.run) ?? null;
       const same = this.db.prepare(`SELECT * FROM leases WHERE shift = ? AND class = ? AND machine = ? AND run_key IS ? AND (state = 'queued' OR (state = 'granted' AND attached_at IS NULL)) ORDER BY id LIMIT 1`);
-      if (run && asS(b.again)) this.db.prepare(`UPDATE leases SET run_key = ?, polled_at = ? WHERE id = (SELECT id FROM leases WHERE state = 'queued' AND shift = ? AND class = ? AND machine = ? AND run_key = ? ORDER BY id LIMIT 1)`).run(run, this.now(), shift, name, machine, KEPT + asS(b.again));
+      // The same command again, while it goes on without a terminal: it is not run twice. One that waits comes back to this terminal, with its place.
+      const mine = run && asS(b.again) ? this.list().find((r) => r.identity === identity && r.machine === machine && r.run_key?.startsWith(`${BG}${asS(b.again)}:`)) : undefined;
+      if (mine?.state === 'granted') {
+        return { status: 'running', lease: leaseName(mine.id), machine, message: `אותה פקודה כבר רצה (${leaseName(mine.id)}, ${mins(this.now() - (mine.granted_at ?? this.now()))} דקות), והתוצאה שלה תגיע בהודעה. כדי להתחיל אותה מחדש: קודם \`release\` עם \`lease: "${leaseName(mine.id)}"\`.` };
+      }
+      if (mine) this.db.prepare('UPDATE leases SET run_key = ?, shift = ?, polled_at = ? WHERE id = ?').run(run, shift, this.now(), mine.id);
       const find = () => same.get(shift, name, machine, run) as LeaseRow | undefined;
       let open = find();
       if (!open) {
@@ -616,7 +622,7 @@ export class Leases {
     const cls = this.classOf(who.project, name).cls!;
     const now = this.now();
     const id = Number(this.db.prepare(`INSERT INTO leases (identity, shift, task, project, class, machine, note, priority, mem_mb, cpu, exclusive, timeout_ms, asked_ms, max_ms, run_key, state, created_at, polled_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`).run(identity, shift, who.task, who.project, name, machine, note, who.priority, run ? Math.min(cls.memMb, this.budgetMb(machine) ?? cls.memMb) : cls.memMb, cls.cpu, cls.exclusive, askedMs ?? cls.timeoutMs, askedMs, cls.maxMs, run, now, now).lastInsertRowid);
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`).run(identity, shift, who.task, who.project, name, machine, note, who.priority, run ? Math.min(cls.memMb, this.budgetMb(machine) ?? cls.memMb) : cls.memMb, Math.min(cls.cpu, this.cpuQuota(machine) ?? cls.cpu), cls.exclusive, askedMs ?? cls.timeoutMs, askedMs, cls.maxMs, run, now, now).lastInsertRowid);
     this.hq.store.emit('lease.requested', identity, { lease: leaseName(id), class: name, machine, task: who.task });
     this.promote(machine);
     return this.row(id)!;
@@ -688,7 +694,7 @@ export class Leases {
       const max = Math.max(r.timeout_ms, r.max_ms ?? r.timeout_ms);
       const renew = max > r.timeout_ms ? `; אם הפקודה עוד רצה אחריהן ההזמנה מתחדשת, עד ${mins(max)} דקות מתחילתה` : '';
       return {
-        status: 'granted', lease, machine: r.machine, run: this.runOf(r),
+        status: 'granted', lease, machine: r.machine, max_ms: max, run: this.runOf(r),
         message: `יש מקום ב-${r.machine}: ${lease} (${r.class}, עד ${r.mem_mb}MB זיכרון ו-${r.cpu} ליבות, ${mins(left)} דקות${renew}). מריצים דרך \`${this.runOf(r)}\`; ההזמנה משתחררת לבד כשהפקודה נגמרת, וגם אפשר \`release\`. ${RUN_FALLBACK}`,
       };
     }
@@ -703,21 +709,20 @@ export class Leases {
     const first = holder ? Math.max(0, this.endsAt(holder) - this.now()) : 0;
     // Waiting only for the machine's memory, behind nobody: nothing says when it frees, so no estimate rather than "1 minute".
     const noEta = (blocker === 'memory' && !ahead.length) || blocker === 'urgent';
-    // Waiting only for its CPU: at the latest when its wait reaches cpuMaxWaitMin.
-    const cpuLeft = blocker === 'cpu' && !ahead.length ? Math.max(0, r.created_at + this.cpuMaxWaitMs() - this.now()) : null;
-    const etaMin = mins(cpuLeft ?? first + ahead.reduce((n, q) => n + this.expectedMs(q), 0));
+    // Those before it run side by side as far as the cpus go, so each delays it by its share of them.
+    const quota = this.cpuQuota(r.machine);
+    const etaMin = mins(first + ahead.reduce((n, q) => n + this.expectedMs(q) * (quota && !q.exclusive ? Math.min(1, q.cpu / quota) : 1), 0));
     // The holder went past what it asked and runs on: its end is not known, only its ceiling.
     const latest = !!holder && this.overdue(holder) && !ahead.length;
     const why = blocker === 'urgent' ? `${this.urgentWhy(r.machine)}; עבודה כבדה בעדיפות נמוכה יותר מחכה עד שהיא עולה`
-      : p0Ahead ? 'משימה דחופה (p0) מחכה לפניך ולא עוקפים אותה' : holder ? `מחזיק: ${this.holderText(holder)}`
+      : p0Ahead ? 'משימה דחופה (p0) מחכה לפניך ולא עוקפים אותה' : holder ? `${this.overCpus(r, held) ? `הריצות שרצות תופסות ${held.reduce((n, h) => n + h.cpu, 0)} מתוך ${quota} הליבות שמוקצות לריצות; ` : ''}מחזיק: ${this.holderText(holder)}`
       : blocker === 'memory' ? `${this.memoryWhy()}, ו-${r.class} נוסף היה מקפיא אותו`
-        : blocker === 'cpu' ? `${this.cpuWhy(r.machine)}, ו-${r.class} (${r.cpu} ליבות) היה מעמיס אותו עוד` : 'התור שלפניך מחכה';
+        : 'התור שלפניך מחכה';
     const when = blocker === 'urgent' ? 'אין הערכה: זה תלוי במתי המשימה הדחופה תעלה'
       : noEta ? 'אין הערכה: זה תלוי במתי הזיכרון יתפנה'
-      : cpuLeft != null ? `לכל המאוחר בעוד כ-${etaMin} דקות, גם אם המעבד עוד עמוס (אז עם תקרת מעבד של ${r.cpu} ליבות)`
         : latest ? `לכל המאוחר בעוד כ-${etaMin} דקות, בתקרה העליונה של מי שמחזיק` : `הערכה: כ-${etaMin} דקות`;
     return {
-      status: 'queued', lease, machine: r.machine, position, ...(noEta ? {} : { eta_min: etaMin }), ...(holder ? { holder: this.holderText(holder) } : {}), why, when,
+      status: 'queued', lease, machine: r.machine, position, max_ms: Math.max(r.timeout_ms, r.max_ms ?? r.timeout_ms), ...(noEta ? {} : { eta_min: etaMin }), ...(holder ? { holder: this.holderText(holder) } : {}), why, when,
       message: `אין מקום ל-${r.class} ב-${r.machine} עכשיו. ${why}. מקום בתור: ${position}. ${when}. ממשיכים במה שלא תלוי בזה וחוזרים עם \`reserve\` ו-\`lease: "${lease}"\` (שומר לך את המקום בתור; אם לא חוזרים תוך ${ABANDONED_MS / 60_000} דקות הוא מתפנה).`,
     };
   }
@@ -732,13 +737,27 @@ export class Leases {
     this.db.prepare(`UPDATE leases SET state = 'released', released_at = ?, release_reason = ?, exit_code = ? WHERE id = ?`).run(now, reason, exitCode ?? null, id);
     this.hq.store.emit('lease.released', r.identity, { lease: leaseName(id), class: r.class, machine: r.machine, reason, held_ms: r.granted_at ? now - r.granted_at : 0, exit_code: exitCode ?? null });
     this.promote(r.machine);
+    // Nobody looks at its terminal: what hq ended, or lost, its worker hears. What he cancelled, or closed his task over, he knows.
+    if (detached(r) && ['abandoned', 'unclaimed', 'connection-lost', 'timeout'].includes(reason)) {
+      this.tellRun(r, r.attached_at ? `נעצרה באמצע: ${reason === 'timeout' ? `היא הגיעה לתקרה של ${mins(this.hardMs(r))} דקות` : 'התהליך שלה נעלם'}` : 'יצאה מהתור ולא רצה: התהליך שחיכה בשבילה נעלם', 'אם היא עוד נחוצה, להריץ שוב.');
+    }
     return true;
   }
 
-  /** A closed shift gives up everything it holds or waits for. */
+  /** What came of a run that went on without a terminal, to whoever asked for it. */
+  private tellRun(r: LeaseRow, what: string, more: string, errors = false): void {
+    const file = join(this.hq.cfg.stateDir, LOG_DIR, leaseName(r.id));
+    const log = r.attached_at ? ` הפלט המלא: \`${file}.log\`${errors ? `, והשגיאות (stderr): \`${file}.err\`` : ''}${r.machine === LOCAL ? '' : ', במכונה של העבודה'}.` : '';
+    this.hq.mailbox.tell({
+      msg_id: `${leaseName(r.id)}-ended`, from: 'hq', to: r.identity, kind: 'system', priority: 'next', ...(r.task ? { ref: `task-${r.task}` } : {}),
+      body: `הריצה שהמשיכה ברקע ${what}. ${r.note ? `\`${r.note}\` ` : ''}(${leaseName(r.id)}, ${r.class}).${log}\n${more}`,
+    });
+  }
+
+  /** A closed shift gives up everything it holds or waits for, except what goes on without it. */
   releaseShift(shift: string): void {
-    const rows = this.db.prepare(`SELECT id FROM leases WHERE shift = ? AND state != 'released'`).all(shift) as { id: number }[];
-    for (const r of rows) this.end(r.id, 'shift-ended');
+    const rows = this.db.prepare(`SELECT id, run_key FROM leases WHERE shift = ? AND state != 'released'`).all(shift) as Pick<LeaseRow, 'id' | 'run_key'>[];
+    for (const r of rows) if (!detached(r)) this.end(r.id, 'shift-ended');
   }
 
   private releaseCall(b: Record<string, unknown>): LeaseReply {
@@ -761,9 +780,24 @@ export class Leases {
     return r;
   }
 
+  /**
+   * The terminal of a run is about to end, and the run goes on without it: one that waits keeps its place, one that runs runs on.
+   * From here it is its worker's (`caller` is not asked), and its end is a message.
+   */
+  private detach(b: Record<string, unknown>): LeaseReply {
+    const r = this.ofRun(b, 'detach');
+    if (r.state === 'released' || !r.run_key || detached(r)) return this.reply(r);
+    const again = asS(b.again);
+    if (!again || !/^\w+$/.test(again)) throw new LeaseError(400, 'detach: again is required');
+    this.db.prepare('UPDATE leases SET run_key = ?, note = COALESCE(note, ?), polled_at = ? WHERE id = ?').run(`${BG}${again}:${r.run_key}`, asS(b.command)?.slice(0, 160) ?? null, this.now(), r.id);
+    this.hq.store.emit('lease.detached', r.identity, { lease: leaseName(r.id), class: r.class, machine: r.machine, state: r.state });
+    return this.reply(this.row(r.id)!);
+  }
+
   /** company-run takes a granted lease: the ceiling of the scope and the environment of the command. */
   private attach(b: Record<string, unknown>): RunPlan {
     const r = this.ofRun(b, 'attach');
+    if (asS(b.run) && b.run !== keyOf(r)) throw new LeaseError(409, `${leaseName(r.id)} עברה לפקודה אחרת`);
     if (r.state !== 'granted') {
       throw new LeaseError(409, r.state === 'queued' ? `${leaseName(r.id)} עדיין בתור: מחכים ל-granted מ-\`reserve\` לפני company-run` : `${leaseName(r.id)} הסתיימה (${REASON_HE[r.release_reason ?? 'released']}): \`reserve\` מחדש`);
     }
@@ -786,27 +820,36 @@ export class Leases {
   /** The command under company-run ended: the lease is released with its exit code. `memory`: its ceiling stopped it; the answer says which time it is. */
   private finish(b: Record<string, unknown>): { ok: true; times?: number } {
     const r = this.ofRun(b, 'finish');
-    this.end(r.id, 'exited', typeof b.exit_code === 'number' ? b.exit_code : undefined);
+    const code = typeof b.exit_code === 'number' ? b.exit_code : undefined;
+    const ended = this.end(r.id, 'exited', code);
     const m = b.memory as { cmd?: unknown; cwd?: unknown } | undefined;
-    if (!m || !Array.isArray(m.cmd) || !m.cmd.length || typeof m.cwd !== 'string') return { ok: true };
-    return { ok: true, times: this.hq.memoryLimit.stopped(r.identity, runKey(m.cmd.map(String), m.cwd), { shift: r.shift, lease: leaseName(r.id), limit_mb: r.mem_mb }) };
+    const cmd = m && Array.isArray(m.cmd) && m.cmd.length && typeof m.cwd === 'string' ? m.cmd.map(String) : null;
+    const times = cmd ? this.hq.memoryLimit.stopped(r.identity, runKey(cmd, m!.cwd as string), { shift: r.shift, lease: leaseName(r.id), limit_mb: r.mem_mb }) : undefined;
+    // `orphan`: its terminal went away without a word, so nobody saw the end there.
+    if (ended && (detached(r) || b.orphan === true)) {
+      const out = (asS(b.output) ?? '').trim();
+      this.tellRun(r, `הסתיימה עם קוד יציאה ${code ?? 'לא ידוע'}, אחרי ${mins((r.granted_at ?? r.created_at) - r.created_at)} דקות בתור ו-${mins(this.now() - (r.granted_at ?? this.now()))} דקות ריצה`,
+        `${cmd ? `${memoryStopText({ command: cmd.join(' '), limitMb: r.mem_mb, where: 'queue', times: times! })}\n` : ''}${out ? `סוף הפלט:\n${out}` : 'היא לא כתבה פלט.'}`, b.errors === true);
+    }
+    return { ok: true, ...(times ? { times } : {}) };
   }
 
   // ── sweep ────────────────────────────────────────────────────────────────────────────────────────────────────
 
   /** Every few seconds: what ran out, what stopped answering, what nobody takes, and then whoever waits is served. */
   sweep(): void {
-    this.cpuNow(LOCAL); // a reading every sweep, so the minute behind the gate is a real minute
+    this.cpuNow(LOCAL); // a reading every sweep, so the minute behind the resources screen is a real minute
     const now = this.now();
     // After hq itself was down the beats could not arrive: the clock of a beat starts when hq did.
     for (const r of this.list()) {
+      if (detached(r) && r.task && ['done', 'closed'].includes((this.db.prepare('SELECT state FROM tasks WHERE id = ?').get(r.task) as { state: string } | undefined)?.state ?? '')) { this.end(r.id, 'task-closed'); continue; }
       if (r.state === 'queued') {
         // A run could not ask while hq was down: its silence counts from when hq is up.
-        if (r.run_key && !r.run_key.startsWith(KEPT) ? now - Math.max(r.polled_at, this.startedAt) > RUN_LOST_MS : now - r.polled_at > (r.run_key ? KEPT_MS : ABANDONED_MS)) this.end(r.id, 'abandoned');
+        if (r.run_key ? now - Math.max(r.polled_at, this.startedAt) > RUN_LOST_MS : now - r.polled_at > ABANDONED_MS) this.end(r.id, 'abandoned');
         continue;
       }
-      const sh = r.shift ? this.db.prepare('SELECT state FROM shifts WHERE id = ?').get(r.shift) as { state: string } | undefined : undefined;
-      if (r.shift && (!sh || sh.state === 'ended' || sh.state === 'dead')) this.end(r.id, 'shift-ended');
+      const sh = r.shift && !detached(r) ? this.db.prepare('SELECT state FROM shifts WHERE id = ?').get(r.shift) as { state: string } | undefined : undefined;
+      if (r.shift && !detached(r) && (!sh || sh.state === 'ended' || sh.state === 'dead')) this.end(r.id, 'shift-ended');
       else if (now - (r.granted_at ?? now) > this.hardMs(r)) this.end(r.id, 'timeout');
       else if (r.attached_at && now - Math.max(r.beat_at ?? 0, this.startedAt) > BEAT_LOST_MS) this.end(r.id, 'connection-lost');
       else if (!r.attached_at && now - Math.max(r.granted_at ?? now, r.run_key ? this.startedAt : 0) > (r.run_key ? RUN_LOST_MS : UNCLAIMED_MS)) this.end(r.id, 'unclaimed');

@@ -9,6 +9,11 @@ export interface RunArgs {
   machine?: string;
   /** where the waiting lines go: the command's own stderr may be a file or a pipe */
   statusFd?: number;
+  /** when the terminal this runs in ends, in seconds since 1970 (the hook knows the limits of each engine) */
+  until?: number;
+  /** company-run's own, for the run that goes on without a terminal: the key it asks with, and the process that shows its output */
+  detached?: string;
+  follower?: number;
 }
 
 /** `[--class C] [--machine M] -- cmd args…`, or `--lease lease-N -- cmd args…` (also `--flag=value`). Returns the problem as a sentence when the line is not that. */
@@ -18,7 +23,7 @@ export function parseRunArgs(argv: string[]): RunArgs | string {
   for (; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === '--') { i++; break; }
-    const m = /^--(lease|class|machine|status-fd)(?:=(.*))?$/.exec(a);
+    const m = /^--(lease|class|machine|status-fd|until|detached|follower)(?:=(.*))?$/.exec(a);
     if (!m) return `דגל לא מוכר: ${a}`;
     flags[m[1]!] = m[2] ?? argv[++i] ?? '';
   }
@@ -27,8 +32,10 @@ export function parseRunArgs(argv: string[]): RunArgs | string {
   if (lease !== undefined && !/^lease-\d+$/.test(lease)) return `--lease צריך להיות lease-N, ולא ${JSON.stringify(lease)}`;
   if (flags.class !== undefined && !/^[a-z][a-z0-9-]{0,31}$/.test(flags.class)) return `--class צריך שם של מחלקה, ולא ${JSON.stringify(flags.class)}`;
   if (flags['status-fd'] !== undefined && !/^\d+$/.test(flags['status-fd'])) return '--status-fd צריך מספר';
+  for (const f of ['until', 'follower'] as const) if (flags[f] !== undefined && !/^\d+$/.test(flags[f]!)) return `--${f} צריך מספר`;
   if (!cmd.length) return 'חסרה הפקודה אחרי --: company-run -- <הפקודה>';
-  return { cmd, ...(lease ? { lease } : {}), ...(flags.class ? { class: flags.class } : {}), ...(machine ? { machine } : {}), ...(flags['status-fd'] ? { statusFd: Number(flags['status-fd']) } : {}) };
+  return { cmd, ...(lease ? { lease } : {}), ...(flags.class ? { class: flags.class } : {}), ...(machine ? { machine } : {}), ...(flags['status-fd'] ? { statusFd: Number(flags['status-fd']) } : {}),
+    ...(flags.until ? { until: Number(flags.until) } : {}), ...(flags.detached ? { detached: flags.detached } : {}), ...(flags.follower ? { follower: Number(flags.follower) } : {}) };
 }
 
 /** In the environment of what company-run runs: a company-run inside it goes straight through, its place is already held. */

@@ -15,6 +15,8 @@ test('company-run args: --lease and the command after --', () => {
   assert.deepEqual(parseRunArgs(['--lease=lease-7', '--', 'ls']), { lease: 'lease-7', cmd: ['ls'] });
   assert.deepEqual(parseRunArgs(['--', 'ls']), { cmd: ['ls'] });
   assert.deepEqual(parseRunArgs(['--status-fd', '9', '--class', 'build', '--machine=h2', '--', 'ls', '--class']), { cmd: ['ls', '--class'], class: 'build', machine: 'h2', statusFd: 9 });
+  assert.deepEqual(parseRunArgs(['--until', '1798783635', '--', 'ls']), { until: 1798783635, cmd: ['ls'] });
+  assert.match(String(parseRunArgs(['--until', 'soon', '--', 'ls'])), /--until/);
   assert.match(String(parseRunArgs(['--class', 'Bad Name', '--', 'ls'])), /--class/);
   assert.match(String(parseRunArgs(['--lease', '7', '--', 'ls'])), /--lease/);
   assert.match(String(parseRunArgs(['--lease', 'lease-7'])), /הפקודה/);
@@ -178,20 +180,29 @@ test('company-run goes straight through inside another one and outside a shift',
   } finally { hq.close(); }
 });
 
-test('company-run: its turn did not come → code 75, the command did not run, and hq is asked to keep the place for the same command', async () => {
-  const hq = await fakeHq((b) => ({ status: 200, body: b.op === 'reserve' ? { status: 'queued', lease: 'lease-5', position: 1 } : {} }));
+test('company-run with no end to its terminal keeps waiting; before the end of one it hands the run over, by the command', async () => {
+  const hq = await fakeHq((b) => ({ status: 200, body: b.op === 'reserve' && b.run && !b.lease ? { status: 'queued', lease: 'lease-5', position: 1 } : b.op === 'detach' ? { status: 'queued', lease: 'lease-5' } : { status: 'released' } }));
+  const go = (until: string[], cmd: string) => run({ COMPANY_HQ_URL: hq.url, COMPANY_STATE_DIR: stateDir(), ...SHIFT, COMPANY_RUN_LEAVE_MS: '1' }, [...until, '--', 'echo', cmd]);
+  const soon = () => ['--until', String(Math.floor(Date.now() / 1000))];
   try {
-    const r = await run({ COMPANY_HQ_URL: hq.url, COMPANY_STATE_DIR: stateDir(), ...SHIFT, COMPANY_RUN_WAIT_MS: '100' }, ['--', 'echo', 'ran']);
-    assert.equal(r.code, 75);
-    assert.equal(r.stdout, '');
-    assert.match(r.stderr, /לא רצה.*המקום בתור נשמר/);
+    const r = await go(soon(), 'ran');
+    assert.deepEqual([r.code, r.stdout], [75, '']);
+    assert.match(r.stderr, /עוד לא רצה.*תרוץ לבד.*לא להריץ אותה שוב/);
     assert.ok(!ops(hq).includes('release'));
-    const { lease, keep } = hq.seen.at(-1).body;
-    assert.equal(lease, 'lease-5');
-    assert.ok(keep && keep === hq.seen[0].body.again, 'by the command, so the next run finds it');
-    await run({ COMPANY_HQ_URL: hq.url, COMPANY_STATE_DIR: stateDir(), ...SHIFT, COMPANY_RUN_WAIT_MS: '100' }, ['--', 'echo', 'other']);
-    assert.notEqual(hq.seen.at(-1).body.keep, keep);
+    const left = () => hq.seen.filter((s) => s.body.op === 'detach').at(-1)!.body;
+    const { lease, again, command } = left();
+    assert.deepEqual([lease, command], ['lease-5', 'echo ran']);
+    assert.ok(again && again === hq.seen[0].body.again, 'by the command, so the same one finds it');
+    await go(soon(), 'other');
+    assert.notEqual(left().again, again);
   } finally { hq.close(); }
+  let asked = 0;
+  const slow = await fakeHq((b) => b.op === 'attach' ? PLAN(b.lease) : { status: 200, body: b.op !== 'reserve' ? {} : { status: ++asked < 40 ? 'queued' : 'granted', lease: 'lease-5', position: 1 } });
+  try {
+    const r = await run({ COMPANY_HQ_URL: slow.url, COMPANY_STATE_DIR: stateDir(), ...SHIFT, COMPANY_RUN_LEAVE_MS: '1' }, ['--', 'echo', 'ran']);
+    assert.deepEqual([r.code, r.stdout], [0, 'ran\n']);
+    assert.ok(!ops(slow).includes('detach'));
+  } finally { slow.close(); }
 });
 
 test('company-run in a project script: the weight is by the command it got, not by the class the script says', async () => {
@@ -229,7 +240,7 @@ test('company-run with no hq: one at a time, and what a command leaves behind do
   const holder = spawn(process.execPath, [RUN, '--', 'sh', '-c', 'echo in; exec sleep 300'], { env: { PATH: process.env.PATH ?? '', HOME: tmpdir(), ...env }, stdio: ['ignore', 'pipe', 'ignore'] });
   try {
     await new Promise((res) => holder.stdout!.once('data', res)); // it got the lock at once
-    const busy = await run({ ...env, COMPANY_RUN_WAIT_MS: '1000' }, ['--', 'echo', 'ran']);
+    const busy = await run({ ...env, COMPANY_RUN_LEAVE_MS: '1' }, ['--until', String(Math.floor(Date.now() / 1000) + 2), '--', 'echo', 'ran']);
     assert.deepEqual([busy.code, busy.stdout], [75, '']);
   } finally { holder.kill('SIGTERM'); process.kill(Number(one.stdout), 'SIGKILL'); }
 });
@@ -377,5 +388,23 @@ test('company-run: a command that met its memory ceiling ends with 137 and says 
     assert.equal(fine, 'code 1\n', 'a test that failed is a test that failed');
     const left = spawnSync('systemctl', ['--user', 'list-units', '--all', '--no-legend', '--plain', `${unitOf(lease)}.scope`]).stdout.toString();
     assert.equal(left.trim(), '', 'no failed unit stays');
+  } finally { hq.close(); }
+});
+
+test('company-run in a process of its own, with its ceiling: a memory stop is told in the terminal that shows the run', { skip: !scopes && 'no systemd for the user here' }, async () => {
+  const lease = `lease-${process.pid}${Date.now() % 100_000}`;
+  const hq = await fakeHq((b) => b.op === 'attach' ? { status: 200, body: { lease, class: 'test-full', memoryMax: '90M', cpuWeight: 5, env: {}, remainingMs: 60_000 } }
+    : { status: 200, body: b.op === 'reserve' ? { status: 'granted', lease, max_ms: 3600_000 } : b.op === 'finish' ? { ok: true, times: 2 } : {} });
+  try {
+    const env = { PATH: process.env.PATH ?? '', HOME: tmpdir(), COMPANY_HQ_URL: hq.url, COMPANY_STATE_DIR: stateDir(), ...SHIFT, ...(process.env.XDG_RUNTIME_DIR ? { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR } : {}) };
+    // A session of its own: else what it says goes to the shell that runs the tests.
+    const c = spawn(process.execPath, [RUN, '--until', String(Math.floor(Date.now() / 1000) + 900), '--', 'sh', '-c', `cat /proc/self/cgroup; "${process.execPath}" -e "const a = []; for (let i = 0; i < 300; i++) a.push(Buffer.alloc(1e6, 1))"; exit 1`], { env, detached: true });
+    const r = { code: 0, stdout: '', stderr: '' };
+    c.stdout.on('data', (d) => { r.stdout += d; }); c.stderr.on('data', (d) => { r.stderr += d; });
+    r.code = await new Promise((res) => c.on('close', res));
+    assert.equal(r.code, 137);
+    assert.match(r.stdout, new RegExp(`company-run-${lease}\\.scope`));
+    assert.match(r.stderr, /בגלל זיכרון[\s\S]*הפעם ה-2/);
+    assert.ok(hq.seen.find((s) => s.body.op === 'finish').body.memory);
   } finally { hq.close(); }
 });

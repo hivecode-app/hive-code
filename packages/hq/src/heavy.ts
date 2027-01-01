@@ -79,10 +79,12 @@ export function parseHeavy(v: unknown): HeavyClass[] {
   return out;
 }
 
-/** The classes of a project: the engine's, which the hook names, then the company's and the charter's, each replacing the same name. */
+/** The classes of a project: the engine's, which the hook names; the company's on top of them, where an entry may say only what it changes
+ *  (`{"class": "build", "cpu": 2}`); and the charter's, each replacing the same name. */
 export function classesFor(defaults: unknown, charter: HeavyClass[]): Map<string, HeavyClass> {
   const m = new Map<string, HeavyClass>();
-  for (const c of [...parseHeavy(DEFAULT_HEAVY), ...parseHeavy(defaults), ...charter]) m.set(c.name, c);
+  const own = (Array.isArray(defaults) ? defaults : []).map((x) => ({ ...DEFAULT_HEAVY.find((d) => d.class === (x as { class?: unknown } | null)?.class), ...x }));
+  for (const c of [...parseHeavy(DEFAULT_HEAVY), ...parseHeavy(own), ...charter]) m.set(c.name, c);
   return m;
 }
 
