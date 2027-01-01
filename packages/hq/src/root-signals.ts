@@ -17,7 +17,7 @@
 // pod: a pod not Ready, any restart, and the disks mounted in it (df inside its first container, a PVC or a hostPath alike).
 import { OWNER, pre } from '@company/shared';
 import type { SshRun } from './nodes.ts';
-import { probeSsh } from './probe-ssh.ts';
+import { cleanupOnEnd, probeSsh } from './probe-ssh.ts';
 import { isNamespace } from './alertmanager.ts';
 import type { Store } from './store.ts';
 import type { Mailbox } from './mailbox.ts';
@@ -111,7 +111,7 @@ $API
 EOF
 out apiserver "$(printf '%s' "$TOTAL" | tr -d '-')"
 T=$(mktemp -d)
-trap 'rm -rf "$T"' EXIT
+${cleanupOnEnd('rm -rf "$T"')}
 for n in $(printf '%s\n' "$NODES" | cut -f1); do
   ( if [ "$n" = "$OWN" ]; then m=$OWNREQ; else m=$($K get --raw "/api/v1/nodes/$n/proxy/metrics" --request-timeout=10s 2>/dev/null | grep '^rest_client_requests_total{' | awk '{s+=$NF} END {if (NR) printf "%.0f", s}'); fi
     p=$(printf '%s\n' "$PODS" | awk -F'\t' -v n="$n" '$3==n && $4=="DaemonSet" && $6=="Running" {print $1" "$2}' | head -3)

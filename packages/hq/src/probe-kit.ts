@@ -16,6 +16,8 @@ export { q, type SshRun } from './nodes.ts';
  *  connection died under it. `runSshOnce`: for a command that changes or sends something, never run twice. Both end the command on the
  *  server when its time is up (probe-ssh.ts). */
 export { probeSsh as runSsh, probeSshOnce as runSshOnce } from './probe-ssh.ts';
+/** For a script that runs by one of these and keeps temporary files: the lines that delete them, also when its time is up. */
+export { cleanupOnEnd } from './probe-ssh.ts';
 export { tzOffsetMs } from './timezone.ts';
 export { israel, parseDuration, posNum, stringList, isIdentityId, charterTime, registerProbeKinds, probeKind, nextDue,
   type ProbeKind, type ProbeContext, type ProbeSpec, type ProbeOutcome, type ProbeStateRow } from './probes.ts';
