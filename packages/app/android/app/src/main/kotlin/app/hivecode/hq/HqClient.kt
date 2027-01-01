@@ -72,10 +72,12 @@ class HqClient(private val baseUrl: String, private val token: String) {
     fun liveShiftId(identityId: String): String? =
         HqJson.board(boardJson())[identityId]?.takeIf { it.shiftLive }?.shiftId
 
-    /** A raw GET for a big body (the update APK, update/AppUpdater.kt); null when the base URL is unusable. */
-    fun download(path: String): Call? {
+    /** A raw GET for a big body (the update APK, update/AppUpdater.kt), from byte [from] on; null when the base URL is unusable. */
+    fun download(path: String, from: Long = 0): Call? {
         val url = (baseUrl + path).toHttpUrlOrNull() ?: return null
-        return downloads.newCall(Request.Builder().url(url).header("Authorization", "Bearer $token").build())
+        val req = Request.Builder().url(url).header("Authorization", "Bearer $token")
+        if (from > 0) req.header("Range", "bytes=$from-")
+        return downloads.newCall(req.build())
     }
 
     /** This phone's FCM token, so hq can push to it (PushService). */
