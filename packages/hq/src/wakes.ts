@@ -56,6 +56,8 @@ export interface WakeDeps {
   managerId: string;
   /** Its task is suspended (suspend.ts): its wake waits, and goes once the task is back. */
   suspended?: (identity: string) => boolean;
+  /** hq watches the checks of the task's PR and will wake it when they end (ci-watch.ts): no rest wake meanwhile. */
+  ciWaiting?: (task: number) => boolean;
   /** The reminder of estimate `id` if it still stands (open, before its due time, its task not frozen), marked as sent; else null. */
   estimateReminder: (id: number) => { body: string } | null;
 }
@@ -202,6 +204,7 @@ export class Wakes {
       // A worker waiting for his answer, a live shift, or mail on the way is woken by that: try again next minute.
       if (db.prepare(`SELECT 1 FROM shifts s WHERE s.identity = ? AND s.state IN ('starting','live')`).get(w.identity)) return false;
       if (hasPendingMail(db, w.identity)) return false;
+      if (w.task != null && this.d.ciWaiting?.(w.task)) return false;
       // The question about a fallen model does not hold it: the rest of the work goes on without his answer (model-switch.ts).
       if (db.prepare(`SELECT 1 FROM asks WHERE from_identity = ? AND ${ASKER_WAITS}`).get(w.identity)) return false;
       const mins = Math.round(this.d.restWakeMs / 60_000);

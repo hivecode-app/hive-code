@@ -145,7 +145,8 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       + 'If something still waits on ' + him + ' (a deploy after approval, or something ' + he + ' must check ' + himself + '), add awaiting and awaiting_note; check or verify reach ' + him + ' as a message in the chat with "Works" and "Doesn\'t work". '
       + 'The task closes when the turn ends, and only if you answered every message ' + O + ' sent you, nothing is left uncommitted in its worktree and its PR is merged. Otherwise hq tells you what is missing and it stays open. '
       + 'A time estimate ("ready in 40 minutes") goes in the eta_min or eta_at, eta_kind and eta_what fields; after done or eta_done it closes with the real time. '
-      + 'A time you committed to ("run the tests at 06:00", "check the CI in 20 minutes") goes in wake_at and wake_reason: hq keeps it and wakes you then, also after you rested or your shift rotated. '
+      + 'A time you committed to ("run the tests at 06:00") goes in wake_at and wake_reason: hq keeps it and wakes you then, also after you rested or your shift rotated. '
+      + 'Not for the checks of your PR on GitHub: end your turn, and hq sends you one message when they finish, or when they are stuck. '
       + 'A timer inside the session (CronCreate, ScheduleWakeup, Monitor, a loop in the background) dies when the session rests.', {
       state: s('State, e.g. working | blocked | idle | done. On the second server: needs-local when the task needs an emulator, the browser or the main server itself, and it moves there'),
       note: s('Short note. With blocked: on whom and on what you wait. A team lead that ends a turn waiting for ' + O + '\'s answer to a question asked in plain text sends it: hq then does not wake the lead about a project that stands still'),

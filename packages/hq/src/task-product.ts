@@ -1,6 +1,6 @@
 // Phase C: task progress, worker presence and owner requests are separate facts.
 import { run } from './spawner.ts';
-import { OWNER, ownerReviewsOfRepo, reviewDecision, reviewOwner, reviewVerdict } from '@company/shared';
+import { ciRuns, OWNER, ownerReviewsOfRepo, reviewDecision, reviewOwner, reviewVerdict, type Check, type CiRun } from '@company/shared';
 import type { Hq } from './hq.ts';
 import type { TaskRow } from './scheduler.ts';
 import { projectLead } from './org.ts';
@@ -21,6 +21,17 @@ export interface PrEvidence {
   number?: number; opened_at?: number | null; merged_at?: number | null; reviewed_at?: number | null; checks_at?: number | null;
   /** Every decision a review said on it, on any head: the activity keeps "asked for fixes" after the fix was pushed. */
   reviews?: { at: number; review: 'approved' | 'changes'; quote: string | null }[];
+  /** Every check that counts on the head, by the merge gate's own reading, for ci-watch.ts. */
+  checks?: PrChecks;
+}
+export interface PrChecks {
+  runs: CiRun[];
+  /** The charter's `ci_check` is among them; null when the charter names none. */
+  required: boolean | null;
+  /** When the last one that finished did. */
+  last: number | null;
+  /** The branch conflicts with its base: GitHub starts no `pull_request` run then. */
+  conflict: boolean;
 }
 /** One line of the task's activity, in the order it happened. Facts only: the app says them in his words. */
 export type TaskEvent = { at: number } & (
@@ -177,7 +188,10 @@ export function prEvidence(j: Record<string, any>, now: number, requiredCheck: s
     }),
   ].sort((a, b) => a.at - b.at);
   const done = ci === 'passed' || ci === 'failed' ? checks.map((c: any) => ms(c.completedAt) ?? ms(c.startedAt)).filter((v: number | null): v is number => v != null) : [];
-  return { url: j.url, head: j.headRefOid, state: j.state, draft: j.isDraft === true, merged: !!j.mergedAt,
+  const rollup = (j.statusCheckRollup ?? []) as Check[];
+  const ended = rollup.map((c) => ms(c.completedAt) ?? 0).filter((t) => t > 0);
+  return { checks: { runs: ciRuns(rollup), required: requiredCheck ? checks.length > 0 : null, last: ended.length ? Math.max(...ended) : null, conflict: j.mergeable === 'CONFLICTING' },
+    url: j.url, head: j.headRefOid, state: j.state, draft: j.isDraft === true, merged: !!j.mergedAt,
     review, ci, quote: reviewQuote(current), checked_at: now, reviews,
     number: typeof j.number === 'number' ? j.number : undefined, opened_at: ms(j.createdAt), merged_at: ms(j.mergedAt),
     reviewed_at: decided, checks_at: done.length ? Math.max(...done) : null };
@@ -252,7 +266,7 @@ export class TaskCatalog {
   }
   // Read-only GitHub lookup, independent of scheduler/board. No writes to GitHub, tasks or worker state.
   readPr = async (url: string, check: string | null): Promise<PrEvidence> => {
-    const { stdout } = await exec('gh', ['pr', 'view', url, '--json', 'url,number,createdAt,state,isDraft,headRefOid,mergedAt,reviews,comments,statusCheckRollup'], { timeout: 4000, maxBuffer: 1024 * 1024 });
+    const { stdout } = await exec('gh', ['pr', 'view', url, '--json', 'url,number,createdAt,state,isDraft,headRefOid,mergedAt,reviews,comments,statusCheckRollup,mergeable'], { timeout: 4000, maxBuffer: 1024 * 1024 });
     // An owner is known here by all their names, as in the merge gate.
     const repo = /github\.com\/([\w.-]+\/[\w.-]+)\/pull\//.exec(url)?.[1];
     const { aliases } = repo ? ownerReviewsOfRepo(this.hq.cfg.companyDir, repo) : { aliases: {} };
@@ -265,9 +279,10 @@ export class TaskCatalog {
     const saved = this.hq.store.getMeta(`task-pr:${key}`);
     return saved ? JSON.parse(saved) as PrEvidence : undefined;
   }
-  private async pr(url: string, check: string | null): Promise<PrEvidence> {
+  /** `maxAge`: what was read within it is not read again. */
+  async pr(url: string, check: string | null, maxAge = 60_000): Promise<PrEvidence> {
     const key = `${url}:${check ?? ''}`, cached = this.known(url, check);
-    if (cached && this.hq.store.now() - cached.checked_at < 60_000) return cached;
+    if (cached && this.hq.store.now() - cached.checked_at < maxAge) return cached;
     const pending = this.pending.get(key);
     if (pending) return pending;
     // A failed read keeps what was known (the activity still shows it), marked as not read now.
@@ -279,12 +294,23 @@ export class TaskCatalog {
     return read;
   }
   /** The task's PR links and its charter's CI check: one place for item() and knownStage(). */
-  private prSource(task: TaskRow, context: ReturnType<TaskCatalog['context']>) {
+  private prSource(task: TaskRow, context: Pick<ReturnType<TaskCatalog['context']>, 'charters'>) {
     const info = task.project ? context.charters.get(task.project) : undefined;
     const selected = (JSON.parse(task.labels) as string[]).find((l) => l.startsWith('repo:'))?.slice(5);
     const checkout = selected ? info?.charter?.checkouts.find((c) => c.name === selected) : info?.charter?.checkouts[0];
     return { info, check: info?.charter?.ciCheck ?? null, urls: () => this.urlsOf(task, info?.charter, checkout?.repo ?? '') };
   }
+  /** The task's PRs for ci-watch.ts, each with the check its repo must pass. The charter's `ci_check` is of its own repos:
+   *  a PR the task opened in another one (the company's) is judged by whatever runs there. */
+  watched(task: TaskRow): { prs: { url: string; check: string | null }[]; repos: string[] } {
+    const charter = task.project ? readCharter(this.hq.cfg.companyDir, task.project) : undefined;
+    const { check, urls } = this.prSource(task, { charters: new Map(task.project && charter ? [[task.project, { charter, lead: undefined }]] : []) });
+    const repos = this.taskRepos(charter);
+    const own = new Set(repos.map((r) => r.toLowerCase()));
+    return { repos, prs: urls().map((url) => ({ url, check: own.has(new URL(url).pathname.split('/').slice(1, 3).join('/').toLowerCase()) ? check : null })) };
+  }
+  /** Looks for PRs by the tasks' branches, when that was not done in the last two minutes. */
+  async findPrs(repo: string): Promise<void> { await this.refreshBranches(repo); }
   /** What is known of a PR without reading GitHub: the cache, or "not checked yet". */
   private knownOrPending(url: string, check: string | null): PrEvidence {
     return this.known(url, check) ?? { url, head: '', state: '', draft: false, merged: false, review: 'pending', ci: 'unknown', quote: null, checked_at: 0 };
