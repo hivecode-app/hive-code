@@ -178,7 +178,8 @@ async function nestedGit(git: Git, path: string): Promise<string | null> {
     if (i >= NESTED_DIRS) return path;
     if (basename(dirs[i]!) === 'node_modules') continue;
     const entries = await readdir(dirs[i]!, { withFileTypes: true }).catch(() => []);
-    if (entries.some((e) => e.name === '.git')) return dirs[i]!;
+    const names = new Set(entries.map((e) => e.name));
+    if (names.has('.git') || ['HEAD', 'objects', 'refs'].every((n) => names.has(n))) return dirs[i]!; // the second: a bare one
     for (const e of entries) if (e.isDirectory()) dirs.push(join(dirs[i]!, e.name));
   }
   return null;
@@ -236,7 +237,7 @@ export async function sweepWorktrees(input: SweepInput, deps: { git: Git; worksp
     const heldBy = ({ open, rows }: typeof atStart): string | null => {
       const owner = ns.find((n) => open.has(n)) ?? rows.get(self)?.find((t) => !hasEnded(t.state))?.id;
       if (owner) return `תיקייה צדדית של משימה #${owner}, שפתוחה`;
-      const inside = [...rows].find(([p]) => p !== self && under(p, self));
+      const inside = [...rows].find(([p, ts]) => p !== self && under(p, self) && ts.some((t) => !hasEnded(t.state)));
       return inside ? `ה-worktree של משימה #${inside[1][0]!.id} בתוכו` : null;
     };
     const held = heldBy(atStart);

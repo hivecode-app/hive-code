@@ -827,14 +827,20 @@ test('a worktree with another worktree or repository inside it stays', async () 
     const clone = add('clone', 'clone');
     mkdirSync(join(clone, 'vendor'));
     execFileSync('git', ['clone', '--quiet', join(r.dir, 'origin.git'), join(clone, 'vendor', 'deep', 'lib')]);
+    const bare = add('bare', 'bare');
+    execFileSync('git', ['clone', '--quiet', '--bare', join(r.dir, 'origin.git'), join(bare, 'vendor', 'mirror')]);
+    const over = add('over', 'over');
+    const ended = hq.scheduler.addTask({ title: 'ended', project: 'proj', state: 'done' });
+    const left = add(`over/.worktrees/company-t${ended.id}`, `company-t${ended.id}`);
+    hq.store.db.prepare('UPDATE tasks SET worktree = ? WHERE id = ?').run(left, ended.id);
     const plain = add('plain', 'plain');
     mkdirSync(join(plain, 'vendor', 'deep'), { recursive: true });
-    for (const p of [inside, join(listed, 'node_modules', 'lib'), outer, listed, clone, plain]) age(p, 48);
+    for (const p of [inside, join(listed, 'node_modules', 'lib'), outer, listed, clone, bare, left, over, plain]) age(p, 48);
 
     const res = (await hq.leftovers.sweep())!;
     assert.deepEqual(res.removed.map((x) => x.path), [plain]);
     for (const p of [inside, join(listed, 'node_modules', 'lib'), join(clone, 'vendor', 'deep', 'lib', '.git')]) assert.equal(existsSync(p), true, p);
-    assert.deepEqual(res.problems.map((p) => [p.kind, p.path]).sort(), [['nested', clone], ['nested', listed]], 'an open task\'s is no leftover to report');
+    assert.deepEqual(res.problems.map((p) => [p.kind, p.path]).sort(), [['nested', bare], ['nested', clone], ['nested', listed], ['nested', over]], 'an open task\'s is no leftover to report');
   } finally { await done(); }
 });
 
