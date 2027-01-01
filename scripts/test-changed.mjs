@@ -16,6 +16,8 @@ import { SUITES, testFiles } from './ci-tests.mjs';
 import { changes, graph, reach, related, repoFiles } from './lib/related-tests.mjs';
 
 const PARALLEL = 3;
+/** Of them, beside a check: the queue gives this run two cores, and the type check alone takes more than one. */
+const BESIDE = 2;
 /** After so many failures the change is broken, and more of them say nothing new. */
 const ENOUGH = 3;
 /** Given to a test that started inside the time, and then stopped. */
@@ -55,13 +57,12 @@ export function keys(root, files, edges, tests) {
 }
 
 /**
- * hq is most of the type check. Here it checks what changed and who imports that, in a quarter of the time, and not who imports them:
- * that is for CI. So what it learns is in a file of its own, which `npm run typecheck` does not read. `-p` and not `-b`, which goes by
- * the times of hq's own files and passes what a change of another package broke.
+ * hq is most of the type check, and with what it learned before it checks only what a change can reach. `-p` and not `-b`, which goes by the
+ * times of hq's own files and passes what a change of another package broke. In a file of its own, because `npm run typecheck` is a `-b`.
  */
 const LEARNED = 'packages/hq/near.tsbuildinfo';
 const BUILT = ['shared', 'hooks', 'adapter', 'mcp-company', 'shift-host'];
-export const TYPES = `PATH="$PWD/node_modules/.bin:$PATH"; tsc -b ${BUILT.map((p) => `packages/${p}`).join(' ')} && tsc -p packages/hq --incremental --tsBuildInfoFile ${LEARNED} --assumeChangesOnlyAffectDirectDependencies`;
+export const TYPES = `PATH="$PWD/node_modules/.bin:$PATH"; tsc -b ${BUILT.map((p) => `packages/${p}`).join(' ')} && tsc -p packages/hq --incremental --tsBuildInfoFile ${LEARNED}`;
 
 /** The checks that are not tests, each with the changes it is for. Everything that can change its result is in `reads`. */
 const CHECKS = [
@@ -243,6 +244,7 @@ export async function main(root, argv) {
     const over = (ms = 0) => { if (checking) end = Math.max(end, Date.now()); return Date.now() + ms > Math.max(end, checking ? checked : 0); };
     const worker = async (_, lane) => {
       while (queue.length) {
+        if (lane >= BESIDE && checking) { await new Promise((next) => setTimeout(next, 200)); continue; }
         const { file } = take(queue, lane > 0, took);
         if (failed.length || doubt.length >= ENOUGH || over() || over((times.data[file] ?? 0) - GRACE_MS)) { cut.push(file); continue; }
         const suite = SUITES[suiteOf(file)];
@@ -337,7 +339,6 @@ export async function main(root, argv) {
   if (undrawn.length) say(`If the change alters how something looks, CI fails on ${count(undrawn.length, 'test file')} with pictures that were not drawn here. The closest: node scripts/test-changed.mjs ${undrawn.slice(0, 3).join(' ')}`);
   const own = cut.filter((f) => changed.has(f));
   if (own.length) say(`Changed by you, and not checked here. To run to the end: node scripts/test-changed.mjs ${own.join(' ')}`);
-  if (ok.includes('type check') || before.includes('type check')) say('NOT CHECKED HERE: types of hq files that only reach a changed file through another file.');
   if (skipped.length) say(`NOT CHECKED HERE: ${skipped.join(', ')}, stopped at the first failure.`);
   if (!named.length && !goldens) {
     const idle = CHECKS.filter((c) => !checks.includes(c)).map((c) => c.name);

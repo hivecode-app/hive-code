@@ -230,17 +230,20 @@ test('the type check covers every package, and finds what a change of another pa
   const inRepo = repoFiles(REPO).map((f) => /^packages\/([^/]+)\/tsconfig\.json$/.exec(f)?.[1]).filter(Boolean).sort();
   assert.deepEqual([...new Set([...TYPES.matchAll(/packages\/([\w-]+)/g)].map((m) => m[1]))].sort(), inRepo);
 
-  const config = (more) => JSON.stringify({ compilerOptions: { strict: true, module: 'NodeNext', types: [], skipLibCheck: true, ...more }, include: ['src'] });
-  const dir = repo(t, { ...Object.fromEntries(inRepo.map((p) => [`packages/${p}/src/x.ts`, 'export const x: number = 1;\n'])),
-    ...Object.fromEntries(inRepo.map((p) => [`packages/${p}/tsconfig.json`, config(p === 'hq' ? { noEmit: true, allowImportingTsExtensions: true } : { composite: true, outDir: 'dist', rootDir: 'src' })])),
-    'packages/hq/src/a.ts': "import { x } from '../../shared/src/x.ts';\nexport const a: number = x;\n" });
-  symlinkSync(join(REPO, 'node_modules'), join(dir, 'node_modules'));
+  const own = (f) => readFileSync(join(REPO, f), 'utf8');
+  const dir = repo(t, { 'tsconfig.base.json': own('tsconfig.base.json'),
+    ...Object.fromEntries(inRepo.flatMap((p) => [[`packages/${p}/src/index.ts`, 'export const x: number = 1;\n'], [`packages/${p}/tsconfig.json`, own(`packages/${p}/tsconfig.json`)], [`packages/${p}/package.json`, own(`packages/${p}/package.json`)]])),
+    'packages/shared/src/index.ts': "export { x } from './x.ts';\n", 'packages/shared/src/x.ts': 'export const x: number = 1;\n',
+    'packages/hq/src/mid.ts': "import { x } from '@company/shared';\nexport const mid = x;\n", 'packages/hq/src/user.ts': "import { mid } from './mid.ts';\nexport const user: number = mid;\n" });
+  mkdirSync(join(dir, 'node_modules/@company'), { recursive: true });
+  for (const d of ['.bin', '@types', 'typescript']) symlinkSync(join(REPO, 'node_modules', d), join(dir, 'node_modules', d));
+  symlinkSync(join(dir, 'packages/shared'), join(dir, 'node_modules/@company/shared'));
   const types = () => spawnSync('sh', ['-c', TYPES], { cwd: dir, encoding: 'utf8' });
   let r = types();
   assert.equal(r.status, 0, r.stdout + r.stderr);
   put(dir, { 'packages/shared/src/x.ts': "export const x: string = '1';\n" });
   r = types();
-  assert.match(r.stdout, /packages\/hq\/src\/a\.ts.*TS2322/);
+  assert.match(r.stdout, /packages\/hq\/src\/user\.ts.*TS2322/);
   assert.notEqual(r.status, 0);
 });
 
