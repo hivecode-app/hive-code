@@ -401,8 +401,10 @@ build_app() {
   # buildNumberOffset in android.properties: for a phone whose app was built from a repository with more commits than this
   # one. Android installs only a higher number, so the count starts above it.
   local offset
-  offset="$(sed -nE 's/^[[:space:]]*buildNumberOffset[[:space:]]*=[[:space:]]*([^[:space:]]*)[[:space:]]*$/\1/p' "$android_cfg/android.properties" 2>/dev/null | tail -1 || true)"
-  [[ "${offset:=0}" =~ ^(0|[1-9][0-9]{0,6})$ ]] || fail "buildNumberOffset ב-$android_cfg/android.properties הוא לא מספר שלם: $offset"
+  offset="$(sed -nE 's/^[[:space:]]*buildNumberOffset[[:space:]]*[=:]?[[:space:]]*(.*)$/=\1/p' "$android_cfg/android.properties" 2>/dev/null | tail -1 | sed -E 's/[[:space:]]+$//' || true)"
+  # No line at all is 0. A line that is there has to be a number, all of it.
+  if [[ -z "$offset" ]]; then offset=0; else offset="${offset#=}"; fi
+  [[ "$offset" =~ ^(0|[1-9][0-9]{0,6})$ ]] || fail "buildNumberOffset ב-$android_cfg/android.properties הוא לא מספר שלם: $offset"
   app_build=$((app_build + offset))
   local line cmd rc=0
   line="$(node scripts/lib/deploy-lease.mjs build "פריסה ($target): build של האפליקציה")" || line="none deploy-lease.mjs נכשל"

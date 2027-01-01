@@ -216,13 +216,14 @@ test('deploy.sh adds the buildNumberOffset of android.properties to the build nu
   for (const [properties, want] of [
     ['applicationId=app.example\nbuildNumberOffset=1000\n', '1001'],
     ['buildNumberOffset = 1000 \r\n', '1001'],
+    ['buildNumberOffset:1000', '1001'],
     ['applicationId=app.example\n# buildNumberOffset=5\n', '1'],
   ]) {
     const r = await buildApp([], {}, properties);
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.equal(number(r), want, properties);
   }
-  for (const bad of ['1e3', '-5', '08', '12x']) {
+  for (const bad of ['1e3', '-5', '08', '12x', '1 000', '1000 # note', '']) {
     const r = await buildApp([], {}, `buildNumberOffset=${bad}\n`);
     assert.equal(r.status, 1, bad);
     assert.match(r.stdout, /fail: buildNumberOffset/);
