@@ -33,13 +33,12 @@ Per the default charter in `company/company.md`. If the project has a deviation 
 ## 4. CI and merge
 
 - **The project's CI check** is the charter's `ci_check`: the name of the GitHub check a merge waits for.
-- Wait for it until it finishes, then check that it passed on the PR's latest commit:
-  ```bash
-  gh pr checks <n> --watch --interval 20
-  gh pr checks <n> --json name,state --jq '[.[] | select(.name == "<ci_check>")] | last | .state'   # must be SUCCESS
-  ```
-  - **FAILURE:** read the log (`gh run view <run> --log-failed`), fix, push, and wait again.
-  - **No check by that name**, or it is stuck in pending for more than 15 minutes: do not merge. If CI runs on a local runner, it is probably down (`systemctl --user status` of the runner in the charter). Report to whoever sent the task.
+- **Waiting for it is hq's job.** Push, do what does not depend on the checks, and end your turn. hq watches the PR's latest commit and sends you one message when all of its checks finished. Do not look by the clock: no `wake_at`, no timer, no loop and no `gh pr checks --watch`. A new commit, or a run started again, is watched by itself.
+  - **Passed:** merge, if the review approved.
+  - **Failed:** the message names what failed, with a link. Read the log (`gh run view <run> --log-failed`), fix, push, and end your turn again.
+  - **Cancelled, stuck or did not start:** not a pass, and the message says what to do. Do not merge. If CI runs on a local runner, it is probably down (`systemctl --user status` of the runner in the charter). If a new run does not help, report to whoever sent the task.
+  - **hq could not read GitHub:** look once yourself, `gh pr checks <n>`.
+  - **A PR hq does not watch:** one that is not your task's, or one from a branch you opened yourself (hq knows your task's PR by its branch, `company-t<id>`): `gh pr checks <n> --watch --interval 20`.
   - **The charter says `ci: none`:** there is nothing to wait for. The review is the gate.
 - **The worker merges by itself, only when the check is green:** `gh pr merge <n> --squash --delete-branch`.
 - **The merge hook checks this too.** It refuses the merge while any check on the latest commit failed, is still running or was cancelled, and its reason says what to do. It does not know the charter's `ci_check`, so a missing check is still yours to catch (above).

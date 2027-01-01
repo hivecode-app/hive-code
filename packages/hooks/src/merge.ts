@@ -9,7 +9,8 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
-import { approvedBeforeHead, hasFixedAfterNarrow, inArea, inPaths, isOwnerReview, isSideReview, reviewDecision, reviewItems, reviewOwner, reviewedSha, reviewVerdict, type OwnerReview } from '@company/shared';
+import { approvedBeforeHead, ciState, cleanCheckName as clean, hasFixedAfterNarrow, inArea, inPaths, isOwnerReview, isSideReview, reviewDecision, reviewItems, reviewOwner, reviewedSha, reviewVerdict, type Check, type CiState, type OwnerReview } from '@company/shared';
+export { ciState, type Check, type CiState } from '@company/shared';
 import type { ContractCheck } from './contract.ts';
 import { lex, scanned, type Tok } from './guard.ts';
 
@@ -114,59 +115,9 @@ export function detectMerges(command: string, cwd0: string): MergeTarget[] {
 }
 
 interface Dated { body?: string; createdAt?: string; submittedAt?: string }
-/** One entry of `statusCheckRollup`: a CheckRun (`name`, `status`, `conclusion`) or a StatusContext (`context`, `state`). */
-export interface Check {
-  __typename?: string; name?: string; workflowName?: string; status?: string; conclusion?: string | null;
-  context?: string; state?: string; startedAt?: string; completedAt?: string; detailsUrl?: string;
-}
 interface PrView {
   headRefOid?: string; url?: string; files?: Array<{ path?: string }>; changedFiles?: number;
   comments?: Dated[]; reviews?: Dated[]; statusCheckRollup?: Check[] | null;
-}
-
-export interface CiState { failing: string[]; running: string[]; cancelled: string[]; unknown: string[] }
-
-const CI_PASS = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
-/** A newer run that ended like this did not check the commit, so it does not replace a cancelled one. */
-const NO_VERDICT = new Set(['SKIPPED', 'NEUTRAL', 'CANCELLED']);
-const CI_FAIL = new Set(['FAILURE', 'ERROR', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'STALE']);
-const CI_RUNNING = new Set(['QUEUED', 'IN_PROGRESS', 'WAITING', 'PENDING', 'REQUESTED', 'EXPECTED']);
-
-/** Check names come from the repo's workflows and outside services, and go into the text a worker reads. */
-const clean = (x: string): string => {
-  const t = x.replace(/[^\p{L}\p{N} ._/():,#@+·-]/gu, '?');
-  return t.length > 80 ? `${t.slice(0, 79)}…` : t;
-};
-
-/** The CI state of the head commit, from `statusCheckRollup`. Within one workflow run only the latest attempt of a check counts.
- *  Two runs (push and pull_request) are two checks, or a pass would hide a failure; only a cancelled run gives way to a newer
- *  one. A state we do not know goes to `unknown`, which blocks: no fail-open. An empty list is a repo with no CI. */
-export function ciState(rollup: Check[]): CiState {
-  const latest = new Map<string, { c: Check; t: string; base: string }>();
-  for (const c of rollup) {
-    const isStatus = c.__typename === 'StatusContext' || (c.name === undefined && c.context !== undefined);
-    const base = isStatus ? `status:${c.context ?? ''}` : `check:${c.workflowName ?? ''}/${c.name ?? ''}`;
-    const key = `${base}#${/\/actions\/runs\/(\d+)/.exec(c.detailsUrl ?? '')?.[1] ?? ''}`;
-    // A run that has not finished always counts: one still in the queue has no start time and would lose to the old run.
-    const t = !isStatus && (c.status ?? '').toUpperCase() !== 'COMPLETED' ? '~' : c.startedAt ?? c.completedAt ?? '';
-    const prev = latest.get(key);
-    if (!prev || prev.t <= t) latest.set(key, { c, t, base });
-  }
-  const out: CiState = { failing: [], running: [], cancelled: [], unknown: [] };
-  const runs = [...latest.values()];
-  for (const { c, t, base } of runs) {
-    const isStatus = c.__typename === 'StatusContext' || (c.name === undefined && c.context !== undefined);
-    const label = clean(isStatus ? (c.context ?? '?') : c.workflowName ? `${c.workflowName} / ${c.name ?? '?'}` : (c.name ?? '?'));
-    const status = (c.status ?? '').toUpperCase();
-    const v = isStatus ? (c.state ?? '').toUpperCase()
-      : status !== 'COMPLETED' ? status : (c.conclusion ?? '').toUpperCase();
-    if (CI_PASS.has(v)) continue;
-    if (CI_FAIL.has(v)) out.failing.push(label);
-    else if (CI_RUNNING.has(v)) out.running.push(label);
-    else if (v === 'CANCELLED') { if (!runs.some((r) => r.base === base && r.t > t && !NO_VERDICT.has((r.c.conclusion ?? '').toUpperCase()))) out.cancelled.push(label); }
-    else out.unknown.push(`${label} (${clean(v) || 'no state'})`);
-  }
-  return out;
 }
 
 /** The CI part of a deny reason, with what to do next; null when CI does not block. */
@@ -183,7 +134,7 @@ export function ciReason(ci: CiState, ref: string | undefined): string | null {
       + 'wait for it to pass, then merge again.');
   }
   if (ci.running.length) {
-    parts.push(`CI is still running on the latest commit: ${list(ci.running)}. Wait for it (\`gh pr checks${pr} --watch\`) and merge again once it is green.`);
+    parts.push(`CI is still running on the latest commit: ${list(ci.running)}. On your task's PR, end your turn: hq sends you one message when the checks finish, and then merge again. On any other PR, wait with \`gh pr checks${pr} --watch\`.`);
   }
   if (ci.unknown.length) {
     parts.push(`CI on the latest commit is in a state the merge gate does not know: ${list(ci.unknown)}. `

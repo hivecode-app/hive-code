@@ -147,7 +147,7 @@ test('CI: a running check blocks, and says to wait', async () => {
   for (const s of ['QUEUED', 'IN_PROGRESS', 'WAITING', 'PENDING', 'REQUESTED']) {
     const r = await checkMerge('gh pr merge 5', W, approved([run('test', s, '')]));
     assert.match(r!, /CI is still running on the latest commit: `company-ci \/ test`/, s);
-    assert.match(r!, /`gh pr checks 5 --watch`/);
+    assert.match(r!, /end your turn: hq sends you one message.*`gh pr checks 5 --watch`/);
   }
   assert.match((await checkMerge('gh pr merge 5', W, approved([status('ci/legacy', 'PENDING')])))!, /still running/);
   assert.match((await checkMerge('gh pr merge 5', W, approved([status('ci/legacy', 'EXPECTED')])))!, /still running/);
