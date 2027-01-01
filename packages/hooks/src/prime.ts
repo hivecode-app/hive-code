@@ -13,6 +13,7 @@ const SECTIONS: ReadonlyArray<{ key: keyof typeof PRIME_BUDGETS; heading: string
   { key: 'topRecord', heading: '## Most relevant record' },
   { key: 'memoryIndex', heading: '## Memory index' },
   { key: 'inbox', heading: '## Unhandled messages' },
+  { key: 'waiting', heading: '## What you asked the owner for, and is still open' },
   { key: 'pointers', heading: '## Pointers' },
 ];
 

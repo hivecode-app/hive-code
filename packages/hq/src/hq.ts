@@ -292,6 +292,8 @@ export class Hq {
     this.rotator = new Rotator(this.store, cfg, this.shifts, this.mailbox);
     this.watchdog.rotator = this.rotator;
     this.watchdog.load = (s) => workerLoad(this, s);
+    this.rotator.busy = () => this.scheduler.slots().pressure != null;
+    this.rotator.oldCli = (s) => this.modelSwitch.oldCli(s);
     this.watchdog.nodeStatus = async (machine) => {
       const n = this.nodes.get(machine);
       if (!n) return null;

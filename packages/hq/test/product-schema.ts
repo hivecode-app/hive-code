@@ -22,6 +22,6 @@ export function dropAfterV51(store: Store) {
 }
 /** As before the additions that go by name (store.ts ADDITIONS). */
 export function dropAdditions(store: Store) {
-  store.db.exec(`ALTER TABLE leases DROP COLUMN run_key; DROP INDEX turn_cache_task; DROP INDEX ops_replaces; DROP INDEX ops_decisions; DROP INDEX ops_rules; DROP TABLE artifact_notes; DROP TABLE artifact_choices; ALTER TABLE artifact_versions DROP COLUMN markdown; ALTER TABLE artifact_versions DROP COLUMN minutes; ALTER TABLE artifact_versions DROP COLUMN choices; ALTER TABLE artifacts DROP COLUMN kind; ALTER TABLE turn_cache DROP COLUMN cost_total; ALTER TABLE turn_cache DROP COLUMN cost_usd;
+  store.db.exec(`ALTER TABLE shifts DROP COLUMN rest_compact_at; ALTER TABLE leases DROP COLUMN run_key; DROP INDEX turn_cache_task; DROP INDEX ops_replaces; DROP INDEX ops_decisions; DROP INDEX ops_rules; DROP TABLE artifact_notes; DROP TABLE artifact_choices; ALTER TABLE artifact_versions DROP COLUMN markdown; ALTER TABLE artifact_versions DROP COLUMN minutes; ALTER TABLE artifact_versions DROP COLUMN choices; ALTER TABLE artifacts DROP COLUMN kind; ALTER TABLE turn_cache DROP COLUMN cost_total; ALTER TABLE turn_cache DROP COLUMN cost_usd;
     DELETE FROM meta WHERE key LIKE 'addition:%'`);
 }

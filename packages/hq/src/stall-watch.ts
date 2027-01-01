@@ -122,9 +122,10 @@ export class StallWatch {
     return hasPendingMail(this.db, ids);
   }
 
-  /** When the last turn of one of them ended. */
+  /** When the last turn of one of them ended. hq's own compaction of one that rests (rotation.ts) is not one: not past the run's end. */
   private lastTurnEnd(ids: string[]): number {
-    const q = this.db.prepare(`SELECT ts FROM events WHERE identity = ? AND type = 'engine.result' ORDER BY seq DESC LIMIT 1`);
+    const q = this.db.prepare(`SELECT MIN(ts, COALESCE((SELECT ended_at FROM shifts WHERE id = json_extract(data, '$.shift')), ts)) ts
+      FROM events WHERE identity = ? AND type = 'engine.result' ORDER BY seq DESC LIMIT 1`);
     return Math.max(0, ...ids.map((id) => (q.get(id) as { ts: number } | undefined)?.ts ?? 0));
   }
 

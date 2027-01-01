@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeEnv, until, type TestEnv } from './helpers.ts';
+import { loadConfig } from '../src/config.ts';
 import type { WorkerLoad } from '../src/worker-load.ts';
 
 const MIN = 60_000;
@@ -234,4 +235,29 @@ test('a question lost with its connection is not silence of the agent', async ()
     await hq.watchdog.sweep();
     assert.equal(interrupts(), 0);
   } finally { await env.cleanup(); }
+});
+
+test('a question that failed before the connection went, and the calls of a run that is over, are not kept', async () => {
+  const env = await makeEnv();
+  try {
+    const { hq, clock } = env;
+    const h = await up(env);
+    (hq.shifts as unknown as { asked: Map<string, number> }).asked.set('eli-1', clock.now());
+    h.event(bash('dead', 'npm test'));
+    await until(() => hq.shifts.get('eli-1')!.long_tool === 1, 'runs');
+    for (const s of h.sockets) s.destroy();
+    await until(() => !hq.shifts.connection('eli-1'), 'lost');
+    assert.equal(hq.shifts.unansweredSince('eli-1'), null);
+    h.push({ t: 'lifecycle', ts: h.iso(), state: 'starting', sessionId: h.spec.sessionId, resume: true } as never);
+    h.event(bash('new', 'ls')); const last = h.event(ended('new'));
+    await hq.watchdog.sweep();
+    await until(() => hq.shifts.get('eli-1')!.host_seq >= last.seq, 'replayed');
+    assert.equal(hq.shifts.get('eli-1')!.long_tool, 0);
+    assert.deepEqual(hq.shifts.runningTools({ id: 'eli-1', identity: 'eli' }), []);
+  } finally { await env.cleanup(); }
+});
+
+test('times that are not a number over 0 fall back to the default', () => {
+  const { timers } = loadConfig({ stateDir: '/nonexistent', timers: { unresponsiveBusyMs: 'x', unresponsiveActMs: 0, restWakes: -1 } as never });
+  assert.deepEqual([timers.unresponsiveBusyMs, timers.unresponsiveActMs, timers.restWakes], [10 * MIN, 2 * MIN, 2]);
 });

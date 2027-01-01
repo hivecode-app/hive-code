@@ -93,12 +93,13 @@ export interface PrimeFile {
   identity: IdentityId;
   updatedAt: string;
   handoff?: string;        // L2, budget 4000
-  directives?: string;     // new directives since snapshot + L1 index, budget 2000
+  directives?: string;     // new directives since snapshot + L1 index, budget 1000
   /** Body of the single most relevant L3 record (bet 9: injecting the top body
    *  lifted answers-from-injection from 2/20 to 13/20), budget 1800. */
   topRecord?: string;
   memoryIndex?: string;    // short L3 index, budget 1000
   inbox?: string;          // unhandled messages digest, budget 1000
+  waiting?: string;        // the worker's own open questions and GO requests, budget 1000
   pointers?: string;       // "details: recall dir-0142", budget 200
   /** The owner's language, one line in it (ownerLanguageReminder), right under the header: after a compact the
    *  summary is English and this is the freshest line about it. Never cut. */
@@ -108,7 +109,7 @@ export interface PrimeFile {
 /** Sums to 10,000; the header line is cut by the hard cap. A compact_summary
  *  handoff must be cut to its <summary> and 4K (bet 1: raw it reaches 8K). */
 export const PRIME_BUDGETS = {
-  handoff: 4000, directives: 2000, topRecord: 1800, memoryIndex: 1000, inbox: 1000, pointers: 200,
+  handoff: 4000, directives: 1000, topRecord: 1800, memoryIndex: 1000, inbox: 1000, waiting: 1000, pointers: 200,
 } as const;
 export const ADDITIONAL_CONTEXT_CAP = 10_000;
 
