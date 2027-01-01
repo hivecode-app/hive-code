@@ -38,6 +38,7 @@ The app's screen tests are golden tests. If you change a screen on purpose, upda
 - One change per pull request, with a title that says what changes for the user.
 - Add or update tests for what you change.
 - CI must be green: the type check, the tests, the contract check, and for the app `flutter analyze` and `flutter test`.
+  The tests are split over parallel jobs by `scripts/ci-tests.mjs`. A new test file is picked up by itself, and CI fails when a test file did not run exactly once.
 - Every pull request gets a review before it merges.
 - Text that users see goes in both `packages/app/lib/l10n/app_en.arb` and `app_he.arb`. Keep it short and plain, and keep error messages to one sentence: what happened and what to do.
 
