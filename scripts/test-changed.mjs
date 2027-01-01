@@ -9,13 +9,15 @@
 // package, and here one package has 120 test files; `node --test` and `flutter test` have neither this nor "related".
 import { spawn, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { setPriority, tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { SUITES, testFiles } from './ci-tests.mjs';
 import { changes, graph, reach, related, repoFiles } from './lib/related-tests.mjs';
 
 const PARALLEL = 3;
+/** After so many failures the change is broken, and more of them say nothing new. */
+const ENOUGH = 3;
 /** Given to a test that started inside the time, and then stopped. */
 const GRACE_MS = 30_000;
 /** The tests give way to the type check beside them: it is one process, and with the same share it was the last to end. */
@@ -30,6 +32,9 @@ const environment = (root) => sha(process.version, process.platform, new Date().
   read(join(root, 'node_modules/.package-lock.json')), read(join(root, 'packages/app/.dart_tool/package_config.json')),
   JSON.stringify(Object.entries(process.env).filter(([k]) => /^(PATH|TZ|LANG|LC_.*|NODE_.*|HQ_.*|FLUTTER.*)$/.test(k)).sort()));
 
+/** With whether it may be run: a script that lost that fails, with the same text. */
+const contentOf = (root, f) => sha(f, String((statSync(join(root, f), { throwIfNoEntry: false })?.mode ?? 0) & 0o111), read(join(root, f)));
+
 /**
  * A key for each test: the content of all that it could read. What a test reads from the disk cannot be known for certain from
  * its text, so this is every file there is, except other tests, and the app's files for the server's tests (and the other way),
@@ -37,7 +42,7 @@ const environment = (root) => sha(process.version, process.platform, new Date().
  */
 export function keys(root, files, edges, tests) {
   const env = environment(root);
-  const content = new Map(files.map((f) => [f, sha(f, read(join(root, f)))]));
+  const content = new Map(files.map((f) => [f, contentOf(root, f)]));
   const all = sha(env, ...content.values());
   const app = (f) => f.startsWith('packages/app/');
   const apart = (f) => /\.test\.ts$|_test\.dart$|^packages\/app\/test\/.*\.png$/.test(f);
@@ -50,7 +55,7 @@ export function keys(root, files, edges, tests) {
 
 /** The checks that are not tests, each with the changes it is for. Everything that can change its result is in `reads`. */
 const CHECKS = [
-  { name: 'contract check', stage: 'node', cmd: ['npm', 'run', '--silent', 'check:starter'], when: /^(starter\/|packages\/hooks\/src\/|packages\/shared\/src\/|scripts\/check-contract\.mjs)/, reads: /^(starter|packages\/(?!app\/)|scripts)\// },
+  { name: 'contract check', stage: 'node', cmd: ['sh', '-c', 'node scripts/check-contract.mjs starter && node scripts/check-contract.mjs fixtures/company-home'], when: /^(starter\/|fixtures\/company-home\/|packages\/hooks\/src\/|packages\/shared\/src\/|scripts\/(check-contract|disk-clean)\.mjs)/, reads: /^(starter|fixtures|packages\/(?!app\/)|scripts)\// },
   { name: 'type check', stage: 'node', cmd: ['npm', 'run', '--silent', 'typecheck'], learned: 'packages/hq/tsconfig.tsbuildinfo', when: /^(packages\/(?!app\/).*(\.[cm]?ts|\.json)|scripts\/.*\.d\.[cm]?ts|tsconfig\.base\.json|package(-lock)?\.json)$/, reads: /^(packages\/(?!app\/).*|scripts\/.*\.[cm]?[jt]s|[^/]*\.json)$/ },
   { name: 'flutter analyze', stage: 'app', cmd: ['flutter', 'analyze'], cwd: 'packages/app', when: /^packages\/app\/(.*\.(dart|arb)|[^/]*\.(yaml|lock))$/, reads: /^packages\/app\/(.*\.(dart|arb)|[^/]*\.(yaml|lock))$/ },
 ];
@@ -66,20 +71,23 @@ function runCommand([cmd, ...args], { cwd, env, until = () => Infinity, nice = 0
     const timer = setInterval(() => { if (Date.now() > until()) { stopped = true; kill(); } }, 500);
     running.add(kill);
     for (const s of [child.stdout, child.stderr]) s.setEncoding('utf8').on('data', (d) => { out += d; });
-    const end = (code) => { clearInterval(timer); kill(); running.delete(kill); done({ code: stopped ? null : code, out, ms: Date.now() - started }); };
+    const end = (code) => { clearInterval(timer); kill(); running.delete(kill); log(`\n$ ${cmd} ${args.join(' ')}\n${out}\n${stopped ? 'stopped' : `exit ${code}`}\n`); done({ code: stopped ? null : code, out, ms: Date.now() - started }); };
     child.on('error', (e) => { out += e.message; end(127); });
     child.on('exit', (code) => setTimeout(() => end(code ?? 1), 50));
   });
 }
 const running = new Set();
+/** Set by a run: where all output goes, and what it keeps when it is stopped. */
+let log = () => {}; let keep = () => {};
 
 const MAX_CACHE = 1024 ** 3;
 const sizeOf = (dir) => { try { return readdirSync(dir, { recursive: true }).reduce((n, f) => n + (statSync(join(dir, f), { throwIfNoEntry: false })?.size ?? 0), 0); } catch { return 0; } };
 
-/** The names of the tests that failed, from node's own list of them. None when the file itself failed: it is not a test to run by name. */
+/** The names of the tests that failed, in the output of `node --test` or of `flutter test`. */
 export function failing(out) {
-  const list = [...out.slice(Math.max(0, out.lastIndexOf('✖ failing tests:'))).matchAll(/^test at .*\n✖ (.*?)(?: \([\d.]+ms\))?$/gm)].map((m) => m[1]);
-  return list.some((n) => /\.test\.[cm]?[jt]s$/.test(n)) ? [] : list;
+  const at = out.lastIndexOf('✖ failing tests:');
+  const list = at < 0 ? out.matchAll(/^\d\d:\d\d \+\d+.*?: (?:\S*_test\.dart: )?(.*) \[E\]$/gm) : out.slice(at).matchAll(/^test at .*\n✖ (.*?)(?: \([\d.]+ms\))?$/gm);
+  return [...new Set([...list].map((m) => m[1]))];
 }
 
 /**
@@ -94,7 +102,7 @@ export function olderNode(out, ours, ci) {
 /** The process that runs an app test file did not start, which happens on a busy machine: no test of the file ran. */
 export const noTester = (out, file) => out.split('\n').some((l) => l.includes(`${file}": Unable to connect to flutter_tester process`));
 
-for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => { for (const kill of running) kill(); process.exit(1); });
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => { for (const kill of running) kill(); keep(); process.exit(1); });
 
 /** A JSON file next to git's own, so it is never in a commit. */
 const saved = (path) => ({
@@ -117,6 +125,7 @@ export function take(left, cheap, ms) {
 /** With what a file costs before its first test: an app test file is compiled, one after the other. */
 const worth = (t, ms) => ((t.score ?? 0) + (t.changed ? CHANGED : 0)) / (ms(t.file) + (suiteOf(t.file) === 'app' ? 10_000 : 2000));
 
+const shown = (out) => out.slice(Math.max(0, out.lastIndexOf('✖ failing tests:'))).trimEnd();
 const secs = (ms) => `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`;
 const some = (list, n = 8) => list.slice(0, n).join(', ') + (list.length > n ? ` and ${list.length - n} more` : '');
 const count = (n, what) => `${n} ${what}${n === 1 ? '' : 's'}`;
@@ -151,7 +160,7 @@ export async function main(root, argv) {
   const times = saved(resolve(root, git('rev-parse', '--git-common-dir'), 'test-changed-times.json'));
   const learned = (c) => resolve(root, git('rev-parse', '--git-common-dir'), `test-changed-${c.learned.replaceAll('/', '-')}`);
   const key = keys(root, files, edges, wanted.map((t) => t.file));
-  for (const c of named.length || goldens ? [] : CHECKS) key.set(c.name, sha(environment(root), ...files.filter((f) => c.reads.test(f)).map((f) => sha(f, read(join(root, f))))));
+  for (const c of named.length || goldens ? [] : CHECKS) key.set(c.name, sha(environment(root), ...files.filter((f) => c.reads.test(f)).map((f) => contentOf(root, f))));
   const done = (name) => !opts.again && !goldens && passed.data[name] === key.get(name);
 
   const checks = named.length || goldens ? [] : CHECKS.filter((c) => [...changed.keys()].some((f) => c.when.test(f)));
@@ -174,7 +183,7 @@ export async function main(root, argv) {
     });
   }
 
-  const ok = []; const failed = []; const cut = []; const skipped = []; const before = []; const older = []; const flaky = [];
+  const ok = []; const failed = []; const names = []; const cut = []; const skipped = []; const before = []; const older = []; const flaky = [];
   const ciNode = Number(/node-version: (\d+)/.exec(read(join(root, '.github/workflows/company-ci.yml')))?.[1]);
   const pass = (name, ms, more = '') => { ok.push(name); passed.data[name] = key.get(name); say(`✔ ${name} ${secs(ms)}${more}`); };
   const fail = (name, out) => { failed.push(name); delete passed.data[name]; say(`\n✖ ${name}\n${out.trimEnd()}\n`); };
@@ -208,6 +217,15 @@ export async function main(root, argv) {
     if (r.code === 0) pass(c.name, r.ms); else fail(c.name, r.out);
   };
 
+  /** Under load a test of times fails, and the change is not why. So what failed runs again, all of the file, when nothing of ours runs beside it. */
+  const doubt = [];
+  const again = async () => {
+    for (const { file, go } of doubt) {
+      const r = failed.length ? null : await go({});
+      if (r?.code === 0) flaky.push(file); else fail(file, r ? 'It failed again by itself.' : 'Not run again: something else failed.');
+    }
+  };
+
   /** One process for each file, so the closest run first and the rest can wait for CI when the time is over. */
   const nodeTests = async () => {
     let end = Date.now() + share; const queue = [...left.node];
@@ -215,22 +233,18 @@ export async function main(root, argv) {
     const worker = async (_, lane) => {
       while (queue.length) {
         const { file } = take(queue, lane > 0, took);
-        if (failed.length || over() || over((times.data[file] ?? 0) - GRACE_MS)) { cut.push(file); continue; }
+        if (failed.length || doubt.length >= ENOUGH || over() || over((times.data[file] ?? 0) - GRACE_MS)) { cut.push(file); continue; }
         const suite = SUITES[suiteOf(file)];
         const report = join(tmp, file.replaceAll('/', '-'));
         const { cmd, args, cwd } = suite.command(root, [file], report);
-        const go = (more, nice = NICE) => runCommand([cmd, ...more, ...args], { cwd, env: { ...env, ...suite.env }, until: () => { over(); return end + GRACE_MS; }, nice });
-        let r = await go([]);
+        const go = (limits) => runCommand([cmd, ...args], { cwd, env: { ...env, ...suite.env }, ...limits });
+        const r = await go({ until: () => { over(); return end + GRACE_MS; }, nice: NICE });
         if (r.code === null) { cut.push(file); times.data[file] = Math.max(r.ms, times.data[file] ?? 0); continue; }
         const ran = suite.ran(String(read(report)), root).find((x) => x.file === file);
-        // Once more, only what failed in it, and now without giving way: under load a test of times fails, and then the change is not why.
-        const again = r.code ? failing(r.out) : [];
-        if (again.length) { const first = r; r = await go(again.map((n) => `--test-name-pattern=^${n.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&')}$`), 0); if (r.code === null) r = first; }
-        if (!again.length && r.code === 0 && ran?.tests) times.data[file] = r.ms;
-        if (!again.length && r.code === 0 && ran?.tests) pass(file, r.ms, ran.skipped ? `, ${ran.skipped} of ${ran.tests} skipped here` : '');
-        else if (again.length && r.code === 0) flaky.push(file);
+        if (r.code === 0 && ran?.tests) { times.data[file] = r.ms; pass(file, r.ms, ran.skipped ? `, ${ran.skipped} of ${ran.tests} skipped here` : ''); }
         else if (r.code && olderNode(r.out, parseInt(process.versions.node), ciNode)) older.push(file);
-        else fail(file, r.code === 0 ? 'no test ran in it' : r.out.slice(Math.max(0, r.out.lastIndexOf('✖ failing tests:'))));
+        else if (r.code === 0) fail(file, 'no test ran in it');
+        else { doubt.push({ file, go }); say(`\n✖ ${file}\n${shown(r.out)}\nIt runs once more at the end, with nothing beside it.\n`); names.push(...failing(r.out)); }
       }
     };
     await Promise.all(Array.from({ length: PARALLEL }, worker));
@@ -269,34 +283,45 @@ export async function main(root, argv) {
     const until = () => { if (!compiled && /"type":"testDone"/.test(read(report))) { compiled = true; end = Date.now() + room + GRACE_MS; } return end; };
     const r = await runCommand([cmd, ...args, ...(goldens ? ['--update-goldens'] : [])], { cwd, env: { ...env, ...suite.env }, until, nice: NICE });
     const ran = new Map(suite.ran(String(read(report)).replace(/[^\n]*$/, ''), root).map((x) => [x.file, x]));
+    // It ended with an error, and no test says which: then none of them is known to have passed.
+    const broken = r.code && ![...ran.values()].some((x) => x.failed);
     for (const f of now) {
       const x = ran.get(f);
       if (x?.whole && !x.failed) times.data[f] = x.ms;
       if (x?.failed && noTester(r.out, f)) flaky.push(f);
-      else if (x?.failed) fail(f, '');
+      else if (x?.failed || broken) fail(f, x?.failed ? '' : `flutter test ended with code ${r.code}`);
       else if (x?.whole) pass(f, x.ms, x.skipped ? `, ${x.skipped} of ${x.tests} skipped here` : '');
       else if (r.code === null) cut.push(f);
       else fail(f, 'it did not run to its end');
     }
+    names.push(...failing(r.out));
     if (now.some((f) => failed.includes(f))) say(r.out.split('\n').filter((l) => !/^\d\d:\d\d \+\d+( ~\d+)?( -\d+)?: (?!.*\[E\])/.test(l)).join('\n'));
   };
+
+  keep = () => { passed.save(); times.save(); };
+  const full = resolve(root, git('rev-parse', '--git-dir'), 'test-changed-last.log');
+  writeFileSync(full, '');
+  log = (text) => appendFileSync(full, text);
 
   const started = Date.now();
   try {
     await Promise.all([...checks.filter((c) => c.stage === 'node').map(check), nodeTests()]);
+    await again();
     const app = checks.filter((c) => c.stage === 'app');
     if (!failed.length && (left.app.length || app.length)) await appMade();
     if (failed.length) { cut.push(...left.app.map((t) => t.file)); skipped.push(...app.map((c) => c.name)); } else await Promise.all([...app.map(check), appTests()]);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
-    passed.save();
-    times.save();
+    keep();
+    keep = () => {};
   }
 
   say(`\n${secs(Date.now() - started)}. Passed: ${ok.length}. Failed: ${failed.length}${failed.length ? ` (${failed.join(', ')})` : ''}.`);
+  if (failed.length) for (const n of new Set(names)) say(`  ✖ ${n}`);
+  if (ok.length + failed.length) say(`All output: ${full}`);
   if (before.length) say(`Not run again, passed before and nothing they read has changed: ${before.length}.`);
   if (cut.length) say(`NOT CHECKED HERE: ${count(cut.length, 'related test file')}, ${failed.length ? 'stopped at the first failure' : 'the time was over'}: ${some(cut)}.`);
-  if (flaky.length) say(`NOT CHECKED HERE: ${flaky.join(', ')}: did not start, or failed and then passed when what failed ran again. A busy machine does that, and so does a test that is not stable.`);
+  if (flaky.length) say(`NOT CHECKED HERE: ${flaky.join(', ')}: did not start, or failed and then passed by itself. A busy machine does that, and so does a test that is not stable.`);
   if (older.length) say(`NOT CHECKED HERE: ${older.join(', ')}: needs node ${ciNode}, as in CI, and this is ${process.versions.node}.`);
   const undrawn = goldens || named.length || ![...changed.keys()].some((f) => /^packages\/app\/lib\//.test(f)) ? [] : left.app.filter((t) => cut.includes(t.file) && draws(t.file)).map((t) => t.file);
   if (undrawn.length) say(`If the change alters how something looks, CI fails on ${count(undrawn.length, 'test file')} with pictures that were not drawn here. The closest: node scripts/test-changed.mjs ${undrawn.slice(0, 3).join(' ')}`);
@@ -315,7 +340,8 @@ export async function main(root, argv) {
     say(`${count(drawn.length, 'picture')} changed. Look at each one before you commit: ${some(drawn, 300)}`);
   }
   say('This is not the full run: company-ci runs every test on the pull request.');
-  return failed.length ? 1 : 0;
+  // Who names a test wants its answer, and "not checked" is not "passed".
+  return failed.length || (named.length && cut.length + older.length + flaky.length) ? 1 : 0;
 }
 
 if (import.meta.main ?? process.argv[1] === import.meta.filename) {

@@ -2,11 +2,11 @@
 // when something it could read has changed.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { testFiles } from './ci-tests.mjs';
+import { SUITES, testFiles } from './ci-tests.mjs';
 import { changes, graph, reach, related, repoFiles } from './lib/related-tests.mjs';
 import { failing, keys, noTester, olderNode, take } from './test-changed.mjs';
 
@@ -23,11 +23,10 @@ function repo(t, files) {
   git(dir, 'add', '-A'); git(dir, 'commit', '--quiet', '-m', 'one'); git(dir, 'checkout', '--quiet', '-b', 'work');
   return dir;
 }
+const RUN = `import { main } from ${JSON.stringify(join(REPO, 'scripts/test-changed.mjs'))}; process.exitCode = await main(process.cwd(), ['--base', 'main', ...process.argv.slice(1)]);`;
+const ENV = () => { const env = { ...process.env, TEST_CHANGED_IN: '1' }; delete env.NODE_TEST_CONTEXT; return env; };
 function spawnRun(dir, ...args) {
-  const env = { ...process.env, TEST_CHANGED_IN: '1' };
-  delete env.NODE_TEST_CONTEXT;
-  const script = `import { main } from ${JSON.stringify(join(REPO, 'scripts/test-changed.mjs'))}; process.exitCode = await main(process.cwd(), ['--base', 'main', ...process.argv.slice(1)]);`;
-  const r = spawnSync(process.execPath, ['--input-type=module', '-e', script, '--', ...args], { cwd: dir, env, encoding: 'utf8' });
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', RUN, '--', ...args], { cwd: dir, env: ENV(), encoding: 'utf8' });
   return { code: r.status, out: r.stdout + r.stderr };
 }
 const near = (dir) => {
@@ -112,6 +111,9 @@ test('keys: another test does not change the key of a test, and all that it coul
   const after = (file) => { put(dir, { [file]: '// changed\n' }); const k = key(a); git(dir, 'checkout', '--quiet', '.'); return k; };
   for (const f of ['packages/hq/test/b.test.ts', 'packages/app/lib/main.dart']) assert.equal(after(f), first, f);
   for (const f of [a, 'packages/hq/src/a.ts', 'packages/hq/src/b.ts', 'deploy/x.service', 'scripts/run.sh']) assert.notEqual(after(f), first, f);
+  chmodSync(join(dir, 'scripts/run.sh'), 0o755);
+  assert.notEqual(key(a), first, 'whether a script may be run');
+  chmodSync(join(dir, 'scripts/run.sh'), 0o644);
   process.env.HQ_TEST_KEY = '1';
   try { assert.notEqual(key(a), first, 'the environment'); } finally { delete process.env.HQ_TEST_KEY; }
 });
@@ -167,9 +169,70 @@ test('an older node: only a file in which nothing else failed is put down to it'
   assert.equal(olderNode('✖ failing tests:\n\ntest at a:2:1\n✖ two\n', 22, 24), false);
 });
 
-test('what failed, by name, for one more run of it', () => {
+test('what failed, by name, of node and of flutter', () => {
   assert.deepEqual(failing('✖ x (1ms)\n✖ failing tests:\n\ntest at a.test.ts:1:1\n✖ one (two) (12.5ms)\n  E\n\ntest at a.test.ts:9:1\n✖ three\n'), ['one (two)', 'three']);
-  assert.deepEqual(failing('✖ failing tests:\n\ntest at a.test.ts:1:1\n✖ packages/hq/test/a.test.ts (9ms)\n'), []);
+  assert.deepEqual(failing('00:30 +12: /r/test/a_test.dart: fine\n00:32 +12 -1: /r/test/a_test.dart: folded (light) [E]\n'), ['folded (light)']);
+});
+
+test('a failure that hangs on the test before it is a failure, and both are in the end of the run', (t) => {
+  const dir = repo(t, { 'scripts/lib/test-tmp.mjs': '', 'scripts/a.mjs': '1\n' });
+  put(dir, { 'scripts/a.test.mjs': "import { test } from 'node:test'; let n = 0;\ntest('first', () => { n++; }); test('second', () => { if (n) throw new Error('left over'); });\n" });
+  const r = spawnRun(dir);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /left over[^]*It failed again by itself[^]*Failed: 1 \(scripts\/a\.test\.mjs\)\.\n  ✖ second\nAll output: .*test-changed-last\.log/);
+  assert.match(readFileSync(join(dir, '.git/test-changed-last.log'), 'utf8'), /left over/);
+});
+
+test('the time: what did not fit is named as not checked, and is not remembered as passed', (t) => {
+  const slow = "import { test } from 'node:test'; import './a.mjs'; test('t', async () => { await new Promise((r) => setTimeout(r, 1500)); });\n";
+  const names = ['b', 'c', 'd', 'e', 'f'];
+  const dir = repo(t, { 'scripts/lib/test-tmp.mjs': '', 'scripts/a.mjs': '1\n', ...Object.fromEntries(names.map((n) => [`scripts/${n}.test.mjs`, slow])) });
+  put(dir, { 'scripts/a.mjs': '2\n' });
+  const r = spawnRun(dir, '--seconds', '1');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /Passed: 3\.[^]*NOT CHECKED HERE: 2 related test files, the time was over/);
+  assert.equal(Object.keys(JSON.parse(readFileSync(join(dir, '.git/test-changed-passed.json'), 'utf8'))).length, 3);
+});
+
+test('a run that is stopped keeps what passed in it', async (t) => {
+  const body = (ms) => `import { test } from 'node:test'; import './a.mjs'; test('t', async () => { await new Promise((r) => setTimeout(r, ${ms})); });\n`;
+  const dir = repo(t, { 'scripts/lib/test-tmp.mjs': '', 'scripts/a.mjs': '1\n', 'scripts/b.test.mjs': body(1), 'scripts/c.test.mjs': body(60_000) });
+  put(dir, { 'scripts/a.mjs': '2\n' });
+  const child = spawn(process.execPath, ['--input-type=module', '-e', RUN, '--'], { cwd: dir, env: ENV() });
+  t.after(() => child.kill('SIGKILL'));
+  await new Promise((done) => child.stdout.on('data', (d) => { if (/✔ scripts\/b/.test(String(d))) done(); }));
+  child.kill('SIGTERM');
+  await new Promise((done) => child.on('exit', done));
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(dir, '.git/test-changed-passed.json'), 'utf8'))), ['scripts/b.test.mjs']);
+});
+
+test('the app: an error after a test ended, and a run that ended badly, are not a pass', (t) => {
+  const dir = repo(t, { 'packages/app/pubspec.yaml': '', 'packages/app/test/a_test.dart': '// x\n', '.gitignore': 'bin\n.dart_tool\nlib\n' });
+  const events = [{ type: 'suite', suite: { id: 1, path: 'test/a_test.dart' } }, { type: 'group', group: { suiteID: 1, parentID: null, testCount: 1 } },
+    { type: 'testStart', time: 1, test: { id: 2, suiteID: 1, name: 't' } }, { type: 'testDone', time: 2, testID: 2, result: 'success' }];
+  const ran = (...more) => SUITES.app.ran([...events, ...more].map((e) => JSON.stringify(e)).join('\n'), dir)[0];
+  assert.deepEqual([ran().whole, ran().failed], [true, 0]);
+  assert.equal(ran({ type: 'error', testID: 2, error: 'late' }).failed, 1);
+  put(dir, { 'bin/flutter': `#!/bin/sh\nfor a; do case "$a" in json:*) cat > "\${a#json:}" <<'E'\n${events.map((e) => JSON.stringify(e)).join('\n')}\nE\n;; esac; done\nexit $CODE\n`, 'packages/app/.dart_tool/package_config.json': '{}', 'packages/app/lib/l10n/app_localizations.dart': '' });
+  chmodSync(join(dir, 'bin/flutter'), 0o755);
+  const before = { PATH: process.env.PATH, CODE: process.env.CODE };
+  Object.assign(process.env, { PATH: `${join(dir, 'bin')}:${before.PATH}`, CODE: '1' });
+  try {
+    const r = spawnRun(dir, 'packages/app/test/a_test.dart');
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /flutter test ended with code 1/);
+    process.env.CODE = '0';
+    assert.equal(spawnRun(dir, 'packages/app/test/a_test.dart').code, 0);
+  } finally { process.env.PATH = before.PATH; delete process.env.CODE; }
+});
+
+test('the type check covers every package, and not by the times of the files for the one that is not built', () => {
+  const { scripts } = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8'));
+  const inRepo = repoFiles(REPO).map((f) => /^packages\/([^/]+)\/tsconfig\.json$/.exec(f)?.[1]).filter(Boolean).sort();
+  for (const name of ['typecheck', 'build']) {
+    assert.deepEqual([...scripts[name].matchAll(/packages\/([\w-]+)/g)].map((m) => m[1]).sort(), inRepo);
+    assert.match(scripts[name], /tsc -p packages\/hq$/);
+  }
 });
 
 test('a test that failed and then passed is not counted as passed, and is named', (t) => {

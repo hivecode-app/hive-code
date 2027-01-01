@@ -48,13 +48,14 @@ function nodeRan(report, root) {
 }
 
 /** Flutter's JSON events: a file ran when a test of it ended. The `loading …` entries are hidden, and count only when the file did not load.
- *  `whole`: every test of it ended, which is not so in a run that was stopped. */
+ *  An error can also come after its test ended, and then only its own event tells. `whole`: every test of it ended, which is not so in a run that was stopped. */
 function flutterRan(report, root) {
-  const suites = new Map(); const tests = new Map(); const ran = new Map(); const planned = new Map();
+  const suites = new Map(); const tests = new Map(); const ran = new Map(); const planned = new Map(); const late = new Set();
   for (const e of lines(report)) {
     if (e.type === 'suite') suites.set(e.suite.id, relative(root, resolve(root, 'packages/app', e.suite.path)));
     else if (e.type === 'group' && e.group.parentID === null) planned.set(e.group.suiteID, e.group.testCount);
     else if (e.type === 'testStart') tests.set(e.test.id, { id: e.test.suiteID, at: e.time });
+    else if (e.type === 'error') late.add(tests.get(e.testID)?.id);
     else if (e.type === 'testDone' && (!e.hidden || e.result !== 'success')) {
       const { id, at } = tests.get(e.testID);
       const r = ran.get(id) ?? { file: suites.get(id), tests: 0, skipped: 0, failed: 0, ms: 0 };
@@ -66,6 +67,7 @@ function flutterRan(report, root) {
       ran.set(id, r);
     }
   }
+  for (const id of late) if (ran.has(id)) ran.get(id).failed ||= 1;
   return [...ran.values()];
 }
 
