@@ -34,6 +34,7 @@ test('memPressure: full swap raises the reserve by a burst, PSI over the line st
 
 test('capacity: the slots count the larger reserve when swap is full, and none while memory stalls', () => {
   const cfg = loadConfig({ stateDir: '/nonexistent' });
+  Object.assign(cfg.capacity, { reserveMb: 4096, workerMb: 900 });
   const free = (m: Parameters<typeof capacity>[1]) => capacity(cfg, m, 0).free;
   assert.equal(free({ totalMb: 24_000, availableMb: 9000, swapTotalMb: 4095, swapFreeMb: 3000 }), 5, '(9000 − 4096) / 900');
   assert.equal(free({ totalMb: 24_000, availableMb: 9000, swapTotalMb: 4095, swapFreeMb: 61 }), 3, '(9000 − 6144) / 900');

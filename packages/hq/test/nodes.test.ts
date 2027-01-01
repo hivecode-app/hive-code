@@ -777,7 +777,7 @@ test('nodes: a laptop on battery takes no new task; its own reserve is kept; wit
     (hq.scheduler.workspacesFor('n2') as RemoteWorkspaces).fetch = async () => {};
     await hq.start({ listen: false, timers: false });
     assert.equal(n.status?.onBattery, false);
-    // 8000 − its own 6000 reserve leaves room for 2 (rssWorkMb 900), under maxSlots 3.
+    // 8000 − its own 6000 reserve leaves room for 2 (workerMb 900), under maxSlots 3.
     assert.deepEqual(hq.scheduler.nodeSlots().map((s) => [s.free, s.busy]), [[2, false]]);
     health.ac = '0';
     await hq.pollNodes();

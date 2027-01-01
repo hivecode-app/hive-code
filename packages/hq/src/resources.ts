@@ -602,7 +602,7 @@ export class Resources {
       return { reason: 'load', waiting_for: top ? `${top.project ? top.name : 'צרכן לא מזוהה'} משתמש ב-${Math.round(top.cpu_pct!)}% מעבד` : null, eta_min: null };
     }
     const slots = this.hq.scheduler.slots();
-    if (keptForOthers(this.hq.cfg, slots)) return { reason: 'memory', waiting_for: `${gb(slots.heldMb!)} שמורים לעובדים ולריצות שכבר התחילו`, eta_min: null };
+    if (keptForOthers(this.hq.cfg, slots)) return { reason: 'memory', waiting_for: `${gb(slots.heldMb!)} שמורים לבדיקות, לבניות ולעובדים שכבר רצים`, eta_min: null };
     const top = holders[0];
     const next = this.hq.leases.nextFree('local');
     const who = top ? (top.project ? `${top.name} מחזיק ${gb(top.mem_mb)}` : `צרכן לא מזוהה מחזיק ${gb(top.mem_mb)}`) : null;

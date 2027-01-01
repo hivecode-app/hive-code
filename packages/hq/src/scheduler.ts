@@ -72,8 +72,8 @@ export function capacity(cfg: HqConfig, mem: MemInfo, running: number, heldMb = 
 
 /**
  * What the running shifts may still take of the memory that is free now, all together: they do not peak at one moment, so it
- * is one shared margin and not a peak for each. It is at least burstMb, also before the first starts, and more when these shifts held more lately
- * (`peakMb`, resources.ts shiftsMb) than they do now: what they needed once they may need again. A young shift counts for
+ * is one shared margin and not a peak for each. It is at least burstMb, also before the first starts, and more when these
+ * shifts held more lately (`peakMb`, resources.ts shiftsMb) than they do now: what they needed once they may need again. A young shift counts for
  * what it did not take yet of workerMb.
  */
 export function growthMb(cap: Pick<HqConfig['capacity'], 'workerMb' | 'burstMb'>, shifts: { usedMb?: number; young: boolean }[], peakMb = 0): number {
