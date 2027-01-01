@@ -41,7 +41,7 @@ const address = (e: Endpoint): string => {
 const way = (e: Endpoint): Way => ({ at: address(e), servername: e.servername, direct: e.host !== e.servername });
 
 let system: SecureContext | null = null;
-/** The system's CAs, not the ones built into Node. None at all is an error: every certificate would look wrong. */
+/** The system's CAs, not the ones built into Node. Node reads them once per process, so a CA added to the machine counts from hq's next start. None at all is an error: every certificate would look wrong. */
 function systemCas(): SecureContext {
   if (system) return system;
   const ca = typeof tls.getCACertificates === 'function' ? tls.getCACertificates('system') : [];

@@ -181,7 +181,7 @@ export function probePhase(key: string, everyMs: number): number {
 }
 
 /** When a probe that ran at `last` is due again. Each has its own place in the clock (probePhase), so the probes of one server don't
- *  all read it in the same second, which they did after every start of hq . Never later than `every` after the last
+ *  all read it in the same second, which they did after every start of hq. Never later than `every` after the last
  *  run, so nothing is seen later than before; and never sooner than three quarters of it, so a run that was late isn't followed at once by
  *  the next, and fail_after's rounds don't bunch. */
 export function nextDue(p: Pick<ProbeSpec, 'key' | 'everyMs'>, last: number): number {
@@ -1123,9 +1123,7 @@ export class ProbeRunner {
     const ran = await Promise.all([...due.map((p) => ({ p, retry: false })), ...retries.map((p) => ({ p, retry: true }))].map(async ({ p, retry }) => {
       this.inflight.add(p.key);
       try {
-        const k = kinds.get(p.kind);
-        const spec = k?.prepare ? k.prepare(p, this.ctx) : p;
-        return { p, retry, o: p.kind === 'http' ? await this.runApart(spec, stalled) : await this.runWithin(spec) };
+        return { p, retry, o: p.kind === 'http' ? await this.runApart(p, stalled) : await this.runWithin(p) };
       } finally { this.inflight.delete(p.key); }
     }));
     if (!this.store.db.open) return;  // hq closed while a read hung
@@ -1159,7 +1157,7 @@ export class ProbeRunner {
     const none = (error: string): ProbeOutcome => ({ ok: false, unknown: true, status: null, latencyMs: Math.round(performance.now() - t0), error });
     let timer: NodeJS.Timeout | undefined;
     const hung = new Promise<ProbeOutcome>((res) => { timer = setTimeout(() => res(none(`הקריאה לא חזרה אחרי ${Math.round(limit / 1000)} שניות`)), limit); timer.unref(); });
-    try { return await Promise.race([this.run(p), hung]); } catch (e) { return none((e as Error).message); } finally { clearTimeout(timer); }
+    try { return await Promise.race([this.run(kinds.get(p.kind)?.prepare?.(p, this.ctx) ?? p), hung]); } catch (e) { return none((e as Error).message); } finally { clearTimeout(timer); }
   }
 
   private unreadState(): UnreadState {
@@ -1286,7 +1284,8 @@ export class ProbeRunner {
       const limit = this.limitMs(p);
       let timer: NodeJS.Timeout | undefined;
       const hung = new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new Error(`הקריאה לא חזרה אחרי ${Math.round(limit / 1000)} שניות`)), limit); });
-      try { await Promise.race([this.roots.round(p.key, p.cluster!, p.timeoutMs), hung]); } finally { clearTimeout(timer); }
+      let over = false;  // given up: what it reads later is dropped, as with the other kinds
+      try { await Promise.race([this.roots.round(p.key, p.cluster!, p.timeoutMs, () => over), hung]); } finally { over = true; clearTimeout(timer); }
       this.noteUnread(p, null, now);  // it came back: a read that failed is the round's own to tell (UNKNOWN_ROUNDS)
     } catch (e) {
       this.store.emit('roots.error', this.cfg.monitoringLeadId, { probe: p.key, error: (e as Error).message });

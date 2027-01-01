@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { q, runSsh } from '../src/nodes.ts';
@@ -18,7 +18,7 @@ const alive = (pid: number): boolean => { try { process.kill(pid, 0); return tru
 /** A fake `ssh` that runs the command in a session of its own, as sshd does: killing ssh here doesn't reach it. And a `kubectl` whose
  *  `logs` prints nothing and never ends. Every process of the "server" that matters writes its pid. */
 async function server(fn: (pids: () => number[], dir: string) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), 't4025-'));
+  const dir = mkdtempSync(join(tmpdir(), 'probe-ssh-'));
   const path = process.env.PATH, shell = process.env.SHELL;
   const pids = () => existsSync(join(dir, 'pids')) ? readFileSync(join(dir, 'pids'), 'utf8').trim().split('\n').map(Number) : [];
   try {
@@ -69,11 +69,34 @@ test('probe ssh: a command that answers is as it was: output, stdin, exit code a
 test('probe ssh: a script that is ended cleans up after itself (its EXIT trap runs), and one that ignores TERM is killed', async () => {
   await server(async (pids, dir) => {
     const t = join(dir, 'scratch');
-    await assert.rejects(probeSsh([...ARGS, 'bash -s'], `mkdir ${t}; trap 'rm -rf ${t}' EXIT; echo $$ >> ${dir}/pids; sleep 600 & sleep 600`, 2_000), /נעצרה על השרת/);
+    await assert.rejects(probeSsh([...ARGS, 'bash -s'], `mkdir ${t}; trap 'rm -rf ${t}' EXIT; echo $$ >> ${dir}/pids; sleep 600 & sleep 600`, 4_000), /נעצרה על השרת/);
     await until(() => !existsSync(t) && !pids().some(alive), 'cleaned');
     await assert.rejects(runSsh([...ARGS, boundedCommand(`trap '' TERM; echo $$ >> ${dir}/pids; while :; do sleep 0.2; done`, 1)], undefined, 20_000), { code: 137 });
     await until(() => !pids().some(alive), 'killed');
   });
+});
+
+test('probe ssh: a server with no `timeout`, or one without -k, runs the command as ssh alone would; the login shell reads only plain words', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'probe-ssh-'));
+  try {
+    const sh = spawnSync('sh', ['-c', 'command -v sh'], { encoding: 'utf8' }).stdout.trim();
+    symlinkSync(sh, join(dir, 'sh'));
+    const run = () => spawnSync(sh, ['-c', boundedCommand(`read x; echo "got $x"; echo it"'"s >&2; exit 3`, 5)], { encoding: 'utf8', input: 'in\n', env: { PATH: dir, SHELL: sh } });
+    for (const timeout of [null, '#!/bin/sh\necho "timeout: illegal option -- k" >&2\nexit 125\n']) {
+      if (timeout) writeFileSync(join(dir, 'timeout'), timeout, { mode: 0o755 });
+      const r = run();
+      assert.deepEqual([r.status, r.stdout, r.stderr], [3, 'got in\n', "it's\n"], timeout ?? 'none');
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+  // fish and csh have no ${x:-y}: outside the single quotes there is nothing for the login shell to expand.
+  assert.doesNotMatch(boundedCommand('df -P /', 5).replace(/'[^']*'/g, ''), /[$`{}"]/);
+});
+
+test('probe ssh: the host is found after any option of ssh that a command has', () => {
+  const seen = (args: string[]) => { let got: string[] = []; void bounded(async (a) => { got = a; return ''; })(args, undefined, 10_000); return got; };
+  for (const opts of [['-p', '2222'], ['-p2222'], ['-l', 'me', '-J', 'jump'], ['-tt', '-4'], ['-Tp', '22'], ['-oBatchMode=yes'], ['--']])
+    assert.deepEqual(seen([...opts, 'h', 'df']), [...opts, 'h', boundedCommand('df', 8)], opts.join(' '));
+  assert.deepEqual(seen(['-N', 'h', 'df']), ['-N', 'h', 'df'], 'no command of ours: left alone');
 });
 
 test('probe ssh: the time on the server is under the time here, whatever the timeout', () => {
@@ -90,16 +113,17 @@ test('probe ssh: a command ended by KILL over OpenSSH is 255 with no code: no an
 // ---- the message
 
 const MIN = 60_000;
-type Kind4025 = ProbeSpec & { says?: string };
+type FakeKind = ProbeSpec & { says?: string };
 registerProbeKinds([
-  { kind: 't4025_log', parse: (r) => ({ fields: { says: String(r.t4025_log) } }), run: async () => ({ ok: true, status: null, latencyMs: 1, error: null }),
-    unread: (p) => ({ what: (p as Kind4025).says!, host: 'root@h1', cc: ['yoav', 'nobody-there'] }) },
-  { kind: 't4025_own', parse: () => ({ fields: {} }), run: async () => ({ ok: true, status: null, latencyMs: 1, error: null }), ownMessages: true },
-  { kind: 't4025_ownblind', parse: () => ({ fields: {} }), run: async () => ({ ok: true, status: null, latencyMs: 1, error: null }), ownBlind: true },
+  { kind: 'fake_log', parse: (r) => ({ fields: { says: String(r.fake_log) } }), run: async () => ({ ok: true, status: null, latencyMs: 1, error: null }),
+    unread: (p) => ({ what: (p as FakeKind).says!, host: 'root@h1', cc: ['yoav', 'nobody-there'] }) },
+  { kind: 'fake_own', parse: () => ({ fields: {} }), run: async () => ({ ok: true, status: null, latencyMs: 1, error: null }), ownMessages: true },
+  { kind: 'fake_ownblind', parse: () => ({ fields: {} }), run: async () => ({ ok: true, status: null, latencyMs: 1, error: null }), ownBlind: true },
+  { kind: 'fake_prepare', parse: () => ({ fields: {} }), run: async () => ({ ok: true, status: null, latencyMs: 1, error: null }), prepare: () => { throw new Error('prepare broke'); } },
 ]);
 const entry = (id: string, rest: string) => `  - {id: ${id}, ${rest}, every: 1m}`;
 const charter = (...entries: string[]) => ({ lumo: `# lumo\n\n\`\`\`yaml\nprobes:\n${entries.join('\n')}\n\`\`\`\n` });
-const GW = entry('gw', 't4025_log: כישלונות שליחה בשער הוואטסאפ');
+const GW = entry('gw', 'fake_log: כישלונות שליחה בשער הוואטסאפ');
 
 /** An hq whose probes answer as `read` says, a minute a round. `said`: what the lead, and the others, were told of it. */
 async function rounds(entries: string[], read: (key: string, round: number) => Partial<ProbeOutcome> | 'hang' | 'throw') {
@@ -145,7 +169,7 @@ test('unread: ten minutes with no answer is one message with what is not seen an
 
 test('unread: a run that never returns, or throws, is a round with no answer, and holds neither the other probes nor its own next round', async () => {
   for (const how of ['hang', 'throw'] as const) {
-    const t = await rounds([GW, entry('b', 't4025_log: ב')], (key) => key === 'lumo/gw' ? how : {});
+    const t = await rounds([GW, entry('b', 'fake_log: ב')], (key) => key === 'lumo/gw' ? how : {});
     try {
       await t.go(12);
       assert.match(t.said()[0]!.body, how === 'hang' ? /11 סבבים ברצף. השגיאה האחרונה: הקריאה לא חזרה/ : /11 סבבים ברצף. השגיאה האחרונה: נשבר/);
@@ -166,7 +190,7 @@ test('unread: a read in the middle starts over; a round that was read and only h
 });
 
 test('unread: a kind that tells of its own blindness is left to it, and so is Alertmanager', async () => {
-  const t = await rounds([entry('own', 't4025_own: x'), entry('ownblind', 't4025_ownblind: x'), entry('am', 'alertmanager: root@h1, namespaces: [prod]')],
+  const t = await rounds([entry('own', 'fake_own: x'), entry('ownblind', 'fake_ownblind: x'), entry('am', 'alertmanager: root@h1, namespaces: [prod]')],
     (k) => k === 'lumo/am' ? { ...NO, alerts: { prod: { error: 'ssh' } } } : NO);
   try {
     await t.go(20);
@@ -177,7 +201,7 @@ test('unread: a kind that tells of its own blindness is left to it, and so is Al
 test('unread: a server that stopped answering is one message for all its probes, and one when they are back', async () => {
   let blind = true;
   const ids = ['a', 'b', 'c'];
-  const t = await rounds([...ids.map((x) => entry(x, `t4025_log: דבר-${x}`)), entry('disk', 'disk: "root@h2:/", max_percent: 80')],
+  const t = await rounds([...ids.map((x) => entry(x, `fake_log: דבר-${x}`)), entry('disk', 'disk: "root@h2:/", max_percent: 80')],
     (k, r) => blind && r >= (k === 'lumo/c' ? 5 : 0) || (!blind && k === 'lumo/b' && r < 24) ? NO : {});
   try {
     await t.go(20);
@@ -224,9 +248,34 @@ test('unread: a round of the root signals that never returns is told, and the ne
   } finally { await env.cleanup(); }
 });
 
+test('unread: a kind whose `prepare` throws is a round with no answer, and the other probes are recorded', async () => {
+  const t = await rounds([GW, entry('p', 'fake_prepare: x')], () => ({}));
+  try {
+    await t.go(1);
+    const rows = t.hq.store.db.prepare('SELECT probe_id, ok, error FROM probe_results ORDER BY probe_id').all() as { probe_id: string; ok: number | null; error: string | null }[];
+    assert.ok(rows.some((r) => r.probe_id === 'lumo/gw' && r.ok === 1), 'the other one is recorded');
+    assert.match(JSON.stringify(JSON.parse(t.hq.store.getMeta('probes.unread')!)['lumo/p']), /prepare broke/);
+  } finally { await t.env.cleanup(); }
+});
+
+test('unread: what a given-up round of the root signals reads later is dropped', async () => {
+  const env = await makeEnv({ projects: charter(entry('roots', 'cluster: root@h1')) });
+  try {
+    const { roots } = env.hq.probes;
+    const was = roots.collect;
+    let observed = 0;
+    roots.observe = () => { observed++; return []; };
+    roots.collect = async () => { throw new Error('late'); };
+    assert.equal(await roots.round('lumo/roots', {} as never, 1, () => true), 'unknown');
+    assert.equal(env.hq.store.getMeta('roots.unknown.lumo/roots') ?? null, null, 'not counted');
+    assert.equal(observed, 0);
+    roots.collect = was;
+  } finally { await env.cleanup(); }
+});
+
 test('unread: a run is given up well after its own timeout', () => {
   const p = (kind: string, timeoutMs: number) => ({ kind, timeoutMs } as ProbeSpec);
-  assert.equal(runLimitMs(p('t4025_log', 30_000)), 60_000);
+  assert.equal(runLimitMs(p('fake_log', 30_000)), 60_000);
   assert.equal(runLimitMs(p('cluster', 180_000)), 540_000);
 });
 

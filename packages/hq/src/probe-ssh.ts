@@ -6,7 +6,8 @@
 //   was on it, the one that opened it too, is run once more on a connection of its own, in what is left of its time.
 // - A command with less than SHARE_MIN_MS has no time for that: it always runs on a connection of its own (the disks, a witness).
 // - A socket left by a master that is gone: ssh replaces it.
-// Every probe's command only reads, so running it twice changes nothing.
+// The engine's commands only read, so running one twice changes nothing. A company's own kind whose command changes something uses
+// probeSshOnce (the kit's runSshOnce), which never runs it again.
 //
 // And every command ends on the server by itself, before ssh is killed here (bounded). Killing ssh closes the connection
 // and nothing else: a remote `kubectl logs | awk` that gets no line never writes, so it never learns that nobody reads, and stayed
@@ -36,11 +37,21 @@ export function setProbeSshDir(stateDir: string | null): void {
   try { mkdirSync(d, { recursive: true, mode: 0o700 }); dir = d; } catch { /* no sharing */ }
 }
 
+/** ssh's options that take a value, in the next argument or right after the letter. */
+const VALUED = 'BbcDEeFIiJLlmopR';
+/** ssh's options without one. The rest (`-N`, `-W`, `-S`, `-M`, `-O`) are no command on a connection of ours: left alone. */
+const FLAGS = '46AaCgKknqTtvXxYy';
+
 /** Where the host is in ssh's command line: the first argument that is not an option or its value. -1 when there is none. */
 function hostAt(args: string[]): number {
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === '-o' || args[i] === '-i') i++;
-    else return args[i]!.startsWith('-') ? -1 : i;   // another option: not a probe's command line, left alone
+    const a = args[i]!;
+    if (a === '--') return i + 1 < args.length ? i + 1 : -1;
+    if (!a.startsWith('-')) return i;
+    for (let j = 1; j < a.length; j++) {
+      if (VALUED.includes(a[j]!)) { if (j === a.length - 1) i++; break; }
+      if (!FLAGS.includes(a[j]!)) return -1;
+    }
   }
   return -1;
 }
@@ -78,8 +89,10 @@ export const remoteSeconds = (timeoutMs: number): number => Math.max(1, Math.flo
 
 /** `cmd` under `timeout` on the server: TERM to everything it started there (the whole pipe: `timeout` leads their process group), so a
  *  script's own cleanup runs, and KILL a second later if the shell itself didn't end. A process in the pipe that ignores TERM (kubectl and
- *  awk don't) would stay. In the login shell, as ssh would have run it. */
-export const boundedCommand = (cmd: string, seconds: number): string => `timeout -k 1 ${seconds} "\${SHELL:-sh}" -c ${q(cmd)}`;
+ *  awk don't) would stay. In the login shell, as ssh would have run it. A server with no `timeout`, or one without `-k` (macOS, BSD, an
+ *  old busybox), runs the command as ssh alone would. All of it inside `sh`, since the login shell may be fish or csh. */
+export const boundedCommand = (cmd: string, seconds: number): string =>
+  `sh -c ${q('s=${SHELL:-sh}; if timeout -k 1 1 true >/dev/null 2>&1 </dev/null; then exec timeout -k 1 "$1" "$s" -c "$2"; fi; exec "$s" -c "$2"')} sh ${seconds} ${q(cmd)}`;
 
 /** runSsh whose command ends by itself on the server when its time is up. Each run by its own time: a second one (sharedSsh) has less. */
 export const bounded = (run: SshRun): SshRun => async (args, input, timeoutMs = 60_000) => {
@@ -98,3 +111,5 @@ export const bounded = (run: SshRun): SshRun => async (args, input, timeoutMs = 
 };
 
 export const probeSsh: SshRun = sharedSsh(bounded(runSsh));
+/** For a command that changes something: bounded, on a connection of its own, and never run a second time. */
+export const probeSshOnce: SshRun = bounded(runSsh);

@@ -12,8 +12,10 @@ import type { OwnerWhenFull } from './owner-when-full.ts';
 
 export { pre } from '@company/shared';
 export { q, type SshRun } from './nodes.ts';
-/** On the server's shared connection, a command with 45s or more (probe-ssh.ts). */
-export { probeSsh as runSsh } from './probe-ssh.ts';
+/** `runSsh`: for a command that only reads. One with 45s or more is on the server's shared connection, and runs a second time when that
+ *  connection died under it. `runSshOnce`: for a command that changes or sends something, never run twice. Both end the command on the
+ *  server when its time is up (probe-ssh.ts). */
+export { probeSsh as runSsh, probeSshOnce as runSshOnce } from './probe-ssh.ts';
 export { tzOffsetMs } from './timezone.ts';
 export { israel, parseDuration, posNum, stringList, isIdentityId, charterTime, registerProbeKinds, probeKind, nextDue,
   type ProbeKind, type ProbeContext, type ProbeSpec, type ProbeOutcome, type ProbeStateRow } from './probes.ts';

@@ -732,9 +732,10 @@ export class RootWatch {
 
   /** One round on one cluster. An ssh failure or garbage is unknown: nothing opens, nothing closes. UNKNOWN_ROUNDS of them in a
    *  row tell רותם once that the cluster's signals are blind (and once when they see again). */
-  async round(cluster: string, spec: ClusterSpec, timeoutMs: number): Promise<'ok' | 'unknown'> {
+  async round(cluster: string, spec: ClusterSpec, timeoutMs: number, over: () => boolean = () => false): Promise<'ok' | 'unknown'> {
     let text: string | null = null, error = '';
     try { text = await this.collect(spec, timeoutMs); } catch (e) { error = (e as Error).message.slice(0, 300); }
+    if (over()) return 'unknown';  // the next round may be on its way already
     const snap = text == null ? null : parseSnapshot(text, this.store.now());
     if (text != null && !snap) error = `פלט לא מובן (אין nodes: kubectl לא ענה?): ${text.trim().slice(0, 120) || '(ריק)'}`;
     const key = `roots.unknown.${cluster}`;
@@ -750,6 +751,7 @@ export class RootWatch {
       body: `אותות השורש של ${cluster} חזרו לראות, אחרי ${streak} סבבים בלי תשובה.` });
     if (streak) this.store.setMeta(key, '0');
     await this.stmtTexts(cluster, spec, snap, timeoutMs);
+    if (over()) return 'unknown';
     this.observe(cluster, snap, spec.ignore, spec.queues, spec.side, spec.watch);
     return 'ok';
   }
