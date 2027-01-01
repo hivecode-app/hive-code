@@ -949,9 +949,9 @@ const ADDITIONS: { name: string; sql: string }[] = [
      CREATE TABLE artifact_choices (artifact TEXT NOT NULL REFERENCES artifacts(id), section TEXT NOT NULL, choice TEXT NOT NULL, sent TEXT, PRIMARY KEY (artifact, section));
      CREATE TABLE artifact_notes (message_id TEXT PRIMARY KEY, artifact TEXT NOT NULL REFERENCES artifacts(id), section TEXT, text TEXT NOT NULL, dictated INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
      CREATE INDEX artifact_notes_of ON artifact_notes(artifact, created_at);` },
-  // Which company-run waits or runs under a lease (leases.ts): two runs of one shift are two places in the queue.
   // When hq began to compact a resting run's conversation (rotation.ts): once for each rest, also over a restart.
   { name: 'rest-compact', sql: `ALTER TABLE shifts ADD COLUMN rest_compact_at INTEGER;` },
+  // Which company-run waits or runs under a lease (leases.ts): two runs of one shift are two places in the queue.
   { name: 'lease-run-key', sql: `ALTER TABLE leases ADD COLUMN run_key TEXT;` },
 ];
 

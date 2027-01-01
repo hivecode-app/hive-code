@@ -14,11 +14,11 @@ import type { TabConfig } from './tab/handoffs.ts';
 import type { SiteSession } from './tab/sessions.ts';
 import type { DictateConfig } from './dictate.ts';
 import type { NodeDef } from './nodes.ts';
-
-export type Engine = 'claude' | 'codex';
 import { DEFAULT_HEAVY } from './heavy.ts';
 import type { CodemagicConfig } from './codemagic-watch.ts';
 import { APP_PACKAGE } from './pairing.ts';
+
+export type Engine = 'claude' | 'codex';
 
 export interface HqConfig {
   /** Temporary, owner-message-only Codex continuity. Off unless explicitly enabled. */

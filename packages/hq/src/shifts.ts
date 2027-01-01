@@ -930,6 +930,14 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
   /** Resting conversations to compact, by identity, from before the lock is theirs; `up` = the lock is, and the host may run. */
   private resting = new Map<string, { shift: string; up: boolean; giveWay: (why: string) => void }>();
 
+  /** Its task closed: a compaction of its resting conversation stops, and its host is gone when this resolves. */
+  async endRestCompaction(identity: string): Promise<void> {
+    const r = this.resting.get(identity);
+    if (!r) return;
+    r.giveWay('task_closed');
+    await this.locked(identity, async () => {});
+  }
+
   /** A message to it would go on in this same conversation, with what its prompt cache holds: requestUnlocked's own conditions. */
   resumesAsIs(s: ShiftRow): boolean {
     const own = this.standingTask(s.identity);

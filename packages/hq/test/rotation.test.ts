@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { makeEnv, until, type TestEnv } from './helpers.ts';
+import { existsSync, readFileSync } from 'node:fs';
+import { charter, makeEnv, repo, until, type TestEnv } from './helpers.ts';
 import { quiet } from './quiet.ts';
 import { contextTokens, restStarts } from '../src/rotation.ts';
 import type { EngineEvent } from '@company/shared';
@@ -496,4 +496,29 @@ test('a worker that does not rest compacts before its cache expires too, also wi
       assert.equal(host.sent.filter((x) => x.text.startsWith('/compact ')).length, sent);
     }
   } finally { await env.cleanup(); }
+});
+
+test('rest compaction: closing the task in the middle stops it before the worktree goes', async () => {
+  const r = repo();
+  const env = await makeEnv({ projects: { 'agent-company': charter(r.checkout).replace(/^project: .*$/m, 'project: agent-company') } });
+  try {
+    const { hq, launcher, clock } = env;
+    const t = hq.scheduler.addTask({ title: 'משימה', project: 'agent-company', priority: 2 });
+    await until(() => hq.scheduler.task(t.id)!.state === 'running' && hq.shifts.current(hq.scheduler.task(t.id)!.identity!)?.state === 'live', 'running');
+    const { identity, worktree } = hq.scheduler.task(t.id)!;
+    const s = hq.shifts.current(identity!)!;
+    for (const m of hq.mailbox.list(identity!)) hq.mailbox.markHandled(m.id);
+    const host = launcher.hosts.get(s.id)!;
+    host.event(result(200_000));
+    await until(() => shiftRow(env, s.id).context_tokens === 200_000, 'context');
+    await hq.shifts.stop(s.id, 'rest', s.started_at);
+    clock.advance(55 * MIN);
+    await hq.watchdog.sweep();
+    await until(() => compactLines(env).length === 1, 'compact sent');
+    const up = launcher.hosts.get(s.id)!;
+    await hq.scheduler.completeTask(t.id);
+    await until(() => !existsSync(worktree!) || !up.closed && !hq.scheduler.task(t.id)!.worktree, 'worktree removed');
+    assert.ok(up.closed, 'its host went first');
+    assert.deepEqual(events(env, 'shift.rest_compact_failed').map((e) => e.why), ['task_closed']);
+  } finally { await env.cleanup(); r.cleanup(); }
 });
