@@ -17,13 +17,13 @@
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { getPriority, homedir, setPriority } from 'node:os';
 import { isatty } from 'node:tty';
 import { kindOf } from '@company/hooks/heavy';
 import { ENV, MEMORY_STOP_CODE, memoryStopText, statePaths } from '@company/shared';
 import { postJson } from './hq-client.ts';
 import type { HqTarget } from './hq-client.ts';
-import { mergeEnv, parseRunArgs, QUEUED, runEnv, systemdRunArgs, unitOf, type RunArgs, type ScopePlan } from './run-args.ts';
+import { mergeEnv, parseRunArgs, QUEUED, RUN_NICE, runEnv, systemdRunArgs, unitOf, type RunArgs, type ScopePlan } from './run-args.ts';
 
 const BEAT_MS = Number(process.env.COMPANY_RUN_BEAT_MS) || 15_000;
 const HQ_TIMEOUT_MS = 10_000;
@@ -260,8 +260,10 @@ if (plan && !scopeWorks) say('אין systemd למשתמש במכונה הזו: �
 const childEnv = !lease ? { ...env, ...(focused && !nested ? {} : { [QUEUED]: '1' }) } : runEnv(mergeEnv(env, plan?.env ?? {}), lease, plan?.task, new URL('../shim', import.meta.url).pathname);
 // Before the command starts: a stop in between would end company-run alone.
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(sig, () => { child.kill(sig); });
+// No scope to give a nice to: company-run's own, which the command inherits. A focused run stays at the worker's priority.
+if (lease && !(plan && scopeWorks) && getPriority() < RUN_NICE) { try { setPriority(RUN_NICE); } catch { /* the command matters more */ } }
 const child = plan && scopeWorks
-  ? spawn('systemd-run', systemdRunArgs(lease, plan, cmd), { stdio: 'inherit', env: childEnv })
+  ? spawn('systemd-run', systemdRunArgs(lease, plan, cmd, getPriority()), { stdio: 'inherit', env: childEnv })
   : spawn(cmd[0]!, cmd.slice(1), { stdio: 'inherit', env: childEnv });
 
 const ENDED: Record<string, string> = { timeout: 'היא רצה עד התקרה העליונה של המחלקה שלה', released: 'המקום שלה שוחרר', 'shift-ended': 'המשמרת נסגרה', 'task-closed': 'המשימה נסגרה', 'connection-lost': 'hq לא שמע ממנה' };
