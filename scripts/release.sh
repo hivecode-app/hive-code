@@ -128,7 +128,8 @@ if [[ -n "$app" ]]; then
   # v2 alone, as Gradle signs the published APKs.
   # The passwords go through the environment: arguments are visible to every process.
   KS_PASS="$(prop storePassword)" KEY_PASS="$(prop keyPassword)" "$APKSIGNER" sign --ks "$(prop storeFile)" --ks-key-alias "$(prop keyAlias)" \
-    --ks-pass env:KS_PASS --key-pass env:KEY_PASS --v3-signing-enabled false "$apk" || die "החתימה על ה-APK נכשלה"
+    --ks-pass env:KS_PASS --key-pass env:KEY_PASS \
+    --v1-signing-enabled false --v3-signing-enabled false "$apk" || die "החתימה על ה-APK נכשלה"
   size="$(stat -c %s "$apk")"
 fi
 certs="$("$APKSIGNER" verify --print-certs "$apk")" || die "apksigner דחה את ה-APK"
