@@ -64,14 +64,6 @@ test('turn_cache: every turn is kept, a miss has its cause, and /api/cache sums 
     assert.equal(rows(env).length, 10);
     const empty = cacheUse(hq.store, clock.now() + 1);
     assert.deepEqual([empty.total.turns, empty.total.hit_pct, empty.misses.length], [0, null, 0]);
-
-    // Past the 30 days /api/cache answers for, a turn leaves the table.
-    const kept = rows(env).length;
-    hq.store.pruneTurnCache();
-    assert.equal(rows(env).length, kept);
-    clock.advance(32 * 86_400_000);
-    hq.store.pruneTurnCache();
-    assert.equal(rows(env).length, 0);
   } finally { await env.cleanup(); }
 });
 

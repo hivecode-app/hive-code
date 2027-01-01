@@ -2,6 +2,7 @@
 // Every state change that a client may care about goes through `emit()` → events table (CDC, B.8) → WS.
 import Database from 'better-sqlite3';
 import { chmodSync, mkdirSync } from 'node:fs';
+import { totalmem } from 'node:os';
 import { dirname } from 'node:path';
 import { DEFAULT_NAMES, pre, type HqEvent, type IdentityId } from '@company/shared';
 import { ANSWERED, OLD_UNREAD, READ_WITHOUT_ECHO } from './delivery-read.ts';
@@ -955,7 +956,7 @@ const ADDITIONS: { name: string; sql: string }[] = [
   { name: 'lease-run-key', sql: `ALTER TABLE leases ADD COLUMN run_key TEXT;` },
   // The board and the org tree read a few short columns of every task a worker ever had, off rows that hold the task's whole text:
   // 4 to 6 seconds of a frozen hq from a cold disk. From this index alone it is a few dozen pages.
-  { name: 'tasks-board-stuck', sql: `DROP INDEX IF EXISTS tasks_board; -- one without the last two columns
+  { name: 'tasks-board-stuck', sql: `DROP INDEX IF EXISTS tasks_board; -- some installs have one from before stuck_at and stuck_reason
      CREATE INDEX tasks_board ON tasks(updated_at, identity, state, title, ref, started_at, stuck_at, stuck_reason) WHERE identity IS NOT NULL;` },
   // The files screen read every message of his to find the 1% that carry files. All it needs of them is here (files.ts).
   { name: 'messages-files', sql: `CREATE INDEX IF NOT EXISTS messages_files ON messages(created_at, id, from_identity, to_identity, attachments)
@@ -964,8 +965,9 @@ const ADDITIONS: { name: string; sql: string }[] = [
 
 /** SQLite's own cache of hq's connection. Its default is 2MB, so every read went to the kernel's cache, which a loaded machine takes
  *  away: in 70 minutes hq read 26GB again that it had already read, and stood still on the disk 9% of the time. These
- *  pages are hq's own memory (it has no swap). Filled as it reads, up to this. */
-const CACHE_MB = 512;
+ *  pages are hq's own memory (it has no swap). Filled as it reads, up to this:
+ *  512MB, and on a machine under 8GB a sixteenth of its memory. */
+const CACHE_MB = Math.round(Math.min(512, totalmem() / 2 ** 20 / 16));
 
 /** The switches a new store starts with. `manager`: the manager's name in their descriptions (org.yaml, CompanyNames). */
 export const defaultToggles = (manager: string): { key: string; enabled: boolean; description: string }[] => [
@@ -1110,11 +1112,6 @@ export class Store {
   async pruneEvents(deltaMaxAgeMs = 86_400_000, maxAgeMs = 30 * 86_400_000): Promise<void> {
     await this.pruneOldest('events', deltaMaxAgeMs, { type: 'engine.delta' });
     await this.pruneOldest('events', maxAgeMs);
-  }
-
-  /** A turn's tokens and cost, past a month: GET /api/cache answers for 30 days, and the table only grew. */
-  pruneTurnCache(maxAgeMs = 31 * 86_400_000): void {
-    this.db.prepare('DELETE FROM turn_cache WHERE ts < ?').run(this.now() - maxAgeMs);
   }
 
   /**

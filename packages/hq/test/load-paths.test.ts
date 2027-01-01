@@ -754,8 +754,16 @@ test('a start: the port answers reads while the nodes are still asked and the fi
     assert.equal((await fetch(`${base}/api/home`, { headers })).status, 200, 'a read after it is answered');
     assert.equal(wrote, false, 'the write waits');
     assert.equal(existsSync(join(cfg.stateDir, 'hq.sock')), false, 'and so do the workers');
+    const given = new AbortController();
+    const gaveUp = fetch(`${base}/api/messages/tell`, { method: 'POST', headers, signal: given.signal, body: JSON.stringify({ from: 'yoav', to: 'eli', body: 'ויתור' }) }).catch(() => null);
+    const begun: string[] = [], begin = hq.loopWatch.begin.bind(hq.loopWatch);
+    hq.loopWatch.begin = (w) => { begun.push(w); return begin(w); };
+    await new Promise((r) => setTimeout(r, 100));
+    given.abort(); await gaveUp;
+    await new Promise((r) => setTimeout(r, 50));
     nodes();
     assert.equal((await write).status, 200);
+    assert.equal(begun.filter((w) => w.includes('/api/messages/tell')).length, 1, 'one whose client gave up meanwhile is not begun');
     await up(() => existsSync(join(cfg.stateDir, 'hq.sock')));
     // The sweep that /health reads may be the last process's: it says ok only when this start has ended.
     hq.store.setMeta('last_sweep_at', String(hq.store.now()));
@@ -839,7 +847,7 @@ test('the checkpoints: writes that never pause do not keep the WAL from starting
 });
 
 test('the checkpoints: a round of the worker waits for hq to fold what is left of the one before', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 't3946-turn-'));
+  const dir = mkdtempSync(join(tmpdir(), 'load-turn-'));
   const store = new Store(join(dir, 'hq.db'));
   try {
     // Every round is longer than the time between two: on a busy disk (as in CI) they came back to back, and each fold of hq was refused.
@@ -861,7 +869,7 @@ test('the checkpoints: a round of the worker waits for hq to fold what is left o
 });
 
 test('the checkpoints: a stop that crosses a round on its way to hq ends the worker at once', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 't3946-stop-'));
+  const dir = mkdtempSync(join(tmpdir(), 'load-stop-'));
   const store = new Store(join(dir, 'hq.db'));
   try {
     const everyMs = 3000;

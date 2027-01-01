@@ -873,7 +873,10 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
       if (!c) return json(res, 401, { error: 'unauthorized' });
       if (c.kind === 'accounts' && !accountsKeyAllows(req.method, url.pathname)) return json(res, 403, { error: 'the accounts key opens choose and refused only' });
       // hq just started: a read is answered now, what changes something waits until the shifts are held again (Hq.start).
-      if (req.method !== 'GET') await hq.attached;
+      if (req.method !== 'GET') {
+        await hq.attached;
+        if (req.socket.destroyed) return; // it gave up meanwhile, and will ask again
+      }
       const artifactThumb = req.method === 'GET' ? /^\/api\/artifacts\/([^/]+)\/thumb$/.exec(url.pathname) : null;
       if (artifactThumb) {
         const path = hq.artifacts.get(artifactThumb[1]!)?.thumb;

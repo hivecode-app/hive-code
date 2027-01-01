@@ -789,7 +789,6 @@ export class Hq {
         await this.store.pruneEvents();
         await this.probes.prune();
         await this.resources.prune();
-        this.store.pruneTurnCache();
         if (!this.store.toggle('backup')) return;
         await backupOnce(this.store, join(this.cfg.stateDir, 'backups'), this.cfg.backups, { isolate: true });
       });
@@ -936,9 +935,8 @@ export class Hq {
   async stop(): Promise<void> {
     await this.freezeWatch.stop();
     await this.usageFeed.stop();
-    await this.searcher.stop();
-    await this.probes.stop();
-    await this.ingest.recaller.stop();
+    // What waited on these fails now. A thread in the middle of a long read ends only after it, so that is waited for last.
+    const threads = Promise.allSettled([this.searcher.stop(), this.probes.stop(), this.ingest.recaller.stop()]);
     this.loopWatch.stop();
     this.pusher.stop();
     for (const t of this.timers) clearInterval(t);
@@ -963,6 +961,7 @@ export class Hq {
     await this.artifacts.drain();
     await this.checkpointer.stop();
     this.store.close();
+    await threads;
   }
 }
 
