@@ -74,6 +74,9 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - The app reports "stuck" only for time it was on screen, and a slow image shows its preview meanwhile.
 - When a worker's subagent compacts its conversation, its summary no longer replaces the worker's compaction summary, and the subagent no longer gets the worker's opening context ([#49](https://github.com/hivecode-app/hive-code/issues/49)).
 - A message a worker had not read yet when its shift was stopped or died is sent again to its next shift, once, and the app shows it as queued until then.
+- A probe that cannot read says so. When its command fails, times out or never returns for several rounds in a row, whoever watches the services gets one message about everything that cannot be read and what is not watched meanwhile, and another when it reads again. It used to count as "unknown", in silence. A command of a probe also ends on the server by itself, so it does not stay there when `ssh` is cut.
+- Probes are spread over their interval and share one `ssh` connection to each server, and `cluster` reads the pods from the API server's cache when it is up to date. An `http` probe that failed while `hq` itself was frozen is asked again, and does not count against the service.
+- New probe kind `tls_valid`: whether an ordinary client accepts the certificate each address serves now, by address and not only by name.
 
 ### Changed
 - What waits for you in a conversation is now in a row right above the message field, not under the title: "3 decisions waiting for you", and "2 of 3" once you are at one. Each tap goes to the next open decision, from the oldest to the newest and around again, and an answer takes it off the count. With more than one waiting, a tap on the row brings a release request into view without opening its approval page over the chat.

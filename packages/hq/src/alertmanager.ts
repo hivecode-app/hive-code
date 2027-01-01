@@ -11,7 +11,8 @@
 // labels have every key=value of it, `exclude` drops those matching any of its selectors (so the two probes don't both tell), and
 // `critical`/`warning` name alerts by alertname (a named one is that severity whatever its label says). A warning goes out at `next`,
 // not urgent. `notify` is who the probe's messages go to (else רותם), `cc` who gets a copy of each.
-import { runSsh, q, type SshRun } from './nodes.ts';
+import { q, type SshRun } from './nodes.ts';
+import { probeSsh } from './probe-ssh.ts';
 
 export type LabelSelector = Record<string, string>;
 
@@ -103,7 +104,7 @@ export function parseAmOutput(out: string, namespaces: string[], filter: AmFilte
 }
 
 /** Read-only, one ssh for every namespace. An ssh that failed: every namespace has that error. */
-export async function readAlertmanager(a: AlertmanagerSpec, timeoutMs: number, run: SshRun = runSsh): Promise<AmReading> {
+export async function readAlertmanager(a: AlertmanagerSpec, timeoutMs: number, run: SshRun = probeSsh): Promise<AmReading> {
   try {
     const out = await run(['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10',
       ...(a.identityFile ? ['-i', a.identityFile] : []), a.target, alertmanagerCommand(a.namespaces)], undefined, timeoutMs);

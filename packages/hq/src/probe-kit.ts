@@ -11,9 +11,11 @@ import { registerProbeKinds, setProbeKindErrors, type ProbeKind } from './probes
 import type { OwnerWhenFull } from './owner-when-full.ts';
 
 export { pre } from '@company/shared';
-export { runSsh, q, type SshRun } from './nodes.ts';
+export { q, type SshRun } from './nodes.ts';
+/** On the server's shared connection, a command with 45s or more (probe-ssh.ts). */
+export { probeSsh as runSsh } from './probe-ssh.ts';
 export { tzOffsetMs } from './timezone.ts';
-export { israel, parseDuration, posNum, stringList, isIdentityId, charterTime, registerProbeKinds, probeKind,
+export { israel, parseDuration, posNum, stringList, isIdentityId, charterTime, registerProbeKinds, probeKind, nextDue,
   type ProbeKind, type ProbeContext, type ProbeSpec, type ProbeOutcome, type ProbeStateRow } from './probes.ts';
 
 export type { OwnerWhenFull } from './owner-when-full.ts';
