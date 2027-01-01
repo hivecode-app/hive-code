@@ -231,6 +231,40 @@ test('the check gets the new commit, with the company/local that git ignores, wh
   } finally { await e.cleanup(); }
 });
 
+test('an error that names a path in the copy is told once, as a path in the checkout, also when memory is merged meanwhile', async () => {
+  const e = await env(async (dir) => `no such skill: ${dir}/company/skills/nope/SKILL.md`);
+  try {
+    e.merge('company/company.md', '# New\n');
+    for (let i = 0; i < 3; i++) {
+      assert.equal((await e.hq.companySync.sync()).state, 'invalid');
+      e.merge('memory/open.md', `line ${i}\n`);
+    }
+    assert.equal(e.told().length, 1);
+    assert.ok(e.told()[0]!.body.includes(`${e.home}/company/skills/nope/SKILL.md`));
+  } finally { await e.cleanup(); }
+});
+
+test('work that began in the checkout during the check stays as it is, and the next round tells it', async () => {
+  let during = () => {};
+  const e = await env(async () => { during(); return null; });
+  try {
+    const was = e.head();
+    e.merge('memory/open.md', 'registry\n');
+    during = () => git(e.home, 'checkout', '--quiet', '-b', 'mine');
+    assert.equal((await e.hq.companySync.sync()).state, 'blocked');
+    assert.equal(git(e.home, 'rev-parse', 'mine'), was);
+    during = () => {};
+    assert.equal((await e.hq.companySync.sync()).state, 'blocked');
+    assert.match(e.told()[0]!.body, /`mine`/);
+
+    git(e.home, 'checkout', '--quiet', 'main');
+    during = () => writeFileSync(join(e.home, 'company', 'company.md'), 'mine\n');
+    assert.equal((await e.hq.companySync.sync()).state, 'blocked');
+    assert.equal(e.head(), was);
+    assert.equal(readFileSync(join(e.home, 'company', 'company.md'), 'utf8'), 'mine\n');
+  } finally { await e.cleanup(); }
+});
+
 test('a deploy holds its lock: the checkout does not move, nothing is told, and the next round moves it', async () => {
   const e = await env();
   let held: ReturnType<typeof spawn> | undefined;

@@ -4,7 +4,7 @@
 // and a restart of hq read what is checked out, and a broken org.yaml there keeps hq from coming up at all.
 // Nodes need nothing here: each op there first moves their copy to this one's commit (workspace-cli.ts syncCompany).
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, symlinkSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -23,11 +23,16 @@ export const BUSY_MS = 60 * 60_000;
 const CHECKED_META = 'company_sync.checked';
 // Nothing moves the checkout in the middle of a deploy, which checks and installs from it. No lock file: no deploy.sh ever ran here
 // (and macOS has no flock). 9>&-: what git leaves behind (gc) must not keep the lock.
-const UNDER_LOCK = `if [ -e "$1" ]; then exec 9>"$1" || exit 1; flock -n 9 || { echo busy; exit 0; }; fi; shift; `;
-const MOVE = `${UNDER_LOCK}git merge --quiet --ff-only --no-autostash --no-overwrite-ignore "$1" >/dev/null 9>&- || exit 1; echo ok`;
-// Only what this round itself moved, and nobody touched since. --keep refuses rather than overwrite.
-const BACK = `${UNDER_LOCK}[ "$(git rev-parse HEAD)" = "$1" ] && [ "$(git symbolic-ref --quiet --short HEAD)" = main ] \
-  && [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo changed; exit 0; }; git reset --quiet --keep "$2" >/dev/null 9>&- || exit 1; echo ok`;
+const UNDER_LOCK = `if [ -e "$1" ] && command -v flock >/dev/null; then
+  exec 9>"$1" || { echo "cannot open $1"; exit 0; }
+  flock -n -E 75 9 || { [ $? = 75 ] && echo busy || echo "flock failed on $1"; exit 0; }
+fi; shift; `;
+// Only from where this round saw it ($1), on a clean main: the check takes seconds, and someone may have worked there meanwhile.
+const AS_LEFT = `[ "$(git rev-parse HEAD)" = "$1" ] && [ "$(git symbolic-ref --quiet --short HEAD)" = main ] \\
+  && [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo changed; exit 0; }; `;
+const MOVE = `${UNDER_LOCK}${AS_LEFT}git merge --quiet --ff-only --no-autostash --no-overwrite-ignore "$2" >/dev/null 9>&- || exit 1; echo ok`;
+// --keep refuses rather than overwrite.
+const BACK = `${UNDER_LOCK}${AS_LEFT}git reset --quiet --keep "$2" >/dev/null 9>&- || exit 1; echo ok`;
 
 export type SyncState = 'off' | 'none' | 'current' | 'advanced' | 'blocked' | 'invalid';
 /** `reason`: why it is none or blocked, or what the check said. */
@@ -121,16 +126,20 @@ export class CompanySync {
       }
       this.refused = null;
       let moved: string;
-      try { moved = await this.locked(MOVE, target); }
+      try { moved = await this.locked(MOVE, from, target); }
       catch (e) { return this.blocked({ kind: 'refused', what: `git סירב: ${(e as Error).message}`, fix: 'אם זה קובץ שלא ב-git, מעבירים אותו למקום אחר.' }, from, target, await contract(target)); }
       if (moved === 'busy') {
         this.busySince = busySince ?? store.now();
         if (store.now() - this.busySince >= BUSY_MS) throw new Error(`הנעילה של הפריסה (${this.lockFile}) תפוסה כבר יותר משעה. אם שום פריסה לא רצה, תהליך שנשאר ממנה מחזיק אותה.`);
         return { state: 'blocked', head: from, reason: 'a deploy is running: the next round tries again' };
       }
+      // The next round sees what changed, and tells what is in the way.
+      if (moved === 'changed') return { state: 'blocked', head: from, reason: 'the checkout changed during the check: the next round tries again' };
+      if (moved !== 'ok') throw new Error(moved);
       head = target;
       try { this.hq.reloadContract({ live: true }); }
       catch (e) {
+        // Each round tries this commit again: what failed may be this machine's, not the contract's.
         const back = await this.locked(BACK, target, from).catch((err: Error) => err.message);
         if (back !== 'ok') throw new Error(`${(e as Error).message} (\`${home}\` נשאר על \`${target.slice(0, 9)}\`, והפעלה מחדש של hq תטען אותה: ${back})`, { cause: e });
         // What ran before, also when only the first half of the load went in. The first error is the one to tell.
@@ -176,10 +185,14 @@ export class CompanySync {
     const dir = mkdtempSync(join(tmpdir(), 'company-check-'));
     try {
       await run('bash', ['-c', 'set -o pipefail; git archive "$1" | tar -x -C "$2"', 'bash', sha, dir], repoDir);
-      // The machine's own part, when git ignores it (install.sh): the contract may link to it.
-      const local = join('company', 'local');
-      if (existsSync(join(dir, 'company')) && !existsSync(join(dir, local)) && existsSync(join(repoDir, local))) symlinkSync(join(repoDir, local), join(dir, local));
-      return await this.check(dir);
+      // The machine's own part, what git ignores of it (install.sh): the contract may link to it.
+      const [from, to] = [repoDir, dir].map((d) => join(d, 'company', 'local')) as [string, string];
+      if (existsSync(join(dir, 'company')) && existsSync(from)) {
+        mkdirSync(to, { recursive: true });
+        for (const name of readdirSync(from)) if (!existsSync(join(to, name))) symlinkSync(join(from, name), join(to, name));
+      }
+      // An error may name a path in the copy. It is told once, so it reads the same every time: as in the checkout.
+      return (await this.check(dir))?.replaceAll(dir, repoDir) ?? null;
     } finally { await rm(dir, { recursive: true, force: true }); }
   }
 
