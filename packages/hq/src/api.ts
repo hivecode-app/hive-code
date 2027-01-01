@@ -55,6 +55,7 @@ function byteRange(header: string | undefined, size: number): { start: number; e
 function sendStream(file: ReadStream, res: ServerResponse): void {
   file.on('error', () => res.destroy());
   res.on('close', () => file.destroy());
+  if (res.destroyed) { file.destroy(); return; }  // it hung up before: no 'close' is coming
   file.pipe(res);
 }
 
@@ -855,7 +856,7 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
         try {file=decodeURIComponent(match[4]!);} catch {return json(res,404,{error:'invalid artifact path'});}
         const content = hq.artifacts.content(match[1]!, Number(match[2]), match[3]!, file);
         res.writeHead(200, { 'content-type': content.mime, ...content.headers });
-        const stream = createReadStream(content.path); stream.on('error', () => res.destroy()); stream.pipe(res); return;
+        return sendStream(createReadStream(content.path), res);
       }
       if (url.pathname.startsWith('/uploads/')) {
         const match = /^\/uploads\/(u-[0-9a-f-]+)\/([^/]+)\/index\.html$/.exec(url.pathname);
@@ -876,7 +877,7 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
         const path = hq.artifacts.get(artifactThumb[1]!)?.thumb;
         if (!path || !existsSync(path)) return json(res,404,{error:'no thumbnail'});
         res.writeHead(200,{'content-type':'image/jpeg','cache-control':'private, max-age=60'});
-        const stream = createReadStream(path); stream.on('error',()=>res.destroy()); stream.pipe(res); return;
+        return sendStream(createReadStream(path), res);
       }
       const artifactDetails = req.method === 'GET' ? /^\/api\/artifacts\/([^/]+)$/.exec(url.pathname) : null;
       if (artifactDetails) {
@@ -887,7 +888,7 @@ export async function startApi(hq: Hq, token: string, host: string, port: number
       if (docImage) {
         const image = hq.artifacts.docImage(docImage[1]!, Number(url.searchParams.get('version')), url.searchParams.get('src') ?? '');
         res.writeHead(200, { 'content-type': image.mime, 'cache-control': 'private, max-age=86400', 'x-content-type-options': 'nosniff' });
-        const stream = createReadStream(image.path); stream.on('error', () => res.destroy()); stream.pipe(res); return;
+        return sendStream(createReadStream(image.path), res);
       }
       const artifactOpen = req.method === 'POST' ? /^\/api\/artifacts\/([^/]+)\/open$/.exec(url.pathname) : null;
       if (artifactOpen) {

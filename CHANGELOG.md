@@ -78,6 +78,7 @@ All notable changes to Hive Code are listed here. The format follows [Keep a Cha
 - An error is told once per problem and not once per worker, a mute expires, and an error that comes back reaches whoever owns the area.
 - A review that asks for changes on the latest commit always blocks the merge until the same reviewer kind (independent, design or an area's owner) approves that commit, also when its lines are written another way (`reviewed: <sha> (second look)`, bold), when it is a design review, and when it was sent with GitHub's **Request changes**. Approving still needs the exact form.
 - The merge gate reads reviews the way people write them, does not block commands that merge nothing, and does not read the word "reviewed" in a sentence as a review.
+- A review comment with a long run of spaces no longer holds `hq` or the merge check for seconds, and an artifact or an image the client stopped reading midway no longer leaves its file open in `hq`.
 - The app reports "stuck" only for time it was on screen, and a slow image shows its preview meanwhile.
 - An update of the Android app that loses its connection goes on from where it stopped instead of starting over. When it fails, `hq` logs the step and the reason.
 - When a worker's subagent compacts its conversation, its summary no longer replaces the worker's compaction summary, and the subagent no longer gets the worker's opening context ([#49](https://github.com/hivecode-app/hive-code/issues/49)).
