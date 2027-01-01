@@ -68,11 +68,13 @@ void main() {
       board: [
         ...board,
         _id('noa', 'נועה', 'management', 'permanent', 'on-call', 'resting'),
+        _id('tom', 'תום', 'care', 'permanent', 'lead', 'resting'),
+        _id('gil', 'גיל', 'care', 'permanent', 'on-call', 'resting', project: 'clinic'),
         // An errand the manager opened, with no project.
         _id('yoav-t7', 'טל', 'yoav-t7', 'task', 'ephemeral', 'working', reportsTo: 'yoav'),
       ],
       inbox: const [], asks: const [], toggles: const [], tasks: const [], manager: 'yoav', now: DateTime(2026, 11, 7, 12),
-      projects: [...projects, {'id': 'new-shop', 'name': 'חנות חדשה', 'status': 'active', 'team': 'management'}],
+      projects: [...projects, {'id': 'new-shop', 'name': 'חנות חדשה', 'status': 'active', 'team': 'management'}, {'id': 'clinic', 'name': 'מרפאה', 'status': 'active', 'team': 'care'}],
     );
 
     test('its people and their errands are in no project', () {
@@ -82,6 +84,19 @@ void main() {
       }
       expect(held.projectOf('adi'), 'agent-company');
       expect(held.project('new-shop')?.name, 'חנות חדשה');
+    });
+
+    test('its lead leads no project, and who works for the project by name is in it', () {
+      expect(held.leads('tom'), isNull);
+      expect(held.projectOf('tom'), isNull);
+      expect(held.projectOf('gil'), 'clinic');
+      expect(held.leads('adi'), 'agent-company');
+    });
+
+    testWidgets('the page of its project lists only who works for it by name', (tester) async {
+      await productApp(tester, language: 'he', backend: _Backend(held), home: const ProjectScreen(projectId: 'clinic'));
+      expect(find.text('גיל'), findsOneWidget);
+      expect(find.textContaining('תום'), findsNothing);
     });
 
     test('it keeps its own name, hue and group', () {

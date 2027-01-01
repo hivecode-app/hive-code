@@ -250,9 +250,10 @@ class CompanyData {
       identityId != managerId && teamId == identities[managerId]?.teamId ? kCompanyTone : teamTone(teamId);
 
   /// The active project [identityId] leads; null for the main manager and anyone who leads none.
-  String? leads(String identityId) => identityId == managerId
-      ? null
-      : activeProjects.where((p) => teams[p.teamId ?? p.id]?.leadId == identityId).firstOrNull?.id;
+  String? leads(String identityId) {
+    final project = identityId == managerId ? null : this.project(projectOf(identityId));
+    return project != null && teams[project.teamId ?? project.id]?.leadId == identityId ? project.id : null;
+  }
 
   /// A finished task worker (APP-SPEC §4.3): its conversation shows "סיים" and goes below the live ones.
   bool isDone(String identityId) => who(identityId).temp && presence[identityId]?.status == WorkerStatus.done;

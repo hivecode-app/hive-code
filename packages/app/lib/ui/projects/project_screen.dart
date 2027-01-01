@@ -37,10 +37,11 @@ class _ProjectScreenState extends State<ProjectScreen> {
     final d = StoreScope.of(context).data!;
     final p = context.p;
     final proj = d.projects.where((x) => x.id == widget.projectId).firstOrNull;
-    // A project held by a standing team has no team of its own yet: that team's people are not its members.
-    final found = d.teams[proj?.teamId ?? widget.teamId], team = proj != null && found?.permanent == true ? null : found;
-    final leadId = team?.leadId;
-    final members = [for (final i in d.identities.values) if (team != null && i.teamId == team.id) i.id];
+    final team = d.teams[proj?.teamId ?? widget.teamId];
+    // A project held by a standing team has no team of its own yet: of that team, only who works for it by name is a member.
+    final held = proj != null && team?.permanent == true;
+    final members = [for (final i in d.identities.values) if (team != null && i.teamId == team.id && (!held || i.project == proj.id)) i.id];
+    final leadId = !held || members.contains(team?.leadId) ? team?.leadId : null;
     int rank(String id) {
       if (id == leadId) return 0;
       final s = d.presence[id]?.status ?? WorkerStatus.resting;
