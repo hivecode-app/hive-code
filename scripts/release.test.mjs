@@ -93,7 +93,7 @@ test('the two halves: the build gets no key, and the signing runs no Flutter', (
   writeFileSync(key, 'storeFile=/old.jks\nstorePassword=s3=cret\nkeyAlias=company\nkeyPassword=other\nstoreFile=/new.jks\n');
   const signed = sign('1.2.3');
   assert.equal(signed.status, 0, signed.stderr);
-  assert.match(signed.lines.join('\n'), /^apksigner sign --ks \/new\.jks --ks-key-alias company --ks-pass env:KS_PASS --key-pass env:KEY_PASS \S+\/app\.apk s3=cret other$/);
+  assert.match(signed.lines.join('\n'), /^apksigner sign --ks \/new\.jks --ks-key-alias company --ks-pass env:KS_PASS --key-pass env:KEY_PASS --v3-signing-enabled false \S+\/app\.apk s3=cret other$/);
   sh(out, 'sha256sum', '-c', 'SHA256SUMS');
   sh(out, 'tar', '-xzf', 'agent-company-v1.2.3.tar.gz');
   const top = join(out, 'agent-company-v1.2.3');
