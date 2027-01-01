@@ -2,13 +2,13 @@
 // side hangs ends on the server by itself (probe-ssh.ts bounded).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { q, runSsh } from '../src/nodes.ts';
 import { setSpawnerEnabled } from '../src/spawner.ts';
-import { bounded, boundedCommand, probeSsh, remoteSeconds } from '../src/probe-ssh.ts';
+import { bounded, boundedCommand, cleanupOnEnd, probeSsh, remoteSeconds } from '../src/probe-ssh.ts';
 import { registerProbeKinds, runLimitMs, type ProbeOutcome, type ProbeSpec } from '../src/probes.ts';
 import { makeEnv, until } from './helpers.ts';
 
@@ -69,11 +69,26 @@ test('probe ssh: a command that answers is as it was: output, stdin, exit code a
 test('probe ssh: a script that is ended cleans up after itself (its EXIT trap runs), and one that ignores TERM is killed', async () => {
   await server(async (pids, dir) => {
     const t = join(dir, 'scratch');
-    await assert.rejects(probeSsh([...ARGS, 'bash -s'], `mkdir ${t}; trap 'rm -rf ${t}' EXIT; echo $$ >> ${dir}/pids; sleep 600 & sleep 600`, 4_000), /נעצרה על השרת/);
+    await assert.rejects(probeSsh([...ARGS, 'bash -s'], `mkdir ${t}; ${cleanupOnEnd(`rm -rf ${t}`)}\necho $$ >> ${dir}/pids; sleep 600 & sleep 600`, 4_000), /נעצרה על השרת/);
     await until(() => !existsSync(t) && !pids().some(alive), 'cleaned');
     await assert.rejects(runSsh([...ARGS, boundedCommand(`trap '' TERM; echo $$ >> ${dir}/pids; while :; do sleep 0.2; done`, 1)], undefined, 20_000), { code: 137 });
     await until(() => !pids().some(alive), 'killed');
   });
+});
+
+test('probe ssh: the cleanup of a script that is ended is not ended with it, in bash or in sh', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'probe-ssh-'));
+  try {
+    // `timeout` sends TERM twice, close together. Many at once, since a single run seldom shows it.
+    const left = await Promise.all(Array.from({ length: 40 }, async (_, i) => {
+      const t = join(dir, `scratch-${i}`);
+      const c = spawn('setsid', ['--wait', 'timeout', '-k', '10', '2', i % 2 ? 'sh' : 'bash', '-c', `mkdir ${t}\n${cleanupOnEnd(`rm -rf ${t}`)}\n: > ${t}.ready\nsleep 600 & sleep 600`], { stdio: 'ignore' });
+      await new Promise((r) => c.on('close', r));
+      return existsSync(`${t}.ready`) ? existsSync(t) : null; // null: its time was up before it set the trap
+    }));
+    assert.ok(left.includes(false), 'some ran');
+    assert.equal(left.filter(Boolean).length, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('probe ssh: a server with no `timeout`, or one without -k, runs the command as ssh alone would; the login shell reads only plain words', async () => {
