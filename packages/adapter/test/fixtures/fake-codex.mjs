@@ -88,6 +88,12 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         if (hooks === 'no-pre') break;
         notice('item/completed', { threadId: 'thread-test', item: { ...item, status: 'completed', aggregatedOutput: 'hi' } });
       }
+      if (text === 'plan') {
+        const plan = (threadId, ...plan) => notice('turn/plan/updated', { threadId, turnId: id, explanation: null, plan });
+        plan('thread-test', { step: 'א', status: 'inProgress' }, { step: 'ב', status: 'pending' });
+        plan('another-thread', { step: 'SUB', status: 'inProgress' });
+        plan('thread-test', { step: 'א', status: 'completed' }, { step: 'ב', status: 'inProgress' });
+      }
       if (text === 'two calls') { call(1000, 0, 10); call(1500, 900, 20); }
       if (text === 'long') { call(9000, 0, 10); compact(); call(3100, 100, 20); }
       if (text === 'compact then fail') { call(9000, 0, 10); compact(); finish('failed'); break; }

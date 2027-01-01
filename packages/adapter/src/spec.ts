@@ -41,6 +41,8 @@ export interface ShiftSpec {
   reviewModel?: string;
   /** Claude: `auto` = Claude Code's classifier checks each action. Absent = bypassPermissions. */
   permissionMode?: 'auto';
+  /** Claude: the worker has a task, so its step list is on (CLAUDE_CODE_ENABLE_TODO_TOOLS; off by default on Opus 5.6). */
+  steps?: boolean;
   extraArgs?: string[];
 }
 
@@ -187,6 +189,7 @@ export function buildEnv(spec: ShiftSpec, base: NodeJS.ProcessEnv = process.env)
     // between CI runs and reviews) grew to 625k (27/10). hq compacts a quiet shift at 250k with its own instructions
     // (rotation.ts); this catches the rest a little above it. spec.env can override it.
     CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(AUTO_COMPACT_WINDOW),
+    ...(spec.steps ? { CLAUDE_CODE_ENABLE_TODO_TOOLS: '1' } : {}),
     COMPANY_IDENTITY: spec.identity,
     COMPANY_SHIFT: spec.shift,
     COMPANY_SESSION_ID: spec.sessionId,

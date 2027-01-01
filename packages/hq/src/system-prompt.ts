@@ -143,6 +143,10 @@ export function taskSteps(project: string | null, companyDir: string, o: { stand
 export const LAST_HANDOFF = 'short and factual, for yourself: later questions about the task are answered from it, not from this conversation. `asked`: what was asked, with what changed on the way; '
   + '`done`; `decisions`, each with its reason; `rejected`: what was tried or considered and dropped, and why; `checked` and `not_checked`; `next`: what is left; `refs`: the PR and the main files';
 
+/** The agent's own step list, which hq reads (task-steps.ts). It goes with the task's message: in the system prompt none of six measured runs wrote a list, in the message all did. */
+export const stepList = (n: CompanyNames): string => `**A task of several steps starts with your own step list** (\`TaskCreate\` and \`TaskUpdate\`, or \`update_plan\`): before the work, write its 3 to 7 steps, then mark each one when you start it and when it is done. `
+  + `It is what ${n.owner.name} sees as the progress of the task, so a name is a few plain words in ${LANGUAGE_NAME[n.language]} on what gets done, without internal terms, file names or commands. Nothing else has to be updated there, and a task of one step needs no list.`;
+
 /** A task worker whose task is done, talking with the owner in a new session: what it knows is the brief (finished-brief.ts). */
 function finishedWorker(i: IdentityRow, brief: string): string {
   return [

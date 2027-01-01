@@ -4,14 +4,14 @@ import { setupMayRun } from './onboarding.ts';
 //  - counts a lead idle with no task outside the work slots, and rests it when a task waits for a slot (#128);
 //  - escalates unanswered blocking asks to the manager (A.4: 10 min by day, immediately at night);
 //  - lets night.ts (B.16) scope the queue, add the night note and measure empty slots after every fill.
-import { AUTO_MODE_MIN_VERSION, ENGINE_ROOT as ENGINE, g, OWNER, pre } from '@company/shared';
+import { loadNames, AUTO_MODE_MIN_VERSION, ENGINE_ROOT as ENGINE, g, OWNER, pre } from '@company/shared';
 import { capacityFor, type HqConfig } from './config.ts';
 import type { Store } from './store.ts';
 import { pendingFor, waitingLine, type Mailbox } from './mailbox.ts';
 import { lastHandoff } from './finished-brief.ts';
 import { MODEL_FRESH, ShiftBusyError, type ShiftManager, type ShiftRow } from './shifts.ts';
 import { ensureRuntimeIdentity, getIdentity, isStandingWorker, projectLead, taskWorkerName } from './org.ts';
-import { HELPER_TEAM, LAST_HANDOFF, taskSteps } from './system-prompt.ts';
+import { HELPER_TEAM, LAST_HANDOFF, stepList, taskSteps } from './system-prompt.ts';
 import { loadInfo, memInfoMb, type MemInfo } from './proc.ts';
 import { existsSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
@@ -1204,7 +1204,7 @@ export class Scheduler {
     const stopped = this.briefHeld(t.id);
     this.mailbox.tell({ msg_id: `task-${t.id}-${row.id}-${row.started_at}`, from: openedBy ?? lead ?? 'hq', to: identity, priority: 'next',
       body: [stopped ? `משימה ${t.id} ממשיכה מה-\`handoff\`. ההנחיה המקורית לא מצורפת בכוונה: מנגנון הבטיחות עצר בקשה בשיחה קודמת שלה. מה שנעצר נשאר סגור, ואם חסר משהו להמשך, שואלים את מי שפתח את המשימה.`
-        : `Task ${t.ref ?? `#${t.id}`}: ${t.title}`, suspended, ws?.note, assigned ? this.standingNote(t, openedBy ?? lead) : null, stopped ? null : t.body, checksNote(this.store, t.id, { words: !stopped }), this.promptNote(), stopped ? null : context]
+        : `Task ${t.ref ?? `#${t.id}`}: ${t.title}`, suspended, ws?.note, assigned ? this.standingNote(t, openedBy ?? lead) : null, stopped ? null : t.body, checksNote(this.store, t.id, { words: !stopped }), this.promptNote(), stepList(loadNames(this.cfg.companyDir, this.cfg.managerId)), stopped ? null : context]
         .filter(Boolean).join('\n\n') });
     return true;
   }

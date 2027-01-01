@@ -9,6 +9,7 @@ export const TRUNCATION_MARK = '…[truncated, see recall]';
 
 const SECTIONS: ReadonlyArray<{ key: keyof typeof PRIME_BUDGETS; heading: string }> = [
   { key: 'handoff', heading: '## Handoff from the previous shift' },
+  { key: 'steps', heading: '## Step list from the previous conversation' },
   { key: 'directives', heading: '## New directives' },
   { key: 'topRecord', heading: '## Most relevant record' },
   { key: 'memoryIndex', heading: '## Memory index' },
