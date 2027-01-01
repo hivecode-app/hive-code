@@ -1,6 +1,6 @@
 // Tool catalogue of the `company` MCP server (B.4, B.3, B.6). Every tool but
 // recall is a write: it goes to the local WAL, and is answered with hq's verdict, or {queued:true} when hq does not answer in time (rpc.ts).
-import { DEFAULT_NAMES, g, isWrongLanguageTitle, languageReason, wrongLanguageLines, UI_TERMS, uiTermsLine } from '@company/shared';
+import { DEFAULT_NAMES, g, isWrongLanguageTitle, LANGUAGE_NAME, languageReason, wrongLanguageLines, UI_TERMS, uiTermsLine } from '@company/shared';
 import type { CompanyNames, OpName, OwnerLanguage } from '@company/shared';
 
 type Schema = Record<string, unknown>;
@@ -288,7 +288,7 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
     tool('release', 'Give back a place that `reserve` gave, or leave the queue. A command that ended already gave its place back.', {
       lease: s('lease-N, the lease id'),
     }, ['lease']),
-    tool('open_ticket', 'Open an issue in a repo.', {
+    tool('open_ticket', 'Open an issue in a repo' + (n.githubLanguage === 'en' ? '.' : `, its title and body in ${LANGUAGE_NAME[n.githubLanguage]}.`), {
       repo: s('owner/repo'),
       title: s('Title'),
       body: s('Body'),
@@ -339,7 +339,7 @@ export function validateArgs(def: ToolDef, args: unknown): string | null {
 }
 
 /** Everything a person reads goes out in the owner's language (dir-0002, #51): message text by line, titles whole.
- *  `open_ticket` is not here: an issue is written to GitHub, and that is English. */
+ *  `open_ticket` is not here: an issue is written to GitHub, in `github_language` (English by default). */
 const PERSON_TEXT: Partial<Record<ToolDef['name'], string[]>> = {
   show: ['note'], tell: ['body'], ask: ['question'], withdraw_ask: ['note'], withdraw_go: ['note'], request_go: ['what'], open_team: ['purpose', 'goal'], status: ['stopped'], request_access: ['why'], reserve: ['note'],
 };

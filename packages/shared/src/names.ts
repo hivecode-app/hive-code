@@ -17,6 +17,8 @@ export interface CompanyNames {
   composer?: NamedPerson;
   /** The owner's language (org.yaml `owner_language`, set from the app's language at setup): what every worker writes to him in. */
   language: OwnerLanguage;
+  /** What workers write on GitHub for people to read: PR titles and bodies, issues, review comments (org.yaml `github_language`). English without it. */
+  githubLanguage: OwnerLanguage;
 }
 
 /** Without org.yaml values: a phrase that still reads right after a Hebrew prefix (ל, מ, ש). */
@@ -24,6 +26,7 @@ export const DEFAULT_NAMES: CompanyNames = {
   owner: { id: 'owner', name: 'בעל החברה', gender: 'male' },
   manager: { id: 'manager', name: 'מנהל החברה', gender: 'male' },
   language: 'en',
+  githubLanguage: 'en',
 };
 
 /** The form for this person's gender: g(owner, 'סגר', 'סגרה'). */
@@ -48,6 +51,7 @@ export function namesFromOrg(org: unknown, managerId?: string): CompanyNames {
     manager: { id: mId, name: str(m?.name) ?? DEFAULT_NAMES.manager.name, gender: gender(m?.gender) },
     ...(c && str(c.id) ? { composer: person(c) } : {}),
     language: ownerLanguage(o.owner_language),
+    githubLanguage: ownerLanguage(o.github_language),
   };
 }
 
