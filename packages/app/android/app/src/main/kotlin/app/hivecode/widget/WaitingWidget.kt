@@ -24,8 +24,9 @@ class WaitingWidget : AppWidgetProvider() {
         /** Saves the widget's view model; called on every refresh so onUpdate never needs the network. */
         fun store(context: Context, snap: Snapshot) {
             val prefs = Prefs(context)
-            val top = snap.items.firstOrNull()
-            prefs.widgetCount = WaitingCount.flutter ?: snap.items.size
+            val waiting = WaitingCount.waiting(snap.items)
+            val top = waiting.firstOrNull()
+            prefs.widgetCount = WaitingCount.flutter ?: waiting.size
             prefs.widgetTopName = top?.let { snap.identities[it.from ?: SYSTEM_IDENTITY]?.name ?: it.from?.takeIf { f -> f != SYSTEM_IDENTITY } ?: Wording.SYSTEM_NAME }
             prefs.widgetTopLine = top?.let { NotificationPoster.messageText(it, snap) }
         }

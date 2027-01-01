@@ -114,24 +114,10 @@ class CompanyData {
   List<RecentLine> recent = [];
 
   /// What asks him now: the one source for "מחכה לך" (the chip, each chat's third line, the counts, the badge). An
-  /// answered one, or a GO a newer one replaced, leaves all of them at once.
-  List<WaitItem> get needsYou => [for (final w in waiting) if ((w.state == WaitState.open || w.state == WaitState.pending) && !superseded(w)) w];
+  /// answered one leaves all of them at once. Every open request asks by itself: a newer one of the same worker never
+  /// hides an older one. What a new request replaces, its worker closes (`withdraw_go`), and hq stops listing it.
+  List<WaitItem> get needsYou => [for (final w in waiting) if (w.state == WaitState.open || w.state == WaitState.pending) w];
   int get waitingCount => needsYou.length;
-
-  /// A GO request with a newer one open from the same worker (#258): only the newest asks him; the older
-  /// ones fold to "הוחלפה בבקשה חדשה" and leave "מחכה לך".
-  bool superseded(WaitItem w) {
-    if (w.kind != WaitKind.go) return false;
-    bool open(WaitItem x) => x.state == WaitState.open || x.state == WaitState.pending || x.state == WaitState.notNow;
-    return waiting.any((x) => !identical(x, w) && x.kind == WaitKind.go && x.from == w.from && open(x) && _newer(x, w));
-  }
-
-  /// Raised after: by hq's time, else by its inbox id, else by its place in the list.
-  bool _newer(WaitItem a, WaitItem b) {
-    if (a.createdAt != null && b.createdAt != null && a.createdAt != b.createdAt) return a.createdAt!.isAfter(b.createdAt!);
-    if (a.inboxId != null && b.inboxId != null) return a.inboxId! > b.inboxId!;
-    return waiting.indexOf(a) > waiting.indexOf(b);
-  }
 
   /// The number on "שיחות" and the app icon: unread messages, muted conversations left out (as in WhatsApp).
   int get unreadCount => conversations.fold(0, (n, c) => c.muted ? n : n + c.unread);
