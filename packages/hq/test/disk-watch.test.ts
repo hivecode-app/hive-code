@@ -226,3 +226,14 @@ test('a node over the threshold: the worktrees no task holds there go before the
   await hq.diskWatch.sweep();
   assert.deepEqual(log, ['leftovers n2', 'clean n2 closed=']);
 });
+
+test('a node whose leftovers\' sweep hangs is cleaned all the same', async () => {
+  const { hq } = await makeEnv({ org: ORG(true), noStart: false });
+  const log: string[] = [];
+  hq.leftovers.sweepNode = () => new Promise(() => {});
+  hq.diskWatch.leftoversWaitMs = 20;
+  hq.diskWatch.machines = () => [fake('n2', [95, 94], log)];
+  await hq.diskWatch.sweep();
+  assert.deepEqual(log, ['clean n2 closed=']);
+  assert.equal(hq.inbox.open().filter((i) => i.kind === 'incident').length, 1, 'and the alert comes');
+});

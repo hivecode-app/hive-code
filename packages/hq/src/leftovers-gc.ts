@@ -5,9 +5,10 @@
 // sat in /tmp too. Now, every hour, for every checkout of every charter on this machine, and on every node that is not
 // portable (side directories are left on those servers too, and nothing else collects them):
 //   - a worktree in <checkout>/<worktree_dir> that no task holds (a task's own is closed when the task is), that nothing
-//     changed for 24 hours and that no process has as its cwd, is closed like a task's: uncommitted work to
+//     changed for 24 hours and that no process of the same user has as its cwd, is closed like a task's: uncommitted work to
 //     refs/company/preserved/<name>, then `git worktree remove` without --force (Workspaces.close). A task holds it by the
-//     path on its row, or by its number (t<N>) in the directory's name or in the branch's;
+//     path on its row, or by its number (t<N>) in the directory's name or in the branch's. One with another worktree or repository inside
+//     stays: git ignores it there, so nothing of it would be kept;
 //   - one of a repository inside the checkout goes the same way, through that repository, and only when
 //     it carries the number of a task that is done;
 //   - what is left and should not be (a close that failed, a locked worktree, a directory there that is not a
@@ -19,6 +20,7 @@
 // knows of the tasks sent along. A node's work stays there: the branch and refs/company/preserved/<name> in its repository.
 // The automation is `leftovers-gc` in org.yaml; off, nothing is read and nothing is removed.
 import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { readdir } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { hostname } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -37,6 +39,8 @@ export const DB_COPY_MAX_MS = 48 * 3600_000;
 export const DB_COPIES = 'db-copies';
 /** This many sweeps of a node failing in a row: its owner hears, once. */
 export const NODE_FAILS = 3;
+/** nestedGit looks into this many directories of one worktree. */
+export const NESTED_DIRS = 20_000;
 
 export interface WorktreeEntry { path: string; branch: string | null; locked: boolean; prunable: boolean }
 
@@ -51,6 +55,23 @@ export function parseWorktreeList(out: string): WorktreeEntry[] {
   }).filter((w) => !!w.path);
 }
 
+/** A linked worktree's directory inside its repository's .git, by its `.git` file; null when it has none. */
+function adminDir(path: string): string | null {
+  try {
+    const m = /^gitdir: (.+)$/m.exec(readFileSync(join(path, '.git'), 'utf8'));
+    return m ? resolve(path, m[1]!.trim()) : null;
+  } catch { return null; }
+}
+
+/** The branch a detached worktree goes back to when its rebase or bisect ends (git lists it with no branch meanwhile). */
+export function pausedBranch(path: string): string | null {
+  const admin = adminDir(path);
+  for (const f of admin ? ['rebase-merge/head-name', 'rebase-apply/head-name', 'BISECT_START'] : []) {
+    try { return readFileSync(join(admin!, f), 'utf8').trim().replace(/^refs\/heads\//, ''); } catch { /* not in one */ }
+  }
+  return null;
+}
+
 /**
  * The last change git or a worker made in a worktree: its top dir, its admin dir's index, HEAD and reflog, and `files`
  * (relative): what `git status` shows changed or untracked, and the ignored entries (.env, a local db, node_modules), so
@@ -61,14 +82,12 @@ export function lastActivity(path: string, files: string[] = []): number {
   const see = (p: string) => { try { t = Math.max(t, lstatSync(p).mtimeMs); } catch { /* not there */ } };
   see(path);
   for (const f of files) see(join(path, f));
-  try {
-    const m = /^gitdir: (.+)$/m.exec(readFileSync(join(path, '.git'), 'utf8'));
-    if (m) { const admin = resolve(path, m[1]!.trim()); for (const f of ['index', 'HEAD', join('logs', 'HEAD')]) see(join(admin, f)); }
-  } catch { /* no .git file */ }
+  const admin = adminDir(path);
+  if (admin) for (const f of ['index', 'HEAD', join('logs', 'HEAD')]) see(join(admin, f));
   return t;
 }
 
-/** The cwd of every process we may read. null when /proc does not look like the machine's: not knowing is not "free". */
+/** The cwd of every process we may read: those of the same user. null when /proc does not look like the machine's: not knowing is not "free". */
 export function processCwds(proc = '/proc'): string[] | null {
   let pids: string[];
   try { pids = readdirSync(proc).filter((n) => /^\d+$/.test(n)); } catch { return null; }
@@ -107,12 +126,13 @@ export function linkedWorktreeRepo(path: string): string | null {
   } catch { return null; }
 }
 
-export interface Problem { kind: 'close_failed' | 'locked' | 'not_worktree' | 'stale_task'; path: string; detail: string }
+export interface Problem { kind: 'close_failed' | 'locked' | 'nested' | 'not_worktree' | 'stale_task'; path: string; detail: string }
 /** `unpushed`: commits on its HEAD that are on no remote branch (null = not known). They stay on its branch, or in the preserved ref when it had none. */
 export interface Removed { path: string; branch: string | null; branchDeleted: boolean; preserved: string | null; ignored: string[]; unpushed: number | null }
 /** A worktree that stays, and why (a dry run only). */
 export interface Kept { path: string; branch: string | null; why: string }
-export interface WorktreeSweep { removed: Removed[]; problems: Problem[]; skipped: string[]; partial: boolean; kept?: Kept[] }
+/** `partial`: cut by its time limit, before the worktree `stoppedAt`. `blind`: no usable /proc, so nothing was removed. */
+export interface WorktreeSweep { removed: Removed[]; problems: Problem[]; skipped: string[]; partial: boolean; stoppedAt?: string; blind?: boolean; kept?: Kept[] }
 export interface SweepResult extends WorktreeSweep { dbCopies: string[] }
 
 export interface SweepCheckout { path: string; worktreeDir: string; defaultBranch: string }
@@ -129,7 +149,7 @@ export interface TaskFacts {
   /** Every task row that names a worktree. */
   worktrees: { id: number; state: string; updatedAt: number; path: string; machine: string }[];
 }
-export interface SweepInput { checkouts: SweepCheckout[]; facts: TaskFacts; dryRun?: boolean; deadlineMs?: number }
+export interface SweepInput { checkouts: SweepCheckout[]; facts: TaskFacts; dryRun?: boolean; deadlineMs?: number; /** Where the last sweep stopped: this one starts there. */ from?: string }
 
 const hasEnded = (state: string) => state === 'done' || state === 'closed';
 
@@ -147,26 +167,54 @@ async function touched(git: Git, path: string): Promise<string[]> {
 }
 
 /**
+ * A git repository or worktree in what git does not track in a worktree, ignored or not: close() keeps none of it.
+ * node_modules is passed over (packages, and too many). Past NESTED_DIRS the answer is the worktree itself: not known.
+ */
+async function nestedGit(git: Git, path: string): Promise<string | null> {
+  const others = await git(path, ['ls-files', '-z', '--others', '--directory']).catch(() => null);
+  if (others == null) return path;
+  const dirs = zPaths(others, false).filter((p) => p.endsWith('/')).map((p) => join(path, p.slice(0, -1)));
+  for (let i = 0; i < dirs.length; i++) {
+    if (i >= NESTED_DIRS) return path;
+    if (basename(dirs[i]!) === 'node_modules') continue;
+    const entries = await readdir(dirs[i]!, { withFileTypes: true }).catch(() => []);
+    if (entries.some((e) => e.name === '.git')) return dirs[i]!;
+    for (const e of entries) if (e.isDirectory()) dirs.push(join(dirs[i]!, e.name));
+  }
+  return null;
+}
+
+/** The same list, from `i` on and then round to its start. */
+const startAt = <T>(list: T[], i: number): T[] => (i > 0 ? [...list.slice(i), ...list.slice(0, i)] : list);
+
+/**
  * One machine's worktrees, against hq's tasks. A dry run changes nothing: `removed` is what would go, `kept` what stays
  * and why. Past `deadlineMs` it starts nothing new (`partial`): on a node nobody is left to stop it once ssh gave up.
+ * `freshFacts` is read again right before each removal. A node has only the facts it was sent: the side worktree of a
+ * task reopened after that can still be closed until the sweep ends, with its work kept as always.
  */
-export async function sweepWorktrees(input: SweepInput, deps: { git: Git; workspaces: Pick<Workspaces, 'close' | 'lockReason'>; cwds: () => string[] | null }): Promise<WorktreeSweep> {
+export async function sweepWorktrees(input: SweepInput, deps: { git: Git; workspaces: Pick<Workspaces, 'close' | 'lockReason'>; cwds: () => string[] | null; freshFacts?: () => TaskFacts }): Promise<WorktreeSweep> {
   const { git, workspaces } = deps;
   const { facts, dryRun = false } = input;
   const { now } = facts;
   const res: WorktreeSweep = { removed: [], problems: [], skipped: [], partial: false, ...(dryRun ? { kept: [] } : {}) };
   const until = input.deadlineMs ? Date.now() + input.deadlineMs : Infinity;
-  if (!deps.cwds()) res.skipped.push('אין /proc של המכונה: לא ידוע מי עובד באיזה worktree, לא הוסר כלום');
+  if (!deps.cwds()) { res.blind = true; res.skipped.push('אין /proc של המכונה: לא ידוע מי עובד באיזה worktree, לא הוסר כלום'); }
   const real = (p: string) => { try { return realpathSync(p); } catch { return resolve(p); } };
-  const open = new Set(facts.open), justEnded = new Set(facts.justEnded);
+  const justEnded = new Set(facts.justEnded);
   // Every task's worktree, as the disk sees it (a stored path through a symlink is the same tree).
-  const rows = new Map<string, TaskFacts['worktrees']>();
-  for (const t of facts.worktrees) rows.set(real(t.path), [...(rows.get(real(t.path)) ?? []), t]);
+  const byPath = (f: TaskFacts) => {
+    const rows = new Map<string, TaskFacts['worktrees']>();
+    for (const t of f.worktrees) rows.set(real(t.path), [...(rows.get(real(t.path)) ?? []), t]);
+    return rows;
+  };
+  const atStart = { open: new Set(facts.open), rows: byPath(facts) };
 
   /** One linked worktree. `inner`: of a repository inside the checkout, not of the checkout itself. */
-  const one = async (w: WorktreeEntry, defaultBranch: string, inner: boolean) => {
+  const one = async (w: WorktreeEntry, defaultBranch: string, inner: boolean, linked: WorktreeEntry[]) => {
     const keep = (why: string) => { res.kept?.push({ path: w.path, branch: w.branch, why }); };
-    const mine = rows.get(real(w.path)) ?? [];
+    const self = real(w.path);
+    const mine = atStart.rows.get(self) ?? [];
     const quiet = async (files: boolean) => now - lastActivity(w.path, files ? await touched(git, w.path) : []) >= ORPHAN_QUIET_MS;
     const holder = mine.find((t) => !hasEnded(t.state));
     if (holder) {
@@ -184,18 +232,34 @@ export async function sweepWorktrees(input: SweepInput, deps: { git: Git; worksp
     }
     // A task that opened one more worktree by hand (company-t12-fix, or a directory `release` on the branch
     // t12-release; often in another checkout): kept while that task is open.
-    const ns = taskNumbers(basename(w.path), w.branch);
-    const owner = ns.find((n) => open.has(n));
-    if (owner) return keep(`תיקייה צדדית של משימה #${owner}, שפתוחה`);
+    const ns = taskNumbers(basename(w.path), w.branch ?? pausedBranch(w.path));
+    const heldBy = ({ open, rows }: typeof atStart): string | null => {
+      const owner = ns.find((n) => open.has(n)) ?? rows.get(self)?.find((t) => !hasEnded(t.state))?.id;
+      if (owner) return `תיקייה צדדית של משימה #${owner}, שפתוחה`;
+      const inside = [...rows].find(([p]) => p !== self && under(p, self));
+      return inside ? `ה-worktree של משימה #${inside[1][0]!.id} בתוכו` : null;
+    };
+    const held = heldBy(atStart);
+    if (held) return keep(held);
     if (inner && !(ns.length && ns.every((n) => n > 0 && n <= facts.lastTask))) return keep('של מאגר פנימי, בלי מספר של משימה שהסתיימה');
     // hq's own lock (HQ_LOCK) on a tree no task holds: close() lifts it like any. One a person put stays.
     if (w.locked && workspaces.lockReason(w.path) !== HQ_LOCK) { res.problems.push({ kind: 'locked', path: w.path, detail: 'נעול (`git worktree lock`): לא מסירים' }); return keep('נעול ביד'); }
     if (!(await quiet(true))) return keep('השתנה ב-24 השעות האחרונות');
+    const nested = linked.find((l) => real(l.path) !== self && under(real(l.path), self))?.path ?? await nestedGit(git, w.path);
+    if (nested) {
+      const detail = nested === w.path ? 'לא ידוע אם יש בו מאגר git אחר (יותר מדי תיקיות לבדיקה): לא מסירים' : `יש בו מאגר או worktree אחר, \`${nested}\`, שההסרה לא הייתה שומרת`;
+      res.problems.push({ kind: 'nested', path: w.path, detail });
+      return keep(detail);
+    }
     const unpushed = await git(w.path, ['rev-list', '--count', 'HEAD', '--not', '--remotes']).then((o) => Number(o.trim()), () => null);
     // Who works where, read now and not once per sweep: a sweep takes minutes, and a process may have come in meanwhile.
     const cwds = deps.cwds();
     if (!cwds) return keep('לא ידוע מי עובד בו');
-    if (cwds.some((d) => under(d, real(w.path)) || under(d, w.path))) return keep('תהליך עובד בו');
+    if (cwds.some((d) => under(d, self) || under(d, w.path))) return keep('תהליך עובד בו');
+    // And so for the tasks: one may have been opened again since the sweep began.
+    const fresh = deps.freshFacts?.();
+    const heldNow = fresh && heldBy({ open: new Set(fresh.open), rows: byPath(fresh) });
+    if (heldNow) return keep(heldNow);
     // A worker's own branch is never deleted here, even with nothing beyond main: only company-*,
     // and none of an inner repository, whose default branch no charter names.
     const keepBranch = inner || !w.branch?.startsWith('company-');
@@ -210,17 +274,18 @@ export async function sweepWorktrees(input: SweepInput, deps: { git: Git; worksp
     else if (r.error !== 'missing') res.problems.push({ kind: 'close_failed', path: w.path, detail: (r.error ?? '').slice(0, 300) });
   };
 
-  const late = () => {
+  const late = (at: string) => {
     if (Date.now() < until) return false;
-    if (!res.partial) res.skipped.push('נגמר הזמן של הסריקה: השאר בסריקה הבאה');
+    if (!res.partial) { res.stoppedAt = at; res.skipped.push('נגמר הזמן של הסריקה: השאר בסריקה הבאה'); }
     return (res.partial = true);
   };
   const seen = new Set<string>();
-  for (const c of input.checkouts) {
+  const first = input.checkouts.findIndex((c) => input.from && under(input.from, join(c.path, c.worktreeDir)));
+  for (const c of startAt(input.checkouts, first)) {
     const wtDir = join(c.path, c.worktreeDir);
     if (seen.has(wtDir) || !existsSync(join(c.path, '.git')) || !existsSync(wtDir)) continue;
     seen.add(wtDir);
-    if (late()) break;
+    if (late(wtDir)) break;
     let list: WorktreeEntry[];
     try {
       if (!dryRun) await git(c.path, ['worktree', 'prune']); // records of directories that are gone
@@ -247,8 +312,12 @@ export async function sweepWorktrees(input: SweepInput, deps: { git: Git; worksp
       if (taskNumbers(name).some((n) => justEnded.has(n))) continue;
       strays.push(p);
     }
-    for (const w of mine) { if (late()) break; await one(w, c.defaultBranch, false); }
-    for (const w of inner) { if (late()) break; await one(w, c.defaultBranch, true); }
+    const all = [...mine, ...inner];
+    const at = (w: WorktreeEntry) => join(wtDir, basename(w.path));
+    for (const w of startAt(all, all.findIndex((x) => at(x) === input.from))) {
+      if (late(at(w))) break;
+      await one(w, c.defaultBranch, inner.includes(w), list);
+    }
     // Looked at again after the closes above: a directory a close removed meanwhile is not a leftover.
     for (const p of strays) {
       if (!existsSync(p) || linkedWorktreeRepo(p)) continue;
@@ -345,7 +414,7 @@ export class LeftoversGc {
     if (!this.enabled()) return null;
     const facts = this.facts(LOCAL);
     const chats = this.chatDirs(LOCAL);
-    const swept = await sweepWorktrees({ checkouts: this.checkoutsOf(this.charters()), facts }, { git: this.git, workspaces: this.workspaces, cwds: () => this.cwds() });
+    const swept = await sweepWorktrees({ checkouts: this.checkoutsOf(this.charters()), facts }, { git: this.git, workspaces: this.workspaces, cwds: () => this.cwds(), freshFacts: () => this.facts(LOCAL) });
     const res: SweepResult = { ...this.withoutChats(LOCAL, chats, swept), dbCopies: this.sweepDbCopies(facts.now) };
     this.hq.store.emit('leftovers.swept', null, res);
     this.report(LOCAL, res);
@@ -372,11 +441,13 @@ export class LeftoversGc {
     const run = (async () => {
       try {
         const chats = this.chatDirs(name);
-        const swept = await this.hq.scheduler.workspacesFor(name).sweep?.({ checkouts: this.checkoutsOf(this.allCharters()), facts: this.facts(name) });
+        const swept = await this.hq.scheduler.workspacesFor(name).sweep?.({ checkouts: this.checkoutsOf(this.allCharters()), facts: this.facts(name), from: this.hq.store.getMeta(`leftovers_gc.from.${name}`) || undefined });
         if (!swept) return null;
         const res = this.withoutChats(name, chats, swept);
         this.hq.store.emit('leftovers.swept', null, { machine: name, ...res });
-        this.hq.store.setMeta(`leftovers_gc.failed.${name}`, '0');
+        this.hq.store.setMeta(`leftovers_gc.from.${name}`, res.stoppedAt ?? '');
+        if (res.blind) this.nodeFailed(name, 'no usable /proc there: who works where is not known, so nothing is removed');
+        else this.hq.store.setMeta(`leftovers_gc.failed.${name}`, '0');
         this.report(name, res);
         return res;
       } catch (e) {
@@ -438,7 +509,7 @@ export class LeftoversGc {
     const owner = this.owner();
     const fresh = problems.some((p) => !before.has(key(p)));
     if (!owner || (!fresh && !removed.length)) return;
-    const label: Record<Problem['kind'], string> = { close_failed: 'לא הוסר', locked: 'נעול', not_worktree: 'לא worktree', stale_task: 'משימה תקועה' };
+    const label: Record<Problem['kind'], string> = { close_failed: 'לא הוסר', locked: 'נעול', nested: 'מאגר בפנים', not_worktree: 'לא worktree', stale_task: 'משימה תקועה' };
     const list = createHash('sha1').update([machine, ...problems.map(key), ...removed.map((r) => r.path)].join('\n')).digest('hex').slice(0, 10);
     const gone = removed.slice(0, 30).map((r) => `- \`${r.path}\` · ענף ${!r.branch ? 'אין (detached)' : r.branchDeleted ? `\`${r.branch}\` נמחק (לא היה בו commit מעבר לענף הראשי)` : `\`${r.branch}\` נשאר${r.unpushed ? ` (${r.unpushed} commits שלא ב-origin)` : ''}`}`
       + `${r.preserved ? ` · עבודה שלא קומטה ב-\`${r.preserved}\`` : ''}${r.ignored.length ? ` · נמחקו בלי שמירה (ignored): ${r.ignored.slice(0, 5).map((f) => `\`${f}\``).join(', ')}${r.ignored.length > 5 ? ` ועוד ${r.ignored.length - 5}` : ''}` : ''}`);

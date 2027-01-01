@@ -716,18 +716,36 @@ test('leftovers-gc runs the same rule on every node that is not portable; one th
   } finally { await env.cleanup(); r.cleanup(); }
 });
 
-test('a sweep past its time limit starts nothing new', async () => {
+test('a sweep past its time limit starts nothing new, and the next one starts where it stopped', async () => {
   const r = repo();
   const env = await makeEnv({ projects: { proj: charter(r.checkout) } });
   try {
     env.clock.t = Date.now();
-    const old = join(r.checkout, '.worktrees', 'old');
-    git(r.checkout, 'worktree', 'add', '--quiet', '-b', 'old', old, 'origin/main');
-    age(old, 48);
-    const res = await runOp({ op: 'sweep', companyHome: '/nowhere', sweep: { checkouts: [{ path: r.checkout, worktreeDir: '.worktrees', defaultBranch: 'main' }], facts: env.hq.leftovers.facts('node-a'), deadlineMs: -1 } }) as WorktreeSweep;
+    const { hq } = env;
+    const [old, later] = ['old', 'older'].map((name) => {
+      const p = join(r.checkout, '.worktrees', name);
+      git(r.checkout, 'worktree', 'add', '--quiet', '-b', name, p, 'origin/main');
+      age(p, 48);
+      return p;
+    }) as [string, string];
+    const sweep = (o: Partial<SweepInput>) => runOp({ op: 'sweep', companyHome: '/nowhere', sweep: { checkouts: [{ path: r.checkout, worktreeDir: '.worktrees', defaultBranch: 'main' }], facts: hq.leftovers.facts('node-a'), ...o } }) as Promise<WorktreeSweep>;
+    const res = await sweep({ deadlineMs: -1 });
     assert.equal(res.partial, true);
     assert.deepEqual(res.removed, []);
     assert.equal(existsSync(old), true);
+    assert.equal(res.stoppedAt, join(r.checkout, '.worktrees'));
+    assert.deepEqual((await sweep({ dryRun: true, from: later })).removed.map((x) => x.path), [later, old]);
+
+    const asked: (string | undefined)[] = [];
+    const node = { def: { name: 'node-a' }, status: { up: true } };
+    hq.leftovers.enabled = () => true;
+    hq.scheduler.nodes = { list: [node], get: () => node } as never;
+    (hq.scheduler as unknown as { remoteWs: Map<string, unknown> }).remoteWs.set('node-a', { sweep: async (i: SweepInput) => {
+      asked.push(i.from);
+      return { removed: [], problems: [], skipped: [], partial: asked.length === 1, ...(asked.length === 1 ? { stoppedAt: later } : {}) };
+    } });
+    for (let i = 0; i < 3; i++) await hq.leftovers.sweepNode('node-a');
+    assert.deepEqual(asked, [undefined, later, undefined]);
   } finally { await env.cleanup(); r.cleanup(); }
 });
 
@@ -737,12 +755,12 @@ test('a node whose sweep fails hour after hour: its owner hears once, at the thi
     const { hq, clock } = env;
     hq.leftovers.enabled = () => true;
     hq.leftovers.owner = () => 'yoav';
-    let error: string | null = 'ssh killed (SIGKILL)';
+    let error: string | null = 'ssh killed (SIGKILL)', blind = false;
     const node = { def: { name: 'node-a' }, status: { up: true } };
     hq.scheduler.nodes = { list: [node], get: () => node } as never;
     (hq.scheduler as unknown as { remoteWs: Map<string, unknown> }).remoteWs.set('node-a', { sweep: async () => {
       if (error) throw new Error(error);
-      return { removed: [], problems: [], skipped: [], partial: false };
+      return { removed: [], problems: [], skipped: [], partial: false, blind };
     } });
     const told = () => hq.mailbox.list('yoav').filter((m) => m.id.startsWith('leftovers-gc-failed-node-a'));
     const hours = async (n: number) => { for (let i = 0; i < n; i++) { clock.advance(3600_000); await hq.leftovers.sweepNodes(); } };
@@ -756,6 +774,9 @@ test('a node whose sweep fails hour after hour: its owner hears once, at the thi
     assert.equal(told().length, 1, 'a sweep that worked starts the count again');
     await hours(1);
     assert.equal(told().length, 2);
+    error = null; await hours(1);
+    blind = true; await hours(3);
+    assert.equal(told().length, 3, 'a round with no usable /proc cleans nothing: it failed');
   } finally { await env.cleanup(); }
 });
 
@@ -773,4 +794,80 @@ test('a process that comes into a worktree while the sweep runs keeps it', async
     assert.deepEqual(res.removed.map((x) => x.path), [first]);
     assert.equal(existsSync(second), true);
   } finally { await env.cleanup(); r.cleanup(); }
+});
+
+/** A project with the sweep on, nobody in any worktree, and side directories two days quiet. */
+async function sweepEnv() {
+  const r = repo();
+  const env = await makeEnv({ projects: { proj: charter(r.checkout) } });
+  const { hq, clock } = env;
+  hq.store.setToggle('scheduler', false);
+  clock.t = Date.now();
+  hq.leftovers.cwds = () => [];
+  hq.leftovers.enabled = () => true;
+  const add = (path: string, branch: string) => {
+    const p = join(r.checkout, '.worktrees', path);
+    git(r.checkout, 'worktree', 'add', '--quiet', '-b', branch, p, 'origin/main');
+    return p;
+  };
+  return { hq, r, add, done: async () => { await env.cleanup(); r.cleanup(); } };
+}
+
+test('a worktree with another worktree or repository inside it stays', async () => {
+  const { hq, r, add, done } = await sweepEnv();
+  try {
+    writeFileSync(join(r.checkout, '.git', 'info', 'exclude'), '.worktrees/\nvendor/\nnode_modules/\n');
+    const outer = add('outer', 'outer');
+    const t = hq.scheduler.addTask({ title: 'open', project: 'proj', state: 'resting' });
+    const inside = add(`outer/.worktrees/company-t${t.id}`, `company-t${t.id}`);
+    hq.store.db.prepare('UPDATE tasks SET worktree = ? WHERE id = ?').run(inside, t.id);
+    // Where the search does not look: git's own list of worktrees knows it.
+    const listed = add('listed', 'listed');
+    add('listed/node_modules/lib', 'lib');
+    const clone = add('clone', 'clone');
+    mkdirSync(join(clone, 'vendor'));
+    execFileSync('git', ['clone', '--quiet', join(r.dir, 'origin.git'), join(clone, 'vendor', 'deep', 'lib')]);
+    const plain = add('plain', 'plain');
+    mkdirSync(join(plain, 'vendor', 'deep'), { recursive: true });
+    for (const p of [inside, join(listed, 'node_modules', 'lib'), outer, listed, clone, plain]) age(p, 48);
+
+    const res = (await hq.leftovers.sweep())!;
+    assert.deepEqual(res.removed.map((x) => x.path), [plain]);
+    for (const p of [inside, join(listed, 'node_modules', 'lib'), join(clone, 'vendor', 'deep', 'lib', '.git')]) assert.equal(existsSync(p), true, p);
+    assert.deepEqual(res.problems.map((p) => [p.kind, p.path]).sort(), [['nested', clone], ['nested', listed]], 'an open task\'s is no leftover to report');
+  } finally { await done(); }
+});
+
+test('a task opened again while the sweep runs keeps its side directory', async () => {
+  const { hq, add, done } = await sweepEnv();
+  try {
+    const t = hq.scheduler.addTask({ title: 'done', project: 'proj', state: 'resting' });
+    const state = (s: string) => hq.store.db.prepare('UPDATE tasks SET state = ? WHERE id = ?').run(s, t.id);
+    state('done');
+    const first = add('a-first', 'a-first'), side = add(`company-t${t.id}-fix`, 'fix');
+    for (const p of [first, side]) age(p, 48);
+    hq.leftovers.cwds = () => { if (!existsSync(first)) state('resting'); return []; }; // once the first one is gone
+    const res = (await hq.leftovers.sweep())!;
+    assert.deepEqual(res.removed.map((x) => x.path), [first]);
+    assert.equal(existsSync(side), true);
+  } finally { await done(); }
+});
+
+test('a side directory in the middle of a rebase or a bisect is still its branch\'s', async () => {
+  const { hq, add, done } = await sweepEnv();
+  try {
+    const t = hq.scheduler.addTask({ title: 'open', project: 'proj', state: 'resting' });
+    const [rebase, apply, bisect] = ['rebase', 'apply', 'bisect'].map((name) => {
+      const p = add(name, `t${t.id}-${name}`);
+      for (const n of [1, 2, 3]) { writeFileSync(join(p, 'a.txt'), `${n}\n`); git(p, 'add', '.'); git(p, 'commit', '--quiet', '-m', `${n}`); }
+      return p;
+    }) as [string, string, string];
+    const env = { ...process.env, GIT_SEQUENCE_EDITOR: 'sed -i s/^pick/edit/', GIT_EDITOR: 'true' };
+    execFileSync('git', ['rebase', '--quiet', '-i', 'HEAD~2'], { cwd: rebase, env, stdio: 'ignore' });
+    assert.throws(() => execFileSync('git', ['rebase', '--quiet', '--apply', '--onto', 'HEAD~3', 'HEAD~1'], { cwd: apply, env, stdio: 'ignore' }), 'a conflict');
+    git(bisect, 'bisect', 'start', 'HEAD', 'HEAD~2');
+    for (const p of [rebase, apply, bisect]) { assert.equal(git(p, 'rev-parse', '--abbrev-ref', 'HEAD'), 'HEAD', p); age(p, 48); }
+    assert.deepEqual((await hq.leftovers.sweep())!.removed, []);
+    for (const p of [rebase, apply, bisect]) assert.equal(existsSync(p), true, p);
+  } finally { await done(); }
 });

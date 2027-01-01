@@ -142,6 +142,8 @@ export class DiskWatch {
   private hq: Hq;
   /** Replaced in tests. */
   machines: () => Machine[];
+  /** How long the cleaning of a node waits for its leftovers' sweep. */
+  leftoversWaitMs = 2 * 60_000;
   constructor(hq: Hq, machines?: () => Machine[]) {
     this.hq = hq;
     this.machines = machines ?? (() => [
@@ -183,7 +185,11 @@ export class DiskWatch {
       store.setMeta(lastKey, String(now));
       try {
         if (m.name === 'local') await this.cleanCompany();
-        else await this.hq.leftovers.sweepNode(m.name); // never throws; the generic cleaning runs whatever it did
+        else {
+          // Never throws. One that takes longer goes on by itself: a node that hangs does not hold up its cleaning and alert.
+          let t: NodeJS.Timeout;
+          await Promise.race([this.hq.leftovers.sweepNode(m.name), new Promise((res) => { t = setTimeout(res, this.leftoversWaitMs); })]).finally(() => clearTimeout(t));
+        }
         const r = await m.clean(this.closedTasks());
         cleaned = 'ok';
         store.emit('disk.cleaned', null, { machine: m.name, before: u.pct, freed: r.freed, steps: r.steps });

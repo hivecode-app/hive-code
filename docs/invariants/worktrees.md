@@ -26,11 +26,19 @@ The **area's owner** is the `reviewer` of the `owner_reviews` entry whose `doc` 
 
 ## Leftovers
 
-5. `leftovers-gc` never closes an open task's worktree: not by the stored path, not by a stored path that goes through a symlink, and not by a `t<N>` in the directory's name.
-   Test: `leftovers-gc never closes an open task's worktree`
-   It runs every hour, on this machine's checkouts only. A worktree no task holds is removed when nothing changed in it for 24 hours and no process works in it. The close is the one of rule 6. Only a `company-*` branch with no commits of its own is deleted. Without a readable `/proc` nothing is removed, because who works where is not known.
+5. `leftovers-gc` never closes an open task's worktree: not by the stored path, not by a stored path that goes through a symlink, and not by a `t<N>` in the directory's name or in its branch's, also while a rebase or a bisect has it detached.
+   Tests: `leftovers-gc never closes an open task's worktree`, `leftovers-gc keeps an open task's side directory, by the number in its name or in its branch, and takes it once the task is done`, `a side directory in the middle of a rebase or a bisect is still its branch's`
+   On this machine the tasks are read again right before each removal. A node has the tasks as they were when its round began: the side worktree of a task reopened during the round (15 minutes at most) can still be closed, with its work kept as in rule 6.
+   Test: `a task opened again while the sweep runs keeps its side directory`
+   A worktree with a task's worktree inside it stays. One with any other worktree or git repository inside it stays too, and is reported, because a close keeps nothing of what is inside. The search covers what git does not track, without `node_modules`; past `NESTED_DIRS` directories the worktree stays and is reported.
+   Test: `a worktree with another worktree or repository inside it stays`
+   It runs every hour, and on a machine whose disk reached 80%. A worktree no task holds is removed when nothing changed in it for 24 hours and no process of the same user works in it, which is read right before the removal. A process of another user is not seen. The close is the one of rule 6. Only a `company-*` branch with no commits of its own is deleted. Without a readable `/proc` nothing is removed, because who works where is not known.
    Tests, in `leftovers-gc.test.ts`: `orphans: an old worktree no task holds is preserved and removed; fresh, in use, a task's and not-a-worktree stay; the owner hears once`, `a worktree whose directory went away is pruned from git; no /proc means nothing is removed`, `an edit deep inside, never committed, or to an ignored file is activity: the worktree stays (review of #498)`
    What it does not remove, it reports to whoever holds the `leftovers-gc` automation, and again only when the list grows.
+   A worktree of a repository inside the checkout goes through that repository, and only when it carries the number of a task that ended.
+   Test: `leftovers-gc closes a worktree of a repository inside the checkout through that repository, only when its task is done`
+   The same rule (`sweepWorktrees`) runs on every node that is not `portable`, also one with a user of its own (`ownLogin`). What a close keeps stays in the repository there. A node that hangs or fails holds up no other, nor the cleaning of its own disk. A round there starts nothing new after 8 minutes, and the next one starts where it stopped. Three failed rounds in a row, one without a usable `/proc` included, are one message to the automation's owner.
+   Tests: `leftovers-gc runs the same rule on every node that is not portable; one that hangs or fails holds up nobody`, `a sweep past its time limit starts nothing new, and the next one starts where it stopped`, `a node whose sweep fails hour after hour: its owner hears once, at the third in a row`, and in `disk-watch.test.ts`: `a node whose leftovers' sweep hangs is cleaned all the same`
 
 ## Closing
 
@@ -38,7 +46,7 @@ The **area's owner** is the `reviewer` of the `owner_reviews` entry whose `doc` 
    Test: `a close preserves uncommitted work in refs/company/preserved before it removes`
    A preserved ref that is already there is never overwritten: it becomes a parent of the new commit. A close that was cut off midway is finished by the next one.
    Tests, in `workspace.test.ts`: `close(): an existing ref is kept as a parent; a detached HEAD is kept even when the dirty tree matches it`, `close() finishes a worktree whose remove was cut off midway (.git gone, the record still there)`, `close() after a cut-off close keeps the preserved ref it had already written`
-7. A directory that is not a linked worktree is never reset, cleaned or removed. It is marked (`task.worktree_not_linked`), the task lets go of the path, and hq does not try again. Here `leftovers-gc` reports it. On a node the area's owner gets one message, since nothing sweeps there.
+7. A directory that is not a linked worktree is never reset, cleaned or removed. It is marked (`task.worktree_not_linked`), the task lets go of the path, and hq does not try again. Here `leftovers-gc` reports it. On a node the area's owner also gets one message, since a node that is down or portable is not swept.
    Test: `a directory that is not a linked worktree is marked, never removed, and not tried again`
    A linked worktree of any other repository is somebody's, so it is neither reported nor touched (`linkedWorktreeRepo`). A directory named after a task that ended less than an hour ago is not reported, because its close may still run.
    Test: `leftovers reports a directory only when it is a worktree of no repository, and not while its task's close may still run`
