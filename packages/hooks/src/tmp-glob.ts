@@ -50,8 +50,10 @@ function scan(command: string, cwd0: string, task: string | undefined, depth = 0
       const end = args.findIndex((a, i) => i >= from && /^[-(!]/.test(a));
       const roots = end < 0 ? toks.slice(from) : toks.slice(from, end);
       const hit = (roots.length ? roots : [{ w: '.' } as Tok]).find((t) => underTmp(resolve(cwd, t.w!)) === '' || shared(t));
-      // `find /tmp -maxdepth 1 -name 't<own>-*'`: the own task, as with rm.
-      const own = task && args[args.indexOf('-maxdepth') + 1] === '1' && !args.some((a) => /^-o(?:r)?$|^,$/.test(a)) && args[args.indexOf('-name') + 1]?.startsWith(`t${task}-`);
+      // `find /tmp -maxdepth 1 -name 't<own>-*'`: the own task, as with rm. Not its opposite, and not a delete that comes before the name.
+      const name = args.indexOf('-name'); const act = args.findIndex((a) => /^-(?:delete|exec|execdir|ok|okdir)$/.test(a));
+      const own = task && args[args.indexOf('-maxdepth') + 1] === '1' && args[name + 1]?.startsWith(`t${task}-`) && (act < 0 || name < act)
+        && !args.some((a) => /^-o(?:r)?$|^,$|^!$|^-not$/.test(a));
       if (!hit || own) return null;
       if (!deletes) listed = `find ${hit.w}`;
       return deletes ? `\`find ${hit.w}\` with a delete` : null;
@@ -73,8 +75,8 @@ function scan(command: string, cwd0: string, task: string | undefined, depth = 0
     }
     if (!SEPARATORS.has(t.op!)) { redirect = t.op!; continue; } // `2>/dev/null`: the next word is where, not an argument
     const r = check(); if (r) return r;
+    if (t.op !== '|' && t.op !== '|&' && seg.length) listed = null; // a line may break after the pipe
     seg = []; input = stdin;
-    if (t.op !== '|' && t.op !== '|&') listed = null;
     if (t.op === '(') stack.push(cwd);
     if (t.op === ')') cwd = stack.pop() ?? cwd;
   }

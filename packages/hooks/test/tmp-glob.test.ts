@@ -21,7 +21,9 @@ test('a delete by pattern straight under the shared /tmp is stopped', () => {
     "bash -c 'rm -f /tmp/*abc*'", 'bash -lc "cd /tmp && rm x*"', "ssh ci-host 'rm -f /tmp/*abc*'", 'ssh -p 22 ran@ci-host "find /tmp -name x -delete"',
     'find /tmp -name "*x*" | xargs rm -f', 'find /tmp -name x -print0 | sudo xargs -0 rm', 'ls -d /tmp/x* | xargs rm -rf', 'ls /tmp | grep x | xargs -I{} rm /tmp/{}', 'cd /tmp && ls | xargs rm',
     'bash <<E\nrm /tmp/x*\nE', "ssh ci-host <<'E'\nrm /tmp/x*\nE", 'ssh ci-host bash -s <<E\ncd /tmp; rm x*\nE', "bash <<< 'rm /tmp/x*'",
-    'find -O3 /tmp -delete', 'find -D tree /tmp -delete', 'find /tmp -name "t397-*" -delete', 'find /tmp -maxdepth 1 -name "t397-*" -o -name x -delete', 'pushd /tmp; rm *.o',
+    'find -O3 /tmp -delete', 'find -D tree /tmp -delete', 'find /tmp -name "t397-*" -delete', 'find /tmp -maxdepth 1 -name "t397-*" -o -name x -delete',
+    "find /tmp -maxdepth 1 ! -name 't397-*' -delete", "find /tmp -maxdepth 1 -not -name 't397-*' -exec rm -rf {} +", "find /tmp -maxdepth 1 \\! -name 't397-*' | xargs rm -rf",
+    "find /tmp -maxdepth 1 -delete -name 't397-*'", 'find /tmp -name x |\n  xargs rm', 'pushd /tmp; rm *.o',
     'ssh ci-host rm -f /tmp/x*', `ssh ci-host "bash -c 'rm /tmp/x*'"`,
   ]) assert.match(bash(c) ?? '', /^Stopped before it ran: .*Delete by full paths/, c);
   assert.ok(bash('rm -f x*', '/tmp'), 'the cwd of the call counts');
