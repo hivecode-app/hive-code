@@ -91,7 +91,8 @@ if [[ -z "$app" ]]; then
   # The release is the same app for everyone: no owner's applicationId or Firebase project.
   unset HIVECODE_ANDROID_CONFIG
   # The commit count of main is the versionCode, as in scripts/deploy.sh app: a release and a deploy of the same
-  # commit are the same build number, and a later one is always higher.
+  # commit are the same build number, unless the owner's android.properties adds a buildNumberOffset, and a later one is
+  # always higher.
   build="$(git rev-list --count "$sha")"
   # In a shift each build waits for its turn, behind the installed engine's company-run. Elsewhere there is no queue, and
   # nothing here may need node_modules: release-build.yml installs no packages.

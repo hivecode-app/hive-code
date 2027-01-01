@@ -4,7 +4,7 @@ import './lib/deploy-test-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
@@ -150,7 +150,7 @@ test('a re-exec from a deploy.sh older than the lease (no DEPLOY_LEASE) gets pas
  * deploy.sh's build_app, run as deploy.sh runs it, in a scratch git checkout: the real deploy-lease.mjs against a fake
  * hq, a fake company-run that logs its args and runs the command, and a fake flutter that logs its own.
  */
-async function buildApp(replies, env = SHIFT) {
+async function buildApp(replies, env = SHIFT, properties = null) {
   const hq = await fakeHq(replies);
   const t = mkdtempSync(join(tmpdir(), 'deploy-build-'));
   spawnSync('bash', ['-c', `cd "${t}" && mkdir -p scripts packages/app && ln -s "${join(REPO, 'scripts/lib')}" scripts/lib && git init -q && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m one`]);
@@ -158,6 +158,10 @@ async function buildApp(replies, env = SHIFT) {
   writeFileSync(join(t, 'flutter'), `#!/usr/bin/env bash\necho "$PWD $*" >>"${t}/flutter.log"\n`);
   chmodSync(join(t, 'scripts/company-run'), 0o755);
   chmodSync(join(t, 'flutter'), 0o755);
+  if (properties != null) {
+    mkdirSync(join(t, 'company/local/android'), { recursive: true });
+    writeFileSync(join(t, 'company/local/android/android.properties'), properties);
+  }
   const src = readFileSync(join(REPO, 'scripts/deploy.sh'), 'utf8');
   const fn = src.match(/^build_app\(\) \{\n[\s\S]*?\n\}\n/m)?.[0];
   assert.ok(fn, 'build_app in deploy.sh');
@@ -205,6 +209,26 @@ test('deploy.sh builds the app without a lease, in words, when there is none (by
   assert.equal(r.run, '');
   assert.match(r.stdout, /say: ה-build של האפליקציה רץ בלי הזמנה: הפריסה לא רצה בתוך משמרת/);
   assert.equal(r.flutter.split('\n').length, 2);
+});
+
+test('deploy.sh adds the buildNumberOffset of android.properties to the build number, and refuses one that is not a number', async () => {
+  const number = (r) => r.flutter.match(/--build-number=(\S+)/)?.[1];
+  for (const [properties, want] of [
+    ['applicationId=app.example\nbuildNumberOffset=1000\n', '1001'],
+    ['buildNumberOffset = 1000 \r\n', '1001'],
+    ['buildNumberOffset:1000', '1001'],
+    ['applicationId=app.example\n# buildNumberOffset=5\n', '1'],
+  ]) {
+    const r = await buildApp([], {}, properties);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.equal(number(r), want, properties);
+  }
+  for (const bad of ['1e3', '-5', '08', '12x', '1 000', '1000 # note', '']) {
+    const r = await buildApp([], {}, `buildNumberOffset=${bad}\n`);
+    assert.equal(r.status, 1, bad);
+    assert.match(r.stdout, /fail: buildNumberOffset/);
+    assert.equal(r.flutter, '', 'nothing was built');
+  }
 });
 
 test('deploy.sh builds the app under its lease after hq in all, and nowhere outside build_app', () => {
