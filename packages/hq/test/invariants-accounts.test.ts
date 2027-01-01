@@ -749,6 +749,50 @@ test('the manager stopped on quota, or a message of the owner\'s went into a ref
   } finally { await e.cleanup(); }
 });
 
+test('what the refused turn held was answered before the stop ended: no message that opens one more turn', async () => {
+  // `text`: in the turn after the move; `tells`: with tell; `one`: only one of the two; `sweep`: a short tell to each, and no turn worked yet.
+  for (const how of ['text', 'tells', 'one', 'sweep'] as const) {
+    const e = await env();
+    try {
+      e.hq.store.db.prepare(`UPDATE accounts SET blocked_until = ? WHERE name = 'hive-owner'`).run(e.clock.now() + 18 * 3600_000);
+      e.acct.setPinned('owner-account');
+      const s = await shift(e, 'rotem', 'local');
+      const host = e.launcher.hosts.get(s.id)!;
+      for (const id of ['his-1', 'his-2']) {
+        e.hq.mailbox.tell({ msg_id: id, to: 'rotem', priority: 'now', body: `שאלה ${id}` });
+        await until(() => !!e.hq.mailbox.get(id)?.delivered_at, `${id} delivered`);
+        host.deliveryState(id, 'started');
+        await until(() => e.hq.mailbox.get(id)?.state === 'seen', `${id} seen`);
+      }
+      reject(e, s, Math.floor(e.clock.now() / 1000) + 3 * 24 * 3600);
+      refuse(e, s);
+      await until(() => !!e.hq.quotaStops.get('rotem'), 'stopped');
+      const at = e.hq.quotaStops.get('rotem')!.at;
+      e.clock.advance(60_000);
+      if (how === 'text') {
+        e.hq.mailbox.tell({ msg_id: `account-switch-${s.id}-1`, from: 'hq', to: 'rotem', priority: 'now', body: 'המשך מאיפה שעצרת.' });
+        await until(() => !!e.hq.mailbox.get(`account-switch-${s.id}-1`)?.delivered_at, 'sent on');
+        host.deliveryState(`account-switch-${s.id}-1`, 'started');
+        await until(() => e.hq.mailbox.get(`account-switch-${s.id}-1`)?.state === 'seen', 'read');
+        host.event({ kind: 'text', text: 'תשובה', messageId: 'msg_1' } as EngineEvent);
+      } else for (const id of how === 'one' ? ['his-1'] : ['his-1', 'his-2']) e.hq.mailbox.tell({ msg_id: `a-${id}`, from: 'rotem', to: 'owner', ref: id, body: 'ממשיך' });
+      if (how === 'sweep') {
+        e.hq.store.db.prepare(`UPDATE accounts SET blocked_until = NULL WHERE name = 'hive-owner'`).run();
+        e.hq.quotaStops.sweep();
+      } else host.event({ kind: 'result', subtype: 'success', isError: false, text: '', numTurns: 1, durationMs: 1000 } as EngineEvent);
+      await until(() => !e.hq.quotaStops.get('rotem'), `${how}: the stop is over`);
+      await quiet(e);
+      const resume = e.hq.mailbox.get(`quota-stop-rotem-${at}-resume`);
+      if (how === 'text' || how === 'tells') assert.equal(resume, undefined, `${how}: nothing left to say`);
+      else {
+        assert.match(resume!.body, /לבדוק את המצב בפועל/, `${how}: what was cut may be half done`);
+        assert.doesNotMatch(resume!.body, /his-1/, 'not what it answered');
+        if (how === 'one') assert.match(resume!.body, /his-2/, 'what still waits');
+      }
+    } finally { await e.cleanup(); }
+  }
+});
+
 test('a turn works while its wake waits for an account (credit the owner added): the stop is over and the wake goes now', async () => {
   const e = await env();
   try {

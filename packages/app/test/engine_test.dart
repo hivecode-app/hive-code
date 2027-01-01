@@ -166,6 +166,51 @@ void main() {
     expect(items.whereType<TextMsg>().map((t) => t.text), ['שלחתי לך הודעת בדיקה.\n\nמה נשאר לפני ההשקה: …']);
   });
 
+  // the quota ran out on his message, and the answer written on the other account, after a card, vanished.
+  Map<String, dynamic> shiftState(int seq, String id, String state) => {'seq': seq, 'ts': 1000, 'type': 'shift.state', 'identity': 'ido', 'data': {'shift': id, 'state': state}};
+  const limit = "You've hit your weekly limit · resets Jan 3, 1pm";
+  final cutOnHis = [
+    ev(1, 'user_echo', {'uuid': 'u', 'text': '[Message from רן (owner) · urgency: normal · m-1]\nהמייל הזה לא נכון'}),
+    ev(2, 'text', {'text': 'אני בודק.', 'messageId': 'a'}),
+    ev(3, 'result', {'subtype': 'success', 'isError': true, 'text': limit}),
+    ev(4, 'user_echo', {'uuid': 'u2', 'text': '[Message from hq (hq) · urgency: normal · ido-2:x-estimate]\nהערכת זמן'}),
+    ev(5, 'result', {'subtype': 'success', 'isError': true, 'text': limit}),
+    shiftState(6, 'ido-2', 'ended'),
+    shiftState(7, 'ido-2', 'starting'),
+    shiftState(8, 'ido-2', 'live'),
+  ];
+  List<Map<String, dynamic>> cardThenText(int seq, String header) => [
+    ev(seq, 'user_echo', {'uuid': 'u$seq', 'text': '[Message from $header]\nהמשך'}),
+    ev(seq + 1, 'tool_use', {'toolUseId': 't$seq', 'name': 'mcp__company__ask', 'input': {'question': 'לפרסם?'}}),
+    ev(seq + 2, 'text', {'text': 'תשובה $seq', 'messageId': 'n$seq'}),
+    ev(seq + 3, 'result', {'subtype': 'success', 'isError': false}),
+  ];
+  List<String> textsOf(List<Map<String, dynamic>> events) {
+    final items = <ChatItem>[];
+    final m = EngineModel(items: items, gender: Gender.m);
+    for (final e in [...events, ...events]) {
+      m.apply(e);
+    }
+    return [for (final t in items.whereType<TextMsg>()) t.text];
+  }
+
+  test('a turn that goes on with one cut on his message (quota, another account) is his: the text after a card stays', () {
+    const hq = 'hq (hq) · urgency: normal ·';
+    expect(textsOf([...cutOnHis, ...cardThenText(10, '$hq account-switch-ido-2-1798715556299')]), ['אני בודק.', 'תשובה 10']);
+    expect(textsOf([...cutOnHis, ...cardThenText(10, '$hq quota-stop-ido-1798715556299-resume')]), ['אני בודק.', 'תשובה 10']);
+    // Another shift, a teammate, or hq on something else: not the turn that was cut. Nor one after a turn that worked.
+    expect(textsOf([...cutOnHis, ...cardThenText(10, 'רותם (rotem) · urgency: normal · r-1')]), ['אני בודק.']);
+    expect(textsOf([...cutOnHis, ...cardThenText(10, '$hq nudge-ido-2-1')]), ['אני בודק.']);
+    expect(textsOf([...cutOnHis, shiftState(9, 'ido-3', 'starting'), ...cardThenText(10, '$hq account-switch-ido-3-1')]), ['אני בודק.']);
+    expect(textsOf([...cutOnHis, ...cardThenText(10, 'רותם (rotem) · urgency: normal · r-1'), ...cardThenText(20, '$hq account-switch-ido-2-2')]), ['אני בודק.']);
+  });
+
+  test('the same shift started again in the middle of a turn he opened (no result): what it writes after a card stays when hq sent it on', () {
+    expect(textsOf([cutOnHis[0], cutOnHis[1], ...cutOnHis.skip(5), ...cardThenText(10, 'hq (hq) · urgency: normal · account-switch-ido-2-1')]), ['אני בודק.', 'תשובה 10']);
+    // A teammate opened the run after it: not his, as in hq.
+    expect(textsOf([cutOnHis[0], cutOnHis[1], ...cutOnHis.skip(5), ...cardThenText(10, 'רותם (rotem) · urgency: normal · r-1')]), ['אני בודק.']);
+  });
+
   test('his message read together with a teammate\'s, not first in the echo, still opens the turn', () {
     final items = <ChatItem>[];
     final m = EngineModel(items: items, gender: Gender.f);
