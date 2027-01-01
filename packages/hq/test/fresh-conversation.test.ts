@@ -446,12 +446,12 @@ test('asked after a long rest with a big context: the same conversation comes ba
     const { hq, launcher } = e;
     const old = await stoppedWorker(e);
     handoff(e, 'amit');
-    hq.shifts.setFields(old, { context_tokens: hq.cfg.rotation.restContextTokens + 1, rest_handoff_at: e.clock.now() });
-    hq.mailbox.answer(lowAsk(e, 'amit').id, 'המשך בלי מה שנעצר', 'owner'); // an open card is not a rest to replace
+    hq.shifts.setFields(old, { context_tokens: hq.cfg.rotation.restContextTokens + 1 });
+    hq.mailbox.answer(lowAsk(e, 'amit').id, 'המשך בלי מה שנעצר', 'owner');
     hq.store.db.prepare(`UPDATE messages SET state = 'handled' WHERE to_identity = 'amit' AND id GLOB '${LOW_ASK}*'`).run();
     await hq.shifts.stop(old, 'rest', hq.shifts.get(old)!.started_at);
     await until(() => !hq.shifts.current('amit'), 'rests');
-    e.clock.advance(hq.cfg.rotation.restIdleMs + MIN);
+    e.clock.advance(61 * MIN);
     fresh(e, 'eli', 'amit');
     await until(() => hq.shifts.current('amit')?.state === 'live', 'awake');
     assert.deepEqual([hq.shifts.current('amit')!.id, launcher.launches.at(-1)!.resume], [old, true]);

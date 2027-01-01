@@ -1390,6 +1390,7 @@ export class Scheduler {
       return Promise.resolve();
     }
     const run = (async () => {
+      if (t.identity) await this.shifts.endRestCompaction(t.identity);
       // The worker may still be exiting: let its unit go first.
       const live = t.identity ? this.shifts.current(t.identity) : undefined;
       if (live && live.task_id === id) return;
