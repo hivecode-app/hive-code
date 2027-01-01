@@ -20,6 +20,7 @@ test('capacity formula: floor((MemAvailable − reserve − leases held) / worke
 
 test('capacity today: 13 leads alive and 14.8G available gives more than 5 slots', () => {
   const cfg = loadConfig({ stateDir: '/nonexistent' });
+  Object.assign(cfg.capacity, { reserveMb: 4096, maxSlots: 64 }); // not by the machine the test runs on
   // Before: floor((RAM − 4096 − 13 × 450) / 2500) was 5–6 whatever was free. Now the free memory decides.
   const c = capacity(cfg, { totalMb: 23_552, availableMb: 14_800 }, 0);
   assert.ok(c.free > 5, `free=${c.free}`);

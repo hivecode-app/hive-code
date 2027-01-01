@@ -4,7 +4,7 @@
 // own values (names, domains, accounts, Telegram) come from its hq.config.json (the main server's is
 // company/hq.config.json, installed by scripts/deploy.sh hq).
 import { existsSync, readFileSync } from 'node:fs';
-import { availableParallelism, homedir, totalmem } from 'node:os';
+import { cpus, homedir, totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parse } from 'yaml';
 import { parsedFile } from './file-cache.ts';
@@ -309,7 +309,7 @@ export function loadConfig(overrides: Partial<HqConfig> = {}): HqConfig {
       compactContextTokens: 250_000, compactQuietMs: 2 * 60_000 },
     engine: { model: 'claude-opus-5-5', effort: null, modelByIdentity: {}, effortByTeam: { personal: 'medium' }, hostGuard: [], hostMcp: [] },
     batching: { enabled: true, gatherMs: 10 * 60_000 },
-    capacity: { ...capacityFor(totalmem() / 1048576, availableParallelism()), workerMb: 450, cpuWork: 1, runsWaitMaxMin: 20, residents: org.residents.length ? org.residents : [managerId], maxLoad: 1.5,
+    capacity: { ...capacityFor(totalmem() / 1048576, cpus().length), workerMb: 450, cpuWork: 1, runsWaitMaxMin: 20, residents: org.residents.length ? org.residents : [managerId], maxLoad: 1.5,
       psiMaxPct: 10, swapLowMb: 512, swapLowExtraMb: 2048, swapPsiPct: 1 },
     // Task 1531: 24 hourly + 7 daily of a 2.6GB hq.db (360MB each in zstd) were 29 files, 9.8GB of the server's disk. Five hours
     // back is enough to undo a bad hour; past that, one a day for a week.

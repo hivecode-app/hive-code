@@ -765,7 +765,7 @@ test('nodes: a laptop on battery takes no new task; its own reserve is kept; wit
   const r = repo();
   const calls: string[][] = [];
   const health: Parameters<typeof fakeSsh>[1] = { totalMb: 24_000, availableMb: 8_000, load1: 0.4, cpus: 16, ac: '1' };
-  const LAPTOP: NodeDef = { ...NODE, portable: true, ownLogin: true, maxSlots: 3, reserveMb: 6_000 };
+  const LAPTOP: NodeDef = { ...NODE, portable: true, ownLogin: true, maxSlots: 3, reserveMb: 6_000, runsMb: 0, burstMb: 0 };
   const env = await makeEnv({ projects: { proj: charter(r.checkout) }, cfg: { nodes: [LAPTOP] }, deps: { ssh: fakeSsh(calls, health) }, noStart: true });
   try {
     const { hq, launcher, clock } = env;
