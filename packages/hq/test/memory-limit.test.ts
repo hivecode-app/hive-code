@@ -277,7 +277,7 @@ test('the room over the kept memory is gone: the largest worker that grows is he
 
 test('a held worker that gave its memory back works on, also with no room', async () => {
   const t = await three();
-  await t.sweep(2000, { c: 300 });
+  await t.sweep(3000, { c: 300 });
   await t.sweep(500, { c: 1400 });
   assert.equal(t.limit('c'), 1464);
   await t.sweep(500, { c: 400 });
@@ -322,15 +322,59 @@ test('a run whose memory no scope shows counts as all of its ceiling: docker, an
 
   const inside = await t.lease('test-files');
   t.hq.store.db.prepare('UPDATE leases SET shift = ? WHERE id = ?').run('x-c', inside.id);
+  t.clock.t += 20_000;
   await t.sweep(0, { a: 300, c: 2500 }, 3072);
   assert.deepEqual(t.events('memory_limit.held'), []);
   assert.equal(t.limit('c'), BASE_MB);
 });
 
+test('a run whose memory nobody measured opens no place for a new worker', async () => {
+  const t = await three();
+  const { scope } = await t.lease('docker');
+  t.put(scope, { used: 20, limit: 'max' });
+  await t.sweep(0, {});
+  assert.equal(t.hq.leases.heldMb('local'), 4096 - 20);
+  await t.hq.leases.request({ op: 'finish', lease: 'lease-1', exit_code: 0 });
+  await t.lease('test-files');
+  t.clock.t += 20_000;
+  await t.sweep(0, {});
+  assert.equal(t.hq.leases.heldMb('local'), 3072);
+});
+
+test('a worker that grows slowly, or a little at a time, does not creep into the kept memory', async () => {
+  for (const [step, times] of [[5, 700], [60, 60], [100, 40]] as const) {
+    const t = await three();
+    let used = 600;
+    for (let i = 0; i < times; i++) {
+      await t.sweep(900 - (used - 600), { a: used });
+      used = Math.min(used + step, t.limit('a'));
+    }
+    assert.ok(used <= 600 + 512 + 64, `+${step}MB each time: ${used}`);
+    assert.deepEqual(t.events('memory_limit.held'), ['x-a']);
+  }
+});
+
+test('the moment before a run has its scope, and after it lost it, releases nobody', async () => {
+  const t = await three();
+  await t.sweep(3000, { c: 300 });
+  await t.sweep(500, { c: 1400 });
+  const { scope, id } = await t.lease('test-files');
+  t.hq.store.db.prepare('UPDATE leases SET shift = ? WHERE id = ?').run('x-c', id);
+  await t.sweep(500, { c: 1400 });
+  assert.equal(t.limit('c'), 1464);
+  t.put(scope, { used: 1000, limit: 'max' });
+  t.clock.t += 20_000;
+  await t.sweep(500, { c: 1400 }, 1000);
+  rmSync(scope, { recursive: true });
+  for (let i = 0; i < 2; i++) await t.sweep(500, { c: 1400 });
+  assert.equal(t.limit('c'), 1464);
+  assert.deepEqual(t.events('memory_limit.released'), []);
+});
+
 test('after a restart hq still knows the limits it lowered, and leaves one set by hand', async () => {
   const t = await three();
   t.put(t.dirOf('a'), { used: 300, limit: 1000 });
-  await t.sweep(2000, { c: 300 });
+  await t.sweep(3000, { c: 300 });
   await t.sweep(500, { c: 1400 });
   assert.equal(t.limit('c'), 1464);
   const again = new MemoryLimit(t.hq);

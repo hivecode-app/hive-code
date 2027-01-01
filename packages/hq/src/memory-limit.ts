@@ -56,6 +56,8 @@ export const CALM_AFTER_MS = 5 * 60_000;
 /** Grew by this much in this long: a shift that grows. A turn of a quiet agent moves less. */
 const GREW_MB = 64;
 const GROW_WINDOW_MS = 30_000;
+/** A queued run that began this long ago and never had a scope runs without one. */
+const SCOPE_START_MS = 15_000;
 /** A shift under this is never held, and one that is not held may always take this much more: what an agent needs to work. */
 const QUIET_MB = 512;
 /** Page cache left to a shift over what it holds: the programs it runs are in it. */
@@ -126,12 +128,12 @@ export function nextLimit(m: CgroupMem, roomMb: number, shareMb: number): number
 /**
  * The limit that keeps a shift out of the memory kept for runs. Held: what it has, and only down from there. Else its part of
  * the room, and QUIET_MB also when there is none. `grows`: its page cache may go for it; the cache of a quiet one stays.
+ * `fromMb`: what it held when the room ended, so that QUIET_MB is given once and not again on every sweep.
  */
-export function lockedLimit(m: CgroupMem, shareMb: number, o: { held: boolean; grows: boolean }): number {
-  const cache = Math.max(0, m.currentMb - m.usedMb);
-  const has = m.usedMb + Math.min(CACHE_MB, cache);
-  if (o.held) return Math.floor(Math.max(QUIET_MB, Math.min(m.limitMb ?? BASE_MB, has + SLACK_MB)));
-  return Math.floor(Math.min(BASE_MB, Math.max(has + Math.max(QUIET_MB, shareMb), o.grows ? 0 : m.currentMb + SLACK_MB)));
+export function lockedLimit(m: CgroupMem, shareMb: number, o: { held: boolean; grows: boolean; fromMb?: number }): number {
+  const cache = Math.min(CACHE_MB, Math.max(0, m.currentMb - m.usedMb));
+  if (o.held) return Math.floor(Math.max(QUIET_MB, Math.min(m.limitMb ?? BASE_MB, m.usedMb + cache + SLACK_MB)));
+  return Math.floor(Math.min(BASE_MB, Math.max((o.fromMb ?? m.usedMb) + cache + Math.max(QUIET_MB, shareMb), o.grows ? 0 : m.currentMb + SLACK_MB)));
 }
 
 export class MemoryLimit {
@@ -142,8 +144,10 @@ export class MemoryLimit {
   heavyMb = HEAVY_MB;
   /** Shifts with a stop under way: cpu-priority and unreserved-watch call sweep() too, and one stop is one. */
   private stopping = new Set<string>();
-  /** What each queued run holds now, by lease. */
+  /** What the scope of each queued run holds now, by lease; a run with no scope is not in it. */
   private runs = new Map<number, number>();
+  /** What each shift held when the room ended, or the least since; empty while there is room. */
+  private from = new Map<string, number>();
   /** What each shift held in the last GROW_WINDOW_MS. */
   private past = new Map<string, { at: number; mb: number }[]>();
   /** By shift: what it held when it was held, or 0 for one whose limit is only lower. */
@@ -163,10 +167,10 @@ export class MemoryLimit {
     const shifts = this.hq.shifts.active().filter((s) => s.machine === LOCAL && s.kind !== 'foreign');
     // The machine before the runs: one that grows in between makes the room look larger, never smaller.
     const mem = this.hq.scheduler.memInfo();
-    const ownRun = await this.readRuns();
+    const runs = await this.readRuns();
     const [slice, ...read] = await Promise.all([this.slice, ...shifts.map((s) => `${this.slice}/${s.unit ?? shiftUnit(s.id)}`)].map(readCgroup));
     const live = shifts.flatMap((s, i) => (read[i] ? [{ s, dir: `${this.slice}/${s.unit ?? shiftUnit(s.id)}`, m: read[i]! }] : []));
-    await this.limits(live, this.room(slice ?? null, mem), this.lockedRoom(mem), ownRun);
+    await this.limits(live, this.room(slice ?? null, mem), this.lockedRoom(mem, runs.heldMb), runs.inside);
     await Promise.all(live.map(({ s, dir, m }) => this.notice(s, dir, m)));
     const keep = new Set(live.map(({ s }) => PREFIX + s.id));
     for (const { key } of this.incidents()) if (!keep.has(key)) this.forget(key);
@@ -182,10 +186,10 @@ export class MemoryLimit {
     return slice?.limitMb == null ? 0 : Math.min(free, slice.limitMb * (1 - NEIGHBOURS) - slice.usedMb);
   }
 
-  /** Free over the reserve and over what is kept for runs, less what they hold of it: a run that fills its place changes nothing here. */
-  private lockedRoom(mem: MemInfo): number {
-    const runs = [...this.runs.values()].reduce((n, mb) => n + mb, 0);
-    return mem.availableMb - memPressure(this.hq.cfg.capacity, mem).reserveMb - Math.max(0, this.hq.scheduler.runsShareMb(LOCAL) - runs);
+  /** Free over the reserve and over what is kept for runs, less what they hold of it: a run that fills its place changes nothing here. Past all
+   *  of the kept memory it does: what it takes then is the workers' room, and the reserve comes first. */
+  private lockedRoom(mem: MemInfo, runsMb: number): number {
+    return mem.availableMb - memPressure(this.hq.cfg.capacity, mem).reserveMb - Math.max(0, this.hq.scheduler.runsShareMb(LOCAL) - runsMb);
   }
 
   /** What a queued run was last read to hold, newer than the reading of the resources (leases.ts heldMb). */
@@ -193,23 +197,28 @@ export class MemoryLimit {
 
   /**
    * Reads what each queued run holds: its scope is beside the shifts' slice, not in the shift that asked. Two hold memory no
-   * scope shows, and count as their whole ceiling: one that uses docker (its daemon has the memory), and one that runs without a
-   * scope (systemd-run failed), inside its shift. Returns the shifts of the second kind: their growth is the run's.
+   * scope shows, and count here as their whole ceiling: one that uses docker (its daemon has the memory), and one that runs
+   * without a scope (systemd-run failed), `inside` its shift, whose growth is the run's. Only for the lock: for who else may
+   * start (runMb), memory nobody measured is not taken yet.
    */
-  private async readRuns(): Promise<Set<string>> {
-    const own = new Set<string>();
+  private async readRuns(): Promise<{ heldMb: number; inside: Set<string> }> {
+    const inside = new Set<string>();
     const runs = new Map<number, number>();
+    let heldMb = 0;
     await Promise.all(this.hq.leases.list().filter((l) => l.state === 'granted' && l.machine === LOCAL).map(async (l) => {
       const scope = await readCgroup(`${dirname(this.slice!)}/company-run-${leaseName(l.id)}.scope`);
-      if (!scope && l.attached_at != null && l.shift) own.add(l.shift);
-      runs.set(l.id, l.class === 'docker' || (!scope && l.attached_at != null) ? l.mem_mb : scope?.usedMb ?? 0);
+      // A moment after it began it has no scope yet, and a moment before hq hears that it ended, no more.
+      const none = !scope && !this.runs.has(l.id) && l.attached_at != null && this.store.now() - l.attached_at >= SCOPE_START_MS;
+      if (scope || this.runs.has(l.id)) runs.set(l.id, scope?.usedMb ?? 0);
+      if (none && l.shift) inside.add(l.shift);
+      heldMb += none || l.class === 'docker' ? l.mem_mb : scope?.usedMb ?? 0;
     }));
     this.runs = runs;
-    return own;
+    return { heldMb, inside };
   }
 
   private async limits(live: Live[], roomMb: number, lockMb: number, ownRun: Set<string>): Promise<void> {
-    const grows = this.growing(live);
+    const grows = this.growing(live, lockMb < MIN_ROOM_MB);
     const low = this.lowered();
     const lowBefore = JSON.stringify(low);
     // Only with its cgroup: a shift that is away from the list for a moment comes back with the limit it was given.
@@ -229,13 +238,14 @@ export class MemoryLimit {
       }
     }
     const share = roomMb / (live.filter(({ m }) => wantsMore(m)).length + 1);
-    const lockShare = lockMb / (grows.size + 1);
+    // One that is quiet now may start to grow before the next sweep: half of the room at most, also when nobody grows.
+    const lockShare = lockMb / (Math.max(1, grows.size) + 1);
     const writes = mine.flatMap(({ s, dir, m }) => {
       const held = !!low[s.id];
       // A limit hq lowered is no reason to stay low: the room decides it again on every sweep.
       const free = nextLimit({ ...m, limitMb: Math.max(BASE_MB, m.limitMb!) }, roomMb, share);
       const to = ownRun.has(s.id) ? free : held ? Math.min(free, lockedLimit(m, lockShare, { held, grows: true }))
-        : free > BASE_MB ? free : lockedLimit(m, lockShare, { held, grows: grows.has(s.id) });
+        : free > BASE_MB ? free : lockedLimit(m, lockShare, { held, grows: grows.has(s.id), fromMb: this.from.get(s.id) });
       if (to < BASE_MB) low[s.id] ??= 0;
       if (to === BASE_MB ? m.limitMb === BASE_MB : Math.abs(to - m.limitMb!) < SLACK_MB) return [];
       return [{ s, dir, m, to }];
@@ -257,12 +267,13 @@ export class MemoryLimit {
     save(saved);
   }
 
-  /** The shifts that hold more now than at their lowest in the last GROW_WINDOW_MS. */
-  private growing(live: Live[]): Set<string> {
+  /** The shifts that hold more now than at their lowest in the last GROW_WINDOW_MS, or, with no room, since it ended: a slow one fills the kept memory too. */
+  private growing(live: Live[], noRoom: boolean): Set<string> {
     const now = this.store.now();
     const past = new Map(live.map(({ s, m }) => [s.id, [...(this.past.get(s.id) ?? []).filter((p) => now - p.at <= GROW_WINDOW_MS), { at: now, mb: m.usedMb }]]));
     this.past = past;
-    return new Set(live.filter(({ s, m }) => m.usedMb - Math.min(...past.get(s.id)!.map((p) => p.mb)) >= GREW_MB).map(({ s }) => s.id));
+    this.from = new Map(noRoom ? live.map(({ s, m }) => [s.id, Math.min(this.from.get(s.id) ?? Infinity, m.usedMb)]) : []);
+    return new Set(live.filter(({ s, m }) => m.usedMb - Math.min(this.from.get(s.id) ?? Infinity, ...past.get(s.id)!.map((p) => p.mb)) >= GREW_MB).map(({ s }) => s.id));
   }
 
   private lowered(): Record<string, number> {
