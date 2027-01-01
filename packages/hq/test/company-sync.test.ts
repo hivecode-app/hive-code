@@ -2,12 +2,13 @@
 // itself, and anything local in the checkout stops the move and is told.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { WalEntry } from '@company/shared';
 import { recordPrMerged } from '../src/merged.ts';
-import { FAIL_NOTIFY_AFTER, runCheck, TOGGLE } from '../src/company-sync.ts';
+import { BUSY_MS, FAIL_NOTIFY_AFTER, runCheck, TOGGLE } from '../src/company-sync.ts';
 import { RemoteWorkspaces } from '../src/nodes.ts';
 import { git, makeEnv, ORG_YAML, until } from './helpers.ts';
 
@@ -37,8 +38,8 @@ async function env(check: (home: string) => Promise<string | null> = async () =>
     git(other, 'push', '--quiet', 'origin', 'HEAD:main');
     return git(other, 'rev-parse', 'HEAD');
   };
-  const told = () => (e.hq.store.db.prepare(`SELECT id, body FROM messages WHERE id LIKE 'company-sync-%' AND to_identity = 'yoav' ORDER BY rowid`).all() as { id: string; body: string }[]);
-  return { ...e, home, merge, told, head: () => git(home, 'rev-parse', 'HEAD'),
+  const told = () => (e.hq.store.db.prepare(`SELECT id, body FROM messages WHERE id LIKE 'company-sync-%' AND to_identity = ? ORDER BY rowid`).all(e.hq.cfg.managerId) as { id: string; body: string }[]);
+  return { ...e, home, other, merge, told, head: () => git(home, 'rev-parse', 'HEAD'),
     async cleanup() { await e.cleanup(); rmSync(outside, { recursive: true, force: true }); } };
 }
 
@@ -66,13 +67,14 @@ test('a directive merged to the company repo is in the prompt of the next shift,
 
 test('org.yaml that changed is loaded without a restart, after the check; a memory commit keeps everything', async () => {
   const checked: string[] = [];
-  const e = await env(async (home) => { checked.push(git(home, 'rev-parse', 'HEAD')); return null; });
+  const e = await env(async (dir) => { checked.push(readFileSync(join(dir, 'company', 'org.yaml'), 'utf8')); return null; });
   try {
-    const sha = e.merge('company/org.yaml', `${ORG_YAML}  - {id: dana, name: דנה, title: כותבת, symbol: edit, team: personal, reports_to: eli, lifecycle: dormant}\n`);
+    const org = `${ORG_YAML}  - {id: dana, name: דנה, title: כותבת, symbol: edit, team: personal, reports_to: eli, lifecycle: dormant}\n`;
+    e.merge('company/org.yaml', org);
     assert.equal(e.hq.identityExists('dana'), false);
     const r = await e.hq.companySync.sync();
     assert.equal(r.state, 'advanced');
-    assert.deepEqual(checked, [sha]);
+    assert.deepEqual(checked, [org]);
     assert.equal(e.hq.identityExists('dana'), true);
     assert.equal((await e.hq.companySync.sync()).state, 'current');
     assert.equal(checked.length, 1, 'the same commit is not checked every round');
@@ -173,6 +175,169 @@ test('a check that did not run is not a broken contract: tried again next round,
     for (let i = 0; i < FAIL_NOTIFY_AFTER + 1; i++) await assert.rejects(e.hq.companySync.sync(), /cannot load/);
     assert.equal(e.told().length, 1);
     assert.match(e.told()[0]!.body, /cannot load/);
+  } finally { await e.cleanup(); }
+});
+
+const STARTER = resolve(import.meta.dirname, '../../../starter');
+
+for (const [name, change, says] of [
+  ['a syntax error', (t: string) => `${t}\n  : [unclosed\n`, /invalid YAML/],
+  ['a missing team', (t: string) => t.replace(/^teams:/m, 'teamz:'), /"teams" must be a list/],
+] as const) {
+  test(`org.yaml with ${name}: the checkout stays, told once, and the fix comes in by itself`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'company-starter-'));
+    cpSync(STARTER, dir, { recursive: true });
+    const good = readFileSync(join(dir, 'company', 'org.yaml'), 'utf8').replace(/^setup:.*\n/m, '').replace(/^owner_name:/m, 'owner_name: Dana').replace(/^timezone:/m, 'timezone: UTC');
+    const e = await env((home) => runCheck(home));
+    try {
+      cpSync(dir, e.home, { recursive: true });
+      writeFileSync(join(e.home, 'company', 'org.yaml'), good);
+      git(e.home, 'add', 'company', 'memory'); git(e.home, 'commit', '--quiet', '-m', 'starter'); git(e.home, 'push', '--quiet', 'origin', 'main');
+      const first = await e.hq.companySync.sync(true);
+      assert.equal(first.state, 'current', first.reason);
+      const was = e.head();
+      git(e.other, 'pull', '--quiet', 'origin', 'main');
+      e.merge('company/org.yaml', change(good));
+      const r = await e.hq.companySync.sync();
+      assert.equal(r.state, 'invalid');
+      assert.match(r.reason!, says);
+      assert.equal(e.head(), was);
+      assert.equal(readFileSync(join(e.home, 'company', 'org.yaml'), 'utf8'), good, 'what a restart reads');
+      await e.hq.companySync.sync();
+      assert.equal(e.told().length, 1);
+      assert.match(e.told()[0]!.body, /לא נכנסה/);
+      const fixed = e.merge('company/org.yaml', `${good}# fixed\n`);
+      assert.equal((await e.hq.companySync.sync()).state, 'advanced');
+      assert.equal(e.head(), fixed);
+      assert.equal(e.told().length, 1);
+    } finally { await e.cleanup(); rmSync(dir, { recursive: true, force: true }); }
+  });
+}
+
+test('the check gets the new commit, with the company/local that git ignores, while the checkout is still on the old one', async () => {
+  let seen: Record<string, unknown> = {};
+  const e = await env(async (dir) => {
+    seen = { home: dir === e.home, text: readFileSync(join(dir, 'company', 'company.md'), 'utf8'), local: readFileSync(join(dir, 'company', 'local', 'x.env'), 'utf8'), head: e.head() };
+    return null;
+  });
+  try {
+    mkdirSync(join(e.home, 'company', 'local'), { recursive: true });
+    writeFileSync(join(e.home, 'company', 'local', 'x.env'), 'mine\n');
+    const was = e.head();
+    e.merge('company/company.md', '# New\n');
+    assert.equal((await e.hq.companySync.sync()).state, 'advanced');
+    assert.deepEqual(seen, { home: false, text: '# New\n', local: 'mine\n', head: was });
+    assert.equal(readFileSync(join(e.home, 'company', 'local', 'x.env'), 'utf8'), 'mine\n', 'the copy is gone, not what it linked to');
+  } finally { await e.cleanup(); }
+});
+
+test('an error that names a path in the copy is told once, as a path in the checkout, also when memory is merged meanwhile', async () => {
+  const e = await env(async (dir) => `no such skill: ${dir}/company/skills/nope/SKILL.md`);
+  try {
+    e.merge('company/company.md', '# New\n');
+    for (let i = 0; i < 3; i++) {
+      assert.equal((await e.hq.companySync.sync()).state, 'invalid');
+      e.merge('memory/open.md', `line ${i}\n`);
+    }
+    assert.equal(e.told().length, 1);
+    assert.ok(e.told()[0]!.body.includes(`${e.home}/company/skills/nope/SKILL.md`));
+  } finally { await e.cleanup(); }
+});
+
+test('company/local partly in git: what git does not hold is there for the check, and a file the commit removes is not', async () => {
+  let seen: string[] = [];
+  const e = await env(async (dir) => { seen = ['kept.md', 'gone.md', 'mine.env', 'sub/mine.env'].filter((f) => existsSync(join(dir, 'company', 'local', f))); return seen.includes('gone.md') ? null : 'a link to gone.md'; });
+  try {
+    e.merge('company/local/kept.md', 'kept\n');
+    e.merge('company/local/sub/kept.md', 'kept\n');
+    e.merge('company/local/gone.md', 'gone\n');
+    assert.equal((await e.hq.companySync.sync()).state, 'advanced');
+    for (const f of ['mine.env', 'sub/mine.env']) writeFileSync(join(e.home, 'company', 'local', f), 'mine\n');
+    const was = e.head();
+    rmSync(join(e.other, 'company', 'local', 'gone.md'));
+    e.merge('company/company.md', '# New\n');
+    assert.equal((await e.hq.companySync.sync()).state, 'invalid');
+    assert.deepEqual(seen, ['kept.md', 'mine.env', 'sub/mine.env']);
+    assert.equal(e.head(), was);
+    assert.equal(e.told().length, 1);
+  } finally { await e.cleanup(); }
+});
+
+test('work that began in the checkout during the check stays as it is, and the next round tells it', async () => {
+  let during = () => {};
+  const e = await env(async () => { during(); return null; });
+  try {
+    const was = e.head();
+    e.merge('memory/open.md', 'registry\n');
+    during = () => git(e.home, 'checkout', '--quiet', '-b', 'mine');
+    assert.equal((await e.hq.companySync.sync()).state, 'blocked');
+    assert.equal(git(e.home, 'rev-parse', 'mine'), was);
+    during = () => {};
+    assert.equal((await e.hq.companySync.sync()).state, 'blocked');
+    assert.match(e.told()[0]!.body, /`mine`/);
+
+    git(e.home, 'checkout', '--quiet', 'main');
+    during = () => writeFileSync(join(e.home, 'company', 'company.md'), 'mine\n');
+    assert.equal((await e.hq.companySync.sync()).state, 'blocked');
+    assert.equal(e.head(), was);
+    assert.equal(readFileSync(join(e.home, 'company', 'company.md'), 'utf8'), 'mine\n');
+  } finally { await e.cleanup(); }
+});
+
+test('a deploy holds its lock: the checkout does not move, nothing is told, and the next round moves it', async () => {
+  const e = await env();
+  let held: ReturnType<typeof spawn> | undefined;
+  try {
+    const lock = join(e.cfg.stateDir, 'deploy', 'lock');
+    mkdirSync(join(lock, '..'), { recursive: true });
+    held = spawn('bash', ['-c', 'exec 9>"$1"; flock 9; echo held; read -r _', 'bash', lock], { stdio: ['pipe', 'pipe', 'inherit'] });
+    await new Promise((r) => held!.stdout!.once('data', r));
+    const was = e.head(), sha = e.merge('company/company.md', '# New\n');
+    assert.equal((await e.hq.companySync.sync()).state, 'blocked');
+    assert.equal(e.head(), was);
+    assert.deepEqual(e.told(), []);
+    e.clock.advance(BUSY_MS);
+    for (let i = 0; i < FAIL_NOTIFY_AFTER; i++) await assert.rejects(e.hq.companySync.sync(), /הנעילה של הפריסה/);
+    assert.equal(e.told().length, 1, 'held for over an hour is told');
+    held.stdin!.end();
+    await new Promise((r) => held!.once('close', r));
+    assert.equal((await e.hq.companySync.sync()).state, 'advanced');
+    assert.equal(e.head(), sha);
+  } finally { held?.kill(); await e.cleanup(); }
+});
+
+test('a load that fails after the move puts the checkout back, but never over what someone did there meanwhile', async () => {
+  const e = await env();
+  try {
+    const was = e.head();
+    const load = e.hq.reloadContract.bind(e.hq);
+    let during = () => {};
+    let bad = true;
+    e.hq.reloadContract = (o) => { if (bad && e.head() !== was) { during(); throw new Error('cannot load'); } return load(o); };
+    const sha = e.merge('company/company.md', '# New\n');
+    await assert.rejects(e.hq.companySync.sync(), /^Error: cannot load$/);
+    assert.equal(e.head(), was);
+
+    // A file git does not track is no reason to stay, and stays itself.
+    during = () => writeFileSync(join(e.home, 'memory', 'mine.md'), 'mine\n');
+    await assert.rejects(e.hq.companySync.sync(), /^Error: cannot load$/);
+    assert.equal(e.head(), was);
+    assert.equal(readFileSync(join(e.home, 'memory', 'mine.md'), 'utf8'), 'mine\n');
+
+    during = () => writeFileSync(join(e.home, 'company', 'company.md'), 'mine\n');
+    await assert.rejects(e.hq.companySync.sync(), /cannot load .*changed/);
+    assert.equal(e.head(), sha);
+    assert.equal(readFileSync(join(e.home, 'company', 'company.md'), 'utf8'), 'mine\n');
+    git(e.home, 'checkout', '--quiet', '--', '.');
+    git(e.home, 'reset', '--quiet', '--hard', was);
+
+    during = () => git(e.home, 'commit', '--quiet', '--allow-empty', '-m', 'local');
+    await assert.rejects(e.hq.companySync.sync(), /cannot load .*changed/);
+    assert.equal(git(e.home, 'rev-parse', 'HEAD~1'), sha, 'the local commit stays');
+    git(e.home, 'reset', '--quiet', '--hard', was);
+
+    bad = false;
+    assert.equal((await e.hq.companySync.sync()).state, 'advanced');
   } finally { await e.cleanup(); }
 });
 

@@ -12,7 +12,7 @@ async function sync(base, token) {
   if (!res.ok) { console.error(`Company: not synced. ${v.error ?? res.status}`); return 1; }
   const at = (v.head ?? '').slice(0, 9);
   const line = { advanced: `moved to ${at}, checked and loaded`, current: `already up to date at ${at}, checked and loaded`,
-    none: `nothing to sync (${v.reason})`, blocked: `stays at ${at}: ${v.reason}`, invalid: `at ${at}, but company check failed:\n${v.reason}` }[v.state] ?? v.state;
+    none: `nothing to sync (${v.reason})`, blocked: `stays at ${at}: ${v.reason}`, invalid: `at ${at}; company check failed:\n${v.reason}` }[v.state] ?? v.state;
   console.log(`Company: ${line}`);
   return v.state === 'blocked' || v.state === 'invalid' ? 1 : 0;
 }
