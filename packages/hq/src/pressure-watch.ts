@@ -5,7 +5,7 @@
 // three processes that hold the most memory. The automation is `pressure-watch` in org.yaml.
 import { execFile } from './spawner.ts';
 import type { Hq } from './hq.ts';
-import { BUSY_REASON } from './scheduler.ts';
+import { BUSY_REASON, keptForOthers } from './scheduler.ts';
 
 export const AUTOMATION = 'pressure-watch';
 export const PRESSURE_AFTER_MS = 10 * 60_000;
@@ -65,7 +65,8 @@ export class PressureWatch {
       const why = scheduler.heldFor(t, slots) === 'load' ? `העומס על השרת גבוה (${slots.load ?? '?'} למעבד)`
         : slots.memWhy === 'stalled' ? `השרת נתקע על זיכרון: ב-${slots.psi}% מהזמן תהליכים מחכים לזיכרון (נשארו ${gb(slots.availableMb)}GB פנויים)`
           : slots.memWhy === 'swap' ? `ה-swap כמעט מלא (נשארו ${slots.swapFreeMb ?? '?'}MB), ולכן צריך יותר זיכרון פנוי כדי להתחיל משימה. נשארו ${gb(slots.availableMb)}GB`
-            : `נשאר זיכרון פנוי של ${gb(slots.availableMb)}GB, פחות ממה שצריך להתחיל משימה`;
+            : keptForOthers(this.hq.cfg, slots) ? `נשארו ${gb(slots.availableMb)}GB פנויים, ו-${gb(slots.heldMb ?? 0)}GB צריכים להישאר לבדיקות, לבניות ולעובדים שכבר רצים`
+              : `נשאר זיכרון פנוי של ${gb(slots.availableMb)}GB, פחות ממה שצריך להתחיל משימה`;
       const holders = this.hq.resources.holdersLine();
       const top = procs.length ? procs.map((p) => `- ${(p.rssMb / 1024).toFixed(1)}GB · pid ${p.pid} · ${p.cmd}`).join('\n') : 'לא הצלחתי לקרוא את רשימת התהליכים';
       inbox.add({ kind: 'incident', urgency: 'urgent', from_identity: this.owner(), dedupe_key: `pressure-${t.id}-${since}`,

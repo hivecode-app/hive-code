@@ -1,17 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { makeEnv, until } from './helpers.ts';
+import { makeEnv, memForSlots, until } from './helpers.ts';
 import { capacity } from '../src/scheduler.ts';
 import { bgTasks } from '../src/shifts.ts';
 import { loadConfig } from '../src/config.ts';
 import { join } from 'node:path';
 
-/** The memory a running task shift takes out of what is free (the fake memInfo of a test does not move by itself). */
-const taskShifts = (hq: { store: { db: { prepare(sql: string): { get(): unknown } } } }) =>
-  (hq.store.db.prepare(`SELECT COUNT(*) n FROM shifts WHERE state IN ('starting','live') AND task_id IS NOT NULL`).get() as { n: number }).n;
 
-test('capacity formula: floor((MemAvailable − reserve − leases held) / RSS_work), capped by maxSlots − running', () => {
-  const cfg = loadConfig({ stateDir: '/nonexistent', capacity: { reserveMb: 4096, rssIdleMb: 400, rssWorkMb: 1300, residents: ['yoav'], maxSlots: 8, maxLoad: 1.5, psiMaxPct: 10, swapLowMb: 512, swapLowExtraMb: 2048, swapPsiPct: 1 } });
+test('capacity formula: floor((MemAvailable − reserve − leases held) / workerMb), maxSlots only as a stop', () => {
+  const cfg = loadConfig({ stateDir: '/nonexistent', capacity: { reserveMb: 4096, workerMb: 1300, burstMb: 0, cpuWork: 1, runsMb: 0, runsWaitMaxMin: 20, residents: ['yoav'], maxSlots: 8, maxLoad: 1.5, psiMaxPct: 10, swapLowMb: 512, swapLowExtraMb: 2048, swapPsiPct: 1 } });
   assert.deepEqual(capacity(cfg, { totalMb: 23_552, availableMb: 14_000 }, 0), { total: 7, running: 0, free: 7 });
   assert.deepEqual(capacity(cfg, { totalMb: 23_552, availableMb: 14_000 }, 6), { total: 8, running: 6, free: 2 }, 'maxSlots − running');
   assert.equal(capacity(cfg, { totalMb: 23_552, availableMb: 5_000 }, 0).free, 0);
@@ -23,10 +20,11 @@ test('capacity formula: floor((MemAvailable − reserve − leases held) / RSS_w
 
 test('capacity today: 13 leads alive and 14.8G available gives more than 5 slots', () => {
   const cfg = loadConfig({ stateDir: '/nonexistent' });
+  Object.assign(cfg.capacity, { reserveMb: 4096, maxSlots: 64 }); // not by the machine the test runs on
   // Before: floor((RAM − 4096 − 13 × 450) / 2500) was 5–6 whatever was free. Now the free memory decides.
   const c = capacity(cfg, { totalMb: 23_552, availableMb: 14_800 }, 0);
   assert.ok(c.free > 5, `free=${c.free}`);
-  assert.equal(c.free, Math.min(cfg.capacity.maxSlots, Math.floor((14_800 - cfg.capacity.reserveMb) / cfg.capacity.rssWorkMb)));
+  assert.equal(c.free, Math.floor((14_800 - cfg.capacity.reserveMb) / cfg.capacity.workerMb), 'no fixed number of workers');
 });
 
 test('queue follows B.16 order (priority first) and skips needs-decision', async () => {
@@ -64,7 +62,7 @@ test('scheduler fills free slots immediately with task workers under the project
   const env = await makeEnv();
   try {
     const { hq, launcher } = env;
-    hq.scheduler.memInfo = () => ({ totalMb: 4096 + 450 + 2 * 1300 + 100, availableMb: 4096 + 2 * 1300 + 100 }); // 2 slots
+    hq.scheduler.memInfo = () => ({ totalMb: 4096 + 450 + 2 * 900 + 100, availableMb: 4096 + 2 * 900 + 100 }); // 2 slots
     const t1 = hq.scheduler.addTask({ title: 'תקן את ה-CI', project: 'agent-company' });
     const t2 = hq.scheduler.addTask({ title: 'שני', project: 'agent-company' });
     const t3 = hq.scheduler.addTask({ title: 'שלישי', project: 'agent-company' });
@@ -321,14 +319,14 @@ test('#128: idle leads hold no work slot; with a task waiting they rest after 5 
   try {
     const { hq, clock, launcher } = env;
     // 2 work slots with yoav and two idle leads on the RSS_idle line.
-    hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 4096 + 2 * 1300 + 100 - 1300 * taskShifts(hq) });
+    hq.scheduler.memInfo = memForSlots(hq, 2);
     hq.store.setToggle('scheduler', false);
     await hq.scheduler.ensureResidents();
     for (const [id, to] of [['l-1', 'eli'], ['l-2', 'ac-ceo']]) hq.mailbox.tell({ msg_id: id, to, body: 'שלום' });
     await until(() => ['l-1', 'l-2'].every((m) => hq.mailbox.get(m)!.state === 'delivered'), 'leads up');
     hq.mailbox.markHandled('l-1'); hq.mailbox.markHandled('l-2');
     await until(() => !hq.shifts.get('eli-1')!.in_turn && !hq.shifts.get('ac-ceo-1')!.in_turn && hq.shifts.get('yoav-1')?.state === 'live', 'idle');
-    assert.deepEqual(hq.scheduler.slots(), { total: 2, running: 0, free: 2, pressure: null, load: 0.06, availableMb: 6796, tasks: 0, leads: { active: 0, idle: 2, resting: 0 } });
+    assert.deepEqual(hq.scheduler.slots(), { total: 2, running: 0, free: 2, pressure: null, load: 0.06, availableMb: 5996, tasks: 0, leads: { active: 0, idle: 2, resting: 0 } });
 
     hq.store.setToggle('scheduler', true);
     const t1 = hq.scheduler.addTask({ title: 'א', project: 'agent-company' });
@@ -376,7 +374,7 @@ test('#128: a message left delivered by an earlier shift does not keep an idle s
   const env = await makeEnv();
   try {
     const { hq, clock } = env;
-    hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 4096 + 2 * 1300 + 100 - 1300 * taskShifts(hq) });
+    hq.scheduler.memInfo = memForSlots(hq, 2);
     hq.store.setToggle('scheduler', false);
     await hq.scheduler.ensureResidents();
     for (const [id, to] of [['o-1', 'eli'], ['o-2', 'ac-ceo']]) hq.mailbox.tell({ msg_id: id, to, body: 'שלום' });
@@ -398,7 +396,7 @@ test('#128: no pressure (empty queue) → idle leads stay up; a lead in a turn h
   const env = await makeEnv();
   try {
     const { hq, clock } = env;
-    hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 4096 + 2 * 1300 + 100 - 1300 * taskShifts(hq) });
+    hq.scheduler.memInfo = memForSlots(hq, 2);
     hq.mailbox.tell({ msg_id: 'n-1', to: 'eli', body: 'שלום' });
     await until(() => hq.mailbox.get('n-1')!.state === 'delivered', 'eli up');
     hq.shifts.setFields('eli-1', { in_turn: 1 });

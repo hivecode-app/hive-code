@@ -19,7 +19,7 @@ class SetupApi {
   bool reposEmpty = false, reposFail = false;
   final calls = <String>[];
   Map<String, dynamic>? savedSettings;
-  final settings = <String, dynamic>{'parallel': 2, 'autoAccounts': false};
+  final settings = <String, dynamic>{'autoAccounts': false};
   late final client = ProductClient(const Session('https://company.example/hq', 'device'), httpClient: MockClient((r) async {
     final path = r.url.path.replaceFirst('/hq', '');
     calls.add('${r.method} $path');
@@ -100,15 +100,14 @@ void main() {
       expect(find.text(language == 'en' ? 'Scheduled night work' : 'עבודת לילה מתוזמנת'), findsNothing);
       expect(find.text('23:00'), findsNothing);
       expect(find.text('07:00'), findsNothing);
-      await tester.tap(find.byTooltip(language == 'en' ? 'More workers in parallel' : 'הגדלת מספר העובדים במקביל'));
-      await tester.pumpAndSettle();
+      expect(find.textContaining(language == 'en' ? 'set how many workers run' : 'נקבע לפי השרת'), findsOneWidget);
       await tester.tap(find.byKey(const Key('auto-accounts')));
       await tester.pumpAndSettle();
       final save = find.text(language == 'en' ? 'Save work settings' : 'שמירת הגדרות העבודה');
       await tester.ensureVisible(save);
       await tester.tap(save);
       await tester.pumpAndSettle();
-      expect(api.savedSettings, {'parallel': 3, 'autoAccounts': true});
+      expect(api.savedSettings, {'autoAccounts': true});
       expect(find.text(language == 'en' ? 'Work settings saved' : 'הגדרות העבודה נשמרו'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
@@ -124,7 +123,7 @@ void main() {
     await tester.scrollUntilVisible(save, 200);
     await tester.tap(save);
     await tester.pumpAndSettle();
-    expect(api.savedSettings, {'parallel': 2, 'autoAccounts': false, 'autoMode': true});
+    expect(api.savedSettings, {'autoAccounts': false, 'autoMode': true});
     expect(tester.takeException(), isNull);
   });
   testWidgets('work settings: the auto mode switch is locked, with the reason, on an old Claude Code', (tester) async {

@@ -4,7 +4,7 @@
 // own values (names, domains, accounts, Telegram) come from its hq.config.json (the main server's is
 // company/hq.config.json, installed by scripts/deploy.sh hq).
 import { existsSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { cpus, homedir, totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parse } from 'yaml';
 import { CACHE_TTL_MS } from './cache-use.ts';
@@ -111,11 +111,20 @@ export interface HqConfig {
     gatherMs: number;            // the oldest gathered message waits at most this long
   };
   capacity: {
-    reserveMb: number;           // B.5: 4GB reserve
-    rssIdleMb: number;           // p90 of an idle lead's anon (measured 22/10); the reference, not in the slot formula
-    rssWorkMb: number;           // p90 of a working shift's anon (measured 22/10): one slot
+    // Each of these is a setting (deploy/README.md, "How many workers run"). Those that follow the size of the machine default to
+    // a share of it (capacityFor).
+    reserveMb: number;           // B.5: free memory no shift or heavy run is let into
+    runsMb: number;              // kept for heavy runs (company-run), also while none runs; workers never enter it
+    burstMb: number;             // free memory kept for the growth of all the running workers together, when they did not need more lately
+    // Measured 31/12/2026 and 01/01/2027 on the owner's server: anon + shmem of each task shift's cgroup every 30 seconds, 475
+    // readings. A quiet one holds 210MB (p90 270); the mean of all is 235 to 475, by how many tests they run outside the queue.
+    // One grew by at most 2.0GB in 10 minutes, all together by 6.1GB: burstMb and the reserve on a 24GB machine.
+    workerMb: number;            // what one more worker takes
+    cpuWork: number;             // cores a shift that just started is taken to add, until the load shows it (measured: mean 0.7)
     residents: string[];         // resident pool (not counted in work slots): org.yaml `resident: true`, else the manager
+    /** Not how many run: memory and load decide that. Only a stop for a fault that opens workers without end. */
     maxSlots: number;
+    runsWaitMaxMin: number;      // a new heavy run would wait longer than this: no new tasks that are not urgent (scheduler.ts runsHold)
     maxLoad: number;             // #224: no new shift here while load1 per CPU is over this (load from outside the shifts too)
     // Task 1547: MemAvailable alone let 15 shifts and three unreserved builds in until hq froze (08/11 07:12: 0.4GB free,
     // swap 4070 of 4095MB). See memPressure() in scheduler.ts for the reasons behind the numbers.
@@ -247,6 +256,11 @@ export function defaultStateDir(): string {
   return process.env.AGENT_COMPANY_STATE ?? join(homedir(), '.local', 'state', 'agent-company');
 }
 
+/** The capacity settings that follow the size of a machine: here when they are not set, and on a node for what its own entry does not set. */
+export function capacityFor(totalMb: number, cpus: number): Pick<HqConfig['capacity'], 'reserveMb' | 'runsMb' | 'burstMb' | 'maxSlots'> {
+  return { reserveMb: Math.round(totalMb / 6), runsMb: Math.round(totalMb / 3), burstMb: Math.round(totalMb / 12), maxSlots: 8 * cpus };
+}
+
 export function loadConfig(overrides: Partial<HqConfig> = {}): HqConfig {
   const stateDir = overrides.stateDir ?? defaultStateDir();
   const file = join(stateDir, 'hq.config.json');
@@ -299,7 +313,7 @@ export function loadConfig(overrides: Partial<HqConfig> = {}): HqConfig {
       compactContextTokens: 250_000, compactQuietMs: 2 * 60_000 },
     engine: { model: 'claude-opus-5-5', effort: null, modelByIdentity: {}, effortByTeam: { personal: 'medium' }, hostGuard: [], hostMcp: [] },
     batching: { enabled: true, gatherMs: 10 * 60_000 },
-    capacity: { reserveMb: 4096, rssIdleMb: 400, rssWorkMb: 1300, residents: org.residents.length ? org.residents : [managerId], maxSlots: 8, maxLoad: 1.5,
+    capacity: { ...capacityFor(totalmem() / 1048576, cpus().length), workerMb: 450, cpuWork: 1, runsWaitMaxMin: 20, residents: org.residents.length ? org.residents : [managerId], maxLoad: 1.5,
       psiMaxPct: 10, swapLowMb: 512, swapLowExtraMb: 2048, swapPsiPct: 1 },
     // Task 1531: 24 hourly + 7 daily of a 2.6GB hq.db (360MB each in zstd) were 29 files, 9.8GB of the server's disk. Five hours
     // back is enough to undo a bad hour; past that, one a day for a week.
@@ -346,7 +360,7 @@ export function loadConfig(overrides: Partial<HqConfig> = {}): HqConfig {
     resources: { map: { ...base.resources.map, ...fromFile.resources?.map, ...overrides.resources?.map } },
     heavy: { ...base.heavy, ...fromFile.heavy, ...overrides.heavy },
   };
-  cfg.nodes = (cfg.nodes ?? []).map((n) => ({ ...n, projects: n.projects ?? [], maxSlots: n.maxSlots ?? 8, maxLoad: n.maxLoad ?? 0.85,
+  cfg.nodes = (cfg.nodes ?? []).map((n) => ({ ...n, projects: n.projects ?? [], maxLoad: n.maxLoad ?? 0.85,
     identityFile: n.identityFile ? expandHome(n.identityFile) : null }));
   if (cfg.probeWitness) cfg.probeWitness = { ssh: cfg.probeWitness.ssh, identityFile: cfg.probeWitness.identityFile ? expandHome(cfg.probeWitness.identityFile) : null,
     ...(cfg.probeWitness.name ? { name: cfg.probeWitness.name } : {}) };

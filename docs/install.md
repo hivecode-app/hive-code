@@ -4,7 +4,7 @@ Hive Code runs on a Linux server you own, as your regular user, with your Claude
 
 ## Requirements
 
-- **A Linux server:** Ubuntu or Debian with systemd, x86_64 or arm64. At least 16 GB of memory (each active worker uses about 5 GB) and about 40 GB of free disk.
+- **A Linux server:** Ubuntu or Debian with systemd, x86_64 or arm64. At least 16 GB of memory (about six workers at once; more memory runs more) and about 40 GB of free disk.
 - **A regular user with sudo.** The installer itself runs without sudo. When it needs something that does (for example `loginctl enable-linger`), it stops and prints the command. Run it, then run the installer again.
 - **On the server:** `git`, `curl` and `tar`. If Node 22.18 or newer or the GitHub CLI `gh` is missing, the installer puts a pinned version of each in your user directory, checked against its SHA-256. `ffmpeg`, `pdftoppm` and `tesseract` are optional: without them workers cannot read voice notes, PDFs or text in images.
 - **A Claude Pro or Max subscription.** The installer signs in to it once, in your browser.

@@ -24,7 +24,7 @@ const BEAT_MS = Number(process.env.COMPANY_RUN_BEAT_MS) || 15_000;
 const HQ_TIMEOUT_MS = 10_000;
 const POLL_MS = Number(process.env.COMPANY_RUN_POLL_MS) || 2_000;
 const SAY_MS = 60_000;
-/** Its turn did not come in this long: it ends with BUSY, so nothing waits for ever. hq keeps its place a few minutes for the same command. */
+/** Its turn did not come in this long: it ends with BUSY, so nothing waits for ever. hq keeps its place half an hour for the same command. */
 const GIVE_UP_MS = Number(process.env.COMPANY_RUN_WAIT_MS) || 20 * 60_000;
 const HQ_DOWN_MS = Number(process.env.COMPANY_RUN_HQ_DOWN_MS) || 2 * 60_000;
 /** sysexits' EX_TEMPFAIL: not a failure of the command, which did not run. */
@@ -56,7 +56,7 @@ const run = (file: string, args: string[]) => new Promise<number>((resolve) => {
 /** hq's answer to `reserve`; `why` and `when` are missing from an older hq. */
 interface Place { status: string; lease?: string; message?: string; why?: string; when?: string; holder?: string; position?: number; eta_min?: number; alternative?: string; unknown_machine?: boolean }
 
-const KEPT_MIN = 5; // hq's ABANDONED_MS
+const KEPT_MIN = 30; // hq's KEPT_MS
 const waited = (since: number) => Math.max(1, Math.round((Date.now() - since) / 60_000));
 
 /** Waits for a place: its lease, or how to run without one. Ends the process when the command must not run. */

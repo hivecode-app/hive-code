@@ -14,13 +14,15 @@ import { hostname } from 'node:os';
 import type { Hq } from './hq.ts';
 import { q } from './nodes.ts';
 import { parseBytes } from './disk-watch.ts';
-import { BUSY_REASON, TURN_REASON } from './scheduler.ts';
+import { BUSY_REASON, keptForOthers, TURN_REASON } from './scheduler.ts';
 import type { LeaseView } from './leases.ts';
 import type { Throttled } from './memory-limit.ts';
 import { readCharter } from './workspace.ts';
 import type { Service } from './services.ts';
 
 export const SAMPLE_EVERY_MS = 30_000;
+/** What the running shifts held together this lately, they may need again (shiftsMb). */
+export const PEAK_MS = 30 * 60_000;
 export const KEEP_MS = 6 * 3600_000;
 /** A cgroup smaller than this (and not a shift or a CI slice) is not worth a row. */
 const MIN_OTHER_MB = 32;
@@ -403,6 +405,8 @@ export class Resources {
   private label: string;
   /** Task 2479: each machine's newest reading as read, with what is not stored (the unit, its threads); the unreserved watch's. */
   private latest = new Map<string, { at: number; load1: number | null; cpus: number | null; rows: Usage[]; paths: Set<string>; containers: RawContainer[] | null }>();
+  /** The memory of each shift at the readings of the last PEAK_MS, oldest first (shiftsMb). */
+  private past = new Map<string, { at: number; mb: Map<string, number> }[]>();
 
   constructor(hq: Hq, machines?: () => Machine[]) {
     this.hq = hq;
@@ -477,6 +481,7 @@ export class Resources {
       // docker not installed is no containers; docker that did not answer is not known (null)
       const containers = raw.unmeasured.includes('docker') ? null : raw.containers ?? [];
       this.latest.set(m.name, { at, load1: raw.mem?.load1 ?? null, cpus: raw.mem?.cpus ?? null, rows, paths: new Set(raw.cgroups.map((c) => c.path)), containers });
+      this.past.set(m.name, [...(this.past.get(m.name) ?? []).filter((p) => p.at >= at - PEAK_MS), { at, mb: new Map(rows.flatMap((u) => (u.shift != null ? [[u.shift, u.memMb] as const] : []))) }]);
     } else this.latest.delete(m.name);
   }
 
@@ -485,6 +490,13 @@ export class Resources {
   units(machine: string): { at: number; load1: number | null; cpus: number | null; rows: Usage[]; paths: Set<string>; containers: RawContainer[] | null } | null {
     const r = this.latest.get(machine);
     return r && this.hq.store.now() - r.at <= 3 * SAMPLE_EVERY_MS ? r : null;
+  }
+
+  /** What these shifts hold on a machine by the newest reading, and the most they held together in the last PEAK_MS (0 when hq just started). */
+  shiftsMb(machine: string, ids: ReadonlySet<string>): { now: Map<string, number>; peakMb: number } {
+    const now = this.units(machine) ? this.past.get(machine)?.at(-1)?.mb : undefined;
+    const sum = (mb: ReadonlyMap<string, number>) => [...mb].reduce((n, [id, x]) => n + (ids.has(id) ? x : 0), 0);
+    return { now: new Map(now), peakMb: Math.max(0, ...(this.past.get(machine) ?? []).filter((p) => p.at >= this.hq.store.now() - PEAK_MS).map((p) => sum(p.mb))) };
   }
 
   /** Runs a short script on a machine hq reads (here, a node, the witness): the unreserved watch's priority change. */
@@ -589,6 +601,8 @@ export class Resources {
       const top = [...holders].filter((h) => h.cpu_pct != null).sort((a, b) => b.cpu_pct! - a.cpu_pct!)[0];
       return { reason: 'load', waiting_for: top ? `${top.project ? top.name : 'צרכן לא מזוהה'} משתמש ב-${Math.round(top.cpu_pct!)}% מעבד` : null, eta_min: null };
     }
+    const slots = this.hq.scheduler.slots();
+    if (keptForOthers(this.hq.cfg, slots)) return { reason: 'memory', waiting_for: `${gb(slots.heldMb!)} שמורים לבדיקות, לבניות ולעובדים שכבר רצים`, eta_min: null };
     const top = holders[0];
     const next = this.hq.leases.nextFree('local');
     const who = top ? (top.project ? `${top.name} מחזיק ${gb(top.mem_mb)}` : `צרכן לא מזוהה מחזיק ${gb(top.mem_mb)}`) : null;

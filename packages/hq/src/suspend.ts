@@ -78,7 +78,7 @@ export class Suspensions {
 
   /**
    * Leads awake over an urgent task that still waits: told of it, or suspended a task for it. Their turn does not count
-   * against maxSlots for that task (and only for it), or the slot they free goes to them and it waits for the end of their turn.
+   * against the room for that task (and only for it), or the slot they free goes to them and it waits for the end of their turn.
    */
   deciding(): { lead: string; task: number }[] {
     const by = new Map<number, string>();

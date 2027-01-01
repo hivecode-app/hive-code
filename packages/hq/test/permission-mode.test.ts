@@ -92,7 +92,7 @@ test('an older Claude Code: the switch and open_team refuse auto and say why, an
   const e = await makeEnv({ projects: { 'agent-company': CHARTER }, cfg: { claudeVersion: '2.1.303' } });
   try {
     assert.throws(() => saveWorkSettings(e.hq.store, e.cfg, { autoMode: true }), /needs Claude Code 2\.1\.358 or later; this server runs 2\.1\.303/);
-    saveWorkSettings(e.hq.store, e.cfg, { autoMode: false, parallel: 3 });
+    saveWorkSettings(e.hq.store, e.cfg, { autoMode: false });
     const open = (mode: string, id: string) => e.hq.ingest.op(op('yoav', 'open_team', { name: 'x', purpose: 'y', project: 'agent-company', permission_mode: mode }, id));
     assert.throws(() => open('auto', 'yoav-1:0'), (err: IngestError) => err.status === 409 && /2\.1\.358/.test(err.he!));
     open('bypassPermissions', 'yoav-1:1');

@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeEnv, until } from './helpers.ts';
-import { BUSY_REASON, TURN_REASON } from '../src/scheduler.ts';
+import { BUSY_REASON, CAP_REASON, TURN_REASON } from '../src/scheduler.ts';
 import { openTasks } from '../src/open-tasks.ts';
 
 test('#224: over the load or short of memory here, nothing starts and the queue says why; it starts when that passes', async () => {
@@ -22,7 +22,7 @@ test('#224: over the load or short of memory here, nothing starts and the queue 
 
     // Load is fine, memory is not: MemAvailable under reserve + one shift.
     hq.scheduler.loadInfo = () => ({ load1: 4, cpus: 8 });
-    hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 4096 + 1000 });
+    hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 4096 + 800 });
     await hq.scheduler.fill();
     assert.equal(launcher.launches.length, 0);
     assert.equal(hq.scheduler.slots().pressure, 'memory');
@@ -122,7 +122,7 @@ test('task 3602: over the load a p0 still waits for memory, a memory stall and m
   try {
     const { hq } = env;
     hq.scheduler.loadInfo = OVER;
-    hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 4096 + 1000 });
+    hq.scheduler.memInfo = () => ({ totalMb: 23_000, availableMb: 4096 + 800 });
     const t = hq.scheduler.addTask({ title: 'p0', project: 'agent-company', priority: 0 });
     await hq.scheduler.fill();
     assert.equal(at(hq, t.id), BUSY_REASON);
@@ -141,7 +141,7 @@ test('task 3602: over the load a p0 still waits for memory, a memory stall and m
     env.clock.advance(5 * 60_000);
     const next = hq.scheduler.addTask({ title: 'p0 נוספת', project: 'agent-company', priority: 0 });
     await hq.scheduler.fill();
-    assert.equal(at(hq, next.id), 'מחכה למשבצת', 'the one slot is taken');
+    assert.equal(at(hq, next.id), CAP_REASON, 'the one slot is taken');
   } finally { await env.cleanup(); }
 });
 

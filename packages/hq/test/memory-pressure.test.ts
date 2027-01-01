@@ -34,9 +34,10 @@ test('memPressure: full swap raises the reserve by a burst, PSI over the line st
 
 test('capacity: the slots count the larger reserve when swap is full, and none while memory stalls', () => {
   const cfg = loadConfig({ stateDir: '/nonexistent' });
+  Object.assign(cfg.capacity, { reserveMb: 4096, workerMb: 900 });
   const free = (m: Parameters<typeof capacity>[1]) => capacity(cfg, m, 0).free;
-  assert.equal(free({ totalMb: 24_000, availableMb: 9000, swapTotalMb: 4095, swapFreeMb: 3000 }), 3, '(9000 − 4096) / 1300');
-  assert.equal(free({ totalMb: 24_000, availableMb: 9000, swapTotalMb: 4095, swapFreeMb: 61 }), 2, '(9000 − 6144) / 1300');
+  assert.equal(free({ totalMb: 24_000, availableMb: 9000, swapTotalMb: 4095, swapFreeMb: 3000 }), 5, '(9000 − 4096) / 900');
+  assert.equal(free({ totalMb: 24_000, availableMb: 9000, swapTotalMb: 4095, swapFreeMb: 61 }), 3, '(9000 − 6144) / 900');
   assert.equal(free({ totalMb: 24_000, availableMb: 19_000, psiSome10: 25 }), 0, 'a stall closes the door whatever is free');
   assert.equal(free(INCIDENT), 0);
 });
@@ -52,8 +53,8 @@ test('task 1547: swap full and little free (07:12) → no new shift here, the qu
   const env = await makeEnv();
   try {
     const { hq, launcher } = env;
-    // Room for one shift by MemAvailable alone (4096 + 1300 + 300), but swap is gone: the reserve is 6GB now.
-    hq.scheduler.memInfo = () => ({ totalMb: 24_031, availableMb: 4096 + 1300 + 300, swapTotalMb: 4095, swapFreeMb: 25 });
+    // Room for one shift by MemAvailable alone (4096 + 900 + 300), but swap is gone: the reserve is 6GB now.
+    hq.scheduler.memInfo = () => ({ totalMb: 24_031, availableMb: 4096 + 900 + 300, swapTotalMb: 4095, swapFreeMb: 25 });
     const t = hq.scheduler.addTask({ title: 'בזמן ש-swap מלא', project: 'agent-company' });
     await hq.scheduler.fill();
     assert.equal(launcher.launches.length, 0, 'no shift while swap is full and the room is only by MemAvailable');
@@ -62,7 +63,7 @@ test('task 1547: swap full and little free (07:12) → no new shift here, the qu
     assert.equal(hq.scheduler.waitReason(hq.scheduler.task(t.id)!, s), BUSY_REASON);
 
     // The same free memory with swap to spare: it starts. Swap is what changed the answer.
-    hq.scheduler.memInfo = () => ({ totalMb: 24_031, availableMb: 4096 + 1300 + 300, swapTotalMb: 4095, swapFreeMb: 3000 });
+    hq.scheduler.memInfo = () => ({ totalMb: 24_031, availableMb: 4096 + 900 + 300, swapTotalMb: 4095, swapFreeMb: 3000 });
     await hq.scheduler.fill();
     await until(() => hq.scheduler.task(t.id)!.state === 'running', 'running once swap is back');
   } finally { await env.cleanup(); }
@@ -141,7 +142,7 @@ test('task 1547 (review): a lease that waits for memory is not overtaken by shif
     const t = hq.scheduler.addTask({ title: 'build', project: 'agent-company' });
     db.prepare(`UPDATE tasks SET identity = 'amit', state = 'running' WHERE id = ?`).run(t.id);
     db.prepare(`INSERT INTO shifts (id, identity, shift_no, state, started_at, kind) VALUES ('b-1', 'amit', 1, 'live', ?, 'foreign')`).run(env.clock.now());
-    // 6000 free: one more shift fits (6000 − 4096 ≥ 1300), a build's half (4096) does not.
+    // 6000 free: one more shift fits (6000 − 4096 ≥ 900), a build's half (4096) does not.
     hq.scheduler.memInfo = () => ({ totalMb: 24_031, availableMb: 6000, swapTotalMb: 4095, swapFreeMb: 3000, psiSome10: 0 });
     const r = await hq.leases.request({ identity: 'amit', shift: 'b-1', wait: 0, class: 'build' }) as any;
     assert.equal(r.status, 'queued');
