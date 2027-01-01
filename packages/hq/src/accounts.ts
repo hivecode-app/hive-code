@@ -694,7 +694,7 @@ export class AccountManager {
       this.set(r.name, { health: 'unknown', note: null });
       const v = await this.verify(r.name);
       this.store.emit('account.enabled', null, { account: r.name });
-      this.mailbox.tell({ msg_id: `account-enabled-${r.name}-${this.store.now()}`, from: 'hq', to: this.cfg.managerId, priority: 'next',
+      this.mailbox.tell({ msg_id: `account-enabled-${r.name}-${this.store.now()}`, from: 'hq', to: this.cfg.managerId, priority: 'next', fyi: this.usable(v),
         body: `חשבון ${r.label} פתוח שוב: המנוי חזר${this.usable(v) ? ', והוא מקבל משמרות.' : `, אבל ${v.note ?? 'הוא עוד לא תקין'}.`}` });
     }
   }

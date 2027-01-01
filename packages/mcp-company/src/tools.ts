@@ -38,8 +38,8 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
     pr: s('The merged PR. A full url is best: in a project with several repos a number alone does not say which. Once it runs in production, deploy clears by itself'),
   };
 
-  // Time estimates (estimates.ts): a promise of "X will be ready in Y" goes in these fields, not only in the text. hq keeps the register,
-  // answers with the company's calibration in a message, and closes it with the real time.
+  // Time estimates (estimates.ts): a promise of "X will be ready in Y" goes in these fields, not only in the text. hq keeps the register
+  // and closes it with the real time.
   const etaArgs: Record<string, Schema> = {
     eta_min: { type: 'number', description: 'Estimate: in how many minutes what is in eta_what will be ready. Or eta_at' },
     eta_at: s('Estimate: at what time it will be ready, HH:MM or a full date and time (ISO). A time with no zone is read in the company\'s time zone (`timezone` in org.yaml, named in your instructions), not the server\'s clock. Or eta_min'),
@@ -64,8 +64,8 @@ export function buildTools(n: CompanyNames = DEFAULT_NAMES): ToolDef[] {
       note: s('What changed in this version'),
       network: { type: 'boolean', description: 'Pages only. Default false; true allows network access and marks it on the card' },
     }, ['title']),
-    tool('tell', 'Send a message to a teammate by identity. When the message promises a time ("ready in an hour"), record it in the eta_min or eta_at, eta_kind and eta_what fields, not only in the text; '
-      + 'hq answers with a suggestion based on how such estimates turn out in practice. When it is ready: eta_done (with eta_what to name which one). '
+    tool('tell', 'Send a message to a teammate by identity. When the message promises a time ("ready in an hour"), record it in the eta_min or eta_at, eta_kind and eta_what fields, not only in the text. '
+      + 'When it is ready: eta_done (with eta_what to name which one). '
       + 'A tell to the worker of a closed task is refused at once, with who is responsible for that task.', {
       files: strs('Up to 20 file paths: the task directory, /tmp, or the files of the message you are answering. They are copied into the chat; if it came back queued, keep the sources until acknowledged'),
       to: s('Recipient identity, e.g. "dana"'),

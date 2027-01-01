@@ -6,7 +6,7 @@ import { createServer, type Server } from 'node:tls';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { makeEnv, until } from './helpers.ts';
+import { makeEnv, until, wakesFor } from './helpers.ts';
 import { parseCharterProbes, registerProbeKinds, type ProbeSpec } from '../src/probes.ts';
 import type { SshRun } from '../src/nodes.ts';
 import { K3S_FILES, RETRY_MS, levelOf, parseEndpoint, readTls, thresholds, tlsExpiryKind, tlsOutcome, tlsRound, withHttpProbes, type Expiring, type TlsExpirySpec, type TlsState } from '../src/tls-expiry.ts';
@@ -276,6 +276,7 @@ test('tls_expiry in hq: read once a day, the lead and cc are told, an unread sou
     down = false;
     await round(DAY);
     assert.deepEqual([told(/old-ca root \(CA\): פגה/), told(/לא מצליח לקרוא/), told(/נקראו שוב/)], [3, 1, 1]);
+    assert.deepEqual([wakesFor(hq, '%-reads-%'), wakesFor(hq, '%-blind-%')], [{ waits: 2, wakes: 0 }, { waits: 0, wakes: 2 }], 'the lead and the cc');
     down = true;
     await round(DAY);
     const sum = hq.probes.summary().find((x) => x.key === 'shop/t') as Record<string, unknown>;

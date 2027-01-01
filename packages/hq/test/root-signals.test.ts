@@ -4,7 +4,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { makeEnv, until } from './helpers.ts';
+import { makeEnv, until, wakesFor } from './helpers.ts';
 import { parseCharterProbes } from '../src/probes.ts';
 import { parseSnapshot, evaluate, workload, queryTables, isSshTarget, clusterScript, CLUSTER_SCRIPT, type History, type Snapshot } from '../src/root-signals.ts';
 
@@ -628,6 +628,7 @@ test('blind rounds close nothing: the apiserver down (no nodes), the primary not
     w.collect = async () => lumoDb('16:10:00', { depth: 0 });
     await w.round('lumo/cluster', { ssh: 'root@203.0.113.15', identityFile: null, ignore: [] }, 1000);
     assert.ok(to('rotem').some((m) => /חזרו לראות, אחרי 4 סבבים/.test(m.body)));
+    assert.deepEqual(wakesFor(env.hq, '%-sees-%'), { waits: 1, wakes: 0 });
   } finally { await env.cleanup(); }
 });
 
@@ -659,6 +660,7 @@ test('the owner\'s "back to normal" names every root of his incident, also one t
     w.observe('c', snap(c.next(false, 7.2, true)));
     const done = to('owner').at(-1)!.body;
     assert.match(done, /חזר לתקין בקלאסטר c:\n- api-source 6 נודים[\s\S]*\n- kubelet-skew 6 נודים/);
+    assert.deepEqual(wakesFor(env.hq, '%-recovered-%'), { waits: 2, wakes: 0 });
   } finally { await env.cleanup(); }
 });
 

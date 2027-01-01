@@ -110,16 +110,16 @@ export class FreshConversation {
     if (!written) this.askHandoff(identity, s.id, by, now);
   }
 
-  /** Its own `handoff` with `new_conversation`, in the op's transaction: he asked it in the chat. */
-  onHandoff(identity: string): void {
-    const { shifts, store, mailbox } = this.hq;
-    if (this.pending(identity)) return; // this is the handoff it was asked for
+  /** Its own `handoff` with `new_conversation`, in the op's transaction: he asked it in the chat. Returns why not, for the op's answer. */
+  onHandoff(identity: string): string | null {
+    const { shifts, mailbox } = this.hq;
+    if (this.pending(identity)) return null; // this is the handoff it was asked for
     const s = shifts.current(identity) ?? shifts.last(identity), stop = s && this.hq.modelSwitch.stoppedAt(s.id);
     const why = this.refusal(identity, OWNER) ?? (this.ownerWrote(identity, stop!) ? null
       : `לא התחילה שיחה חדשה: רק כש${mailbox.label(OWNER)} מבקש, ולא נמצאה הודעה כזאת אחרי העצירה.`);
-    if (!why) return this.start(identity, OWNER, true);
-    mailbox.tell({ msg_id: `${FRESH_MSG}refused-${identity}-${store.now()}`, from: 'hq', to: identity, kind: 'system', priority: 'next',
-      body: `ה-\`handoff\` נשמר. ${why} ממשיכים בשיחה הזאת, ואם ${mailbox.label(OWNER)} מחכה, לכתוב לו את זה.` });
+    if (why) return `ה-\`handoff\` נשמר. ${why} ממשיכים בשיחה הזאת, ואם ${mailbox.label(OWNER)} מחכה, לכתוב לו את זה.`;
+    this.start(identity, OWNER, true);
+    return null;
   }
 
   /** He wrote to it since the stop; another button of the card is not that. */
