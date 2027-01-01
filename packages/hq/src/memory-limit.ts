@@ -128,12 +128,13 @@ export function nextLimit(m: CgroupMem, roomMb: number, shareMb: number): number
 /**
  * The limit that keeps a shift out of the memory kept for runs. Held: what it has, and only down from there. Else its part of
  * the room, and QUIET_MB also when there is none. `grows`: its page cache may go for it; the cache of a quiet one stays.
- * `fromMb`: what it held when the room ended, so that QUIET_MB is given once and not again on every sweep.
+ * `fromMb`: what it held when the room ended, so that QUIET_MB is given once and not again on every sweep. Never under what it
+ * holds, which would only stall it; `atHoldMb`, what it held when it was held, keeps that from creeping up.
  */
-export function lockedLimit(m: CgroupMem, shareMb: number, o: { held: boolean; grows: boolean; fromMb?: number }): number {
+export function lockedLimit(m: CgroupMem, shareMb: number, o: { held: boolean; grows: boolean; fromMb?: number; atHoldMb?: number }): number {
   const cache = Math.min(CACHE_MB, Math.max(0, m.currentMb - m.usedMb));
-  if (o.held) return Math.floor(Math.max(QUIET_MB, Math.min(m.limitMb ?? BASE_MB, m.usedMb + cache + SLACK_MB)));
-  return Math.floor(Math.min(BASE_MB, Math.max((o.fromMb ?? m.usedMb) + cache + Math.max(QUIET_MB, shareMb), o.grows ? 0 : m.currentMb + SLACK_MB)));
+  if (o.held) return Math.floor(Math.max(QUIET_MB, Math.min(o.atHoldMb ?? 0, m.usedMb) + SLACK_MB, Math.min(m.limitMb ?? BASE_MB, m.usedMb + cache + SLACK_MB)));
+  return Math.floor(Math.min(BASE_MB, Math.max((o.fromMb ?? m.usedMb) + cache + Math.max(QUIET_MB, shareMb), (o.grows ? m.usedMb + cache : m.currentMb) + SLACK_MB)));
 }
 
 export class MemoryLimit {
@@ -227,6 +228,12 @@ export class MemoryLimit {
     const mine = live.filter(({ s, m }) => m.limitMb != null && (m.limitMb >= BASE_MB || s.id in low));
     for (const { s, m } of mine) if (low[s.id] && (lockMb >= MIN_ROOM_MB || ownRun.has(s.id) || m.usedMb < low[s.id]! * (1 - GAVE_BACK))) {
       low[s.id] = 0;
+      // It starts again from what it holds now, or it would be held again at once for what it took before.
+      if (lockMb < MIN_ROOM_MB) {
+        this.from.set(s.id, m.usedMb);
+        this.past.set(s.id, [{ at: this.store.now(), mb: m.usedMb }]);
+        grows.delete(s.id);
+      }
       this.store.emit('memory_limit.released', s.identity, { shift: s.id, used_mb: Math.round(m.usedMb), room_mb: Math.round(lockMb) });
     }
     if (lockMb < MIN_ROOM_MB && this.store.now() - this.heldAt >= HOLD_EVERY_MS) {
@@ -244,10 +251,10 @@ export class MemoryLimit {
       const held = !!low[s.id];
       // A limit hq lowered is no reason to stay low: the room decides it again on every sweep.
       const free = nextLimit({ ...m, limitMb: Math.max(BASE_MB, m.limitMb!) }, roomMb, share);
-      const to = ownRun.has(s.id) ? free : held ? Math.min(free, lockedLimit(m, lockShare, { held, grows: true }))
+      const to = ownRun.has(s.id) ? free : held ? Math.min(free, lockedLimit(m, lockShare, { held, grows: true, atHoldMb: low[s.id] }))
         : free > BASE_MB ? free : lockedLimit(m, lockShare, { held, grows: grows.has(s.id), fromMb: this.from.get(s.id) });
       if (to < BASE_MB) low[s.id] ??= 0;
-      if (to === BASE_MB ? m.limitMb === BASE_MB : Math.abs(to - m.limitMb!) < SLACK_MB) return [];
+      if (to === BASE_MB ? m.limitMb === BASE_MB : Math.abs(to - m.limitMb!) < SLACK_MB && m.limitMb! >= Math.min(to, m.usedMb)) return [];
       return [{ s, dir, m, to }];
     });
     const save = (was: string) => { const now = JSON.stringify(low); if (now !== was) this.store.setMeta(LOWERED, now); return now; };

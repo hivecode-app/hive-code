@@ -284,6 +284,38 @@ test('a held worker that gave its memory back works on, also with no room', asyn
   assert.equal(t.limit('c'), 912);
 });
 
+test('one that gave back a quarter and still holds over 512MB is let go too, and is held again only when it grows again', async () => {
+  const t = await three();
+  await t.sweep(3000, { c: 300 });
+  await t.sweep(500, { c: 300 });
+  await t.sweep(500, { c: 800 });
+  assert.equal(t.limit('c'), 812);
+  await t.sweep(500, { c: 590 });
+  await t.sweep(500, { c: 600 });
+  assert.deepEqual([t.events('memory_limit.held'), t.events('memory_limit.released')], [['x-c'], ['x-c']]);
+  assert.equal(t.limit('c'), 1102);
+  await t.sweep(500, { c: 700 });
+  assert.equal(t.limit('c'), 764);
+});
+
+test('no limit is set under what a worker holds: two that grow into their page cache', async () => {
+  const t = await three();
+  const two = async (b: number, c: number) => {
+    for (const [n, used] of [['b', b], ['c', c]] as const) t.put(t.dirOf(n), { used, current: 1068 });
+    await t.sweep(500, {});
+  };
+  await t.sweep(3000, {});
+  await two(300, 300);
+  assert.deepEqual([t.limit('b'), t.limit('c')], [1068 + 64, 1068 + 64]);
+  // Both fill their limits, and only one is held on each sweep.
+  for (let i = 0; i < 4; i++) {
+    await two(1060, 1040);
+    assert.ok(t.limit('b') >= 1060 && t.limit('c') >= 1040, `${t.limit('b')} ${t.limit('c')}`);
+  }
+  assert.ok(t.limit('b') <= 1132 && t.limit('c') <= 1132, `and they do not creep up: ${t.limit('b')} ${t.limit('c')}`);
+  assert.deepEqual(t.events('memory_limit.held'), ['x-b', 'x-c']);
+});
+
 test('no worker can take the kept memory between two sweeps: together they may grow by the room, and no more', async () => {
   const t = await three();
   await t.sweep(3000, { a: 300, b: 300, c: 300 });
