@@ -1,7 +1,8 @@
 // hq's event loop stalls (packages/hq/src/loop-watch.ts).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { LoopWatch, type StallReport } from '../src/loop-watch.ts';
+import Database from 'better-sqlite3';
+import { LoopWatch, timeStatements, type StallReport } from '../src/loop-watch.ts';
 import { until } from './helpers.ts';
 import { Store } from '../src/store.ts';
 
@@ -77,4 +78,35 @@ test('store.bg tells onBg when work starts and when it ends, resolved or rejecte
     await store.idle();
     assert.deepEqual(log.sort(), ['begin a', 'begin b', 'end a', 'end b']);
   } finally { store.close(); }
+});
+
+test('a stall says what held the loop: the statements of hq.db by their text, and the thread\'s own work', () => {
+  const db = new Database(':memory:'), other = new Database(':memory:');
+  const reports: StallReport[] = [];
+  const delays = { max: 0, reset() { this.max = 0; } };
+  const w = new LoopWatch((r) => reports.push(r), { delays });
+  timeStatements(db, (sql, ms) => w.statement(sql, ms));
+  const long = 'WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 400000)\n SELECT count(*) c FROM n';
+  assert.equal((db.prepare(long).get() as { c: number }).c, 400_000, 'the answer is the same');
+  w.check(); w.check(); // no stall in two checks: what ran before them is not in the next one
+  db.prepare(long).get(); assert.equal(db.prepare(long).all().length, 1);
+  other.prepare('SELECT 1').get();
+  assert.throws(() => db.prepare('SELECT ?').get(), /parameter/i, 'an error is still the caller\'s');
+  delays.max = 5e9;
+  w.check();
+  const [r] = reports;
+  assert.equal(r!.sql.length, 1);
+  assert.deepEqual([r!.sql[0]!.n, r!.sql[0]!.sql.slice(0, 40)], [2, long.slice(0, 40)]);
+  assert.ok(r!.db_ms >= r!.sql[0]!.ms && r!.cpu_ms > 0);
+  // A check that ran before the histogram measured the stall does not lose what held it; the report is made once.
+  db.prepare(long).get();
+  w.check();
+  delays.max = 5e9;
+  w.check();
+  assert.equal(reports[1]!.sql[0]?.n, 1, JSON.stringify(reports[1]));
+  assert.ok(reports[1]!.cpu_ms > 0);
+  delays.max = 5e9;
+  w.check();
+  assert.deepEqual([reports[2]!.db_ms, reports[2]!.sql], [0, []]);
+  w.stop(); db.close(); other.close();
 });

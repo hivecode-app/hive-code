@@ -523,11 +523,14 @@ export class Resources {
         raw.disk?.pct ?? null, raw.disk?.freeMb ?? null, JSON.stringify(raw.unmeasured), raw.dockerDf ? JSON.stringify(raw.dockerDf) : null);
       const ins = db.prepare(`INSERT INTO resource_usage (at, machine, kind, project, task, name, mem_mb, cpu_pct) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
       for (const r of rows) ins.run(at, machine, r.kind, r.project, r.task, r.name, r.memMb, r.cpuPct);
-      // Named by machine, as the indexes are: `at < ?` alone read all of resource_usage, every 30 seconds for each machine (task 3809).
-      const known = '(SELECT DISTINCT machine FROM resource_machine)';
-      db.prepare(`DELETE FROM resource_usage WHERE machine IN ${known} AND at < ?`).run(at - KEEP_MS);
-      db.prepare(`DELETE FROM resource_machine WHERE machine IN ${known} AND at < ?`).run(at - KEEP_MS);
     })();
+  }
+
+  /** What is past KEEP_MS goes once an hour (hq.ts), oldest first in steps. With every sample it was a few old pages to read from the
+   *  disk inside the sample's transaction, every 30 seconds for each machine, and up to 630ms of a frozen hq. */
+  async prune(): Promise<void> {
+    await this.hq.store.pruneOldest('resource_usage', KEEP_MS);
+    await this.hq.store.pruneOldest('resource_machine', KEEP_MS);
   }
 
   /** The newest reading of each machine, grouped by project. A reading older than 3 samples counts as not measured. */

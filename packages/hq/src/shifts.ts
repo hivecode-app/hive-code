@@ -7,7 +7,7 @@ import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, rmdi
 import { homedir } from 'node:os';
 import { join, resolve as resolvePath } from 'node:path';
 import { createInterface } from 'node:readline';
-import { statePaths, WAKE_HOOK_EVENT, shiftLogPath, shiftSocketPath, shiftDir, PRIME_BUDGETS, loadNames, ownerLanguageReminder, type EngineDelta, type LoggedFrame, type HostInfo, type PrimeFile } from '@company/shared';
+import { statePaths, WAKE_HOOK_EVENT, shiftLogPath, shiftSocketPath, shiftDir, PRIME_BUDGETS, loadNames, ownerLanguageReminder, type EngineDelta, type LoggedFrame, type HostInfo, type PrimeFile, type MessageState } from '@company/shared';
 import { projectSlug } from '@company/adapter';
 import { HostClient, type HostConnection } from './host-client.ts';
 import { procStart, sessionIdFor, safeCommand } from './proc.ts';
@@ -224,6 +224,8 @@ const shellProgram = (line: string): string =>
 
 /** Over the 15 seconds the adapter gives the agent, so that the adapter's answer, or its refusal, is the one that counts. */
 const PING_WAIT_MS = 20_000;
+/** Answers this close together are one write. */
+const PING_WRITE_MS = 250;
 
 export const shiftUnit = (shiftId: string) => `company-shift@${shiftId}.service`;
 
@@ -1245,8 +1247,8 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
   }
 
   /** After an hq restart: reattach to every shift the store still believes is running (B.5). */
-  async reattachAll(): Promise<void> {
-    await Promise.all(this.active().filter((s) => s.kind !== 'foreign').map((s) => this.attach(s, 3, 200)));
+  async reattachAll(which: (s: ShiftRow) => boolean = () => true): Promise<void> {
+    await Promise.all(this.active().filter((s) => s.kind !== 'foreign' && which(s)).map((s) => this.attach(s, 3, 200)));
   }
 
   /**
@@ -1308,7 +1310,14 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
    * CPU answers in 4 to 15 seconds (measured on both engines), so a late answer counts. One question per shift at a time.
    */
   async pingAll(): Promise<void> {
-    await Promise.all([...this.conns.entries()].map(async ([id, c]) => {
+    const answered = new Map<string, number>();
+    // One write for all that answered together, not one per shift. It does not wait for one that answers late; the time kept is when each did.
+    const write = () => {
+      if (answered.size && !this.store.closed) this.store.together(() => { for (const [id, at] of answered) this.patch(id, { last_ping_ok_at: at }); });
+      answered.clear();
+    };
+    let due: NodeJS.Timeout | null = null;
+    const asked = await Promise.allSettled([...this.conns.entries()].map(async ([id, c]) => {
       if (!c.connected || !c.isLive) { this.asked.delete(id); return; }
       if (this.asking.has(id)) return;
       this.asking.add(id);
@@ -1316,9 +1325,13 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       try {
         if (!await c.claudePing(PING_WAIT_MS)) return;
         this.asked.delete(id);
-        this.patch(id, { last_ping_ok_at: this.store.now() });
+        answered.set(id, this.store.now());
+        due ??= setTimeout(() => { due = null; this.store.bg(Promise.resolve().then(write), 'liveness'); }, PING_WRITE_MS).unref();
       } finally { this.asking.delete(id); }
     }));
+    if (due) clearTimeout(due);
+    write();
+    for (const a of asked) if (a.status === 'rejected') throw a.reason;
   }
 
   /** Drain every connected host's hook spool (B.12). Also triggered live by `spool_ready`. */
@@ -1469,10 +1482,13 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     // Everything open for it picks the memory to load. The prime lists only what it read and has not handled yet
     // (`seen`): what waits (`queued`) the flush on `live` sends on stdin.
     // Each is shown once (invariant 6). An image sent alone has no text: the summary still says so.
-    const msgs = (states: string) => this.store.db.prepare(`SELECT id, from_identity, dictated,
-      CASE WHEN ${STOPPED_BEFORE} THEN '' WHEN body = '' AND attachments IS NOT NULL THEN '(attached image)' ELSE body END AS body, ${STOPPED_BEFORE} AS closed FROM messages WHERE to_identity = ?
-      AND state IN (${states}) ORDER BY created_at LIMIT 20`).all(identity) as { id: string; from_identity: string; dictated: number; body: string; closed: number }[];
-    const open = msgs(`'queued','delivered','seen'`);
+    // The 20 oldest of each state by messages_to, which holds them in the order they came, and only then their text: all that is
+    // open was read to sort it, 7,000 for one worker and up to 3.3 seconds of a frozen hq.
+    const msgs = (...states: MessageState[]) => this.store.db.prepare(`SELECT id, from_identity, dictated,
+      CASE WHEN ${STOPPED_BEFORE} THEN '' WHEN body = '' AND attachments IS NOT NULL THEN '(attached image)' ELSE body END AS body, ${STOPPED_BEFORE} AS closed FROM messages WHERE rowid IN (
+      ${states.map((st) => `SELECT * FROM (SELECT rowid FROM messages WHERE to_identity = @identity AND state = '${st}' ORDER BY rowid LIMIT 20)`).join(' UNION ALL ')})
+      ORDER BY created_at, rowid LIMIT 20`).all({ identity }) as { id: string; from_identity: string; dictated: number; body: string; closed: number }[];
+    const open = msgs('queued', 'delivered', 'seen');
     const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
     const handoffArgs = handoffRow ? (JSON.parse(handoffRow.args) as Record<string, unknown>) : null;
     const project = (this.store.db.prepare('SELECT project FROM identities WHERE id = ?').get(identity) as { project: string | null } | undefined)?.project;
@@ -1480,7 +1496,7 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
       .filter(Boolean).join(' ');
     let mem: PrimeMemory = { others: [] };
     try { if (query && this.primeRecall) mem = await this.primeRecall(identity, query); } catch { /* prime still gets written */ }
-    const pending = msgs(`'seen'`); // after the wait above: as they are when it is written
+    const pending = msgs('seen'); // after the wait above: as they are when it is written
     const waiting = openWithOwner(this.store, identity);
     const steps = stepsForNewShift(this.store, identity, shiftId);
     const names = loadNames(this.cfg.companyDir, this.cfg.managerId);

@@ -32,6 +32,10 @@ export interface AwaitingTask {
 /** A `deploy` with no GO about it reminds its opener after this long without a deploy. */
 export const DEPLOY_STUCK_MS = 6 * 3600_000;
 
+/** GOs in one read: 803 of them in one go took up to 636ms from a cold disk. */
+const GO_PAGE = 50;
+interface Go { id: number; from_identity: string | null; title: string; body: string; headline: string | null; tasks: string | null; created_at: number; project: string | null; team_kind: string | null }
+
 /** A task merged and waiting for its release longer than this is stuck: the tasks tab marks it "תקועה". */
 export const RELEASE_STUCK_MS = 7 * 86400_000;
 
@@ -257,20 +261,29 @@ export class AwaitingBoard {
   }
 
   /** Every task's card as it should be: the boot migration of what waited before #219, and stuck deploys. */
-  sweep(): void {
+  async sweep(): Promise<void> {
     if (!this.inbox) return;
     const ids = this.store.db.prepare(`SELECT id FROM tasks WHERE awaiting IS NOT NULL
       UNION SELECT CAST(substr(ref, 6) AS INTEGER) FROM inbox WHERE kind = 'awaiting' AND state = 'open'`).all() as { id: number }[];
     for (const r of ids) this.sync(r.id);
-    this.remindStuck();
+    await this.remindStuck();
   }
 
   /** Each deploy stuck DEPLOY_STUCK_MS with no GO about it: its opener hears it, once per wait (onStuck is idempotent by its id). */
-  private remindStuck(): void {
+  private async remindStuck(): Promise<void> {
     const rows = this.store.db.prepare(`SELECT ${COLS} FROM tasks WHERE awaiting = 'deploy' AND awaiting_at <= ?`)
       .all(this.store.now() - DEPLOY_STUCK_MS) as AwaitingTask[];
+    const gos: Go[] = [];
+    // Once for all of them, a page at a time with a turn of the event loop between two: once for each task it was 84 reads of the
+    // same GOs with their whole text, every minute, and up to 910ms of a frozen hq.
+    for (const page of this.goPages(rows)) {
+      gos.push(...page);
+      if (page.length === GO_PAGE) await new Promise((r) => setImmediate(r));
+      if (this.store.closed) return;
+    }
     for (const t of rows) {
-      if (this.goAbout(t)) continue;
+      if (this.get(t.id)?.awaiting_at !== t.awaiting_at) continue; // released, or closed, between two pages
+      if (this.goAbout(t, gos)) continue;
       const to = this.openerOf(this.taskRow(t.id));
       if (to) this.onStuck(t, to);
     }
@@ -323,20 +336,37 @@ export class AwaitingBoard {
     return t.awaiting !== 'deploy';
   }
 
+  private createdAt(id: number): number {
+    return (this.store.db.prepare('SELECT created_at FROM tasks WHERE id = ?').get(id) as { created_at: number } | undefined)?.created_at ?? 0;
+  }
+
+  /** The GOs any of [tasks] may be in, for goAbout, oldest first: each step reads the next GO_PAGE of them. */
+  private *goPages(tasks: AwaitingTask[]): Generator<Go[]> {
+    if (!tasks.length) return;
+    const st = this.store.db.prepare(`SELECT g.id, g.from_identity, g.title, g.body, g.headline, g.tasks, g.created_at, i.project, i.team_kind FROM inbox g
+      LEFT JOIN identities i ON i.id = g.from_identity WHERE g.kind = 'go' AND g.state != 'dismissed' AND (g.created_at, g.id) > (?, ?)
+      ORDER BY g.created_at, g.id LIMIT ${GO_PAGE}`);
+    let at = tasks.reduce((min, t) => Math.min(min, this.createdAt(t.id)), Infinity), id = 0;
+    for (;;) {
+      const page = st.all(at, id) as Go[];
+      yield page;
+      if (page.length < GO_PAGE) return;
+      ({ created_at: at, id } = page.at(-1)!);
+    }
+  }
+
   /**
    * A GO about this task that is asked (already his card) or given (waits on the deployer). A declined one is not:
    * the deploy is stuck again. About it = listed in its `tasks` (request_go: a lead's GO that bundles a release is
    * written to him in product words, with no numbers, task 2145), asked by the task's own worker, or naming its PR
    * (a GO from the same project: a PR number means nothing outside its repo) or `t<id>` / `task-<id>` / "משימה <id>".
    */
-  private goAbout(t: AwaitingTask): boolean {
-    const since = (this.store.db.prepare('SELECT created_at FROM tasks WHERE id = ?').get(t.id) as { created_at: number } | undefined)?.created_at ?? 0;
-    const gos = this.store.db.prepare(`SELECT g.from_identity, g.title, g.body, g.headline, g.tasks, i.project, i.team_kind FROM inbox g
-      LEFT JOIN identities i ON i.id = g.from_identity WHERE g.kind = 'go' AND g.state != 'dismissed' AND g.created_at >= ?`)
-      .all(since) as { from_identity: string | null; title: string; body: string; headline: string | null; tasks: string | null; project: string | null; team_kind: string | null }[];
+  private goAbout(t: AwaitingTask, gos: Go[]): boolean {
+    const since = this.createdAt(t.id);
     const pr = t.pr ? new RegExp(`#${t.pr}(?!\\d)`) : null;
     const id = new RegExp(`(?:\\bt|task-|משימה )${t.id}(?!\\d)`);
     return gos.some((g) => {
+      if (g.created_at < since) return false;
       if (listed(g.tasks, t.id)) return true;
       const text = `${g.title}\n${g.headline ?? ''}\n${g.body}`;
       if (t.identity && g.from_identity === t.identity && g.team_kind === 'task') return true;
@@ -356,9 +386,10 @@ export class AwaitingBoard {
     const rows = this.store.db.prepare(`SELECT ${COLS} FROM tasks WHERE project = ? AND (awaiting = 'deploy' OR created_at >= ?)`)
       .all(project, since) as AwaitingTask[];
     const tasks: { id: number; pr: string | null; why: 'awaiting' | 'go' }[] = [];
+    const about = [...this.goPages(rows.filter((t) => t.awaiting !== 'deploy' && t.pr))].flat();
     for (const t of rows) {
       if (t.awaiting === 'deploy') tasks.push({ id: t.id, pr: t.pr, why: 'awaiting' });
-      else if (t.pr && this.goAbout({ ...t, awaiting: 'deploy' })) tasks.push({ id: t.id, pr: t.pr, why: 'go' });
+      else if (t.pr && this.goAbout({ ...t, awaiting: 'deploy' }, about)) tasks.push({ id: t.id, pr: t.pr, why: 'go' });
     }
     const prs = new Set(tasks.map((t) => t.pr).filter((p): p is string => !!p));
     const gos = this.store.db.prepare(`SELECT g.title, g.body, g.headline FROM inbox g JOIN identities i ON i.id = g.from_identity

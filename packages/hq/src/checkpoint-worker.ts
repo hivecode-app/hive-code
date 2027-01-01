@@ -36,5 +36,13 @@ const round = (tries: number) => {
   if (r!.log > foldPages && ms > foldMs && tries < TRIES) { again = setImmediate(round, tries + 1); return; }
   parentPort!.postMessage({ frames: r!.log, checkpointed: r!.checkpointed, ms, tries, synced });
 };
-const timer = setInterval(() => { if (!again) round(1); }, everyMs);
-parentPort!.once('message', () => { clearInterval(timer); if (again) clearImmediate(again); db.close(); parentPort!.close(); });
+// The next round counts from hq's answer to this one: hq may fold what is left, and a round here at that moment refuses it (one
+// checkpoint at a time). On an interval, rounds longer than it came back to back, and the WAL never started over.
+let timer = setTimeout(round, everyMs, 1);
+parentPort!.on('message', (m) => {
+  clearTimeout(timer);
+  if (m === 'next') { timer = setTimeout(round, everyMs, 1); return; }
+  if (again) clearImmediate(again);
+  db.close();
+  parentPort!.close();
+});

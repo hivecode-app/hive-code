@@ -3,9 +3,9 @@
 // of CPU on 24/12 with everything in memory, and as many reads as files when it is not. On hq's loop that was a frozen hq at every start.
 import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { Worker } from 'node:worker_threads';
 import type Database from 'better-sqlite3';
 import type { RecallItem } from '@company/shared';
+import { AskWorker } from './ask-worker.ts';
 import { matcher } from './recall-queries.ts';
 import { marksOf, recordsById, replacedBy, reviewNote } from './memory-replaced.ts';
 import type { Store } from './store.ts';
@@ -78,81 +78,12 @@ export function answer(db: Database.Database, companyHome: string, job: RecallJo
   return [...asked, ...search(db, companyHome, job.search).filter((i) => !asked.some((x) => x.ref === i.ref))].slice(0, Math.max(limit, asked.length));
 }
 
-export class Recaller {
-  private worker: Worker | null = null;
-  private silent: NodeJS.Timeout | null = null;
-  private next = 0;
-  private stopped = false;
-  private readonly waiting = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
-  private readonly store: Store;
-  private readonly companyHome: string;
-  private readonly silentMs: number;
-  private readonly askMs: number;
-
+export class Recaller extends AskWorker<RecallJob> {
   constructor(store: Store, companyHome: string, opts: { silentMs?: number; askMs?: number } = {}) {
-    this.store = store;
-    this.companyHome = companyHome;
-    this.silentMs = opts.silentMs ?? SILENT_MS;
-    this.askMs = opts.askMs ?? ASK_MS;
+    super({ name: 'recall', url: new URL('./recall-worker.ts', import.meta.url), data: { companyHome }, silentMs: opts.silentMs ?? SILENT_MS, askMs: opts.askMs ?? ASK_MS,
+      here: (db, job) => answer(db, companyHome, job) }, store);
   }
 
   search(s: Search): Promise<RecallItem[]> { return this.ask({ search: s }) as Promise<RecallItem[]>; }
   prime(p: { query: string; project: string | null; now: number }): Promise<PrimeMemory> { return this.ask({ prime: p }) as Promise<PrimeMemory>; }
-
-  private async ask(job: RecallJob): Promise<unknown> {
-    if (this.store.db.memory) return answer(this.store.db, this.companyHome, job);
-    if (this.stopped) throw new Error('recall: hq is stopping'); // a start that was under way: no worker outlives the store
-    const w = this.worker ?? this.start();
-    const id = ++this.next;
-    let cap: NodeJS.Timeout | undefined;
-    try {
-      return await new Promise((resolve, reject) => {
-        this.waiting.set(id, { resolve, reject });
-        if (this.waiting.size === 1) this.watch();
-        cap = setTimeout(() => {
-          this.waiting.delete(id);
-          if (!this.waiting.size) this.watch();
-          reject(new Error(`recall: no answer to this question in ${this.askMs / 1000}s`));
-        }, this.askMs);
-        w.postMessage({ id, job });
-      });
-    } finally { clearTimeout(cap); }
-  }
-
-  /** Counts from the last answer, not from the question: a burst of starts waits its turn. */
-  private watch(): void {
-    if (this.silent) clearTimeout(this.silent);
-    this.silent = this.waiting.size ? setTimeout(() => this.drop(new Error(`recall: no answer in ${this.silentMs / 1000}s`)), this.silentMs) : null;
-    this.silent?.unref();
-    // It holds the process only while something waits for it.
-    if (this.waiting.size) this.worker?.ref(); else this.worker?.unref();
-  }
-
-  private start(): Worker {
-    const w = new Worker(new URL('./recall-worker.ts', import.meta.url), { workerData: { file: this.store.db.name, companyHome: this.companyHome } });
-    this.worker = w;
-    w.on('message', (m: { id: number; value?: unknown; error?: string }) => {
-      const q = this.waiting.get(m.id);
-      this.waiting.delete(m.id);
-      if (this.worker === w) this.watch();
-      if (m.error != null) q?.reject(new Error(m.error)); else q?.resolve(m.value);
-    });
-    const gone = (e: Error) => { if (this.worker === w) this.drop(e); };
-    w.once('error', gone);
-    w.once('exit', () => gone(new Error('recall: the worker ended')));
-    return w;
-  }
-
-  /** The worker goes, and what waited on it fails now. The next question starts a new one. */
-  private drop(why: Error): Promise<unknown> {
-    const w = this.worker;
-    this.worker = null;
-    const waited = [...this.waiting.values()];
-    this.waiting.clear();
-    this.watch();
-    for (const q of waited) q.reject(why);
-    return w ? w.terminate() : Promise.resolve();
-  }
-
-  async stop(): Promise<void> { this.stopped = true; await this.drop(new Error('hq is stopping')); }
 }
