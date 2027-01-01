@@ -407,7 +407,7 @@ deploy_hq() {
   local n nout
   for n in $(node -e 'for (const x of JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).nodes || []) console.log(x.name)' "$STATE/hq.config.json"); do
     if nout="$(timeout 600 bash "$repo/scripts/node-install.sh" "$n" --update 2>&1)"; then say "$(tail -1 <<<"$nout")"
-    else say "השרת $n לא עודכן (המשמרות שם רצות על הגרסה הקודמת; כיבוי: המתג node:$n): $(tail -1 <<<"$nout")"; fi
+    else say "השרת $n לא עודכן עד הסוף (ייתכן שהמשמרות שם על הגרסה או ההגבלות הקודמות; כיבוי: המתג node:$n): $(tail -1 <<<"$nout")"; fi
   done
   # ssh between them, for a lease on one from a shift on another (task 3704): a node that was off when it was installed gets it here.
   if nout="$(timeout 300 bash "$repo/scripts/node-peers.sh" 2>&1)"; then say "$(tail -1 <<<"$nout")"
