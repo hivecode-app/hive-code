@@ -139,7 +139,7 @@ What a worker shows with `show` is one of two kinds (`packages/hq/src/artifacts.
 
 A question that blocks work, or a GO request, stays on the owner's list until it is answered. After 48 hours the manager gets a reminder. A question that blocks nothing leaves the list then and goes to the manager: the work went on without it.
 
-`hq` records each turn's prompt-cache use (`turn_cache`: fresh input, cache reads, cache writes). A turn that wrote to the cache much more than it added to the context (10k tokens or more) is a miss, with its cause when `hq` can tell: a new session (`start`), a new run of the same session (`resume`), a compaction (`compact`), another account (`account`), the cache expired since the last turn (`idle`), or `unknown`. `GET /api/cache?hours=&identity=` gives the hit rate per worker and per shift, and the latest misses.
+`hq` records each turn's prompt-cache use (`turn_cache`: fresh input, cache reads, cache writes). A turn that wrote to the cache much more than it added to the context (10k tokens or more) is a miss, with its cause when `hq` can tell: a new session (`start`), a new run of the same session (`resume`), a compaction (`compact`), another account (`account`), the cache expired since the last turn (`idle`), or `unknown`. `GET /api/cache?hours=&identity=` gives the hit rate per worker and per shift, and the latest misses. After 31 days the turns of a shift become one row for each task and account, with their sums, so the table stays small and what a task cost and used stays the same; the last two turns of a shift are kept as they are.
 
 ## More than one machine
 
