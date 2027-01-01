@@ -1,4 +1,5 @@
-# company-ci: the check every pull request must pass before it merges.
+# company-ci: the check every pull request must pass before it merges. The parts run side by side, and the last job,
+# `company-ci`, passes only when every one of them passed and every test file ran exactly once (scripts/ci-tests.mjs).
 # GitHub-hosted runners only. A public repository must not run pull requests from forks on a self-hosted runner.
 name: company-ci
 
@@ -14,10 +15,11 @@ concurrency:
   group: company-ci-${{ github.ref }}
   cancel-in-progress: true
 
+# No part has an `if`: each runs on every change, so a part that was skipped is always a fault (ci-tests.test.mjs).
 jobs:
-  company-ci:
+  checks:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,42 +29,95 @@ jobs:
         with:
           node-version: 24
           cache: npm
-      - name: media and artifact test tools
+      - &tools
+        name: media and artifact test tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends python3 ffmpeg poppler-utils libreoffice-writer libreoffice-calc caddy clang
       - run: npm ci --no-audit --no-fund
-      - name: contract
-        run: npm run check:contract && npm run test:contract && npm run test:deploy
-      - name: typecheck
-        run: npm run typecheck
-      - name: test
-        run: npm test
-      # The app: flutter analyze and test, only when the pull request (or the push) touches it.
-      - name: app changed?
-        id: app
-        env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          if [ -z "$BASE" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null || ! git diff --quiet "$BASE" HEAD -- packages/app packages/shared/src/ui-terms.json .github/workflows/company-ci.yml; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          fi
+      - run: npm run check:contract
+      - run: npm run typecheck
+      - run: node scripts/ci-tests.mjs run scripts 1/1 --out ran
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ran-scripts
+          path: ran/ran-*.json
+          overwrite: true
+
+  server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - *tools
+      - run: npm ci --no-audit --no-fund
+      - run: node scripts/ci-tests.mjs run server ${{ matrix.shard }}/${{ strategy.job-total }} --out ran
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ran-server-${{ matrix.shard }}
+          path: ran/ran-*.json
+          overwrite: true
+
+  app:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: subosito/flutter-action@v2
-        if: steps.app.outputs.run == 'true'
         with:
           flutter-version: 3.47.2
           channel: stable
           cache: true
+      - run: flutter pub get
+        working-directory: packages/app
       - name: flutter analyze
-        if: steps.app.outputs.run == 'true'
+        if: matrix.shard == 1
         working-directory: packages/app
-        run: |
-          flutter pub get
-          flutter analyze
-      - name: flutter test
-        if: steps.app.outputs.run == 'true'
-        working-directory: packages/app
-        # The layout fixtures are a day at +07 and build their times with local DateTime.
+        run: flutter analyze
+      - run: node scripts/ci-tests.mjs run app ${{ matrix.shard }}/${{ strategy.job-total }} --out ran
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ran-app-${{ matrix.shard }}
+          path: ran/ran-*.json
+          overwrite: true
+
+  # The name that hq and the merge gate read. It runs also when a part failed or was cancelled: a skipped check counts as passed.
+  company-ci:
+    if: always()
+    needs: [checks, server, app]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: every part passed
         env:
-          TZ: Asia/Bangkok
-        run: flutter test
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
+          jq -e 'length > 0 and all(.[]; .result == "success")' <<<"$NEEDS" >/dev/null || { echo "::error::A part of company-ci did not pass"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ran-*
+          path: ran
+          merge-multiple: true
+      - name: every test file ran once
+        run: node scripts/ci-tests.mjs check ran

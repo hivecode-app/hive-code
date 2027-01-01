@@ -303,6 +303,8 @@ export interface ShiftEvents {
 
 export class ShiftManager extends EventEmitter<ShiftEvents> {
   suspendStarts = false;
+  /** Shorter only in tests whose host never reports its exit. */
+  stopWaitMs = STOP_WAIT_MS;
   readonly conns = new Map<string, HostConnection>();
   private connecting = new Set<string>();
   private readonly paths;
@@ -1016,12 +1018,12 @@ export class ShiftManager extends EventEmitter<ShiftEvents> {
     }
   }
 
-  /** `done` once the shift ended or its connection closed, or after STOP_WAIT_MS. */
+  /** `done` once the shift ended or its connection closed, or after stopWaitMs. */
   private waitExited(id: string, c: HostConnection): { done: Promise<void>; cancel: () => void } {
     let cancel = (): void => {};
     const done = new Promise<void>((resolve) => {
       const onEnded = (r: ShiftRow) => { if (r.id === id) cancel(); };
-      const timer = setTimeout(() => cancel(), STOP_WAIT_MS);
+      const timer = setTimeout(() => cancel(), this.stopWaitMs);
       cancel = () => {
         clearTimeout(timer);
         this.off('ended', onEnded);
