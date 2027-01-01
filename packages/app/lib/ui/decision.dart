@@ -271,8 +271,7 @@ AskOption? chosenOption(AskCard card, PendingAnswer? pending) {
 }
 
 /// How a request reads once it is no longer open: its icon and words (#258).
-({String icon, String text}) closedLine(AskCard card, {required bool superseded, bool notNow = false}) {
-  if (superseded) return (icon: 'history', text: UiCopy.copy.replacedNewRequest);
+({String icon, String text}) closedLine(AskCard card, {bool notNow = false}) {
   if (notNow) return (icon: 'schedule', text: UiCopy.copy.notNow2);
   if (card.state == AskState.decidedByManager) {
     final n = companyNames;
@@ -280,7 +279,8 @@ AskOption? chosenOption(AskCard card, PendingAnswer? pending) {
   }
   final at = card.answeredAt == null ? '' : UiCopy.copy.at(hm(card.answeredAt!));
   final a = card.answer;
-  if (a == null) return (icon: 'check_circle', text: card is GoCard ? UiCopy.copy.requestClosed : UiCopy.copy.questionClosed);
+  // A request that closed without his answer (its worker withdrew it) does not get the check of one he approved.
+  if (a == null) return card is GoCard ? (icon: 'history', text: UiCopy.copy.requestClosed) : (icon: 'check_circle', text: UiCopy.copy.questionClosed);
   if (card is GoCard && a == 'GO') return (icon: 'check_circle', text: UiCopy.copy.approved2(at));
   if (a == InputCopy.v7 || a == 'not_now') return (icon: 'do_not_disturb_on', text: UiCopy.copy.deferred2(at));
   return (icon: 'check_circle', text: UiCopy.copy.answered2(at, _oneLine(a)));

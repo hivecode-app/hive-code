@@ -32,8 +32,7 @@ class _WaitingListState extends State<WaitingList> {
     final d = StoreScope.of(context).data;
     if (d == null) return const SizedBox.shrink();
     _order ??= ([...d.waiting]..sort((a, b) => _rank(a).compareTo(_rank(b)))).map((w) => w.id).toList();
-    // A GO with a newer one from the same worker is not his to decide any more (#258).
-    final byId = {for (final w in d.waiting) if (!d.superseded(w)) w.id: w};
+    final byId = {for (final w in d.waiting) w.id: w};
     final items = [for (final id in _order!) if (byId[id] != null) byId[id]!, for (final w in d.waiting) if (!_order!.contains(w.id) && byId.containsKey(w.id)) w];
     return ListView(padding: EdgeInsets.zero, children: [
       Section(UiCopy.copy.needsYou2, count: d.waitingCount > 0 ? '${d.waitingCount}' : null),

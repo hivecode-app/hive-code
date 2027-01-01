@@ -124,7 +124,7 @@ class NativeBridge {
   Future<String?> getPairLink() => _call<String>('getPairLink');
 
   /// Progress of the in-app update (AppUpdater.kt): {state: downloading, received, total},
-  /// {state: installing | cancelled | aborted}, {state: failed, reason}.
+  /// {state: installing | cancelled | aborted}, {state: failed, reason, error, detail}.
   Stream<Map<String, Object?>> get onUpdate {
     _listen();
     return _update.stream;

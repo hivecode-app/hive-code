@@ -330,7 +330,7 @@ class _AccountMenu extends StatelessWidget {
 }
 
 /// He answered "לא עכשיו" to something of its, and it still waits.
-bool putOff(CompanyData d, String id) => d.waiting.any((w) => w.from == id && w.state == WaitState.notNow && !d.superseded(w));
+bool putOff(CompanyData d, String id) => d.waiting.any((w) => w.from == id && w.state == WaitState.notNow);
 
 /// A chat's third line (mockup a-he-home-phone), the first that holds: what he is asked ("מחכה לך", "שאלה אליך"),
 /// stuck, the stage of its task ("בבדיקה: …"), what it works on, "סיים" (#40). Free and resting have none.
